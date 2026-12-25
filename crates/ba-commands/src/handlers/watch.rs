@@ -620,7 +620,7 @@ fn capture_after(
             hash
         };
         let poly_count = polygons.get(&mesh.geometry)
-            .map_or(mesh.triangles.len(), |mesh| mesh.face_offsets.len().saturating_sub(1));
+            .map_or(mesh.triangles.len(), |mesh| mesh.view().face_offsets.len().saturating_sub(1));
         if let Some(stamp) = stamp {
             out.rigid.insert(name.clone(), stamp);
         }

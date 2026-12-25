@@ -910,8 +910,8 @@ fn resolve_engine_cage(
     let mut cage_geo: Id = [0; 16];
     cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
     let mut sg_mesh = GraphMesh {
-        positions: cage_mesh.positions,
-        indices,
+        positions: cage_mesh.positions.into(),
+        indices: indices.into(),
         ..Default::default()
     };
     sg_mesh.slots.push(fallback_slot);
@@ -1005,7 +1005,7 @@ fn bake_document(d: &mut Document, opts: &BakeOpts, target_id: u32, source_ids: 
             }
             if !has_uvs && opts.unwrap {
                 let uvs = atlas_uvs(mesh.indices.len());
-                mesh.uv = uvs;
+                mesh.uv = uvs.into();
             }
             Ok(())
         },
@@ -1299,7 +1299,7 @@ fn set_target_uv(
         .meshes
         .get_mut(&geometry)
         .ok_or_else(|| invalid("bake target is not a mesh"))?;
-    mesh.uv = uvs;
+    mesh.uv = uvs.into();
     Ok(geometry)
 }
 
@@ -1704,7 +1704,7 @@ fn project(scene: &mut GraphScene, target: Id) {
             })
         });
         if *id != target && !reads_uv {
-            mesh.uv = Vec::new();
+            mesh.uv.clear();
         }
     }
     scene.entities.retain(|id, entity| {

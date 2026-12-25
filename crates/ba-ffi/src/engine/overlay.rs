@@ -867,7 +867,7 @@ fn append_overlay_snow(
                     format!("snow mesh '{}' has non-finite normals", object.name),
                 ));
             }
-            mesh.normals = values.clone();
+            mesh.normals = values.clone().into();
             mesh.tri_flags.fill(1);
         }
         let hashes = crate::scene::compute_mesh_hashes(&mesh);

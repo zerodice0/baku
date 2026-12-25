@@ -457,13 +457,13 @@ mod pc17 {
         source.meshes.insert(
             [2; 16],
             Mesh {
-                positions: positions.clone(),
-                indices: faces.clone(),
-                uv,
+                positions: positions.clone().into(),
+                indices: faces.clone().into(),
+                uv: uv.into(),
                 slots: vec![[1; 16]],
-                tri_material: vec![0; 4],
-                tri_flags: vec![1; 4],
-                normals: vec![[0., 0., 1.]; 4],
+                tri_material: vec![0; 4].into(),
+                tri_flags: vec![1; 4].into(),
+                normals: vec![[0., 0., 1.]; 4].into(),
                 ..Default::default()
             },
         );

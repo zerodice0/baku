@@ -199,6 +199,18 @@ pub struct PolygonRead {
     pub mesh: Arc<ba_blend::mesh::Mesh>,
     /// The polygon buffers come directly from the authored Mesh ID.
     pub authored: bool,
+    pub source_old: u64,
+    source_name: Option<String>,
+}
+
+impl PolygonRead {
+    pub fn name(&self) -> &str {
+        self.source_name.as_deref().unwrap_or(&self.mesh.name)
+    }
+
+    fn from_mesh(mesh: Arc<ba_blend::mesh::Mesh>, authored: bool) -> Self {
+        Self { source_old: mesh.old, mesh, authored, source_name: None }
+    }
 }
 
 impl NativeEngine {
@@ -212,7 +224,14 @@ impl NativeEngine {
         slots: Option<&mut Vec<Option<Handle>>>,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
         self.object_polygon_mesh_in(object, evaluated, warnings, slots)
-            .map(|mesh| mesh.map(|read| Arc::unwrap_or_clone(read.mesh)))
+            .map(|mesh| mesh.map(|read| {
+                let mut mesh = Arc::unwrap_or_clone(read.mesh);
+                mesh.old = read.source_old;
+                if let Some(name) = read.source_name {
+                    mesh.name = name;
+                }
+                mesh
+            }))
     }
 
     pub fn object_polygon_mesh_in(
@@ -238,7 +257,7 @@ impl NativeEngine {
                     if let Some(slots) = slots {
                         *slots = self.object_conversion_materials(object)?;
                     }
-                    return Ok(Some(PolygonRead { mesh: Arc::new(self.mesh_read(object)?), authored: true }));
+                    return Ok(Some(PolygonRead::from_mesh(Arc::new(self.mesh_read(object)?), true)));
                 }
                 let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let prepare = || -> Result<_> {
@@ -271,13 +290,22 @@ impl NativeEngine {
                 if let Some(slots) = slots {
                     slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
                 }
-                Ok(mesh.map(|mesh| PolygonRead { mesh, authored: false }))
+                Ok(mesh.map(|mesh| {
+                    let mut read = PolygonRead::from_mesh(mesh, false);
+                    if read.source_old != 0 && read.source_old != data {
+                        read.source_old = data;
+                        if !read.mesh.name.is_empty() {
+                            read.source_name = value.follow("data").map(|source| source.id_name().to_owned());
+                        }
+                    }
+                    read
+                }))
             }
             1 => {
                 if let Some(slots) = slots {
                     *slots = self.object_conversion_materials(object)?;
                 }
-                Ok(Some(PolygonRead { mesh: Arc::new(self.mesh_read(object)?), authored: true }))
+                Ok(Some(PolygonRead::from_mesh(Arc::new(self.mesh_read(object)?), true)))
             }
             2..=5 => {
                 if evaluated && self.modifiers(object)?.iter().any(|m| self.value(*m).is_ok_and(|v| v.int("mode") & 1 != 0)) {
@@ -289,7 +317,7 @@ impl NativeEngine {
                 {
                     *slots = self.object_conversion_materials(object)?;
                 }
-                Ok(mesh.map(|mesh| PolygonRead { mesh: Arc::new(mesh), authored: false }))
+                Ok(mesh.map(|mesh| PolygonRead::from_mesh(Arc::new(mesh), false)))
             }
             _ => Ok(None),
         }
@@ -511,7 +539,7 @@ impl GpuMesh {
                 faces.push(vec![a, b, c]);
             }
             Ok(Self {
-                positions: mesh.positions.clone(),
+                positions: mesh.positions.to_vec(),
                 faces,
                 edges: edges.into_iter().map(|(a, b)| [a, b]).collect(),
             })
@@ -606,18 +634,18 @@ impl GpuMeshOutput {
                         } else {
                             triangles * 3
                         }
-                    ],
-                    vec![0; triangles],
-                    vec![0; triangles],
+                    ].into(),
+                    vec![0; triangles].into(),
+                    vec![0; triangles].into(),
                     Vec::new(),
                     NULL,
                     NULL,
                 )
             };
             Ok(BsgMesh {
-                positions: self.positions.clone(),
-                indices,
-                normals,
+                positions: self.positions.clone().into(),
+                indices: indices.into(),
+                normals: normals.into(),
                 corner_normals,
                 uv,
                 tri_material,

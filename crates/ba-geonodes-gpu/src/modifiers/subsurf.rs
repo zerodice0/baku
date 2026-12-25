@@ -2,10 +2,10 @@ use crate::det::DetHashMap;
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
-use crate::{Engine, Mesh, Result, Topology, Vec2, Vec4, anyhow, check_size, ensure, gather};
+use crate::{Buf, Engine, Mesh, Result, Topology, Vec2, Vec4, anyhow, check_size, ensure, gather};
 
 const WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read> src_pos: array<vec4<f32>>;
@@ -61,6 +61,7 @@ struct Plan {
     topology: Arc<Topology>,
     face_owner: Vec<u32>,
     vertex_count: usize,
+    cpu_topology: OnceLock<(Buf<u32>, Buf<u32>)>,
 }
 
 type PlanKey = (u64, usize, u32, bool);
@@ -100,7 +101,7 @@ fn shared_plan(mesh: &Mesh, levels: u32, simple: bool) -> Result<Arc<Plan>> {
     let plan = Arc::new(build_plan(mesh, levels, simple)?);
     let plan_bytes = size_of::<Plan>() + size_of::<CachedPlan>()
         + size_of::<u32>() * (plan.offsets.capacity() + plan.ids.capacity() + plan.face_owner.capacity()
-            + plan.topology.indices.capacity() + plan.topology.face_offsets.capacity()
+            + 2 * (plan.topology.indices.capacity() + plan.topology.face_offsets.capacity())
             + mesh.topology.indices.capacity() + mesh.topology.face_offsets.capacity())
         + size_of::<f32>() * plan.weights.capacity();
     if plan_bytes <= MAX_BYTES {
@@ -607,6 +608,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         }),
         face_owner: cur_owner,
         vertex_count: cur_v,
+        cpu_topology: OnceLock::new(),
     })
 }
 
@@ -716,7 +718,15 @@ impl Subsurf {
 
         let out_materials = gather(e, &m.materials, &plan.face_owner)?;
         let out_smooth = gather(e, &m.smooth, &plan.face_owner)?;
-        Mesh::from_parts(e, out_pos, out_uv, Arc::clone(&plan.topology), out_materials, out_smooth)
+        let topology_buffers = (!e.is_gpu()).then(|| {
+            plan.cpu_topology.get_or_init(|| (
+                Buf::from_cpu(plan.topology.indices.clone()),
+                Buf::from_cpu(plan.topology.face_offsets.clone()),
+            )).clone()
+        });
+        Mesh::from_parts_with_topology(
+            e, out_pos, out_uv, Arc::clone(&plan.topology), out_materials, out_smooth, topology_buffers,
+        )
     }
 
     /// Source face index of every face produced by this subdivision.
@@ -829,6 +839,17 @@ mod tests {
         }
         let owners = op.face_owner(&mesh)?;
         assert_eq!(owners, vec![0; 4]);
+
+        let shifted = mesh.with_positions(&engine, engine.upload_owned(
+            mesh.positions.cpu()?.iter().map(|&p| p + Vec4::new(2., 0., 0., 0.)).collect(),
+        )?)?;
+        let shifted = op.apply(&engine, &shifted)?;
+        assert!(Arc::ptr_eq(&out.topology, &shifted.topology));
+        assert!(std::ptr::eq(out.indices.cpu()?, shifted.indices.cpu()?));
+        assert!(std::ptr::eq(out.face_offsets.cpu()?, shifted.face_offsets.cpu()?));
+        for (a, b) in out.positions.cpu()?.iter().zip(shifted.positions.cpu()?) {
+            assert!((b.x - a.x - 2.).abs() < 1e-6);
+        }
 
         let op2 = Subsurf {
             levels: 2,

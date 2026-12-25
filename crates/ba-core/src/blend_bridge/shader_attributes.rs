@@ -804,7 +804,7 @@ fn evaluate_attribute_mesh(
     source_id: u64,
     variant: &EvalVariant,
     generic_names: &[String],
-    clear_pointiness: bool,
+    needs_pointiness: bool,
     evaluated_meshes: &BTreeMap<u64, Mesh>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
     nodes_context: &super::super::eval::NodesContext<'_>,
@@ -865,7 +865,6 @@ fn evaluate_attribute_mesh(
             });
         }
     }
-    let _ = clear_pointiness;
     let slots = vec![[1; 16]; object.material_slots.len().max(1)];
     let mut cage = None;
     let has_stack = object.modifiers.iter().any(|m| m.show_render);
@@ -910,6 +909,11 @@ fn evaluate_attribute_mesh(
         .collect();
     let positions_hash = wire::slab_hash(13, 7, 12, lowered.positions.len() as u64, &p_bytes);
     let indices_hash = wire::slab_hash(13, 9, 12, lowered.indices.len() as u64, &t_bytes);
+    if needs_pointiness
+        && let Some(mesh) = cage.as_mut()
+    {
+        super::super::eval::complete_cage(mesh);
+    }
     Some(EvaluatedMesh {
         lowered: std::sync::Arc::unwrap_or_clone(lowered),
         cage: Some(cage.map_or(mesh, std::sync::Arc::unwrap_or_clone)),
@@ -1106,7 +1110,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 if !attempted.insert(stage_key.clone()) {
                     continue;
                 }
-                let clear_pointiness = pointiness_objects.contains(&o.old);
+                let needs_pointiness = pointiness_objects.contains(&o.old);
                 let variant = if is_uv {
                     let Some(uv_name) = name.strip_prefix(UV) else {
                         continue;
@@ -1127,7 +1131,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                         source_id,
                         &variant,
                         &generic_names,
-                        clear_pointiness,
+                        needs_pointiness,
                         &evaluated_meshes,
                         skins,
                         nodes_context,

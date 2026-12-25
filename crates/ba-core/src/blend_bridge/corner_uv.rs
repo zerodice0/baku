@@ -1,8 +1,9 @@
 //! Carry face-varying UVs alongside the evaluator's shared vertices. Splitting
 //! the cage on attribute seams would introduce open edges in Solidify/Bevel.
 use anyhow::{Context, Result, bail, ensure};
-use ba_geonodes_gpu::{Array, Bevel, BevelMode, Mat4, Mesh, Mirror, Modifier, Vec3, Vec4};
-use std::collections::{HashMap, HashSet};
+use ba_geonodes_gpu::{Array, Bevel, BevelMode, Mat4, Mesh, Mirror, Modifier, Topology, Vec3, Vec4};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
+use crate::blend_bridge::shared_plan::SharedPlans;
 
 type Uv = [f32; 2];
 
@@ -27,6 +28,42 @@ pub(super) fn remap_corners<const N: usize>(
     uv: &[[f32; N]],
 ) -> Result<Vec<[f32; N]>> {
     remap_corners_uv(op, before, after, uv, None)
+}
+
+struct UvKey {
+    input: [u8; 32],
+    topology: Arc<Topology>,
+    corners: usize,
+    levels: u32,
+    settings: Option<(u8, u32)>,
+}
+
+static UV_VALUES: SharedPlans<UvKey, Option<Arc<Vec<Uv>>>> = SharedPlans::new(8 << 20, 16);
+
+pub(super) fn remap_uv(
+    op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv], settings: Option<(u8, u32)>,
+) -> Result<Vec<Uv>> {
+    let Modifier::Subsurf(s) = op else {
+        return remap_corners_uv(op, before, after, uv, settings);
+    };
+    let settings = if s.simple { None } else { settings };
+    let input = *blake3::hash(bytemuck::cast_slice(uv)).as_bytes();
+    let corners = after.topology.indices.len();
+    if let Some(values) = UV_VALUES.get(
+        |key| key.input == input && key.levels == s.levels && key.settings == settings
+            && key.corners == corners && key.topology == before.topology,
+        || UvKey { input, topology: Arc::clone(&before.topology), corners, levels: s.levels, settings },
+        || {
+            let values = remap_corners_uv(op, before, after, uv, settings).ok();
+            let bytes = size_of::<UvKey>() + size_of_val(before.topology.indices.as_slice())
+                + size_of_val(before.topology.face_offsets.as_slice())
+                + values.as_ref().map_or(0, |values| size_of_val(values.as_slice()));
+            (values.map(Arc::new), bytes)
+        },
+    ) {
+        return Ok(Arc::unwrap_or_clone(values));
+    }
+    remap_corners_uv(op, before, after, uv, settings)
 }
 
 pub fn remap_corners_uv<const N: usize>(

@@ -97,7 +97,7 @@ fn deform_positions(
             &mut budget,
         )
         .ok()?;
-        return Some(lowered.positions);
+        return Some(lowered.positions.into_vec());
     }
     let mut active = object.modifiers.iter().filter(|m| m.show_render);
     let first = active.next();

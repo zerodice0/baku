@@ -788,7 +788,7 @@ impl Document {
                 }
                 for (&id, (is_corner, norms)) in &self.film.custom_normals {
                     if let Some(mesh) = graph.meshes.get_mut(&scene::id(4, id as usize)) {
-                        mesh.normals = norms.clone();
+                        mesh.normals = norms.clone().into();
                         mesh.corner_normals = *is_corner;
                         mesh.tri_flags.fill(1);
                     }
@@ -817,7 +817,7 @@ impl Document {
                 }
                 for (index, values) in normals {
                     let mesh = graph.meshes.get_mut(&scene::id(4, index)).unwrap();
-                    mesh.normals = values;
+                    mesh.normals = values.into();
                     mesh.tri_flags.fill(1);
                 }
                 configure(graph)

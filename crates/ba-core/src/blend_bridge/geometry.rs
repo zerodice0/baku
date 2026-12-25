@@ -511,7 +511,7 @@ pub fn smooth_by_angle(mesh: &mut ba_scene_graph::Mesh, degrees: f32) -> Result<
         "invalid smooth topology"
     );
     let mut m = BlendMesh {
-        positions: std::mem::take(&mut mesh.positions),
+        positions: std::mem::take(&mut mesh.positions).into_vec(),
         corner_verts: mesh.indices.iter().flatten().map(|&i| i as i32).collect(),
         face_offsets: (0..=mesh.indices.len()).map(|i| (3 * i) as i32).collect(),
         ..Default::default()
@@ -533,8 +533,8 @@ pub fn smooth_by_angle(mesh: &mut ba_scene_graph::Mesh, degrees: f32) -> Result<
         }
     }
     let normals = fan_normals(&m, &faces, None);
-    mesh.positions = m.positions;
-    mesh.normals = normals?;
+    mesh.positions = m.positions.into();
+    mesh.normals = normals?.into();
     mesh.corner_normals = true;
     mesh.tri_flags.fill(1);
     Ok(())
@@ -585,7 +585,7 @@ pub(super) struct DeformTopologyCache {
     /// Present only when every face has 3 or 4 corners and zero degenerate triangles were dropped.
     face_tri_offsets: Option<Vec<u32>>,
     /// Base triangulation indices from the cached snapshot.
-    prev_indices: Vec<[u32; 3]>,
+    prev_indices: ba_scene_graph::MeshArray<[u32; 3]>,
     /// True when the mesh uses smooth vertex normals (no flat faces, no sharp edges,
     /// no custom normals) so `normals` is one normal per vertex.
     #[allow(dead_code)]
@@ -593,7 +593,7 @@ pub(super) struct DeformTopologyCache {
 }
 
 impl DeformTopologyCache {
-    pub(super) fn build(m: &BlendMesh, base_indices: Vec<[u32; 3]>) -> Option<Self> {
+    pub(super) fn build(m: &BlendMesh, base_indices: ba_scene_graph::MeshArray<[u32; 3]>) -> Option<Self> {
         let vertex_count = m.positions.len();
         let face_count = m.face_count();
         if vertex_count == 0 || face_count == 0 || vertex_count > u32::MAX as usize {
@@ -832,7 +832,7 @@ impl DeformTopologyCache {
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     let mut output = lower_attributes(m, slots)?;
-    output.positions.clone_from(&m.positions);
+    output.positions = m.positions.clone().into();
     Ok(output)
 }
 
@@ -840,7 +840,7 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
 /// into the scene after all corner and face lookups finish.
 pub(super) fn lower_owned(m: BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     let mut output = lower_attributes(&m, slots)?;
-    output.positions = m.positions;
+    output.positions = m.positions.into();
     Ok(output)
 }
 
@@ -911,7 +911,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     } else {
         1
     };
-    let face_normals = face_normals(m, workers);
+    let face_normals = std::cell::OnceCell::new();
+    let faces = || face_normals.get_or_init(|| self::face_normals(m, workers));
 
     let resolved_corner;
     let mut custom_corner = None;
@@ -939,7 +940,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             }
             CustomNormals::Encoded(MeshDomain::Corner, pairs) => {
                 if pairs.iter().any(|p| *p != [0, 0]) {
-                    resolved_corner = fan_normals(m, &face_normals, Some(pairs))?;
+                    resolved_corner = fan_normals(m, faces(), Some(pairs))?;
                     custom_corner = Some(resolved_corner.as_slice());
                 }
             }
@@ -956,7 +957,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         && (m.sharp_edge.contains(&true) || any_flat)
         && any_smooth
     {
-        Some(fan_normals(m, &face_normals, None)?)
+        Some(fan_normals(m, faces(), None)?)
     } else {
         None
     };
@@ -975,7 +976,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             &m.positions,
             &m.corner_verts,
             &m.face_offsets,
-            &face_normals,
+            faces(),
         )
     };
 
@@ -1010,7 +1011,8 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         // Blender permits stale indices after slot removal.
         let material = (m.material_indices.get(face).copied().unwrap_or(0).max(0) as usize)
             .min(last_slot) as u32;
-        let flat_normal = face_normals[face];
+        let flat_normal = (!smooth && custom_corner.is_none() && custom_face.is_none()
+            && custom_point.is_none()).then(|| faces()[face]);
         triangulate(
             end - start,
             |i| m.positions[m.corner_verts[start + i] as usize],
@@ -1047,7 +1049,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
                         checked_normal(values[face], "face normal")?
                     } else if custom_point.is_some() {
                         vertex_normals[m.corner_verts[corner] as usize]
-                    } else if !smooth {
+                    } else if let Some(flat_normal) = flat_normal {
                         flat_normal
                     } else if let Some(values) = &fans {
                         values[corner]
@@ -1066,13 +1068,13 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
         vertex_normals
     };
     Ok(SceneMesh {
-        positions: Vec::new(),
-        indices,
-        normals,
+        positions: Default::default(),
+        indices: indices.into(),
+        normals: normals.into(),
         corner_normals,
-        uv: uvs,
-        tri_material,
-        tri_flags,
+        uv: uvs.into(),
+        tri_material: tri_material.into(),
+        tri_flags: tri_flags.into(),
         attrs: Vec::new(),
         slots,
         author_topology: ba_scene_graph::NULL,

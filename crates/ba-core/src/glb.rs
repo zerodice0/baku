@@ -819,7 +819,7 @@ mod tests {
             full.materials.insert(id, MaterialGraph::principled([f32::from(id[0]) / 20.; 3]));
         }
         let mut mesh = Mesh {
-            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 1.]],
+            positions: vec![[0., -0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 1.]].into(),
             slots: vec![[11; 16], [12; 16]],
             corner_normals: true,
             ..Default::default()
@@ -887,11 +887,11 @@ mod tests {
         scene.meshes.insert(
             entity.geometry,
             Mesh {
-                positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
-                indices: vec![[0, 1, 2], [0, 2, 3]],
-                uv: vec![[0., 0.], [1., 0.], [1., 1.], [0.5, 0.], [1., 1.], [0., 1.]],
-                tri_material: vec![0; 2],
-                tri_flags: vec![0; 2],
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].into(),
+                indices: vec![[0, 1, 2], [0, 2, 3]].into(),
+                uv: vec![[0., 0.], [1., 0.], [1., 1.], [0.5, 0.], [1., 1.], [0., 1.]].into(),
+                tri_material: vec![0; 2].into(),
+                tri_flags: vec![0; 2].into(),
                 slots: vec![[1; 16]],
                 ..Default::default()
             },
@@ -941,10 +941,10 @@ mod tests {
         scene.meshes.insert(
             [4; 16],
             Mesh {
-                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-                indices: vec![[0, 1, 2]],
-                tri_flags: vec![0],
-                tri_material: vec![0],
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+                indices: vec![[0, 1, 2]].into(),
+                tri_flags: vec![0].into(),
+                tri_material: vec![0].into(),
                 slots: vec![[5; 16]],
                 ..Default::default()
             },
@@ -1027,11 +1027,11 @@ mod tests {
         scene.meshes.insert(
             [2; 16],
             Mesh {
-                positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.]],
-                indices: vec![[0, 1, 2]],
-                uv: vec![[0., 0.], [1., 0.], [1., 1.]],
-                tri_material: vec![0],
-                tri_flags: vec![0],
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.]].into(),
+                indices: vec![[0, 1, 2]].into(),
+                uv: vec![[0., 0.], [1., 0.], [1., 1.]].into(),
+                tri_material: vec![0].into(),
+                tri_flags: vec![0].into(),
                 slots: vec![[3; 16]],
                 ..Default::default()
             },

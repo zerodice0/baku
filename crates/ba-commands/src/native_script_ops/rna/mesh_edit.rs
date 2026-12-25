@@ -791,17 +791,12 @@ fn mesh_new_from_object(args: Vec<HostValue>) -> Host {
         let mut materials = Vec::new();
         let mesh = run.engine
             .object_polygon_mesh_in(object, evaluated, &mut warnings, Some(&mut materials))?
-            .ok_or_else(|| ShimError::value("Object has no mesh geometry"))?
-            .mesh;
+            .ok_or_else(|| ShimError::value("Object has no mesh geometry"))?;
         let object_name = run.engine.value(object)?.id_name().to_owned();
-        let name = if mesh.name.is_empty() {
-            &object_name
-        } else {
-            &mesh.name
-        };
+        let name = if mesh.name().is_empty() { &object_name } else { mesh.name() };
         let new_mesh = run
             .engine
-            .mesh_from_polygon_result(name, &mesh, &materials)?;
+            .mesh_from_polygon_result(name, &mesh.mesh, mesh.source_old, &materials)?;
         run.touched = true;
         mesh_warnings(run, warnings);
         Ok(wrap_record(run, new_mesh))
@@ -828,11 +823,19 @@ fn snapshot_attributes(
     document: &ba_blend::Blend<'_>,
     mesh: &ba_blend::mesh::Mesh,
     authored: bool,
+    source_old: u64,
 ) -> Rna<HostValue> {
     use ba_blend::mesh::{AttributeValues, MeshDomain};
     let mut attrs = Vec::new();
     if authored {
-        for attr in document.generic_attributes(mesh)?.0 {
+        let source;
+        let source_mesh = if source_old == mesh.old {
+            mesh
+        } else {
+            source = document.mesh(source_old)?;
+            &source
+        };
+        for attr in document.generic_attributes(source_mesh)?.0 {
             if matches!(
                 attr.name.as_str(),
                 "sharp_edge" | "sharp_face" | "material_index" | "custom_normal"
@@ -904,10 +907,10 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         } else {
             false
         };
-        let name: &str = if mesh.name.is_empty() {
+        let name = if read.name().is_empty() {
             run.engine.value(object)?.id_name()
         } else {
-            &mesh.name
+            read.name()
         };
         let name = HostValue::from(name);
         let lengths = HostValue::array([
@@ -917,6 +920,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         // later column read never uses bytes from a subsequent document edit.
         let document = run.engine.document_arc();
         let authored = read.authored;
+        let source_old = read.source_old;
         let mesh = read.mesh;
         let matches_authored = std::sync::OnceLock::new();
         let column = HostFunction::new(move |args, _| -> Host {
@@ -928,13 +932,13 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                         && source.corner_verts == mesh.corner_verts
                         && source.face_offsets == mesh.face_offsets
                 };
-                if let Some(source) = original_rest.as_ref().filter(|m| m.old == mesh.old) {
+                if let Some(source) = original_rest.as_ref().filter(|m| m.old == source_old) {
                     return matches(source);
                 }
-                document.get(mesh.old).is_some_and(|raw| {
+                document.get(source_old).is_some_and(|raw| {
                     raw.field("verts_num").or_else(|| raw.field("totvert"))
                         .is_none_or(|count| usize::try_from(count.int("")).ok() == Some(mesh.positions.len()))
-                }) && document.mesh(mesh.old).is_ok_and(|source| matches(&source))
+                }) && document.mesh(source_old).is_ok_and(|source| matches(&source))
             });
             Ok(match key.to_string_lossy().as_ref() {
                 "positions" => f32_array(mesh.positions.as_flattened()),
@@ -958,8 +962,8 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                     f32_array(original_rest.as_ref().unwrap_or(&mesh).positions.as_flattened())
                 }
                 "restPosition" => HostValue::Null,
-                "attrs" => snapshot_attributes(&document, &mesh, authored()).map_err(|e| thrown(&e))?,
-                "activeUV" => authored().then(|| document.get(mesh.old)).flatten()
+                "attrs" => snapshot_attributes(&document, &mesh, authored(), source_old).map_err(|e| thrown(&e))?,
+                "activeUV" => authored().then(|| document.get(source_old)).flatten()
                     .map(|m| m.string("active_uv_map_attribute"))
                     .filter(|name| !name.is_empty())
                     .map_or(HostValue::Null, HostValue::from),

@@ -7,7 +7,8 @@ use ba_blend::mesh::Mesh;
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
 use glam::{Vec3, Vec4};
 use std::cell::{Cell, RefCell};
-use std::{collections::{HashMap, VecDeque}, sync::Arc};
+use crate::blend_bridge::shared_plan::SharedPlans;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct LimitTangents {
@@ -225,21 +226,19 @@ struct Ring {
 
 struct RingPlan {
     refined: Arc<Topology>,
-    coarse: Option<Arc<Topology>>,
     rings: Vec<Ring>,
     pins: Vec<bool>,
     bytes: usize,
 }
 
-#[derive(Default)]
-struct RingPlans {
-    plans: VecDeque<RingPlan>,
-    bytes: usize,
+struct RingKey {
+    refined: Arc<Topology>,
+    coarse: Option<Arc<Topology>>,
+    vertices: usize,
+    coarse_vertices: usize,
 }
 
-thread_local! {
-    static RING_PLANS: RefCell<RingPlans> = RefCell::new(RingPlans::default());
-}
+static RING_PLANS: SharedPlans<RingKey, Option<Arc<RingPlan>>> = SharedPlans::new(16 << 20, 16);
 
 impl RingPlan {
     fn compile(mesh: &Cage, coarse: Option<&Cage>) -> Result<Self> {
@@ -277,7 +276,6 @@ impl RingPlan {
             + topology_bytes(&mesh.topology) + coarse.map_or(0, |cage| topology_bytes(&cage.topology));
         Ok(Self {
             refined: Arc::clone(&mesh.topology),
-            coarse: coarse.map(|cage| Arc::clone(&cage.topology)),
             rings,
             pins,
             bytes,
@@ -349,30 +347,27 @@ pub(super) fn project(
         Some((coarse, _, quality)) => Some((coarse.positions.cpu()?, 0.25f32.powi(quality as i32))),
         None => None,
     };
-    let result = RING_PLANS.with_borrow_mut(|cache| {
-        const BUDGET: usize = 16 * 1024 * 1024;
-        if let Some(i) = cache.plans.iter().position(|plan| {
-            plan.rings.len() == positions.len()
-                && plan.refined == mesh.topology
-                && plan.coarse.as_ref() == coarse.map(|cage| &cage.topology)
-                && plan.pins.len() == coarse.map_or(0, Cage::vertex_count)
-        }) {
-            let plan = cache.plans.remove(i).unwrap();
-            let result = plan.project(positions, controls);
-            cache.plans.push_front(plan);
-            return result;
-        }
-        let plan = RingPlan::compile(mesh, coarse)?;
-        let result = plan.project(positions, controls);
-        if plan.bytes <= BUDGET {
-            while cache.plans.len() >= 16 || cache.bytes + plan.bytes > BUDGET {
-                cache.bytes -= cache.plans.pop_back().unwrap().bytes;
-            }
-            cache.bytes += plan.bytes;
-            cache.plans.push_front(plan);
-        }
-        result
-    })?;
+    let coarse_vertices = coarse.map_or(0, Cage::vertex_count);
+    let plan = RING_PLANS.get(
+        |key| key.vertices == positions.len() && key.coarse_vertices == coarse_vertices
+            && key.refined == mesh.topology && key.coarse.as_ref() == coarse.map(|cage| &cage.topology),
+        || RingKey {
+            refined: Arc::clone(&mesh.topology),
+            coarse: coarse.map(|cage| Arc::clone(&cage.topology)),
+            vertices: positions.len(),
+            coarse_vertices,
+        },
+        || {
+            let plan = RingPlan::compile(mesh, coarse).ok();
+            let bytes = plan.as_ref().map_or(usize::MAX, |plan| size_of::<RingKey>() + plan.bytes);
+            (plan.map(Arc::new), bytes)
+        },
+    );
+    let result = if let Some(plan) = plan {
+        plan.project(positions, controls)?
+    } else {
+        RingPlan::compile(mesh, coarse)?.project(positions, controls)?
+    };
     *mesh = mesh.with_positions(engine, engine.upload_owned(result)?)?;
     Ok(())
 }
@@ -989,22 +984,17 @@ fn canonical(quad: [i32; 4]) -> ([i32; 4], usize) {
     (std::array::from_fn(|k| quad[(shift + k) % 4]), shift)
 }
 
-struct LoopOrder {
+struct LoopKey {
     levels: u32,
     coarse_vertices: usize,
     fine_vertices: usize,
     coarse_faces: Vec<Vec<u32>>,
     coarse_edges: Vec<[u32; 2]>,
     source: Vec<i32>,
-    corners: Vec<usize>,
-    faces: Vec<usize>,
 }
 
-thread_local! {
-    // Meshes with the same authored and refined topology use the same
-    // permutation, regardless of coordinates or face and corner attributes.
-    static LOOP_ORDER: RefCell<Option<LoopOrder>> = const { RefCell::new(None) };
-}
+type LoopOrder = (Vec<usize>, Vec<usize>);
+static LOOP_ORDER: SharedPlans<LoopKey, Option<Arc<LoopOrder>>> = SharedPlans::new(8 << 20, 16);
 
 fn loop_order(
     base: &BaseCage, levels: u32, nverts: usize, quads: &[[i32; 4]],
@@ -1077,40 +1067,33 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     {
         return None;
     }
-    LOOP_ORDER.with_borrow_mut(|cached| {
-        if let Some(plan) = cached.as_ref()
-            && plan.levels == levels
-            && plan.coarse_vertices == base.verts
-            && plan.fine_vertices == nverts
-            && plan.coarse_edges == base.edges
-            && plan.coarse_faces == base.faces
-            && plan.source == output.corner_verts
-        {
-            apply_loop_order(output, &plan.corners, &plan.faces);
-            return Some(());
-        }
-        let (quads, _) = output.corner_verts.as_chunks::<4>();
-        let (order, faces) = loop_order(base, levels, nverts, quads)?;
-        // Keep one bounded plan per worker. A large topology still uses the
-        // same algorithm but cannot pin buffers after the evaluation.
-        if corners <= 32_768 {
-            let plan = LoopOrder {
-                levels,
-                coarse_vertices: base.verts,
-                fine_vertices: nverts,
-                coarse_faces: base.faces.clone(),
-                coarse_edges: base.edges.clone(),
-                source: output.corner_verts.clone(),
-                corners: order,
-                faces,
-            };
-            apply_loop_order(output, &plan.corners, &plan.faces);
-            *cached = Some(plan);
-        } else {
-            apply_loop_order(output, &order, &faces);
-        }
-        Some(())
-    })
+    let plan = LOOP_ORDER.get(
+        |key| key.levels == levels
+            && key.coarse_vertices == base.verts && key.fine_vertices == nverts
+            && key.coarse_edges == base.edges && key.coarse_faces == base.faces
+            && key.source == output.corner_verts,
+        || LoopKey {
+            levels,
+            coarse_vertices: base.verts,
+            fine_vertices: nverts,
+            coarse_faces: base.faces.clone(),
+            coarse_edges: base.edges.clone(),
+            source: output.corner_verts.clone(),
+        },
+        || {
+            let plan = loop_order(base, levels, nverts, quads);
+            let bytes = size_of::<LoopKey>() + size_of_val(base.edges.as_slice())
+                + size_of_val(base.faces.as_slice())
+                + base.faces.iter().map(|face| size_of_val(face.as_slice())).sum::<usize>()
+                + size_of_val(output.corner_verts.as_slice())
+                + plan.as_ref().map_or(0, |(order, faces)| {
+                    (order.capacity() + faces.capacity()) * size_of::<usize>()
+                });
+            (plan.map(Arc::new), bytes)
+        },
+    )?;
+    apply_loop_order(output, &plan.0, &plan.1);
+    Some(())
 }
 
 fn apply_loop_order(output: &mut Mesh, order: &[usize], faces: &[usize]) {

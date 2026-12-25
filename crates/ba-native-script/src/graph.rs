@@ -205,13 +205,13 @@ impl MeshKey {
         let normals = self.angle.map(|angle| crate::export::split_normals_cached(mesh, angle))
             .transpose()?.map_or_else(Vec::new, |normals| normals.to_vec());
         Ok(bsg::Mesh {
-            positions: mesh.positions.clone(),
-            indices: mesh.indices.clone(),
-            uv: self.uv.get(mesh).to_vec(),
-            tri_material: vec![0; triangles],
-            tri_flags: vec![u8::from(self.smooth); triangles],
+            positions: mesh.positions.clone().into(),
+            indices: mesh.indices.clone().into(),
+            uv: self.uv.get(mesh).to_vec().into(),
+            tri_material: vec![0; triangles].into(),
+            tri_flags: vec![u8::from(self.smooth); triangles].into(),
             corner_normals: !normals.is_empty(),
-            normals,
+            normals: normals.into(),
             slots,
             ..Default::default()
         })

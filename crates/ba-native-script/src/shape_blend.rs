@@ -229,11 +229,11 @@ mod tests {
             let id = loaded.sidecar.object_id(name).unwrap();
             &scene.meshes[&scene.entities[&id].geometry]
         };
-        assert_eq!(mesh("Legacy").tri_flags, [1; 12]);
+        assert_eq!(mesh("Legacy").tri_flags.as_slice(), [1; 12]);
         for name in ["Flat", "Split", "Smooth"] {
             let m = mesh(name);
             assert_eq!((m.positions.len(), m.indices.len()), (8, 12));
-            assert_eq!(m.tri_flags, [u8::from(name != "Flat"); 12]);
+            assert_eq!(m.tri_flags.as_slice(), [u8::from(name != "Flat"); 12]);
             for (i, face) in m.indices.iter().enumerate() {
                 let p = face.map(|v| Vec3::from_array(m.positions[v as usize]));
                 let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
@@ -259,8 +259,8 @@ mod tests {
         assert!(m.corner_normals);
         let solid = crate::Object {
             geometry: crate::Geometry {
-                positions: m.positions.clone(),
-                indices: m.indices.clone(),
+                positions: m.positions.to_vec(),
+                indices: m.indices.to_vec(),
             }.into(),
             ..Default::default()
         };

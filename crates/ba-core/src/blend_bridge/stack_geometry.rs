@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
 use glam::Vec3;
-use std::{cell::RefCell, collections::HashMap};
+use std::{collections::HashMap, sync::Arc};
+use crate::blend_bridge::shared_plan::SharedPlans;
 
 /// A generated cage has corner vertices but no edge indices. Reconstruct
 /// undirected edges in encounter order, without welding coincident vertices.
@@ -11,69 +12,79 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
         return Ok(());
     }
     ensure!(mesh.corner_edges.is_empty(), "incomplete corner edge domain");
-    let mut indices: HashMap<_, _> = mesh.edges.iter().enumerate()
+    reconstruct(&mesh.corner_verts, &mesh.face_offsets, &mut mesh.edges, &mut mesh.corner_edges)
+}
+
+fn reconstruct(
+    corners: &[i32], offsets: &[i32], edges: &mut Vec<[i32; 2]>, corner_edges: &mut Vec<i32>,
+) -> Result<()> {
+    let mut indices: HashMap<_, _> = edges.iter().enumerate()
         .map(|(i, &[a, b])| ((a.min(b), a.max(b)), i as i32)).collect();
-    for pair in mesh.face_offsets.windows(2) {
-        let face = &mesh.corner_verts[pair[0] as usize..pair[1] as usize];
+    for pair in offsets.windows(2) {
+        let face = &corners[pair[0] as usize..pair[1] as usize];
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
             ensure!(a != b, "collapsed polygon edge");
             let id = indices.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                let index = mesh.edges.len() as i32;
-                mesh.edges.push([a, b]);
+                let index = edges.len() as i32;
+                edges.push([a, b]);
                 index
             });
-            mesh.corner_edges.push(*id);
+            corner_edges.push(*id);
         }
     }
     Ok(())
 }
 
-struct CageEdges {
+struct EdgeKey {
     corners: Vec<i32>,
     offsets: Vec<i32>,
-    source_edge_count: usize,
+    existing: Vec<[i32; 2]>,
+}
+
+struct CageEdges {
     edges: Vec<[i32; 2]>,
-    corner_edges: Vec<i32>,
+    corners: Vec<i32>,
 }
 
-thread_local! {
-    static LAST_CAGE_EDGES: RefCell<Option<CageEdges>> = const { RefCell::new(None) };
-}
+static CAGE_EDGES: SharedPlans<EdgeKey, Option<Arc<CageEdges>>> = SharedPlans::new(8 << 20, 16);
 
-/// Equivalent to `edges`, but reuse the last small cage's output when the
-/// complete topology and the preexisting edge order match. Each worker owns
-/// one bounded plan, independent of mesh coordinates and document lifetimes.
+/// Only callers that read the edge domain need to reconstruct missing edges.
+/// The authored edge order, including loose edges, is part of the plan key.
 pub(super) fn cage_edges(mesh: &mut Mesh) -> Result<()> {
-    const MAX_CACHED_CORNERS: usize = 8_192;
-    if mesh.corner_edges.len() == mesh.corner_verts.len()
-        || !mesh.corner_edges.is_empty()
-        || mesh.corner_verts.len() > MAX_CACHED_CORNERS
-        || mesh.edges.len() > MAX_CACHED_CORNERS
-        || mesh.face_offsets.len() > MAX_CACHED_CORNERS + 1
-    {
+    if mesh.corner_edges.len() == mesh.corner_verts.len() || !mesh.corner_edges.is_empty() {
         return edges(mesh);
     }
-    LAST_CAGE_EDGES.with_borrow_mut(|last| {
-        if let Some(plan) = last
-            && plan.corners == mesh.corner_verts
-            && plan.offsets == mesh.face_offsets
-            && plan.edges[..plan.source_edge_count] == mesh.edges
-        {
-            mesh.edges.extend_from_slice(&plan.edges[plan.source_edge_count..]);
-            mesh.corner_edges.clone_from(&plan.corner_edges);
-            return Ok(());
-        }
-        let source_edge_count = mesh.edges.len();
-        edges(mesh)?;
-        *last = Some(CageEdges {
+    let plan = CAGE_EDGES.get(
+        |key| key.corners == mesh.corner_verts && key.offsets == mesh.face_offsets
+            && key.existing == mesh.edges,
+        || EdgeKey {
             corners: mesh.corner_verts.clone(),
             offsets: mesh.face_offsets.clone(),
-            source_edge_count,
-            edges: mesh.edges.clone(),
-            corner_edges: mesh.corner_edges.clone(),
-        });
+            existing: mesh.edges.clone(),
+        },
+        || {
+            let mut new_edges = mesh.edges.clone();
+            let mut corner_edges = Vec::with_capacity(mesh.corner_verts.len());
+            let result = reconstruct(
+                &mesh.corner_verts, &mesh.face_offsets, &mut new_edges, &mut corner_edges,
+            );
+            if result.is_err() {
+                return (None, usize::MAX);
+            }
+            let bytes = size_of::<EdgeKey>() + size_of::<CageEdges>()
+                + size_of_val(mesh.corner_verts.as_slice()) + size_of_val(mesh.face_offsets.as_slice())
+                + size_of_val(mesh.edges.as_slice()) + new_edges.capacity() * size_of::<[i32; 2]>()
+                + corner_edges.capacity() * size_of::<i32>();
+            (Some(Arc::new(CageEdges { edges: new_edges, corners: corner_edges })), bytes)
+        },
+    );
+    if let Some(plan) = plan {
+        mesh.edges.clone_from(&plan.edges);
+        mesh.corner_edges.clone_from(&plan.corners);
         Ok(())
-    })
+    } else {
+        edges(mesh)
+    }
 }
 
 #[cfg(test)]

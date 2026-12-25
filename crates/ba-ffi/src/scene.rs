@@ -1413,13 +1413,13 @@ pub(super) fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], wh
     );
     let tri_flags = vec![0u8; indices.len()];
     let mesh = Mesh {
-        positions: geometry.positions.clone(),
-        indices,
-        normals: Vec::new(),
+        positions: geometry.positions.clone().into(),
+        indices: indices.into(),
+        normals: Default::default(),
         corner_normals: false,
-        uv: uvs,
-        tri_material,
-        tri_flags,
+        uv: uvs.into(),
+        tri_material: tri_material.into(),
+        tri_flags: tri_flags.into(),
         attrs: Vec::new(),
         slots: material_ids.to_vec(),
         author_topology: NULL,

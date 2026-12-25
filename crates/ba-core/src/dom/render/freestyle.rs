@@ -387,7 +387,7 @@ fn surfaces(
             if let Some((corners, offsets, edge, sharp, face, loose)) = source {
                 if sidecar
                     .polygons(entity.geometry)
-                    .is_some_and(|p| &p.corner_verts == corners && &p.face_offsets == offsets)
+                    .is_some_and(|p| p.corner_verts == corners.as_slice() && p.face_offsets == offsets.as_slice())
                     || (corners.is_empty() && view.indices.is_empty())
                 {
                     marked_edges.extend(edge.iter().copied());

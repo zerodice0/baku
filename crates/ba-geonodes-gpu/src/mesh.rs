@@ -169,7 +169,18 @@ impl Mesh {
         materials: Buf<u32>,
         smooth: Buf<u32>,
     ) -> Result<Mesh> {
-        let topology: Arc<Topology> = topology.into();
+        Self::from_parts_with_topology(e, positions, uvs, topology.into(), materials, smooth, None)
+    }
+
+    pub(crate) fn from_parts_with_topology(
+        e: &Engine,
+        positions: Buf<Vec4>,
+        uvs: Buf<Vec2>,
+        topology: Arc<Topology>,
+        materials: Buf<u32>,
+        smooth: Buf<u32>,
+        buffers: Option<(Buf<u32>, Buf<u32>)>,
+    ) -> Result<Mesh> {
         let vertex_count = positions.len();
         check_size(vertex_count)?;
         validate_topology(topology.as_ref(), vertex_count)?;
@@ -200,8 +211,11 @@ impl Mesh {
             face_count
         );
 
-        let indices_buf = e.upload(&topology.indices)?;
-        let face_offsets_buf = e.upload(&topology.face_offsets)?;
+        let (indices_buf, face_offsets_buf) = if let Some(buffers) = buffers {
+            buffers
+        } else {
+            (e.upload(&topology.indices)?, e.upload(&topology.face_offsets)?)
+        };
         let normals_buf = compute_normals(
             e,
             &positions,

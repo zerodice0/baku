@@ -58,6 +58,7 @@ pub(crate) mod rigs;
 mod rigid;
 mod rigid_solver;
 pub(crate) mod shapes;
+mod shared_plan;
 mod smooth;
 mod surface;
 pub(crate) use surface::world_settings::with_denoise_use_gpu_override;
@@ -86,13 +87,58 @@ pub use surface::world_settings::{SceneColorSettings, extract_color_settings};
 /// Evaluated polygon topology preserved alongside BSG1 triangles so wireframe
 /// and workbench preview rasters ink authored polygon boundaries (quads and
 /// n-gons) without internal triangulation diagonals.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PreviewPolygons {
+    data: PreviewPolygonData,
+    vertex_count: usize,
+}
+
+#[derive(Debug)]
+enum PreviewPolygonData {
+    Owned {
+        face_offsets: Vec<i32>,
+        corner_verts: Vec<i32>,
+        sharp_face: Vec<bool>,
+        material_indices: Vec<i32>,
+    },
+    Evaluated(Arc<ba_blend::mesh::Mesh>),
+}
+
+#[derive(Clone, Copy)]
+pub struct PreviewPolygonView<'a> {
     pub vertex_count: usize,
-    pub face_offsets: Vec<i32>,
-    pub corner_verts: Vec<i32>,
-    pub sharp_face: Vec<bool>,
-    pub material_indices: Vec<i32>,
+    pub face_offsets: &'a [i32],
+    pub corner_verts: &'a [i32],
+    pub sharp_face: &'a [bool],
+    pub material_indices: &'a [i32],
+}
+
+impl PreviewPolygons {
+    pub fn view(&self) -> PreviewPolygonView<'_> {
+        let (face_offsets, corner_verts, sharp_face, material_indices) = match &self.data {
+            PreviewPolygonData::Owned { face_offsets, corner_verts, sharp_face, material_indices } =>
+                (face_offsets, corner_verts, sharp_face, material_indices),
+            PreviewPolygonData::Evaluated(mesh) =>
+                (&mesh.face_offsets, &mesh.corner_verts, &mesh.sharp_face, &mesh.material_indices),
+        };
+        PreviewPolygonView {
+            vertex_count: self.vertex_count, face_offsets, corner_verts, sharp_face, material_indices,
+        }
+    }
+
+    fn from_cage(cage: Arc<ba_blend::mesh::Mesh>) -> Arc<Self> {
+        let vertex_count = cage.positions.len();
+        let data = match Arc::try_unwrap(cage) {
+            Ok(mesh) => PreviewPolygonData::Owned {
+                face_offsets: mesh.face_offsets,
+                corner_verts: mesh.corner_verts,
+                sharp_face: mesh.sharp_face,
+                material_indices: mesh.material_indices,
+            },
+            Err(cage) => PreviewPolygonData::Evaluated(cage),
+        };
+        Arc::new(Self { data, vertex_count })
+    }
 }
 
 pub type PreviewPolygonMap = Arc<HashMap<Id, Arc<PreviewPolygons>>>;
@@ -186,8 +232,8 @@ impl BlendSidecar {
             polygons,
         }
     }
-    pub fn polygons(&self, id: Id) -> Option<&PreviewPolygons> {
-        self.polygons.get(&id).map(Arc::as_ref)
+    pub fn polygons(&self, id: Id) -> Option<PreviewPolygonView<'_>> {
+        self.polygons.get(&id).map(|polygons| polygons.view())
     }
     pub(crate) fn polygons_map(&self) -> PreviewPolygonMap {
         Arc::clone(&self.polygons)
@@ -919,25 +965,14 @@ fn cache_meshes(
     meshes.into_iter().map(|(id, mesh)| {
         let (input_hash, reusable) = meta.get(&id).copied().unwrap_or((0, false));
         let mesh = if let Some(group) = shared_meshes.get(&id) {
-            Arc::clone(shared.entry(*group).or_insert_with(|| Arc::new(shrink_cached_mesh(mesh))))
+            Arc::clone(shared.entry(*group).or_insert_with(|| Arc::new(mesh)))
         } else {
-            Arc::new(shrink_cached_mesh(mesh))
+            Arc::new(mesh)
         };
         (id, CachedMesh { input_hash, mesh, reusable, warnings: warnings.remove(&id).unwrap_or_default() })
     }).collect()
 }
 
-fn shrink_cached_mesh(mut mesh: graph::Mesh) -> graph::Mesh {
-    mesh.positions.shrink_to_fit();
-    mesh.indices.shrink_to_fit();
-    mesh.normals.shrink_to_fit();
-    mesh.uv.shrink_to_fit();
-    mesh.tri_material.shrink_to_fit();
-    mesh.tri_flags.shrink_to_fit();
-    mesh.attrs.shrink_to_fit();
-    mesh.slots.shrink_to_fit();
-    mesh
-}
 
 struct CachedLower {
     authored_rev: Option<u64>,
@@ -1787,6 +1822,42 @@ struct CopiedMeshes {
     shared: HashMap<Id, Id>,
 }
 
+#[derive(Default)]
+struct AuthoredStreams {
+    entries: HashMap<[u8; 32], (graph::Mesh, Option<Arc<PreviewPolygons>>)>,
+    bytes: usize,
+}
+
+impl AuthoredStreams {
+    fn lower(
+        &mut self, mesh: &ba_blend::mesh::Mesh, slots: Vec<Id>,
+    ) -> Result<(graph::Mesh, Option<Arc<PreviewPolygons>>)> {
+        if !mesh.colors.is_empty() {
+            return Ok((geometry::lower(mesh, slots)?, None));
+        }
+        let key = eval::evaluated_geometry_cache::authored_key(mesh, slots.len());
+        if let Some((cached, polygon)) = self.entries.get(&key) {
+            let mut output = cached.clone();
+            output.slots = slots;
+            return Ok((output, polygon.clone()));
+        }
+        let output = geometry::lower(mesh, slots)?;
+        let polygon = preview_polygons(mesh, &output);
+        let bytes = eval::evaluated_geometry_cache::render_bytes(&output)
+            + polygon.as_ref().map_or(0, |polygon| {
+                let p = polygon.view();
+                size_of_val(p.face_offsets) + size_of_val(p.corner_verts)
+                    + size_of_val(p.sharp_face) + size_of_val(p.material_indices)
+            })
+            + size_of::<([u8; 32], graph::Mesh, PreviewPolygons)>();
+        if bytes <= (32 << 20) - self.bytes {
+            self.bytes += bytes;
+            self.entries.insert(key, (output.clone(), polygon.clone()));
+        }
+        Ok((output, polygon))
+    }
+}
+
 impl CopiedMeshes {
     #[allow(clippy::too_many_arguments)]
     fn lower(
@@ -1842,7 +1913,7 @@ fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {
         material.nodes.values().any(|n| matches!(n.ty, "image_texture" | "normal_map"))
             || material.links.iter().any(|link| link.out == "UV")
     }) {
-        mesh.uv.resize(mesh.indices.len() * 3, [0.; 2]);
+        mesh.uv = vec![[0.; 2]; mesh.indices.len() * 3].into();
     }
 }
 
@@ -1850,10 +1921,12 @@ fn preview_polygons(mesh: &ba_blend::mesh::Mesh, lowered: &graph::Mesh) -> Optio
     (mesh.positions.len() == lowered.positions.len() && mesh.face_offsets.len() >= 2)
         .then(|| Arc::new(PreviewPolygons {
             vertex_count: mesh.positions.len(),
-            face_offsets: mesh.face_offsets.clone(),
-            corner_verts: mesh.corner_verts.clone(),
-            sharp_face: mesh.sharp_face.clone(),
-            material_indices: mesh.material_indices.clone(),
+            data: PreviewPolygonData::Owned {
+                face_offsets: mesh.face_offsets.clone(),
+                corner_verts: mesh.corner_verts.clone(),
+                sharp_face: mesh.sharp_face.clone(),
+                material_indices: mesh.material_indices.clone(),
+            },
         }))
 }
 
@@ -2637,8 +2710,7 @@ fn lower_impl(
     }
     let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
         .with_cache_meshes(&cache_meshes)
-        .with_simzone_dir(dir)
-        .with_geometry_cache(geometry_cache);
+        .with_simzone_dir(dir);
     let recompute_axes = reuse.is_none() || !preserve_materials;
     let LoweredMaterials {
         authored: authored_materials, axes, warnings: material_warnings, canonical: canonical_materials,
@@ -2662,6 +2734,9 @@ fn lower_impl(
         &mut scene,
     );
     scene.materials = materials;
+    // Shader staging can select a different UV layer or attach temporary
+    // attributes without changing the authored mesh ID's revision.
+    let nodes_context = nodes_context.with_geometry_cache(geometry_cache);
     for o in &objects {
         if o.ty != ObjectType::Mesh || membership.as_ref().is_some_and(|ids| !ids.contains(&o.old))
         {
@@ -2745,8 +2820,8 @@ fn lower_impl(
     // NODES must use the serial context that stages volume and Curves outputs.
     // Prepare independent mesh bindings in a bounded window and commit in
     // authored order so warning order and the scene-wide budget are unchanged.
-    let parallel = rayon::current_num_threads() > 1
-        && evaluated.values().any(|owner| is_local_subdivision(owner));
+    let parallel = evaluated.values().any(|owner| is_local_subdivision(owner))
+        && rayon::current_num_threads() > 1;
     let input = |mesh_old, binding_id, slots: &[Id], owner| {
         if collect_cache || reuse.is_some() {
             mesh_input_hash(
@@ -2769,7 +2844,11 @@ fn lower_impl(
         } else {
             !sensitive && mesh.reusable
         };
-        (reusable && mesh.input_hash == hash).then_some(mesh)
+        (reusable && mesh.input_hash == hash
+            && !evaluated.get(id).is_some_and(|owner| {
+                vertex_parents.contains(&owner.old) && !cached.cages.contains_key(id)
+            }))
+        .then_some(mesh)
     };
     let batch_size = if parallel { 2 * rayon::current_num_threads() } else { 1 };
     let mut batch = Vec::new().into_iter();
@@ -2815,6 +2894,7 @@ fn lower_impl(
         batch.next()
     });
     let mut copied_meshes = CopiedMeshes::default();
+    let mut authored_streams = AuthoredStreams::default();
     for (mesh_old, predecoded, users, prepared) in sources {
         let Some(users) = users else {
             if predecoded.is_none() && reuse.is_none() {
@@ -3027,6 +3107,7 @@ fn lower_impl(
                     )),
                 }
             }
+            let mut authored_polygon = None;
             let mut lowered = if let Some(result) = lowered_result {
                 Arc::unwrap_or_clone(result)
             } else {
@@ -3050,7 +3131,10 @@ fn lower_impl(
                 if used_meshes.contains(&id) {
                     continue;
                 }
-                geometry::lower(&mesh, slots).with_context(|| format!("mesh {}", mesh.name))?
+                let (output, polygon) = authored_streams.lower(mesh, slots)
+                    .with_context(|| format!("mesh {}", mesh.name))?;
+                authored_polygon = polygon;
+                output
             };
             ensure_material_uv(&mut lowered, &scene);
             if let Some((objects, weights)) = &mut capture_groups
@@ -3095,16 +3179,24 @@ fn lower_impl(
                     mesh_warnings.insert(id, warnings[first_warning..].to_vec());
                 }
                 if reusable && owner.is_some() {
-                    cage_updates.push((
-                        binding_id,
-                        eval_cage.as_ref().map(|cage| cage.positions.clone()),
-                    ));
+                    let positions = owner.filter(|owner| vertex_parents.contains(&owner.old))
+                        .and_then(|_| eval_cage.as_ref())
+                        .map(|cage| cage.positions.clone());
+                    cage_updates.push((binding_id, positions));
                 }
             }
-            if let Some(polygon) = preview_polygons(color_source, &lowered) {
+            eval::particle_hair::retain_emitter_cage(
+                blend, owner, eval_cage.clone(), warnings.len() == first_warning, &mut hair_cages,
+            );
+            let polygon = if let Some(cage) = eval_cage {
+                (cage.positions.len() == lowered.positions.len() && cage.face_offsets.len() >= 2)
+                    .then(|| PreviewPolygons::from_cage(cage))
+            } else {
+                authored_polygon.or_else(|| preview_polygons(mesh, &lowered))
+            };
+            if let Some(polygon) = polygon {
                 polygons.insert(id, polygon);
             }
-            eval::particle_hair::retain_emitter_cage(blend, owner, eval_cage, warnings.len() == first_warning, &mut hair_cages);
             scene.meshes.insert(id, lowered);
             used_meshes.insert(id);
         }
@@ -4378,11 +4470,12 @@ impl PolygonInputs {
             owner.material_slots.iter().map(|slot| slot_id(slot.material)).collect()
         };
         let mut remaining = 64_000_000usize;
-        if has_active && skin.is_none()
-            && let Some((_, cache)) = cache
-            && let Some(key) = eval::evaluated_geometry_cache::key(blend, None, owner, &slots)
-        {
-            if let Some((_, cage)) = cache.get(key, &mut remaining) {
+        let cache_key = (has_active && skin.is_none()).then(|| {
+            let (_, cache) = cache?;
+            eval::evaluated_geometry_cache::key(blend, None, owner, &slots).map(|key| (cache, key))
+        }).flatten();
+        if let Some((cache, key)) = cache_key {
+            if let Some(cage) = cache.polygon(key, Some(&mut remaining)) {
                 if let Some(output) = output_slots {
                     output.extend(owner.material_slots.iter().map(|slot| slot.material));
                 }
@@ -4420,7 +4513,15 @@ impl PolygonInputs {
             warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
             return None;
         }
-        cage
+        if let Some((cache, key)) = cache_key
+            && let Some(cage) = cache.polygon(key, None)
+        {
+            return Some(cage);
+        }
+        cage.map(|mut cage| {
+            eval::complete_cage(&mut cage);
+            cage
+        })
     }
 }
 

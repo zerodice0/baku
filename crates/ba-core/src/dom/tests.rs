@@ -350,11 +350,11 @@ fn a_resident_stack_does_not_block_scene_edits() -> Result<()> {
 #[test]
 fn a_changed_topology_keeps_a_uv_stream_and_drops_degenerate_faces() -> Result<()> {
     let source = ba_scene_graph::Mesh {
-        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-        indices: vec![[0, 1, 2]],
-        uv: vec![[0.; 2]; 3],
-        tri_material: vec![0],
-        tri_flags: vec![0],
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+        indices: vec![[0, 1, 2]].into(),
+        uv: vec![[0.; 2]; 3].into(),
+        tri_material: vec![0].into(),
+        tri_flags: vec![0].into(),
         slots: vec![[7; 16]],
         ..Default::default()
     };
@@ -484,7 +484,7 @@ fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {
     scene.meshes.insert(
         [1; 16],
         Mesh {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
             slots: vec![if overridden { [6; 16] } else { [5; 16] }],
             ..Default::default()
         },

@@ -811,11 +811,13 @@ impl NativeEngine {
     }
 
     /// Write a polygon extraction to a newly allocated editable Mesh ID.
-    pub fn mesh_from_polygon_result(&mut self, name: &str, mesh: &ba_blend::mesh::Mesh, materials: &[Option<Handle>]) -> Result<Handle> {
+    pub fn mesh_from_polygon_result(
+        &mut self, name: &str, mesh: &ba_blend::mesh::Mesh, source_old: u64, materials: &[Option<Handle>],
+    ) -> Result<Handle> {
         use super::{MeshAttributeDomain as Domain, MeshAttributeType as Ty, MeshAttributeValues as Values};
         use ba_blend::mesh::{AttributeValues, CustomNormals};
-        let authored_attributes = if mesh.old != 0 {
-            self.document().mesh(mesh.old).ok()
+        let authored_attributes = if source_old != 0 {
+            self.document().mesh(source_old).ok()
                 .filter(|original| original.corner_verts==mesh.corner_verts && original.face_offsets==mesh.face_offsets
                     && original.edges==mesh.edges && original.positions.len()==mesh.positions.len())
                 .map(|original| self.document().generic_attributes(&original))
@@ -865,7 +867,7 @@ impl NativeEngine {
                 e.mesh_attribute_set(h,"custom_normal",d,Ty::FloatVector,Values::Floats(&values))?;
             }
             if let Some(layer) = active_uv {
-                let source = e.document().get(mesh.old).filter(|v| v.ty()=="Mesh");
+                let source = e.document().get(source_old).filter(|v| v.ty()=="Mesh");
                 let names = ["active_uv_map_attribute","default_uv_map_attribute"].map(|key| {
                     let name=source.map(|v| v.string(key)).filter(|name| mesh.uv_map(name).is_some()).unwrap_or(&layer.name);
                     (key,name.to_owned())
@@ -2907,7 +2909,7 @@ mod tests {
         assert!((0..12).all(|i| evaluated.face_verts(i).unwrap().len()==4));
         assert_eq!(engine.items(Kind::Mesh).len(),mesh_count);
         assert_eq!(engine.mesh_read(object)?.positions.len(),8);
-        let made = engine.mesh_from_polygon_result("Applied array",&evaluated,&[])?;
+        let made = engine.mesh_from_polygon_result("Applied array", &evaluated, evaluated.old, &[])?;
         assert!(engine.mesh_read(made)?.face_verts(11).is_some_and(|p| p.len()==4));
         assert_eq!(engine.items(Kind::Mesh).len(),mesh_count+1);
         Ok(())

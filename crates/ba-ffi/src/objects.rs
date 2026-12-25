@@ -316,7 +316,7 @@ impl Objects {
                     }
                 }
             }
-            m.normals = corner_normals;
+            m.normals = corner_normals.into();
             m.corner_normals = true;
             m.tri_flags.fill(1);
         }

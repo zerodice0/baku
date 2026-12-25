@@ -905,7 +905,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 }
                 next.validate()?;
                 if !uv.is_empty() {
-                    uv = corner_uv::remap_corners_uv(op, &cage, &next, &uv, subsurf_uv)?;
+                    uv = corner_uv::remap_uv(op, &cage, &next, &uv, subsurf_uv)?;
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
@@ -1107,10 +1107,10 @@ pub(super) fn lower_in_with_cage(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
-    evaluated_cage: Option<&mut Option<Mesh>>,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<RenderMesh> {
     let mut warnings = Vec::new();
-    lower_in_with_cage_impl(
+    let result = lower_in_with_cage_impl(
         file,
         mesh,
         object,
@@ -1118,10 +1118,14 @@ pub(super) fn lower_in_with_cage(
         skin,
         remaining,
         nodes,
-        evaluated_cage,
+        evaluated_cage.as_deref_mut(),
         &mut warnings,
         false,
-    )
+    );
+    if let Some(mesh) = evaluated_cage.and_then(Option::as_mut) {
+        let _ = stack_geometry::cage_edges(mesh);
+    }
+    result
 }
 
 #[allow(dead_code)]
@@ -1139,14 +1143,32 @@ pub(super) fn lower_in_with_cage_warnings(
 ) -> Result<std::sync::Arc<RenderMesh>> {
     use std::sync::Arc;
     if let Some(cage_out) = evaluated_cage {
+        let return_hit = |(mut render, cage): (Arc<RenderMesh>, Arc<Mesh>),
+                          out: &mut Option<Arc<Mesh>>| {
+            *out = Some(cage);
+            if render.slots != slots {
+                Arc::make_mut(&mut render).slots = slots.to_vec();
+            }
+            render
+        };
         let cache_key = nodes.geometry_cache.filter(|_| skin.is_none()).and_then(|cache| {
             evaluated_geometry_cache::key(file, Some(mesh), object, slots).map(|key| (cache, key))
         });
-        if let Some((cache, key)) = cache_key
+        if let Some((cache, revision)) = cache_key
+            && let Some(hit) = cache.get(revision, remaining)
+        {
+            return Ok(return_hit(hit, cage_out));
+        }
+        let content = cache_key.and_then(|(cache, _)| {
+            evaluated_geometry_cache::content_key(file, mesh, object, slots)
+                .map(|key| (cache, key))
+        });
+        let _flight = content.map(|(cache, key)| cache.reserve(key));
+        if let (Some((cache, revision)), Some((_, key))) = (cache_key, content)
             && let Some(hit) = cache.get(key, remaining)
         {
-            *cage_out = Some(hit.1);
-            return Ok(hit.0);
+            cache.alias(revision, key);
+            return Ok(return_hit(hit, cage_out));
         }
         let initial_budget = *remaining;
         let initial_warnings = warnings.len();
@@ -1155,11 +1177,15 @@ pub(super) fn lower_in_with_cage_warnings(
             file, mesh, object, slots, skin, remaining, nodes, Some(&mut cage), warnings, true,
         )?);
         *cage_out = cage.map(Arc::new);
-        if let Some((cache, key)) = cache_key
+        if let Some((cache, revision)) = cache_key
             && let Some(cage) = cage_out
             && warnings.len() == initial_warnings
         {
+            let key = content.map_or(revision, |(_, key)| key);
             cache.insert(key, &result, cage, initial_budget - *remaining);
+            if key != revision {
+                cache.alias(revision, key);
+            }
         }
         return Ok(result);
     }
@@ -2418,10 +2444,8 @@ fn run_stack<'a>(
             if active.peek().is_none() && matches!(end, StackEnd::Render) {
                 // The subdivision planner has already checked its 3M
                 // corner limit. Stream the final cage straight to BSG1.
-                store_cage(&mut evaluated_cage, &output);
-                return Ok(StepFlow::Return(Box::new(StackResult::Render(
-                    geometry::lower_owned(output, slots.to_vec())?,
-                ))));
+                let result = lower_evaluated(output, slots, &mut evaluated_cage, false);
+                return Ok(StepFlow::Return(Box::new(StackResult::Render(result?))));
             }
             current = Some(output);
             return Ok(StepFlow::Continue);
@@ -2934,8 +2958,9 @@ fn run_stack<'a>(
     if stack.is_empty()
         && let Some(mesh) = current
     {
-        store_cage(&mut evaluated_cage, &mesh);
-        return Ok(StackResult::Render(lower_cage(&mesh, slots)?));
+        let result = lower_cage(&mesh, slots);
+        store_cage(&mut evaluated_cage, || mesh);
+        return Ok(StackResult::Render(result?));
     }
     Ok(StackResult::Render(finish_with_cage(
         current.as_ref().unwrap_or(source),
@@ -3088,13 +3113,33 @@ fn lower_cage(mesh: &Mesh, slots: &[Id]) -> Result<RenderMesh> {
     Ok(output)
 }
 
-fn store_cage(evaluated: &mut Option<&mut Option<Mesh>>, mesh: &Mesh) {
+pub(super) fn complete_cage(cage: &mut std::sync::Arc<Mesh>) {
+    if cage.corner_edges.len() != cage.corner_verts.len() && cage.corner_edges.is_empty() {
+        let _ = stack_geometry::cage_edges(std::sync::Arc::make_mut(cage));
+    }
+}
+
+fn store_cage(evaluated: &mut Option<&mut Option<Mesh>>, mesh: impl FnOnce() -> Mesh) {
     if let Some(out) = evaluated {
-        let mut cage = mesh.clone();
+        let mut cage = mesh();
         cage.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
-        let _ = stack_geometry::cage_edges(&mut cage);
         **out = Some(cage);
     }
+}
+
+fn lower_evaluated(
+    mut mesh: Mesh, slots: &[Id], evaluated: &mut Option<&mut Option<Mesh>>, split_caps: bool,
+) -> Result<RenderMesh> {
+    if !split_caps && evaluated.is_some() {
+        let result = geometry::lower(&mesh, slots.to_vec());
+        store_cage(evaluated, || mesh);
+        return result;
+    }
+    store_cage(evaluated, || mesh.clone());
+    if split_caps {
+        cap_geometry::split(&mut mesh);
+    }
+    geometry::lower_owned(mesh, slots.to_vec())
 }
 
 #[cfg(test)]
@@ -3111,15 +3156,12 @@ fn finish_with_cage(
 ) -> Result<RenderMesh> {
     if stack.is_empty() {
         charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
-        store_cage(&mut evaluated_cage, mesh);
+        store_cage(&mut evaluated_cage, || mesh.clone());
         return lower_cage(mesh, slots);
     }
-    let mut final_mesh = evaluate(mesh, stack, remaining)?;
-    store_cage(&mut evaluated_cage, &final_mesh);
-    if matches!(stack.last(), Some(Step::Geometry(Modifier::Bevel(_), _))) {
-        cap_geometry::split(&mut final_mesh);
-    }
-    geometry::lower_owned(final_mesh, slots.to_vec())
+    let final_mesh = evaluate(mesh, stack, remaining)?;
+    let split_caps = matches!(stack.last(), Some(Step::Geometry(Modifier::Bevel(_), _)));
+    lower_evaluated(final_mesh, slots, &mut evaluated_cage, split_caps)
 }
 
 fn compact_polygon_domain(mesh: &mut Mesh) -> Option<()> {

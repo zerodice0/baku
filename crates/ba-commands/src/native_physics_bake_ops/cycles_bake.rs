@@ -774,7 +774,7 @@ fn project(scene: &mut Scene, target: Id) {
             })
         });
         if *id != target && !reads_uv {
-            mesh.uv = Vec::new();
+            mesh.uv.clear();
         }
     }
     scene.entities.retain(|id, entity| {
@@ -1198,12 +1198,12 @@ fn place_uvs(
         .any(|other| other.id != entity && other.geometry == geometry);
     if !shared {
         if let Some(mesh) = scene.meshes.get_mut(&geometry) {
-            mesh.uv = uv;
+            mesh.uv = uv.into();
         }
         return Ok((geometry, generated));
     }
     let mut copy = mesh.clone();
-    copy.uv = uv;
+    copy.uv = uv.into();
     let hash = blake3::hash(&[&b"bake target"[..], &geometry, &entity].concat());
     let mut private: Id = [0; 16];
     private.copy_from_slice(&hash.as_bytes()[..16]);
@@ -1320,7 +1320,7 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     if let Some(uv) = new_uv {
         geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
         if let Some(mesh) = scene.meshes.get_mut(&geometry) {
-            mesh.uv = uv;
+            mesh.uv = uv.into();
         }
     }
     let mut render_attribute = None;
@@ -1427,8 +1427,8 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
                 let mut cage_geo: Id = [0; 16];
                 cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
                 let mut sg_mesh = ba_scene_graph::Mesh {
-                    positions: cage_mesh.positions.clone(),
-                    indices,
+                    positions: cage_mesh.positions.clone().into(),
+                    indices: indices.into(),
                     ..Default::default()
                 };
                 sg_mesh.slots.push(fallback_slot);
@@ -1555,7 +1555,7 @@ fn export_corners(
         )?;
         geometry = ensure_private_geometry(&mut scene, entity, geometry);
         if let Some(mesh) = scene.meshes.get_mut(&geometry) {
-            mesh.uv = uv;
+            mesh.uv = uv.into();
         }
     }
     let export = finish_export(scene, entity, geometry, false, Vec::new(), None, None, request)?;
@@ -2739,7 +2739,7 @@ mod tests {
         let export_uv = export(&engine, &request(root.path(), params)).unwrap();
         assert!(!export_uv.generated);
         let baked = ba_core::scene::rebuild(&export_uv.snapshot).unwrap();
-        assert_eq!(baked.meshes[&bare.geometry].uv, pairs);
+        assert_eq!(baked.meshes[&bare.geometry].uv.as_slice(), pairs);
         // The cube's UV map is not read by its material, so only the target carries one.
         assert!(baked.meshes[&cube.geometry].uv.is_empty());
         let params = json!({"object": "Bare", "path": "bare.png", "unwrap": true});
@@ -2747,7 +2747,7 @@ mod tests {
         assert!(unwrapped.generated);
         let baked = ba_core::scene::rebuild(&unwrapped.snapshot).unwrap();
         assert_eq!(
-            baked.meshes[&bare.geometry].uv,
+            baked.meshes[&bare.geometry].uv.as_slice(),
             [
                 [0., 0.],
                 [0.5, 0.],
@@ -2905,9 +2905,9 @@ mod tests {
             scene.meshes.insert(
                 geometry,
                 Mesh {
-                    positions: vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-                    indices: vec![[0, 1, 2]],
-                    tri_material: vec![0],
+                    positions: vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].into(),
+                    indices: vec![[0, 1, 2]].into(),
+                    tri_material: vec![0].into(),
                     slots: vec![material],
                     author_topology: NULL,
                     deform: NULL,
@@ -2951,7 +2951,7 @@ mod tests {
         let made_up = vec![[0.; 2]; 6];
         let scene = |shared: bool| {
             let mut scene = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
-            scene.meshes.get_mut(&bare.geometry).unwrap().uv = made_up.clone();
+            scene.meshes.get_mut(&bare.geometry).unwrap().uv = made_up.clone().into();
             let other = scene.entities.get_mut(&twin.entity).unwrap();
             other.geometry = if shared { bare.geometry } else { [0; 16] };
             scene
@@ -2988,7 +2988,7 @@ mod tests {
             place(&mut alone, false, json!({"uv": pairs})).unwrap(),
             (bare.geometry, false)
         );
-        assert_eq!(alone.meshes[&bare.geometry].uv, pairs);
+        assert_eq!(alone.meshes[&bare.geometry].uv.as_slice(), pairs);
         let error = place(&mut scene(false), false, json!({})).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
         assert_eq!(
@@ -2998,12 +2998,12 @@ mod tests {
 
         // A mesh with a UV map keeps the evaluated stream, and has to have one.
         let mut mapped = scene(false);
-        mapped.meshes.get_mut(&bare.geometry).unwrap().uv = pairs.to_vec();
+        mapped.meshes.get_mut(&bare.geometry).unwrap().uv = pairs.to_vec().into();
         assert_eq!(
             place(&mut mapped, true, json!({})).unwrap(),
             (bare.geometry, false)
         );
-        assert_eq!(mapped.meshes[&bare.geometry].uv, pairs);
+        assert_eq!(mapped.meshes[&bare.geometry].uv.as_slice(), pairs);
         let error = place(&mut mapped, true, json!({"uv": pairs})).unwrap_err();
         assert_eq!(
             error.message,

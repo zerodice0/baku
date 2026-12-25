@@ -3645,7 +3645,7 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
                 ba_scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &idx_bytes);
             if &actual == topo {
                 let mut cloned = mesh.clone();
-                cloned.uv = uvs.clone();
+                cloned.uv = uvs.clone().into();
                 let mut new_gid = eid;
                 new_gid[0] ^= 0xA5;
                 new_gid[15] ^= 0x5A;
@@ -3754,13 +3754,13 @@ fn bsg_from_authored(
     }
     let tri_flags = vec![0u8; indices.len()];
     ba_scene_graph::Mesh {
-        positions,
-        indices,
-        normals,
+        positions: positions.into(),
+        indices: indices.into(),
+        normals: normals.into(),
         corner_normals: true,
-        uv,
-        tri_material,
-        tri_flags,
+        uv: uv.into(),
+        tri_material: tri_material.into(),
+        tri_flags: tri_flags.into(),
         attrs: Vec::new(),
         slots: existing_slots.to_vec(),
         author_topology: ba_scene_graph::NULL,
@@ -4063,7 +4063,7 @@ fn stage_glb(
     for &(_, id) in &mesh_nodes {
         let Some(d) = deform.meshes.get_mut(&id) else { continue; };
         let note = &mut entities.entry(id).or_default().mesh.get_or_insert_with(MeshNote::default).deformation;
-        note.posed = posed.remove(&id).unwrap_or_default();
+        note.posed = posed.remove(&id).map_or_else(Vec::new, |positions| positions.into_vec());
         note.influences = std::mem::take(&mut d.weights);
         note.morphs = d.morphs.iter_mut().map(|m| std::mem::take(&mut m.offsets)).collect();
     }
@@ -4753,8 +4753,8 @@ mod tests {
             ..Default::default()
         };
         let evaluated = ba_scene_graph::Mesh {
-            positions: vec![[0., 0., 0.], [-1., 0., 0.], [0., 1.75, 0.]],
-            indices: vec![[0, 1, 2]],
+            positions: vec![[0., 0., 0.], [-1., 0., 0.], [0., 1.75, 0.]].into(),
+            indices: vec![[0, 1, 2]].into(),
             ..Default::default()
         };
         assert_eq!(nearest_corner_map(&authored, &evaluated), Some(vec![(0, 0, 0), (1, 0, 1), (2, 0, 2)]));

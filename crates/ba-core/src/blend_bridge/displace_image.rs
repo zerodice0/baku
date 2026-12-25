@@ -153,7 +153,7 @@ pub(super) fn apply(file: &Blend<'_>, old: u64, mesh: &Mesh) -> Option<Mesh> {
             if lowered.normals.len() != verts_num {
                 return None;
             }
-            Some(lowered.normals)
+            Some(lowered.normals.into_vec())
         }
     } else {
         None

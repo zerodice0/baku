@@ -161,7 +161,7 @@ fn decode_mesh(s: &Snapshot, view: &ba_scene_graph::MeshView<'_>) -> Result<Mesh
             .copied()
             .map(u32::from_le_bytes)
             .collect(),
-        tri_flags: view.tri_flags.to_vec(),
+        tri_flags: view.tri_flags.to_vec().into(),
         slots: view.slots.to_vec(),
         attrs: if record.attrs == NULL {
             vec![]
@@ -649,13 +649,13 @@ mod tests {
             })
             .unwrap();
         let mesh = Mesh {
-            positions,
-            indices: vec![[0, 1, 2]],
-            normals: vec![[0.0, 0.0, 1.0]; 3],
+            positions: positions.into(),
+            indices: vec![[0, 1, 2]].into(),
+            normals: vec![[0.0, 0.0, 1.0]; 3].into(),
             corner_normals: true,
-            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-            tri_material: vec![0],
-            tri_flags: vec![1],
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].into(),
+            tri_material: vec![0].into(),
+            tri_flags: vec![1].into(),
             attrs: vec![
                 Attribute {
                     name: mask_name,

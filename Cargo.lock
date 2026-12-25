@@ -380,6 +380,7 @@ dependencies = [
  "ba-ui-rpc",
  "bevy_mikktspace",
  "blake3",
+ "bytemuck",
  "cc",
  "exr",
  "flate2",

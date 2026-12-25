@@ -85,7 +85,7 @@ pub(crate) fn model_mesh(
         // These UVs belong to the object record, not the shared geometry.
         key.uv = crate::studio::Uv::None;
         let mut built = key.build(mesh, Vec::new())?;
-        built.uv = uv;
+        built.uv = uv.into();
         return Ok(Arc::new(built));
     }
     if let Some(cached) = mesh.derived().export.lock().unwrap().glb.get(|previous| *previous == key) {
