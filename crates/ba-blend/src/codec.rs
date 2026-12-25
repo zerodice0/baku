@@ -587,19 +587,15 @@ impl BlockOverlay {
     }
 
     fn insert_data(&mut self, owner: u64, old: u64, slot: usize) {
-        match self.added_data.entry(old) {
-            im::hashmap::Entry::Vacant(entry) => {
-                entry.insert(slot);
+        // `entry().insert()` walks the persistent map again to return a
+        // mutable reference. A plain insert needs only one walk for new addresses.
+        if let Some(previous) = self.added_data.insert(old, slot) {
+            if previous != SCOPED_DATA {
+                let previous_owner = self.added[previous].as_ref().unwrap().owner_old;
+                self.scoped_added_data.insert((previous_owner, old), previous);
             }
-            im::hashmap::Entry::Occupied(mut entry) => {
-                let previous = *entry.get();
-                if previous != SCOPED_DATA {
-                    let previous_owner = self.added[previous].as_ref().unwrap().owner_old;
-                    self.scoped_added_data.insert((previous_owner, old), previous);
-                    entry.insert(SCOPED_DATA);
-                }
-                self.scoped_added_data.insert((owner, old), slot);
-            }
+            self.added_data.insert(old, SCOPED_DATA);
+            self.scoped_added_data.insert((owner, old), slot);
         }
     }
 
@@ -945,8 +941,13 @@ impl<'a> Blend<'a> {
         for (old, _, _) in &delta.changed_data {
             revisions.insert(*old, revision);
         }
+        let mut last_owner = None;
         for spec in &delta.added {
-            revisions.insert(spec.owner.unwrap_or(spec.old), revision);
+            let owner = spec.owner.unwrap_or(spec.old);
+            if last_owner != Some(owner) {
+                revisions.insert(owner, revision);
+                last_owner = Some(owner);
+            }
         }
         let has_structural = !delta.added.is_empty()
             || !delta.deleted_ids.is_empty()
@@ -1028,6 +1029,18 @@ impl<'a> Blend<'a> {
             }
         }
 
+        let mut start = ov.added.len();
+        for run in delta.added.chunk_by(|a, b| a.owner.is_some() && a.owner == b.owner) {
+            let end = start + run.len();
+            if let Some(owner) = run[0].owner {
+                if let Some(order) = ov.added_data_order.get_mut(&owner) {
+                    Arc::make_mut(order).extend(start..end);
+                } else {
+                    ov.added_data_order.insert(owner, Arc::new((start..end).collect()));
+                }
+            }
+            start = end;
+        }
         for spec in delta.added {
             let slot = ov.added.len();
             let raw_start = OVERLAY_START_BIT | slot;
@@ -1050,7 +1063,6 @@ impl<'a> Blend<'a> {
                 payload: spec.payload,
             }));
             if is_data {
-                Arc::make_mut(ov.added_data_order.entry(owner_old).or_default()).push(slot);
                 if spec.old != 0 {
                     ov.insert_data(owner_old, spec.old, slot);
                 }
