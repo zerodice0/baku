@@ -357,7 +357,7 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, name: &str, value: &Valu
                 };
                 let mut n = n.clamp(min, max);
                 if let Some((_, count)) = knot_dir {
-                    n = n.min(staged_uint(e, key, count)? as i64);
+                    n = n.min((staged_uint(e, key, count)? as i64).max(min));
                 }
                 e.int(key, f, n)?;
                 if let Some((dir, _)) = knot_dir {
