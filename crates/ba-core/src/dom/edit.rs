@@ -362,6 +362,57 @@ impl<'a> Edit<'a> {
         Ok(self.changed.get_mut(&key).unwrap().as_mut_slice())
     }
 
+    /// Patch a raw DATA block without materializing its untouched bytes.
+    pub(super) fn patch_raw_data(&mut self, key: Key, offset: usize, bytes: &[u8]) -> Result<()> {
+        let block = self.block(key)?;
+        let end = offset.checked_add(bytes.len())
+            .filter(|&end| end <= block.len)
+            .ok_or_else(|| ShimError::range("mesh buffer extends past data block"))?;
+        if let Some(buf) = self.changed.get_mut(&key) {
+            buf[offset..end].copy_from_slice(bytes);
+            return Ok(());
+        }
+        let staged = self.shared.remove(&key);
+        let was_staged = staged.is_some();
+        let mut payload = staged.or_else(|| self.file.shared_local_payload(key.owner, key.old))
+            .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
+        let mut input = bytes;
+        let same = payload.slice(offset..end).unwrap().chunks().all(|chunk| {
+            let (current, tail) = input.split_at(chunk.len());
+            input = tail;
+            current == chunk
+        });
+        if !same {
+            payload.write_at(offset, bytes).unwrap();
+            self.shared.insert(key, payload);
+        } else if was_staged {
+            self.shared.insert(key, payload);
+        }
+        Ok(())
+    }
+
+    /// Replace a raw DATA block with an already encoded owned buffer.
+    pub(super) fn replace_raw_data(&mut self, key: Key, bytes: Vec<u8>) -> Result<()> {
+        let block = self.block(key)?;
+        if block.len != bytes.len() {
+            return Err(ShimError::range("edited block length mismatch"));
+        }
+        if self.shared.get(&key).is_some() || self.changed.get(&key).is_some() {
+            return self.patch_raw_data(key, 0, &bytes);
+        }
+        let current = self.file.shared_local_payload(key.owner, key.old)
+            .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
+        let mut input = bytes.as_slice();
+        if !current.chunks().all(|chunk| {
+            let (current, tail) = input.split_at(chunk.len());
+            input = tail;
+            current == chunk
+        }) {
+            self.shared.insert(key, bytes.into());
+        }
+        Ok(())
+    }
+
     fn range(&self, key: Key, path: &str) -> Result<std::ops::Range<usize>> {
         let dna = self.file.dna();
         let mut sdna = self.block(key)?.sdna;
@@ -677,7 +728,7 @@ impl<'a> Edit<'a> {
             });
         }
 
-        let mut changed_keys = Vec::with_capacity(self.changed.len());
+        let mut changed_keys = Vec::with_capacity(self.changed.len() + self.shared.len());
         for &key in &self.deleted {
             if self.added_blocks.contains_key(&key) {
                 continue;
@@ -713,9 +764,17 @@ impl<'a> Edit<'a> {
             changed_keys.push(key);
         }
 
+        for (key, payload) in self.shared {
+            if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
+                continue;
+            }
+            delta.shared_data.push((key.owner, key.old, payload));
+            changed_keys.push(key);
+        }
         let object_transforms_only = added.is_empty()
             && deleted.is_empty()
             && delta.changed_data.is_empty()
+            && delta.shared_data.is_empty()
             && delta.changed_ids.iter().all(|(old, bytes)| {
                 let Some(value) = self.file.get(*old).filter(|value| value.ty() == "Object") else {
                     return false;
