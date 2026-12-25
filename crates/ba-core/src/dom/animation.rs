@@ -999,17 +999,14 @@ fn delete_keys(
     Ok(removed)
 }
 
-fn group_new_pose_curves(
+fn extend_channel_group(
     e: &mut Edit<'_>,
-    container: &mut Container,
+    bag: Key,
     first_new: usize,
+    curves: impl ExactSizeIterator<Item = u64>,
     name: &str,
-) -> Result<()> {
-    let count = container.curves.len() - first_new;
-    if count == 0 || !container.layered {
-        return Ok(());
-    }
-    let bag = container.owner_key;
+) -> Result<usize> {
+    let count = curves.len();
     let mut groups = bag.value(e.file).map_or_else(
         |_| Vec::new(),
         |value| value_addr_array(e.file, value, "group_array", "group_array_num"),
@@ -1047,11 +1044,10 @@ fn group_new_pose_curves(
     };
     let at = usize::try_from(at).ok().filter(|&at| at <= first_new)
         .ok_or_else(|| ShimError::invalid("invalid channel group range"))?;
-    for curve in &container.curves[first_new..] {
-        e.ptr(Key::data(bag.owner, curve.addr), "grp", group.old)?;
+    for curve in curves {
+        e.ptr(Key::data(bag.owner, curve), "grp", group.old)?;
     }
-    container.curves[at..].rotate_right(count);
-    Ok(())
+    Ok(at)
 }
 
 fn finalize_container(e: &mut Edit<'_>, container: &Container) -> Result<()> {
@@ -1852,8 +1848,16 @@ impl NativeEngine {
                 }
                 upsert_curve(e, &mut container, &owner.action_path, array_index, key)?;
             }
-            if let Some(name) = group {
-                group_new_pose_curves(e, &mut container, first_new, &name)?;
+            if let Some(name) = group
+                && container.layered
+                && first_new < container.curves.len()
+            {
+                let curves = &container.curves[first_new..];
+                let count = curves.len();
+                let at = extend_channel_group(
+                    e, container.owner_key, first_new, curves.iter().map(|curve| curve.addr), &name,
+                )?;
+                container.curves[at..].rotate_right(count);
             }
             finalize_container(e, &container)?;
             Ok(())
@@ -3222,8 +3226,8 @@ mod tests {
         let strip = engine.action_strip_new(layer, "KEYFRAME")?;
         let a = engine.action_channelbag(strip, other, true)?.unwrap();
         let b = engine.action_channelbag(strip, slot, true)?.unwrap();
-        let first = engine.action_channelbag_fcurve_new(a, "location", 0)?;
-        let second = engine.action_channelbag_fcurve_new(b, "location", 0)?;
+        let first = engine.action_channelbag_fcurve_new(a, "location", 0, None)?;
+        let second = engine.action_channelbag_fcurve_new(b, "location", 0, None)?;
         engine.fcurve_insert_key(first, 5., 25.)?;
         engine.fcurve_insert_key(second, 5., 1.)?;
         engine.fcurve_point_set(second, 0, "type", &json!("EXTREME"))?;

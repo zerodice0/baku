@@ -460,7 +460,7 @@ impl NativeEngine {
                     self.action_channelbag_fcurve_remove(bag, curve)?;
                 }
                 for i in 0..if new > 0 { 3 } else { 4 } {
-                    let curve = self.action_channelbag_fcurve_new(bag, &path, i as i32)?;
+                    let curve = self.action_channelbag_fcurve_new(bag, &path, i as i32, None)?;
                     self.api_fcurve_assign_group(curve, Some(target_group))?;
                     self.fcurve_keyframe_points_add(curve, samples.len())?;
                     let coords: Vec<_> = samples
