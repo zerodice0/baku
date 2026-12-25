@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[path = "tests/freestyle.rs"]
 mod freestyle;
 mod apidata;
+mod background_data;
 
 fn factory() -> NativeEngine {
     static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();

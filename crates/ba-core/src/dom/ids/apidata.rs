@@ -250,6 +250,18 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Editor creation operators return a newly allocated ID with one initial user
+    /// even when there is no property button to supply a real reference.
+    pub fn apidata_add_initial_user(&mut self, h: Handle) -> Result<()> {
+        self.writable(h)?;
+        if h.old() != h.owner() || id(self.value(h)?).is_none() {
+            return Err(ShimError::invalid("expected a top-level ID"));
+        }
+        let users = std::sync::Arc::make_mut(&mut self.doc.apidata_cleared_users);
+        *users.entry(h.old()).or_default() -= 1;
+        Ok(())
+    }
+
     pub fn apidata_user_clear(&mut self, h: Handle) -> Result<()> {
         self.writable(h)?;
         let record = id(self.value(h)?).ok_or_else(|| ShimError::invalid("expected ID"))?;

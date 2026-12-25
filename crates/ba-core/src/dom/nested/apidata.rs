@@ -155,6 +155,29 @@ impl NativeEngine {
         })
     }
 
+    pub fn apidata_text_editor_set_text(&mut self, space: Handle, text: Handle) -> Result<()> {
+        if self.value(space)?.ty() != "SpaceText" || self.value(text)?.ty() != "Text" {
+            return Err(ShimError::value("expected a text editor and Text data-block"));
+        }
+        self.edit(|e| {
+            e.ptr(space.key, "text", text.old())?;
+            e.int(space.key, "left", 0)?;
+            e.int(space.key, "top", 0)
+        })
+    }
+
+    pub fn apidata_text_make_internal(&mut self, h: Handle) -> Result<()> {
+        let record = self.value(h)?;
+        if record.ty() != "Text" {
+            return Err(ShimError::value("expected Text data-block"));
+        }
+        let flags = record.int("flags") | 5; // TXT_ISDIRTY | TXT_ISMEM
+        self.transaction(|engine| {
+            engine.set_text_filepath(h, "")?;
+            engine.edit(|e| e.int(h.key, "flags", flags))
+        })
+    }
+
     pub fn apidata_text_positions(&self, h: Handle) -> Result<[TextPos; 2]> {
         let v = self.value(h)?;
         let mut pairs = [[0, 0]; 2];

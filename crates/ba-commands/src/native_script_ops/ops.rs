@@ -25,6 +25,11 @@ mod freestyle;
 mod particles;
 mod parenting;
 mod rigid;
+mod data_blocks;
+mod markers;
+mod text_edit;
+mod constraint_edit;
+mod keying_sets;
 
 type Rna<T> = Result<T, ShimError>;
 
@@ -36,7 +41,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS]
+    [modifiers::OPS, mesh_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
@@ -897,6 +902,13 @@ struct Targets {
     freestyle_modifier: Option<Handle>,
     point_cache: Option<Handle>,
     particle_system: Option<Handle>,
+    scene: Option<Handle>,
+    sequencer_scene: Option<Handle>,
+    area: Option<Handle>,
+    region: Option<Handle>,
+    edit_text: Option<Option<Handle>>,
+    world: Option<Handle>,
+    id: Option<Handle>,
 }
 
 impl Targets {
@@ -943,6 +955,7 @@ impl Targets {
         let mut point_cache = None;
         let mut particle_system = None;
         let mut particle_name = None;
+        let mut context = Self::default();
         for (key, value) in overrides {
             match key.as_str() {
                 "selected_objects" | "selected_editable_objects" => {
@@ -979,9 +992,33 @@ impl Targets {
                     Some(name) => particle_name = Some(name),
                     None => particle_system = Some(record(key, value, "ParticleSystem")?),
                 },
+                "scene" => context.scene = Some(record(key, value, "Scene")?),
+                "sequencer_scene" => context.sequencer_scene = Some(record(key, value, "Scene")?),
+                "area" if !value.is_null() => context.area = Some(record(key, value, "ScrArea")?),
+                "region" if !value.is_null() => context.region = Some(record(key, value, "ARegion")?),
+                "world" if !value.is_null() => context.world = Some(record(key, value, "World")?),
+                "edit_text" => {
+                    context.edit_text = Some(if value.is_null() { None } else {
+                        Some(record(key, value, "Text")?)
+                    });
+                }
+                "id" if !value.is_null() => {
+                    let handle = run.refs.record(value.get("__r").and_then(Value::as_f64)
+                        .ok_or_else(|| ShimError::value("context override 'id': expected an ID reference"))?)?;
+                    if handle.old() != handle.owner() || run.engine.value(handle)?.field("id.name").is_none() {
+                        return Err(ShimError::value("context override 'id': expected an ID reference"));
+                    }
+                    context.id = Some(handle);
+                }
+                "area" | "region" | "world" | "id" => {}
+                "view_layer" if context.scene.is_some() || overrides.contains_key("scene") => {
+                    // temp_override supplies a view layer for a scene; scene-data operators
+                    // below use only the scene and explicit object references.
+                    let _ = record(key, value, "ViewLayer")?;
+                }
                 other => {
                     return Err(ShimError::unsupported(format!(
-                        "context override '{other}': expected selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"
+                        "context override '{other}': unsupported by native data operators"
                     )));
                 }
             }
@@ -1013,7 +1050,24 @@ impl Targets {
             freestyle_modifier,
             point_cache,
             particle_system,
+            ..context
         })
+    }
+
+    fn area_space(&self, engine: &NativeEngine) -> Option<(i64, Handle)> {
+        let area = self.area?;
+        let area_type = engine.value(area).ok()?.int("spacetype");
+        let space = engine.ptr(area, "spacedata.first").ok().flatten()?;
+        Some((area_type, space))
+    }
+
+    fn scene(&self, engine: &NativeEngine) -> Rna<Handle> {
+        if self.area_space(engine).is_some_and(|(ty, _)| ty == 8) {
+            if let Some(scene) = self.sequencer_scene {
+                return Ok(scene);
+            }
+        }
+        self.scene.map_or_else(|| engine.active_scene(), Ok)
     }
 
     fn active(&self, engine: &NativeEngine) -> Option<Handle> {
