@@ -240,87 +240,92 @@ fn collect_attrs(mesh: Value<'_>, counts: &MeshCounts) -> Result<Vec<AttrInfo>> 
         .take(count)
         .enumerate()
     {
-        let name = attr.string("name").to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let data_type = attr.int("data_type");
-        let domain = attr.int("domain");
-        let storage_type = attr.int("storage_type");
-        let data_ptr = attr.ptr("data");
-        if data_ptr == 0 {
-            continue;
-        }
-        let domain_count = match domain {
-            DOMAIN_POINT => counts.verts,
-            DOMAIN_EDGE => counts.edges,
-            DOMAIN_FACE => counts.faces,
-            DOMAIN_CORNER => counts.corners,
-            _ => 1,
-        };
-        let (values_old, size, single) = match storage_type {
-            0 => {
-                let array = attr.follow("data").filter(|v| v.ty() == "AttributeArray");
-                if let Some(array) = array {
-                    let values = array.ptr("data");
-                    let size = array.int("size");
-                    let single = array.int("is_single") != 0;
-                    (values, size, single)
-                } else {
-                    let bytes = local_payload(mesh, data_ptr)?;
-                    let header = mesh.header();
-                    let dna = mesh.file().dna();
-                    let data_off = field_offset(dna, "AttributeArray", "data")?;
-                    let size_off = field_offset(dna, "AttributeArray", "size")?;
-                    let single_off = field_offset(dna, "AttributeArray", "is_single")?;
-                    let values = draw_ptr(header.endian, header.pointer_size, bytes, data_off)?;
-                    let size = draw_i64(header.endian, bytes, size_off);
-                    let single = bytes.get(single_off).copied().unwrap_or(0) != 0;
-                    (values, size, single)
-                }
-            }
-            1 => {
-                let single = attr.follow("data").filter(|v| v.ty() == "AttributeSingle");
-                if let Some(single) = single {
-                    (
-                        single.ptr("data"),
-                        i64::try_from(domain_count)
-                            .map_err(|_| ShimError::range("attribute too large"))?,
-                        true,
-                    )
-                } else {
-                    let bytes = local_payload(mesh, data_ptr)?;
-                    let header = mesh.header();
-                    let data_off = field_offset(mesh.file().dna(), "AttributeSingle", "data")?;
-                    let values = draw_ptr(header.endian, header.pointer_size, bytes, data_off)?;
-                    (
-                        values,
-                        i64::try_from(domain_count)
-                            .map_err(|_| ShimError::range("attribute too large"))?,
-                        true,
-                    )
-                }
-            }
-            _ => continue,
-        };
-        let size =
-            usize::try_from(size).map_err(|_| ShimError::invalid("negative attribute size"))?;
-        if values_old == 0 && size != 0 {
-            continue;
-        }
-        out.push(AttrInfo {
-            index,
-            name,
-            data_type,
-            domain,
-            values_old,
-            data_ptr,
-            storage_type,
-            size,
-            single,
-        });
+        out.extend(attr_info(mesh, counts, index, attr)?);
     }
     Ok(out)
+}
+
+/// Decode one attribute record. Records without a name or data are absent.
+fn attr_info(mesh: Value<'_>, counts: &MeshCounts, index: usize, attr: Value<'_>) -> Result<Option<AttrInfo>> {
+    let name = attr.string("name").to_string();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let data_type = attr.int("data_type");
+    let domain = attr.int("domain");
+    let storage_type = attr.int("storage_type");
+    let data_ptr = attr.ptr("data");
+    if data_ptr == 0 {
+        return Ok(None);
+    }
+    let domain_count = match domain {
+        DOMAIN_POINT => counts.verts,
+        DOMAIN_EDGE => counts.edges,
+        DOMAIN_FACE => counts.faces,
+        DOMAIN_CORNER => counts.corners,
+        _ => 1,
+    };
+    let (values_old, size, single) = match storage_type {
+        0 => {
+            let array = attr.follow("data").filter(|v| v.ty() == "AttributeArray");
+            if let Some(array) = array {
+                let values = array.ptr("data");
+                let size = array.int("size");
+                let single = array.int("is_single") != 0;
+                (values, size, single)
+            } else {
+                let bytes = local_payload(mesh, data_ptr)?;
+                let header = mesh.header();
+                let dna = mesh.file().dna();
+                let data_off = field_offset(dna, "AttributeArray", "data")?;
+                let size_off = field_offset(dna, "AttributeArray", "size")?;
+                let single_off = field_offset(dna, "AttributeArray", "is_single")?;
+                let values = draw_ptr(header.endian, header.pointer_size, bytes, data_off)?;
+                let size = draw_i64(header.endian, bytes, size_off);
+                let single = bytes.get(single_off).copied().unwrap_or(0) != 0;
+                (values, size, single)
+            }
+        }
+        1 => {
+            let single = attr.follow("data").filter(|v| v.ty() == "AttributeSingle");
+            if let Some(single) = single {
+                (
+                    single.ptr("data"),
+                    i64::try_from(domain_count)
+                        .map_err(|_| ShimError::range("attribute too large"))?,
+                    true,
+                )
+            } else {
+                let bytes = local_payload(mesh, data_ptr)?;
+                let header = mesh.header();
+                let data_off = field_offset(mesh.file().dna(), "AttributeSingle", "data")?;
+                let values = draw_ptr(header.endian, header.pointer_size, bytes, data_off)?;
+                (
+                    values,
+                    i64::try_from(domain_count)
+                        .map_err(|_| ShimError::range("attribute too large"))?,
+                    true,
+                )
+            }
+        }
+        _ => return Ok(None),
+    };
+    let size =
+        usize::try_from(size).map_err(|_| ShimError::invalid("negative attribute size"))?;
+    if values_old == 0 && size != 0 {
+        return Ok(None);
+    }
+    Ok(Some(AttrInfo {
+        index,
+        name,
+        data_type,
+        domain,
+        values_old,
+        data_ptr,
+        storage_type,
+        size,
+        single,
+    }))
 }
 
 fn find_attr(
@@ -1661,13 +1666,25 @@ struct AttrTarget {
 }
 
 fn position_payload(mesh: Value<'_>) -> Option<BlockPayload> {
-    let plan = resolve_write_target(mesh, "vertices", "co").ok()?;
-    let Location::Existing { old, offset, stride: 12, .. } = plan.location else { return None };
-    if plan.single || plan.endian != Endian::Little || plan.encoding != Encoding::F32 {
+    if mesh.header().endian != Endian::Little {
         return None;
     }
-    let end = offset.checked_add(plan.count.checked_mul(12)?)?;
-    mesh.file().shared_local_payload(mesh.old(), old)?.slice(offset..end)
+    // Read one column without decoding every attribute of the mesh.
+    let counts = mesh_counts(mesh).ok()?;
+    let count = usize::try_from(mesh.int("attribute_storage.dna_attributes_num")).ok()?;
+    let position = mesh.array("attribute_storage.dna_attributes").take(count).enumerate()
+        .filter(|(_, attr)| {
+            attr.int("domain") == DOMAIN_POINT
+                && attr.int("data_type") == DT_FLOAT3
+                && attr.string("name") == "position"
+        })
+        .find_map(|(index, attr)| attr_info(mesh, &counts, index, attr).transpose())?
+        .ok()?;
+    if position.single || position.size != counts.verts {
+        return None;
+    }
+    mesh.file().shared_local_payload(mesh.old(), position.values_old)?
+        .slice(0..position.size.checked_mul(12)?)
 }
 
 pub(super) fn validated_position_rows(mesh: Value<'_>, rows: std::ops::Range<usize>) -> bool {
@@ -1713,6 +1730,22 @@ impl PositionBoundsCache {
         if payload.is_empty() {
             return Some(([0.; 3], [0.; 3]));
         }
+        fn extend(bounds: &mut PositionBounds, rows: &[u8]) {
+            for point in rows.as_chunks::<12>().0 {
+                for (axis, &word) in point.as_chunks::<4>().0.iter().enumerate() {
+                    let value = f32::from_le_bytes(word);
+                    bounds.0[axis] = bounds.0[axis].min(value);
+                    bounds.1[axis] = bounds.1[axis].max(value);
+                }
+            }
+        }
+        if payload.len() <= GROUP && let Some(rows) = payload.chunks().next()
+            && rows.len() == payload.len()
+        {
+            let mut bounds = EMPTY;
+            extend(&mut bounds, rows);
+            return Some(bounds);
+        }
         let mut prior = self.previous.take().filter(|(old, _)| old.len() == payload.len());
         let mut groups = prior.as_mut().map(|(_, groups)| std::mem::take(groups))
             .unwrap_or_else(|| vec![EMPTY; payload.len().div_ceil(GROUP)]);
@@ -1731,13 +1764,7 @@ impl PositionBoundsCache {
                 let raw = &mut bytes[..end - start];
                 current.read_at(0, raw)?;
                 *group = EMPTY;
-                for point in raw.as_chunks::<12>().0 {
-                    for (axis, &word) in point.as_chunks::<4>().0.iter().enumerate() {
-                        let value = f32::from_le_bytes(word);
-                        group.0[axis] = group.0[axis].min(value);
-                        group.1[axis] = group.1[axis].max(value);
-                    }
-                }
+                extend(group, raw);
             }
             for axis in 0..3 {
                 total.0[axis] = total.0[axis].min(group.0[axis]);
