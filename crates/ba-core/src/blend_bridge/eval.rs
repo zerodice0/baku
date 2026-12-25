@@ -931,11 +931,12 @@ fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> R
                     Step::SubdivisionUv(_, quality, uv_smooth) => Some((uv_smooth & 7, *quality)),
                     _ => None,
                 };
-                let mut next = match op {
+                let (mut next, source_has_two_faces_per_edge) = match op {
+                    Modifier::Subsurf(subsurf) => subsurf.apply_with_source_domain(&engine, &cage)?,
                     Modifier::Solidify(shell) if index + 1 == stack.len() => {
-                        shell.apply_cage(&engine, &cage, false, false)?
+                        (shell.apply_cage(&engine, &cage, false, false)?, false)
                     }
-                    _ => op.apply(&engine, &cage)?,
+                    _ => (op.apply(&engine, &cage)?, false),
                 };
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
@@ -951,7 +952,7 @@ fn polygon_mesh_general(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> R
                         alembic_subd::project(&engine, mesh, &cage, &mut next, s.levels, *quality, *flags)?
                     } else { false };
                     if !creased {
-                        subdivision::project(&engine, &mut next, corners)?;
+                        subdivision::project(&engine, &mut next, corners, source_has_two_faces_per_edge)?;
                     }
                 }
                 next.validate()?;
@@ -1562,17 +1563,17 @@ pub(crate) fn apply_modifier_cage(
     file: &Blend<'_>,
     object_old: u64,
     modifier_old: u64,
-    prepare: impl FnOnce(&mut Mesh),
+    source: &Mesh,
 ) -> Result<Mesh> {
-    modifier_cage(file, object_old, modifier_old, false, true, prepare)
+    modifier_cage(file, object_old, modifier_old, false, true, Some(source))
 }
 
 pub(crate) fn decimate_face_count(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<usize> {
-    Ok(modifier_cage(file, object_old, modifier_old, true, true, |_| {})?.face_count())
+    Ok(modifier_cage(file, object_old, modifier_old, true, true, None)?.face_count())
 }
 
 pub(crate) fn mesh_before_modifier(file: &Blend<'_>, object_old: u64, modifier_old: u64) -> Result<Mesh> {
-    modifier_cage(file, object_old, modifier_old, true, false, |_| {})
+    modifier_cage(file, object_old, modifier_old, true, false, None)
 }
 
 fn modifier_cage(
@@ -1581,7 +1582,7 @@ fn modifier_cage(
     modifier_old: u64,
     include_prefix: bool,
     include_modifier: bool,
-    prepare: impl FnOnce(&mut Mesh),
+    source: Option<&Mesh>,
 ) -> Result<Mesh> {
     let file = file.clone_shared().with_root_bound(None)
         .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
@@ -1591,13 +1592,18 @@ fn modifier_cage(
     let object = objects.iter().find(|o| o.old == object_old).context("missing modifier owner")?;
     let modifier = object.modifiers.iter().find(|m| m.old == modifier_old).context("modifier is not on the owner")?;
     ensure!(!skip_in_stack(&modifier.kind), "modifier is not a mesh operation");
-    let mut source = file.mesh(object.data)?;
-    if include_prefix && file.get(source.old).is_some_and(|v| v.ptr("key") != 0) {
-        source.positions = super::shapes::positions_for_object(&file, object_old, &source, frame)?;
-        source.normals.clear();
-        source.custom_normals = None;
-    }
-    prepare(&mut source);
+    let mut decoded;
+    let source = if let Some(source) = source {
+        source
+    } else {
+        decoded = file.mesh(object.data)?;
+        if include_prefix && file.get(decoded.old).is_some_and(|v| v.ptr("key") != 0) {
+            decoded.positions = super::shapes::positions_for_object(&file, object_old, &decoded, frame)?;
+            decoded.normals.clear();
+            decoded.custom_normals = None;
+        }
+        &decoded
+    };
     let worlds = objects.iter().map(|o| (o.old, glam::Mat4::from_cols_array_2d(&o.matrix_world))).collect();
     let active = object.modifiers.iter().take_while(|m| m.old != modifier_old)
         .filter(|m| include_prefix && modifier_visible(&file, m) && !skip_in_stack(&m.kind))
@@ -1612,7 +1618,7 @@ fn modifier_cage(
     let mut warnings = Vec::new();
     nodes.active.borrow_mut().push(object.old);
     match run_stack(
-        &file, object, &source, active, &slots, &mut 64_000_000,
+        &file, object, source, active, &slots, &mut 64_000_000,
         &nodes, StackEnd::Cage { charge_base: false }, None, &mut warnings, false,
     )? {
         StackResult::Mesh(mut mesh) => {

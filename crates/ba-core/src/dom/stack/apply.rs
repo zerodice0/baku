@@ -140,6 +140,7 @@ fn missing(name: &str, domain: MeshDomain) -> ShimError {
 
 struct FlatBake {
     geometry: MeshGeometry,
+    corner_edges: Vec<i32>,
     layers: Vec<ModifierLayer>,
     weights: Vec<Vec<(u32, f32)>>,
     has_groups: bool,
@@ -186,7 +187,7 @@ fn merge_uvs(
     }
 }
 
-fn validate_polygons(mesh: &Mesh, authored: bool) -> Result<()> {
+fn validate_polygons(mesh: &Mesh, uvs: &[[f32; 2]], authored: bool) -> Result<()> {
     let n = mesh.positions.len();
     const LIMIT: usize = 8_000_000; // BMesh's apply limit.
     if n > LIMIT || mesh.face_count() > LIMIT || mesh.edges.len() > 3 * LIMIT {
@@ -195,7 +196,10 @@ fn validate_polygons(mesh: &Mesh, authored: bool) -> Result<()> {
     if !mesh.positions.iter().flatten().all(|p| p.is_finite()) {
         return Err(ShimError::invalid("nonfinite position"));
     }
-    let mut edges = FxHashSet::default();
+    let mut edges = FxHashSet::with_capacity_and_hasher(
+        if authored { mesh.edges.len() } else { 0 },
+        Default::default(),
+    );
     if mesh.edges.iter().any(|&[a, b]| {
         a < 0 || b < 0 || a as usize >= n || b as usize >= n || a == b
             || (authored && !edges.insert(edge(a as usize, b as usize)))
@@ -238,7 +242,7 @@ fn validate_polygons(mesh: &Mesh, authored: bool) -> Result<()> {
             }
         }
     }
-    if mesh.uvs.len() == mesh.corner_verts.len() && !mesh.uvs.iter().flatten().all(|v| v.is_finite()) {
+    if uvs.len() == mesh.corner_verts.len() && !uvs.iter().flatten().all(|v| v.is_finite()) {
         return Err(ShimError::invalid("invalid face"));
     }
     Ok(())
@@ -255,10 +259,11 @@ fn bake_flat(
         .ok_or_else(|| ShimError::invalid("missing mesh data"))?;
     let active_uv = authored.string("active_uv_map_attribute");
     let mut source = engine.mesh_read(object)?;
-    if let Some(layer) = source.uv_map(active_uv) {
+    let active_layer = source.uv_map(active_uv);
+    validate_polygons(&source, active_layer.map_or(&source.uvs, |layer| &layer.values), true)?;
+    if !active_uv.is_empty() && let Some(layer) = active_layer {
         source.uvs = layer.values.clone();
     }
-    validate_polygons(&source, true)?;
     let mut layers = engine.modifier_layers(authored, &source)?;
     let shapes = mesh_shape_layers(engine.document(), authored, source.positions.len(), |i| Vec3::from(source.positions[i]));
     let mut carriers = Vec::new();
@@ -277,28 +282,22 @@ fn bake_flat(
             carry(&mut carriers, MeshDomain::Point, (0..source.positions.len()).map(|i| AttrElem::Int(i as i32)));
         }
     }
+    for packed in &mut carriers {
+        for (name, values) in packed.names.iter_mut().zip(&mut packed.values) {
+            while source.colors.iter().any(|c| c.name == *name) {
+                name.push('_');
+            }
+            source.colors.push(ColorAttribute {
+                name: name.clone(),
+                domain: packed.domain,
+                values: std::mem::take(values),
+            });
+        }
+    }
     let mut evaluated = crate::blend_bridge::apply_modifier_cage(
-        engine.document(), object.old(), modifier.old(), |mesh| {
-            if !active_uv.is_empty()
-                && let Some(uv) = mesh.uv_map(active_uv)
-            {
-                mesh.uvs = uv.values.clone();
-            }
-            for packed in &mut carriers {
-                for (name, values) in packed.names.iter_mut().zip(&mut packed.values) {
-                    while mesh.colors.iter().any(|c| c.name == *name) {
-                        name.push('_');
-                    }
-                    mesh.colors.push(ColorAttribute {
-                        name: name.clone(),
-                        domain: packed.domain,
-                        values: std::mem::take(values),
-                    });
-                }
-            }
-        },
+        engine.document(), object.old(), modifier.old(), &source,
     ).map_err(ShimError::from)?;
-    validate_polygons(&evaluated, false)?;
+    validate_polygons(&evaluated, &evaluated.uvs, false)?;
     let points = evaluated.positions.len();
     let corners = evaluated.corner_verts.len();
     let faces = evaluated.face_count();
@@ -412,6 +411,7 @@ fn bake_flat(
             sharp_face: evaluated.sharp_face,
             sharp_edge: Vec::new(),
         },
+        corner_edges: evaluated.corner_edges,
         layers,
         weights: evaluated.weights,
         has_groups: !source.vertex_groups.is_empty(),
@@ -527,7 +527,7 @@ impl NativeEngine {
                 }
             }
             engine.write_modifier_geometry(
-                target, baked.geometry, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+                target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
             )?;
             engine.remove_object_modifier(object, modifier)?;
             Ok(warning)
@@ -552,27 +552,16 @@ impl NativeEngine {
         let value = self.value(mesh)?;
         let has_keys = value.ptr("key") != 0;
         let count = value.int("totvert").max(value.int("verts_num")).max(0) as usize;
-        let points = if has_keys {
+        let mut source = self.mesh_read(mesh)?;
+        if has_keys {
             let frame = self.frame() as f32 + self.subframe();
-            Some(crate::blend_bridge::shapes::positions_for_object(
-                self.document(),
-                object.old(),
-                &self.mesh_read(mesh)?,
-                frame,
-            )?)
-        } else {
-            None
-        };
+            source.positions = crate::blend_bridge::shapes::positions_for_object(
+                self.document(), object.old(), &source, frame,
+            )?;
+            source.normals.clear();
+        }
         let result = crate::blend_bridge::apply_modifier_cage(
-            self.document(),
-            object.old(),
-            modifier.old(),
-            |mesh| {
-                if let Some(points) = points {
-                    mesh.positions = points;
-                    mesh.normals.clear();
-                }
-            },
+            self.document(), object.old(), modifier.old(), &source,
         )
         .map_err(ShimError::from)?;
         if result.positions.len() != count {
