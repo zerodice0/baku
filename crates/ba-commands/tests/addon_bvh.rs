@@ -158,10 +158,8 @@ const ZERO_LEN_HIERARCHY: &str = "ROOT Root\n{\n  OFFSET 0.0 0.0 0.0\n  CHANNELS
 
 const BIG_HIERARCHY: &str = "ROOT Root\n{\n  OFFSET 0.0 0.0 0.0\n  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n  JOINT ArmA\n  {\n    OFFSET 110.0 -5.0 0.0\n    CHANNELS 3 Zrotation Xrotation Yrotation\n    JOINT HandA\n    {\n      OFFSET 0.0 -220.0 0.0\n      CHANNELS 3 Zrotation Xrotation Yrotation\n      End Site\n      {\n        OFFSET 0.0 -80.0 0.0\n      }\n    }\n    JOINT FingerA\n    {\n      OFFSET 12.0 -200.0 0.0\n      CHANNELS 3 Zrotation Xrotation Yrotation\n      End Site\n      {\n        OFFSET 0.0 -70.0 0.0\n      }\n    }\n  }\n  JOINT ArmB\n  {\n    OFFSET -110.0 -5.0 6.0\n    CHANNELS 3 Zrotation Xrotation Yrotation\n    End Site\n    {\n      OFFSET 0.0 -300.0 0.0\n    }\n  }\n}\n";
 
-fn fixture_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ba-bvh-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn fixture_dir() -> tempfile::TempDir {
+    tempfile::Builder::new().prefix("ba-bvh-").tempdir().unwrap()
 }
 
 /// Every fixture: name, hierarchy, frames, frame time, channel count, and whether its motion has
@@ -281,7 +279,8 @@ def dump():
 
 /// Run one stock Blender process for a job: import cases, export cases and poll probes.
 fn run_stock(job: &Value) -> Value {
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let job_path = dir.join(format!("stock-job-{}.json", std::process::id()));
     std::fs::write(&job_path, job.to_string()).unwrap();
     let script_path = dir.join(format!("stock-{}.py", std::process::id()));
@@ -554,7 +553,8 @@ fn import_matches_stock_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-import");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     for (fixture_name, text) in fixtures() {
         let path = dir.join(format!("{fixture_name}.bvh"));
         std::fs::write(&path, &text).unwrap();
@@ -628,7 +628,8 @@ fn export_matches_stock_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-export");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let export_sets = [
         json!({}),
         json!({"rotate_mode": "XYZ"}),
@@ -708,7 +709,8 @@ fn poll_matches_stock_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-poll");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let path = dir.join("simple.bvh");
     std::fs::write(&path, fixtures()[0].1.clone()).unwrap();
     let stock = run_stock(&json!({
@@ -783,7 +785,8 @@ fn schema_matches_stock_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-schema");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let path = dir.join("simple.bvh");
     std::fs::write(&path, fixtures()[0].1.clone()).unwrap();
     let stock = run_stock(&json!({
@@ -881,7 +884,8 @@ fn round_trip_matches_stock_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-roundtrip");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     for (fixture_name, text) in fixtures() {
         if fixture_name == "no_frame_time" {
             continue;
@@ -1007,7 +1011,8 @@ fn performance_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-perf");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let fixture = dir.join("perf.bvh");
     std::fs::write(&fixture, perf_fixture()).unwrap();
     let reps: usize = std::env::var("BA_BVH_REPS")
@@ -1154,7 +1159,8 @@ fn adverse_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-adverse");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
 
     let header = "HIERARCHY\nROOT Root\n{\n  OFFSET 0.0 0.0 0.0\n  CHANNELS 3 Xrotation Yrotation Zrotation\n";
     let tail = "MOTION\nFrames: 2\nFrame Time: 0.0333333\n0 0 0\n1 2 3\n";
@@ -1243,7 +1249,8 @@ fn filter_glob_cyclic_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-options");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let path = dir.join("options.bvh");
     std::fs::write(&path, make_bvh(SIMPLE_HIERARCHY, 4, Some(0.0333333), 18)).unwrap();
 
@@ -1344,7 +1351,8 @@ fn soak_run(engine: &mut NativeEngine) {
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-soak");
     let mut cfg = BaConfig::default();
-    let dir = fixture_dir();
+    let temp = fixture_dir();
+    let dir = temp.path();
     let fixture = dir.join("soak.bvh");
     std::fs::write(&fixture, perf_fixture()).unwrap();
     let cycles = 30usize;
