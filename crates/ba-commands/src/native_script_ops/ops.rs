@@ -217,6 +217,8 @@ fn missing_operator(op: &str, name: &str) -> CommandError {
     };
     let message = if op.starts_with("fluid.") {
         format!("{name} is not available: Baku does not support Blender's Mantaflow solver")
+    } else if matches!(op, "script.execute_preset" | "wm.context_set_value") {
+        format!("{name} is not available: this operator requires Blender's Python runtime, which Baku does not load")
     } else {
         format!("{name} is not available: Baku does not support this Blender operator")
     };
@@ -926,6 +928,7 @@ fn add_mesh(
     shape: Shape,
     placement: &Placement,
     calc_uvs: bool,
+    active_face: Option<usize>,
 ) -> Rna<()> {
     let mesh = engine.create(Kind::Mesh, name)?;
     let mut face_offsets = Vec::with_capacity(shape.faces.len() + 1);
@@ -951,7 +954,7 @@ fn add_mesh(
         ..MeshGeometry::default()
     };
     engine.mesh_replace(mesh, &geometry)?;
-    mesh_edit::select_primitive(engine, mesh)?;
+    mesh_edit::select_primitive(engine, mesh, active_face)?;
     add_object(engine, name, Some(mesh), placement)?;
     Ok(())
 }
@@ -1371,7 +1374,8 @@ fn execute(
         if editing {
             return mesh_edit::add_edit_primitive(engine, targets, shape, &placement, calc_uvs);
         }
-        add_mesh(engine, name, shape, &placement, calc_uvs)?;
+        let active_face = (op == "mesh.primitive_torus_add").then_some(0);
+        add_mesh(engine, name, shape, &placement, calc_uvs, active_face)?;
         return Ok("FINISHED");
     }
     match op {

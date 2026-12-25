@@ -70,21 +70,19 @@ impl<'a> Session<'a> {
         );
     }
 
-    /// code calls an operator this lib does not have: one Blender's startup scripts register.
-    fn absent(&mut self, code: &str, params: Value) {
+    /// The operator is in Blender's registry but has no callable implementation in Baku.
+    fn unsupported(&mut self, code: &str, params: Value) {
         let err = self
             .run(code, params)
             .expect_err(&format!("{code}: call succeeded"));
-        // A call's own error is NOT_FOUND; a poll's is thrown into the program, so the run keeps
-        // SCRIPT_ERROR. Either way the operator is not there.
-        assert!(
-            matches!(err.code.as_str(), "NOT_FOUND" | "SCRIPT_ERROR"),
-            "{code}: {err:?}"
-        );
-        assert!(
-            err.message.contains("Operator not found") || err.message.contains("is not available"),
-            "{code}: {err:?}"
-        );
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{code}: {err:?}");
+        assert!(err.message.contains("is not available:"), "{code}: {err:?}");
+        let reason = if code.contains("context_set_value") || code.contains("execute_preset") {
+            "requires Blender's Python runtime, which Baku does not load"
+        } else {
+            "Baku does not support this Blender operator"
+        };
+        assert!(err.message.contains(reason), "{code}: {err:?}");
     }
 }
 
@@ -120,19 +118,18 @@ fn python_operators_do_not_exist() {
             "preferences.keyconfig_import",
             "preferences.addon_enable",
             "script.execute_preset",
-            "node.add_node",
             "wm.path_open",
             "image.external_edit",
             "render.play_rendered_anim",
             "scene.freestyle_module_open",
         ] {
-            s.absent(
+            s.unsupported(
                 &format!("await bpy.ops.{op}({{filepath: params.py}});"),
                 p.clone(),
             );
         }
         // Spelled as Blender's idname too.
-        s.absent(
+        s.unsupported(
             "await bpy.ops['wm']['context_set_value']({data_path: 'x', value: '1'});",
             p.clone(),
         );
@@ -142,6 +139,14 @@ fn python_operators_do_not_exist() {
             json!({"code": "return bpy.ops.wm.context_set_value.poll();"}),
         );
         assert_eq!(poll["result"], json!(false), "{poll}");
+        // Node creation is native. It can parse literals, but must not evaluate Python settings.
+        let err = s.run(
+            r#"const tree = D.node_groups.new("Probe", "ShaderNodeTree");
+                return bpy.ops.node.add_node({type: "ShaderNodeValue",
+                    settings: [{name: "label", value: params.expression}]}, {node_tree: tree});"#,
+            json!({"expression": writes(&marker)}),
+        ).expect_err("node.add_node evaluated a Python expression");
+        assert!(err.message.contains("expected a literal, not a Python expression"), "{err:?}");
         assert!(!marker.exists(), "Python ran");
         let _ = std::fs::remove_dir_all(&dir);
     });

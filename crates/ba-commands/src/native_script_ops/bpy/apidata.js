@@ -99,6 +99,7 @@ const __AD_EVAL_READ_METHODS = new Set([
   "is_property_hidden","is_property_readonly","is_property_set","is_property_overridable_library",
   "evaluated_get","id_eval_get","visible_get","select_get","hide_get","holdout_get","indirect_only_get",
   "user_of_id","to_mesh","to_mesh_clear","ray_cast","closest_point_on_mesh","calc_matrix_camera",
+  "calc_loop_triangles",
 ]);
 function __adEvalView(value, graph) {
   if(value===null || typeof value!=="object" || value===graph) return value;
@@ -106,7 +107,8 @@ function __adEvalView(value, graph) {
   let cache=graphs.get(graph);
   if(!cache){cache=new WeakMap();graphs.set(graph,cache);}
   if(cache.has(value))return cache.get(value);
-  if(Array.isArray(value))return Object.freeze(value.map(item=>__adEvalView(item,graph)));
+  // RNA collections implemented as arrays still need their collection methods.
+  if(Array.isArray(value) && typeof value.get!=="function")return Object.freeze(value.map(item=>__adEvalView(item,graph)));
   if(ArrayBuffer.isView(value))return value.slice();
   if(value instanceof Set)return new Set(value);
   if(typeof value.toArray==="function" && value.__type===undefined){

@@ -83,7 +83,7 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("Strip", "select_right_handle") => Bit("flag", 4),
         ("Strip", "show_retiming_keys") => Bit("flag", 1 << 19),
         ("Strip", "use_reverse_frames") => Bit("flag", 1 << 7),
-        ("Strip", "use_deinterlace") => Bit("flag", 1 << 4),
+        ("Strip", "use_deinterlace") if v.int("type") != 4 => Bit("flag", 1 << 4),
         ("Strip", "use_flip_x") => Bit("flag", 1 << 11),
         ("Strip", "use_flip_y") => Bit("flag", 1 << 12),
         ("Strip", "use_float") => Bit("flag", 1 << 13),
@@ -92,7 +92,7 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("Strip", "color_saturation") => Number("sat", 0.0, 20.0),
         ("Strip", "color_multiply") => Number("mul", 0.0, M),
         ("Strip", "strobe") => Number("strobe", 1.0, M),
-        ("Strip", "volume") => Number("volume", 0.0, M),
+        ("Strip", "volume") if matches!(v.int("type"), 1 | 2 | 4) => Number("volume", 0.0, M),
         ("Strip", "pan") => Number("pan", -2.0, 2.0),
         ("Strip", "sound_offset") => Number("sound_offset", -M, M),
         ("Strip", "show_waveform") => Bit("flag", 1 << 27),
@@ -103,7 +103,7 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("Strip", "scene_input") => {
             MaskedEnum("flag", 1 << 30, &[("CAMERA", 0), ("SEQUENCER", 1 << 30)])
         }
-        ("Strip", "multicam_source") => Int("multicam_source", 0, 128),
+        ("Strip", "multicam_source") if v.int("type") == 30 => Int("multicam_source", 0, 128),
         ("Strip", "alpha_mode") => Enum("alpha_mode", &[("STRAIGHT", 0), ("PREMUL", 1)]),
         ("StripTransform", "offset_x") => Number("xofs", -M, M),
         ("StripTransform", "offset_y") => Number("yofs", -M, M),
