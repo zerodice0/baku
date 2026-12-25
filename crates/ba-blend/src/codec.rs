@@ -502,22 +502,23 @@ impl BlockLayout {
             .checked_sub(1)
     }
 
-    fn owner_start(&self, from: usize) -> Option<usize> {
-        self.owners.get(self.owner_pos(from)?).copied()
-    }
-
     fn owner_old(&self, from: usize) -> Option<u64> {
         self.owner_olds.get(self.owner_pos(from)?).copied()
     }
 
     fn local_data(&self, from: usize, old: u64) -> Option<&Block> {
         let i = *self.unique_data.get(&old)?;
-        let owner = self.owner_start(from)?;
-        if i == usize::MAX {
-            return self.blocks.get(*self.scoped.get(&(owner, old))?);
+        self.data_in_owner(self.owner_pos(from)?, old, i)
+    }
+
+    fn data_in_owner(&self, pos: usize, old: u64, index: usize) -> Option<&Block> {
+        let start = self.owners[pos];
+        if index == usize::MAX {
+            return self.blocks.get(*self.scoped.get(&(start, old))?);
         }
-        let b = self.blocks.get(i)?;
-        (self.owner_start(b.start) == Some(owner)).then_some(b)
+        let block = self.blocks.get(index)?;
+        let end = self.owners.get(pos + 1).copied().unwrap_or(usize::MAX);
+        (start <= block.start && block.start < end).then_some(block)
     }
 }
 
@@ -1588,34 +1589,32 @@ impl<'a> Blend<'a> {
         let Some(ov) = self.overlay.as_deref().filter(|ov| ov.structural) else {
             return self.layout.local_data(from_raw, old);
         };
-        let (owner_old, base_owner_start) = if from_raw & OVERLAY_START_BIT != 0 {
+        if from_raw & OVERLAY_START_BIT != 0 {
             let slot = from_raw & !OVERLAY_START_BIT;
-            let entry = ov.added.get(slot)?.as_ref()?;
-            let owner_old = entry.owner_old;
-            if ov.added_ids.contains_key(&owner_old) {
-                return ov.data_entry(owner_old, old).map(|entry| &entry.block);
+            let owner = ov.added.get(slot)?.as_ref()?.owner_old;
+            if let Some(entry) = ov.data_entry(owner, old) {
+                return Some(&entry.block);
             }
-            let base_start = self
-                .layout
-                .index
-                .get(&owner_old)
-                .and_then(|&i| self.layout.blocks.get(i))
-                .map(|b| b.start);
-            (owner_old, base_start)
-        } else {
-            let pos = self.layout.owner_pos(from_raw)?;
-            (self.layout.owner_olds[pos], Some(self.layout.owners[pos]))
-        };
-        if ov.deleted_ids.contains(&owner_old) {
+            let base = self.layout.blocks.get(*self.layout.index.get(&owner)?)?;
+            if ov.added_ids.contains_key(&owner) || ov.deleted_ids.contains(&owner)
+                || ov.deleted_data.contains(&(owner, old))
+            {
+                return None;
+            }
+            return self.layout.local_data(base.start, old);
+        }
+        let pos = self.layout.owner_pos(from_raw)?;
+        let owner = self.layout.owner_olds[pos];
+        if ov.deleted_ids.contains(&owner) {
             return None;
         }
-        if let Some(entry) = ov.data_entry(owner_old, old) {
+        if let Some(entry) = ov.data_entry(owner, old) {
             return Some(&entry.block);
         }
-        if ov.deleted_data.contains(&(owner_old, old)) {
+        if ov.deleted_data.contains(&(owner, old)) {
             return None;
         }
-        self.layout.local_data(base_owner_start?, old)
+        self.layout.data_in_owner(pos, old, *self.layout.unique_data.get(&old)?)
     }
 
     pub(crate) fn local_data_real(&self, from_raw: usize, old: u64) -> Option<&Block> {
