@@ -842,7 +842,7 @@ class __Shape {
         let rec;
         if (existing && replace) {
             rec = existing;
-            rec.location = [0, 0, 0]; rec.rotation = [0, 0, 0]; delete rec.rotation_euler; rec.scale = [1, 1, 1];
+            __resetPublishedShape(rec);
             rec.material = material;
             rec.shape = true;
             rec.smooth = this.angle !== null;
@@ -1415,7 +1415,7 @@ function __shapeFinish() {
 }
 
 // Groups (world-pose-preserving pivot capture + active delta), Instancing, Animation, Physics, Surgical doc.*
-function __ensureGroups() { if (!state.shapeGroups) state.shapeGroups = {}; return state.shapeGroups; }
+function __ensureGroups() { return state.shapeGroups ?? {}; }
 
 function __shapeGroup(name, children, opts = {}) {
     const groups = __ensureGroups();
@@ -1429,13 +1429,15 @@ function __shapeGroup(name, children, opts = {}) {
         : (opts.pivot === "center" || opts.pivot === undefined) ? bb.center
         : __toPt(opts.pivot);
     groups[name] = { name, children: names, pivot, rot: [0, 0, 0], at: [0, 0, 0] };
+    state.shapeGroups = groups;
     changed();
     if (opts.rot || opts.at) __applyGroupDelta(name, opts.at ?? [0, 0, 0], opts.rot ?? [0, 0, 0]);
     return { __shapeGroup: true, name, pivot, children: names, key: (f, pose, ko) => __key(name, f, pose, ko) };
 }
 
 function __applyGroupDelta(name, at, rot) {
-    const g = __ensureGroups()[name];
+    const groups = __ensureGroups();
+    const g = groups[name];
     if (!g) throw __shapeErr("BA202", `group '${name}' not found`);
     const drot = [rot[0] - g.rot[0], rot[1] - g.rot[1], rot[2] - g.rot[2]];
     const dat = [at[0] - g.at[0], at[1] - g.at[1], at[2] - g.at[2]];
@@ -1446,11 +1448,21 @@ function __applyGroupDelta(name, at, rot) {
         if (dat[0] || dat[1] || dat[2]) next = next.move(dat[0], dat[1], dat[2]);
         const r = findObject(cn);
         __call("shape", { kind: "commit", id: next.id, name: cn, replace: true });
-        if (r) { r.location = [0, 0, 0]; r.rotation = [0, 0, 0]; delete r.rotation_euler; r.scale = [1, 1, 1]; }
+        if (r) __resetPublishedShape(r);
     }
     g.rot = rot.slice();
     g.at = at.slice();
+    state.shapeGroups = groups;
     changed();
+}
+
+function __resetPublishedShape(rec) {
+    // Live publication has already set matrix_world, including parent space.
+    if (typeof __liveShapeDocument !== "undefined") return;
+    rec.location = [0, 0, 0];
+    rec.rotation = [0, 0, 0];
+    delete rec.rotation_euler;
+    rec.scale = [1, 1, 1];
 }
 
 function __shapeInst(shapeOrName, transforms, opts = {}) {
@@ -1811,7 +1823,7 @@ const __doc = {
             if (patch.at) { const d = __vSub(__toPt(patch.at), sh.center); sh = sh.move(d[0], d[1], d[2]); }
             if (patch.move) sh = sh.move(...patch.move);
             __call("shape", { kind: "commit", id: sh.id, name, replace: true });
-            r.location = [0, 0, 0]; r.rotation = [0, 0, 0]; delete r.rotation_euler; r.scale = [1, 1, 1];
+            __resetPublishedShape(r);
         }
         changed();
         return __makePart(name);
@@ -1829,7 +1841,7 @@ const __doc = {
     add(name, other) { return __doc.replace(name, __doc.toShape(name).add(other)); },
     remove(name) {
         const groups = __ensureGroups();
-        if (groups[name]) { delete groups[name]; changed(); return true; }
+        if (groups[name]) { delete groups[name]; state.shapeGroups = groups; changed(); return true; }
         const r = findObject(name);
         if (!r) return false;
         remove(r);
@@ -1847,8 +1859,16 @@ const __doc = {
         nr.material = matName; nr.shape = true;
         return __makePart(newName);
     },
-    ungroup(name) { const g = __ensureGroups(); if (!g[name]) return false; delete g[name]; changed(); return true; },
+    ungroup(name) {
+        const groups = __ensureGroups();
+        if (!groups[name]) return false;
+        delete groups[name];
+        state.shapeGroups = groups;
+        changed();
+        return true;
+    },
     clearKeys(target) {
+        if (typeof __clearShapeKeys === "function") return __clearShapeKeys(target);
         if (!target) { state.curves = []; changed(); return; }
         const n = typeof target === "string" ? target : target.name;
         state.curves = state.curves.filter(c => c.owner !== n);
@@ -2270,6 +2290,26 @@ function __shapeRigCreate(name, bonesSpec, opts = {}) {
     return handle;
 }
 
+function __evalShapeCurve(count, keyAt, frame) {
+    if (!count) return null;
+    const first = keyAt(0);
+    if (frame <= first.frame) return first.value;
+    const last = keyAt(count - 1);
+    if (frame >= last.frame) return last.value;
+    let lo = 0, hi = count - 1;
+    while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (keyAt(mid).frame >= frame) hi = mid;
+        else lo = mid;
+    }
+    const a = lo === 0 ? first : keyAt(lo);
+    const b = hi === count - 1 ? last : keyAt(hi);
+    if (a.interpolation === "CONSTANT") return a.value;
+    let t = (frame - a.frame) / Math.max(1e-6, b.frame - a.frame);
+    if (a.interpolation === "BEZIER") t = t * t * (3 - 2 * t);
+    return a.value + (b.value - a.value) * t;
+}
+
 const __exactClearance = (a, b) => { __flush(); return __call("shape", { kind: "exact_clearance", a: typeof a === "string" ? a : a.name, b: typeof b === "string" ? b : b.name }); };
 const __exactOverlaps = (tol = 0) => { __flush(); return __call("shape", { kind: "exact_overlaps", tol }); };
 const __shapeApi = Object.freeze({
@@ -2286,28 +2326,13 @@ const __shapeApi = Object.freeze({
     _surfaces: (names) => { __flush(); return __call("shape", { kind: "surfaces", names: names ?? null }); },
     _setRes: (w, h) => { __shapeTargetRes = [w, h]; state.scene.render.resolution_x = w; state.scene.render.resolution_y = h; },
     _evalFrame: (f) => {
+        if (typeof __evalShapeFrame === "function") return __evalShapeFrame(f);
         if (!state.curves || !state.curves.length) return false;
-        const evalCurve = (c, frame) => {
-            const ks = c.keys;
-            if (!ks || !ks.length) return null;
-            if (frame <= ks[0].frame) return ks[0].value;
-            if (frame >= ks[ks.length - 1].frame) return ks[ks.length - 1].value;
-            for (let i = 0; i < ks.length - 1; i++) {
-                const a = ks[i], b = ks[i + 1];
-                if (frame >= a.frame && frame <= b.frame) {
-                    if (a.interpolation === "CONSTANT") return a.value;
-                    let t = (frame - a.frame) / Math.max(1e-6, b.frame - a.frame);
-                    if (a.interpolation === "BEZIER") t = t * t * (3 - 2 * t);
-                    return a.value + (b.value - a.value) * t;
-                }
-            }
-            return ks[ks.length - 1].value;
-        };
         let touched = false;
         for (const c of state.curves) {
             const obj = findObject(c.owner);
             if (!obj) continue;
-            const v = evalCurve(c, f);
+            const v = __evalShapeCurve(c.keys?.length ?? 0, i => c.keys[i], f);
             if (v === null) continue;
             if (c.path === "location") { obj.location = obj.location || [0, 0, 0]; obj.location[c.index] = v; touched = true; }
             else if (c.path === "rotation_euler") { obj.rotation = obj.rotation || [0, 0, 0]; delete obj.rotation_euler; obj.rotation[c.index] = v; touched = true; }

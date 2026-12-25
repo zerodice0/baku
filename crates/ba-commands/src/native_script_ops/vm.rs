@@ -1652,6 +1652,7 @@ pub(super) fn run(
         apidata_graphs: Default::default(),
         bmeshes: Vec::new(),
         shapes: Default::default(),
+        shape_pending_pose: Default::default(),
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,

@@ -2621,6 +2621,41 @@ fn native_stage_import_and_spatial_queries_agree_with_the_daemon() {
 }
 
 #[test]
+fn native_stage_document_edits_and_keyframes_agree_across_runs() {
+    let mut daemon = Bench::new();
+    let mut native = ba_native_script::open(daemon.scratch.path()).unwrap();
+    let setup = r#"
+        const s = ba.shape;
+        const part = s.box(2).put('Original');
+        s.inst(part, [[4,0,0]]);
+        s.timeline({fps:24,start:1,end:9});
+        s.key('Original',1,{at:[0,0,0]},{ease:'linear'});
+        s.key('Original',9,{at:[4,0,0]},{ease:'linear'});
+        s.key('Original',1,{scale:1});
+        s.key('Original',9,{scale:3});
+        return s.doc.get('Original').center;
+    "#;
+    let expected = native.run("script.run", &json!({"code":setup})).unwrap();
+    assert_eq!(daemon.result(setup), expected["result"]);
+    let edit = r#"
+        const s = ba.shape;
+        const doc = s.doc;
+        const eased = s._evalFrame(3) && Array.from(D.objects.get('Original').scale);
+        const sampled = s._evalFrame(5);
+        const frame = C.scene.frame_current;
+        const animated = Array.from(D.objects.get('Original').location);
+        doc.clearKeys('Original');
+        const afterClear = s._evalFrame(7);
+        doc.update('Original',{move:[0,1,0]});
+        doc.rename('Original','Renamed');
+        doc.cut('Renamed',s.box(0.5).move(2,1,0));
+        return [eased,sampled,frame,animated,afterClear,doc.get('Renamed').center,doc.get('Inst_0').center];
+    "#;
+    let expected = native.run("script.run", &json!({"code":edit})).unwrap();
+    assert_eq!(daemon.result(edit), expected["result"]);
+}
+
+#[test]
 fn solid_boolean_and_linked_instances_agree_with_the_native_stage() {
     let code = r#"
         const tool = ba.shape.box(1).move(1, 0, 0);

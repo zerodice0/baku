@@ -81,7 +81,8 @@ fn invalid(message: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
 }
 
-fn input(engine: &NativeEngine, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
+fn input(run: &Run<'_>, object: Handle) -> anyhow::Result<Option<ShapeInput>> {
+    let engine = &*run.engine;
     let Some(data) = engine.ptr(object, "data")? else { return Ok(None); };
     if engine.kind(data)? != Kind::Mesh {
         return Ok(None);
@@ -99,7 +100,10 @@ fn input(engine: &NativeEngine, object: Handle) -> anyhow::Result<Option<ShapeIn
             indices.extend(tris.iter().map(|tri| tri.map(|i| corners[i] as u32)));
         }
     }
-    let cols: [f32; 16] = serde_json::from_value(engine.get_json(object, "matrix_world")?)?;
+    let cols = match run.shape_pending_pose.get(&object) {
+        Some(&matrix) => matrix,
+        None => serde_json::from_value(engine.get_json(object, "matrix_world")?)?,
+    };
     let matrix = glam::Mat4::from_cols_array(&cols);
     let mut positions = mesh.positions;
     if matrix != glam::Mat4::IDENTITY {
@@ -132,10 +136,11 @@ fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let name = params["name"].as_str().ok_or_else(|| invalid("error[BA201]: supply a part name"))?;
     let (mesh, uv) = run.shapes.mesh(&params["id"], true).map_err(|e| invalid(e.to_string()))?;
     let geom = ba_native_script::blender_mesh(mesh, uv.to_vec());
-    let (name, replaced) = run.engine.transaction(|engine| {
+    let (name, object, replaced) = run.engine.transaction(|engine| {
         let (object, replaced) = ba_native_script::publish_mesh(engine,name,&geom,params["replace"] == true)?;
-        Ok((engine.value(object)?.id_name().to_owned(), replaced))
+        Ok((engine.value(object)?.id_name().to_owned(), object, replaced))
     }).map_err(rna::shim_command_error)?;
+    run.shape_pending_pose.remove(&object);
     run.wrote = true;
     run.touched = true;
     Ok(json!({"object":name,"replaced":replaced}))
@@ -145,6 +150,20 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let kind = params["kind"].as_str().unwrap_or("");
     match kind {
         "commit" => return commit(run, params),
+        "remember_pose" => {
+            let object = run.engine.find(Kind::Object, params["name"].as_str().unwrap_or(""))
+                .map_err(rna::shim_command_error)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = run.shape_pending_pose.entry(object) {
+                let matrix = run.engine.get_json(object,"matrix_world")
+                    .map_err(rna::shim_command_error)?;
+                entry.insert(serde_json::from_value(matrix).map_err(|error| invalid(error.to_string()))?);
+            }
+            return Ok(Value::Null);
+        }
+        "flush_poses" => {
+            run.shape_pending_pose.clear();
+            return Ok(Value::Null);
+        }
         "import" => {
             let mut options = params["opts"].clone();
             let path = options["path"].as_str().ok_or_else(|| invalid("shape.import requires a file path"))?;
@@ -169,7 +188,7 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let mut inputs = Vec::new();
     let mut borrow = |name: &str| -> Result<(), CommandError> {
         if let Ok(object) = run.engine.find(Kind::Object, name)
-            && let Some(mesh) = input(run.engine, object).map_err(|e| invalid(e.to_string()))?
+            && let Some(mesh) = input(run, object).map_err(|e| invalid(e.to_string()))?
         {
             inputs.push(mesh);
         }
@@ -184,7 +203,7 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
         }
         "bounds" | "qa" | "exact_overlaps" | "surfaces" => {
             for object in run.engine.items(Kind::Object) {
-                if let Some(mesh) = input(run.engine,object).map_err(|e| invalid(e.to_string()))? {
+                if let Some(mesh) = input(run,object).map_err(|e| invalid(e.to_string()))? {
                     inputs.push(mesh);
                 }
             }

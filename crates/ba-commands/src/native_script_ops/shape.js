@@ -1,6 +1,7 @@
 // Adapter for shape/api.js. The only scene state here is a view of RNA; the
 // shape arena holds temporary solids and publishes them to the document engine.
 const { data: D, context: C, ops } = bpy;
+const __liveShapeDocument = true;
 const __call = (cmd, args) => {
     if (cmd === "shape") return kernel(args);
     if (cmd === "studio.image") {
@@ -20,7 +21,12 @@ const call = (cmd, args) => {
 };
 const drain = () => {};
 const changed = () => {};
-const __flush = () => {};
+let pendingPose = false;
+const __flush = () => {
+    if (!pendingPose) return;
+    kernel({kind:"flush_poses"});
+    pendingPose = false;
+};
 const materialDefaults = () => ({});
 const recordCollections = new WeakMap();
 const rows = (items, type, wrap) => {
@@ -127,10 +133,24 @@ function unique(items, name) {
     while (find(items,`${name}.${String(i).padStart(3,"0")}`)) ++i;
     return `${name}.${String(i).padStart(3,"0")}`;
 }
+function __shapeKeyTarget(owner, path) {
+    const bone = /^pose\.bones\[(.*)\]\.(.+)$/.exec(path);
+    return bone ? [owner.pose.bones.get(JSON.parse(bone[1])), bone[2]] : [owner,path];
+}
+
+function __shapeKeyRecord(owner, action) {
+    const stored = owner.get("_baku_shape_keys",null);
+    if (!stored) return null;
+    const record = JSON.parse(stored);
+    return record.action === action.name ? record : null;
+}
+
 function __writeShapeKeys(keys, frame, interpolation) {
-    let name, owner, action;
+    let name, owner, action, record, dirty;
+    const save = () => { if (dirty) owner["_baku_shape_keys"] = JSON.stringify(record); };
     for (const [next, path, axis, value] of keys) {
         if (name !== next) {
+            save();
             name = next;
             owner = D.objects.get(name);
             const animation = owner.animation_data ?? owner.animation_data_create();
@@ -139,12 +159,84 @@ function __writeShapeKeys(keys, frame, interpolation) {
                 action = D.actions.new(`${name}Action`);
                 animation.action = action;
             }
+            record = __shapeKeyRecord(owner,action) ?? {action:action.name,channels:{}};
+            dirty = false;
+        }
+        if (axis === 0 && path.endsWith("rotation_euler")) {
+            const [target] = __shapeKeyTarget(owner,path);
+            if (target.rotation_mode === "QUATERNION" || target.rotation_mode === "AXIS_ANGLE")
+                target.rotation_mode = "XYZ";
         }
         const curve = action.fcurve_ensure_for_datablock(owner, path, {index:axis});
         const key = curve.keyframe_points.insert(frame, value);
         key.interpolation = interpolation;
+        const mask = record.channels[path] ?? 0;
+        if (!(mask & (1 << axis))) {
+            record.channels[path] = mask | (1 << axis);
+            dirty = true;
+        }
+    }
+    save();
+}
+
+function* __shapeFCurves(owner) {
+    const animation = owner?.animation_data, action = animation?.action;
+    if (!action) return;
+    const record = __shapeKeyRecord(owner,action);
+    if (!record) return;
+    const slot = animation.action_slot;
+    for (const layer of action.layers) {
+        for (const strip of layer.strips) {
+            const curves = strip.channelbag(slot)?.fcurves;
+            if (!curves) continue;
+            for (const [path, mask] of Object.entries(record.channels)) {
+                for (let i = 0; i < 3; i++) if (mask & (1 << i)) {
+                    const curve = curves.find(path,{index:i});
+                    if (curve) yield [curves,curve,path,i];
+                }
+            }
+        }
     }
 }
+
+function __clearShapeKeys(target) {
+    const owners = target ? [D.objects.get(typeof target === "string" ? target : target.name)] : D.objects;
+    for (const owner of owners) {
+        for (const [curves,curve] of __shapeFCurves(owner)) curves.remove(curve);
+        if (owner?.get("_baku_shape_keys",null)) delete owner["_baku_shape_keys"];
+    }
+}
+
+function __evalShapeFrame(frame) {
+    let touched = false;
+    for (const owner of D.objects) {
+        let saved = false;
+        for (const [,curve,path,axis] of __shapeFCurves(owner)) {
+            const points = curve.keyframe_points;
+            const value = __evalShapeCurve(points.length,i => {
+                const key = points[i], [frame,value] = key.co;
+                return {frame,value,interpolation:key.interpolation};
+            },frame);
+            if (value === null) continue;
+            const [target, property] = __shapeKeyTarget(owner,path);
+            if (!target) continue;
+            // A shape query without a flush still sees the previous document pose,
+            // while a bpy read sees the sampled channels immediately.
+            if (!saved && owner.type === "MESH") {
+                kernel({kind:"remember_pose",name:owner.name});
+                pendingPose = saved = true;
+            }
+            target[property][axis] = value;
+            touched = true;
+        }
+    }
+    if (touched) {
+        const whole = Math.floor(frame);
+        C.scene.frame_set(whole,{subframe:frame-whole});
+    }
+    return touched;
+}
+
 function wrapCamera(data) {
     return {
         name: data.name,
@@ -199,6 +291,12 @@ const state = {
     get cameras() { return rows(D.cameras,"cameras",wrapCamera); },
     get collections() { return rows(D.collections,"collections"); },
     get worlds() { return rows(D.worlds,"worlds",wrapWorld); },
+    get shapeGroups() { return JSON.parse(C.scene.get("_baku_shape_groups","{}")); },
+    set shapeGroups(value) {
+        const scene = C.scene;
+        if (Object.keys(value).length) scene["_baku_shape_groups"] = JSON.stringify(value);
+        else if (scene.get("_baku_shape_groups",null) !== null) delete scene["_baku_shape_groups"];
+    },
     get scene() {
         const s = C.scene;
         return {
@@ -248,10 +346,14 @@ function shapeBindings() {
         cm: __cm, mm: __mm, deg: __deg, rad: __rad, rgb: __rgb, linear: __linear,
         mat: __shapeMat, inst: __shapeInst, import: __import, compare: __compare, qa: __qa, clearance: __clearance,
         _exactClearance: __exactClearance, _exactOverlaps: __exactOverlaps, _surfaces: __shapeApi._surfaces,
-        _setRes: __shapeApi._setRes,
+        _setRes: __shapeApi._setRes, _evalFrame: __shapeApi._evalFrame,
+        key: __key, timeline: __timeline, turntable: __turntable,
         doc: supportedBindings("ba.shape.doc", __doc, {
             list: __doc.list, has: __doc.has, get: __doc.get, toShape: __doc.toShape,
             bounds: __doc.bounds, import: __doc.import, info: __doc.info,
+            update: __doc.update, replace: __doc.replace, cut: __doc.cut, add: __doc.add,
+            remove: __doc.remove, rename: __doc.rename, ungroup: __doc.ungroup,
+            clearKeys: __doc.clearKeys, clear: __doc.clear,
         }),
     });
 }
