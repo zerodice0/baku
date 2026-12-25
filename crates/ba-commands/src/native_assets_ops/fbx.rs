@@ -1065,14 +1065,12 @@ pub(super) fn write_at_with_textures(
             y: f64::from(p[1]),
             z: f64::from(p[2]),
         };
-        let vertices: Vec<Vec3> = mesh.positions.iter().map(vec3).collect();
-        fbx.mesh_set_vertices(data, &vertices);
+        fbx.mesh_write_vertices(data, mesh.positions.iter().map(vec3));
         let indices: Vec<i32> = mesh.corners.iter().map(|&v| v as i32).collect();
         let offsets: Vec<i32> = mesh.face_offsets.iter().map(|&o| o as i32).collect();
         fbx.mesh_set_polygons(data, &indices, &offsets)?;
         if !mesh.normals.is_empty() {
-            let normals: Vec<Vec3> = mesh.normals.iter().map(vec3).collect();
-            fbx.mesh_set_normals(data, &normals, AttributeMapping::PolygonVertex);
+            fbx.mesh_write_normals(data, mesh.normals.iter().map(vec3), AttributeMapping::PolygonVertex);
         }
         let uv_layers = std::iter::once(("UVMap", mesh.uvs.as_slice()))
             .chain(mesh.extra_uvs.iter().map(|(name, values)| (name.as_str(), values.as_slice())));
@@ -1087,16 +1085,18 @@ pub(super) fn write_at_with_textures(
                 let tangents = ba_core::dom::apimesh::corner_tangents(
                     &mesh.positions, &mesh.face_offsets, &mesh.corners, &mesh.normals, uvs,
                 ).map_err(|e| e.message)?;
-                let mut directions = Vec::with_capacity(tangents.len());
-                let mut bitangents = Vec::with_capacity(tangents.len());
-                for ([x, y, z, sign], &normal) in tangents.into_iter().zip(&mesh.normals) {
-                    let tangent = glam::Vec3::new(x, y, z);
-                    let bitangent = glam::Vec3::from_array(normal).cross(tangent) * sign;
-                    directions.push(vec3(&tangent.to_array()));
-                    bitangents.push(vec3(&bitangent.to_array()));
-                }
-                fbx.mesh_set_tangents(data, set, name, &directions, mapping);
-                fbx.mesh_set_binormals(data, set, name, &bitangents, mapping);
+                fbx.mesh_write_tangent_frame(
+                    data,
+                    set,
+                    name,
+                    tangents.iter().map(|&[x, y, z, _]| vec3(&[x, y, z])),
+                    tangents.iter().zip(&mesh.normals).map(|(&[x, y, z, sign], &normal)| {
+                        let tangent = glam::Vec3::new(x, y, z);
+                        let bitangent = glam::Vec3::from_array(normal).cross(tangent) * sign;
+                        vec3(&bitangent.to_array())
+                    }),
+                    mapping,
+                );
             }
         }
         for (col_ch, (col_name, col_vals)) in mesh.colors.iter().enumerate() {

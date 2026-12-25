@@ -2,7 +2,8 @@
 //! Preserves arbitrary polygons, per-vertex normals, UVs, and RGBA vertex colors.
 
 use super::model::{Mesh, Model};
-use std::fmt::Write as _;
+use glam::{DMat3, Vec3};
+use std::{fmt::Write as _, io};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -116,22 +117,32 @@ pub(super) fn linear_to_srgb(c: f32) -> f32 {
 }
 
 /// Write all meshes of `model` (world space, Z-up) as a Binary Little-Endian or ASCII PLY.
+#[cfg(test)]
 pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_to(model, ascii, &mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+pub fn write_to(model: &Model, ascii: bool, mut out: impl io::Write) -> io::Result<()> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut colors: Vec<[u8; 4]> = Vec::new();
-    let mut faces: Vec<Vec<u32>> = Vec::new();
+    let mut corners = Vec::<u32>::new();
+    let mut face_offsets = vec![0];
 
     // Match Blender 5.3 wm.ply_export defaults: export_normals = false, export_colors = SRGB.
-    let has_normals = false;
     let has_uvs = model.meshes.iter().any(|m| !m.uvs.is_empty());
     let has_colors = model.meshes.iter().any(|m| !m.colors.is_empty());
-    let _ = &mut normals;
 
-    for source in &model.meshes {
-        let mut mesh = source.clone();
-        mesh.bake();
+    for mesh in &model.meshes {
+        let transform = mesh.matrix();
+        let identity = mesh.transform == ba_scene_graph::IDENTITY;
+        let mirrored = !identity && DMat3::from_mat4(transform.as_dmat4()).determinant() < 0.;
+        let position = |i: usize| {
+            let p = mesh.positions[i];
+            if identity { p } else { transform.transform_point3(Vec3::from_array(p)).to_array() }
+        };
         let vcount = mesh.positions.len();
         // Split vertices across UV / color seams so per-corner attributes are preserved.
         let mut dedup: std::collections::HashMap<(u32, [u32; 2], [u8; 4]), u32> =
@@ -141,8 +152,11 @@ pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
             if face.len() < 3 {
                 continue;
             }
-            let mut ring = Vec::with_capacity(face.len());
+            let start = corners.len();
+            let first = face.start;
+            let end = face.end;
             for c_idx in face {
+                let c_idx = if mirrored && c_idx != first { end - (c_idx - first) } else { c_idx };
                 let v = mesh.corners[c_idx];
                 let vi = v as usize;
                 if vi >= vcount {
@@ -170,7 +184,7 @@ pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
                 let key = (v, [uv[0].to_bits(), uv[1].to_bits()], col);
                 let out_idx = *dedup.entry(key).or_insert_with(|| {
                     let idx = positions.len() as u32;
-                    positions.push(mesh.positions[vi]);
+                    positions.push(position(vi));
                     if has_uvs {
                         uvs.push(uv);
                     }
@@ -179,16 +193,18 @@ pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
                     }
                     idx
                 });
-                ring.push(out_idx);
+                corners.push(out_idx);
             }
-            if ring.len() >= 3 {
-                faces.push(ring);
+            if corners.len() - start >= 3 {
+                face_offsets.push(corners.len());
+            } else {
+                corners.truncate(start);
             }
         }
         // Preserve any loose vertices not referenced by a face.
         for (vi, &used) in used_vert.iter().enumerate() {
             if !used {
-                positions.push(mesh.positions[vi]);
+                positions.push(position(vi));
                 if has_uvs {
                     uvs.push([0.0, 0.0]);
                 }
@@ -208,9 +224,6 @@ pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
     header.push_str("comment Baku PLY\n");
     let _ = writeln!(header, "element vertex {}", positions.len());
     header.push_str("property float x\nproperty float y\nproperty float z\n");
-    if has_normals {
-        header.push_str("property float nx\nproperty float ny\nproperty float nz\n");
-    }
     if has_uvs {
         header.push_str("property float s\nproperty float t\n");
     }
@@ -219,67 +232,55 @@ pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
             "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n",
         );
     }
-    let _ = writeln!(header, "element face {}", faces.len());
+    let _ = writeln!(header, "element face {}", face_offsets.len() - 1);
     header.push_str("property list uchar uint vertex_indices\n");
     header.push_str("end_header\n");
 
-    let mut out = header.into_bytes();
+    out.write_all(header.as_bytes())?;
+    let faces = face_offsets.windows(2).map(|range| &corners[range[0]..range[1]]);
     if ascii {
-        let mut body = String::new();
-        for i in 0..positions.len() {
-            let p = positions[i];
-            let _ = write!(body, "{} {} {}", p[0], p[1], p[2]);
-            if has_normals {
-                let n = normals[i];
-                let _ = write!(body, " {} {} {}", n[0], n[1], n[2]);
+        for (i, [x, y, z]) in positions.into_iter().enumerate() {
+            write!(out, "{x} {y} {z}")?;
+            if let Some(&[u, v]) = uvs.get(i) {
+                write!(out, " {u} {v}")?;
             }
-            if has_uvs {
-                let uv = uvs[i];
-                let _ = write!(body, " {} {}", uv[0], uv[1]);
+            if let Some(&[r, g, b, a]) = colors.get(i) {
+                write!(out, " {r} {g} {b} {a}")?;
             }
-            if has_colors {
-                let c = colors[i];
-                let _ = write!(body, " {} {} {} {}", c[0], c[1], c[2], c[3]);
-            }
-            body.push('\n');
+            out.write_all(b"\n")?;
         }
-        for ring in &faces {
-            let _ = write!(body, "{}", ring.len());
+        for ring in faces {
+            write!(out, "{}", ring.len())?;
             for &v in ring {
-                let _ = write!(body, " {v}");
+                write!(out, " {v}")?;
             }
-            body.push('\n');
+            out.write_all(b"\n")?;
         }
-        out.extend_from_slice(body.as_bytes());
     } else {
-        for i in 0..positions.len() {
-            for v in positions[i] {
-                out.extend_from_slice(&v.to_le_bytes());
+        for (i, position) in positions.into_iter().enumerate() {
+            for v in position {
+                out.write_all(&v.to_le_bytes())?;
             }
-            if has_normals {
-                for v in normals[i] {
-                    out.extend_from_slice(&v.to_le_bytes());
+            if let Some(uv) = uvs.get(i) {
+                for v in uv {
+                    out.write_all(&v.to_le_bytes())?;
                 }
             }
-            if has_uvs {
-                for v in uvs[i] {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            if has_colors {
-                out.extend_from_slice(&colors[i]);
+            if let Some(color) = colors.get(i) {
+                out.write_all(color)?;
             }
         }
-        for ring in &faces {
-            let n = u8::try_from(ring.len())
-                .map_err(|_| "PLY binary face has more than 255 vertices".to_string())?;
-            out.push(n);
+        for ring in faces {
+            let n = u8::try_from(ring.len()).map_err(|_| io::Error::new(
+                io::ErrorKind::InvalidInput, "PLY binary face has more than 255 vertices",
+            ))?;
+            out.write_all(&[n])?;
             for &v in ring {
-                out.extend_from_slice(&v.to_le_bytes());
+                out.write_all(&v.to_le_bytes())?;
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Read an ASCII or Binary (LE/BE) PLY file into a [`Model`].
