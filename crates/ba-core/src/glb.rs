@@ -214,17 +214,12 @@ fn compute_tangents(
     uvs: &[[f32; 2]],
     indices: &[u32],
 ) -> Vec<[f32; 4]> {
-    #[derive(Clone, Copy, Default)]
-    struct Frame {
-        tangent: DVec3,
-        bitangent: DVec3,
-        positive: f64,
-        negative: f64,
-    }
     fn point(p: [f32; 3]) -> DVec3 {
         DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
     }
-    let mut frames = vec![Frame::default(); positions.len()];
+    // Tangent, bitangent and the two handedness weights share one dense
+    // zero-initialized allocation.
+    let mut frames = vec![[0.0_f64; 8]; positions.len()];
     let unit_normals: Vec<_> = normals.iter().map(|&n| point(n).normalize_or_zero()).collect();
 
     for &[a, b, c] in indices.as_chunks::<3>().0 {
@@ -287,17 +282,21 @@ fn compute_tangents(
             } else {
                 project(n)
             };
-            let frame = &mut frames[vertex];
+            let [tx, ty, tz, bx, by, bz, positive, negative_weight] = &mut frames[vertex];
             if tangent {
-                frame.tangent += t * weight;
+                *tx += t.x * weight;
+                *ty += t.y * weight;
+                *tz += t.z * weight;
             }
             if bitangent {
-                frame.bitangent += b * weight;
+                *bx += b.x * weight;
+                *by += b.y * weight;
+                *bz += b.z * weight;
             }
             if negative {
-                frame.negative += weight;
+                *negative_weight += weight;
             } else {
-                frame.positive += weight;
+                *positive += weight;
             }
         }
     }
@@ -306,14 +305,14 @@ fn compute_tangents(
         let axis = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
         n.cross(axis).normalize_or_zero()
     };
-    frames.into_iter().zip(normals).map(|(frame, &normal)| {
+    frames.into_iter().zip(normals).map(|([tx, ty, tz, bx, by, bz, positive, negative], &normal)| {
             let raw_n = point(normal);
             let n = if raw_n.is_finite() && raw_n.length_squared() > 1e-18 {
                 raw_n.normalize()
             } else {
                 DVec3::Y
             };
-            let mut t = frame.tangent;
+            let mut t = DVec3::new(tx, ty, tz);
             if t.is_finite() && t.length_squared() > 1e-18 {
                 t -= n * n.dot(t);
             }
@@ -323,12 +322,12 @@ fn compute_tangents(
                 let f = fallback(n);
                 if f.length_squared() > 1e-18 { f } else { DVec3::X }
             };
-            let sign = if frame.negative > frame.positive {
+            let sign = if negative > positive {
                 -1.0_f32
-            } else if frame.positive > frame.negative {
+            } else if positive > negative {
                 1.0_f32
             } else {
-                let bt = frame.bitangent;
+                let bt = DVec3::new(bx, by, bz);
                 if bt.is_finite() && bt.length_squared() > 1e-18 && n.cross(t).dot(bt) < 0.0 {
                     -1.0_f32
                 } else {
@@ -571,7 +570,8 @@ impl<'a> ExportCache<'a> {
 
     fn insert(&mut self, key: geometry::Reusable<'a>, geometry: &Arc<geometry::Prepared>) {
         const MAX_BYTES: usize = 16 << 20;
-        const MAX_ENTRIES: usize = 16;
+        // Keep more small meshes without raising the retained-byte budget.
+        const MAX_ENTRIES: usize = 128;
         let size = geometry.retained_bytes();
         if size > MAX_BYTES {
             return;
@@ -685,7 +685,19 @@ pub struct FileDraft {
     pub text: Vec<u8>,
     pub bin: File,
     pub bin_len: usize,
-    pub report: Value,
+    pub stats: Option<GeometryStats>,
+}
+
+pub struct GeometryStats(stats::Stats);
+
+impl GeometryStats {
+    pub fn has_triangles(&self) -> bool {
+        self.0.has_triangles()
+    }
+
+    pub fn report(self, path: &Path, bytes: u64) -> Value {
+        self.0.report(path, bytes)
+    }
 }
 
 /// Assemble geometry without writing a container that the caller would have
@@ -704,8 +716,9 @@ pub fn file_draft(
     )?;
     let text = doc.json_text(root)?;
     let Binary::Disk(bin) = doc.bin else { unreachable!() };
-    let report = doc.stats.map_or(Value::Null, |stats| stats.report(path, 0));
-    Ok(FileDraft { text, bin: bin.into_inner()?, bin_len: doc.size as usize, report })
+    Ok(FileDraft {
+        text, bin: bin.into_inner()?, bin_len: doc.size as usize, stats: doc.stats.map(GeometryStats),
+    })
 }
 
 fn disk_binary(path: &Path) -> Result<Binary> {
@@ -873,7 +886,9 @@ fn assemble(
             large |= raw.map(Arc::as_ref).or(record).is_some_and(|m| m.indices.len() >= 1024);
         }
         let mut prepared = (parallel && large && work_count > 1).then(|| {
-            batch.par_iter().enumerate()
+            // These are short per-mesh jobs. Coarse splits avoid waking one
+            // Rayon worker per mesh while retaining overlapping preparation.
+            batch.par_iter().with_min_len(batch.len().div_ceil(3)).enumerate()
                 .map(|(i, job)| (plan[i].2 && from_batch[i].is_none() && ready[i].is_none())
                     .then(|| build_job(scene, &doc, &entities, job)))
                 .collect::<Vec<_>>().into_iter().flatten()

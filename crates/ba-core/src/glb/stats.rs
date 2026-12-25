@@ -127,6 +127,10 @@ impl Stats {
         self.degenerate += mesh.degenerate;
         self.non_manifold += mesh.non_manifold;
     }
+    pub fn has_triangles(&self) -> bool {
+        self.triangles != 0
+    }
+
     pub fn report(&self, path: &Path, bytes: u64) -> Value {
         json!({"path":path,"bytes":bytes,"objects":self.objects,"vertices":self.vertices,
             "triangles":self.triangles,"degenerate_tris":self.degenerate,"non_manifold_edges":self.non_manifold,

@@ -4453,7 +4453,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             ctx.engine.restore(&checkpoint)?;
         }
         let StagedGlb { file: staged, draft, written, mesh_nodes, node_ids, variants } = staged_result?;
-        let ba_core::glb::FileDraft { text, bin: base, bin_len: mut base_len, mut report } = draft;
+        let ba_core::glb::FileDraft { text, bin: base, bin_len: mut base_len, stats } = draft;
         let stage = |text, base_len, bin: &[u8]| {
             let len = gltf::write_staged_glb(&staged, text, &base, base_len, bin)
                 .map_err(|e| failed(format!("Could not write the exported glTF: {e}")))?;
@@ -4467,13 +4467,12 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         }) {
             warnings.push(ba_core::blend_bridge::STATIC_GLB_ANIMATION_WARNING.into());
         }
-        if qa && mesh_nodes.is_empty() && variants.is_empty() {
-            if report["triangles"].as_u64() == Some(0) {
+        if mesh_nodes.is_empty() && variants.is_empty() && let Some(stats) = stats {
+            if !stats.has_triangles() {
                 return Err(failed("GLB export: no triangles in exported scene"));
             }
             let (staged, len) = stage(text, base_len, &[])?;
-            report["path"] = json!(path);
-            report["bytes"] = json!(len);
+            let mut report = stats.report(&path, len);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
             }
@@ -4518,10 +4517,9 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             }
         }
         rewritten |= attach_variants(&mut json, variants);
-        if qa {
+        if let Some(stats) = stats {
             let (staged, len) = stage(edited_text(&json)?, base_len, &bin)?;
-            report["bytes"] = json!(len);
-            report["path"] = json!(path);
+            let mut report = stats.report(&path, len);
             if !warnings.is_empty() {
                 report["warnings"] = json!(warnings);
             }
