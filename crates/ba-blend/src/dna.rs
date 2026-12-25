@@ -9,7 +9,9 @@
 
 use crate::{Endian, Error, Header, Result};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// SDNA table indices are signed shorts in Blender.
 const MAX_IDS: usize = i16::MAX as usize;
@@ -23,7 +25,8 @@ pub struct Dna {
     type_sizes: Vec<usize>,
     structures: Vec<Structure>,
     by_name: HashMap<String, usize>,
-    fields_by_name: Vec<HashMap<String, usize>>,
+    by_type: Box<[Option<NonZeroU16>]>,
+    fields_by_name: Vec<HashMap<Arc<str>, usize>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,15 +104,15 @@ impl Dna {
         }
 
         let mut structures = Vec::with_capacity(struct_count);
-        let mut seen_types = HashSet::with_capacity(struct_count);
+        let mut by_type = vec![None; types.len()].into_boxed_slice();
 
-        for _ in 0..struct_count {
+        for index in 0..struct_count {
             let type_idx = reader.u16()? as usize;
             let field_count = reader.u16()? as usize;
             if type_idx >= types.len() {
                 return Err(Error::Invalid("invalid SDNA struct type index"));
             }
-            if !seen_types.insert(type_idx) {
+            if by_type[type_idx].replace(NonZeroU16::new((index + 1) as u16).unwrap()).is_some() {
                 return Err(Error::Invalid("duplicate SDNA struct type index"));
             }
 
@@ -177,16 +180,21 @@ impl Dna {
             by_name.entry(structure.name.clone()).or_insert(index);
         }
 
-        let bare_names: Vec<_> = names.iter().map(|name| bare_name_range(name)).collect();
+        fn intern<'a>(table: &mut HashMap<&'a str, Arc<str>>, name: &'a str) -> Arc<str> {
+            Arc::clone(table.entry(name).or_insert_with(|| Arc::from(name)))
+        }
+        let mut spellings = HashMap::with_capacity(names.len());
+        let spellings_by_member: Vec<_> = names.iter().map(|full| {
+            let bare = &full[bare_name_range(full)];
+            (intern(&mut spellings, full), (bare != full).then(|| intern(&mut spellings, bare)))
+        }).collect();
+        drop(spellings);
         let fields_by_name = structures.iter().map(|structure| {
             let mut index = HashMap::with_capacity(structure.fields.len());
             for (i, member) in structure.fields.iter().enumerate() {
-                let full = &names[member.name];
-                let bare = &full[bare_names[member.name].clone()];
-                for name in [full.as_str(), bare] {
-                    if !index.contains_key(name) {
-                        index.insert(name.to_owned(), i);
-                    }
+                let (full, bare) = &spellings_by_member[member.name];
+                for name in std::iter::once(full).chain(bare) {
+                    index.entry(Arc::clone(name)).or_insert(i);
                 }
             }
             index
@@ -197,6 +205,7 @@ impl Dna {
             type_sizes,
             structures,
             by_name,
+            by_type,
             fields_by_name,
         })
     }
@@ -269,6 +278,11 @@ impl Dna {
     /// SDNA index of the structure with the exact type name `name`.
     pub fn find(&self, name: &str) -> Option<usize> {
         self.by_name.get(name).copied()
+    }
+
+    /// SDNA structure index of the exact type-table entry, if it is a structure.
+    pub fn structure_index_for_type(&self, ty: usize) -> Option<usize> {
+        Some(usize::from(self.by_type.get(ty).copied().flatten()?.get()) - 1)
     }
 
     /// Field of structure `sdna` named `name`.
@@ -533,6 +547,9 @@ mod tests {
         assert_eq!(dna.endian(), Endian::Little);
 
         let sdna = dna.find("Thing").expect("Thing");
+        assert_eq!(dna.structure_index_for_type(3), Some(sdna));
+        assert_eq!(dna.structure_index_for_type(0), None);
+        assert_eq!(dna.structure_index_for_type(4), None);
         let structure = dna.structure(sdna).expect("structure");
         assert_eq!(structure.size, 29 + 32);
         assert_eq!(structure.name, "Thing");
