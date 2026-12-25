@@ -156,12 +156,18 @@ fn bezier_spline(spline: geometry::Spline, xform: DMat3) -> ExtractedSpline {
         let v = xform * glam::DVec3::new(pt.0, pt.1, 1.);
         [v.x as f32, v.y as f32, 0.]
     };
+    let singleton = spline.points.len() == 1;
     ExtractedSpline {
         cyclic: spline.closed,
         points: spline.points.into_iter().map(|p| {
             let co = (p.x, p.y);
+            let handle = |value: Option<_>| match value {
+                Some(value) => to_bl(value),
+                None if singleton => [0.; 3],
+                None => to_bl(co),
+            };
             LegacyBezierPoint {
-                coordinates: [p.handle_left.unwrap_or(co), co, p.handle_right.unwrap_or(co)].map(to_bl),
+                coordinates: [handle(p.handle_left), to_bl(co), handle(p.handle_right)],
                 handle_types: [p.handle_left_type, p.handle_right_type].map(|kind| {
                     if kind == "VECTOR" { 2 } else { 0 }
                 }),
@@ -186,6 +192,7 @@ fn vector_point(x: f64, y: f64) -> geometry::SvgPoint {
 struct ExtractedCurve<'a> {
     name: &'a str,
     fill: Fill,
+    is_line: bool,
     splines: Vec<ExtractedSpline>,
 }
 
@@ -252,10 +259,10 @@ fn walk_dom<'a>(
                 next_ctx.height = h;
                 if let Some(vb) = node.attr("viewBox") {
                     let nums = util::parse_array_of_floats(vb);
-                    if let &[vx, vy, vw, vh] = nums.as_slice() && vw != 0. && vh != 0. {
+                    if let &[vx, vy, vw, vh] = nums.as_slice() {
                         next_ctx.width = vw;
                         next_ctx.height = vh;
-                        let (fit, tx, ty) = if w != 0. && h != 0. {
+                        let (fit, tx, ty) = if vw != 0. && vh != 0. && w != 0. && h != 0. {
                             let fit = (w / vw).min(h / vh);
                             (fit, (w - vw * fit) / 2., (h - vh * fit) / 2.)
                         } else {
@@ -270,8 +277,10 @@ fn walk_dom<'a>(
                             }
                             _ => 1.,
                         };
-                        x += sx * (tx - vx);
-                        y += sy * (ty - vy);
+                        if vw != 0. && vh != 0. {
+                            x += sx * (tx - vx);
+                            y += sy * (ty - vy);
+                        }
                         sx *= axis_scale(fit) * axis_scale(physical);
                         sy *= axis_scale(fit) * axis_scale(physical);
                         if tag == "svg" {
@@ -315,6 +324,7 @@ fn walk_dom<'a>(
             walk.curves.push(ExtractedCurve {
                 name: base_name,
                 fill,
+                is_line: false,
                 splines: splines
                     .into_iter()
                     .filter(|sp| !sp.points.is_empty())
@@ -366,6 +376,7 @@ fn walk_dom<'a>(
                 walk.curves.push(ExtractedCurve {
                     name: base_name,
                     fill,
+                    is_line: false,
                     splines: vec![bezier_spline(spline, next_ctx.transform)],
                 });
             }
@@ -414,6 +425,7 @@ fn walk_dom<'a>(
                 walk.curves.push(ExtractedCurve {
                     name: base_name,
                     fill,
+                    is_line: false,
                     splines: vec![bezier_spline(sp, next_ctx.transform)],
                 });
             }
@@ -439,6 +451,7 @@ fn walk_dom<'a>(
             walk.curves.push(ExtractedCurve {
                 name: base_name,
                 fill: Fill::default(),
+                is_line: true,
                 splines: vec![bezier_spline(spline, next_ctx.transform)],
             });
         }
@@ -454,6 +467,7 @@ fn walk_dom<'a>(
             walk.curves.push(ExtractedCurve {
                 name: base_name,
                 fill: if closed { fill } else { Fill::default() },
+                is_line: false,
                 splines,
             });
         }
@@ -544,9 +558,9 @@ fn import_document(
             let mut created = Vec::with_capacity(walk.curves.len());
             for item in walk.curves {
                 let cv = engine.legacy_curve_new(item.name, "CURVE")?;
-                if item.fill.enabled {
+                if item.fill.enabled || item.is_line {
                     engine.set_json(cv, "dimensions", json!("2D"))?;
-                    engine.set_json(cv, "fill_mode", json!("BOTH"))?;
+                    engine.set_json(cv, "fill_mode", json!(if item.is_line { "NONE" } else { "BOTH" }))?;
                 } else {
                     engine.set_json(cv, "dimensions", json!("3D"))?;
                 }
@@ -557,6 +571,8 @@ fn import_document(
                 }
                 if let Some(index) = item.fill.material {
                     engine.append_material(cv, materials[index])?;
+                } else if item.fill.enabled {
+                    engine.append_empty_material_slot(cv)?;
                 }
                 let obj = engine.create_unlinked_object(item.name, Some(cv))?;
                 engine.link_object(svg_col, obj)?;

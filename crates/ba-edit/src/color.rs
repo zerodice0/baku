@@ -43,8 +43,25 @@ pub fn to_yuv(image: &image::RgbImage, hdr: bool) -> Result<[Vec<u8>; 3]> {
     Ok(if hdr {
         encode_pq(w, h, rgb)
     } else {
-        encode_sdr(w, h, rgb)
+        encode_sdr(w, h, rgb, &LUTS.get_or_init(Luts::new).oetf_709)
     })
+}
+
+/// Blender's default video role tags sRGB display values as BT.709. Apply the
+/// limited-range BT.709 matrix without changing the display transfer function.
+pub(crate) fn render_to_yuv(image: &RgbImage) -> Result<[Vec<u8>; 3]> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    check_size(w, h)?;
+    const CODE: [f32; 256] = {
+        let mut table = [0.; 256];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = i as f32 / 255.;
+            i += 1;
+        }
+        table
+    };
+    Ok(encode_sdr(w, h, image.as_raw(), &CODE))
 }
 
 /// Encode a display-referred sRGB plate to 10-bit BT.709 limited-range planar 4:2:2
@@ -121,8 +138,7 @@ fn check_size(w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
-fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
-    let l = LUTS.get_or_init(Luts::new);
+fn encode_sdr(w: usize, h: usize, rgb: &[u8], table: &[f32; 256]) -> [Vec<u8>; 3] {
     let (cw, ch) = (w / 2, h / 2);
     let (mut y, mut cb, mut cr) = (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
     // Four 2x2 cells at a time. Keep both the BT.709 rounding and
@@ -137,7 +153,6 @@ fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
         };
     }
     let quantize = |v: V| (v + v!(0.5)).fast_trunc_int().to_array().map(|i| i as u8);
-    let table = &l.oetf_709;
     for by in 0..ch {
         let row = by * 2 * w;
         let (top, bottom) = y[row..row + 2 * w].split_at_mut(w);
@@ -172,9 +187,9 @@ fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
             for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                 let (row, col) = (by * 2 + dy, bx * 2 + dx);
                 let p = (row * w + col) * 3;
-                let r = l.oetf_709[rgb[p] as usize];
-                let g = l.oetf_709[rgb[p + 1] as usize];
-                let b = l.oetf_709[rgb[p + 2] as usize];
+                let r = table[rgb[p] as usize];
+                let g = table[rgb[p + 1] as usize];
+                let b = table[rgb[p + 2] as usize];
                 let yy = KR_709 * r + KG_709 * g + KB_709 * b;
                 y[row * w + col] = q8(16.0 + 219.0 * yy, 16.0, 235.0);
                 sb += b - yy;

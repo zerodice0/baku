@@ -425,8 +425,23 @@ Like asset.export this may be submitted as a background job: background: true re
                     },
                     "add_leaf_bones": {
                         "type": "boolean",
-                        "default": true,
+                        "default": false,
                         "description": "FBX only: append terminal bones to preserve the lengths of chain-end bones."
+                    },
+                    "bake_anim_use_all_actions": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "FBX only: write a take for each action compatible with an animated object."
+                    },
+                    "bake_anim_use_nla_strips": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "FBX only: write a separate take for each unmuted NLA strip."
+                    },
+                    "bake_anim_force_startend_keying": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "FBX only: preserve endpoint keys at the start and end of each take."
                     },
                     "export_animation_mode": {
                         "type": "string",
