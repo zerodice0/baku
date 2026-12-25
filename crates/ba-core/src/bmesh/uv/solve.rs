@@ -442,20 +442,23 @@ impl ConformalTriangle {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn multiply_free(&self, x: &[[f64; 2]], q: &mut [[f64; 2]]) {
-        let [i, j, k] = self.points.map(|i| i as usize);
+        let [i, j, k] = self.points;
+        let (i, j, k) = (i as usize, j as usize, k as usize);
         let [ga, gb, gc] = self.gradients;
         let row = |[u, v]: [f64; 2], g: DVec2| {
             let a = f64x2::from_array(g.to_array());
             let b = f64x2::from_array([-g.y, g.x]);
-            (a * f64x2::splat(u), b * f64x2::splat(v))
+            (a * f64x2::from_array([u, u]), b * f64x2::from_array([v, v]))
         };
         let (a0, b0) = row(x[i], ga);
         let (a1, b1) = row(x[j], gb);
         let (a2, b2) = row(x[k], gc);
-        let d = (((((f64x2::splat(-0.0) + a0) + b0) + a1) + b1) + a2) + b2;
-        let [dx, dy] = d.to_array().map(f64x2::splat);
+        let d = (((((f64x2::from_array([-0.0; 2]) + a0) + b0) + a1) + b1) + a2) + b2;
+        let [dx, dy] = d.to_array();
+        let dx = f64x2::from_array([dx, dx]);
+        let dy = f64x2::from_array([dy, dy]);
         let accumulate = |dst: &mut [f64; 2], g: DVec2| {
             let gx = f64x2::from_array([g.x, -g.y]);
             let gy = f64x2::from_array([g.y, g.x]);
