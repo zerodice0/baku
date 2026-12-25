@@ -294,6 +294,42 @@ fn checked_grid_len(dims: [usize; 3], budget: &mut usize) -> Result<usize> {
     Ok(total)
 }
 
+// Grid filters and surface queries do much more work per voxel than a
+// value/active update. Keep smaller loops off the shared pool.
+const PARALLEL_GRID_WORK: usize = 16_384;
+
+fn for_grid_pair(
+    values: &mut [f32], active: &mut [bool], slice_len: usize, work: usize,
+    f: impl Fn((usize, (&mut [f32], &mut [bool]))) + Sync + Send,
+) {
+    if values.len() > slice_len && work >= PARALLEL_GRID_WORK {
+        values.par_chunks_mut(slice_len).zip(active.par_chunks_mut(slice_len))
+            .enumerate().for_each(f);
+    } else {
+        values.chunks_mut(slice_len).zip(active.chunks_mut(slice_len))
+            .enumerate().for_each(f);
+    }
+}
+
+fn for_grid_slice(
+    values: &mut [f32], slice_len: usize, taps: usize,
+    f: impl Fn((usize, &mut [f32])) + Sync + Send,
+) {
+    if values.len() > slice_len && values.len().saturating_mul(taps) >= PARALLEL_GRID_WORK {
+        values.par_chunks_mut(slice_len).enumerate().for_each(f);
+    } else {
+        values.chunks_mut(slice_len).enumerate().for_each(f);
+    }
+}
+
+fn for_voxel(values: &mut [f32], active: &mut [bool], f: impl Fn((&mut f32, &mut bool)) + Sync + Send) {
+    if values.len() >= PARALLEL_GRID_WORK {
+        values.par_iter_mut().zip(active.par_iter_mut()).for_each(f);
+    } else {
+        values.iter_mut().zip(active).for_each(f);
+    }
+}
+
 fn build_surface_tree(geo: &Rc<Geo>, budget: &mut usize) -> Result<Option<SurfaceTree>> {
     if geo.positions.is_empty() || geo.face_count() == 0 {
         return Ok(None);
@@ -400,11 +436,7 @@ pub(in crate::blend_bridge::eval) fn mesh_to_sdf_grid(
     let mut active = vec![false; total];
     let [nx, ny, _] = dims;
 
-    values
-        .par_chunks_mut(slice_len)
-        .zip(active.par_chunks_mut(slice_len))
-        .enumerate()
-        .for_each(|(z, (v_slice, a_slice))| {
+    for_grid_pair(&mut values, &mut active, slice_len, total.saturating_mul(8), |(z, (v_slice, a_slice))| {
             let wz = (oz + z as i32) as f32 * voxel_size;
             for y in 0..ny {
                 let wy = (oy + y as i32) as f32 * voxel_size;
@@ -448,10 +480,7 @@ pub(in crate::blend_bridge::eval) fn mesh_to_density_grid(
     let band_vox = ((gw / voxel_size).ceil() as i32).max(2);
     let mut sdf = mesh_to_sdf_grid(geo, voxel_size, band_vox, budget)?;
     let inv_gw = 1.0 / gw.max(1e-6);
-    sdf.values
-        .par_iter_mut()
-        .zip(sdf.active.par_iter_mut())
-        .for_each(|(v, a)| {
+    for_voxel(&mut sdf.values, &mut sdf.active, |(v, a)| {
             if *v < 0.0 {
                 let t = ((-*v) * inv_gw).clamp(0.0, 1.0);
                 *v = t * density;
@@ -614,10 +643,7 @@ pub(in crate::blend_bridge::eval) fn points_to_volume(
         return Ok(VolumeGeo::default());
     }
     let mut sdf = points_to_sdf_grid(positions, radii, vs, budget)?;
-    sdf.values
-        .par_iter_mut()
-        .zip(sdf.active.par_iter_mut())
-        .for_each(|(v, a)| {
+    for_voxel(&mut sdf.values, &mut sdf.active, |(v, a)| {
             if *v < 0.0 {
                 *v = (-*v).min(1.0) * density;
                 *a = *v > 0.0;
@@ -682,7 +708,7 @@ pub(in crate::blend_bridge::eval) fn set_grid_background(
 pub(in crate::blend_bridge::eval) fn sdf_grid_offset(grid: &FloatGrid, distance: f32) -> FloatGrid {
     let mut out = grid.clone();
     let band = out.background.abs();
-    out.values.par_iter_mut().zip(out.active.par_iter_mut()).for_each(|(v,active)| {
+    for_voxel(&mut out.values, &mut out.active, |(v, active)| {
         if *active {
             *v = (*v - distance).clamp(-band,band);
             *active = v.abs() < band;
@@ -732,11 +758,8 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_boolean(
     let mut values = vec![bg; total];
     let mut active = vec![false; total];
 
-    values
-        .par_chunks_mut(slice_len)
-        .zip(active.par_chunks_mut(slice_len))
-        .enumerate()
-        .for_each(|(z, (v_slice, a_slice))| {
+    let work = total.saturating_mul(8).saturating_mul(grids.len());
+    for_grid_pair(&mut values, &mut active, slice_len, work, |(z, (v_slice, a_slice))| {
             let wz = (oz + z as i32) as f32 * vs;
             for y in 0..ny {
                 let wy = (oy + y as i32) as f32 * vs;
@@ -782,11 +805,10 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_mean(grid: &FloatGrid, width: i32,
     let slice_len = nx * ny;
     let side = (2 * r + 1) as f32;
     let inv = 1.0 / (side * side * side);
+    let taps = (side as usize).saturating_pow(3);
     for _ in 0..iterations {
         let mut next = cur.values.clone();
-        next.par_chunks_mut(slice_len)
-            .enumerate()
-            .for_each(|(z, slice)| {
+        for_grid_slice(&mut next, slice_len, taps, |(z, slice)| {
                 let iz = oz + z as i32;
                 for y in 0..ny {
                     let iy = oy + y as i32;
@@ -823,9 +845,7 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_median(grid: &FloatGrid, width: i3
     let cap = ((2 * r + 1) * (2 * r + 1) * (2 * r + 1)) as usize;
     for _ in 0..iterations {
         let mut next = cur.values.clone();
-        next.par_chunks_mut(slice_len)
-            .enumerate()
-            .for_each(|(z, slice)| {
+        for_grid_slice(&mut next, slice_len, cap, |(z, slice)| {
                 let mut buf = Vec::with_capacity(cap);
                 let iz = oz + z as i32;
                 for y in 0..ny {
@@ -864,9 +884,7 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_smooth(grid: &FloatGrid, iteration
     let slice_len = nx * ny;
     for _ in 0..iterations {
         let mut next = cur.values.clone();
-        next.par_chunks_mut(slice_len)
-            .enumerate()
-            .for_each(|(z, slice)| {
+        for_grid_slice(&mut next, slice_len, 7, |(z, slice)| {
                 let iz = oz + z as i32;
                 for y in 0..ny {
                     let iy = oy + y as i32;
@@ -904,11 +922,7 @@ fn resample_grid(grid: &FloatGrid, scale: f32, budget: &mut usize) -> Result<Flo
     let slice_len = nx * ny;
     let mut values = vec![grid.background; total];
     let mut active = vec![false; total];
-    values
-        .par_chunks_mut(slice_len)
-        .zip(active.par_chunks_mut(slice_len))
-        .enumerate()
-        .for_each(|(z, (vs_out, as_out))| {
+    for_grid_pair(&mut values, &mut active, slice_len, total.saturating_mul(8), |(z, (vs_out, as_out))| {
             let iz = (oz + z as i32) as f32 * scale;
             for y in 0..ny {
                 let iy = (oy + y as i32) as f32 * scale;
@@ -996,10 +1010,8 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         }
     };
 
-    // Pass 1 (parallel per Z slice): find active cells and their dual vertices.
-    let slice_verts: Vec<Vec<(usize, [f32; 3])>> = (0..cz_n)
-        .into_par_iter()
-        .map(|cz| {
+    // Pass 1: find active cells and their dual vertices.
+    let slice_verts = |cz: usize| -> Vec<(usize, [f32; 3])> {
             let gz = cz as i32 - 1;
             let mut local = Vec::new();
             for cy in 0..cy_n {
@@ -1056,8 +1068,13 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
                 }
             }
             local
-        })
-        .collect();
+    };
+    let work = cx_n.saturating_mul(cy_n).saturating_mul(cz_n).saturating_mul(8);
+    let slice_verts: Vec<_> = if cz_n > 1 && work >= PARALLEL_GRID_WORK {
+        (0..cz_n).into_par_iter().map(slice_verts).collect()
+    } else {
+        (0..cz_n).map(slice_verts).collect()
+    };
 
     let total_verts: usize = slice_verts.iter().map(Vec::len).sum();
     if total_verts == 0 {

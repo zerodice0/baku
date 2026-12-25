@@ -2864,7 +2864,6 @@ fn lower_impl(
     let batch_size = workers.map_or(1, |pool| 2 * pool.current_num_threads());
     let mut batch = Vec::new().into_iter();
     let sources = std::iter::from_fn(|| {
-        use rayon::prelude::*;
         let mut next = || mesh_sources.next().map(|(old, mesh)| (old, mesh, bindings.remove(&old), None));
         let Some(workers) = workers else {
             return next();
@@ -2873,22 +2872,22 @@ fn lower_impl(
             return Some(item);
         }
         let mut window: Vec<_> = std::iter::from_fn(next).take(batch_size).collect();
-        // Most source records need only a few lookups. Split larger batches
-        // rather than waking a worker for each candidate, especially when
-        // equal cages converge on one evaluation flight.
-        workers.install(|| window.par_iter_mut().with_min_len(4).for_each(|(old, linked, users, prepared)| {
-            let Some(users) = users.as_ref().filter(|users| users.len() == 1) else { return };
-            let Some((id, slots)) = users.first_key_value() else { return };
-            let Some(&owner) = evaluated.get(id) else { return };
+        let mut subdivide = window.iter_mut().filter_map(|(old, linked, users, prepared)| {
+            let (id, slots) = users.as_ref().filter(|users| users.len() == 1)?.first_key_value()?;
+            let &owner = evaluated.get(id)?;
             if linked.is_some() || skins.contains_key(&owner.old)
                 || !is_local_subdivision(owner)
                 || !blend.get(*old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
             {
-                return;
+                return None;
             }
             let stamp = input(*old, *id, slots, Some(owner));
-            let work = unchanged(id, stamp.0, stamp.1).is_none().then(|| {
-                let mut mesh = blend.mesh(*old).with_context(|| format!("mesh {old}"))?;
+            let (_, result) = prepared.insert((stamp, None));
+            unchanged(id, stamp.0, stamp.1).is_none().then_some((*old, owner, slots, result))
+        });
+        let prepare = |(old, owner, slots, result): (u64, &Object, &Vec<Id>, &mut Option<_>)| {
+            let work = (|| {
+                let mut mesh = blend.mesh(old).with_context(|| format!("mesh {old}"))?;
                 let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
                     .with_simzone_dir(dir)
                     .with_cache_meshes(&cache_meshes)
@@ -2901,9 +2900,22 @@ fn lower_impl(
                     &nodes, Some(&mut cage), &mut warnings,
                 );
                 Ok::<_, anyhow::Error>((mesh, result, cage, warnings, usize::MAX - budget))
-            });
-            *prepared = Some((stamp, work));
-        }));
+            })();
+            *result = Some(work);
+        };
+        if let Some(first) = subdivide.next() {
+            if let Some(second) = subdivide.next() {
+                let prepare = &prepare;
+                workers.in_place_scope(|scope| {
+                    for job in std::iter::once(second).chain(subdivide) {
+                        scope.spawn(move |_| prepare(job));
+                    }
+                    prepare(first);
+                });
+            } else {
+                prepare(first);
+            }
+        }
         batch = window.into_iter();
         batch.next()
     });
@@ -4417,18 +4429,29 @@ impl PolygonFrame {
                 } else {
                     &objects[index.saturating_sub(steps)..index]
                 };
-                use rayon::prelude::*;
-                workers.install(|| window.par_iter().filter(|other| {
+                let mut candidates = window.iter().filter(|other| {
                     is_local_subdivision(other)
                         && !self.inputs.rigs.skins.contains_key(&other.old)
                         && self.file.get(other.data).is_some_and(|raw| {
                             raw.ptr("key") == 0 && raw.ptr("id.lib") == 0
                         })
-                }).for_each(|other| {
+                });
+                let prepare = |other: &Object| {
                     let _ = self.inputs.mesh(
                         &self.file, &self.directory, other, &mut Vec::new(), true, None, cache, || {},
                     );
-                }));
+                };
+                if let Some(first) = candidates.next() {
+                    if let Some(second) = candidates.next() {
+                        let prepare = &prepare;
+                        workers.in_place_scope(|scope| {
+                            for job in std::iter::once(second).chain(candidates) {
+                                scope.spawn(move |_| prepare(job));
+                            }
+                            prepare(first);
+                        });
+                    }
+                }
             }
         })
     }
