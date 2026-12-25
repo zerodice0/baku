@@ -41,7 +41,6 @@ fn material_name(name: &str) -> String {
     }
 }
 
-#[cfg(test)]
 pub struct Written {
     pub obj: Vec<u8>,
     pub mtl: Vec<u8>,
@@ -55,7 +54,6 @@ pub struct Sidecars {
     pub textures: Vec<(String, Vec<u8>)>,
 }
 
-#[cfg(test)]
 pub fn write(model: &Model, mtl_name: &str) -> Written {
     let mut obj = Vec::new();
     let Sidecars { mtl, textures } = write_to(model, mtl_name, &mut obj).unwrap();
