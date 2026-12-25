@@ -708,8 +708,8 @@ const JS: &str = r##"js — JavaScript scripting, native shapes & macros
   ba --daemon --session s01 script - --module_paths ./helpers
 
 Use ba.shape for native modeling or bpy (D = bpy.data, C = bpy.context) for Blender 5.3
-scene edits through the daemon. Run the same request as script.run over JSON or as
-script_run in the full MCP catalog. See ba describe script.run --full, ba guide "bpy to JS",
+scene edits through the daemon. ba script, script.run over JSON and script_run in the full
+MCP catalog take the same request. See ba describe script.run --full, ba guide "bpy to JS",
 and the JavaScript shapes section of the full ba guide.
 
   ba macro list
