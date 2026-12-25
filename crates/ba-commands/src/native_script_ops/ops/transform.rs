@@ -9,6 +9,8 @@ use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+mod edge_slide;
+mod explicit;
 mod reshape;
 use reshape::{ShapeChange, reshape};
 
@@ -105,6 +107,20 @@ pub(super) const OPS: &[Op] = &[
     ),
     weight!("vert_crease", "crease_vert", Domain::Point, "vertices"),
     transform!("rotate_normal", RotateNormal, edit_poll; "value", "orient_axis", "mirror"),
+    Op { id: "transform.vertex_random", keys: &["offset","uniform","normal","seed","wait_for_input"],
+        poll: edit_poll, run: |e,k,t,_| explicit::random(e,k,t) },
+    Op { id: "transform.shear", keys: &["angle","orient_axis","orient_axis_ortho","orient_type","orient_matrix",
+        "orient_matrix_type","mirror","use_proportional_edit","proportional_edit_falloff","proportional_size",
+        "use_proportional_connected","use_proportional_projected","snap","gpencil_strokes","release_confirm","use_accurate"],
+        poll: edit_poll, run: |e,k,t,_| explicit::shear(e,k,t) },
+    Op { id: "transform.edge_slide", keys: &["value","single_side","use_even","flipped","use_clamp","mirror",
+        "snap","snap_elements","use_snap_project","snap_target","use_snap_self","use_snap_edit","use_snap_nonedit",
+        "use_snap_selectable","snap_point","correct_uv","release_confirm","use_accurate"],
+        poll: edit_poll, run: |e,k,t,_| edge_slide::slide(e,k,t) },
+    Op { id: "transform.vert_slide", keys: &["value","use_even","flipped","use_clamp","direction","mirror",
+        "snap","snap_elements","use_snap_project","snap_target","use_snap_self","use_snap_edit","use_snap_nonedit",
+        "use_snap_selectable","snap_point","correct_uv","release_confirm","use_accurate"],
+        poll: edit_poll, run: |e,k,t,_| explicit::vert_slide(e,k,t) },
     Op {
         id: "transform.vertex_warp",
         keys: &[
