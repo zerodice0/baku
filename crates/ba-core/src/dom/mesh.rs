@@ -276,7 +276,17 @@ fn edge_key(a: i32, b: i32) -> (i32, i32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeometry<'_>> {
+#[derive(Clone, Copy)]
+enum EdgeOrder {
+    FaceLoops,
+    PyData { partition_mask: usize },
+}
+
+fn build_geometry(
+    input: &MeshGeometry,
+    material_slots: i64,
+    edge_order: EdgeOrder,
+) -> Result<BuiltGeometry<'_>> {
     let n = input.positions.len();
     if n > i32::MAX as usize
         || input.corner_verts.len() > i32::MAX as usize
@@ -296,13 +306,19 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
     }
 
     let mut edges: Cow<'_, [[i32; 2]]> = Cow::Borrowed(&input.edges);
-    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(input.edges.len(), Default::default());
+    let pydata = matches!(edge_order, EdgeOrder::PyData { .. });
+    let expected_edges = if pydata {
+        input.edges.len().max(input.corner_verts.len() / 2)
+    } else {
+        input.edges.len()
+    };
+    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(expected_edges, Default::default());
+    let packed_edge = |a: i32, b: i32| u64::from(a.min(b) as u32) << 32 | u64::from(a.max(b) as u32);
     for (index, &[a, b]) in input.edges.iter().enumerate() {
         if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
             return Err(ShimError::value("edge vertex index out of range"));
         }
-        let key = edge_key(a, b);
-        if edge_lookup.insert(key, index as i32).is_some() {
+        if edge_lookup.insert(packed_edge(a, b), index as i32).is_some() {
             return Err(ShimError::value("duplicate edge"));
         }
     }
@@ -361,27 +377,42 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
-    let mut corner_edges = Vec::with_capacity(corner_verts.len());
-    for pair in face_offsets.windows(2) {
-        let start = usize::try_from(pair[0]).unwrap();
-        let end = usize::try_from(pair[1]).unwrap();
-        for corner in start..end {
-            let a = corner_verts[corner];
-            let b = corner_verts[if corner + 1 == end { start } else { corner + 1 }];
-            let key = edge_key(a, b);
-            let index = if let Some(&index) = edge_lookup.get(&key) {
-                index
-            } else {
+    let mut corner_edges = vec![0; corner_verts.len()];
+    let mut index_edge = |a: i32, b: i32| {
+        match edge_lookup.entry(packed_edge(a, b)) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 if edges.len() >= i32::MAX as usize {
                     return Err(ShimError::range("too many edges"));
                 }
-                let index = i32::try_from(edges.len()).unwrap();
-                edge_lookup.insert(key, index);
-                edges.to_mut().push([a, b]);
-                index
-            };
-            corner_edges.push(index);
+                let index = edges.len() as i32;
+                entry.insert(index);
+                edges.to_mut().push(if pydata { [a.min(b), a.max(b)] } else { [a, b] });
+                Ok(index)
+            }
         }
+    };
+    for pair in face_offsets.windows(2) {
+        let [start, end] = [pair[0] as usize, pair[1] as usize];
+        if pydata {
+            // The from_pydata facade visits the closing edge first. A loop's
+            // edge still connects that loop's vertex to the next vertex.
+            let mut prev = end - 1;
+            for corner in start..end {
+                corner_edges[prev] = index_edge(corner_verts[prev], corner_verts[corner])?;
+                prev = corner;
+            }
+        } else {
+            for corner in start..end {
+                let next = if corner + 1 == end { start } else { corner + 1 };
+                corner_edges[corner] = index_edge(corner_verts[corner], corner_verts[next])?;
+            }
+        }
+    }
+    if let EdgeOrder::PyData { partition_mask } = edge_order
+        && partition_mask != 0 && edges.len() > old_edge_count
+    {
+        partition_pydata_edges(&mut edges.to_mut()[old_edge_count..], &mut corner_edges, old_edge_count, partition_mask);
     }
     let sharp_edge = if input.sharp_edge.is_empty() || input.sharp_edge.len() == edges.len() {
         Cow::Borrowed(input.sharp_edge.as_slice())
@@ -405,6 +436,28 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         sharp_face: &input.sharp_face,
         sharp_edge,
     })
+}
+
+fn partition_pydata_edges(edges: &mut [[i32; 2]], loops: &mut [i32], prefix: usize, mask: usize) {
+    // Preserve edge insertion order within each low-endpoint partition.
+    let partition = |e: [i32; 2]| e[0] as usize & mask;
+    let mut counts = [0; 8];
+    for &edge in edges.iter() { counts[partition(edge)] += 1; }
+    let mut next = [0; 8];
+    for i in 1..next.len() { next[i] = next[i - 1] + counts[i - 1]; }
+    let mut ordered = vec![[0; 2]; edges.len()];
+    let mut remap = Vec::with_capacity(edges.len());
+    for &edge in edges.iter() {
+        let bucket = partition(edge);
+        let i = next[bucket];
+        next[bucket] += 1;
+        ordered[i] = edge;
+        remap.push((prefix + i) as i32);
+    }
+    edges.copy_from_slice(&ordered);
+    for edge in loops {
+        if *edge as usize >= prefix { *edge = remap[*edge as usize - prefix]; }
+    }
 }
 
 struct OldAttr {
@@ -1061,7 +1114,7 @@ impl NativeEngine {
         drop_incompatible: bool,
     ) -> Result<()> {
         let plan =
-            self.build_replace_plan(mesh, geometry, drop_incompatible, Vec::new(), false, GeometrySharing::None)?;
+            self.build_replace_plan(mesh, geometry, drop_incompatible, Vec::new(), false, GeometrySharing::None, EdgeOrder::FaceLoops)?;
         self.apply_plan(plan)
     }
 
@@ -1244,7 +1297,14 @@ impl NativeEngine {
     /// `Mesh.from_pydata`: authors selected vertices, edges and polygons.
     pub fn mesh_replace_from_pydata(&mut self, h: Handle, geometry: &MeshGeometry) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
-        let mut plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false, GeometrySharing::None)?;
+        let partition_mask = if geometry.face_offsets.len() > 1000 {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+            (1 << threads.ilog2()) - 1
+        } else {
+            0
+        };
+        let order = EdgeOrder::PyData { partition_mask };
+        let mut plan = self.build_replace_plan(mesh, geometry, false, Vec::new(), false, GeometrySharing::None, order)?;
         for &(field, count) in &plan.counts {
             if count == 0 { continue; }
             let (name, domain) = match field {
@@ -1585,12 +1645,13 @@ impl NativeEngine {
         extra_attrs: Vec<OutAttr>,
         preserve_bmesh_layers: bool,
         sharing: GeometrySharing,
+        edge_order: EdgeOrder,
     ) -> Result<RewritePlan> {
         let doc = self.document();
         let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
         let material_slots = me.int("totcol").max(0);
-        let built = build_geometry(geometry, material_slots)?;
+        let built = build_geometry(geometry, material_slots, edge_order)?;
         require_rewritable_mesh(me, built.counts(), preserve_bmesh_layers)?;
         let inspect = inspect_attrs(doc, me, &schema)?;
 
@@ -2717,7 +2778,7 @@ impl NativeEngine {
             existing: None,
         }).collect();
         attrs.sort_by_key(|attr| attr.domain);
-        let plan = self.build_replace_plan(target, &geometry, false, attrs, preserve, GeometrySharing::MatchingColumns)?;
+        let plan = self.build_replace_plan(target, &geometry, false, attrs, preserve, GeometrySharing::MatchingColumns, EdgeOrder::FaceLoops)?;
         self.apply_plan(plan)?;
         if !weights.is_empty() || has_groups {
             weights.resize_with(geometry.positions.len(), Vec::new);
@@ -2752,7 +2813,7 @@ impl NativeEngine {
         } else {
             GeometrySharing::None
         };
-        let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve, sharing)?;
+        let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve, sharing, EdgeOrder::FaceLoops)?;
         self.apply_plan(plan)?;
         if !mesh.attrs.vertex_weights.is_empty() || !mesh.attrs.vertex_group_names.is_empty() {
             let mut weights = mesh.attrs.vertex_weights.clone();
@@ -2905,7 +2966,7 @@ impl NativeEngine {
     }
 
     pub fn mesh_write_edit_geometry(
-        &mut self, h: Handle, output: crate::bmesh::Mesh,
+        &mut self, h: Handle, mut output: crate::bmesh::Mesh,
         state: &crate::bmesh::EditSelection, ensure_uv: bool,
     ) -> Result<()> {
         self.mesh_write_edit_geometry_inner(h, output, state, ensure_uv, false)
@@ -2918,7 +2979,7 @@ impl NativeEngine {
         let target = self.mesh_target_write(h)?;
         state.attach(&mut output);
         self.transaction(|e| {
-            e.bmesh_write_on_with_uv(target, &output, ensure_uv, reuse_vertices_and_edges)?;
+            e.bmesh_write_on_with_uv(target, &output, ensure_uv, false)?;
             e.mesh_write_history(target, state)
         })
     }
@@ -3052,6 +3113,24 @@ mod tests {
         writer::{Geometry, MeshObject, Scene, Shader},
     };
     use serde_json::json;
+
+    #[test]
+    fn pydata_edges_preserve_explicit_prefix_and_partition_loop_indices() -> Result<()> {
+        let input = MeshGeometry {
+            positions: vec![[0.; 3]; 6],
+            edges: vec![[4, 1]],
+            face_offsets: vec![0, 4, 8],
+            corner_verts: vec![0, 1, 4, 3, 1, 2, 5, 4],
+            ..MeshGeometry::default()
+        };
+        let built = build_geometry(&input, 0, EdgeOrder::PyData { partition_mask: 0 })?;
+        assert_eq!(built.edges.as_ref(), &[[4, 1], [0, 3], [0, 1], [3, 4], [1, 2], [2, 5], [4, 5]]);
+        assert_eq!(built.corner_edges, [2, 0, 3, 1, 4, 5, 6, 0]);
+        let built = build_geometry(&input, 0, EdgeOrder::PyData { partition_mask: 1 })?;
+        assert_eq!(built.edges.as_ref(), &[[4, 1], [0, 3], [0, 1], [2, 5], [4, 5], [3, 4], [1, 2]]);
+        assert_eq!(built.corner_edges, [2, 0, 5, 1, 6, 3, 4, 0]);
+        Ok(())
+    }
 
     fn triangle_upload(engine: &mut NativeEngine) -> Result<Handle> {
         engine.mesh_upload(

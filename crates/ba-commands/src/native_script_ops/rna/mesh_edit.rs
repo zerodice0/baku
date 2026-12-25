@@ -35,7 +35,11 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("vgrem", vg_remove_fn),
     ("vgw", vg_weight_fn),
 ];
-pub(super) const DIRECT: &[(&str, Direct)] = &[("foreach", mesh_foreach), ("pydata", mesh_from_pydata)];
+pub(super) const DIRECT: &[(&str, Direct)] = &[
+    ("foreach", mesh_foreach),
+    ("pydata", mesh_from_pydata),
+    ("pyrows", mesh_from_pydata_rows),
+];
 
 #[derive(Default)]
 pub(in crate::native_script_ops) struct ScriptBMesh {
@@ -597,14 +601,123 @@ fn mesh_attribute_remove(args: Vec<HostValue>) -> Host {
     })
 }
 
-/// `mesh.from_pydata(vertices, edges, faces)`, as flat columns.
-fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-    let fail = |cx: &mut HostCtx<'a>, error: ShimError| {
-        let thrown = cx.error(&error.message);
-        let code = cx.string(error.kind);
-        let _ = cx.set(thrown, "code", code);
-        thrown
+fn pydata_error<'a>(cx: &mut HostCtx<'a>, error: ShimError) -> Val<'a> {
+    let thrown = cx.type_error(&error.message);
+    let code = cx.string(error.kind);
+    let _ = cx.set(thrown, "code", code);
+    thrown
+}
+
+fn pydata_i32(value: f64) -> i32 {
+    if value >= i32::MIN as f64 && value <= i32::MAX as f64 {
+        value as i32
+    } else if value.is_finite() {
+        (value.trunc() % 4_294_967_296.) as i64 as i32
+    } else {
+        0
+    }
+}
+
+fn pydata_write(run: &mut super::super::scope::Run<'_>, id: f64, geometry: MeshGeometry) -> Rna<()> {
+    if run.cancelled() {
+        return Err(ShimError::invalid("script.run cancelled"));
+    }
+    let handle = run.refs.record(id)?;
+    if geometry.positions.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(ShimError::value("from_pydata(): non-finite vertex position"));
+    }
+    let vertices = geometry.positions.len();
+    let inside = |index: &i32| *index >= 0 && (*index as usize) < vertices;
+    if !geometry.corner_verts.iter().all(inside) || !geometry.edges.iter().flatten().all(inside) {
+        return Err(ShimError::value("from_pydata(): a face or edge names a vertex outside vertices"));
+    }
+    run.engine.mesh_replace_from_pydata(handle, &geometry)?;
+    run.touched = true;
+    Ok(())
+}
+
+/// Read ordinary JS row collections directly into the native mesh columns.
+fn mesh_from_pydata_rows<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let [vertices, edges, faces] = [args.get(1), args.get(2), args.get(3)];
+    let [Some(nv), Some(ne), Some(nf)] = [vertices, edges, faces].map(|rows| cx.array_len(rows))
+    else { return Ok(Val::bool(false)); }; // The JS wrapper handles exotic outer collections.
+    let Some(id) = args.get(0).as_f64() else { return Err(cx.error("expected a mesh handle")); };
+    let unwrap = args.get(5);
+    let to_number = args.get(6);
+    let len = |cx: &mut HostCtx<'a>, row: Val<'a>| -> Result<Option<usize>, Val<'a>> {
+        if let Some(n) = cx.array_len(row) { return Ok(Some(n)); }
+        if row.is_undefined() || row.is_null() { return Ok(None); }
+        let result = cx.get(row, "length")?.as_f64().filter(|&n| {
+            n >= 0. && n <= i32::MAX as f64 && n.fract() == 0.
+        });
+        Ok(result.map(|n| n as usize))
     };
+    let number_at = |cx: &mut HostCtx<'a>, row: Val<'a>, at: u32| -> Result<f64, Val<'a>> {
+        let value = cx.get_index(row, at)?;
+        if let Some(n) = value.as_f64() { return Ok(n); }
+        Ok(cx.call(to_number, Val::undefined(), &[value, row])?.as_f64().unwrap_or(f64::NAN))
+    };
+    let bad_row = |cx: &mut HostCtx<'a>, column, i, detail| {
+        pydata_error(cx, ShimError::value(format!("from_pydata(): {column}[{i}] {detail}")))
+    };
+    let mut positions = Vec::with_capacity(nv);
+    for i in 0..nv {
+        let mut row = cx.get_index(vertices, i as u32)?;
+        if cx.array_len(row).is_none() {
+            row = cx.call(unwrap, Val::undefined(), &[row])?;
+        }
+        if len(cx, row)? != Some(3) {
+            return Err(bad_row(cx, "vertices", i, "must be [x, y, z]"));
+        }
+        positions.push([
+            number_at(cx, row, 0)? as f32, number_at(cx, row, 1)? as f32, number_at(cx, row, 2)? as f32,
+        ]);
+    }
+    let mut pairs = Vec::with_capacity(ne);
+    for i in 0..ne {
+        let row = cx.get_index(edges, i as u32)?;
+        if len(cx, row)? != Some(2) {
+            return Err(bad_row(cx, "edges", i, "must be [v0, v1]"));
+        }
+        pairs.push([pydata_i32(number_at(cx, row, 0)?), pydata_i32(number_at(cx, row, 1)?)]);
+    }
+    let mut face_offsets = Vec::with_capacity(nf + usize::from(nf != 0));
+    let mut count = 0i32;
+    if nf != 0 { face_offsets.push(0); }
+    for i in 0..nf {
+        let row = cx.get_index(faces, i as u32)?;
+        let Some(n) = len(cx, row)?.filter(|&n| n >= 3) else {
+            return Err(bad_row(cx, "faces", i, "needs at least three vertices"));
+        };
+        count = count.checked_add(n as i32).ok_or_else(|| {
+            pydata_error(cx, ShimError::value("from_pydata(): invalid face sizes"))
+        })?;
+        face_offsets.push(count);
+    }
+    let mut corners = Vec::with_capacity(count as usize);
+    for (i, span) in face_offsets.windows(2).enumerate() {
+        let row = cx.get_index(faces, i as u32)?;
+        for j in 0..(span[1] - span[0]) as u32 {
+            corners.push(pydata_i32(number_at(cx, row, j)?));
+        }
+    }
+    let geometry = MeshGeometry {
+        positions,
+        edges: pairs,
+        face_offsets,
+        corner_verts: corners,
+        sharp_face: if args.get(4).as_bool() == Some(false) { Vec::new() } else { vec![true; nf] },
+        ..MeshGeometry::default()
+    };
+    match with_run(|run| pydata_write(run, id, geometry)) {
+        Some(Ok(())) => Ok(Val::bool(true)),
+        Some(Err(e)) => Err(pydata_error(cx, e)),
+        None => Err(cx.error("from_pydata is only available during script.run")),
+    }
+}
+
+/// Fallback for array-like outer collections, flattened by the JS wrapper.
+fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let Some(id) = args.get(0).as_f64() else { return Err(cx.error("expected a mesh handle")); };
     let Some(positions) = cx.bytes_mut(args.get(1)) else { return Err(cx.error("expected position buffer")); };
     let positions = positions.as_chunks::<12>().0.iter().map(|row| {
@@ -616,27 +729,11 @@ fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
     let Some(sizes) = cx.bytes_mut(args.get(3)) else { return Err(cx.error("expected face-size buffer")); };
     let sizes = int_column(sizes);
     let Some(edges) = cx.bytes_mut(args.get(4)) else { return Err(cx.error("expected edge buffer")); };
-    let mut edges: Vec<_> = edges.as_chunks::<8>().0.iter().map(|row| {
+    let edges: Vec<_> = edges.as_chunks::<8>().0.iter().map(|row| {
         let [a, b]: &[[u8; 4]; 2] = row.as_chunks::<4>().0.try_into().unwrap();
         [i32::from_le_bytes(*a), i32::from_le_bytes(*b)]
     }).collect();
     let outcome = with_run(|run| {
-        if run.cancelled() {
-            return Err(ShimError::invalid("script.run cancelled"));
-        }
-        let handle = run.refs.record(id)?;
-        if positions.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(ShimError::value(
-                "from_pydata(): non-finite vertex position",
-            ));
-        }
-        let vertices = positions.len();
-        let inside = |index: &i32| *index >= 0 && (*index as usize) < vertices;
-        if !corners.iter().all(inside) || !edges.iter().flatten().all(inside) {
-            return Err(ShimError::value(
-                "from_pydata(): a face or edge names a vertex outside vertices",
-            ));
-        }
         let mut face_offsets = Vec::with_capacity(sizes.len() + 1);
         if !sizes.is_empty() {
             let mut offset = 0i32;
@@ -654,31 +751,6 @@ fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
                 ));
             }
         }
-        let key = |a: i32, b: i32| [a.min(b), a.max(b)];
-        let mut seen: std::collections::HashSet<_> =
-            edges.iter().map(|&[a, b]| key(a, b)).collect();
-        let existing = edges.len();
-        for range in face_offsets.windows(2) {
-            let face = &corners[range[0] as usize..range[1] as usize];
-            let mut prev = face[face.len() - 1];
-            for &vert in face {
-                let edge = key(prev, vert);
-                if seen.insert(edge) {
-                    edges.push(edge);
-                }
-                prev = vert;
-            }
-        }
-        // Blender partitions newly generated edges by the low endpoint on large meshes.
-        if sizes.len() >= 1000 {
-            let threads = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(8);
-            let mask = (1_usize << threads.ilog2()) - 1;
-            if mask != 0 {
-                edges[existing..].sort_by_key(|e| e[0] as usize & mask);
-            }
-        }
         let geometry = MeshGeometry {
             positions,
             edges,
@@ -691,13 +763,11 @@ fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
             },
             ..MeshGeometry::default()
         };
-        run.engine.mesh_replace_from_pydata(handle, &geometry)?;
-        run.touched = true;
-        Ok(())
+        pydata_write(run, id, geometry)
     });
     match outcome {
         Some(Ok(())) => Ok(Val::undefined()),
-        Some(Err(e)) => Err(fail(cx, e)),
+        Some(Err(e)) => Err(pydata_error(cx, e)),
         None => Err(cx.error("from_pydata is only available during script.run")),
     }
 }

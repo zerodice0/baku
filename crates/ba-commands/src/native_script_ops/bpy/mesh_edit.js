@@ -162,6 +162,7 @@ function __mesh_members(p) {
     const verts = vertices === undefined || vertices === null ? [] : vertices;
     const edge_list = edges === undefined || edges === null ? [] : edges;
     const face_list = faces === undefined || faces === null ? [] : faces;
+    if (__host.pyrows(this.__h, verts, edge_list, face_list, shade_flat, __unwrap, v => +v)) return;
     const co = new Float32Array(verts.length * 3);
     for (let i = 0; i < verts.length; i++) { const v = __unwrap(verts[i]); if (!v || v.length !== 3) { throw __pydata("vertices[" + i + "] must be [x, y, z]"); } co[i * 3] = v[0]; co[i * 3 + 1] = v[1]; co[i * 3 + 2] = v[2]; }
     const pairs = new Int32Array(edge_list.length * 2);

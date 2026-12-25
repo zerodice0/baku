@@ -396,6 +396,22 @@ return [geom.map(v=>Array.from(v.co)), Array.from(bm.edges[0].verts, v=>Array.fr
 }
 
 #[test]
+fn pydata_row_forms_keep_coordinates_edge_order_and_wrapping_indices() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import {Vector} from "mathutils";
+const rows = [Vector([0,0,0]), ["1",0,0], new Float64Array([0,1,0])];
+return [rows, {0:rows[0],1:rows[1],2:rows[2],length:3}].map((verts, i) => {
+  const m = D.meshes.new("Triangle"+i);
+  m.from_pydata(verts, [[4294967296,1]], [[0,1,2]]);
+  return [Array.from(m.vertices, v=>v.co.toArray()), Array.from(m.edges, e=>Array.from(e.vertices))];
+});
+"#);
+    let triangle = json!([[[0,0,0], [1,0,0], [0,1,0]], [[0,1], [0,2], [1,2]]]);
+    assert_eq!(actual, json!([triangle, triangle]));
+}
+
+#[test]
 fn parity_bmesh_stock_operators_expose_blender_output_slots() {
     let mut b = Bench::new();
     let actual = b.result(r#"
