@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 const EMBEDDED_LIMIT: usize = 128 * 1024 * 1024;
 
 #[path = "particle_hair_bake.rs"]
-mod hair_bake;
+pub(super) mod hair_bake;
 
 const BAKED: i64 = 1;
 const OUTDATED: i64 = 2;

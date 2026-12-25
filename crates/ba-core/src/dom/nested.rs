@@ -13,6 +13,7 @@ mod modifiers;
 pub(super) mod physics_modifiers;
 pub(super) mod particles;
 mod particle_cache;
+mod curves_particles;
 mod render;
 pub(crate) mod vse;
 pub(super) mod freestyle;
