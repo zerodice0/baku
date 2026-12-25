@@ -1393,10 +1393,7 @@ fn specs() -> &'static SpecRegistry {
 /// The command validation of every request that goes to the actor, done as it arrives: a request
 /// that can't run is answered at once, not after the jobs and commands queued before it.
 fn admit(req: &Request) -> Result<Admitted, CommandError> {
-    static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
-    HANDLERS
-        .get_or_init(HandlerRegistry::new)
-        .admit(&req.cmd, &req.params, specs())
+    HandlerRegistry::shared().admit(&req.cmd, &req.params, specs())
 }
 
 /// Validate control-plane params against the command's spec. These commands never

@@ -2622,6 +2622,28 @@ fn records_describe_themselves() {
 }
 
 #[test]
+fn script_boot_does_not_keep_the_previous_run_s_bindings() {
+    let mut first = Bench::new();
+    first.result(
+        "import { report_warning } from 'bl_ops'; \
+         report_warning('from the first run'); Vector.prototype.marker = 12; \
+         const first = D.objects.new('First', null); C.collection.objects.link(first);",
+    );
+
+    let mut second = Bench::new();
+    assert_eq!(
+        second.result(
+            "import { drain_warnings } from 'bl_ops'; \
+             import { Vector as ImportedVector } from 'mathutils'; \
+             const v = new Vector([1, 2, 3]); \
+             return [ImportedVector === Vector, v.marker ?? null, v.toArray(), \
+                     drain_warnings(), D.objects.get('First')?.name ?? null];"
+        ),
+        json!([true, null, [1, 2, 3], [], null])
+    );
+}
+
+#[test]
 fn the_operator_table_is_a_module_under_the_run_s_policy() {
     let mut bench = Bench::new();
     assert_eq!(

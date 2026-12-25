@@ -117,7 +117,7 @@ struct Actor {
     playback: handlers::watch::Playback,
     bku2_cache: crate::server::bku2_session::ActorBku2Cache,
     engine: NativeEngine,
-    handlers: HandlerRegistry,
+    handlers: &'static HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
     config: BaConfig,
@@ -270,14 +270,13 @@ impl Actor {
         let mut result = if handlers::config::is_control(admitted.cmd()) {
             // config.set verifies a changed device on the renderer, applies, persists and
             // publishes to the live config in its handler.
-            let names = self.handlers.names();
             let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
             let mut ctx = CommandContext {
                 engine: &mut self.engine,
                 state: &mut self.state,
                 config: &mut self.config,
                 registry: &self.specs,
-                registered_commands: &names,
+                registered_commands: &self.registered_names,
             };
             handlers::gpu::run_command(gpu, || {
                 handlers::config::control(admitted, &mut ctx).unwrap_or_else(|| {
@@ -526,13 +525,12 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                         use_cache,
                         ..
                     } => {
-                        let names = actor.handlers.names();
                         let mut ctx = CommandContext {
                             engine: &mut actor.engine,
                             state: &mut actor.state,
                             config: &mut actor.config,
                             registry: &actor.specs,
-                            registered_commands: &names,
+                            registered_commands: &actor.registered_names,
                         };
                         handlers::render::render_frame_binary(
                             &mut ctx,
@@ -584,13 +582,12 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                         use_cache,
                         ..
                     } => {
-                        let names = actor.handlers.names();
                         let mut ctx = CommandContext {
                             engine: &mut actor.engine,
                             state: &mut actor.state,
                             config: &mut actor.config,
                             registry: &actor.specs,
-                            registered_commands: &names,
+                            registered_commands: &actor.registered_names,
                         };
                         handlers::render::render_sequence_binary(
                             &mut ctx,
@@ -784,13 +781,12 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             #[cfg(feature = "farm")]
             Work::FarmPreflight(admitted, require_gpu, cloud_only) => {
                 let started = Instant::now();
-                let names = actor.handlers.names();
                 let mut ctx = CommandContext {
                     engine: &mut actor.engine,
                     state: &mut actor.state,
                     config: &mut actor.config,
                     registry: &actor.specs,
-                    registered_commands: &names,
+                    registered_commands: &actor.registered_names,
                 };
                 let res = handlers::render::preflight_farm_sequence_with_mode(
                     &mut ctx,
@@ -866,7 +862,7 @@ pub(crate) fn run(
 ) -> Result<Option<ba_supervisor::FileLock>, String> {
     cmd_jobs::set_engine_ready(true);
 
-    let handlers = HandlerRegistry::new();
+    let handlers = HandlerRegistry::shared();
     let registered_names = handlers.names();
     let mut actor = Actor {
         upgrade: None,
@@ -1148,13 +1144,12 @@ impl Actor {
                 .map(Sample::Png)
                 .map_err(|e| e.to_string());
             }
-            let names = self.handlers.names();
             let mut ctx = CommandContext {
                 engine: &mut self.engine,
                 state: &mut self.state,
                 config: &mut self.config,
                 registry: &self.specs,
-                registered_commands: &names,
+                registered_commands: &self.registered_names,
             };
             let result = render_executor::dispatch(&mut ctx, Operation::Preview, &params)
                 .map_err(|e| e.to_string())?;
