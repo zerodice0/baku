@@ -446,61 +446,90 @@ fn is_auto_handle(ty: u8) -> bool {
     matches!(ty, 1 | 4)
 }
 
-/// Solve Blender 5.3's `CONT_ACCEL` tridiagonal system for continuous second
-/// derivatives across interior auto-handle keyframes (with flat auto endpoints).
-fn cont_accel_slope(keys: &[KeyData], index: usize) -> Option<f32> {
-    let n = keys.len();
-    if n < 3 || index == 0 || index + 1 >= n { return None; }
-    let extremum = |i: usize| {
-        keys[i].handle_left_type == 4 && keys[i].handle_right_type == 4 &&
-            ((keys[i].value >= keys[i - 1].value && keys[i].value >= keys[i + 1].value)
-            || (keys[i].value <= keys[i - 1].value && keys[i].value <= keys[i + 1].value))
-    };
-    if extremum(index) { return Some(0.); }
-    let first = (1..index).rev().find(|&i| extremum(i)).unwrap_or(0);
-    let last = (index + 1..n - 1).find(|&i| extremum(i)).unwrap_or(n - 1);
-    let keys = &keys[first..=last];
-    let index = index - first;
-    let n = keys.len();
-    let m = n - 2;
-    let mut a = vec![0.0_f64; m];
-    let mut b = vec![0.0_f64; m];
-    let mut c = vec![0.0_f64; m];
-    let mut d = vec![0.0_f64; m];
+/// A clamped extremum fixes the derivative and closes the preceding spline.
+#[derive(Default)]
+struct ContAccel {
+    slopes: Vec<Option<f32>>,
+    rows: Vec<[f64; 3]>,
+    first: usize,
+}
+
+impl ContAccel {
+    fn extend(&mut self, keys: &[KeyData]) {
+        let previous = self.slopes.len();
+        self.slopes.resize(keys.len(), None);
+        for last in previous.saturating_sub(1).max(1)..keys.len().saturating_sub(1) {
+            let [left, k, right] = &keys[last - 1..=last + 1] else { unreachable!() };
+            if k.handle_left_type == 4 && k.handle_right_type == 4
+                && ((k.value >= left.value && k.value >= right.value)
+                    || (k.value <= left.value && k.value <= right.value))
+            {
+                self.slopes[last] = Some(0.);
+                self.close(keys, last);
+            }
+        }
+    }
+
+    fn close(&mut self, keys: &[KeyData], last: usize) {
+        if last > self.first + 1 {
+            solve_cont_accel(
+                &keys[self.first..=last], &mut self.slopes[self.first + 1..last], &mut self.rows,
+            );
+        }
+        self.first = last;
+    }
+
+    fn finish(mut self, keys: &[KeyData]) -> Vec<Option<f32>> {
+        if keys.len() >= 2 {
+            self.close(keys, keys.len() - 1);
+        }
+        self.slopes
+    }
+}
+
+fn cont_accel_slopes(keys: &[KeyData]) -> Vec<Option<f32>> {
+    let mut state = ContAccel::default();
+    state.extend(keys);
+    state.finish(keys)
+}
+
+fn solve_cont_accel(keys: &[KeyData], slopes: &mut [Option<f32>], rows: &mut Vec<[f64; 3]>) {
+    let m = slopes.len();
+    rows.clear();
     for r in 0..m {
         let i = r + 1;
         let h0 = f64::from(keys[i].frame - keys[i - 1].frame);
         let h1 = f64::from(keys[i + 1].frame - keys[i].frame);
-        if h0 <= 0.0 || h1 <= 0.0 {
-            return None;
-        }
+        if h0 <= 0.0 || h1 <= 0.0 { return; }
         let s0 = f64::from(keys[i].value - keys[i - 1].value) / h0;
         let s1 = f64::from(keys[i + 1].value - keys[i].value) / h1;
-        if r > 0 {
-            a[r] = h1;
+        let mut row = [
+            2.0 * (h0 + h1),
+            if r + 1 < m { h0 } else { 0.0 },
+            3.0 * (h1 * s0 + h0 * s1),
+        ];
+        if let Some(&[diag, upper, rhs]) = rows.last() {
+            let w = h1 / diag;
+            row[0] -= w * upper;
+            row[2] -= w * rhs;
         }
-        b[r] = 2.0 * (h0 + h1);
-        if r + 1 < m {
-            c[r] = h0;
-        }
-        d[r] = 3.0 * (h1 * s0 + h0 * s1);
+        rows.push(row);
     }
-    // Thomas algorithm.
-    for r in 1..m {
-        let w = a[r] / b[r - 1];
-        b[r] -= w * c[r - 1];
-        d[r] -= w * d[r - 1];
-    }
-    let mut x = vec![0.0_f64; m];
-    x[m - 1] = d[m - 1] / b[m - 1];
+    let [diag, _, rhs] = rows[m - 1];
+    let mut x = rhs / diag;
+    let assign = |out: &mut Option<f32>, x: f64| {
+        let x = x as f32;
+        *out = x.is_finite().then_some(x);
+    };
+    assign(&mut slopes[m - 1], x);
     for r in (0..m - 1).rev() {
-        x[r] = (d[r] - c[r] * x[r + 1]) / b[r];
+        let [diag, upper, rhs] = rows[r];
+        x = (rhs - upper * x) / diag;
+        assign(&mut slopes[r], x);
     }
-    let val = x[index - 1] as f32;
-    val.is_finite().then_some(val)
 }
 
-fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32; 2])> {
+fn compute_key_handles(keys: &[KeyData], index: usize, accel: Option<f32>) -> ([f32; 2], [f32; 2]) {
     let key = &keys[index];
     let current = [key.frame, key.value];
     let mut left = key.handle_left;
@@ -508,7 +537,7 @@ fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32
     let prev = index.checked_sub(1).and_then(|j| keys.get(j));
     let next = keys.get(index + 1);
     if prev.is_none() && next.is_none() {
-        return Ok((left, right));
+        return (left, right);
     }
     let p1 = prev.map_or_else(
         || {
@@ -534,7 +563,7 @@ fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32
     ];
     if is_auto_handle(key.handle_left_type) || is_auto_handle(key.handle_right_type) {
         // Solve Blender's CONT_ACCEL (C2 cubic spline) slopes across auto-handle runs.
-        let slope = cont_accel_slope(keys, index).unwrap_or(tvec[1] * 0.5);
+        let slope = accel.unwrap_or(tvec[1] * 0.5);
         let hx_left = len_a / 3.0;
         let hx_right = len_b / 3.0;
         if is_auto_handle(key.handle_left_type) {
@@ -599,10 +628,12 @@ fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32
             right[1] = current[1];
         }
     }
-    Ok((left, right))
+    (left, right)
 }
 
-fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Result<Key> {
+fn create_bezts(
+    e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData], slopes: Option<Vec<Option<f32>>>,
+) -> Result<Key> {
     if keys.is_empty() {
         return Err(ShimError::range("invalid keyframe count"));
     }
@@ -619,6 +650,7 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
     let endian = e.file.header().endian;
     let block = e.add(namespace_owner, "BezTriple", keys.len())?;
     let bytes = e.bytes_mut(block)?;
+    let slopes = slopes.unwrap_or_else(|| cont_accel_slopes(keys));
     for (i, key) in keys.iter().enumerate() {
         let base = i
             .checked_mul(layout.size)
@@ -633,7 +665,7 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
         if dx0 <= 0.0 || dx1 <= 0.0 {
             return Err(ShimError::range("unordered keyframes"));
         }
-        let (left, right) = compute_key_handles(keys, i)?;
+        let (left, right) = compute_key_handles(keys, i, slopes[i]);
         let coords = [
             left[0], left[1], 0.0, key.frame, key.value, 0.0, right[0], right[1], 0.0,
         ];
@@ -679,6 +711,25 @@ fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Res
     Ok(block)
 }
 
+/// A run of ascending inserts on existing curves. Store key data, not another
+/// full serialized BezTriple array at every edit. Only the final arrays survive.
+pub(super) struct PendingKeyframes {
+    handle: Handle,
+    path: String,
+    index: i32,
+    owner: AnimOwner,
+    container: Container,
+    curves: Vec<(usize, ContAccel)>,
+    calls: usize,
+    last_frame: f32,
+}
+
+impl PendingKeyframes {
+    fn blocks_per_call(&self) -> usize {
+        self.curves.len() + usize::from(self.container.layered)
+    }
+}
+
 fn render_curve_flags(path: &str) -> i64 {
     const INTEGER: i64 = 1 << 11;
     const DISCRETE: i64 = 1 << 12;
@@ -697,7 +748,7 @@ fn create_fcurve(
     keys: &[KeyData],
 ) -> Result<NewCurve> {
     let path_field = fcurve_path_field(e.file)?;
-    let bezt_old = if keys.is_empty() { 0 } else { create_bezts(e, namespace_owner, keys)?.old };
+    let bezt_old = if keys.is_empty() { 0 } else { create_bezts(e, namespace_owner, keys, None)?.old };
     let curve = e.add(namespace_owner, "FCurve", 1)?;
     let path_old = write_text_field(e, namespace_owner, curve, "FCurve", path_field, path)?;
     e.ptr(curve, "bezt", bezt_old)?;
@@ -717,7 +768,13 @@ fn create_fcurve(
 }
 
 fn update_fcurve(e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec) -> Result<()> {
-    let bezt = create_bezts(e, namespace_owner, &curve.keys)?;
+    write_fcurve_keys(e, namespace_owner, curve, None)
+}
+
+fn write_fcurve_keys(
+    e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec, slopes: Option<Vec<Option<f32>>>,
+) -> Result<()> {
+    let bezt = create_bezts(e, namespace_owner, &curve.keys, slopes)?;
     let key = Key::data(namespace_owner, curve.addr);
     e.ptr(key, "bezt", bezt.old)?;
     e.int(key, "totvert", curve.keys.len() as i64)?;
@@ -729,15 +786,19 @@ fn update_fcurve(e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec) 
 }
 
 fn insert_key(keys: &mut Vec<KeyData>, key: KeyData) {
-    if let Some(existing) = keys.iter_mut().find(|k| k.frame == key.frame) {
+    if keys.last().is_none_or(|last| last.frame < key.frame) {
+        keys.push(key);
+        return;
+    }
+    let index = keys.partition_point(|k| k.frame != key.frame && k.frame.total_cmp(&key.frame).is_lt());
+    if let Some(existing) = keys.get_mut(index).filter(|k| k.frame == key.frame) {
         existing.value = key.value;
         if key.interpolation == 0 {
             existing.interpolation = 0;
         }
-        return;
+    } else {
+        keys.insert(index, key);
     }
-    keys.push(key);
-    keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
 }
 
 fn curve_matches(curve_index: i32, wanted: i32) -> bool {
@@ -1864,6 +1925,119 @@ impl NativeEngine {
         Ok(frame)
     }
 
+    /// A script host may hold an append run across writes of this same transform.
+    /// All document observers must flush it first.
+    pub fn pending_keyframe_target(&self) -> Option<(Handle, &str, i32)> {
+        self.pending_keyframes.as_ref().map(|p| (p.handle, p.path.as_str(), p.index))
+    }
+
+    pub fn discard_pending_keyframes(&mut self) {
+        self.pending_keyframes = None;
+    }
+
+    pub fn flush_pending_keyframes(&mut self) -> Result<()> {
+        let Some(batch) = self.pending_keyframes.take() else { return Ok(()); };
+        if batch.calls == 0 { return Ok(()); }
+        let skipped = (batch.calls - 1).checked_mul(batch.blocks_per_call())
+            .ok_or_else(|| ShimError::range("address space exhausted"))?;
+        let PendingKeyframes { owner, mut container, curves, .. } = *batch;
+        self.edit(move |e| {
+            e.skip_block_addresses(skipped)?;
+            // Reuse the normal binding/slot rules on the last insert. Only the
+            // old and final payloads need to exist: intermediate ones are gone.
+            let mut bound = prepared_container(e, &owner)?;
+            for (i, spline) in curves {
+                let curve = &mut bound.curves[i];
+                curve.keys = std::mem::take(&mut container.curves[i].keys);
+                let slopes = spline.finish(&curve.keys);
+                write_fcurve_keys(e, bound.namespace_owner, curve, Some(slopes))?;
+            }
+            finalize_container(e, &bound)
+        })
+    }
+
+    pub fn append_keyframe_buffered(
+        &mut self, h: Handle, path: &str, index: i32, frame: Option<f64>,
+    ) -> Result<()> {
+        let at = self.frame_f32(frame)?;
+        let transform = matches!(path, "location" | "rotation_euler" | "rotation_quaternion" | "scale");
+        if let Some(batch) = &self.pending_keyframes
+            && (batch.handle != h || batch.path != path || batch.index != index || at <= batch.last_frame)
+        {
+            self.flush_pending_keyframes()?;
+        }
+        if !transform || self.value(h)?.ty() != "Object" {
+            return self.keyframe_insert(h, path, index, frame);
+        }
+        if self.pending_keyframes.is_none() {
+            self.writable(h)?;
+            self.check_driven(h, path)?;
+        }
+        let values = self.read_property_components(h, path, index)?;
+        if self.pending_keyframes.is_none() {
+            self.pending_keyframes = self.start_keyframe_run(h, path, index, at, &values)?.map(Box::new);
+        }
+        let Some(batch) = self.pending_keyframes.as_mut() else {
+            return self.keyframe_insert(h, path, index, frame);
+        };
+        let calls = batch.calls + 1;
+        let used = calls.checked_mul(batch.blocks_per_call()).and_then(|n| u64::try_from(n).ok())
+            .and_then(|n| n.checked_mul(8)).and_then(|n| self.doc.next_addr.checked_add(n));
+        if used.is_none() { return Err(ShimError::range("address space exhausted")); }
+        for ((i, spline), (_, value)) in batch.curves.iter_mut().zip(values) {
+            let keys = &mut batch.container.curves[*i].keys;
+            keys.push(KeyData::new(at, value));
+            spline.extend(keys);
+        }
+        batch.calls = calls;
+        batch.last_frame = at;
+        self.acknowledge_animated_write(h, path, index);
+        Ok(())
+    }
+
+    fn start_keyframe_run(
+        &self, handle: Handle, path: &str, index: i32, frame: f32, values: &[(i32, f32)],
+    ) -> Result<Option<PendingKeyframes>> {
+        let target = self.value(handle)?;
+        if target.ptr("adt") == 0 { return Ok(None); }
+        let owner = self.animation_owner(handle, path)?;
+        if owner.action_old == 0 { return Ok(None); }
+        let file = self.document();
+        // A pointer-form slot name can leave an additional C-string block on
+        // every insert; only buffer schemas with an inline identifier.
+        let dna = file.dna();
+        if dna.find("AnimData").is_some_and(|i| {
+            ["last_slot_identifier", "slot_name"].into_iter()
+                .any(|field| dna.field(i, field).is_some_and(|f| f.pointer))
+        }) {
+            return Ok(None);
+        }
+        let Some(container) = existing_container(file, &owner)? else { return Ok(None); };
+        let mut curves = Vec::with_capacity(values.len());
+        for &(component, _) in values {
+            let Some(i) = container.curves.iter().position(|c| {
+                c.path == owner.action_path && curve_matches(c.array_index, component)
+            }) else { return Ok(None); };
+            let curve = &container.curves[i];
+            if curves.iter().any(|(previous, _)| *previous == i)
+                || container.alias_curves.contains(&curve.addr)
+                || curve.keys.last().is_none_or(|k| k.frame >= frame)
+                || !curve.keys.windows(2).all(|keys| keys[0].frame < keys[1].frame)
+                || curve.keys.iter().any(|k| !k.frame.is_finite() || !k.value.is_finite()
+                    || !k.back.is_finite() || !k.amplitude.is_finite() || !k.period.is_finite()
+                    || !is_auto_handle(k.handle_left_type) || !is_auto_handle(k.handle_right_type))
+            {
+                return Ok(None);
+            }
+            let mut spline = ContAccel::default();
+            spline.extend(&curve.keys);
+            curves.push((i, spline));
+        }
+        Ok(Some(PendingKeyframes {
+            handle, path: path.to_owned(), index, owner, container, curves, calls: 0, last_frame: frame,
+        }))
+    }
+
     pub fn keyframe_insert(
         &mut self,
         h: Handle,
@@ -2579,14 +2753,13 @@ impl NativeEngine {
                 kd.handle_right = hr;
                 keys.push(kd);
             }
-            for i in 0..total {
-                if let Ok((left, right)) = compute_key_handles(&keys, i) {
-                    let base = i * layout.size + layout.vec.offset;
-                    put_f32(dst, base, left[0], endian)?;
-                    put_f32(dst, base + 4, left[1], endian)?;
-                    put_f32(dst, base + 24, right[0], endian)?;
-                    put_f32(dst, base + 28, right[1], endian)?;
-                }
+            for (i, slope) in cont_accel_slopes(&keys).into_iter().enumerate() {
+                let (left, right) = compute_key_handles(&keys, i, slope);
+                let base = i * layout.size + layout.vec.offset;
+                put_f32(dst, base, left[0], endian)?;
+                put_f32(dst, base + 4, left[1], endian)?;
+                put_f32(dst, base + 24, right[0], endian)?;
+                put_f32(dst, base + 28, right[1], endian)?;
             }
             Ok(())
         })?;
@@ -3310,6 +3483,7 @@ fn armature_has_bone(armature: Value<'_>, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dom::ResetSpec;
     use serde_json::json;
 
     fn translation(engine: &NativeEngine) -> [f32; 3] {
@@ -3487,6 +3661,36 @@ mod tests {
         reopened.nla_unlink_active_action(ad, true)?;
         assert_eq!(reopened.get_json(action, "users")?, json!(1));
         assert_eq!(reopened.action_binding_get(clip, false)?, Some(action));
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_key_appends_save_the_same_curves_and_block_addresses() -> Result<()> {
+        let build = |buffered| -> Result<NativeEngine> {
+            let mut engine = NativeEngine::from_bytes(&ResetSpec {
+                factory: true,
+                ..Default::default()
+            }.encode()?)?;
+            let object = engine.find(Kind::Object, "Cube")?;
+            for i in 1..=29 {
+                engine.set_vec(object, "location", &[(i % 16) as f32, (i * i) as f32, 0.])?;
+                if buffered {
+                    engine.append_keyframe_buffered(object, "location", -1, Some(i as f64))?;
+                } else {
+                    engine.keyframe_insert(object, "location", -1, Some(i as f64))?;
+                }
+            }
+            if buffered {
+                assert!(engine.pending_keyframe_target().is_some());
+                engine.flush_pending_keyframes()?;
+            }
+            // Check the next allocation too, not only the curves.
+            engine.create(Kind::Mesh, "After keys")?;
+            Ok(engine)
+        };
+        let eager = build(false)?;
+        let buffered = build(true)?;
+        assert_eq!(eager.exact_save(), buffered.exact_save());
         Ok(())
     }
 

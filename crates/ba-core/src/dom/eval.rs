@@ -263,7 +263,9 @@ impl NativeEngine {
                     if let Some(slots) = slots {
                         *slots = self.object_conversion_materials(object)?;
                     }
-                    return Ok(Some(PolygonRead::from_mesh(Arc::new(self.mesh_read(object)?), true)));
+                    return Ok(Some(PolygonRead::from_mesh(
+                        self.doc.eval_cache.authored_cage(self.document(), data)?, true,
+                    )));
                 }
                 let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let prepare = || -> Result<_> {
@@ -273,14 +275,15 @@ impl NativeEngine {
                     let owners = doc.eval_cache.adt_owners_for_rev(doc.plan_rev);
                     let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
                     let actions = actions.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
-                    let file = compute_channel_patches_blend(authored, owners.as_deref(), Some(&doc.driver_state), actions)?
-                        .unwrap_or_else(|| authored.clone_shared())
+                    let patched = compute_channel_patches_blend(authored, owners.as_deref(), Some(&doc.driver_state), actions)?;
+                    let programs = patched.is_none().then_some((doc.plan_rev, doc.eval_cache.as_ref()));
+                    let file = patched.unwrap_or_else(|| authored.clone_shared())
                         .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
-                    Ok(blend_bridge::PolygonFrame::new(file, dir, self.doc.file.namespace(), actions))
+                    Ok(blend_bridge::PolygonFrame::new(file, dir, self.doc.file.namespace(), actions, programs))
                 };
                 let lazy = &self.doc.lazy;
                 let prepared;
-                let independent = !*lazy.polygon_path_dependent.get_or_init(|| blend_bridge::path_dependent(self.document()));
+                let independent = !*lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(self.document()));
                 let frame = if !independent {
                     // A file cache can change with no authored edit.
                     prepared = prepare()?;
@@ -311,7 +314,12 @@ impl NativeEngine {
                 if let Some(slots) = slots {
                     *slots = self.object_conversion_materials(object)?;
                 }
-                Ok(Some(PolygonRead::from_mesh(Arc::new(self.mesh_read(object)?), true)))
+                let mesh = if value.follow("data").is_some_and(|mesh| mesh.ty() == "Mesh") {
+                    self.doc.eval_cache.authored_cage(self.document(), data)?
+                } else {
+                    Arc::new(self.mesh_read(object)?)
+                };
+                Ok(Some(PolygonRead::from_mesh(mesh, true)))
             }
             2..=5 => {
                 if evaluated && self.modifiers(object)?.iter().any(|m| self.value(*m).is_ok_and(|v| v.int("mode") & 1 != 0)) {
@@ -1786,6 +1794,131 @@ mod tests {
         blend_bridge::EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
         let result = run()?;
         Ok((result, blend_bridge::EVAL_COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))))
+    }
+
+    #[test]
+    fn checked_mesh_rows_defer_and_reuse_unchanged_render_streams() -> Result<()> {
+        use ba_blend::writer::{Geometry, MeshObject, Scene};
+        let data = Scene {
+            meshes: vec![MeshObject {
+                name: "Patch".into(),
+                geometry: Geometry {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]],
+                    corner_verts: vec![0, 1, 2, 2, 1, 3],
+                    face_offsets: vec![0, 3, 6],
+                    uvs: vec![[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 0.], [1., 1.]],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }.encode(ba_blend::Compression::Raw)?;
+        let mut engine = NativeEngine::from_bytes(&data)?;
+        let object = engine.find(crate::dom::Kind::Object, "Patch")?;
+        let checkpoint = engine.checkpoint();
+        let before = engine.evaluated_mesh_named("Patch")?;
+        let (_, counts) = count_eval(|| {
+            engine.defer_edit_no_flush(|engine| {
+                engine.mesh_set_float_row(object, "vertices", "co", 0, &[0., 0., 0.125])
+            })?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        assert!(engine.has_deferred_eval());
+        let (edit, counts) = count_eval(|| engine.evaluated_mesh_named("Patch"))?;
+        assert_eq!((counts.full_lowers, counts.mesh_lowers), (0, 0));
+        let fresh = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Patch")?;
+        assert_eq!(edit.positions, fresh.positions);
+        assert_eq!(edit.normals.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>(),
+            fresh.normals.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>());
+        assert_ne!(edit.normals[0], before.normals[0]);
+        assert_eq!(edit.triangles, before.triangles);
+        assert_eq!(edit.uvs, before.uvs);
+        engine.restore(&checkpoint)?;
+        assert_eq!(engine.evaluated_mesh_named("Patch")?.positions, before.positions);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_edits_match_a_fresh_blend_evaluation() -> Result<()> {
+        use crate::dom::Kind;
+        use serde_json::json;
+
+        let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let camera = engine.find(Kind::Object, "Camera")?;
+        let mesh = engine.ptr(cube, "data")?.unwrap();
+        let shader = engine.create(Kind::Material, "Changed")?;
+        let other_shader = engine.create(Kind::Material, "Other")?;
+        engine.append_material(mesh, shader)?;
+        engine.append_material(mesh, other_shader)?;
+        let smooth = engine.create_modifier(cube, "SUBSURF", "Smooth")?;
+        let mut undo = engine.checkpoint();
+
+        let mut seed = 0x3e680046u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..3 {
+            let mut edits = [0, 1, 2, 3, 4, 5, 6, 7];
+            for i in (1..edits.len()).rev() {
+                edits.swap(i, next() as usize % (i + 1));
+            }
+            for kind in edits {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|engine| {
+                    let value = next() as usize;
+                    match kind {
+                        0 => {
+                            let mut co = engine.foreach_get_floats(mesh, "vertices", "co", 3)?;
+                            let i = value % co.len();
+                            co[i] += ((value % 7) as f32 - 3.0) / 32.0;
+                            engine.foreach_set_floats(mesh, "vertices", "co", &co)
+                        }
+                        1 => {
+                            let mut uv = engine.foreach_get_floats(mesh, "uv_layers.UVMap", "uv", 2)?;
+                            let i = value % uv.len();
+                            uv[i] -= ((value % 5) + 1) as f32 / 32.0;
+                            engine.foreach_set_floats(mesh, "uv_layers.UVMap", "uv", &uv)
+                        }
+                        2 => engine.set_material_index(mesh, value % 6, value % 2),
+                        3 => engine.set_json(smooth, "levels", json!(value % 3)),
+                        4 => engine.set_ptr(cube, "parent", (value % 2 == 0).then_some(camera)),
+                        5 => engine.frame_set(1 + (value % 33) as i32),
+                        6 => {
+                            let temporary = engine.create_object("Transient", Some(mesh))?;
+                            // Evaluate the new user before removing it again.
+                            let _ = engine.snapshot();
+                            engine.remove(temporary)
+                        }
+                        _ => engine.restore(&undo),
+                    }
+                })?;
+                engine.validate_command_edits(&checkpoint)?;
+                undo = checkpoint;
+                let fresh = NativeEngine::from_bytes(engine.exact_save())?;
+                assert_eq!(engine.frame(), fresh.frame());
+                let a = engine.evaluated_mesh_named("Cube")?;
+                let b = fresh.evaluated_mesh_named("Cube")?;
+                let case = (round, kind);
+                assert_eq!(a.transform.map(f32::to_bits), b.transform.map(f32::to_bits), "{case:?}");
+                assert_eq!(a.triangles, b.triangles, "{case:?}");
+                assert_eq!(a.tri_material, b.tri_material, "{case:?}");
+                assert_eq!(a.tri_flags, b.tri_flags, "{case:?}");
+                assert_eq!(a.corner_normals, b.corner_normals, "{case:?}");
+                assert_eq!(a.positions.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.positions.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(), "{case:?}");
+                assert_eq!(a.normals.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.normals.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(), "{case:?}");
+                assert_eq!(a.uvs.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.uvs.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(), "{case:?}");
+                assert!(engine.find(Kind::Object, "Transient").is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

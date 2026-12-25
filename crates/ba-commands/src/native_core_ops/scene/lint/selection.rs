@@ -26,18 +26,16 @@ pub(super) fn canonical(engine: &NativeEngine) -> Result<Vec<Entry>, CommandErro
     let mut out: Vec<(Entry, [bool; 2])> = vec![];
     let mut place: HashMap<String, usize> = HashMap::new();
     // Objects and their records are both in the document's order.
-    for (record, info) in file.objects().zip(capture::objects(engine)?) {
-        if record.name != info.name {
+    for (record, info) in file.ids("OB").zip(capture::objects(engine)?) {
+        if record.id_name() != info.name {
             continue;
         }
-        let linked = file
-            .get(record.old)
-            .is_some_and(|record| record.ptr("id.lib") != 0);
+        let linked = record.ptr("id.lib") != 0;
         // Smaller is better.
         let rank = [!info.in_scene, linked];
         let entry = Entry {
             info,
-            old: record.old,
+            old: record.old(),
         };
         match place.get(&entry.info.name) {
             Some(&at) if out[at].1 <= rank => {}
@@ -60,12 +58,14 @@ pub(super) fn objects(all: &[Entry], params: &Value) -> Result<Vec<Entry>, Comma
             .cloned()
             .collect());
     };
-    let mut out: Vec<Entry> = vec![];
+    let mut out = Vec::new();
     let mut missing = vec![];
+    let names_to_objects: HashMap<_, _> = all.iter().map(|o| (o.info.name.as_str(), o)).collect();
+    let mut seen = HashSet::new();
     for name in names.iter().filter_map(Value::as_str) {
-        match all.iter().find(|o| o.info.name == name) {
-            Some(_) if out.iter().any(|o| o.info.name == name) => {}
-            Some(object) => out.push(object.clone()),
+        match names_to_objects.get(name) {
+            Some(_) if !seen.insert(name) => {}
+            Some(&object) => out.push(object.clone()),
             None => missing.push(name),
         }
     }

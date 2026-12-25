@@ -157,6 +157,12 @@ struct Vec2Buffer(u64);
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Vec3Buffer(u64);
+
+#[repr(C)]
+struct Vec3List {
+    data: *mut Vec3,
+    count: usize,
+}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Vec4Buffer(u64);
@@ -378,6 +384,9 @@ unsafe extern "C" {
     fn ufbxw_view_real_array(scene: *mut c_void, data: *const f64, count: usize) -> RealBuffer;
     fn ufbxw_view_vec2_array(scene: *mut c_void, data: *const Vec2, count: usize) -> Vec2Buffer;
     fn ufbxw_view_vec3_array(scene: *mut c_void, data: *const Vec3, count: usize) -> Vec3Buffer;
+    fn ufbxw_create_vec3_buffer(scene: *mut c_void, count: usize) -> Vec3Buffer;
+    fn ufbxw_edit_vec3_buffer(scene: *mut c_void, buffer: Vec3Buffer) -> Vec3List;
+    fn ufbxw_free_buffer(scene: *mut c_void, buffer: u64);
     fn ufbxw_view_vec4_array(scene: *mut c_void, data: *const Vec4, count: usize) -> Vec4Buffer;
 
     // Generic element properties
@@ -1082,6 +1091,79 @@ impl Scene {
         unsafe {
             let buf = ufbxw_view_vec3_array(self.raw, vertices.as_ptr(), vertices.len());
             ufbxw_mesh_set_vertices(self.raw, mesh.0, buf);
+        }
+    }
+
+    fn vec3_buffer(&mut self, values: impl ExactSizeIterator<Item = Vec3>) -> Vec3Buffer {
+        let len = values.len();
+        // The newly allocated C-owned buffer is uniquely borrowed and does
+        // not live across calls into the writer while we fill it.
+        unsafe {
+            let buf = ufbxw_create_vec3_buffer(self.raw, len);
+            if buf.0 == 0 || len == 0 {
+                return buf;
+            }
+            let list = ufbxw_edit_vec3_buffer(self.raw, Vec3Buffer(buf.0));
+            if list.data.is_null() || list.count != len {
+                ufbxw_free_buffer(self.raw, buf.0);
+                return Vec3Buffer(0);
+            }
+            let mut values = values;
+            for i in 0..len {
+                let Some(value) = values.next() else {
+                    ufbxw_free_buffer(self.raw, buf.0);
+                    return Vec3Buffer(0);
+                };
+                list.data.add(i).write(value);
+            }
+            buf
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mesh_write_vertices(&mut self, mesh: Mesh, vertices: impl ExactSizeIterator<Item = Vec3>) {
+        if !self.reject_handle(mesh, "mesh") {
+            let buf = self.vec3_buffer(vertices);
+            unsafe { ufbxw_mesh_set_vertices(self.raw, mesh.0, buf) };
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mesh_write_normals(&mut self, mesh: Mesh, normals: impl ExactSizeIterator<Item = Vec3>, mapping: AttributeMapping) {
+        if !self.reject_handle(mesh, "mesh") {
+            let buf = self.vec3_buffer(normals);
+            unsafe { ufbxw_mesh_set_normals(self.raw, mesh.0, buf, mapping) };
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mesh_write_tangent_frame(
+        &mut self,
+        mesh: Mesh,
+        set: i32,
+        name: &str,
+        tangents: impl ExactSizeIterator<Item = Vec3>,
+        binormals: impl ExactSizeIterator<Item = Vec3>,
+        mapping: AttributeMapping,
+    ) {
+        if self.reject_handle(mesh, "mesh") {
+            return;
+        }
+        // Allocate and consume one buffer at a time so there is no extra
+        // direction or binormal array between Rust and the writer.
+        let directions = self.vec3_buffer(tangents);
+        unsafe { ufbxw_mesh_set_tangents(self.raw, mesh.0, set, directions, mapping) };
+        if !name.is_empty() {
+            unsafe { ufbxw_mesh_set_attribute_name_len(
+                self.raw, mesh.0, MeshAttribute::Tangent, set, name.as_ptr().cast(), name.len(),
+            ) };
+        }
+        let bitangents = self.vec3_buffer(binormals);
+        unsafe { ufbxw_mesh_set_binormals(self.raw, mesh.0, set, bitangents, mapping) };
+        if !name.is_empty() {
+            unsafe { ufbxw_mesh_set_attribute_name_len(
+                self.raw, mesh.0, MeshAttribute::Binormal, set, name.as_ptr().cast(), name.len(),
+            ) };
         }
     }
 

@@ -47,7 +47,7 @@ fn bits(x: f32) -> u32 {
 #[derive(Clone, Copy)]
 pub(super) struct Reusable<'a> {
     mesh: &'a Mesh,
-    uv_layers: &'a [Vec<[f32; 2]>],
+    uv_layers: &'a [ba_scene_graph::MeshArray<[f32; 2]>],
     transform: [u32; 12],
     slots: usize,
     fingerprint: u64,
@@ -464,7 +464,7 @@ pub(super) fn prepare(
     let layers = Layers {
         uv: if !options.texcoords { Vec::new() }
             else if let Some(note) = note.filter(|n| !n.uv_layers.is_empty()) {
-                note.uv_layers.iter().filter(|l| l.len() == corners).map(Vec::as_slice).collect()
+                note.uv_layers.iter().filter(|l| l.len() == corners).map(ba_scene_graph::MeshArray::as_slice).collect()
             } else if !mesh.uv.is_empty() { vec![mesh.uv.as_slice()] }
             else if slots.iter().any(|id| notes.get(id).is_some_and(|note| note.textured())) {
                 fallback_uv = vec![[0.; 2]; corners];

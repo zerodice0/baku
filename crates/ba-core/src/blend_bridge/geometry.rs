@@ -829,6 +829,91 @@ impl DeformTopologyCache {
     }
 }
 
+/// Adjacency for small edits to a validated, smooth triangle/quad mesh.
+#[derive(Debug)]
+pub(super) struct MeshRowPlan {
+    vertex_offsets: Vec<u32>,
+    incident_faces: Vec<u32>,
+    triangle_offsets: Vec<u32>,
+}
+
+impl MeshRowPlan {
+    pub(super) fn build(vertices: usize, corners: &[i32], offsets: &[i32]) -> Option<Self> {
+        if vertices == 0 || offsets.len() < 2 || corners.len() > 4_194_304 {
+            return None;
+        }
+        let mut vertex_offsets = vec![0u32; vertices + 1];
+        let mut triangle_offsets = Vec::with_capacity(offsets.len());
+        triangle_offsets.push(0u32);
+        for pair in offsets.windows(2) {
+            let face = corners.get(pair[0] as usize..pair[1] as usize)?;
+            let n = face.len();
+            if !(3..=4).contains(&n) {
+                return None;
+            }
+            for (i, &vertex) in face.iter().enumerate() {
+                if face[..i].contains(&vertex) {
+                    return None;
+                }
+                *vertex_offsets.get_mut(usize::try_from(vertex).ok()? + 1)? += 1;
+            }
+            triangle_offsets.push(triangle_offsets.last()?.checked_add(n as u32 - 2)?);
+        }
+        for i in 1..vertex_offsets.len() {
+            vertex_offsets[i] = vertex_offsets[i].checked_add(vertex_offsets[i - 1])?;
+        }
+        let mut cursor = vertex_offsets[..vertices].to_vec();
+        let mut incident_faces = vec![0; corners.len()];
+        for (face, pair) in offsets.windows(2).enumerate() {
+            for &vertex in &corners[pair[0] as usize..pair[1] as usize] {
+                let at = &mut cursor[vertex as usize];
+                incident_faces[*at as usize] = face as u32;
+                *at += 1;
+            }
+        }
+        Some(Self { vertex_offsets, incident_faces, triangle_offsets })
+    }
+
+    fn faces(&self, vertex: usize) -> &[u32] {
+        &self.incident_faces[self.vertex_offsets[vertex] as usize..self.vertex_offsets[vertex + 1] as usize]
+    }
+
+    pub(super) fn update_normals(
+        &self, previous: &SceneMesh, positions: &[[f32; 3]], corners: &[i32],
+        offsets: &[i32], rows: std::ops::Range<usize>,
+    ) -> Option<Vec<[f32; 3]>> {
+        if previous.corner_normals || previous.normals.len() != positions.len()
+            || self.triangle_offsets.last().copied()? as usize != previous.indices.len()
+        {
+            return None;
+        }
+        let faces: std::collections::HashSet<_> = rows.clone().flat_map(|v| self.faces(v).iter().copied()).collect();
+        let mut adjacent: std::collections::HashSet<_> = rows.collect();
+        let mut triangles = Vec::with_capacity(2);
+        for face in faces {
+            let face = face as usize;
+            let verts = &corners[offsets[face] as usize..offsets[face + 1] as usize];
+            triangles.clear();
+            if !corner_tris::corner_tris(verts.len(), |i| positions[verts[i] as usize], &mut triangles) {
+                return None;
+            }
+            let previous = &previous.indices[self.triangle_offsets[face] as usize..self.triangle_offsets[face + 1] as usize];
+            if !triangles.iter().map(|tri| tri.map(|i| verts[i] as u32)).eq(previous.iter().copied()) {
+                return None;
+            }
+            adjacent.extend(verts.iter().map(|&v| v as usize));
+        }
+        let mut normals = previous.normals.to_vec();
+        for vertex in adjacent {
+            let normal = ba_blend::mesh::incident_vertex_normal(
+                positions, corners, offsets, vertex, self.faces(vertex),
+            ).ok()?;
+            normals[vertex] = checked_normal(normal, "vertex normal").ok()?;
+        }
+        Some(normals)
+    }
+}
+
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     let mut output = lower_attributes(m, slots)?;

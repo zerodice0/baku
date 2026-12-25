@@ -27,6 +27,22 @@ impl PreparedShapes {
         }))
     }
 
+    pub(super) fn positions_for_polygon(
+        &self, blend: &Blend<'_>, locked: Option<usize>, mesh: &Mesh, frame: f32,
+        channels: &ba_blend::shape::ShapeKeys, warnings: &mut Vec<String>,
+    ) -> Result<Vec<[f32; 3]>> {
+        if let Some(positions) = locked.and_then(|i| locked_positions(&self.keys, i, mesh)) {
+            return Ok(positions.into_owned());
+        }
+        ensure!(frame.is_finite(), "invalid shape key animation frame");
+        let key = blend.get(self.key_old).filter(|value| value.ty() == "Key")
+            .context("missing shape key owner")?;
+        let coefficients = coefficients(blend, key, channels, frame, warnings)?;
+        let blended = shape::blend(&self.shapes, &coefficients)?;
+        ensure!(blended.len() == mesh.positions.len(), "shape key result vertex count mismatch");
+        Ok(blended.into_iter().map(|position| position.to_array()).collect())
+    }
+
     pub(super) fn evaluate(
         &self,
         blend: &Blend<'_>,

@@ -75,9 +75,13 @@ pub(super) struct DependencyPlan {
     /// Whether this authored revision is eligible for incremental frame-only
     /// snapshot patching.
     pub can_incremental: bool,
+    /// Disk-affecting features that require an explicit refresh even when
+    /// the current engine has not changed an authored block or frame.
+    pub path_dependent: bool,
     /// Authored transforms that affect only their own entity in a scene with
     /// no disk-backed evaluation inputs. Empty when that proof is unavailable.
     pub isolated_transforms: HashSet<u64>,
+    pub has_object_slot_overrides: bool,
     pub isolated_materials: bool,
     /// Active scene block address.
     pub scene_old: u64,
@@ -789,8 +793,8 @@ impl DependencyPlan {
             } else {
                 key(namespace, b"ME", o.data)
             };
-            // Populate dynamic mesh cache for no-modifier dynamic meshes (e.g. shape-key meshes).
-            if !has_render_mods && !dyn_mesh_cache.contains_key(&o.data)
+            // Pure skin and shape-key evaluation can reuse the same static cage.
+            if (!has_render_mods || armature_only(blend, o)) && !dyn_mesh_cache.contains_key(&o.data)
                 && let Ok(base_mesh) = blend.mesh(o.data)
             {
                 let prepared_shapes = shapes::PreparedShapes::build(blend, &base_mesh).ok().flatten();
@@ -1116,9 +1120,10 @@ impl DependencyPlan {
             && !dyn_unsupported_staged_attrs
             && !active_cam_has_constraints;
 
+        let path_dependent = super::path_dependent(blend);
         let isolated_transforms = if can_incremental
             && adt_owners.is_empty()
-            && !super::path_dependent(blend)
+            && !path_dependent
             && objects.iter().all(|o| {
                 matches!(o.ty, ObjectType::Mesh | ObjectType::Empty | ObjectType::Camera | ObjectType::Light)
                     && o.modifiers.is_empty()
@@ -1162,7 +1167,9 @@ impl DependencyPlan {
 
         Self {
             can_incremental,
+            path_dependent,
             isolated_transforms,
+            has_object_slot_overrides: objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object)),
             isolated_materials,
             scene_old,
             world_old,
@@ -1412,6 +1419,12 @@ fn canonical_indices_hash(indices: &[[u32; 3]]) -> H {
 /// meshes, materials, lights, cameras, and assets completely untouched.
 pub(super) type IncrementalFrameOutput = (Arc<Snapshot>, Vec<String>, PreviewPolygonMap);
 
+fn armature_only(blend: &Blend<'_>, object: &Object) -> bool {
+    let mut active = object.modifiers.iter()
+        .filter(|m| eval::modifier_visible(blend, m) && !eval::skip_in_stack(&m.kind));
+    active.next().is_some_and(|m| m.kind == "ARMATURE") && active.next().is_none()
+}
+
 pub(super) fn lower_frame_incremental(
     blend: &Blend<'_>,
     dir: &Path,
@@ -1419,6 +1432,7 @@ pub(super) fn lower_frame_incremental(
     document_id: Id,
     cached: &mut CachedLower,
     geometry_cache: &super::GeometryCache,
+    programs: Option<(u64, &rigs::SkinPrograms)>,
 ) -> Result<Option<IncrementalFrameOutput>> {
     let Some(prev_snap) = cached.snapshot.as_ref().map(Arc::clone) else {
         return Ok(None);
@@ -1559,7 +1573,7 @@ pub(super) fn lower_frame_incremental(
         cache_meshes,
         cache_warnings,
     } = if plan.dyn_has_constraints_or_rigs {
-        rigs::evaluate(blend, dir, &dyn_objects, frame)
+        rigs::evaluate_with_programs(blend, dir, &dyn_objects, frame, programs)
     } else {
         rigs::Sample::default()
     };
@@ -1904,13 +1918,30 @@ pub(super) fn lower_frame_incremental(
             let any_generated_axis = users
                 .values()
                 .any(|slots| slots.iter().any(|s| cached.axes.contains_key(s)));
-            if all_no_mods
+            let plain_skin = if users.len() == 1 && !all_no_mods {
+                let id = *users.keys().next().unwrap();
+                dyn_evaluated.get(&id).and_then(|&idx| {
+                    let owner = &dyn_objects[idx];
+                    armature_only(blend, owner)
+                        .then(|| skins.get(&owner.old).map(|positions| (id, positions)))
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            if (all_no_mods || plain_skin.is_some())
                 && !any_generated_axis
                 && let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old)
-                && let Some(prepared) = cached_dm.prepared_shapes.as_ref()
                 && let Some(deform_topo) = cached_dm.deform_topo.as_ref()
-                && let Ok(deformed_positions) =
-                    prepared.evaluate(blend, frame, Some(actions_pair), &mut warnings)
+                && let Some(deformed_positions) = if let Some((id, positions)) = plain_skin {
+                    prev_snap.mesh_stream_hashes(id)
+                        .filter(|(_, indices)| *indices == cached_dm.base_indices_hash)
+                        .map(|_| positions.clone())
+                } else {
+                    cached_dm.prepared_shapes.as_ref().and_then(|prepared| {
+                        prepared.evaluate(blend, frame, Some(actions_pair), &mut warnings).ok()
+                    })
+                }
                 && let Some(deformed_normals) =
                     deform_topo.try_deform_normals(&cached_dm.base_mesh, &deformed_positions)
             {

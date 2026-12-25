@@ -418,7 +418,7 @@ impl GeometryCache {
         cache.make_room(bytes.min(MAX_BYTES));
     }
 
-    pub(super) fn insert_polygon(&self, key: Key, cage: &Arc<Mesh>, cost: usize) {
+    pub(in crate::blend_bridge) fn insert_polygon(&self, key: Key, cage: &Arc<Mesh>, cost: usize) {
         let bytes = size_of::<(Key, Entry)>() + size_of::<Mesh>() + cage_bytes(cage);
         if bytes > MAX_BYTES {
             return;
@@ -516,7 +516,7 @@ pub(in crate::blend_bridge) fn render_bytes(mesh: &RenderMesh) -> usize {
         + allocation(&mesh.attrs) + allocation(&mesh.slots)
 }
 
-fn cage_bytes(mesh: &Mesh) -> usize {
+pub(in crate::blend_bridge) fn cage_bytes(mesh: &Mesh) -> usize {
     let uv = |layers: &Vec<ba_blend::mesh::Float2Attribute>| {
         allocation(layers) + layers.iter().map(|layer| layer.name.capacity() + size_of_val(layer.values.as_ref())).sum::<usize>()
     };

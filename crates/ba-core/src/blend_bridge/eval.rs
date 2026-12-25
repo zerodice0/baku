@@ -1166,18 +1166,10 @@ pub(super) fn lower_in_with_cage(
     mut evaluated_cage: Option<&mut Option<Mesh>>,
 ) -> Result<RenderMesh> {
     let mut warnings = Vec::new();
-    let result = lower_in_with_cage_impl(
-        file,
-        mesh,
-        object,
-        slots,
-        skin,
-        remaining,
-        nodes,
-        evaluated_cage.as_deref_mut(),
-        &mut warnings,
-        false,
-    );
+    let result = lower_stack(
+        file, CageInput::Mutable(mesh), object, slots, skin, remaining, nodes,
+        StackEnd::Render, evaluated_cage.as_deref_mut(), &mut warnings, false,
+    ).map(StackResult::render);
     if let Some(mesh) = evaluated_cage.and_then(Option::as_mut) {
         let _ = stack_geometry::cage_edges(mesh);
     }
@@ -1229,9 +1221,10 @@ pub(super) fn lower_in_with_cage_warnings(
         let initial_budget = *remaining;
         let initial_warnings = warnings.len();
         let mut cage = None;
-        let mut result = Arc::new(lower_in_with_cage_impl(
-            file, mesh, object, slots, skin, remaining, nodes, Some(&mut cage), warnings, true,
-        )?);
+        let mut result = Arc::new(lower_stack(
+            file, CageInput::Mutable(mesh), object, slots, skin, remaining, nodes,
+            StackEnd::Render, Some(&mut cage), warnings, true,
+        )?.render());
         *cage_out = cage.map(Arc::new);
         if let Some((cache, revision)) = cache_key
             && let Some(cage) = cage_out
@@ -1243,7 +1236,27 @@ pub(super) fn lower_in_with_cage_warnings(
         }
         return Ok(result);
     }
-    lower_in_with_cage_impl(file, mesh, object, slots, skin, remaining, nodes, None, warnings, true).map(Arc::new)
+    lower_stack(
+        file, CageInput::Mutable(mesh), object, slots, skin, remaining, nodes,
+        StackEnd::Render, None, warnings, true,
+    ).map(|result| Arc::new(result.render()))
+}
+
+pub(super) fn polygon_cage(
+    file: &Blend<'_>, mesh: Arc<Mesh>, object: &Object, slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Arc<Mesh>> {
+    let StackResult::Mesh(mut mesh) = lower_stack(
+        file, CageInput::Shared(mesh), object, slots, skin, remaining, nodes,
+        StackEnd::Cage { charge_base: true }, None, warnings, true,
+    )? else {
+        anyhow::bail!("the modifiers leave no polygon mesh");
+    };
+    mesh.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
+    let mut cage = Arc::new(mesh);
+    complete_cage(&mut cage);
+    Ok(cage)
 }
 
 pub(super) fn subdivision_polygon(
@@ -1315,19 +1328,36 @@ fn armature_moves_nothing(
                 .any(|bone| reaches(bone, (by & 2 == 0).then_some(&mesh.vertex_groups))))
 }
 
+enum CageInput<'a> {
+    Mutable(&'a mut Mesh),
+    Shared(Arc<Mesh>),
+}
+
+impl std::ops::Deref for CageInput<'_> {
+    type Target = Mesh;
+
+    fn deref(&self) -> &Mesh {
+        match self {
+            Self::Mutable(mesh) => mesh,
+            Self::Shared(mesh) => mesh,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn lower_in_with_cage_impl(
+fn lower_stack(
     file: &Blend<'_>,
-    mesh: &mut Mesh,
+    mesh: CageInput<'_>,
     object: &Object,
     slots: &[Id],
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
     nodes: &nodes_mesh::NodesContext,
-    mut evaluated_cage: Option<&mut Option<Mesh>>,
+    end: StackEnd,
+    evaluated_cage: Option<&mut Option<Mesh>>,
     warnings: &mut Vec<String>,
     partial_on_unsupported: bool,
-) -> Result<RenderMesh> {
+) -> Result<StackResult> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
     ensure!(
@@ -1354,7 +1384,7 @@ fn lower_in_with_cage_impl(
                 !(p.int("type") == 2 && p.int("ren_as") == 6) && matches!(p.int("ren_as"), 7 | 8)
             });
         if instanced {
-            return particle_geometry::lower(raw, object, mesh, slots, remaining);
+            return particle_geometry::lower(raw, object, &mesh, slots, remaining).map(StackResult::Render);
         }
     }
     // A particle system modifier records the emitter at its stack position
@@ -1371,7 +1401,7 @@ fn lower_in_with_cage_impl(
             .is_some_and(|m| m.kind == "ARMATURE")
     {
         let skipped = active_modifiers.remove(0);
-        if !armature_moves_nothing(file, mesh, skipped) {
+        if !armature_moves_nothing(file, &mesh, skipped) {
             warnings.push(format!(
                 "Object '{}': unsupported modifier '{}' (ARMATURE): unsupported armature settings (e.g. bone envelopes)",
                 object.name, skipped.name
@@ -1414,7 +1444,7 @@ fn lower_in_with_cage_impl(
     }
     // A full mesh-sequence cache (e.g. USD) can change vertex and face topology
     // on every frame; run any remaining modifiers on top of the cached frame mesh.
-    let result = if let Some(cached_mesh) = full_cache {
+    if let Some(cached_mesh) = full_cache {
         let mut working = cached_mesh.clone();
         working.old = mesh.old;
         working.name = mesh.name.clone();
@@ -1445,7 +1475,7 @@ fn lower_in_with_cage_impl(
             slots,
             remaining,
             nodes,
-            StackEnd::Render,
+            end,
             Some(&mut cage_slot),
             warnings,
             partial_on_unsupported,
@@ -1455,55 +1485,67 @@ fn lower_in_with_cage_impl(
         }
         out
     } else if armature || cached {
-        let mut positions = skin.context("unresolved armature or saved cache")?;
+        let positions = skin.context("unresolved armature or saved cache")?;
         ensure!(
             positions.len() == mesh.positions.len(),
             "skin vertex count mismatch"
         );
-        std::mem::swap(&mut mesh.positions, &mut positions);
-        let normals = std::mem::take(&mut mesh.normals);
-        let custom = mesh.custom_normals.take();
-        let result = run_stack(
-            file,
-            object,
-            mesh,
-            active,
-            slots,
-            remaining,
-            nodes,
-            StackEnd::Render,
-            evaluated_cage.as_deref_mut(),
-            warnings,
-            partial_on_unsupported,
-        );
-        mesh.custom_normals = custom;
-        mesh.normals = normals;
-        mesh.positions = positions;
-        result
+        let mut active = active;
+        match mesh {
+            CageInput::Mutable(mesh) => {
+                let old_positions = std::mem::replace(&mut mesh.positions, positions);
+                let normals = std::mem::take(&mut mesh.normals);
+                let custom = mesh.custom_normals.take();
+                let result = run_stack(
+                    file, object, mesh, active, slots, remaining, nodes, end,
+                    evaluated_cage, warnings, partial_on_unsupported,
+                );
+                mesh.custom_normals = custom;
+                mesh.normals = normals;
+                mesh.positions = old_positions;
+                result
+            }
+            CageInput::Shared(mesh) => {
+                let mesh = mesh.with_deformed_positions(positions);
+                if matches!(end, StackEnd::Cage { .. }) && active.peek().is_none() {
+                    charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+                    return Ok(StackResult::Mesh(mesh));
+                }
+                run_stack(
+                    file, object, &mesh, active, slots, remaining, nodes, end,
+                    evaluated_cage, warnings, partial_on_unsupported,
+                )
+            }
+        }
     } else {
         run_stack(
             file,
             object,
-            mesh,
+            &mesh,
             active,
             slots,
             remaining,
             nodes,
-            StackEnd::Render,
+            end,
             evaluated_cage,
             warnings,
             partial_on_unsupported,
         )
-    }?;
-    match result {
-        StackResult::Render(mesh) => Ok(mesh),
-        StackResult::Mesh(_) => unreachable!("complete stack has a render mesh"),
     }
 }
 
 enum StackResult {
     Render(RenderMesh),
     Mesh(Mesh),
+}
+
+impl StackResult {
+    fn render(self) -> RenderMesh {
+        match self {
+            Self::Render(mesh) => mesh,
+            Self::Mesh(_) => unreachable!("render stack has a render mesh"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

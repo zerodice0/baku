@@ -883,6 +883,11 @@ pub struct Object {
     pub instance_type: i32,
 }
 
+pub(crate) fn object_scale(value: Value<'_>) -> [f32; 3] {
+    value.field("scale").or_else(|| value.field("size"))
+        .map_or([1.0; 3], |field| field.floats::<3>(""))
+}
+
 impl Object {
     fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Self {
         let old = v.old();
@@ -899,13 +904,7 @@ impl Object {
         let loc = floats_or::<3>(v, "loc", [0.0; 3]);
         let rot = floats_or::<3>(v, "rot", [0.0; 3]);
         let quat = floats_or::<4>(v, "quat", [1.0, 0.0, 0.0, 0.0]);
-        let scale = if v.field("scale").is_some() {
-            v.floats::<3>("scale")
-        } else if v.field("size").is_some() {
-            v.floats::<3>("size")
-        } else {
-            [1.0; 3]
-        };
+        let scale = object_scale(v);
         let rotmode = int_any(v, &["rotmode"], 1) as i32;
         let raw_bits = if v.field("visibility_flag").is_some() {
             v.int("visibility_flag")

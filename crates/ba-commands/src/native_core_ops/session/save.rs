@@ -4,11 +4,10 @@
 use super::super::NativeCommandContext;
 use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
-use ba_blend::{Blend, Compression};
+use ba_blend::Compression;
 use ba_core::dom::{NativeEngine, ShimError};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
 
@@ -133,28 +132,22 @@ fn write_scene(engine: &NativeEngine, dest: &Path, compress: bool) -> Result<u64
     let plan = unused::write_plan(authored, |id| engine.apidata_session_users(id));
     let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
     write_file(dest, |out| {
-        if !linked && !compress {
-            return Ok(plan.write(authored, out)?);
+        if !linked {
+            return if compress {
+                Ok(plan.write_zstd(authored, out)?)
+            } else {
+                Ok(plan.write(authored, out)?)
+            };
         }
         let mode = if compress { Compression::Zstd } else { Compression::Raw };
         let filtered;
         let file = if plan.unchanged() {
             authored
         } else {
-            let mut bytes = Vec::new();
-            plan.write(authored, &mut bytes)?;
-            filtered = Blend::from_raw(bytes)?;
+            filtered = plan.filtered(authored)?;
             &filtered
         };
-        if linked && let Cow::Owned(bytes) = ba_blend::linked::serialize_library_references(file)? {
-            if compress {
-                return Ok(Blend::from_raw(bytes)?.write(out, mode)?);
-            }
-            Blend::parse(&bytes)?;
-            out.write_all(&bytes)?;
-            return Ok(());
-        }
-        Ok(file.write(out, mode)?)
+        Ok(ba_blend::linked::write_library_references(file, out, mode)?)
     })
 }
 
@@ -308,6 +301,7 @@ fn reopen_loss_issues(losses: &Value) -> Vec<Value> {
 mod tests {
     use super::super::super::testkit::Harness;
     use super::*;
+    use ba_blend::Blend;
     use ba_core::dom::Kind;
     use ba_protocol::ErrorCode;
 
@@ -751,6 +745,22 @@ mod tests {
             let path = h.path(&format!("case-{link}-{override_}.blend"));
             h.ok("session.save", json!({"path": path, "copy": true, "compress": override_}));
             let written = std::fs::read(&path).unwrap();
+            if link {
+                let authored = h.engine.document();
+                let plan = unused::write_plan(authored, |id| h.engine.apidata_session_users(id));
+                let mut raw = Vec::new();
+                plan.write(authored, &mut raw).unwrap();
+                let streamed = plan.filtered(authored).unwrap();
+                assert!(streamed.as_bytes() == raw, "save filter changed the raw stream");
+                let filtered = Blend::from_raw(raw).unwrap();
+                let ordered = ba_blend::linked::serialize_library_references(&filtered).unwrap();
+                let expected = if override_ {
+                    Blend::parse(&ordered).unwrap().to_bytes(Compression::Zstd).unwrap()
+                } else {
+                    ordered.into_owned()
+                };
+                assert!(written == expected, "save stream differs (compressed: {override_})");
+            }
             let file = Blend::parse(&written).unwrap();
             assert_eq!(file.ids("KE").count(), expected_shape_keys);
             assert_eq!(file.libraries().count(), usize::from(link));

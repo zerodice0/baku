@@ -1883,6 +1883,10 @@ pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>,
     Ok(id_digests(&parse_scene(&save)?, &[]))
 }
 
+pub(crate) fn digest_document_ids(document: &ba_blend::Blend<'_>) -> Result<BTreeMap<(String, String), u64>, String> {
+    Ok(id_digests(&parse_document(document)?, &[]))
+}
+
 /// Reuse an unchanged ID only if all its blocks and the interpretation of their pointers
 /// are identical. A rename, changed library, address reassignment or different SDNA
 /// invalidates the shortcut even for byte-identical payloads.

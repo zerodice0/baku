@@ -205,11 +205,11 @@ pub(super) struct Local<'a> {
     pub faces: Arc<Vec<[usize; 3]>>,
 }
 
-impl<'a> Local<'a> {
+impl Local<'_> {
     // Evaluation may split a vertex along a seam. A mesh that no longer has
     // the authored vertex count is welded by exact position, so that shared
     // edges are shared again. `None` when a triangle names a missing vertex.
-    fn new(surface: &'a geom::Surface, kept: bool) -> Option<Self> {
+    fn faces(surface: &geom::Surface, kept: bool) -> Option<Arc<Vec<[usize; 3]>>> {
         let count = surface.local_positions.len();
         if surface.positions.len() != count
             || surface
@@ -220,22 +220,16 @@ impl<'a> Local<'a> {
         {
             return None;
         }
-        let mut ids: Vec<usize> = (0..count).collect();
-        if !kept {
-            let mut first = HashMap::with_capacity(ids.len());
-            for (i, p) in surface.local_positions.iter().enumerate() {
-                ids[i] = *first.entry(p.map(f64::to_bits)).or_insert(i);
-            }
-        }
-        let faces = surface
-            .triangles
-            .iter()
-            .map(|t| t.map(|v| ids[v as usize]))
-            .collect();
-        Some(Self {
-            surface,
-            faces: Arc::new(faces),
-        })
+        let faces = if kept {
+            surface.triangles.iter().map(|t| t.map(|v| v as usize)).collect()
+        } else {
+            let mut first = HashMap::with_capacity(count);
+            let ids: Vec<_> = surface.local_positions.iter().enumerate()
+                .map(|(i, p)| *first.entry(p.map(f64::to_bits)).or_insert(i))
+                .collect();
+            surface.triangles.iter().map(|t| t.map(|v| ids[v as usize])).collect()
+        };
+        Some(Arc::new(faces))
     }
 
     pub fn unchanged_shape(&self, authored: &Authored) -> bool {
@@ -359,15 +353,21 @@ fn has_animation(id: Value<'_>) -> bool {
 
 // Single-pose hint. Follow dependencies, including parents of modifier
 // targets, without looping on mutually constrained objects.
-fn animated(file: &Blend<'_>, object: u64) -> bool {
-    let mut pending = vec![object];
+fn animated(file: &Blend<'_>, root: &Object) -> bool {
+    let mut pending = vec![root.old];
     let mut seen = HashSet::new();
     while let Some(old) = pending.pop() {
         if old == 0 || !seen.insert(old) {
             continue;
         }
-        let (Some(record), Some(object)) = (file.get(old), file.object(old)) else {
-            continue;
+        let Some(record) = file.get(old) else { continue; };
+        let decoded;
+        let object = if old == root.old {
+            root
+        } else {
+            let Some(value) = file.object(old) else { continue; };
+            decoded = value;
+            &decoded
         };
         if has_animation(record) || record.list("constraints").next().is_some() {
             return true;
@@ -534,6 +534,19 @@ pub(super) struct Source {
     pub object: u64,
 }
 
+struct Topology {
+    corners: Option<Corners>,
+    faces: Arc<Vec<[usize; 3]>>,
+}
+
+impl Topology {
+    fn read(surface: &geom::Surface, authored: Option<&Authored>) -> Option<Self> {
+        let corners = authored.and_then(|a| a.corners(&surface.triangles, surface.positions.len()));
+        let faces = Local::faces(surface, corners.is_some())?;
+        Some(Self { corners, faces })
+    }
+}
+
 /// What a sweep keeps between poses.
 #[derive(Default)]
 pub(super) struct Sweep {
@@ -576,6 +589,8 @@ impl Sweep {
             shaders: HashMap::new(),
             images: HashMap::new(),
         };
+        let snapshot = engine.snapshot();
+        let mut topology = HashMap::new();
         let mut pending = Vec::with_capacity(self.sources.len());
         for i in 0..self.sources.len() {
             let Some(object) = file.object(self.sources[i].object) else {
@@ -588,12 +603,24 @@ impl Sweep {
                 continue;
             };
             let authored = self.authored(file, object.data);
-            let corners = authored
-                .as_ref()
-                .and_then(|a| a.corners(&surface.triangles, surface.positions.len()));
-            let Some(local) = Local::new(surface, corners.is_some()) else {
-                continue;
+            // The authored loops are per mesh ID, while split vertices can
+            // depend on the evaluated position and index streams. Do not
+            // share topology just because two modified objects share data.
+            let shared = file.get(object.data).is_some_and(|mesh| mesh.int("id.us") > 1);
+            let key = shared.then(|| {
+                let entity = snapshot.entity(engine.object_entity_id(&object.name)?)?;
+                let mesh = snapshot.mesh(entity.geometry)?;
+                Some((object.data, mesh.positions, mesh.indices))
+            }).flatten();
+            let uncached;
+            let shape = if let Some(key) = key {
+                topology.entry(key).or_insert_with(|| Topology::read(surface, authored.as_deref()))
+            } else {
+                uncached = Topology::read(surface, authored.as_deref());
+                &uncached
             };
+            let Some(Topology { corners, faces }) = shape.as_ref() else { continue; };
+            let local = Local { surface, faces: Arc::clone(faces) };
             let points: Vec<_> = surface.positions.iter().map(|&p| DVec3::from(p)).collect();
             // A single pose uses the animation hint only. A sweep determines
             // motion solely by comparing the evaluated geometry digests.
@@ -610,7 +637,7 @@ impl Sweep {
                 bounds: Bounds::of(&points),
                 points,
                 faces: Arc::clone(&local.faces),
-                animated: !self.multiple && animated(file, object.old),
+                animated: !self.multiple && animated(file, &object),
                 signature,
                 quad_first: vec![],
                 surface: OnceLock::new(),
@@ -668,7 +695,7 @@ impl Sweep {
                     Some(layer) if !has_active || name != authored.active => {
                         // A named map follows the authored loops, which only a
                         // mesh that kept its topology still has.
-                        if let Some(corners) = &corners
+                        if let Some(corners) = corners
                             && let Some(uv) = corners
                                 .loops
                                 .iter()
@@ -686,7 +713,7 @@ impl Sweep {
             }
             if comparing
                 && !layers.is_empty()
-                && let Some(corners) = &corners
+                && let Some(corners) = corners
             {
                 out.quad_first.clone_from(&corners.quad_first);
             }
