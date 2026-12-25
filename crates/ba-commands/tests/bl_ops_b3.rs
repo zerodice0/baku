@@ -340,6 +340,31 @@ def dump():
     }
 "#;
 #[test]
+fn edited_ramp_color_is_live_and_evaluates_with_its_new_alpha() {
+    shared_engine(|eng| {
+        let mut state = SessionState::new("teartest-ramp-live-color");
+        let mut cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            cycles_device: "CPU".into(),
+            ..BaConfig::default()
+        };
+        let got = ours(eng, &mut state, &mut cfg, r#"
+const material = D.materials.new('Ramp');
+const ramp = material.node_tree.nodes.new('ShaderNodeValToRGB').color_ramp;
+const color = ramp.elements[0].color;
+const before = ramp.evaluate(0.25);
+color[3] = 0;
+const after = ramp.evaluate(0.25);
+__case.extra = [Array.from(before), Array.from(after), Array.from(ramp.elements[0].color)];
+"#);
+        assert_eq!(
+            got["case_extra"],
+            json!([[0.25, 0.25, 0.25, 1], [0.25, 0.25, 0.25, 0.25], [0, 0, 0, 0]])
+        );
+    });
+}
+
+#[test]
 fn shader_socket_defaults_match_stock_after_reopen() {
     let Some(stock) = crate::support::stock_blender() else { return; };
     let dir = tempfile::tempdir().unwrap();

@@ -698,7 +698,14 @@ function __color_ramp_member(p, supports, unavailable, name = "color_ramp") {
         save(s);
       });
       __member(el, "position", () => { const s = read(); return s.elements[idx] ? s.elements[idx].position : 0; }, (v) => { const s = read(); if (s.elements[idx]) { s.elements[idx].position = Number(v); s.elements.sort((a, b) => a.position - b.position); save(s); } });
-      __member(el, "color", () => { const s = read(); return s.elements[idx] ? s.elements[idx].color : [0, 0, 0, 1]; }, (v) => { const s = read(); const arr = Array.from(__unwrap(v)).map(Number); if (s.elements[idx]) { s.elements[idx].color = arr; save(s); } });
+      const color = () => read().elements[idx]?.color ?? [0, 0, 0, 1];
+      const setColor = (v) => {
+        const s = read(), element = s.elements[idx];
+        if (!element) throw __err(ReferenceError, "ColorRampElement was removed", "RNA_REMOVED");
+        element.color = Array.from(__unwrap(v), Number);
+        save(s);
+      };
+      __member(el, "color", () => __custom_vec(4, undefined, color, setColor), setColor);
       __hidden(el, "__cr_idx", idx);
       return el;
     };
