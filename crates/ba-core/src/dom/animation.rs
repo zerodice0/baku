@@ -396,7 +396,7 @@ fn put_uint(dst: &mut [u8], offset: usize, size: usize, value: u64, endian: Endi
     Ok(())
 }
 
-fn put_f32(dst: &mut [u8], offset: usize, value: f32, endian: Endian) -> Result<()> {
+pub(super) fn put_f32(dst: &mut [u8], offset: usize, value: f32, endian: Endian) -> Result<()> {
     put_uint(dst, offset, 4, u64::from(value.to_bits()), endian)
 }
 

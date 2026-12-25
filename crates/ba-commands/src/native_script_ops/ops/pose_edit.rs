@@ -4,7 +4,7 @@ use super::armature_edit::{CANCELLED, FINISHED, boolean, flipped_name, is_armatu
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
-fn poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+pub(super) fn poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mode == "POSE" && is_armature(e, t)
 }
 
@@ -14,16 +14,16 @@ fn active_poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     })
 }
 
-struct PoseBone {
-    channel: Handle,
-    bone: Handle,
+pub(super) struct PoseBone {
+    pub(super) channel: Handle,
+    pub(super) bone: Handle,
     parent: Option<Handle>,
-    name: String,
-    visible: bool,
-    selected: bool,
+    pub(super) name: String,
+    pub(super) visible: bool,
+    pub(super) selected: bool,
 }
 
-fn pose(e: &NativeEngine, object: Handle, arm: Handle) -> Rna<Vec<PoseBone>> {
+pub(super) fn pose(e: &NativeEngine, object: Handle, arm: Handle) -> Rna<Vec<PoseBone>> {
     let rest: HashMap<_, _> = e.bones(arm)?.into_iter().map(|h| {
         e.value(h).map(|v| (v.string("name").to_owned(), h))
     }).collect::<Rna<_>>()?;

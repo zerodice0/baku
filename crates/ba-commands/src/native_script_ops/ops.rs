@@ -33,6 +33,7 @@ mod freestyle;
 mod particles;
 mod parenting;
 mod pose_edit;
+mod pose_animation;
 mod rigid;
 mod scene_edit;
 mod data_blocks;
@@ -52,7 +53,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS]
+    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS, node_edit::OPS, armature_edit::OPS, pose_edit::OPS, pose_animation::OPS, curve_edit::OPS, font_edit::OPS, hair_edit::OPS, lattice_meta_edit::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)

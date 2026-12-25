@@ -286,7 +286,7 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn delete_constraint_children(e: &mut Edit<'_>, data: Key) -> Result<()> {
+pub(in crate::dom) fn delete_constraint_children(e: &mut Edit<'_>, data: Key) -> Result<()> {
     let raw = e.value(data)?;
     if raw.ty() == "bArmatureConstraint" {
         let children: Vec<_> = raw

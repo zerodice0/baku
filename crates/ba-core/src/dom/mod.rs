@@ -50,6 +50,7 @@ pub mod vse {
 }
 mod paths;
 mod pose;
+mod pose_ops;
 pub use pose::{EvaluatedBone, EvaluatedPose, PoseClipboardTransform};
 mod properties;
 pub use properties::init_studio_cycles;

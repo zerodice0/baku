@@ -2639,6 +2639,43 @@ impl NativeEngine {
         Ok(index)
     }
 
+    /// Insert the same value on a series of frames of each given curve in one edit.
+    pub fn pose_propagate_keys(&mut self, values: &[(Handle, f32)], frames: &[f32]) -> Result<()> {
+        let mut edits = Vec::with_capacity(values.len());
+        for &(curve, value) in values {
+            self.writable(curve)?;
+            let raw = self.value(curve)?;
+            let decoded = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+            let mut keys: Vec<_> = decoded_keys(Some(raw), &decoded).collect();
+            for &frame in frames {
+                let i = keys.partition_point(|k| k.frame < frame);
+                let replacement = [Some(i), i.checked_sub(1)].into_iter().flatten()
+                    .find(|&j| keys.get(j).is_some_and(|k| (k.frame - frame).abs() < 0.01));
+                if let Some(j) = replacement {
+                    let key = &mut keys[j];
+                    let delta = value - key.value;
+                    key.value = value;
+                    key.handle_left[1] += delta;
+                    key.handle_right[1] += delta;
+                    key.f1 |= 1;
+                    key.f2 |= 1;
+                    key.f3 |= 1;
+                } else {
+                    let mut key = KeyData::new(frame, value);
+                    if let Some(neighbor) = i.checked_sub(1).and_then(|j| keys.get(j)).or_else(|| keys.get(i)) {
+                        key.interpolation = neighbor.interpolation;
+                    }
+                    keys.insert(i, key);
+                }
+            }
+            edits.push((curve.key, keys));
+        }
+        self.edit(move |e| {
+            for (curve, keys) in edits { replace_keys(e, curve, &keys)?; }
+            Ok(())
+        })
+    }
+
     pub fn fcurve_remove_key(&mut self, curve: Handle, index: usize) -> Result<()> {
         let raw = self.value(curve)?;
         if raw.ptr("fpt") != 0 {
