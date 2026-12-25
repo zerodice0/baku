@@ -1046,6 +1046,16 @@ function __script_poll(id, context, data, override) {
 function __baku_native_required(feature) {
   throw __err(TypeError, feature + " is not implemented by the daemon", "RNA_TYPE");
 }
+/* Blender's file operators that are session commands here. The policy check refuses them as
+   it would the operator: a rollback probe, a program the file carries. */
+const __SESSION_OPS = ["wm.save_as_mainfile", "wm.save_mainfile", "wm.open_mainfile", "wm.read_homefile", "wm.read_factory_settings"];
+function __session_op(id, kw) {
+  __host.opcheck(id, __names(kw));
+  return __baku_native_compat()({ data: __D, context: __C, ops: __ops }, ba)["ops." + id](kw ?? {});
+}
+function __session_poll(id) {
+  try { __host.opcheck(id, null, true); return true; } catch (e) { return false; }
+}
 function __opfn(id) {
   const valid = id === id.trim() && /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/i.test(id);
   const f = function (kw, override) {
@@ -1055,10 +1065,7 @@ function __opfn(id) {
       return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
     }
     if (__blops_has(id)) return __script_op(id, __C, __D, kw, override);
-    /* The one native-stage operator that is a session command here. */
-    if (id === "wm.save_as_mainfile" && __baku_native_compat !== undefined) {
-      return __baku_native_compat()({ data: __D, context: __C, ops: __ops }, ba)["ops." + id](kw);
-    }
+    if (__SESSION_OPS.includes(id)) return __session_op(id, kw);
     if (__baku_native_operator?.(id)) return __baku_native_required("bpy.ops." + id);
     return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
   };
@@ -1070,6 +1077,7 @@ function __opfn(id) {
     if (valid && __blops_has(id)) {
       return __script_poll(id, __C, __D, __adActiveOverride(override));
     }
+    if (valid && __SESSION_OPS.includes(id)) return __session_poll(id);
     if (valid && __baku_native_operator?.(id)) return __baku_native_required("bpy.ops." + id);
     if (valid && __host.knownop(id)) return false;
     throw __err(ReferenceError, 'Polling operator "bpy.ops.' + id + '" error, could not be found', "RNA_TYPE");
@@ -1094,10 +1102,11 @@ function __native_table_override(context, data, override) {
   return __over(Object.assign(targets, __opargs("the context override", override)));
 }
 /* The operator table a program imports uses the same native priority as bpy.ops. */
-function __table_has(id) { return __host.hasop(id) || __blops_has(id) || (__baku_native_operator?.(id) ?? false); }
+function __table_has(id) { return __host.hasop(id) || __blops_has(id) || __SESSION_OPS.includes(id) || (__baku_native_operator?.(id) ?? false); }
 function __table_call(id, context, data, kw, override) {
   if (__host.hasop(id)) { return __host.op(id, __names(kw), __native_table_override(context, data, override)); }
   if (!__blops_has(id)) {
+    if (__SESSION_OPS.includes(id)) return __session_op(id, kw);
     if (__baku_native_operator?.(id)) return __baku_native_required("bpy.ops." + id);
     return __blops_call(id, context, data, kw, override);
   }
@@ -1110,6 +1119,7 @@ function __table_poll(id, context, data, override) {
     return __host.op(id, null, targets);
   }
   if (!__blops_has(id)) {
+    if (__SESSION_OPS.includes(id)) return __session_poll(id);
     if (__baku_native_operator?.(id)) return __baku_native_required("bpy.ops." + id);
     return __blops_poll(id, context, data, override);
   }

@@ -125,9 +125,34 @@ const calls = {
         }
         return { name: material.name };
     },
+    // Operators that save or replace the session's document. A script runs no confirmation
+    // dialog, so check_existing and load_ui have nothing to do.
     "ops.wm.save_as_mainfile": (opts = {}) => {
-        only("bpy.ops.wm.save_as_mainfile", opts, ["filepath", "check_existing"]);
-        api.session.save({ path: opts.filepath });
+        only("bpy.ops.wm.save_as_mainfile", opts, ["filepath", "check_existing", "copy", "compress"]);
+        api.session.save({ path: opts.filepath, copy: opts.copy ?? false, compress: opts.compress ?? false });
+        return ["FINISHED"];
+    },
+    "ops.wm.save_mainfile": (opts = {}) => {
+        only("bpy.ops.wm.save_mainfile", opts, ["filepath", "check_existing", "compress"]);
+        const path = opts.filepath || D.filepath;
+        if (!path) throw new Error("bpy.ops.wm.save_mainfile: the file was never saved; pass filepath");
+        api.session.save({ path, compress: opts.compress ?? false });
+        return ["FINISHED"];
+    },
+    "ops.wm.open_mainfile": (opts = {}) => {
+        only("bpy.ops.wm.open_mainfile", opts, ["filepath", "load_ui"]);
+        api.session.open({ path: opts.filepath });
+        return ["FINISHED"];
+    },
+    // The factory scene here is empty, with or without use_empty.
+    "ops.wm.read_homefile": (opts = {}) => {
+        only("bpy.ops.wm.read_homefile", opts, ["use_empty", "load_ui"]);
+        api.session.reset();
+        return ["FINISHED"];
+    },
+    "ops.wm.read_factory_settings": (opts = {}) => {
+        only("bpy.ops.wm.read_factory_settings", opts, ["use_empty"]);
+        api.session.reset();
         return ["FINISHED"];
     },
     "object.remove": (opts = {}) => {

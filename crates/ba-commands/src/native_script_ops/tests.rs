@@ -712,7 +712,7 @@ fn operators_run_natively_or_in_bl_ops() {
             "bpy.ops.mesh.primitive_grid_add({x_subdivisions: 10000000, y_subdivisions: 10000000});",
             "more than a mesh's indices can address",
         ),
-        ("bpy.ops.wm.save_mainfile();", "is not available"),
+        ("bpy.ops.wm.quit_blender();", "is not available"),
         (
             "bpy.ops.cycles.denoise_animation();",
             "its body (the render commands) is not bound to this host yet.",
@@ -2361,7 +2361,7 @@ fn an_operator_override_names_its_objects() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("try { bpy.ops.mesh.primitive_cube_add({location: [1, 2]}); } catch (e) {} const fan = bpy.ops.mesh.primitive_cylinder_add({vertices: 5, end_fill_type: 'TRIFAN'}); const cyl = C.object.data; bpy.ops.mesh.primitive_cone_add({vertices: 5, radius1: 0, radius2: 1}); const cone = C.object.data; return [D.meshes.keys(), cyl.vertices.length, cyl.polygons.length, cone.vertices.length, cone.polygons.length, bpy.ops.wm.save_mainfile.poll(), bpy.ops.object.delete.poll(), bpy.ops.render.swap_dimensions.poll()];"),
-        json!([["Cone", "Cube", "Cylinder"], 12, 15, 6, 6, false, true, true])
+        json!([["Cone", "Cube", "Cylinder"], 12, 15, 6, 6, true, true, true])
     );
     let out = bench.run("bpy.ops.mesh.primitive_plane_add(); bpy.ops.mesh.primitive_plane_add({calc_uvs: false});").unwrap();
     assert_eq!(out["warnings"].as_array().unwrap().len(), 1);

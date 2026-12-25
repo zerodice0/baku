@@ -242,8 +242,10 @@ impl<'a> Value<'a> {
         }
         self.get(old)
     }
-    /// Read an owned DATA payload by address without resolving file offsets.
-    pub(crate) fn local_payload(self, old: u64) -> Option<&'a [u8]> {
+    /// The bytes of a DATA block in this ID's namespace. Unlike `block` followed by
+    /// `Blend::payload`, this never computes serialized file offsets, which costs time
+    /// proportional to the whole file after every structural edit.
+    pub fn local_payload(self, old: u64) -> Option<&'a [u8]> {
         Some(self.file.payload_raw(self.file.local_data_raw(self.start, old)?))
     }
 
