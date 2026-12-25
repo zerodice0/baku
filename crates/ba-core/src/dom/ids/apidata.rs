@@ -432,19 +432,12 @@ impl NativeEngine {
         let v = self.document().header().version;
         match key {
             "version" => json!([v / 100, v % 100, val("subversion")]),
-            "use_autopack" => json!(val("fileflags") & 1 != 0),
+            "use_autopack" => json!(self.use_autopack()),
             _ => Json::Null,
         }
     }
 
     pub fn apidata_set_autopack(&mut self, value: bool) -> Result<()> {
-        let g = self
-            .document()
-            .ids("GLOB")
-            .next()
-            .ok_or_else(|| ShimError::missing("FileGlobal"))?;
-        let flags = (g.int("fileflags") & !1) | i64::from(value);
-        let k = Key::id(g.old());
-        self.edit(|e| e.int(k, "fileflags", flags))
+        self.set_use_autopack(value)
     }
 }
