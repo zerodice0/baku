@@ -106,6 +106,35 @@ struct NewCurve {
     bezt_old: u64,
 }
 
+#[derive(Default)]
+pub(super) struct ActionReads {
+    latest: std::sync::Mutex<Option<CachedAction>>,
+}
+
+struct CachedAction {
+    revision: u64,
+    action: std::sync::Arc<ba_blend::rig::Action>,
+}
+
+impl ActionReads {
+    pub(super) fn get(&self, value: Value<'_>) -> Option<std::sync::Arc<ba_blend::rig::Action>> {
+        let revision = value.file().id_revision(value.old());
+        if let Some(revision) = revision
+            && let Some(cached) = self.latest.lock().unwrap().as_ref()
+            && cached.revision == revision && cached.action.old == value.old()
+        {
+            return Some(cached.action.clone());
+        }
+        let action = std::sync::Arc::new(ba_blend::rig::action(value)?);
+        // Keep only the last parsed action, and reuse it only while its ID
+        // and owned records have the same revision.
+        if let Some(revision) = revision {
+            *self.latest.lock().unwrap() = Some(CachedAction { revision, action: action.clone() });
+        }
+        Some(action)
+    }
+}
+
 struct AnimOwner {
     namespace_owner: u64,
     target_key: Key,
@@ -2628,7 +2657,7 @@ fn prepared_container(e: &mut Edit<'_>, owner: &AnimOwner) -> Result<Container> 
                 owner.action_old
             )));
         };
-        let parsed = ba_blend::rig::action(action_value)
+        let parsed = e.read_action(action_value)
             .ok_or_else(|| ShimError::invalid("invalid action block"))?;
         let use_layered = !parsed.layers.is_empty() || (parsed.fcurves.is_empty() && supported);
         if !use_layered {
