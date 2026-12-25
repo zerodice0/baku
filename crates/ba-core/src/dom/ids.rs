@@ -1314,7 +1314,7 @@ impl NativeEngine {
                 }
             }
         }
-        let generation = self.doc.lifetimes.get(&Key::id(object_old));
+        let generation = self.doc.lifetimes.get(self.doc.blend(), &Key::id(object_old));
         let Some(payload) = self.document().id_payload(object_old).map(<[u8]>::to_vec) else {
             return Ok(false);
         };

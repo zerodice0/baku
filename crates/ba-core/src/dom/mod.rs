@@ -499,11 +499,12 @@ struct LifetimePage {
     live: usize,
 }
 
-/// Imported addresses are sparse and can repeat between DATA owners. New
-/// blocks use consecutive aligned addresses, so each persistent page shares
-/// several lifetimes without a separate hash-trie entry for each block.
+/// Imported blocks share a generation and use the file's directory for
+/// existence. Only deviations need entries; newly allocated addresses use
+/// consecutive slots in persistent pages.
 #[derive(Clone)]
 struct Lifetimes {
+    imported: u64,
     ids: im::HashMap<u64, u64, rustc_hash::FxBuildHasher>,
     data: im::HashMap<(u64, u64), u64, rustc_hash::FxBuildHasher>,
     first_created: u64,
@@ -514,8 +515,21 @@ struct Lifetimes {
 }
 
 impl Lifetimes {
-    fn new(first_created: u64) -> Self {
-        Self { ids: Default::default(), data: Default::default(), first_created, created: Default::default(), generation_floor: 0 }
+    fn new(first_created: u64, imported: u64) -> Self {
+        Self { imported, ids: Default::default(), data: Default::default(), first_created, created: Default::default(), generation_floor: 0 }
+    }
+
+    fn for_blend(file: &Blend<'_>, first_created: u64, fresh: u64, previous: Option<&Document>) -> Self {
+        let Some(previous) = previous else { return Self::new(first_created, fresh) };
+        let imported = previous.lifetimes.imported.max(previous.lifetimes.generation_floor);
+        let mut lifetimes = Self::new(first_created, imported);
+        for key in keys(file) {
+            let lifetime = previous.lifetimes.get(previous.blend(), &key).unwrap_or(fresh);
+            if lifetime != imported {
+                lifetimes.insert(key, lifetime);
+            }
+        }
+        lifetimes
     }
 
     fn location(&self, key: &Key) -> Option<(u64, usize, u64)> {
@@ -529,20 +543,22 @@ impl Lifetimes {
             if key.is_data() { key.owner } else { 0 }))
     }
 
-    fn get(&self, key: &Key) -> Option<u64> {
+    fn get(&self, file: &Blend<'_>, key: &Key) -> Option<u64> {
         let lifetime = if let Some((page, index, owner)) = self.location(key) {
             let (actual_owner, lifetime) = self.created.get(&page)?.entries[index];
             (actual_owner == owner && lifetime != 0).then_some(lifetime)?
         } else if key.is_data() {
-            *self.data.get(&(key.owner, key.old))?
+            self.data.get(&(key.owner, key.old)).copied().or_else(|| {
+                file.local_block_meta(key.owner, key.old)
+                    .filter(|block| block.sdna != 0)
+                    .map(|_| self.imported)
+            })?
         } else {
-            *self.ids.get(&key.old)?
+            self.ids.get(&key.old).copied().or_else(|| {
+                file.id_block_meta(key.old).filter(|block| block.sdna != 0).map(|_| self.imported)
+            })?
         };
         Some(lifetime.max(self.generation_floor))
-    }
-
-    fn contains_key(&self, key: &Key) -> bool {
-        self.get(key).is_some()
     }
 
     fn insert(&mut self, key: Key, generation: u64) {
@@ -673,6 +689,35 @@ fn next_address(file: &Blend<'_>) -> u64 {
     let max = file.blocks().iter().map(|b| b.old).max().unwrap_or(0);
     let next = max.saturating_add(0x1000).saturating_add(7) & !7;
     next.max(max.saturating_add(8))
+}
+
+/// A mesh's translation does not invalidate validation of its local geometry
+/// or the linear part of its transform.
+fn mesh_translation_only(object: Value<'_>, replacement: &[u8]) -> bool {
+    if object.int("type") != 1 {
+        return false;
+    }
+    let [Some(location), Some(delta)] = ["loc", "dloc"].map(|name| object.field(name)) else {
+        return false;
+    };
+    let mut positions = [location, delta].map(|field| {
+        let start = field.offset() - object.offset();
+        start..start + field.bytes().len()
+    });
+    positions.sort_unstable_by_key(|range| range.start);
+    let [loc, delta] = positions;
+    let old = object.bytes();
+    if loc.len() != 12 || delta.len() != 12 || loc.end > delta.start
+        || old.len() != replacement.len() || delta.end > old.len()
+        || old[..loc.start] != replacement[..loc.start]
+        || old[loc.end..delta.start] != replacement[loc.end..delta.start]
+        || old[delta.end..] != replacement[delta.end..]
+    {
+        return false;
+    }
+    replacement[loc].as_chunks::<4>().0.iter()
+        .zip(replacement[delta].as_chunks::<4>().0)
+        .all(|(&loc, &delta)| (f32::from_le_bytes(loc) + f32::from_le_bytes(delta)).is_finite())
 }
 
 impl Document {
@@ -856,13 +901,7 @@ impl Document {
             .map(|bytes| Arc::new(bytes.to_vec()));
         let fresh = generation();
         let next_addr = next_address(file.blend());
-        let mut lifetimes = Lifetimes::new(next_addr);
-        for key in keys(file.blend()) {
-            let lifetime = previous
-                .and_then(|d| d.lifetimes.get(&key))
-                .unwrap_or(fresh);
-            lifetimes.insert(key, lifetime);
-        }
+        let lifetimes = Lifetimes::for_blend(file.blend(), next_addr, fresh, previous);
         let mut doc = Self {
             pending_frame: None,
             pending_bind: None,
@@ -1001,6 +1040,10 @@ impl Document {
         };
 
         let metadata_only = finished.metadata_only;
+        let validated_translation = self.plain_mesh_validated && finished.object_transforms_only
+            && finished.delta.changed_ids.iter().all(|(old, bytes)| {
+                self.blend().get(*old).is_some_and(|object| mesh_translation_only(object, bytes))
+            });
         let preserve_plan_rev = preserve_plan_rev || metadata_only;
         let base = (!self.dirty || self.lazy.flushed.get().is_some()
             || (self.plain_mesh_validated && self.mesh_rows.is_none())).then_some(self.plan_rev);
@@ -1079,7 +1122,7 @@ impl Document {
                 range.start = range.start.min(rows.start);
                 range.end = range.end.max(rows.end);
             }
-        } else if !metadata_only {
+        } else if !metadata_only && !validated_translation {
             self.mesh_rows = None;
             self.plain_mesh_validated = false;
         }
@@ -1139,11 +1182,7 @@ impl Document {
     fn from_replacement(blend: Blend<'static>, original: Option<Arc<Vec<u8>>>, previous: &Document) -> Document {
         let fresh = generation();
         let next_addr = next_address(&blend);
-        let mut lifetimes = Lifetimes::new(next_addr);
-        for key in keys(&blend) {
-            let lifetime = previous.lifetimes.get(&key).unwrap_or(fresh);
-            lifetimes.insert(key, lifetime);
-        }
+        let lifetimes = Lifetimes::for_blend(&blend, next_addr, fresh, Some(previous));
         let driver_state = Arc::new(previous.driver_state.next(&blend));
         let empty_graph = empty_snapshot();
         let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
@@ -2443,7 +2482,7 @@ impl NativeEngine {
     }
 
     fn handle(&self, key: Key) -> Result<Handle> {
-        let generation = self.doc.lifetimes.get(&key)
+        let generation = self.doc.lifetimes.get(self.doc.blend(), &key)
             .ok_or_else(|| ShimError::removed("unknown handle"))?;
         Ok(Handle { key, generation, row: None })
     }
