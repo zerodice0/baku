@@ -223,6 +223,84 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Copy either to the head of the current marker list, or to the tail of another scene.
+    pub fn timeline_marker_copy(
+        &mut self,
+        destination: Handle,
+        source: Handle,
+        frame: i32,
+        prepend: bool,
+    ) -> Result<Handle> {
+        let record = self.value(source)?;
+        if record.ty() != "TimeMarker" || !matches!(self.value(destination)?.ty(), "Scene" | "bAction") {
+            return Err(ShimError::value("expected a marker and a scene or action"));
+        }
+        if record.ptr("prop") != 0 {
+            return Err(ShimError::unsupported("copying marker custom properties is not supported"));
+        }
+        self.writable(destination)?;
+        let name = record.string("name").to_owned();
+        let camera = record.ptr("camera");
+        let flag = if prepend { 1 } else { record.int("flag") };
+        let key = self.edit(|e| {
+            let item = e.add(destination.owner(), "TimeMarker", 1)?;
+            e.string(item, "name", &name)?;
+            e.int(item, "frame", frame.into())?;
+            e.int(item, "flag", flag)?;
+            e.ptr(item, "camera", camera)?;
+            if prepend {
+                e.prepend(destination.key, "markers", item)?;
+            } else {
+                e.push(destination.key, "markers", item)?;
+            }
+            Ok(item)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn timeline_marker_offset(&mut self, marker: Handle, offset: i32) -> Result<()> {
+        let record = self.value(marker)?;
+        if record.ty() != "TimeMarker" {
+            return Err(ShimError::value("expected a TimelineMarker"));
+        }
+        self.writable(marker)?;
+        let frame = (record.int("frame") as i32)
+            .checked_add(offset)
+            .ok_or_else(|| ShimError::range("marker frame overflow"))?;
+        self.edit(|e| e.int(marker.key, "frame", frame.into()))
+    }
+
+    pub fn timeline_marker_switch_camera(&mut self, scene: Handle, frame: i32) -> Result<()> {
+        let record = self.value(scene)?;
+        if record.ty() != "Scene" {
+            return Err(ShimError::value("expected a Scene"));
+        }
+        if record.int("r.mode") & (1 << 12) != 0 { // R_NO_CAMERA_SWITCH
+            return Ok(());
+        }
+        let mut past = None;
+        let mut earliest = None;
+        for marker in record.list("markers") {
+            let Some(camera) = marker.follow("camera") else { continue; };
+            if camera.int("visibility_flag") & (1 << 2) != 0 { // OB_HIDE_RENDER
+                continue;
+            }
+            let position = marker.int("frame");
+            if position <= i64::from(frame) && past.is_none_or(|(prev, _)| position > prev) {
+                past = Some((position, camera.old()));
+            }
+            if earliest.is_none_or(|(prev, _)| position < prev) {
+                earliest = Some((position, camera.old()));
+            }
+        }
+        if let Some((_, camera)) = past.or(earliest)
+            && record.ptr("camera") != camera
+        {
+            self.set_ptr(scene, "camera", Some(self.handle(Key::id(camera))?))?;
+        }
+        Ok(())
+    }
+
     pub fn timeline_marker_remove(&mut self, scene: Handle, marker: Handle) -> Result<()> {
         let collection = match self.value(scene)?.ty() {
             "Scene" => "timeline_markers",
@@ -238,8 +316,12 @@ impl NativeEngine {
         }
         let scene_key = scene.key;
         let marker_key = marker.key;
+        let custom = self.value(marker)?.ptr("prop");
         self.edit(move |e| {
             e.unlink(scene_key, "markers", marker_key)?;
+            if custom != 0 {
+                super::custom::delete_property_tree(e, Key::data(scene_key.owner, custom))?;
+            }
             e.delete(marker_key)
         })
     }

@@ -23,6 +23,22 @@ static SOCKET_STRUCTURE: LazyLock<BTreeMap<String, [BTreeMap<String, String>; 2]
     });
 
 const PREVIEW: i64 = 1;
+
+impl NativeEngine {
+    pub fn clear_preview_range(&mut self, scene: Handle) -> Result<()> {
+        self.writable(scene)?;
+        let record = self.value(scene)?;
+        if record.ty() != "Scene" {
+            return Err(ShimError::value("expected a Scene"));
+        }
+        let flags = record.int("r.flag") & !PREVIEW;
+        self.edit(|e| {
+            e.int(scene.key, "r.flag", flags)?;
+            e.int(scene.key, "r.psfra", 0)?;
+            e.int(scene.key, "r.pefra", 0)
+        })
+    }
+}
 const AUDIO_MUTE: i64 = 1;
 const AUDIO_SYNC: i64 = 2;
 const FRAME_DROP: i64 = 1 << 3;

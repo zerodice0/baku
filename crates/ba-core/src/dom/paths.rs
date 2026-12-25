@@ -2218,6 +2218,7 @@ impl NativeEngine {
             }
             ("bScreen", "areas") => Some(self.paths_list_handles(h, "areabase")?),
             ("ScrArea", "spaces") => Some(self.paths_list_handles(h, "spacedata")?),
+            ("ScrArea", "regions") => Some(self.paths_list_handles(h, "regionbase")?),
             ("wmWindowManager", "windows") => Some(self.paths_list_handles(h, "windows")?),
             ("Collection", "collection_objects") => Some(self.paths_list_handles(h, "gobject")?),
             ("Collection", "collection_children") => Some(self.paths_list_handles(h, "children")?),
