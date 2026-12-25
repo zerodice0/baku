@@ -15,7 +15,7 @@ use ba_blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
 mod attributes;
-pub use attributes::MeshAttributeInfo;
+pub use attributes::{MeshAttributeColumn, MeshAttributeInfo};
 mod paint;
 mod groups;
 

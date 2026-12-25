@@ -3,7 +3,7 @@
 use super::{
     DOMAIN_CORNER, DOMAIN_EDGE, DOMAIN_FACE, DOMAIN_POINT, DT_BOOL, DT_BYTE_COLOR, DT_FLOAT, MeshAttributeDomain,
     DT_FLOAT_COLOR, DT_FLOAT2, DT_FLOAT3, DT_INT8, DT_INT16_2D, DT_INT32, DT_INT32_2D,
-    DT_QUATERNION, collect_attrs, mesh_counts,
+    DT_QUATERNION, Scalar, attr_layout, collect_attrs, mesh_counts, read_attr_floats, read_attr_ints,
 };
 use crate::dom::{Handle, NativeEngine, Result, ShimError};
 
@@ -17,6 +17,12 @@ pub struct MeshAttributeInfo {
     pub data_type: &'static str,
     /// The elements of its domain the mesh has.
     pub len: usize,
+}
+
+/// Typed, flat values read from one stored mesh attribute without an engine edit.
+pub enum MeshAttributeColumn {
+    Floats(Vec<f32>),
+    Ints(Vec<i32>),
 }
 
 impl NativeEngine {
@@ -54,6 +60,10 @@ impl NativeEngine {
     /// attribute on a domain or of a type Blender has no name for is left out.
     pub fn mesh_attributes(&self, h: Handle) -> Result<Vec<MeshAttributeInfo>> {
         let (mesh, _) = self.mesh_and_object(h)?;
+        Self::mesh_attributes_from_data(mesh)
+    }
+
+    pub fn mesh_attributes_from_data(mesh: ba_blend::Value<'_>) -> Result<Vec<MeshAttributeInfo>> {
         let counts = mesh_counts(mesh)?;
         Ok(collect_attrs(mesh, &counts)?
             .into_iter()
@@ -90,5 +100,16 @@ impl NativeEngine {
                 })
             })
             .collect())
+    }
+
+    pub fn mesh_attribute_column(mesh: ba_blend::Value<'_>, name: &str) -> Result<Option<MeshAttributeColumn>> {
+        let counts = mesh_counts(mesh)?;
+        let attrs = collect_attrs(mesh, &counts)?;
+        let Some(attr) = attrs.iter().find(|attr| attr.name == name) else { return Ok(None) };
+        let Some(layout) = attr_layout(attr.data_type) else { return Ok(None) };
+        match layout.scalar {
+            Scalar::Float => read_attr_floats(mesh, attr, None, layout.width).map(MeshAttributeColumn::Floats),
+            Scalar::Int => read_attr_ints(mesh, attr, None, layout.width).map(MeshAttributeColumn::Ints),
+        }.map(Some)
     }
 }

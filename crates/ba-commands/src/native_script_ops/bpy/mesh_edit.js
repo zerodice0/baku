@@ -288,6 +288,8 @@ function __meshClearTemporary(object, call) {
 const __meshSnapshotWidths = {positions:3, normals:3, edges:2, offsets:1, corners:1, cornerEdges:1,
   materialIndices:1, sharpFaces:0, sharpEdges:0, customNormals:3, restPosition:3};
 const __meshSnapshotKeys = Object.keys(__meshSnapshotWidths);
+const __meshAttributeWidths = {FLOAT_VECTOR:3,FLOAT2:2,FLOAT_COLOR:4,BYTE_COLOR:4,
+  INT32_2D:2,INT16_2D:2,QUATERNION:4,FLOAT4:4,FLOAT4X4:16};
 
 function __meshSnapshot(raw, frame, graph) {
   let columns = raw, data, freedBy;
@@ -317,7 +319,6 @@ function __meshSnapshot(raw, frame, graph) {
   const dense = () => {
     const d=live();
     for (const key of __meshSnapshotKeys) void d[key];
-    loadLayers(d);
     return d;
   };
   const check = (type) => {
@@ -327,7 +328,7 @@ function __meshSnapshot(raw, frame, graph) {
     const invalidated = a && (!b || a.order < b.order) ? a : b;
     if (invalidated) {
       data = columns = null;
-      attrs.clear();
+      attrs?.clear();
       const message = type
         ? `${invalidated.call} invalidated the evaluated mesh this ${type} belongs to; reacquire it via ob.evaluated_get(depsgraph).data or read D.meshes[...]`
         : `${invalidated.call} invalidated this evaluated mesh; reacquire it via ob.evaluated_get(depsgraph) or read D.meshes[...]`;
@@ -377,15 +378,19 @@ function __meshSnapshot(raw, frame, graph) {
   };
   let pointNormals,epoch=0;
   const invalidateNormals=()=>{pointNormals=undefined;epoch++;};
-  const list = (count, entry, bulk) => {
+  const list = (count, entry, bulk, width=1) => {
     const p = {};
     const length = () => { check(); return count(data); };
     __member(p, "length", length);
     __method(p, "foreach_get", function (attribute, out) {
       check();
-      const values=bulk?.(attribute);
+      const values=bulk?.(attribute,out);
       if (values !== undefined) {
-        if (out.length === values.length && ArrayBuffer.isView(out)) out.set(values);
+        if (width>1 && Array.isArray(values[0])) {
+          if (out.length !== values.length*width) throw new RangeError("mesh column buffer length does not match");
+          let at=0;
+          for (const row of values) for (let j=0;j<width;j++) out[at++]=row[j];
+        } else if (out.length === values.length && ArrayBuffer.isView(out)) out.set(values);
         else {
           for (let i=0;i<values.length;i++) {
             if (i >= out.length) throw new RangeError("mesh column buffer is too small");
@@ -416,38 +421,104 @@ function __meshSnapshot(raw, frame, graph) {
   };
   const mesh = {};
   __hidden(mesh, "__temporary_mesh", true);
-  const attrs=new Map();
-  const attrValues=new WeakMap();
+  let attrs, attrStorage, activeAttributeIndex;
   const domainCount={POINT:d=>count(d,"positions"),EDGE:d=>count(d,"edges"),FACE:d=>Math.max(0,count(d,"offsets")-1),CORNER:d=>count(d,"corners")};
-  function attr(name,type,domain,values) {
-    const view=list(d=>domainCount[domain](d),i=>{
-      const get=()=>values[i],set=v=>{values[i]=__unwrap(v);};
-      const key=type==="FLOAT_COLOR"||type==="BYTE_COLOR"?"color":
-        type==="FLOAT_VECTOR"||type==="FLOAT2"?"vector":"value";
-      return Array.isArray(values[i])?elem({[key]:()=>__custom_vec(values[i].length,"v",get,set)},{[key]:set}):elem({[key]:get},{[key]:set});
-    });
-    const layer={name,data_type:type,domain,data:view};
-    attrValues.set(layer,values);
+  function attr(name,type,domain,backing,values) {
+    const width=__meshAttributeWidths[type]??1, bool=type==="BOOLEAN";
+    const field=type.endsWith("_COLOR")?"color":
+      type==="FLOAT_VECTOR"||type==="FLOAT2"||type==="FLOAT4"?"vector":"value";
+    const key="attribute:"+name;
+    const source=()=>{
+      const value=column(key);
+      if (value===null) throw __err(TypeError, "unsupported mesh attribute '"+name+"'","RNA_TYPE");
+      return value;
+    };
+    const buffer=()=>backing?flat(backing):values===undefined?source():undefined;
+    const writeBuffer=()=>{
+      const d=live();
+      if (backing) return d[backing];
+      if (values===undefined) {
+        values=unfold(source(),bool?0:width);
+        delete columns[key];
+      }
+      return values;
+    };
+    const get=(i)=>{
+      const raw=buffer();
+      if (raw===undefined) {
+        const row=(backing?live()[backing]:values)[i];
+        return bool?!!row:row;
+      }
+      const at=i*width;
+      if (width>1) return Array.from(raw.subarray(at,at+width));
+      return bool?!!raw[at]:raw[at];
+    };
+    const set=(i,v)=>{
+      check();
+      v=__unwrap(v);
+      const raw=buffer();
+      if (raw===undefined) writeBuffer()[i]=bool?!!v:v;
+      else if (width>1) raw.set(v,i*width);
+      else raw[i]=bool?!!v:v;
+      if (backing==="positions") invalidateNormals();
+    };
+    let view;
+    const attributeData=()=>{
+      if (view) return view;
+      view=list(d=>domainCount[domain](d),i=>{
+        const item=elem({[field]:width>1?()=>__custom_vec(width,"v",()=>get(i),v=>set(i,v)):()=>get(i)},
+          {[field]:v=>set(i,v)});
+        return __typedValue(item,__rnaAttributeValue[type]);
+      },(property,out)=>{
+        if (property!==field) return;
+        const count=domainCount[domain](data);
+        const raw=buffer();
+        if (raw!==undefined) {
+          return (!bool || ArrayBuffer.isView(out)) && raw.length===count*width?raw:undefined;
+        }
+        const rows=backing?data[backing]:values;
+        return rows.length===count?rows:undefined;
+      },width);
+      __method(view,"foreach_set",(property,input)=>__collection_column(view,property,input,true));
+      return view;
+    };
+    const layer=elem({name:()=>name,data_type:()=>type,domain:()=>domain,data:attributeData});
+    attrStorage.set(layer,{backing,writeBuffer});
     return layer;
   }
+  function attributeDirectory() {
+    check();
+    if (!attrs) {
+      attrs=new Map();
+      attrStorage=new WeakMap();
+      if (activeAttributeIndex===undefined) {
+        const [index,rows]=column("attributeLayout");
+        activeAttributeIndex=index;
+        for (const row of rows) attrs.set(row[0],attr(...row));
+        delete columns.attributeLayout;
+      }
+    }
+    return attrs;
+  }
+  const customLayers=()=>Array.from(attributeDirectory().values()).filter(a=>!attrStorage.get(a).backing);
+  const uvNames=()=>data?.uvs?.map(([name])=>name)??column("uvNames");
   function loadLayers(d) {
     if (d.uvs !== undefined) return;
-    for (const [name,type,domain,values] of column("attrs")) {
-      const width={BOOLEAN:0,FLOAT_VECTOR:3,FLOAT2:2,FLOAT_COLOR:4}[type]??1;
-      attrs.set(name,attr(name,type,domain,unfold(values,width)));
-    }
-    d.uvs=column("uvs").map(([name,values])=>[name,unfold(values,2)]);
-    for (const [name,values] of d.uvs) attrs.set(name,attr(name,"FLOAT2","CORNER",values));
-    if (d.restPosition) attrs.set("rest_position",attr("rest_position","FLOAT_VECTOR","POINT",d.restPosition));
-    delete columns.attrs;
-    delete columns.uvs;
+    attributeDirectory();
+    d.uvs=uvNames().flatMap(name=>{
+      const layer=attrs.get(name);
+      return layer?[[name,attrStorage.get(layer).writeBuffer()]]:[];
+    });
   }
   function geometry(op,...args) {
     const d=live();
     if (op==="selection") return [0,0,0];
-    if (op==="snapshot") return {...dense(),attrs:Array.from(attrs.values())
-      .filter(a=>!d.uvs.some(([n])=>a.name===n))
-      .map(a=>[a.name,a.data_type,a.domain,attrValues.get(a)])};
+    if (op==="snapshot") {
+      loadLayers(d);
+      return {...dense(),attrs:customLayers()
+        .filter(a=>!d.uvs.some(([n])=>a.name===n))
+        .map(a=>[a.name,a.data_type,a.domain,attrStorage.get(a).writeBuffer()])};
+    }
     if (op==="epoch") return epoch;
     if (op==="weights") return d.weights;
     if (op==="undeformed") return d.restPosition?.[args[0]] ?? d.positions[args[0]];
@@ -459,12 +530,11 @@ function __meshSnapshot(raw, frame, graph) {
     if (op==="clear") {
       d.positions=[];d.edges=[];d.corners=[];d.cornerEdges=[];d.offsets=[0];d.sharpEdges=[];d.sharpFaces=[];
       d.materialIndices=[];d.normals=[];d.uvs=[];d.customNormals=null;d.weights=[];d.restPosition=null;
-      delete columns.attrs;delete columns.uvs;
-      attrs.clear();invalidateNormals();return;
+      attrs?.clear();activeAttributeIndex=-1;invalidateNormals();return;
     }
     if (op==="flip") {
       loadLayers(d);
-      const reversed=[d.corners,d.customNormals,...Array.from(attrs.values()).filter(a=>a.domain==="CORNER").map(a=>attrValues.get(a))];
+      const reversed=[d.corners,d.customNormals,...customLayers().filter(a=>a.domain==="CORNER").map(a=>attrStorage.get(a).writeBuffer())];
       for (let i=0;i+1<d.offsets.length;i++) {
         if (args[0]!==undefined && args[0]!==i) continue;
         const a=d.offsets[i],b=d.offsets[i+1];
@@ -495,9 +565,10 @@ function __meshSnapshot(raw, frame, graph) {
         if (!values?.length) continue;
         for (const i of vertices) values.push(values[i].slice());
       }
-      for (const layer of attrs.values()) {
-        const values=attrValues.get(layer);
-        if (layer.domain==="POINT" && values!==d.restPosition) {
+      for (const layer of customLayers()) {
+        if (layer.domain!=="POINT" && layer.domain!=="EDGE") continue;
+        const values=attrStorage.get(layer).writeBuffer();
+        if (layer.domain==="POINT") {
           for (const i of vertices) values.push(Array.isArray(values[i])?values[i].slice():values[i]);
         } else if (layer.domain==="EDGE") {
           const remapped=sources.map(i=>Array.isArray(values[i])?values[i].slice():values[i]);
@@ -523,19 +594,28 @@ function __meshSnapshot(raw, frame, graph) {
       }
       return d.texspace[args[0]];
     }
+    if (op==="tangents") loadLayers(d);
     return __host.apimeshSnapshot(dense(),op,...args);
   }
   __hidden(mesh,"__h",geometry);
   __apiAuthoredMeshMembers(mesh);
   __member(mesh,"attributes",()=>{
-    loadLayers(live());
-    const items=__array_collection(Array.from(attrs.values()));
+    const items=__array_collection(Array.from(attributeDirectory().values()));
+    for (const layer of items) if (!(layer.name in items)) __hidden(items,layer.name,layer);
+    __member(items,"active_index",()=>{check();return activeAttributeIndex;},i=>{check();activeAttributeIndex=i;});
+    __member(items,"active",()=>{check();return activeAttributeIndex<0?null:items.get(activeAttributeIndex)??null;},
+      entry=>{check();activeAttributeIndex=entry==null?-1:items.findIndex(a=>a.name===entry.name);});
     __method(items,"new",(name,type,domain)=>{
-      const widths={FLOAT_VECTOR:3,FLOAT2:2,FLOAT_COLOR:4};
-      const values=Array.from({length:domainCount[domain](live())},()=>widths[type]?Array(widths[type]).fill(0):type==="BOOLEAN"?false:0);
-      const layer=attr(name,type,domain,values);attrs.set(name,layer);return layer;
+      const width=__meshAttributeWidths[type];
+      const values=Array.from({length:domainCount[domain](live())},()=>width?Array(width).fill(0):type==="BOOLEAN"?false:0);
+      const layer=attr(name,type,domain,"",values);attrs.set(name,layer);return layer;
     });
-    __method(items,"remove",entry=>{live();attrs.delete(entry.name);});
+    __method(items,"remove",entry=>{
+      check();
+      const layer=attrs.get(typeof entry==="string"?entry:entry.name);
+      if (layer && attrStorage.get(layer).backing) throw __err(TypeError,"cannot remove a built-in mesh attribute","RNA_READ_ONLY");
+      if (layer) attrs.delete(layer.name);
+    });
     return items;
   });
   __member(mesh, "name", () => live().name);
@@ -583,18 +663,22 @@ function __meshSnapshot(raw, frame, graph) {
   }
   __member(mesh,"materials",()=>live().materials.map(h=>h===null?null:__wrap(h)));
   __member(mesh,"uv_layers",()=>{
-    loadLayers(live());
-    const layers = __array_collection(live().uvs.map(([name],j)=>{
-      const view=list(d=>d.uvs[j][1].length,i=>{
-        const [get, set] = vector(d => d.uvs[j][1][i], 2);
-        return elem({uv:get,vector:get}, {uv:set,vector:set});
+    check();
+    const layers = __array_collection(uvNames().filter(name=>!attrs||attrs.has(name)).map(name=>{
+      const layer=()=>attributeDirectory().get(name).data;
+      const field=property=>property==="uv"?"vector":property;
+      const view=list(d=>count(d,"corners"),i=>{
+        const get=()=>layer()[i].vector, set=v=>{layer()[i].vector=v;};
+        return elem({uv:get,vector:get},{uv:set,vector:set});
       });
+      __method(view,"foreach_get",(property,out)=>layer().foreach_get(field(property),out));
+      __method(view,"foreach_set",(property,input)=>layer().foreach_set(field(property),input));
       return {name,data:view,uv:view};
     }));
     __member(layers,"active",()=>layers.get(live().activeUV)??layers[0]??null);
     return layers;
   });
-  return {mesh,clear(call){freedBy=call;data=columns=null;attrs.clear();__apiTangents.delete(geometry);}};
+  return {mesh,clear(call){freedBy=call;data=columns=null;attrs?.clear();__apiTangents.delete(geometry);}};
 }
 
 function __meshIndexArray(values) {

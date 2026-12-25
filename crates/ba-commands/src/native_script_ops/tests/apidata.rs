@@ -1,6 +1,134 @@
 use super::*;
 
 #[test]
+fn evaluated_mesh_attributes_read_the_same_streams_as_mesh_elements() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+const eq=(a,b,label)=>{
+  if(JSON.stringify(a)!==JSON.stringify(b)) throw Error(label+': '+JSON.stringify([a,b]));
+};
+const check=(mesh,readOnly)=>{
+  const attrs=mesh.attributes, keys=Array.from(attrs.keys());
+  eq(attrs.length,keys.length,'attribute count');
+  eq(Array.from(attrs,a=>a.name),keys,'keys order');
+  eq(attrs.active?.name??null,keys[attrs.active_index]??null,'active');
+  const fields=[
+    ['position','POINT','FLOAT_VECTOR','vector',3,mesh.vertices,v=>Array.from(v.co)],
+    ['.edge_verts','EDGE','INT32_2D','value',2,mesh.edges,v=>Array.from(v.vertices)],
+    ['.corner_vert','CORNER','INT','value',1,mesh.loops,v=>v.vertex_index],
+    ['.corner_edge','CORNER','INT','value',1,mesh.loops,v=>v.edge_index],
+    ['material_index','FACE','INT','value',1,mesh.polygons,v=>v.material_index],
+    ['sharp_face','FACE','BOOLEAN','value',1,mesh.polygons,v=>!v.use_smooth],
+    ['sharp_edge','EDGE','BOOLEAN','value',1,mesh.edges,v=>v.use_edge_sharp],
+  ];
+  for(const [name,domain,type,prop,width,elements,read] of fields) {
+    const a=attrs.get(name);
+    eq([a.name,a.domain,a.data_type,a.data.length],[name,domain,type,elements.length],name);
+    const out=new Array(width*elements.length);
+    a.data.foreach_get(prop,out);
+    eq(out,Array.from(elements,read).flat(),name+' foreach_get');
+    const typed=type==='FLOAT_VECTOR'?new Float32Array(out.length):new Int32Array(out.length);
+    a.data.foreach_get(prop,typed);
+    eq(Array.from(typed),out.map(Number),name+' typed foreach_get');
+  }
+  const uv=attrs.get('UVMap'), map=mesh.uv_layers.get('UVMap');
+  const a=new Float32Array(uv.data.length*2), b=new Array(a.length);
+  uv.data.foreach_get('vector',a);
+  const normals=new Float32Array(mesh.loops.length*3);
+  mesh.corner_normals.foreach_get('vector',normals);
+  map.data.foreach_get('uv',b);
+  eq(Array.from(a),b,'shared UV column after reading normals');
+  if(readOnly) {
+    for(const write of [
+      ()=>{attrs.active_index=1;},()=>{attrs.get('position').data[0].vector=[0,0,0];},
+      ()=>attrs.get('position').data.foreach_set('vector',new Float32Array(mesh.vertices.length*3)),
+      ()=>attrs.new('no','FLOAT','POINT'),
+    ]) {
+      let failed=false; try { write(); } catch(e) { failed=e instanceof TypeError&&e.code==='RNA_READ_ONLY'; }
+      if(!failed) throw Error('evaluated attribute write was not rejected');
+    }
+  }
+  return keys;
+};
+bpy.ops.mesh.primitive_cube_add();
+const o=C.object,m=o.data;
+m.materials.append(D.materials.new('One'));
+m.materials.append(D.materials.new('Two'));
+m.polygons.forEach((p,i)=>{p.material_index=i%2;p.use_smooth=i%2===0;});
+m.edges[0].use_edge_sharp=true;
+const named=[['sample','FLOAT','POINT',2.5],['wide','INT','FACE',16777217],['selected','BOOLEAN','EDGE',true]];
+let out=[];
+for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
+   const mod=kind==='NONE'?null:o.modifiers.new(kind,kind);
+   if(kind==='SUBSURF') mod.levels=1;
+   if(kind==='BEVEL') {mod.width=.1;mod.segments=1;}
+   if(kind==='ARRAY') mod.count=2;
+   if(kind==='NODES') {
+     const t=D.node_groups.new('Named Attribute','GeometryNodeTree');
+     for(const in_out of ['INPUT','OUTPUT']) t.interface.new_socket({name:'Geometry',in_out,socket_type:'NodeSocketGeometry'});
+     const i=t.nodes.new('NodeGroupInput'), z=t.nodes.new('NodeGroupOutput');
+     let socket=i.outputs.get('Geometry');
+     for(const [name,type,domain,value] of named) {
+       const store=t.nodes.new('GeometryNodeStoreNamedAttribute');
+       store.data_type=type;store.domain=domain;
+       store.inputs.get('Name').default_value=name;
+       store.inputs.get('Value').default_value=value;
+       t.links.new(socket,store.inputs.get('Geometry'));
+       socket=store.outputs.get('Geometry');
+     }
+     t.links.new(socket,z.inputs.get('Geometry'));
+     mod.node_group=t;
+   }
+   if(kind==='NONE'||kind==='NODES') m.attributes.active=m.attributes.get('UVMap');
+   else m.attributes.active_index=0;
+   const e=o.evaluated_get(C.evaluated_depsgraph_get()), d=e.data, temp=e.to_mesh();
+   eq(check(d,true),check(temp,false),kind+' data/to_mesh');
+   eq(d.attributes.active.name,['SUBSURF','ARRAY'].includes(kind)?'position':'UVMap',kind+' active attribute');
+   if(kind==='NONE') {
+      eq(Array.from(d.attributes.keys()),Array.from(m.attributes.keys()),'source order');
+      eq(d.attributes.active.name,'UVMap','source active');
+      const v=temp.attributes.get('position').data[0];
+      v.vector=[5,6,7];
+      eq(Array.from(temp.vertices[0].co),[5,6,7],'shared position column');
+      if(Array.from(d.vertices[0].co).join()==='5,6,7') throw Error('temporary copy changed evaluated mesh');
+   }
+   if(kind==='NODES') {
+      for(const mesh of [d,temp]) {
+        for(const [name,type,domain,value] of named) {
+          const a=mesh.attributes.get(name);
+          const count={POINT:mesh.vertices.length,FACE:mesh.polygons.length,EDGE:mesh.edges.length}[domain];
+          const buf=new (type==='FLOAT'?Float32Array:Int32Array)(count);
+          a.data.foreach_get('value',buf);
+          eq([a.domain,a.data_type,a.data.length],[domain,type,count],name+' node attribute');
+          eq(Array.from(buf),Array(count).fill(Number(value)),name+' node values');
+        }
+        eq(Array.from(mesh.attributes.keys()).filter(name=>name.startsWith('.ba_')),[],'internal node aliases');
+      }
+   }
+   out.push([kind,d.vertices.length,d.edges.length,d.polygons.length,d.loops.length]);
+   e.to_mesh_clear();
+   if(mod) o.modifiers.remove(mod);
+ }
+ for(const points of [[],[[1,2,3]]]) {
+   const m=D.meshes.new('No faces'), o=D.objects.new('No faces',m);
+   C.scene.collection.objects.link(o);
+   m.from_pydata(points,[],[],false);
+   m.attributes.active=null;
+   const a=o.evaluated_get(C.evaluated_depsgraph_get()).data.attributes;
+   for(const name of ['.edge_verts','.corner_vert','.corner_edge']) eq(a.get(name),null,name);
+   eq(a.active,null,'no active attribute');
+   if(points.length) eq(Array.from(a.get('position').data[0].vector),points[0],'point only');
+   else eq(a.get('position'),null,'no points');
+ }
+ return out;
+"#);
+    assert_eq!(result, json!([
+        ["NONE",8,12,6,24], ["SUBSURF",26,48,24,96], ["BEVEL",24,48,26,96],
+        ["ARRAY",16,24,12,48], ["NODES",8,12,6,24],
+    ]));
+}
+
+#[test]
 fn a_blend_text_cannot_use_file_rna() {
     let mut b = Bench::new();
     let (_lib_dir, lib) = library();
