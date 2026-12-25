@@ -35,89 +35,84 @@ fn normalize(specs: Vec<CommandSpec>) -> Vec<CommandSpec> {
     specs.into_iter().map(with_render_status).map(job_options::merge_into).collect()
 }
 
-pub(crate) fn command(name: &str) -> Option<&'static CommandSpec> {
-    let prefix = name.split_once('.')?.0;
-    let candidates = match prefix {
-        "session" => family!(|| normalize(session::specs())),
-        "anim" | "rig" => family!(|| normalize(anim::specs())),
-        "snapshot" => family!(|| normalize(snapshot::specs())),
-        "scene" if name == "scene.lint" => family!(|| normalize(vec![spatial::lint_spec()])),
-        "spatial" => family!(|| normalize(vec![
-            spatial::clearance_spec(),
-            spatial::section_spec(),
-            spatial::lasso_spec(),
-        ])),
-        _ if prefix == "camera" || name == "scene.overlaps" => {
-            family!(|| normalize(spatial::specs()))
+macro_rules! commands {
+    ($($family:ident => ($build:expr, $prefix:pat)),+ $(,)?) => {
+        fn command_family(name: &str) -> Option<&'static [CommandSpec]> {
+            if matches!(name, "scene.lint" | "scene.overlaps") {
+                return Some(spatial_family());
+            }
+            Some(match name.split_once('.')?.0 {
+                $($prefix => $family(),)+
+                _ => return None,
+            })
         }
-        "scene" => family!(|| normalize(scene::specs())),
-        "config" => family!(|| normalize(config::specs())),
-        "job" => family!(|| normalize(jobs::specs())),
-        "macro" => family!(|| normalize(macros::specs())),
-        "mesh" => family!(|| normalize(mesh::specs())),
-        "mocap" => family!(|| normalize(mocap::specs())),
-        "render" => family!(|| normalize(render::specs())),
-        "bake" => family!(|| normalize(bake::specs())),
-        "rigid" => family!(|| normalize(rigid::specs())),
-        "asset" => family!(|| normalize(asset::specs())),
-        "export" => family!(|| normalize(vec![asset::glb()])),
-        "image" => family!(|| normalize(image::specs())),
-        "texture" => family!(|| normalize(texture::specs())),
-        "schema" => family!(|| normalize(schema::specs())),
-        "script" => family!(|| normalize(script::specs())),
-        "program" => family!(|| normalize(program::specs())),
-        "snow" => family!(|| normalize(vec![bake::snow_spec()])),
-        _ => return None,
+
+        pub(crate) fn command_specs() -> impl Iterator<Item = &'static CommandSpec> {
+            [$($family()),+].into_iter().flatten()
+        }
+
+        $(fn $family() -> &'static [CommandSpec] {
+            family!(|| normalize($build))
+        })+
     };
-    candidates.iter().find(|s| s.name == name)
+}
+
+commands! {
+    session_family => (session::specs(), "session"),
+    anim_family => (anim::specs(), "anim" | "rig"),
+    snapshot_family => (snapshot::specs(), "snapshot"),
+    scene_family => (scene::specs(), "scene"),
+    config_family => (config::specs(), "config"),
+    jobs_family => (jobs::specs(), "job"),
+    macro_family => (macros::specs(), "macro"),
+    mesh_family => (mesh::specs(), "mesh"),
+    mocap_family => (mocap::specs(), "mocap"),
+    program_family => (program::specs(), "program"),
+    render_family => (render::specs(), "render"),
+    bake_family => (bake::specs(), "bake" | "snow"),
+    rigid_family => (rigid::specs(), "rigid"),
+    asset_family => (asset::specs(), "asset"),
+    export_family => (vec![asset::glb()], "export"),
+    image_family => (image::specs(), "image"),
+    schema_family => (schema::specs(), "schema"),
+    script_family => (script::specs(), "script"),
+    spatial_family => (spatial::specs(), "spatial" | "camera"),
+    texture_family => (texture::specs(), "texture"),
+}
+
+pub(crate) fn command(name: &str) -> Option<&'static CommandSpec> {
+    command_family(name)?.iter().find(|s| s.name == name)
 }
 
 pub fn find_spec(name: &str) -> Option<CommandSpec> {
     command(name).cloned()
 }
 
-pub(crate) fn script_function(name: &str) -> Option<&'static CommandSpec> {
-    let candidates = match name.split_once('.')?.0 {
+fn function_family(name: &str) -> Option<&'static [CommandSpec]> {
+    Some(match name {
         "bulk" => family!(bulk::specs),
         "cloth" => family!(bake::cloth_functions),
         "softbody" => family!(bake::softbody_functions),
         _ => return None,
-    };
-    candidates.iter().find(|s| s.name == name)
+    })
+}
+
+pub(crate) fn script_function(name: &str) -> Option<&'static CommandSpec> {
+    function_family(name.split_once('.')?.0)?.iter().find(|s| s.name == name)
+}
+
+pub(crate) fn script_function_specs() -> impl Iterator<Item = &'static CommandSpec> {
+    ["bulk", "cloth", "softbody"].into_iter().filter_map(function_family).flatten()
 }
 
 /// script.run's functions with an argument schema (bulk.*): described like commands, never
 /// dispatched as one.
 pub fn script_functions() -> Vec<CommandSpec> {
-    let mut functions = bulk::specs();
-    functions.extend(bake::cloth_functions());
-    functions.extend(bake::softbody_functions());
-    functions
+    script_function_specs().cloned().collect()
 }
 
 pub fn all_specs() -> Vec<CommandSpec> {
-    let mut out = Vec::new();
-    out.extend(session::specs());
-    out.extend(anim::specs());
-    out.extend(snapshot::specs());
-    out.extend(scene::specs());
-    out.extend(config::specs());
-    out.extend(jobs::specs());
-    out.extend(macros::specs());
-    out.extend(mesh::specs());
-    out.extend(mocap::specs());
-    out.extend(program::specs());
-    out.extend(render::specs());
-    out.extend(bake::specs());
-    out.extend(rigid::specs());
-    out.extend(asset::specs());
-    out.push(asset::glb());
-    out.extend(image::specs());
-    out.extend(schema::specs());
-    out.extend(script::specs());
-    out.extend(spatial::specs());
-    out.extend(texture::specs());
-    normalize(out)
+    command_specs().cloned().collect()
 }
 
 /// Commands that can take a GPU slot for rendering or a fluid solve (see

@@ -2,23 +2,26 @@ use crate::schema::CommandSpec;
 use crate::specs;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-struct Index {
-    specs: BTreeMap<String, CommandSpec>,
-    functions: BTreeMap<String, CommandSpec>,
-}
+type Index = BTreeMap<&'static str, &'static CommandSpec>;
 
-static INDEX: LazyLock<Index> = LazyLock::new(|| Index {
-    specs: specs::all_specs().into_iter().map(|s| (s.name.clone(), s)).collect(),
-    functions: specs::script_functions().into_iter().map(|s| (s.name.clone(), s)).collect(),
+static COMMANDS: LazyLock<Index> = LazyLock::new(|| {
+    specs::command_specs().map(|s| (s.name.as_str(), s)).collect()
+});
+
+static CLI_ALIASES: LazyLock<Index> = LazyLock::new(|| {
+    specs::script_function_specs()
+        .filter(|s| matches!(s.category.as_str(), "cloth" | "softbody"))
+        .map(|s| (s.name.as_str(), s))
+        .collect()
 });
 
 pub struct SpecRegistry {
-    index: &'static Index,
+    index: &'static LazyLock<Index>,
 }
 
 impl SpecRegistry {
     pub fn load_all() -> Self {
-        Self { index: &INDEX }
+        Self { index: &COMMANDS }
     }
 
     /// Borrow the command spec without building the complete index.
@@ -45,14 +48,14 @@ impl SpecRegistry {
 
     /// A script function's spec (bulk.*), which describe shows like a command's.
     pub fn script_function(&self, name: &str) -> Option<&CommandSpec> {
-        self.index.functions.get(name)
+        specs::script_function(name)
     }
 
     /// What describe resolves: a command by name or MCP tool name, else a script function.
     pub fn describable(&self, name: &str) -> Option<&CommandSpec> {
         self.get(name)
-            .or_else(|| self.get_by_mcp_name(name))
             .or_else(|| self.script_function(name))
+            .or_else(|| self.get_by_mcp_name(name))
     }
 
     /// Fast single-command lookup without building the full command registry.
@@ -61,15 +64,20 @@ impl SpecRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&CommandSpec> {
-        self.index.specs.get(name)
+        Self::command(name)
     }
 
     pub fn get_by_mcp_name(&self, mcp_name: &str) -> Option<&CommandSpec> {
-        self.index.specs.values().find(|s| s.mcp_tool_name() == mcp_name)
+        if mcp_name.contains('.') {
+            return None;
+        }
+        self.index.values().copied().find(|s| {
+            s.name.bytes().map(|b| if b == b'.' { b'_' } else { b }).eq(mcp_name.bytes())
+        })
     }
 
     pub fn all(&self) -> Vec<&CommandSpec> {
-        self.index.specs.values().collect()
+        self.index.values().copied().collect()
     }
 
     /// Commands routed through ba_exec instead of dedicated MCP tools.
@@ -118,26 +126,23 @@ impl SpecRegistry {
 
     /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
-        self.index.specs
-            .values()
+        self.index.values().copied()
             .filter(|s| !Self::via_exec(&s.name))
             .collect()
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.index.specs.keys().cloned().collect()
+        self.index.keys().map(|&name| name.to_owned()).collect()
     }
 
     /// CLI aliases backed by script functions, not additional wire commands.
     pub fn cli_aliases(&self) -> impl Iterator<Item = &CommandSpec> {
-        self.index.functions
-            .values()
-            .filter(|s| matches!(s.category.as_str(), "cloth" | "softbody"))
+        CLI_ALIASES.values().copied()
     }
 
     pub fn by_category(&self) -> BTreeMap<String, Vec<&CommandSpec>> {
         let mut grouped: BTreeMap<String, Vec<&CommandSpec>> = BTreeMap::new();
-        for s in self.index.specs.values() {
+        for s in self.index.values().copied() {
             grouped.entry(s.category.clone()).or_default().push(s);
         }
         grouped
@@ -145,8 +150,7 @@ impl SpecRegistry {
 
     pub fn search(&self, query: &str) -> Vec<&CommandSpec> {
         let q = query.to_lowercase();
-        self.index.specs
-            .values()
+        self.index.values().copied()
             .filter(|s| {
                 s.name.to_lowercase().contains(&q)
                     || s.summary.to_lowercase().contains(&q)
@@ -164,7 +168,7 @@ mod tests {
     #[test]
     fn individual_lookup_agrees_with_the_index() {
         let registry = SpecRegistry::load_all();
-        for spec in registry.index.specs.values().chain(registry.index.functions.values()) {
+        for spec in registry.all().into_iter().chain(specs::script_function_specs()) {
             let expected = serde_json::to_value(spec).unwrap();
             let lookup = |name: &str| {
                 serde_json::to_value(SpecRegistry::lookup_describable(name).unwrap()).unwrap()
