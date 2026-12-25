@@ -1585,32 +1585,34 @@ impl NativeEngine {
 
     /// Delete a link and repair the endpoint sockets' flags and link pointer.
     pub fn remove_link(&mut self, tree: Handle, link: Handle) -> Result<()> {
+        if self.value(link)?.ty() != "bNodeLink" {
+            return Err(ShimError::invalid("expected a node link"));
+        }
+        self.remove_node_links(tree, &[link])
+    }
+
+    pub(super) fn remove_node_links(&mut self, tree: Handle, links: &[Handle]) -> Result<()> {
+        if links.is_empty() { return Ok(()); }
         if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
-        if self.value(link)?.ty() != "bNodeLink" {
-            return Err(ShimError::invalid("expected a node link"));
-        }
         let infos = self.tree_link_infos(tree)?;
-        if !infos.iter().any(|info| info.key == link.key) {
+        let removed: HashSet<_> = links.iter().map(|link| link.key).collect();
+        if infos.iter().filter(|info| removed.contains(&info.key)).count() != removed.len() {
             return Err(ShimError::missing("link is not in this tree"));
         }
-        let mut removed = HashSet::new();
-        removed.insert(link.key);
-        let updates =
-            self.socket_updates_for_removed_links(tree, &infos, &removed, &HashSet::new())?;
-        let tree_key = tree.key;
-        let link_key = link.key;
+        let updates = self.socket_updates_for_removed_links(tree, &infos, &removed, &HashSet::new())?;
         self.edit(move |e| {
-            e.unlink(tree_key, "links", link_key)?;
+            for &key in &removed {
+                e.unlink(tree.key, "links", key)?;
+                e.delete(key)?;
+            }
             for update in &updates {
-                if let Some(old) = update.link {
-                    e.ptr(update.key, "link", old)?;
-                }
+                if let Some(old) = update.link { e.ptr(update.key, "link", old)?; }
                 e.int(update.key, "flag", update.flag)?;
             }
-            e.delete(link_key)
+            Ok(())
         })
     }
 
@@ -1745,7 +1747,11 @@ impl NativeEngine {
         {
             return Err(ShimError::missing("node is not in this tree"));
         }
-        let plan = self.node_removal_plan(tree, &[node], false)?;
+        self.remove_nodes(tree, &[node])
+    }
+
+    pub(super) fn remove_nodes(&mut self, tree: Handle, nodes: &[Handle]) -> Result<()> {
+        let plan = self.node_removal_plan(tree, nodes, false)?;
         self.edit(move |e| Self::apply_node_removal(e, &plan, false, None))
     }
 

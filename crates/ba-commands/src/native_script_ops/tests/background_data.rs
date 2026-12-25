@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn background_node_operators_copy_and_reconnect_selected_subgraph() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const tree=D.node_groups.new('Probe','GeometryNodeTree');
+const ctx={node_tree:tree};
+tree.interface.new_socket({name:'Geometry',in_out:'INPUT',socket_type:'NodeSocketGeometry'});
+tree.interface.new_socket({name:'Geometry',in_out:'OUTPUT',socket_type:'NodeSocketGeometry'});
+const a=tree.nodes.new('NodeGroupInput');
+const z=tree.nodes.new('NodeGroupOutput');
+const add=bpy.ops.node.add_node({type:'GeometryNodeTransform'},ctx);
+const n=tree.nodes.active;
+tree.links.new(a.outputs.get('Geometry'),n.inputs.get('Geometry'));
+tree.links.new(n.outputs.get('Geometry'),z.inputs.get('Geometry'));
+const duplicate=bpy.ops.node.duplicate({keep_inputs:true},ctx);
+const nn=tree.nodes.active;
+const copy=[nn.name,nn!==n,n.select,tree.links.map(l=>[l.from_node.name,l.to_node.name])];
+const remove=bpy.ops.node.delete({},ctx);
+n.select=true;
+const reconnect=bpy.ops.node.delete_reconnect({},ctx);
+const before=tree.nodes.keys();
+let rejected=false;
+try { bpy.ops.node.add_node({type:'ShaderNodeMath',settings:[{name:'operation',value:'invalid()'}]},ctx); }
+catch(err){ rejected=err.message.includes('operation'); }
+return [add,duplicate,copy,remove,reconnect,
+        tree.links.map(l=>[l.from_node.name,l.to_node.name]),before,tree.nodes.keys(),rejected];
+"#);
+    assert_eq!(actual, json!([
+        ["FINISHED"], ["FINISHED"],
+        ["Transform Geometry.001", true, false,
+         [["Group Input","Transform Geometry"],["Transform Geometry","Group Output"],["Group Input","Transform Geometry.001"]]],
+        ["FINISHED"], ["FINISHED"], [["Group Input","Group Output"]],
+        ["Group Input","Group Output"], ["Group Input","Group Output"], true
+    ]));
+}
+
+#[test]
+fn background_node_operators_initialize_bundle_zone_and_group() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const tree=D.node_groups.new('Probe','GeometryNodeTree');
+const ctx={node_tree:tree};
+bpy.ops.node.add_typed_bundle({settings:[{name:'label',value:"'Ignored'"}]},ctx);
+const bundle=tree.nodes.active;
+const initial=[bundle.label,bundle.bundle_items.map(i=>[i.name,i.socket_type])];
+bpy.ops.node.add_simulation_zone({offset:[100,25],settings:[{name:'location',value:'(15, 30)'}]},ctx);
+const input=tree.nodes.get('Simulation Input'), output=tree.nodes.get('Simulation Output');
+const zone=[Array.from(input.location),Array.from(output.location),input.paired_output.name];
+const group=bpy.ops.node.add_empty_group({settings:[{name:'label',value:"'Kept'"}]},ctx);
+const node=tree.nodes.active;
+return [initial,zone,group,node.label,node.node_tree.nodes.keys()];
+"#);
+    assert_eq!(actual, json!([
+        ["",[["Type","STRING"]]],
+        [[-85,5],[115,55],"Simulation Output"],
+        ["FINISHED"],"Kept",["Group Input","Group Output"]
+    ]));
+}
+
+#[test]
 fn background_data_operators_edit_only_selected_unlocked_keys() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
@@ -33,6 +92,44 @@ return [set,preview,jump,curves.map(f=>f.keyframe_points.map(k=>k.interpolation)
         [["LINEAR", "BEZIER", "LINEAR"], ["BEZIER", "BEZIER", "BEZIER"], ["LINEAR", "BEZIER", "LINEAR"]],
         5, true, 2, 8, ["FINISHED"],
         vec![[[false, false, false], [true, true, true], [false, false, false]]; 3]
+    ]));
+}
+
+#[test]
+fn background_animation_operators_merge_and_copy_selected_keys() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
+const ob=C.object;
+ob.select_set(true);
+for(const [frame,x] of [[2,2],[5,5],[8,4]]){
+ ob.location=[x,x*2,0];
+ ob.keyframe_insert('location',{frame});
+}
+const curves=ob.animation_data.action.fcurves;
+curves[1].lock=true;
+curves[2].lock=true;
+for(const curve of curves)for(let i=0;i<curve.keyframe_points.length;i++){
+ const k=curve.keyframe_points[i];
+ k.handle_left_type=k.handle_right_type='FREE';
+ k.select_left_handle=k.select_control_point=k.select_right_handle=i!==1;
+}
+C.scene.frame_set(3);
+const snap=bpy.ops.action.snap({},ctx);
+const points=()=>curves[0].keyframe_points.map(k=>[Array.from(k.co),k.select_control_point]);
+const snapped=points();
+const duplicate=bpy.ops.action.duplicate({},ctx);
+const duplicated=points();
+const deleted=bpy.ops.action.delete({confirm:false},ctx);
+return [snap,snapped,duplicate,duplicated,deleted,points(),
+ curves[1].keyframe_points.map(k=>Array.from(k.co))];
+"#);
+    assert_eq!(actual, json!([
+        ["FINISHED"], [[[3,3],true],[[5,5],false]],
+        ["FINISHED"], [[[3,3],false],[[3,3],true],[[5,5],false]],
+        ["FINISHED"], [[[3,3],false],[[5,5],false]], [[2,4],[5,10],[8,8]]
     ]));
 }
 

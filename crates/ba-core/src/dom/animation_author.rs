@@ -1405,6 +1405,41 @@ impl NativeEngine {
         self.handle(strip)
     }
 
+    pub fn nla_strip_move_track(
+        &mut self,
+        from: Handle,
+        to: Handle,
+        strip: Handle,
+    ) -> Result<bool> {
+        let source = self.value(from)?;
+        let target = self.value(to)?;
+        require(source, "NlaTrack")?;
+        require(target, "NlaTrack")?;
+        if from == to || from.owner() != to.owner() || strip.owner() != from.owner()
+            || !source.list("strips").any(|r| r.old() == strip.old())
+        {
+            return Err(ShimError::value("incompatible NLA track move"));
+        }
+        let point = self.value(strip)?;
+        let (start, end) = (point.float("start"), point.float("end"));
+        if target.int("flag") & (1 << 4) != 0 || target.list("strips").any(|r| {
+            start < r.float("end") && end > r.float("start")
+        }) {
+            return Ok(false);
+        }
+        self.writable(from)?;
+        self.writable(to)?;
+        let insert_before = target.list("strips").find(|r| r.float("start") >= end).map(|r| r.old());
+        self.edit(|e| {
+            e.unlink(from.key, "strips", strip.key)?;
+            let mut rows = records(e.value(to.key)?, "strips");
+            let at = insert_before.and_then(|old| rows.iter().position(|&r| r == old)).unwrap_or(rows.len());
+            rows.insert(at, strip.old());
+            write_list(e, to.key, "strips", &rows)
+        })?;
+        Ok(true)
+    }
+
     pub fn nla_strip_remove(&mut self, track: Handle, strip: Handle) -> Result<()> {
         let v = self.value(track)?;
         require(v, "NlaTrack")?;
@@ -2000,6 +2035,40 @@ fn replace_keys(e: &mut Edit<'_>, curve: Key, keys: &[KeyData]) -> Result<()> {
     Ok(())
 }
 
+fn smooth_vector_boundary(key: &KeyData, neighbor: &KeyData, right: bool) -> Option<f32> {
+    let (other_kind, handle) = if right { (neighbor.handle_left_type, neighbor.handle_left) }
+        else { (neighbor.handle_right_type, neighbor.handle_right) };
+    if matches!(other_kind, 1 | 2 | 4) { return None; }
+    let dx = (key.frame - neighbor.frame).abs();
+    if dx == 0. { return None; }
+    let length = (handle[0] - neighbor.frame).abs();
+    let fit = (dx / (length + dx / 3.)).min(1.);
+    let curvature = 3. - 3. * length * fit / dx;
+    let dy = neighbor.value + (handle[1] - neighbor.value) * fit - key.value;
+    Some(key.value + dy / curvature)
+}
+
+fn align_editor_handles(key: &KeyData, left: &mut [f32; 2], right: &mut [f32; 2]) {
+    let point = [key.frame, key.value];
+    let length = |p: [f32; 2]| {
+        let length = (p[0] - point[0]).hypot(p[1] - point[1]);
+        if length == 0. { 1. } else { length }
+    };
+    let ratio = length(*left) / length(*right);
+    let align = |target: &mut [f32; 2], other: [f32; 2], scale: f32| {
+        for axis in 0..2 {
+            target[axis] = point[axis] + scale * (point[axis] - other[axis]);
+        }
+    };
+    if key.f1 & 1 != 0 {
+        if key.handle_right_type == 3 { align(right, *left, ratio.recip()); }
+        if key.handle_left_type == 3 { align(left, *right, ratio); }
+    } else {
+        if key.handle_left_type == 3 { align(left, *right, ratio); }
+        if key.handle_right_type == 3 { align(right, *left, ratio.recip()); }
+    }
+}
+
 impl NativeEngine {
     pub fn fcurve_point_get(&self, curve: Handle, index: usize, path: &str) -> Result<Json> {
         let v = self.value(curve)?;
@@ -2157,6 +2226,340 @@ impl NativeEngine {
                 let bit = u8::from(selected.unwrap_or(row[point] & 1 == 0));
                 for i in [left, point, right] {
                     row[i] = (row[i] & !1) | bit;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Update the editable Graph Editor's cursor without coercing driver time to a frame number.
+    pub fn graph_editor_set_cursor(&mut self, space: Handle, time: Option<f32>, value: f32) -> Result<()> {
+        require(self.value(space)?, "SpaceIpo")?;
+        self.writable(space)?;
+        self.edit(|e| {
+            if let Some(time) = time { e.floats(space.key, "cursorTime", &[time])?; }
+            e.floats(space.key, "cursorVal", &[value])
+        })
+    }
+
+    pub fn graph_editor_set_curve_selected(
+        &mut self, curve: Handle, selected: bool, active: bool,
+    ) -> Result<()> {
+        let value = self.value(curve)?;
+        require(value, "FCurve")?;
+        let flags = value.int("flag");
+        let new_flags = (flags & !6) | if active { 6 } else if selected { 2 } else { 0 };
+        if new_flags == flags { return Ok(()); }
+        self.writable(curve)?;
+        self.edit(|e| e.int(curve.key, "flag", new_flags))
+    }
+
+    pub fn fcurve_remove_disposable(&mut self, curve: Handle) -> Result<()> {
+        let root = self.handle(Key::id(curve.owner()))?;
+        let action = self.value(root)?;
+        if action.ty() == "bAction" {
+            for bag in self.collection_items(root, "channelbags")? {
+                if self.collection_items(bag, "fcurves")?.contains(&curve) {
+                    return self.action_channelbag_fcurve_remove(bag, curve);
+                }
+            }
+            self.writable(root)?;
+            return self.edit(|e| {
+                update_legacy_groups_on_unlink(e, root.owner(), curve.old())?;
+                e.unlink(root.key, "curves", curve.key)?;
+                delete_fcurve(e, curve.key)
+            });
+        }
+        let ad = self.ptr(root, "adt")?.ok_or_else(|| ShimError::missing("FCurve owner animation data"))?;
+        if !self.collection_items(ad, "drivers")?.contains(&curve) {
+            return Err(ShimError::unsupported("deleting this FCurve owner"));
+        }
+        self.writable(ad)?;
+        self.edit(|e| {
+            e.unlink(ad.key, "drivers", curve.key)?;
+            delete_fcurve(e, curve.key)
+        })
+    }
+
+    pub fn fcurve_edit_selected(&mut self, curve: Handle, duplicate: bool) -> Result<bool> {
+        let raw = self.value(curve)?;
+        let total = raw.int("totvert").max(0) as usize;
+        let selected = raw.array("bezt").take(total).filter(|v| v.int("f2") & 1 != 0).count();
+        if selected == 0 { return Ok(false); }
+        if !duplicate && selected == total && raw.ptr("driver") == 0 && raw.ptr("modifiers.first") == 0 {
+            self.fcurve_remove_disposable(curve)?;
+            return Ok(true);
+        }
+        let rows = raw.ptr("bezt");
+        self.writable(curve)?;
+        self.edit(|e| {
+            let layout = bez_layout(e.file)?;
+            let flags = [layout.f1, layout.f2, layout.f3].map(|f| f.map(|f| f.offset));
+            let [Some(left), Some(control), Some(right)] = flags else {
+                return Err(ShimError::missing("BezTriple selection fields"));
+            };
+            let count = if duplicate { total.checked_add(selected).ok_or_else(|| ShimError::range("too many keyframes"))? } else { total - selected };
+            let next = if count == 0 { 0 } else {
+                let out = e.add(curve.owner(), "BezTriple", count)?;
+                let source = e.file.local_payload(curve.owner(), rows)
+                    .ok_or_else(|| ShimError::missing("BezTriple array"))?;
+                let dest = e.bytes_mut(out)?;
+                let mut out_rows = dest.chunks_exact_mut(layout.size);
+                for row in source.chunks_exact(layout.size).take(total) {
+                    let pick = row[control] & 1 != 0;
+                    if !duplicate && pick { continue; }
+                    let next = out_rows.next().ok_or_else(|| ShimError::invalid("keyframe count changed"))?;
+                    next.copy_from_slice(row);
+                    if duplicate && pick {
+                        for offset in [left, control, right] { next[offset] &= !1; }
+                        let copy = out_rows.next().ok_or_else(|| ShimError::invalid("keyframe count changed"))?;
+                        copy.copy_from_slice(row);
+                        for offset in [left, control, right] { copy[offset] |= 1; }
+                    }
+                }
+                out.old
+            };
+            e.ptr(curve.key, "bezt", next)?;
+            e.int(curve.key, "totvert", count as i64)?;
+            if !duplicate { e.int(curve.key, "active_keyframe_index", -1)?; }
+            e.delete(Key::data(curve.owner(), rows))
+        })?;
+        self.editor_recalculate_handles(curve)?;
+        Ok(true)
+    }
+
+    pub fn fcurve_set_handle_types(&mut self, curve: Handle, kind: &str, handles_visible: bool) -> Result<()> {
+        let mode = HANDLES.iter().position(|&v| v == kind).ok_or_else(|| ShimError::value(format!("unknown handle type {kind:?}")))? as u8;
+        let raw = self.value(curve)?;
+        let total = raw.int("totvert").max(0) as usize;
+        if !raw.array("bezt").take(total).any(|k| (k.int("f2") | if handles_visible { k.int("f1") | k.int("f3") } else { 0 }) & 1 != 0) {
+            return Ok(());
+        }
+        let key = Key::data(curve.owner(), raw.ptr("bezt"));
+        self.writable(curve)?;
+        self.edit(|e| {
+            let l = bez_layout(e.file)?;
+            let [Some(a), Some(b), Some(c), Some(left), Some(right)] = [l.f1, l.f2, l.f3, l.h1, l.h2].map(|f| f.map(|f| f.offset)) else {
+                return Err(ShimError::missing("BezTriple handle fields"));
+            };
+            for row in e.bytes_mut(key)?.chunks_exact_mut(l.size).take(total) {
+                let select_left = handles_visible && row[a] & 1 != 0;
+                let select_right = handles_visible && row[c] & 1 != 0;
+                let all = row[b] & 1 != 0;
+                if !(select_left || select_right || all) { continue; }
+                let both = all || matches!(mode, 1 | 4);
+                if both || select_left { row[left] = mode; }
+                if both || select_right { row[right] = mode; }
+                // Free/aligned cannot be mixed on the two ends of a single key.
+                match (mode, row[left], row[right]) {
+                    (3, 3, 0 | 1 | 4) => row[right] = 3,
+                    (3, 0 | 1 | 4, 3) => row[left] = 3,
+                    (0, 0, 1 | 3 | 4) => row[right] = 0,
+                    (0, 1 | 3 | 4, 0) => row[left] = 0,
+                    (2, 2, 1 | 4) => row[right] = 0,
+                    (2, 1 | 4, 2) => row[left] = 0,
+                    _ => {},
+                }
+            }
+            Ok(())
+        })?;
+        self.editor_recalculate_handles(curve)
+    }
+
+    pub fn fcurve_snap_selected(
+        &mut self, curve: Handle, horizontal: bool, affected_value: Option<f32>,
+        map_time: impl Fn(f32) -> f32,
+    ) -> Result<()> {
+        let raw = self.value(curve)?;
+        if !raw.array("bezt").take(raw.int("totvert").max(0) as usize).any(|k| k.int("f2") & 1 != 0) {
+            return Ok(());
+        }
+        let merge_values = raw.int("flag") & ((1 << 11) | (1 << 12)) == 0;
+        let curve_data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut points: Vec<_> = decoded_keys(Some(raw), &curve_data).enumerate().collect();
+        for (_, k) in &mut points {
+            if k.f2 & 1 == 0 { continue; }
+            if horizontal {
+                k.handle_left[1] = k.value;
+                k.handle_right[1] = k.value;
+                if matches!(k.handle_left_type, 1 | 2 | 4) { k.handle_left_type = 3; }
+                if matches!(k.handle_right_type, 1 | 2 | 4) { k.handle_right_type = 3; }
+            } else if let Some(value) = affected_value {
+                let dy = value - k.value;
+                k.value = value;
+                k.handle_left[1] += dy;
+                k.handle_right[1] += dy;
+            } else {
+                let frame = map_time(k.frame);
+                let dx = frame - k.frame;
+                k.frame = frame;
+                k.handle_left[0] += dx;
+                k.handle_right[0] += dx;
+            }
+        }
+        if points.iter().any(|p| !p.1.frame.is_finite() || !p.1.value.is_finite()) {
+            return Err(ShimError::value("non-finite keyframe after snapping"));
+        }
+        points.sort_by(|a, b| a.1.frame.total_cmp(&b.1.frame));
+        let selected = |k: &KeyData| (k.f1 | k.f2 | k.f3) & 1 != 0;
+        let mut write = 0;
+        let mut start = 0;
+        while start < points.len() {
+            let time = points[start].1.frame;
+            let end = start + points[start..].partition_point(|p| p.1.frame - time <= 0.01);
+            let same_time = &points[start..end];
+            if let Some(mut keep) = same_time.iter().copied().find(|p| selected(&p.1)) {
+                if merge_values {
+                    let (sum, count) = same_time.iter().filter(|p| selected(&p.1))
+                        .fold((0., 0), |(sum, count), p| (sum + p.1.value, count + 1));
+                    keep.1.value = sum / count as f32;
+                }
+                points[write] = keep;
+                write += 1;
+            } else {
+                points.copy_within(start..end, write);
+                write += end - start;
+            }
+            start = end;
+        }
+        points.truncate(write);
+        self.editor_write_keys(curve, &points)?;
+        self.editor_recalculate_handles(curve)
+    }
+
+    pub fn fcurve_clean(
+        &mut self, curve: Handle, threshold: f32, remove_default: Option<f32>,
+    ) -> Result<()> {
+        let raw = self.value(curve)?;
+        let total = raw.int("totvert").max(0) as usize;
+        if raw.ptr("bezt") == 0 || total == 0 || total == 1 && remove_default.is_none() { return Ok(()); }
+        let disposable = raw.ptr("driver") == 0 && raw.ptr("modifiers.first") == 0;
+        let curve_data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut rows = decoded_keys(Some(raw), &curve_data).enumerate().peekable();
+        let mut kept = Vec::new();
+        let same = |a: f32, b: f32| (a - b).abs() <= threshold;
+        while let Some((i, mut point)) = rows.next() {
+            let unselected = point.f2 & 1 == 0;
+            let add = kept.last().is_none_or(|&(_, prev): &(usize, KeyData)| {
+                let next = rows.peek().map(|p| p.1);
+                if unselected && remove_default.is_none() { return true; }
+                if same(point.frame, prev.frame) {
+                    if let Some(n) = next && same(point.frame, n.frame) && !same(n.value, prev.value) {
+                        return point.value > n.value && !same(point.value, prev.value);
+                    }
+                    return !same(point.value, prev.value);
+                }
+                !same(point.value, prev.value) || next.is_some_and(|n| !same(point.value, n.value))
+            });
+            if add {
+                if unselected && (kept.is_empty() || remove_default.is_none()) {
+                    point.f1 = 0; point.f2 = 0; point.f3 = 0;
+                }
+                if kept.last().is_some_and(|&(_, prev)| (point.frame-prev.frame).abs() <= 0.01) {
+                    kept.pop();
+                }
+                kept.push((i, point));
+            }
+        }
+        drop(rows);
+        if kept.len() == 1 && remove_default == Some(kept[0].1.value) {
+            if disposable { return self.fcurve_remove_disposable(curve); }
+            kept.clear();
+        }
+        self.editor_write_keys(curve, &kept)?;
+        self.editor_recalculate_handles(curve)
+    }
+
+    fn editor_write_keys(&mut self, curve: Handle, rows: &[(usize, KeyData)]) -> Result<()> {
+        let storage = self.value(curve)?.ptr("bezt");
+        self.writable(curve)?;
+        self.edit(|e| {
+            let next = if rows.is_empty() { 0 } else {
+                let layout = bez_layout(e.file)?;
+                let endian = e.file.header().endian;
+                let block = e.add(curve.owner(), "BezTriple", rows.len())?;
+                let source = e.file.local_payload(curve.owner(), storage)
+                    .ok_or_else(|| ShimError::missing("BezTriple array"))?;
+                for (&(old, key), dest) in rows.iter().zip(e.bytes_mut(block)?.chunks_exact_mut(layout.size)) {
+                    let old = old * layout.size;
+                    dest.copy_from_slice(&source[old .. old + layout.size]);
+                    for (axis, n) in [(0,key.handle_left[0]), (1,key.handle_left[1]),
+                        (3,key.frame), (4,key.value), (6,key.handle_right[0]), (7,key.handle_right[1])]
+                    {
+                        put_f32(dest, layout.vec.offset + axis * 4, n, endian)?;
+                    }
+                    for (field, value) in [(layout.h1,key.handle_left_type), (layout.h2,key.handle_right_type),
+                        (layout.f1,key.f1), (layout.f2,key.f2), (layout.f3,key.f3)]
+                    {
+                        put_optional_uint(dest, 0, field, u64::from(value), endian)?;
+                    }
+                }
+                block.old
+            };
+            e.ptr(curve.key, "bezt", next)?;
+            e.int(curve.key, "totvert", rows.len() as i64)?;
+            e.int(curve.key, "active_keyframe_index", -1)?;
+            e.delete(Key::data(curve.owner(), storage))
+        })
+    }
+
+    fn editor_recalculate_handles(&mut self, curve: Handle) -> Result<()> {
+        let raw = self.value(curve)?;
+        let total = raw.int("totvert").max(0) as usize;
+        if total < 2 || !raw.array("bezt").take(total).any(|k| k.int("h1") != 0 || k.int("h2") != 0) {
+            return Ok(());
+        }
+        if raw.list("modifiers").next().is_some() {
+            return Err(ShimError::unsupported("recalculating handles of modified F-Curves"));
+        }
+        let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let keys: Vec<_> = decoded_keys(Some(raw), &data).collect();
+        let storage = Key::data(curve.owner(), raw.ptr("bezt"));
+        let smoothing = raw.int("auto_smoothing") != 0;
+        self.edit(|e| {
+            let l = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let buffer = e.bytes_mut(storage)?;
+            for (i, key) in keys.iter().enumerate() {
+                let (mut left, mut right) = super::compute_key_handles(&keys, i)?;
+                if smoothing {
+                    if key.handle_left_type == 2 && let Some(prev) = i.checked_sub(1).and_then(|i| keys.get(i))
+                        && let Some(value) = smooth_vector_boundary(key, prev, false)
+                    {
+                        left[1] = value;
+                        if i + 1 == keys.len() && key.handle_right_type == 2 { right[1] = 2. * key.value - value; }
+                    }
+                    if key.handle_right_type == 2 && let Some(next) = keys.get(i + 1)
+                        && let Some(value) = smooth_vector_boundary(key, next, true)
+                    {
+                        right[1] = value;
+                        if i == 0 && key.handle_left_type == 2 { left[1] = 2. * key.value - value; }
+                    }
+                } else {
+                    // Without smoothing, automatic handles use Blender's 2.5614 tangent length.
+                    let l = i.checked_sub(1).and_then(|i| keys.get(i));
+                    let r = keys.get(i + 1);
+                    if matches!(key.handle_left_type, 1 | 4) {
+                        let len = key.frame - left[0];
+                        let cap = r.map_or(len, |n| (n.frame-key.frame)*5./3.);
+                        left[0] = key.frame - len.min(cap) * (3./2.5614);
+                        if l.is_some() && r.is_some() { left[1] = key.value + (left[1]-key.value) * (3./2.5614); }
+                    }
+                    if matches!(key.handle_right_type, 1 | 4) {
+                        let len = right[0] - key.frame;
+                        let cap = l.map_or(len, |p| (key.frame-p.frame)*5./3.);
+                        right[0] = key.frame + len.min(cap) * (3./2.5614);
+                        if l.is_some() && r.is_some() { right[1] = key.value + (right[1]-key.value) * (3./2.5614); }
+                    }
+                }
+                if key.handle_left_type != 0 && key.handle_right_type != 0
+                    && (key.handle_left_type == 3 || key.handle_right_type == 3)
+                {
+                    align_editor_handles(key, &mut left, &mut right);
+                }
+                let offset = i * l.size + l.vec.offset;
+                for (at, x) in [left[0], left[1], right[0], right[1]].into_iter().enumerate() {
+                    put_f32(buffer, offset + if at < 2 { at * 4 } else { (at + 4) * 4 }, x, endian)?;
                 }
             }
             Ok(())
