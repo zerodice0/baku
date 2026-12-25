@@ -30,18 +30,11 @@ impl EditCage {
             if faces.next().is_some() { return None; }
             face
         };
-        let mut edges: FxHashMap<_, _> = mesh.edges.iter().enumerate()
-            .map(|(i, &[a,b])| (packed(key(a,b)), EdgeInfo { index: i as u32, faces: 0 })).collect();
-        for face in &mesh.faces {
-            for (a,b) in face.pairs() {
-                edges.get_mut(&packed(key(a.vertex,b.vertex)))?.faces += 1;
-            }
-        }
         mesh.attrs.face_attrs.retain(|a| a.name != ".select_poly");
         mesh.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
         mesh.attrs.point_attrs.retain(|a| a.name != ".select_vert");
         Some(Self {
-            mesh, edges, removed: FxHashSet::default(), face: Some(face),
+            mesh, edges: FxHashMap::default(), removed: FxHashSet::default(), face: Some(face),
             history: selection.history, active: selection.active_face, dirty: false, appended: false,
         })
     }
@@ -49,13 +42,36 @@ impl EditCage {
     pub fn mesh(&self) -> &Mesh { &self.mesh }
     pub fn face(&self) -> Option<usize> { self.face }
 
+    fn index_boundary(&mut self, face: usize) -> bool {
+        // Only the original boundary can be shared with preexisting faces.
+        // Subsequent selected faces use those edges or vertices added here.
+        let mut boundary: FxHashMap<_, _> = self.mesh.faces[face].pairs()
+            .map(|(a, b)| (packed(key(a.vertex, b.vertex)), EdgeInfo { index: u32::MAX, faces: 0 }))
+            .collect();
+        let mut missing = boundary.len();
+        for (i, &[a, b]) in self.mesh.edges.iter().enumerate() {
+            if let Some(edge) = boundary.get_mut(&packed(key(a, b))) {
+                edge.index = i as u32;
+                missing -= 1;
+                if missing == 0 { break; }
+            }
+        }
+        if missing != 0 { return false; }
+        for face in &self.mesh.faces {
+            for (a, b) in face.pairs() {
+                if let Some(edge) = boundary.get_mut(&packed(key(a.vertex, b.vertex))) {
+                    edge.faces += 1;
+                }
+            }
+        }
+        self.edges = boundary;
+        true
+    }
+
     pub fn apply(&mut self, op: &Value) -> Result<bool> {
         let Some(face) = self.face else { return Ok(false); };
         let name = op["op"].as_str().unwrap_or_default();
         if name == "delete" && op["type"] == "ONLY_FACE" {
-            for (a,b) in self.mesh.faces[face].pairs() {
-                self.edges.get_mut(&packed(key(a.vertex,b.vertex))).unwrap().faces -= 1;
-            }
             self.removed.insert(face);
             if let Some(active) = self.active {
                 self.active = self.remap(2, active, &signature(&self.mesh, 2, active).unwrap());
@@ -63,6 +79,7 @@ impl EditCage {
             self.face = None;
             self.history.clear(); // Face-only reconciliation deselects all remaining elements.
         } else if matches!(name, "extrude" | "inset") && !flag(op, "blender_side_uv", false) {
+            if self.edges.is_empty() && !self.index_boundary(face) { return Ok(false); }
             let vertex_start = self.mesh.positions.len();
             let face_start = self.mesh.faces.len();
             let old = self.mesh.faces[face].clone();
