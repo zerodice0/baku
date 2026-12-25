@@ -226,11 +226,13 @@ impl<'a> Value<'a> {
         }
         self.get(old)
     }
+    /// Read an owned DATA payload by address without resolving file offsets.
+    pub(crate) fn local_payload(self, old: u64) -> Option<&'a [u8]> {
+        Some(self.file.payload_raw(self.file.local_data_raw(self.start, old)?))
+    }
+
     pub fn data(self, name: &str) -> Option<&'a [u8]> {
-        Some(
-            self.file
-                .payload_raw(self.file.local_data_raw(self.start, self.ptr(name))?),
-        )
+        self.local_payload(self.ptr(name))
     }
     pub fn array(self, name: &str) -> impl Iterator<Item = Self> {
         self.file

@@ -311,7 +311,23 @@ fn all_modifier_targets(blend: &Blend<'_>, o: &Object) -> Vec<u64> {
     targets
 }
 
+/// Shared, ordered action inputs for sampling and dependency classification.
+pub(super) struct ActionInputs {
+    pub actions: Vec<ba_blend::rig::Action>,
+    pub stacks: ba_anim::fmodifier::Stacks,
+}
+
+impl ActionInputs {
+    pub(super) fn read(blend: &Blend<'_>) -> Self {
+        let mut actions: Vec<_> = blend.actions().collect();
+        actions.sort_unstable_by_key(|a| a.old);
+        let stacks = ba_anim::fmodifier::stacks(blend, &actions);
+        Self { actions, stacks }
+    }
+}
+
 impl DependencyPlan {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn analyze(
         blend: &Blend<'_>,
         objects: &[Object],
@@ -320,17 +336,15 @@ impl DependencyPlan {
         authored_materials: &[ba_blend::material::Material],
         membership: Option<HashSet<u64>>,
         namespace: Id,
+        inputs: ActionInputs,
     ) -> Self {
         let source = source_scene(blend);
         let scene_old = source.map_or(0, |s| s.old());
         let active_camera_old = source.map_or(0, |s| s.ptr("camera"));
         let world_old = source.map_or(0, |s| s.ptr("world"));
 
-        // Pre-decode and sort actions ONCE per authored revision (O(log N) lookup!).
-        let mut cached_actions_vec: Vec<ba_blend::rig::Action> = blend.actions().collect();
-        cached_actions_vec.sort_unstable_by_key(|a| a.old);
-        let cached_stacks = Arc::new(ba_anim::fmodifier::stacks(blend, &cached_actions_vec));
-        let cached_actions = Arc::new(cached_actions_vec);
+        let cached_actions = Arc::new(inputs.actions);
+        let cached_stacks = Arc::new(inputs.stacks);
 
         // Collect ONLY IDs with `adt` that can actually emit channel patches!
         // Object transforms are sampled separately; only patched channels need a payload edit.
@@ -447,7 +461,7 @@ impl DependencyPlan {
                 dyn_xform_obs.insert(o.old);
             }
             if let Some(raw) = raw {
-                crate::dom::eval::visit_foreign_modifier_targets(raw, |target| {
+                crate::dom::eval::visit_foreign_modifier_targets(raw, Some(&cached_actions), |target| {
                     dyn_geom_obs.insert(target);
                 });
                 let p = raw.ptr("parent");
@@ -2503,9 +2517,6 @@ impl BlendHashes {
         let mut world_h = blake3::Hasher::new();
         let mut scene_h = blake3::Hasher::new();
 
-        let blocks = blend.blocks();
-        geom_h.update(&(blocks.len() as u64).to_le_bytes());
-
         // Scene header metadata for scene_struct_hash.
         scene_h.update(&blend.header().version.to_le_bytes());
         if let Some(glob) = blend.ids("GLOB").next() {
@@ -2548,32 +2559,27 @@ impl BlendHashes {
             }
         }
 
-        if cached.0.len() > blocks.len().saturating_mul(2) {
-            cached.0.retain(|&old, _| blend.id_revision(old).is_some());
-        }
-        for group in blocks.chunk_by(|_, next| next.code == *b"DATA") {
-            let (owner, owned) = group.split_first().expect("nonempty block group");
+        let block_count = blend.visit_file_owners(|owner, group| {
             let is_scene_meta = matches!(
                 &owner.code,
                 b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
             );
             if is_scene_meta {
                 if owner.code == *b"SC\0\0" && source.is_some() && owner.old == source_old {
-                    for block in owned.iter().filter(|b| !excluded.contains(&b.old)) {
-                        super::hash_block(&mut scene_h, block, blend.payload(block));
+                    for (block, payload) in group.skip(1).filter(|(b, _)| !excluded.contains(&b.old)) {
+                        super::hash_block(&mut scene_h, block, payload);
                     }
                 }
-                continue;
+                return;
             }
             let patchable = super::CHANNEL_PATCHABLE.contains(&&owner.code);
             let revision = blend.id_revision(owner.old).filter(|_| {
                 blend.id_block_meta(owner.old).is_some_and(|b| b.code == owner.code)
             });
-            let compute = |revision| {
+            let mut compute = |revision| {
                 let mut all = blake3::Hasher::new();
                 let mut data = blake3::Hasher::new();
-                for block in group {
-                    let payload = blend.payload(block);
+                for (block, payload) in &mut *group {
                     super::hash_block(&mut all, block, payload);
                     if owner.code == *b"OB\0\0" && block.code == *b"DATA" {
                         super::hash_block(&mut data, block, payload);
@@ -2587,11 +2593,16 @@ impl BlendHashes {
                 }
             };
             let digest = if let Some(revision) = revision {
-                let entry = cached.0.entry(owner.old).or_insert_with(|| compute(revision));
-                if entry.revision != revision {
-                    *entry = compute(revision);
+                let entry = cached.0.entry(owner.old);
+                *match entry {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if entry.get().revision != revision {
+                            *entry.get_mut() = compute(revision);
+                        }
+                        entry.into_mut()
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(compute(revision)),
                 }
-                *entry
             } else {
                 compute(0)
             };
@@ -2608,6 +2619,10 @@ impl BlendHashes {
             if owner.code == *b"WO\0\0" {
                 world_h.update(&owner.old.to_le_bytes()).update(&digest.all);
             }
+        });
+        geom_h.update(&(block_count as u64).to_le_bytes());
+        if cached.0.len() > block_count.saturating_mul(2) {
+            cached.0.retain(|&old, _| blend.id_revision(old).is_some());
         }
 
         Self {
