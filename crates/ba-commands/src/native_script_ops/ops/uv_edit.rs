@@ -9,6 +9,8 @@ use glam::DVec2;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, ops::Range};
 
+mod coordinates;
+
 type Kw=Map<String,Value>;
 const OK:Rna<&str>=Ok("FINISHED");
 const CANCEL:Rna<&str>=Ok("CANCELLED");
@@ -57,6 +59,9 @@ macro_rules! uvop {
 pub(super) const OPS:&[Op]=&[
     uvop!("align", align,"axis","position_mode"),
     uvop!("weld", weld),
+    uvop!("remove_doubles", coordinates::merge,"threshold","use_unselected","use_shared_vertex"),
+    uvop!("move_on_axis", coordinates::move_axis,"type","axis","distance"),
+    uvop!("copy_mirrored_faces", coordinates::copy_mirrored,"mesh_axis","uv_axis","precision"),
     uvop!("hide", hide,"unselected"),
     uvop!("reveal", reveal,"select"),
     uvop!("mark_seam", mark_seam,"clear"),
