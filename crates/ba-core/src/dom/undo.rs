@@ -1,5 +1,5 @@
 //! Explicit Blender editor undo steps over the document's shared block revisions.
-use super::{Checkpoint, Document, Lifetimes, NativeEngine, Result, generation, keys};
+use super::{Checkpoint, Document, Lifetimes, NativeEngine, Result, generation};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -103,11 +103,7 @@ impl NativeEngine {
         }
         let mut doc = saved.0.clone();
         let fresh = generation();
-        let mut lifetimes = Lifetimes::new(doc.next_addr);
-        for key in keys(doc.blend()) {
-            lifetimes.insert(key, fresh);
-        }
-        doc.lifetimes = lifetimes;
+        doc.lifetimes = Lifetimes::new(doc.next_addr, fresh);
         doc.generation = fresh;
         doc.doc_generation = fresh;
         doc.cache = Arc::default();

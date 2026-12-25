@@ -491,11 +491,12 @@ struct LifetimePage {
     live: usize,
 }
 
-/// Imported addresses are sparse and can repeat between DATA owners. New
-/// blocks use consecutive aligned addresses, so each persistent page shares
-/// several lifetimes without a separate hash-trie entry for each block.
+/// Imported blocks share a generation and use the file's directory for
+/// existence. Only deviations need entries; newly allocated addresses use
+/// consecutive slots in persistent pages.
 #[derive(Clone)]
 struct Lifetimes {
+    imported: u64,
     ids: im::HashMap<u64, u64, rustc_hash::FxBuildHasher>,
     data: im::HashMap<(u64, u64), u64, rustc_hash::FxBuildHasher>,
     first_created: u64,
@@ -503,8 +504,20 @@ struct Lifetimes {
 }
 
 impl Lifetimes {
-    fn new(first_created: u64) -> Self {
-        Self { ids: Default::default(), data: Default::default(), first_created, created: Default::default() }
+    fn new(first_created: u64, imported: u64) -> Self {
+        Self { imported, ids: Default::default(), data: Default::default(), first_created, created: Default::default() }
+    }
+
+    fn for_blend(file: &Blend<'_>, first_created: u64, fresh: u64, previous: Option<&Document>) -> Self {
+        let Some(previous) = previous else { return Self::new(first_created, fresh) };
+        let mut lifetimes = Self::new(first_created, previous.lifetimes.imported);
+        for key in keys(file) {
+            let lifetime = previous.lifetimes.get(previous.blend(), &key).unwrap_or(fresh);
+            if lifetime != lifetimes.imported {
+                lifetimes.insert(key, lifetime);
+            }
+        }
+        lifetimes
     }
 
     fn location(&self, key: &Key) -> Option<(u64, usize, u64)> {
@@ -518,16 +531,22 @@ impl Lifetimes {
             if key.is_data() { key.owner } else { 0 }))
     }
 
-    fn get(&self, key: &Key) -> Option<&u64> {
+    fn get(&self, file: &Blend<'_>, key: &Key) -> Option<u64> {
         if let Some((page, index, owner)) = self.location(key) {
-            let (actual_owner, lifetime) = &self.created.get(&page)?.entries[index];
-            return (*actual_owner == owner && *lifetime != 0).then_some(lifetime);
+            let (actual_owner, lifetime) = self.created.get(&page)?.entries[index];
+            return (actual_owner == owner && lifetime != 0).then_some(lifetime);
         }
-        if key.is_data() { self.data.get(&(key.owner, key.old)) } else { self.ids.get(&key.old) }
-    }
-
-    fn contains_key(&self, key: &Key) -> bool {
-        self.get(key).is_some()
+        if key.is_data() {
+            self.data.get(&(key.owner, key.old)).copied().or_else(|| {
+                file.local_block_meta(key.owner, key.old)
+                    .filter(|block| block.sdna != 0)
+                    .map(|_| self.imported)
+            })
+        } else {
+            self.ids.get(&key.old).copied().or_else(|| {
+                file.id_block_meta(key.old).filter(|block| block.sdna != 0).map(|_| self.imported)
+            })
+        }
     }
 
     fn insert(&mut self, key: Key, generation: u64) {
@@ -819,14 +838,7 @@ impl Document {
             .map(|bytes| Arc::new(bytes.to_vec()));
         let fresh = generation();
         let next_addr = next_address(file.blend());
-        let mut lifetimes = Lifetimes::new(next_addr);
-        for key in keys(file.blend()) {
-            let lifetime = previous
-                .and_then(|d| d.lifetimes.get(&key))
-                .copied()
-                .unwrap_or(fresh);
-            lifetimes.insert(key, lifetime);
-        }
+        let lifetimes = Lifetimes::for_blend(file.blend(), next_addr, fresh, previous);
         let mut doc = Self {
             pending_frame: None,
             pending_bind: None,
@@ -1093,11 +1105,7 @@ impl Document {
     fn from_replacement(blend: Blend<'static>, original: Option<Arc<Vec<u8>>>, previous: &Document) -> Document {
         let fresh = generation();
         let next_addr = next_address(&blend);
-        let mut lifetimes = Lifetimes::new(next_addr);
-        for key in keys(&blend) {
-            let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
-            lifetimes.insert(key, lifetime);
-        }
+        let lifetimes = Lifetimes::for_blend(&blend, next_addr, fresh, Some(previous));
         let driver_state = Arc::new(previous.driver_state.next(&blend));
         let empty_graph = empty_snapshot();
         let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
@@ -2374,10 +2382,10 @@ impl NativeEngine {
     }
 
     fn handle(&self, key: Key) -> Result<Handle> {
-        let generation = *self
+        let generation = self
             .doc
             .lifetimes
-            .get(&key)
+            .get(self.doc.blend(), &key)
             .ok_or_else(|| ShimError::removed("unknown handle"))?;
         Ok(Handle { key, generation, row: None })
     }

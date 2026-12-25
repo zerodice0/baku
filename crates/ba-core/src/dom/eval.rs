@@ -1712,7 +1712,7 @@ impl super::Document {
 
     pub(super) fn apply_stacks_only(&mut self) -> Result<()> {
         self.stacks
-            .retain(|key, _| self.lifetimes.contains_key(key));
+            .retain(|key, _| self.lifetimes.get(self.file.blend(), key).is_some());
         for (&key, hook) in &self.stacks {
             let name = key.value(self.file.blend())?.id_name();
             // An object outside the scene, or one whose data was detached,
