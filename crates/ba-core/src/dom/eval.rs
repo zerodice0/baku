@@ -1804,6 +1804,31 @@ mod tests {
     }
 
     #[test]
+    fn material_node_links_patch_only_the_shader() -> Result<()> {
+        let (mut engine, _, _, _, tree) = material_edit_scene()?;
+        let shader = engine.find_node(tree, "Principled BSDF")?;
+        let roughness = engine.find_socket(shader, "Roughness")?;
+        let (before, _, _) = material_snapshot(&engine, "Surface")?;
+        let (_, counts) = count_eval(|| engine.defer_evaluation(|engine| {
+            let math = engine.create_node(tree, "ShaderNodeMath", "Roughness Math")?;
+            let output = match engine.outputs(math)?.first() {
+                Some(&output) => output,
+                None => engine.create_output_socket(math, "NodeSocketFloat", "Value", "Value")?,
+            };
+            engine.create_link(tree, math, output, shader, roughness)?;
+            Ok(())
+        }))?;
+        let (after, _, graph) = material_snapshot(&engine, "Surface")?;
+        assert!(graph.links.iter().any(|link| {
+            link.inlet == "roughness" && graph.nodes[&link.src].ty == "math"
+        }));
+        assert_eq!(before.root_record().geometry, after.root_record().geometry);
+        assert_eq!((counts.material_patches, counts.full_lowers, counts.mesh_lowers), (1, 0, 0));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), after.root());
+        Ok(())
+    }
+
+    #[test]
     fn mixed_material_edit_validates_the_mesh_before_publishing() -> Result<()> {
         let (mut engine, _, mesh, _, tree) = material_edit_scene()?;
         let node = engine.find_node(tree, "Principled BSDF")?;
@@ -1877,13 +1902,17 @@ mod tests {
             engine.set_ptr(modifier, "node_group", Some(group))
         })?;
         let (_, material_id, before) = material_snapshot(&engine, "Surface")?;
-        assert!(engine.evaluated_mesh_named("Cube")?.slots.contains(&material_id));
+        let assigned = engine.evaluated_mesh_named("Cube")?;
+        assert!(!assigned.tri_material.is_empty());
+        assert!(assigned.tri_material.iter().all(|&slot| assigned.slots[slot as usize] == material_id));
         let node = engine.find_node(tree, "Principled BSDF")?;
         let roughness = engine.find_socket(node, "Roughness")?;
         let (_, counts) = count_eval(|| engine.defer_evaluation(|engine| engine.set_socket_float(roughness, 0.25)))?;
         let (snapshot, _, after) = material_snapshot(&engine, "Surface")?;
         assert_ne!(before, after);
-        assert!(engine.evaluated_mesh_named("Cube")?.slots.contains(&material_id));
+        let evaluated = engine.evaluated_mesh_named("Cube")?;
+        assert_eq!(assigned.slots, evaluated.slots);
+        assert_eq!(assigned.tri_material, evaluated.tri_material);
         assert_eq!(engine.doc.lower_document(true)?.graph.root(), snapshot.root());
         assert_eq!(counts.material_patches, 0);
         assert!(counts.full_lowers > 0);
