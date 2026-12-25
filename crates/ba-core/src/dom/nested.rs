@@ -7,12 +7,13 @@ use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use std::collections::{HashMap, HashSet};
 
 pub(super) mod apidata;
-mod animation;
+pub(super) mod animation;
 pub(super) mod geometry;
 mod modifiers;
 pub(super) mod physics_modifiers;
 pub(super) mod particles;
 mod particle_cache;
+mod curves_particles;
 mod render;
 pub(crate) mod vse;
 pub(super) mod freestyle;

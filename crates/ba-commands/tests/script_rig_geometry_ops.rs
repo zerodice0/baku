@@ -112,6 +112,36 @@ return [Array.from(left.location), Array.from(right.location), Array.from(right.
 }
 
 #[test]
+fn pose_slide_propagate_and_paths_use_keyed_frames() {
+    shared_engine(|engine| {
+        let result = run(engine, &format!("{RIG}{}", r#"
+O.armature.bone_primitive_add({name:'Root'});
+const root=data.edit_bones.get('Root'); root.head=[0,0,0]; root.tail=[0,2,0];
+O.object.mode_set({mode:'POSE'});
+const bone=rig.pose.bones.get('Root'); bone.select=true;
+const scene=C.scene; scene.frame_start=1; scene.frame_end=5;
+bone.location=[1,2,3]; bone.keyframe_insert('location',{frame:1,group:'Root'});
+bone.location=[5,10,15]; bone.keyframe_insert('location',{frame:5,group:'Root'});
+const a=rig.animation_data;
+const curves=a.action.layers[0].strips[0].channelbag(a.action_slot).fcurves;
+for (const c of curves) for(const p of c.keyframe_points) p.interpolation='LINEAR';
+scene.frame_set(3);
+O.pose.breakdown({prev_frame:1,next_frame:5,channels:'LOC',axis_lock:'Y',factor:.25});
+const slid=Array.from(bone.location);
+O.pose.paths_calculate({bake_location:'TAILS'});
+const path=bone.motion_path;
+const extent=[path.frame_start,path.frame_end];
+const points=Array.from(path.points, p=>Array.from(p.co));
+O.pose.propagate();
+const propagated=Array.from(curves,c=>c.keyframe_points[1].co[1]);
+O.pose.paths_clear({only_selected:true});
+return [slid,extent,points,propagated,bone.motion_path===null];
+"#));
+        assert_eq!(result, json!([[3,4,9],[1,6],[[1,4,3],[2,6,6],[3,8,9],[4,10,12],[5,12,15]],[3,6,9],true]));
+    });
+}
+
+#[test]
 fn legacy_curve_edit_keeps_unselected_radius_and_reverses_points() {
     shared_engine(|engine| {
         let result = run(engine, r#"
@@ -146,6 +176,28 @@ O.curve.select_random({seed:11,ratio:.55,action:'DESELECT'});
 return Array.from(bez.bezier_points,p=>p.select_control_point);
 "#);
         assert_eq!(result,json!([false,false,false,true,false,true,false]));
+    });
+}
+
+#[test]
+fn legacy_draw_preserves_local_samples_and_sets_the_checker_origin() {
+    shared_engine(|engine| {
+        let result=run(engine,r#"
+const d=D.curves.new('Ink','CURVE'), o=D.objects.new('Ink',d), O=bpy.ops;
+C.scene.collection.objects.link(o); C.view_layer.objects.active=o; o.select_set(true);
+o.location=[10,20,30]; d.dimensions='3D';
+const paint=C.scene.tool_settings.curve_paint_settings;
+paint.curve_type='POLY'; paint.use_pressure_radius=true; paint.radius_min=0; paint.radius_max=1;
+O.object.mode_set({mode:'EDIT'});
+O.curve.draw({stroke:[
+    {location:[10,20,30],pressure:.25}, {location:[11,21,30],pressure:.5},
+    {location:[12,20,31],pressure:.75}, {location:[13,21,31],pressure:1},
+]});
+O.curve.select_nth();
+const s=d.splines[0];
+return [s.type,s.use_cyclic_u,Array.from(s.points,p=>[Array.from(p.co),p.radius,p.select])];
+"#);
+        assert_eq!(result,json!(["POLY",false,[[[0,0,0,1],0.25,true],[[1,1,0,1],0.5,false],[[2,0,1,1],0.75,true],[[3,1,1,1],1,false]]]));
     });
 }
 
@@ -231,6 +283,38 @@ bpy.ops.curves.subdivide();
         let points=engine.curves_attribute_get_floats(data,"position",3).unwrap();
         assert_eq!(engine.api_curves_offsets(data).unwrap(),[0,7,12]);
         assert_eq!(&points[3..6],&[0.4375,0.5625,0.]);
+    });
+}
+
+#[test]
+fn curves_draw_and_convert_preserve_attached_particle_keys() {
+    shared_engine(|engine| {
+        let data=engine.create(Kind::Curves,"Hair").unwrap();
+        engine.create_object("Hair",Some(data)).unwrap();
+        run(engine,r#"
+const me=D.meshes.new('Scalp'); me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+const surface=D.objects.new('Scalp',me); C.scene.collection.objects.link(surface);
+"#);
+        let surface=engine.find(Kind::Object,"Scalp").unwrap();
+        engine.curves_set_surface(data,surface,"").unwrap();
+        let result=run(engine,r#"
+const O=bpy.ops, o=D.objects.get('Hair'), surface=D.objects.get('Scalp');
+C.view_layer.objects.active=o; o.select_set(true);
+C.scene.tool_settings.curve_paint_settings.curve_type='POLY';
+O.object.mode_set({mode:'EDIT'});
+O.curves.draw({use_cyclic:false,stroke:[{location:[.25,.25,0]},{location:[.25,.5,1]},{location:[.75,.5,2]}]});
+O.curves.convert_to_particle_system();
+O.curves.convert_to_particle_system();
+return [surface.particle_systems.length,surface.particle_systems[0].name,surface.particle_systems[0].settings.type];
+"#);
+        assert_eq!(result,json!([1,"Hair","HAIR"]));
+        let system=engine.active_particle_system(surface).unwrap().unwrap();
+        let raw=engine.value(system).unwrap();
+        let rows=raw.array("particles").collect::<Vec<_>>();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].floats::<4>("fuv"),[0.5,0.25,0.25,0.]);
+        assert_eq!(rows[0].array("hair").map(|key|(key.floats::<3>("co"),key.float("time"),key.float("weight"))).collect::<Vec<_>>(),
+                   [([0.,0.,0.],0.,1.),([-0.25,0.,1.],50.,0.5),([-0.25,0.5,2.],100.,0.)]);
     });
 }
 

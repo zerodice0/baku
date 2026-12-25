@@ -11,7 +11,7 @@ pub use actions::BoundAction;
 mod authoring;
 mod assets;
 mod legacy_curves;
-pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry};
+pub use legacy_curves::{LegacyBezierPoint, LegacyEditPoint, LegacyEditSpline, LegacyFontChar, LegacyFontEdit, LegacySplineGeometry, fit_draw_stroke};
 pub use custom::{RegisteredFields, RegisteredProperty};
 mod rays;
 mod animation;
@@ -53,6 +53,7 @@ pub mod vse {
 }
 mod paths;
 mod pose;
+mod pose_ops;
 pub use pose::{EvaluatedBone, EvaluatedPose, PoseClipboardTransform};
 mod properties;
 pub use properties::init_studio_cycles;

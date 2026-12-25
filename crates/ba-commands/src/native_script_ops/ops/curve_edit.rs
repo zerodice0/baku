@@ -101,7 +101,7 @@ fn advanced_selection(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&st
             for (j,point) in s.points.iter_mut().enumerate() {
                 let depth=p.abs_diff(j) as i64;
                 let depth=if s.kind==1 {depth}else{((p%width).abs_diff(j%width)+(p/width).abs_diff(j/width)) as i64};
-                if (depth+offset).rem_euclid(nth+skip)>=nth {point.select(false);}
+                if (depth+offset).rem_euclid(nth+skip)<skip {point.select(false);}
             }
             e.legacy_write_edit_spline(cu,Some(*h),s,false)?;
         }
@@ -674,6 +674,7 @@ macro_rules! ops {
     };
 }
 ops! {
+    "draw"=>["stroke","error_threshold","corner_angle","fit_method","use_cyclic","wait_for_input"] curve_poll |e,k,t,_|super::curve_draw::draw(e,k,t,false);
     "cyclic_toggle"=>["direction"] poll |e,k,t,_| edit_points(e,k,t,"cyclic_toggle");
     "de_select_first"=>[] curve_poll |e,k,t,_| edit_points(e,k,t,"de_select_first");
     "de_select_last"=>[] curve_poll |e,k,t,_| edit_points(e,k,t,"de_select_last");

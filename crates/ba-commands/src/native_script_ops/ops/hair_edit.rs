@@ -493,6 +493,18 @@ fn attribute_set(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'sta
     Ok(if e.curves_fill_active_attribute(h,&point_mask,&curve_mask,k)?{FINISHED}else{CANCELLED})
 }
 
+fn to_particle_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
+    target(e,t).is_ok_and(|(o,h)| e.value(o).is_ok_and(|v|v.int("type")==27)
+        && e.value(h).ok().and_then(|v|v.follow("surface")).is_some_and(|v|v.int("type")==1))
+}
+fn to_particle(e:&mut NativeEngine,t:&Targets)->Rna<&'static str>{
+    let (active,_)=target(e,t)?;
+    let mut sources=vec![active];
+    sources.extend(t.selected(e)?.into_iter().filter(|&o|o!=active));
+    e.curves_to_particle_system(&sources)?;
+    Ok(FINISHED)
+}
+
 fn particle_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {t.active(e).is_some()}
 fn convert_particle(e:&mut NativeEngine,t:&Targets)->Rna<&'static str>{
     let object=t.active(e).unwrap();
@@ -545,6 +557,7 @@ macro_rules! ops{
     };
 }
 ops!{
+    "draw"=>["stroke","error_threshold","corner_angle","fit_method","use_cyclic","wait_for_input","is_curve_2d","bezier_as_nurbs"] edit_poll |e,k,t,_|super::curve_draw::draw(e,k,t,true);
     "add_bezier"=>["radius","enter_editmode","align","location","rotation","scale"] primitive_poll |e,k,t,_|primitive(e,k,t,false);
     "add_circle"=>["radius","enter_editmode","align","location","rotation","scale"] primitive_poll |e,k,t,_|primitive(e,k,t,true);
     "cyclic_toggle"=>[] edit_poll |e,k,t,_|change(e,k,t,"cyclic_toggle");
@@ -570,6 +583,7 @@ ops!{
     "surface_set"=>[] surface_set_poll |e,_,t,_|surface_set(e,t);
     "attribute_set"=>["value_float","value_float_vector_2d","value_float_vector_3d","value_float_vector_4d","value_int","value_int_vector_2d","value_color","value_bool"] attribute_poll |e,k,t,_|attribute_set(e,k,t);
     "convert_from_particle_system"=>[] particle_poll |e,_,t,_|convert_particle(e,t);
+    "convert_to_particle_system"=>[] to_particle_poll |e,_,t,_|to_particle(e,t);
     "select_linked"=>[] edit_poll |e,k,t,_|select(e,k,t,"select_linked");
     "set_selection_domain"=>["domain"] edit_poll |e,k,t,_|select(e,k,t,"set_selection_domain");
 }
