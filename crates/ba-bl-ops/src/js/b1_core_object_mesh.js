@@ -945,37 +945,16 @@ const __BL_ICO_FACE = [
 /* bmesh.ops.create_icosphere(subdivisions=0, radius=1e5): bmo_create_icosphere_exec. */
 function __bl_icosphere_mesh(mesh, radius) {
   const rad_div = radius / 200.0;
-  const verts = [];
-  for (const corner of __BL_ICO_VERT) {
-    verts.push(corner[0] * rad_div, corner[1] * rad_div, corner[2] * rad_div);
-  }
-  const face_indices = [];
-  for (const face of __BL_ICO_FACE) {
-    face_indices.push(face[0], face[1], face[2]);
-  }
-  mesh.vertices.add(12);
-  mesh.loops.add(60);
-  mesh.polygons.add(20);
-  mesh.vertices.foreach_set("co", new Float32Array(verts));
-  const loop_start = new Int32Array(20);
-  for (let i = 0; i < 20; i++) {
-    loop_start[i] = i * 3;
-  }
-  mesh.polygons.foreach_set("loop_start", loop_start);
-  mesh.loops.foreach_set("vertex_index", new Int32Array(face_indices));
-  mesh.update();
-  /* bm.to_mesh leaves no active polygon, no UV layer and no selection attributes; the mesh
-     built here would carry the latter, so drop them before the operator's own cleanup. */
+  const verts = __BL_ICO_VERT.map(corner => corner.map(axis => axis * rad_div));
+  mesh.from_pydata(verts, [], __BL_ICO_FACE, false);
   mesh.polygons.active = -1;
   for (const name of [".select_vert", ".select_edge", ".select_poly"]) {
-    const attribute = mesh.attributes.get(name);
-    if (attribute) {
-      mesh.attributes.remove(attribute);
-    }
+    const attr = mesh.attributes.get(name);
+    if (attr) mesh.attributes.remove(attr);
   }
 }
 
-const __BL_NODE_PROPS = ["name", "label", "location", "width", "height", "mute", "hide", "show_options", "show_preview", "show_texture", "use_custom_color", "color", "width_hidden"];
+const __BL_NODE_PROPS = ["name", "label", "location", "width", "height", "mute", "hide", "show_options", "show_preview", "show_texture", "use_custom_color", "color", "width_hidden", "target"];
 const __BL_SOCKET_PROPS = ["default_value", "enabled", "hide_value", "show_expanded", "is_unavailable"];
 
 function __bl_copy_node_props(dst, src, names) {
@@ -1023,14 +1002,17 @@ function __bl_sync_node_input(tree, dst_index, socket_index, src_tree, src_name)
   src_node = src_tree.nodes.get(src_name);
   const pending = [];
   for (const link of src_node.inputs[socket_index].links) {
-    pending.push([link.from_node.name, link.from_socket.name]);
+    pending.push([link.from_node.name, link.from_socket.identifier]);
   }
-  for (const pair of pending) {
-    const dst_linked = __bl_sync_node(tree, src_tree, pair[0]);
-    src_node = src_tree.nodes.get(src_name);
-    const from_index = src_node.outputs.find(pair[1]);
+  for (const [name, identifier] of pending) {
+    const dst_linked = __bl_sync_node(tree, src_tree, name);
+    const outputs = tree.nodes[dst_linked].outputs;
+    let from;
+    for (const socket of outputs) {
+      if (socket.identifier === identifier) { from = socket; break; }
+    }
     dst_node = tree.nodes[dst_index];
-    tree.links.new(tree.nodes[dst_linked].outputs[from_index], dst_node.inputs[socket_index]);
+    tree.links.new(from, dst_node.inputs[socket_index]);
   }
 }
 
@@ -1074,19 +1056,6 @@ __bl_register("world.convert_volume_to_mesh", {
     const object = D.objects.new(name, mesh);
     object.display.show_shadows = false;
     __bl_icosphere_mesh(mesh, 1e5);
-    for (;;) {
-      let target = null;
-      for (const attribute of mesh.attributes) {
-        if (!attribute.is_internal && !attribute.is_required) {
-          target = attribute;
-          break;
-        }
-      }
-      if (target === null) {
-        break;
-      }
-      mesh.attributes.remove(target);
-    }
     const material = D.materials.new(name);
     mesh.materials.append(material);
     const volume_tree = material.node_tree;
@@ -1121,7 +1090,7 @@ __bl_register("world.convert_volume_to_mesh", {
     __bl_sync_node_input(volume_tree, __bl_node_position(volume_tree, volume_tree.get_output_node("EEVEE").name), volume_input, world_tree, world_output_name);
     volume_output = volume_tree.get_output_node("EEVEE");
     if (volume_output.target === "EEVEE") {
-      const all_output = volume_tree.nodes.new("ShaderNodeOutputMaterial");
+      const all_output = volume_tree.nodes.new("ShaderNodeOutputMaterial", "World Output");
       const transparent = volume_tree.nodes.new("ShaderNodeBsdfTransparent");
       volume_tree.links.new(transparent.outputs[0], all_output.inputs[0]);
     }

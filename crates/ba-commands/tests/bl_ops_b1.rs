@@ -715,6 +715,51 @@ fn batch_one_operators_match_stock_blender() {
             "const w = D.worlds.new('World');\nC.scene.world = w;\nw.use_nodes = true;\nconst tree = w.node_tree;\ntree.nodes.clear();\nconst out = tree.nodes.new('ShaderNodeOutputWorld');\nconst vol = tree.nodes.new('ShaderNodeVolumePrincipled');\nvol.inputs.get('Density').default_value = 0.5;\nvol.location = [100.0, 200.0];\ntree.links.new(vol.outputs.get('Volume'), out.inputs.get('Volume'));\nbpy.ops.world.convert_volume_to_mesh({});",
         );
         case(
+            "world_convert_eevee_volume_only",
+            r#"
+w = bpy.data.worlds.new('World')
+bpy.context.scene.world = w
+w.use_eevee_finite_volume = True
+t = w.node_tree
+t.nodes.clear()
+out = t.nodes.new('ShaderNodeOutputWorld')
+out.target = 'EEVEE'
+cycles = t.nodes.new('ShaderNodeOutputWorld')
+cycles.target = 'CYCLES'
+vol = t.nodes.new('ShaderNodeVolumePrincipled')
+bg = t.nodes.new('ShaderNodeBackground')
+t.links.new(vol.outputs['Volume'], out.inputs['Volume'])
+t.links.new(vol.outputs['Volume'], cycles.inputs['Volume'])
+t.links.new(bg.outputs[0], out.inputs['Surface'])
+bpy.ops.world.convert_volume_to_mesh()
+m = bpy.data.materials['World_volume'].node_tree
+assert m.get_output_node('EEVEE').target == 'EEVEE'
+assert any(n.bl_idname == 'ShaderNodeOutputMaterial' and n.target == 'ALL' for n in m.nodes)
+"#,
+            r#"
+const w = D.worlds.new('World');
+C.scene.world = w;
+w.use_eevee_finite_volume = true;
+const t = w.node_tree;
+t.nodes.clear();
+const out = t.nodes.new('ShaderNodeOutputWorld');
+out.target = 'EEVEE';
+const cycles = t.nodes.new('ShaderNodeOutputWorld');
+cycles.target = 'CYCLES';
+const vol = t.nodes.new('ShaderNodeVolumePrincipled');
+const bg = t.nodes.new('ShaderNodeBackground');
+t.links.new(vol.outputs.get('Volume'), out.inputs.get('Volume'));
+t.links.new(vol.outputs.get('Volume'), cycles.inputs.get('Volume'));
+t.links.new(bg.outputs[0], out.inputs.get('Surface'));
+bpy.ops.world.convert_volume_to_mesh({});
+const m = D.materials.get('World_volume').node_tree;
+if (m.get_output_node('EEVEE').target !== 'EEVEE' || !m.nodes.values().some(
+  n => n.bl_idname === 'ShaderNodeOutputMaterial' && n.target === 'ALL')) {
+  throw new Error('Both the EEVEE volume output and the general output must exist');
+}
+"#,
+        );
+        case(
             "select_pattern_pose",
             "arm = bpy.data.armatures.new('Arm')\nob = bpy.data.objects.new('Arm', arm)\nbpy.context.scene.collection.objects.link(ob)\nbpy.context.view_layer.objects.active = ob\nob.select_set(True)\nbpy.ops.object.mode_set(mode='EDIT')\nb1 = arm.edit_bones.new('Bone')\nb1.head = (0.0, 0.0, 0.0)\nb1.tail = (0.0, 0.0, 1.0)\nb2 = arm.edit_bones.new('Bone.001')\nb2.head = (0.0, 0.0, 1.0)\nb2.tail = (0.0, 0.0, 2.0)\nb3 = arm.edit_bones.new('Other')\nb3.head = (1.0, 0.0, 0.0)\nb3.tail = (1.0, 0.0, 1.0)\nbpy.ops.object.mode_set(mode='POSE')\nfor bone in ob.pose.bones:\n    bone.select = False\nbpy.ops.object.select_pattern(pattern='Bone*', extend=True, case_sensitive=True)",
             "const arm = D.armatures.new('Arm');\nconst ob = D.objects.new('Arm', arm);\nC.scene.collection.objects.link(ob);\nC.view_layer.objects.active = ob;\nob.select_set(true);\nbpy.ops.object.mode_set({mode: 'EDIT'});\nconst b1 = arm.edit_bones.new('Bone');\nb1.head = [0.0, 0.0, 0.0];\nb1.tail = [0.0, 0.0, 1.0];\nconst b2 = arm.edit_bones.new('Bone.001');\nb2.head = [0.0, 0.0, 1.0];\nb2.tail = [0.0, 0.0, 2.0];\nconst b3 = arm.edit_bones.new('Other');\nb3.head = [1.0, 0.0, 0.0];\nb3.tail = [1.0, 0.0, 1.0];\nbpy.ops.object.mode_set({mode: 'POSE'});\nfor (const bone of ob.pose.bones) { bone.select = false; }\nbpy.ops.object.select_pattern({pattern: 'Bone*', extend: true, case_sensitive: true});",

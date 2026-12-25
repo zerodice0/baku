@@ -2192,6 +2192,7 @@ fn default_node_name(idname: &str) -> String {
         "ShaderNodeGroup" | "CompositorNodeGroup" => "Group".into(),
         "ShaderNodeTexImage" => "Image Texture".into(),
         "ShaderNodeBsdfPrincipled" => "Principled BSDF".into(),
+        "ShaderNodeVolumePrincipled" => "Principled Volume".into(),
         "ShaderNodeBsdfRefraction" => "Refraction BSDF".into(),
         "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => "Glossy BSDF".into(),
         "ShaderNodeBsdfTranslucent" => "Translucent BSDF".into(),
