@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 const JOINTS_KEY: &str = "ba_joints";
 
-/// By joint: the bone and the rotation from the joint's axes to those of the bone.
-type Joints = BTreeMap<String, (String, [f32; 4])>;
+/// By joint: the bone, its axis conversion, and its rotation in the source's default pose.
+type Joints = BTreeMap<String, (String, [f32; 4], [f32; 4])>;
 
 /// Values of a property by frame.
 type Keys = Vec<(f64, Vec<f32>)>;
@@ -28,12 +28,13 @@ struct Bone {
     rig: Handle,
     name: String,
     axes: Quat,
+    reference: Quat,
 }
 
 impl Bone {
-    /// The rotation of the bone, w first, for a turn of the joint.
+    /// Apply the joint turn after the source's default rotation, as glTF does.
     fn rotation(&self, turn: Quat) -> Vec<f32> {
-        let q = (self.axes * turn * self.axes.inverse()).normalize();
+        let q = (self.reference * (self.axes * turn * self.axes.inverse())).normalize();
         vec![q.w, q.x, q.y, q.z]
     }
 
@@ -55,20 +56,50 @@ pub(super) fn store_joints(
     rig: Handle,
     joints: Vec<crate::HostJoint>,
 ) -> Result {
+    let pose = dom(engine.ensure_object_pose(rig))?
+        .ok_or_else(|| invalid("expected an armature object"))?;
+    let mut rotations = HashMap::new();
+    for channel in dom(engine.collection_items(pose, "bones"))? {
+        let value = dom(engine.value(channel))?;
+        let [w, x, y, z] = value.floats::<4>("quat");
+        rotations.insert(value.string("name"), [x, y, z, w]);
+    }
+    let joints: BTreeMap<_, _> = joints.into_iter()
+        .map(|(joint, bone, axes)| (joint, (bone, axes)))
+        .collect();
     let mut buf = pack_count(joints.len())?;
-    for (joint, bone, axes) in &joints {
+    for (joint, (bone, axes)) in &joints {
         push_len_str(&mut buf, joint)?;
         push_len_str(&mut buf, bone)?;
         push_turn(&mut buf, *axes);
+    }
+    // Append the source's pose rotations in joint order. Saves without this
+    // trailer retain their original identity reference.
+    for (_, (bone, _)) in joints {
+        let rotation = rotations.get(bone.as_str())
+            .ok_or_else(|| invalid(&format!("the rig has no bone '{bone}'")))?;
+        push_turn(&mut buf, *rotation);
     }
     dom(engine.idprop_set_bytes(rig, JOINTS_KEY, &buf))
 }
 
 fn read_joints(engine: &NativeEngine, rig: Handle) -> Result<Joints> {
-    unpack(engine, rig, JOINTS_KEY, |bytes, pos| {
+    let Ok(bytes) = engine.idprop_get_bytes(rig, JOINTS_KEY) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut pos = 0;
+    let mut joints = unpack_entries(&bytes, &mut pos, |bytes, pos| {
         let joint = take_len_str(bytes, pos)?;
-        Ok((joint, (take_len_str(bytes, pos)?, take_turn(bytes, pos)?)))
-    })
+        let bone = take_len_str(bytes, pos)?;
+        let axes = take_turn(bytes, pos)?;
+        Ok((joint, (bone, axes, Quat::IDENTITY.to_array())))
+    })?;
+    if pos < bytes.len() {
+        for (_, _, reference) in joints.values_mut() {
+            *reference = take_turn(&bytes, &mut pos)?;
+        }
+    }
+    Ok(joints)
 }
 
 /// The turns that joints of an asset are held at, as [`store_joints`] packs them.
@@ -124,9 +155,15 @@ fn unpack<T>(
         return Ok(BTreeMap::new());
     };
     let mut pos = 0;
-    (0..take_u32(&bytes, &mut pos)?)
-        .map(|_| entry(&bytes, &mut pos))
-        .collect()
+    unpack_entries(&bytes, &mut pos, entry)
+}
+
+fn unpack_entries<T>(
+    bytes: &[u8],
+    pos: &mut usize,
+    entry: impl Fn(&[u8], &mut usize) -> Result<(String, T)>,
+) -> Result<BTreeMap<String, T>> {
+    (0..take_u32(bytes, pos)?).map(|_| entry(bytes, pos)).collect()
 }
 
 /// The armature that an object is, or that moves it.
@@ -164,12 +201,17 @@ fn bones(ctx: &EngineCtx<'_>, parts: &[Handle]) -> Result<BTreeMap<String, Vec<B
         if joints.is_empty() {
             for bone in dom(ctx.engine.bones(data))? {
                 let name = dom(ctx.engine.value(bone))?.string("name").to_owned();
-                joints.insert(name.clone(), (name, Quat::IDENTITY.to_array()));
+                let identity = Quat::IDENTITY.to_array();
+                joints.insert(name.clone(), (name, identity, identity));
             }
         }
-        for (joint, (name, axes)) in joints {
-            let axes = Quat::from_array(axes);
-            out.entry(joint).or_default().push(Bone { rig, name, axes });
+        for (joint, (name, axes, reference)) in joints {
+            out.entry(joint).or_default().push(Bone {
+                rig,
+                name,
+                axes: Quat::from_array(axes),
+                reference: Quat::from_array(reference),
+            });
         }
     }
     Ok(out)
