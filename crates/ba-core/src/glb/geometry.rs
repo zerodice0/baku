@@ -50,6 +50,7 @@ pub(super) struct Reusable<'a> {
     uv_layers: &'a [Vec<[f32; 2]>],
     transform: [u32; 12],
     slots: usize,
+    fingerprint: u64,
 }
 
 impl<'a> Reusable<'a> {
@@ -63,12 +64,36 @@ impl<'a> Reusable<'a> {
         }) || slots.iter().any(|id| materials.get(id).is_some_and(|m| m.textured() || m.normal.is_some())) {
             return None;
         }
-        Some(Self {
-            mesh,
-            uv_layers: note.map_or(&[], |note| note.uv_layers.as_slice()),
-            transform: transform.map(f32::to_bits),
-            slots: slots.len(),
-        })
+        let uv_layers = note.map_or(&[][..], |note| note.uv_layers.as_slice());
+        let transform = transform.map(f32::to_bits);
+        // Sample the streams rather than reading all of them just to reject a
+        // cache miss. A hit still compares every byte that can affect output.
+        fn sample<const N: usize>(
+            hash: &mut FxHasher, rows: &[[f32; N]],
+        ) {
+            hash.write_usize(rows.len());
+            for row in [rows.first(), rows.get(rows.len() / 2), rows.last()].into_iter().flatten() {
+                for value in row {
+                    hash.write_u32(value.to_bits());
+                }
+            }
+        }
+        let mut hash = FxHasher::default();
+        hash.write_usize(mesh.indices.len());
+        if let Some(triangle) = mesh.indices.get(mesh.indices.len() / 2) {
+            for &vertex in triangle {
+                hash.write_u32(vertex);
+            }
+        }
+        hash.write_usize(mesh.tri_material.len());
+        hash.write_usize(uv_layers.len());
+        sample(&mut hash, mesh.positions.as_slice());
+        sample(&mut hash, mesh.normals.as_slice());
+        sample(&mut hash, mesh.uv.as_slice());
+        for layer in uv_layers {
+            sample(&mut hash, layer);
+        }
+        Some(Self { mesh, uv_layers, transform, slots: slots.len(), fingerprint: hash.finish() })
     }
 
     pub fn matches(self, other: Self) -> bool {
@@ -77,7 +102,7 @@ impl<'a> Reusable<'a> {
                 .zip(b.as_flattened()).all(|(&a, &b)| a.to_bits() == b.to_bits()))
         }
         let (a, b) = (self.mesh, other.mesh);
-        self.slots == other.slots && self.transform == other.transform
+        self.fingerprint == other.fingerprint && self.slots == other.slots && self.transform == other.transform
             && (std::ptr::eq(a, b)
                 || (a.corner_normals == b.corner_normals && a.indices == b.indices
                     && a.tri_material == b.tri_material && same_floats(&a.positions, &b.positions)

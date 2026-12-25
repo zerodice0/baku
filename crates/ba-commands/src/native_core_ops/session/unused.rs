@@ -9,7 +9,7 @@
 //! as a user generally keeps its target too. Weak override item references do not.
 
 use ba_blend::{Blend, Block, Dna, Endian};
-use std::{collections::HashMap, io::{self, Write}, rc::Rc};
+use std::{collections::{HashMap, HashSet}, io::{self, Write}};
 
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 
@@ -27,24 +27,19 @@ struct Pointer {
 /// The pointers of each SDNA struct, nested structs included.
 struct Layouts<'a> {
     dna: &'a Dna,
-    known: HashMap<usize, Rc<[Pointer]>>,
+    known: Vec<Option<Box<[Pointer]>>>,
 }
 
 impl Layouts<'_> {
-    fn of(&mut self, sdna: usize) -> Rc<[Pointer]> {
-        if let Some(layout) = self.known.get(&sdna) {
-            return layout.clone();
-        }
-        let mut pointers = Vec::new();
-        // A struct holds no more pointers than it has bytes, whatever its schema claims.
-        let limit = self
-            .dna
-            .structure(sdna)
-            .map_or(0, |structure| structure.size);
-        flatten(self.dna, sdna, 0, &mut Vec::new(), limit, &mut pointers);
-        let layout: Rc<[Pointer]> = pointers.into();
-        self.known.insert(sdna, layout.clone());
-        layout
+    fn of(&mut self, sdna: usize) -> &[Pointer] {
+        let Some(slot) = self.known.get_mut(sdna) else { return &[] };
+        slot.get_or_insert_with(|| {
+            let mut pointers = Vec::new();
+            // A struct holds no more pointers than it has bytes, whatever its schema claims.
+            let limit = self.dna.structure(sdna).map_or(0, |structure| structure.size);
+            flatten(self.dna, sdna, 0, &mut Vec::new(), limit, &mut pointers);
+            pointers.into_boxed_slice()
+        })
     }
 }
 
@@ -149,6 +144,7 @@ fn targets(
     group: &Group,
     ids: &HashMap<u64, usize>,
     layouts: &mut Layouts<'_>,
+    arrays: &mut HashSet<u64>,
 ) -> HashMap<u64, usize> {
     let header = file.header();
     let read = |bytes: &[u8]| -> u64 {
@@ -164,8 +160,8 @@ fn targets(
     let Some(own) = blocks.first().map(|head| head.old) else {
         return found;
     };
-    let mut arrays = std::collections::HashSet::new();
-    for block in blocks.iter().filter(|block| block.sdna != 0) {
+    arrays.clear();
+    for (index, block) in (group.head..).zip(blocks).filter(|(_, block)| block.sdna != 0) {
         let Some(structure) = file.dna().structure(block.sdna) else {
             continue;
         };
@@ -176,10 +172,8 @@ fn targets(
         if layout.is_empty() {
             continue;
         }
-        for element in file
-            .payload(block)
-            .chunks_exact(structure.size)
-            .take(block.count)
+        for element in file.block_payload_at(index).unwrap_or_default()
+            .chunks_exact(structure.size).take(block.count)
         {
             for pointer in layout.iter() {
                 let Some(bytes) = element.get(pointer.offset..pointer.offset + header.pointer_size)
@@ -200,12 +194,10 @@ fn targets(
     }
     // Material slots and the like: raw arrays of pointers, known as such by the field that
     // points at them.
-    for block in blocks
-        .iter()
-        .filter(|block| block.sdna == 0 && arrays.contains(&block.old))
+    for (index, _) in (group.head..).zip(blocks)
+        .filter(|(_, block)| block.sdna == 0 && arrays.contains(&block.old))
     {
-        for address in file
-            .payload(block)
+        for address in file.block_payload_at(index).unwrap_or_default()
             .chunks_exact(header.pointer_size)
             .map(read)
             .filter(|address| *address != own && ids.contains_key(address))
@@ -421,7 +413,11 @@ impl WritePlan {
     }
 
     pub(super) fn write(&self, file: &Blend<'_>, out: impl Write) -> ba_blend::Result<()> {
-        file.write(SpliceWriter { out, splices: &self.0, offset: 0 }, ba_blend::Compression::Raw)
+        if self.unchanged() {
+            file.write(out, ba_blend::Compression::Raw)
+        } else {
+            file.write(SpliceWriter { out, splices: &self.0, offset: 0 }, ba_blend::Compression::Raw)
+        }
     }
 }
 
@@ -484,11 +480,12 @@ pub(super) fn write_plan(file: &Blend<'_>) -> WritePlan {
         .collect();
     let mut layouts = Layouts {
         dna: file.dna(),
-        known: HashMap::new(),
+        known: (0..file.dna().structures().len()).map(|_| None).collect(),
     };
+    let mut arrays = HashSet::new();
     let targets: Vec<HashMap<u64, usize>> = groups
         .iter()
-        .map(|group| targets(file, group, &ids, &mut layouts))
+        .map(|group| targets(file, group, &ids, &mut layouts, &mut arrays))
         .collect();
     let written = decide(blocks, &groups, &ids, &info, &targets);
 

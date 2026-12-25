@@ -28,7 +28,7 @@ use ba_scene_graph::Id;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -2891,12 +2891,13 @@ pub(super) fn authored_corner_map(
     let faces = offsets.len() - 1;
     let mut map = Vec::with_capacity(triangles.len() * 3);
     let mut triangle = 0usize;
+    let mut corners = HashMap::new();
     for face in 0..faces {
         let start = offsets[face] as usize;
         let end = offsets[face + 1] as usize;
         let count = end.saturating_sub(start).saturating_sub(2);
-        let mut corners = HashMap::new();
         if count > 2 {
+            corners.clear();
             for corner in start..end {
                 corners.entry(*authored.corner_verts.get(corner)?).or_insert(corner);
             }
@@ -3079,7 +3080,34 @@ struct CornerMapCache<'a> {
     offsets: Vec<i32>,
     corners: Vec<i32>,
     triangles: &'a [[u32; 3]],
+    // Nearest-corner transfer depends on both position streams as well.
+    nearest: Option<(Vec<[f32; 3]>, &'a [[f32; 3]])>,
     map: Vec<(usize, usize, usize)>,
+}
+
+impl CornerMapCache<'_> {
+    fn bytes(&self) -> usize {
+        self.map.capacity() * size_of::<(usize, usize, usize)>()
+            + (self.offsets.capacity() + self.corners.capacity()) * size_of::<i32>()
+            + self.nearest.as_ref().map_or(0, |(positions, _)| {
+                positions.capacity() * size_of::<[f32; 3]>()
+            })
+    }
+
+    fn matches(&self, authored: &ba_blend::mesh::Mesh, evaluated: &ba_scene_graph::Mesh) -> bool {
+        let same_positions = |a: &[[f32; 3]], b: &[[f32; 3]]| {
+            std::ptr::eq(a, b) || (a.len() == b.len()
+                && a.as_flattened().iter().zip(b.as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()))
+        };
+        self.offsets == authored.face_offsets
+            && self.corners == authored.corner_verts
+            && self.triangles == evaluated.indices.as_slice()
+            && self.nearest.as_ref().is_none_or(|(source, target)| {
+                same_positions(source, &authored.positions)
+                    && same_positions(target, &evaluated.positions)
+            })
+    }
 }
 
 fn build_entity_notes(
@@ -3093,7 +3121,10 @@ fn build_entity_notes(
     let mut notes = EntityNotes::new();
     let mut uv_names: Vec<String> = Vec::new();
     let mut active_uv_name: Option<String> = None;
-    let mut topology: Option<CornerMapCache<'_>> = None;
+    let mut topology = VecDeque::<CornerMapCache<'_>>::new();
+    let mut topology_bytes = 0;
+    const MAX_MAP_BYTES: usize = 12 << 20;
+    const MAX_MAPS: usize = 16;
     for entity in scene.entities.values() {
         let name = name_of(entity.name);
         if name.is_empty() {
@@ -3148,16 +3179,16 @@ fn build_entity_notes(
             && let Ok(mut authored) = engine.mesh_read(object)
             && let Some(bsg_mesh) = scene.meshes.get(&entity.geometry)
         {
-            let (map, remember) = if let Some(cached) = topology.as_ref().filter(|cached| {
-                cached.offsets == authored.face_offsets && cached.corners == authored.corner_verts
-                    && *cached.triangles == *bsg_mesh.indices
-            }) {
-                (Some(Cow::Borrowed(cached.map.as_slice())), false)
+            let (map, nearest) = if let Some(hit) = topology.iter()
+                .position(|cached| cached.matches(&authored, bsg_mesh))
+            {
+                let entry = topology.remove(hit).unwrap();
+                topology.push_front(entry);
+                (Some(Cow::Borrowed(topology[0].map.as_slice())), false)
             } else if let Some(map) = authored_corner_map(&authored, &bsg_mesh.indices) {
-                (Some(Cow::Owned(map)), true)
+                (Some(Cow::Owned(map)), false)
             } else {
-                // Nearest-corner fallback also depends on positions, not just topology.
-                (nearest_corner_map(&authored, bsg_mesh).map(Cow::Owned), false)
+                (nearest_corner_map(&authored, bsg_mesh).map(Cow::Owned), true)
             };
             for layer in &authored.uv_maps {
                 if !uv_names.contains(&layer.name) {
@@ -3453,16 +3484,21 @@ fn build_entity_notes(
                     mesh_note.extras = collect_extras(engine, data);
                 }
             }
-            if remember && let Some(Cow::Owned(map)) = map {
-                let bytes = map.capacity().saturating_mul(size_of::<(usize, usize, usize)>())
-                    + (authored.face_offsets.capacity() + authored.corner_verts.capacity()) * size_of::<i32>();
-                if bytes <= 4 << 20 {
-                    topology = Some(CornerMapCache {
-                        offsets: std::mem::take(&mut authored.face_offsets),
-                        corners: std::mem::take(&mut authored.corner_verts),
-                        triangles: &bsg_mesh.indices,
-                        map,
-                    });
+            if let Some(Cow::Owned(map)) = map {
+                let entry = CornerMapCache {
+                    offsets: std::mem::take(&mut authored.face_offsets),
+                    corners: std::mem::take(&mut authored.corner_verts),
+                    triangles: bsg_mesh.indices.as_slice(),
+                    nearest: nearest.then(|| (std::mem::take(&mut authored.positions), bsg_mesh.positions.as_slice())),
+                    map,
+                };
+                let bytes = entry.bytes();
+                if bytes <= MAX_MAP_BYTES {
+                    while topology_bytes + bytes > MAX_MAP_BYTES || topology.len() == MAX_MAPS {
+                        topology_bytes -= topology.pop_back().unwrap().bytes();
+                    }
+                    topology_bytes += bytes;
+                    topology.push_front(entry);
                 }
             }
             note.mesh = Some(mesh_note);

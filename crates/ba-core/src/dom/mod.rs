@@ -426,16 +426,46 @@ struct TransformEdits {
     owners: im::HashSet<u64>,
 }
 
-/// Keep ID and scoped DATA lifetimes in distinct maps. The owning address is
-/// redundant for IDs, and DATA keys need only their two serialized addresses.
+const LIFETIME_PAGE_SIZE: usize = 32;
+
 #[derive(Clone, Default)]
+struct LifetimePage {
+    entries: [(u64, u64); LIFETIME_PAGE_SIZE],
+    live: usize,
+}
+
+/// Imported addresses are sparse and can repeat between DATA owners. New
+/// blocks use consecutive aligned addresses, so each persistent page shares
+/// several lifetimes without a separate hash-trie entry for each block.
+#[derive(Clone)]
 struct Lifetimes {
     ids: im::HashMap<u64, u64, rustc_hash::FxBuildHasher>,
     data: im::HashMap<(u64, u64), u64, rustc_hash::FxBuildHasher>,
+    first_created: u64,
+    created: im::HashMap<u64, Arc<LifetimePage>, rustc_hash::FxBuildHasher>,
 }
 
 impl Lifetimes {
+    fn new(first_created: u64) -> Self {
+        Self { ids: Default::default(), data: Default::default(), first_created, created: Default::default() }
+    }
+
+    fn location(&self, key: &Key) -> Option<(u64, usize, u64)> {
+        self.first_created.checked_add(8)?;
+        let offset = key.old.checked_sub(self.first_created)?;
+        if offset % 8 != 0 {
+            return None;
+        }
+        let index = offset / 8;
+        Some((index / LIFETIME_PAGE_SIZE as u64, index as usize % LIFETIME_PAGE_SIZE,
+            if key.is_data() { key.owner } else { 0 }))
+    }
+
     fn get(&self, key: &Key) -> Option<&u64> {
+        if let Some((page, index, owner)) = self.location(key) {
+            let (actual_owner, lifetime) = &self.created.get(&page)?.entries[index];
+            return (*actual_owner == owner && *lifetime != 0).then_some(lifetime);
+        }
         if key.is_data() { self.data.get(&(key.owner, key.old)) } else { self.ids.get(&key.old) }
     }
 
@@ -444,7 +474,11 @@ impl Lifetimes {
     }
 
     fn insert(&mut self, key: Key, generation: u64) {
-        if key.is_data() {
+        if let Some((page, index, owner)) = self.location(&key) {
+            let page = Arc::make_mut(self.created.entry(page).or_default());
+            page.live += usize::from(page.entries[index].1 == 0);
+            page.entries[index] = (owner, generation);
+        } else if key.is_data() {
             self.data.insert((key.owner, key.old), generation);
         } else {
             self.ids.insert(key.old, generation);
@@ -452,7 +486,19 @@ impl Lifetimes {
     }
 
     fn remove(&mut self, key: &Key) {
-        if key.is_data() {
+        if let Some((index, slot, owner)) = self.location(key) {
+            if let Some(page) = self.created.get_mut(&index) {
+                let page = Arc::make_mut(page);
+                let entry = &mut page.entries[slot];
+                if entry.0 == owner && entry.1 != 0 {
+                    *entry = (0, 0);
+                    page.live -= 1;
+                    if page.live == 0 {
+                        self.created.remove(&index);
+                    }
+                }
+            }
+        } else if key.is_data() {
             self.data.remove(&(key.owner, key.old));
         } else {
             self.ids.remove(&key.old);
@@ -700,7 +746,8 @@ impl Document {
             .filter(|bytes| !bytes.starts_with(b"BLENDER"))
             .map(|bytes| Arc::new(bytes.to_vec()));
         let fresh = generation();
-        let mut lifetimes = Lifetimes::default();
+        let next_addr = next_address(file.blend());
+        let mut lifetimes = Lifetimes::new(next_addr);
         for key in keys(file.blend()) {
             let lifetime = previous
                 .and_then(|d| d.lifetimes.get(&key))
@@ -708,7 +755,6 @@ impl Document {
                 .unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
         }
-        let next_addr = next_address(file.blend());
         let mut doc = Self {
             pending_frame: None,
             pending_bind: None,
@@ -928,12 +974,12 @@ impl Document {
             (blend, Some(Arc::new(bytes)))
         };
         let fresh = generation();
-        let mut lifetimes = Lifetimes::default();
+        let next_addr = next_address(&blend);
+        let mut lifetimes = Lifetimes::new(next_addr);
         for key in keys(&blend) {
             let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
         }
-        let next_addr = next_address(&blend);
         let driver_state = Arc::new(previous.driver_state.next(&blend));
         let empty_graph = empty_snapshot();
         let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
@@ -2132,6 +2178,83 @@ impl NativeEngine {
             factory: false,
         })
     }
+    /// A plain open without observers does not need the command's snapshot
+    /// checkpoint: the engine keeps the authoring document until the open succeeds.
+    pub fn file_open_can_reclaim_evaluation(&self) -> bool {
+        self.renderer.is_none() && !self.in_transaction && !self.has_live_observers()
+            && !self.has_deferred_eval()
+    }
+
+    /// Release reproducible derived state before opening a different document.
+    /// Live subscriptions and documents that depend on external inputs keep
+    /// the normal, fully pinned publication path.
+    pub fn file_open_reclaiming_evaluation(&mut self, path: impl AsRef<Path>) -> Result<i32> {
+        if !self.file_open_can_reclaim_evaluation()
+            || !self.doc.stacks.is_empty()
+            || self.doc.has_frame_bindings()
+            || self.doc.blend().ids("PA").next().is_some()
+            || crate::blend_bridge::path_dependent(self.doc.blend())
+        {
+            return self.file_open(path);
+        }
+        let path = path.as_ref();
+        // Missing files, invalid block streams, and unsupported versions
+        // fail here without disturbing either the document or its evaluation.
+        let (blend, original) = read_blend(path)?;
+        let revision = self.store.head().revision();
+        let next_revision = revision.checked_add(1)
+            .ok_or_else(|| ShimError::range("scene revision exhausted"))?;
+        let empty = empty_snapshot();
+        let previous = SceneStore::new(crate::store::retag((*empty).clone(), revision)?);
+        self.doc.eval_cache.clear();
+        self.doc.evaluated = None;
+        self.doc.graph = Arc::clone(&empty);
+        self.doc.lazy = Arc::new(LazyDoc::default());
+        self.doc.transform_edits = None;
+        self.doc.dirty = true;
+        self.doc.file = Arc::new(crate::blend_bridge::BlendSidecar::unlowered(
+            self.doc.file.blend().clone_shared(), self.doc.file.namespace(),
+            self.doc.file.document_id(), empty,
+        ));
+        self.store = previous;
+
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+            let mut next = Self::open_blend(blend, path, None, original)?;
+            next.restore_override_values_on_open()?;
+            let count = next.document().ids("OB").count() as i32;
+            let graph = crate::store::retag((*next.store.head()).clone(), next_revision)?;
+            Ok((next.doc, graph, count))
+        }));
+        match loaded {
+            Ok(Ok((mut doc, graph, count))) => {
+                self.store = SceneStore::new(graph);
+                doc.graph = self.store.head();
+                self.doc = doc;
+                self.epochs = epochs::Epochs::default();
+                Ok(count)
+            }
+            failed => {
+                let restored = self.doc.lower_document(false).and_then(|mut doc| {
+                    let graph = crate::store::retag((*doc.graph).clone(), revision)?;
+                    self.store = SceneStore::new(graph);
+                    doc.graph = self.store.head();
+                    self.doc = doc;
+                    Ok(())
+                });
+                match failed {
+                    Ok(Err(error)) => match restored {
+                        Ok(()) => Err(error),
+                        Err(restore) => Err(ShimError::invalid(format!(
+                            "{error}; could not rebuild the previous evaluation: {restore}"
+                        ))),
+                    },
+                    Err(panic) => std::panic::resume_unwind(panic),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
+        }
+    }
+
     pub fn file_open(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         // The authored document and visible snapshot remain available until
         // publish succeeds. The lowering plan is only a memo: it need not
