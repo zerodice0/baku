@@ -698,8 +698,9 @@ fn members(scene: ba_blend::Value<'_>) -> Option<HashSet<u64>> {
     (!out.contains(&0)).then_some(out)
 }
 
-fn render_base_order(source: Option<ba_blend::Value<'_>>) -> Vec<u64> {
-    let Some(scene) = source else { return Vec::new() };
+/// Object bases of the render view layer in order, with that layer's address.
+fn render_base_order(source: Option<ba_blend::Value<'_>>) -> (Option<u64>, Vec<u64>) {
+    let Some(scene) = source else { return (None, Vec::new()) };
     let layer = scene.list("view_layers").find(|layer| layer.int("flag") & 1 != 0)
         .or_else(|| scene.list("view_layers").next());
     let objects = |base: ba_blend::Value<'_>| (base.ptr("object") != 0).then(|| base.ptr("object"));
@@ -708,7 +709,7 @@ fn render_base_order(source: Option<ba_blend::Value<'_>>) -> Vec<u64> {
     if order.is_empty() {
         order.extend(scene.list("base").filter_map(objects));
     }
-    order
+    (layer.map(|layer| layer.old()), order)
 }
 
 fn render_order_asset(order: &[Id]) -> Option<(Id, Vec<u8>)> {
@@ -1355,6 +1356,7 @@ impl EvalCache {
         plan_rev: u64,
         owners: &im::HashSet<u64>,
         links: &im::Vector<(u64, u64, bool)>,
+        bases: &im::Vector<(u64, u64, bool)>,
     ) -> Result<Option<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)>> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = guard.last.as_mut().and_then(Arc::get_mut) else { return Ok(None) };
@@ -1472,23 +1474,38 @@ impl EvalCache {
         }
         let mut order_edit = None;
         if blend.evaluation() == ba_blend::scene::InstanceMode::Render
-            && (!links.is_empty() || !removes.is_empty())
+            && (!links.is_empty() || !bases.is_empty() || !removes.is_empty())
         {
-            let present: HashSet<_> = puts.iter().map(|(e, _)| e.id).collect();
-            let removed: HashSet<_> = removes.iter().copied().collect();
-            let mut seen = HashSet::new();
-            let order = render_base_order(blend.get(plan.scene_old)).into_iter()
-                .chain(blend.ids("OB").map(|ob| ob.old()))
-                .filter_map(|old| {
-                    if !seen.insert(old) {
-                        return None;
-                    }
-                    let id = sidecar.object_key(old);
-                    (!removed.contains(&id) && (present.contains(&id)
-                        || last.base_scene.entities.contains_key(&id)
-                        || last.base_scene.lights.contains_key(&id))).then_some(id)
-                })
-                .collect::<Vec<_>>();
+            // Replay base changes on the previous order: new bases append,
+            // removed ones drop out. Other objects keep their positions.
+            let Some(layer) = plain.order_layer else { return Ok(None) };
+            let mut dropped: HashSet<Id> = removes.iter().copied().collect();
+            let mut appended = Vec::new();
+            for &(_, old, added) in bases.iter().filter(|event| event.0 == layer) {
+                let id = sidecar.object_key(old);
+                if added {
+                    appended.push(id);
+                } else {
+                    appended.retain(|&other| other != id);
+                    dropped.insert(id);
+                }
+            }
+            let listed: HashSet<Id> = appended.iter().copied().collect();
+            let present: HashSet<Id> = puts.iter().map(|(e, _)| e.id).collect();
+            if puts.iter().any(|(e, _)| !listed.contains(&e.id)
+                && (dropped.contains(&e.id) || !last.base_scene.entities.contains_key(&e.id)))
+            {
+                return Ok(None);
+            }
+            appended.retain(|id| present.contains(id)
+                || (!dropped.contains(id) && (last.base_scene.entities.contains_key(id)
+                    || last.base_scene.lights.contains_key(id))));
+            let previous_order = plain.render_order.and_then(|id| last.base_scene.assets.0.get(&id))
+                .map_or(&[][..], |bytes| bytes[12..].as_chunks::<16>().0);
+            let order: Vec<Id> = previous_order.iter().copied()
+                .filter(|id| !dropped.contains(id))
+                .chain(appended)
+                .collect();
             let replacement = render_order_asset(&order);
             if replacement.as_ref().map(|(id, _)| *id) != plain.render_order {
                 order_edit = Some(replacement);
@@ -4512,7 +4529,7 @@ fn lower_impl(
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
     surface::shader_hair::stage_attributes(blend,&mut scene,&objects,&|old|key(b"OB",old),&evaluated_hair)?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
-        let mut base_order = render_base_order(source);
+        let (_, mut base_order) = render_base_order(source);
         let mut seen_ob = std::collections::HashSet::new();
         let base_order_set: HashSet<u64> = base_order.iter().copied().collect();
         for o in &objects {

@@ -487,6 +487,8 @@ struct LocalEdits {
     base: u64,
     owners: im::HashSet<u64>,
     links: im::Vector<(u64, u64, bool)>,
+    /// View-layer base changes as `(layer, object, added)`, in edit order.
+    bases: im::Vector<(u64, u64, bool)>,
 }
 
 impl LocalEditKind {
@@ -1159,7 +1161,7 @@ impl Document {
         if let Some(kind) = kind {
             if let Some(base) = base {
                 self.local_edits = Some(LocalEdits {
-                    kind, base, owners: im::HashSet::new(), links: im::Vector::new(),
+                    kind, base, owners: im::HashSet::new(), links: im::Vector::new(), bases: im::Vector::new(),
                 });
             }
             self.local_edits = self.local_edits.take().and_then(|mut edits| {
@@ -1172,6 +1174,11 @@ impl Document {
                     edits.links.extend(finished.ops.iter().filter_map(|op| match *op {
                         edit::CacheOp::CollectionLinkAdded { collection, object, .. } => Some((object, collection.old, true)),
                         edit::CacheOp::CollectionLinkRemoved { collection, object, .. } => Some((object, collection.old, false)),
+                        _ => None,
+                    }));
+                    edits.bases.extend(finished.ops.iter().filter_map(|op| match *op {
+                        edit::CacheOp::ViewBaseAdded { view_layer, object, .. } => Some((view_layer.old, object, true)),
+                        edit::CacheOp::ViewBaseRemoved { view_layer, object, .. } => Some((view_layer.old, object, false)),
                         _ => None,
                     }));
                 } else {
@@ -2092,6 +2099,7 @@ impl NativeEngine {
                 base,
                 owners: [object.old()].into_iter().collect(),
                 links: im::Vector::new(),
+                bases: im::Vector::new(),
             });
         }
     }

@@ -89,7 +89,7 @@ pub(super) fn lower_local_edits(
 ) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let structural = || cache.lower_object_structure(
-        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.links,
+        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.links, &edits.bases,
     );
     let lowered = match edits.kind {
         super::LocalEditKind::Transform => match cache.lower_transform_edits(
@@ -1933,7 +1933,7 @@ mod tests {
         engine.link_child(root, other)?;
         engine.flush_deferred_eval()?;
         let mut child = None;
-        for edit in 0..6 {
+        for edit in 0..7 {
             let (after, counts) = count_eval(|| {
                 let checkpoint = engine.checkpoint();
                 engine.defer_edit_no_flush(|engine| -> Result<()> {
@@ -1951,6 +1951,11 @@ mod tests {
                             engine.unlink_object(root, child.unwrap())?;
                         }
                         4 => engine.remove(child.unwrap())?,
+                        5 => {
+                            // Relinking moves the object to the end of the order.
+                            engine.unlink_object(root, cube)?;
+                            engine.link_object(root, cube)?;
+                        }
                         _ => {
                             let copy = engine.copy_id(cube)?;
                             engine.set_json(copy, "name", "Twin".into())?;

@@ -81,6 +81,9 @@ pub(super) struct PlainObjects {
     pub children: HashMap<u64, HashSet<u64>>,
     pub camera_targets: HashSet<u64>,
     pub render_order: Option<Id>,
+    /// The view layer whose base list is the render order, when the order
+    /// asset holds exactly those bases. Base events then update it directly.
+    pub order_layer: Option<u64>,
 }
 
 /// Classified dependency graph for one authored revision of a `.blend` document.
@@ -1207,10 +1210,15 @@ impl DependencyPlan {
                         parents.insert(o.old, parent);
                     }
                 }
-                let render_order = scene.assets.0.iter().find_map(|(&id, bytes)| {
-                    bytes.starts_with(b"BAORD001").then_some(id)
+                let order = scene.assets.0.iter().find(|(_, bytes)| bytes.starts_with(b"BAORD001"));
+                let order_layer = order.and_then(|(_, bytes)| {
+                    let (layer, bases) = super::render_base_order(Some(source));
+                    let present = bases.into_iter().map(|old| super::key(namespace, b"OB", old))
+                        .filter(|id| scene.entities.contains_key(id) || scene.lights.contains_key(id));
+                    bytes[12..].as_chunks::<16>().0.iter().copied().eq(present).then_some(layer?)
                 });
-                Some(PlainObjects { collections, links, parents, children, camera_targets: camera_targets(), render_order })
+                let render_order = order.map(|(&id, _)| id);
+                Some(PlainObjects { collections, links, parents, children, camera_targets: camera_targets(), render_order, order_layer })
             })
         } else {
             None
