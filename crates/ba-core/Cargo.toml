@@ -21,6 +21,7 @@ ba-scene-graph = { path = "../ba-scene-graph" }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
 ba-protocol = { path = "../ba-protocol" }
 blake3.workspace = true
+bytemuck = "1"
 getrandom.workspace = true
 glam = "0.30"
 parry3d = "0.28"

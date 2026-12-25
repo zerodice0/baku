@@ -574,7 +574,7 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
                 .get(&geometry)
                 .context("bake target is not a mesh")?
                 .clone();
-            copy.uv = uvs;
+            copy.uv = uvs.into();
             let hash = blake3::hash(
                 &[
                     &b"bake target"[..],
@@ -593,7 +593,7 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
                 .geometry = private;
             geometry = private;
         } else if let Some(mesh) = scene.meshes.get_mut(&geometry) {
-            mesh.uv = uvs;
+            mesh.uv = uvs.into();
         }
     }
     let mut render_attribute = None;

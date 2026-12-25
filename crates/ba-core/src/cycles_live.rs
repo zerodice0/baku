@@ -1249,7 +1249,7 @@ fn render_view_with_cache<'a>(
                     || graph.links.iter().any(|link| link.out == "UV")
             })
         {
-            mesh.uv = Vec::new();
+            mesh.uv.clear();
         }
     }
     // BAHAIR01 binds to a curve proxy by its exact position slab hash; never
@@ -3676,12 +3676,12 @@ mod projection_tests {
             scene.meshes.insert(
                 shape,
                 Mesh {
-                    positions: vec![[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]],
-                    indices: vec![[0, 1, 2]],
+                    positions: vec![[0., 0., 1.], [1., 0., 1.], [0., 1., 1.]].into(),
+                    indices: vec![[0, 1, 2]].into(),
                     slots: vec![[3; 16]],
-                    tri_flags: vec![0],
-                    tri_material: vec![0],
-                    uv: vec![[1e12, 0.]; 3],
+                    tri_flags: vec![0].into(),
+                    tri_material: vec![0].into(),
+                    uv: vec![[1e12, 0.]; 3].into(),
                     ..Default::default()
                 },
             );

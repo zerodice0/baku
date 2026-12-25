@@ -299,11 +299,11 @@ mod tests {
             let mut middle = [1.; 3];
             middle[axis] = fraction * 8. - 4.;
             let mut mesh = Mesh {
-                positions: vec![[-4.; 3], middle, [4.; 3]],
-                indices: vec![[2, 1, 0], [0, 1, 2]],
-                tri_material: vec![0, 1],
+                positions: vec![[-4.; 3], middle, [4.; 3]].into(),
+                indices: vec![[2, 1, 0], [0, 1, 2]].into(),
+                tri_material: vec![0, 1].into(),
                 slots: vec![[1; 16], [2; 16]],
-                uv: vec![[1., 0.]; 6],
+                uv: vec![[1., 0.]; 6].into(),
                 ..Default::default()
             };
             project(&mut mesh, &HashMap::from([([1; 16], axis)]));

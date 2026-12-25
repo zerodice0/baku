@@ -276,9 +276,9 @@ fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
         face_offsets,
     };
     let materials = if src.tri_material.is_empty() {
-        vec![0u32; triangle_count]
+        engine.upload_owned(vec![0u32; triangle_count])?
     } else {
-        src.tri_material.clone()
+        engine.upload(&src.tri_material)?
     };
     let smooth: Vec<u32> = if src.tri_flags.is_empty() {
         vec![1; triangle_count]
@@ -307,8 +307,8 @@ fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
             topology: Arc::new(topology),
             indices: indices_buf,
             face_offsets: face_offsets_buf,
-            materials: engine.upload(&materials)?,
-            smooth: engine.upload(&smooth)?,
+            materials,
+            smooth: engine.upload_owned(smooth)?,
         },
         original_vertex,
     ))
@@ -433,13 +433,13 @@ fn lower_parts(
     }
 
     Ok(BsgMesh {
-        positions: positions_out,
-        indices: tri_indices,
-        normals: normals_out,
+        positions: positions_out.into(),
+        indices: tri_indices.into(),
+        normals: normals_out.into(),
         corner_normals: corner_normals_out,
-        uv: uv_out,
-        tri_material,
-        tri_flags,
+        uv: uv_out.into(),
+        tri_material: tri_material.into(),
+        tri_flags: tri_flags.into(),
         attrs: Vec::new(),
         slots,
         author_topology: NULL,
@@ -1059,9 +1059,9 @@ mod tests {
                 [1.0, 0.0, 0.0],
                 [1.0, 1.0, 0.0],
                 [0.0, 1.0, 0.0],
-            ],
-            indices: vec![[0, 1, 2], [0, 2, 3]],
-            normals: vec![[0.0, 0.0, 1.0]; 4],
+            ].into(),
+            indices: vec![[0, 1, 2], [0, 2, 3]].into(),
+            normals: vec![[0.0, 0.0, 1.0]; 4].into(),
             corner_normals: false,
             uv: vec![
                 [0.0, 0.0],
@@ -1070,9 +1070,9 @@ mod tests {
                 [0.0, 0.0],
                 [1.0, 1.0],
                 [0.0, 1.0],
-            ],
-            tri_material: vec![0, 0],
-            tri_flags: vec![1, 1],
+            ].into(),
+            tri_material: vec![0, 0].into(),
+            tri_flags: vec![1, 1].into(),
             attrs: Vec::new(),
             slots: vec![material],
             author_topology: NULL,
@@ -1162,7 +1162,7 @@ mod tests {
             [0.0, 0.0, 1.0],
             [0.2, 0.0, 1.0],
             [0.0, 0.0, 1.0],
-        ];
+        ].into();
         let (mesh, mapping) = upper_mesh(&engine, &original).unwrap();
         assert!(mesh.vertex_count() > original.positions.len());
         assert_eq!(mapping.len(), mesh.vertex_count());
@@ -1447,9 +1447,9 @@ mod extra_tests {
                 [1.0, 0.0, 0.0],
                 [1.0, 1.0, 0.0],
                 [0.0, 1.0, 0.0],
-            ],
-            indices: vec![[0, 1, 2], [0, 2, 3]],
-            normals: vec![[0.0, 0.0, 1.0]; 4],
+            ].into(),
+            indices: vec![[0, 1, 2], [0, 2, 3]].into(),
+            normals: vec![[0.0, 0.0, 1.0]; 4].into(),
             corner_normals: false,
             uv: vec![
                 [0.0, 0.0],
@@ -1458,9 +1458,9 @@ mod extra_tests {
                 [0.0, 0.0],
                 [1.0, 1.0],
                 [0.0, 1.0],
-            ],
-            tri_material: vec![0, 0],
-            tri_flags: vec![1, 1],
+            ].into(),
+            tri_material: vec![0, 0].into(),
+            tri_flags: vec![1, 1].into(),
             attrs: Vec::new(),
             slots: vec![material],
             author_topology: NULL,
@@ -1534,7 +1534,7 @@ mod extra_tests {
             [0.0, 0.0, 1.0],
             [0.2, 0.0, 1.0],
             [0.0, 0.0, 1.0],
-        ];
+        ].into();
         let name = scene.resources.string("weight").unwrap();
         let data = scene
             .resources

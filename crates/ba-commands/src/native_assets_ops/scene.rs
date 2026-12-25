@@ -525,12 +525,12 @@ pub(super) fn collect_deformed(
         let object = engine.find(Kind::Object, &em.name).ok();
         let mut deformation = deform.meshes.get_mut(&em.entity);
         if let Some(bind) = deformation.as_mut().and_then(|d| d.bind.take()) {
-            em.positions = bind.positions;
-            em.triangles = bind.indices;
-            em.normals = bind.normals;
+            em.positions = bind.positions.into_vec();
+            em.triangles = bind.indices.into_vec();
+            em.normals = bind.normals.into_vec();
             em.corner_normals = bind.corner_normals;
-            em.uvs = bind.uv;
-            em.tri_material = bind.tri_material;
+            em.uvs = bind.uv.into_vec();
+            em.tri_material = bind.tri_material.into_vec();
         }
         let authored = deformation.is_none().then(|| {
             object.and_then(|object| polygons(engine, object, &em, selection.apply_modifiers))

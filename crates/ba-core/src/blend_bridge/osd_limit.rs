@@ -5,7 +5,8 @@
 use anyhow::Result;
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
 use glam::Vec4;
-use std::{cell::RefCell, collections::VecDeque, mem::size_of, sync::Arc};
+use std::{mem::size_of, sync::Arc};
+use crate::blend_bridge::shared_plan::SharedPlans;
 
 #[derive(Clone, Default)]
 struct Stencil {
@@ -747,23 +748,13 @@ fn compile(coarse: &Cage, mesh: &Cage, levels: u32, quality: u32, max_depth: usi
     samples.iter().all(Option::is_some).then_some(Plan { controls, samples })
 }
 
-struct CachedPlan {
+struct PlanKey {
     coarse: Arc<Topology>,
     refined: Arc<Topology>,
     dimensions: (usize, usize, u32, u32),
-    plan: Option<Plan>,
-    bytes: usize,
 }
 
-#[derive(Default)]
-struct Plans {
-    entries: VecDeque<CachedPlan>,
-    bytes: usize,
-}
-
-thread_local! {
-    static PLANS: RefCell<Plans> = RefCell::new(Plans::default());
-}
+static PLANS: SharedPlans<PlanKey, Option<Arc<Plan>>> = SharedPlans::new(32 << 20, 16);
 
 pub(super) fn try_project(
     engine: &Engine,
@@ -777,42 +768,25 @@ pub(super) fn try_project(
     }
     let dimensions = (coarse.vertex_count(), mesh.vertex_count(), levels, quality);
     let coarse_pos = coarse.positions.cpu()?;
-    let out = PLANS.with_borrow_mut(|cache| {
-        const BUDGET: usize = 32 * 1024 * 1024;
-        const ENTRIES: usize = 16;
-        if let Some(i) = cache.entries.iter().position(|entry| {
-            entry.dimensions == dimensions
-                && entry.coarse == coarse.topology
-                && entry.refined == mesh.topology
-        }) {
-            let entry = cache.entries.remove(i).unwrap();
-            let out = entry.plan.as_ref().and_then(|plan| plan.project(coarse_pos));
-            cache.entries.push_front(entry);
-            return out;
-        }
-        let plan = compile(coarse, mesh, levels, quality, levels as usize + 1);
-        let out = plan.as_ref().and_then(|plan| plan.project(coarse_pos));
-        let topology_bytes = |topo: &Topology| {
-            (topo.indices.capacity() + topo.face_offsets.capacity()) * size_of::<u32>()
-        };
-        let bytes = size_of::<CachedPlan>() + topology_bytes(&coarse.topology)
-            + topology_bytes(&mesh.topology) + plan.as_ref().map_or(0, Plan::heap_bytes);
-        if bytes <= BUDGET {
-            while cache.entries.len() == ENTRIES || cache.bytes + bytes > BUDGET {
-                cache.bytes -= cache.entries.pop_back().unwrap().bytes;
-            }
-            cache.bytes += bytes;
-            cache.entries.push_front(CachedPlan {
-                coarse: Arc::clone(&coarse.topology),
-                refined: Arc::clone(&mesh.topology),
-                dimensions,
-                plan,
-                bytes,
-            });
-        }
-        out
-    });
-    let Some(out) = out else {
+    let plan = PLANS.get(
+        |key| key.dimensions == dimensions
+            && key.coarse == coarse.topology && key.refined == mesh.topology,
+        || PlanKey {
+            coarse: Arc::clone(&coarse.topology),
+            refined: Arc::clone(&mesh.topology),
+            dimensions,
+        },
+        || {
+            let plan = compile(coarse, mesh, levels, quality, levels as usize + 1);
+            let topology_bytes = |topo: &Topology| {
+                (topo.indices.capacity() + topo.face_offsets.capacity()) * size_of::<u32>()
+            };
+            let bytes = size_of::<PlanKey>() + topology_bytes(&coarse.topology)
+                + topology_bytes(&mesh.topology) + plan.as_ref().map_or(0, Plan::heap_bytes);
+            (plan.map(Arc::new), bytes)
+        },
+    );
+    let Some(out) = plan.as_ref().and_then(|plan| plan.project(coarse_pos)) else {
         return Ok(false);
     };
     *mesh = mesh.with_positions(engine, engine.upload_owned(out)?)?;

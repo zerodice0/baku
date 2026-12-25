@@ -126,7 +126,7 @@ fn constraint_normals(mesh: &mut Mesh) -> Result<()> {
     smooth.sharp_face.clear();
     smooth.sharp_edge.clear();
     smooth.custom_normals = None;
-    mesh.normals = super::geometry::lower(&smooth, vec![[1; 16]])?.normals;
+    mesh.normals = super::geometry::lower(&smooth, vec![[1; 16]])?.normals.into_vec();
     ensure!(mesh.normals.len() == mesh.positions.len(), "missing constraint vertex normals");
     Ok(())
 }
@@ -370,7 +370,7 @@ pub(super) fn apply(
         if lowered.normals.len() != target_mesh.positions.len() {
             return None;
         }
-        target_mesh.normals = lowered.normals;
+        target_mesh.normals = lowered.normals.into_vec();
     }
     if settings.mode == ABOVE_SURFACE
         && settings.keep_dist != 0.0

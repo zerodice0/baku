@@ -334,7 +334,7 @@ fn mesh_data(
             .into_iter()
             .map(|note| format!("Object '{name}': {note}")),
     );
-    let data = engine.mesh_from_polygon_result(name, &mesh, &materials)?;
+    let data = engine.mesh_from_polygon_result(name, &mesh, mesh.old, &materials)?;
     for layer in colors {
         // Blender's cache reader writes BYTE_COLOR on the corner domain. A
         // FLOAT_COLOR with the same name prevents it from acquiring the span.

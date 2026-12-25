@@ -893,13 +893,13 @@ mod pc26 {
             source.meshes.insert(
                 mesh_id,
                 Mesh {
-                    positions: positions.clone(),
-                    indices: faces.clone(),
-                    normals: vec![[0., 0., 1.]; 4],
-                    uv: vec![[unit(), unit()]; 12],
+                    positions: positions.clone().into(),
+                    indices: faces.clone().into(),
+                    normals: vec![[0., 0., 1.]; 4].into(),
+                    uv: vec![[unit(), unit()]; 12].into(),
                     slots: vec![mat_id],
-                    tri_material: vec![0; 4],
-                    tri_flags: vec![1; 4],
+                    tri_material: vec![0; 4].into(),
+                    tri_flags: vec![1; 4].into(),
                     ..Default::default()
                 },
             );

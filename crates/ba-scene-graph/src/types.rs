@@ -1,5 +1,9 @@
 use crate::{Error, H, Id, MaterialGraph, NULL, wire::Codec};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    ops::{Deref, DerefMut},
+    sync::Arc,
+};
 
 pub type Affine = [f32; 12];
 pub const IDENTITY: Affine = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
@@ -61,15 +65,151 @@ impl Entity {
     }
 }
 
+/// Numeric mesh data is immutable while a scene or snapshot shares it.
+/// Mutating one stream must not duplicate any of the other streams.
+#[derive(Clone, Debug)]
+pub struct MeshArray<T>(Option<Arc<Vec<T>>>);
+
+impl<T> Default for MeshArray<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> From<Vec<T>> for MeshArray<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self((data.capacity() != 0).then(|| Arc::new(data)))
+    }
+}
+
+impl<T> FromIterator<T> for MeshArray<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        items.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl<T> Deref for MeshArray<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl<T: Clone> DerefMut for MeshArray<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match &mut self.0 {
+            Some(data) => Arc::make_mut(data).as_mut_slice(),
+            None => &mut [],
+        }
+    }
+}
+
+impl<T> MeshArray<T> {
+    pub fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.as_deref().map_or(0, Vec::capacity)
+    }
+
+    pub fn is_shared_with(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T: Clone> MeshArray<T> {
+    pub(crate) fn make_mut(&mut self) -> &mut Vec<T> {
+        Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())))
+    }
+
+    pub fn push(&mut self, value: T) {
+        self.make_mut().push(value);
+    }
+
+    pub fn resize(&mut self, len: usize, value: T) {
+        if len != self.len() {
+            self.make_mut().resize(len, value);
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, items: &[T]) {
+        if !items.is_empty() {
+            self.make_mut().extend_from_slice(items);
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0.map_or_else(Vec::new, Arc::unwrap_or_clone)
+    }
+}
+
+impl<T: Clone> Extend<T> for MeshArray<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        self.make_mut().extend(items);
+    }
+}
+
+impl<T: PartialEq> PartialEq for MeshArray<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for MeshArray<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<MeshArray<T>> for Vec<T> {
+    fn eq(&self, other: &MeshArray<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a MeshArray<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut MeshArray<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl<T: Clone> IntoIterator for MeshArray<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Mesh {
-    pub positions: Vec<[f32; 3]>,
-    pub indices: Vec<[u32; 3]>,
-    pub normals: Vec<[f32; 3]>,
+    pub positions: MeshArray<[f32; 3]>,
+    pub indices: MeshArray<[u32; 3]>,
+    pub normals: MeshArray<[f32; 3]>,
     pub corner_normals: bool,
-    pub uv: Vec<[f32; 2]>,
-    pub tri_material: Vec<u32>,
-    pub tri_flags: Vec<u8>,
+    pub uv: MeshArray<[f32; 2]>,
+    pub tri_material: MeshArray<u32>,
+    pub tri_flags: MeshArray<u8>,
     pub attrs: Vec<Attribute>,
     pub slots: Vec<Id>,
     pub author_topology: H,

@@ -64,7 +64,7 @@ mod cases {
                 mesh.corner_verts.extend(start..start + n as i32);
                 mesh.face_offsets.push(start + n as i32);
             }
-            Ok(crate::blend_bridge::geometry::lower(&mesh, vec![[1; 16]])?.indices)
+            Ok(crate::blend_bridge::geometry::lower(&mesh, vec![[1; 16]])?.indices.into_vec())
         }
 
         fn cross(a: [i64; 3], b: [i64; 3]) -> [i64; 3] {
@@ -2290,7 +2290,7 @@ mod cases {
                 scene.meshes.insert(
                     [1; 16],
                     RenderMesh {
-                        normals: normals.clone(),
+                        normals: normals.clone().into(),
                         ..RenderMesh::default()
                     },
                 );

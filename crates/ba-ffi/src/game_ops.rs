@@ -2395,13 +2395,13 @@ fn bsg_from_authored(
     }
     let tri_flags = vec![0u8; indices.len()];
     Ok(ba_scene_graph::Mesh {
-        positions,
-        indices,
-        normals,
+        positions: positions.into(),
+        indices: indices.into(),
+        normals: normals.into(),
         corner_normals: true,
-        uv,
-        tri_material,
-        tri_flags,
+        uv: uv.into(),
+        tri_material: tri_material.into(),
+        tri_flags: tri_flags.into(),
         attrs: Vec::new(),
         slots: existing_slots.to_vec(),
         author_topology: ba_scene_graph::NULL,

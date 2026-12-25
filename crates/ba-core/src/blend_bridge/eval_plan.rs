@@ -1865,7 +1865,7 @@ pub(super) fn lower_frame_incremental(
         .map(|e| e.geom_id)
         .collect();
     let mut dyn_mesh_hashes: HashMap<Id, (H, H, usize)> = HashMap::new();
-    type PointinessInput = (Vec<[f32; 3]>, Vec<[f32; 3]>);
+    type PointinessInput = (graph::MeshArray<[f32; 3]>, graph::MeshArray<[f32; 3]>);
     let mut dyn_pointiness_data: HashMap<Id, PointinessInput> = HashMap::new();
 
     if !dyn_bindings.is_empty() {
@@ -1903,7 +1903,7 @@ pub(super) fn lower_frame_incremental(
                     if pointiness_geom_ids.contains(&id) {
                         dyn_pointiness_data.insert(
                             id,
-                            (deformed_positions.clone(), deformed_normals.clone()),
+                            (deformed_positions.clone().into(), deformed_normals.clone().into()),
                         );
                     }
                     patch.meshes_deform_put.push(MeshDeformPatch {
@@ -1927,7 +1927,7 @@ pub(super) fn lower_frame_incremental(
                         if pointiness_geom_ids.contains(&id) {
                             dyn_pointiness_data.insert(
                                 id,
-                                (deformed_positions.clone(), deformed_normals.clone()),
+                                (deformed_positions.clone().into(), deformed_normals.clone().into()),
                             );
                         }
                         patch.meshes_deform_put.push(MeshDeformPatch {
@@ -2063,7 +2063,7 @@ pub(super) fn lower_frame_incremental(
                         })
                     })
                 {
-                    lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
+                    lowered.uv = vec![[0.; 2]; lowered.indices.len() * 3].into();
                 }
                 generated::project(&mut lowered, &cached.axes);
                 let color_source = eval_cage.as_deref().unwrap_or(&mesh);
@@ -2105,22 +2105,18 @@ pub(super) fn lower_frame_incremental(
                 {
                     // Skip cloning PreviewPolygons if topology is unchanged.
                     let poly_unchanged = cached.polygons.get(&id).is_some_and(|p| {
+                        let p = p.view();
                         p.vertex_count == color_source.positions.len()
                             && p.face_offsets.len() == color_source.face_offsets.len()
                             && p.corner_verts.len() == color_source.corner_verts.len()
                             && !dyn_evaluated.contains_key(&id)
                     });
                     if !poly_unchanged {
-                        Arc::make_mut(&mut cached.polygons).insert(
-                            id,
-                            Arc::new(PreviewPolygons {
-                                vertex_count: color_source.positions.len(),
-                                face_offsets: color_source.face_offsets.clone(),
-                                corner_verts: color_source.corner_verts.clone(),
-                                sharp_face: color_source.sharp_face.clone(),
-                                material_indices: color_source.material_indices.clone(),
-                            }),
-                        );
+                        let polygon = eval_cage.map(PreviewPolygons::from_cage)
+                            .or_else(|| super::preview_polygons(&mesh, &lowered));
+                        if let Some(polygon) = polygon {
+                            Arc::make_mut(&mut cached.polygons).insert(id, polygon);
+                        }
                     }
                 } else {
                     Arc::make_mut(&mut cached.polygons).remove(&id);
@@ -2217,7 +2213,8 @@ pub(super) fn lower_frame_incremental(
                             && let Some((pos, nrm)) = dyn_pointiness_data.get(&entry.geom_id)
                         {
                             let mut cage = cached_dm.base_mesh.clone();
-                            cage.positions = pos.clone();
+                            cage.positions.clear();
+                            cage.positions.extend_from_slice(pos);
                             if let Some(raw) =
                                 surface::shader_attributes::compute_pointiness_bytes(&cage, nrm)
                             {

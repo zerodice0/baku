@@ -1274,7 +1274,7 @@ fn convert_objects(
             e.object_conversion_materials(o)?
         };
         let data = if kind == "MESH" {
-            e.mesh_from_polygon_result(&object_name, &mesh, &materials)?
+            e.mesh_from_polygon_result(&object_name, &mesh, mesh.old, &materials)?
         } else {
             e.curve_from_polygon_result(&object_name, &mesh, &materials)?
         };

@@ -340,10 +340,10 @@ mod cases {
             scene.meshes.insert(
                 [3; 16],
                 Mesh {
-                    positions: base.to_vec(),
-                    indices: vec![[0, 1, 2]],
-                    tri_flags: vec![0],
-                    tri_material: vec![0],
+                    positions: base.to_vec().into(),
+                    indices: vec![[0, 1, 2]].into(),
+                    tri_flags: vec![0].into(),
+                    tri_material: vec![0].into(),
                     slots: vec![[4; 16]],
                     deform,
                     ..Mesh::default()

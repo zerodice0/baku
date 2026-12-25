@@ -19,35 +19,54 @@ pub struct Slab {
 #[derive(Debug)]
 enum Payload {
     Bytes(Vec<u8>),
-    Words(Vec<u32>),
     Floats(Vec<f32>),
+    MeshBytes(MeshArray<u8>),
+    MeshWords(MeshArray<u32>),
+    Indices(MeshArray<[u32; 3]>),
+    Float2(MeshArray<[f32; 2]>),
+    Float3(MeshArray<[f32; 3]>),
 }
 impl Payload {
     fn bytes(&self) -> &[u8] {
         let (ptr, len) = match self {
             Self::Bytes(b) => return b,
-            Self::Words(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
             Self::Floats(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::MeshBytes(v) => return v,
+            Self::MeshWords(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::Indices(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::Float2(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::Float3(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
         };
-        // SAFETY: u32 and f32 contain no padding. The initialized range above
-        // is borrowed immutably for at most the lifetime of the owning Vec.
+        // SAFETY: These numeric elements and arrays contain no padding. The
+        // initialized range is borrowed for the lifetime of its owner.
         unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 
     fn canonicalize(&mut self) {
-        match self {
-            Self::Floats(v) => {
-                for f in v {
-                    // BSG1 has a single encoding for zero. Nonfinite values
-                    // are rejected by the same graph walk as received data.
-                    let bits = if *f == 0. { 0 } else { f.to_bits() };
-                    *f = f32::from_bits(bits.to_le());
-                }
+        fn floats(values: &mut [f32]) {
+            for f in values {
+                // BSG1 has one encoding for zero. The graph walk validates finite values.
+                let bits = if *f == 0. { 0 } else { f.to_bits() };
+                *f = f32::from_bits(bits.to_le());
             }
-            Self::Words(v) if cfg!(target_endian = "big") => {
-                for n in v {
-                    *n = n.to_le();
-                }
+        }
+        fn mesh_floats<const N: usize>(values: &mut MeshArray<[f32; N]>) {
+            if cfg!(target_endian = "big")
+                || values.as_flattened().iter().any(|v| v.to_bits() == (-0.0f32).to_bits())
+            {
+                floats(values.as_flattened_mut());
+            }
+        }
+
+        match self {
+            Self::Floats(v) => floats(v),
+            Self::Float2(v) => mesh_floats(v),
+            Self::Float3(v) => mesh_floats(v),
+            Self::MeshWords(v) if cfg!(target_endian = "big") => {
+                for n in v { *n = n.to_le(); }
+            }
+            Self::Indices(v) if cfg!(target_endian = "big") => {
+                for n in v.as_flattened_mut() { *n = n.to_le(); }
             }
             _ => {}
         }
@@ -287,12 +306,12 @@ impl Resources {
         let vertices = mesh.positions.len().try_into().map_err(|_| Error::Size)?;
         let triangles = mesh.indices.len().try_into().map_err(|_| Error::Size)?;
         let mut streams = [
-            (7, Payload::Floats(mesh.positions.into_flattened())),
-            (9, Payload::Words(mesh.indices.into_flattened())),
-            (7, Payload::Floats(mesh.normals.into_flattened())),
-            (6, Payload::Floats(mesh.uv.into_flattened())),
-            (3, Payload::Words(mesh.tri_material)),
-            (1, Payload::Bytes(mesh.tri_flags)),
+            (7, Payload::Float3(mesh.positions)),
+            (9, Payload::Indices(mesh.indices)),
+            (7, Payload::Float3(mesh.normals)),
+            (6, Payload::Float2(mesh.uv)),
+            (3, Payload::MeshWords(mesh.tri_material)),
+            (1, Payload::MeshBytes(mesh.tri_flags)),
         ]
         .map(|(format, bytes)| {
             let stride = wire::RAW_STRIDES[usize::from(format) - 1];
@@ -1243,18 +1262,35 @@ mod incremental_tests {
                 [offset, 0.0, 0.0],
                 [offset + 1.0, 0.0, 0.0],
                 [offset, 1.0, 0.0],
-            ],
-            indices: vec![[0, 1, 2]],
-            normals: vec![[0.0, 0.0, 1.0]; 3],
+            ].into(),
+            indices: vec![[0, 1, 2]].into(),
+            normals: vec![[0.0, 0.0, 1.0]; 3].into(),
             corner_normals: false,
-            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-            tri_material: vec![0],
-            tri_flags: vec![1],
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].into(),
+            tri_material: vec![0].into(),
+            tri_flags: vec![1].into(),
             attrs: vec![],
             slots: vec![mat],
             author_topology: NULL,
             deform: NULL,
         }
+    }
+
+    #[test]
+    fn shared_streams_keep_canonical_wire_values_after_a_mesh_edit() {
+        let mut source = sample_mesh(0.0, [1; 16]);
+        source.positions[0][2] = -0.0;
+        let mut changed = source.clone();
+        changed.positions[0][0] = 0.5;
+        assert_eq!(source.positions[0][0], 0.0);
+        assert!(source.indices.is_shared_with(&changed.indices));
+        let mut resources = Resources::default();
+        let a = resources.mesh_streams(source.clone(), usize::MAX, None).unwrap();
+        let b = resources.mesh_streams(changed, usize::MAX, None).unwrap();
+        assert_ne!(a.positions, b.positions);
+        assert_eq!(a.indices, b.indices);
+        assert_eq!(source.positions[0][2].to_bits(), 0x8000_0000);
+        assert_eq!(&resources.get(a.positions)[8..12], &[0; 4]);
     }
 
     #[test]
@@ -1308,8 +1344,8 @@ mod incremental_tests {
         let base = scene.build().expect("base build");
 
         let mut smaller = sample_mesh(0.0, mat);
-        smaller.positions.pop();
-        smaller.normals.pop();
+        smaller.positions.make_mut().pop();
+        smaller.normals.make_mut().pop();
         let patch = SnapshotPatch {
             meshes_put: vec![(mesh, smaller)],
             ..SnapshotPatch::default()
@@ -1424,7 +1460,7 @@ mod incremental_tests {
         // Verify MeshDeformPatch + assets_put_prehashed produces bit-exact root hash
         // and shares topology/UV/material/flag slab pointers with the base snapshot.
         let mut deform_mesh = sample_mesh(11.0, mat_dyn);
-        deform_mesh.normals = vec![[0.0, 1.0, 0.0]; 3];
+        deform_mesh.normals = vec![[0.0, 1.0, 0.0]; 3].into();
         let prehashed_bytes = b"PREHASHED_ATTR".to_vec();
         let prehashed_h =
             wire::slab_hash(13, 1, 1, prehashed_bytes.len() as u64, &prehashed_bytes);
@@ -1443,9 +1479,9 @@ mod incremental_tests {
             frame: Some(3),
             meshes_deform_put: vec![MeshDeformPatch {
                 id: mesh_dyn,
-                positions: deform_mesh.positions,
+                positions: deform_mesh.positions.into_vec(),
                 positions_hash: Some(pos_h),
-                normals: deform_mesh.normals,
+                normals: deform_mesh.normals.into_vec(),
                 corner_normals: false,
                 attrs: None,
             }],

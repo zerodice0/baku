@@ -402,7 +402,7 @@ fn prototype(
                     || material.links.iter().any(|link| link.out == "UV")
             })
         {
-            lowered.uv.resize(lowered.indices.len() * 3, [0.; 2]);
+            lowered.uv = vec![[0.; 2]; lowered.indices.len() * 3].into();
         }
         let color_src = eval_cage.as_ref().unwrap_or(&mesh);
         if !color_src.colors.is_empty() {
