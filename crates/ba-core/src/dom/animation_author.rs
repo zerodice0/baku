@@ -2296,7 +2296,7 @@ fn replace_keys(e: &mut Edit<'_>, curve: Key, keys: &[KeyData]) -> Result<()> {
     let data = if keys.is_empty() {
         0
     } else {
-        create_bezts(e, curve.owner, keys)?.old
+        create_bezts(e, curve.owner, keys, None)?.old
     };
     e.ptr(curve, "bezt", data)?;
     e.ptr(curve, "fpt", 0)?;
@@ -2841,8 +2841,9 @@ impl NativeEngine {
             let l = bez_layout(e.file)?;
             let endian = e.file.header().endian;
             let buffer = e.bytes_mut(storage)?;
+            let slopes = super::cont_accel_slopes(&keys);
             for (i, key) in keys.iter().enumerate() {
-                let (mut left, mut right) = super::compute_key_handles(&keys, i)?;
+                let (mut left, mut right) = super::compute_key_handles(&keys, i, slopes[i]);
                 if smoothing {
                     if key.handle_left_type == 2 && let Some(prev) = i.checked_sub(1).and_then(|i| keys.get(i))
                         && let Some(value) = smooth_vector_boundary(key, prev, false)

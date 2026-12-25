@@ -1766,6 +1766,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
         if run.cancelled() {
             return Err(HostValue::Interrupt);
         }
+        run.flush_keyframes().map_err(|error| thrown(&error))?;
         let refusal = run.policy.operator_arguments_refusal(&op, &kwargs);
         let registered = spec(&op);
         let host_io = super::host_io::binding(&op);

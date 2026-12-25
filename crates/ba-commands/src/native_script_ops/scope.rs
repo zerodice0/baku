@@ -158,6 +158,16 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
+    pub(super) fn flush_keyframes(&mut self) -> ba_core::dom::Result<()> {
+        self.engine.flush_pending_keyframes()
+    }
+
+    pub(super) fn keyframe_value_is_held(&self, handle: Handle, path: &str, index: i32) -> bool {
+        let key = path.to_owned();
+        self.held.contains(&(handle, key.clone(), -1))
+            || (index >= 0 && self.held.contains(&(handle, key, index)))
+    }
+
     /// Whether the run was cancelled or used its budget: every host call ends it then.
     pub(super) fn cancelled(&self) -> bool {
         self.budget.spent() || self.cancel.as_ref().is_some_and(|check| check())

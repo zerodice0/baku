@@ -1285,6 +1285,7 @@ pub struct NativeEngine {
     freestyle_view_map: render::freestyle::ViewMapCache,
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
+    pending_keyframes: Option<Box<animation::PendingKeyframes>>,
 }
 
 struct CacheGuard {
@@ -1458,6 +1459,7 @@ impl NativeEngine {
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
+            pending_keyframes: None,
         }
     }
 
@@ -1874,6 +1876,7 @@ impl NativeEngine {
             freestyle_view_map: Default::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
+            pending_keyframes: None,
         };
         let result = run(&mut staged)?;
         staged.materialize_pending_link().map_err(&map_error)?;
