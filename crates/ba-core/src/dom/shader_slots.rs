@@ -883,31 +883,31 @@ pub(super) fn write_default_shader_tree(edit: &mut Edit<'_>, material: u64) -> R
             template
         }
     };
-    let mut keys = Vec::with_capacity(1 + template.blocks.len());
-    keys.push(Key::id(material));
-    for block in &template.blocks {
-        keys.push(edit.add_shared_data(material, block.sdna, block.count, block.payload.clone())?);
-    }
-    // Only blocks with pointers need private bytes. Pack those into one
-    // allocation while continuing to share the pointer-free template blocks.
-    let relocations = template.blocks.iter().zip(&keys[1..])
-        .filter(|(block, _)| !block.pointers.is_empty());
+    let first = edit.prepare_shared_data(template.blocks.len())?;
+    let address = |target| if target == 0 { material } else { first + (target as u64 - 1) * 8 };
+    // Relocate before inserting, so each DATA block is staged only once.
     let mut bytes = Vec::with_capacity(template.relocated_size);
-    for (block, _) in relocations.clone() {
+    for block in template.blocks.iter().filter(|block| !block.pointers.is_empty()) {
         let start = bytes.len();
         bytes.extend_from_slice(&block.payload);
         for &(off, target) in &block.pointers {
-            write_uint(endian, &mut bytes[start + off..start + off + width], keys[target].old)?;
+            write_uint(endian, &mut bytes[start + off..start + off + width], address(target))?;
         }
     }
     let shared = ba_blend::codec::BlockPayload::from(bytes);
     let mut start = 0;
-    for (block, &key) in relocations {
-        let end = start + block.payload.len();
-        edit.replace_shared_data(key, shared.slice(start..end).expect("packed shader block"));
-        start = end;
+    for block in &template.blocks {
+        let payload = if block.pointers.is_empty() {
+            block.payload.clone()
+        } else {
+            let end = start + block.payload.len();
+            let payload = shared.slice(start..end).expect("packed shader block");
+            start = end;
+            payload
+        };
+        edit.add_shared_data(material, block.sdna, block.count, payload)?;
     }
-    Ok(keys[1])
+    Ok(Key::data(material, first))
 }
 
 pub(super) fn write_shader_tree(
