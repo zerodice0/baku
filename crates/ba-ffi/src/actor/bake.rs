@@ -881,8 +881,7 @@ pub unsafe extern "C" fn ba_actor_bake(
                 current.bake = outcome.ok().or(previous);
                 current.applied = 0;
                 write_binding(ctx.engine, object, &current)?;
-                ctx.engine.frame_set_subframe(frame, subframe)?;
-                ctx.engine.refresh_frame_data()
+                ctx.engine.frame_set_subframe(frame, subframe)
             });
             ctx.mark_edited();
             match (failed, restored) {

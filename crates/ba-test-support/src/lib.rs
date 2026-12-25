@@ -3,10 +3,10 @@
 
 use std::io;
 
-/// A short folder for a test's sockets: AF_UNIX paths are limited to about 104 bytes, and
-/// macOS's $TMPDIR alone can use half of that, so Unix tests use /tmp.
+/// A temporary folder for test sockets. On macOS, $TMPDIR alone can use
+/// half the AF_UNIX path limit, so keep the short system path there.
 pub fn test_root() -> std::path::PathBuf {
-    if cfg!(unix) {
+    if cfg!(target_os = "macos") {
         "/tmp".into()
     } else {
         std::env::temp_dir()

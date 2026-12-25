@@ -423,14 +423,14 @@ pub(super) fn prepare(
     let single = mesh.tri_material.is_empty() || mesh.tri_material.iter().all(|&s| s == mesh.tri_material[0]);
     let mut groups = BTreeMap::<u32, Vec<usize>>::new();
     let single_slot = mesh.tri_material.first().copied().unwrap_or_default();
-    if single {
-        ensure!((single_slot as usize) < slots.len().max(1), "invalid material slot");
-    } else {
+    if !single {
         for (face, &slot) in mesh.tri_material.iter().enumerate() {
-            ensure!((slot as usize) < slots.len().max(1), "invalid material slot");
             groups.entry(slot).or_default().push(face);
         }
     }
+    // Blender buckets by the authored index, then resolves missing indices
+    // to the last slot without merging primitives. With no slots, omit material.
+    let resolve_slot = |slot: u32| (slot as usize).min(slots.len().saturating_sub(1));
     let t = entity.transform.map(f64::from);
     let col = |i: usize| DVec3::new(t[i], if options.y_up { t[i + 8] } else { t[i + 4] }, if options.y_up { -t[i + 4] } else { t[i + 8] });
     let linear = DMat3::from_cols(col(0), col(1), col(2));
@@ -451,7 +451,7 @@ pub(super) fn prepare(
     };
     let mut error = None;
     if triangles > 0 && single {
-        let s = single_slot as usize;
+        let s = resolve_slot(single_slot);
         let (has_normal_texture, uv) = tangent(s);
         match input.primitive(&mut out, weld.as_mut(), s, 0..triangles, has_normal_texture, uv) {
             Ok(prim) => out.primitives.push(prim),
@@ -459,7 +459,7 @@ pub(super) fn prepare(
         }
     } else {
         for (slot, faces) in groups {
-            let s = slot as usize;
+            let s = resolve_slot(slot);
             let (has_normal_texture, uv) = tangent(s);
             match input.primitive(&mut out, weld.as_mut(), s, faces.into_iter(), has_normal_texture, uv) {
                 Ok(prim) => out.primitives.push(prim),

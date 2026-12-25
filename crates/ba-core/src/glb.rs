@@ -949,6 +949,49 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_material_indices_keep_separate_primitives() -> Result<()> {
+        let mut scene = Scene::default();
+        let mesh_id = [1; 16];
+        let mut entity = Entity::new([2; 16]);
+        entity.geometry = mesh_id;
+        scene.entities.insert(entity.id, entity);
+        let slots = [[11; 16], [12; 16]];
+        for (id, color) in slots.into_iter().zip([0.25, 0.75]) {
+            scene.materials.insert(id, MaterialGraph::principled([color; 3]));
+        }
+        scene.meshes.insert(mesh_id, Mesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into(),
+            indices: vec![[0, 1, 2]; 4].into(),
+            tri_material: vec![0, 1, 5, 7].into(),
+            slots: slots.to_vec(),
+            ..Default::default()
+        });
+        let path = Path::new("material-indices.glb");
+        let encode = |scene: &Scene| -> Result<Value> {
+            let (bytes, _) = export_shared(scene, &BTreeMap::new(), path)?;
+            let len = u32::from_le_bytes(bytes[12..16].try_into()?) as usize;
+            Ok(serde_json::from_slice(&bytes[20..20 + len])?)
+        };
+
+        let root = encode(&scene)?;
+        let primitives = root["meshes"][0]["primitives"].as_array().unwrap();
+        assert_eq!(
+            primitives.iter().map(|p| p["material"].as_u64()).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(1), Some(1)]
+        );
+        assert!(primitives.iter().all(|p| {
+            root["accessors"][p["indices"].as_u64().unwrap() as usize]["count"] == 3
+        }));
+
+        scene.meshes.get_mut(&mesh_id).unwrap().slots.clear();
+        let root = encode(&scene)?;
+        let primitives = root["meshes"][0]["primitives"].as_array().unwrap();
+        assert_eq!(primitives.len(), 4);
+        assert!(primitives.iter().all(|p| p.get("material").is_none()));
+        Ok(())
+    }
+
+    #[test]
     fn snapshot_overrides_and_uv_seams_survive_export() -> Result<()> {
         let mut scene = Scene::default();
         let mut entity = Entity::new([7; 16]);
