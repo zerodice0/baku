@@ -2236,6 +2236,48 @@ mod tests {
     }
 
     #[test]
+    fn a_prepared_modifier_cage_matches_render_with_and_without_shared_modes() -> Result<()> {
+        use crate::dom::Kind;
+        use serde_json::json;
+        let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+        for (kind, property, value) in [
+            ("DISPLACE", "strength", json!(0.25)),
+            ("ARRAY", "count", json!(3)),
+            ("MIRROR", "merge_threshold", json!(0.01)),
+            ("SOLIDIFY", "thickness", json!(0.25)),
+            ("WELD", "merge_threshold", json!(0.25)),
+            ("SUBSURF", "levels", json!(1)),
+        ] {
+            let mut engine = NativeEngine::from_bytes(&bytes)?;
+            let cube = engine.find(Kind::Object, "Cube")?;
+            let modifier = engine.defer_edit_no_flush(|engine| {
+                let modifier = engine.create_modifier(cube, kind, "Test")?;
+                engine.set_json(modifier, property, value)?;
+                if kind == "SUBSURF" {
+                    engine.set_json(modifier, "render_levels", json!(1))?;
+                }
+                Ok(modifier)
+            })?;
+            for visible in [true, false] {
+                engine.defer_edit_no_flush(|engine| engine.set_json(modifier, "show_render", json!(visible)))?;
+                let mut warnings = Vec::new();
+                let viewport = engine.evaluated_polygon_mesh(cube, &mut warnings)?.unwrap();
+                assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+                let actual = engine.evaluated_mesh_named("Cube")?;
+                let expected = NativeEngine::from_bytes(engine.exact_save())?.evaluated_mesh_named("Cube")?;
+                assert_eq!(actual.positions, expected.positions, "{kind}, {visible}");
+                assert_eq!(actual.normals, expected.normals, "{kind}, {visible}");
+                assert_eq!(actual.triangles, expected.triangles, "{kind}, {visible}");
+                assert_eq!(actual.uvs, expected.uvs, "{kind}, {visible}");
+                if visible {
+                    assert_eq!(viewport.positions, actual.positions, "{kind}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn geometry_cache_tracks_mesh_settings_shape_driver_and_target() -> Result<()> {
         use crate::dom::{Kind, mesh::MeshGeometry};
         use serde_json::json;

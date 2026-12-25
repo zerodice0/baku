@@ -5075,11 +5075,13 @@ impl PolygonInputs {
         }) {
             let initial = remaining;
             let warnings_before = warnings.len();
-            let cage = eval::polygon_cage(
+            let (cage, conversion) = eval::polygon_cage(
                 blend, mesh, owner, &slots, skin, &mut remaining, &nodes, warnings,
             ).with_context(modifier_error)?;
             if let Some((cache, revision)) = cache_key && warnings.len() == warnings_before {
-                cache.insert_polygon(revision, &cage, initial - remaining);
+                let prepared = conversion.filter(|_| eval::evaluated_geometry_cache::mode_independent(blend, owner));
+                cache.insert_polygon(revision, &cage, initial - remaining, prepared);
+                cache.alias(revision, revision, owner.old);
             }
             return Ok(cage);
         }

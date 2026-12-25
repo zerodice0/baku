@@ -1198,12 +1198,25 @@ pub(super) fn lower_in_with_cage_warnings(
             }
             render
         };
+        let reuse = |cache: &evaluated_geometry_cache::GeometryCache, key,
+                     remaining: &mut usize| -> Result<Option<(Arc<RenderMesh>, Arc<Mesh>)>> {
+            if let Some(hit) = cache.get(key, remaining) {
+                return Ok(Some(hit));
+            }
+            let Some((cage, conversion, cost)) = cache.prepared_polygon(key) else { return Ok(None) };
+            let Some(budget) = remaining.checked_sub(cost) else { return Ok(None) };
+            let mut render = Arc::new(match conversion {
+                CageRender::Plain => geometry::lower(&cage, slots.to_vec())?,
+                CageRender::FlatCaps => lower_cage(&cage, slots)?,
+            });
+            *remaining = budget;
+            cache.insert(key, &mut render, &cage, cost);
+            Ok(Some((render, cage)))
+        };
         let cache_key = nodes.geometry_cache.filter(|_| skin.is_none()).and_then(|cache| {
             evaluated_geometry_cache::key(file, Some(mesh), object, slots).map(|key| (cache, key))
         });
-        if let Some((cache, revision)) = cache_key
-            && let Some(hit) = cache.get(revision, remaining)
-        {
+        if let Some((cache, revision)) = cache_key && let Some(hit) = reuse(cache, revision, remaining)? {
             return Ok(return_hit(hit, cage_out));
         }
         let content = cache_key.and_then(|(cache, _)| {
@@ -1212,7 +1225,7 @@ pub(super) fn lower_in_with_cage_warnings(
         });
         let _flight = content.map(|(cache, key)| cache.reserve(key));
         if let (Some((cache, revision)), Some((_, key))) = (cache_key, content)
-            && let Some(hit) = cache.get(key, remaining)
+            && let Some(hit) = reuse(cache, key, remaining)?
         {
             cache.alias(revision, key, object.old);
             return Ok(return_hit(hit, cage_out));
@@ -1245,17 +1258,18 @@ pub(super) fn polygon_cage(
     file: &Blend<'_>, mesh: Arc<Mesh>, object: &Object, slots: &[Id],
     skin: Option<Vec<[f32; 3]>>, remaining: &mut usize, nodes: &NodesContext<'_>,
     warnings: &mut Vec<String>,
-) -> Result<Arc<Mesh>> {
-    let StackResult::Mesh(mut mesh) = lower_stack(
+) -> Result<(Arc<Mesh>, Option<CageRender>)> {
+    let StackResult::Mesh(mut mesh, conversion) = lower_stack(
         file, CageInput::Shared(mesh), object, slots, skin, remaining, nodes,
         StackEnd::Cage { charge_base: true }, None, warnings, true,
     )? else {
         anyhow::bail!("the modifiers leave no polygon mesh");
     };
+    let conversion = reusable_polygon_conversion(&mesh, conversion);
     mesh.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
     let mut cage = Arc::new(mesh);
     complete_cage(&mut cage);
-    Ok(cage)
+    Ok((cage, conversion))
 }
 
 pub(super) fn subdivision_polygon(
@@ -1279,12 +1293,14 @@ pub(super) fn subdivision_polygon(
     let warnings_before = warnings.len();
     let active = owner.modifiers.iter()
         .filter(|m| modifier_visible(file, m) && !skip_in_stack(&m.kind));
-    let StackResult::Mesh(mut cage) = run_stack(
+    let StackResult::Mesh(mut cage, conversion) = run_stack(
         file, owner, mesh, active, slots, remaining, nodes, StackEnd::Cage { charge_base: true },
         None, warnings, true,
     )? else {
         unreachable!("local subdivision produces a polygon cage");
     };
+    let conversion = reusable_polygon_conversion(&cage, conversion)
+        .filter(|_| evaluated_geometry_cache::mode_independent(file, owner));
     cage.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
     let mut cage = Arc::new(cage);
     complete_cage(&mut cage);
@@ -1293,7 +1309,7 @@ pub(super) fn subdivision_polygon(
         && warnings.len() == warnings_before
     {
         let key = content.map_or(revision, |(_, key)| key);
-        cache.insert_polygon(key, &cage, initial - *remaining);
+        cache.insert_polygon(key, &cage, initial - *remaining, conversion);
         cache.alias(revision, key, owner.old);
     }
     Ok(cage)
@@ -1508,7 +1524,7 @@ fn lower_stack(
                 let mesh = mesh.with_deformed_positions(positions);
                 if matches!(end, StackEnd::Cage { .. }) && active.peek().is_none() {
                     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
-                    return Ok(StackResult::Mesh(mesh));
+                    return Ok(StackResult::Mesh(mesh, None));
                 }
                 run_stack(
                     file, object, &mesh, active, slots, remaining, nodes, end,
@@ -1533,16 +1549,29 @@ fn lower_stack(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CageRender {
+    Plain,
+    FlatCaps,
+}
+
+fn reusable_polygon_conversion(mesh: &Mesh, conversion: Option<CageRender>) -> Option<CageRender> {
+    // The polygon reader completes missing edges and removes its internal
+    // point map. Do not use that changed cage as a render input.
+    conversion.filter(|_| mesh.corner_edges.len() == mesh.corner_verts.len()
+        && mesh.colors.iter().all(|c| c.name != stack_ops::ORIGINAL_POINT))
+}
+
 enum StackResult {
     Render(RenderMesh),
-    Mesh(Mesh),
+    Mesh(Mesh, Option<CageRender>),
 }
 
 impl StackResult {
     fn render(self) -> RenderMesh {
         match self {
             Self::Render(mesh) => mesh,
-            Self::Mesh(_) => unreachable!("render stack has a render mesh"),
+            Self::Mesh(..) => unreachable!("render stack has a render mesh"),
         }
     }
 }
@@ -1615,7 +1644,7 @@ fn modifier_cage(
         &file, object, &source, active, &slots, &mut 64_000_000,
         &nodes, StackEnd::Cage { charge_base: false }, None, &mut warnings, false,
     )? {
-        StackResult::Mesh(mut mesh) => {
+        StackResult::Mesh(mut mesh, _) => {
             ensure!(warnings.is_empty(), "modifier application warning: {}", warnings.join("; "));
             stack_geometry::edges(&mut mesh)?;
             mesh.colors.retain(|c| c.name != stack_ops::ORIGINAL_POINT);
@@ -1686,7 +1715,7 @@ pub(super) fn emitter_mesh(
         &mut warnings,
         false,
     )? {
-        StackResult::Mesh(mesh) => Ok(mesh),
+        StackResult::Mesh(mesh, _) => Ok(mesh),
         StackResult::Render(_) => anyhow::bail!("particle modifier not in stack"),
     }
 }
@@ -1782,7 +1811,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
         &mut warnings,
         false,
     )? {
-        StackResult::Mesh(mesh) => {
+        StackResult::Mesh(mesh, _) => {
             let deformed_only = !use_modifier_stack
                 && mesh.positions.len() == source.positions.len()
                 && mesh.face_offsets == source.face_offsets;
@@ -2040,7 +2069,7 @@ fn run_stack<'a>(
             } else {
                 evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
             };
-            return Ok(StackResult::Mesh(mesh));
+            return Ok(StackResult::Mesh(mesh, None));
         }
         let saved_carry = if partial_on_unsupported { carry.clone() } else { None };
         let saved_beveled = beveled;
@@ -3079,6 +3108,11 @@ fn run_stack<'a>(
         }
     }
     if let StackEnd::Cage { charge_base } = end {
+        let conversion = match stack.last() {
+            Some(Step::Geometry(Modifier::Bevel(_), _)) => None,
+            Some(_) => Some(CageRender::Plain),
+            None => Some(CageRender::FlatCaps),
+        };
         let mesh = if stack.is_empty() {
             if charge_base && current.is_none() {
                 charge(remaining, source.positions.len().max(source.corner_verts.len()))?;
@@ -3087,7 +3121,7 @@ fn run_stack<'a>(
         } else {
             evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
         };
-        return Ok(StackResult::Mesh(mesh));
+        return Ok(StackResult::Mesh(mesh, conversion));
     }
     if let Some(geo) = carry.as_ref()
         && nodes.active.borrow().is_empty()

@@ -1,6 +1,6 @@
 //! Geometry shared by scene lowering, polygon access, and export. A stack
 //! can use this cache only when all of its inputs are represented in the key.
-use super::{RenderMesh, modifier_visible};
+use super::{CageRender, RenderMesh, modifier_visible};
 use ba_blend::{Blend, mesh::{CustomNormals, Mesh}, scene::Object};
 use ba_scene_graph::{Id, MeshArray};
 use std::{
@@ -20,6 +20,8 @@ fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
             && (v.int("offset_type") & 4 == 0 || v.ptr("offset_ob") == 0)
             && matches!(v.int("fit_type"), 0 | 1),
         "BEVEL" => v.ptr("custom_profile") == 0,
+        "DISPLACE" => v.ptr("texture") == 0,
+        "WELD" => true,
         _ => false,
     })
 }
@@ -68,6 +70,19 @@ fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher,
     true
 }
 
+/// Only these stacks use the same inputs in both modes when enabled in both.
+pub(in crate::blend_bridge) fn mode_independent(file: &Blend<'_>, object: &Object) -> bool {
+    object.modifiers.iter().all(|m| {
+        let visible = modifier_visible(file, m);
+        m.show_viewport == m.show_render
+            && (!visible || (independent(file, m) && match m.kind.as_str() {
+                "ARRAY" | "MIRROR" | "SOLIDIFY" | "WELD" | "DISPLACE" => true,
+                "SUBSURF" => m.levels == m.render_levels,
+                _ => false,
+            }))
+    })
+}
+
 pub(super) type Key = [u8; 32];
 
 pub(in crate::blend_bridge) fn key(
@@ -87,7 +102,9 @@ pub(in crate::blend_bridge) fn key(
     hash.update(&object.old.to_le_bytes());
     hash.update(&mesh_old.to_le_bytes());
     hash.update(&file.id_revision(mesh_old)?.to_le_bytes());
-    hash.update(&[u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render)]);
+    let mode = if mode_independent(file, object) { 2 }
+        else { u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render) };
+    hash.update(&[mode]);
     hash.update(&super::super::simplify_subdiv_cap(file).unwrap_or(u32::MAX).to_le_bytes());
     hash.update(&(slots.len() as u64).to_le_bytes());
     for slot in slots {
@@ -117,7 +134,9 @@ pub(in crate::blend_bridge) fn key(
 pub(super) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) -> Option<Key> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"local mesh contents");
-    hash.update(&[u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render)]);
+    let mode = if mode_independent(file, object) { 2 }
+        else { u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render) };
+    hash.update(&[mode]);
     hash.update(&super::super::simplify_subdiv_cap(file).unwrap_or(u32::MAX).to_le_bytes());
     hash.update(&slots.len().to_le_bytes());
     for modifier in object.modifiers.iter().filter(|m| modifier_visible(file, m)) {
@@ -229,6 +248,7 @@ struct Entry {
     bytes: usize,
     used: u64,
     render: Option<Arc<RenderMesh>>,
+    prepared_conversion: Option<CageRender>,
     cage: Arc<Mesh>,
 }
 
@@ -308,6 +328,12 @@ impl GeometryCache {
         Some((Arc::clone(render), Arc::clone(&entry.cage)))
     }
 
+    pub(super) fn prepared_polygon(&self, key: Key) -> Option<(Arc<Mesh>, CageRender, usize)> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entries.get(cache.aliases.get(&key).map_or(&key, |alias| &alias.entry))?;
+        Some((Arc::clone(&entry.cage), entry.prepared_conversion?, entry.cost))
+    }
+
     /// Materialize the edge domain only when the polygon mesh is observed.
     pub(in crate::blend_bridge) fn polygon(&self, key: Key, remaining: Option<&mut usize>) -> Option<Arc<Mesh>> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,7 +366,7 @@ impl GeometryCache {
         self.flights[key[0] as usize % self.flights.len()].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn alias(&self, revision: Key, shared: Key, owner: u64) {
+    pub(in crate::blend_bridge) fn alias(&self, revision: Key, shared: Key, owner: u64) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.aliases.len() >= 8192 {
             let Cache { aliases, entries, .. } = &mut *cache;
@@ -413,12 +439,15 @@ impl GeometryCache {
             bytes,
             used,
             render: Some(Arc::clone(render)),
+            prepared_conversion: None,
             cage: Arc::clone(cage),
         });
         cache.make_room(bytes.min(MAX_BYTES));
     }
 
-    pub(in crate::blend_bridge) fn insert_polygon(&self, key: Key, cage: &Arc<Mesh>, cost: usize) {
+    pub(in crate::blend_bridge) fn insert_polygon(
+        &self, key: Key, cage: &Arc<Mesh>, cost: usize, prepared_conversion: Option<CageRender>,
+    ) {
         let bytes = size_of::<(Key, Entry)>() + size_of::<Mesh>() + cage_bytes(cage);
         if bytes > MAX_BYTES {
             return;
@@ -435,6 +464,7 @@ impl GeometryCache {
             bytes,
             used,
             render: None,
+            prepared_conversion,
             cage: Arc::clone(cage),
         });
         cache.make_room(bytes);
