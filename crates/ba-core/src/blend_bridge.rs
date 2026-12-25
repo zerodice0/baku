@@ -2828,8 +2828,11 @@ fn lower_impl(
     // NODES must use the serial context that stages volume and Curves outputs.
     // Prepare independent mesh bindings in a bounded window and commit in
     // authored order so warning order and the scene-wide budget are unchanged.
-    let parallel = evaluated.values().any(|owner| is_local_subdivision(owner))
-        && rayon::current_num_threads() > 1;
+    let workers = if evaluated.values().any(|owner| is_local_subdivision(owner)) {
+        subdivision_workers()
+    } else {
+        None
+    };
     let input = |mesh_old, binding_id, slots: &[Id], owner| {
         if collect_cache || reuse.is_some() {
             mesh_input_hash(
@@ -2858,14 +2861,14 @@ fn lower_impl(
             }))
         .then_some(mesh)
     };
-    let batch_size = if parallel { 2 * rayon::current_num_threads() } else { 1 };
+    let batch_size = workers.map_or(1, |pool| 2 * pool.current_num_threads());
     let mut batch = Vec::new().into_iter();
     let sources = std::iter::from_fn(|| {
         use rayon::prelude::*;
         let mut next = || mesh_sources.next().map(|(old, mesh)| (old, mesh, bindings.remove(&old), None));
-        if !parallel {
+        let Some(workers) = workers else {
             return next();
-        }
+        };
         if let Some(item) = batch.next() {
             return Some(item);
         }
@@ -2873,7 +2876,7 @@ fn lower_impl(
         // Most source records need only a few lookups. Split larger batches
         // rather than waking a worker for each candidate, especially when
         // equal cages converge on one evaluation flight.
-        window.par_iter_mut().with_min_len(4).for_each(|(old, linked, users, prepared)| {
+        workers.install(|| window.par_iter_mut().with_min_len(4).for_each(|(old, linked, users, prepared)| {
             let Some(users) = users.as_ref().filter(|users| users.len() == 1) else { return };
             let Some((id, slots)) = users.first_key_value() else { return };
             let Some(&owner) = evaluated.get(id) else { return };
@@ -2900,7 +2903,7 @@ fn lower_impl(
                 Ok::<_, anyhow::Error>((mesh, result, cage, warnings, usize::MAX - budget))
             });
             *prepared = Some((stamp, work));
-        });
+        }));
         batch = window.into_iter();
         batch.next()
     });
@@ -4341,6 +4344,25 @@ fn is_local_subdivision(owner: &Object) -> bool {
     !owner.modifiers.is_empty() && owner.modifiers.iter().all(|m| m.kind == "SUBSURF")
 }
 
+// Most subdivision batches have only a few expensive cages and may share a
+// single evaluation flight. Keep the full Rayon pool asleep for these jobs.
+fn subdivision_workers() -> Option<&'static rayon::ThreadPool> {
+    static WORKERS: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+        let threads = std::env::var("RAYON_NUM_THREADS").ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&threads| threads != 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from).min(4));
+        if threads <= 1 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("baku-subdivision-{i}"))
+            .build().ok()
+    });
+    WORKERS.as_ref()
+}
+
 pub(crate) struct PolygonFrame {
     file: Blend<'static>,
     directory: std::path::PathBuf,
@@ -4384,18 +4406,19 @@ impl PolygonFrame {
             // walks adjacent objects, prepare a worker-sized window of cacheable
             // cages. The bounded geometry cache owns the results; diagnostics
             // are still emitted only when a client requests that object.
-            if prefetch && is_local_subdivision(owner) {
-                let steps = rayon::current_num_threads().saturating_sub(1);
+            if prefetch && is_local_subdivision(owner)
+                && (previous.checked_add(1) == Some(index) || index + 1 == previous)
+                && let Some(workers) = subdivision_workers()
+            {
+                let steps = workers.current_num_threads() - 1;
                 let objects = &self.inputs.objects;
                 let window = if previous.checked_add(1) == Some(index) {
                     &objects[index + 1..(index + 1 + steps).min(objects.len())]
-                } else if index + 1 == previous {
-                    &objects[index.saturating_sub(steps)..index]
                 } else {
-                    return;
+                    &objects[index.saturating_sub(steps)..index]
                 };
                 use rayon::prelude::*;
-                window.par_iter().filter(|other| {
+                workers.install(|| window.par_iter().filter(|other| {
                     is_local_subdivision(other)
                         && !self.inputs.rigs.skins.contains_key(&other.old)
                         && self.file.get(other.data).is_some_and(|raw| {
@@ -4405,7 +4428,7 @@ impl PolygonFrame {
                     let _ = self.inputs.mesh(
                         &self.file, &self.directory, other, &mut Vec::new(), true, None, cache, || {},
                     );
-                });
+                }));
             }
         })
     }
