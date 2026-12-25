@@ -16,6 +16,22 @@ pub(super) const OPS: &[Op] = &[
     op!("active_frame_delete", gp_editable, delete_frame::<false>, "all"),
     op!("delete_frame", gp_editable, delete_frame::<true>, "type"),
     op!("frame_clean_duplicate", gp_editable, clean_duplicate_frames, "selected"),
+    op!("frame_duplicate", gp_editable, duplicate_frame, "all"),
+    op!("interpolate_sequence", gp_editable, interpolate, "step", "layers", "exclude_breakdowns", "use_selection", "flip", "smooth_steps", "smooth_factor", "type", "easing", "back", "amplitude", "period"),
+    op!("join_fills", gp_editable, join_fills),
+    op!("move_to_layer", gp_editable, move_to_layer, "target_layer_name", "target_group_name", "add_new_layer"),
+    op!("reorder", gp_editable, reorder, "direction"),
+    op!("select_by_stroke_type", gp_editable, type_selection, "type", "deselect"),
+    op!("select_fill", gp_editable, fill_selection),
+    op!("select_less", gp_point_editable, less_selection),
+    op!("select_linked", gp_point_editable, linked_selection, "deselect"),
+    op!("select_more", gp_point_editable, more_selection),
+    op!("select_similar", gp_editable, similar_selection, "mode", "threshold"),
+    op!("set_selection_mode", gp_editable, selection_mode, "mode"),
+    op!("set_uniform_opacity", gp_editable, opacity, "opacity_stroke", "opacity_fill"),
+    op!("snap_cursor_to_selected", gp_editable, snap_cursor),
+    op!("stroke_split", gp_editable, split_stroke),
+    op!("stroke_switch_direction", gp_editable, reverse_stroke),
     op!("delete", gp_editable, delete, "mode"),
     op!("dissolve", gp_editable, dissolve, "type"),
     op!("duplicate", gp_editable, duplicate::<false>),
@@ -86,6 +102,159 @@ fn drawings(e: &NativeEngine, t: &Targets) -> Rna<(Handle, Vec<(Handle, Handle)>
 fn apply(e: &mut NativeEngine, t: &Targets, operation: Edit) -> Rna<&'static str> {
     let (data, drawings) = drawings(e, t)?;
     for (_, drawing) in drawings { e.gp_selection_edit(data, drawing, operation)?; }
+    Ok(FINISHED)
+}
+
+fn interpolate(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let current=frame(e,t)?;
+    let step=operator_int(k,"step",1)?.clamp(1,100) as usize;
+    let all=choice(k,"layers","ACTIVE",&["ACTIVE","ALL"])?=="ALL";
+    let exclude=operator_bool(k,"exclude_breakdowns",false)?;
+    let flip=choice(k,"flip","AUTO",&["AUTO","NONE","FLIP"])?;
+    let method=choice(k,"type","LINEAR",&["LINEAR","CUSTOM","SINE","QUAD","CUBIC","QUART","QUINT","EXPO","CIRC","BACK","BOUNCE","ELASTIC"])?;
+    if method!="LINEAR"{return Err(ShimError::unsupported(format!("'type'={method:?} is not supported for Grease Pencil interpolation")));}
+    let smooth=number(k,"smooth_factor",0.,0.,1.)?;
+    if smooth!=0.{return Err(ShimError::unsupported(format!("'smooth_factor'={smooth} is not supported")));}
+    if operator_bool(k,"use_selection",false)?{return Err(ShimError::unsupported("'use_selection'=true is not supported"));}
+    let targets=if all{layers(e,t)?.1}else{active_layer(e,t).into_iter().collect()};
+    for layer in targets {
+        if !e.gp_layer_editable(layer)?{continue;}
+        let mut prior=None;let mut before=None;let mut after=None;
+        for key in e.gp_frames(layer)? {
+            if exclude && e.gp_frame_property(layer,key,"keyframe_type")?=="BREAKDOWN"{continue;}
+            if key<=current{prior=before;before=Some(key);}else{after=Some(key);break;}
+        }
+        if let Some((a,b))=before.zip(after).or_else(||prior.zip(before)){e.gp_interpolate_between(layer,a,b,step,flip)?;}
+    }
+    Ok(FINISHED)
+}
+
+fn join_fills(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let target=active_layer(e,t)?;
+    let (_,source)=drawings(e,t)?;
+    e.gp_move_selected_curves(&source,target,frame(e,t)?,true)?;
+    Ok(FINISHED)
+}
+
+fn move_to_layer(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let (data,source)=drawings(e,t)?;
+    let name=super::data_blocks::operator_string(k,"target_layer_name","")?;
+    let group=super::data_blocks::operator_string(k,"target_group_name","")?;
+    let find=|e: &NativeEngine,kind,needle: &str| -> Rna<Option<Handle>> {
+        Ok(e.gp_nodes(data,None,kind)?.into_iter().find(|&h|e.gp_get(h,"name").is_ok_and(|v|v==needle)))
+    };
+    let target=if operator_bool(k,"add_new_layer",false)? {
+        let parent=if group.is_empty(){None}else{Some(find(e,"GreasePencilLayerTreeGroup",group)?.ok_or_else(||ShimError::missing(format!("'target_group_name'={group:?}")))? )};
+        e.gp_add_node(data,if name.is_empty(){"Layer"}else{name},false,parent,false)?
+    } else {find(e,LAYER,name)?.ok_or_else(||ShimError::missing(format!("'target_layer_name'={name:?}")))?};
+    if !e.gp_layer_editable(target)? {return Err(ShimError::unsupported(format!("'target_layer_name'={name:?} is locked or hidden")));}
+    e.gp_move_selected_curves(&source,target,frame(e,t)?,false)?;
+    Ok(FINISHED)
+}
+
+fn duplicate_frame(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let current = frame(e,t)?;
+    let targets = if operator_bool(k,"all",false)? { layers(e,t)?.1 } else { active_layer(e,t).into_iter().collect() };
+    for layer in targets {
+        let Some(key)=e.gp_frame_at(layer,current)? else {continue;};
+        if key==current || !e.gp_layer_editable(layer)? {continue;}
+        e.gp_edit_frame(layer,"copy",key,current,false)?;
+        e.gp_set_frame(layer,current,"select",&json!(false))?;
+    }
+    Ok(FINISHED)
+}
+
+fn gp_point_editable(e: &NativeEngine,t: &Targets,mode: &str)->bool {
+    gp_editable(e,t,mode)&&t.scene(e).and_then(|s|e.ptr(s,"tool_settings")).ok().flatten()
+        .is_some_and(|tool|e.get_json(tool,"gpencil_selectmode_edit").is_ok_and(|v|v!="STROKE"))
+}
+
+fn batch_selection(e: &mut NativeEngine,t: &Targets, action: &str, option: &str, flag: bool, threshold: f32) -> Rna<&'static str> {
+    let (data,drawings)=drawings(e,t)?;
+    e.gp_batch_select(data,&drawings,action,option,flag,threshold)?;
+    Ok(FINISHED)
+}
+
+fn type_selection(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let mode=choice(k,"type","STROKE",&["STROKE","FILL"])?;
+    batch_selection(e,t,"type",mode,operator_bool(k,"deselect",false)?,0.)
+}
+
+fn linked_selection(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    batch_selection(e,t,"linked","",operator_bool(k,"deselect",false)?,0.)
+}
+
+fn fill_selection(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    batch_selection(e,t,"fill","",false,0.)
+}
+
+fn less_selection(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    batch_selection(e,t,"less","",false,0.)
+}
+
+fn more_selection(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    batch_selection(e,t,"more","",false,0.)
+}
+
+fn similar_selection(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let mode=choice(k,"mode","LAYER",&["LAYER","MATERIAL","VERTEX_COLOR","RADIUS","OPACITY"])?;
+    if mode=="VERTEX_COLOR" {return Err(ShimError::unsupported("'mode'=VERTEX_COLOR requires color similarity"));}
+    batch_selection(e,t,"similar",mode,false,number(k,"threshold",0.1,0.,1.)? as f32)
+}
+
+fn selection_mode(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let mode=choice(k,"mode","POINT",&["POINT","STROKE","SEGMENT"])?;
+    let scene=t.scene(e)?;
+    let tool=e.ptr(scene,"tool_settings")?.ok_or_else(||ShimError::missing("tool settings"))?;
+    let (_,data)=active(e,t)?;
+    let mut seen=std::collections::HashSet::new();
+    for layer in e.gp_nodes(data,None,LAYER)? {
+        for key in e.gp_frames(layer)? {
+            if let Some(d)=e.gp_frame_drawing(layer,key)? && seen.insert(d) {
+                e.gp_set_drawing_selection_domain(d,mode=="STROKE")?;
+            }
+        }
+    }
+    e.set_json(tool,"gpencil_selectmode_edit",json!(mode))?;
+    Ok(FINISHED)
+}
+
+fn curve_edit(e: &mut NativeEngine,t: &Targets,action: &str,direction: &str) -> Rna<&'static str> {
+    let (data,drawings)=drawings(e,t)?;
+    for (_,d) in drawings {e.gp_batch_curve_edit(data,d,action,direction)?;}
+    Ok(FINISHED)
+}
+
+fn reorder(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    curve_edit(e,t,"reorder",choice(k,"direction","TOP",&["TOP","UP","DOWN","BOTTOM"])?)
+}
+
+fn split_stroke(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    curve_edit(e,t,"split","")
+}
+
+fn reverse_stroke(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    curve_edit(e,t,"reverse","")
+}
+
+fn opacity(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let stroke=number(k,"opacity_stroke",1.,0.,1.)? as f32;
+    let fill=number(k,"opacity_fill",0.5,0.,1.)? as f32;
+    let (data,drawings)=drawings(e,t)?;
+    for (_,d) in drawings {e.gp_batch_opacity(data,d,stroke,fill)?;}
+    Ok(FINISHED)
+}
+
+fn snap_cursor(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
+    let (object,data)=active(e,t)?;
+    let world=super::mesh_edit::object_world_dmat4(e,object)?;
+    let mut sum=glam::DVec3::ZERO; let mut count=0;
+    for (layer,drawing) in drawings(e,t)?.1 {
+        let (s,n)=e.gp_selected_position_sum(data,layer,drawing)?;
+        sum+=world.transform_vector3(s)+world.w_axis.truncate()*n as f64;count+=n;
+    }
+    if count==0 {return Ok(CANCELLED);}
+    e.set_json(t.scene(e)?,"cursor.location",json!((sum/count as f64).to_array()))?;
     Ok(FINISHED)
 }
 
