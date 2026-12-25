@@ -186,7 +186,6 @@ struct Document {
     sampler_ids: BTreeMap<SamplerNote, usize>,
     assets: Option<BTreeMap<ba_scene_graph::H, Id>>,
     notes: MaterialNotes,
-    entities: EntityNotes,
     options: ExportOptions,
     extensions_used: BTreeSet<String>,
 }
@@ -340,7 +339,7 @@ impl Document {
     }
 
     fn mesh(
-        &mut self, scene: &Scene, entity: &Entity, slots: &[Id],
+        &mut self, scene: &Scene, note: Option<&MeshNote>, slots: &[Id],
         prepared: BuiltMesh,
     ) -> Result<Value> {
         let (geometry, error) = match prepared {
@@ -381,7 +380,7 @@ impl Document {
             primitives.push(value);
         }
         let mut value = json!({"primitives":primitives});
-        if let Some(note) = self.entities.get(&entity.id).and_then(|note| note.mesh.as_ref()) {
+        if let Some(note) = note {
             if let Some(name) = &note.name {
                 value["name"] = json!(name);
             }
@@ -528,21 +527,56 @@ fn cached_geometry(
 
 type Job<'a> = (&'a Entity, Option<&'a Mesh>, Option<&'a Arc<Mesh>>);
 
-fn local_mesh(doc: &Document, entity: &Entity) -> bool {
-    doc.options.local_meshes && doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref())
-        .is_none_or(|note| note.deformation.influences.is_empty() && note.deformation.morphs.is_empty())
+const IDENTITY: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+
+#[derive(Default)]
+struct ExportCache<'a> {
+    entries: VecDeque<(geometry::Reusable<'a>, Arc<geometry::Prepared>)>,
+    bytes: usize,
 }
 
-fn build_job<'a>(scene: &'a Scene, doc: &Document, &(entity, record, raw): &Job<'a>) -> Result<(&'a [Id], BuiltMesh)> {
+impl<'a> ExportCache<'a> {
+    fn find(&mut self, key: geometry::Reusable<'_>) -> Option<Arc<geometry::Prepared>> {
+        let index = self.entries.iter().position(|(known, _)| known.matches(key))?;
+        let entry = self.entries.remove(index).unwrap();
+        let output = Arc::clone(&entry.1);
+        self.entries.push_front(entry);
+        Some(output)
+    }
+
+    fn insert(&mut self, key: geometry::Reusable<'a>, geometry: &Arc<geometry::Prepared>) {
+        const MAX_BYTES: usize = 16 << 20;
+        const MAX_ENTRIES: usize = 16;
+        let size = geometry.retained_bytes();
+        if size > MAX_BYTES {
+            return;
+        }
+        while self.bytes > MAX_BYTES - size || self.entries.len() == MAX_ENTRIES {
+            self.bytes -= self.entries.pop_back().unwrap().1.retained_bytes();
+        }
+        self.entries.push_front((key, Arc::clone(geometry)));
+        self.bytes += size;
+    }
+}
+
+fn local_mesh(doc: &Document, note: Option<&MeshNote>) -> bool {
+    doc.options.local_meshes && note.is_none_or(|note| {
+        note.deformation.influences.is_empty() && note.deformation.morphs.is_empty()
+    })
+}
+
+fn build_job<'a>(
+    scene: &'a Scene, doc: &Document, entities: &EntityNotes, &(entity, record, raw): &Job<'a>,
+) -> Result<(&'a [Id], BuiltMesh)> {
     let record = record.context("missing entity mesh")?;
     let slots = mesh_slots(scene, entity, record)?;
     let built = if let Some(raw) = raw {
         cached_geometry(entity, raw, slots, doc)?
     } else {
-        let note = doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref());
+        let note = entities.get(&entity.id).and_then(|note| note.mesh.as_ref());
         let local;
-        let entity = if local_mesh(doc, entity) {
-            local = Entity { transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.], ..entity.clone() };
+        let entity = if local_mesh(doc, note) {
+            local = Entity { transform: IDENTITY, ..entity.clone() };
             &local
         } else {
             entity
@@ -688,7 +722,6 @@ fn assemble(
         sampler_ids: BTreeMap::new(),
         assets: None,
         notes,
-        entities,
         options,
         extensions_used: BTreeSet::new(),
     };
@@ -713,28 +746,34 @@ fn assemble(
             let raw = shared.and_then(|map| map.get(&entity.geometry));
             let record = scene.meshes.get(&entity.geometry);
             if raw.map(Arc::as_ref).or(record).is_some_and(|mesh| mesh.indices.is_empty())
-                && !doc.entities.get(&entity.id).and_then(|note| note.mesh.as_ref()).is_some_and(|m| m.lines.is_some())
+                && !entities.get(&entity.id).and_then(|note| note.mesh.as_ref()).is_some_and(|m| m.lines.is_some())
             {
                 None
             } else {
                 Some((entity, record, raw))
             }
         }).collect();
+    let mesh_note = |id: &Id| entities.get(id).and_then(|note| note.mesh.as_ref());
     let mut shared_nodes = BTreeMap::<Id, Vec<(usize, &[Id], Id)>>::new();
+    let mut reuse = ExportCache::default();
     // Assign mesh indices first so parallel preparation skips repeated instances.
     const BATCH_SIZE: usize = 8;
     for batch in jobs.chunks(BATCH_SIZE) {
         let mut plan = [(0, false, false); BATCH_SIZE];
+        let mut keys = [None; BATCH_SIZE];
+        let mut from_batch = [None; BATCH_SIZE];
+        let mut ready: [Option<Arc<geometry::Prepared>>; BATCH_SIZE] = std::array::from_fn(|_| None);
         let mut next_mesh = meshes.len();
         let mut large = false;
-        for (p, &(entity, record, raw)) in plan.iter_mut().zip(batch) {
-            let local = local_mesh(&doc, entity);
+        let mut work_count = 0;
+        for (i, (p, &(entity, record, raw))) in plan.iter_mut().zip(batch).enumerate() {
+            let note = mesh_note(&entity.id);
+            let local = local_mesh(&doc, note);
             if local {
                 let slots = mesh_slots(scene, entity, record.context("missing entity mesh")?)?;
-                let note_for = |id: &Id| doc.entities.get(id).and_then(|note| note.mesh.as_ref());
                 let known = shared_nodes.entry(entity.geometry).or_default();
                 if let Some(&(index, _, _)) = known.iter().find(|&&(_, former_slots, former)| {
-                    former_slots == slots && note_for(&former) == note_for(&entity.id)
+                    former_slots == slots && mesh_note(&former) == note
                 }) {
                     *p = (index, true, false);
                     continue;
@@ -743,14 +782,31 @@ fn assemble(
             }
             *p = (next_mesh, local, true);
             next_mesh += 1;
+            if raw.is_none() && let Some(record) = record {
+                let slots = mesh_slots(scene, entity, record)?;
+                keys[i] = geometry::Reusable::new(record, note, slots, &doc.notes,
+                    if local { IDENTITY } else { entity.transform });
+                if let Some(key) = keys[i] {
+                    if let Some(geometry) = reuse.find(key) {
+                        ready[i] = Some(geometry);
+                        continue;
+                    }
+                    if let Some(prior) = keys[..i].iter().position(|prior| prior.is_some_and(|prior| prior.matches(key))) {
+                        from_batch[i] = Some(prior);
+                        continue;
+                    }
+                }
+            }
+            work_count += 1;
             large |= raw.map(Arc::as_ref).or(record).is_some_and(|m| m.indices.len() >= 1024);
         }
-        let mut prepared = (parallel && large && next_mesh - meshes.len() > 1).then(|| {
-            batch.par_iter().zip(&plan[..batch.len()])
-                .map(|(job, &(_, _, build))| build.then(|| build_job(scene, &doc, job)))
+        let mut prepared = (parallel && large && work_count > 1).then(|| {
+            batch.par_iter().enumerate()
+                .map(|(i, job)| (plan[i].2 && from_batch[i].is_none() && ready[i].is_none())
+                    .then(|| build_job(scene, &doc, &entities, job)))
                 .collect::<Vec<_>>().into_iter().flatten()
         });
-        for (job @ (entity, _, _), &(mesh, local, build)) in batch.iter().zip(&plan) {
+        for (i, (job @ (entity, record, _), &(mesh, local, build))) in batch.iter().zip(&plan).enumerate() {
             let mut node = json!({"mesh":mesh});
             if local {
                 let [a,b,c,x,d,e,f,y,g,h,i,z] = entity.transform;
@@ -764,15 +820,30 @@ fn assemble(
             if let Some(name) = name(scene, entity)? {
                 node["name"] = json!(name);
             }
-            if let Some(note) = doc.entities.get(&entity.id) && let Some(extras) = &note.node_extras {
+            if let Some(note) = entities.get(&entity.id) && let Some(extras) = &note.node_extras {
                 node["extras"] = extras.clone();
             }
             if build {
-                let (slots, built) = match &mut prepared {
-                    Some(results) => results.next().unwrap()?,
-                    None => build_job(scene, &doc, job)?,
+                let cached = ready[i].clone().or_else(|| from_batch[i].and_then(|prior| ready[prior].clone()));
+                let (slots, built) = if let Some(geometry) = cached {
+                    (mesh_slots(scene, entity, record.context("missing entity mesh")?)?, BuiltMesh::Cached(geometry))
+                } else {
+                    let (slots, built) = match &mut prepared {
+                        Some(results) => results.next().unwrap()?,
+                        None => build_job(scene, &doc, &entities, job)?,
+                    };
+                    let built = match (keys[i], built) {
+                        (Some(key), BuiltMesh::Fresh(geometry::Work { geometry, error: None })) => {
+                            let geometry = Arc::new(geometry);
+                            reuse.insert(key, &geometry);
+                            ready[i] = Some(Arc::clone(&geometry));
+                            BuiltMesh::Cached(geometry)
+                        }
+                        (_, built) => built,
+                    };
+                    (slots, built)
                 };
-                meshes.push(doc.mesh(scene, entity, slots, built)?);
+                meshes.push(doc.mesh(scene, mesh_note(&entity.id), slots, built)?);
             }
             nodes.push(node);
         }
@@ -785,7 +856,7 @@ fn assemble(
         &mut root,
         &mut nodes,
         &doc.options,
-        &doc.entities,
+        &entities,
     )?;
     if !nodes.is_empty() {
         root["scenes"][0]["nodes"] = json!((0..nodes.len()).collect::<Vec<_>>());
