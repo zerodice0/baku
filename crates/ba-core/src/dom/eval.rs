@@ -1778,7 +1778,9 @@ mod tests {
 
     #[test]
     fn material_socket_edits_patch_only_the_shader() -> Result<()> {
-        let (mut engine, _, _, _, tree) = material_edit_scene()?;
+        let (mut engine, cube, _, _, tree) = material_edit_scene()?;
+        engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         let node = engine.find_node(tree, "Principled BSDF")?;
         let roughness = engine.find_socket(node, "Roughness")?;
         let (prior, id, _) = material_snapshot(&engine, "Surface")?;
@@ -1961,6 +1963,8 @@ mod tests {
     #[test]
     fn keyframe_insert_at_same_pose_reuses_mesh_streams() -> Result<()> {
         let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         let before = engine.snapshot();
         let checkpoint = engine.checkpoint();
         let (_, counts) = count_eval(|| {
