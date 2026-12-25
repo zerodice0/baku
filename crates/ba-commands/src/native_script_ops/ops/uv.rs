@@ -149,7 +149,7 @@ fn edit_mesh(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
             .is_some_and(|o| e.value(o).is_ok_and(|v| v.int("type") == 1))
 }
 
-fn edit_uv(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+pub(super) fn edit_uv(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     edit_mesh(e, t, mode)
         && t.active(e).is_some_and(|o| {
             e.mesh_attributes(o).is_ok_and(|attrs| {
@@ -177,7 +177,7 @@ fn require_false(p: &Kw, key: &str) -> Rna<()> {
     Ok(())
 }
 
-fn setting_int(e: &NativeEngine, setting: &str, default: i64) -> Rna<i64> {
+pub(super) fn setting_int(e: &NativeEngine, setting: &str, default: i64) -> Rna<i64> {
     let scene = e.active_scene()?;
     Ok(e.ptr(scene, "tool_settings")?
         .map(|h| {
@@ -197,7 +197,7 @@ fn sync(e: &NativeEngine) -> Rna<bool> {
     Ok(setting_int(e, "uv_flag", 1)? & 1 != 0)
 }
 
-fn flags(e: &NativeEngine, h: Handle, name: &str, len: usize) -> Rna<Vec<bool>> {
+pub(super) fn flags(e: &NativeEngine, h: Handle, name: &str, len: usize) -> Rna<Vec<bool>> {
     match e.foreach_get_ints(h, "attributes", name, 1) {
         Ok(v) if v.len() == len => Ok(v.into_iter().map(|n| n != 0).collect()),
         Ok(_) => Err(ShimError::invalid(format!(
@@ -208,7 +208,7 @@ fn flags(e: &NativeEngine, h: Handle, name: &str, len: usize) -> Rna<Vec<bool>> 
     }
 }
 
-fn set_flags(
+pub(super) fn set_flags(
     e: &mut NativeEngine,
     h: Handle,
     name: &str,

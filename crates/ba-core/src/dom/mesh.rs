@@ -2725,9 +2725,6 @@ impl NativeEngine {
         state: &crate::bmesh::EditSelection, ensure_uv: bool,
     ) -> Result<()> {
         let target = self.mesh_target_write(h)?;
-        output.attrs.point_attrs.retain(|a| a.name != ".select_vert");
-        output.attrs.edge_attrs.retain(|a| a.name != ".select_edge");
-        output.attrs.face_attrs.retain(|a| a.name != ".select_poly");
         state.attach(&mut output);
         self.transaction(|e| {
             e.bmesh_write_on_with_uv(target, &output, ensure_uv)?;

@@ -12,7 +12,7 @@ impl Mesh {
         }
     }
 
-    fn retain_faces(&mut self, keep: impl Fn(usize) -> bool) {
+    pub(super) fn retain_faces(&mut self, keep: impl Fn(usize) -> bool) {
         fn retain<T>(items: &mut Vec<T>, keep: &impl Fn(usize) -> bool) {
             let mut i = 0;
             items.retain(|_| {
@@ -30,7 +30,7 @@ impl Mesh {
         }
     }
 
-    fn retain_edges(&mut self, keep: impl Fn(usize, Edge) -> bool) {
+    pub(super) fn retain_edges(&mut self, keep: impl Fn(usize, Edge) -> bool) {
         let mut i = 0;
         self.edges.retain(|&[a, b]| {
             let ok = keep(i, key(a, b));
