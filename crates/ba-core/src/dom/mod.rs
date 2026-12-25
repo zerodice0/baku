@@ -1995,28 +1995,30 @@ impl NativeEngine {
         let position = sample("render.motion_blur_position")?
             .map(|value| value.clamp(0., 2.) as i64)
             .filter(|value| *value != source.int("r.motion_blur_position"));
-        if self.frame() == frame && self.subframe().to_bits() == subframe.to_bits()
-            && shutter.is_none() && position.is_none()
-        {
-            self.expire_animated_writes();
-            return Ok(());
-        }
-        let seek = |engine: &mut Self| engine.edit_with_revs(shutter.is_none() && position.is_none(), shutter.is_none() && position.is_none(), |e| {
-            e.int(scene.key, "r.cfra", frame.into())?;
-            if e.value(scene.key)?.field("r.subframe").is_some() {
-                e.floats(scene.key, "r.subframe", &[subframe])?;
+        let moved = self.frame() != frame || self.subframe().to_bits() != subframe.to_bits();
+        let unchanged = !moved && shutter.is_none() && position.is_none();
+        let seek = |engine: &mut Self| {
+            if unchanged {
+                return Ok(());
             }
-            if let Some(shutter) = shutter {
-                e.floats(scene.key, "r.blurfac", &[shutter])?;
-            }
-            if let Some(position) = position {
-                e.int(scene.key, "r.motion_blur_position", position)?;
-            }
-            Ok(())
-        });
+            engine.edit_with_revs(shutter.is_none() && position.is_none(), shutter.is_none() && position.is_none(), |e| {
+                e.int(scene.key, "r.cfra", frame.into())?;
+                if e.value(scene.key)?.field("r.subframe").is_some() {
+                    e.floats(scene.key, "r.subframe", &[subframe])?;
+                }
+                if let Some(shutter) = shutter {
+                    e.floats(scene.key, "r.blurfac", &[shutter])?;
+                }
+                if let Some(position) = position {
+                    e.int(scene.key, "r.motion_blur_position", position)?;
+                }
+                Ok(())
+            })
+        };
         if self.frame_eval_active || !self.doc.has_frame_bindings() {
             seek(self)?;
         } else {
+            // Extension inputs can change without moving the playhead.
             let before = self.doc.clone();
             let outcome = self.defer_edit_no_flush(|engine| {
                 seek(engine)?;
@@ -2034,7 +2036,9 @@ impl NativeEngine {
             }
         }
         self.expire_animated_writes();
-        self.doc.driver_state.sample_frame(self.doc.blend());
+        if !unchanged {
+            self.doc.driver_state.sample_frame(self.doc.blend());
+        }
         Ok(())
     }
     pub fn scene_set_frame(&mut self, frame: i32) -> Result<()> {

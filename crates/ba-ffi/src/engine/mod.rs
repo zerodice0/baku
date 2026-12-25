@@ -1007,7 +1007,6 @@ impl EngineCtx<'_> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
             }
-            self.engine.flush_deferred_eval().map_err(shim_err)?;
             self.engine.flush_deferred().map_err(shim_err)?;
             Ok(self.engine.snapshot())
         })();
