@@ -1035,10 +1035,11 @@ function __opfn(id) {
       override = __adActiveOverride(override);
       return __host.op(id, null, override === undefined || override === null ? null : __over(override));
     }
-    if (!valid || !__blops_has(id)) {
-      throw __err(ReferenceError, 'Polling operator "bpy.ops.' + id + '" error, could not be found', "RNA_TYPE");
+    if (valid && __blops_has(id)) {
+      return __script_poll(id, __C, __D, __adActiveOverride(override));
     }
-    return __script_poll(id, __C, __D, __adActiveOverride(override));
+    if (valid && __host.knownop(id)) return false;
+    throw __err(ReferenceError, 'Polling operator "bpy.ops.' + id + '" error, could not be found', "RNA_TYPE");
   };
   return f;
 }

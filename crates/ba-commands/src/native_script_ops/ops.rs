@@ -157,6 +157,54 @@ fn name_of(args: &[HostValue]) -> Option<String> {
     }
 }
 
+// Sorted identifiers from Blender 5.3.0's Python operator registry (02f0899d78e3).
+// Search the read-only bytes by line, without loading a runtime table.
+fn blender_operator(id: &str) -> bool {
+    let mut names = include_bytes!("ops/blender53_operators.txt").as_slice();
+    while !names.is_empty() {
+        let mid = names.len() / 2;
+        let start = names[..mid]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let end = mid + names[mid..].iter().position(|&b| b == b'\n').unwrap();
+        match id.as_bytes().cmp(&names[start..end]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => names = &names[..start],
+            std::cmp::Ordering::Greater => names = &names[end + 1..],
+        }
+    }
+    false
+}
+
+pub(super) fn known(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
+    Ok(HostValue::Bool(name_of(&args).is_some_and(|id| blender_operator(&id))))
+}
+
+fn missing_operator(op: &str, name: &str) -> CommandError {
+    if !blender_operator(op) {
+        return CommandError::new(ErrorCode::NotFound, format!("Operator not found: {name} is not available"));
+    }
+    let hint = match op {
+        "wm.save_mainfile" | "wm.save_as_mainfile" => Some("Use ba.session.save({path: ...})."),
+        "wm.open_mainfile" => Some("Use ba.session.open({path: ...})."),
+        "wm.read_factory_settings" => Some("Use ba.session.reset()."),
+        "wm.quit_blender" => Some("Use the CLI command ba daemon stop."),
+        "render.render" => Some("Use ba.render.frame() or ba.render.sequence()."),
+        _ => None,
+    };
+    let message = if op.starts_with("fluid.") {
+        format!("{name} is not available: Baku does not support Blender's Mantaflow solver")
+    } else {
+        format!("{name} is not available: Baku does not support this Blender operator")
+    };
+    let error = CommandError::new(ErrorCode::ValidationError, message);
+    match hint {
+        Some(hint) => error.with_hint(hint),
+        None => error,
+    }
+}
+
 /// `__rna.hasop(id)`: whether the host has a native body for the operator.
 pub(super) fn has(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
     Ok(HostValue::Bool(
@@ -1699,12 +1747,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             };
         }
         let Some((keys, extension)) = registered else {
-            let message = if op.starts_with("fluid.") {
-                format!("{name} is not available: the legacy MANTAFLOW solver is not supported")
-            } else {
-                format!("Operator not found: {name} is not available")
-            };
-            return Err(refused(run, CommandError::new(ErrorCode::NotFound, message)));
+            return Err(refused(run, missing_operator(&op, &name)));
         };
         let adds = accepts_placement(&op);
         if let Some(unknown) = kwargs.keys().find(|key| {

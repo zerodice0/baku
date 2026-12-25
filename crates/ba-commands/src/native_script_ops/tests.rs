@@ -2113,7 +2113,7 @@ fn an_operator_override_names_its_objects() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("for (const name of ['KeepA', 'KeepB', 'DeleteMe']) { const ob = D.objects.new(name, null); C.scene.collection.objects.link(ob); } bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('KeepA').select_set(true); D.objects.get('KeepB').select_set(true); const status = bpy.ops.object.delete({}, {selected_objects: [D.objects.get('DeleteMe')], active_object: D.objects.get('DeleteMe')}); let refused; try { bpy.ops.object.delete({}, {area: 'VIEW_3D'}); } catch (e) { refused = e.message; } return [status, D.objects.keys(), C.selected_objects.map((o) => o.name), refused];"),
-        json!([["FINISHED"], ["Camera", "Cube", "KeepA", "KeepB", "Light"], ["KeepA", "KeepB"], "bpy.ops.object.delete: context_override.area: expected selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"])
+        json!([["FINISHED"], ["Camera", "Cube", "KeepA", "KeepB", "Light"], ["KeepA", "KeepB"], "bpy.ops.object.delete: context_override.area: expected a ScrArea reference"])
     );
     // A deleted parent lets its children go, and so does everything else that pointed at a
     // deleted object: the scene's camera, a constraint's target, a modifier's object.

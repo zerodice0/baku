@@ -155,11 +155,20 @@ fn rna_persistence_unknown_operator_poll_raises() {
     let actual = js(r#"
 let reason=null;
 try { bpy.ops.object.no_such_rna_operator.poll(); } catch(e) { reason=e.message; }
-return [reason,bpy.ops.object.mode_set.poll()];
+function unsupported(op) {
+    try { op(); } catch (e) { return [op.poll(), e.message, e.fix_hint ?? null]; }
+    return null;
+}
+return [reason,bpy.ops.object.mode_set.poll(),unsupported(bpy.ops.wm.save_mainfile),unsupported(bpy.ops.fluid.bake_all)];
 "#);
     assert_eq!(
         actual,
-        json!(["Polling operator \"bpy.ops.object.no_such_rna_operator\" error, could not be found", true]),
+        json!([
+            "Polling operator \"bpy.ops.object.no_such_rna_operator\" error, could not be found",
+            true,
+            [false,"bpy.ops.wm.save_mainfile is not available: Baku does not support this Blender operator","Use ba.session.save({path: ...})."],
+            [false,"bpy.ops.fluid.bake_all is not available: Baku does not support Blender's Mantaflow solver",null]
+        ]),
     );
 }
 
