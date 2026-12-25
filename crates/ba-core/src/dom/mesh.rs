@@ -592,7 +592,7 @@ struct Inspect {
     uv: UvPointers,
 }
 
-fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<Inspect> {
+fn inspect_attrs(me: Value<'_>, schema: &AttrSchema) -> Result<Inspect> {
     let uv = UvPointers {
         active: me.ptr("active_uv_map_attribute"),
         default: me.ptr("default_uv_map_attribute"),
@@ -1550,7 +1550,7 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::range("mesh vertex limit exceeded"))?;
         let schema = require_modern_mesh(self.document(), me)?;
         require_rewritable_mesh(me, [count, 0, 0, 0], true)?;
-        let inspect = inspect_attrs(self.document(), me, &schema)?;
+        let inspect = inspect_attrs(me, &schema)?;
         let owner = mesh.old();
         let pointers = [me.ptr("dvert"), me.ptr("vdata.layers")];
         let layers = me.int("vdata.totlayer").max(0) as usize;
@@ -1958,7 +1958,7 @@ impl NativeEngine {
         let schema = require_modern_mesh(doc, me)?;
         let faces = usize::try_from(me.int("totpoly").max(0))
             .map_err(|_| ShimError::range("mesh face count"))?;
-        let inspect = inspect_attrs(doc, me, &schema)?;
+        let inspect = inspect_attrs(me, &schema)?;
         let mut attrs = Vec::with_capacity(inspect.attrs.len() + 1);
         let mut keep = HashSet::new();
         let mut superseded = Vec::new();
@@ -2077,7 +2077,7 @@ impl NativeEngine {
         };
         let built = build_geometry(geometry, material_slots, edge_order, evaluated_edges)?;
         require_rewritable_mesh(me, built.counts(), preserve_bmesh_layers)?;
-        let inspect = inspect_attrs(doc, me, &schema)?;
+        let inspect = inspect_attrs(me, &schema)?;
         self.build_column_plan(me, schema, inspect, built, extra_attrs, sharing, drop_incompatible)
     }
 
@@ -2624,8 +2624,8 @@ struct MeshSummary {
     has_sharp_face: bool,
 }
 
-fn mesh_summary(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<MeshSummary> {
-    let inspect = inspect_attrs(doc, me, schema)?;
+fn mesh_summary(me: Value<'_>, schema: &AttrSchema) -> Result<MeshSummary> {
+    let inspect = inspect_attrs(me, schema)?;
     Ok(MeshSummary {
         has_uv: inspect
             .attrs
@@ -2912,7 +2912,7 @@ fn visit_mesh_extra_attrs(
     let Ok(schema) = require_modern_mesh(doc, me) else {
         return Ok(());
     };
-    let inspect = inspect_attrs(doc, me, &schema)?;
+    let inspect = inspect_attrs(me, &schema)?;
     let primary_uv = if !inspect.uv.active_name.is_empty() {
         inspect.uv.active_name.as_str()
     } else {
@@ -3195,7 +3195,7 @@ impl NativeEngine {
                 return None;
             }
             require_rewritable_mesh(me, counts, false).ok()?;
-            let inspect = inspect_attrs(doc, me, &schema).ok()?;
+            let inspect = inspect_attrs(me, &schema).ok()?;
             let mut uv = None;
             let mut sharp_face = false;
             for attr in &inspect.attrs {
@@ -3309,7 +3309,7 @@ impl NativeEngine {
         if me.ptr("dvert") != 0 || me.ptr("vertex_group_names.first") != 0 || me.ptr("vdata.layers") != 0 {
             return Ok(false);
         }
-        let inspect = inspect_attrs(doc, me, &schema)?;
+        let inspect = inspect_attrs(me, &schema)?;
         let mut uv_name = None;
         let mut has_material = false;
         let mut has_sharp_face = false;
@@ -3462,7 +3462,7 @@ impl NativeEngine {
         let doc = self.document();
         let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
-        mesh_summary(doc, me, &schema)
+        mesh_summary(me, &schema)
     }
 
     /// Read a mesh as a native BMesh, capturing all CustomData/AttributeStorage layers
@@ -3727,7 +3727,7 @@ impl NativeEngine {
             return self.mesh_delete_layered_face(target);
         }
         let schema = require_modern_mesh(doc, me)?;
-        let inspect = inspect_attrs(doc, me, &schema)?;
+        let inspect = inspect_attrs(me, &schema)?;
         if inspect.attrs.iter().any(|attr| {
             !attr.is_core() && !matches!(
                 (attr.name.as_str(), attr.domain, attr.data_type),
@@ -4445,7 +4445,7 @@ mod tests {
             assert_eq!(value.string("active_uv_map_attribute"), "UVMap");
             assert_eq!(value.string("default_uv_map_attribute"), "UVMap");
             let schema = require_modern_mesh(engine.document(), value)?;
-            let inspect = inspect_attrs(engine.document(), value, &schema)?;
+            let inspect = inspect_attrs(value, &schema)?;
             let uv = inspect
                 .attrs
                 .iter()
@@ -4517,7 +4517,7 @@ mod tests {
         let value = engine.value(local_mesh)?;
         let schema = require_modern_mesh(engine.document(), value)?;
         assert!(
-            inspect_attrs(engine.document(), value, &schema)?
+            inspect_attrs(value, &schema)?
                 .attrs
                 .iter()
                 .all(|attr| !attr.name.starts_with(".select_")
@@ -4539,7 +4539,7 @@ mod tests {
         let value = engine.value(copies_mesh)?;
         let schema = require_modern_mesh(engine.document(), value)?;
         assert!(
-            inspect_attrs(engine.document(), value, &schema)?
+            inspect_attrs(value, &schema)?
                 .attrs
                 .iter()
                 .all(|attr| !attr.name.starts_with(".select_")
@@ -4555,7 +4555,7 @@ mod tests {
         let value = engine.value(sculpt_mesh)?;
         let schema = require_modern_mesh(engine.document(), value)?;
         assert!(
-            inspect_attrs(engine.document(), value, &schema)?
+            inspect_attrs(value, &schema)?
                 .attrs
                 .iter()
                 .all(|attr| !attr.name.starts_with(".select_")
@@ -4571,7 +4571,7 @@ mod tests {
         let value = engine.value(sculpt_mesh)?;
         let schema = require_modern_mesh(engine.document(), value)?;
         assert!(
-            inspect_attrs(engine.document(), value, &schema)?
+            inspect_attrs(value, &schema)?
                 .attrs
                 .iter()
                 .all(|attr| !attr.name.starts_with(".select_")

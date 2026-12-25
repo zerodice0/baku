@@ -49,7 +49,7 @@ pub(super) fn column_bytes(engine: &NativeEngine, object: Handle) -> Result<Vec<
     let schema = require_modern_mesh(doc, value)?;
     let payload = |old| doc.shared_local_payload(mesh.old(), old)
         .map(|p| p.chunks().flatten().copied().collect()).unwrap_or_default();
-    let mut columns: Vec<_> = inspect_attrs(doc, value, &schema)?.attrs.into_iter()
+    let mut columns: Vec<_> = inspect_attrs(value, &schema)?.attrs.into_iter()
         .map(|a| (a.name, payload(a.values_ptr))).collect();
     columns.push(("poly_offset_indices".into(), payload(value.ptr("poly_offset_indices"))));
     columns.push(("mselect".into(), payload(value.ptr("mselect"))));
@@ -77,7 +77,7 @@ impl<'a> DenseColumns<'a> {
             return Ok(None);
         }
         let Ok(schema) = require_modern_mesh(doc, mesh) else { return Ok(None); };
-        let inspect = inspect_attrs(doc, mesh, &schema)?;
+        let inspect = inspect_attrs(mesh, &schema)?;
         if inspect.attrs.iter().any(|a| !a.known || !(DOMAIN_POINT..=DOMAIN_CORNER).contains(&a.domain)) {
             return Ok(None);
         }
