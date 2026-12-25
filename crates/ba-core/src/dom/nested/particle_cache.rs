@@ -73,6 +73,15 @@ impl NativeEngine {
         system: Handle,
         frame: Option<f32>,
     ) -> Result<(Value, Vec<String>)> {
+        self.particle_frame_data_with_keys(system, frame, false)
+    }
+
+    pub fn particle_frame_data_with_keys(
+        &self,
+        system: Handle,
+        frame: Option<f32>,
+        include_hair_keys: bool,
+    ) -> Result<(Value, Vec<String>)> {
         let ps = self.value(system)?;
         if ps.ty() != "ParticleSystem" {
             return Err(ShimError::invalid("expected particle system"));
@@ -149,11 +158,36 @@ impl NativeEngine {
             })
             .map_err(err)?;
             let mut parents = Vec::with_capacity(parent_count);
+            let rest_keys = if include_hair_keys {
+                use ba_blend::hair::particle_cloth_rest::{rest_keys, root_transforms};
+                let rest = rest_keys(&mesh, ps, part);
+                rest.and_then(|keys| {
+                    let frames = root_transforms(&mesh, &keys, part.int("from") == 0)?;
+                    Some(keys.into_iter().zip(frames).map(|(strand, (axes, origin))| {
+                        (strand.particle, (strand.keys, glam::Mat3::from_cols_array_2d(&axes), glam::Vec3::from(origin)))
+                    }).collect::<std::collections::HashMap<_, _>>())
+                })
+            } else {
+                None
+            };
             let mut indices = Vec::with_capacity(strands.dupli.len());
             for (i, info) in strands.dupli.iter().enumerate() {
                 indices.push(info.particle_index);
                 if info.particle_index < parent_count {
-                    parents.push(json!({"location":positions[strands.offsets[i] as usize],"velocity":[0.,0.,0.],"angular_velocity":[0.,0.,0.],"rotation":[1.,0.,0.,0.],"size":info.size,"alive_state":"ALIVE","birth_time":part.float("sta"),"die_time":part.float("sta")+part.float("lifetime"),"lifetime":part.float("lifetime")}));
+                    let last = strands.offsets[i + 1] as usize - 1;
+                    let mut particle = json!({
+                        "location": positions[last], "velocity": [0., 0., 0.], "angular_velocity": [0., 0., 0.],
+                        "rotation": [1.,0.,0.,0.], "size": info.size, "alive_state": "DEAD",
+                        "birth_time": part.float("sta"), "die_time": part.float("sta") + part.float("lifetime"),
+                        "lifetime": part.float("lifetime")
+                    });
+                    if let Some((keys, axes, origin)) = rest_keys.as_ref().and_then(|keys| keys.get(&info.particle_index)) {
+                        particle["hair_keys"] = Value::Array(keys.iter().map(|key| json!({
+                            "time": key.time, "weight": key.weight, "co_local": key.co,
+                            "co": (*axes * glam::Vec3::from(key.co) + *origin).to_array(),
+                        })).collect());
+                    }
+                    parents.push(particle);
                 }
             }
             return Ok((

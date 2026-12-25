@@ -257,7 +257,7 @@ fn op_table() -> Vec<Value> {
                 "offset": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Bevel width in metres."},
                 "segments": {"type": "integer", "minimum": 1, "maximum": 32, "default": 2, "description": "Bevel segments; more segments give a rounder result."},
                 "affect": {"type": "string", "enum": ["EDGES", "VERTICES"], "default": "EDGES", "description": "Bevel edges or vertices."},
-                "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Bevel profile, concave to convex."},
+                "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Bevel profile, concave to convex. The Blender bmesh.ops.bevel binding instead defaults to 0."},
                 "clamp_overlap": {"type": "boolean", "default": true, "description": "Clamp the offset so bevels do not overlap neighbouring geometry."},
                 "selection": selection()
             }),
@@ -338,6 +338,7 @@ fn op_table() -> Vec<Value> {
             "Merge vertices closer together than a distance threshold, welding duplicate seams after joins.",
             json!({
                 "distance": {"type": "number", "exclusiveMinimum": 0.0, "description": "Merge radius in metres."},
+                "use_centroid": {"type": "boolean", "default": false, "description": "Move each welded vertex to the centroid of its cluster instead of preserving the surviving vertex."},
                 "selection": selection()
             }),
         ),

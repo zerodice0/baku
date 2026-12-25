@@ -543,10 +543,12 @@ pub(in crate::blend_bridge) fn stage(
                 Some(points)
             })
             .or_else(|| {
-                if m.kind != "CLOTH" {
-                    return None;
-                }
-                match free_cloth_offset(file, objects, members.as_ref(), object, value, raw, frame) {
+                let offset = if m.kind == "CLOTH" {
+                    free_cloth_offset(file, objects, members.as_ref(), object, value, raw, frame)
+                } else {
+                    uniform_soft_body_offset(file, objects, members.as_ref(), object, value, raw, frame)
+                };
+                match offset {
                     Some(offset) => {
                         if offset != glam::Vec3::ZERO {
                             for point in &mut mesh.positions {
@@ -557,8 +559,8 @@ pub(in crate::blend_bridge) fn stage(
                     }
                     None => {
                         warnings.push(format!(
-                            "Object '{}': Cloth '{}' requires a usable cache; live evaluation supports only unconstrained cloth with a static rest mesh and uniform gravity",
-                            object.name, m.name
+                            "Object '{}': {} '{}' requires a usable cache; live evaluation needs a static rest mesh and uniform forces",
+                            object.name, if m.kind == "CLOTH" { "Cloth" } else { "Soft Body" }, m.name
                         ));
                         None
                     }
@@ -694,6 +696,151 @@ fn free_cloth_offset(
     let local = glam::Mat4::from_cols_array_2d(&object.matrix_world)
         .inverse()
         .transform_vector3(offset);
+    local.is_finite().then_some(local)
+}
+
+/// Translation mode of Blender's adaptive two-stage soft-body integration.
+/// Uniform mass, static goal weights and homogeneous loads move every point
+/// equally, so the inter-point springs are at rest throughout the solve.
+fn uniform_soft_body_offset(
+    file: &Blend<'_>,
+    objects: &[Object],
+    members: Option<&std::collections::HashSet<u64>>,
+    object: &Object,
+    modifier: Value<'_>,
+    mesh: Value<'_>,
+    frame: f64,
+) -> Option<glam::Vec3> {
+    use glam::Vec3;
+    let cache = point_cache_value(file, object, "SOFT_BODY", modifier)?;
+    let start = cache.int("startframe") as f64;
+    let end = cache.int("endframe") as f64;
+    if !frame.is_finite() || end < start {
+        return None;
+    }
+    if frame <= start {
+        return Some(Vec3::ZERO);
+    }
+    let owner = file.get(object.old)?;
+    let soft = owner.follow("soft")?;
+    let flags = owner.int("softflag");
+    let use_goal = flags & (1 << 1) != 0;
+    if cache.int("flag") & (PTCACHE_BAKED | PTCACHE_DISK | PTCACHE_EXTERNAL) != 0
+        || cache.list("mem_cache").next().is_some()
+        || mesh.ptr("key") != 0
+        || flags & (1 << 9) != 0
+        || !soft.string("namedVG_Mass").is_empty()
+        || (use_goal && soft.int("vertgroup") != 0)
+    {
+        return None;
+    }
+    let mut ancestor = Some(owner);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = ancestor {
+        if !seen.insert(id.old()) || id.ptr("adt") != 0 || id.ptr("constraints.first") != 0
+            || id.ptr("rigidbody_object") != 0
+        {
+            return None;
+        }
+        ancestor = id.follow("parent");
+    }
+    if objects.iter().any(|ob| {
+        members.is_none_or(|members| members.contains(&ob.old))
+            && (file.get(ob.old).and_then(|v| v.follow("pd")).is_some_and(|p| p.int("forcefield") != 0)
+                || (ob.old != object.old && ob.modifiers.iter().any(|m| {
+                    m.kind == "COLLISION" && super::modifier_visible(file, m)
+                })))
+    }) {
+        return None;
+    }
+    let scene = scene(file)?;
+    let mass = soft.float("nodemass");
+    let gravity = if scene.int("physics_settings.flag") & 1 != 0 {
+        let weight = soft.follow("effector_weights")?.float("global_gravity");
+        Vec3::from_array(scene.floats("physics_settings.gravity")) * (0.001 * mass * weight)
+    } else {
+        Vec3::ZERO
+    };
+    let speed = soft.float("physics_speed");
+    let timestep = scene.float("r.framelen");
+    let tolerance = soft.float("rklimit");
+    let solver = soft.int("solver_ID");
+    if !(0..=1).contains(&solver)
+        || !gravity.is_finite() || !mass.is_finite() || !speed.is_finite()
+        || !timestep.is_finite() || timestep <= 0. || timestep > 10.5
+        || !tolerance.is_finite() || tolerance <= 0.
+    {
+        return None;
+    }
+    if gravity == Vec3::ZERO || speed == 0. {
+        return Some(Vec3::ZERO);
+    }
+    let goal = if use_goal {
+        let minimum = soft.float("mingoal");
+        (minimum + soft.float("defgoal") * (soft.float("maxgoal") - minimum).abs()).powi(4)
+    } else {
+        0.
+    };
+    if goal >= 0.999 {
+        return Some(Vec3::ZERO);
+    }
+    let stiffness = 1.0 / (1. - goal * soft.float("goalspring")) - 1.;
+    let media_drag = soft.float("mediafrict") * 0.01;
+    let goal_drag = if use_goal { soft.float("goalfrict") * 0.01 } else { 0. };
+    let force = |position: Vec3, velocity: Vec3| {
+        -position * stiffness - velocity * goal_drag + gravity - velocity * media_drag
+    };
+    let step_min = if soft.int("maxloops") > 0 { timestep / soft.int("maxloops") as f32 } else { 0.01 };
+    let step_max = if soft.int("minloops") > 0 { timestep / soft.int("minloops") as f32 } else { 1. };
+    let old_error = soft.int("solverflags") & 2 != 0;
+    let advance = |pos: &mut Vec3, vel: &mut Vec3| {
+        let mut elapsed = 0.;
+        let mut step = step_max;
+        // Blender's own limit on adaptive attempts per frame.
+        for _ in 0..2000 {
+            if elapsed >= timestep {
+                break;
+            }
+            let dt = step * speed;
+            let dt_per_mass = dt / mass.max(0.009999);
+            let dv0 = force(*pos, *vel) * dt_per_mass;
+            let pred_v = *vel + dv0;
+            let dx0 = if solver == 1 { *vel } else { pred_v } * dt;
+            let dv1 = force(*pos + dx0, pred_v) * dt_per_mass;
+            let next_v = *vel + 0.5 * (dv0 + dv1);
+            let dx1 = if solver == 1 { pred_v } else { next_v } * dt;
+            let mut error = (dx1 - dx0).abs().max_element();
+            if old_error {
+                error = error.max((dv1 - dv0).abs().max_element());
+            }
+            if error > tolerance && step > step_min {
+                step = (step * 0.5).max(step_min);
+                continue;
+            }
+            *pos += 0.5 * (dx0 + dx1);
+            *vel = next_v;
+            elapsed += step;
+            if error <= tolerance {
+                let next = if error > tolerance * 0.5 { step } else { step * 1.1 };
+                step = (timestep - elapsed).min(next.max(step_min).min(step_max));
+            }
+        }
+    };
+    let frames = frame.min(end) - start;
+    let mut position = Vec3::ZERO;
+    let mut velocity = Vec3::ZERO;
+    for _ in 0..frames.floor() as i64 {
+        advance(&mut position, &mut velocity);
+    }
+    let fraction = frames.fract() as f32;
+    if fraction != 0. {
+        let mut next = position;
+        advance(&mut next, &mut velocity);
+        position = position.lerp(next, fraction);
+    }
+    let local = glam::Mat4::from_cols_array_2d(&object.matrix_world)
+        .inverse()
+        .transform_vector3(position);
     local.is_finite().then_some(local)
 }
 

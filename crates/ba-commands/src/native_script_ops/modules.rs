@@ -38,6 +38,7 @@ const BPY: &str = concat!(
 
 /// The builtin module "mathutils": Vector, Matrix, Euler, Quaternion and Color.
 const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
+const BMESH: &str = include_str!("bmesh.js");
 
 /// The builtin module "bpy_extras.object_utils": world_to_camera_view.
 const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_object_utils.js");
@@ -68,6 +69,7 @@ pub(super) fn sources() -> &'static [(&'static str, String)] {
         vec![
             ("bpy", BPY.to_string()),
             ("mathutils", MATHUTILS.to_string()),
+            ("bmesh", BMESH.to_string()),
             (
                 "bpy_extras.object_utils",
                 BPY_EXTRAS_OBJECT_UTILS.to_string(),

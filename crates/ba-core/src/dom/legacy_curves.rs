@@ -630,7 +630,114 @@ fn point_field(bezier: bool, name: &str) -> Result<PointField> {
     })
 }
 
+/// One legacy Bézier point. Coordinates are ordered as left, control, right.
+/// Handle codes use the Blender `BezTriple` enumeration.
+#[derive(Clone, Copy)]
+pub struct LegacyBezierPoint {
+    pub coordinates: [[f32; 3]; 3],
+    pub handle_types: [u8; 2],
+    pub softbody_weight: f32,
+}
+
+pub enum LegacySplineGeometry<'a> {
+    Bezier { points: &'a [LegacyBezierPoint], cyclic: bool },
+    Nurbs {
+        points: &'a [[f32; 4]],
+        dimensions: [u16; 2],
+        orders: [u16; 2],
+        flags: [u8; 2],
+        radius_and_softbody_weight: f32,
+    },
+}
+
 impl NativeEngine {
+    /// Append a fully authored spline in one edit, calculating stored knots and handles.
+    pub fn legacy_spline_append(
+        &mut self,
+        curve: Handle,
+        geometry: LegacySplineGeometry<'_>,
+        selected: bool,
+    ) -> Result<Handle> {
+        self.writable(curve)?;
+        let value = self.value(curve)?;
+        if value.ty() != "Curve" || object_type(value) == FONT {
+            return Err(ShimError::value("expected a Curve or Surface"));
+        }
+        let (ru, rv) = (value.int("resolu"), value.int("resolv"));
+        let (count, dimensions, orders, flags, bezier) = match &geometry {
+            LegacySplineGeometry::Bezier { points, cyclic } => (
+                points.len(), [points.len(), 0], [0; 2], [u8::from(*cyclic), 0], true,
+            ),
+            LegacySplineGeometry::Nurbs { points, dimensions, orders, flags, .. } => (
+                points.len(), dimensions.map(usize::from), *orders, *flags, false,
+            ),
+        };
+        if dimensions[0] == 0 || dimensions[0] * dimensions[1].max(1) != count
+            || dimensions.iter().any(|&n| n > i16::MAX as usize)
+        {
+            return Err(ShimError::range("invalid spline dimensions"));
+        }
+        let key = self.edit(|e| {
+            let spline = e.add(curve.old(), "Nurb", 1)?;
+            for (field, data) in [
+                ("type", if bezier { BEZIER } else { NURBS }),
+                ("pntsu", dimensions[0] as i64), ("pntsv", dimensions[1] as i64),
+                ("orderu", i64::from(orders[0])), ("orderv", i64::from(orders[1])),
+                ("flagu", i64::from(flags[0])), ("flagv", i64::from(flags[1])),
+                ("resolu", ru), ("resolv", rv), ("flag", 1),
+            ] {
+                e.int(spline, field, data)?;
+            }
+            let (field, ty) = point_storage(bezier);
+            let record = e.add(curve.old(), ty, count)?;
+            let (stride, vector, radius) = point_layout(e, bezier)?;
+            let dna = e.file.dna();
+            let schema = dna.find(ty).unwrap();
+            let offset = |field| dna.field(schema, field).map(|field| field.offset).ok_or_else(|| ShimError::missing(field));
+            let weight = offset("weight")?;
+            let f1 = offset("f1")?;
+            let endian = e.file.header().endian;
+            match geometry {
+                LegacySplineGeometry::Bezier { points, .. } => {
+                    let (h1, h2, f2, f3) = (offset("h1")?, offset("h2")?, offset("f2")?, offset("f3")?);
+                    for (bytes, point) in e.bytes_mut(record)?.chunks_exact_mut(stride).zip(points) {
+                        for (i, &v) in point.coordinates.iter().flatten().enumerate() {
+                            write_float(bytes, vector + i * 4, v, endian);
+                        }
+                        write_float(bytes, radius, 1., endian);
+                        write_float(bytes, weight, point.softbody_weight, endian);
+                        for (offset, kind) in [(h1, point.handle_types[0]), (h2, point.handle_types[1])] {
+                            bytes[offset] = kind;
+                        }
+                        for offset in [f1, f2, f3] {
+                            bytes[offset] = u8::from(selected);
+                        }
+                    }
+                }
+                LegacySplineGeometry::Nurbs { points, radius_and_softbody_weight, .. } => {
+                    for (bytes, point) in e.bytes_mut(record)?.chunks_exact_mut(stride).zip(points) {
+                        for (i, &v) in point.iter().enumerate() {
+                            write_float(bytes, vector + i * 4, v, endian);
+                        }
+                        write_float(bytes, radius, radius_and_softbody_weight, endian);
+                        write_float(bytes, weight, radius_and_softbody_weight, endian);
+                        bytes[f1] = u8::from(selected);
+                    }
+                }
+            }
+            e.ptr(spline, field, record.old)?;
+            e.push(curve.key, "nurb", spline)?;
+            if bezier {
+                recalc_handles(e, spline)?;
+            } else {
+                recalc_knots(e, spline, "u")?;
+                recalc_knots(e, spline, "v")?;
+            }
+            Ok(spline)
+        })?;
+        self.handle(key)
+    }
+
     pub fn legacy_curve_new(&mut self, name: &str, kind: &str) -> Result<Handle> {
         let kind = match kind {
             "CURVE" => 2,
@@ -715,7 +822,8 @@ impl NativeEngine {
         if (v.int("type") == BEZIER) != bezier {
             return Ok(0);
         }
-        Ok((v.int("pntsu").max(0) as usize).saturating_mul(v.int("pntsv").max(0) as usize))
+        let count = v.int("pntsu").max(0) as usize;
+        Ok(if bezier { count } else { count.saturating_mul(v.int("pntsv").max(0) as usize) })
     }
 
     pub fn legacy_points_add(
@@ -727,7 +835,7 @@ impl NativeEngine {
         self.writable(spline)?;
         let n = self.value(spline)?;
         let count = self.legacy_point_count(spline, bezier)?;
-        if (n.int("type") == BEZIER) != bezier || n.int("pntsv") != 1 {
+        if (n.int("type") == BEZIER) != bezier || (!bezier && n.int("pntsv") != 1) {
             return Err(ShimError::value(
                 "cannot add points to this spline collection",
             ));

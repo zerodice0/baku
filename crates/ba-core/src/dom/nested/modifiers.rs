@@ -436,6 +436,7 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
     };
     match kind_id {
         78 => super::freestyle::lineart_defaults(e, key)?,
+        2 => floats_if(e, key, ty, "strength", &[1.0])?,
         4 => {
             floats_if(e, key, ty, "start", &[1.0])?;
             floats_if(e, key, ty, "length", &[100.0])?;

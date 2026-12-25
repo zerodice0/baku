@@ -11,6 +11,7 @@ pub use actions::BoundAction;
 mod authoring;
 mod assets;
 mod legacy_curves;
+pub use legacy_curves::{LegacyBezierPoint, LegacySplineGeometry};
 mod rays;
 mod animation;
 mod bulk;

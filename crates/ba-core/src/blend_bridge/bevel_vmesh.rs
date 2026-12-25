@@ -390,6 +390,22 @@ impl Bevel {
     fn make_cube_corner_adj_vmesh(&mut self) -> VMesh {
         let nseg = self.p.seg;
         let r = self.pro_super_r;
+        if r == PRO_SQUARE_IN_R && self.extra.custom_profile.is_none() {
+            let mut vm = VMesh::new_adj(3, nseg, NONE);
+            let half = nseg / 2;
+            let step = 2. / (2. * half as f32 + if nseg % 2 == 0 { 0. } else { 2f32.sqrt() });
+            for i in 0..3 {
+                for k in 0..=half {
+                    let mut co = [0.; 3];
+                    co[i] = 1. - k as f32 * step;
+                    vm.set(i, 0, k, co);
+                    co[(i + 1) % 3] = co[i];
+                    co[i] = 0.;
+                    vm.set(i, 0, nseg - k, co);
+                }
+            }
+            return vm;
+        }
         let mut vm0 = VMesh::new_adj(3, 2, NONE);
         vm0.count = 0;
         for i in 0..3 {
