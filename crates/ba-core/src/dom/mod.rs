@@ -975,10 +975,14 @@ impl Document {
             }
         }
 
-        self.driver_state = Arc::new(self.driver_state.next(self.file.blend()));
-        // An edit preserving both revisions only samples the current scene
-        // frame; an authored edit can change an object's extension binding.
-        if !(preserve_authored_rev && preserve_plan_rev) {
+        let frame_only = preserve_authored_rev && preserve_plan_rev;
+        self.driver_state = Arc::new(if frame_only {
+            self.driver_state.next_frame(self.file.blend())
+        } else {
+            self.driver_state.next(self.file.blend())
+        });
+        // An authored edit can change an object's extension binding.
+        if !frame_only {
             self.frame_bindings.take();
         }
         let old_generation = self.doc_generation;
