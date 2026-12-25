@@ -291,6 +291,33 @@ impl NativeEngine {
         Ok(result)
     }
 
+    pub(super) fn validate_topology_cages(&self, owners: &mut Vec<u64>) -> bool {
+        if owners.is_empty() {
+            return true;
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        let doc = &self.doc;
+        let authored = doc.blend();
+        let dir = doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let action_cache = doc.eval_cache.actions_for_rev(doc.plan_rev);
+        let actions = action_cache.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
+        let Ok(patched) = compute_channel_patches_blend(
+            authored, None, Some(&doc.driver_state), actions,
+        ) else { return false };
+        let programs = patched.is_none().then_some((doc.plan_rev, doc.eval_cache.as_ref()));
+        let file = patched.unwrap_or_else(|| authored.clone_shared()).with_evaluation(authored.evaluation());
+        let frame = blend_bridge::PolygonFrame::new(file, dir, doc.file.namespace(), actions, programs);
+        let mut warnings = Vec::new();
+        owners.iter().all(|&owner| {
+            let Some(raw) = authored.get(owner) else { return false };
+            frame.has_finite_transform(owner)
+                && (raw.int("type") == 0 || frame.mesh(owner, &mut warnings, None, &doc.eval_cache, false)
+                    .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
+                && warnings.is_empty()
+        })
+    }
+
     /// Read the polygon columns before reconstructing an optional edge domain.
     pub fn object_polygon_columns(
         &self, object: Handle, evaluated: bool, warnings: &mut Vec<String>,

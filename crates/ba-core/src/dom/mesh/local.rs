@@ -4,6 +4,7 @@ use super::*;
 use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
 
 mod bevel;
+mod delete;
 mod layers;
 mod separate;
 
@@ -104,13 +105,16 @@ impl<'a> DenseColumns<'a> {
                 || is_transient_selection(a) || layers::face_builtin(a)))
     }
 
+    /// `bounded_rows` is true when every appended position is in the range the
+    /// renderer accepts without rechecking; layered meshes are always rechecked.
+    #[allow(clippy::too_many_arguments)]
     fn plan_with_layers(
         self, engine: &NativeEngine, mut attrs: Vec<OutAttr>, extra: Vec<OutAttr>,
-        counts: [usize; 4], poly_data: Option<ColumnBytes>, primary_uv: Option<OutAttr>,
+        counts: [usize; 4], poly_data: Option<ColumnBytes>, primary_uv: Option<OutAttr>, bounded_rows: bool,
     ) -> Result<RewritePlan> {
         if self.plain() {
             attrs.extend(extra);
-            return self.plan(attrs, counts, poly_data);
+            return self.plan(attrs, counts, poly_data, bounded_rows);
         }
         require_rewritable_mesh(self.mesh, counts, true)?;
         let uv_name = rewrite_uv_name(self.mesh, &self.inspect, primary_uv.is_some());
@@ -119,7 +123,7 @@ impl<'a> DenseColumns<'a> {
         attrs.extend(extra);
         let history = self.mesh.ptr("mselect");
         let mut plan = engine.finish_geometry_plan(self.mesh, self.schema, self.inspect, GeometryColumns {
-            attrs, extra_start, counts, poly_data, uv_name, sharp_edge: false,
+            attrs, extra_start, counts, poly_data, uv_name, sharp_edge: false, bounded_positions: false,
         }, false)?;
         if history != 0 && !plan.delete_addrs.contains(&history) {
             plan.delete_addrs.push(history);
@@ -162,7 +166,7 @@ impl<'a> DenseColumns<'a> {
         first
     }
 
-    fn plan(self, attrs: Vec<OutAttr>, counts: [usize; 4], poly_data: Option<ColumnBytes>) -> Result<RewritePlan> {
+    fn plan(self, attrs: Vec<OutAttr>, counts: [usize; 4], poly_data: Option<ColumnBytes>, bounded_rows: bool) -> Result<RewritePlan> {
         require_rewritable_mesh(self.mesh, counts, false)?;
         let mesh_sdna = self.doc.dna().find("Mesh").ok_or_else(|| ShimError::invalid("missing Mesh schema"))?;
         let fields = COUNT_FIELDS.into_iter().flatten().zip(counts.into_iter().cycle())
@@ -172,9 +176,16 @@ impl<'a> DenseColumns<'a> {
         let delete_addrs = self.inspect.attrs.iter().flat_map(OldAttr::refs).chain([
             self.inspect.array_old, self.mesh.ptr("poly_offset_indices"), self.mesh.ptr("mselect"),
         ]).filter(|&old| old != 0 && self.mesh.block(old).is_some() && seen.insert(old)).collect();
+        let proof = if bounded_rows && counts[3] - 2 * counts[2] <= i32::MAX as usize / 3
+            && attrs.iter().all(is_proven_render_column)
+        {
+            super::super::MeshTopologyProof::Local
+        } else {
+            super::super::MeshTopologyProof::Inspect
+        };
         Ok(RewritePlan {
             owner: self.mesh.old(), schema: self.schema, attrs, delete_addrs, counts: fields,
-            poly_data, geometry_update: true, uv: UvPlan::Unchanged, uv_fields: [false; 4],
+            poly_data, topology_proof: Some(proof), uv: UvPlan::Unchanged, uv_fields: [false; 4],
         })
     }
 }
@@ -477,11 +488,13 @@ impl Region {
         let poly_data = payload_copy(input.offsets, None, bytemuck::cast_slice(&add_offsets));
         let copies = self.local.attrs.vertex_weights.get(original..).unwrap_or_default().iter()
             .map(|tag| self.global_vertices[tag[0].0 as usize] as usize).collect();
+        let bounded_rows = self.local.positions[original..].iter().all(|p| p.to_array()
+            .into_iter().all(crate::blend_bridge::safe_local_position));
         let (uv, mut extra) = layers.region_columns(&self, &add_edges, counts);
         extra.append(&mut selected);
         // The cage writes each domain's layers before its selection flags.
         extra.sort_by_key(|a| a.domain);
-        let plan = source.plan_with_layers(engine, attrs, extra, counts, Some(poly_data), uv)?;
+        let plan = source.plan_with_layers(engine, attrs, extra, counts, Some(poly_data), uv, bounded_rows)?;
         Ok((plan, EditSelection { active_face, history, ..Default::default() }, copies))
     }
 }

@@ -117,7 +117,8 @@ impl Retained {
     }
 
     fn plan(self, engine: &NativeEngine, source: DenseColumns<'_>) -> Result<(RewritePlan, EditSelection)> {
-        let plan = source.plan_with_layers(engine, self.attrs, self.extra, self.counts, self.offsets, self.uv)?;
+        // Removing rows adds no positions, so the kept ones stay in range.
+        let plan = source.plan_with_layers(engine, self.attrs, self.extra, self.counts, self.offsets, self.uv, true)?;
         Ok((plan, self.state))
     }
 }
@@ -280,6 +281,7 @@ impl NativeEngine {
         let preserve = !source.plain();
         let (plan, state) = retained.plan(self, source)?;
         self.transaction(move |e| {
+            let basis = e.topology_rewrite_basis();
             let copy = e.object_copy_linked(object)?;
             let data = e.copy_id_without(target, &weight_blocks)?;
             e.set_i32(copy, "mode", 0)?;
@@ -289,9 +291,11 @@ impl NativeEngine {
                 .map(|(domain, (name, count))| selected_column(name, domain as i8, count, 0..count)));
             extra.sort_by_key(|a| a.domain);
             let copy_plan = e.build_replace_plan(data, &selected, false, extra, preserve, GeometrySharing::None, EdgeOrder::FaceLoops)?;
+            let proof = copy_plan.topology_proof.unwrap();
             e.apply_plan(copy_plan)?;
             if let Some(weights) = &weights { e.set_copied_mesh_weights(data, weights)?; }
             e.mesh_write_history(data, &EditSelection::default())?;
+            e.finish_topology_rewrite(basis, data, proof);
             e.apply_plan(plan)?;
             if !dropped_verts.is_empty() { e.splice_mesh_weights(target, &dropped_verts, &[])?; }
             e.mesh_write_history(target, &state)?;
@@ -299,9 +303,9 @@ impl NativeEngine {
         })
     }
 
-    /// Remove a uniquely selected face, keeping its vertices and edges.
-    pub fn mesh_delete_selected_face_flat(&mut self, h: Handle) -> Result<bool> {
-        let target = self.mesh_target_write(h)?;
+    /// Remove a uniquely selected face of a mesh with extra layers, keeping its
+    /// vertices and edges.
+    pub(in crate::dom::mesh) fn mesh_delete_layered_face(&mut self, target: Handle) -> Result<bool> {
         let Some(source) = DenseColumns::open(self, target)? else { return Ok(false); };
         let Some(face) = source.single_face() else { return Ok(false); };
         let Some(input) = FaceInput::load(&source) else { return Ok(false); };

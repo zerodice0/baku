@@ -307,7 +307,9 @@ impl Patch {
         if !selected_edges.is_empty() { attrs.push(selected_column(".select_edge", DOMAIN_EDGE, new_e, selected_edges)); }
         if !selected_faces.is_empty() { attrs.push(selected_column(".select_poly", DOMAIN_FACE, new_f, selected_faces)); }
         let state = EditSelection { active_face: active, ..Default::default() };
-        Ok(Some((source.plan(attrs, [new_v, new_e, new_f, new_c], Some(offsets.into()))?, state)))
+        let bounded_rows = self.output.positions[old_vertex_count..].iter().all(|p| p.to_array()
+            .into_iter().all(crate::blend_bridge::safe_local_position));
+        Ok(Some((source.plan(attrs, [new_v, new_e, new_f, new_c], Some(offsets.into()), bounded_rows)?, state)))
     }
 }
 
