@@ -12,7 +12,7 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "geometry.attribute_remove", keys: &[], poll: has_attribute, run: |e, _, t, _| {
         let mesh = data(e, t)?;
         let Some(attr) = active_attribute(e, mesh)? else { return Ok("CANCELLED"); };
-        e.mesh_attribute_remove(mesh, &attr.name)?;
+        e.remove_active_mesh_attribute(mesh, &attr.name)?;
         Ok("FINISHED")
     } },
     Op { id: "geometry.color_attribute_render_set", keys: &["name"], poll: mesh, run: |e, a, t, _| {
@@ -46,8 +46,9 @@ fn data(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
 }
 
 fn active_attribute(e: &NativeEngine, mesh: Handle) -> Rna<Option<MeshAttributeInfo>> {
-    let index = e.value(mesh)?.int("attributes_active_index").max(0) as usize;
-    Ok(e.mesh_attributes(mesh)?.into_iter().nth(index))
+    let index = e.value(mesh)?.int("attributes_active_index");
+    if index < 0 { return Ok(None); }
+    Ok(e.mesh_attributes(mesh)?.into_iter().nth(index as usize))
 }
 
 fn has_attribute(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
