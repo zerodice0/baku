@@ -1,4 +1,4 @@
-//! Author contiguous, linearly sampled channels in a Blender action group.
+//! Author contiguous sampled channels in a Blender action group.
 
 use super::*;
 
@@ -8,6 +8,16 @@ impl NativeEngine {
         bag: Handle,
         name: &str,
         channels: &[(&str, &[(f64, Vec<f32>)])],
+    ) -> Result<()> {
+        self.action_channelbag_append_sampled_group(bag, name, channels, true)
+    }
+
+    pub fn action_channelbag_append_sampled_group(
+        &mut self,
+        bag: Handle,
+        name: &str,
+        channels: &[(&str, &[(f64, Vec<f32>)])],
+        linear: bool,
     ) -> Result<()> {
         let value = self.value(bag)?;
         if value.ty() != "ActionChannelBag" {
@@ -31,7 +41,9 @@ impl NativeEngine {
                         .iter()
                         .map(|(frame, row)| {
                             let mut key = KeyData::new(*frame as f32, row[component]);
-                            key.interpolation = 1; // BEZT_IPO_LIN
+                            if linear {
+                                key.interpolation = 1; // BEZT_IPO_LIN
+                            }
                             key
                         })
                         .collect();

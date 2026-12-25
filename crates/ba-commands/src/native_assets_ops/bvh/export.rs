@@ -1,4 +1,5 @@
-use super::{DMat3, DMat4, DVec3, EulerRot, Handle, NativeEngine, ShimError};
+use super::{DMat3, DVec3, EulerRot, Handle, NativeEngine, ShimError};
+use ba_anim::rig::matrix::{invert_m4_m4, mul_m4_m4m4};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -90,7 +91,8 @@ struct Bone {
     name: String,
     head: Vec3,
     tail: Vec3,
-    rest: DMat4,
+    rest: Mat4,
+    inverse_rest: Mat4,
     order: String,
     rotation: EulerRot,
     skip_position: bool,
@@ -204,11 +206,13 @@ pub(super) fn write(
         };
         let (order, rotation) =
             euler_order(&mode).map_or(("XYZ".to_owned(), EulerRot::XYZ), |order| (mode, order));
+        let rest = Mat4::from_cols_array(&value.floats("arm_mat"));
         let bone = Bone {
             name,
             head: Vec3::from_array(head),
             tail: Vec3::from_array(tail),
-            rest: Mat4::from_cols_array(&value.floats("arm_mat")).as_dmat4(),
+            rest,
+            inverse_rest: invert_m4_m4(rest).ok_or_else(|| invalid("Singular BVH bone rest matrix"))?,
             order,
             rotation,
             skip_position: parent.is_some() && (connected || options.root_transform_only),
@@ -272,7 +276,7 @@ pub(super) fn write(
         let poses: HashMap<_, _> = pose
             .bones
             .iter()
-            .map(|b| (b.name.as_str(), b.matrix.as_dmat4()))
+            .map(|b| (b.name.as_str(), b.matrix))
             .collect();
         for &i in &order {
             let b = &bones[i];
@@ -281,20 +285,23 @@ pub(super) fn write(
                 .ok_or_else(|| invalid("Missing evaluated pose bone"))?;
             let transform = if let Some(parent) = b.parent {
                 let parent = &bones[parent];
-                parent.rest * poses[parent.name.as_str()].inverse() * p * b.rest.inverse()
+                let inverse_pose = invert_m4_m4(poses[parent.name.as_str()])
+                    .ok_or_else(|| invalid("Singular BVH parent pose matrix"))?;
+                mul_m4_m4m4(mul_m4_m4m4(parent.rest, inverse_pose), p)
             } else {
-                p * b.rest.inverse()
+                p
             };
-            let head = b.head.as_dvec3();
-            let offset = b
-                .parent
-                .map_or(head, |parent| (b.head - bones[parent].head).as_dvec3());
-            let local = transform.transform_point3(head) - head + offset;
+            let transform = mul_m4_m4m4(transform, b.inverse_rest);
+            let transform = mul_m4_m4m4(
+                mul_m4_m4m4(Mat4::from_translation(-b.head), transform),
+                Mat4::from_translation(b.head),
+            );
             if !b.skip_position {
-                let d = local * f64::from(options.scale);
+                let offset = b.parent.map_or(b.head, |parent| b.head - bones[parent].head);
+                let d = (transform.w_axis.truncate() + offset) * options.scale;
                 let _ = write!(out, "{:.6} {:.6} {:.6} ", d.x, d.y, d.z);
             }
-            let rot = compatible_euler(DMat3::from_mat4(transform), b.rotation, prev[i]);
+            let rot = compatible_euler(DMat3::from_mat4(transform.as_dmat4()), b.rotation, prev[i]);
             prev[i] = rot;
             let _ = write!(
                 out,
