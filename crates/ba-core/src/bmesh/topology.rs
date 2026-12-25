@@ -41,10 +41,14 @@ impl Mesh {
         self.attrs.remap_edges(map);
     }
 
-    // Weld only selected vertices. Search neighbouring cells in a fixed
-    // order, group into clusters, and snap each cluster to its centroid
-    // (blending vertex weights, shape keys, and point attributes).
-    pub(super) fn weld(&mut self, ids: &BTreeSet<usize>, radius: f32) -> Result<()> {
+    // BMesh remove_doubles preserves the target; the Edit Mode operator can
+    // explicitly snap it to the centroid and average its point data.
+    pub(super) fn weld(
+        &mut self,
+        ids: &BTreeSet<usize>,
+        radius: f32,
+        use_centroid: bool,
+    ) -> Result<()> {
         ensure!(radius.is_finite() && radius > 0., "invalid weld distance");
         let mut cells = BTreeMap::<[i64; 3], Vec<usize>>::new();
         let mut map = (0..self.positions.len()).collect::<Vec<_>>();
@@ -74,21 +78,36 @@ impl Mesh {
             }
             if target == i {
                 cells.entry(cell).or_default().push(i);
-                clusters.entry(i).or_default().push(i);
             } else {
                 map[i] = target;
                 keep[target] |= keep[i];
                 keep[i] = false;
-                clusters.entry(target).or_default().push(i);
+                clusters.entry(target).or_insert_with(|| vec![target]).push(i);
             }
         }
-        // Move each merged cluster representative to the cluster centroid & blend vertex attributes.
-        for (rep, members) in clusters {
-            if members.len() <= 1 {
-                continue;
-            }
+        for (anchor, members) in clusters {
             let inv = 1.0 / members.len() as f32;
             let centroid = members.iter().map(|&v| self.positions[v]).sum::<Vec3>() * inv;
+            let rep = if members.len() == 2 {
+                anchor
+            } else {
+                // On equal distances Blender retains the earlier mesh vertex.
+                members.iter().copied().min_by(|&a, &b| {
+                    self.positions[a].distance_squared(centroid)
+                        .total_cmp(&self.positions[b].distance_squared(centroid))
+                        .then(a.cmp(&b))
+                }).unwrap()
+            };
+            if rep != anchor {
+                keep[rep] = keep[anchor];
+                keep[anchor] = false;
+                for &v in &members {
+                    map[v] = rep;
+                }
+            }
+            if !use_centroid {
+                continue;
+            }
             self.positions[rep] = centroid;
             let sources: Vec<(usize, f32)> = members.iter().map(|&v| (v, inv)).collect();
             if !self.attrs.vertex_weights.is_empty() {

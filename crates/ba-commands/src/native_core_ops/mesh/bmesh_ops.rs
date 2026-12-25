@@ -568,8 +568,10 @@ mod tests {
             "Cube",
             json!([{"op": "bevel", "offset": 0.2, "segments": 2, "profile": 0.5, "clamp_overlap": true}]),
         );
-        let (verts, _, faces) = counts(&out);
-        assert!(verts > 8 && faces > 6, "{out}");
+        assert_eq!(counts(&out), (56, 108, 54), "{out}");
+        assert!(positions(&h, "Cube").iter().any(|&p| {
+            p.into_iter().all(|axis| (axis.abs() - 0.915_470_05).abs() < 1e-6)
+        }));
         assert_eq!(euler(&out), 2, "{out}");
         assert!(closed(&h, "Cube"));
         assert_eq!(vec3(&out["bbox"]["dimensions"]), [2.0, 2.0, 2.0]);
@@ -844,6 +846,8 @@ mod tests {
             1
         );
         check(&h, "Soup", &out);
+        assert_eq!(out["bbox"]["min"][2], 0.0);
+        assert_eq!(out["bbox"]["max"][2], 0.0, "Blender BMesh retains the original coordinate");
 
         // Below the distance nothing merges; a vertex outside the selection is left alone.
         let mut h = Harness::empty();

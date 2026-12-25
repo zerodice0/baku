@@ -38,6 +38,45 @@ pub(super) use construct::apply;
 pub(super) use construct::apply_with_extra;
 pub(super) use construct::apply_with_extra_and_strength;
 
+/// The standalone editor tags only the geometry passed by the caller.
+pub(crate) fn bevel_edit_mesh(
+    mesh: &Mesh,
+    selected: impl Iterator<Item = usize>,
+    vertex_only: bool,
+    offset: f32,
+    segments: usize,
+    profile: f32,
+    clamp: bool,
+    edit_tags: Option<&mut [Vec<usize>; 3]>,
+) -> Option<Mesh> {
+    let params = Params {
+        offset,
+        offset_type: OffsetType::Offset,
+        seg: segments,
+        profile,
+        limit: Limit::Weight,
+        limit_offset: clamp,
+        loop_slide: false,
+        mat_nr: -1,
+        miter_outer: Miter::Sharp,
+        miter_inner: Miter::Sharp,
+        spread: 0.,
+    };
+    let mut weights = vec![0.; if vertex_only { mesh.positions.len() } else { mesh.edges.len() }];
+    for index in selected {
+        weights[index] = 1.;
+    }
+    let (extra, edge_weights) = if vertex_only {
+        (ExtraParams { affect_vertices: true, vert_weights: Some(weights), ..ExtraParams::default() }, None)
+    } else {
+        (ExtraParams::default(), Some(weights))
+    };
+    let mut remaining = usize::MAX;
+    construct::apply_kernel(
+        mesh, &params, &extra, edge_weights.as_deref(), None, None, 0, &mut remaining, edit_tags,
+    ).map(|(mesh, _)| mesh)
+}
+
 type EH = usize;
 type BV = usize;
 

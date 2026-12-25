@@ -74,17 +74,21 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
         Vec::new()
     };
 
+    let mut disp = Vec::new();
     let mut nurbs = Vec::new();
+    let resolv_ren = int_field(cu, &["resolv_ren"], 0);
     for n in cu.list("nurb") {
-        if let Some(spec) = read_nurb(n, resolu_ren) {
+        if n.int("type") == CU_NURBS && n.int("pntsv") > 1 {
+            if let Some(surface) = nurb_make_surface(n, [resolu_ren, resolv_ren]) {
+                disp.push(surface);
+            }
+        } else if let Some(spec) = read_nurb(n, resolu_ren) {
             nurbs.push(spec);
         }
     }
-    if nurbs.is_empty() {
+    if nurbs.is_empty() && disp.is_empty() {
         return Some(Mesh::default());
     }
-
-    let mut disp = Vec::new();
     let is_filled_2d = !cu_3d && (cu_flag & (CU_FRONT | CU_BACK)) != 0;
 
     if bevel_shapes.is_empty() && offset == 1.0 {
@@ -783,6 +787,144 @@ fn basis_nurb(
         }
     }
     (start, end)
+}
+
+/// One parameter direction of Blender's legacy NURBS surface evaluator.
+struct SurfaceAxis {
+    points: usize,
+    order: usize,
+    samples: usize,
+    cyclic: bool,
+    knots: Vec<f32>,
+}
+
+impl SurfaceAxis {
+    fn read(n: Value<'_>, v: bool, render_resolution: i64) -> Option<Self> {
+        let (p, o, f, r, k) = if v {
+            ("pntsv", "orderv", "flagv", "resolv", "knotsv")
+        } else {
+            ("pntsu", "orderu", "flagu", "resolu", "knotsu")
+        };
+        let points = usize::try_from(n.int(p)).ok()?;
+        let order = usize::try_from(n.int(o)).ok()?;
+        if !(2..=points).contains(&order) {
+            return None;
+        }
+        let flags = n.int(f);
+        let cyclic = flags & CU_NURB_CYCLIC != 0;
+        if flags & CU_NURB_BEZIER != 0
+            && (cyclic && points % (order - 1) != 0
+                || !cyclic && flags & CU_NURB_ENDPOINT == 0 && points == order)
+        {
+            return None;
+        }
+        let resolution = usize::try_from(if render_resolution == 0 { n.int(r) } else { render_resolution }).ok()?;
+        let samples = points.checked_mul(resolution)?;
+        if samples < 2 {
+            return None;
+        }
+        let len = points.checked_add(order)?.checked_add(if cyclic { order - 1 } else { 0 })?;
+        let bytes = n.data(k)?;
+        let knots: Vec<_> = (0..len).map(|i| read_f32(bytes, i)).collect::<Option<_>>()?;
+        if knots.iter().any(|x| !x.is_finite()) || !knots.is_sorted() {
+            return None;
+        }
+        Some(Self { points, order, samples, cyclic, knots })
+    }
+
+    fn basis_samples(&self) -> Option<Vec<(usize, Vec<f32>)>> {
+        let start = self.knots[self.order - 1];
+        let end = self.knots[self.knots.len() - if self.cyclic { 1 } else { self.order }];
+        let step = (end - start) / (self.samples - usize::from(!self.cyclic)) as f32;
+        let mut parameter = start;
+        let mut basis = vec![0.; self.knots.len()];
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(self.samples).ok()?;
+        for _ in 0..self.samples {
+            let (first, last) = basis_nurb(
+                parameter,
+                self.order,
+                self.knots.len() - self.order,
+                &self.knots,
+                &mut basis,
+            );
+            samples.push((first, basis.get(first..=last).unwrap_or_default().to_vec()));
+            parameter += step;
+        }
+        Some(samples)
+    }
+}
+
+fn nurb_make_surface(n: Value<'_>, render_resolution: [i64; 2]) -> Option<DispList> {
+    let u = SurfaceAxis::read(n, false, render_resolution[0])?;
+    let v = SurfaceAxis::read(n, true, render_resolution[1])?;
+    let count = u.samples.checked_mul(v.samples)?;
+    i32::try_from(count).ok()?;
+    let points_len = u.points.checked_mul(v.points)?;
+    let mut points = Vec::new();
+    points.try_reserve_exact(points_len).ok()?;
+    for p in n.array("bp").take(points_len) {
+        let point = p.floats::<4>("vec");
+        if point.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        points.push(point);
+    }
+    if points.len() != points_len {
+        return None;
+    }
+    let rational = points.iter().any(|p| p[3] != 1.);
+    let mut verts = Vec::new();
+    verts.try_reserve_exact(count).ok()?;
+    let mut weights = Vec::new();
+    if rational {
+        weights.try_reserve_exact(u.order.checked_mul(v.order)?).ok()?;
+    }
+    let u_samples = u.basis_samples()?;
+    let v_samples = v.basis_samples()?;
+    let points = points.as_slice();
+    for (first_u, basis_u) in &u_samples {
+        for (first_v, basis_v) in &v_samples {
+            let terms = || basis_v.iter().enumerate().flat_map(|(j, &bv)| {
+                let row = ((first_v + j) % v.points) * u.points;
+                basis_u.iter().enumerate().map(move |(i, &bu)| {
+                    (points[row + (first_u + i) % u.points], bu * bv)
+                })
+            });
+            let mut co = [0.; 3];
+            if rational {
+                weights.clear();
+                let mut sum = 0.;
+                for (point, w) in terms() {
+                    let w = w * point[3];
+                    sum += w;
+                    weights.push(w);
+                }
+                for ((p, _), w) in terms().zip(&weights) {
+                    for axis in 0..3 {
+                        co[axis] += p[axis] * (*w / sum);
+                    }
+                }
+            } else {
+                for (p, w) in terms() {
+                    for axis in 0..3 {
+                        co[axis] += p[axis] * w;
+                    }
+                }
+            }
+            verts.push(co);
+        }
+    }
+    Some(DispList {
+        kind: Kind::Surf,
+        verts,
+        parts: u.samples,
+        nr: v.samples,
+        flags: (if v.cyclic { DL_CYCL_U } else { 0 }) | (if u.cyclic { DL_CYCL_V } else { 0 }),
+        col: n.int("mat_nr").clamp(0, i16::MAX as i64) as i32,
+        rt: n.int("flag"),
+        tris: Vec::new(),
+    })
 }
 
 fn nurb_make_curve(spec: &NurbSpec, resolu: usize) -> Option<Vec<BevPoint>> {

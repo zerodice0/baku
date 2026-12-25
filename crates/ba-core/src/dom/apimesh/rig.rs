@@ -512,12 +512,15 @@ impl NativeEngine {
         })
     }
     pub fn api_bbone_matrix(&self, h: Handle, index: usize, rest: bool) -> Result<Mat4> {
-        let (rig, frame, i) = self.api_pose_rig(h)?;
-        rig.bbone_joints(&frame, i, rest)
-            .map_err(invalid)?
+        self.api_bbone_joints(h, rest)?
             .get(index)
             .copied()
             .ok_or_else(|| ShimError::range("B-Bone segment index"))
+    }
+
+    pub(crate) fn api_bbone_joints(&self, h: Handle, rest: bool) -> Result<Vec<Mat4>> {
+        let (rig, frame, i) = self.api_pose_rig(h)?;
+        rig.bbone_joints(&frame, i, rest).map_err(invalid)
     }
     pub fn api_bbone_index(&self, h: Handle, point: Vec3) -> Result<(usize, f32)> {
         let (rig, _, i) = self.api_pose_rig(h)?;

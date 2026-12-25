@@ -29,8 +29,14 @@ function __particleMembers(p, type) {
   }
   if (type === "ParticleSystem") {
     __member(p, "particles", function () {
-      const data = __host.particleFrame(this.__h);
-      return data.particles.map(p => Object.freeze({ ...p, location: __Vector(p.location), velocity: __Vector(p.velocity), angular_velocity: __Vector(p.angular_velocity), rotation: __Quaternion(p.rotation) }));
+      const data = __host.particleFrame(this.__h, true);
+      return data.particles.map(p => Object.freeze({
+        ...p, location: __Vector(p.location), velocity: __Vector(p.velocity),
+        angular_velocity: __Vector(p.angular_velocity), rotation: __Quaternion(p.rotation),
+        hair_keys: Object.freeze((p.hair_keys ?? []).map(key => Object.freeze({
+          ...key, co: __Vector(key.co), co_local: __Vector(key.co_local),
+        }))),
+      }));
     });
     __member(p, "child_particles", function () {
       const data = __host.particleFrame(this.__h);

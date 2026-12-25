@@ -3,6 +3,7 @@
 //! the vector and matrix arithmetic it shares with its callers. The daemon's command
 //! module and the CLI's in-process host both measure with this one kernel.
 
+mod bone_heat;
 pub mod bvh;
 pub mod math;
 pub mod solid;

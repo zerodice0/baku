@@ -71,7 +71,8 @@ fn texture_slot_clear(args: Vec<HostValue>) -> Host {
 fn frame(args: Vec<HostValue>) -> Host {
     step("ParticleSystem.particles", |run| {
         let system = run.refs.record(number(&args, 0)?)?;
-        let (data, warnings) = run.engine.particle_frame_data(system, None)?;
+        let include_hair_keys = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let (data, warnings) = run.engine.particle_frame_data_with_keys(system, None, include_hair_keys)?;
         for w in warnings {
             if run.warnings.len() >= 20 {
                 break;

@@ -7,6 +7,7 @@ mod adjacent_geometry;
 mod arc_geometry;
 #[path = "bm_bevel.rs"]
 mod bm_bevel;
+pub(crate) use bm_bevel::bevel_edit_mesh;
 #[path = "boolean.rs"]
 mod boolean;
 #[path = "cache_geometry.rs"]

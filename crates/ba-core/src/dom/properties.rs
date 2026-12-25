@@ -939,7 +939,7 @@ fn object_parent_matrix(
     Ok(world * relative.inverse())
 }
 
-fn parse_flat_matrix(value: &Value) -> Result<Mat4> {
+pub(super) fn parse_flat_matrix(value: &Value) -> Result<Mat4> {
     let items = value
         .as_array()
         .filter(|items| items.len() == 16)
