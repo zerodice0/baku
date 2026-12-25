@@ -151,6 +151,15 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("bConstraintTarget", "weight") => Number("weight", 0., 1.),
         ("FCurve", "mute") => Bit("flag", 1 << 4),
         ("FCurve", "array_index") => Int("array_index", 0, i32::MAX as i64),
+        ("Object", "animation_visualization.motion_path.frame_start") => {
+            Int("avs.path_sf", i32::MIN.into(), i32::MAX.into())
+        }
+        ("Object", "animation_visualization.motion_path.frame_end") => {
+            Int("avs.path_ef", i32::MIN.into(), i32::MAX.into())
+        }
+        ("Object", "animation_visualization.motion_path.frame_before") => Int("avs.path_bc", 1, 524_287),
+        ("Object", "animation_visualization.motion_path.frame_after") => Int("avs.path_ac", 1, 524_287),
+        ("Object", "animation_visualization.motion_path.frame_step") => Int("avs.path_step", 1, 100),
         ("Bone", "head") => Vector("head", 3),
         ("Bone", "tail") => Vector("tail", 3),
         ("Bone", "roll") => Number("roll", -MAX, MAX),
@@ -393,11 +402,6 @@ fn constraint_data_mapping(record: Record<'_>, name: &str) -> Option<Field> {
             "yScaleMode",
             &[("NONE", 0), ("FIT_CURVE", 1), ("BONE_ORIGINAL", 2)],
         ),
-        ("Object", "animation_visualization.motion_path.frame_start") => Int("avs.path_sf", i32::MIN.into(), i32::MAX.into()),
-        ("Object", "animation_visualization.motion_path.frame_end") => Int("avs.path_ef", i32::MIN.into(), i32::MAX.into()),
-        ("Object", "animation_visualization.motion_path.frame_before") => Int("avs.path_bc", 1, 524_287),
-        ("Object", "animation_visualization.motion_path.frame_after") => Int("avs.path_ac", 1, 524_287),
-        ("Object", "animation_visualization.motion_path.frame_step") => Int("avs.path_step", 1, 100),
         ("bTransformConstraint", "mix_mode") => Enum("mix_mode_loc", &[("REPLACE", 1), ("ADD", 0)]),
         ("bTransformConstraint", "mix_mode_rot") => Enum(
             "mix_mode_rot",

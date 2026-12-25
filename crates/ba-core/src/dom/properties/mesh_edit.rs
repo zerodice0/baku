@@ -1,16 +1,55 @@
 //! Mesh editing and UV state.
 
 use super::{
-    Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value,
-    axis_angle_to_mat3, euler_to_mat3_mode, json, matrix_euler, object_matrix, quat_wxyz_to_mat3,
+    Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value, axis_angle_to_mat3,
+    euler_to_mat3_mode, json, matrix_euler, object_matrix, quat_wxyz_to_mat3,
 };
+use crate::dom::Edit;
 use glam::{Mat3, Mat4, Quat, Vec3};
+
+const CURSOR_ROTATION_MODES: &[(&str, i64)] = &[
+    ("AXIS_ANGLE", -1),
+    ("QUATERNION", 0),
+    ("XYZ", 1),
+    ("XZY", 2),
+    ("YXZ", 3),
+    ("YZX", 4),
+    ("ZXY", 5),
+    ("ZYX", 6),
+];
+
+fn cursor_rotation(scene: Record<'_>, mode: i32) -> Mat3 {
+    match mode {
+        -1 => axis_angle_to_mat3(
+            scene.floats("cursor.rotation_axis"),
+            scene.float("cursor.rotation_angle"),
+        ),
+        0 => quat_wxyz_to_mat3(scene.floats("cursor.rotation_quaternion")),
+        _ => euler_to_mat3_mode(scene.floats("cursor.rotation_euler"), mode),
+    }
+}
+
+fn write_cursor_rotation(edit: &mut Edit<'_>, key: Key, rot: &Mat3, mode: i32) -> Result<()> {
+    match mode {
+        -1 => {
+            let (axis, angle) = Quat::from_mat3(rot).normalize().to_axis_angle();
+            edit.floats(key, "cursor.rotation_axis", &axis.to_array())?;
+            edit.floats(key, "cursor.rotation_angle", &[angle])
+        }
+        0 => {
+            let [x, y, z, w] = Quat::from_mat3(rot).normalize().to_array();
+            edit.floats(key, "cursor.rotation_quaternion", &[w, x, y, z])
+        }
+        _ => edit.floats(key, "cursor.rotation_euler", &matrix_euler(rot, mode)),
+    }
+}
 
 pub(super) fn mapping(v: Record<'_>, path: &str) -> Option<Field> {
     match (v.ty(), path) {
         ("Object", "mode") => Some(Field::Int("mode", 0, i32::MAX.into())),
         ("ToolSettings", "selectmode") => Some(Field::Int("selectmode", 1, 7)),
         ("ToolSettings", "use_uv_select_sync") => Some(Field::Bit("uv_flag", 1 << 0)),
+        ("Scene", "cursor.rotation_mode") => Some(Field::Enum("cursor.rotation_mode", CURSOR_ROTATION_MODES)),
         _ => None,
     }
 }
@@ -36,11 +75,7 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
         }
         if path == "cursor.matrix" {
             let mode = scene.int("cursor.rotation_mode") as i32;
-            let rot = match mode {
-                -1 => axis_angle_to_mat3(scene.floats("cursor.rotation_axis"), scene.float("cursor.rotation_angle")),
-                0 => quat_wxyz_to_mat3(scene.floats("cursor.rotation_quaternion")),
-                _ => euler_to_mat3_mode(scene.floats("cursor.rotation_euler"), mode),
-            };
+            let rot = cursor_rotation(scene, mode);
             let mat = Mat4::from_cols(rot.x_axis.extend(0.), rot.y_axis.extend(0.),
                 rot.z_axis.extend(0.), Vec3::from_array(loc).extend(1.));
             return Ok(Some(json!(mat.to_cols_array())));
@@ -96,19 +131,24 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
         }
         e.edit(|edit| {
             edit.floats(h.key, "cursor.location", &matrix.w_axis.truncate().to_array())?;
-            match mode {
-                -1 => {
-                    let (axis, angle) = Quat::from_mat3(&rot).normalize().to_axis_angle();
-                    edit.floats(h.key, "cursor.rotation_axis", &axis.to_array())?;
-                    edit.floats(h.key, "cursor.rotation_angle", &[angle])
-                }
-                0 => {
-                    let [x, y, z, w] = Quat::from_mat3(&rot).normalize().to_array();
-                    edit.floats(h.key, "cursor.rotation_quaternion", &[w, x, y, z])
-                }
-                _ => edit.floats(h.key, "cursor.rotation_euler", &matrix_euler(&rot, mode)),
-            }
+            write_cursor_rotation(edit, h.key, &rot, mode)
         })?;
+        return Ok(true);
+    }
+    if path == "cursor.rotation_mode" && e.value(h)?.ty() == "Scene" {
+        let scene = e.value(h)?;
+        let old = scene.int("cursor.rotation_mode") as i32;
+        let mode = CURSOR_ROTATION_MODES.iter()
+            .find(|(name, _)| value.as_str() == Some(*name))
+            .map(|(_, mode)| *mode as i32)
+            .ok_or_else(|| ShimError::value("cursor.rotation_mode expects a rotation mode"))?;
+        if old != mode {
+            let rot = cursor_rotation(scene, old);
+            e.edit(|edit| {
+                write_cursor_rotation(edit, h.key, &rot, mode)?;
+                edit.int(h.key, "cursor.rotation_mode", i64::from(mode))
+            })?;
+        }
         return Ok(true);
     }
     if path == "cursor.location" && e.value(h)?.ty() == "Scene" {
