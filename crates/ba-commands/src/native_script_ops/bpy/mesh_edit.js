@@ -262,12 +262,13 @@ function __evaluatedObject(h, graph) {
     if (base.type !== "MESH") return base.data;
     const frame = __meshEvaluationState().frame, lease = __meshGraphLease(graph);
     if (evaluatedFrame !== frame || evaluatedGraph !== lease) {
+      evaluated?.release();
       const raw = __host.objectmeshsnapshot(h, true);
-      evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease).mesh;
+      evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease);
       evaluatedFrame = frame;
       evaluatedGraph = lease;
     }
-    return evaluated;
+    return evaluated?.mesh ?? null;
   });
   __member(eo, "dimensions", function () { return __custom_vec(3, "v", () => __host.obdim(h, true)); });
   __member(eo, "bound_box", function () { return __host.obbb(h, true); });
@@ -318,6 +319,11 @@ function __meshSnapshot(raw, frame, graph) {
     Object.defineProperty(data,key,{value,writable:true,enumerable:true,configurable:true});
   };
   const count = (d,key) => lengths[key] ?? d[key].length;
+  const release = () => {
+    columns?.column();
+    data = columns = null;
+    attrs?.clear();
+  };
   const dense = () => {
     const d=live();
     for (const key of __meshSnapshotKeys) void d[key];
@@ -329,8 +335,7 @@ function __meshSnapshot(raw, frame, graph) {
     const a = frame?.removed, b = graph?.removed;
     const invalidated = a && (!b || a.order < b.order) ? a : b;
     if (invalidated) {
-      data = columns = null;
-      attrs?.clear();
+      release();
       const message = type
         ? `${invalidated.call} invalidated the evaluated mesh this ${type} belongs to; reacquire it via ob.evaluated_get(depsgraph).data or read D.meshes[...]`
         : `${invalidated.call} invalidated this evaluated mesh; reacquire it via ob.evaluated_get(depsgraph) or read D.meshes[...]`;
@@ -679,7 +684,7 @@ function __meshSnapshot(raw, frame, graph) {
     __member(layers,"active",()=>layers.get(live().activeUV)??layers[0]??null);
     return layers;
   });
-  return {mesh,clear(call){freedBy=call;data=columns=null;attrs?.clear();__apiTangents.delete(geometry);}};
+  return {mesh,release,clear(call){freedBy=call;release();__apiTangents.delete(geometry);}};
 }
 
 function __meshIndexArray(values) {

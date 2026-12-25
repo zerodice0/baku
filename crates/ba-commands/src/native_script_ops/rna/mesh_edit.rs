@@ -865,10 +865,21 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let authored = read.authored;
         let source_old = read.source_old;
         let object_old = object.old();
-        let mesh = read.mesh;
+        let captured = std::sync::Mutex::new(Some((read.mesh, document, original_rest)));
         let matches_authored = std::sync::OnceLock::new();
         let column = HostFunction::new(move |args, _| -> Host {
-            let Some(HostValue::String(key)) = args.first() else { return Ok(HostValue::Undefined) };
+            let mut captured = captured.lock().unwrap();
+            // The VM retains registered host functions until the run ends.
+            // A no-argument call releases the buffers without keeping a second callback.
+            if args.is_empty() {
+                drop(captured.take());
+                return Ok(HostValue::Undefined);
+            }
+            let (Some(HostValue::String(key)), Some((mesh, document, original_rest))) =
+                (args.first(), captured.as_ref())
+            else {
+                return Ok(HostValue::Undefined);
+            };
             let range = match (args.get(1), args.get(2)) {
                 (Some(HostValue::Number(start)), Some(HostValue::Number(len))) => Some((*start as usize, *len as usize)),
                 _ => None,
@@ -916,16 +927,16 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 "sharpEdges" => flags(&mesh.sharp_edge),
                 "uvNames" => HostValue::array(mesh.uv_maps.iter().map(|a| HostValue::from(a.name.as_str()))),
                 "customNormals" if mesh.custom_normals.is_some() => {
-                    let normals = ba_core::dom::api_mesh_normals(&mesh, "CORNER").map_err(|e| thrown(&e))?;
+                    let normals = ba_core::dom::api_mesh_normals(mesh, "CORNER").map_err(|e| thrown(&e))?;
                     f32_array(normals.as_flattened())
                 }
                 "customNormals" => HostValue::Null,
                 "restPosition" if rest_position => {
-                    f32_column(original_rest.as_ref().unwrap_or(&mesh).positions.as_flattened())
+                    f32_column(original_rest.as_ref().unwrap_or(mesh).positions.as_flattened())
                 }
                 "restPosition" => HostValue::Null,
                 "attributeLayout" => snapshot_attribute_layout(
-                    &mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
+                    mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
                     document.get(object_old), same_topology(), rest_position,
                 ).map_err(|e| thrown(&e))?,
                 "activeUV" => same_topology().then(|| document.get(source_old)).flatten()
@@ -934,7 +945,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                     .map_or(HostValue::Null, HostValue::from),
                 "weights" => HostValue::from_json(&json!(mesh.weights)),
                 key if key.starts_with("attribute:") => snapshot_attribute_column(
-                    &mesh, same_topology().then(|| document.get(source_old)).flatten(),
+                    mesh, same_topology().then(|| document.get(source_old)).flatten(),
                     &key["attribute:".len()..],
                 ).map_err(|e| thrown(&e))?,
                 _ => HostValue::Undefined,
