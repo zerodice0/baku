@@ -10,8 +10,9 @@
 //! involved.
 
 use super::edit::{Edit, Key};
+use super::MeshEditKind;
 use super::{Handle, NativeEngine, Result, ShimError};
-use ba_blend::{Blend, Endian, Value};
+use ba_blend::{Blend, Endian, Value, codec::BlockPayload};
 use std::collections::HashSet;
 
 mod attributes;
@@ -556,6 +557,35 @@ fn read_corner_edges(mesh: Value<'_>, attrs: &[AttrInfo], corners: usize) -> Res
         return Err(ShimError::value("mesh corner edge count mismatch"));
     }
     Ok(extracted.corner_edges)
+}
+
+fn copy_from_row<T: Copy>(column: &[T], index: usize, out: &mut [T]) -> Result<()> {
+    let width = out.len();
+    let row = index.checked_mul(width)
+        .and_then(|start| column.get(start..start.saturating_add(width)))
+        .ok_or_else(|| ShimError::range("mesh element index out of range"))?;
+    out.copy_from_slice(row);
+    Ok(())
+}
+
+fn face_offset_pair(mesh: Value<'_>, face: usize) -> Result<[i32; 2]> {
+    let counts = mesh_counts(mesh)?;
+    check_mesh_row(face, counts.faces)?;
+    let mut pair = [0; 8];
+    for name in ["poly_offset_indices", "face_offset_indices"] {
+        let old = mesh.ptr(name);
+        if old != 0 && mesh.file().read_local_payload(mesh.old(), old, face * 4, &mut pair).is_some() {
+            let endian = mesh.header().endian;
+            let start = draw_i32(endian, &pair, 0);
+            let end = draw_i32(endian, &pair, 4);
+            if start >= 0 && end >= start && end as usize <= counts.corners {
+                return Ok([start, end]);
+            }
+            return Err(ShimError::value("invalid mesh face offsets"));
+        }
+    }
+    let offsets = read_face_offsets(mesh, counts.faces)?;
+    Ok([offsets[face], offsets[face + 1]])
 }
 
 fn read_face_offsets(mesh: Value<'_>, faces: usize) -> Result<Vec<i32>> {
@@ -1643,6 +1673,21 @@ struct AttrTarget {
     index: usize,
     storage_type: i64,
     data_ptr: u64,
+    kind: Option<MeshEditKind>,
+}
+
+fn mesh_row_kind(name: &str, domain: i64, data_type: i64) -> Option<MeshEditKind> {
+    Some(match (name, domain, data_type) {
+        (".edge_verts" | ".corner_vert" | ".corner_edge", _, _) => return None,
+        ("position", DOMAIN_POINT, DT_FLOAT3) => MeshEditKind::Positions,
+        (_, DOMAIN_CORNER, DT_FLOAT2) => MeshEditKind::Uv,
+        (_, _, DT_FLOAT_COLOR | DT_BYTE_COLOR) => MeshEditKind::Color,
+        (_, DOMAIN_POINT, _) => MeshEditKind::Points,
+        (_, DOMAIN_EDGE, _) => MeshEditKind::Edges,
+        (_, DOMAIN_FACE, _) => MeshEditKind::Faces,
+        (_, DOMAIN_CORNER, _) => MeshEditKind::Corners,
+        _ => return None,
+    })
 }
 
 #[derive(Clone)]
@@ -1748,6 +1793,7 @@ fn existing_attr_plan_color(
                 index: attr.index,
                 storage_type: attr.storage_type,
                 data_ptr: attr.data_ptr,
+                kind: mesh_row_kind(&attr.name, attr.domain, attr.data_type),
             }),
         },
     })
@@ -2181,179 +2227,160 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
     }
 }
 
-fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
-    if plan.scalar != Scalar::Float
-        || !matches!(
-            plan.encoding,
-            Encoding::F32 | Encoding::SrgbRgba8 | Encoding::LinearRgba8
-        )
-    {
-        return Err(ShimError::value("expected a Float32Array target"));
-    }
-    let expected = plan
-        .count
-        .checked_mul(plan.width)
-        .ok_or_else(|| ShimError::range("buffer too large"))?;
-    if values.len() != expected {
-        return Err(ShimError::value(format!(
-            "expected {expected} floats, got {}",
-            values.len()
-        )));
-    }
-    if values.iter().any(|v| !v.is_finite()) {
-        return Err(ShimError::value("non-finite float in buffer"));
-    }
-    let item_bytes = plan.width * encoding_size(plan.encoding);
-    if plan.count == 0 {
-        return Ok(Payload {
-            bytes: Vec::new(),
-            item_bytes,
-            promote: false,
-        });
-    }
-    let encode_item = |chunk: &[f32]| -> Vec<u8> {
-        let mut item = vec![0u8; item_bytes];
-        match plan.encoding {
-            Encoding::F32 => {
-                for (c, &value) in chunk.iter().enumerate() {
-                    put_f32(plan.endian, &mut item[c * 4..], value);
-                }
-            }
-            Encoding::SrgbRgba8 => {
-                item[0] = linear_to_srgb_byte(chunk[0]);
-                item[1] = linear_to_srgb_byte(chunk[1]);
-                item[2] = linear_to_srgb_byte(chunk[2]);
-                item[3] = unit_to_byte(chunk[3]);
-            }
-            Encoding::LinearRgba8 => {
-                for (c, &value) in chunk.iter().enumerate() {
-                    item[c] = unit_to_byte(value);
-                }
-            }
-            Encoding::I32 | Encoding::U8Bool => unreachable!("float encodings only"),
-        }
-        item
-    };
-    let total_bytes = plan
-        .count
-        .checked_mul(item_bytes)
-        .ok_or_else(|| ShimError::range("buffer too large"))?;
-    if plan.single {
-        let first = encode_item(&values[..plan.width]);
-        let mut bytes = Vec::with_capacity(total_bytes);
-        bytes.extend_from_slice(&first);
-        let mut uniform = true;
-        for chunk in values[plan.width..].chunks_exact(plan.width) {
-            let item = encode_item(chunk);
-            if item != first {
-                uniform = false;
-            }
-            bytes.extend_from_slice(&item);
-        }
-        if uniform {
-            return Ok(Payload {
-                bytes: first,
-                item_bytes,
-                promote: false,
-            });
-        }
-        return Ok(Payload {
-            bytes,
-            item_bytes,
-            promote: true,
-        });
-    }
-    let mut bytes = Vec::with_capacity(total_bytes);
-    for chunk in values.chunks_exact(plan.width) {
-        bytes.extend_from_slice(&encode_item(chunk));
-    }
-    Ok(Payload {
-        bytes,
-        item_bytes,
-        promote: false,
-    })
+#[derive(Clone, Copy)]
+enum ColumnInput<'a> {
+    Floats(&'a [f32]),
+    Ints(&'a [i32]),
+    LeFloats(&'a [u8]),
+    LeInts(&'a [u8]),
+    Bytes(&'a [u8]),
 }
 
-fn encode_ints(plan: &TargetPlan, values: &[i32]) -> Result<Payload> {
-    if plan.scalar != Scalar::Int {
-        return Err(ShimError::value("expected an integer target"));
+impl<'a> ColumnInput<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Floats(values) => values.len(),
+            Self::Ints(values) => values.len(),
+            Self::LeFloats(bytes) | Self::LeInts(bytes) => bytes.len() / 4,
+            Self::Bytes(bytes) => bytes.len(),
+        }
     }
-    let expected = plan
-        .count
-        .checked_mul(plan.width)
-        .ok_or_else(|| ShimError::range("buffer too large"))?;
-    if values.len() != expected {
-        return Err(ShimError::value(format!(
-            "expected {expected} integers, got {}",
-            values.len()
-        )));
+
+    fn scalar(self) -> Scalar {
+        match self {
+            Self::Floats(_) | Self::LeFloats(_) => Scalar::Float,
+            _ => Scalar::Int,
+        }
     }
-    let scalar_size = encoding_size(plan.encoding);
-    let item_bytes = plan.width * scalar_size;
-    if plan.count == 0 {
-        return Ok(Payload {
-            bytes: Vec::new(),
-            item_bytes,
-            promote: false,
-        });
+
+    fn float(self, i: usize) -> f32 {
+        match self {
+            Self::Floats(values) => values[i],
+            Self::LeFloats(bytes) => draw_f32(Endian::Little, bytes, i * 4),
+            _ => unreachable!("float column"),
+        }
     }
-    let encode_item = |chunk: &[i32]| -> Result<Vec<u8>> {
-        let mut item = vec![0u8; item_bytes];
-        for (c, &value) in chunk.iter().enumerate() {
-            let dst = &mut item[c * scalar_size..(c + 1) * scalar_size];
-            match plan.encoding {
-                Encoding::I32 => put_i32(plan.endian, dst, value),
-                Encoding::U8Bool => {
-                    let flag = (value != 0) ^ plan.invert_bool;
-                    dst[0] = u8::from(flag);
+
+    fn int(self, i: usize) -> i32 {
+        match self {
+            Self::Ints(values) => values[i],
+            Self::LeInts(bytes) => draw_i32(Endian::Little, bytes, i * 4),
+            Self::Bytes(bytes) => i32::from(bytes[i]),
+            _ => unreachable!("integer column"),
+        }
+    }
+
+    fn native_bytes(self, plan: &TargetPlan) -> Option<&'a [u8]> {
+        if !matches!(plan.endian, Endian::Little) {
+            return None;
+        }
+        match (self, plan.encoding) {
+            (Self::Floats(values), Encoding::F32) if cfg!(target_endian = "little") => Some(bytemuck::cast_slice(values)),
+            (Self::Ints(values), Encoding::I32) if cfg!(target_endian = "little") => Some(bytemuck::cast_slice(values)),
+            (Self::LeFloats(bytes), Encoding::F32) | (Self::LeInts(bytes), Encoding::I32) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn validate(self, plan: &TargetPlan, rows: usize) -> Result<()> {
+        if self.scalar() != plan.scalar {
+            return Err(ShimError::value(if plan.scalar == Scalar::Float {
+                "expected a Float32Array target"
+            } else {
+                "expected an integer target"
+            }));
+        }
+        let expected = rows.checked_mul(plan.width)
+            .ok_or_else(|| ShimError::range("buffer too large"))?;
+        let len = self.len();
+        if len != expected {
+            let ty = if plan.scalar == Scalar::Float { "floats" } else { "integers" };
+            return Err(ShimError::value(format!("expected {expected} {ty}, got {len}")));
+        }
+        let finite = match self {
+            Self::Floats(values) => values.iter().all(|v| v.is_finite()),
+            Self::LeFloats(bytes) => bytes.as_chunks::<4>().0.iter().all(|v| f32::from_le_bytes(*v).is_finite()),
+            _ => true,
+        };
+        if !finite {
+            return Err(ShimError::value("non-finite float in buffer"));
+        }
+        Ok(())
+    }
+
+    fn encode_row(self, plan: &TargetPlan, row: usize, dst: &mut [u8]) {
+        let first = row * plan.width;
+        match plan.encoding {
+            Encoding::F32 => {
+                for (c, slot) in dst.chunks_exact_mut(4).enumerate() {
+                    put_f32(plan.endian, slot, self.float(first + c));
                 }
-                Encoding::F32 | Encoding::SrgbRgba8 | Encoding::LinearRgba8 => {
-                    return Err(ShimError::value("expected a Float32Array target"));
+            }
+            Encoding::I32 => {
+                for (c, slot) in dst.chunks_exact_mut(4).enumerate() {
+                    put_i32(plan.endian, slot, self.int(first + c));
+                }
+            }
+            Encoding::U8Bool => {
+                dst[0] = u8::from((self.int(first) != 0) ^ plan.invert_bool);
+            }
+            Encoding::SrgbRgba8 => {
+                for (c, slot) in dst[..3].iter_mut().enumerate() {
+                    *slot = linear_to_srgb_byte(self.float(first + c));
+                }
+                dst[3] = unit_to_byte(self.float(first + 3));
+            }
+            Encoding::LinearRgba8 => {
+                for (c, slot) in dst.iter_mut().enumerate() {
+                    *slot = unit_to_byte(self.float(first + c));
                 }
             }
         }
-        Ok(item)
-    };
-    if plan.single {
-        let first = encode_item(&values[..plan.width])?;
-        let mut bytes = Vec::with_capacity(values.len() * scalar_size);
-        bytes.extend_from_slice(&first);
-        let mut uniform = true;
-        for chunk in values[plan.width..].chunks_exact(plan.width) {
-            let item = encode_item(chunk)?;
-            if item != first {
-                uniform = false;
-            }
-            bytes.extend_from_slice(&item);
-        }
-        if uniform {
-            return Ok(Payload {
-                bytes: first,
-                item_bytes,
-                promote: false,
-            });
-        }
-        return Ok(Payload {
-            bytes,
-            item_bytes,
-            promote: true,
-        });
     }
-    let mut bytes = Vec::with_capacity(values.len() * scalar_size);
-    for chunk in values.chunks_exact(plan.width) {
-        bytes.extend_from_slice(&encode_item(chunk)?);
-    }
-    Ok(Payload {
-        bytes,
-        item_bytes,
-        promote: false,
-    })
 }
+
+fn encode_column(plan: &TargetPlan, input: ColumnInput<'_>) -> Result<Payload> {
+    input.validate(plan, plan.count)?;
+    let item_bytes = plan.width * encoding_size(plan.encoding);
+    let total = plan.count.checked_mul(item_bytes)
+        .ok_or_else(|| ShimError::range("buffer too large"))?;
+    if total == 0 {
+        return Ok(Payload { bytes: Vec::new(), item_bytes, promote: false });
+    }
+    let direct = input.native_bytes(plan);
+    if !plan.single && let Some(bytes) = direct {
+        return Ok(Payload { bytes: bytes.to_vec(), item_bytes, promote: false });
+    }
+    if plan.single {
+        let mut first = [0; 64];
+        let first = &mut first[..item_bytes];
+        input.encode_row(plan, 0, first);
+        let mut next = [0; 64];
+        let next = &mut next[..item_bytes];
+        let uniform = (1..plan.count).all(|i| {
+            input.encode_row(plan, i, next);
+            next == first
+        });
+        if uniform {
+            return Ok(Payload { bytes: first.to_vec(), item_bytes, promote: false });
+        }
+    }
+    let mut bytes = vec![0; total];
+    if let Some(direct) = direct {
+        bytes.copy_from_slice(direct);
+    } else {
+        for (i, row) in bytes.chunks_exact_mut(item_bytes).enumerate() {
+            input.encode_row(plan, i, row);
+        }
+    }
+    Ok(Payload { bytes, item_bytes, promote: plan.single })
+}
+
 fn create_attribute(
     e: &mut Edit,
     mesh_old: u64,
     plan: &TargetPlan,
-    payload: &Payload,
+    payload: Payload,
 ) -> Result<()> {
     let Location::Create {
         name,
@@ -2414,7 +2441,7 @@ fn create_attribute(
     } else {
         Vec::new()
     };
-    let data_key = e.raw(mesh_old, &payload.bytes)?;
+    let data_key = e.add_owned_raw_data(mesh_old, payload.bytes)?;
     let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
     {
         let bytes = e.bytes_mut(arr_key)?;
@@ -2527,7 +2554,7 @@ fn promote_single_attribute(
     e: &mut Edit,
     mesh_old: u64,
     plan: &TargetPlan,
-    payload: &Payload,
+    payload: Payload,
     old_values: u64,
     attr: AttrTarget,
 ) -> Result<()> {
@@ -2553,7 +2580,7 @@ fn promote_single_attribute(
     }
     let attr_storage_off = field_offset(dna, "Attribute", "storage_type")?;
     let attr_data_off = field_offset(dna, "Attribute", "data")?;
-    let data_key = e.raw(mesh_old, &payload.bytes)?;
+    let data_key = e.add_owned_raw_data(mesh_old, payload.bytes)?;
     let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
     {
         let bytes = e.bytes_mut(arr_key)?;
@@ -2611,61 +2638,122 @@ fn promote_single_attribute(
     Ok(())
 }
 
+fn read_plan_row(mesh: Value<'_>, plan: &TargetPlan, index: usize, row: &mut [u8]) -> Result<()> {
+    let Location::Existing { old, offset, stride, .. } = plan.location else {
+        return Err(ShimError::missing("mesh attribute data"));
+    };
+    let index = if plan.single { 0 } else { index };
+    let at = stride.checked_mul(index).and_then(|n| n.checked_add(offset))
+        .ok_or_else(|| ShimError::range("mesh row offset overflow"))?;
+    mesh.file().read_local_payload(mesh.old(), old, at, row)
+        .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))
+}
+
+fn check_mesh_row(index: usize, count: usize) -> Result<()> {
+    if index >= count {
+        return Err(ShimError::range("mesh element index out of range"));
+    }
+    Ok(())
+}
+
 fn apply_plan(
     engine: &mut NativeEngine,
     mesh_old: u64,
     plan: TargetPlan,
-    payload: Payload,
+    mut payload: Payload,
 ) -> Result<()> {
     if plan.count == 0 {
         return Ok(());
     }
-    engine.edit(|e| match &plan.location {
-        Location::Existing {
-            old,
-            offset,
-            stride,
-            attr,
-        } => {
-            let old = *old;
-            let offset = *offset;
-            let stride = *stride;
+    engine.edit(|e| match plan.location {
+        Location::Existing { old, offset, stride, attr } => {
             if plan.single && payload.promote {
-                let Some(attr) = *attr else {
-                    return Err(ShimError::invalid("missing attribute record"));
-                };
-                return promote_single_attribute(e, mesh_old, &plan, &payload, old, attr);
+                let attr = attr.ok_or_else(|| ShimError::invalid("missing attribute record"))?;
+                return promote_single_attribute(e, mesh_old, &plan, payload, old, attr);
             }
-            {
-                let key = Key::data(mesh_old, old);
+            let key = Key::data(mesh_old, old);
+            let items = if plan.single { 1 } else { plan.count };
+            let meta = e.file.local_block_meta(mesh_old, old)
+                .ok_or_else(|| ShimError::removed("mesh data block missing"))?;
+            let end = (items - 1).checked_mul(stride).and_then(|n| n.checked_add(offset))
+                .and_then(|n| n.checked_add(payload.item_bytes))
+                .filter(|&end| end <= meta.len)
+                .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))?;
+            if meta.sdna == 0 && offset == 0 && stride == payload.item_bytes && meta.len - end <= 3 {
+                let pad = meta.len - end;
+                if pad != 0 {
+                    let mut tail = [0; 3];
+                    e.file.read_local_payload(mesh_old, old, end, &mut tail[..pad])
+                        .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))?;
+                    payload.bytes.extend_from_slice(&tail[..pad]);
+                }
+                e.replace_raw_data(key, payload.bytes)?;
+                if !plan.single && let Some(kind) = attr.and_then(|target| target.kind) {
+                    e.note_mesh_row(mesh_old, kind, 0..plan.count);
+                }
+            } else {
                 let bytes = e.bytes_mut(key)?;
-                let items = if plan.single { 1 } else { plan.count };
-                let last = items
-                    .checked_sub(1)
-                    .and_then(|n| n.checked_mul(stride))
-                    .and_then(|n| n.checked_add(payload.item_bytes))
-                    .ok_or_else(|| ShimError::range("buffer offset overflow"))?;
-                let end = offset
-                    .checked_add(last)
-                    .ok_or_else(|| ShimError::range("buffer offset overflow"))?;
-                if bytes.len() < end {
-                    return Err(ShimError::value("mesh buffer extends past data block"));
-                }
-                for i in 0..items {
+                for (i, src) in payload.bytes.chunks_exact(payload.item_bytes).enumerate() {
                     let start = offset + i * stride;
-                    let src = i * payload.item_bytes;
-                    bytes[start..start + payload.item_bytes]
-                        .copy_from_slice(&payload.bytes[src..src + payload.item_bytes]);
+                    bytes[start..start + src.len()].copy_from_slice(src);
                 }
             }
-            if let Some(attr) = *attr
-                && attr.storage_type == 0
-            {
+            if let Some(attr) = attr.filter(|attr| attr.storage_type == 0) {
                 clear_array_sharing(e, mesh_old, attr.data_ptr)?;
             }
             Ok(())
         }
-        Location::Create { .. } => create_attribute(e, mesh_old, &plan, &payload),
+        Location::Create { .. } => create_attribute(e, mesh_old, &plan, payload),
+    })
+}
+
+fn apply_row(
+    engine: &mut NativeEngine,
+    mesh_old: u64,
+    plan: TargetPlan,
+    index: usize,
+    input: ColumnInput<'_>,
+) -> Result<()> {
+    let Location::Existing { old, offset, stride, attr } = plan.location else {
+        return Err(ShimError::missing("mesh attribute data"));
+    };
+    let item_bytes = plan.width * encoding_size(plan.encoding);
+    let mut row = [0; 64];
+    let row = &mut row[..item_bytes];
+    input.encode_row(&plan, 0, row);
+    if plan.single && plan.count > 1 {
+        let mesh = engine.document().get(mesh_old)
+            .ok_or_else(|| ShimError::removed("mesh data block missing"))?;
+        let mut current = [0; 64];
+        let current = &mut current[..item_bytes];
+        read_plan_row(mesh, &plan, index, current)?;
+        if current != row {
+            let mut bytes = current.repeat(plan.count);
+            bytes[index * item_bytes..(index + 1) * item_bytes].copy_from_slice(row);
+            return apply_plan(engine, mesh_old, plan, Payload { bytes, item_bytes, promote: true });
+        }
+    }
+    let physical = if plan.single { 0 } else { index };
+    let at = stride.checked_mul(physical).and_then(|n| n.checked_add(offset))
+        .ok_or_else(|| ShimError::range("mesh row offset overflow"))?;
+    engine.edit(|e| {
+        let key = Key::data(mesh_old, old);
+        let block = e.file.local_block_meta(mesh_old, old)
+            .ok_or_else(|| ShimError::removed("mesh data block missing"))?;
+        if block.sdna == 0 {
+            e.patch_data(key, at, row)?;
+            if !plan.single && let Some(kind) = attr.and_then(|target| target.kind) {
+                e.note_mesh_row(mesh_old, kind, index..index + 1);
+            }
+        } else {
+            e.bytes_mut(key)?.get_mut(at..at + row.len())
+                .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))?
+                .copy_from_slice(row);
+        }
+        if let Some(attr) = attr.filter(|attr| attr.storage_type == 0) {
+            clear_array_sharing(e, mesh_old, attr.data_ptr)?;
+        }
+        Ok(())
     })
 }
 
@@ -2728,6 +2816,95 @@ fn add_group(e: &mut Edit, owner: u64, list: &str, name: &str) -> Result<()> {
     e.push(parent, list, group)
 }
 
+struct DeformLayout {
+    endian: Endian,
+    pointer: usize,
+    vert_sdna: usize,
+    vert_size: usize,
+    weight_sdna: usize,
+    weight_size: usize,
+    dw: usize,
+    count: usize,
+    group: usize,
+    value: usize,
+}
+
+impl DeformLayout {
+    fn new(file: &Blend<'_>) -> Result<Self> {
+        let dna = file.dna();
+        let layout = |name| -> Result<_> {
+            let sdna = dna.find(name)
+                .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {name}")))?;
+            let size = dna.structure(sdna).map_or(0, |s| s.size);
+            if size == 0 {
+                return Err(ShimError::unsupported(format!("invalid SDNA type {name}")));
+            }
+            Ok((sdna, size))
+        };
+        let (vert_sdna, vert_size) = layout("MDeformVert")?;
+        let (weight_sdna, weight_size) = layout("MDeformWeight")?;
+        let header = file.header();
+        Ok(Self {
+            endian: header.endian, pointer: header.pointer_size,
+            vert_sdna, vert_size, weight_sdna, weight_size,
+            dw: sized_field(dna, "MDeformVert", "dw", header.pointer_size)?,
+            count: sized_field(dna, "MDeformVert", "totweight", 4)?,
+            group: sized_field(dna, "MDeformWeight", "def_nr", 4)?,
+            value: sized_field(dna, "MDeformWeight", "weight", 4)?,
+        })
+    }
+
+    fn vertex(&self, payload: &BlockPayload, vertex: usize, bytes: &mut [u8]) -> Result<(u64, usize)> {
+        payload.read_at(vertex * self.vert_size, bytes)
+            .ok_or_else(|| ShimError::value("truncated vertex weights"))?;
+        let count = usize::try_from(draw_i32(self.endian, bytes, self.count))
+            .map_err(|_| ShimError::value("negative vertex weight count"))?;
+        if count == 0 {
+            return Ok((0, 0));
+        }
+        let old = draw_ptr(self.endian, self.pointer, bytes, self.dw)?;
+        Ok((old, count))
+    }
+
+    fn write_vertex(&self, bytes: &mut [u8], old: u64, count: usize) -> Result<()> {
+        put_ptr(self.endian, self.pointer, &mut bytes[self.dw..], old)?;
+        put_i32(self.endian, &mut bytes[self.count..], i32::try_from(count)
+            .map_err(|_| ShimError::range("too many weights"))?);
+        Ok(())
+    }
+
+    fn weights<'a>(&self, mesh: Value<'a>, old: u64, count: usize) -> Result<&'a [u8]> {
+        let len = count.checked_mul(self.weight_size)
+            .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+        local_payload(mesh, old)?.get(..len)
+            .ok_or_else(|| ShimError::value("truncated vertex weights"))
+    }
+
+    fn weight(&self, bytes: &[u8]) -> (u32, f32) {
+        (draw_u32(self.endian, bytes, self.group), draw_f32(self.endian, bytes, self.value))
+    }
+
+    fn encode(&self, entries: &[(u32, f32)]) -> Result<BlockPayload> {
+        let mut bytes = vec![0; entries.len() * self.weight_size];
+        for (dst, &(group, weight)) in bytes.chunks_exact_mut(self.weight_size).zip(entries) {
+            put_i32(self.endian, &mut dst[self.group..], i32::try_from(group)
+                .map_err(|_| ShimError::range("vertex group index out of range"))?);
+            put_f32(self.endian, &mut dst[self.value..], weight);
+        }
+        Ok(bytes.into())
+    }
+
+    fn one(&self, recent: &mut Option<(u32, BlockPayload)>, group: u32, weight: f32) -> Result<BlockPayload> {
+        let bits = weight.to_bits();
+        if let Some((prev, encoded)) = recent && *prev == bits {
+            return Ok(encoded.clone());
+        }
+        let payload = self.encode(&[(group, weight)])?;
+        *recent = Some((bits, payload.clone()));
+        Ok(payload)
+    }
+}
+
 fn rebuild_weights(
     e: &mut Edit,
     mesh_old: u64,
@@ -2735,89 +2912,39 @@ fn rebuild_weights(
     cleanup: &[u64],
     layer: Option<LayerInfo>,
 ) -> Result<()> {
+    rebuild_weight_rows(
+        e, mesh_old, weights.len(),
+        weights.iter().enumerate().filter(|(_, row)| !row.is_empty()).map(|(i, row)| (i, row.as_slice())),
+        cleanup, layer,
+    )
+}
+
+fn rebuild_weight_rows<'a>(
+    e: &mut Edit, mesh_old: u64, nverts: usize,
+    rows: impl IntoIterator<Item = (usize, &'a [(u32, f32)])>,
+    cleanup: &[u64], layer: Option<LayerInfo>,
+) -> Result<()> {
+    let layout = DeformLayout::new(e.file)?;
+    let bytes = nverts.checked_mul(layout.vert_size)
+        .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
+    let mut vertices = vec![0; bytes];
+    for (i, entries) in rows {
+        let data = e.add_shared_data(mesh_old, layout.weight_sdna, entries.len(), layout.encode(entries)?)?;
+        layout.write_vertex(&mut vertices[i * layout.vert_size..], data.old, entries.len())?;
+    }
+    let dvert_old = if nverts == 0 { 0 } else {
+        e.add_shared_data(mesh_old, layout.vert_sdna, nverts, vertices.into())?.old
+    };
+    set_deform_layer(e, mesh_old, dvert_old, cleanup, layer)
+}
+
+fn set_deform_layer(
+    e: &mut Edit, mesh_old: u64, dvert_old: u64, cleanup: &[u64], layer: Option<LayerInfo>,
+) -> Result<()> {
     let mesh_key = Key::id(mesh_old);
     let file = e.file;
     let header = file.header();
     let dna = file.dna();
-    let dv_index = dna
-        .find("MDeformVert")
-        .ok_or_else(|| ShimError::unsupported("missing SDNA type MDeformVert"))?;
-    let dv_size = dna.structure(dv_index).map_or(0, |s| s.size);
-    let dw_index = dna
-        .find("MDeformWeight")
-        .ok_or_else(|| ShimError::unsupported("missing SDNA type MDeformWeight"))?;
-    let dw_size = dna.structure(dw_index).map_or(0, |s| s.size);
-    if dv_size == 0 || dw_size == 0 {
-        return Err(ShimError::unsupported("invalid deform vertex SDNA"));
-    }
-    let dw_off = field_offset(dna, "MDeformVert", "dw")?;
-    let tw_off = field_offset(dna, "MDeformVert", "totweight")?;
-    let flag_off = dna.field(dv_index, "flag").map(|field| field.offset);
-    let nr_off = field_offset(dna, "MDeformWeight", "def_nr")?;
-    let weight_off = field_offset(dna, "MDeformWeight", "weight")?;
-    let nverts = weights.len();
-    let mut weight_keys: Vec<Option<Key>> = Vec::with_capacity(nverts);
-    for entries in weights {
-        if entries.is_empty() {
-            weight_keys.push(None);
-            continue;
-        }
-        let key = e.add(mesh_old, "MDeformWeight", entries.len())?;
-        {
-            let bytes = e.bytes_mut(key)?;
-            let need = entries
-                .len()
-                .checked_mul(dw_size)
-                .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
-            if bytes.len() < need {
-                return Err(ShimError::value("truncated MDeformWeight"));
-            }
-            for (i, &(group, weight)) in entries.iter().enumerate() {
-                let base = i * dw_size;
-                let group = i32::try_from(group)
-                    .map_err(|_| ShimError::range("vertex group index out of range"))?;
-                put_i32(header.endian, &mut bytes[base + nr_off..], group);
-                put_f32(header.endian, &mut bytes[base + weight_off..], weight);
-            }
-        }
-        weight_keys.push(Some(key));
-    }
-    let dv_key = if nverts == 0 {
-        None
-    } else {
-        let key = e.add(mesh_old, "MDeformVert", nverts)?;
-        {
-            let bytes = e.bytes_mut(key)?;
-            let need = nverts
-                .checked_mul(dv_size)
-                .ok_or_else(|| ShimError::range("vertex weight array too large"))?;
-            if bytes.len() < need {
-                return Err(ShimError::value("truncated MDeformVert"));
-            }
-            for (i, entry) in weight_keys.iter().enumerate() {
-                let base = i * dv_size;
-                if let Some(wkey) = entry {
-                    put_ptr(
-                        header.endian,
-                        header.pointer_size,
-                        &mut bytes[base + dw_off..],
-                        wkey.old,
-                    )?;
-                    put_i32(
-                        header.endian,
-                        &mut bytes[base + tw_off..],
-                        i32::try_from(weights[i].len())
-                            .map_err(|_| ShimError::range("too many weights"))?,
-                    );
-                }
-                if let Some(flag_off) = flag_off {
-                    put_i32(header.endian, &mut bytes[base + flag_off..], 0);
-                }
-            }
-        }
-        Some(key)
-    };
-    let dvert_old = dv_key.map_or(0, |key| key.old);
     let modern_mesh = dna.find("Mesh").is_some_and(|mesh_sdna| {
         dna.field(mesh_sdna, "attribute_storage").is_some()
             && dna.field(mesh_sdna, "vdata").is_some()
@@ -3531,6 +3658,99 @@ impl NativeEngine {
         read_ints(mesh, object, collection, attribute, width)
     }
 
+    /// Read one fixed-width float row without decoding the rest of its column.
+    pub fn mesh_float_row(
+        &self, h: Handle, collection: &str, attribute: &str, index: usize, out: &mut [f32],
+    ) -> Result<()> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        Self::read_mesh_float_row(mesh, collection, attribute, index, out)
+    }
+
+    /// Read one row from a captured authored mesh.
+    pub fn read_mesh_float_row(
+        mesh: Value<'_>, collection: &str, attribute: &str, index: usize, out: &mut [f32],
+    ) -> Result<()> {
+        if let Ok(plan) = resolve_write_target(mesh, collection, attribute)
+            && matches!(plan.location, Location::Existing { .. })
+            && plan.scalar == Scalar::Float && plan.width == out.len()
+        {
+            check_mesh_row(index, plan.count)?;
+            let mut raw = [0; 64];
+            read_plan_row(mesh, &plan, index, &mut raw[..out.len() * encoding_size(plan.encoding)])?;
+            let srgb = plan.encoding == Encoding::LinearRgba8 || attribute == "color_srgb";
+            for (c, value) in out.iter_mut().enumerate() {
+                *value = match plan.encoding {
+                    Encoding::F32 => draw_f32(plan.endian, &raw, c * 4),
+                    Encoding::LinearRgba8 | Encoding::SrgbRgba8 if c < 3 => srgb_to_linear(raw[c]),
+                    Encoding::LinearRgba8 | Encoding::SrgbRgba8 => f32::from(raw[c]) / 255.0,
+                    _ => unreachable!("float row"),
+                };
+                if srgb && c < 3 {
+                    *value = linear_to_srgb(*value);
+                }
+            }
+            return Ok(());
+        }
+        let column = read_floats(mesh, None, collection, attribute, out.len())?;
+        copy_from_row(&column, index, out)
+    }
+
+    /// Read one fixed-width integer row without decoding the rest of its column.
+    pub fn mesh_int_row(
+        &self, h: Handle, collection: &str, attribute: &str, index: usize, out: &mut [i32],
+    ) -> Result<()> {
+        let (mesh, object) = self.mesh_and_object(h)?;
+        if collection == "polygons" && matches!(attribute, "loop_start" | "loop_total") && out.len() == 1 {
+            let [start, end] = face_offset_pair(mesh, index)?;
+            out[0] = if attribute == "loop_start" { start } else { end - start };
+            return Ok(());
+        }
+        if let Ok(plan) = resolve_write_target(mesh, collection, attribute)
+            && plan.scalar == Scalar::Int && plan.width == out.len()
+        {
+            check_mesh_row(index, plan.count)?;
+            if matches!(plan.location, Location::Existing { .. }) {
+                let mut raw = [0; 64];
+                read_plan_row(mesh, &plan, index, &mut raw[..out.len() * encoding_size(plan.encoding)])?;
+                for (c, value) in out.iter_mut().enumerate() {
+                    *value = match plan.encoding {
+                        Encoding::I32 => draw_i32(plan.endian, &raw, c * 4),
+                        Encoding::U8Bool => i32::from((raw[c] != 0) ^ plan.invert_bool),
+                        _ => unreachable!("integer row"),
+                    };
+                }
+                return Ok(());
+            }
+            if mesh_flag_column(collection, attribute, &mesh_counts(mesh)?)
+                .is_some_and(|(name, _, _)| name != "uv_seam")
+            {
+                out.fill(0);
+                return Ok(());
+            }
+        }
+        let column = read_ints(mesh, object, collection, attribute, out.len())?;
+        copy_from_row(&column, index, out)
+    }
+
+    pub fn mesh_face_vertices(&self, h: Handle, face: usize) -> Result<Vec<i32>> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let [start, end] = face_offset_pair(mesh, face)?;
+        let mut out = vec![0; (end - start) as usize];
+        if let Ok(plan) = resolve_write_target(mesh, "loops", "vertex_index")
+            && matches!(plan.location, Location::Existing { .. })
+        {
+            for (i, value) in out.iter_mut().enumerate() {
+                let mut raw = [0; 4];
+                read_plan_row(mesh, &plan, start as usize + i, &mut raw)?;
+                *value = draw_i32(plan.endian, &raw, 0);
+            }
+        } else {
+            let extracted = extracted_mesh(mesh)?;
+            out.copy_from_slice(&extracted.corner_verts[start as usize..end as usize]);
+        }
+        Ok(out)
+    }
+
     /// The scalar type to use for an untyped sequence passed to `foreach_set`.
     pub fn mesh_column_is_integer(
         &self,
@@ -3556,56 +3776,112 @@ impl NativeEngine {
         Ok(resolve_write_target(mesh, collection, attribute)?.scalar == Scalar::Int)
     }
 
-    /// `collection.foreach_set(attr, buffer)` for float mesh collections.
-    pub fn foreach_set_floats(
-        &mut self,
-        h: Handle,
-        collection: &str,
-        attribute: &str,
-        values: &[f32],
-    ) -> Result<()> {
-        if let Some(group) = group_request(collection, attribute)? {
-            self.vertex_group_assign(h, &group, &[], values, 0)?;
+    /// Assign one smooth/flat shading flag to all polygons.
+    pub fn mesh_set_smooth_by_handle(&mut self, h: Handle, smooth: bool) -> Result<()> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let mesh_old = mesh.old();
+        let plan = resolve_write_target(mesh, "polygons", "use_smooth")?;
+        if plan.count == 0 {
             return Ok(());
         }
-        let mesh_old;
-        let plan;
-        {
-            let (mesh, _) = self.mesh_and_object(h)?;
-            mesh_old = mesh.old();
-            plan = resolve_write_target(mesh, collection, attribute)?;
-        }
-        let payload = encode_floats(&plan, values)?;
-        let writable_h = self.handle(Key::id(mesh_old))?;
         self.writable(h)?;
-        self.writable(writable_h)?;
-        self.check_driven(h, &format!("{collection}.{attribute}"))?;
-        apply_plan(self, mesh_old, plan, payload)
+        self.writable(self.handle(Key::id(mesh_old))?)?;
+        self.check_driven(h, "polygons.use_smooth")?;
+        let rows = if plan.single { 1 } else { plan.count };
+        let bytes = vec![u8::from(!smooth); rows];
+        apply_plan(self, mesh_old, plan, Payload { bytes, item_bytes: 1, promote: false })
+    }
+
+    /// `collection.foreach_set(attr, buffer)` for float mesh collections.
+    pub fn foreach_set_floats(
+        &mut self, h: Handle, collection: &str, attribute: &str, values: &[f32],
+    ) -> Result<()> {
+        self.set_mesh_column(h, collection, attribute, ColumnInput::Floats(values), None)
     }
 
     /// `collection.foreach_set(attr, buffer)` for integer mesh collections.
     pub fn foreach_set_ints(
-        &mut self,
-        h: Handle,
-        collection: &str,
-        attribute: &str,
-        values: &[i32],
+        &mut self, h: Handle, collection: &str, attribute: &str, values: &[i32],
     ) -> Result<()> {
-        if group_request(collection, attribute)?.is_some() {
-            return Err(ShimError::value("vertex group weights are float buffers"));
+        self.set_mesh_column(h, collection, attribute, ColumnInput::Ints(values), None)
+    }
+
+    /// Copy the script VM's little-endian Float32Array directly into mesh storage.
+    pub fn foreach_set_float_bytes(
+        &mut self, h: Handle, collection: &str, attribute: &str, bytes: &[u8],
+    ) -> Result<()> {
+        self.set_mesh_column(h, collection, attribute, ColumnInput::LeFloats(bytes), None)
+    }
+
+    /// Copy an Int32Array (little endian) or widen a Uint8Array directly into mesh storage.
+    pub fn foreach_set_int_bytes(
+        &mut self, h: Handle, collection: &str, attribute: &str, bytes: &[u8], narrow: bool,
+    ) -> Result<()> {
+        let input = if narrow { ColumnInput::Bytes(bytes) } else { ColumnInput::LeInts(bytes) };
+        self.set_mesh_column(h, collection, attribute, input, None)
+    }
+
+    pub fn mesh_set_float_row(
+        &mut self, h: Handle, collection: &str, attribute: &str, index: usize, values: &[f32],
+    ) -> Result<()> {
+        self.set_mesh_column(h, collection, attribute, ColumnInput::Floats(values), Some(index))
+    }
+
+    pub fn mesh_set_int_row(
+        &mut self, h: Handle, collection: &str, attribute: &str, index: usize, values: &[i32],
+    ) -> Result<()> {
+        self.set_mesh_column(h, collection, attribute, ColumnInput::Ints(values), Some(index))
+    }
+
+    fn set_mesh_column(
+        &mut self, h: Handle, collection: &str, attribute: &str, input: ColumnInput<'_>, row: Option<usize>,
+    ) -> Result<()> {
+        if let Some(group) = group_request(collection, attribute)? {
+            if input.scalar() != Scalar::Float || row.is_some() {
+                return Err(ShimError::value("vertex group weights are float buffers"));
+            }
+            if let ColumnInput::Floats(values) = input {
+                self.vertex_group_assign(h, &group, &[], values, 0)?;
+            } else {
+                let values: Vec<_> = (0..input.len()).map(|i| input.float(i)).collect();
+                self.vertex_group_assign(h, &group, &[], &values, 0)?;
+            }
+            return Ok(());
         }
-        let mesh_old;
-        let plan;
-        {
-            let (mesh, _) = self.mesh_and_object(h)?;
-            mesh_old = mesh.old();
-            plan = resolve_write_target(mesh, collection, attribute)?;
-        }
-        let payload = encode_ints(&plan, values)?;
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let mesh_old = mesh.old();
+        let plan = resolve_write_target(mesh, collection, attribute)?;
         let writable_h = self.handle(Key::id(mesh_old))?;
         self.writable(h)?;
         self.writable(writable_h)?;
         self.check_driven(h, &format!("{collection}.{attribute}"))?;
+        let Some(row) = row else {
+            let payload = encode_column(&plan, input)?;
+            return apply_plan(self, mesh_old, plan, payload);
+        };
+        check_mesh_row(row, plan.count)?;
+        input.validate(&plan, 1)?;
+        if matches!(plan.location, Location::Existing { .. }) {
+            return apply_row(self, mesh_old, plan, row, input);
+        }
+        // The legacy representation can supply values even when no modern
+        // attribute exists. Preserve those values when creating the column.
+        let payload = match input.scalar() {
+            Scalar::Float => {
+                let mut column = read_floats(mesh, object, collection, attribute, plan.width)?;
+                for i in 0..plan.width {
+                    column[row * plan.width + i] = input.float(i);
+                }
+                encode_column(&plan, ColumnInput::Floats(&column))?
+            }
+            Scalar::Int => {
+                let mut column = read_ints(mesh, object, collection, attribute, plan.width)?;
+                for i in 0..plan.width {
+                    column[row * plan.width + i] = input.int(i);
+                }
+                encode_column(&plan, ColumnInput::Ints(&column))?
+            }
+        };
         apply_plan(self, mesh_old, plan, payload)
     }
 
