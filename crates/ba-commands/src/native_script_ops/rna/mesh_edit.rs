@@ -884,55 +884,112 @@ fn snapshot_flags(values: &[bool]) -> HostValue {
     HostValue::Bytes(values.iter().map(|&v| u8::from(v)).collect())
 }
 
-fn snapshot_attribute(name: &str, ty: &str, domain: &str, values: HostValue) -> HostValue {
-    HostValue::array([name.into(), ty.into(), domain.into(), values])
-}
+const SNAPSHOT_BUILTINS: [(&str, &str, &str, &str); 7] = [
+    ("position", "FLOAT_VECTOR", "POINT", "positions"),
+    (".edge_verts", "INT32_2D", "EDGE", "edges"),
+    (".corner_vert", "INT", "CORNER", "corners"),
+    (".corner_edge", "INT", "CORNER", "cornerEdges"),
+    ("material_index", "INT", "FACE", "materialIndices"),
+    ("sharp_face", "BOOLEAN", "FACE", "sharpFaces"),
+    ("sharp_edge", "BOOLEAN", "EDGE", "sharpEdges"),
+];
 
-fn snapshot_attributes(
-    document: &ba_blend::Blend<'_>,
+const SNAPSHOT_NODE_TYPES: [(&str, &str); 4] = [
+    (".ba_pf.", "FLOAT"), (".ba_pi.", "INT"), (".ba_pb.", "BOOLEAN"), (".ba_pv.", "FLOAT_VECTOR"),
+];
+
+fn snapshot_attribute_layout(
     mesh: &ba_blend::mesh::Mesh,
-    authored: bool,
-    source_old: u64,
+    source: Option<ba_blend::Value<'_>>,
+    same_topology: bool,
+    rest_position: bool,
 ) -> Rna<HostValue> {
-    use ba_blend::mesh::{AttributeValues, MeshDomain};
-    let mut attrs = Vec::new();
-    if authored {
-        let source;
-        let source_mesh = if source_old == mesh.old {
-            mesh
-        } else {
-            source = document.mesh(source_old)?;
-            &source
-        };
-        for attr in document.generic_attributes(source_mesh)?.0 {
-            if matches!(
-                attr.name.as_str(),
-                "sharp_edge" | "sharp_face" | "material_index" | "custom_normal"
-            ) {
-                continue;
+    use ba_core::dom::NativeEngine;
+    let source_attrs = source.map(NativeEngine::mesh_attributes_from_data).transpose()?.unwrap_or_default();
+    let mut layers: Vec<(&str, &str, &str, &str)> = Vec::new();
+    let geometry = SNAPSHOT_BUILTINS.iter().copied();
+    let active = source.map_or(-1, |m| m.int("attributes_active_index"));
+    let builtin = |name: &str| geometry.clone().find(|b| b.0 == name);
+    if !same_topology {
+        layers.extend(geometry.clone().take(4));
+    }
+    for a in &source_attrs {
+        let name = a.name.as_str();
+        if let Some(row) = builtin(name) {
+            if same_topology || !geometry.clone().take(4).any(|b| b.0 == name) {
+                layers.push((name, row.1, row.2, row.3));
             }
-            let (ty, values) = match attr.values {
-                AttributeValues::Bool(v) => ("BOOLEAN", snapshot_flags(&v)),
-                AttributeValues::Int(v) => ("INT", i32_array(&v)),
-                AttributeValues::Float(v) => ("FLOAT", f32_array(&v)),
-                AttributeValues::Vector(v) => ("FLOAT_VECTOR", f32_array(v.as_flattened())),
-            };
-            attrs.push(snapshot_attribute(&attr.name, ty, attr.domain.as_str(), values));
+        } else if same_topology || mesh.uv_map(name).is_some()
+            || mesh.float2_attributes.iter().any(|layer| layer.name == name)
+            || mesh.colors.iter().any(|layer| layer.name == name)
+        {
+            layers.push((name, a.data_type, a.domain, ""));
         }
     }
-    for a in &mesh.float2_attributes {
-        if a.domain != MeshDomain::Corner {
-            attrs.push(snapshot_attribute(
-                &a.name, "FLOAT2", a.domain.as_str(), f32_array(a.values.as_flattened()),
-            ));
-        }
+    let mut names: std::collections::HashSet<_> = layers.iter().map(|row| row.0).collect();
+    let optional = [
+        (mesh.material_indices.iter().any(|&i| i != 0), SNAPSHOT_BUILTINS[4]),
+        (mesh.sharp_face.contains(&true), SNAPSHOT_BUILTINS[5]),
+        (mesh.sharp_edge.contains(&true), SNAPSHOT_BUILTINS[6]),
+    ];
+    for row in geometry.take(4)
+        .chain(optional.into_iter().filter_map(|(present, row)| present.then_some(row)))
+        .chain(mesh.uv_maps.iter().chain(&mesh.float2_attributes)
+            .map(|a| (a.name.as_str(), "FLOAT2", a.domain.as_str(), "")))
+    {
+        if names.insert(row.0) { layers.push(row); }
     }
     for a in &mesh.colors {
-        attrs.push(snapshot_attribute(
-            &a.name, "FLOAT_COLOR", a.domain.as_str(), f32_array(a.values.as_flattened()),
-        ));
+        if let Some((name, ty)) = SNAPSHOT_NODE_TYPES.iter().find_map(|&(prefix, ty)| {
+            a.name.strip_prefix(prefix).map(|name| (name, ty))
+        }) {
+            // A node may replace an authored attribute with another type/domain.
+            if names.contains(name) {
+                if let Some(row) = layers.iter_mut().find(|row| row.0 == name) {
+                    *row = (name, ty, a.domain.as_str(), "");
+                }
+            } else {
+                names.insert(name);
+                layers.push((name, ty, a.domain.as_str(), ""));
+            }
+        } else if !a.name.starts_with(".ba_") && names.insert(&a.name) {
+            layers.push((&a.name, "FLOAT_COLOR", a.domain.as_str(), ""));
+        }
     }
-    Ok(HostValue::array(attrs))
+    if rest_position && names.insert("rest_position") {
+        layers.push(("rest_position", "FLOAT_VECTOR", "POINT", "restPosition"));
+    }
+    let rows = HostValue::array(layers.into_iter().map(|(name, ty, domain, key)| {
+        HostValue::array([name.into(), ty.into(), domain.into(), key.into()])
+    }));
+    Ok(HostValue::array([HostValue::Number(active as f64), rows]))
+}
+
+fn snapshot_attribute_column(
+    mesh: &ba_blend::mesh::Mesh, source: Option<ba_blend::Value<'_>>, name: &str,
+) -> Rna<HostValue> {
+    use ba_core::dom::{MeshAttributeColumn, NativeEngine};
+    for (prefix, ty) in SNAPSHOT_NODE_TYPES {
+        if let Some(attr) = mesh.colors.iter().find(|attr| attr.name.strip_prefix(prefix) == Some(name)) {
+            return Ok(match ty {
+                "INT" => i32_array(&attr.values.iter().map(|v| v[0].to_bits() as i32).collect::<Vec<_>>()),
+                "BOOLEAN" => HostValue::Bytes(attr.values.iter().map(|v| u8::from(v[0] != 0.0)).collect()),
+                "FLOAT_VECTOR" => f32_array(&attr.values.iter().flat_map(|v| [v[0], v[1], v[2]]).collect::<Vec<_>>()),
+                _ => f32_array(&attr.values.iter().map(|v| v[0]).collect::<Vec<_>>()),
+            });
+        }
+    }
+    if let Some(a) = mesh.uv_map(name).or_else(|| mesh.float2_attributes.iter().find(|a| a.name == name)) {
+        return Ok(f32_array(a.values.as_flattened()));
+    }
+    if let Some(a) = mesh.colors.iter().find(|a| a.name == name) {
+        return Ok(f32_array(a.values.as_flattened()));
+    }
+    Ok(match source.map(|m| NativeEngine::mesh_attribute_column(m, name)).transpose()?.flatten() {
+        Some(MeshAttributeColumn::Floats(values)) => f32_array(&values),
+        Some(MeshAttributeColumn::Ints(values)) => i32_array(&values),
+        None => HostValue::Null,
+    })
 }
 
 fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
@@ -994,7 +1051,7 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let matches_authored = std::sync::OnceLock::new();
         let column = HostFunction::new(move |args, _| -> Host {
             let Some(HostValue::String(key)) = args.first() else { return Ok(HostValue::Undefined) };
-            let authored = || authored || *matches_authored.get_or_init(|| {
+            let same_topology = || authored || *matches_authored.get_or_init(|| {
                 let matches = |source: &ba_blend::mesh::Mesh| {
                     source.positions.len() == mesh.positions.len()
                         && source.edges == mesh.edges
@@ -1016,12 +1073,23 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                 "corners" => i32_array(&mesh.corner_verts),
                 "cornerEdges" => i32_array(&mesh.corner_edges),
                 "normals" => f32_array(mesh.normals.as_flattened()),
-                "materialIndices" => i32_array(&mesh.material_indices),
+                "materialIndices" => {
+                    // The authored index can exceed the number of bound slots.
+                    let stored = if authored {
+                        document.get(source_old).map(|source| {
+                            ba_core::dom::NativeEngine::mesh_attribute_column(source, "material_index")
+                        }).transpose().map_err(|e| thrown(&e))?.flatten()
+                    } else {
+                        None
+                    };
+                    match stored {
+                        Some(ba_core::dom::MeshAttributeColumn::Ints(values)) => i32_array(&values),
+                        _ => i32_array(&mesh.material_indices),
+                    }
+                }
                 "sharpFaces" => snapshot_flags(&mesh.sharp_face),
                 "sharpEdges" => snapshot_flags(&mesh.sharp_edge),
-                "uvs" => HostValue::array(mesh.uv_maps.iter().map(|a| {
-                    HostValue::array([a.name.as_str().into(), f32_array(a.values.as_flattened())])
-                })),
+                "uvNames" => HostValue::array(mesh.uv_maps.iter().map(|a| HostValue::from(a.name.as_str()))),
                 "customNormals" if mesh.custom_normals.is_some() => {
                     let normals = ba_core::dom::api_mesh_normals(&mesh, "CORNER").map_err(|e| thrown(&e))?;
                     f32_array(normals.as_flattened())
@@ -1031,12 +1099,19 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                     f32_array(original_rest.as_ref().unwrap_or(&mesh).positions.as_flattened())
                 }
                 "restPosition" => HostValue::Null,
-                "attrs" => snapshot_attributes(&document, &mesh, authored(), source_old).map_err(|e| thrown(&e))?,
-                "activeUV" => authored().then(|| document.get(source_old)).flatten()
+                "attributeLayout" => snapshot_attribute_layout(
+                    &mesh, document.get(source_old).filter(|m| m.ty() == "Mesh"),
+                    same_topology(), rest_position,
+                ).map_err(|e| thrown(&e))?,
+                "activeUV" => same_topology().then(|| document.get(source_old)).flatten()
                     .map(|m| m.string("active_uv_map_attribute"))
                     .filter(|name| !name.is_empty())
                     .map_or(HostValue::Null, HostValue::from),
                 "weights" => HostValue::from_json(&json!(mesh.weights)),
+                key if key.starts_with("attribute:") => snapshot_attribute_column(
+                    &mesh, same_topology().then(|| document.get(source_old)).flatten(),
+                    &key["attribute:".len()..],
+                ).map_err(|e| thrown(&e))?,
                 _ => HostValue::Undefined,
             })
         });

@@ -17,7 +17,7 @@ mod rays;
 mod animation;
 pub use animation::author::{KeyFilter, KeySegmentEdit, KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset};
 mod bulk;
-pub use bulk::{MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
+pub use bulk::{MeshAttributeColumn, MeshAttributeDomain, MeshAttributeInfo, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
 pub use crate::blend_bridge::MeshDataTransfer;
 mod custom;
 pub mod drivers;
