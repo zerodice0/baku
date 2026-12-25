@@ -1366,6 +1366,10 @@ impl NativeEngine {
     }
 
     pub fn apidata_keying_path_remove(&mut self, set: Handle, item: Option<Handle>) -> Result<()> {
+        self.remove_keying_paths(set, item, 0)
+    }
+
+    fn remove_keying_paths(&mut self, set: Handle, item: Option<Handle>, next_active: i64) -> Result<()> {
         self.writable(set)?;
         let v = self.value(set)?;
         let rows = v
@@ -1384,8 +1388,63 @@ impl NativeEngine {
                 }
                 e.delete(k)?;
             }
-            e.int(set.key, "active_path", 0)
+            e.int(set.key, "active_path", next_active)
         })
+    }
+
+    pub fn apidata_active_keying_set(&self, scene: Handle) -> Result<Option<Handle>> {
+        let record = self.value(scene)?;
+        if record.ty() != "Scene" {
+            return Err(ShimError::value("expected Scene"));
+        }
+        let index = record.int("active_keyingset");
+        if index <= 0 {
+            return Ok(None);
+        }
+        record.list("keyingsets").nth(index as usize - 1)
+            .map(|set| self.handle(Key::data(scene.owner(), set.old())))
+            .transpose()
+    }
+
+    pub fn apidata_keying_set_remove_active(&mut self, scene: Handle) -> Result<()> {
+        let set = self.apidata_active_keying_set(scene)?
+            .ok_or_else(|| ShimError::missing("no active keying set"))?;
+        let next_active = self.value(scene)?.int("active_keyingset") - 1;
+        self.transaction(|engine| {
+            engine.apidata_keying_path_remove(set, None)?;
+            engine.edit(|e| {
+                e.unlink(scene.key, "keyingsets", set.key)?;
+                e.delete(set.key)?;
+                e.int(scene.key, "active_keyingset", next_active)
+            })
+        })
+    }
+
+    pub fn apidata_keying_path_add_empty(&mut self, set: Handle) -> Result<()> {
+        self.writable(set)?;
+        let record = self.value(set)?;
+        if record.ty() != "KeyingSet" {
+            return Err(ShimError::value("expected Keying Set"));
+        }
+        let index = record.list("paths").count() as i64 + 1;
+        self.edit(|e| {
+            let path = e.add(set.owner(), "KS_Path", 1)?;
+            e.int(path, "idtype", i64::from(u16::from_le_bytes(*b"OB")))?;
+            e.int(path, "flag", 1)?; // KSP_FLAG_WHOLE_ARRAY
+            e.int(path, "groupmode", 2)?; // KSP_GROUP_KSNAME
+            e.push(set.key, "paths", path)?;
+            e.int(set.key, "active_path", index)
+        })
+    }
+
+    pub fn apidata_keying_path_remove_active(&mut self, set: Handle) -> Result<()> {
+        let record = self.value(set)?;
+        let index = record.int("active_path");
+        let offset = usize::try_from(index - 1)
+            .map_err(|_| ShimError::missing("no active keying set path"))?;
+        let path = record.list("paths").nth(offset)
+            .ok_or_else(|| ShimError::missing("no active keying set path"))?;
+        self.remove_keying_paths(set, Some(self.handle(Key::data(set.owner(), path.old()))?), index - 1)
     }
 
     pub fn apidata_orientation(

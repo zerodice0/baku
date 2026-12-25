@@ -1,0 +1,188 @@
+use super::*;
+
+#[test]
+fn background_data_operators_edit_only_selected_unlocked_keys() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const override={area,region:area.regions.find(r=>r.type==='WINDOW')};
+const object=C.object;
+const light=D.objects.new('Unanimated light',D.lights.new('Unanimated light','POINT'));
+C.scene.collection.objects.link(light);
+light.select_set(true);
+object.select_set(true);
+for (const frame of [2,5,8]) object.keyframe_insert('location',{frame});
+const curves=object.animation_data.action.fcurves;
+curves[1].lock=true;
+for (const curve of curves) for (const [i,key] of Array.from(curve.keyframe_points).entries()) {
+    key.interpolation='BEZIER';
+    key.select_control_point=i!==1;
+}
+const set=bpy.ops.action.interpolation_type({type:'LINEAR'},override);
+const preview=bpy.ops.action.previewrange_set({},override);
+const jump=bpy.ops.action.frame_jump({},override);
+const select=bpy.ops.action.select_all({action:'INVERT'},override);
+const selected=curves.map(f=>f.keyframe_points.map(k=>[k.select_left_handle,k.select_control_point,k.select_right_handle]));
+return [set,preview,jump,curves.map(f=>f.keyframe_points.map(k=>k.interpolation)),
+        C.scene.frame_current,C.scene.use_preview_range,C.scene.frame_preview_start,C.scene.frame_preview_end,
+        select,selected];
+"#);
+    assert_eq!(actual, json!([
+        ["FINISHED"], ["FINISHED"], ["FINISHED"],
+        [["LINEAR", "BEZIER", "LINEAR"], ["BEZIER", "BEZIER", "BEZIER"], ["LINEAR", "BEZIER", "LINEAR"]],
+        5, true, 2, 8, ["FINISHED"],
+        vec![[[false, false, false], [true, true, true], [false, false, false]]; 3]
+    ]));
+}
+
+#[test]
+fn background_data_operators_create_datablocks() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const world = C.scene.world;
+const node = bpy.ops.node.new_node_tree;
+const r = [node(), node({type:'GeometryNodeTree',name:'Audit'}), node({type:'CompositorNodeTree'}),
+           bpy.ops.world.new(), bpy.ops.palette.new(), bpy.ops.text.new()];
+const groups = [D.node_groups.Audit,D.node_groups.Compositor].map(g=>[g.name,g.bl_idname,g.users,g.nodes.length]);
+bpy.ops.node.new_compositing_node_group({name:'Pass Through'});
+const tree=D.node_groups['Pass Through'];
+const compositor = [tree.nodes.active.name, tree.links.map(l=>[l.from_node.name,l.from_socket.name,l.to_node.name,l.to_socket.name])];
+const other = D.worlds['World.001'];
+return [r,groups,world===C.scene.world,
+        [other.name,other.users,other.node_tree.nodes.map(n=>n.bl_idname),other.node_tree.links.length],
+        [D.palettes.Palette.use_fake_user,D.palettes.Palette.colors.length,D.texts.Text.use_fake_user,D.texts.Text.as_string()],
+        compositor];
+"#);
+    assert_eq!(actual, json!([
+        [["CANCELLED"], ["FINISHED"], ["FINISHED"], ["FINISHED"], ["FINISHED"], ["FINISHED"]],
+        [["Audit", "GeometryNodeTree", 1, 0], ["Compositor", "CompositorNodeTree", 1, 0]],
+        true,
+        ["World.001", 1, ["ShaderNodeBackground", "ShaderNodeOutputWorld"], 1],
+        [true, 0, true, ""],
+        ["Group Input", [["Group Input", "Image", "Group Output", "Image"]]]
+    ]));
+}
+
+#[test]
+fn background_data_operators_duplicate_selected_markers_and_reset_preview() {
+    let mut b = Bench::new();
+    b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
+    let actual = b.result(r#"
+const scene=C.scene;
+scene.timeline_markers.clear();
+const area=Array.from(C.screen.areas).find(a=>a.spaces[0]?.bl_rna.identifier==='SpaceAction');
+const region=Array.from(area.regions).find(r=>r.type==='WINDOW');
+const ctx={area,region};
+const noArea=bpy.ops.marker.add.poll();
+const rows=()=>scene.timeline_markers.map(m=>[m.name,m.frame,m.select]);
+scene.frame_set(7);
+return C.temp_override(ctx,()=>{
+  const m=bpy.ops.marker, a=bpy.ops.anim;
+  const none=m.delete.poll();
+  const first=m.add(), repeat=m.add();
+  scene.frame_set(9);
+  m.add();m.rename({name:'Cut'});m.duplicate({frames:3});
+  const afterDuplicate=rows();
+  m.select_leftright({mode:'LEFT'});m.delete({confirm:false});
+  const afterDelete=rows();
+  scene.use_preview_range=true;scene.frame_preview_start=1;scene.frame_preview_end=20;
+  a.start_frame_set();a.end_frame_set();
+  const range=[scene.frame_preview_start,scene.frame_preview_end];
+  a.previewrange_clear();
+  return [noArea,none,first,repeat,afterDuplicate,afterDelete,range,
+          [scene.use_preview_range,scene.frame_preview_start,scene.frame_preview_end]];
+});
+"#);
+    assert_eq!(actual, json!([
+        false, false, ["FINISHED"], ["CANCELLED"],
+        [["Cut",12,true], ["F_07",7,false], ["Cut",9,false]], [["Cut",12,false]],
+        [9,9],[false,0,0]
+    ]));
+}
+
+#[test]
+fn background_data_operators_edit_constraints_and_keying_sets() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const c=C.object, ops=bpy.ops.constraint, anim=bpy.ops.anim;
+c.constraints.new('COPY_LOCATION').name='Copy';
+c.constraints.new('LIMIT_DISTANCE').name='Limit';
+c.constraints.new('STRETCH_TO').name='Stretch';
+ops.move_to_index({constraint:'Stretch',index:0});
+const ordered=c.constraints.map(x=>x.name);
+const atEdge=ops.move_up({constraint:'Stretch'}), removed=ops.delete({constraint:'Copy'});
+const remaining=c.constraints.map(x=>x.name);
+c.constraints.Limit.distance=5;
+ops.limitdistance_reset({constraint:'Limit'});
+const sets=C.scene.keying_sets;
+const empty=anim.keying_set_remove.poll();
+anim.keying_set_add();anim.keying_set_add();anim.keying_set_path_add();anim.keying_set_path_add();
+const setup=[sets.active.bl_idname,sets.active.bl_label,sets.active.paths.length,sets.active.paths.active_index];
+anim.keying_set_path_remove();
+const next=[sets.active.paths.length,sets.active.paths.active_index];
+anim.keying_set_remove();
+return [ordered,atEdge,removed,remaining,c.constraints.Limit.distance,empty,setup,next,sets.active.bl_label];
+"#);
+    assert_eq!(actual, json!([
+        ["Stretch","Copy","Limit"],["CANCELLED"],["FINISHED"],["Stretch","Limit"],0,false,
+        ["KeyingSet.001","Keying Set.001",2,1],[1,0],"Keying Set"
+    ]));
+}
+
+#[test]
+fn background_data_operators_select_text_and_pack_file_flag() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const t=D.texts.new('Unicode');t.from_string('x\né猫\nabc');
+const text=bpy.ops.text;
+const before=text.jump.poll();
+const selected=C.temp_override({edit_text:t},()=>{
+    text.jump({line:2});text.select_line();
+    const line=t.region_as_string();
+    text.select_all();
+    return [line,t.region_as_string()];
+});
+const f=bpy.ops.file;const first=f.autopack_toggle(), enable=D.use_autopack;
+const second=f.autopack_toggle();
+const c=D.objects.Cube;c.asset_mark();
+const asset=C.temp_override({id:c},()=>{
+    const a=bpy.ops.asset.clear_single;
+    const result=a({set_fake_user:true});
+    return [result,c.asset_data,c.use_fake_user,a.poll()];
+});
+return [before,selected,[first,enable,second,D.use_autopack],asset];
+"#);
+    assert_eq!(actual, json!([
+        false, ["é猫", "x\né猫\nabc"], [["FINISHED"],true,["FINISHED"],false],
+        [["FINISHED"],null,true,false]
+    ]));
+}
+
+#[test]
+fn background_data_operators_edit_selected_text_lines() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const t=D.texts.new('Color.osl');t.indentation='SPACES';t.from_string('first\néclair\n\nlast');
+t.select_set(2,0,1,0);
+return C.temp_override({edit_text:t},()=>{
+    const op=bpy.ops.text;
+    const snapshot=()=>[t.as_string(),t.current_line_index,t.current_character,t.select_end_line_index,t.select_end_character];
+    op.comment_toggle();
+    const commented=snapshot();
+    op.move_lines();
+    const moved=snapshot();
+    op.comment_toggle({type:'UNCOMMENT'});
+    op.indent();
+    const indented=snapshot();
+    op.unindent();
+    return [commented,moved,indented,snapshot()];
+});
+"#);
+    assert_eq!(actual, json!([
+        ["first\n//éclair\n\nlast",1,0,2,0],
+        ["first\nlast\n//éclair\n",2,0,3,0],
+        ["first\nlast\n    éclair\n",2,0,3,0],
+        ["first\nlast\néclair\n",2,0,3,0]
+    ]));
+}

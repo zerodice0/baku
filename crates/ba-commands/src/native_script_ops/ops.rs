@@ -13,6 +13,7 @@ use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
 mod animation;
+mod animation_editor;
 mod curve_primitives;
 mod grease_pencil;
 mod mesh_edit;
@@ -27,6 +28,11 @@ mod particles;
 mod parenting;
 mod rigid;
 mod scene_edit;
+mod data_blocks;
+mod markers;
+mod text_edit;
+mod constraint_edit;
+mod keying_sets;
 
 type Rna<T> = Result<T, ShimError>;
 
@@ -38,7 +44,7 @@ struct Op {
 }
 
 fn extension(id: &str) -> Option<&'static Op> {
-    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS]
+    [modifiers::OPS, mesh_edit::OPS, object_edit::OPS, uv::OPS, animation::OPS, render::OPS, simzone::OPS, vse::OPS, freestyle::OPS, particles::OPS, grease_pencil::OPS, parenting::OPS, rigid::OPS, scene_edit::OPS, animation_editor::OPS, data_blocks::OPS, markers::OPS, text_edit::OPS, constraint_edit::OPS, keying_sets::OPS]
         .into_iter()
         .flatten()
         .find(|op| op.id == id)
@@ -151,6 +157,54 @@ fn name_of(args: &[HostValue]) -> Option<String> {
     match args.first() {
         Some(HostValue::String(s)) => Some(canonical_operator(&s.to_string_lossy())),
         _ => None,
+    }
+}
+
+// Sorted identifiers from Blender 5.3.0's Python operator registry (02f0899d78e3).
+// Search the read-only bytes by line, without loading a runtime table.
+fn blender_operator(id: &str) -> bool {
+    let mut names = include_bytes!("ops/blender53_operators.txt").as_slice();
+    while !names.is_empty() {
+        let mid = names.len() / 2;
+        let start = names[..mid]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let end = mid + names[mid..].iter().position(|&b| b == b'\n').unwrap();
+        match id.as_bytes().cmp(&names[start..end]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => names = &names[..start],
+            std::cmp::Ordering::Greater => names = &names[end + 1..],
+        }
+    }
+    false
+}
+
+pub(super) fn known(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
+    Ok(HostValue::Bool(name_of(&args).is_some_and(|id| blender_operator(&id))))
+}
+
+fn missing_operator(op: &str, name: &str) -> CommandError {
+    if !blender_operator(op) {
+        return CommandError::new(ErrorCode::NotFound, format!("Operator not found: {name} is not available"));
+    }
+    let hint = match op {
+        "wm.save_mainfile" | "wm.save_as_mainfile" => Some("Use ba.session.save({path: ...})."),
+        "wm.open_mainfile" => Some("Use ba.session.open({path: ...})."),
+        "wm.read_factory_settings" => Some("Use ba.session.reset()."),
+        "wm.quit_blender" => Some("Use the CLI command ba daemon stop."),
+        "render.render" => Some("Use ba.render.frame() or ba.render.sequence()."),
+        _ => None,
+    };
+    let message = if op.starts_with("fluid.") {
+        format!("{name} is not available: Baku does not support Blender's Mantaflow solver")
+    } else {
+        format!("{name} is not available: Baku does not support this Blender operator")
+    };
+    let error = CommandError::new(ErrorCode::ValidationError, message);
+    match hint {
+        Some(hint) => error.with_hint(hint),
+        None => error,
     }
 }
 
@@ -899,6 +953,13 @@ struct Targets {
     freestyle_modifier: Option<Handle>,
     point_cache: Option<Handle>,
     particle_system: Option<Handle>,
+    scene: Option<Handle>,
+    sequencer_scene: Option<Handle>,
+    area: Option<Handle>,
+    region: Option<Handle>,
+    edit_text: Option<Option<Handle>>,
+    world: Option<Handle>,
+    id: Option<Handle>,
 }
 
 impl Targets {
@@ -945,6 +1006,7 @@ impl Targets {
         let mut point_cache = None;
         let mut particle_system = None;
         let mut particle_name = None;
+        let mut context = Self::default();
         for (key, value) in overrides {
             match key.as_str() {
                 "selected_objects" | "selected_editable_objects" => {
@@ -981,9 +1043,33 @@ impl Targets {
                     Some(name) => particle_name = Some(name),
                     None => particle_system = Some(record(key, value, "ParticleSystem")?),
                 },
+                "scene" => context.scene = Some(record(key, value, "Scene")?),
+                "sequencer_scene" => context.sequencer_scene = Some(record(key, value, "Scene")?),
+                "area" if !value.is_null() => context.area = Some(record(key, value, "ScrArea")?),
+                "region" if !value.is_null() => context.region = Some(record(key, value, "ARegion")?),
+                "world" if !value.is_null() => context.world = Some(record(key, value, "World")?),
+                "edit_text" => {
+                    context.edit_text = Some(if value.is_null() { None } else {
+                        Some(record(key, value, "Text")?)
+                    });
+                }
+                "id" if !value.is_null() => {
+                    let handle = run.refs.record(value.get("__r").and_then(Value::as_f64)
+                        .ok_or_else(|| ShimError::value("context override 'id': expected an ID reference"))?)?;
+                    if handle.old() != handle.owner() || run.engine.value(handle)?.field("id.name").is_none() {
+                        return Err(ShimError::value("context override 'id': expected an ID reference"));
+                    }
+                    context.id = Some(handle);
+                }
+                "area" | "region" | "world" | "id" => {}
+                "view_layer" if context.scene.is_some() || overrides.contains_key("scene") => {
+                    // temp_override supplies a view layer for a scene; scene-data operators
+                    // below use only the scene and explicit object references.
+                    let _ = record(key, value, "ViewLayer")?;
+                }
                 other => {
                     return Err(ShimError::unsupported(format!(
-                        "context override '{other}': expected selected_objects, selected_editable_objects, active_object, object, constraint, active_pose_bone, light, node_tree, active_node, freestyle_module, modifier, point_cache or particle_system"
+                        "context override '{other}': unsupported by native data operators"
                     )));
                 }
             }
@@ -1015,7 +1101,24 @@ impl Targets {
             freestyle_modifier,
             point_cache,
             particle_system,
+            ..context
         })
+    }
+
+    fn area_space(&self, engine: &NativeEngine) -> Option<(i64, Handle)> {
+        let area = self.area?;
+        let area_type = engine.value(area).ok()?.int("spacetype");
+        let space = engine.ptr(area, "spacedata.first").ok().flatten()?;
+        Some((area_type, space))
+    }
+
+    fn scene(&self, engine: &NativeEngine) -> Rna<Handle> {
+        if self.area_space(engine).is_some_and(|(ty, _)| ty == 8) {
+            if let Some(scene) = self.sequencer_scene {
+                return Ok(scene);
+            }
+        }
+        self.scene.map_or_else(|| engine.active_scene(), Ok)
     }
 
     fn active(&self, engine: &NativeEngine) -> Option<Handle> {
@@ -1647,12 +1750,7 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             };
         }
         let Some((keys, extension)) = registered else {
-            let message = if op.starts_with("fluid.") {
-                format!("{name} is not available: the legacy MANTAFLOW solver is not supported")
-            } else {
-                format!("Operator not found: {name} is not available")
-            };
-            return Err(refused(run, CommandError::new(ErrorCode::NotFound, message)));
+            return Err(refused(run, missing_operator(&op, &name)));
         };
         let adds = accepts_placement(&op);
         if let Some(unknown) = kwargs.keys().find(|key| {

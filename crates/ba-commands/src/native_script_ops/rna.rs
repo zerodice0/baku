@@ -4033,6 +4033,10 @@ pub(super) fn functions() -> HostValue {
         "hasop".into(),
         HostValue::Function(HostFunction::new(|args, _| super::ops::has(args))),
     ));
+    entries.push((
+        "knownop".into(),
+        HostValue::Function(HostFunction::new(|args, _| super::ops::known(args))),
+    ));
     entries.push(("windows".into(), HostValue::Bool(cfg!(windows))));
     HostValue::Object(entries)
 }

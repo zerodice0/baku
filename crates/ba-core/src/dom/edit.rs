@@ -478,6 +478,27 @@ impl<'a> Edit<'a> {
             [if first == 0 { item.old } else { first }, item.old],
         )
     }
+    pub(super) fn prepend(&mut self, parent: Key, list: &str, item: Key) -> Result<()> {
+        let [first, last] = self.links(parent, Some(list))?;
+        if parent.owner != item.owner
+            || first == item.old
+            || last == item.old
+            || self.links(item, None)? != [0, 0]
+            || (first == 0) != (last == 0)
+        {
+            return Err(ShimError::value("invalid list prepend"));
+        }
+        if first != 0 {
+            let head = Key::data(parent.owner, first);
+            let [next, prev] = self.links(head, None)?;
+            if prev != 0 {
+                return Err(ShimError::value("invalid list head"));
+            }
+            self.set_links(head, None, [next, item.old])?;
+        }
+        self.set_links(item, None, [first, 0])?;
+        self.set_links(parent, Some(list), [item.old, if last == 0 { item.old } else { last }])
+    }
     pub fn unlink(&mut self, parent: Key, list: &str, item: Key) -> Result<()> {
         let [mut first, mut last] = self.links(parent, Some(list))?;
         let [next, prev] = self.links(item, None)?;

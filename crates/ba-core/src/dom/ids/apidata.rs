@@ -250,6 +250,18 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Editor creation operators return a newly allocated ID with one initial user
+    /// even when there is no property button to supply a real reference.
+    pub fn apidata_add_initial_user(&mut self, h: Handle) -> Result<()> {
+        self.writable(h)?;
+        if h.old() != h.owner() || id(self.value(h)?).is_none() {
+            return Err(ShimError::invalid("expected a top-level ID"));
+        }
+        let users = std::sync::Arc::make_mut(&mut self.doc.apidata_cleared_users);
+        *users.entry(h.old()).or_default() -= 1;
+        Ok(())
+    }
+
     pub fn apidata_user_clear(&mut self, h: Handle) -> Result<()> {
         self.writable(h)?;
         let record = id(self.value(h)?).ok_or_else(|| ShimError::invalid("expected ID"))?;
@@ -432,19 +444,12 @@ impl NativeEngine {
         let v = self.document().header().version;
         match key {
             "version" => json!([v / 100, v % 100, val("subversion")]),
-            "use_autopack" => json!(val("fileflags") & 1 != 0),
+            "use_autopack" => json!(self.use_autopack()),
             _ => Json::Null,
         }
     }
 
     pub fn apidata_set_autopack(&mut self, value: bool) -> Result<()> {
-        let g = self
-            .document()
-            .ids("GLOB")
-            .next()
-            .ok_or_else(|| ShimError::missing("FileGlobal"))?;
-        let flags = (g.int("fileflags") & !1) | i64::from(value);
-        let k = Key::id(g.old());
-        self.edit(|e| e.int(k, "fileflags", flags))
+        self.set_use_autopack(value)
     }
 }
