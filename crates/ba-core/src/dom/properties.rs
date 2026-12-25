@@ -2859,7 +2859,15 @@ impl NativeEngine {
                 } else {
                     return Err(ShimError::read_only(path));
                 };
-                return self.edit(|e| e.string(key, k, &new));
+                return self.edit(|e| {
+                    e.string(key, k, &new)?;
+                    if kind == Kind::Mesh && e.file.mesh_origin(key.old).is_some()
+                        && e.file.object_data_users(key.old).is_empty()
+                    {
+                        e.note_mesh_row(key.old, super::MeshEditKind::UnlinkedCopy, 0..0);
+                    }
+                    Ok(())
+                });
             }
             (Kind::Image, "filepath") => return self.set_image_filepath(h, string()?),
             (Kind::Text, "filepath") => return self.set_text_filepath(h, string()?),
