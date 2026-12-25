@@ -280,69 +280,71 @@ impl<'a> Scene<'a> {
         // Project a shared vertex once. Clamping every corner to its output
         // face's source triangle creates artificial seams after coarsening:
         // even an ordinary UV sphere then has no legal QEM collapses.
+        const PARALLEL_SAMPLES: usize = 1024;
         let samples = if uv {
-            out.positions
-                .par_iter()
-                .map(|&v| {
-                    let q = (Vec3::from(v) - self.origin) / self.pitch;
-                    let t = self.nearest(q);
-                    let source = self.inputs[t.source as usize];
-                    let tex = source.uvs.get(t.face as usize).map(|corners| {
-                        let [a, b, c] = corners.map(glam::Vec2::from);
-                        let w = bary(q, t.points());
-                        a * w.x + b * w.y + c * w.z
-                    });
-                    (t.source, tex)
-                })
-                .collect::<Vec<_>>()
+            let sample = |&v: &[f32; 3]| {
+                let q = (Vec3::from(v) - self.origin) / self.pitch;
+                let t = self.nearest(q);
+                let source = self.inputs[t.source as usize];
+                let tex = source.uvs.get(t.face as usize).map(|corners| {
+                    let [a, b, c] = corners.map(glam::Vec2::from);
+                    let w = bary(q, t.points());
+                    a * w.x + b * w.y + c * w.z
+                });
+                (t.source, tex)
+            };
+            if out.positions.len() >= PARALLEL_SAMPLES {
+                out.positions.par_iter().map(sample).collect::<Vec<_>>()
+            } else {
+                out.positions.iter().map(sample).collect()
+            }
         } else {
             Vec::new()
         };
-        let attrs = out
-            .triangles
-            .par_iter()
-            .enumerate()
-            .map(|(index, tri)| {
-                let p =
-                    tri.map(|i| (Vec3::from(out.positions[i as usize]) - self.origin) / self.pitch);
-                let center = (p[0] + p[1] + p[2]) / 3.;
-                let t = match owners.get(index) {
-                    Some(&id) => self.query(center, Some(id)),
-                    None => self.nearest(center),
+        let attribute = |(index, tri): (usize, &[u32; 3])| {
+            let p = tri.map(|i| (Vec3::from(out.positions[i as usize]) - self.origin) / self.pitch);
+            let center = (p[0] + p[1] + p[2]) / 3.;
+            let t = match owners.get(index) {
+                Some(&id) => self.query(center, Some(id)),
+                None => self.nearest(center),
+            };
+            let m = self.inputs[t.source as usize];
+            let f = t.face as usize;
+            let mat = m.materials.get(f).copied().unwrap_or_default();
+            let coords = m.uvs.get(f).map_or([[0.; 2]; 3], |corners| {
+                let [u, v, w] = corners.map(glam::Vec2::from);
+                let [a, b, c] = t.points();
+                let ab = b - a;
+                let ac = c - a;
+                let n = ab.cross(ac);
+                // The local linear UV map estimates the expected footprint.
+                // On a chart discontinuity or operand switch use this
+                // face's side of the seam instead of wrapping across it.
+                let project = |d: Vec3| {
+                    ((v - u) * d.cross(ac).dot(n) + (w - u) * ab.cross(d).dot(n))
+                        / n.length_squared()
                 };
-                let m = self.inputs[t.source as usize];
-                let f = t.face as usize;
-                let mat = m.materials.get(f).copied().unwrap_or_default();
-                let coords = m.uvs.get(f).map_or([[0.; 2]; 3], |corners| {
-                    let [u, v, w] = corners.map(glam::Vec2::from);
-                    let [a, b, c] = t.points();
-                    let ab = b - a;
-                    let ac = c - a;
-                    let n = ab.cross(ac);
-                    // The local linear UV map estimates the expected footprint.
-                    // On a chart discontinuity or operand switch use this
-                    // face's side of the seam instead of wrapping across it.
-                    let project = |d: Vec3| {
-                        ((v - u) * d.cross(ac).dot(n) + (w - u) * ab.cross(d).dot(n))
-                            / n.length_squared()
-                    };
-                    let mid = u + project(center - a);
-                    std::array::from_fn(|i| {
-                        let q = p[i];
-                        let (source, tex) = samples[tri[i] as usize];
-                        if source == t.source
-                            && let Some(tex) = tex
-                            && tex.distance_squared(mid)
-                                <= 4. * project(q - center).length_squared() + 1e-10
-                        {
-                            return tex.to_array();
-                        }
-                        (mid + project(q - center)).to_array()
-                    })
-                });
-                (mat, coords)
-            })
-            .collect::<Vec<_>>();
+                let mid = u + project(center - a);
+                std::array::from_fn(|i| {
+                    let q = p[i];
+                    let (source, tex) = samples[tri[i] as usize];
+                    if source == t.source
+                        && let Some(tex) = tex
+                        && tex.distance_squared(mid)
+                            <= 4. * project(q - center).length_squared() + 1e-10
+                    {
+                        return tex.to_array();
+                    }
+                    (mid + project(q - center)).to_array()
+                })
+            });
+            (mat, coords)
+        };
+        let attrs: Vec<_> = if out.triangles.len() >= PARALLEL_SAMPLES {
+            out.triangles.par_iter().enumerate().map(attribute).collect()
+        } else {
+            out.triangles.iter().enumerate().map(attribute).collect()
+        };
         if materials {
             out.materials = attrs.iter().map(|v| v.0).collect();
         }
