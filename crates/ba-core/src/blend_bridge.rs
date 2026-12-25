@@ -1349,7 +1349,7 @@ impl EvalCache {
         let mut patch = graph::SnapshotPatch::default();
         let mut polygons = Vec::new();
         let mut switched = HashSet::new();
-        let mut evaluated = Vec::new();
+        let mut cache_updates = Vec::new();
         for &old in owners {
             let Some(object) = blend.object(old).filter(|o| o.ty == ObjectType::Mesh) else {
                 return Ok(None);
@@ -1413,7 +1413,7 @@ impl EvalCache {
             };
             ensure_material_uv(&mut mesh, &last.base_scene);
             if let Some(input) = input {
-                evaluated.push((id, input, mesh.clone()));
+                cache_updates.push((id, input, mesh.clone()));
             }
             if let Some(polygon) = polygon {
                 polygons.push((id, polygon));
@@ -1442,7 +1442,7 @@ impl EvalCache {
             last.meshes.remove(&id);
         }
         previews.extend(polygons);
-        for (id, (input_hash, frame_sensitive), mesh) in evaluated {
+        for (id, (input_hash, frame_sensitive), mesh) in cache_updates {
             last.meshes.insert(id, CachedMesh {
                 mesh: Arc::new(mesh), input_hash, reusable: !frame_sensitive,
                 safe_local_positions: false, warnings: Vec::new(),
