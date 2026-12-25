@@ -391,7 +391,8 @@ fn ours(eng: &mut NativeEngine, state: &mut SessionState, cfg: &mut BaConfig, js
     handlers
         .dispatch("session.reset", &json!({}), eng, state, cfg, &specs)
         .expect("session.reset");
-    let code = format!("{PREAMBLE_JS}\n{js}\nreturn dump();");
+    // Baku's session.reset supplies a render-ready World; Blender's use_empty fixture does not.
+    let code = format!("{PREAMBLE_JS}\nD.worlds.remove(C.scene.world);\n{js}\nreturn dump();");
     let value = handlers
         .dispatch(
             "script.run",

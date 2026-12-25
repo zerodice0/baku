@@ -75,6 +75,7 @@ def select(names, active=None):
     bpy.context.view_layer.objects.active = bpy.data.objects[active] if active else None
 
 def select_faces(ob, indices, active=None):
+    bpy.context.scene.tool_settings.mesh_select_mode = (False, False, True)
     me = ob.data
     for poly in me.polygons:
         poly.select = poly.index in indices
@@ -168,6 +169,7 @@ def _socket(item):
             "item_type": item.item_type, "in_out": item.in_out,
             "default_value": _plain(getattr(item, "default_value", None)),
             "attribute_domain": getattr(item, "attribute_domain", None),
+            "default_attribute_name": getattr(item, "default_attribute_name", ""),
             "description": item.description}
 
 def _modifier(m):
@@ -327,6 +329,7 @@ const _select = (names, active) => {
   C.view_layer.objects.active = active ? D.objects.get(active) : null;
 };
 const _selectFaces = (ob, indices, active) => {
+  C.scene.tool_settings.mesh_select_mode = [false, false, true];
   const me = ob.data;
   me.polygons.foreach_set("select", Uint8Array.from(me.polygons, (p) => indices.indexOf(p.index) >= 0 ? 1 : 0));
   me.polygons.active = active === undefined || active === null ? indices[0] : active;
@@ -440,6 +443,7 @@ const _socket = (item) => ({
   item_type: item.item_type, in_out: item.in_out,
   default_value: _plain(item.default_value === undefined ? null : item.default_value),
   attribute_domain: item.attribute_domain === undefined ? null : item.attribute_domain,
+  default_attribute_name: item.default_attribute_name ?? "",
   description: item.description,
 });
 const _modifier = (m) => {
@@ -613,7 +617,8 @@ fn ours(eng: &mut NativeEngine, state: &mut SessionState, cfg: &mut BaConfig, js
     handlers
         .dispatch("session.reset", &json!({}), eng, state, cfg, &specs)
         .expect("session.reset");
-    let code = format!("{PREAMBLE_JS}\n{js}\nreturn dump();");
+    // Baku's session.reset supplies a render-ready World; Blender's use_empty fixture does not.
+    let code = format!("{PREAMBLE_JS}\nD.worlds.remove(C.scene.world);\n{js}\nreturn dump();");
     let value = handlers
         .dispatch(
             "script.run",
@@ -808,7 +813,7 @@ gn_modifier(f1, 'GeometryNodes', shared)
 select(['E', 'F'], 'E')
 bpy.ops.object.geometry_nodes_move_to_nodes(use_selected_objects=True)
 
-# Attribute in and out: a Named Attribute node in, a Store Named Attribute node out.
+# Attribute input and a connected field output with an attribute name.
 g1 = box('G', (1.0, 1.0, 1.0), (20.0, 0.0, 0.0))
 select(['G'], 'G')
 attr_group = gn_group('Attributes', [('Geometry', 'INPUT', 'NodeSocketGeometry'), ('Mask', 'INPUT', 'NodeSocketFloat'), ('Geometry', 'OUTPUT', 'NodeSocketGeometry'), ('Out', 'OUTPUT', 'NodeSocketFloat')])
@@ -817,12 +822,10 @@ items = {item.name: item for item in attr_group.interface.items_tree}
 socket = getattr(mod.properties.inputs, items['Mask'].identifier)
 socket.type = 'ATTRIBUTE'
 socket.attribute_name = 'mask'
-group_node = attr_group.nodes.new('GeometryNodeGroup')
-group_node.node_tree = attr_group
-group_node.update()
-for out_socket in group_node.outputs:
-    if out_socket.identifier == items['Out'].identifier:
-        out_socket.attribute_name = 'result'
+items['Out'].default_attribute_name = 'result'
+group_in = attr_group.nodes['Group Input']
+group_out = attr_group.nodes['Group Output']
+attr_group.links.new(group_in.outputs['Mask'], group_out.inputs['Out'])
 bpy.ops.object.geometry_nodes_move_to_nodes()
 "#;
 
@@ -865,7 +868,7 @@ _gnModifier(f1, 'GeometryNodes', shared);
 _select(['E', 'F'], 'E');
 bpy.ops.object.geometry_nodes_move_to_nodes({use_selected_objects: true});
 
-/* Attribute in and out: a Named Attribute node in, a Store Named Attribute node out. */
+/* Attribute input and a connected field output with an attribute name. */
 const g1 = _box('G', [1.0, 1.0, 1.0], [20.0, 0.0, 0.0]);
 _select(['G'], 'G');
 const attrGroup = _gnGroup('Attributes', [['Geometry', 'INPUT', 'NodeSocketGeometry'], ['Mask', 'INPUT', 'NodeSocketFloat'], ['Geometry', 'OUTPUT', 'NodeSocketGeometry'], ['Out', 'OUTPUT', 'NodeSocketFloat']]);
@@ -874,12 +877,10 @@ const items = {};
 for (const item of attrGroup.interface.items_tree) { items[item.name] = item; }
 mod.properties.inputs[items['Mask'].identifier].type = 'ATTRIBUTE';
 mod.properties.inputs[items['Mask'].identifier].attribute_name = 'mask';
-const groupNode = attrGroup.nodes.new('GeometryNodeGroup');
-groupNode.node_tree = attrGroup;
-groupNode.update();
-for (const outSocket of groupNode.outputs) {
-  if (outSocket.identifier === items['Out'].identifier) { outSocket.attribute_name = 'result'; }
-}
+items['Out'].default_attribute_name = 'result';
+const groupIn = attrGroup.nodes.get('Group Input');
+const groupOut = attrGroup.nodes.get('Group Output');
+attrGroup.links.new(groupIn.outputs.get('Mask'), groupOut.inputs.get('Out'));
 bpy.ops.object.geometry_nodes_move_to_nodes({});
 "#;
 
