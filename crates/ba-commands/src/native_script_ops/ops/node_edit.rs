@@ -40,6 +40,7 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.duplicate_move_linked", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
     Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: background_node_placement::<3> },
     Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<3> },
+    Op { id: "node.test_inlining_shader_nodes", keys: &[], poll: editable, run: inline_shader_nodes },
     Op { id: "node.group_make", keys: &[], poll: editable, run: group_make },
     Op { id: "node.delete", keys: &[], poll: editable, run: cut_nodes::<0> },
     Op { id: "node.delete_reconnect", keys: &[], poll: editable, run: cut_nodes::<1> },
@@ -396,6 +397,51 @@ fn background_node_placement<const KIND: u8>(
         "args={}: background Blender node placement requires a nonzero UI scale to keep node locations finite",
         Value::Object(kw.clone()),
     )))
+}
+
+fn inline_shader_nodes(
+    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+) -> Rna<&'static str> {
+    let host = tree(e, t)?;
+    let tree_value = e.value(host)?;
+    let kind = tree_value.string("idname").to_owned();
+    let group_node = match kind.as_str() {
+        "GeometryNodeTree" => "GeometryNodeGroup",
+        "ShaderNodeTree" => "ShaderNodeGroup",
+        "CompositorNodeTree" => "CompositorNodeGroup",
+        "TextureNodeTree" => "TextureNodeGroup",
+        _ => return Err(ShimError::unsupported(format!("shader inlining for tree type {kind:?}"))),
+    };
+    let name = format!("NT{} Inlined", tree_value.id_name());
+    let mut stack = vec![host];
+    let mut visited = HashSet::new();
+    while let Some(tree) = stack.pop() {
+        if !visited.insert(tree) { continue; }
+        for node in e.nodes(tree)? {
+            let value = e.value(node)?;
+            let id = value.string("idname");
+            if matches!(id, "ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" |
+                "ShaderNodeOutputAOV" | "ShaderNodeOutputLineStyle" | "GeometryNodeWarning")
+            {
+                return Err(ShimError::unsupported(format!("evaluating {id} while inlining a shader node tree")));
+            }
+            if matches!(id, "GeometryNodeGroup" | "ShaderNodeGroup" | "CompositorNodeGroup" | "TextureNodeGroup")
+                && let Some(nested) = e.ptr(node, "id")?
+            {
+                stack.push(nested);
+            }
+        }
+    }
+    e.transaction(|e| {
+        // With no shader output sockets or side-effect nodes, there is no
+        // work scheduled in the inliner and the generated tree remains empty.
+        let out = e.create_node_group(&name, &kind)?;
+        deselect(e, host)?;
+        let node = make_node(e, host, group_node, [0., 0.])?;
+        e.set_ptr(node, "node_tree", Some(out))?;
+        e.node_tree_active_set(host, Some(node))?;
+        Ok(FINISHED)
+    })
 }
 
 fn group_make(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
