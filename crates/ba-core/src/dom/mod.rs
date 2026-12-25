@@ -172,17 +172,9 @@ impl ViewData {
     }
 }
 
-#[derive(Clone, Copy)]
-struct AuthoredBounds {
-    owner: u64,
-    revision: u64,
-    bounds: ([f32; 3], [f32; 3]),
-}
-
 #[derive(Default)]
 pub(super) struct DomCache {
     inner: Mutex<CacheInner>,
-    authored_bounds: Mutex<Option<AuthoredBounds>>,
     gp_drawings: Mutex<render::grease_pencil::DrawingCache>,
     default_shader_tree: Mutex<Option<Arc<shader_slots::ShaderTreeTemplate>>>,
     action_reads: animation::ActionReads,
@@ -271,7 +263,6 @@ impl DomCache {
         inner.views.clear();
         inner.object_collections.clear();
         drop(inner);
-        self.authored_bounds.lock().unwrap_or_else(|e| e.into_inner()).take();
         *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 
@@ -457,6 +448,7 @@ enum LocalEditKind {
     Transform,
     ObjectName,
     FirstModifier,
+    ApplyModifier,
     Material,
 }
 
@@ -1888,6 +1880,22 @@ impl NativeEngine {
                     self.doc.mesh_row_edits(base).is_some_and(|edits| validate(edits, safe))
                 })
             })
+    }
+
+    fn modifier_apply_base(&self) -> Option<u64> {
+        (self.transaction_pending_link.is_none()
+            && (!self.doc.dirty || self.doc.lazy.flushed.get().is_some()))
+            .then_some(self.doc.plan_rev)
+    }
+
+    fn note_modifier_apply(&mut self, base: Option<u64>, object: Handle) {
+        if let Some(base) = base {
+            self.doc.local_edits = Some(LocalEdits {
+                kind: LocalEditKind::ApplyModifier,
+                base,
+                owners: [object.old()].into_iter().collect(),
+            });
+        }
     }
 
     /// Validate at the command boundary while its rollback point is still

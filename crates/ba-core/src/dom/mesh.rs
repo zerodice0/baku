@@ -2907,12 +2907,15 @@ impl NativeEngine {
             require_rewritable_mesh(me, counts, false).ok()?;
             let inspect = inspect_attrs(doc, me, &schema).ok()?;
             let mut uv = None;
+            let mut sharp_face = false;
             for attr in &inspect.attrs {
                 if attr.is_core() {
                     continue;
                 }
-                if attr.domain != DOMAIN_CORNER || attr.data_type != DT_FLOAT2 || uv.replace(attr).is_some() {
-                    return None;
+                match (attr.name.as_str(), attr.domain, attr.data_type) {
+                    ("sharp_face", DOMAIN_FACE, DT_BOOL) if !sharp_face => sharp_face = true,
+                    (_, DOMAIN_CORNER, DT_FLOAT2) if uv.is_none() => uv = Some(attr),
+                    _ => return None,
                 }
             }
 
@@ -2929,8 +2932,12 @@ impl NativeEngine {
                 if matches.next().is_some() || !a.known || a.is_single || a.array_size != n as i64 {
                     return None;
                 }
-                let pair = data(a.values_ptr)?;
-                (pair.0.len() == n.checked_mul(width)?).then_some(pair)
+                let (bytes, payload) = data(a.values_ptr)?;
+                let len = n.checked_mul(width)?;
+                if bytes.len() != len.next_multiple_of(4) || bytes[len..].iter().any(|&b| b != 0) {
+                    return None;
+                }
+                Some((&bytes[..len], payload))
             };
             let copies = match modifier {
                 DirectModifier::Displace(_) => 1,
@@ -2983,6 +2990,18 @@ impl NativeEngine {
             ];
             if let Some(uv) = uv {
                 attrs.push(attr(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, ColumnBytes::Shared(uv)));
+            }
+            if sharp_face {
+                let (bytes, payload) = rows("sharp_face", DOMAIN_FACE, DT_BOOL, faces, 1)?;
+                if bytes.iter().any(|&value| value > 1) {
+                    return None;
+                }
+                let column = if copies == 1 {
+                    ColumnBytes::Shared(payload)
+                } else {
+                    ColumnBytes::Owned(bytes.repeat(copies))
+                };
+                attrs.push(attr("sharp_face", DOMAIN_FACE, DT_BOOL, faces_out, column));
             }
             Some(self.finish_geometry_plan(me, schema, inspect, GeometryColumns {
                 extra_start: attrs.len(),

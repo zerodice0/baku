@@ -95,8 +95,9 @@ pub(super) fn lower_local_edits(
         super::LocalEditKind::ObjectName => cache.lower_object_names(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
         ),
-        super::LocalEditKind::FirstModifier => cache.lower_first_modifiers(
+        super::LocalEditKind::FirstModifier | super::LocalEditKind::ApplyModifier => cache.lower_modifier_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+            edits.kind == super::LocalEditKind::ApplyModifier,
         ),
         super::LocalEditKind::Material => cache.lower_material_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
