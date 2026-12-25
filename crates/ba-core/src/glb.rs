@@ -260,29 +260,41 @@ fn compute_tangents(
             continue;
         }
 
-        // Compute interior corner angle at each of the 3 corners (MikkTSpace angular weighting).
-        for c in 0..3 {
-            let v_curr = idx[c];
-            let a_edge = (p[(c + 1) % 3] - p[c]).normalize_or_zero();
-            let b_edge = (p[(c + 2) % 3] - p[c]).normalize_or_zero();
-            let angle = a_edge.dot(b_edge).clamp(-1.0, 1.0).acos();
-            let weight = if angle.is_finite() && angle > 0.0 {
-                angle
+        // Reversing an edge may change a zero's sign, but acos maps both
+        // signs of zero to the same angle.
+        let ab = e1.normalize_or_zero();
+        let ac = e2.normalize_or_zero();
+        let bc = (p[2] - p[1]).normalize_or_zero();
+        let angles = [ab.dot(ac), bc.dot(-ab), (-ac).dot(-bc)];
+        let project = |n: DVec3| {
+            let t = (face_t_unit - n * n.dot(face_t_unit)).normalize_or_zero();
+            let b = (face_b_unit - n * n.dot(face_b_unit)).normalize_or_zero();
+            let negative = n.cross(t).dot(b) < 0.0;
+            (t, b, t.length_squared() > 1e-18, b.length_squared() > 1e-18, negative)
+        };
+        let same_normal = |a: DVec3, b: DVec3| {
+            a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+                && a.z.to_bits() == b.z.to_bits()
+        };
+        let n0 = unit_normals[a];
+        let projection = project(n0);
+        for (c, (vertex, cosine)) in idx.into_iter().zip(angles).enumerate() {
+            let angle = cosine.clamp(-1.0, 1.0).acos();
+            let weight = if angle.is_finite() && angle > 0.0 { angle } else { 1.0 };
+            let n = unit_normals[vertex];
+            let (t, b, tangent, bitangent, negative) = if c == 0 || same_normal(n, n0) {
+                projection
             } else {
-                1.0
+                project(n)
             };
-            let n = unit_normals[v_curr];
-            let frame = &mut frames[v_curr];
-            // Project face tangent onto the corner's normal tangent plane before accumulating.
-            let proj_t = (face_t_unit - n * n.dot(face_t_unit)).normalize_or_zero();
-            let proj_b = (face_b_unit - n * n.dot(face_b_unit)).normalize_or_zero();
-            if proj_t.length_squared() > 1e-18 {
-                frame.tangent += proj_t * weight;
+            let frame = &mut frames[vertex];
+            if tangent {
+                frame.tangent += t * weight;
             }
-            if proj_b.length_squared() > 1e-18 {
-                frame.bitangent += proj_b * weight;
+            if bitangent {
+                frame.bitangent += b * weight;
             }
-            if n.cross(proj_t).dot(proj_b) < 0.0 {
+            if negative {
                 frame.negative += weight;
             } else {
                 frame.positive += weight;
