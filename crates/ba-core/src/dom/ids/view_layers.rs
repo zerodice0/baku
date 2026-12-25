@@ -620,10 +620,12 @@ mod tests {
         let child = engine.collection_items(root, "children")?[0];
         engine.set_bool(child, "exclude", true)?;
         assert_eq!(engine.view_layer_active_object(layer)?, None);
+        assert!(!engine.collection_items(layer, "objects")?.contains(&object));
         assert!(engine.set_view_layer_active_object(layer, Some(object)).is_err());
         engine.link_object(scene, object)?;
         engine.set_view_layer_active_object(layer, Some(object))?;
         assert_eq!(engine.view_layer_active_object(layer)?, Some(object));
+        assert!(engine.collection_items(layer, "objects")?.contains(&object));
         Ok(())
     }
 

@@ -48,7 +48,7 @@ pub(super) fn items(e: &NativeEngine, h: Handle, key: &str) -> Result<Option<Vec
         ("ViewLayer", "objects") => {
             let layer = e.value(h)?;
             let mut excluded = std::collections::HashSet::new();
-            let mut included = std::collections::HashSet::new();
+            let mut visible_collections = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut pending: Vec<_> = layer
                 .list("layer_collections")
@@ -60,19 +60,26 @@ pub(super) fn items(e: &NativeEngine, h: Handle, key: &str) -> Result<Option<Vec
                     continue;
                 }
                 if let Some(collection) = lc.follow("collection") {
-                    let ids = collection.list("gobject").map(|link| link.ptr("ob"));
                     if hidden {
-                        excluded.extend(ids);
+                        excluded.extend(collection.list("gobject").map(|link| link.ptr("ob")));
                     } else {
-                        included.extend(ids);
+                        visible_collections.push(collection);
                     }
                 }
                 pending.extend(lc.list("layer_collections").map(|child| (child, hidden)));
             }
+            for collection in visible_collections {
+                if excluded.is_empty() {
+                    break;
+                }
+                for link in collection.list("gobject") {
+                    excluded.remove(&link.ptr("ob"));
+                }
+            }
             layer
                 .list("object_bases")
                 .map(|base| base.ptr("object"))
-                .filter(|old| !excluded.contains(old) || included.contains(old))
+                .filter(|old| !excluded.contains(old))
                 .map(|old| e.handle(super::Key::id(old)))
                 .collect::<Result<Vec<_>>>()
                 .map(Some)
