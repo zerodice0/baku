@@ -102,7 +102,7 @@ fn rigid_solve_mirrors_bake_with_rigid_defaults_and_same_result() {
     let props = &solve.params_schema["properties"];
     assert_eq!(props["to_keyframes"]["default"], true);
     assert_eq!(props["solver"]["default"], "AUTO");
-    assert_eq!(props["solver"]["enum"], json!(["AUTO", "BULLET", "GPU"]));
+    assert_eq!(props["solver"]["enum"], json!(["AUTO", "BULLET", "GPU", "CPU"]));
     assert_eq!(
         props["rigid_preset"]["enum"],
         json!(["preview", "balanced", "quality"])

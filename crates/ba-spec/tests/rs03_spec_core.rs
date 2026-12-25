@@ -604,7 +604,7 @@ fn bmesh_ops_entries_must_name_a_known_op() {
     );
     assert_err(
         "mesh.bmesh_ops",
-        ops(json!([{"op": "spin"}])),
+        ops(json!([{"op": "no_such_op"}])),
         "params.ops[0].op",
     );
     assert_err("mesh.bmesh_ops", ops(json!([])), "params.ops");

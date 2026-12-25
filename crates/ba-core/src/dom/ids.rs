@@ -839,12 +839,6 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.floats(key, "aspx", &[1.0])?;
             e.floats(key, "aspy", &[1.0])?;
             e.string(key, "colorspace_settings.name", "sRGB")?;
-            // Blender reads the first tile of every image without checking for one.
-            if e.file.dna().find("ImageTile").is_some() {
-                let tile = e.add(key.old, "ImageTile", 1)?;
-                e.int(tile, "tile_number", 1001)?;
-                e.push(key, "tiles", tile)?;
-            }
         }
         Kind::World => {
             e.floats(key, "horr", &[0.05])?;
