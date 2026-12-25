@@ -439,25 +439,76 @@ fn build_geometry(
 }
 
 fn partition_pydata_edges(edges: &mut [[i32; 2]], loops: &mut [i32], prefix: usize, mask: usize) {
-    // Preserve edge insertion order within each low-endpoint partition.
+    use rayon::prelude::*;
+
+    const CHUNK: usize = 128 * 1024;
     let partition = |e: [i32; 2]| e[0] as usize & mask;
-    let mut counts = [0; 8];
-    for &edge in edges.iter() { counts[partition(edge)] += 1; }
-    let mut next = [0; 8];
-    for i in 1..next.len() { next[i] = next[i - 1] + counts[i - 1]; }
+    let count = |chunk: &[[i32; 2]]| {
+        let mut counts = [0; 8];
+        for &edge in chunk { counts[partition(edge)] += 1; }
+        counts
+    };
     let mut ordered = vec![[0; 2]; edges.len()];
-    let mut remap = Vec::with_capacity(edges.len());
-    for &edge in edges.iter() {
-        let bucket = partition(edge);
-        let i = next[bucket];
-        next[bucket] += 1;
-        ordered[i] = edge;
-        remap.push((prefix + i) as i32);
+    let mut remap = vec![0; edges.len()];
+    if edges.len() <= CHUNK {
+        let counts = count(edges);
+        let mut next = [0; 8];
+        for i in 1..next.len() { next[i] = next[i - 1] + counts[i - 1]; }
+        for (&edge, dst) in edges.iter().zip(&mut remap) {
+            let i = &mut next[partition(edge)];
+            ordered[*i] = edge;
+            *dst = (prefix + *i) as i32;
+            *i += 1;
+        }
+        for edge in loops {
+            if *edge as usize >= prefix { *edge = remap[*edge as usize - prefix]; }
+        }
+    } else {
+        // Prefix sums give each worker a disjoint slice of each bucket.
+        // Keeping chunk order in the prefix scan preserves insertion order.
+        let counts = edges.par_chunks(CHUNK).map(count).collect::<Vec<_>>();
+        let mut totals = [0; 8];
+        for counts in &counts {
+            for (total, n) in totals.iter_mut().zip(counts) { *total += n; }
+        }
+        let mut offset = prefix;
+        let mut remaining = ordered.as_mut_slice();
+        let mut buckets: [(_, _); 8] = std::array::from_fn(|i| {
+            let (bucket, rest) = std::mem::take(&mut remaining).split_at_mut(totals[i]);
+            remaining = rest;
+            let start = offset;
+            offset += totals[i];
+            (bucket, start)
+        });
+        let destinations = counts.into_iter().map(|counts| {
+            std::array::from_fn::<_, 8, _>(|i| {
+                let (bucket, offset) = &mut buckets[i];
+                let (span, rest) = std::mem::take(bucket).split_at_mut(counts[i]);
+                *bucket = rest;
+                let start = *offset;
+                *offset += counts[i];
+                (span, start)
+            })
+        }).collect::<Vec<_>>();
+        edges.par_chunks(CHUNK).zip(remap.par_chunks_mut(CHUNK)).zip(destinations)
+            .for_each(|((edges, remap), mut destinations)| {
+                let mut next = [0; 8];
+                for (&edge, dst) in edges.iter().zip(remap) {
+                    let bucket = partition(edge);
+                    let (span, start) = &mut destinations[bucket];
+                    let i = &mut next[bucket];
+                    span[*i] = edge;
+                    *dst = (*start + *i) as i32;
+                    *i += 1;
+                }
+            });
+        loops.par_chunks_mut(CHUNK).for_each(|chunk| {
+            for edge in chunk {
+                if *edge as usize >= prefix { *edge = remap[*edge as usize - prefix]; }
+            }
+        });
     }
     edges.copy_from_slice(&ordered);
-    for edge in loops {
-        if *edge as usize >= prefix { *edge = remap[*edge as usize - prefix]; }
-    }
 }
 
 struct OldAttr {
@@ -3113,6 +3164,24 @@ mod tests {
         writer::{Geometry, MeshObject, Scene, Shader},
     };
     use serde_json::json;
+
+    #[test]
+    fn parallel_pydata_partitions_preserve_edge_order_and_loop_ids() {
+        let input: Vec<_> = (0..132_001).map(|i| [((i * 29) ^ (i >> 3)) & 15, i + 16]).collect();
+        let prefix = 2;
+        let mut edges = input.clone();
+        let mut loops: Vec<_> = (0..input.len() + prefix).rev().map(|i| i as i32).collect();
+        partition_pydata_edges(&mut edges, &mut loops, prefix, 7);
+
+        for (i, &edge) in input.iter().rev().enumerate() {
+            assert_eq!(edge, edges[loops[i] as usize - prefix]);
+        }
+        assert_eq!(&loops[input.len()..], &[1, 0]);
+        for group in edges.chunk_by(|a, b| a[0] & 7 == b[0] & 7) {
+            assert!(group.windows(2).all(|p| p[0][1] < p[1][1]));
+        }
+        assert!(edges.windows(2).all(|p| (p[0][0] & 7) <= (p[1][0] & 7)));
+    }
 
     #[test]
     fn pydata_edges_preserve_explicit_prefix_and_partition_loop_indices() -> Result<()> {

@@ -601,8 +601,8 @@ fn mesh_attribute_remove(args: Vec<HostValue>) -> Host {
     })
 }
 
-fn pydata_error<'a>(cx: &mut HostCtx<'a>, error: ShimError) -> Val<'a> {
-    let thrown = cx.type_error(&error.message);
+fn pydata_error<'a>(cx: &mut HostCtx<'a>, error: ShimError, type_error: bool) -> Val<'a> {
+    let thrown = if type_error { cx.type_error(&error.message) } else { cx.error(&error.message) };
     let code = cx.string(error.kind);
     let _ = cx.set(thrown, "code", code);
     thrown
@@ -658,14 +658,12 @@ fn mesh_from_pydata_rows<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val
         Ok(cx.call(to_number, Val::undefined(), &[value, row])?.as_f64().unwrap_or(f64::NAN))
     };
     let bad_row = |cx: &mut HostCtx<'a>, column, i, detail| {
-        pydata_error(cx, ShimError::value(format!("from_pydata(): {column}[{i}] {detail}")))
+        pydata_error(cx, ShimError::value(format!("from_pydata(): {column}[{i}] {detail}")), true)
     };
     let mut positions = Vec::with_capacity(nv);
     for i in 0..nv {
-        let mut row = cx.get_index(vertices, i as u32)?;
-        if cx.array_len(row).is_none() {
-            row = cx.call(unwrap, Val::undefined(), &[row])?;
-        }
+        let row = cx.get_index(vertices, i as u32)?;
+        let row = cx.call(unwrap, Val::undefined(), &[row])?;
         if len(cx, row)? != Some(3) {
             return Err(bad_row(cx, "vertices", i, "must be [x, y, z]"));
         }
@@ -690,7 +688,7 @@ fn mesh_from_pydata_rows<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val
             return Err(bad_row(cx, "faces", i, "needs at least three vertices"));
         };
         count = count.checked_add(n as i32).ok_or_else(|| {
-            pydata_error(cx, ShimError::value("from_pydata(): invalid face sizes"))
+            pydata_error(cx, ShimError::value("from_pydata(): invalid face sizes"), false)
         })?;
         face_offsets.push(count);
     }
@@ -711,7 +709,7 @@ fn mesh_from_pydata_rows<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val
     };
     match with_run(|run| pydata_write(run, id, geometry)) {
         Some(Ok(())) => Ok(Val::bool(true)),
-        Some(Err(e)) => Err(pydata_error(cx, e)),
+        Some(Err(e)) => Err(pydata_error(cx, e, false)),
         None => Err(cx.error("from_pydata is only available during script.run")),
     }
 }
@@ -767,7 +765,7 @@ fn mesh_from_pydata<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
     });
     match outcome {
         Some(Ok(())) => Ok(Val::undefined()),
-        Some(Err(e)) => Err(pydata_error(cx, e)),
+        Some(Err(e)) => Err(pydata_error(cx, e, false)),
         None => Err(cx.error("from_pydata is only available during script.run")),
     }
 }

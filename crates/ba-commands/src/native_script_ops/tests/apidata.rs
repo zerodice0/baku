@@ -436,15 +436,22 @@ fn pydata_row_forms_keep_coordinates_edge_order_and_wrapping_indices() {
     let mut b = Bench::new();
     let actual = b.result(r#"
 import {Vector} from "mathutils";
+const custom = [9,9,9]; custom.toArray = () => [0,1,0];
 const rows = [Vector([0,0,0]), ["1",0,0], new Float64Array([0,1,0])];
-return [rows, {0:rows[0],1:rows[1],2:rows[2],length:3}].map((verts, i) => {
+return [rows, {0:rows[0],1:rows[1],2:rows[2],length:3}, [rows[0],rows[1],custom]].map((verts, i) => {
   const m = D.meshes.new("Triangle"+i);
   m.from_pydata(verts, [[4294967296,1]], [[0,1,2]]);
   return [Array.from(m.vertices, v=>v.co.toArray()), Array.from(m.edges, e=>Array.from(e.vertices))];
 });
 "#);
     let triangle = json!([[[0,0,0], [1,0,0], [0,1,0]], [[0,1], [0,2], [1,2]]]);
-    assert_eq!(actual, json!([triangle, triangle]));
+    assert_eq!(actual, json!([triangle, triangle, triangle]));
+    assert_eq!(b.result(r#"
+const me = D.meshes.new("Invalid");
+return [[[0,1]], [[0,1,NaN]]].map(rows => {
+  try { me.from_pydata(rows, [], []); } catch (error) { return [error.name, error.code]; }
+});
+"#), json!([["TypeError","RNA_VALUE"],["Error","RNA_VALUE"]]));
 }
 
 #[test]
