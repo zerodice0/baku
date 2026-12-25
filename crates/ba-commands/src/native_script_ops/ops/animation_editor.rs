@@ -30,6 +30,16 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "action.select_all", keys: &["action"], poll: action_area, run: action_select_all },
     Op { id: "action.interpolation_type", keys: &["type"], poll: action_area, run: key_enum::<SPACE_ACTION, 0> },
     Op { id: "graph.interpolation_type", keys: &["type"], poll: graph_editable, run: key_enum::<SPACE_GRAPH, 0> },
+    Op { id: "action.select_by_type", keys: &["extend","type"], poll: action_or_graph, run: select_key_type },
+    Op { id: "action.select_leftright", keys: &["mode","extend"], poll: action_area, run: select_side::<SPACE_ACTION> },
+    Op { id: "graph.select_leftright", keys: &["mode","extend"], poll: graph_editable, run: select_side::<SPACE_GRAPH> },
+    Op { id: "action.select_linked", keys: &[], poll: action_area, run: expand_selection::<SPACE_ACTION,true> },
+    Op { id: "action.select_more", keys: &[], poll: action_area, run: expand_selection::<SPACE_ACTION,false> },
+    Op { id: "graph.select_linked", keys: &[], poll: graph_editable, run: expand_selection::<SPACE_GRAPH,true> },
+    Op { id: "graph.select_more", keys: &[], poll: graph_editable, run: expand_selection::<SPACE_GRAPH,false> },
+    Op { id: "action.extrapolation_type", keys: &["type"], poll: action_area, run: extrapolate::<SPACE_ACTION> },
+    Op { id: "graph.extrapolation_type", keys: &["type"], poll: graph_editable, run: extrapolate::<SPACE_GRAPH> },
+    Op { id: "nla.clear_scale", keys: &[], poll: nla_editable, run: nla_clear_scale },
     Op { id: "action.easing_type", keys: &["type"], poll: action_area, run: key_enum::<SPACE_ACTION, 1> },
     Op { id: "graph.easing_type", keys: &["type"], poll: graph_editable, run: key_enum::<SPACE_GRAPH, 1> },
     Op { id: "action.keyframe_type", keys: &["type"], poll: action_area, run: key_enum::<SPACE_ACTION, 2> },
@@ -380,6 +390,79 @@ fn editor_curve_channels(e: &NativeEngine, t: &Targets, space: Handle, ty: i64, 
         take(animdata_fcurves(e, ad, action)?)?;
     }
     Ok(out)
+}
+
+fn action_or_graph(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    action_area(e,t,mode) || graph_editable(e,t,mode)
+}
+
+fn select_key_type(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let kinds = ["KEYFRAME","BREAKDOWN","MOVING_HOLD","EXTREME","JITTER","GENERATED"];
+    let kind = choice(kw,"type",kinds[0],&kinds)?;
+    let ty = kinds.iter().position(|k| *k == kind).unwrap() as u8;
+    let extend = operator_bool(kw,"extend",true)?;
+    let (kind,space) = [SPACE_ACTION,SPACE_GRAPH].into_iter().find_map(|k| editor(e,t,k).map(|s| (k,s)))
+        .ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    for curve in editor_curves(e,t,space,kind,true)? {
+        e.editor_select_keys_by(curve,|_,_,k,_| if k == ty { Some(true) } else { (!extend).then_some(false) })?;
+    }
+    Ok(FINISHED)
+}
+
+fn select_side<const SPACE:i64>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let side = choice(kw,"mode","CHECK",&["CHECK","LEFT","RIGHT"])?;
+    let extend = operator_bool(kw,"extend",false)?;
+    if side == "CHECK" { return Ok(CANCELLED); }
+    let frame = e.value(t.scene(e)?)?.int("r.cfra") as f32;
+    let space = editor(e,t,SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    for curve in editor_curve_channels(e,t,space,SPACE,false,false)? {
+        e.editor_select_keys_by(curve,|i,f,_,selected| {
+            if if side == "LEFT" {f <= frame + 0.1} else {f >= frame - 0.1} {
+                Some(!extend || !selected[i])
+            } else { (!extend).then_some(false) }
+        })?;
+    }
+    Ok(FINISHED)
+}
+
+fn expand_selection<const SPACE:i64,const LINKED:bool>(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let space = editor(e,t,SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    for curve in editor_curves(e,t,space,SPACE,false)? {
+        if LINKED {
+            if e.value(curve)?.array("bezt").any(|k| ["f1","f2","f3"].iter().any(|p| k.int(p) & 1 != 0)) {
+                e.fcurve_select_keys(curve,Some(true))?;
+            }
+        } else {
+            e.editor_select_keys_by(curve,|i,_,_,s| {
+                s[i].then_some(true).or_else(|| {
+                    (i.checked_sub(1).is_some_and(|j| s[j]) || s.get(i+1) == Some(&true)).then_some(true)
+                })
+            })?;
+        }
+    }
+    Ok(FINISHED)
+}
+
+fn extrapolate<const SPACE:i64>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let ty = choice(kw,"type","CONSTANT",&["CONSTANT","LINEAR","MAKE_CYCLIC","CLEAR_CYCLIC"])?;
+    let space = editor(e,t,SPACE).ok_or_else(|| ShimError::missing("expected an animation editor"))?;
+    for curve in editor_curves(e,t,space,SPACE,true)? {
+        if e.value(curve)?.int("flag") & 2 == 0 { continue; }
+        if matches!(ty,"CONSTANT"|"LINEAR") { e.set_json(curve,"extrapolation",Value::String(ty.to_owned()))?; }
+        else {
+            let mods = e.collection_items(curve,"modifiers")?;
+            if ty == "MAKE_CYCLIC" {
+                if !mods.iter().any(|&h| e.value(h).is_ok_and(|m| m.int("type") == 4)) {
+                    e.fmodifier_new(curve,"CYCLES")?;
+                }
+            } else {
+                for h in mods {
+                    if e.value(h)?.int("type") == 4 { e.fmodifier_remove(curve,h)?; }
+                }
+            }
+        }
+    }
+    Ok(FINISHED)
 }
 
 fn key_enum<const SPACE: i64, const KIND: u8>(
@@ -1305,6 +1388,19 @@ fn nla_apply_scale(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _:
         }
         Ok(FINISHED)
     })
+}
+
+fn nla_clear_scale(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    for (ad,track) in nla_edit_tracks(e,t)? {
+        if e.value(ad)?.int("flag") & (1<<2) != 0 { continue; }
+        for strip in e.collection_items(track,"strips")? {
+            let raw = e.value(strip)?;
+            if raw.int("type") == 0 && raw.int("flag") & 1 != 0 {
+                e.set_json(strip,"scale",serde_json::json!(1.0))?;
+            }
+        }
+    }
+    Ok(FINISHED)
 }
 
 fn nla_snap(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {

@@ -2318,6 +2318,37 @@ impl NativeEngine {
         })
     }
 
+    pub fn editor_select_keys_by(
+        &mut self, curve: Handle, mut decide: impl FnMut(usize, f32, u8, &[bool]) -> Option<bool>,
+    ) -> Result<()> {
+        let v = self.value(curve)?;
+        let count = v.int("totvert").max(0) as usize;
+        let rows: Vec<_> = v.array("bezt").take(count).collect();
+        if rows.is_empty() { return Ok(()); }
+        let selected: Vec<_> = rows.iter().map(|k| ["f1","f2","f3"].iter().any(|p| k.int(p) & 1 != 0)).collect();
+        let updates: Vec<_> = rows.iter().enumerate().filter_map(|(i,k)| {
+            let bit = decide(i,k.floats::<9>("vec")[3],k.int("hide") as u8,&selected)?;
+            ["f1","f2","f3"].iter().any(|p| (k.int(p) & 1 != 0) != bit).then_some((i,u8::from(bit)))
+        }).collect();
+        if updates.is_empty() { return Ok(()); }
+        self.writable(curve)?;
+        let key = Key::data(curve.owner(),v.ptr("bezt"));
+        self.edit(|e| {
+            let layout = bez_layout(e.file)?;
+            let [Some(left), Some(point), Some(right)] = [layout.f1,layout.f2,layout.f3] else {
+                return Err(ShimError::missing("BezTriple selection fields"));
+            };
+            let bytes = e.bytes_mut(key)?;
+            for (i,bit) in updates {
+                for f in [left,point,right] {
+                    let flag = &mut bytes[i*layout.size+f.offset];
+                    *flag = (*flag & !1)|bit;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Update the editable Graph Editor's cursor without coercing driver time to a frame number.
     pub fn graph_editor_set_cursor(&mut self, space: Handle, time: Option<f32>, value: f32) -> Result<()> {
         require(self.value(space)?, "SpaceIpo")?;
