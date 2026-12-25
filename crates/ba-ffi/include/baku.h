@@ -97,6 +97,10 @@ BaStatus ba_scene_part(BaScene, uint32_t asset, const char *name, uint32_t *mesh
 /* 0 location, 1 rotation, 2 scale, 3 local bone rotation (name required). */
 BaStatus ba_scene_asset_pose(BaScene, uint32_t asset, uint32_t channel,
                              const char *name, float x, float y, float z);
+/* In a live scene the clip becomes keys of the rig, one per frame from start on, and
+ * takes the place of what moved these joints before; until start its first frame stands.
+ * A clip that repeats does so for good. If it walks, an empty Asset.<n>.Motion carries the
+ * asset. Joints that were posed keep their pose. */
 BaStatus ba_scene_motion(BaScene, uint32_t asset, const char *bmot, uint32_t start);
 /* One (u,v) per face corner in index order. */
 BaStatus ba_scene_uv(BaScene scene, uint32_t mesh_id, const float *uv, size_t corners);
@@ -179,6 +183,10 @@ typedef struct {
   uint32_t budget_mb, relax_pins, fabric;
   float kg_m2, stretch, shear, bend, drag, lift, friction;
 } BaCloth;
+/* Pins are one weight per vertex. In a live scene the mesh stays as it is in the
+ * document, and the solved points take its place in every frame that is read or
+ * rendered while the scene is open, as with garments; they are not saved with it.
+ * Pins and colliders are sampled in every frame. Another solve replaces the last. */
 BaStatus ba_scene_cloth(BaScene, uint32_t mesh, const BaCloth *, const float *pins,
                          size_t count, const uint32_t *colliders, size_t collider_count);
 /* Volumetric XPBD: use cloth time/solver settings, pins and collider IDs.
@@ -212,7 +220,10 @@ typedef struct {
 } BaRigid;
 enum { BA_BODY_BOX, BA_BODY_SPHERE, BA_BODY_CAPSULE, BA_BODY_HULL, BA_BODY_MESH };
 /* half: world half extents, sphere radius, or capsule radius/half segment.
- * Hull and mesh use the object's scaled geometry. Mass zero is kinematic. */
+ * Hull and mesh use the object's scaled geometry. Mass zero is kinematic.
+ * In a live scene the dynamic bodies get linear location and rotation keys from
+ * frame 0 on, which are saved with it. They must have no parent, constraints or
+ * keys of their own; another bake replaces the keys of the last. */
 typedef struct {
   BaScene scene;
   uint32_t id, shape;
@@ -959,6 +970,7 @@ enum {
 enum {
   BA_CONSTRAINT_TRACK_TO = 0,
   BA_CONSTRAINT_COPY_TRANSFORMS = 1,
+  /* The object stays where it is and goes with the target from the current frame on. */
   BA_CONSTRAINT_CHILD_OF = 2
 };
 
@@ -1140,6 +1152,14 @@ BaStatus ba_light_key_color(BaScene scene, uint32_t id, uint32_t frame, float r,
 BaStatus ba_light_key_temperature(BaScene scene, uint32_t id, uint32_t frame, float kelvin);
 BaStatus ba_light_set_spread(BaScene scene, uint32_t id, float radians);
 BaStatus ba_light_set_visibility(BaScene scene, uint32_t id, uint32_t mask);
+/* Link a light to these objects alone, or with exclude = 1 to all but these, in
+ * place of its links so far. BA_LINK_LIGHT: what it shines on. BA_LINK_SHADOW: what
+ * casts a shadow in its light. Both may be given. Excluding no objects removes the
+ * links. Children of an object are not included. Needs an engine-backed scene
+ * (`ba run` or ba_scene_open_native). */
+enum { BA_LINK_LIGHT = 1, BA_LINK_SHADOW = 2 };
+BaStatus ba_light_link(BaScene scene, uint32_t id, uint32_t links, const uint32_t *objects,
+                       size_t count, uint32_t exclude);
 BaStatus ba_scene_world_fog(BaScene scene, const BaWorldFog *cfg);
 BaStatus ba_scene_world_sky(BaScene scene, const BaWorldSky *cfg);
 BaStatus ba_scene_world_hdri_ex(BaScene scene, const char *path, float strength, float rotation,
@@ -1170,6 +1190,23 @@ BaStatus ba_scene_smoke_ex(BaScene scene, const BaSmokeEx *cfg, const BaGasEmitt
                            size_t emitter_count, const uint32_t *colliders, size_t collider_count,
                            uint32_t *out_id);
 BaStatus ba_scene_set_color_config(BaScene scene, const BaColorConfig *cfg);
+/* How far light travels and how it is sampled. Part of the scene: every render
+ * and export uses it, and Baku saves it. Set struct_size, read, change, write back. */
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaRenderSettings) */
+  /* 0..1024. max_bounces limits the sum of the others, transparent apart. Hair
+   * counts as glossy. */
+  uint32_t max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces;
+  uint32_t transparent_max_bounces;
+  float clamp_direct, clamp_indirect; /* brightest single sample, 0 = no limit */
+  float adaptive_threshold;           /* noise at which a pixel is done, 0..1, 0 = automatic */
+  uint32_t denoise_prefilter;         /* BA_PREFILTER_*, used when denoising */
+} BaRenderSettings;
+enum { BA_PREFILTER_NONE = 1, BA_PREFILTER_FAST = 2, BA_PREFILTER_ACCURATE = 3 };
+/* Need an engine-backed scene (`ba run` or ba_scene_open_native). A successful
+ * set keeps ba_last_error, so settings can be put back after a failed render. */
+BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings);
+BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings);
 BaStatus ba_scene_set_glare(BaScene scene, const BaGlareConfig *cfg);
 BaStatus ba_image_apply_glare(const char *in_path, const BaGlareConfig *cfg, const char *out_path);
 BaStatus ba_scene_render_exr(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
@@ -1258,6 +1295,7 @@ BaStatus ba_collection_objects(BaScene scene, uint32_t id, uint32_t recursive, u
 BaStatus ba_scene_materials(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len);
 BaStatus ba_scene_lights(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len);
 BaStatus ba_scene_cameras(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len);
+/* Links once: after BA_BUFFER_TOO_SMALL the same call with more room gets the ids. */
 BaStatus ba_scene_link_asset(BaScene scene, const char *blend_path, const char *name,
                               uint32_t make_override, uint32_t *out_ids, size_t cap,
                               size_t *out_len);
@@ -1448,6 +1486,29 @@ BaStatus ba_mesh_attr_set_colors(BaScene scene, uint32_t id, const char *name, u
  * required float count, returning BA_BUFFER_TOO_SMALL when cap_floats is too small. */
 BaStatus ba_mesh_attr_read_colors(BaScene scene, uint32_t id, const char *name, float *out_rgba,
                                   size_t cap_floats, size_t *out_floats);
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaMeshInfo) */
+  uint32_t reserved;    /* 0 */
+  /* Room on the way in, number on the way out. uvs is the number of corners, or 0
+   * without a UV map. */
+  uint64_t points, corners, faces, triangles, sharp_edges, uvs;
+  float matrix_world[16]; /* column-major, from the mesh's space to the world */
+} BaMeshInfo;
+/* Read a mesh of an engine-backed scene in its own space: as it is stored, or with
+ * evaluated = 1 as its shape keys, armature and modifiers leave it at the current frame,
+ * simulations apart. NULL skips an array. Ask with all of them NULL for the numbers, then
+ * for the arrays; BA_BUFFER_TOO_SMALL also reports the numbers.
+ *   positions      3 per point          uvs            2 per corner, active UV map
+ *   face_offsets   faces + 1: face f has the corners face_offsets[f] to [f + 1]
+ *   corner_points  1 per corner         face_materials material slot per face
+ *   face_flat      1 for a face without smooth shading
+ *   triangles      3 corners each       triangle_faces the face each one is from
+ *   sharp_edges    2 points each */
+BaStatus ba_mesh_read(BaScene scene, uint32_t id, uint32_t evaluated, BaMeshInfo *info,
+                      float *positions, float *uvs,
+                      uint32_t *face_offsets, uint32_t *corner_points,
+                      uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
+                      uint32_t *triangle_faces, uint32_t *sharp_edges);
 /* Set material slot to mat_id on the object; UINT32_MAX clears the slot. */
 BaStatus ba_object_set_material_slot(BaScene scene, uint32_t id, uint32_t slot, uint32_t mat_id);
 /* Clear every material slot on the object. */
@@ -1486,6 +1547,90 @@ BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_cap,
 /* Set the active scene's render engine (CYCLES, BLENDER_EEVEE, BLENDER_WORKBENCH). */
 BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name);
 
+/* Garments: meshes deformed by the GPU cloth engine over the film, all of one
+ * call solved together so that layers push both ways. Declare them last: bodies
+ * and pins are sampled from frame 0 to last_frame + 1 (rigid, skinned,
+ * shape-keyed or simulated, with a constant triangle list). Film frame 0 is the
+ * start; frames are solved when a render first asks for them. Modifiers up to
+ * the last one that carries the mesh (armature, lattice, hook, ...) move the
+ * pins, all later ones (solidify, subdivision, ...) run on the solved cloth.
+ * SI units. Lists are spans of two shared pools, weights and indices. */
+enum { BA_GARMENT_REST_MESH = 0, BA_GARMENT_REST_POSE = 1, BA_GARMENT_REST_UV = 2 };
+enum { BA_GARMENT_FOLDS_AUTO = 0, BA_GARMENT_FOLDS_FLAT = 1, BA_GARMENT_FOLDS_SHAPE = 2 };
+enum { BA_GARMENT_ZONE_PIN = 0, BA_GARMENT_ZONE_ELASTIC = 1, BA_GARMENT_ZONE_STIFFEN = 2 };
+typedef struct {
+  float kg_m2, stretch[2], shear, poisson, max_stretch[2]; /* warp, weft; N/m */
+  float bend[3], bend_hardening; /* warp, weft, bias; N m */
+  float crease_angle, crease_rate; /* radians, 1/s; INFINITY never creases */
+  float damping[2], thickness;
+  float friction[2], body_friction[2]; /* static, kinetic */
+  float drag, skin_drag, lift;
+} BaGarmentMaterial;
+typedef struct {
+  float fps, gravity[3], air_density, damping;
+  uint32_t substeps; /* 0 picks them from the speed and the mesh */
+  uint32_t self_collision;
+  uint32_t settle_frames; /* solved before frame 0 with everything held still */
+  uint32_t last_frame;
+} BaGarmentConfig;
+typedef struct {
+  uint32_t id, material, layer; /* a higher layer stays outside every lower one */
+  uint32_t rest;  /* the modelled mesh, the pose at frame 0 or the UV map as pattern */
+  uint32_t folds; /* AUTO is FLAT for a UV pattern, else SHAPE */
+  float warp[3];     /* thread direction in the object's space; a UV pattern has it along v */
+  float uv_scale[2]; /* metres per UV unit; 0, 0 matches the area of the mesh */
+  uint32_t smooth;   /* smooth normals instead of the modelled ones */
+  uint32_t first_face_material, face_material_count; /* indices: one per face, or none */
+} BaGarment;
+typedef struct {
+  uint32_t garment, kind;
+  uint32_t group; /* line of names; UINT32_MAX uses weights, or 1 everywhere without any */
+  uint32_t first, count; /* weights: one per vertex, 0 to 1 */
+  float value[2]; /* pin strength; warp and weft size; stiffness factor */
+} BaGarmentZone;
+typedef struct {
+  uint32_t garment, first, count; /* indices: vertex pairs; count 0 sews edges without faces */
+  uint32_t start_frame, frames;   /* 0, 0 starts closed */
+} BaGarmentSeam;
+typedef struct {
+  uint32_t garment, first, count; /* indices: edges; count 0 takes all folded by min_angle */
+  uint32_t keep_angle; /* keeps the modelled fold instead of angle */
+  float angle, min_angle, stiffness; /* radians; relative to the fabric */
+} BaGarmentCrease;
+typedef struct {
+  uint32_t garment, first, count; /* indices: faces; count 0 takes the whole garment */
+  float pressure; /* Pa above the air around it */
+  uint32_t sealed;
+} BaGarmentChamber;
+typedef struct { uint32_t id; float friction, gap; } BaGarmentBody;
+typedef struct { float velocity[3], gust, turbulence, eddy; uint32_t seed; } BaGarmentWind;
+typedef struct {
+  uint32_t frame, vertices, triangles;
+  uint32_t solved, loaded, damaged; /* frames so far; damaged ones were solved again */
+  uint32_t crossings, inside; /* crossing triangle pairs, vertices inside bodies */
+  float warp[2], weft[2]; /* 1st and 99th percentile of the strain */
+  float solve_ms;
+} BaGarmentStats;
+/* names holds vertex group names, one per line. wind, names and cache_dir may be
+ * null. Cached frames live in a folder named by the first 16 hex digits of the
+ * BLAKE3 of every input and the solver. */
+BaStatus ba_scene_garments(BaScene scene, const BaGarmentConfig *cfg,
+                           const BaGarment *garments, size_t garment_count,
+                           const BaGarmentMaterial *materials, size_t material_count,
+                           const BaGarmentZone *zones, size_t zone_count,
+                           const BaGarmentSeam *seams, size_t seam_count,
+                           const BaGarmentCrease *creases, size_t crease_count,
+                           const BaGarmentChamber *chambers, size_t chamber_count,
+                           const BaGarmentBody *bodies, size_t body_count,
+                           const BaGarmentWind *wind,
+                           const float *weights, size_t weight_count,
+                           const uint32_t *indices, size_t index_count,
+                           const char *names, const char *cache_dir, uint32_t *out);
+/* Measures the frame evaluated last. */
+BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarmentStats *stats);
+/* silk_charmeuse, chiffon, cotton_poplin, knit_jersey, heavy_fleece, linen,
+ * wool_suiting, heavy_denim, leather. */
+BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out);
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -2035,11 +2180,37 @@ typedef struct BaHostApi {
       size_t *out_key_len, uint8_t *out_val, size_t val_cap,
       size_t *out_val_len);
   BaStatus (*scene_set_render_engine)(BaScene scene, const char *engine_name);
+  BaStatus (*scene_garments)(BaScene scene, const BaGarmentConfig *cfg,
+                             const BaGarment *garments, size_t garment_count,
+                             const BaGarmentMaterial *materials, size_t material_count,
+                             const BaGarmentZone *zones, size_t zone_count,
+                             const BaGarmentSeam *seams, size_t seam_count,
+                             const BaGarmentCrease *creases, size_t crease_count,
+                             const BaGarmentChamber *chambers, size_t chamber_count,
+                             const BaGarmentBody *bodies, size_t body_count,
+                             const BaGarmentWind *wind,
+                             const float *weights, size_t weight_count,
+                             const uint32_t *indices, size_t index_count,
+                             const char *names, const char *cache_dir, uint32_t *out);
+  BaStatus (*scene_garment_stats)(BaScene scene, uint32_t index, BaGarmentStats *stats);
+  BaStatus (*garment_material)(const char *name, BaGarmentMaterial *out);
+  BaStatus (*scene_get_render_settings)(BaScene scene, BaRenderSettings *settings);
+  BaStatus (*scene_set_render_settings)(BaScene scene, const BaRenderSettings *settings);
+  BaStatus (*light_link)(BaScene scene, uint32_t id, uint32_t links, const uint32_t *objects,
+                         size_t count, uint32_t exclude);
+  BaStatus (*mesh_read)(BaScene scene, uint32_t id, uint32_t evaluated, BaMeshInfo *info,
+                        float *positions, float *uvs,
+                        uint32_t *face_offsets, uint32_t *corner_points,
+                        uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
+                        uint32_t *triangle_faces, uint32_t *sharp_edges);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
 BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count);
 BaStatus ba_ext_load(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len);
+/* The operation runs once. If out_cap is too small, BA_BUFFER_TOO_SMALL reports the size
+ * and the reply is kept: the same call again, with room for it and before any other
+ * ba_ext_call on this thread, delivers it without running the operation again. */
 BaStatus ba_ext_call(BaScene scene, const char *op_name, const uint8_t *req_ptr, size_t req_len,
                      uint8_t *out_ptr, size_t out_cap, size_t *out_len);
 BaStatus ba_ext_state_get(BaScene scene, const char *entity_name, const char *slot_id,

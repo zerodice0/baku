@@ -405,6 +405,18 @@ impl NativeEngine {
         }
         self.object_polygon_mesh_and_slots(object, true, warnings, None)
     }
+
+    /// [`Self::evaluated_polygon_mesh`], or the reason why its modifiers leave none.
+    pub fn require_polygon_mesh(&self, object: super::Handle) -> Result<ba_blend::mesh::Mesh> {
+        let mut warnings = Vec::new();
+        self.evaluated_polygon_mesh(object, &mut warnings)?.ok_or_else(|| {
+            if warnings.is_empty() {
+                ShimError::invalid("the modifiers leave no polygon mesh")
+            } else {
+                ShimError::invalid(warnings.join("; "))
+            }
+        })
+    }
 }
 
 /// Read every evaluated mesh entity in stable snapshot order.

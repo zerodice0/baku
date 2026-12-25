@@ -783,8 +783,40 @@ fn upsert_curve(
     Ok(())
 }
 
-/// Add linear keys to the curve of one component, or start it with them.
+const FMODIFIER_TYPE_CYCLES: i64 = 4;
+
+/// Repeat a curve after its last key, or no longer.
+fn set_repeating(e: &mut Edit<'_>, namespace_owner: u64, curve: u64, repeat: bool) -> Result<()> {
+    let key = Key::data(namespace_owner, curve);
+    let file = e.file;
+    // A curve added in this edit has no authored modifiers to remove.
+    if let Some(authored) = file.get(curve) {
+        for modifier in authored.list("modifiers").filter(|m| m.int("type") == FMODIFIER_TYPE_CYCLES) {
+            let modifier_key = Key::data(namespace_owner, modifier.old());
+            e.unlink(key, "modifiers", modifier_key)?;
+            e.delete(modifier_key)?;
+            let data = modifier.ptr("data");
+            if data != 0 {
+                e.delete(Key::data(namespace_owner, data))?;
+            }
+        }
+    }
+    if repeat {
+        let data = e.add(namespace_owner, "FMod_Cycles", 1)?;
+        e.int(data, "after_mode", 1)?; // FCM_EXTRAPOLATE_CYCLIC
+        let modifier = e.add(namespace_owner, "FModifier", 1)?;
+        e.int(modifier, "type", FMODIFIER_TYPE_CYCLES)?;
+        e.floats(modifier, "influence", &[1.])?;
+        e.ptr(modifier, "data", data.old)?;
+        // Cycles affects evaluation only when it is first in the stack.
+        e.prepend(key, "modifiers", modifier)?;
+    }
+    Ok(())
+}
+
+/// Add linear (or held, for discrete properties) keys to one component.
 /// `keys` are (frame, value) in rising frame order, one per frame.
+/// With `replace`, they become the curve's only keys.
 fn upsert_curve_keys(
     e: &mut Edit<'_>,
     container: &mut Container,
@@ -792,11 +824,13 @@ fn upsert_curve_keys(
     array_index: i32,
     keys: &[(f32, f32)],
     discrete: bool,
+    replace: bool,
 ) -> Result<()> {
-    insert_curve_keys(e, container, path, array_index, keys.iter().map(|&(frame, value)| KeyData {
+    let keys = keys.iter().map(|&(frame, value)| KeyData {
         interpolation: u8::from(!discrete),
         ..KeyData::new(frame, value)
-    }).collect())
+    }).collect();
+    insert_curve_keys(e, container, path, array_index, keys, replace)
 }
 
 fn insert_curve_keys(
@@ -805,6 +839,7 @@ fn insert_curve_keys(
     path: &str,
     array_index: i32,
     keys: Vec<KeyData>,
+    replace: bool,
 ) -> Result<()> {
     if let Some(index) = container
         .curves
@@ -812,9 +847,13 @@ fn insert_curve_keys(
         .position(|curve| curve.path == path && curve_matches(curve.array_index, array_index))
     {
         let curve = &mut container.curves[index];
-        curve.keys.retain(|old| !keys.iter().any(|key| key.frame == old.frame));
-        curve.keys.extend(keys);
-        curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        if replace {
+            curve.keys = keys;
+        } else {
+            curve.keys.retain(|old| !keys.iter().any(|key| key.frame == old.frame));
+            curve.keys.extend(keys);
+            curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        }
         update_fcurve(e, container.namespace_owner, curve)?;
     } else {
         let curve = create_fcurve(e, container.namespace_owner, path, array_index, &keys)?;
@@ -1957,7 +1996,7 @@ impl NativeEngine {
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
             for (array_index, keys) in components.iter().enumerate() {
-                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys, discrete)?;
+                upsert_curve_keys(e, &mut container, &action_path, array_index as i32, keys, discrete, false)?;
             }
             finalize_container(e, &container)?;
             Ok(())
@@ -1971,6 +2010,28 @@ impl NativeEngine {
         &mut self,
         h: Handle,
         channels: &[(String, Vec<(f64, Vec<f32>)>)],
+    ) -> Result<()> {
+        self.write_keyframes(h, channels, None)
+    }
+
+    /// Like [`Self::keyframes_insert_batch`] for the properties of an ID, but the given keys
+    /// take the place of all that a property had. They repeat after the last one, or no longer.
+    #[allow(clippy::type_complexity)]
+    pub fn keyframes_replace(
+        &mut self,
+        h: Handle,
+        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+        repeat: bool,
+    ) -> Result<()> {
+        self.write_keyframes(h, channels, Some(repeat))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn write_keyframes(
+        &mut self,
+        h: Handle,
+        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+        replacement_repeat: Option<bool>,
     ) -> Result<()> {
         type PreparedChannel = (String, Vec<Vec<(f32, f32)>>);
         if channels.is_empty() {
@@ -2086,7 +2147,18 @@ impl NativeEngine {
             } else {
                 for (action_path, components) in &prepared {
                     for (array_index, keys) in components.iter().enumerate() {
-                        upsert_curve_keys(e, &mut container, action_path, array_index as i32, keys, false)?;
+                        upsert_curve_keys(
+                            e, &mut container, action_path, array_index as i32, keys,
+                            false, replacement_repeat.is_some(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(repeat) = replacement_repeat {
+                let replaced: HashSet<_> = prepared.iter().map(|(path, _)| path.as_str()).collect();
+                for curve in &container.curves {
+                    if replaced.contains(curve.path.as_str()) {
+                        set_repeating(e, container.namespace_owner, curve.addr, repeat)?;
                     }
                 }
             }
@@ -2128,7 +2200,7 @@ impl NativeEngine {
                         ..KeyData::new(frame, value[axis])
                     }
                 }).collect();
-                insert_curve_keys(e, &mut container, &action_path, axis as i32, component)?;
+                insert_curve_keys(e, &mut container, &action_path, axis as i32, component, false)?;
             }
             finalize_container(e, &container)
         })

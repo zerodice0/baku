@@ -1081,3 +1081,44 @@ BA_HIDDEN BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_c
 BA_HIDDEN BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name) {
   BA_REQ_API(); return BA_TLS_HOST->scene_set_render_engine(scene, engine_name);
 }
+BA_HIDDEN BaStatus ba_scene_garments(BaScene scene, const BaGarmentConfig *cfg,
+                                     const BaGarment *garments, size_t garment_count,
+                                     const BaGarmentMaterial *materials, size_t material_count,
+                                     const BaGarmentZone *zones, size_t zone_count,
+                                     const BaGarmentSeam *seams, size_t seam_count,
+                                     const BaGarmentCrease *creases, size_t crease_count,
+                                     const BaGarmentChamber *chambers, size_t chamber_count,
+                                     const BaGarmentBody *bodies, size_t body_count,
+                                     const BaGarmentWind *wind,
+                                     const float *weights, size_t weight_count,
+                                     const uint32_t *indices, size_t index_count,
+                                     const char *names, const char *cache_dir, uint32_t *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_garments(scene, cfg, garments, garment_count, materials, material_count,
+    zones, zone_count, seams, seam_count, creases, crease_count, chambers, chamber_count, bodies, body_count, wind,
+    weights, weight_count, indices, index_count, names, cache_dir, out);
+}
+BA_HIDDEN BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarmentStats *stats) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_garment_stats(scene, index, stats);
+}
+BA_HIDDEN BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out) {
+  BA_REQ_API(); return BA_TLS_HOST->garment_material(name, out);
+}
+BA_HIDDEN BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_get_render_settings(scene, settings);
+}
+BA_HIDDEN BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_render_settings(scene, settings);
+}
+BA_HIDDEN BaStatus ba_light_link(BaScene scene, uint32_t id, uint32_t links,
+                                 const uint32_t *objects, size_t count, uint32_t exclude) {
+  BA_REQ_API(); return BA_TLS_HOST->light_link(scene, id, links, objects, count, exclude);
+}
+BA_HIDDEN BaStatus ba_mesh_read(BaScene scene, uint32_t id, uint32_t evaluated, BaMeshInfo *info,
+                                float *positions, float *uvs,
+                                uint32_t *face_offsets, uint32_t *corner_points,
+                                uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
+                                uint32_t *triangle_faces, uint32_t *sharp_edges) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_read(scene, id, evaluated, info, positions, uvs, face_offsets,
+                                         corner_points, face_materials, face_flat, triangles,
+                                         triangle_faces, sharp_edges);
+}

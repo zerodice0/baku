@@ -38,6 +38,22 @@ pub struct BloodSceneState {
     pub overlay: ba_ffi::EngineOverlay,
 }
 
+/// Flush pending background `.bsnow` writers and persist disk-backed `.bsnow`
+/// and `BFLUID01` overlay sources into the active scene's binary
+/// `baku_sim_sources` (`BASIMSRC`) ID property.
+pub fn persist_sim_sources(
+    engine: &mut NativeEngine,
+    state: &mut crate::SessionState,
+) -> Result<bool, String> {
+    let Some(bs) = state.blood_scene.as_mut() else {
+        return Ok(false);
+    };
+    if !bs.overlay.has_snow() && !bs.overlay.has_liquids() {
+        return Ok(false);
+    }
+    ba_ffi::engine_persist_sim_sources(engine, &mut bs.overlay)
+}
+
 pub struct BloodRenderer {
     store: SceneStore,
     live: Option<LiveRenderer>,
@@ -647,6 +663,10 @@ pub fn handle_with_runtime(
                     crate::native_assets_ops::export::asset_export(&mut context, params)
                         .map_err(|error| anyhow::Error::msg(error.message))
                 };
+            let mut import_hook = |engine: &mut NativeEngine, path: &std::path::Path| {
+                crate::native_assets_ops::import::objects(engine, path)
+                    .map_err(|error| anyhow::Error::msg(error.message))
+            };
             Ok(ba_ffi::with_host_context_full(
                 cwd.clone(),
                 Some(&mut hook),
@@ -654,6 +674,7 @@ pub fn handle_with_runtime(
                     ba_ffi::with_host_pipeline_ops(
                         Some(&mut bake_hook as &mut ba_ffi::HostBakeFn),
                         Some(&mut export_hook as &mut ba_ffi::HostExportFn),
+                        Some(&mut import_hook as &mut ba_ffi::HostImportFn),
                         || {
                             ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
                                 // Optional `--in` asset imports execute inside the checkpointed transaction.

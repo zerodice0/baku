@@ -50,6 +50,7 @@ mod image;
 pub use image::texture;
 pub(crate) use image::exr_find_text;
 pub use geometry::smooth_by_angle;
+pub(crate) use surface::light_settings::check_links as check_light_links;
 pub(crate) use surface::stage_vector_motion;
 pub(crate) use surface::spectral::blackbody_rgb as light_temperature_rgb;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
@@ -3362,7 +3363,8 @@ fn lower_impl(
                     color_source,
                     default_color,
                     &mut lowered,
-                    &mut scene,
+                    &scene.materials,
+                    &mut scene.resources,
                 )?;
             }
             if collect_cache {
@@ -4494,15 +4496,15 @@ fn studio_patches(file: &Blend<'_>, settings: &serde_json::Value) -> Result<Vec<
 
 /// Evaluate a single mesh object's active modifier stack and return its
 /// evaluated polygon mesh (preserving quads/ngons and attributes before BSG1
-/// triangulation). Returns `None` when the object is not a mesh or its stack
-/// cannot produce a polygon mesh.
+/// triangulation). Says why when the object is not a mesh or its stack cannot
+/// produce a polygon mesh.
 pub fn evaluate_polygon_mesh(
     blend: &Blend<'_>,
     dir: &Path,
     object_old: u64,
     warnings: &mut Vec<String>,
-) -> Option<ba_blend::mesh::Mesh> {
-    evaluate_polygon_mesh_filtered(blend,dir,object_old,warnings,true, |_| true)
+) -> Result<ba_blend::mesh::Mesh> {
+    evaluate_polygon_mesh_filtered(blend, dir, object_old, warnings, true, |_| true)
 }
 
 pub(crate) fn evaluate_polygon_mesh_filtered(
@@ -4512,7 +4514,7 @@ pub(crate) fn evaluate_polygon_mesh_filtered(
     warnings: &mut Vec<String>,
     shapes: bool,
     filter: impl Fn(&ba_blend::scene::ModifierSummary) -> bool,
-) -> Option<ba_blend::mesh::Mesh> {
+) -> Result<ba_blend::mesh::Mesh> {
     let source = source_scene(blend);
     let frame = source
         .and_then(|sc| sc.field("r"))
@@ -4581,7 +4583,7 @@ impl PolygonFrame {
         let owner = &self.inputs.objects[index];
         let previous = self.last_read.swap(index, Relaxed);
         let cache = Some((self.namespace, &cache.1));
-        self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, cache, || {
+        let result = self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, cache, || {
             // A single random lookup does no speculative work. Once a read
             // walks adjacent objects, prepare a worker-sized window of cacheable
             // cages. The bounded geometry cache owns the results; diagnostics
@@ -4621,7 +4623,8 @@ impl PolygonFrame {
                     }
                 }
             }
-        })
+        });
+        result.inspect_err(|error| warnings.push(format!("{error:#}"))).ok()
     }
 }
 
@@ -4642,7 +4645,7 @@ fn evaluate_polygon_mesh_at(
     shapes: bool,
     filter: impl Fn(&ba_blend::scene::ModifierSummary) -> bool,
     output_slots: Option<&mut Vec<u64>>,
-) -> Option<ba_blend::mesh::Mesh> {
+) -> Result<ba_blend::mesh::Mesh> {
     let mut objects: Vec<_> = blend.objects().collect();
     if let Some(owner) = objects.iter_mut().find(|ob|ob.old==object_old) {
         owner.modifiers.retain(|m|filter(m));
@@ -4655,8 +4658,9 @@ fn evaluate_polygon_mesh_at(
         owner.modifiers.truncate(first_constructive);
     }
     let inputs = PolygonInputs::new(blend, dir, objects, frame, warnings);
-    let owner = inputs.objects.iter().find(|o| o.old == object_old)?;
-    inputs.mesh(blend, dir, owner, warnings, shapes, output_slots, None, || {}).map(Arc::unwrap_or_clone)
+    let owner = inputs.objects.iter().find(|o| o.old == object_old).context("missing object")?;
+    let result = inputs.mesh(blend, dir, owner, warnings, shapes, output_slots, None, || {});
+    result.inspect_err(|error| warnings.push(format!("{error:#}"))).map(Arc::unwrap_or_clone)
 }
 
 impl PolygonInputs {
@@ -4675,11 +4679,11 @@ impl PolygonInputs {
         &self, blend: &Blend<'_>, dir: &Path, owner: &Object, warnings: &mut Vec<String>,
         shapes: bool, output_slots: Option<&mut Vec<u64>>, cache: Option<(Id, &GeometryCache)>,
         on_cache_miss: impl FnOnce(),
-    ) -> Option<Arc<ba_blend::mesh::Mesh>> {
+    ) -> Result<Arc<ba_blend::mesh::Mesh>> {
         let rigs::Sample { skins, poses, cache_meshes, .. } = &self.rigs;
-        if owner.ty != ObjectType::Mesh || owner.data == 0 {
-            return None;
-        }
+        ensure!(owner.ty == ObjectType::Mesh, "the object has no mesh");
+        let mesh_old = object_mesh_data_old(blend, owner);
+        ensure!(mesh_old != 0, "the object has no mesh");
         let skin = (shapes || owner.modifiers.iter().any(|m| m.kind == "ARMATURE"))
             .then(|| skins.get(&owner.old).cloned()).flatten();
         let has_active = owner.modifiers.iter().any(|m| {
@@ -4695,7 +4699,7 @@ impl PolygonInputs {
             owner.material_slots.iter().map(|slot| slot_id(slot.material)).collect()
         };
         let mut remaining = 64_000_000usize;
-        let cache_key = (has_active && skin.is_none()).then(|| {
+        let cache_key = (has_active && skin.is_none() && mesh_old == owner.data).then(|| {
             let (_, cache) = cache?;
             eval::evaluated_geometry_cache::key(blend, None, owner, &slots).map(|key| (cache, key))
         }).flatten();
@@ -4704,11 +4708,11 @@ impl PolygonInputs {
                 if let Some(output) = output_slots {
                     output.extend(owner.material_slots.iter().map(|slot| slot.material));
                 }
-                return Some(cage);
+                return Ok(cage);
             }
             on_cache_miss();
         }
-        let mut mesh = blend.mesh(owner.data).ok()?;
+        let mut mesh = blend.mesh(mesh_old)?;
         if shapes && skin.is_none() && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
             match shapes::positions_for_key_with_warnings(
                 blend, shapes::locked_key(blend, owner.old), &mesh, self.frame, warnings,
@@ -4725,39 +4729,32 @@ impl PolygonInputs {
             output.extend(owner.material_slots.iter().map(|slot| slot.material));
         }
         if !has_active {
-            return Some(Arc::new(mesh));
+            return Ok(Arc::new(mesh));
         }
         let nodes = eval::NodesContext::new(&self.objects, skins, &self.worlds, poses)
             .with_simzone_dir(dir)
             .with_cache_meshes(cache_meshes)
             .with_geometry_cache(cache.map(|(_, cache)| cache));
+        let modifier_error = || format!("Object '{}': modifier stack failed", owner.name);
         if skin.is_none() && is_local_subdivision(owner) {
-            return match eval::subdivision_polygon(
+            return eval::subdivision_polygon(
                 blend, &mesh, owner, &slots, &mut remaining, &nodes, warnings, cache_key,
-            ) {
-                Ok(cage) => Some(cage),
-                Err(error) => {
-                    warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
-                    None
-                }
-            };
+            )
+            .with_context(modifier_error);
         }
         let mut cage = None;
-        if let Err(error) = eval::lower_in_with_cage_warnings(
+        eval::lower_in_with_cage_warnings(
             blend, &mut mesh, owner, &slots, skin, &mut remaining, &nodes, Some(&mut cage), warnings,
-        ) {
-            warnings.push(format!("Object '{}': modifier stack failed: {error:#}", owner.name));
-            return None;
-        }
+        )
+        .with_context(modifier_error)?;
         if let Some((cache, key)) = cache_key
             && let Some(cage) = cache.polygon(key, None)
         {
-            return Some(cage);
+            return Ok(cage);
         }
-        cage.map(|mut cage| {
-            eval::complete_cage(&mut cage);
-            cage
-        })
+        let mut cage = cage.context("the modifiers leave no polygon mesh")?;
+        eval::complete_cage(&mut cage);
+        Ok(cage)
     }
 }
 

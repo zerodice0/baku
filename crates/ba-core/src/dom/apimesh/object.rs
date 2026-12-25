@@ -971,9 +971,9 @@ impl NativeEngine {
             false,
             |m| picked.contains(&m.old),
         )
-        .ok_or_else(|| {
+        .map_err(|error| {
             ShimError::unsupported(format!(
-                "Object '{name}': crazyspace modifier evaluation failed"
+                "Object '{name}': crazyspace modifier evaluation failed: {error:#}"
             ))
         })?;
         let source: Vec<_> = coords.into_iter().map(|v| v.to_array()).collect();

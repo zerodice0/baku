@@ -292,8 +292,10 @@ version = "0.7.5"
 dependencies = [
  "ba-eval-gpu",
  "ba-fluid-gpu",
+ "blake3",
  "bytemuck",
  "glam 0.30.10",
+ "naga",
  "serde",
  "wgpu",
 ]
@@ -426,6 +428,7 @@ dependencies = [
  "ba-protocol",
  "ba-remote-edit",
  "ba-scene-graph",
+ "ba-snow-gpu",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",

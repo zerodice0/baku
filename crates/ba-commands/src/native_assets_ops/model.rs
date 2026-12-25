@@ -29,6 +29,8 @@ impl Default for UvTransform {
 pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
+    /// The colour attribute of the meshes that is multiplied into the base colour.
+    pub vertex_color: Option<String>,
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
@@ -98,6 +100,7 @@ impl Material {
         Self {
             name: name.into(),
             base_color: [0.8, 0.8, 0.8, 1.0],
+            vertex_color: None,
             metallic: 0.0,
             roughness: 0.5,
             emissive: [0.0; 3],
@@ -577,6 +580,8 @@ pub struct Joint {
     pub pose_local: Mat4,
     /// Index of the parent joint in the skin.
     pub parent: Option<usize>,
+    /// The joint's own axes at rest, where they are not those of the bone.
+    pub axes: Option<[f32; 4]>,
 }
 
 impl Joint {
@@ -595,6 +600,7 @@ impl Joint {
             rest_rotation: rotation,
             pose_local,
             parent,
+            axes: None,
         }
     }
 }

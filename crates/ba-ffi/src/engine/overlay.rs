@@ -36,6 +36,8 @@ pub struct EngineOverlay {
     pub(crate) snow_sources_gen: u64,
     pub(crate) snow_turn_prepared: bool,
     pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
+    pub(crate) garment_turn_prepared: bool,
+    pub(crate) prev_garments: Vec<Arc<Mutex<crate::garment::Source>>>,
     pub(crate) materialized_key: Option<(u64, u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
@@ -55,6 +57,8 @@ pub struct EngineOverlayCheckpoint {
     pub(crate) snow_sources_gen: u64,
     pub(crate) snow_turn_prepared: bool,
     pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
+    pub(crate) garment_turn_prepared: bool,
+    pub(crate) prev_garments: Vec<Arc<Mutex<crate::garment::Source>>>,
     pub(crate) materialized_key: Option<(u64, u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
@@ -82,6 +86,28 @@ impl EngineOverlay {
             .is_some_and(|doc| !doc.film.snow.is_empty())
     }
 
+    pub(crate) fn garments(&self) -> Vec<Arc<Mutex<crate::garment::Source>>> {
+        self.doc
+            .as_ref()
+            .map(|doc| doc.film.garments.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether garments, cloth or soft bodies take the place of meshes.
+    pub fn has_garments(&self) -> bool {
+        !self.dressing().is_empty()
+    }
+
+    pub(crate) fn dressing(&self) -> crate::garment::Dressing {
+        self.doc
+            .as_ref()
+            .map(|doc| crate::garment::Dressing {
+                garments: doc.film.garments.clone(),
+                cloths: doc.film.cloths.clone(),
+            })
+            .unwrap_or_default()
+    }
+
     pub fn has_materialized_objects(&self) -> bool {
         !self.materialized_objects.is_empty()
     }
@@ -94,6 +120,10 @@ impl EngineOverlay {
 
     pub fn snow_source_count(&self) -> usize {
         self.doc.as_ref().map_or(0, |doc| doc.film.snow.len())
+    }
+
+    pub fn garment_source_count(&self) -> usize {
+        self.doc.as_ref().map_or(0, |doc| doc.film.garments.len())
     }
 
     pub fn smoke_source_count(&self) -> usize {
@@ -132,6 +162,18 @@ impl EngineOverlay {
             .fold(0u64, u64::saturating_add)
     }
 
+    pub fn total_garment_sim_steps(&self) -> u64 {
+        self.garments()
+            .iter()
+            .map(|source| {
+                source
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .solved()
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
     pub fn save_materialized_state(&self) -> EngineOverlayState {
         EngineOverlayState {
             materialized_key: self.materialized_key,
@@ -162,6 +204,8 @@ impl EngineOverlay {
             snow_sources_gen: self.snow_sources_gen,
             snow_turn_prepared: self.snow_turn_prepared,
             prev_snow: self.prev_snow.clone(),
+            garment_turn_prepared: self.garment_turn_prepared,
+            prev_garments: self.prev_garments.clone(),
             materialized_key: self.materialized_key,
             materialized_objects: self.materialized_objects.clone(),
             materialized_materials: self.materialized_materials.clone(),
@@ -182,6 +226,8 @@ impl EngineOverlay {
         self.snow_sources_gen = checkpoint.snow_sources_gen;
         self.snow_turn_prepared = checkpoint.snow_turn_prepared;
         self.prev_snow = checkpoint.prev_snow.clone();
+        self.garment_turn_prepared = checkpoint.garment_turn_prepared;
+        self.prev_garments = checkpoint.prev_garments.clone();
         self.materialized_key = checkpoint.materialized_key;
         self.materialized_objects = checkpoint.materialized_objects.clone();
         self.materialized_materials = checkpoint.materialized_materials.clone();
@@ -198,6 +244,8 @@ impl EngineOverlay {
         self.prev_liquids.clear();
         self.snow_turn_prepared = false;
         self.prev_snow.clear();
+        self.garment_turn_prepared = false;
+        self.prev_garments.clear();
     }
 
     pub(crate) fn end_turn(&mut self) {
@@ -205,6 +253,8 @@ impl EngineOverlay {
         self.prev_liquids.clear();
         self.snow_turn_prepared = false;
         self.prev_snow.clear();
+        self.garment_turn_prepared = false;
+        self.prev_garments.clear();
     }
 
     pub(crate) fn prepare_liquid_turn(&mut self) {
@@ -231,6 +281,29 @@ impl EngineOverlay {
             .unwrap_or_default();
         self.prev_snow = previous;
         self.snow_turn_prepared = true;
+    }
+
+    /// Takes the garments of the last run aside, to be continued where the
+    /// script declares the same ones again.
+    pub(crate) fn prepare_garment_turn(&mut self) {
+        if self.garment_turn_prepared {
+            return;
+        }
+        self.prev_garments = self
+            .doc
+            .as_mut()
+            .map(|doc| std::mem::take(&mut Arc::make_mut(doc).film.garments))
+            .unwrap_or_default();
+        self.garment_turn_prepared = true;
+    }
+
+    /// Undoes `prepare_garment_turn` when the first declaration failed.
+    pub(crate) fn cancel_garment_turn(&mut self) {
+        let previous = std::mem::take(&mut self.prev_garments);
+        if let Some(doc) = &mut self.doc {
+            Arc::make_mut(doc).film.garments = previous;
+        }
+        self.garment_turn_prepared = false;
     }
 }
 
@@ -343,11 +416,23 @@ fn sample_overlay_liquids(
     Ok((scene.into_owned(), normals, rain))
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static OVERLAY_MATERIALIZE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn overlay_materialize_calls() -> u64 {
+    OVERLAY_MATERIALIZE_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn materialize_overlay_to_engine(
     engine: &mut NativeEngine,
     overlay: &mut EngineOverlay,
     frame: u32,
 ) -> Result<bool> {
+    #[cfg(feature = "test-hooks")]
+    OVERLAY_MATERIALIZE_CALLS.with(|c| c.set(c.get() + 1));
     if !overlay.has_liquids() {
         if !overlay.materialized_objects.is_empty() {
             let stale = std::mem::take(&mut overlay.materialized_objects);
@@ -537,13 +622,13 @@ pub(crate) fn materialize_overlay_to_engine(
             eng.set_json(object_h, "scale", serde_json::json!([1.0, 1.0, 1.0]))?;
 
             eng.clear_materials(mesh_h)?;
-            eng.mesh_replace_dropping_attrs(mesh_h, &geometry)?;
             for &doc_index in &unique {
                 let material = *material_handles
                     .get(&doc_index)
                     .ok_or_else(|| ShimError::invalid("missing fluid material handle"))?;
                 eng.append_material(mesh_h, material)?;
             }
+            eng.mesh_replace_dropping_attrs(mesh_h, &geometry)?;
 
             if let Some((_, values)) = normals.iter().find(|(index, _)| *index == mesh_index) {
                 if values.iter().flatten().any(|value| !value.is_finite()) {
@@ -939,6 +1024,7 @@ pub(crate) fn merge_overlay_snapshot(
     snapshot: Arc<Snapshot>,
     frame: u32,
     engine_materials: &HashMap<String, ba_scene_graph::Id>,
+    exposed: crate::garment::Exposed,
 ) -> Result<Arc<Snapshot>> {
     let has_liquids = overlay.has_liquids();
     let has_snow = overlay.has_snow();
@@ -953,12 +1039,14 @@ pub(crate) fn merge_overlay_snapshot(
             || (has_liquids && !materialized_objects.is_empty())
             || has_snow
     });
-    if !has_effects {
+    if !has_effects && exposed.is_empty() {
         return Ok(snapshot);
     }
     let mut scene = ba_core::scene::rebuild(&snapshot)
         .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
-    let mut changed = false;
+    let mut changed = !exposed.is_empty();
+    crate::garment::blur(&mut scene, exposed)
+        .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     let doc = overlay.ensure_doc();
     if let Some(params) = doc.film.atmosphere {
         crate::scene::atmosphere(&mut scene, params).map_err(engine)?;
@@ -1129,6 +1217,7 @@ pub fn engine_qa_summary_with_overlay(
         .map_or(0u64, |markers| markers.len() as u64);
     let fluid_sources = overlay.map_or(0, |overlay| overlay.fluid_source_count() as u64);
     let snow_sources = overlay.map_or(0, |overlay| overlay.snow_source_count() as u64);
+    let garment_sources = overlay.map_or(0, |overlay| overlay.garment_source_count() as u64);
     let smoke_sources = overlay.map_or(0, |overlay| overlay.smoke_source_count() as u64);
     let assets = overlay
         .and_then(|overlay| overlay.doc.as_ref())
@@ -1147,6 +1236,7 @@ pub fn engine_qa_summary_with_overlay(
         "shots": shots,
         "fluid_sources": fluid_sources,
         "snow_sources": snow_sources,
+        "garment_sources": garment_sources,
         "smoke_sources": smoke_sources,
         "assets": assets,
         "bounds": serde_json::Value::Null,
@@ -1159,4 +1249,16 @@ pub fn engine_materialize_overlay(
     frame: u32,
 ) -> std::result::Result<bool, String> {
     materialize_overlay_to_engine(engine, overlay, frame).map_err(|(_, message)| message)
+}
+
+/// Puts the garments and cloths of `overlay` in place at `frame`. The caller restores the document from
+/// a checkpoint. Returns whether there are any.
+pub fn engine_dress_garments(
+    engine: &mut NativeEngine,
+    overlay: &EngineOverlay,
+    frame: u32,
+) -> std::result::Result<bool, String> {
+    let dressing = overlay.dressing();
+    crate::garment::dress(engine, &dressing, frame).map_err(|(_, message)| message)?;
+    Ok(!dressing.is_empty())
 }

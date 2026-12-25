@@ -77,7 +77,7 @@ pub(super) fn mesh(
                 object.id_name()
             );
         }
-        result
+        result.ok()
     } else {
         file.mesh(raw.old()).ok()
     }

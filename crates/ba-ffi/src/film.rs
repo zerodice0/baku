@@ -89,6 +89,8 @@ pub(super) struct ConstraintSpec {
     pub influence: f32,
     pub track_axis: u32,
     pub up_axis: u32,
+    /// What undoes the place of the target when the object was put on it.
+    pub inverse: Mat4,
 }
 
 #[derive(Clone, Default)]
@@ -123,6 +125,9 @@ pub(super) struct Timeline {
     pub liquids: Vec<Arc<Mutex<liquid::Source>>>,
     pub snow: Vec<Arc<Mutex<snow::Source>>>,
     pub snow_liquid_coupling: Option<ba_snow_gpu::SnowLiquidCoupling>,
+    pub garments: Vec<Arc<Mutex<garment::Source>>>,
+    /// Solved cloth and soft bodies of an engine scene.
+    pub cloths: Vec<garment::Baked>,
 }
 
 pub(super) struct Sample<'a> {
@@ -440,6 +445,12 @@ impl Timeline {
         {
             self.objects.sample(scene.to_mut(), frame, &self.interp)?;
         }
+        for source in &self.garments {
+            let mut guard = source
+                .lock()
+                .map_err(|_| engine("garment source poisoned"))?;
+            guard.dress(scene.to_mut(), frame)?;
+        }
         if !self.modifiers.is_empty() {
             model::evaluate_modifiers(
                 scene.to_mut(),
@@ -505,7 +516,7 @@ impl Timeline {
                             cur_pos.lerp(t_pos, inf),
                         ),
                         BA_CONSTRAINT_CHILD_OF => {
-                            let combined = t_mat * cur_mat;
+                            let combined = t_mat * c.inverse * cur_mat;
                             let (cs, cr, cp) = combined.to_scale_rotation_translation();
                             Mat4::from_scale_rotation_translation(
                                 cur_scale.lerp(cs, inf),
@@ -1158,6 +1169,16 @@ pub extern "C" fn ba_object_add_constraint(
         {
             return Err(invalid("invalid constraint parameters"));
         }
+        let mut inverse = Mat4::IDENTITY;
+        if kind == BA_CONSTRAINT_CHILD_OF {
+            let now = d.film.geometry(&d.scene, d.film.frame)?;
+            let target = &now.meshes[target_id as usize];
+            inverse = scene::mat4_from_transform(&target.transform).map_err(engine)?.inverse();
+            if !inverse.is_finite() {
+                let name = &target.name;
+                return Err(invalid(&format!("'{name}' is flat and cannot carry an object")));
+            }
+        }
         d.film
             .constraints
             .entry(id)
@@ -1168,6 +1189,7 @@ pub extern "C" fn ba_object_add_constraint(
                 influence,
                 track_axis,
                 up_axis,
+                inverse,
             });
         Ok(())
     })
@@ -1908,6 +1930,36 @@ pub extern "C" fn ba_light_set_visibility(scene: u64, id: u32, mask: u32) -> BaS
         }
         d.film.light_tracks.entry(id).or_default().visibility = Some(mask);
         Ok(())
+    })
+}
+
+pub const BA_LINK_LIGHT: u32 = 1;
+pub const BA_LINK_SHADOW: u32 = 2;
+
+/// # Safety
+/// See baku.h. objects borrows count consecutive u32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_light_link(
+    scene: u64,
+    id: u32,
+    links: u32,
+    objects: *const u32,
+    count: usize,
+    exclude: u32,
+) -> BaStatus {
+    boundary(|| {
+        if !engine::is_engine_scene(scene) {
+            return Err(invalid(
+                "light links need an engine-backed scene: use `ba run` or ba_scene_open_native",
+            ));
+        }
+        if links == 0 || links > (BA_LINK_LIGHT | BA_LINK_SHADOW) || exclude > 1 {
+            return Err(invalid("expected BA_LINK_* flags and exclude 0 or 1"));
+        }
+        let objects = unsafe { slice(objects, count)? };
+        engine::with_engine(scene, |ctx| {
+            engine::light_cam::light_link(ctx, id, links, objects, exclude == 1)
+        })
     })
 }
 

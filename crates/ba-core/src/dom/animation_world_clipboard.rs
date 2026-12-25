@@ -175,7 +175,7 @@ impl NativeEngine {
                         f.keys.retain(|k| k.frame < start as f32 || k.frame > end as f32);
                     }
                     let keys = (start..=end).zip(values).map(|(f,v)| KeyData::new(f as f32, v[component])).collect();
-                    insert_curve_keys(e, &mut container, &rna[i], index, keys)?;
+                    insert_curve_keys(e, &mut container, &rna[i], index, keys, false)?;
                 }
             }
             finalize_container(e, &container)?;

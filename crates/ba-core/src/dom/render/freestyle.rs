@@ -1138,7 +1138,7 @@ impl NativeEngine {
                     s.source,
                     warnings,
                 );
-                let Some(mesh) = mesh.filter(|mesh| {
+                let Some(mesh) = mesh.ok().filter(|mesh| {
                     mesh.positions.len() == s.points.len() && mesh.weights.len() == s.points.len()
                 }) else {
                     warnings.push(format!("Object '{}': Line Art vertex group prefix '{group_source}' has no matching evaluated weight domain",s.name));

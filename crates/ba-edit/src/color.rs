@@ -1,8 +1,13 @@
 //! Display-referred sRGB plates to delivery YUV 4:2:0, and the inverse for QA.
 //! [`to_yuv`] reads an RGB8 image as sRGB (BT.709 primaries, sRGB transfer, D65)
-//! and writes planar 4:2:0 with no padding: 8-bit BT.709, or 10-bit BT.2020 NCL
-//! PQ when `hdr` is set. [`to_rgb`] is the inverse. PQ places sRGB white at
-//! [`SDR_WHITE_NITS`]; chroma is a 2x2 box filter in the encoded domain.
+//! and writes planar 4:2:0 with no padding: 8-bit with the BT.709 matrix, or
+//! 10-bit BT.2020 NCL PQ when `hdr` is set. [`to_rgb`] is the inverse. PQ places
+//! sRGB white at [`SDR_WHITE_NITS`]; chroma is a 2x2 box filter in the encoded domain.
+//!
+//! SDR keeps the codes of the picture and is tagged with the sRGB transfer.
+//! Browsers, FFmpeg and most players show SDR codes as they are, whatever the
+//! tag. Apple players convert by the tag: they brighten BT.709, not sRGB. The
+//! BT.709 camera curve is undone by none of them, so it never belongs here.
 
 use anyhow::{Result, anyhow, bail};
 use image::RgbImage;
@@ -35,6 +40,16 @@ pub const SDR_WHITE_NITS: f32 = 203.0;
 const TABLE: usize = 4096;
 const SRGB_TABLE: usize = 8192;
 
+static SDR_CODE: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
 /// Encode a display-referred sRGB plate to limited-range planar 4:2:0.
 pub fn to_yuv(image: &image::RgbImage, hdr: bool) -> Result<[Vec<u8>; 3]> {
     let (w, h) = (image.width() as usize, image.height() as usize);
@@ -43,28 +58,11 @@ pub fn to_yuv(image: &image::RgbImage, hdr: bool) -> Result<[Vec<u8>; 3]> {
     Ok(if hdr {
         encode_pq(w, h, rgb)
     } else {
-        encode_sdr(w, h, rgb, &LUTS.get_or_init(Luts::new).oetf_709)
+        encode_sdr(w, h, rgb)
     })
 }
 
-/// Blender's default video role tags sRGB display values as BT.709. Apply the
-/// limited-range BT.709 matrix without changing the display transfer function.
-pub(crate) fn render_to_yuv(image: &RgbImage) -> Result<[Vec<u8>; 3]> {
-    let (w, h) = (image.width() as usize, image.height() as usize);
-    check_size(w, h)?;
-    const CODE: [f32; 256] = {
-        let mut table = [0.; 256];
-        let mut i = 0;
-        while i < table.len() {
-            table[i] = i as f32 / 255.;
-            i += 1;
-        }
-        table
-    };
-    Ok(encode_sdr(w, h, image.as_raw(), &CODE))
-}
-
-/// Encode a display-referred sRGB plate to 10-bit BT.709 limited-range planar 4:2:2
+/// Encode a display-referred sRGB plate to 10-bit limited-range planar 4:2:2, BT.709 matrix
 /// (`yuv422p10le`), used by ProRes 422 HQ encoding.
 pub fn to_yuv422p10(image: &image::RgbImage) -> Result<[Vec<u8>; 3]> {
     let (w, h) = (image.width() as usize, image.height() as usize);
@@ -74,7 +72,6 @@ pub fn to_yuv422p10(image: &image::RgbImage) -> Result<[Vec<u8>; 3]> {
     if !w.is_multiple_of(2) {
         bail!("4:2:2 needs even width, got {w}x{h}");
     }
-    let l = LUTS.get_or_init(Luts::new);
     let rgb = image.as_raw();
     let cw = w / 2;
     let cb_scale = 896.0 / (2.0 * (1.0 - KB_709));
@@ -88,9 +85,9 @@ pub fn to_yuv422p10(image: &image::RgbImage) -> Result<[Vec<u8>; 3]> {
             for dx in 0..2 {
                 let col = bx * 2 + dx;
                 let p = (row * w + col) * 3;
-                let r = l.oetf_709[rgb[p] as usize];
-                let g = l.oetf_709[rgb[p + 1] as usize];
-                let b = l.oetf_709[rgb[p + 2] as usize];
+                let r = SDR_CODE[rgb[p] as usize];
+                let g = SDR_CODE[rgb[p + 1] as usize];
+                let b = SDR_CODE[rgb[p + 2] as usize];
                 let yy = KR_709 * r + KG_709 * g + KB_709 * b;
                 put10(&mut y, row * w + col, q10(64.0 + 876.0 * yy, 64.0, 940.0));
                 sb += b - yy;
@@ -138,7 +135,8 @@ fn check_size(w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
-fn encode_sdr(w: usize, h: usize, rgb: &[u8], table: &[f32; 256]) -> [Vec<u8>; 3] {
+fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
+    let table = &SDR_CODE;
     let (cw, ch) = (w / 2, h / 2);
     let (mut y, mut cb, mut cr) = (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
     // Four 2x2 cells at a time. Keep both the BT.709 rounding and
@@ -238,7 +236,6 @@ fn encode_pq(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
 }
 
 fn decode_sdr(w: usize, h: usize, p: &[&[u8]; 3]) -> Vec<u8> {
-    let l = LUTS.get_or_init(Luts::new);
     let cw = w / 2;
     let mut out = vec![0u8; w * h * 3];
     for row in 0..h {
@@ -251,9 +248,9 @@ fn decode_sdr(w: usize, h: usize, p: &[&[u8]; 3]) -> Vec<u8> {
             let b = (yy + 2.0 * (1.0 - KB_709) * cb).clamp(0.0, 1.0);
             let g = (yy - KR_709 * r - KB_709 * b) / KG_709;
             let i = (row * w + col) * 3;
-            out[i] = lut_u8(&l.srgb_code, lut_f(&l.oetf_709_inv, r));
-            out[i + 1] = lut_u8(&l.srgb_code, lut_f(&l.oetf_709_inv, g));
-            out[i + 2] = lut_u8(&l.srgb_code, lut_f(&l.oetf_709_inv, b));
+            for (out, v) in out[i..i + 3].iter_mut().zip([r, g, b]) {
+                *out = q8(255.0 * v, 0.0, 255.0);
+            }
         }
     }
     out
@@ -323,10 +320,8 @@ fn pq_signal(t: &[f32], v: f32) -> f32 {
 
 struct Luts {
     srgb_lin: [f32; 256],
-    oetf_709: [f32; 256],
     pq_sig: [f32; TABLE],
     pq_lin: [f32; TABLE],
-    oetf_709_inv: [f32; TABLE],
     srgb_code: [u8; SRGB_TABLE],
 }
 
@@ -339,10 +334,8 @@ fn table<const N: usize>(f: impl Fn(f64) -> f64) -> [f32; N] {
 impl Luts {
     fn new() -> Self {
         let srgb_lin: [f32; 256] = std::array::from_fn(|i| srgb_eotf(i as u8) as f32);
-        let oetf_709: [f32; 256] = std::array::from_fn(|i| bt709_oetf(srgb_lin[i] as f64) as f32);
         let pq_sig = table::<TABLE>(|t| pq_st2084(t * t * SDR_WHITE_NITS as f64));
         let pq_lin = table::<TABLE>(|t| pq_eotf(t) / SDR_WHITE_NITS as f64);
-        let oetf_709_inv = table::<TABLE>(bt709_eotf);
         let mut srgb_code = [0u8; SRGB_TABLE];
         for (i, code) in srgb_code.iter_mut().enumerate() {
             *code = (255.0 * srgb_oetf(i as f64 / (SRGB_TABLE - 1) as f64)).round() as u8;
@@ -354,10 +347,8 @@ impl Luts {
         }
         Self {
             srgb_lin,
-            oetf_709,
             pq_sig,
             pq_lin,
-            oetf_709_inv,
             srgb_code,
         }
     }
@@ -377,22 +368,6 @@ fn srgb_oetf(lin: f64) -> f64 {
         12.92 * lin
     } else {
         1.055 * lin.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn bt709_oetf(lin: f64) -> f64 {
-    if lin < 0.018 {
-        4.5 * lin
-    } else {
-        1.099 * lin.powf(0.45) - 0.099
-    }
-}
-
-fn bt709_eotf(sig: f64) -> f64 {
-    if sig < 0.081 {
-        sig / 4.5
-    } else {
-        ((sig + 0.099) / 1.099).powf(1.0 / 0.45)
     }
 }
 
@@ -477,7 +452,7 @@ mod tests {
         let p = to_yuv(&flat(2, 2, [255, 255, 255]), false).unwrap();
         assert_eq!((p[0][0], p[1][0]), (235, 128));
         let p = to_yuv(&flat(2, 2, [128, 128, 128]), false).unwrap();
-        assert!((113..=117).contains(&p[0][0]));
+        assert_eq!(p[0][0], 126);
         let p = to_yuv(&flat(2, 2, [255, 0, 0]), false).unwrap();
         assert_eq!(p[2][0], 240);
         assert!((100..=106).contains(&p[1][0]));
@@ -537,6 +512,39 @@ mod tests {
             })
             .fold(0.0f64, f64::max);
         assert!(lin <= 0.01, "worst HDR error {lin} of SDR white");
+    }
+
+    /// What a player shows that applies the matrix and nothing else.
+    fn shown(size: [usize; 2], y: impl Fn(usize) -> f32, c: impl Fn(usize) -> [f32; 2]) -> RgbImage {
+        let [w, h] = size;
+        RgbImage::from_fn(w as u32, h as u32, |x, row| {
+            let (y, [cb, cr]) = (y(row as usize * w + x as usize), c(row as usize * w + x as usize));
+            let rgb = [y + 1.5748 * cr, y - 0.187_324 * cb - 0.468_124 * cr, y + 1.8556 * cb];
+            Rgb(rgb.map(|v| (255.0 * v).round().clamp(0.0, 255.0) as u8))
+        })
+    }
+
+    #[test]
+    fn players_show_the_codes_of_the_picture() {
+        let patches = [
+            [0; 3], [16; 3], [64; 3], [128; 3], [192; 3], [235; 3], [255; 3], [196, 140, 100],
+        ];
+        let img = RgbImage::from_fn(patches.len() as u32 * 2, 2, |x, _| Rgb(patches[x as usize / 2]));
+        let w = img.width() as usize;
+        let [y, cb, cr] = to_yuv(&img, false).unwrap();
+        let picture = shown(
+            [w, 2],
+            |i| (f32::from(y[i]) - 16.0) / 219.0,
+            |i| [&cb, &cr].map(|p| (f32::from(p[i % w / 2]) - 128.0) / 224.0),
+        );
+        assert!(worst(&img, &picture) <= 2, "{picture:?}");
+        let [y, cb, cr] = to_yuv422p10(&img).unwrap();
+        let picture = shown(
+            [w, 2],
+            |i| (f32::from(get10(&y, i)) - 64.0) / 876.0,
+            |i| [&cb, &cr].map(|p| (f32::from(get10(p, i / 2)) - 512.0) / 896.0),
+        );
+        assert!(worst(&img, &picture) <= 1, "{picture:?}");
     }
 
     #[test]

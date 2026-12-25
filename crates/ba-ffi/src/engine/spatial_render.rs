@@ -1,7 +1,7 @@
 //! Spatial queries, direct render snapshot preparation, asset I/O, extension state
 //! and armature pose helpers shared by the direct-engine C ABI.
 use super::EngineCtx;
-use crate::passes::{BaColorConfig, BaGlareConfig, apply_glare_rgba8};
+use crate::passes::{BaColorConfig, BaGlareConfig, BaRenderSettings, apply_glare_rgba8};
 use crate::spatial::{BaClearance, BaOverlap, BaSegment};
 use crate::{BaStatus, Failure, Result, invalid};
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh, evaluated_meshes};
@@ -17,13 +17,13 @@ use std::sync::Arc;
 
 const ASSET_COUNT_KEY: &str = "ba_asset_count";
 
-fn engine_err(e: impl std::fmt::Display) -> Failure {
+pub(super) fn engine_err(e: impl std::fmt::Display) -> Failure {
     (BaStatus::Engine, format!("{e:#}"))
 }
 fn io_err(e: std::io::Error) -> Failure {
     (BaStatus::Io, e.to_string())
 }
-fn dom<T>(r: ba_core::dom::Result<T>) -> Result<T> {
+pub(super) fn dom<T>(r: ba_core::dom::Result<T>) -> Result<T> {
     r.map_err(super::shim_err)
 }
 fn anyhow_err(e: anyhow::Error) -> Failure {
@@ -322,6 +322,89 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
         gamma: cfg.gamma,
     });
     ctx.mark_edited();
+    Ok(())
+}
+
+const PREFILTERS: [&str; 3] = ["NONE", "FAST", "ACCURATE"];
+
+pub(crate) fn render_settings(ctx: &mut EngineCtx<'_>) -> Result<BaRenderSettings> {
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    let read = |name: &str| {
+        ctx.engine
+            .get_json(scene, &format!("cycles.{name}"))
+            .map_err(super::shim_err)
+    };
+    let count = |name| {
+        let value = read(name)?;
+        let count = value.as_u64().and_then(|n| u32::try_from(n).ok());
+        count.ok_or_else(|| invalid(&format!("cycles.{name} is {value}")))
+    };
+    let number = |name| {
+        let value = read(name)?;
+        let number = value.as_f64().map(|n| n as f32).filter(|n| n.is_finite());
+        number.ok_or_else(|| invalid(&format!("cycles.{name} is {value}")))
+    };
+    let prefilter = read("denoising_prefilter")?;
+    let prefilter = PREFILTERS.iter().position(|name| prefilter == *name);
+    Ok(BaRenderSettings {
+        struct_size: size_of::<BaRenderSettings>() as u32,
+        max_bounces: count("max_bounces")?,
+        diffuse_bounces: count("diffuse_bounces")?,
+        glossy_bounces: count("glossy_bounces")?,
+        transmission_bounces: count("transmission_bounces")?,
+        transparent_max_bounces: count("transparent_max_bounces")?,
+        clamp_direct: number("sample_clamp_direct")?,
+        clamp_indirect: number("sample_clamp_indirect")?,
+        adaptive_threshold: number("adaptive_threshold")?,
+        denoise_prefilter: prefilter.ok_or_else(|| invalid("unknown denoising prefilter"))? as u32
+            + 1,
+    })
+}
+
+/// Write what differs, so that settings read and written back leave the scene as it is.
+pub(crate) fn set_render_settings(ctx: &mut EngineCtx<'_>, new: &BaRenderSettings) -> Result {
+    let old = render_settings(ctx)?;
+    let mut changes: Vec<(&str, serde_json::Value)> = Vec::new();
+    for (name, old, new) in [
+        ("max_bounces", old.max_bounces, new.max_bounces),
+        ("diffuse_bounces", old.diffuse_bounces, new.diffuse_bounces),
+        ("glossy_bounces", old.glossy_bounces, new.glossy_bounces),
+        ("transmission_bounces", old.transmission_bounces, new.transmission_bounces),
+        ("transparent_max_bounces", old.transparent_max_bounces, new.transparent_max_bounces),
+    ] {
+        if new != old {
+            if new > 1024 {
+                return Err(invalid(&format!("{name} is {new}, expected 0..1024")));
+            }
+            changes.push((name, new.into()));
+        }
+    }
+    for (name, old, new, most) in [
+        ("sample_clamp_direct", old.clamp_direct, new.clamp_direct, f32::MAX),
+        ("sample_clamp_indirect", old.clamp_indirect, new.clamp_indirect, f32::MAX),
+        ("adaptive_threshold", old.adaptive_threshold, new.adaptive_threshold, 1.),
+    ] {
+        if new != old {
+            if !(0. ..=most).contains(&new) {
+                return Err(invalid(&format!("{name} is out of range: {new}")));
+            }
+            changes.push((name, new.into()));
+        }
+    }
+    if new.denoise_prefilter != old.denoise_prefilter {
+        let name = (new.denoise_prefilter as usize)
+            .checked_sub(1)
+            .and_then(|i| PREFILTERS.get(i))
+            .ok_or_else(|| invalid("expected a BA_PREFILTER_* value"))?;
+        changes.push(("denoising_prefilter", (*name).into()));
+    }
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    for (name, value) in changes {
+        ctx.engine
+            .set_json(scene, &format!("cycles.{name}"), value)
+            .map_err(super::shim_err)?;
+        ctx.mark_edited();
+    }
     Ok(())
 }
 
@@ -997,8 +1080,138 @@ fn names_key(asset_id: u32) -> String {
 fn base_key(asset_id: u32) -> String {
     format!("ba_asset_{asset_id}_base")
 }
+fn placed_key(asset_id: u32) -> String {
+    format!("ba_asset_{asset_id}_placed")
+}
 fn pose_key(asset_id: u32) -> String {
     format!("ba_asset_{asset_id}_pose")
+}
+
+/// Location, rotation and scale.
+type Placement = [[f32; 3]; 3];
+const UNPLACED: Placement = [[0.0; 3], [0.0; 3], [1.0; 3]];
+
+/// Placements in a custom property, nine numbers each: those hold numbers, not lists.
+fn store_placements(
+    ctx: &mut EngineCtx<'_>,
+    scene: Handle,
+    key: &str,
+    placements: &[Placement],
+) -> Result {
+    let flat = placements.as_flattened().as_flattened();
+    dom(ctx.engine.idprop_set(scene, key, json!(flat)))
+}
+
+pub(super) fn push_len_str(out: &mut Vec<u8>, s: &str) -> Result {
+    let len = u32::try_from(s.len()).map_err(|_| invalid("asset metadata string too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+pub(super) fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?;
+    let chunk: [u8; 4] = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?
+        .try_into()
+        .map_err(|_| invalid("corrupt asset metadata"))?;
+    *pos = end;
+    Ok(u32::from_le_bytes(chunk))
+}
+
+pub(super) fn take_len_str(bytes: &[u8], pos: &mut usize) -> Result<String> {
+    let len = take_u32(bytes, pos)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid("corrupt asset metadata"))?;
+    *pos = end;
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| invalid("corrupt asset metadata utf8"))
+}
+
+fn store_strings(ctx: &mut EngineCtx<'_>, scene: Handle, key: &str, items: &[String]) -> Result {
+    let count = u32::try_from(items.len()).map_err(|_| invalid("too many asset entries"))?;
+    let mut buf = Vec::with_capacity(4 + items.iter().map(|s| 4 + s.len()).sum::<usize>());
+    buf.extend_from_slice(&count.to_le_bytes());
+    for item in items {
+        push_len_str(&mut buf, item)?;
+    }
+    dom(ctx.engine.idprop_set_bytes(scene, key, &buf))
+}
+
+fn read_strings(ctx: &EngineCtx<'_>, scene: Handle, key: &str) -> Result<Vec<String>> {
+    let Ok(bytes) = ctx.engine.idprop_get_bytes(scene, key) else {
+        return Ok(Vec::new());
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pos = 0usize;
+    let count = take_u32(&bytes, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(take_len_str(&bytes, &mut pos)?);
+    }
+    Ok(out)
+}
+
+fn store_string_pairs(
+    ctx: &mut EngineCtx<'_>,
+    scene: Handle,
+    key: &str,
+    pairs: &[(&str, String)],
+) -> Result {
+    let count = u32::try_from(pairs.len()).map_err(|_| invalid("too many asset entries"))?;
+    let mut buf = Vec::with_capacity(
+        4 + pairs
+            .iter()
+            .map(|(a, b)| 8 + a.len() + b.len())
+            .sum::<usize>(),
+    );
+    buf.extend_from_slice(&count.to_le_bytes());
+    for (a, b) in pairs {
+        push_len_str(&mut buf, a)?;
+        push_len_str(&mut buf, b)?;
+    }
+    dom(ctx.engine.idprop_set_bytes(scene, key, &buf))
+}
+
+fn read_string_pairs(
+    ctx: &EngineCtx<'_>,
+    scene: Handle,
+    key: &str,
+) -> Result<Vec<(String, String)>> {
+    let Ok(bytes) = ctx.engine.idprop_get_bytes(scene, key) else {
+        return Ok(Vec::new());
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pos = 0usize;
+    let count = take_u32(&bytes, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let a = take_len_str(&bytes, &mut pos)?;
+        let b = take_len_str(&bytes, &mut pos)?;
+        out.push((a, b));
+    }
+    Ok(out)
+}
+
+fn read_placements(ctx: &EngineCtx<'_>, scene: Handle, key: &str) -> Vec<Placement> {
+    let stored = ctx.engine.idprop_get(scene, key).unwrap_or_default();
+    let flat: Vec<f32> = (stored.as_array().into_iter().flatten())
+        .filter_map(|value| value.as_f64().map(|value| value as f32))
+        .collect();
+    let rows = flat.as_chunks::<3>().0;
+    rows.as_chunks::<3>().0.to_vec()
 }
 
 fn extract_mesh_names(path: &Path) -> Vec<String> {
@@ -1012,19 +1225,6 @@ fn extract_mesh_names(path: &Path) -> Vec<String> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Mesh".into());
     match ext.as_str() {
-        "blend" => {
-            let Ok(bytes) = std::fs::read(path) else {
-                return Vec::new();
-            };
-            let Ok(file) = ba_blend::Blend::parse(&bytes) else {
-                return Vec::new();
-            };
-            file.objects()
-                .filter(|o| o.visible && o.kind == "MESH")
-                .filter(|o| file.mesh(o.data).is_ok_and(|m| m.face_count() > 0))
-                .map(|o| o.name)
-                .collect()
-        }
         "glb" | "gltf" => {
             let Ok(file) = gltf::Gltf::open(path) else {
                 return Vec::new();
@@ -1073,73 +1273,133 @@ fn extract_mesh_names(path: &Path) -> Vec<String> {
     }
 }
 
-fn store_imported_asset_meta(ctx: &mut EngineCtx<'_>, asset_id: u32, path: &Path) -> Result {
+/// Keeps what an import added: its parts by name, and where the objects that stand on their
+/// own were, so that the asset can be placed as a whole.
+fn store_imported_asset_meta(
+    ctx: &mut EngineCtx<'_>,
+    asset_id: u32,
+    imported: crate::HostImport,
+) -> Result {
     let scene = dom(ctx.engine.active_scene())?;
-    let mut names = extract_mesh_names(path);
-    let mut bases = Vec::new();
-    let mut handles = Vec::new();
-    let mut count = 0usize;
-    for i in 0usize.. {
-        let generated = format!("Asset.{asset_id}.Mesh.{i}");
-        let Ok(obj) = ctx.engine.find(Kind::Object, &generated) else {
-            break;
-        };
-        count = i + 1;
-        handles.push(obj);
-        let loc = ctx
-            .engine
-            .get_json(obj, "location")
-            .unwrap_or_else(|_| json!([0.0, 0.0, 0.0]));
-        let rot = ctx
-            .engine
-            .get_json(obj, "rotation_euler")
-            .unwrap_or_else(|_| json!([0.0, 0.0, 0.0]));
-        let scale = ctx
-            .engine
-            .get_json(obj, "scale")
-            .unwrap_or_else(|_| json!([1.0, 1.0, 1.0]));
-        bases.push(json!([loc, rot, scale]));
-    }
-    if names.len() < count {
-        for i in names.len()..count {
-            names.push(format!("Asset.{asset_id}.Mesh.{i}"));
+    let (mut placed, mut bases) = (Vec::new(), Vec::new());
+    for &object in (imported.parts.iter().map(|(_, object)| object)).chain(&imported.others) {
+        if dom(ctx.engine.ptr(object, "parent"))?.is_none() {
+            let (scale, rotation, location) = ctx.local_matrix(object).to_scale_rotation_translation();
+            let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+            bases.push([location.to_array(), [x, y, z], scale.to_array()]);
+            placed.push(ctx.object_name_str(object));
         }
     }
-    let entries: Vec<(String, u32)> = names
-        .iter()
-        .cloned()
-        .zip(handles)
-        .map(|(name, handle)| (name, ctx.intern_object(handle)))
+    let names: Vec<(&str, String)> = (imported.parts.iter())
+        .map(|(name, object)| (name.as_str(), ctx.object_name_str(*object)))
+        .collect();
+    // Store asset part and root-object tables as packed LE binary bytes (zero JSON).
+    store_string_pairs(ctx, scene, &names_key(asset_id), &names)?;
+    store_strings(ctx, scene, &placed_key(asset_id), &placed)?;
+    store_placements(ctx, scene, &base_key(asset_id), &bases)?;
+    store_placements(ctx, scene, &pose_key(asset_id), &[UNPLACED])?;
+    for (rig, joints) in imported.joints {
+        super::rigs::store_joints(ctx.engine, rig, joints)?;
+    }
+    let entries = (imported.parts.into_iter())
+        .map(|(name, object)| (name, ctx.intern_object(object)))
         .collect();
     let slot = asset_id as usize;
     if ctx.map.assets.len() <= slot {
         ctx.map.assets.resize(slot + 1, Vec::new());
     }
     ctx.map.assets[slot] = entries;
-    dom(ctx
-        .engine
-        .idprop_set(scene, &names_key(asset_id), json!(names)))?;
-    dom(ctx
-        .engine
-        .idprop_set(scene, &base_key(asset_id), json!(bases)))?;
-    dom(ctx.engine.idprop_set(
-        scene,
-        &pose_key(asset_id),
-        json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
-    ))?;
     let total = scene_asset_meta_count(ctx).max(u64::from(asset_id) + 1);
     set_asset_count(ctx, total)?;
     Ok(())
 }
 
-fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -> Result<u32> {
-    let resolved = std::fs::canonicalize(path).map_err(io_err)?;
-    if let Some(kind) = kind
-        && kind > 3
-    {
-        return Err(invalid("import format"));
+/// Appends the visible meshes of a `.blend` as they are, with their parents and armatures.
+fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::HostImport> {
+    let bytes = std::fs::read(path).map_err(io_err)?;
+    let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
+    let objects: Vec<_> = source.objects().collect();
+    let find = |old: u64| objects.iter().find(|object| object.old == old);
+    let mut names = Vec::new();
+    let mut roots = Vec::new();
+    for object in objects.iter().filter(|o| o.visible && o.kind == "MESH") {
+        if (source.mesh(object.data).map_err(engine_err)?).face_count() > 0 {
+            names.push(object.name.clone());
+            roots.push(object.old);
+        }
     }
-    let import = crate::asset::import_source(&resolved, kind).map_err(engine_err)?;
+    let mut next = 0;
+    while let Some(object) = roots.get(next).and_then(|&old| find(old)) {
+        let rigs = object.modifiers.iter().filter(|m| m.kind == "ARMATURE");
+        for old in rigs.filter_map(|m| m.target).chain(object.parent) {
+            if !roots.contains(&old) && find(old).is_some() {
+                roots.push(old);
+            }
+        }
+        next += 1;
+    }
+    if names.is_empty() {
+        return Err(invalid("no visible mesh"));
+    }
+    let mode = ba_blend::linker::Mode::Append;
+    let mut handles = dom(ctx
+        .engine
+        .load_ids(&source, &path.to_string_lossy(), &roots, mode))?;
+    let scene = dom(ctx.engine.active_scene())?;
+    let master = dom(ctx.engine.ptr(scene, "master_collection"))?
+        .ok_or_else(|| invalid("scene has no master collection"))?;
+    let linked = dom(ctx.engine.collection_items(master, "objects"))?;
+    for &object in handles.iter().filter(|object| !linked.contains(object)) {
+        dom(ctx.engine.link_object(master, object))?;
+    }
+    let others = handles.split_off(names.len());
+    Ok(crate::HostImport {
+        parts: names.into_iter().zip(handles).collect(),
+        others,
+        joints: Vec::new(),
+    })
+}
+
+/// Imports a file as objects of the scene. `kind` is that of `ba_scene_import`; without one,
+/// the extension tells.
+fn import_objects(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -> Result<u32> {
+    let resolved = std::fs::canonicalize(path).map_err(io_err)?;
+    let blend = match kind {
+        Some(kind) => kind % 2 == 0,
+        None => (resolved.extension()).is_some_and(|ext| ext.eq_ignore_ascii_case("blend")),
+    };
+    let checkpoint = ctx.engine.checkpoint();
+    let imported = (|| {
+        let imported = if blend {
+            Some(append_blend_objects(ctx, &resolved)?)
+        } else {
+            crate::host::try_host_import(ctx.engine, &resolved).map_err(engine_err)?
+        };
+        let Some(imported) = imported else {
+            return legacy_import_asset(ctx, &resolved, kind);
+        };
+        let mut rigged = false;
+        for &(_, object) in &imported.parts {
+            rigged |= super::rigs::rig_of(ctx.engine, object)?.is_some();
+        }
+        if kind.is_some_and(|kind| kind >= 2) && !rigged {
+            return Err(invalid("no bound skin"));
+        }
+        let asset_id = u32::try_from(scene_asset_meta_count(ctx))
+            .map_err(|_| invalid("asset index overflow"))?;
+        store_imported_asset_meta(ctx, asset_id, imported)?;
+        ctx.mark_edited();
+        Ok(asset_id)
+    })();
+    if imported.is_err() {
+        dom(ctx.engine.restore(&checkpoint))?;
+    }
+    imported
+}
+
+/// The small importer, for programs that have no other: it makes meshes and materials only.
+fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &Path, kind: Option<u32>) -> Result<u32> {
+    let import = crate::asset::import_source(path, kind).map_err(engine_err)?;
     import
         .validate_for_install(kind.is_some_and(|kind| kind >= 2))
         .map_err(engine_err)?;
@@ -1154,6 +1414,11 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -
         }
     };
     let mut material_handles = Vec::with_capacity(import.materials.len());
+    let mut images = super::shader_ops::GraphImages {
+        name: format!("Asset.{asset_id}.Image"),
+        files: &import.graph.assets,
+        made: std::collections::HashMap::new(),
+    };
     for (i, shader) in import.materials.into_iter().enumerate() {
         let name = format!("Asset.{asset_id}.Mat.{i}");
         let material = crate::film::BaMaterial {
@@ -1176,9 +1441,16 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -
         };
         let id = super::shader_ops::create_material(ctx, &name, &material)?;
         let handle = ctx.resolve_material(id)?;
+        if let Some(graph) = import.graph.materials.get(&crate::scene::id(5, i))
+            && graph.nodes.values().any(|node| node.ty == "image_texture")
+        {
+            super::shader_ops::install_textured_graph(ctx.engine, handle, graph, &mut images)?;
+        }
         material_handles.push(handle);
     }
 
+    let names = extract_mesh_names(path);
+    let mut parts = Vec::with_capacity(import.objects.len());
     for (i, obj) in import.objects.into_iter().enumerate() {
         let mesh_name = format!("Asset.{asset_id}.Mesh.{i}");
         let mesh_h = dom(ctx.engine.create(Kind::Mesh, &mesh_name))?;
@@ -1227,9 +1499,13 @@ fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -
             .engine
             .set_vec(object, "rotation_euler", &obj.transform.rotation))?;
         dom(ctx.engine.set_vec(object, "scale", &obj.transform.scale))?;
+        let id = ctx.intern_object(object);
+        super::mesh_ops::shading(ctx, id, crate::model::AUTO)?;
+        parts.push((names.get(i).unwrap_or(&mesh_name).clone(), object));
     }
 
-    store_imported_asset_meta(ctx, asset_id, &resolved)?;
+    let (others, joints) = (Vec::new(), Vec::new());
+    store_imported_asset_meta(ctx, asset_id, crate::HostImport { parts, others, joints })?;
     ctx.mark_edited();
     Ok(asset_id)
 }
@@ -1238,11 +1514,11 @@ pub(crate) fn import_blend_or_glb(ctx: &mut EngineCtx<'_>, path: &str, kind: u32
     if kind > 3 {
         return Err(invalid("import format"));
     }
-    legacy_import_asset(ctx, path, Some(kind))
+    import_objects(ctx, path, Some(kind))
 }
 
 pub(crate) fn import_asset(ctx: &mut EngineCtx<'_>, path: &str) -> Result<u32> {
-    legacy_import_asset(ctx, path, None)
+    import_objects(ctx, path, None)
 }
 
 pub(crate) fn export_asset(ctx: &mut EngineCtx<'_>, frame: u32, path: &str) -> Result {
@@ -1271,34 +1547,13 @@ pub(crate) fn asset_part(ctx: &mut EngineCtx<'_>, asset_id: u32, name: &str) -> 
         return Ok(id);
     }
     let scene = dom(ctx.engine.active_scene())?;
-    let mut index = None;
-    if let Ok(value) = ctx.engine.idprop_get(scene, &names_key(asset_id))
-        && let Some(list) = value.as_array()
-    {
-        index = list.iter().position(|v| v.as_str() == Some(name));
-    }
-    let candidates = match index {
-        Some(i) => vec![format!("Asset.{asset_id}.Mesh.{i}")],
-        None => vec![name.to_owned(), format!("Asset.{asset_id}.Mesh.{name}")],
-    };
-    let obj = candidates
-        .iter()
-        .find_map(|candidate| ctx.engine.find(Kind::Object, candidate).ok())
+    let obj = (read_string_pairs(ctx, scene, &names_key(asset_id))?.into_iter())
+        .find(|(part, _)| part == name)
+        .and_then(|(_, object)| ctx.engine.find(Kind::Object, &object).ok())
         .ok_or_else(|| invalid("unknown asset mesh"))?;
     let id = ctx.intern_object(obj);
     ctx.resolve_mesh_object(id)?;
     Ok(id)
-}
-
-fn vec3_from_json(v: &serde_json::Value, default: [f32; 3]) -> [f32; 3] {
-    let Some(arr) = v.as_array().filter(|a| a.len() == 3) else {
-        return default;
-    };
-    let mut out = default;
-    for (slot, item) in out.iter_mut().zip(arr) {
-        *slot = item.as_f64().unwrap_or(f64::from(*slot)) as f32;
-    }
-    out
 }
 
 fn mat4_from_trs(loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> Mat4 {
@@ -1308,44 +1563,122 @@ fn mat4_from_trs(loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> Mat4 {
 
 fn apply_asset_placement(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result {
     let scene = dom(ctx.engine.active_scene())?;
-    let pose = ctx
-        .engine
-        .idprop_get(scene, &pose_key(asset_id))
-        .unwrap_or_else(|_| json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]));
-    let Some(parts) = pose.as_array().filter(|a| a.len() == 3) else {
-        return Ok(());
-    };
-    let loc = vec3_from_json(&parts[0], [0.0; 3]);
-    let rot = vec3_from_json(&parts[1], [0.0; 3]);
-    let scale = vec3_from_json(&parts[2], [1.0; 3]);
+    let pose = read_placements(ctx, scene, &pose_key(asset_id));
+    let [loc, rot, scale] = pose.first().copied().unwrap_or(UNPLACED);
     let placement = mat4_from_trs(loc, rot, scale);
-    let bases = ctx
-        .engine
-        .idprop_get(scene, &base_key(asset_id))
-        .unwrap_or_else(|_| json!([]));
-    let Some(bases) = bases.as_array() else {
-        return Ok(());
-    };
-    for (i, base) in bases.iter().enumerate() {
-        let Some(parts) = base.as_array().filter(|a| a.len() == 3) else {
+    let bases = read_placements(ctx, scene, &base_key(asset_id));
+    let placed = read_strings(ctx, scene, &placed_key(asset_id))?;
+    if ctx.engine.find(Kind::Object, &mover_name(asset_id)).is_ok() {
+        let holder = holder(ctx, asset_id)?;
+        return place(ctx, holder, placement);
+    }
+    for (name, [base_loc, base_rot, base_scale]) in placed.iter().zip(bases) {
+        let Ok(object) = ctx.engine.find(Kind::Object, name) else {
             continue;
         };
-        let base_loc = vec3_from_json(&parts[0], [0.0; 3]);
-        let base_rot = vec3_from_json(&parts[1], [0.0; 3]);
-        let base_scale = vec3_from_json(&parts[2], [1.0; 3]);
-        let combined = placement * mat4_from_trs(base_loc, base_rot, base_scale);
-        let (scale, rotation, translation) = combined.to_scale_rotation_translation();
-        let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
-        let generated = format!("Asset.{asset_id}.Mesh.{i}");
-        if let Ok(obj) = ctx.engine.find(Kind::Object, &generated) {
-            dom(ctx
-                .engine
-                .set_json(obj, "location", json!(translation.to_array())))?;
-            dom(ctx.engine.set_json(obj, "rotation_euler", json!([x, y, z])))?;
-            dom(ctx.engine.set_json(obj, "scale", json!(scale.to_array())))?;
+        if moves_by_keys(ctx, object)? {
+            // Its keys would undo a placement of its own.
+            let holder = holder(ctx, asset_id)?;
+            place(ctx, holder, placement)?;
+            dom(ctx.engine.set_ptr(object, "parent", Some(holder)))?;
+        } else {
+            place(ctx, object, placement * mat4_from_trs(base_loc, base_rot, base_scale))?;
         }
     }
     Ok(())
+}
+
+fn mover_name(asset_id: u32) -> String {
+    format!("Asset.{asset_id}.Motion")
+}
+
+/// The empty that carries an asset where its objects cannot be placed themselves.
+fn holder(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result<Handle> {
+    let name = format!("Asset.{asset_id}");
+    match ctx.engine.find(Kind::Object, &name) {
+        Ok(holder) => Ok(holder),
+        Err(_) => dom(ctx.engine.create_object(&name, None)),
+    }
+}
+
+/// The empty that moves an asset as a whole, within the one that places it.
+fn mover(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result<Handle> {
+    let name = mover_name(asset_id);
+    if let Ok(mover) = ctx.engine.find(Kind::Object, &name) {
+        return Ok(mover);
+    }
+    let holder = holder(ctx, asset_id)?;
+    let mover = dom(ctx.engine.create_object(&name, None))?;
+    dom(ctx.engine.set_ptr(mover, "parent", Some(holder)))?;
+    let scene = dom(ctx.engine.active_scene())?;
+    let bases = read_placements(ctx, scene, &base_key(asset_id));
+    let placed = read_strings(ctx, scene, &placed_key(asset_id))?;
+    for (name, [loc, rot, scale]) in placed.iter().zip(bases) {
+        if let Ok(object) = ctx.engine.find(Kind::Object, name) {
+            if !moves_by_keys(ctx, object)? {
+                place(ctx, object, mat4_from_trs(loc, rot, scale))?;
+            }
+            dom(ctx.engine.set_ptr(object, "parent", Some(mover)))?;
+        }
+    }
+    apply_asset_placement(ctx, asset_id)?;
+    Ok(mover)
+}
+
+/// The mesh objects of an asset.
+fn asset_parts(ctx: &EngineCtx<'_>, asset_id: u32) -> Result<Vec<Handle>> {
+    if let Some(entries) = ctx.map.assets.get(asset_id as usize).filter(|e| !e.is_empty()) {
+        return entries.iter().map(|&(_, id)| ctx.resolve_object(id)).collect();
+    }
+    let scene = dom(ctx.engine.active_scene())?;
+    let names = read_string_pairs(ctx, scene, &names_key(asset_id))?;
+    if names.is_empty() {
+        return Err(invalid("unknown asset"));
+    }
+    let found = names.iter().filter_map(|(_, name)| ctx.engine.find(Kind::Object, name).ok());
+    Ok(found.collect())
+}
+
+fn held_key(asset_id: u32) -> String {
+    format!("ba_asset_{asset_id}_joints")
+}
+
+/// Play a motion clip on an asset from frame `start` on. Before it the first frame of the
+/// clip stands.
+pub(crate) fn asset_motion(
+    ctx: &mut EngineCtx<'_>,
+    asset_id: u32,
+    clip: &ba_anim::bmot::BmotClip,
+    start: u32,
+) -> Result {
+    let scene = dom(ctx.engine.active_scene())?;
+    let parts = asset_parts(ctx, asset_id)?;
+    let held = super::rigs::read_held(ctx, scene, &held_key(asset_id))?;
+    let path = super::rigs::play(ctx, &parts, &held, clip, start)?;
+    let moved = ctx.engine.find(Kind::Object, &mover_name(asset_id)).is_ok();
+    if path.is_some() || moved {
+        let path = path.unwrap_or_else(|| vec![(f64::from(start), vec![0.0; 3])]);
+        let mover = mover(ctx, asset_id)?;
+        dom(ctx.engine.keyframes_replace(mover, &[("location".to_owned(), path)], clip.looping))?;
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+fn place(ctx: &mut EngineCtx<'_>, object: Handle, matrix: Mat4) -> Result {
+    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+    let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+    dom(ctx.engine.set_str(object, "rotation_mode", "XYZ"))?;
+    dom(ctx.engine.set_vec(object, "location", &translation.to_array()))?;
+    dom(ctx.engine.set_vec(object, "rotation_euler", &[x, y, z]))?;
+    dom(ctx.engine.set_vec(object, "scale", &scale.to_array()))
+}
+
+/// Whether an action moves the object itself, not only its bones.
+fn moves_by_keys(ctx: &EngineCtx<'_>, object: Handle) -> Result<bool> {
+    super::rigs::animates(ctx.engine, object, &|path| {
+        path == "location" || path == "scale" || path.starts_with("rotation_")
+    })
 }
 
 pub(crate) fn asset_pose(
@@ -1367,38 +1700,20 @@ pub(crate) fn asset_pose(
                 return Err(invalid("invalid pose channel or scale"));
             }
             let scene = dom(ctx.engine.active_scene())?;
-            let mut pose = ctx
-                .engine
-                .idprop_get(scene, &pose_key(asset_id))
-                .unwrap_or_else(|_| json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]));
-            if let Some(parts) = pose.as_array_mut().filter(|a| a.len() == 3) {
-                parts[channel as usize] = json!(v);
-            } else {
-                pose = json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]);
-                if let Some(parts) = pose.as_array_mut() {
-                    parts[channel as usize] = json!(v);
-                }
-            }
-            dom(ctx.engine.idprop_set(scene, &pose_key(asset_id), pose))?;
+            let key = pose_key(asset_id);
+            let pose = read_placements(ctx, scene, &key);
+            let mut pose = pose.first().copied().unwrap_or(UNPLACED);
+            pose[channel as usize] = v;
+            store_placements(ctx, scene, &key, &[pose])?;
             apply_asset_placement(ctx, asset_id)?;
         }
         3 => {
-            if name.is_empty() {
-                return Err(invalid("unknown joint"));
-            }
             let scene = dom(ctx.engine.active_scene())?;
-            let key = format!("ba_asset_{asset_id}_joints");
-            let mut joints = ctx
-                .engine
-                .idprop_get(scene, &key)
-                .unwrap_or_else(|_| json!({}));
-            if !joints.is_object() {
-                joints = json!({});
-            }
-            if let Some(map) = joints.as_object_mut() {
-                map.insert(name.to_owned(), json!(v));
-            }
-            dom(ctx.engine.idprop_set(scene, &key, joints))?;
+            let parts = asset_parts(ctx, asset_id)?;
+            let mut held = super::rigs::read_held(ctx, scene, &held_key(asset_id))?;
+            let turn = Quat::from_euler(EulerRot::ZYX, z, y, x);
+            super::rigs::pose_joint(ctx, &parts, &mut held, name, turn)?;
+            super::rigs::store_held(ctx, scene, &held_key(asset_id), &held)?;
         }
         _ => return Err(invalid("invalid pose channel or scale")),
     }
@@ -1537,10 +1852,6 @@ pub(crate) fn ext_state_set(
     Ok(())
 }
 
-fn escape_path_name(name: &str) -> String {
-    name.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 pub(crate) fn armature_set_bone_pose(
     ctx: &mut EngineCtx<'_>,
     obj_id: u32,
@@ -1567,32 +1878,7 @@ pub(crate) fn armature_set_bone_pose(
         Quat::IDENTITY
     };
     let obj = ctx.resolve_object(obj_id)?;
-    let is_armature = ctx
-        .engine
-        .value(obj)
-        .ok()
-        .and_then(|v| v.follow("data").map(|d| d.ty() == "bArmature"))
-        .unwrap_or(false);
-    if !is_armature {
-        return Err(invalid("expected an armature object"));
-    }
-    let _ = dom(ctx.engine.ensure_object_pose(obj))?;
-    let base = format!("pose.bones[\"{}\"]", escape_path_name(bone_name));
-    let rot_path = format!("{base}.rotation_quaternion");
-    dom(ctx
-        .engine
-        .set_json(obj, &format!("{base}.rotation_mode"), json!("QUATERNION")))?;
-    dom(ctx.engine.set_json(obj, &rot_path, json!(q.to_array())))?;
-    dom(ctx
-        .engine
-        .keyframe_insert(obj, &rot_path, -1, Some(f64::from(frame))))?;
-    if let Some(loc) = loc_xyz {
-        let loc_path = format!("{base}.location");
-        dom(ctx.engine.set_json(obj, &loc_path, json!(loc)))?;
-        dom(ctx
-            .engine
-            .keyframe_insert(obj, &loc_path, -1, Some(f64::from(frame))))?;
-    }
+    super::rigs::key_bone(ctx, obj, bone_name, frame, q, loc_xyz)?;
     ctx.mark_edited();
     Ok(())
 }

@@ -167,9 +167,12 @@ fn blender_53_modifier_edge_case_parity() {
         for warning in warnings {
             eprintln!("WARNING: {warning}");
         }
-        let Some(mesh) = mesh else {
-            failures.push(format!("{name}: evaluate_polygon_mesh returned None"));
-            continue;
+        let mesh = match mesh {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                failures.push(format!("{name}: evaluate_polygon_mesh failed: {error:#}"));
+                continue;
+            }
         };
         match exp.kind.as_str() {
             "positions" => {

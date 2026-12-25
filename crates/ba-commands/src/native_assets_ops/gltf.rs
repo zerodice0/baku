@@ -1294,7 +1294,7 @@ fn decode(
                     .push((format!("UVMap.{:03}", ei + 1), buf));
             }
         }
-        for (ci, buf) in color_bufs.into_iter().enumerate() {
+        for (ci, buf) in color_set_list.into_iter().zip(color_bufs) {
             if !buf.is_empty() && buf.len() == mesh.corners.len() {
                 let name = if ci == 0 {
                     "Color".to_owned()
@@ -1427,6 +1427,22 @@ fn decode(
         return Err("the glTF scene has no mesh, camera or light".into());
     }
     model.sanitize()?;
+    // COLOR_0 multiplies the base colour only if every mesh using that material
+    // has the attribute. Include variant assignments as well as active slots.
+    let mut color_usage = vec![[false; 2]; model.materials.len()];
+    for mesh in &model.meshes {
+        let has_color = mesh.colors.iter().any(|(name, _)| name == "Color");
+        let materials = mesh.slots.iter().copied().flatten()
+            .chain(mesh.variant_materials.iter().filter_map(|mapping| mapping.material));
+        for index in materials {
+            color_usage[index][usize::from(has_color)] = true;
+        }
+    }
+    for (material, [unpainted, painted]) in model.materials.iter_mut().zip(color_usage) {
+        if painted && !unpainted {
+            material.vertex_color = Some("Color".into());
+        }
+    }
     Ok(model)
 }
 
@@ -1817,7 +1833,10 @@ fn read_skin(
         // The Blender bone's local Y is the glTF joint's local Y. Only a
         // root bone has to convert to the armature's Blender axes.
         let pose_local = if parent.is_some() { local[node] } else { up * local[node] };
-        Joint::from_rest(name, parent, up * bind[slot], lengths[slot], pose_local)
+        let mut joint = Joint::from_rest(name, parent, up * bind[slot], lengths[slot], pose_local);
+        // Use the source joint's bind axes in armature space for script poses.
+        joint.axes = Some(joint.rest_rotation.normalize().to_array());
+        joint
     }).collect();
     let bound = (0..joint_count).map(|slot| {
         bind[slot] * inverse.as_ref().map_or(Mat4::IDENTITY, |ibm| ibm[slot])

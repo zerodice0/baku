@@ -659,7 +659,7 @@ impl NativeEngine {
                     modifier,
                     ids.clone(),
                     || {
-                        blend_bridge::evaluate_polygon_mesh(
+                        let _ = blend_bridge::evaluate_polygon_mesh(
                             &file,
                             base,
                             object.old(),

@@ -43,6 +43,7 @@ mod ids;
 pub use ids::{GpSelectionEdit, SingleUserOptions};
 mod inspect;
 mod library;
+mod light_linking;
 pub mod media;
 pub mod mesh;
 mod nested;
@@ -57,6 +58,7 @@ pub mod vse {
 mod paths;
 mod pose;
 mod pose_ops;
+pub use light_linking::LightLink;
 pub use pose::{EvaluatedBone, EvaluatedPose, PoseClipboardTransform};
 mod properties;
 pub use properties::init_studio_cycles;

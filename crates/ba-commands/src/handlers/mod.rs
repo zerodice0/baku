@@ -23,6 +23,15 @@ pub mod script;
 pub mod script_modules;
 pub mod session;
 mod source;
+
+/// Test-only entry point calling `handlers::source::local` directly.
+#[cfg(all(feature = "farm", feature = "test-hooks"))]
+pub fn test_source_local(
+    engine: &ba_core::dom::NativeEngine,
+    params: &serde_json::Value,
+) -> Result<Option<crate::render_export::fluids::Local>, ba_protocol::CommandError> {
+    source::local(engine, params)
+}
 #[cfg(test)]
 mod spec_defaults;
 pub mod watch;

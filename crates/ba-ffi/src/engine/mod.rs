@@ -23,10 +23,22 @@ pub(crate) mod object_ops;
 pub(crate) mod overlay;
 pub(crate) mod scene_ops;
 pub(crate) mod shader_ops;
+mod rigs;
 pub(crate) mod spatial_render;
 pub use doc_fallback::*;
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static SNAPSHOT_FOR_RENDER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(feature = "test-hooks")]
+pub fn snapshot_for_render_calls() -> u64 {
+    SNAPSHOT_FOR_RENDER_CALLS.with(std::cell::Cell::get)
+}
+#[cfg(feature = "test-hooks")]
+pub use overlay::overlay_materialize_calls;
 pub use overlay::{
-    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_materialize_overlay,
+    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_dress_garments,
+    engine_materialize_overlay,
     engine_qa_summary, engine_qa_summary_with_overlay,
 };
 
@@ -187,7 +199,8 @@ struct ActiveEngine {
     engine: *mut NativeEngine,
     overlay: *mut EngineOverlay,
     edited: *mut bool,
-    map: EngineHandleMap,
+    /// Taken while a call works on the engine.
+    map: Option<EngineHandleMap>,
 }
 
 thread_local! {
@@ -231,7 +244,7 @@ fn with_engine_scene_inner<T>(
             engine: engine as *mut NativeEngine,
             overlay: overlay as *mut EngineOverlay,
             edited: &mut edited as *mut bool,
-            map: EngineHandleMap::default(),
+            map: Some(EngineHandleMap::default()),
         });
         depth
     });
@@ -290,52 +303,64 @@ pub(crate) fn free_owned_engine(scene: u64) -> Result {
     remove(&OWNED_ENGINES, scene)
 }
 
+/// The map of an active scene, given back when the call that works on it ends.
+struct Lent {
+    scene: u64,
+    map: EngineHandleMap,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let map = std::mem::take(&mut self.map);
+        let _ = ACTIVE_ENGINE.try_with(|stack| {
+            if let Ok(mut stack) = stack.try_borrow_mut()
+                && let Some(entry) = stack.iter_mut().rev().find(|e| e.scene == self.scene)
+            {
+                entry.map = Some(map);
+            }
+        });
+    }
+}
+
+fn lend(scene: u64) -> Result<(Lent, *mut NativeEngine, *mut EngineOverlay, *mut bool)> {
+    ACTIVE_ENGINE
+        .try_with(|stack| {
+            let mut stack = (stack.try_borrow_mut())
+                .map_err(|_| engine("active engine is already borrowed"))?;
+            let entry = stack
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.scene == scene)
+                .ok_or_else(|| {
+                    (
+                        BaStatus::InvalidHandle,
+                        "unknown or freed engine scene".to_owned(),
+                    )
+                })?;
+            let map = (entry.map.take())
+                .ok_or_else(|| engine("active engine is already borrowed"))?;
+            Ok((Lent { scene, map }, entry.engine, entry.overlay, entry.edited))
+        })
+        .unwrap_or_else(|_| Err(engine("active engine thread state is unavailable")))
+}
+
 pub(crate) fn with_engine<V>(
     scene: u64,
     f: impl FnOnce(&mut EngineCtx<'_>) -> Result<V>,
 ) -> Result<V> {
     if is_borrowed_engine_scene(scene) {
-        ACTIVE_ENGINE
-            .try_with(|stack| {
-                let mut stack = match stack.try_borrow_mut() {
-                    Ok(stack) => stack,
-                    Err(_) => {
-                        return Err((
-                            BaStatus::Engine,
-                            "active engine is already borrowed".to_owned(),
-                        ));
-                    }
-                };
-                let entry = stack
-                    .iter_mut()
-                    .rev()
-                    .find(|entry| entry.scene == scene)
-                    .ok_or_else(|| {
-                        (
-                            BaStatus::InvalidHandle,
-                            "unknown or freed engine scene".to_owned(),
-                        )
-                    })?;
-                let engine_ptr = entry.engine;
-                let overlay_ptr = entry.overlay;
-                let edited_ptr = entry.edited;
-                // SAFETY: the PopGuard on this thread keeps the entry and its borrowed
-                // pointers alive while the ACTIVE_ENGINE borrow blocks re-entry.
-                let mut ctx = EngineCtx {
-                    engine: unsafe { &mut *engine_ptr },
-                    map: &mut entry.map,
-                    overlay: unsafe { &mut *overlay_ptr },
-                    edited: unsafe { &mut *edited_ptr },
-                    borrowed: true,
-                };
-                f(&mut ctx)
-            })
-            .unwrap_or_else(|_| {
-                Err((
-                    BaStatus::Engine,
-                    "active engine thread state is unavailable".to_owned(),
-                ))
-            })
+        let (mut lent, engine_ptr, overlay_ptr, edited_ptr) = lend(scene)?;
+        // SAFETY: the PopGuard on this thread keeps the entry and its borrowed pointers
+        // alive, and the entry stays without its map, which blocks re-entry on this scene.
+        // Only a scene opened on the engine that `f` gets can be used until `f` returns.
+        let mut ctx = EngineCtx {
+            engine: unsafe { &mut *engine_ptr },
+            map: &mut lent.map,
+            overlay: unsafe { &mut *overlay_ptr },
+            edited: unsafe { &mut *edited_ptr },
+            borrowed: true,
+        };
+        f(&mut ctx)
     } else {
         let item = OWNED_ENGINES
             .lock()
@@ -741,6 +766,11 @@ impl EngineCtx<'_> {
         }
     }
 
+    /// The object's stored XYZ angles.
+    pub(crate) fn euler(&self, object: Handle) -> [f32; 3] {
+        self.json_vec(object, "rotation_euler").unwrap_or_default()
+    }
+
     fn json_vec<const N: usize>(&self, object: Handle, property: &str) -> Option<[f32; N]> {
         let value = self.engine.get_json(object, property).ok()?;
         let items = value.as_array()?;
@@ -754,7 +784,7 @@ impl EngineCtx<'_> {
         Some(out)
     }
 
-    fn local_matrix(&self, object: Handle) -> Mat4 {
+    pub(crate) fn local_matrix(&self, object: Handle) -> Mat4 {
         let location = self.json_vec::<3>(object, "location").unwrap_or([0.0; 3]);
         let scale = self.json_vec::<3>(object, "scale").unwrap_or([1.0; 3]);
         let mode = self
@@ -1016,12 +1046,32 @@ impl EngineCtx<'_> {
         result
     }
 
-    pub fn world_bounds(&self, obj: Handle, evaluated: bool) -> Result<BaBounds> {
+    /// Where an object is at the scene's frame, with its keys, drivers and constraints and
+    /// those of its parents. [`Self::world_matrix`] is where it was put.
+    pub fn evaluated_world_matrix(&mut self, obj: Handle) -> Result<Mat4> {
+        let time = self.engine.frame() as f32 + self.engine.subframe();
+        if let Some(world) = self.world_matrix_at_frame(obj, time) {
+            return Ok(world);
+        }
+        let snapshot = self.engine_snapshot_without_overlay(None)?;
+        let name = self.object_name_str(obj);
+        let entity = self.engine.object_entity_id(&name).and_then(|id| snapshot.entity(id));
+        // An object that no scene shows has no evaluated place.
+        Ok(entity.map_or_else(
+            || self.world_matrix(obj),
+            |entity| crate::garment::affine(entity.transform),
+        ))
+    }
+
+    pub fn world_bounds(&mut self, obj: Handle, evaluated: bool) -> Result<BaBounds> {
         let corners = self
             .engine
             .object_bound_box(obj, evaluated)
             .map_err(shim_err)?;
-        let matrix = self.world_matrix(obj);
+        let matrix = match evaluated {
+            true => self.evaluated_world_matrix(obj)?,
+            false => self.world_matrix(obj),
+        };
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for corner in corners {
@@ -1080,25 +1130,37 @@ impl EngineCtx<'_> {
         &mut self,
         frame: Option<u32>,
     ) -> Result<Arc<ba_scene_graph::Snapshot>> {
+        #[cfg(feature = "test-hooks")]
+        SNAPSHOT_FOR_RENDER_CALLS.with(|c| c.set(c.get() + 1));
         let render_frame = frame.unwrap_or_else(|| self.engine.frame().max(0) as u32);
         let target = frame
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
-        let checkpoint = need_switch.then(|| self.engine.checkpoint());
-        let prev_mat = need_switch
+        // Garments and cloths are put in place for this snapshot only: the document keeps
+        // the mesh and the modifiers as they were authored.
+        let garments = self.overlay.dressing();
+        let transient = need_switch || !garments.is_empty();
+        let checkpoint = transient.then(|| self.engine.checkpoint());
+        let prev_mat = transient
             .then(|| {
                 (self.overlay.has_liquids() || self.overlay.has_materialized_objects())
                     .then(|| self.overlay.save_materialized_state())
             })
             .flatten();
-        let result = (|| -> Result<(Arc<ba_scene_graph::Snapshot>, HashMap<String, ba_scene_graph::Id>)> {
+        type Rendered = (
+            Arc<ba_scene_graph::Snapshot>,
+            HashMap<String, ba_scene_graph::Id>,
+            crate::garment::Exposed,
+        );
+        let result = (|| -> Result<Rendered> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
             }
             if self.overlay.has_liquids() || self.overlay.has_materialized_objects() {
                 overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;
             }
+            crate::garment::dress(self.engine, &garments, render_frame)?;
             self.engine.flush_deferred().map_err(shim_err)?;
             let mut materials = HashMap::new();
             if self.overlay.has_snow() {
@@ -1109,7 +1171,14 @@ impl EngineCtx<'_> {
                     }
                 }
             }
-            Ok((self.engine.snapshot(), materials))
+            let snapshot = self.engine.snapshot();
+            let exposed = match garments.is_empty() {
+                true => vec![],
+                false => {
+                    crate::garment::expose(self.engine, &garments, render_frame, &snapshot)?
+                }
+            };
+            Ok((snapshot, materials, exposed))
         })();
         if let Some(checkpoint) = checkpoint {
             let restored = self.engine.restore(&checkpoint).map_err(shim_err);
@@ -1118,8 +1187,14 @@ impl EngineCtx<'_> {
             }
             restored?;
         }
-        let (snapshot, engine_materials) = result?;
-        overlay::merge_overlay_snapshot(self.overlay, snapshot, render_frame, &engine_materials)
+        let (snapshot, engine_materials, exposed) = result?;
+        overlay::merge_overlay_snapshot(
+            self.overlay,
+            snapshot,
+            render_frame,
+            &engine_materials,
+            exposed,
+        )
     }
 }
 
