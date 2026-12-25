@@ -2664,6 +2664,44 @@ impl NativeEngine {
                     Ok(())
                 });
             }
+            (Kind::Object, "rotation_mode") => {
+                let Some(Enum(_, modes)) = mapping(v, path) else { unreachable!() };
+                let mode = string()?;
+                let mode = modes.iter().find(|&&(name, _)| mode == name)
+                    .map(|&(_, mode)| mode)
+                    .ok_or_else(|| ShimError::value("invalid rotation mode"))?;
+                let previous = v.int("rotmode");
+                if previous == mode {
+                    return Ok(());
+                }
+                let rotation = if previous > 0 && mode > 0 {
+                    None
+                } else {
+                    Some(match previous {
+                        0 => quat_wxyz_to_mat3(v.floats("quat")),
+                        -1 => axis_angle_to_mat3(v.floats("rotAxis"), v.float("rotAngle")),
+                        _ => euler_to_mat3_mode(v.floats("rot"), previous as i32),
+                    })
+                };
+                return self.edit(|e| {
+                    if let Some(rotation) = rotation {
+                        match mode {
+                            0 => {
+                                let q = Quat::from_mat3(&rotation).normalize();
+                                e.floats(key, "quat", &[q.w, q.x, q.y, q.z])?;
+                            }
+                            -1 => {
+                                let (mut axis, angle) = Quat::from_mat3(&rotation).normalize().to_axis_angle();
+                                if axis.x == axis.y && axis.x == axis.z { axis.y = 1.0; }
+                                e.floats(key, "rotAxis", &axis.to_array())?;
+                                e.floats(key, "rotAngle", &[angle])?;
+                            }
+                            _ => e.floats(key, "rot", &matrix_euler(&rotation, mode as i32))?,
+                        }
+                    }
+                    e.int(key, "rotmode", mode)
+                });
+            }
             (Kind::Object, "rotation_axis_angle") => {
                 let values = vector(&value, 4)?;
                 let key = h.key;
