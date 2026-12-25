@@ -1,6 +1,6 @@
 use super::{Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value, json};
 use crate::dom::nested::vse::{
-    self, BLENDS, MODS, TYPES, bounds, content_length, fps, name, split_path, tree,
+    self, BLENDS, MAX_CHANNEL, MODS, TYPES, bounds, content_length, fps, name, split_path, tree,
 };
 use std::collections::HashSet;
 
@@ -58,7 +58,12 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("SeqTimelineChannel", "name") => Text("name"),
         ("SeqTimelineChannel", "lock") => Bit("flag", 1),
         ("SeqTimelineChannel", "mute") => Bit("flag", 2),
-        ("Strip", "channel") => Int("channel", 1, 128),
+        ("Strip", "channel") => Int("channel", 1, MAX_CHANNEL.into()),
+        ("Strip", "color_tag") => Enum("color_tag", &[
+            ("NONE", -1), ("COLOR_01", 0), ("COLOR_02", 1), ("COLOR_03", 2),
+            ("COLOR_04", 3), ("COLOR_05", 4), ("COLOR_06", 5),
+            ("COLOR_07", 6), ("COLOR_08", 7), ("COLOR_09", 8),
+        ]),
         ("Strip", "frame_offset_start" | "left_handle_offset") => Number("startofs", -M, M),
         ("Strip", "frame_offset_end" | "right_handle_offset") => Number("endofs", -M, M),
         ("Strip", "animation_offset_start" | "content_trim_start") => {
@@ -229,7 +234,7 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         (ty, key) if MODS.iter().any(|m| m.2 == ty) => match key {
             "name" => Text("modifier.name"),
             "mute" => Bit("modifier.flag", 1),
-            "show_expanded" => Bit("modifier.flag", 2),
+            "show_expanded" => Bit("modifier.layout_panel_open_flag", 1),
             "is_active" => Bit("modifier.flag", 4),
             "show_preview" => Bit("modifier.flag", 8),
             "input_mask_type" => Enum("modifier.mask_input_type", ZERO_ONE),
@@ -456,9 +461,25 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, key: &str, value: &Value
             let [l, r] = bounds(v, fps);
             let start = v.float("start");
             let (field, n) = match key {
-                "frame_start" | "content_start" => ("start", n),
+                "frame_start" | "content_start" => {
+                    let delta = (n - start).trunc();
+                    if delta != 0.0 && v.list("seqbase").next().is_some() {
+                        return Err(ShimError::unsupported("moving a populated meta strip requires translating its contents"));
+                    }
+                    ("start", start + delta)
+                }
                 "left_handle" | "frame_final_start" => {
-                    ("startofs", n.trunc().min((r - 1) as f32) - start)
+                    let frame = n.trunc().min((r - 1) as f32);
+                    let offset = frame - start;
+                    if v.int("flag") & (1 << 18) != 0 {
+                        engine.edit(|e| {
+                            e.floats(h.key, "start", &[frame])?;
+                            e.floats(h.key, "endofs", &[v.float("endofs") + offset])
+                        })?;
+                        engine.vse_refresh_ranges(h.owner())?;
+                        return Ok(true);
+                    }
+                    ("startofs", offset)
                 }
                 _ => {
                     let end = if matches!(key, "duration" | "frame_final_duration") {
@@ -474,6 +495,38 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, key: &str, value: &Value
             };
             engine.edit(|e| e.floats(h.key, field, &[n]))?;
             engine.vse_refresh_ranges(h.owner())?;
+        }
+        ("Strip", "channel") => {
+            let requested = value.as_i64().ok_or_else(|| ShimError::value("expected a channel number"))?
+                .clamp(1, MAX_CHANNEL.into()) as usize;
+            let scene = doc.blend().get(h.owner()).ok_or_else(|| ShimError::missing("strip scene"))?;
+            let parent = engine.value(engine.vse_parent(h)?)?;
+            let rate = fps(scene);
+            let [left, right] = bounds(v, rate);
+            let mut occupied = [false; MAX_CHANNEL as usize + 1];
+            for other in parent.list("seqbase").filter(|other| other.old() != v.old()) {
+                let number = other.int("channel") as usize;
+                if number < occupied.len() && !occupied[number] {
+                    let [start, end] = bounds(other, rate);
+                    occupied[number] = left < end && start < right;
+                }
+            }
+            let channel = if occupied[requested] {
+                for channel in parent.list("channels").filter(|channel| channel.int("flag") & 3 != 0) {
+                    if let Some(slot) = occupied.get_mut(channel.int("index") as usize) {
+                        *slot = true;
+                    }
+                }
+                let free = if requested as i64 >= v.int("channel") {
+                    (requested + 1..occupied.len()).find(|&channel| !occupied[channel])
+                } else {
+                    (1..requested).rev().find(|&channel| !occupied[channel])
+                };
+                free.ok_or_else(|| ShimError::unsupported("no free channel in that direction; move the strip in time first"))?
+            } else {
+                requested
+            };
+            engine.edit(|e| e.int(h.key, "channel", channel as i64))?;
         }
         ("Strip", "blend_alpha") => {
             let n = (num()?.clamp(0.0, 1.0) * 100.0) as f32;
@@ -495,7 +548,13 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, key: &str, value: &Value
                     e.string(Key::data(h.owner(), elem.old()), "filename", file)
                 }
                 "directory" => e.string(data, "dirpath", text),
-                _ => e.string(data, key, text),
+                _ => {
+                    e.string(data, key, text)?;
+                    if d.field("colorspace_settings.interop_id").is_some() {
+                        e.string(data, "colorspace_settings.interop_id", "")?;
+                    }
+                    Ok(())
+                }
             })?;
         }
         ("TextVars", "text") => {

@@ -135,6 +135,9 @@ function __out(h, key, r) {
   if (r === null || r === undefined || typeof r !== "object") return r;
   if (r.__r !== undefined) {
     const item=__wrap(r.__r);
+    if (item?.__type === "FieldSettings" && (key === "collision" || key === "settings")) {
+      return __sub(r.__r, "collision_settings", "FieldSettings");
+    }
     return item?.__type === "CurveMapping" ? __curveMapping(r.__r) : item;
   }
   if (r.__rna_subrecord === true) return __sub(h, key, __host.info(h).t);
@@ -245,12 +248,8 @@ const __RS = function (k, v, computed) {
     throw __err(TypeError, "Nodes modifiers do not support custom properties. To set an interface input, use mod.properties.inputs[id].value.", "RNA_TYPE");
   }
   if (__host.has(this.__h, k)) {
-    if (k === "inverse_matrix" && this.__type === "Constraint" && this.type === "CHILD_OF") {
-      // Blender reads nested sequences as columns; mathutils.Matrix retains its row order.
-      const rows = v instanceof __Matrix ? v.toArray() : v;
-      const cols = Array.isArray(rows) && rows.length === 4 &&
-          rows.every(row => Array.isArray(row) && row.length === 4) && !(v instanceof __Matrix);
-      __host.set(this.__h, k, cols ? rows.map((_, r) => rows.map(row => row[r])) : rows);
+    if (k === "matrix_parent_inverse" || (k === "inverse_matrix" && this.__type === "Constraint" && this.type === "CHILD_OF")) {
+      __host.set(this.__h, k, __rnaMatrixRows(v));
     } else {
       __host.set(this.__h, k, __unwrap(v));
     }
@@ -455,6 +454,17 @@ function __elements(mesh, name) {
 }
 /* A mesh's attributes: all of them (attributes) and the colours among them (color_attributes,
    vertex_colors) are views of one list, each an array of the attributes with bpy's lookups. */
+const __rnaAttributeValue = {
+  FLOAT:"FloatAttributeValue", FLOAT2:"Float2AttributeValue", FLOAT_VECTOR:"FloatVectorAttributeValue",
+  FLOAT_COLOR:"FloatColorAttributeValue", BYTE_COLOR:"ByteColorAttributeValue", INT:"IntAttributeValue",
+  INT8:"ByteIntAttributeValue", INT32_2D:"Int2AttributeValue", INT16_2D:"Short2AttributeValue",
+  BOOLEAN:"BoolAttributeValue", STRING:"StringAttributeValue", QUATERNION:"QuaternionAttributeValue",
+  FLOAT4X4:"Float4x4AttributeValue", FLOAT4:"Float4AttributeValue",
+};
+function __typedValue(value, type) {
+  if (type) __adRna(value, type);
+  return value;
+}
 function __attribute(mesh, row) {
   const [name, domain, data_type] = row;
   const elements = { POINT: "vertices", EDGE: "edges", FACE: "polygons", CORNER: "loops" }[domain];
@@ -464,7 +474,7 @@ function __attribute(mesh, row) {
   __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, false); });
   __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, true); });
   const data = __indexed_view(p, () => __host.mlen(mesh.__h, elements), (i) => {
-    const item = {};
+    const item = __typedValue({}, __rnaAttributeValue[data_type]);
     if (data_type === "FLOAT_COLOR" || data_type === "BYTE_COLOR") {
       const vec = (field) => () => __custom_vec(4, undefined, () => __host.mget(mesh.__h, coll, field, i), (a) => __host.mset(mesh.__h, coll, field, i, a));
       __member(item, "color", vec("color"), function (v) { __host.mset(mesh.__h, coll, "color", i, __unwrap(v)); });
@@ -566,7 +576,7 @@ function __text_members(p) {
 function __nodetree_members(p, type) {
   __member(p, "interface", function () {
     if ((type === "NodeTree" || type === "GeometryNodeTree") && __host.geoInterface(this.__h)) return __geometryInterface(this);
-    const tree = this, iface = {};
+    const tree = this, iface = __geometryInterfaceMetadata({}, tree);
     __member(iface, "items_tree", function () { return __array_collection(__host.ntitems(tree.__h)); });
     __method(iface, "new_socket", function (name, opts) {
       let nm = name, o = opts === undefined || opts === null ? {} : opts;
@@ -668,8 +678,8 @@ function __node_members(p) {
   __curve_mapping_member(p, "mapping", (node) => ["CompositorNodeCurveRGB", "CompositorNodeHueCorrect", "TextureNodeCurveRGB", "ShaderNodeRGBCurve", "ShaderNodeVectorCurve", "ShaderNodeFloatCurve"].includes(node.bl_idname));
   __curve_mapping_member(p, "curve", (node) => ["CompositorNodeTime", "TextureNodeCurveTime"].includes(node.bl_idname));
 }
-function __color_ramp_member(p, supports, unavailable) {
-  __member(p, "color_ramp", function () {
+function __color_ramp_member(p, supports, unavailable, name = "color_ramp") {
+  __member(p, name, function () {
     if (!supports(this)) return unavailable;
     const h = this.__h;
     const read = () => JSON.parse(__host.crget(h));

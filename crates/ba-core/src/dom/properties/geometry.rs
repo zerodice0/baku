@@ -47,6 +47,7 @@ const DOMAINS: &[(&str, i64)] = &[
 
 pub(super) fn mapping(v: Record<'_>, path: &str) -> Option<Field> {
     Some(match (v.ty(), path) {
+        ("bNodeTree", "interface.active_index") => Field::Int("tree_interface.active_index", 0, i32::MAX.into()),
         ("bNodeSocket", "type") => Field::Enum("type", SOCKET_NAMES),
         ("bNodeSocket", "enabled") => Field::InvBit("flag", SOCK_UNAVAILABLE),
         ("bNodeSocket", "is_multi_input") => Field::Bit("flag", SOCK_MULTI_INPUT),

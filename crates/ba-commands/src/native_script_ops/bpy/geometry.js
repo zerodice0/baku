@@ -1,6 +1,19 @@
 /* Geometry group interfaces, modifier properties, and dynamic node socket items. */
+function __geometryInterfaceMetadata(iface, tree) {
+  __adRna(iface, "NodeTreeInterface");
+  const h = tree.__h;
+  __member(iface, "active_index", () => __host.get(h, "interface.active_index"),
+    value => __host.set(h, "interface.active_index", value));
+  __member(iface, "active", function () { return this.items_tree.get(this.active_index) ?? null; },
+    function (item) {
+      if (item == null) return;
+      const index = this.items_tree.values().findIndex(it => it.__h === item.__h);
+      if (index >= 0) this.active_index = index;
+    });
+  return iface;
+}
 function __geometryInterface(tree) {
-  const iface = {};
+  const iface = __geometryInterfaceMetadata({}, tree);
   __member(iface, "items_tree", function () { return __wrap(__host.get(tree.__h, "interface_items").__r); });
   function options(name, opts) { return name !== null && typeof name === "object" ? name : { ...(opts || {}), name }; }
   __method(iface, "new_socket", function (name, opts) {

@@ -48,6 +48,9 @@ pub(super) fn get(
             json!(rgb)
         }
         ("Material", "is_grease_pencil") => json!(record.ptr("gp_style") != 0),
+        ("Material", "blend_method") if record.field("surface_render_method").is_some() => {
+            json!(if record.int("surface_render_method") == 1 { "BLEND" } else { "HASHED" })
+        }
         ("Image", "is_multiview") => json!(
             record
                 .list("views")
@@ -195,8 +198,12 @@ pub(super) fn get(
             } else {
                 owner.follow("nodetree").or_else(|| owner.follow("compositing_node_group"))?
             };
-            if path == "inferred_structure_type" && tree.string("idname") != "GeometryNodeTree" {
-                return Some(json!("DYNAMIC"));
+            if path == "inferred_structure_type" {
+                match tree.string("idname") {
+                    "GeometryNodeTree" => (),
+                    "CompositorNodeTree" => return Some(json!("SINGLE")),
+                    _ => return Some(json!("DYNAMIC")),
+                }
             }
             let output = record.int("in_out") == 2;
             let socket_owner = tree.list("nodes").find(|node| {
@@ -319,6 +326,26 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
     };
     let key = h.key;
     match (record.ty(), path) {
+        ("MeshAutomaskingSettings", "use_automasking_cavity" | "use_automasking_cavity_inverted") => {
+            let mask = if path == "use_automasking_cavity" { 1 << 4 } else { 1 << 5 };
+            let old = record.int("flags");
+            let updated = if boolean()? { (old & !(3 << 4)) | mask } else { old & !mask };
+            engine.edit(|edit| edit.int(key, "flags", updated))?;
+        }
+        ("Object", "animation_visualization.motion_path.frame_start" | "animation_visualization.motion_path.frame_end") => {
+            const MAX: i64 = 1_048_574 / 2;
+            let frame = integer()?.clamp(-MAX, MAX);
+            let (start, end) = if path.ends_with("frame_start") {
+                let start = frame.min(MAX - 1);
+                (start, record.int("avs.path_ef").clamp(start + 1, MAX))
+            } else {
+                (record.int("avs.path_sf").min(frame - 1), frame)
+            };
+            engine.edit(|edit| {
+                edit.int(key, "avs.path_sf", start)?;
+                edit.int(key, "avs.path_ef", end)
+            })?;
+        }
         ("bNode", "height") => {
             let (_, min, max) = METADATA
                 .1
@@ -463,6 +490,14 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
                 }
                 Ok(())
             })?;
+        }
+        ("Material", "blend_method") if record.field("surface_render_method").is_some() => {
+            let method = match value.as_str() {
+                Some("OPAQUE" | "CLIP" | "HASHED") => 0,
+                Some("BLEND") => 1,
+                _ => return Err(ShimError::value("unknown material blend method")),
+            };
+            engine.edit(|edit| edit.int(key, "surface_render_method", method))?;
         }
         ("Material", "use_transparent_shadow") => {
             let enable = boolean()?;

@@ -35,6 +35,18 @@ pub(in crate::dom) fn paint_radius_path(paint: ba_blend::Value<'_>) -> &'static 
     }
 }
 
+pub(in crate::dom) fn paint_curve_visibility(name: &str) -> Option<i64> {
+    Some(1 << match name {
+        "show_strength_curve" => 0,
+        "show_size_curve" => 1,
+        "show_jitter_curve" => 2,
+        "show_hardness_curve" => 3,
+        "show_auto_smooth_curve" => 4,
+        "show_spacing_curve" => 5,
+        _ => return None,
+    })
+}
+
 pub(in crate::dom) fn paint_record<'a>(
     record: ba_blend::Value<'a>,
     path: &str,
@@ -286,17 +298,23 @@ impl NativeEngine {
     }
 }
 
-fn uniform_axis(n: usize) -> (f32, f32) {
-    if n <= 1 {
-        (0., 0.)
-    } else {
-        (-(n as f32 - 1.) / 2., 1.)
-    }
+fn lattice_axes(ns: [usize; 3], linked: bool, grid: bool) -> [(f32, f32); 3] {
+    ns.map(|n| match n {
+        0 | 1 => (0., 0.),
+        _ if linked => (-0.5, 1. / (n - 1) as f32),
+        _ if grid => (-0.5 * (n - 1) as f32, 1.),
+        _ => (-1., 2. / (n - 1) as f32),
+    })
+}
+
+fn saved_lattice_axes(v: ba_blend::Value<'_>) -> [(f32, f32); 3] {
+    [("fu", "du"), ("fv", "dv"), ("fw", "dw")].map(|(f, d)| (v.float(f), v.float(d)))
 }
 fn write_lattice(
     e: &mut Edit<'_>,
     key: Key,
     ns: [usize; 3],
+    axes: [(f32, f32); 3],
     points: impl Iterator<Item = [f32; 3]>,
 ) -> Result<()> {
     let dna = e.file.dna();
@@ -314,8 +332,7 @@ fn write_lattice(
             point[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&f.to_le_bytes());
         }
     }
-    for (axis, n) in ["u", "v", "w"].into_iter().zip(ns) {
-        let (start, step) = uniform_axis(n);
+    for ((axis, n), (start, step)) in ["u", "v", "w"].into_iter().zip(ns).zip(axes) {
         e.int(key, &format!("pnts{axis}"), n as i64)?;
         e.floats(key, &format!("f{axis}"), &[start])?;
         e.floats(key, &format!("d{axis}"), &[step])?;
@@ -323,13 +340,38 @@ fn write_lattice(
     e.int(key, "actbp", -1)?;
     e.ptr(key, "def", k.old)
 }
-fn coords(ns: [usize; 3], index: usize) -> [f32; 3] {
+fn coords(ns: [usize; 3], axes: [(f32, f32); 3], index: usize) -> [f32; 3] {
     let [u, v, _] = ns;
     let a = [index % u, index / u % v, index / (u * v)];
-    std::array::from_fn(|i| {
-        let (start, step) = uniform_axis(ns[i]);
-        start + a[i] as f32 * step
-    })
+    std::array::from_fn(|i| axes[i].0 + a[i] as f32 * axes[i].1)
+}
+
+fn sample_lattice(
+    mut co: [f32; 3],
+    dims: [usize; 3],
+    axes: [(f32, f32); 3],
+    offsets: &[[f32; 3]],
+) -> [f32; 3] {
+    let weights: [[(usize, f32); 2]; 3] = std::array::from_fn(|i| {
+        let (start, step) = axes[i];
+        let idx = if step == 0.0 { 0.0 } else { (co[i] - start) / step };
+        let idx = idx.clamp(0.0, (dims[i] - 1) as f32);
+        let lo = idx as usize;
+        let frac = idx - lo as f32;
+        [(lo, 1. - frac), ((lo + 1).min(dims[i] - 1), frac)]
+    });
+    for (w, wz) in weights[2] {
+        for (v, wy) in weights[1] {
+            for (u, wx) in weights[0] {
+                let amount = wx * wy * wz;
+                let offset = offsets[(w * dims[1] + v) * dims[0] + u];
+                for (c, delta) in co.iter_mut().zip(offset) {
+                    *c += amount * delta;
+                }
+            }
+        }
+    }
+    co
 }
 
 pub(crate) fn init_lattice(e: &mut Edit<'_>, k: Key) -> Result<()> {
@@ -337,7 +379,8 @@ pub(crate) fn init_lattice(e: &mut Edit<'_>, k: Key) -> Result<()> {
     for axis in ["u", "v", "w"] {
         e.int(k, &format!("type{axis}"), 2)?;
     }
-    write_lattice(e, k, [2; 3], (0..8).map(|i| coords([2; 3], i)))
+    let axes = lattice_axes([2; 3], false, true);
+    write_lattice(e, k, [2; 3], axes, (0..8).map(|i| coords([2; 3], axes, i)))
 }
 
 impl NativeEngine {
@@ -364,15 +407,35 @@ impl NativeEngine {
                 2
             }] -= 1;
         }
+        let dims = self.apidata_lattice_dims(h)?;
+        if ns == dims {
+            return Ok(());
+        }
         let v = self.value(h)?;
         let old = v.ptr("def");
+        let linked = self.document().ids("OB").any(|ob| ob.ptr("data") == h.old());
+        let axes = lattice_axes(ns, linked, v.int("flag") & 1 != 0);
+        let previous_axes = saved_lattice_axes(v);
+        let offsets = if linked {
+            let count = dims.into_iter().product();
+            let offsets: Vec<_> = v.array("def").take(count).enumerate().map(|(i, point)| {
+                let base = coords(dims, previous_axes, i);
+                let deformed = point.floats::<3>("vec");
+                std::array::from_fn(|axis| deformed[axis] - base[axis])
+            }).collect();
+            if offsets.len() != count {
+                return Err(ShimError::range("truncated lattice points"));
+            }
+            offsets
+        } else {
+            Vec::new()
+        };
         self.edit(|e| {
-            write_lattice(
-                e,
-                h.key,
-                ns,
-                (0..ns.into_iter().product()).map(|i| coords(ns, i)),
-            )?;
+            let points = (0..ns.into_iter().product()).map(|i| {
+                let co = coords(ns, axes, i);
+                if linked { sample_lattice(co, dims, previous_axes, &offsets) } else { co }
+            });
+            write_lattice(e, h.key, ns, axes, points)?;
             if old != 0 {
                 e.delete(Key::data(h.owner(), old))?;
             }
@@ -439,7 +502,7 @@ impl NativeEngine {
             return Ok(json!(groups));
         }
         let (field, len) = match prop {
-            "co" => return Ok(json!(coords(ns, index))),
+            "co" => return Ok(json!(coords(ns, saved_lattice_axes(v), index))),
             "co_deform" => ("vec", 3),
             "weight_softbody" => ("weight", 1),
             "select" => ("f1", 0),

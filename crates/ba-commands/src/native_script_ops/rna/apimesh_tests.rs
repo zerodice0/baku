@@ -193,6 +193,79 @@ fn rna_persistence_sequence_channel_name_and_number() {
 }
 
 #[test]
+fn rna_persistence_strip_color_and_channel_overlap() {
+    let actual = roundtrip(
+        r#"
+const strips=C.scene.sequence_editor_create().strips;
+const a=strips.new_effect("A","COLOR",{channel:1,frame_start:1,length:24});
+strips.new_effect("B","COLOR",{channel:2,frame_start:1,length:24});
+a.color_tag="COLOR_09";
+a.channel=2;
+a.left_handle=-2;
+"#,
+        r#"const a=C.scene.sequence_editor.strips["A"];return [a.color_tag,a.channel,a.left_handle,a.right_handle];"#,
+    );
+    compare(&actual, &json!(["COLOR_09", 3, -2, 25]), "strip timeline");
+}
+
+#[test]
+fn rna_persistence_collision_and_force_damping_use_distinct_fields() {
+    let actual = roundtrip(
+        r#"
+const o=D.objects["Cube"], m=o.modifiers.new("Collider","COLLISION");
+m.settings.damping=.25;
+o.field.damping=.75;
+"#,
+        r#"const o=D.objects["Cube"], c=o.modifiers["Collider"].settings;
+return [c.damping,o.collision.damping,o.field.damping,c.rna_type.identifier];"#,
+    );
+    compare(&actual, &json!([0.25, 0.25, 0.75, "CollisionSettings"]), "collision damping");
+}
+
+#[test]
+fn rna_persistence_linked_lattice_resize_preserves_deformation() {
+    let actual = roundtrip(
+        r#"
+const lattice=D.lattices.new("Grid"), ob=D.objects.new("Deform",lattice);
+C.scene.collection.objects.link(ob);
+lattice.points[0].co_deform=[-.375,-.5,-.5];
+lattice.points_u=3;
+"#,
+        r#"const l=D.lattices["Grid"];return [l.points_u,l.points[0].co.toArray(),l.points[0].co_deform.toArray(),l.points[1].co_deform.toArray()];"#,
+    );
+    compare(&actual, &json!([3, [-0.5,-0.5,-0.5], [-0.375,-0.5,-0.5], [0.0625,-0.5,-0.5]]), "linked lattice");
+}
+
+#[test]
+fn rna_persistence_cursor_matrix_and_parent_inverse() {
+    let actual = roundtrip(
+        r#"
+const cols=[[0,1,0,0],[-1,0,0,0],[0,0,1,0],[4,5,6,1]];
+C.scene.cursor.matrix=cols;
+D.objects["Cube"].matrix_parent_inverse=cols;
+"#,
+        r#"const c=C.scene.cursor, m=c.matrix,n=D.objects["Cube"].matrix_parent_inverse;
+return [m[0][1],m[1][0],Array.from(c.location),n[0][3],n[1][0]];"#,
+    );
+    compare(&actual, &json!([-1, 1, [4, 5, 6], 4, 1]), "matrix columns");
+}
+
+#[test]
+fn rna_persistence_interface_index_and_material_blend_compatibility() {
+    let actual = roundtrip(
+        r#"
+const t=D.node_groups.new("Active", "GeometryNodeTree");
+t.interface.new_socket("First"); t.interface.new_socket("Second");
+t.interface.active_index=1;
+const m=D.materials.new("Blended"); m.blend_method="BLEND";
+"#,
+        r#"const i=D.node_groups["Active"].interface, m=D.materials["Blended"];
+return [i.active_index,i.active.name,m.blend_method,m.surface_render_method];"#,
+    );
+    compare(&actual, &json!([1, "Second", "BLEND", "BLENDED"]), "interface/material");
+}
+
+#[test]
 fn rna_persistence_disabled_socket_is_addressable_by_name() {
     let actual = js(r#"
 const m=D.materials.new("Sockets");m.use_nodes=true;

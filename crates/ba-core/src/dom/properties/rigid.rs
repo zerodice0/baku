@@ -152,6 +152,21 @@ pub(super) fn mapping(record: Record<'_>, key: &str) -> Option<Field> {
         },
         "EffectorWeights" if key == "gravity" => Number("global_gravity", -200., 200.),
         "PartDeflect" => match key {
+            "collision_settings.use" => Bit("deflect", 1),
+            "collision_settings.damping_factor" => Number("pdef_damp", 0., 1.),
+            "collision_settings.damping_random" => Number("pdef_rdamp", 0., 1.),
+            "collision_settings.friction_factor" => Number("pdef_frict", 0., 1.),
+            "collision_settings.friction_random" => Number("pdef_rfrict", 0., 1.),
+            "collision_settings.permeability" => Number("pdef_perm", 0., 1.),
+            "collision_settings.use_particle_kill" => Bit("flag", 1 << 4),
+            "collision_settings.stickiness" => Number("pdef_stickness", 0., 10.),
+            "collision_settings.thickness_inner" => Number("pdef_sbift", 0.001, 1.),
+            "collision_settings.thickness_outer" => Number("pdef_sboft", 0.001, 1.),
+            "collision_settings.damping" => Number("pdef_sbdamp", 0., 1.),
+            "collision_settings.absorption" => Number("absorption", 0., 1.),
+            "collision_settings.cloth_friction" => Number("pdef_cfrict", 0., 80.),
+            "collision_settings.use_culling" => Bit("flag", 1 << 19),
+            "collision_settings.use_normal" => Bit("flag", 1 << 20),
             "type" => Enum(
                 "forcefield",
                 &[

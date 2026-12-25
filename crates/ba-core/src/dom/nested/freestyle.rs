@@ -95,6 +95,8 @@ pub(in crate::dom) fn color_ramp_field(v: ba_blend::Value<'_>) -> Result<&'stati
         Ok("storage")
     } else if v.ty() == "Tex" {
         Ok("coba")
+    } else if v.ty() == "MaterialGPencilStyle" {
+        Ok("gradient")
     } else if v.ty().starts_with("LineStyleColorModifier_") && v.field("color_ramp").is_some() {
         Ok("color_ramp")
     } else {

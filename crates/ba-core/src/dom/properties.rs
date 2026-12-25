@@ -320,6 +320,18 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             Text("r.im_format.linear_colorspace_settings.name"),
         ("Scene", "render.image_settings.view_settings.view_transform") =>
             Text("r.im_format.view_settings.view_transform"),
+        ("Scene", "render.image_settings.view_settings.look") =>
+            Text("r.im_format.view_settings.look"),
+        ("Scene", "render.image_settings.view_settings.exposure") =>
+            Number("r.im_format.view_settings.exposure", -32., 32.),
+        ("Scene", "render.image_settings.view_settings.gamma") =>
+            Number("r.im_format.view_settings.gamma", 0., 5.),
+        ("Scene", "render.image_settings.view_settings.use_white_balance") =>
+            Bit("r.im_format.view_settings.flag", 1 << 2),
+        ("Scene", "render.image_settings.view_settings.white_balance_temperature") =>
+            Number("r.im_format.view_settings.temperature", 1800., 100_000.),
+        ("Scene", "render.image_settings.view_settings.white_balance_tint") =>
+            Number("r.im_format.view_settings.tint", -500., 500.),
         ("Scene", "render.image_settings.display_settings.display_device") =>
             Text("r.im_format.display_settings.display_device"),
         ("Scene", "unit_settings.scale_length") => Number("unit.scale_length", 1e-9, 1e9),
@@ -2232,6 +2244,11 @@ impl NativeEngine {
                 .or_else(|| {
                     let (paint, _) = super::nested::apidata::paint_record(v, path)?;
                     let name = path.strip_prefix("image_paint.").unwrap_or(path);
+                    if let Some(bit) = super::nested::apidata::paint_curve_visibility(name)
+                        && paint.field("curve_visibility_flags").is_some()
+                    {
+                        return Some(Ok(json!(paint.int("curve_visibility_flags") & bit != 0)));
+                    }
                     match name {
                         "unified_paint_settings.size" => Some(Ok(json!(paint.int(name)))),
                         "unified_paint_settings.unprojected_size" => {
@@ -2580,6 +2597,10 @@ impl NativeEngine {
             return self.idprop_set(h, &serde_json::from_str::<[String; 1]>(path)?[0], value);
         }
         match (kind, path) {
+            (Kind::Object, "matrix_parent_inverse") => {
+                let matrix = object_matrix(&value)?;
+                return self.edit(|edit| edit.floats(key, "parentinv", &matrix.to_cols_array()));
+            }
             (Kind::Object, "matrix_world" | "matrix_local" | "matrix_basis") => {
                 let target = object_matrix(&value)?;
                 let object = self.value(h)?;
@@ -2874,6 +2895,13 @@ impl NativeEngine {
                     let owner = edit.value(key)?;
                     let (paint, prefix) = super::nested::apidata::paint_record(owner, path)
                         .ok_or_else(|| ShimError::missing(path))?;
+                    if let Some(bit) = super::nested::apidata::paint_curve_visibility(name)
+                        && paint.field("curve_visibility_flags").is_some()
+                    {
+                        let old = paint.int("curve_visibility_flags");
+                        let flag = if boolean()? { old | bit } else { old & !bit };
+                        return edit.int(key, &format!("{prefix}.curve_visibility_flags"), flag);
+                    }
                     match name {
                         "unified_paint_settings.size" => {
                             let size = number(&value)?.clamp(1.0, 10_000.0) as i64;
@@ -3020,7 +3048,15 @@ impl NativeEngine {
                 {
                     return Err(ShimError::value(path));
                 }
-                e.string(key, k, text)
+                e.string(key, k, text)?;
+                if let Some(group) = k.strip_suffix(".name").filter(|group| group.ends_with("colorspace_settings")) {
+                    // Blender resolves a known interop ID before the string name when reopening.
+                    let interop = format!("{group}.interop_id");
+                    if e.value(key)?.field(&interop).is_some() {
+                        e.string(key, &interop, "")?;
+                    }
+                }
+                Ok(())
             }
             Enum(k, items) => {
                 let s = string()?;

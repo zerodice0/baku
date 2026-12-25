@@ -376,12 +376,23 @@ function __adViewLayer(p) {
   }
   __method(p,"update_render_passes",function(){__ad("refresh_passes",this);});
 }
+function __rnaMatrixRows(value) {
+  if (value instanceof __Matrix) return value.toArray();
+  // RNA sequence assignment accepts columns; mathutils.Matrix exposes rows.
+  const columns = value != null && typeof value[Symbol.iterator] === "function" ? Array.from(value) : value;
+  if (!Array.isArray(columns) || columns.length !== 4 ||
+      !columns.every(column => column?.length === 4)) return columns;
+  return [0,1,2,3].map(row => columns.map(column => column[row]));
+}
 function __adScene(p) {
   __member(p,"frame_float",function(){return __ad("frame_current",this,false);},function(v){__ad("frame_current",this,false,v);});
   __member(p,"frame_current_final",function(){return __ad("frame_current",this,true);});
   __method(p,"statistics",function(layer){return __ad("statistics",this,layer?.view_layer??layer??__C.view_layer);});
   __member(p,"cursor",function(){
     const cursor={},s=this;
+    __adRna(cursor,"View3DCursor");
+    __member(cursor,"matrix",()=>__Matrix(__host.get(s.__h,"cursor.matrix")),
+      v=>__host.set(s.__h,"cursor.matrix",__rnaMatrixRows(v)));
     const mode=["QUATERNION","XYZ","XZY","YXZ","YZX","ZXY","ZYX"];
     const get=()=>__host.get(s.__h,"cursor.location"),set=v=>__host.set(s.__h,"cursor.location",__unwrap(v));
     __member(cursor,"location",()=>__custom_vec(3,"v",get,set),set);
@@ -491,11 +502,15 @@ function __adWindow(p){
 }
 function __adSub(p,h,prefix,type) {
   if (__CYCLES_SUBS[type]?.[prefix]) return;
+  if (type === "Object" && prefix === "animation_visualization") {
+    __member(p, "motion_path", () => __sub(h, "animation_visualization.motion_path", type));
+  }
   const names={
     Scene:{render:"RenderSettings",view_settings:"ColorManagedViewSettings",eevee:"SceneEEVEE",
       display_settings:"ColorManagedDisplaySettings",unit_settings:"UnitSettings",cursor:"View3DCursor"},
     Camera:{dof:"CameraDOFSettings",stereo:"CameraStereoData"},
     Image:{colorspace_settings:"ColorManagedInputColorspaceSettings"},
+    FieldSettings:{collision_settings:"CollisionSettings"},
     ViewLayer:{freestyle_settings:"FreestyleSettings"},
     ToolSettings:{image_paint:"ImagePaint",gpencil_sculpt:"GPencilSculptSettings",
       curve_paint_settings:"CurvePaintSettings",paint_mode:"PaintModeSettings",uv_sculpt:"UvSculpt"},
