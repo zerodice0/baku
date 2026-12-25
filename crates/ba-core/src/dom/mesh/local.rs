@@ -1,0 +1,331 @@
+//! Local polygon edits read a face-sized neighborhood and write flat columns.
+
+use super::*;
+use crate::bmesh::{Corner, EditSelection, Face, Mesh, LIMIT};
+
+const COUNT_FIELDS: [[&str; 4]; 2] = [
+    ["totvert", "totedge", "totpoly", "totloop"],
+    ["verts_num", "edges_num", "faces_num", "corners_num"],
+];
+
+struct DenseColumns<'a> {
+    doc: &'a Blend<'a>,
+    mesh: Value<'a>,
+    schema: AttrSchema,
+    inspect: Inspect,
+    counts: [usize; 4],
+}
+
+impl<'a> DenseColumns<'a> {
+    fn open(engine: &'a NativeEngine, mesh: Handle) -> Result<Option<Self>> {
+        let doc = engine.document();
+        let mesh = engine.value(mesh)?;
+        if mesh.header().endian != Endian::Little || mesh.ptr("key") != 0 || mesh.ptr("dvert") != 0
+            || mesh.list("vertex_group_names").next().is_some()
+        {
+            return Ok(None);
+        }
+        let Ok(schema) = require_modern_mesh(doc, mesh) else { return Ok(None); };
+        let inspect = inspect_attrs(doc, mesh, &schema)?;
+        let uv = &inspect.uv;
+        if [uv.active, uv.default, uv.stencil, uv.clone].into_iter().any(|p| p != 0)
+            || inspect.attrs.iter().any(|a| {
+                !a.known || a.is_single || !(a.is_core() || is_transient_selection(a)
+                    || matches!((a.name.as_str(), a.domain, a.data_type),
+                        ("material_index", DOMAIN_FACE, DT_INT32) | ("sharp_face", DOMAIN_FACE, DT_BOOL)))
+            })
+        {
+            return Ok(None);
+        }
+        let counts = std::array::from_fn(|i| {
+            mesh.int(COUNT_FIELDS[0][i]).max(mesh.int(COUNT_FIELDS[1][i])).max(0) as usize
+        });
+        if counts[0] > LIMIT || counts[1] > LIMIT * 3 || counts[2] > LIMIT || counts[3] > i32::MAX as usize {
+            return Ok(None);
+        }
+        Ok(Some(Self { doc, mesh, schema, inspect, counts }))
+    }
+
+    fn attr(&self, name: &str, domain: i8, width: usize) -> Option<BlockPayload> {
+        let count = self.counts[domain as usize];
+        let attr = self.inspect.attrs.iter().find(|a| a.name == name && a.domain == domain)?;
+        if attr.array_size != count as i64 { return None; }
+        self.payload(attr.values_ptr, count * width)
+    }
+
+    fn optional_attr(&self, name: &str, domain: i8, width: usize) -> Option<Option<BlockPayload>> {
+        if self.inspect.attrs.iter().any(|a| a.name == name && a.domain == domain) {
+            Some(Some(self.attr(name, domain, width)?))
+        } else {
+            Some(None)
+        }
+    }
+
+    fn payload(&self, address: u64, len: usize) -> Option<BlockPayload> {
+        let block = self.mesh.block(address)?;
+        if block.sdna != 0 || block.count != 1 { return None; }
+        let raw = self.doc.shared_local_payload(self.mesh.old(), address)?;
+        (raw.len() == len.next_multiple_of(4)).then(|| raw.slice(0..len)).flatten()
+    }
+
+    fn single_face(&self) -> Option<usize> {
+        let flags = self.attr(".select_poly", DOMAIN_FACE, 1)?;
+        let mut first = None;
+        let mut start = 0;
+        for chunk in flags.chunks() {
+            for (i, &flag) in chunk.iter().enumerate() {
+                if flag != 0 && first.replace(start + i).is_some() { return None; }
+            }
+            start += chunk.len();
+        }
+        first
+    }
+
+    fn plan(self, attrs: Vec<OutAttr>, counts: [usize; 4], poly_data: Option<ColumnBytes>) -> Result<RewritePlan> {
+        require_rewritable_mesh(self.mesh, counts, false)?;
+        let mesh_sdna = self.doc.dna().find("Mesh").ok_or_else(|| ShimError::invalid("missing Mesh schema"))?;
+        let fields = COUNT_FIELDS.into_iter().flatten().zip(counts.into_iter().cycle())
+            .filter(|&(name, _)| self.doc.dna().field(mesh_sdna, name).is_some())
+            .map(|(name, value)| (name, value as i64)).collect();
+        let mut seen = HashSet::new();
+        let delete_addrs = self.inspect.attrs.iter().flat_map(OldAttr::refs).chain([
+            self.inspect.array_old, self.mesh.ptr("poly_offset_indices"), self.mesh.ptr("mselect"),
+        ]).filter(|&old| old != 0 && self.mesh.block(old).is_some() && seen.insert(old)).collect();
+        Ok(RewritePlan {
+            owner: self.mesh.old(), schema: self.schema, attrs, delete_addrs, counts: fields,
+            poly_data, geometry_update: true, uv: UvPlan::Unchanged, uv_fields: [false; 4],
+        })
+    }
+}
+
+fn row<const N: usize>(payload: &BlockPayload, at: usize) -> Option<[u8; N]> {
+    let mut out = [0; N];
+    payload.read_at(at * N, &mut out)?;
+    Some(out)
+}
+
+fn ints<const N: usize, const BYTES: usize>(payload: &BlockPayload, at: usize) -> Option<[i32; N]> {
+    let raw = row::<BYTES>(payload, at)?;
+    Some(std::array::from_fn(|i| i32::from_le_bytes(raw[4*i..4*i+4].try_into().unwrap())))
+}
+
+fn payload_copy(base: BlockPayload, changed: Option<(usize, &[u8])>, suffix: &[u8]) -> ColumnBytes {
+    if suffix.is_empty() && changed.is_none() && base.len().is_multiple_of(4) {
+        return ColumnBytes::Shared(base);
+    }
+    let mut out = Vec::with_capacity((base.len() + suffix.len()).next_multiple_of(4));
+    for chunk in base.chunks() { out.extend_from_slice(chunk); }
+    if let Some((at, data)) = changed { out[at..at + data.len()].copy_from_slice(data); }
+    out.extend_from_slice(suffix);
+    out.into()
+}
+
+fn attribute(name: &str, data_type: i16, domain: i8, count: usize, bytes: ColumnBytes) -> OutAttr {
+    OutAttr { name: name.into(), data_type, domain, count, bytes, existing: None }
+}
+
+fn selected_column(name: &str, domain: i8, count: usize, indices: impl IntoIterator<Item=usize>) -> OutAttr {
+    let mut bytes = BlockPayload::zeroed(count.next_multiple_of(4));
+    for i in indices { bytes.write_at(i, &[1]).unwrap(); }
+    attribute(name, DT_BOOL, domain, count, ColumnBytes::Shared(bytes))
+}
+
+struct FaceInput {
+    position: BlockPayload,
+    edges: BlockPayload,
+    corners: BlockPayload,
+    corner_edges: BlockPayload,
+    offsets: BlockPayload,
+    material: Option<BlockPayload>,
+    sharp: Option<BlockPayload>,
+}
+
+impl FaceInput {
+    fn load(source: &DenseColumns<'_>) -> Option<Self> {
+        let offsets = source.payload(source.mesh.ptr("poly_offset_indices"), (source.counts[2] + 1) * 4)?;
+        Some(Self {
+            position: source.attr("position", DOMAIN_POINT, 12)?,
+            edges: source.attr(".edge_verts", DOMAIN_EDGE, 8)?,
+            corners: source.attr(".corner_vert", DOMAIN_CORNER, 4)?,
+            corner_edges: source.attr(".corner_edge", DOMAIN_CORNER, 4)?,
+            offsets,
+            material: source.optional_attr("material_index", DOMAIN_FACE, 4)?,
+            sharp: source.optional_attr("sharp_face", DOMAIN_FACE, 1)?,
+        })
+    }
+}
+
+struct Region {
+    local: Mesh,
+    global_vertices: Vec<i32>,
+    original_edges: FxHashMap<[i32; 2], i32>,
+    uses: FxHashMap<[usize; 2], usize>,
+    loop_start: usize,
+}
+
+fn pair<T: Copy + Ord>(a: T, b: T) -> [T; 2] { [a.min(b), a.max(b)] }
+
+impl Region {
+    fn read(input: &FaceInput, counts: [usize; 4], face: usize) -> Option<Self> {
+        let start = usize::try_from(i32::from_le_bytes(row(&input.offsets, face)?)).ok()?;
+        let end = usize::try_from(i32::from_le_bytes(row(&input.offsets, face + 1)?)).ok()?;
+        if end < start + 3 || end > counts[3] { return None; }
+        let mut ring = Vec::with_capacity(end - start);
+        let mut boundary = Vec::with_capacity(end - start);
+        for i in start..end {
+            let v = i32::from_le_bytes(row(&input.corners, i)?);
+            let e = i32::from_le_bytes(row(&input.corner_edges, i)?);
+            if v as usize >= counts[0] || e as usize >= counts[1] { return None; }
+            ring.push(v);
+            boundary.push(e);
+        }
+        let mut global_vertices = ring.clone();
+        global_vertices.sort_unstable();
+        global_vertices.dedup();
+        if global_vertices.len() != ring.len() { return None; }
+        let mut original_edges = FxHashMap::default();
+        let mut uses = FxHashMap::default();
+        for i in 0..ring.len() {
+            let a = ring[i];
+            let b = ring[(i + 1) % ring.len()];
+            let e = boundary[i];
+            let [x, y] = ints::<2, 8>(&input.edges, e as usize)?;
+            if pair(x, y) != pair(a, b) { return None; }
+            original_edges.insert(pair(a, b), e);
+        }
+        let mut incidence = vec![0usize; boundary.len()];
+        let lookup = (boundary.len() > 8).then(|| {
+            boundary.iter().enumerate().map(|(i, &e)| (e, i)).collect::<FxHashMap<_, _>>()
+        });
+        for chunk in input.corner_edges.chunks() {
+            let (rows, tail) = chunk.as_chunks::<4>();
+            if !tail.is_empty() { return None; }
+            for &raw in rows {
+                let edge = i32::from_le_bytes(raw);
+                let at = if let Some(lookup) = &lookup {
+                    lookup.get(&edge).copied()
+                } else {
+                    boundary.iter().position(|&selected| selected == edge)
+                };
+                if let Some(i) = at {
+                    incidence[i] += 1;
+                }
+            }
+        }
+        let positions: Vec<_> = global_vertices.iter().map(|&i| {
+            ints::<3, 12>(&input.position, i as usize).map(|p| Vec3::from_array(p.map(|n| f32::from_bits(n as u32))))
+        }).collect::<Option<_>>()?;
+        if positions.iter().any(|p| !p.is_finite()) { return None; }
+        let ring: Vec<_> = ring.iter().map(|v| global_vertices.binary_search(v).unwrap()).collect();
+        let material = input.material.as_ref().map_or(Some(0), |p| row::<4>(p, face).map(i32::from_le_bytes))?;
+        let smooth = input.sharp.as_ref().map_or(Some(true), |p| row::<1>(p, face).map(|e| e[0] == 0))?;
+        let corners = ring.iter().map(|&vertex| Corner { vertex, uv: Vec2::ZERO }).collect();
+        for (i, &a) in ring.iter().enumerate() {
+            uses.insert(pair(a, ring[(i + 1) % ring.len()]), incidence[i]);
+        }
+        let local = Mesh {
+            positions, faces: vec![Face { corners, material: u32::try_from(material).ok()?, smooth }],
+            ..Default::default()
+        };
+        Some(Self { local, global_vertices, original_edges, uses, loop_start: start })
+    }
+
+    fn apply(mut self, source: DenseColumns<'_>, input: FaceInput, face: usize, op: &Json) -> Result<(RewritePlan, EditSelection)> {
+        let [vertices, edges, faces, corners] = source.counts;
+        let original = self.global_vertices.len();
+        if vertices + original > LIMIT || faces + original + 1 > LIMIT {
+            return Err(ShimError::invalid(format!("{} exceeds mesh budget", op["op"].as_str().unwrap_or("face edit"))));
+        }
+        let mut top = Vec::new();
+        self.local.offset_region(op, &[0], |key| self.uses[&key], Some(&mut top), None)
+            .map_err(|e| ShimError::invalid(e.to_string()))?;
+        if self.local.positions[original..].iter().any(|p| !p.is_finite()) {
+            return Err(ShimError::invalid("nonfinite position or corner UV"));
+        }
+        let top = top[0];
+        let vertex = |v: usize| self.global_vertices.get(v).copied().unwrap_or_else(|| (vertices + v - original) as i32);
+        let polygon = |f| if f == 0 { face } else { faces + f - 1 };
+        let mut add_edges = Vec::new();
+        let mut corner_vertices = Vec::new();
+        let mut corner_edges = Vec::new();
+        let mut add_offsets = Vec::new();
+        let mut end = corners;
+        for (i, f) in self.local.faces.iter().enumerate() {
+            for (a, b) in f.pairs() {
+                let [a, b] = [vertex(a.vertex), vertex(b.vertex)];
+                let edge = *self.original_edges.entry(pair(a,b)).or_insert_with(|| {
+                    let index = (edges + add_edges.len()) as i32;
+                    add_edges.push([a,b]);
+                    index
+                });
+                corner_vertices.push(a);
+                corner_edges.push(edge);
+            }
+            if i != 0 {
+                end += f.corners.len();
+                add_offsets.push(i32::try_from(end).map_err(|_| ShimError::range("too many mesh corners"))?);
+            }
+        }
+        let counts = [vertices + self.local.positions.len() - original, edges + add_edges.len(), faces + self.local.faces.len() - 1, end];
+        let data = |payload, values: &[i32]| payload_copy(payload, Some((self.loop_start * 4, bytemuck::cast_slice(&values[..original]))), bytemuck::cast_slice(&values[original..]));
+        let added_positions: Vec<_> = self.local.positions[original..].iter()
+            .flat_map(|p| p.to_array().into_iter().flat_map(f32::to_le_bytes)).collect();
+        let mut attrs = vec![
+            attribute("position", DT_FLOAT3, DOMAIN_POINT, counts[0], payload_copy(input.position, None, &added_positions)),
+            attribute(".edge_verts", DT_INT32_2D, DOMAIN_EDGE, counts[1], payload_copy(input.edges, None, bytemuck::cast_slice(&add_edges))),
+            attribute(".corner_vert", DT_INT32, DOMAIN_CORNER, counts[3], data(input.corners, &corner_vertices)),
+            attribute(".corner_edge", DT_INT32, DOMAIN_CORNER, counts[3], data(input.corner_edges, &corner_edges)),
+        ];
+        if let Some(payload) = input.material {
+            let added: Vec<_> = self.local.faces[1..].iter().map(|f| f.material as i32).collect();
+            attrs.push(attribute("material_index", DT_INT32, DOMAIN_FACE, counts[2], payload_copy(payload, None, bytemuck::cast_slice(&added))));
+        }
+        if let Some(payload) = input.sharp {
+            let added: Vec<_> = self.local.faces[1..].iter().map(|f| u8::from(!f.smooth)).collect();
+            attrs.push(attribute("sharp_face", DT_BOOL, DOMAIN_FACE, counts[2], payload_copy(payload, None, &added)));
+        }
+        let f = &self.local.faces[top];
+        attrs.push(selected_column(".select_vert", DOMAIN_POINT, counts[0], f.corners.iter().map(|c| vertex(c.vertex) as usize)));
+        attrs.push(selected_column(".select_edge", DOMAIN_EDGE, counts[1], f.pairs().map(|(a,b)| self.original_edges[&pair(vertex(a.vertex),vertex(b.vertex))] as usize)));
+        attrs.push(selected_column(".select_poly", DOMAIN_FACE, counts[2], [polygon(top)]));
+        let has_active = source.mesh.int("act_face");
+        let mut active_face = (0..faces as i64).contains(&has_active).then_some(has_active as usize);
+        if active_face == Some(face) {
+            active_face = if op["op"] == "extrude" && op["individual"] == true { None } else { Some(polygon(top)) };
+        }
+        let mut history = Vec::new();
+        if top == 0 && source.mesh.array("mselect").take(source.mesh.int("totselect").max(0) as usize)
+            .any(|m| m.int("type") == 2 && m.int("index") == face as i64)
+        {
+            let mut original: Vec<_> = self.local.positions[..original].iter().map(|p| p.to_array().map(f32::to_bits)).collect();
+            let mut result: Vec<_> = f.corners.iter().map(|c| self.local.positions[c.vertex].to_array().map(f32::to_bits)).collect();
+            original.sort_unstable();
+            result.sort_unstable();
+            if original == result { history.push([2, face]); }
+        }
+        let poly_data = payload_copy(input.offsets, None, bytemuck::cast_slice(&add_offsets));
+        Ok((source.plan(attrs, counts, Some(poly_data))?, EditSelection { active_face, history, ..Default::default() }))
+    }
+}
+
+impl NativeEngine {
+    /// Try a face-local edit without making a full BMesh. The caller supplies
+    /// the validated operator for the unique authored face selection.
+    pub fn mesh_edit_face_region_flat(
+        &mut self, h: Handle, kernel: impl FnOnce(&Self, usize) -> Result<Option<Json>>,
+    ) -> Result<Option<bool>> {
+        let target = self.mesh_target_write(h)?;
+        let Some(source) = DenseColumns::open(self, target)? else { return Ok(None); };
+        let Some(face) = source.single_face() else { return Ok(None); };
+        let Some(input) = FaceInput::load(&source) else { return Ok(None); };
+        let Some(region) = Region::read(&input, source.counts, face) else { return Ok(None); };
+        let Some(op) = kernel(self, face)? else { return Ok(Some(false)); };
+        if op["blender_side_uv"] == true { return Ok(None); }
+        let (plan, state) = region.apply(source, input, face, &op)?;
+        self.transaction(|e| {
+            e.apply_plan(plan)?;
+            if state.active_face.is_some() || !state.history.is_empty() { e.mesh_write_history(target, &state)?; }
+            Ok(Some(true))
+        })
+    }
+}

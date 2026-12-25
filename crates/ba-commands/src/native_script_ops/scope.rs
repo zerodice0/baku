@@ -123,6 +123,7 @@ pub(super) struct Run<'a> {
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
     pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
     pub(super) edit_cage: Option<(Handle, ba_core::bmesh::EditCage)>,
+    pub(super) flat_face_edited: bool,
     pub(super) shapes: ba_native_script::ShapeArena,
     pub(super) shape_pending_pose: std::collections::HashMap<ba_core::dom::Handle, [f32; 16]>,
     pub(super) shape_pending_presentation: Option<Value>,
