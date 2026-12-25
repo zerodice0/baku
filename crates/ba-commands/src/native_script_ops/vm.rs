@@ -616,6 +616,53 @@ fn namespace(prefix_len: usize, mut commands: &[String]) -> HostValue {
     HostValue::Object(entries)
 }
 
+struct HostBindings {
+    commands: Vec<String>,
+    file_carried: bool,
+    ba: HostValue,
+    bulk: HostValue,
+    rna: HostValue,
+    fs: HostValue,
+    aliases: HostValue,
+}
+
+impl HostBindings {
+    fn new(commands: Vec<String>, file_carried: bool) -> Self {
+        let bulk = super::bulk::object();
+        let mut ba = namespace(0, &commands);
+        if let HostValue::Object(entries) = &mut ba {
+            entries.retain(|(key, _)| *key != "bulk" && *key != "describe" && *key != "search");
+            entries.push(("bulk".into(), bulk.clone()));
+        }
+        let aliases = if file_carried {
+            HostValue::Undefined
+        } else {
+            super::shape::native_aliases(&commands)
+        };
+        Self { commands, file_carried, ba, bulk, rna: super::rna::functions(), fs: fs_object(), aliases }
+    }
+}
+
+thread_local! {
+    // Only Rust function descriptors are shared. Each run receives new JS objects,
+    // and each callback looks up its own Run instead of closing over session state.
+    static HOST_BINDINGS: std::cell::RefCell<Option<Arc<HostBindings>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn host_bindings(commands: Vec<String>, file_carried: bool) -> Arc<HostBindings> {
+    HOST_BINDINGS.with_borrow_mut(|slot| {
+        if let Some(bindings) = slot
+            && bindings.file_carried == file_carried
+            && bindings.commands == commands
+        {
+            return Arc::clone(bindings);
+        }
+        let bindings = Arc::new(HostBindings::new(commands, file_carried));
+        *slot = Some(Arc::clone(&bindings));
+        bindings
+    })
+}
+
 /// A failed fs call as the Error the program catches.
 fn fs_thrown(run: &mut Run<'_>, op: &str, error: CommandError) -> HostValue {
     let error = if error.fix_hint.is_some() {
@@ -808,12 +855,34 @@ struct WatchTask {
 
 struct WatchWorker {
     tx: mpsc::Sender<WatchTask>,
+    join: std::thread::JoinHandle<()>,
+}
+
+type CompileKey = (
+    [u8; 32], Option<u64>, Option<usize>, Option<usize>, Option<u64>, Option<usize>,
+);
+
+thread_local! {
+    static WATCH_WORKER: std::cell::RefCell<Option<WatchWorker>> = const { std::cell::RefCell::new(None) };
+    static COMPILED_CACHE: std::cell::RefCell<Vec<(CompileKey, std::rc::Rc<psychoscript::Compiled>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn reclaim_idle_caches() {
+    WATCH_WORKER.with(|slot| {
+        if let Some(WatchWorker { tx, join }) = slot.take() {
+            drop(tx);
+            let _ = join.join();
+        }
+    });
+    COMPILED_CACHE.with(|slot| drop(slot.take()));
+    HOST_BINDINGS.with(|slot| drop(slot.take()));
 }
 
 impl WatchWorker {
     fn spawn_new() -> Result<Self, CommandError> {
         let (tx, rx) = mpsc::channel::<WatchTask>();
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("ba-script-watch".into())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
@@ -853,7 +922,7 @@ impl WatchWorker {
                 )
                 .with_hint("A run that could not be interrupted is not started; retry.")
             })?;
-        Ok(Self { tx })
+        Ok(Self { tx, join })
     }
 }
 
@@ -869,31 +938,23 @@ impl Watch {
         budget: Arc<Budget>,
         suspender: Suspender,
     ) -> Result<Self, CommandError> {
-        thread_local! {
-            static WORKER: std::cell::RefCell<Option<WatchWorker>> = const { std::cell::RefCell::new(None) };
-        }
         let state = Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
-        WORKER.with(|slot| -> Result<(), CommandError> {
+        WATCH_WORKER.with(|slot| -> Result<(), CommandError> {
             let mut opt = slot.borrow_mut();
             if opt.is_none() {
                 *opt = Some(WatchWorker::spawn_new()?);
             }
             let send_res = opt.as_ref().unwrap().tx.send(WatchTask {
-                cancel: cancel.clone(),
-                budget: Arc::clone(&budget),
-                suspender: suspender.clone(),
+                cancel,
+                budget,
+                suspender,
                 state: Arc::clone(&state),
             });
-            if send_res.is_err() {
+            if let Err(mpsc::SendError(task)) = send_res {
                 let fresh = WatchWorker::spawn_new()?;
                 fresh
                     .tx
-                    .send(WatchTask {
-                        cancel,
-                        budget,
-                        suspender,
-                        state: Arc::clone(&state),
-                    })
+                    .send(task)
                     .map_err(|error| {
                         CommandError::new(
                             ErrorCode::InternalError,
@@ -957,31 +1018,26 @@ fn execute(
     };
     let runtime = super::modules::runtime(modules).map_err(invalid)?;
     let runtime_modules = modules.clone();
+    let bindings = host_bindings(commands, file_carried);
     let runtime = runtime
         .globals(move |run| {
-            let bulk = super::bulk::object();
-            let mut ba = namespace(0, &commands);
-            // Also ba.bulk: programs look for everything under ba.
-            if let HostValue::Object(entries) = &mut ba {
-                entries.retain(|(key, _)| *key != "bulk" && *key != "describe" && *key != "search");
-                entries.push(("bulk".into(), bulk.clone()));
-                if !file_carried {
-                    entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
-                    entries.push(("describe".into(), super::describe::describe()));
-                    entries.push(("search".into(), super::describe::search()));
-                }
+            let mut ba = bindings.ba.clone();
+            if !file_carried && let HostValue::Object(entries) = &mut ba {
+                entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
+                entries.push(("describe".into(), super::describe::describe()));
+                entries.push(("search".into(), super::describe::search()));
             }
             let mut globals = psychoscript::Extension::globals(&runtime_modules, run);
             globals.extend([
                 ("ba", ba),
-                ("bulk", bulk),
+                ("bulk", bindings.bulk.clone()),
                 ("params", HostValue::from_json(&data)),
-                ("__rna", super::rna::functions()),
-                ("fs", fs_object()),
+                ("__rna", bindings.rna.clone()),
+                ("fs", bindings.fs.clone()),
                 ("__ext", ext.clone()),
                 ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
                 ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
-                ("__baku_native_aliases", if file_carried { HostValue::Undefined } else { super::shape::native_aliases(&commands) }),
+                ("__baku_native_aliases", bindings.aliases.clone()),
                 ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
             ].map(|(name, value)| (name.to_owned(), value)));
             globals
@@ -1536,18 +1592,6 @@ pub(super) fn run(
         .as_bool()
         .unwrap_or_else(|| entry.as_deref().is_some_and(modules::is_typescript));
     let can_cache = !typescript && !code.contains("import") && !code.contains("export");
-    type CompileKey = (
-        [u8; 32],
-        Option<u64>,
-        Option<usize>,
-        Option<usize>,
-        Option<u64>,
-        Option<usize>,
-    );
-    thread_local! {
-        static COMPILED_CACHE: std::cell::RefCell<Vec<(CompileKey, std::rc::Rc<psychoscript::Compiled>)>> =
-            std::cell::RefCell::new(Vec::with_capacity(64));
-    }
     let cache_key: Option<CompileKey> = can_cache.then(|| {
         let mut h = blake3::Hasher::new();
         h.update(source.as_bytes());

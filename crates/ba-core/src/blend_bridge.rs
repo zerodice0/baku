@@ -932,6 +932,15 @@ impl EvalCache {
             .unwrap_or_else(|error| error.into_inner())
             .last = None;
     }
+    pub(crate) fn reclaim(&self) {
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        cache.last = None;
+        cache.owner_hashes = Default::default();
+        drop(cache);
+        self.1.reclaim();
+        *self.2.0.lock().unwrap_or_else(|e| e.into_inner()) = AuthoredCageEntries::default();
+    }
+
     pub(crate) fn can_reuse_static_snapshot(&self, plan_rev: u64, snapshot: &Snapshot) -> bool {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.last.as_ref().is_some_and(|last| {

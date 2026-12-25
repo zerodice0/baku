@@ -125,6 +125,7 @@ struct Actor {
     config_generation: u64,
     cached_entities: Option<(u64, u64)>,
     reclaim_heap_when_idle: bool,
+    reclaim_caches_when_idle: bool,
     registered_names: Vec<String>,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
@@ -133,6 +134,7 @@ struct Actor {
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
 /// Short calls within one editing burst can reuse the arena pages.
 const RECLAIM_IDLE: Duration = Duration::from_millis(200);
+const RECLAIM_CACHES_IDLE: Duration = Duration::from_secs(1);
 
 pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {
@@ -239,7 +241,9 @@ impl Actor {
             deadline.saturating_duration_since(Instant::now()).max(lease.saturating_sub(idle_for))
         });
         let reclaim = self.reclaim_heap_when_idle.then(|| RECLAIM_IDLE.saturating_sub(idle_for));
-        background.chain(idle).chain(lease).chain(reclaim).min()
+        let reclaim_caches = self.reclaim_caches_when_idle
+            .then(|| RECLAIM_CACHES_IDLE.saturating_sub(idle_for));
+        background.chain(idle).chain(lease).chain(reclaim).chain(reclaim_caches).min()
     }
 
     /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
@@ -457,6 +461,7 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) -> bool {
         actor.run_job(job);
         trim_heap();
         actor.reclaim_heap_when_idle = false;
+        actor.reclaim_caches_when_idle = true;
         ran = true;
         if actor.state.producer_generation() != before {
             scene_changed(shared);
@@ -669,6 +674,7 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             }
         }
         ActorMsg::Bku2(req) => {
+            actor.reclaim_caches_when_idle = true;
             crate::server::bku2_session::handle_actor_req(
                 req,
                 &mut actor.bku2_cache,
@@ -723,6 +729,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         let _ = reply.send(refused(&req));
         return;
     }
+    actor.reclaim_caches_when_idle = true;
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::server::Running {
         gone: Arc::clone(&gone),
         command: req.cmd.clone(),
@@ -890,6 +897,7 @@ pub(crate) fn run(
         config_generation: 0,
         cached_entities: None,
         reclaim_heap_when_idle: false,
+        reclaim_caches_when_idle: true,
         registered_names,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
@@ -949,8 +957,16 @@ pub(crate) fn run(
             });
             let _ = request.reply.send(result);
         }
-        if actor.engine.expire_edit_cage(Instant::now())
-            || (actor.reclaim_heap_when_idle && actor.is_idle(&shared) && shared.idle_for() >= RECLAIM_IDLE)
+        let idle = actor.is_idle(&shared).then(|| shared.idle_for());
+        let reclaim_caches = actor.reclaim_caches_when_idle
+            && idle.is_some_and(|elapsed| elapsed >= RECLAIM_CACHES_IDLE);
+        if reclaim_caches {
+            ba_commands::native_script_ops::reclaim_idle_caches();
+            actor.engine.reclaim_idle_caches();
+            actor.reclaim_caches_when_idle = false;
+        }
+        if actor.engine.expire_edit_cage(Instant::now()) || reclaim_caches
+            || (actor.reclaim_heap_when_idle && idle.is_some_and(|elapsed| elapsed >= RECLAIM_IDLE))
         {
             trim_heap();
             actor.reclaim_heap_when_idle = false;

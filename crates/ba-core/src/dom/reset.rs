@@ -8,6 +8,9 @@
 use super::{Edit, Key, Result, ShimError};
 use ba_blend::{Blend, Compression, writer};
 
+// Regenerate with `cargo run -q -p ba-core --example default_document` from the workspace.
+pub(super) const DEFAULT_DOCUMENT: &[u8] = include_bytes!("default.blend");
+
 const MIN_SIZE: i32 = 4;
 const MAX_SIZE: i32 = 65_536;
 const MIN_SAMPLES: i32 = 1;
@@ -217,6 +220,11 @@ mod tests {
 
     fn scene_field(file: &Blend<'_>, field: &str) -> i64 {
         file.ids("SC").next().unwrap().int(field)
+    }
+
+    #[test]
+    fn startup_document_matches_the_reset_writer() {
+        assert!(DEFAULT_DOCUMENT == ResetSpec::default().encode_uncached().unwrap());
     }
 
     #[test]

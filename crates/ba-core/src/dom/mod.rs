@@ -268,6 +268,14 @@ impl DomCache {
         *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = rays::SceneCache::default();
     }
 
+    fn reclaim(&self) {
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = CacheInner::default();
+        *self.position_bounds.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        *self.ray_meshes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        *self.inspect_meshes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
     fn object_collections(&self, old: u64) -> Option<Arc<Vec<u64>>> {
         self.inner
             .lock()
@@ -1527,7 +1535,12 @@ impl NativeEngine {
         Self::from_bytes(&ResetSpec::default().encode()?)
     }
     pub fn init_default(gpu: bool) -> Result<Self> {
-        let mut engine = Self::new()?;
+        // This input already consists of raw, immutable Blender bytes. There is no
+        // temporary writer document or process-local copy to retain for future resets.
+        let doc = Document::parse_input(None, PathBuf::new(), None, None, None, None, false, || {
+            Ok(Blend::parse(reset::DEFAULT_DOCUMENT)?)
+        })?;
+        let mut engine = Self::from_document(doc);
         engine.gpu = gpu;
         Ok(engine)
     }
@@ -1917,6 +1930,14 @@ impl NativeEngine {
         }
         self.store.head()
     }
+    /// Drop recomputable working data, not the published snapshot or undo state.
+    pub fn reclaim_idle_caches(&mut self) {
+        self.doc.eval_cache.reclaim();
+        self.doc.cache.reclaim();
+        self.doc.file.blend().reset_indexes();
+        self.freestyle_view_map = Default::default();
+    }
+
     pub fn eval_cache_stats(&self) -> (u64, u64) {
         (self.doc.eval_cache.hits(), self.doc.eval_cache.misses())
     }

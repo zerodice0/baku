@@ -99,6 +99,12 @@ mod tests;
 #[cfg(feature = "script")]
 mod vm;
 
+/// Release the current actor thread's scratch VM state between requests.
+pub fn reclaim_idle_caches() {
+    #[cfg(feature = "script")]
+    vm::reclaim_idle_caches();
+}
+
 pub use origin::{
     FILE_SCRIPT_ALLOWED_ROOTS, FILE_SCRIPT_DENIED_ROOTS, PERMISSION_DENIED, Policy, ScriptOrigin,
     canonical_operator, denied,

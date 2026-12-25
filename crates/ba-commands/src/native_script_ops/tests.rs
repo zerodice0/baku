@@ -1531,6 +1531,21 @@ fn typescript_is_erased_and_modules_load_from_their_paths() {
 }
 
 #[test]
+fn idle_reclamation_preserves_edits_and_next_run_is_interruptible() {
+    let mut bench = Bench::new();
+    bench.run("D.objects.get('Cube').location = [1, 2, 3]; ba.scene.inspect = () => 42;").unwrap();
+    assert_eq!(bench.result("return await ba.scene.inspect({});")["nested"], true);
+    bench.engine.reclaim_idle_caches();
+    reclaim_idle_caches();
+    let failed = bench.request(json!({
+        "code": "D.objects.get('Cube').location = [4, 5, 6]; while (true) {}",
+        "timeout_ms": 300,
+    })).unwrap_err();
+    assert_eq!(failed.code, ErrorCode::Timeout);
+    assert_eq!(bench.cube_location(), json!([1.0, 2.0, 3.0]));
+}
+
+#[test]
 fn commands_go_through_the_session_s_hook() {
     let mut bench = Bench::new();
     let out = bench

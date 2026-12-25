@@ -265,6 +265,14 @@ fn main() {
     let size = config.shader_cache_size;
     let failure = trim_shader_cache(&shader_cache, size).err();
     let persistent = size > 0 && failure.is_none();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if park_on_idle
+        && std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        // SAFETY: glibc's process-local arena limit; no allocator state is exposed.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
     let served = ba_daemon::serve_with_gpu_mode(opts, park_on_idle, in_process_gpu, |scratch| {
         point_temp_at(scratch);
         configure_cache(&shader_cache, size, failure, scratch);

@@ -33,24 +33,31 @@ pub(super) fn builtin_frame(file: &str) -> bool {
     BUILTINS.contains(&file) || builtin_source::BOOTS.contains(&file) || file == "fs" || file.starts_with("std:")
 }
 
-fn load_builtins() -> Option<Compiled> {
-    macro_rules! module {
-        ($id:literal) => {{
-            let (flag, code) = include_bytes!(concat!(env!("OUT_DIR"), "/", $id, ".psbc")).split_first()?;
-            ($id, (CompiledModule::from_bytes(code).ok()?, *flag != 0))
+fn compiled(id: &str) -> Result<&'static (CompiledModule, bool), String> {
+    macro_rules! builtin {
+        ($name:literal) => {{
+            static MODULE: OnceLock<Option<(CompiledModule, bool)>> = OnceLock::new();
+            MODULE.get_or_init(|| {
+                let (flag, code) = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".psbc")).split_first()?;
+                Some((CompiledModule::from_bytes(code).ok()?, *flag != 0))
+            }).as_ref()
         }};
     }
-    Some([
-        module!("bpy"), module!("mathutils"), module!("bmesh"), module!("bpy_extras.object_utils"),
-        module!("bl_ops"), module!("bl_ops.program"),
-    ].into_iter().collect())
-}
-
-fn compiled() -> &'static Result<Compiled, String> {
-    static COMPILED: LazyLock<Result<Compiled, String>> = LazyLock::new(|| {
-        load_builtins().map_or_else(builtin_source::compile, Ok)
-    });
-    &COMPILED
+    let module = match id {
+        "bpy" => builtin!("bpy"),
+        "mathutils" => builtin!("mathutils"),
+        "bmesh" => builtin!("bmesh"),
+        "bpy_extras.object_utils" => builtin!("bpy_extras.object_utils"),
+        "bl_ops" => builtin!("bl_ops"),
+        "bl_ops.program" => builtin!("bl_ops.program"),
+        _ => None,
+    };
+    if let Some(module) = module {
+        return Ok(module);
+    }
+    static FALLBACK: LazyLock<Result<Compiled, String>> = LazyLock::new(builtin_source::compile);
+    FALLBACK.as_ref().map_err(Clone::clone)?.get(id)
+        .ok_or_else(|| format!("builtin module '{id}' was not compiled"))
 }
 
 /// A fresh VM for every run, with the immutable tables and bytecode of the
@@ -79,8 +86,10 @@ pub(super) fn runtime(modules: &Modules) -> Result<Runtime, String> {
     }).clone()
 }
 
-pub(super) fn compile_builtins() {
-    let _ = compiled();
+pub(super) fn prepare_prelude() {
+    for name in ["bpy", "mathutils", "bl_ops"] {
+        let _ = compiled(name);
+    }
 }
 
 /// The builtins first, then the session's loader for everything else.
@@ -103,10 +112,7 @@ impl ModuleLoader for NativeLoader {
             _ => specifier,
         };
         if BUILTINS.contains(&specifier) {
-            let compiled = compiled().as_ref().map_err(Clone::clone)?;
-            let (module, has_tla) = compiled
-                .get(specifier)
-                .ok_or_else(|| format!("builtin module '{specifier}' was not compiled"))?;
+            let (module, has_tla) = compiled(specifier)?;
             return Ok(Some(LoadedModule::Compiled {
                 id: specifier.to_string(),
                 module: module.clone(),
