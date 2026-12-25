@@ -1562,6 +1562,11 @@ impl NativeEngine {
         self.finish_evaluation(false)
     }
     fn finish_evaluation(&mut self, refresh: bool) -> Result<()> {
+        if refresh && !self.doc.dirty && self.doc.stacks.is_empty()
+            && self.doc.eval_cache.can_reuse_static_snapshot(self.doc.plan_rev, &self.doc.graph)
+        {
+            return Ok(());
+        }
         let doc = if refresh {
             let authored = self.doc.with_materialized_studio_edits()?;
             authored.as_ref().unwrap_or(&self.doc).reevaluated()?
