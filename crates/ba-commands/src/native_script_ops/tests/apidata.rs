@@ -337,6 +337,85 @@ return [edgesOnly,contracted,isolated,hiddenFace,smooth,Array.from(C.tool_settin
 }
 
 #[test]
+fn mesh_edit_batches_face_edits_before_evaluation_and_mode_exit() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+const m = D.meshes.new("Edit Repeat");
+m.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [], [[0,1,4,3],[1,2,5,4]]);
+const o = D.objects.new("Edit Repeat",m);
+C.scene.collection.objects.link(o);
+for (const item of D.objects) item.select_set(false);
+C.view_layer.objects.active = o;
+o.select_set(true);
+for (const a of [m.vertices,m.edges,m.polygons]) a.foreach_set('select',new Uint8Array(a.length));
+m.polygons[0].select = true;
+C.scene.tool_settings.mesh_select_mode = [false,false,true];
+bpy.ops.object.mode_set({mode:"EDIT"});
+const extrude = bpy.ops.mesh.extrude_region_move;
+for (let i=0; i<4; i++) {
+  if (![...extrude({TRANSFORM_OT_translate:{value:[0,0,0.125]}})].includes("FINISHED")) throw Error("extrude");
+}
+const evaluated = o.evaluated_get(C.evaluated_depsgraph_get()).data;
+const before = [evaluated.vertices.length,evaluated.polygons.length,Array.from(m.polygons[0].vertices,v=>m.vertices[v].co.z)];
+bpy.ops.mesh.delete({type:"ONLY_FACE"});
+bpy.ops.object.mode_set({mode:"OBJECT"});
+return [before,m.vertices.length,m.polygons.length,Array.from(m.polygons[0].vertices)];
+"#);
+    assert_eq!(actual, json!([ [22,18,[0.5,0.5,0.5,0.5]],22,17,[1,2,5,4] ]));
+}
+
+#[test]
+fn parity_bmesh_stock_operators_expose_blender_output_slots() {
+    let mut b = Bench::new();
+    let actual = b.result(r#"
+import bmesh from 'bmesh';
+const source = D.meshes.new("Two Quads");
+source.from_pydata([[0,0,0],[1,0,0],[2,0,0],[0,1,0],[1,1,0],[2,1,0]], [], [[0,1,4,3],[1,2,5,4]]);
+const count = bm => [bm.verts.length, bm.edges.length, bm.faces.length];
+const kinds = items => [
+  items.filter(e => e.co !== undefined).length,
+  items.filter(e => e.co === undefined && e.edges === undefined).length,
+  items.filter(e => e.edges !== undefined).length,
+];
+const cases = [
+  bm => {
+    const f = bm.faces[0];
+    if (f.verts[0] !== bm.verts[0] || !f.edges[0].verts.includes(bm.verts[0])) throw Error("link identity");
+    const out = bmesh.ops.extrude_face_region(bm, {geom:[...f.edges, f]});
+    const verts = out.geom.filter(v => v.co !== undefined);
+    bmesh.ops.translate(bm, {verts, vec:[0,0,0.125]});
+    return [kinds(out.geom), verts[0].co.z];
+  },
+  bm => [bmesh.ops.inset_individual(bm, {faces:[bm.faces[0]], thickness:0.1}).faces.length],
+  bm => {
+    const out = bmesh.ops.subdivide_edges(bm, {edges:bm.edges, cuts:1, use_grid_fill:true});
+    return [kinds(out.geom_inner), kinds(out.geom_split), kinds(out.geom)];
+  },
+  bm => [bmesh.ops.dissolve_faces(bm, {faces:bm.faces}).region.length],
+  bm => {
+    const out = bmesh.ops.bisect_plane(bm, {geom:[...bm.verts,...bm.edges,...bm.faces],
+      dist:0.001, plane_co:[0.5,0,0], plane_no:[1,0,0], clear_inner:true});
+    return [kinds(out.geom_cut), kinds(out.geom)];
+  },
+  bm => [bmesh.ops.recalc_face_normals(bm, {faces:bm.faces}) === undefined],
+  bm => [bmesh.ops.remove_doubles(bm, {verts:bm.verts, dist:0.1}) === undefined],
+];
+return cases.map(op => {
+  const bm = bmesh.new(); bm.from_mesh(source);
+  const result = [op(bm), count(bm)];
+  bm.free();
+  return result;
+});
+"#);
+    assert_eq!(actual, json!([
+        [[[4,4,1],0.125],[10,15,6]], [[4],[10,15,6]],
+        [[[9,8,6],[7,14,0],[9,22,8]],[15,22,8]],
+        [[1],[6,6,1]], [[[2,1,0],[6,7,2]],[6,7,2]],
+        [[true],[6,7,2]], [[true],[6,7,2]],
+    ]));
+}
+
+#[test]
 fn parity_bmesh_bevel_default_profile_matches_stock() {
     let mut b = Bench::new();
     let actual = b.result(r#"

@@ -119,7 +119,8 @@ pub(super) struct Run<'a> {
     pub(super) refs: Refs,
     pub(super) apidata_mains: super::rna::apidata::TempMains,
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
-    pub(super) bmeshes: Vec<Option<ba_core::bmesh::Mesh>>,
+    pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
+    pub(super) edit_cage: Option<(Handle, ba_core::bmesh::EditCage)>,
     pub(super) stats: Stats,
     pub(super) warnings: Vec<String>,
     pub(super) save_problems: Option<Value>,
@@ -158,6 +159,13 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
+    pub(super) fn flush_edit_cage(&mut self) -> ba_core::dom::Result<()> {
+        if let Some((object, cage)) = self.edit_cage.take() {
+            self.engine.mesh_commit_edit_cage(object, cage)?;
+        }
+        Ok(())
+    }
+
     /// Whether the run was cancelled or used its budget: every host call ends it then.
     pub(super) fn cancelled(&self) -> bool {
         self.budget.spent() || self.cancel.as_ref().is_some_and(|check| check())

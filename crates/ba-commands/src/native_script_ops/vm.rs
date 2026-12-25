@@ -441,6 +441,7 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
             ));
         }
     }
+    run.flush_edit_cage().map_err(super::rna::shim_command_error)?;
     // A background job is a client's handle on a call, not something a program can wait on.
     if params.get("background") == Some(&Value::Bool(true)) {
         return Err(invalid(
@@ -1638,6 +1639,7 @@ pub(super) fn run(
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
         bmeshes: Vec::new(),
+        edit_cage: None,
         stats: Stats::default(),
         warnings: Vec::new(),
         save_problems: None,
@@ -1703,7 +1705,7 @@ pub(super) fn run(
         Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
         Ok(Ok(Some(outcome))) => {
             let validation = if outcome.result.is_ok() || !atomic {
-                run.engine.validate_command_edits(&checkpoint)
+                run.flush_edit_cage().and_then(|()| run.engine.validate_command_edits(&checkpoint))
             } else {
                 Ok(())
             };
