@@ -2025,6 +2025,7 @@ mod tests {
         engine.flush_deferred_eval()?;
         let mut child = None;
         for edit in 0..7 {
+            engine.reclaim_idle_caches();
             let (after, counts) = count_eval(|| {
                 let checkpoint = engine.checkpoint();
                 engine.defer_edit_no_flush(|engine| -> Result<()> {

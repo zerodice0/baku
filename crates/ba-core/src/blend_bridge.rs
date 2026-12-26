@@ -1033,10 +1033,8 @@ impl EvalCache {
             .last = None;
     }
     pub(crate) fn reclaim(&self) {
-        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        cache.last = None;
-        cache.owner_hashes = Default::default();
-        drop(cache);
+        // The last lowering describes the published graph and is the basis for
+        // patching the next edit. The decoded working cages are expendable.
         self.1.reclaim();
         *self.2.0.lock().unwrap_or_else(|e| e.into_inner()) = AuthoredCageEntries::default();
     }

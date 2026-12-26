@@ -273,11 +273,10 @@ impl DomCache {
     }
 
     fn reclaim(&self) {
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = CacheInner::default();
-        *self.position_bounds.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        // Collection membership, bounds and inspection summaries are compact
+        // indexes. Keep them; rebuilding them can touch all scene geometry.
         *self.ray_scene.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         *self.ray_meshes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-        *self.inspect_meshes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
 
     fn object_collections(&self, old: u64) -> Option<Arc<Vec<u64>>> {
@@ -2208,11 +2207,10 @@ impl NativeEngine {
         }
         self.store.head()
     }
-    /// Drop recomputable working data, not the published snapshot or undo state.
+    /// Drop working geometry, preserving the published graph and edit indexes.
     pub fn reclaim_idle_caches(&mut self) {
         self.doc.eval_cache.reclaim();
         self.doc.cache.reclaim();
-        self.doc.file.blend().reset_indexes();
         self.freestyle_view_map = Default::default();
     }
 
