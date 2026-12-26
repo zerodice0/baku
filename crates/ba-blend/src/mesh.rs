@@ -1089,17 +1089,20 @@ fn extract_weights(
         Ok(group_weights)
     };
     let mut weights = vec_capacity(vertex_count)?;
-    // Every row is a block of its own; large meshes decode chunks in parallel.
-    const CHUNK: usize = 1 << 15;
-    if vertex_count <= CHUNK {
+    // Every row is a block of its own, so large meshes decode in parallel. Four
+    // chunks keep the CPU time close to a sequential decode; more add CPU for
+    // little further gain.
+    const CHUNKS: usize = 4;
+    if vertex_count <= 1 << 15 {
         for vertex in 0..vertex_count {
             weights.push(row(vertex)?);
         }
         return Ok(weights);
     }
-    let chunks: Vec<Result<Vec<_>>> = (0..vertex_count.div_ceil(CHUNK))
+    let size = vertex_count.div_ceil(CHUNKS);
+    let chunks: Vec<Result<Vec<_>>> = (0..CHUNKS)
         .into_par_iter()
-        .map(|chunk| (chunk * CHUNK..vertex_count.min((chunk + 1) * CHUNK)).map(row).collect())
+        .map(|chunk| (chunk * size..vertex_count.min((chunk + 1) * size)).map(row).collect())
         .collect();
     // The first failing chunk reports, as the sequential decode would.
     for chunk in chunks {
