@@ -1246,7 +1246,11 @@ fn ob_dimensions_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
         let ob = run.refs.record(vm_number(&args, 0)?)?;
         let eval = args.get(1).as_bool() == Some(true);
         let dim = run.engine.object_dimensions(ob, eval)?;
-        Ok(cx.array(&dim.map(vm_float)))
+        Ok(if let Some(axis) = args.get(2).as_f64() {
+            dim.get(axis as usize).copied().map_or(Val::undefined(), vm_float)
+        } else {
+            cx.array(&dim.map(vm_float))
+        })
     })
 }
 

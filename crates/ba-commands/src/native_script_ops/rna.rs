@@ -1002,8 +1002,15 @@ fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
             }).into_iter().map(|(handle, object)| encode(handle, object)).collect()
         } else {
             let object_list = typed && matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects"));
+            let document = run.engine.document();
             reference.items(run.engine)?.into_iter().map(|handle| {
-                encode(handle, object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object"))
+                // Collection traversal already checked the handle's lifetime.
+                let object = object_list && handle.old() == handle.owner()
+                    && document.id_block_meta(handle.old()).is_some_and(|block| {
+                        document.dna().structure(block.sdna)
+                            .is_some_and(|record| record.name == "Object" && block.len >= record.size)
+                    });
+                encode(handle, object)
             }).collect()
         };
         Ok(cx.array(&values))

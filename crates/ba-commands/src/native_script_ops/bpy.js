@@ -611,6 +611,25 @@ function __world_matrix_proto() {
   __WORLD_MATRIX = matrix;
   return matrix;
 }
+let __DIMENSION_VIEWS;
+function __set_dimensions(ob, target, ev) {
+  const cur = __host.obdim(ob.__h, ev), sc = ob.scale.toArray();
+  ob.scale = [cur[0] > 1e-8 ? sc[0] * (target[0] / cur[0]) : sc[0],
+              cur[1] > 1e-8 ? sc[1] * (target[1] / cur[1]) : sc[1],
+              cur[2] > 1e-8 ? sc[2] * (target[2] / cur[2]) : sc[2]];
+}
+function __dimensions_view(ob) {
+  if (__DIMENSION_VIEWS === undefined) __DIMENSION_VIEWS = [false, true].map(ev => {
+    const p = Object.create(__vec_proto(3, "v"));
+    __hidden(p, "__get", function () { return __host.obdim(this.__object.__h, ev); });
+    __hidden(p, "__set", function (v) { __set_dimensions(this.__object, v, ev); });
+    for (const [key, i] of [[0, 0], [1, 1], [2, 2], ["x", 0], ["y", 1], ["z", 2], ["r", 0], ["g", 1], ["b", 2]]) {
+      Object.defineProperty(p, key, { get() { return __host.obdim(this.__object.__h, ev, i); }, set(v) { __seti(this, i, v); } });
+    }
+    return p;
+  });
+  return Object.preventExtensions(__hidden(Object.create(__DIMENSION_VIEWS[+!!ob.__eval]), "__object", ob));
+}
 function __object_members(p) {
   __hidden(p, "__rna_label", "Object");
   __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { __RS.call(this, "name", name, false); });
@@ -623,7 +642,8 @@ function __object_members(p) {
   }, function (value) { __RS.call(this, "matrix_world", value, false); });
   __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
   __method(p, "select_get", function () { return __host.selget(this.__h); });
-  __member(p, "dimensions", function () { const ob = this, ev = !!this.__eval; return __custom_vec(3, "v", () => __host.obdim(ob.__h, ev), (target) => { const cur = __host.obdim(ob.__h, ev), sc = ob.scale.toArray(); ob.scale = [cur[0] > 1e-8 ? sc[0] * (target[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (target[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (target[2] / cur[2]) : sc[2]]; }); }, function (v) { const t = __unwrap(v), cur = __host.obdim(this.__h, !!this.__eval), sc = this.scale.toArray(); this.scale = [cur[0] > 1e-8 ? sc[0] * (t[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (t[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (t[2] / cur[2]) : sc[2]]; });
+  __member(p, "dimensions", function () { return __dimensions_view(this); },
+    function (v) { __set_dimensions(this, __unwrap(v), !!this.__eval); });
   __member(p, "bound_box", function () { return __host.obbb(this.__h, false); });
   __member(p, "light_linking", function () {
     const h = this.__h, settings = {};
