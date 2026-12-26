@@ -1080,7 +1080,9 @@ fn exec_js_daemon(
     let round = |elapsed: f64| (elapsed * 100.).round() / 100.;
     let mut envelope = json!({
         "ok": true, "schema": "baku.run/1", "engine": "ba-daemon", "session": name,
-        "result": result["result"].take(), "logs": result["logs"].take(), "artifacts": artifacts,
+        "result": result["result"].take(),
+        "logs": result.get_mut("logs").map(Value::take).unwrap_or_else(|| json!([])),
+        "artifacts": artifacts,
         "elapsed_ms": {
             "script": round(script_ms), "gpu_wait": 0, "render": 0,
             "export": round(t_export.elapsed().as_secs_f64() * 1000.),

@@ -86,6 +86,8 @@ pub struct SessionState {
     pub(crate) access: SceneAccess,
     /// Render replicas publish files; the submitting session owns edit commits.
     pub render_replica: bool,
+    /// An implicit CLI session uses the native stage's Cycles startup/reset scene.
+    pub cli_scene_defaults: bool,
     pub(crate) loaded_source: Option<LoadedSource>,
     pub(crate) staging_save: bool,
     pub inputs: crate::render_inputs::Inputs,
@@ -195,6 +197,7 @@ impl SessionState {
         Self {
             session_id,
             render_replica: false,
+            cli_scene_defaults: false,
             access: SceneAccess::default(),
             loaded_source: None,
             staging_save: false,

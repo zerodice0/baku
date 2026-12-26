@@ -694,18 +694,11 @@ function meshAdd(cmd) {
             const o=registerMesh(result.object);
             const calcUvs=p.calc_uvs!==false && p.generate_uvs!==false;
             if(cmd==="mesh.primitive_plane_add"){o.primitive=calcUvs?"plane":null;o.faces=[[0,1,2,3]];}
-            if(cmd==="mesh.primitive_cube_add")o.faces=call("studio.cube_faces",{});
+            const cube=cmd==="mesh.primitive_cube_add" ? call("studio.cube_faces",{}) : null;
+            if(cube) o.faces=cube.faces;
             if(cmd==="mesh.from_buffers" && Array.isArray(p.faces) && p.faces.some(f=>Array.isArray(f) && f.length>3))o.faces=p.faces.map(arrayOf);
             if(calcUvs && cmd==="mesh.primitive_plane_add") o.uv=[[0,0],[1,0],[1,1],[0,1]];
-            // Blender's cross unwrap, in studio.cube_faces corner order.
-            else if(calcUvs && cmd==="mesh.primitive_cube_add") o.uv=[
-                [0.125,0.75],[0.125,0.5],[0.375,0.5],[0.375,0.75],
-                [0.875,0.75],[0.625,0.75],[0.625,0.5],[0.875,0.5],
-                [0.375,1],[0.375,0.75],[0.625,0.75],[0.625,1],
-                [0.375,0.75],[0.375,0.5],[0.625,0.5],[0.625,0.75],
-                [0.375,0.5],[0.375,0.25],[0.625,0.25],[0.625,0.5],
-                [0.375,0.25],[0.375,0],[0.625,0],[0.625,0.25],
-            ];
+            else if(calcUvs && cube) o.uv=cube.uvs;
             else if(calcUvs && Array.isArray(result.uvs)) o.uv=result.uvs;
             else if(!calcUvs) o.uv=null;
             selectOnly(o);

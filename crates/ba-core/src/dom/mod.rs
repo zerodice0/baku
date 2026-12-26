@@ -1770,10 +1770,18 @@ impl NativeEngine {
         Self::from_bytes(&ResetSpec::default().encode()?)
     }
     pub fn init_default(gpu: bool) -> Result<Self> {
-        // This input already consists of raw, immutable Blender bytes. There is no
-        // temporary writer document or process-local copy to retain for future resets.
+        Self::init_from_template(gpu, reset::DEFAULT_DOCUMENT)
+    }
+
+    /// The empty document for the implicit CLI session, with Cycles as its renderer.
+    pub fn init_cli_default(gpu: bool) -> Result<Self> {
+        Self::init_from_template(gpu, &reset::CLI_DOCUMENT)
+    }
+
+    fn init_from_template(gpu: bool, bytes: &'static [u8]) -> Result<Self> {
+        // Parse immutable Blender bytes in place, without encoding a writer document.
         let doc = Document::parse_input(None, PathBuf::new(), None, None, None, None, false, || {
-            Ok(Blend::parse(reset::DEFAULT_DOCUMENT)?)
+            Ok(Blend::parse(bytes)?)
         })?;
         let mut engine = Self::from_document(doc);
         engine.gpu = gpu;
@@ -3133,6 +3141,35 @@ impl NativeEngine {
 
     pub fn reset(&mut self, spec: ResetSpec) -> Result<()> {
         let next = Self::from_bytes(&spec.encode()?)?;
+        self.reset_to(next)
+    }
+
+    /// Reset parameters on the same Cycles template used for implicit CLI sessions.
+    pub fn reset_cli_document(&mut self, width: i32, height: i32, samples: i32, fps: i32) -> Result<()> {
+        let spec = ResetSpec { width, height, samples, fps, factory: false };
+        let next = if spec == ResetSpec::default() {
+            Self::init_cli_default(self.gpu)?
+        } else {
+            spec.validate()?;
+            let file = Blend::parse(&reset::CLI_DOCUMENT)?;
+            let scene = scene(&file).ok_or_else(|| ShimError::missing("no scene"))?;
+            let key = Key::id(scene.old());
+            let mut edit = Edit::new(&file);
+            for (path, n) in [
+                ("r.xsch", width),
+                ("r.ysch", height),
+                ("eevee.taa_render_samples", samples),
+                ("r.frs_sec", fps),
+            ] {
+                edit.int(key, path, i64::from(n))?;
+            }
+            let blend = file.with_delta(edit.finish_meta()?.delta)?;
+            Self::open_blend(blend, Path::new(""), None, None, false)?
+        };
+        self.reset_to(next)
+    }
+
+    fn reset_to(&mut self, next: Self) -> Result<()> {
         // A reset replaces the entire scene; drop any prior persistent worker
         // and clear cached lowering state so nothing leaks across documents.
         self.doc.eval_cache.clear();

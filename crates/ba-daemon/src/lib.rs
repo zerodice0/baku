@@ -914,8 +914,14 @@ fn serve_in_runtime(
             )
         })
         .transpose()?;
-    let mut engine =
-        NativeEngine::init_default(local_gpu).map_err(|e| format!("ba_init failed: {e}"))?;
+    // The default CLI route requests idle parking on a fresh session. A restore
+    // instead gets its document and reset policy from its checkpoint.
+    let cli_scene_defaults = park_on_idle && restore.is_none();
+    let mut engine = if cli_scene_defaults {
+        NativeEngine::init_cli_default(local_gpu)
+    } else {
+        NativeEngine::init_default(local_gpu)
+    }.map_err(|e| format!("ba_init failed: {e}"))?;
     if !local_gpu {
         ba_commands::handlers::gpu::renderer_state(
             serde_json::json!({
@@ -937,6 +943,7 @@ fn serve_in_runtime(
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
     let mut state = ba_commands::SessionState::in_dir(&opts.session_id, scratch);
+    state.cli_scene_defaults = cli_scene_defaults;
     // The lifetime flock is already exclusive. Leave the verified payload
     // intact on every failed load or process death up to the ready boundary.
     if let Some((dir, meta)) = &mut restore {

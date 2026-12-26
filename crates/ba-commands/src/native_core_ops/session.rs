@@ -466,9 +466,11 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     };
     // The scene is replaced first: everything after it cannot fail, and the snapshots are
     // only deleted once the reset stands.
-    ctx.engine
-        .file_reset(reset.width, reset.height, reset.samples, reset.fps)
-        .map_err(shim)?;
+    if ctx.state.cli_scene_defaults {
+        ctx.engine.reset_cli_document(reset.width, reset.height, reset.samples, reset.fps)
+    } else {
+        ctx.engine.file_reset(reset.width, reset.height, reset.samples, reset.fps)
+    }.map_err(shim)?;
     crate::render_executor::reset();
     ba_bake_gpu::release_idle();
     ba_eval_gpu::release_idle();
@@ -487,7 +489,11 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     // A reset is a complete outcome, not a partial one: the registry must not put back the dirty
     // flag of the scene it replaced.
     crate::set_dirty_override(Some(false));
-    Ok(reset.result())
+    let mut result = reset.result();
+    if ctx.state.cli_scene_defaults {
+        result["engine"] = json!("CYCLES");
+    }
+    Ok(result)
 }
 
 fn handle_shutdown(

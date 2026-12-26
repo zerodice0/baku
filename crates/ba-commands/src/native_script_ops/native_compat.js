@@ -24,39 +24,18 @@ const rename = (object, name) => {
     if (object.data) object.data.name = object.name;
 };
 
-// Per triangle corner, as the native reply listed them.
-const triangleUvs = (mesh, layer) => {
-    const uvs = [], at = index => Array.from(layer.data[index].uv);
-    for (const polygon of mesh.polygons) {
-        const first = polygon.loop_start;
-        for (let i = 1; i + 1 < polygon.loop_total; i++) uvs.push(at(first), at(first + i), at(first + i + 1));
-    }
-    return uvs;
-};
-
 function primitive(shape) {
-    const path = "ba.mesh." + shape;
+    const command = "mesh.primitive_" + shape + "_add";
     return (opts = {}, ...extra) => {
-        if (extra.length) unsupported(path + " context override");
-        const { name, material, rings, segments, rotation_euler, calc_uvs, generate_uvs, ...args } = opts;
-        if (rings !== undefined) args.ring_count ??= rings;
-        if (segments !== undefined) args[shape === "cylinder" || shape === "cone" ? "vertices" : "segments"] ??= segments;
-        if (rotation_euler !== undefined) args.rotation ??= rotation_euler;
-        if (calc_uvs === false || generate_uvs === false) args[shape === "torus" ? "generate_uvs" : "calc_uvs"] = false;
-        for (const key of ["location", "rotation", "scale"]) if (args[key] !== undefined) args[key] = array(args[key]);
+        if (extra.length) unsupported("ba.mesh." + shape + " context override");
+        const { material, rotation_euler, rotation = rotation_euler, location, scale, ...args } = opts;
         const slot = material == null ? null : materialNamed(material);
-        ops.mesh["primitive_" + shape + "_add"](args);
-        const object = C.object, mesh = object.data;
-        if (name !== undefined) rename(object, name);
-        if (slot) mesh.materials.append(slot);
-        let triangles = 0;
-        for (const polygon of mesh.polygons) triangles += polygon.loop_total - 2;
-        const result = { object: object.name, mesh: mesh.name, vertices: mesh.vertices.length, triangles };
-        const layer = mesh.uv_layers.active;
-        if (layer) {
-            result.uv_name = layer.name;
-            Object.defineProperty(result, "uvs", { enumerable: true, get: () => triangleUvs(mesh, layer) });
-        }
+        const result = __baku_shape_host({kind: "native_primitive", command, opts: args});
+        const object = D.objects.get(result.object);
+        if (location !== undefined) object.location = array(location);
+        if (rotation !== undefined) object.rotation_euler = array(rotation);
+        if (scale !== undefined) object.scale = array(scale);
+        if (slot) object.data.materials.append(slot);
         return result;
     };
 }
@@ -78,7 +57,7 @@ const calls = {
     "camera.add": (opts = {}) => {
         only("ba.camera.add", opts, [...TRANSFORM, "lens"]);
         const camera = add("camera_add", opts, {});
-        if (opts.lens != null) camera.data.lens = opts.lens;
+        camera.data.lens = opts.lens ?? 50;
         if (!C.scene.camera) C.scene.camera = camera;
         return { object: camera.name };
     },
@@ -91,11 +70,9 @@ const calls = {
         const data = light.data;
         data.energy = opts.energy;
         if (opts.color != null) data.color = array(opts.color);
-        if (opts.size != null) {
-            if (type === "SUN") data.angle = opts.size;
-            else if (type === "AREA") data.size = data.size_y = opts.size;
-            else data.shadow_soft_size = opts.size;
-        }
+        if (type === "SUN") data.angle = opts.size ?? 0.00918043;
+        else if (type === "AREA") data.size = data.size_y = opts.size ?? 1;
+        else if (type === "POINT" || opts.size != null) data.shadow_soft_size = opts.size ?? 0.25;
         return { object: light.name };
     },
     "material.create": (opts = {}) => {

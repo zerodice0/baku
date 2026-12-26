@@ -224,6 +224,7 @@ fn save_into(
         "scene": identity.scene,
         "view_layer": identity.view_layer,
         "command_count": state.command_count,
+        "cli_scene_defaults": state.cli_scene_defaults,
         "gpu_capable": engine.gpu_enabled(),
         "blender_version": engine.version(),
         // No library is loaded, so no patch names one.
@@ -270,6 +271,11 @@ pub fn restore(
     // fails the restore with the engine and the scratch dir as they were.
     let dirty = meta_bool(fields, "dirty")?;
     let command_count = meta_u64(fields, "command_count")?;
+    let cli_scene_defaults = if fields.contains_key("cli_scene_defaults") {
+        meta_bool(fields, "cli_scene_defaults")?
+    } else {
+        false
+    };
     let loaded_source: Option<LoadedSource> = fields
         .get("loaded_source")
         .cloned()
@@ -337,6 +343,7 @@ pub fn restore(
     state.dirty = dirty;
     state.loaded_source = loaded_source;
     state.command_count = command_count;
+    state.cli_scene_defaults = cli_scene_defaults;
     state.restore_access(access);
     Ok(())
 }

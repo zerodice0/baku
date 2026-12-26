@@ -40,6 +40,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub use ba_shape::{FallbackRequired, Geometry, Transform, model};
+pub use ba_shape::{CUBE_QUADS, primitives};
 
 /// Public stage namespace names extracted from the prelude during the build.
 pub const API_NAMES: &str = include_str!(concat!(env!("OUT_DIR"), "/api-names.json"));
