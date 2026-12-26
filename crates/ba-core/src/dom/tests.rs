@@ -210,6 +210,21 @@ fn active_object_is_independent_of_selection() -> Result<()> {
     engine.select(&[camera], Some(cube))?;
     assert_eq!(engine.selected_objects()?, vec![camera]);
     assert_eq!(engine.active_object(), Some(cube));
+    engine.set_object_selected(cube, true)?;
+    assert!(engine.object_selected(cube)?);
+    assert!(engine.object_selected(camera)?);
+    engine.set_object_selected(camera, false)?;
+    assert!(!engine.object_selected(camera)?);
+    assert_eq!(engine.active_object(), Some(cube));
+    engine.select(&[camera], None)?;
+    assert_eq!(engine.selected_objects()?, vec![camera]);
+    let result: Result<()> = engine.transaction(|engine| {
+        engine.set_object_selected(cube, true)?;
+        engine.set_object_selected(camera, false)?;
+        Err(ShimError::invalid("rollback selection"))
+    });
+    assert!(result.is_err());
+    assert_eq!(engine.selected_objects()?, vec![camera]);
     engine.select(&[], Some(cube))?;
     assert!(engine.selected_objects()?.is_empty());
     Ok(())
