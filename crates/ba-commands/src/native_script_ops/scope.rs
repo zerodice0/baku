@@ -27,6 +27,14 @@ pub(super) struct Refs {
 }
 
 impl Refs {
+    pub(super) fn reserve_records(&mut self, count: usize) {
+        // A collection often introduces most of these records at once; a
+        // second walk over the same records reserves nothing.
+        let additional = count.saturating_sub(self.records.len());
+        self.records.reserve(additional);
+        self.list.reserve(additional);
+    }
+
     pub(super) fn intern(&mut self, reference: RnaRef) -> f64 {
         self.intern_known(reference, "")
     }
@@ -63,18 +71,21 @@ impl Refs {
     }
 
     pub(super) fn get(&self, id: f64) -> Result<RnaRef, ShimError> {
+        self.get_ref(id).cloned()
+    }
+
+    fn get_ref(&self, id: f64) -> Result<&RnaRef, ShimError> {
         if !id.is_finite() || id.fract() != 0. || !(0.0..=f64::from(u32::MAX)).contains(&id) {
             return Err(ShimError::invalid("invalid data handle"));
         }
         self.list
             .get(id as usize)
-            .cloned()
             .ok_or_else(|| ShimError::removed("unknown data handle"))
     }
 
     pub(super) fn record(&self, id: f64) -> Result<Handle, ShimError> {
-        match self.get(id)? {
-            RnaRef::Record(handle) => Ok(handle),
+        match self.get_ref(id)? {
+            RnaRef::Record(handle) => Ok(*handle),
             _ => Err(ShimError::invalid("expected a data-block or record")),
         }
     }

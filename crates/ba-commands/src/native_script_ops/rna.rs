@@ -4,7 +4,7 @@
 //! the code a program branches on (`RNA_LINKED`, `RNA_DRIVEN`, `RNA_RANGE`, `RNA_VALUE`,
 //! `RNA_READ_ONLY`, `RNA_REMOVED`) before any byte of the document changes.
 
-use super::scope::{Run, with_run};
+use super::scope::{Refs, Run, with_run};
 use ba_core::dom::{BA_ERR_NOT_FOUND, Handle, Kind, RnaRef, RnaValue, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{Args, HostCtx, HostError, HostValue, Val};
@@ -992,25 +992,29 @@ fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let reference = run.refs.get(vm_number(&args, 0)?)?;
         let typed = args.get(1).as_bool() == Some(true);
         let refs = &mut run.refs;
-        let mut encode = |handle, object| {
+        let encode = |refs: &mut Refs, handle, object| {
             let id = refs.intern_known(RnaRef::Record(handle), if object { "Object" } else { "" });
             Val::num(if object { id + REF_TAG } else { id })
         };
         let values: Vec<_> = if let RnaRef::Ids(kind) = reference {
-            RnaRef::map_ids(run.engine, kind, |handle, value| {
+            let items = RnaRef::map_ids(run.engine, kind, |handle, value| {
                 (handle, typed && kind == Kind::Object && value.ty() == "Object")
-            }).into_iter().map(|(handle, object)| encode(handle, object)).collect()
+            });
+            refs.reserve_records(items.len());
+            items.into_iter().map(|(handle, object)| encode(refs, handle, object)).collect()
         } else {
             let object_list = typed && matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects"));
             let document = run.engine.document();
-            reference.items(run.engine)?.into_iter().map(|handle| {
+            let items = reference.items(run.engine)?;
+            refs.reserve_records(items.len());
+            items.into_iter().map(|handle| {
                 // Collection traversal already checked the handle's lifetime.
                 let object = object_list && handle.old() == handle.owner()
                     && document.id_block_meta(handle.old()).is_some_and(|block| {
                         document.dna().structure(block.sdna)
                             .is_some_and(|record| record.name == "Object" && block.len >= record.size)
                     });
-                encode(handle, object)
+                encode(refs, handle, object)
             }).collect()
         };
         Ok(cx.array(&values))
