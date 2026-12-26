@@ -1524,10 +1524,25 @@ fn plain_weights_valid(blend: &Blend<'_>, mesh: Value<'_>, verts: usize) -> Resu
     Ok(true)
 }
 
-/// Whether every word of a column passes, checked across threads.
-fn all_words(bytes: &[u8], valid: impl Fn(u32) -> bool + Sync) -> bool {
-    bytes.par_chunks(1 << 18).all(|chunk| {
-        chunk.as_chunks::<4>().0.iter().all(|&word| valid(u32::from_le_bytes(word)))
+/// Whether every word of a column passes. Folding a whole chunk instead of
+/// stopping at each word lets the comparison be vectorized.
+fn all_words(bytes: &[u8], valid: impl Fn(u32) -> bool) -> bool {
+    bytes.as_chunks::<4>().0.chunks(1024).all(|chunk| {
+        chunk.iter().fold(true, |ok, &word| ok & valid(u32::from_le_bytes(word)))
+    })
+}
+
+/// Whether some face has pairwise distinct corner vertices, so that
+/// triangulation keeps at least one triangle of it. `column` holds the stored
+/// corner vertex rows, only one of them when the attribute is single-valued.
+fn has_distinct_face(column: &[u8], offsets: &[[u8; 4]]) -> bool {
+    let row = |corner: usize| column.get(corner * 4..corner * 4 + 4).unwrap_or(&column[..4]);
+    offsets.windows(2).any(|face| {
+        let start = i32::from_le_bytes(face[0]) as usize;
+        let end = i32::from_le_bytes(face[1]) as usize;
+        // Large faces are left to the ordinary reader rather than compared.
+        end - start <= 64
+            && (start..end).all(|a| (a + 1..end).all(|b| row(a) != row(b)))
     })
 }
 
@@ -1559,6 +1574,7 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
     let mut found = 0;
     let mut face_shading = (false, false);
     let mut sharp_edges = false;
+    let mut corner_vertices: &[u8] = &[];
     if !visit_storage_attrs(mesh, |attr| {
         let (flag, rows) = match (attr.name, attr.domain, attr.data_type) {
             ("position", 0, DT_FLOAT3) => (POSITION, verts),
@@ -1586,6 +1602,9 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
         match flag {
             POSITION => all_words(words(), |word| safe_local_position(f32::from_bits(word))),
             EDGE_VERTS | CORNER_VERT | CORNER_EDGE => {
+                if flag == CORNER_VERT {
+                    corner_vertices = words();
+                }
                 let bound = if flag == CORNER_EDGE { edges } else { verts };
                 all_words(words(), |index| (index as usize) < bound)
             }
@@ -1637,7 +1656,9 @@ fn plain_mesh_columns_valid(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> 
         }
         prior = next;
     }
-    Ok(true)
+    // Flat faces need corner normals, which lowering cannot provide when every
+    // triangle is degenerate.
+    Ok(!flat || has_distinct_face(corner_vertices, offsets))
 }
 
 fn decode_attr<T>(

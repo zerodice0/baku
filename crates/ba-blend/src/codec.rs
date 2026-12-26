@@ -2,7 +2,6 @@
 //! consulted only for typed access, never to reserialize unknown data.
 use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
 use im::{OrdMap, OrdSet, Vector};
-use rayon::slice::ParallelSliceMut;
 use rustc_hash::FxBuildHasher;
 
 mod references;
@@ -853,7 +852,7 @@ impl DataIndex {
     /// The second value says whether an address was repeated.
     fn build(mut pairs: Vec<(u64, usize)>) -> (Self, bool) {
         if !pairs.is_sorted_by_key(|pair| pair.0) {
-            pairs.par_sort_unstable_by_key(|pair| pair.0);
+            pairs.sort_unstable_by_key(|pair| pair.0);
         }
         let mut duplicates = false;
         pairs.dedup_by(|next, kept| {
