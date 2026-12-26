@@ -89,20 +89,24 @@ pub(super) fn lower_local_edits(
 ) -> Result<Option<(Arc<BlendSidecar>, Arc<Snapshot>)>> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let structural = || cache.lower_object_structure(
-        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.links, &edits.bases,
+        sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.meshes,
+        &edits.links, &edits.child_links, &edits.bases,
     );
     let lowered = match edits.kind {
         super::LocalEditKind::Transform => match cache.lower_transform_edits(
-            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, false,
         )? {
             Some(lowered) => Ok(Some(lowered)),
             None => structural(),
         },
+        super::LocalEditKind::LocalAnimation => cache.lower_transform_edits(
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, true,
+        ),
         super::LocalEditKind::ObjectName => cache.lower_object_names(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
         ),
         super::LocalEditKind::ObjectStructure => structural(),
-        super::LocalEditKind::FirstModifier | super::LocalEditKind::ApplyModifier => cache.lower_modifier_edits(
+        super::LocalEditKind::LocalModifier | super::LocalEditKind::ApplyModifier => cache.lower_modifier_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
             edits.kind == super::LocalEditKind::ApplyModifier,
         ),
@@ -1243,6 +1247,11 @@ fn visibility_bit(path: &str) -> Option<u8> {
     }
 }
 
+pub(crate) fn is_transform_animation_path(path: &str) -> bool {
+    matches!(path.strip_prefix("delta_").unwrap_or(path),
+        "location" | "rotation_euler" | "rotation_quaternion" | "rotation_axis_angle" | "rotation_mode" | "scale")
+}
+
 pub(crate) fn needs_object_patch(path: &str) -> bool {
     visibility_bit(path).is_some() || path.contains("modifiers[")
 }
@@ -2012,6 +2021,74 @@ mod tests {
     }
 
     #[test]
+    fn moving_an_object_with_an_unrelated_ngon_reuses_geometry() -> Result<()> {
+        let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        engine.defer_evaluation(|e| {
+            e.mesh_upload(
+                "Cap",
+                &[0., 0., 0., 2., 0., 0., 3., 1., 0., 1., 2., 0., 0., 1., 0.],
+                &[0, 1, 2, 3, 4], &[5], false,
+            )
+        })?;
+        let before = engine.snapshot();
+        for x in [1., 2.] {
+            let (_, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|e| e.set_vec(cube, "location", &[x, 0., 0.]))?;
+                engine.validate_command_edits(&checkpoint)
+            })?;
+            let after = engine.snapshot();
+            assert_eq!(counts.full_lowers, 0);
+            assert_eq!(engine.object_world_matrix(cube)?[12], x);
+            assert_eq!(before.root_record().geometry, after.root_record().geometry);
+            let mut cold = engine.doc.clone();
+            cold.local_edits = None;
+            cold.eval_cache = Default::default();
+            assert_eq!(after.root(), cold.lower_document(true)?.graph.root());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_edits_preserve_local_modifier_warnings() -> Result<()> {
+        let (mut engine, cube, _, _, tree) = material_edit_scene()?;
+        engine.defer_evaluation(|e| {
+            e.mesh_upload(
+                "Open",
+                &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.1],
+                &[0, 1, 2, 3], &[4], true,
+            )?;
+            let open = e.find(crate::dom::Kind::Object, "Open")?;
+            let bevel = e.create_modifier(open, "BEVEL", "Bevel")?;
+            // Blender's cutoff vertex mesh is not implemented by this evaluator.
+            e.edit(|edit| edit.int(bevel.key, "vmesh_method", 1))
+        })?;
+        let warnings = engine.warnings().to_vec();
+        assert!(warnings.iter().any(|warning| warning.contains("Open")), "{warnings:?}");
+        let shader = engine.find_node(tree, "Principled BSDF")?;
+        let roughness = engine.find_socket(shader, "Roughness")?;
+        for edit in 0..=1 {
+            let (_, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|e| match edit {
+                    0 => e.set_vec(cube, "location", &[4., 1., 0.]),
+                    _ => e.set_socket_float(roughness, 0.25),
+                })?;
+                engine.validate_command_edits(&checkpoint)
+            })?;
+            assert_eq!(counts.full_lowers, 0, "edit {edit}: {warnings:?}");
+            assert_eq!(engine.warnings(), warnings);
+            let mut cold = engine.doc.clone();
+            cold.local_edits = None;
+            cold.eval_cache = Default::default();
+            let cold = cold.lower_document(true)?;
+            assert_eq!(engine.snapshot().root(), cold.graph.root());
+            assert_eq!(warnings, cold.file.warnings());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_scene_object_structure_matches_full_evaluation() -> Result<()> {
         use crate::dom::Kind;
         let mut engine = NativeEngine::from_bytes(
@@ -2475,7 +2552,7 @@ mod tests {
         assert!(after.tri_material.iter().all(|&i| i == 0));
         assert_eq!(before.positions, after.positions);
         assert_eq!(counts.material_patches, 0);
-        assert!(counts.full_lowers > 0);
+        assert_eq!(counts.full_lowers, 0);
         Ok(())
     }
 

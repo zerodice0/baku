@@ -26,6 +26,11 @@ fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
     })
 }
 
+/// Changing only the object matrix leaves these modifier inputs unchanged.
+pub(in crate::blend_bridge) fn transform_independent(file: &Blend<'_>, object: &Object) -> bool {
+    object.modifiers.iter().filter(|m| modifier_visible(file, m)).all(|m| independent(file, m))
+}
+
 pub(in crate::blend_bridge) fn object_local(file: &Blend<'_>, object: &Object) -> bool {
     object.modifiers.iter().filter(|m| modifier_visible(file, m)).all(|m| {
         local_kind(&m.kind) || (m.kind == "MIRROR" && file.get(m.old).is_some_and(|v| v.ptr("mirror_ob") == 0))

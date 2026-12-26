@@ -253,6 +253,28 @@ pub(super) fn sample_with_warnings(
     sample_with_actions(file, objects, frame, warnings, None)
 }
 
+/// Sample an independent root without walking ancestors, children or layer membership.
+pub(super) fn sample_root(
+    file: &Blend<'_>,
+    object: &mut Object,
+    frame: f32,
+    warnings: &mut Vec<String>,
+    held: Option<&HeldChannel<'_>>,
+    inputs: (&[ba_blend::rig::Action], &fmodifier::Stacks),
+) {
+    let raw = file.get(object.old).expect("decoded object");
+    let Some(data) = action::anim_data(raw) else { return; };
+    let Ok(mut values) = action::evaluate_with_warnings(
+        &data, inputs.0, frame, &action::Values::new(), inputs.1, warnings,
+    ) else { return; };
+    if let Some(held) = held {
+        values.retain(|(path, index), _| !held(object.old, path, *index));
+    }
+    if let Some(pose) = local(raw, object, &values).filter(|pose| pose.is_finite()) {
+        object.matrix_world = (Mat4::IDENTITY * pose).to_cols_array_2d();
+    }
+}
+
 pub(super) fn sample_with_actions(
     file: &Blend<'_>,
     objects: &mut [Object],

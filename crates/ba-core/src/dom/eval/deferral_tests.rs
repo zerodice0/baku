@@ -4,7 +4,7 @@ use serde_json::json;
 
 const OBJECTS: [&str; 6] = ["Cube", "Shared A", "Object B", "Shared B", "Object C", "Shared C"];
 
-fn scene() -> Result<NativeEngine> {
+fn scene(complex: bool) -> Result<NativeEngine> {
     let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
     engine.defer_evaluation(|e| {
         let cube = e.find(Kind::Object, OBJECTS[0])?;
@@ -20,33 +20,39 @@ fn scene() -> Result<NativeEngine> {
         e.set_ptr(b0, "parent", Some(a1))?;
         e.set_ptr(b1, "parent", Some(b0))?;
         e.set_vec(c1, "location", &[0.75, 0.25, 0.125])?;
-        let constraint = e.create_constraint(c0, "COPY_LOCATION", "Follow")?;
-        e.set_ptr(constraint, "target", Some(b1))?;
+        if complex {
+            let constraint = e.create_constraint(c0, "COPY_LOCATION", "Follow")?;
+            e.set_ptr(constraint, "target", Some(b1))?;
+        }
         let sub = e.create_modifier(a1, "SUBSURF", "Smooth")?;
         e.set_json(sub, "render_levels", 1.into())?;
         e.create_modifier(b0, "ARRAY", "Repeat")?;
         e.create_modifier(c0, "DISPLACE", "Displace")?;
-        let boolean = e.create_modifier(cube, "BOOLEAN", "Cut")?;
-        e.set_ptr(boolean, "object", Some(c1))?;
+        if complex {
+            let boolean = e.create_modifier(cube, "BOOLEAN", "Cut")?;
+            e.set_ptr(boolean, "object", Some(c1))?;
 
-        let shape = e.shape_key_add(c0, "Lift", false)?;
-        let mut points = e.key_block_points(shape)?;
-        points[0][2] += 0.5;
-        e.key_block_set_points_flat(shape, points.as_flattened())?;
-        e.set_json(shape, "value", json!(0.5))?;
-        let curve = e.driver_add(c1, "hide_render", 0)?[0];
-        e.driver_set_expression(curve, "frame > 3")?;
+            let shape = e.shape_key_add(c0, "Lift", false)?;
+            let mut points = e.key_block_points(shape)?;
+            points[0][2] += 0.5;
+            e.key_block_set_points_flat(shape, points.as_flattened())?;
+            e.set_json(shape, "value", json!(0.5))?;
+            let curve = e.driver_add(c1, "hide_render", 0)?[0];
+            e.driver_set_expression(curve, "frame > 3")?;
+        }
         let material = e.create(Kind::Material, "Sweep Surface")?;
         e.enable_nodes(material)?;
         e.clear_materials(a)?;
         e.append_material(a, material)?;
 
-        let collection = e.create(Kind::Collection, "Instance source")?;
-        e.link_object(collection, b1)?;
-        let instance = e.create_object("Instance", None)?;
-        e.set_json(instance, "instance_type", json!("COLLECTION"))?;
-        e.set_ptr(instance, "instance_collection", Some(collection))?;
-        e.set_vec(instance, "location", &[4., 0., 0.])?;
+        if complex {
+            let collection = e.create(Kind::Collection, "Instance source")?;
+            e.link_object(collection, b1)?;
+            let instance = e.create_object("Instance", None)?;
+            e.set_json(instance, "instance_type", json!("COLLECTION"))?;
+            e.set_ptr(instance, "instance_collection", Some(collection))?;
+            e.set_vec(instance, "location", &[4., 0., 0.])?;
+        }
         Ok(())
     })?;
     Ok(engine)
@@ -56,6 +62,8 @@ fn scene() -> Result<NativeEngine> {
 enum Edit {
     Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
     AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
+    AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, LinkUpdate,
+    StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh,
 }
 
 fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
@@ -132,7 +140,60 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
             e.set_vec(object, "location", &[delta, 0., 0.])?;
             e.keyframe_insert(object, "location", 0, Some((1 + value % 8) as f64))
         }
+        StandaloneKey => {
+            let object = object(e, 0)?;
+            e.set_vec(object, "location", &[delta, delta / 2., 0.])?;
+            e.keyframe_insert(object, "location", -1, Some((1 + value % 8) as f64))
+        }
+        AssignMaterial => {
+            let mesh = mesh(e, 0)?;
+            let material = e.find(Kind::Material, "Sweep Surface")?;
+            e.clear_materials(mesh)?;
+            e.append_material(mesh, material)
+        }
+        CopyMeshObject => {
+            let mesh = e.copy_id(mesh(e, 0)?)?;
+            e.create_object("Copy with geometry", Some(mesh)).map(drop)
+        }
         Frame => e.frame_set(1 + (value % 8) as i32),
+        AddCamera | AddLight => {
+            let (kind, name) = if matches!(edit, AddCamera) { (Kind::Camera, "Shot") } else { (Kind::Light, "Lamp") };
+            let data = e.create(kind, name)?;
+            let object = e.create_object(name, Some(data))?;
+            e.set_vec(object, "location", &[delta, 0., 1.])
+        }
+        RemoveUnlinkedMesh => {
+            let mesh = e.create(Kind::Mesh, "Unused")?;
+            e.remove(mesh)
+        }
+        AddNgon => e.mesh_upload(
+            "Cap",
+            &[0., 0., 0., 2., 0., 0., 3., 1., 0., 1., 2., 0., 0., 1., 0.],
+            &[0, 1, 2, 3, 4], &[5], false,
+        ),
+        AddCollection => {
+            let parent = e.ptr(e.active_scene()?, "collection")?.unwrap();
+            let child = e.create(Kind::Collection, "Sweep Collection")?;
+            e.link_child(parent, child)
+        }
+        AddMaterial => {
+            let material = e.create(Kind::Material, "New Surface")?;
+            e.enable_nodes(material)
+        }
+        AddNode => {
+            let material = e.find(Kind::Material, "Sweep Surface")?;
+            let tree = e.node_tree(material)?.unwrap();
+            e.create_node(tree, "ShaderNodeTexNoise", "Noise").map(drop)
+        }
+        Hide => e.set_json(object(e, value % 5)?, "hide_render", json!(value & 8 != 0)),
+        MeshName => e.set_json(mesh(e, 2)?, "name", json!(format!("Mesh {}", value % 8))),
+        LinkUpdate => {
+            let object = e.create_object("Refresh target", Some(mesh(e, 0)?))?;
+            e.set_vec(object, "location", &[delta, 0., 0.])?;
+            e.depsgraph_update()?;
+            assert_eq!(e.object_world_matrix(object)?[12], delta);
+            Ok(())
+        }
         Undo | Redo | Restore | Reclaim => unreachable!(),
     }
 }
@@ -154,7 +215,7 @@ fn assert_cold(e: &NativeEngine, seed: u32, trace: &[(Edit, usize)]) -> Result<(
 
 fn trial(seed: u32) -> Result<()> {
     use Edit::*;
-    let mut e = scene()?;
+    let mut e = scene(seed & 1 != 0)?;
     let saved = Blend::from_reader(e.exact_save(), usize::MAX)?;
     e.editor_undo_push()?;
     let mut state = seed.wrapping_add(1);
@@ -166,7 +227,9 @@ fn trial(seed: u32) -> Result<()> {
     };
     let mut trace = Vec::new();
     let mut deck = [Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
-        AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim];
+        AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
+        AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, LinkUpdate,
+        StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh];
     for _ in 0..3 {
         for i in (1..deck.len()).rev() { deck.swap(i, next() % (i + 1)); }
         for edit in deck {

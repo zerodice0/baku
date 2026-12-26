@@ -264,6 +264,11 @@ fn object_settings(
     })
 }
 
+/// Without light-linking or holdout, does this object add a settings record?
+pub(in crate::blend_bridge) fn has_object_overrides(object: Value<'_>) -> bool {
+    object_settings(&object, &Sets::default(), &Sets::default(), &HashSet::new()).is_some()
+}
+
 fn append_object_settings(data: &mut Vec<u8>, settings: ObjectLightSettings) {
     data.extend(settings.flags.to_le_bytes());
     data.extend(settings.pass.to_le_bytes());

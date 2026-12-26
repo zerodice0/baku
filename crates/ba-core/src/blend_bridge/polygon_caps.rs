@@ -9,7 +9,7 @@ use ba_blend::{
 use glam::DVec3;
 
 // Cheap preflight: avoid decoding every mesh just to find n-gons.
-pub(super) fn has_ngons(data: Value<'_>) -> bool {
+pub(in crate::blend_bridge) fn has_ngons(data: Value<'_>) -> bool {
     if data.ty() != "Mesh" || data.ptr("key") != 0 {
         return false;
     }
@@ -57,7 +57,7 @@ pub(in crate::blend_bridge::eval) fn normal(mesh: &Mesh, face: &[i32]) -> [f32; 
         .to_array()
 }
 
-pub(super) fn split(mesh: &mut Mesh) {
+pub(in crate::blend_bridge) fn split(mesh: &mut Mesh) {
     if mesh.custom_normals.is_some()
         || !mesh.colors.is_empty()
         || mesh.sharp_edge.contains(&true)

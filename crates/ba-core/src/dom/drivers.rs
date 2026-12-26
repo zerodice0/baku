@@ -2381,6 +2381,17 @@ impl NativeEngine {
                 | "rotation_mode" | "scale"
         );
         let held = &self.doc.pending_writes;
+        if held.is_empty() {
+            return None;
+        }
+        // Transform holds on other objects cannot reach a static, unparented
+        // mesh or empty without constraints or a rigid body.
+        if self.value(object).is_ok_and(|raw| {
+            matches!(raw.int("type"), 0 | 1) && raw.ptr("adt") == 0 && raw.ptr("parent") == 0
+                && raw.ptr("constraints.first") == 0 && raw.ptr("rigidbody_object") == 0
+        }) {
+            return None;
+        }
         if !held.iter().any(|write| write.held && is_transform(&write.data_path)
             && self.document().get(write.owner_id).is_some_and(|id| id.ty() == "Object"))
         {

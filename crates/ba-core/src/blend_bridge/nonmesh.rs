@@ -8,7 +8,7 @@ pub(in crate::blend_bridge) use collection_geometry::{
     instances, render_instances, render_instances_ordered,
 };
 #[path = "polygon_caps.rs"]
-pub(super) mod polygon_caps;
+pub(in crate::blend_bridge) mod polygon_caps;
 
 use ba_blend::{
     Blend,

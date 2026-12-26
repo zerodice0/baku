@@ -2089,6 +2089,8 @@ impl NativeEngine {
         let value = self.value(h)?;
         let group = group.or_else(|| (value.ty() == "bPoseChannel").then(|| value.string("name"))).map(str::to_owned);
         let discrete = self.get_json(h, path).is_ok_and(|value| value.is_boolean());
+        let edits = (!editor && owner.namespace_owner == h.old())
+            .then(|| self.transform_keyframe_basis(h, &owner.action_path)).flatten();
         self.edit(move |e| {
             let mut container = prepared_container(e, &owner)?;
             let first_new = container.curves.len();
@@ -2113,6 +2115,9 @@ impl NativeEngine {
             finalize_container(e, &container)?;
             Ok(())
         })?;
+        if self.doc.dirty && let Some(edits) = edits {
+            self.doc.local_edits = Some(edits);
+        }
         self.acknowledge_animated_write(h, path, index);
         Ok(true)
     }
