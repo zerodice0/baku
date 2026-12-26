@@ -981,6 +981,91 @@ fn combine(a: Manifold, b: &Manifold, op: OpType) -> Result<Manifold> {
     Ok(result)
 }
 
+// Manifold's fine-grained jobs allocate in parallel. On the daemon's small
+// allocator arena set, a machine-wide pool can spend more time contending
+// over allocations than computing the result. Limit only the solver's pool.
+fn solver_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+        let limit = std::env::var("RAYON_NUM_THREADS").ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| value != 0)
+            .unwrap_or(4)
+            .min(4);
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(limit);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("baku-boolean-{i}"))
+            .build()
+            .ok()
+    });
+    POOL.as_ref()
+}
+
+fn solve(
+    base: &PreparedMesh,
+    operands: &[PreparedMesh],
+    op_bases: &[u32],
+    operation: Operation,
+) -> Result<MeshGL> {
+    let base_solid = build_solid(base, 0, 0)?;
+    let mut op_solids = Vec::with_capacity(operands.len());
+    for (index, op) in operands.iter().enumerate() {
+        op_solids.push(build_solid(
+            op,
+            op_bases[index],
+            u32::try_from(index + 1).context("too many boolean operands")?,
+        )?);
+    }
+
+    let result = match operation {
+        Operation::Union => {
+            let mut accumulated = base_solid;
+            for solid in op_solids.into_iter().flatten() {
+                accumulated = Some(match accumulated {
+                    Some(current) => combine(current, &solid, OpType::Add)?,
+                    None => solid,
+                });
+            }
+            accumulated
+        }
+        Operation::Difference => {
+            let mut accumulated = base_solid;
+            for solid in op_solids.into_iter().flatten() {
+                let Some(current) = accumulated else {
+                    break;
+                };
+                accumulated = Some(combine(current, &solid, OpType::Subtract)?);
+            }
+            accumulated
+        }
+        Operation::Intersect => {
+            let mut accumulated = base_solid;
+            for solid in op_solids {
+                accumulated = match (accumulated, solid) {
+                    (Some(current), Some(cutter)) => {
+                        Some(combine(current, &cutter, OpType::Intersect)?)
+                    }
+                    _ => None,
+                };
+                if accumulated.is_none() {
+                    break;
+                }
+            }
+            accumulated
+        }
+    };
+
+    let Some(solid) = result else {
+        return Ok(MeshGL { num_prop: 3, ..Default::default() });
+    };
+    ensure!(
+        solid.status() == Error::NoError,
+        "boolean result invalid: {}",
+        solid.status()
+    );
+    Ok(solid.get_mesh_gl(-1))
+}
+
 struct MergeEdge {
     len_squared: f64,
     v1: u32,
@@ -1206,71 +1291,14 @@ pub(super) fn apply(
         next_face = end;
     }
 
-    let base_solid = build_solid(&base, 0, 0)?;
-    let mut op_solids = Vec::with_capacity(prepared_ops.len());
-    for (index, op) in prepared_ops.iter().enumerate() {
-        op_solids.push(build_solid(
-            op,
-            op_bases[index],
-            u32::try_from(index + 1).context("too many boolean operands")?,
-        )?);
-    }
-
-    let result = match operand.operation {
-        Operation::Union => {
-            let mut accumulated = base_solid;
-            for solid in op_solids.into_iter().flatten() {
-                accumulated = Some(match accumulated {
-                    Some(current) => combine(current, &solid, OpType::Add)?,
-                    None => solid,
-                });
-            }
-            accumulated
-        }
-        Operation::Difference => {
-            let mut accumulated = base_solid;
-            for solid in op_solids.into_iter().flatten() {
-                let Some(current) = accumulated else {
-                    break;
-                };
-                accumulated = Some(combine(current, &solid, OpType::Subtract)?);
-            }
-            accumulated
-        }
-        Operation::Intersect => {
-            if operand.meshes.is_empty() {
-                base_solid
-            } else {
-                let mut accumulated = base_solid;
-                for solid in op_solids {
-                    accumulated = match (accumulated, solid) {
-                        (Some(current), Some(cutter)) => {
-                            Some(combine(current, &cutter, OpType::Intersect)?)
-                        }
-                        _ => None,
-                    };
-                    if accumulated.is_none() {
-                        break;
-                    }
-                }
-                accumulated
-            }
-        }
-    };
-
-    let output = match &result {
-        Some(solid) => {
-            ensure!(
-                solid.status() == Error::NoError,
-                "boolean result invalid: {}",
-                solid.status()
-            );
-            solid.get_mesh_gl(-1)
-        }
-        None => MeshGL {
-            num_prop: 3,
-            ..Default::default()
-        },
+    let run = || solve(&base, &prepared_ops, &op_bases, operand.operation);
+    let triangles = prepared_ops.iter().fold(base.triangles.len(), |sum, m| {
+        sum.saturating_add(m.triangles.len())
+    });
+    let output = if triangles >= 1024 && let Some(pool) = solver_pool() {
+        pool.install(run)?
+    } else {
+        run()?
     };
     ensure!(
         output.num_prop == 3
@@ -1294,13 +1322,12 @@ pub(super) fn apply(
         output_vertices <= u32::MAX as usize,
         "boolean result too large"
     );
-    let mut raw_positions = Vec::with_capacity(output_vertices);
-    for chunk in output.vert_properties.as_chunks::<3>().0 {
+    let raw_positions = output.vert_properties.as_chunks::<3>().0;
+    for chunk in raw_positions {
         ensure!(
             chunk.iter().all(|value| value.is_finite()),
             "non-finite boolean result position"
         );
-        raw_positions.push(*chunk);
     }
     // Blender's exact MeshArr solver dissolves new vertices that became
     // valence-two collinear points when triangles from one input face were
@@ -1326,13 +1353,24 @@ pub(super) fn apply(
             .all(|&v| (v as usize) < output_vertices),
         "boolean result vertex out of range"
     );
-    let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (tri_index, &face_id) in output.face_id.iter().enumerate() {
-        ensure!(
-            tri_index < output_tris,
-            "boolean result face provenance mismatch"
-        );
-        groups.entry(face_id).or_default().push(tri_index);
+    // Provenance IDs are dense input-face indices. Group triangles in one
+    // buffer, preserving their order within each face without per-face heaps.
+    let mut starts = vec![0; next_face as usize + 1];
+    for &face in &output.face_id {
+        ensure!(face < next_face, "boolean result face provenance out of range");
+        let count = &mut starts[face as usize];
+        *count += 1;
+    }
+    let mut end = 0;
+    for count in &mut starts {
+        end += *count;
+        *count = end;
+    }
+    let mut triangles = vec![0usize; output_tris];
+    for (i, &face) in output.face_id.iter().enumerate().rev() {
+        let start = &mut starts[face as usize];
+        *start -= 1;
+        triangles[*start] = i;
     }
     let mut polygons: Vec<(Vec<u32>, u32)> = Vec::new();
     // The output vertex at each position, when exactly one is there.
@@ -1348,59 +1386,70 @@ pub(super) fn apply(
         Some(&(vertex, mesh)) => (0, mesh, vertex),
         None => (1, 0, v as usize),
     };
-    let mut group_keys: Vec<u32> = groups.keys().copied().collect();
-    group_keys.sort_unstable();
     let mut merged = Vec::new();
-    for face_id in group_keys {
+    let mut list = Vec::new();
+    let mut corners = Vec::new();
+    let mut own = Vec::new();
+    let mut produced = HashSet::new();
+    for (face_id, span) in starts.windows(2).enumerate() {
+        let group = &triangles[span[0]..span[1]];
+        if group.is_empty() {
+            continue;
+        }
+        let face_id = face_id as u32;
         let (source, source_face) = resolve_source(face_id, &base, &prepared_ops, &op_bases)?;
         let info = source
             .faces
             .get(source_face)
             .context("missing boolean source face")?;
-        let mut list: Vec<[u32; 3]> = groups[&face_id]
-            .iter()
-            .map(|&t| [0, 1, 2].map(|k| output.tri_verts[t * 3 + k]))
-            .collect();
+        list.clear();
+        list.extend(group.iter().map(|&t| [0, 1, 2].map(|k| output.tri_verts[t * 3 + k])));
         // A difference keeps the cutters' faces reversed.
         let flipped = operand.operation == Operation::Difference && !std::ptr::eq(source, &base);
-        let corners: Option<Vec<u32>> = (info.corner_start..info.corner_start + info.corner_count)
-            .map(|c| {
-                let p = source.positions[source.corner_vertex[c as usize] as usize];
-                by_position.get(&position_key(p)).copied().flatten()
-            })
-            .collect();
         let mut quad = None;
         // An untouched face still has the triangles the solver was given,
         // in their order and with their first corners.
-        if !source.reflected
-            && let Some(corners) = &corners
-            && info.tri_count as usize == list.len()
-        {
-            let range = info.tri_start as usize..(info.tri_start + info.tri_count) as usize;
-            let own: Vec<[u32; 3]> = source.triangles[range]
-                .iter()
-                .map(|tri| {
-                    let [a, b, c] = tri
-                        .corners
-                        .map(|c| corners[(c - info.corner_start) as usize]);
+        if !source.reflected && info.tri_count as usize == list.len() {
+            corners.clear();
+            let matched = (info.corner_start..info.corner_start + info.corner_count).all(|c| {
+                let p = source.positions[source.corner_vertex[c as usize] as usize];
+                let Some(&Some(index)) = by_position.get(&position_key(p)) else { return false };
+                corners.push(index);
+                true
+            });
+            if matched {
+                let range = info.tri_start as usize..(info.tri_start + info.tri_count) as usize;
+                own.clear();
+                own.extend(source.triangles[range].iter().map(|tri| {
+                    let [a, b, c] = tri.corners.map(|c| corners[(c - info.corner_start) as usize]);
                     if flipped { [a, c, b] } else { [a, b, c] }
-                })
-                .collect();
-            let key = |tri: &[u32; 3]| {
-                let mut sorted = *tri;
-                sorted.sort_unstable();
-                sorted
-            };
-            let produced: HashSet<[u32; 3]> = list.iter().map(key).collect();
-            if own.iter().all(|tri| produced.contains(&key(tri))) {
-                list = own;
-                if !flipped {
-                    quad = Some(corners.as_slice());
+                }));
+                let key = |tri: &[u32; 3]| {
+                    let mut sorted = *tri;
+                    sorted.sort_unstable();
+                    sorted
+                };
+                let same_triangles = match list.as_slice() {
+                    [a] => key(a) == key(&own[0]),
+                    [a, b] => {
+                        let (a, b) = (key(a), key(b));
+                        own.iter().map(key).all(|tri| tri == a || tri == b)
+                    }
+                    _ => {
+                        produced.clear();
+                        produced.extend(list.iter().map(key));
+                        own.iter().all(|tri| produced.contains(&key(tri)))
+                    }
+                };
+                if same_triangles {
+                    std::mem::swap(&mut list, &mut own);
+                    if !flipped {
+                        quad = Some(corners.as_slice());
+                    }
                 }
             }
         }
-        merged.clear();
-        merge_tris_for_face(&list, quad, &raw_positions, &rank, &mut merged);
+        merge_tris_for_face(&list, quad, raw_positions, &rank, &mut merged);
         polygons.extend(merged.drain(..).map(|poly| (poly, face_id)));
     }
     let mut dissolve = vec![false; output_vertices];
