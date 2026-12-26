@@ -654,9 +654,18 @@ mod tests {
         assert_eq!(engine.active_object(), Some(second));
 
         engine.restore(&checkpoint)?;
+        assert_eq!(engine.selected_objects()?, vec![first]);
         assert!(!engine.object_selected(second)?);
         assert!(engine.object_selected(first)?);
         assert_ne!(engine.active_object(), Some(second));
+
+        let third = engine.create(Kind::Object, "Third")?;
+        engine.link_object(scene, third)?;
+        engine.set_object_selected(third, true)?;
+        engine.set_object_selected(second, true)?;
+        assert_eq!(engine.selected_objects()?, vec![first, second, third]);
+        engine.remove_object_unlinking(second)?;
+        assert_eq!(engine.selected_objects()?, vec![first, third]);
         Ok(())
     }
 
