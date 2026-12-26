@@ -488,15 +488,10 @@ impl<'a> Edit<'a> {
         if self.shared.get(&key).is_some() || self.changed.get(&key).is_some() {
             return self.patch_data(key, 0, &bytes);
         }
-        let current = self.file.shared_local_payload(key.owner, key.old)
+        let mut current = self.file.shared_local_payload(key.owner, key.old)
             .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
-        let mut input = bytes.as_slice();
-        if !current.chunks().all(|chunk| {
-            let (current, tail) = input.split_at(chunk.len());
-            input = tail;
-            current == chunk
-        }) {
-            self.shared.insert(key, bytes.into());
+        if current.replace_column(bytes) {
+            self.shared.insert(key, current);
         }
         Ok(())
     }

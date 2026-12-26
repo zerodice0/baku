@@ -1128,6 +1128,44 @@ fn topology_rewrite_matches_eager_render_mesh_and_glb_in_a_mixed_scene() {
 }
 
 #[test]
+fn authored_mesh_rows_keep_validated_topology_after_cache_reclaim() {
+    let mut bench = Bench::new();
+    bench.result(r#"
+        const mesh = D.meshes.new("Deferred");
+        const object = D.objects.new("Deferred", mesh);
+        C.collection.objects.link(object);
+        mesh.from_pydata([[0,0,0],[1,0,0],[1,1,0],[0,1,0]], [], [[0,1,2,3]]);
+    "#);
+    assert!(bench.engine.has_deferred_eval());
+    let run = |bench: &mut Bench| bench.result(r#"
+        const object = D.objects.get("Deferred"), mesh = object.data;
+        mesh.vertices[0].co.z = 0.125;
+        const graph = C.evaluated_depsgraph_get();
+        const before = object.evaluated_get(graph).data.vertices[0].co.z;
+        object["sample"] = before;
+        const positions = new Float32Array(mesh.vertices.length * 3);
+        mesh.vertices.foreach_get("co", positions);
+        positions[2] = 0.25;
+        mesh.vertices.foreach_set("co", positions);
+        mesh.polygons.foreach_set("use_smooth", new Uint8Array([1]));
+        const copy = mesh.copy();
+        copy.name = "Unlinked";
+        return [object["sample"], mesh.vertices[0].co.z, copy.vertices[0].co.z, copy.polygons[0].use_smooth];
+    "#);
+    bench.engine.reclaim_idle_caches();
+    assert_eq!(run(&mut bench), json!([0.125, 0.25, 0.25, true]));
+    assert!(bench.engine.has_deferred_eval());
+    let authored = bench.engine.exact_save().to_vec();
+    let reopened = NativeEngine::from_bytes(&authored).unwrap();
+    let polygon_mesh = |engine: &NativeEngine| {
+        let object = engine.find(ba_core::dom::Kind::Object, "Deferred").unwrap();
+        let mesh = engine.object_polygon_mesh(object, true, &mut Vec::new()).unwrap().unwrap();
+        (mesh.positions, mesh.corner_verts, mesh.face_offsets, mesh.sharp_face, mesh.normals)
+    };
+    assert_eq!(polygon_mesh(&bench.engine), polygon_mesh(&reopened));
+}
+
+#[test]
 fn transform_join_and_angle_shading_defer_and_match_eager_evaluation() {
     let setup = r#"
         const source = D.objects.get("Cube");

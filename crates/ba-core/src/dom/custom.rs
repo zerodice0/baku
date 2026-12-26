@@ -1475,7 +1475,10 @@ impl NativeEngine {
         let metadata_only = target_key == Key::id(owner_old)
             && pointer.is_none() && (value.is_number() || value.is_boolean())
             && (!self.has_deferred_eval() || self.can_defer_graph_render())
-            && (if self.doc.plain_mesh_validated {
+            && (if self.doc.plain_mesh_validated
+                || (self.doc.mesh_topology.as_ref().is_some_and(|edits| edits.new_objects.contains(&owner_old))
+                    && self.only_listed_in_scene(h))
+            {
                 self.value(h).is_ok_and(|object| object.ty() == "Object" && object.ptr("id.lib") == 0)
                     && !["MA", "WO", "LA", "SC", "NT"].into_iter().any(|code| self.document().ids(code).any(|id| {
                         id.ptr("adt") != 0 || (code == "NT").then_some(id).or_else(|| id.follow("nodetree"))
