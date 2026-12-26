@@ -681,6 +681,17 @@ fn operators_run_natively_or_in_bl_ops() {
         bench.result("bpy.ops.object.light_add({type: 'SUN'}); bpy.ops.object.camera_add(); bpy.ops.object.empty_add({location: [0, 0, 2]}); const added = [D.objects.get('Sun').data.type, D.objects.get('Camera.001').type, C.object.name]; bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('Sphere').select_set(true); D.objects.get('Grid').select_set(true); bpy.ops.object.shade_smooth(); const status = bpy.ops.object.delete(); return [added, status, bpy.ops.object.delete(), D.objects.keys().includes('Sphere'), bpy.ops.object.select_all.poll()];"),
         json!([["SUN", "CAMERA", "Empty"], ["FINISHED"], ["CANCELLED"], false, true])
     );
+    assert_eq!(
+        bench.result("return Array.from(D.objects.get('Cube.001').data.uv_layers.active.uv, v => Array.from(v.vector));"),
+        json!([
+            [0.375, 0], [0.625, 0], [0.625, 0.25], [0.375, 0.25],
+            [0.375, 0.25], [0.625, 0.25], [0.625, 0.5], [0.375, 0.5],
+            [0.375, 0.5], [0.625, 0.5], [0.625, 0.75], [0.375, 0.75],
+            [0.375, 0.75], [0.625, 0.75], [0.625, 1], [0.375, 1],
+            [0.125, 0.5], [0.375, 0.5], [0.375, 0.75], [0.125, 0.75],
+            [0.625, 0.5], [0.875, 0.5], [0.875, 0.75], [0.625, 0.75]
+        ])
+    );
     // Operators Blender defines in scripts run from the bl_ops module, over D and C.
     assert_eq!(
         bench.result("const before = [C.scene.render.resolution_x, C.scene.render.resolution_y]; bpy.ops.render.swap_dimensions(); bpy.ops.object.select_camera(); return [bpy.ops.render.swap_dimensions.poll(), before, [C.scene.render.resolution_x, C.scene.render.resolution_y], C.selected_objects.map((o) => o.name)];"),

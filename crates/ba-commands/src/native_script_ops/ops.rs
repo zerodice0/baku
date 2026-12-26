@@ -401,16 +401,16 @@ fn cube(size: f32) -> Shape {
         vec![2, 6, 4, 0],
         vec![7, 3, 1, 5],
     ];
-    let mut uvs = Vec::with_capacity(faces.len() * 4);
-    for (face, _) in faces.iter().enumerate() {
-        let column = (face % 3) as f32;
-        let row = (face / 3) as f32;
-        let u0 = column / 3.0;
-        let u1 = (column + 1.0) / 3.0;
-        let v0 = row / 2.0;
-        let v1 = (row + 1.0) / 2.0;
-        uvs.extend([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
-    }
+    // The same cross unwrap as the native stage, reordered for Blender's
+    // primitive vertex order and each face's starting corner.
+    let uvs = [(5, 1), (4, 1), (3, 1), (2, 1), (0, 1), (1, 2)]
+        .into_iter()
+        .flat_map(|(face, start)| {
+            (0..4).map(move |corner| {
+                ba_native_script::primitives::CUBE_UV_CROSS[face * 4 + (start + corner) % 4]
+            })
+        })
+        .collect();
     Shape {
         positions,
         faces,
