@@ -2985,17 +2985,12 @@ impl NativeEngine {
         if bases.is_empty() && selected {
             return Err(ShimError::missing("object outside view layer"));
         }
-        self.edit_view_state(|e| {
-            for (i, &base) in bases.iter().enumerate() {
-                let key = Key::data(layer.owner(), base);
-                let flag = e.value(key)?.int("flag");
-                let next = flag & !1 | i64::from(selected && i == 0);
-                if next != flag {
-                    e.int(key, "flag", next)?;
-                }
-            }
-            Ok(())
-        })
+        let changes = bases.iter().enumerate().filter_map(|(i, &base)| {
+            let select = selected && i == 0;
+            (view.selected.contains(&base) != select).then_some((base, select))
+        }).collect::<Vec<_>>();
+        drop(view);
+        self.apply_view_selection(layer, &changes, None)
     }
 
     /// Apply selection bits and the active Base pointer without invalidating
@@ -3007,7 +3002,7 @@ impl NativeEngine {
     fn edit_view_state_indexed(
         &mut self,
         stage: impl Fn(&mut Edit<'_>) -> Result<()>,
-        selection: Option<(Key, HashSet<u64>)>,
+        selection: Option<(Key, &[(u64, bool)])>,
     ) -> Result<()> {
         if self.has_live_observers() {
             // Keep the authored change notification used by live subscribers.
@@ -3057,10 +3052,18 @@ impl NativeEngine {
         self.doc.original = None;
         self.doc.doc_generation = fresh;
         self.doc.authored_rev = authored_rev;
-        if let Some((layer, selected)) = selection
+        if let Some((layer, changes)) = selection
+            && !changes.is_empty()
             && let Some(view) = self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).views.get_mut(&layer)
         {
-            Arc::make_mut(view).selected = selected;
+            let selected = &mut Arc::make_mut(view).selected;
+            for &(base, select) in changes {
+                if select {
+                    selected.insert(base);
+                } else {
+                    selected.remove(&base);
+                }
+            }
         }
         if self.in_transaction {
             self.transaction_edits = self.transaction_edits.saturating_add(1);
@@ -3068,20 +3071,24 @@ impl NativeEngine {
         Ok(())
     }
 
-    fn apply_view_selection(&mut self, layer: Handle, changes: &[(Key, bool)], active: u64, selected: HashSet<u64>) -> Result<()> {
+    fn apply_view_selection(&mut self, layer: Handle, changes: &[(u64, bool)], active: Option<u64>) -> Result<()> {
+        if changes.is_empty() && active.is_none() {
+            return Ok(());
+        }
         self.edit_view_state_indexed(|edit| {
-            for &(key, select) in changes {
+            for &(base, select) in changes {
+                let key = Key::data(layer.owner(), base);
                 let flag = edit.value(key)?.int("flag");
                 let next = flag & !1 | i64::from(select);
                 if flag != next {
                     edit.int(key, "flag", next)?;
                 }
             }
-            if edit.value(layer.key)?.ptr("basact") != active {
+            if let Some(active) = active && edit.value(layer.key)?.ptr("basact") != active {
                 edit.ptr(layer.key, "basact", active)?;
             }
             Ok(())
-        }, Some((layer.key, selected)))
+        }, Some((layer.key, changes)))
     }
 
     pub fn select(&mut self, selected: &[Handle], active: Option<Handle>) -> Result<()> {
@@ -3102,10 +3109,10 @@ impl NativeEngine {
         let active = active.map(|object| view.bases_for(object.old()).last().copied()
             .ok_or_else(missing)).transpose()?.unwrap_or(0);
         let changes = view.selected.symmetric_difference(&wanted)
-            .map(|&base| (Key::data(layer.owner(), base), wanted.contains(&base)))
+            .map(|&base| (base, wanted.contains(&base)))
             .collect::<Vec<_>>();
         drop(view);
-        self.apply_view_selection(layer, &changes, active, wanted)
+        self.apply_view_selection(layer, &changes, Some(active))
     }
 
     pub fn reset(&mut self, spec: ResetSpec) -> Result<()> {
