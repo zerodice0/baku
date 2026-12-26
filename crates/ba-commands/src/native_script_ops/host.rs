@@ -9,6 +9,7 @@ type HostResult = std::result::Result<HostValue, HostValue>;
 pub(super) enum Boundary<'a> {
     Document,
     Rna(&'a str, &'a [HostValue]),
+    ObjectLocation(f64),
     EditOperator,
 }
 
@@ -19,6 +20,13 @@ pub(super) fn publish(run: &mut Run<'_>, boundary: Boundary<'_>) -> Result<()> {
         run.flush_edit_cage()?;
     }
     let Some((handle, path, index)) = run.engine.pending_keyframe_target() else { return Ok(()) };
+    if let Boundary::ObjectLocation(id) = boundary
+        && path == "location"
+        && run.refs.record(id).ok() == Some(handle)
+        && run.keyframe_value_is_held(handle, path, index)
+    {
+        return Ok(());
+    }
     if let Boundary::Rna(name, args) = boundary {
         if matches!(name, "kf" | "root" | "info" | "opcheck" | "fnrefuse" | "cwd" | "warn") {
             return Ok(());
@@ -91,8 +99,24 @@ pub(super) fn rna(
 pub(super) fn direct(
     f: impl for<'a> Fn(&mut HostCtx<'a>, Args<'a>) -> std::result::Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
 ) -> HostFunction {
+    direct_with_boundary(|_| Boundary::Document, f)
+}
+
+pub(super) fn direct_location(
+    f: impl for<'a> Fn(&mut HostCtx<'a>, Args<'a>) -> std::result::Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
+) -> HostFunction {
+    direct_with_boundary(
+        |args| args.get(0).as_f64().map_or(Boundary::Document, Boundary::ObjectLocation),
+        f,
+    )
+}
+
+fn direct_with_boundary(
+    classify: impl for<'a> Fn(&Args<'a>) -> Boundary<'static> + Send + Sync + 'static,
+    f: impl for<'a> Fn(&mut HostCtx<'a>, Args<'a>) -> std::result::Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
+) -> HostFunction {
     HostFunction::direct(move |ctx, args| {
-        if let Some(Err(error)) = with_run(|run| publish(run, Boundary::Document)) {
+        if let Some(Err(error)) = with_run(|run| publish(run, classify(&args))) {
             return Err(ctx.error(&error.message));
         }
         f(ctx, args)

@@ -172,7 +172,12 @@ fn object_location<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, 
         let index = args.get(1).as_f64().unwrap_or(-1.) as i32;
         let at = |e| at(run, &RnaRef::Record(handle), "location", e);
         let value = run.engine.value(handle).map_err(at)?;
-        if let Some(loc) = value.field("loc").filter(|_| value.ptr("adt") == 0) {
+        let component = if index == -2 { 0 } else { index };
+        if let Some(loc) = value.field("loc").filter(|_| {
+            value.ptr("adt") == 0 || ((0..=2).contains(&component)
+                && run.keyframe_value_is_held(handle, "location", component)
+                && (index != -2 || value.floats::<3>("loc")[0].is_finite()))
+        }) {
             let row = loc.floats::<3>("");
             return Ok(match index {
                 -2 if row[0].is_finite() => Val::undefined(),
@@ -2900,10 +2905,10 @@ pub(super) fn functions() -> HostValue {
         .copied()
         .map(|(name, f)| {
             // `new Vector(...)` makes one as `Vector(...)` does.
-            let function = if matches!(name, "hi" | "Vector" | "global" | "gget" | "gset") {
-                host::pure_direct(f)
-            } else {
-                host::direct(f)
+            let function = match name {
+                "hi" | "Vector" | "global" | "gget" | "gset" => host::pure_direct(f),
+                "obloc" => host::direct_location(f),
+                _ => host::direct(f),
             };
             let function = if name == "Vector" {
                 function.constructible()

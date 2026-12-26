@@ -720,6 +720,7 @@ pub(super) struct PendingKeyframes {
     owner: AnimOwner,
     container: Container,
     curves: Vec<(usize, ContAccel)>,
+    covers_sample: bool,
     calls: usize,
     last_frame: f32,
 }
@@ -1931,6 +1932,12 @@ impl NativeEngine {
         self.pending_keyframes.as_ref().map(|p| (p.handle, p.path.as_str(), p.index))
     }
 
+    /// Whether the buffered run keys every channel the owner's animation can sample.
+    /// The caller must still check that the keyed components are held.
+    pub fn pending_keyframes_cover_sample(&self) -> bool {
+        self.pending_keyframes.as_ref().is_some_and(|batch| batch.covers_sample)
+    }
+
     pub fn discard_pending_keyframes(&mut self) {
         self.pending_keyframes = None;
     }
@@ -2012,7 +2019,7 @@ impl NativeEngine {
         }) {
             return Ok(None);
         }
-        let Some(container) = existing_container(file, &owner)? else { return Ok(None); };
+        let Some((container, single_sample_source)) = existing_container(file, &owner)? else { return Ok(None); };
         let mut curves = Vec::with_capacity(values.len());
         for &(component, _) in values {
             let Some(i) = container.curves.iter().position(|c| {
@@ -2033,8 +2040,12 @@ impl NativeEngine {
             spline.extend(&curve.keys);
             curves.push((i, spline));
         }
+        let covers_sample = single_sample_source && curves.len() == container.curves.len()
+            && target.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") == 0)
+            && ba_anim::action::anim_data(target).is_some_and(|data| data.tracks.is_empty());
         Ok(Some(PendingKeyframes {
-            handle, path: path.to_owned(), index, owner, container, curves, calls: 0, last_frame: frame,
+            handle, path: path.to_owned(), index, owner, container, curves,
+            covers_sample, calls: 0, last_frame: frame,
         }))
     }
 
@@ -2438,7 +2449,7 @@ impl NativeEngine {
         let owner = self.animation_owner(h, path)?;
         let action_path = owner.action_path.clone();
         self.edit(move |e| {
-            let Some(mut container) = existing_container(e.file, &owner)? else {
+            let Some((mut container, _)) = existing_container(e.file, &owner)? else {
                 return Ok(false);
             };
             let removed = delete_keys(e, &mut container, &action_path, index, frame)?;
@@ -3214,7 +3225,7 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
     })
 }
 
-fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Container>> {
+fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<(Container, bool)>> {
     if owner.action_old == 0 {
         return Ok(None);
     }
@@ -3231,13 +3242,13 @@ fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Cont
             .iter()
             .map(|curve| curve_spec_from_file(action_value, curve, path_field))
             .collect();
-        return Ok(Some(Container {
+        return Ok(Some((Container {
             namespace_owner: owner.action_old,
             owner_key: Key::id(owner.action_old),
             layered: false,
             curves,
             alias_curves: HashSet::new(),
-        }));
+        }, true)));
     }
     if parsed.layers.is_empty() {
         return Ok(None);
@@ -3255,13 +3266,18 @@ fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<Cont
     let Some(bag_old) = plan.chosen_bag else {
         return Ok(None);
     };
-    Ok(Some(Container {
+    // A layered action may sample another bag in the same slot.
+    let single_sample_source = parsed.fcurves.is_empty()
+        && matches!(parsed.layers.as_slice(), [layer]
+            if matches!(layer.strips.as_slice(), [strip]
+                if matches!(strip.channelbags.as_slice(), [bag] if bag.old == bag_old)));
+    Ok(Some((Container {
         namespace_owner: owner.action_old,
         owner_key: Key::data(owner.action_old, bag_old),
         layered: true,
         curves: plan.curves,
         alias_curves: plan.alias_curves,
-    }))
+    }, single_sample_source)))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

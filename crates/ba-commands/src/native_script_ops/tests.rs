@@ -329,14 +329,16 @@ fn buffered_keyframes_publish_on_read_and_respect_script_rollback() {
         for (let f=1; f<=17; f++) {
             o.location.x = f % 6;
             o.keyframe_insert('location', {index:0, frame:f});
+            if (o.location.x !== f % 6) throw Error('held location changed');
             BARRIER
         }
-        return o.animation_data.action.fcurves[0].keyframe_points.length;
+        const curve = o.animation_data.action.fcurves[0];
+        return [curve.keyframe_points.length, curve.evaluate(16)];
     "#;
     let mut eager = Bench::new();
     let mut buffered = Bench::new();
-    assert_eq!(eager.result(&program.replace("BARRIER", "void o.animation_data;")), 17);
-    assert_eq!(buffered.result(&program.replace("BARRIER", "")), 17);
+    assert_eq!(eager.result(&program.replace("BARRIER", "void o.animation_data;")), json!([17, 4]));
+    assert_eq!(buffered.result(&program.replace("BARRIER", "")), json!([17, 4]));
     assert_eq!(buffered.engine.exact_save(), eager.engine.exact_save());
 
     let extra = r#"

@@ -501,12 +501,17 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
         let index = number(&args, 2)? as i32;
         let frame = frame_of(args.get(3))?;
         run.touched = true;
-        if run.engine.pending_keyframe_target().is_some_and(|(h, p, i)| {
-            h != handle || p != path || i != index || !run.keyframe_value_is_held(h, p, i)
-        }) {
-            run.flush_keyframes()?;
+        let mut sample_held = false;
+        if let Some((h, p, i)) = run.engine.pending_keyframe_target() {
+            if h != handle || p != path || i != index || !run.keyframe_value_is_held(h, p, i) {
+                run.flush_keyframes()?;
+            } else {
+                sample_held = run.pending_actions.is_empty() && run.engine.pending_keyframes_cover_sample();
+            }
         }
-        settle(run, handle, &path)?;
+        if !sample_held {
+            settle(run, handle, &path)?;
+        }
         let mut overwritten = None;
         run.clobbered.retain(|(h, p, component), written| {
             if *h != handle || *p != path || (index >= 0 && *component != index) {
