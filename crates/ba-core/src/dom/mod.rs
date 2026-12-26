@@ -575,22 +575,52 @@ struct MeshTopologyEdits {
     /// Meshes written since a command boundary last checked them. Any edit
     /// that could change a checked cage drops this whole record instead.
     unchecked: im::HashSet<u64>,
+    validated: bool,
+    positions: im::HashMap<u64, std::ops::Range<usize>>,
+    unlinked_copies: im::HashSet<u64>,
     new_objects: im::HashSet<u64>,
 }
 
 impl MeshTopologyEdits {
     fn new(base: u64, plain_base: bool) -> Self {
-        Self { base, plain_base, meshes: im::HashMap::new(), unchecked: im::HashSet::new(), new_objects: im::HashSet::new() }
+        Self {
+            base, plain_base, meshes: Default::default(), unchecked: Default::default(), validated: false,
+            positions: Default::default(), unlinked_copies: Default::default(), new_objects: Default::default(),
+        }
     }
 
     fn record(&mut self, mesh: u64, proof: MeshTopologyProof) {
         self.unchecked.insert(mesh);
+        if proof != MeshTopologyProof::Local {
+            self.positions.remove(&mesh);
+        }
         let old = self.meshes.entry(mesh).or_insert(proof);
         // A local proof covers only the rows it wrote. It keeps an earlier
         // requirement to inspect other columns.
         if proof != MeshTopologyProof::Local {
             *old = proof;
         }
+    }
+
+    fn record_rows(&mut self, old: u64, kind: MeshEditKind, rows: &std::ops::Range<usize>) -> bool {
+        if kind == MeshEditKind::UnlinkedCopy {
+            self.unlinked_copies.insert(old);
+            return true;
+        }
+        if !self.meshes.contains_key(&old) {
+            return false;
+        }
+        match kind {
+            MeshEditKind::Positions => {
+                let range = self.positions.entry(old).or_insert_with(|| rows.clone());
+                range.start = range.start.min(rows.start);
+                range.end = range.end.max(rows.end);
+            }
+            MeshEditKind::Shading | MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Weights => {}
+            _ => return false,
+        }
+        self.unchecked.insert(old);
+        true
     }
 }
 
@@ -838,6 +868,12 @@ fn next_address(file: &Blend<'_>) -> u64 {
     let max = file.blocks().iter().map(|b| b.old).max().unwrap_or(0);
     let next = max.saturating_add(0x1000).saturating_add(7) & !7;
     next.max(max.saturating_add(8))
+}
+
+fn unlinked_mesh_copy(file: &Blend<'_>, old: u64) -> bool {
+    file.mesh_origin(old).is_some()
+        && file.get(old).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
+        && file.object_data_users(old).is_empty()
 }
 
 /// A mesh's translation does not invalidate validation of its local geometry
@@ -1284,7 +1320,11 @@ impl Document {
                 }
             }
         } else if !metadata_only {
-            self.mesh_topology = None;
+            self.mesh_topology = self.mesh_topology.take().and_then(|mut edits| {
+                finished.mesh_row.as_ref().is_some_and(|(old, kind, rows)| {
+                    edits.record_rows(*old, *kind, rows)
+                }).then_some(edits)
+            });
         }
 
         if let Some(kind) = kind {
@@ -2268,8 +2308,7 @@ impl NativeEngine {
                 };
                 match kind {
                     MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
-                    MeshEditKind::UnlinkedCopy => self.doc.blend().mesh_origin(old).is_some()
-                        && self.doc.blend().object_data_users(old).is_empty(),
+                    MeshEditKind::UnlinkedCopy => unlinked_mesh_copy(self.doc.blend(), old),
                     MeshEditKind::Positions => bulk::validated_position_rows(mesh, rows),
                     _ => false,
                 }
@@ -2320,8 +2359,16 @@ impl NativeEngine {
         }
         *self.doc.lazy.topology_validation.get_or_init(|| {
             let file = self.doc.blend();
+            if edits.unlinked_copies.iter().any(|&old| !unlinked_mesh_copy(file, old)) {
+                return false;
+            }
+            if edits.unchecked.is_empty() {
+                return true;
+            }
             let cache = &self.doc.eval_cache;
-            let basis = (edits.plain_base || edits.unchecked.is_empty()).then_some(None)
+            let basis = (edits.plain_base || (edits.validated
+                && edits.unchecked.iter().all(|old| edits.meshes.get(old) == Some(&MeshTopologyProof::Typed))))
+                .then_some(None)
                 .or_else(|| cache.topology_basis(&self.doc.file, &self.doc.path, edits.base).map(Some));
             let Some(basis) = basis else { return false };
             let mut evaluate = Vec::new();
@@ -2329,6 +2376,11 @@ impl NativeEngine {
             for &old in &edits.unchecked {
                 let Some(&proof) = edits.meshes.get(&old) else { return false };
                 let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
+                if let Some(rows) = edits.positions.get(&old)
+                    && !bulk::validated_position_rows(mesh, rows.clone())
+                {
+                    return false;
+                }
                 // The basis revision validated the retained rows; positions
                 // only need to stay in the range lowering never rechecks.
                 let typed = matches!(proof, MeshTopologyProof::Typed)
@@ -2416,6 +2468,9 @@ impl NativeEngine {
             && let Some(edits) = &mut self.doc.mesh_topology
         {
             edits.unchecked.clear();
+            edits.validated = true;
+            edits.positions.clear();
+            edits.unlinked_copies.clear();
         }
         Ok(())
     }
