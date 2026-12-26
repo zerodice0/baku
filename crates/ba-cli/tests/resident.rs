@@ -195,6 +195,29 @@ impl Drop for Daemons<'_> {
 }
 
 #[test]
+fn implicit_session_and_explicit_daemon_keep_their_render_defaults() {
+    if !Path::new(BA).with_file_name("ba-daemon").exists() {
+        return;
+    }
+    let rt = Runtime::new();
+    let _daemons = Daemons(&rt);
+    for (name, flags, engine) in [
+        ("implicit", &[][..], "CYCLES"),
+        ("explicit", &["--daemon"][..], "BLENDER_EEVEE"),
+    ] {
+        let run = |args: &[&str]| {
+            let mut cmd = rt.environment(Path::new(BA));
+            value(cmd.args(flags).args(["--session", name]).args(args).output().unwrap())
+        };
+        let read = ["script.run", "--code", "return [C.scene.render.engine, C.scene.cycles.samples]"];
+        let expected = serde_json::json!([engine, 4096]);
+        assert_eq!(run(&read)["result"], expected);
+        run(&["session.reset"]);
+        assert_eq!(run(&read)["result"], expected);
+    }
+}
+
+#[test]
 fn disconnect_cancels_a_daemon_script_and_the_next_command_works() {
     if !Path::new(BA).with_file_name("ba-daemon").exists() {
         eprintln!("skipping: ba-daemon binary not built beside ba");

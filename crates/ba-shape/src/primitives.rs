@@ -334,6 +334,16 @@ fn box_uvs(g: &Geometry) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// Blender's cross unwrap, in `CUBE_QUADS` corner order used by the native stage.
+pub const CUBE_UV_CROSS: [[f32; 2]; 24] = [
+    [0.125, 0.75], [0.125, 0.5], [0.375, 0.5], [0.375, 0.75],
+    [0.875, 0.75], [0.625, 0.75], [0.625, 0.5], [0.875, 0.5],
+    [0.375, 1.0], [0.375, 0.75], [0.625, 0.75], [0.625, 1.0],
+    [0.375, 0.75], [0.375, 0.5], [0.625, 0.5], [0.625, 0.75],
+    [0.375, 0.5], [0.375, 0.25], [0.625, 0.25], [0.625, 0.5],
+    [0.375, 0.25], [0.375, 0.0], [0.625, 0.0], [0.625, 0.25],
+];
+
 pub fn primitive_uvs(cmd: &str, p: &Value, g: &Geometry) -> Option<Vec<[f32; 2]>> {
     match cmd {
         "mesh.primitive_plane_add" => Some(

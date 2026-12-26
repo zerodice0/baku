@@ -433,6 +433,19 @@ fn daemon_command(
         }
         Ok(())
     };
+    // Keep the implicit CLI's local .blend paths relative to the invoking shell,
+    // not to a daemon that may already be running in another directory.
+    if !globals.daemon
+        && globals.socket.is_none()
+        && matches!(command, "session.open" | "session.save")
+        && let Some(path) = params["path"].as_str()
+        && !path.starts_with(['~', '/'])
+        && path.to_ascii_lowercase().ends_with(".blend")
+        && !std::path::Path::new(path).is_absolute()
+        && let Ok(absolute) = std::path::absolute(path)
+    {
+        params["path"] = serde_json::json!(absolute);
+    }
     ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.

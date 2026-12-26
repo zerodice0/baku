@@ -1,7 +1,7 @@
 //! The shape builders share the native geometry kernels. Publishing a shape writes
 //! only its target Mesh in the live DOM, never a second stage or a temporary blend.
 use super::{host, rna, scope::{Run, with_run}};
-use ba_core::dom::{Handle, Kind, MeshPublish, NativeEngine, WrittenMesh};
+use ba_core::dom::{Handle, Kind, MeshPublish, NativeEngine, WrittenMesh, mesh::MeshGeometry};
 use ba_native_script::{Geometry, ShapeInput, Transform};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{CompiledModule, HostValue};
@@ -248,6 +248,53 @@ fn dress(engine: &mut NativeEngine, object: Handle, mesh: Handle, part: &Value) 
     Ok(())
 }
 
+fn native_primitive(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
+    use ba_native_script::{CUBE_QUADS, primitives};
+    let command = params["command"].as_str().unwrap_or_default();
+    let opts = &params["opts"];
+    let (base, built) = primitives::primitive(command, opts).map_err(|e| invalid(e.to_string()))?;
+    let want_uvs = opts["calc_uvs"] != false && opts["generate_uvs"] != false;
+    let uvs = want_uvs.then(|| primitives::primitive_uvs(command, opts, &built)).flatten();
+    let name = opts["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(base);
+    let verts = built.positions.len();
+    let tris = built.indices.len();
+    let geom = match base {
+        "Cube" => MeshGeometry {
+            positions: built.positions,
+            corner_verts: CUBE_QUADS.into_iter().flatten().map(|i| i as i32).collect(),
+            face_offsets: (0..=24).step_by(4).collect(),
+            uvs: if want_uvs { primitives::CUBE_UV_CROSS.to_vec() } else { Vec::new() },
+            ..Default::default()
+        },
+        "Plane" => MeshGeometry {
+            positions: built.positions,
+            corner_verts: vec![0, 1, 2, 3],
+            face_offsets: vec![0, 4],
+            uvs: if want_uvs { vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]] } else { Vec::new() },
+            ..Default::default()
+        },
+        _ => ba_native_script::blender_mesh(
+            built.positions, &built.indices, uvs.as_ref().cloned().unwrap_or_default(),
+        ),
+    };
+    let (object, mesh) = run.engine.transaction(|engine| {
+        let part = ba_native_script::publish_mesh(engine, name, &geom, false)?;
+        engine.select(&[part.object], Some(part.object))?;
+        Ok((
+            engine.value(part.object)?.id_name().to_owned(),
+            engine.value(part.mesh)?.id_name().to_owned(),
+        ))
+    }).map_err(rna::shim_command_error)?;
+    run.wrote = true;
+    run.touched = true;
+    let mut result = json!({"object":object,"mesh":mesh,"vertices":verts,"triangles":tris});
+    if let Some(uvs) = uvs {
+        result["uv_name"] = json!("UVMap");
+        result["uvs"] = json!(uvs);
+    }
+    Ok(result)
+}
+
 fn commit(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let name = params["name"].as_str().ok_or_else(|| invalid("error[BA201]: supply a part name"))?;
     let (mesh, uv) = run.shapes.mesh(&params["id"], true).map_err(|e| invalid(e.to_string()))?;
@@ -465,6 +512,7 @@ fn kernel(run: &mut Run<'_>, params: &Value) -> Result<Value, CommandError> {
     let kind = params["kind"].as_str().unwrap_or("");
     match kind {
         "commit" => return commit(run, params),
+        "native_primitive" => return native_primitive(run, params),
         "instances" => return instances(run, params),
         "any_object" => {
             let found = params["names"].as_array().into_iter().flatten().filter_map(Value::as_str)

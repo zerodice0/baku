@@ -506,7 +506,10 @@ impl Draft {
                 }
                 ob.geometry = geometry.into();
             }
-            "studio.cube_faces" => return Ok(json!(ba_shape::CUBE_QUADS)),
+            "studio.cube_faces" => return Ok(json!({
+                "faces": ba_shape::CUBE_QUADS,
+                "uvs": ba_shape::primitives::CUBE_UV_CROSS,
+            })),
             "studio.apply" => {
                 let name = string(p, "object")?;
                 if let Some(result) = crate::polygons::apply(&mut self.doc, name, &p["modifier"])? {
