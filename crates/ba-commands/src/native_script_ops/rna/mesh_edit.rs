@@ -24,7 +24,6 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("attrrem", mesh_attribute_remove),
     ("meshnewfromobject", mesh_new_from_object),
     ("objectmeshsnapshot", object_mesh_snapshot),
-    ("obdim", ob_dimensions_fn),
     ("obray", ob_ray_cast_fn),
     ("obclosest", ob_closest_fn),
     ("sceneray", scene_ray_cast_fn),
@@ -38,6 +37,8 @@ pub(super) const DIRECT: &[(&str, Direct)] = &[
     ("foreach", mesh_foreach),
     ("pydata", mesh_from_pydata),
     ("obbb", ob_bound_box_fn),
+    ("obdim", ob_dimensions_fn),
+    ("vco", vertex_co),
     ("pyrows", mesh_from_pydata_rows),
 ];
 
@@ -220,6 +221,16 @@ fn mesh_column_is_integer(args: Vec<HostValue>) -> Host {
     })
 }
 
+fn vertex_co<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let index = vm_number(&args, 1)? as usize;
+        let mut row = [0.; 3];
+        run.engine.mesh_float_row(handle, "vertices", "co", index, &mut row)?;
+        Ok(cx.array(&row.map(vm_float)))
+    })
+}
+
 fn mesh_elem_get(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
@@ -230,7 +241,7 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
             let mut row = [0.; 4];
             run.engine.mesh_float_row(handle, &collection, field, index, &mut row[..width])?;
             Ok(if width == 1 { HostValue::Number(f64::from(row[0])) }
-                else { HostValue::from_json(&json!(&row[..width])) })
+                else { HostValue::array(row[..width].iter().copied().map(float_value)) })
         };
         let ints = |width: usize, boolean: bool| -> Rna<HostValue> {
             let mut row = [0; 2];
@@ -1230,12 +1241,12 @@ fn ob_bound_box_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, 
     })
 }
 
-fn ob_dimensions_fn(args: Vec<HostValue>) -> Host {
-    step("Object", |run| {
-        let ob = run.refs.record(number(&args, 0)?)?;
-        let eval = matches!(args.get(1), Some(HostValue::Bool(true)));
+fn ob_dimensions_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let ob = run.refs.record(vm_number(&args, 0)?)?;
+        let eval = args.get(1).as_bool() == Some(true);
         let dim = run.engine.object_dimensions(ob, eval)?;
-        Ok(HostValue::from_json(&json!(dim)))
+        Ok(cx.array(&dim.map(vm_float)))
     })
 }
 
