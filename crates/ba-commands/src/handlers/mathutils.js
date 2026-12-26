@@ -157,12 +157,7 @@ class __Matrix {
   }
   static of(m, n) { const o = Object.create(__Matrix.prototype); o.m = m; o.n = n; return o; }
   /* A Matrix property's value (bpy's owned Matrix): read() is its column-major floats, write(a) stores them. */
-  static __owned(read, write, size, element) {
-    const o = Object.create(__Matrix.prototype);
-    o.n = size ?? Math.round(Math.sqrt(read().length));
-    if (element !== undefined) __matrixElements.set(o, element);
-    return __own(o, "m", read, write);
-  }
+  static __owned(read, write, size) { const o = Object.create(__Matrix.prototype); o.n = size ?? Math.round(Math.sqrt(read().length)); return __own(o, "m", read, write); }
   static identity(n) { n = n === undefined ? 4 : n | 0; const m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1; return __Matrix.of(m, n); }
   static Identity(n) { return __Matrix.identity(n); }
   get length() { return this.n; }
@@ -417,33 +412,8 @@ for (let i = 0; i < 4; i++) {
   Object.defineProperty(__Euler.prototype, i, { configurable: true, get() { return this.v[i]; }, set(n) { this.v[i] = n; } });
   Object.defineProperty(__Color.prototype, i, { configurable: true, get() { return this.c[i]; }, set(n) { this.c[i] = n; } });
 }
-/* m[r] is a fresh Vector view. Reading one component of an RNA row need not allocate storage for the row or the matrix. */
-const __matrixElements = new WeakMap(), __rowOwners = new WeakMap();
-for (let i = 0; i < 4; i++) {
-  const proto = Object.create(__Vector.prototype);
-  Object.defineProperty(proto, "v", { get() { const m = __rowOwners.get(this); return __matrixRow(m.m, m.n, i); } });
-  Object.defineProperty(proto, "__wb", { value(v) { __rowOwners.get(this)[i] = v; } });
-  for (const [key, c] of [[0, 0], [1, 1], [2, 2], [3, 3], ["x", 0], ["y", 1], ["z", 2], ["w", 3]]) {
-    Object.defineProperty(proto, key, {
-      get() {
-        const m = __rowOwners.get(this);
-        const element = m.n === 4 ? __matrixElements.get(m) : undefined;
-        return element === undefined ? this.v[c] : element(4 * c + i);
-      },
-      set(n) { __set(this, "v", c, n); },
-    });
-  }
-  Object.defineProperty(__Matrix.prototype, i, {
-    configurable: true,
-    get() {
-      if (i >= this.n) return undefined;
-      const row = Object.create(proto);
-      __rowOwners.set(row, this);
-      return row;
-    },
-    set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); },
-  });
-}
+/* m[r] is the matrix's row r as a Vector that writes through to the matrix, as bpy's. */
+for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { if (i >= this.n) return undefined; const self = this; return __own(Object.create(__Vector.prototype), "v", () => __matrixRow(self.m, self.n, i), (a) => { self[i] = a; }); }, set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); } });
 [[__Vector, "Vector"], [__Matrix, "Matrix"], [__Euler, "Euler"], [__Quaternion, "Quaternion"], [__Color, "Color"]].forEach(([C, name]) => { Object.defineProperty(C.prototype, "__mu", { value: name }); Object.defineProperty(C.prototype, Symbol.toPrimitive, { value: __prim }); });
 export const Vector = __MU.Vector;
 export const Matrix = __MU.Matrix;

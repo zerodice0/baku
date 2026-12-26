@@ -137,8 +137,9 @@ fn vm_number(args: &Args<'_>, index: usize) -> Rna<f64> {
 }
 
 fn object_name<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    let id = if args.is_empty() { cx.get(args.this(), "__h")? } else { args.get(0) };
     step_vm(cx, |cx, run| {
-        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let handle = run.refs.record(id.as_f64().ok_or_else(|| ShimError::invalid("expected a number as argument 0"))?)?;
         let reference = RnaRef::Record(handle);
         let value = run.engine.value(handle).map_err(|e| at(run, &reference, "name", e))?;
         Ok(cx.string(value.id_name()))

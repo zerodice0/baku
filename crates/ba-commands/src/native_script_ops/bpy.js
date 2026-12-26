@@ -244,6 +244,8 @@ const __RG = function (k) {
     if (k === "type") return __host.obtype(this.__h);
     if (k === "location") return __object_location(this.__h);
     if (k === "data") return __wrap(__host.obdata(this.__h));
+  } else if (type === "Mesh" && k === "name") {
+    return __host.obname(this.__h);
   }
   const subs = this.__subs, cycles = __CYCLES_SUBS[type];
   if (subs?.includes(k) || (cycles !== undefined && Object.hasOwn(cycles, k))) return __sub(this.__h, k, type);
@@ -574,17 +576,50 @@ function __color_list(mesh, what, pick, make) {
   __member(list, "render_color_index", function () { const a = named("default_color_attribute"); return a === null ? -1 : list.indexOf(list.get(a.name)); });
   return list;
 }function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
+let __WORLD_MATRIX;
+function __world_matrix_proto() {
+  if (__WORLD_MATRIX !== undefined) return __WORLD_MATRIX;
+  const matrix = Object.create(__Matrix.prototype);
+  Object.defineProperty(matrix, "m", { get() { return new Float32Array(__host.obmat(this.__owner).buffer); } });
+  __hidden(matrix, "__wb", function (a) { __host.set(this.__owner, "matrix_world", Array.from(a)); });
+  for (let i = 0; i < 4; ++i) {
+    const row = Object.create(__Vector.prototype);
+    const base = Object.getOwnPropertyDescriptor(__Matrix.prototype, i);
+    Object.defineProperty(row, "v", { get() {
+      const {m,n} = this.__matrix;
+      if (n === 4) return Float32Array.of(m[i], m[i + 4], m[i + 8], m[i + 12]);
+      const values = new Float32Array(n);
+      for (let c = 0; c < n; c++) values[c] = m[c * n + i];
+      return values;
+    } });
+    __hidden(row, "__wb", function (v) { this.__matrix[i] = v; });
+    for (const [key, j] of [[0, 0], [1, 1], [2, 2], [3, 3], ["x", 0], ["y", 1], ["z", 2], ["w", 3]]) {
+      Object.defineProperty(row, key, {
+        get() { return this.__matrix.n === 4 ? __host.obmat(this.__matrix.__owner, 4 * j + i) : this.v[j]; },
+        set(v) { const a = this.v; a[j] = v; this.__wb(a); },
+      });
+    }
+    Object.defineProperty(matrix, i, {
+      configurable: true,
+      get() {
+        if (this.n !== 4) return base.get.call(this);
+        return __hidden(Object.create(row), "__matrix", this);
+      },
+      set: base.set,
+    });
+  }
+  __WORLD_MATRIX = matrix;
+  return matrix;
+}
 function __object_members(p) {
   __hidden(p, "__rna_label", "Object");
-  __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { __RS.call(this, "name", name, false); });
+  __member(p, "name", __host.obname, function (name) { __RS.call(this, "name", name, false); });
   __member(p, "matrix_world", function () {
     const h = this.__h, nonfinite = __host.obmat(h, true);
     if (nonfinite !== undefined) return nonfinite;
-    return __Matrix.__owned(
-      () => new Float32Array(__host.obmat(h).buffer),
-      (a) => __host.set(h, "matrix_world", Array.from(a)), 4,
-      (i) => __host.obmat(h, i)
-    );
+    const matrix = Object.create(__world_matrix_proto());
+    matrix.n = 4;
+    return __hidden(matrix, "__owner", h);
   }, function (value) { __RS.call(this, "matrix_world", value, false); });
   __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
   __method(p, "select_get", function () { return __host.selget(this.__h); });
