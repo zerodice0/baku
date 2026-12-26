@@ -613,7 +613,7 @@ function __world_matrix_proto() {
 }
 function __object_members(p) {
   __hidden(p, "__rna_label", "Object");
-  __member(p, "name", __host.obname, function (name) { __RS.call(this, "name", name, false); });
+  __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { __RS.call(this, "name", name, false); });
   __member(p, "matrix_world", function () {
     const h = this.__h, nonfinite = __host.obmat(h, true);
     if (nonfinite !== undefined) return nonfinite;
@@ -1001,16 +1001,27 @@ __method(__CB, "toString", function () { return "<" + this.__type + ">"; });
 
 /* ---- wrappers ---- */
 const __WC = new Map();
+let __OBJECT_PROTO;
 function __wrap(h) {
+  if (h >= 0x100000000 && h < 0x200000000) {
+    h -= 0x100000000;
+    const known = __WC.get(h); if (known !== undefined) return known;
+    const o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
+    __WC.set(h, __hidden(o, "__h", h));
+    return o;
+  }
   if (h === null || h === undefined || h < 0) return null;
-  const tag = h >= 0x200000000 ? "Mesh" : h >= 0x100000000 ? "Object" : undefined;
-  if (tag !== undefined) h -= tag === "Mesh" ? 0x200000000 : 0x100000000;
+  const mesh = h >= 0x200000000;
+  if (mesh) h -= 0x200000000;
   const known = __WC.get(h); if (known !== undefined) return known;
-  const info = tag === undefined ? __host.info(h, true) : tag;
+  const info = mesh ? "Mesh" : __host.info(h, true);
   let o;
-  if (info === "Object" || info === "Mesh") {
+  if (info === "Mesh") {
     o = __host.hi(__proto(info), __RG, __RS, __RD);
-    if (info === "Mesh") __hidden(o, "__rna_label", info);
+    __hidden(o, "__rna_label", info);
+  }
+  else if (info === "Object") {
+    o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
   }
   else if (info.k === "coll") {
     const p = Object.create(__CB); __hidden(p, "__type", info.t);
