@@ -2647,7 +2647,7 @@ fn create_attribute(
     e: &mut Edit,
     mesh_old: u64,
     plan: &TargetPlan,
-    payload: Payload,
+    put_data: impl FnOnce(&mut Edit) -> Result<Key>,
 ) -> Result<()> {
     let Location::Create {
         name,
@@ -2708,7 +2708,7 @@ fn create_attribute(
     } else {
         Vec::new()
     };
-    let data_key = e.add_owned_raw_data(mesh_old, payload.bytes)?;
+    let data_key = put_data(e)?;
     let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
     {
         let bytes = e.bytes_mut(arr_key)?;
@@ -2977,7 +2977,7 @@ fn apply_plan(
             Ok(())
         }
         Location::Create { ref name, domain, data_type, .. } => {
-            create_attribute(e, mesh_old, &plan, payload)?;
+            create_attribute(e, mesh_old, &plan, |e| e.add_owned_raw_data(mesh_old, payload.bytes))?;
             if mesh_row_kind(name, domain, data_type) == Some(MeshEditKind::Shading) {
                 e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
             }
@@ -4271,6 +4271,19 @@ impl NativeEngine {
         self.writable(h)?;
         self.writable(self.handle(Key::id(mesh_old))?)?;
         self.check_driven(h, "polygons.use_smooth")?;
+        if smooth && matches!(plan.location, Location::Create { .. }) {
+            let len = plan.count.checked_next_multiple_of(4)
+                .ok_or_else(|| ShimError::range("block size overflow"))?;
+            return self.edit(|e| {
+                // A new smooth column is all zeroes on disk; leave its pages
+                // unallocated until an individual face needs to change.
+                create_attribute(e, mesh_old, &plan, |e| {
+                    e.add_shared_data(mesh_old, 0, 1, BlockPayload::zeroed(len))
+                })?;
+                e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+                Ok(())
+            });
+        }
         let rows = if plan.single { 1 } else { plan.count };
         let bytes = vec![u8::from(!smooth); rows];
         apply_plan(self, mesh_old, plan, Payload { bytes, item_bytes: 1, promote: false })

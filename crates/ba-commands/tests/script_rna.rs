@@ -1119,14 +1119,17 @@ fn mesh_shade_smooth_and_flat_set_every_polygon() {
             C.scene.collection.objects.link(ob);
             me.shade_smooth();
             const smooth = me.polygons.map((p) => p.use_smooth);
+            me.polygons[0].use_smooth = false;
+            const one = me.polygons.map((p) => p.use_smooth);
             me.shade_flat();
             const flat = me.polygons.map((p) => p.use_smooth);
-            return {count: me.polygons.length, smooth, flat,
+            return {count: me.polygons.length, smooth, one, flat,
                     smoothAll: smooth.every((v) => v === true), flatAll: flat.every((v) => v === false)};
             "#,
         );
         assert_eq!(out["count"], json!(2), "{out}");
         assert_eq!(out["smooth"], json!([true, true]), "{out}");
+        assert_eq!(out["one"], json!([false, true]), "{out}");
         assert_eq!(out["flat"], json!([false, false]), "{out}");
         assert_eq!(out["smoothAll"], json!(true), "{out}");
         assert_eq!(out["flatAll"], json!(true), "{out}");
