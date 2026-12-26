@@ -612,6 +612,38 @@ impl BlockPayload {
         Some(())
     }
 
+    /// Replace an equal-sized column, sharing its backing for sparse changes.
+    /// A dense replacement takes ownership of the new buffer instead.
+    pub fn replace_column(&mut self, bytes: Vec<u8>) -> bool {
+        debug_assert_eq!(self.len(), bytes.len());
+        let mut patches = [(0, 0); 8];
+        let mut n = 0;
+        let mut offset = 0;
+        let mut sparse = true;
+        'spans: for span in self.chunks() {
+            for current in span.chunks(PAYLOAD_PAGE) {
+                let end = offset + current.len();
+                if current != &bytes[offset..end] {
+                    if n == patches.len() {
+                        sparse = false;
+                        break 'spans;
+                    }
+                    patches[n] = (offset, end);
+                    n += 1;
+                }
+                offset = end;
+            }
+        }
+        if !sparse {
+            *self = bytes.into();
+        } else {
+            for &(start, end) in &patches[..n] {
+                self.write_at(start, &bytes[start..end]).unwrap();
+            }
+        }
+        n != 0
+    }
+
     /// Replace bytes while sharing every unmodified page with existing copies.
     pub fn write_at(&mut self, offset: usize, mut input: &[u8]) -> Option<()> {
         offset.checked_add(input.len()).filter(|&end| end <= self.len())?;
