@@ -506,8 +506,7 @@ pub(crate) fn derive_identity(
     document_id: Option<Id>,
 ) -> (Id, Id) {
     let document_id = document_id.unwrap_or_else(|| {
-        // Same digest either way; the tree hash splits across threads.
-        blake3::Hasher::new().update_rayon(blend.as_bytes()).finalize().as_bytes()[..16]
+        blake3::hash(blend.as_bytes()).as_bytes()[..16]
             .try_into()
             .unwrap()
     });
