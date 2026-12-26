@@ -1456,22 +1456,10 @@ impl NativeEngine {
     }
 
     pub fn object_dimensions(&self, object: Handle, evaluated: bool) -> Result<[f32; 3]> {
-        let bb = self.object_bound_box(object, evaluated)?;
-        let local = [
-            (bb[4][0] - bb[0][0]).max(0.0),
-            (bb[2][1] - bb[0][1]).max(0.0),
-            (bb[1][2] - bb[0][2]).max(0.0),
-        ];
-        let mw = self.get_json(object, "matrix_world")?;
-        let mut flat = [0.0_f32; 16];
-        if let Some(arr) = mw.as_array() {
-            for (i, v) in arr.iter().take(16).enumerate() {
-                flat[i] = v.as_f64().unwrap_or(0.0) as f32;
-            }
-        } else {
-            flat = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
-        }
-        // `get_json("matrix_world")` is column-major [c0r0, c0r1, c0r2, c0r3, c1r0, ...].
+        let (min, max) = self.object_local_bounds(object, evaluated)?;
+        let local = std::array::from_fn::<_, 3, _>(|i| (max[i] - min[i]).max(0.0));
+        let flat = self.world_matrix_columns(object)?.map(|v| if v.is_finite() { v } else { 0.0 });
+        // Column-major [c0r0, c0r1, c0r2, c0r3, c1r0, ...].
         let col_len = |c: usize| -> f32 {
             let b = c * 4;
             (flat[b] * flat[b] + flat[b + 1] * flat[b + 1] + flat[b + 2] * flat[b + 2]).sqrt()
