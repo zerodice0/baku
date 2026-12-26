@@ -253,10 +253,11 @@ pub(super) fn sample_with_warnings(
     sample_with_actions(file, objects, frame, warnings, None)
 }
 
-/// Sample an independent root without walking ancestors, children or layer membership.
-pub(super) fn sample_root(
+/// Sample the object against its already resolved parent, without walking the scene.
+pub(super) fn sample_object(
     file: &Blend<'_>,
     object: &mut Object,
+    parent_world: Mat4,
     frame: f32,
     warnings: &mut Vec<String>,
     held: Option<&HeldChannel<'_>>,
@@ -271,7 +272,10 @@ pub(super) fn sample_root(
         values.retain(|(path, index), _| !held(object.old, path, *index));
     }
     if let Some(pose) = local(raw, object, &values).filter(|pose| pose.is_finite()) {
-        object.matrix_world = (Mat4::IDENTITY * pose).to_cols_array_2d();
+        let world = parent_world * pose;
+        if world.is_finite() {
+            object.matrix_world = world.to_cols_array_2d();
+        }
     }
 }
 

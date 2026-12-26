@@ -63,7 +63,7 @@ enum Edit {
     Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
     AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
     AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, LinkUpdate,
-    StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh,
+    StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply,
 }
 
 fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
@@ -155,6 +155,11 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
             let mesh = e.copy_id(mesh(e, 0)?)?;
             e.create_object("Copy with geometry", Some(mesh)).map(drop)
         }
+        AddAndApply => {
+            let object = object(e, 3)?;
+            let modifier = e.create_modifier(object, "SOLIDIFY", "New shell")?;
+            e.apply_modifier(object, modifier, true, true).map(drop)
+        }
         Frame => e.frame_set(1 + (value % 8) as i32),
         AddCamera | AddLight => {
             let (kind, name) = if matches!(edit, AddCamera) { (Kind::Camera, "Shot") } else { (Kind::Light, "Lamp") };
@@ -229,7 +234,7 @@ fn trial(seed: u32) -> Result<()> {
     let mut deck = [Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
         AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
         AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, LinkUpdate,
-        StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh];
+        StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply];
     for _ in 0..3 {
         for i in (1..deck.len()).rev() { deck.swap(i, next() % (i + 1)); }
         for edit in deck {
@@ -269,6 +274,107 @@ fn trial(seed: u32) -> Result<()> {
             if let Err(error) = result { panic!("seed={seed} trace={trace:?}: {error:?}"); }
             if matches!(edit, Undo | Redo | Restore | Reclaim) { assert_cold(&e, seed, &trace)?; }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn bevel_hide_and_new_modifier_apply_match_cold_evaluation() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+
+    let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let bevel = engine.create_modifier(cube, "BEVEL", "Round")?;
+    engine.set_json(bevel, "width", json!(0.08))?;
+    engine.validate_command_edits(&engine.checkpoint())?;
+    let _ = engine.snapshot();
+    for hidden in [true, false] {
+        let checkpoint = engine.checkpoint();
+        EVAL_COUNTS.with(|counts| counts.borrow_mut().full_lowers = 0);
+        engine.defer_edit_no_flush(|e| e.set_json(cube, "hide_render", json!(hidden)))?;
+        engine.validate_command_edits(&checkpoint)?;
+        EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().full_lowers, 0));
+        assert_cold(&engine, 0, &[(Edit::Hide, hidden as usize)])?;
+    }
+    for _ in 0..2 {
+        let checkpoint = engine.checkpoint();
+        EVAL_COUNTS.with(|counts| counts.borrow_mut().full_lowers = 0);
+        engine.defer_edit_no_flush(|e| {
+            let shell = e.create_modifier(cube, "SOLIDIFY", "New shell")?;
+            e.apply_modifier(cube, shell, false, true).map(drop)
+        })?;
+        engine.validate_command_edits(&checkpoint)?;
+        EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().full_lowers, 0));
+        assert_cold(&engine, 0, &[(Edit::AddAndApply, 0)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bevel_slot_edit_and_mesh_copy_match_cold_evaluation() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+
+    let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let root = engine.ptr(engine.active_scene()?, "collection")?.unwrap();
+    let bevel = engine.create_modifier(cube, "BEVEL", "Round")?;
+    engine.set_json(bevel, "width", json!(0.08))?;
+    let material = engine.create(Kind::Material, "Surface")?;
+    engine.enable_nodes(material)?;
+    let mesh = engine.ptr(cube, "data")?.unwrap();
+    let _ = engine.snapshot();
+    for edit in [Edit::AssignMaterial, Edit::CopyMeshObject] {
+        let checkpoint = engine.checkpoint();
+        EVAL_COUNTS.with(|counts| counts.borrow_mut().full_lowers = 0);
+        engine.defer_edit_no_flush(|e| {
+            if matches!(edit, Edit::AssignMaterial) {
+                e.clear_materials(mesh)?;
+                e.append_material(mesh, material)
+            } else {
+                let copy = e.copy_id(cube)?;
+                let copied_mesh = e.copy_id(mesh)?;
+                e.set_ptr(copy, "data", Some(copied_mesh))?;
+                e.link_object(root, copy)
+            }
+        })?;
+        engine.validate_command_edits(&checkpoint)?;
+        EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().full_lowers, 0, "{edit:?}"));
+        assert_cold(&engine, 0, &[(edit, 0)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn keyed_bevel_child_seeks_without_relowering_static_geometry() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+
+    let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = engine.find(Kind::Object, "Cube")?;
+    let parent = engine.create_object("Parent", None)?;
+    engine.set_vec(parent, "location", &[2., -1., 0.5])?;
+    engine.set_ptr(cube, "parent", Some(parent))?;
+    let bevel = engine.create_modifier(cube, "BEVEL", "Round")?;
+    engine.set_json(bevel, "width", json!(0.08))?;
+    let _ = engine.snapshot();
+    for (frame, x) in [(1, 0.), (10, 3.)] {
+        let checkpoint = engine.checkpoint();
+        EVAL_COUNTS.with(|counts| counts.borrow_mut().full_lowers = 0);
+        engine.defer_edit_no_flush(|e| {
+            e.set_vec(cube, "location", &[x, 0., 0.])?;
+            e.keyframe_insert(cube, "location", -1, Some(f64::from(frame)))
+        })?;
+        engine.validate_command_edits(&checkpoint)?;
+        EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().full_lowers, 0));
+        assert_cold(&engine, 0, &[(Edit::Key, frame as usize)])?;
+    }
+    for frame in [6, 6, 10, 1] {
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        engine.frame_set(frame)?;
+        EVAL_COUNTS.with(|counts| {
+            assert_eq!(counts.borrow().full_lowers, 0);
+            assert_eq!(counts.borrow().mesh_lowers, 0);
+        });
+        assert_cold(&engine, 0, &[(Edit::Frame, frame as usize)])?;
     }
     Ok(())
 }

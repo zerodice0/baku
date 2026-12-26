@@ -356,7 +356,7 @@ impl ActionInputs {
 
 pub(super) fn transform_action(blend: &Blend<'_>, raw: Value<'_>, inputs: &[ba_blend::rig::Action]) -> Option<u64> {
     let data = ba_anim::action::anim_data(raw)?;
-    if raw.ptr("parent") != 0 || !data.tracks.is_empty()
+    if !data.tracks.is_empty()
         || raw.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0)
     {
         return None;
@@ -533,7 +533,8 @@ impl DependencyPlan {
                 }
                 if !o.modifiers.is_empty()
                     && (patched_objects.contains(&o.old)
-                        || (ob_has_adt && !super::eval::evaluated_geometry_cache::object_local(blend, o)))
+                        || (ob_has_adt && (raw.and_then(|raw| transform_action(blend, raw, &cached_actions)).is_none()
+                            || !super::eval::evaluated_geometry_cache::transform_independent(blend, o))))
                 {
                     dyn_geom_obs.insert(o.old);
                 }
@@ -555,7 +556,7 @@ impl DependencyPlan {
                     if parent_moves {
                         changed |= dyn_xform_obs.insert(o.old);
                         if !o.modifiers.is_empty()
-                            && !super::eval::evaluated_geometry_cache::object_local(blend, o)
+                            && !super::eval::evaluated_geometry_cache::transform_independent(blend, o)
                         {
                             changed |= dyn_geom_obs.insert(o.old);
                         }

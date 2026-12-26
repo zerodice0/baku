@@ -1639,9 +1639,24 @@ fn modifier_cage(
 ) -> Result<Mesh> {
     let file = file.clone_shared().with_root_bound(None)
         .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
-    let mut objects: Vec<_> = file.objects().collect();
     let frame = nodes_mesh::saved_frame(&file)?;
-    super::animation::sample(&file, &mut objects, frame);
+    let local = if !include_prefix && include_modifier && source.is_some()
+        && file.get(object_old).is_some_and(|raw| raw.ptr("adt") == 0)
+    {
+        file.object(object_old).filter(|object| object.modifiers.iter().any(|modifier| {
+            modifier.old == modifier_old && evaluated_geometry_cache::independent(&file, modifier)
+        }))
+    } else {
+        None
+    };
+    let mut all_objects;
+    let objects = if let Some(object) = &local {
+        std::slice::from_ref(object)
+    } else {
+        all_objects = file.objects().collect::<Vec<_>>();
+        super::animation::sample(&file, &mut all_objects, frame);
+        &all_objects
+    };
     let object = objects.iter().find(|o| o.old == object_old).context("missing modifier owner")?;
     let modifier = object.modifiers.iter().find(|m| m.old == modifier_old).context("modifier is not on the owner")?;
     ensure!(!skip_in_stack(&modifier.kind), "modifier is not a mesh operation");
@@ -1662,11 +1677,11 @@ fn modifier_cage(
         .filter(|m| include_prefix && modifier_visible(&file, m) && !skip_in_stack(&m.kind))
         .chain(include_modifier.then_some(modifier));
     let sample = if active.clone().any(|m| matches!(m.kind.as_str(), "ARMATURE" | "HOOK" | "LATTICE" | "UV_WARP")) {
-        super::rigs::evaluate_pose(&file, std::path::Path::new("."), &objects, frame)
+        super::rigs::evaluate_pose(&file, std::path::Path::new("."), objects, frame)
     } else {
         super::rigs::Sample::default()
     };
-    let nodes = NodesContext::new(&objects, &sample.skins, &worlds, &sample.poses);
+    let nodes = NodesContext::new(objects, &sample.skins, &worlds, &sample.poses);
     let slots = vec![[0; 16]; object.material_slots.len().max(1)];
     let mut warnings = Vec::new();
     nodes.active.borrow_mut().push(object.old);

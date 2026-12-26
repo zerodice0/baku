@@ -900,10 +900,24 @@ impl<'a> Edit<'a> {
                 };
                 let old = value.bytes();
                 let mut fields = ["loc", "dloc", "rot", "drot", "quat", "dquat",
-                    "rotAxis", "drotAxis", "rotAngle", "drotAngle", "size", "dsize", "rotmode"]
+                    "rotAxis", "drotAxis", "rotAngle", "drotAngle", "size", "dsize", "rotmode",
+                    "visibility_flag", "restrictflag"]
                     .map(|name| value.field(name).map(|field| {
                         let start = field.offset() - value.offset();
-                        start..start + field.bytes().len()
+                        let end = start + field.bytes().len();
+                        if matches!(name, "visibility_flag" | "restrictflag") {
+                            let low = match self.file.header().endian {
+                                Endian::Little => start,
+                                Endian::Big => end - 1,
+                            };
+                            // A render-only toggle on a viewport-enabled object
+                            // cannot transition its stack into the disabled cage.
+                            if old[low] & 1 != 0 || (old[low] ^ bytes[low]) & !4 != 0 {
+                                return 0..0;
+                            }
+                            return low..low + 1;
+                        }
+                        start..end
                     }).unwrap_or_default());
                 fields.sort_unstable_by_key(|r| r.start);
                 let mut cursor = 0;
@@ -986,6 +1000,13 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
     let mut objects = Vec::new();
     let mut meshes = Vec::new();
     let mesh = |old| file.id_block_meta(old).is_some_and(|meta| meta.code == *b"ME\0\0");
+    let rewires = |id: Value<'_>, bytes: &[u8]| id.field("data").is_some_and(|field| {
+        let start = field.offset() - id.offset();
+        field.bytes() != &bytes[start..start + field.bytes().len()]
+    });
+    let rewired = |id: Value<'_>| delta.changed_ids.iter().any(|(old, bytes)| {
+        *old == id.old() && rewires(id, bytes)
+    });
     for owner in delta.shared_data.iter().map(|(owner, _, _)| *owner)
         .chain(delta.shared_data_runs.iter().map(|run| run.owner))
     {
@@ -1047,7 +1068,9 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
             if pointer("mat") != Some(block.old) && pointer("matbits") != Some(block.old) {
                 return None;
             }
-            meshes.push(raw.ptr("data"));
+            if !rewires(raw, bytes) {
+                meshes.push(raw.ptr("data"));
+            }
         }
     }
     for &old in &delta.deleted_ids {
@@ -1069,7 +1092,8 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         }
         match id.ty() {
             "Object" if only(id, bytes, ["parent", "parentinv", "parsubstr", "partype", "id.us",
-                "visibility_flag", "restrictflag"]) => {
+                "visibility_flag", "restrictflag"]) || rewires(id, bytes)
+                    && only(id, bytes, ["data", "mat", "matbits", "totcol", "actcol"]) => {
                 objects.push(*old);
             }
             "Object" if mesh(id.ptr("data")) && only(id, bytes, ["mat", "matbits", "totcol", "actcol"]) => {
@@ -1088,10 +1112,12 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         }
         let key = Key::data(*owner, *old);
         let value = key.value(file).ok()?;
-        if file.get(*owner).is_some_and(|raw| raw.ty() == "Object" && mesh(raw.ptr("data"))
+        if let Some(raw) = file.get(*owner).filter(|raw| raw.ty() == "Object" && mesh(raw.ptr("data"))
             && [raw.ptr("mat"), raw.ptr("matbits")].contains(old))
         {
-            meshes.push(file.get(*owner)?.ptr("data"));
+            if !rewired(raw) {
+                meshes.push(raw.ptr("data"));
+            }
             continue;
         }
         match value.ty() {
@@ -1114,7 +1140,9 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         } else if let Some(raw) = file.get(owner).filter(|raw| {
             raw.ty() == "Object" && mesh(raw.ptr("data")) && [raw.ptr("mat"), raw.ptr("matbits")].contains(&old)
         }) {
-            meshes.push(raw.ptr("data"));
+            if !rewired(raw) {
+                meshes.push(raw.ptr("data"));
+            }
         } else if !Key::data(owner, old).value(file).is_ok_and(|value| matches!(value.ty(), "Base" | "CollectionObject")) {
             return None;
         }

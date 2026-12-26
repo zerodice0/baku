@@ -13,7 +13,7 @@ fn local_kind(kind: &str) -> bool {
     matches!(kind, "SUBSURF" | "EDGE_SPLIT" | "SMOOTH" | "DECIMATE" | "SOLIDIFY" | "TRIANGULATE" | "WEIGHTED_NORMAL")
 }
 
-fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
+pub(in crate::blend_bridge) fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
     local_kind(&m.kind) || file.get(m.old).is_some_and(|v| match m.kind.as_str() {
         "MIRROR" => v.ptr("mirror_ob") == 0,
         "ARRAY" => v.ptr("start_cap") == 0 && v.ptr("end_cap") == 0

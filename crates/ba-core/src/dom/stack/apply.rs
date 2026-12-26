@@ -550,7 +550,7 @@ impl NativeEngine {
                 "Modifier cannot be applied to a mesh with shape keys",
             ));
         }
-        let base = (users <= 1).then(|| self.modifier_apply_base()).flatten();
+        let base = (users <= 1).then(|| self.modifier_apply_base(object)).flatten();
         if users <= 1 && key == 0 {
             let direct = if kind == "ARMATURE" {
                 self.direct_armature(object, modifier, mesh)

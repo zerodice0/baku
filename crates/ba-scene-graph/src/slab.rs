@@ -846,14 +846,10 @@ impl Snapshot {
     /// Apply a targeted incremental delta to this already-validated snapshot,
     /// reusing pre-hashed, pre-validated slabs for all untouched records.
     pub fn patch_incremental(&self, patch: SnapshotPatch) -> Result<Snapshot, Error> {
-        // Keep this on the entity editor's edge-preserving path: a transform
-        // need not walk the graph to recheck already validated references.
-        if !patch.entities_put.is_empty()
-            && patch.entities_remove.is_empty()
-            && patch.document_id.is_none()
+        // A time or pose change cannot invalidate previously checked edges.
+        if patch.entities_remove.is_empty()
+            && patch.document_id.is_none_or(|id| id == self.root_record().document_id)
             && patch.scene_id.is_none()
-            && patch.frame.is_none()
-            && patch.subframe.is_none()
             && patch.fps.is_none()
             && patch.provenance.is_none()
             && patch.meshes_put.is_empty()
@@ -872,7 +868,7 @@ impl Snapshot {
             && patch.assets_put.is_empty()
             && patch.assets_put_prehashed.is_empty()
             && patch.assets_remove.is_empty()
-            && patch.resources.slabs.is_empty()
+            && patch.resources.slabs.keys().all(|hash| self.slabs.slabs.contains_key(hash))
             && patch.entities_put.iter().all(|e| {
                 self.entity(e.id).is_some_and(|old| same_edges(&old, e))
             })
@@ -882,7 +878,19 @@ impl Snapshot {
                 let ops: Vec<_> = patch.entities_put.into_iter()
                     .map(|entity| SceneOp::Put(Box::new(entity)))
                     .collect();
-                return self.apply(0, &ops).map(|(snapshot, _, _)| snapshot);
+                let (mut snapshot, _, _) = self.apply(0, &ops)?;
+                if patch.frame.is_some() || patch.subframe.is_some() {
+                    let mut root = snapshot.root_record();
+                    root.frame = patch.frame.unwrap_or(root.frame);
+                    root.subframe = patch.subframe.unwrap_or(root.subframe);
+                    require((0.0..1.0).contains(&root.subframe), "root")?;
+                    let next = snapshot.slabs.record(1, &root)?;
+                    if snapshot.root != next {
+                        snapshot.slabs.slabs.remove(&snapshot.root);
+                        snapshot.root = next;
+                    }
+                }
+                return Ok(snapshot);
             }
         }
         let mut r = self.slabs.clone();

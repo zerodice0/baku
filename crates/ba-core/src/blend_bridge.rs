@@ -1073,6 +1073,14 @@ impl EvalCache {
         })
     }
 
+    pub(crate) fn mesh_mode_is_metadata(&self, base: u64) -> bool {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        guard.last.as_ref().is_some_and(|last| {
+            last.authored_rev == Some(base)
+                && last.plan.as_ref().is_some_and(|plan| plan.isolated_materials)
+        })
+    }
+
     pub(crate) fn authored_normal_topology(
         &self, sidecar: &BlendSidecar, rev: u64, old: u64,
     ) -> Option<Arc<PreviewPolygons>> {
@@ -1361,18 +1369,50 @@ impl EvalCache {
             (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref()),
             |inputs| (inputs.actions.as_slice(), &inputs.stacks),
         );
-        let mut entities = Vec::with_capacity(owners.len());
-        let mut animated = Vec::new();
-        let mut warnings = Vec::new();
+        let children = plan.plain_objects.as_ref().map(|plain| &plain.children);
+        let mut descendants = Vec::new();
+        let mut visited = HashSet::new();
+        let mut extend_children = |owner| {
+            if let Some(next) = children.and_then(|children| children.get(&owner)) {
+                descendants.extend(next.iter().copied().filter(|child| {
+                    !owners.contains(child) && visited.insert(*child)
+                }));
+            }
+        };
         for &owner in owners {
-            if !plan.isolated_transforms.contains(&owner) {
-                return Ok(None);
+            extend_children(owner);
+        }
+        // Follow only ancestry edges changed by this command.
+        let mut cursor = 0;
+        while let Some(&owner) = descendants.get(cursor) {
+            if let Some(next) = children.and_then(|children| children.get(&owner)) {
+                descendants.extend(next.iter().copied().filter(|child| {
+                    !owners.contains(child) && visited.insert(*child)
+                }));
             }
+            cursor += 1;
+        }
+        let mut entities = Vec::with_capacity(owners.len() + descendants.len());
+        let mut animated = Vec::new();
+        let mut static_ancestors = HashMap::new();
+        let mut warnings = Vec::new();
+        for &owner in owners.iter().chain(&descendants) {
             let Some(mut object) = blend.object(owner) else { return Ok(None); };
-            if object.parent.is_some() && blend.object_world(owner).is_none() {
-                return Ok(None);
-            }
             let raw = blend.get(owner).expect("decoded object");
+            if !plan.isolated_transforms.contains(&owner) {
+                let Some(plain) = &plan.plain_objects else { return Ok(None); };
+                // The cached leaf proof excludes parents. A static mesh parent
+                // has the same pose proof once its child edges are in the batch.
+                if !plain.children.contains_key(&owner) || plain.camera_targets.contains(&owner)
+                    || plan.geometry_targets.contains(&owner) || plan.dyn_geom_obs.contains(&owner)
+                    || !matches!(object.ty, ObjectType::Mesh | ObjectType::Empty)
+                    || raw.ptr("adt") != 0 || raw.ptr("constraints.first") != 0
+                    || raw.int("partype") & 15 != 0
+                    || !eval::evaluated_geometry_cache::transform_independent(blend, &object)
+                {
+                    return Ok(None);
+                }
+            }
             if raw.ptr("adt") != 0 {
                 let Some(action) = eval_plan::transform_action(blend, raw, inputs.0) else { return Ok(None); };
                 if keyframes_changed && blend.id_referrers().of(action).into_iter().any(|block| {
@@ -1380,10 +1420,34 @@ impl EvalCache {
                 }) {
                     return Ok(None);
                 }
+                let parent_world = if let Some(parent) = object.parent {
+                    let Some(world) = blend.object_world(parent) else { return Ok(None); };
+                    // The frame sampler must be able to reach a keyed child from
+                    // an authored root, even when those ancestors never animate.
+                    let mut next = Some(parent);
+                    while let Some(parent) = next {
+                        if static_ancestors.contains_key(&parent) {
+                            break;
+                        }
+                        let Some(ancestor) = blend.object(parent) else { return Ok(None); };
+                        next = ancestor.parent;
+                        static_ancestors.insert(parent, ancestor);
+                    }
+                    Mat4::from_cols_array_2d(&world)
+                } else {
+                    Mat4::IDENTITY
+                };
                 animated.push(object.clone());
-                animation::sample_root(blend, &mut object, frame, &mut warnings, None, inputs);
+                animation::sample_object(blend, &mut object, parent_world, frame, &mut warnings, None, inputs);
                 if !warnings.is_empty() {
                     return Ok(None);
+                }
+            } else {
+                if object.parent.is_some() && blend.object_world(owner).is_none() {
+                    return Ok(None);
+                }
+                if plan.dyn_closure_obs.contains(&owner) {
+                    static_ancestors.insert(owner, object.clone());
                 }
             }
             if let Some(mut entity) = previous.entity(sidecar.object_key(owner)) {
@@ -1399,6 +1463,14 @@ impl EvalCache {
         if let Some(inputs) = updated_inputs {
             plan.cached_actions = Arc::new(inputs.actions);
             plan.cached_stacks = Arc::new(inputs.stacks);
+        }
+        for (old, ancestor) in static_ancestors {
+            if let Some((base, _)) = plan.dyn_base_objects.iter_mut().find(|(object, _)| object.old == old) {
+                *base = ancestor;
+            } else {
+                plan.dyn_closure_obs.push(old);
+                plan.dyn_base_objects.push((ancestor, false));
+            }
         }
         for object in animated {
             if let Some((base, _)) = plan.dyn_base_objects.iter_mut().find(|(base, _)| base.old == object.old) {
@@ -1589,7 +1661,7 @@ impl EvalCache {
         let mut active_camera = last.base_scene.render.camera;
         let default_id = key(last.namespace, b"MA", 0);
         let mut needs_default = false;
-        let mut has_cap_geometry = false;
+        let mut has_evaluated_geometry = false;
         for old in affected {
             if last.modifier_warning_owners.as_ref().is_some_and(|owners| owners.contains(&old)) {
                 return Ok(None);
@@ -1614,27 +1686,36 @@ impl EvalCache {
             let count = membership.get(&old).or_else(|| plain.links.get(&old)).copied().unwrap_or(0);
             let next = if let Some(raw) = blend.get(old) {
                 if raw.ty() != "Object" || raw.ptr("id.lib") != 0 || raw.ptr("adt") != 0
-                    || raw.ptr("modifiers.first") != 0 || raw.ptr("constraints.first") != 0
-                    || raw.int("partype") & 15 != 0 || raw.ptr("instance_collection") != 0
+                    || raw.ptr("constraints.first") != 0 || raw.int("partype") & 15 != 0
+                    || raw.ptr("instance_collection") != 0
                     || surface::light_settings::has_object_overrides(raw)
                 {
                     return Ok(None);
                 }
                 let Some(mut object) = blend.object(old) else { return Ok(None) };
                 animation::layer_geometry::apply_plain_mode(blend, &mut object);
+                let evaluated = eval::object_geometry_binding(blend, &object);
+                if !object.modifiers.is_empty()
+                    && (object.ty != ObjectType::Mesh
+                        || !eval::evaluated_geometry_cache::transform_independent(blend, &object))
+                {
+                    return Ok(None);
+                }
                 let (geometry, cap_geometry) = match object.ty {
                     ObjectType::Mesh if !object.material_slots.iter().any(|slot| slot.linked_to_object) => {
                         let Some(data) = blend.get(object.data).filter(|data| {
                             data.ty() == "Mesh" && data.ptr("id.lib") == 0 && data.ptr("key") == 0
                         }) else { return Ok(None); };
-                        let caps = eval::nonmesh::polygon_caps::has_ngons(data);
+                        let caps = !evaluated && eval::nonmesh::polygon_caps::has_ngons(data);
                         if caps && blend.object_data_users(object.data).as_slice() != [old] {
                             // A shared cap takes its evaluated ID from the first
                             // authored object, even if that object is unlinked.
                             return Ok(None);
                         }
-                        has_cap_geometry |= caps;
-                        (key(last.namespace, b"ME", if caps { old } else { object.data }), caps)
+                        has_evaluated_geometry |= evaluated || caps;
+                        let id = if evaluated { key(last.namespace, b"evaluated", old) }
+                            else { key(last.namespace, b"ME", if caps { old } else { object.data }) };
+                        (id, caps)
                     }
                     ObjectType::Empty | ObjectType::Light | ObjectType::Camera => ([0; 16], false),
                     _ => return Ok(None),
@@ -1671,11 +1752,18 @@ impl EvalCache {
                         if cap_geometry {
                             eval::nonmesh::polygon_caps::split(&mut source);
                         }
-                        let Ok(mesh) = geometry::lower(&source, slots) else { return Ok(None); };
-                        let polygon = preview_polygons(&source, &mesh);
-                        let safe_local_positions = mesh.positions.iter().flatten().copied().all(safe_local_position);
+                        let (mesh, polygon) = if evaluated {
+                            let Some((mesh, polygon)) = lower_isolated_stack(blend, &object, &mut source, &slots, &self.1)
+                            else { return Ok(None); };
+                            (mesh, polygon)
+                        } else {
+                            let Ok(mesh) = geometry::lower(&source, slots) else { return Ok(None); };
+                            let polygon = preview_polygons(&source, &mesh);
+                            (Arc::new(mesh), polygon)
+                        };
+                        let safe_local_positions = !evaluated && mesh.positions.iter().flatten().copied().all(safe_local_position);
                         entry.insert((CachedMesh {
-                            input_hash: 0, mesh: Arc::new(mesh), reusable: false, safe_local_positions,
+                            input_hash: 0, mesh, reusable: false, safe_local_positions,
                             warnings: Vec::new(),
                         }, polygon));
                     }
@@ -1960,7 +2048,7 @@ impl EvalCache {
                 plan.isolated_transforms.remove(&old);
             }
         }
-        if has_cap_geometry {
+        if has_evaluated_geometry {
             plan.all_plain_meshes = false;
         }
         last.row_geometry.take();
@@ -2003,13 +2091,14 @@ impl EvalCache {
         let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else {
             return Ok(None);
         };
-        if applied && (!plan.can_incremental || polygon_path_dependent(blend)) {
+        if applied && (!plan.can_incremental || plan.path_dependent && polygon_path_dependent(blend)) {
             return Ok(None);
         }
         let mut patch = graph::SnapshotPatch::default();
         let mut polygons = Vec::new();
         let mut binding_changes = HashMap::<Id, isize>::new();
         let mut cache_updates = Vec::new();
+        let mut keep_plan = true;
         for &old in owners {
             if last.modifier_warning_owners.as_ref().is_some_and(|owners| owners.contains(&old)) {
                 return Ok(None);
@@ -2029,6 +2118,7 @@ impl EvalCache {
                 if plan.geometry_targets.contains(&old) || !isolated_modifier_apply(blend, &object) {
                     return Ok(None);
                 }
+                keep_plan &= plan.isolated_transforms.contains(&old);
             }
             let Some(mut entity) = previous.entity(sidecar.object_key(old)) else { continue; };
             let evaluated_id = key(last.namespace, b"evaluated", old);
@@ -2046,31 +2136,13 @@ impl EvalCache {
                 return Ok(None);
             }
             let (id, mut mesh, polygon, input) = if evaluated {
-                let worlds = HashMap::new();
-                let skins = HashMap::new();
-                let poses = HashMap::new();
-                let nodes = eval::NodesContext::new(std::slice::from_ref(&object), &skins, &worlds, &poses)
-                    .with_geometry_cache(Some(&self.1));
-                let mut warnings = Vec::new();
-                let mut cage = None;
-                let mut remaining = usize::MAX;
-                let Ok(result) = eval::lower_in_with_cage_warnings(
-                    blend, &mut mesh, &object, &cached.mesh.slots, None, &mut remaining,
-                    &nodes, Some(&mut cage), &mut warnings,
-                ) else {
-                    return Ok(None);
-                };
-                if !warnings.is_empty() || !result.attrs.is_empty() || (result.indices.is_empty()
-                    && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
-                {
-                    return Ok(None);
-                }
-                let polygon = cage.as_deref().and_then(|cage| preview_polygons(cage, &result));
+                let Some((result, polygon)) = lower_isolated_stack(blend, &object, &mut mesh, &cached.mesh.slots, &self.1)
+                else { return Ok(None); };
                 let id = evaluated_id;
                 // A local subdivision can reuse this binding on a later pose-only edit.
                 let input = (!applied).then(|| mesh_input_hash(
                     blend, object.data, id, &result.slots, Some(&object),
-                    &HashMap::new(), &worlds, &skins, &poses, &last.material_fingerprints,
+                    &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &last.material_fingerprints,
                 ));
                 (id, Arc::unwrap_or_clone(result), polygon, input)
             } else {
@@ -2087,10 +2159,13 @@ impl EvalCache {
                 (id, result, polygon, None)
             };
             ensure_material_uv(&mut mesh, &last.base_scene);
-            let cache = input.map(|(input_hash, frame_sensitive)| CachedMesh {
-                mesh: Arc::new(mesh.clone()), input_hash, reusable: !frame_sensitive,
-                safe_local_positions: false, warnings: Vec::new(),
-            });
+            let cache = CachedMesh {
+                mesh: Arc::new(mesh.clone()),
+                input_hash: input.map_or(0, |(hash, _)| hash),
+                reusable: input.is_some_and(|(_, frame_sensitive)| !frame_sensitive),
+                safe_local_positions: false,
+                warnings: Vec::new(),
+            };
             cache_updates.push((id, cache));
             if let Some(polygon) = polygon {
                 polygons.push((id, polygon));
@@ -2133,17 +2208,11 @@ impl EvalCache {
         }
         for (id, cache) in cache_updates {
             previews.remove(&id);
-            if let Some(cache) = cache {
-                last.meshes.insert(id, cache);
-            } else {
-                // The prior fingerprint cannot authorize reuse of the replacement
-                // slab, even if undo restores the authored inputs it describes.
-                last.meshes.remove(&id);
-            }
+            last.meshes.insert(id, cache);
         }
         previews.extend(polygons);
-        if applied {
-            // Applying a modifier can change the dependency proof.
+        if !keep_plan {
+            // The prior proof need not describe a stack that was not isolated.
             last.plan = None;
         } else {
             // An object-local stack preserves the transform and frame proofs.
@@ -3557,7 +3626,7 @@ fn isolated_modifier_apply(blend: &Blend<'_>, object: &Object) -> bool {
     let Some(mesh) = blend.get(object.data) else { return false };
     if raw.ptr("constraints.first") != 0 || raw.ptr("adt") != 0
         || mesh.ptr("adt") != 0 || mesh.ptr("id.lib") != 0
-        || !eval::evaluated_geometry_cache::object_local(blend, object)
+        || !eval::evaluated_geometry_cache::transform_independent(blend, object)
     {
         return false;
     }
@@ -3573,6 +3642,34 @@ fn isolated_modifier_apply(blend: &Blend<'_>, object: &Object) -> bool {
     }) && referrers.of(object.data).into_iter().all(|block| {
         block.owner == object.data || block.owner == old && block.meta.code == *b"OB\0\0"
     })
+}
+
+fn lower_isolated_stack(
+    blend: &Blend<'_>,
+    object: &Object,
+    source: &mut ba_blend::mesh::Mesh,
+    slots: &[Id],
+    cache: &eval::evaluated_geometry_cache::GeometryCache,
+) -> Option<(Arc<graph::Mesh>, Option<Arc<PreviewPolygons>>)> {
+    let worlds = HashMap::new();
+    let skins = HashMap::new();
+    let poses = HashMap::new();
+    let nodes = eval::NodesContext::new(std::slice::from_ref(object), &skins, &worlds, &poses)
+        .with_geometry_cache(Some(cache));
+    let mut warnings = Vec::new();
+    let mut cage = None;
+    let mut remaining = usize::MAX;
+    let result = eval::lower_in_with_cage_warnings(
+        blend, source, object, slots, None, &mut remaining,
+        &nodes, Some(&mut cage), &mut warnings,
+    ).ok()?;
+    if !warnings.is_empty() || !result.attrs.is_empty()
+        || (result.indices.is_empty() && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
+    {
+        return None;
+    }
+    let polygon = cage.as_deref().and_then(|cage| preview_polygons(cage, &result));
+    Some((result, polygon))
 }
 
 fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {

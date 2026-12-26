@@ -1996,7 +1996,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                         {
                             run.engine.mesh_finish_edit_uv_selection(ob)?;
                         }
-                        let _ = run.engine.set_i32(ob, "mode", mode_bits);
+                        if matches!(mode_bits, 0 | 1) && run.engine.value(ob).is_ok_and(|v| v.int("type") == 1) {
+                            let _ = run.engine.mesh_set_edit_mode(ob, mode_bits);
+                        } else {
+                            let _ = run.engine.set_i32(ob, "mode", mode_bits);
+                        }
                     }
                     if next == "OBJECT" {
                         run.modes.remove(&ob.old());
