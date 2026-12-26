@@ -2447,10 +2447,16 @@ impl NativeEngine {
         Some(edits)
     }
 
-    fn modifier_apply_base(&self) -> Option<u64> {
-        (self.transaction_pending_link.is_none()
-            && (!self.doc.dirty || self.doc.lazy.flushed.get().is_some()))
-            .then_some(self.doc.plan_rev)
+    fn modifier_apply_base(&self, object: Handle) -> Option<u64> {
+        if self.transaction_pending_link.is_some() {
+            return None;
+        }
+        if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
+            return Some(self.doc.plan_rev);
+        }
+        let edits = self.doc.local_edits.as_ref()?;
+        (edits.kind == LocalEditKind::LocalModifier && edits.owners.len() == 1
+            && edits.owners.contains(&object.old())).then_some(edits.base)
     }
 
     fn note_modifier_apply(&mut self, base: Option<u64>, object: Handle) {

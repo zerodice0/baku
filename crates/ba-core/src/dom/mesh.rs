@@ -3850,6 +3850,29 @@ impl NativeEngine {
         })
     }
 
+    /// Set the authored mesh mode without disturbing an in-flight polygon edit
+    /// when no evaluated channels or node geometry can observe the mode.
+    pub fn mesh_set_edit_mode(&mut self, object: Handle, mode: i32) -> Result<()> {
+        self.writable(object)?;
+        let raw = self.value(object)?;
+        let base = if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
+            Some(self.doc.plan_rev)
+        } else {
+            self.doc.local_edits.as_ref().map(|edit| edit.base)
+                .or_else(|| self.doc.mesh_topology.as_ref().map(|edit| edit.base))
+        };
+        let metadata = matches!(mode, 0 | 1) && matches!(raw.int("mode"), 0 | 1)
+            && raw.ty() == "Object" && raw.int("type") == 1
+            && base.is_some_and(|base| self.doc.eval_cache.mesh_mode_is_metadata(base));
+        self.edit(|e| {
+            e.int(object.key, "mode", i64::from(mode))?;
+            if metadata {
+                e.note_metadata_only();
+            }
+            Ok(())
+        })
+    }
+
     pub fn mesh_finish_edit_uv_selection(&mut self, object: Handle) -> Result<()> {
         use super::{MeshAttributeDomain as Domain, MeshAttributeType as Ty, MeshAttributeValues as Values};
         let mesh = self.mesh_target_write(object)?;

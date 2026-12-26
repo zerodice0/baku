@@ -354,9 +354,21 @@ impl ActionInputs {
     }
 }
 
+pub(super) fn remember_dynamic_pose(plan: &mut DependencyPlan, object: Object, animated: bool) {
+    if animated {
+        plan.dyn_xform_obs.insert(object.old);
+    }
+    if let Some((base, _)) = plan.dyn_base_objects.iter_mut().find(|(base, _)| base.old == object.old) {
+        *base = object;
+    } else {
+        plan.dyn_closure_obs.push(object.old);
+        plan.dyn_base_objects.push((object, false));
+    }
+}
+
 pub(super) fn transform_action(blend: &Blend<'_>, raw: Value<'_>, inputs: &[ba_blend::rig::Action]) -> Option<u64> {
     let data = ba_anim::action::anim_data(raw)?;
-    if raw.ptr("parent") != 0 || !data.tracks.is_empty()
+    if !data.tracks.is_empty()
         || raw.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0)
     {
         return None;
@@ -533,7 +545,8 @@ impl DependencyPlan {
                 }
                 if !o.modifiers.is_empty()
                     && (patched_objects.contains(&o.old)
-                        || (ob_has_adt && !super::eval::evaluated_geometry_cache::object_local(blend, o)))
+                        || (ob_has_adt && (raw.and_then(|raw| transform_action(blend, raw, &cached_actions)).is_none()
+                            || !super::eval::evaluated_geometry_cache::transform_independent(blend, o))))
                 {
                     dyn_geom_obs.insert(o.old);
                 }
@@ -555,7 +568,7 @@ impl DependencyPlan {
                     if parent_moves {
                         changed |= dyn_xform_obs.insert(o.old);
                         if !o.modifiers.is_empty()
-                            && !super::eval::evaluated_geometry_cache::object_local(blend, o)
+                            && !super::eval::evaluated_geometry_cache::transform_independent(blend, o)
                         {
                             changed |= dyn_geom_obs.insert(o.old);
                         }
@@ -1731,9 +1744,15 @@ pub(super) fn lower_frame_incremental(
         } else if entity.visibility == 0 {
             entity.flags |= Entity::AUTHORED_HIDDEN;
         }
+        let dynamic_geometry = plan.dyn_geom_obs.contains(&o.old);
+        if !dynamic_geometry && let Some(previous) = prev_snap.entity(id) {
+            // A pose does not change the published binding. The decoded
+            // pose row need not carry the object data used to derive it.
+            entity.geometry = previous.geometry;
+        }
         match o.ty {
             ObjectType::Mesh
-                if blend.get(o.data).is_some_and(|v| v.ty() == "Mesh") =>
+                if dynamic_geometry && blend.get(o.data).is_some_and(|v| v.ty() == "Mesh") =>
             {
                 let mut slots: Vec<Id> = o
                     .material_slots
@@ -1745,22 +1764,18 @@ pub(super) fn lower_frame_incremental(
                 }
                 entity.geometry = if eval::object_geometry_binding(blend, o) {
                     let gid = key(b"evaluated", o.old);
-                    if plan.dyn_geom_obs.contains(&o.old) {
-                        dyn_evaluated.insert(gid, idx);
-                    }
+                    dyn_evaluated.insert(gid, idx);
                     gid
                 } else if o.material_slots.iter().any(|s| s.linked_to_object) {
                     key(b"override", o.old)
                 } else {
                     key(b"ME", o.data)
                 };
-                if plan.dyn_geom_obs.contains(&o.old) {
-                    dyn_bindings
-                        .entry(o.data)
-                        .or_default()
-                        .entry(entity.geometry)
-                        .or_insert(slots);
-                }
+                dyn_bindings
+                    .entry(o.data)
+                    .or_default()
+                    .entry(entity.geometry)
+                    .or_insert(slots);
             }
             ObjectType::Camera if plan.dyn_camera_obs.contains(&o.old) => {
                 dyn_camera_indices.push((id, idx));
@@ -2641,7 +2656,7 @@ pub(super) fn lower_frame_incremental(
     } else {
         let warnings = super::unique_warnings(warnings);
         cached.warnings.clone_from(&warnings);
-        cached.modifier_warning_owners = None;
+        cached.modifier_diagnostics = None;
         warnings
     };
     Ok(Some((next, warnings, Arc::clone(&cached.polygons))))

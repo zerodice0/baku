@@ -757,6 +757,7 @@ impl BlockDelta {
 struct EditHistory {
     revision: u64,
     entries: Vector<Arc<EditStep>>,
+    block_count: usize,
 }
 
 struct EditStep {
@@ -766,16 +767,17 @@ struct EditStep {
 
 impl EditHistory {
     fn record(&mut self, revision: u64, delta: &BlockDelta) {
-        const MAX_BLOCKS: usize = 256;
-        const MAX_EDITS: usize = 64;
+        const MAX_BLOCKS_PER_EDIT: usize = 256;
+        const MAX_HISTORY_BLOCKS: usize = 256 * 64;
+        const MAX_EDITS: usize = 512;
         let count = delta.added.len() + delta.deleted_ids.len() + delta.deleted_data.len()
             + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len()
             + delta.shared_data_runs.iter().map(|run| run.rows).sum::<usize>();
         let parent = std::mem::replace(&mut self.revision, revision);
-        if count > MAX_BLOCKS || delta.added.iter().any(|block| {
+        if count > MAX_BLOCKS_PER_EDIT || delta.added.iter().any(|block| {
             block.old == 0 || (block.owner.is_none() && !is_tracked_id(block.code, block.old))
         }) {
-            self.entries.clear();
+            self.reset(revision);
             return;
         }
         let mut blocks = Vec::with_capacity(count);
@@ -791,15 +793,19 @@ impl EditHistory {
             Some(owner) => (owner, Some(block.old), true),
             None => (block.old, None, true),
         }));
-        if self.entries.len() == MAX_EDITS {
-            self.entries.pop_front();
+        // Many short writes can belong to one command. Retain their touched
+        // blocks together without raising the previous worst-case block budget.
+        while self.entries.len() == MAX_EDITS || self.block_count + count > MAX_HISTORY_BLOCKS {
+            self.block_count -= self.entries.pop_front().expect("history length").blocks.len();
         }
+        self.block_count += count;
         self.entries.push_back(Arc::new(EditStep { parent, blocks }));
     }
 
     fn reset(&mut self, revision: u64) {
         self.revision = revision;
         self.entries.clear();
+        self.block_count = 0;
     }
 }
 

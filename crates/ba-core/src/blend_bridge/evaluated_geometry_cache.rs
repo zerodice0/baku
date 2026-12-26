@@ -13,7 +13,7 @@ fn local_kind(kind: &str) -> bool {
     matches!(kind, "SUBSURF" | "EDGE_SPLIT" | "SMOOTH" | "DECIMATE" | "SOLIDIFY" | "TRIANGULATE" | "WEIGHTED_NORMAL")
 }
 
-fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
+pub(in crate::blend_bridge) fn independent(file: &Blend<'_>, m: &ba_blend::scene::ModifierSummary) -> bool {
     local_kind(&m.kind) || file.get(m.old).is_some_and(|v| match m.kind.as_str() {
         "MIRROR" => v.ptr("mirror_ob") == 0,
         "ARRAY" => v.ptr("start_cap") == 0 && v.ptr("end_cap") == 0
@@ -31,12 +31,6 @@ pub(in crate::blend_bridge) fn transform_independent(file: &Blend<'_>, object: &
     object.modifiers.iter().filter(|m| modifier_visible(file, m)).all(|m| independent(file, m))
 }
 
-pub(in crate::blend_bridge) fn object_local(file: &Blend<'_>, object: &Object) -> bool {
-    object.modifiers.iter().filter(|m| modifier_visible(file, m)).all(|m| {
-        local_kind(&m.kind) || (m.kind == "MIRROR" && file.get(m.old).is_some_and(|v| v.ptr("mirror_ob") == 0))
-    })
-}
-
 pub(in crate::blend_bridge) fn hash_active_shape(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher) {
     let locked = super::super::shapes::locked_key(file, object.old);
     hash.update(&locked.map_or(0, |index| index as u64 + 1).to_le_bytes());
@@ -49,7 +43,9 @@ pub(in crate::blend_bridge) fn hash_stack(file: &Blend<'_>, object: &Object, has
 fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher, extended: bool) -> bool {
     hash.update(&(object.material_slots.len() as u64).to_le_bytes());
     for m in object.modifiers.iter().filter(|m| modifier_visible(file, m)) {
-        if !(local_kind(&m.kind) || m.kind == "MIRROR" || extended && independent(file, m)) {
+        if !(local_kind(&m.kind) || m.kind == "MIRROR"
+            || (extended || m.kind == "BEVEL") && independent(file, m))
+        {
             // External cache modifiers cannot use a local stack key. Scene
             // reuse checks ExternalCacheInputs and explicit updates reread them.
             return false;
@@ -60,6 +56,10 @@ fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher,
         let settings = &record.bytes()[2 * file.header().pointer_size..];
         hash.update(&(settings.len() as u64).to_le_bytes());
         hash.update(settings);
+        if m.kind == "BEVEL" {
+            let Some(owner) = file.get(object.old) else { return false; };
+            hash.update(&owner.int("totcol").to_le_bytes());
+        }
         if m.kind == "MIRROR" {
             let target = record.ptr("mirror_ob");
             if target != 0 {
@@ -92,6 +92,29 @@ pub(in crate::blend_bridge) fn row_modifier(
 }
 
 pub(super) type Key = [u8; 32];
+
+/// Diagnostics may depend on the name and on how much budget reaches the
+/// stack. A partial cage is not a successful result or a cross-owner alias.
+pub(super) fn diagnostic_key(revision: Key, name: &str, budget: usize) -> Key {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"local stack diagnostics");
+    hash.update(&revision);
+    hash.update(&budget.to_le_bytes());
+    hash.update(name.as_bytes());
+    *hash.finalize().as_bytes()
+}
+
+pub(in crate::blend_bridge) fn diagnostic_content_key(content: Key, object: &Object, mesh: &Mesh, budget: usize) -> Key {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"local stack diagnostic contents");
+    hash.update(&content);
+    hash.update(&object.old.to_le_bytes());
+    hash.update(&mesh.old.to_le_bytes());
+    slice(&mut hash, mesh.name.as_bytes());
+    hash.update(&budget.to_le_bytes());
+    hash.update(object.name.as_bytes());
+    *hash.finalize().as_bytes()
+}
 
 pub(in crate::blend_bridge) fn key(
     file: &Blend<'_>, mesh: Option<&Mesh>, object: &Object, slots: &[Id],
@@ -131,15 +154,12 @@ pub(in crate::blend_bridge) fn key(
             hash.update(&value.to_bits().to_le_bytes());
         }
     }
-    if object.modifiers.iter().any(|m| m.kind == "BEVEL" && modifier_visible(file, m)) {
-        hash.update(&file.get(object.old)?.int("totcol").to_le_bytes());
-    }
     hash_stack_impl(file, object, &mut hash, true).then(|| *hash.finalize().as_bytes())
 }
 
 /// Keys under different Blender IDs may still describe the same local stack.
 /// Only opt in when there are no unresolved attributes or external pointers.
-pub(super) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) -> Option<Key> {
+pub(in crate::blend_bridge) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) -> Option<Key> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"local mesh contents");
     let mode = if mode_independent(file, object) { 2 }
@@ -159,7 +179,6 @@ pub(super) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots:
             if record.int("lim_flags") & 16 != 0 {
                 return None;
             }
-            hash.update(&file.get(object.old)?.int("totcol").to_le_bytes());
             let selected = file.selected_faces(mesh).ok()?;
             hash.update(&[u8::from(selected.is_some())]);
             if let Some(selected) = selected {
@@ -258,6 +277,7 @@ struct Entry {
     render: Option<Arc<RenderMesh>>,
     prepared_conversion: Option<CageRender>,
     cage: Arc<Mesh>,
+    warnings: Box<[String]>,
 }
 
 struct Alias {
@@ -279,6 +299,7 @@ struct Cache {
     aliases: HashMap<Key, Alias>,
     streams: RenderStreams,
     stream_users: HashMap<usize, usize>,
+    isolated_failures: HashMap<u64, (Key, Arc<[String]>)>,
     bytes: usize,
     clock: u64,
 }
@@ -327,8 +348,26 @@ impl GeometryCache {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Cache::default();
     }
 
+    pub(in crate::blend_bridge) fn isolated_failure(&self, owner: u64, key: Key) -> Option<Arc<[String]>> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (input, warnings) = cache.isolated_failures.get(&owner)?;
+        (*input == key).then(|| Arc::clone(warnings))
+    }
+
+    pub(in crate::blend_bridge) fn remember_isolated_failure(&self, owner: u64, key: Key, warnings: &[String]) {
+        if warnings.len() > 64 || warnings.iter().map(String::len).sum::<usize>() > 4096 {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let failures = &mut cache.isolated_failures;
+        if failures.len() >= 64 && !failures.contains_key(&owner) {
+            failures.clear();
+        }
+        failures.insert(owner, (key, warnings.into()));
+    }
+
     pub(in crate::blend_bridge) fn get(
-        &self, key: Key, remaining: &mut usize,
+        &self, key: Key, remaining: &mut usize, warnings: &mut Vec<String>,
     ) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let Cache { entries, aliases, clock, .. } = &mut *cache;
@@ -337,6 +376,7 @@ impl GeometryCache {
         *remaining = remaining.checked_sub(entry.cost)?;
         *clock += 1;
         entry.used = *clock;
+        warnings.extend_from_slice(&entry.warnings);
         Some((Arc::clone(render), Arc::clone(&entry.cage)))
     }
 
@@ -344,6 +384,20 @@ impl GeometryCache {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = cache.entries.get(cache.aliases.get(&key).map_or(&key, |alias| &alias.entry))?;
         Some((Arc::clone(&entry.cage), entry.prepared_conversion?, entry.cost))
+    }
+
+    pub(in crate::blend_bridge) fn diagnostic_polygon(
+        &self, revision: Key, name: &str, remaining: &mut usize, warnings: &mut Vec<String>,
+    ) -> Option<Arc<Mesh>> {
+        let key = diagnostic_key(revision, name, *remaining);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Cache { entries, aliases, clock, .. } = &mut *cache;
+        let entry = entries.get_mut(aliases.get(&key).map_or(&key, |alias| &alias.entry))?;
+        *remaining = remaining.checked_sub(entry.cost)?;
+        *clock += 1;
+        entry.used = *clock;
+        warnings.extend_from_slice(&entry.warnings);
+        Some(Arc::clone(&entry.cage))
     }
 
     /// Borrow the generated columns without materializing missing edge indices.
@@ -403,9 +457,10 @@ impl GeometryCache {
         });
     }
 
-    pub(super) fn insert(&self, key: Key, render: &mut Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize) {
+    pub(super) fn insert(&self, key: Key, render: &mut Arc<RenderMesh>, cage: &Arc<Mesh>, cost: usize, warnings: &[String]) {
+        let warning_bytes = size_of_val(warnings) + warnings.iter().map(String::len).sum::<usize>();
         let private_bytes = size_of::<(Key, Entry)>() + size_of::<RenderMesh>() + size_of::<Mesh>()
-            + cage_bytes(cage);
+            + cage_bytes(cage) + warning_bytes;
         if private_bytes + render_bytes(render) > MAX_BYTES {
             return;
         }
@@ -440,6 +495,7 @@ impl GeometryCache {
             render: Some(Arc::clone(render)),
             prepared_conversion: None,
             cage: Arc::clone(cage),
+            warnings: warnings.into(),
         });
         cache.make_room(bytes.min(MAX_BYTES));
     }
@@ -465,6 +521,7 @@ impl GeometryCache {
             render: None,
             prepared_conversion,
             cage: Arc::clone(cage),
+            warnings: Default::default(),
         });
         cache.make_room(bytes);
     }
@@ -586,8 +643,8 @@ mod tests {
         let mut a = render(1.);
         let mut b = render(2.);
         Arc::make_mut(&mut b).uv[1][0] = 0.5;
-        cache.insert([1; 32], &mut a, &cage, 1);
-        cache.insert([2; 32], &mut b, &cage, 1);
+        cache.insert([1; 32], &mut a, &cage, 1, &[]);
+        cache.insert([2; 32], &mut b, &cage, 1, &[]);
         assert!(a.indices.is_shared_with(&b.indices));
         assert!(a.tri_material.is_shared_with(&b.tri_material));
         assert!(a.tri_flags.is_shared_with(&b.tri_flags));
@@ -600,11 +657,11 @@ mod tests {
         let cache = GeometryCache::default();
         let mut render = Arc::new(RenderMesh::default());
         let cage = Arc::new(Mesh::default());
-        cache.insert([1; 32], &mut render, &cage, 7);
+        cache.insert([1; 32], &mut render, &cage, 7, &[]);
         cache.alias([2; 32], [1; 32], 2);
         cache.alias([3; 32], [1; 32], 3);
         let mut other = Arc::new(RenderMesh::default());
-        cache.insert([4; 32], &mut other, &cage, 8);
+        cache.insert([4; 32], &mut other, &cage, 8, &[]);
         cache.alias([5; 32], [4; 32], 5);
 
         cache.retain_owners(|owner| owner == 3);
@@ -658,7 +715,7 @@ mod tests {
         for (key, render, cage) in &keys {
             assert!(Arc::ptr_eq(render, first_render));
             assert!(Arc::ptr_eq(cage, first_cage));
-            let (cached_render, cached_cage) = cache.get(*key, &mut remaining).expect("unchanged object hits cache");
+            let (cached_render, cached_cage) = cache.get(*key, &mut remaining, &mut Vec::new()).expect("unchanged object hits cache");
             assert!(Arc::ptr_eq(render, &cached_render));
             assert!(Arc::ptr_eq(cage, &cached_cage));
         }
@@ -682,7 +739,7 @@ mod tests {
         let mut unchanged = 0;
         for object in file.objects().filter(|o| o.name.starts_with("Subdivided ")) {
             let key = key(file, None, &object, &slots).expect("local, unshaped geometry key");
-            let cached = cache.get(key, &mut remaining);
+            let cached = cache.get(key, &mut remaining, &mut Vec::new());
             if object.old == modified.old() {
                 assert!(cached.is_none(), "changed modifier must be evaluated");
             } else {

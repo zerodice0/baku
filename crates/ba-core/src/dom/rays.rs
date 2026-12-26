@@ -4,7 +4,7 @@ use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Value, mesh::Mesh, scene::InstanceMode};
 use glam::{DMat4, DVec3};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 mod index;
 pub(super) use index::SceneCache;
@@ -60,23 +60,37 @@ enum BoundsRevision {
     PositionSlab(ba_scene_graph::H),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SurfaceKey {
+    Authored(MeshRevision),
+    Evaluated(u64),
+}
+
+struct CachedSurface {
+    surface: Arc<Surface>,
+    cage: Option<Weak<Mesh>>,
+}
+
 #[derive(Default)]
 pub(super) struct MeshCache {
     bounds: HashMap<BoundsRevision, Option<RayBounds>>,
-    surfaces: HashMap<MeshRevision, Arc<Surface>>,
+    surfaces: HashMap<SurfaceKey, CachedSurface>,
     triangles: usize,
 }
 
 impl MeshCache {
-    fn remember(&mut self, key: MeshRevision, surface: Arc<Surface>) {
+    fn remember(&mut self, key: SurfaceKey, surface: Arc<Surface>, cage: Option<Weak<Mesh>>) {
         const MAX_TRIANGLES: usize = 250_000;
         if surface.faces.len() > MAX_TRIANGLES { return; }
+        if let Some(old) = self.surfaces.remove(&key) {
+            self.triangles -= old.surface.faces.len();
+        }
         if self.surfaces.len() >= 8192 || self.triangles + surface.faces.len() > MAX_TRIANGLES {
             self.surfaces.clear();
             self.triangles = 0;
         }
         self.triangles += surface.faces.len();
-        self.surfaces.insert(key, surface);
+        self.surfaces.insert(key, CachedSurface { surface, cage });
     }
 
     fn bounds(&mut self, key: BoundsRevision, read: impl FnOnce() -> Option<RayBounds>) -> Option<RayBounds> {
@@ -155,18 +169,28 @@ impl NativeEngine {
     }
 
     fn ray_surface(&self, object: Handle) -> Result<Option<Arc<Surface>>> {
-        if let Some(key) = self.ray_cage(self.value(object)?) {
+        if let Some(revision) = self.ray_cage(self.value(object)?) {
+            let key = SurfaceKey::Authored(revision);
             let mut cache = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(surface) = cache.surfaces.get(&key) {
-                return Ok(Some(Arc::clone(surface)));
+            if let Some(cached) = cache.surfaces.get(&key) {
+                return Ok(Some(Arc::clone(&cached.surface)));
             }
             let surface = Arc::new(Surface::of(&self.mesh_read(object)?)?);
-            cache.remember(key, Arc::clone(&surface));
+            cache.remember(key, Arc::clone(&surface), None);
             return Ok(Some(surface));
         }
-        self.object_polygon_mesh_in(object, true, &mut Vec::new(), None)?
-            .map(|read| Surface::of(&read.mesh).map(Arc::new))
-            .transpose()
+        let Some(read) = self.object_polygon_columns(object, true, &mut Vec::new(), None)?
+        else { return Ok(None); };
+        let key = SurfaceKey::Evaluated(object.old());
+        let mut cache = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.surfaces.get(&key)
+            && cached.cage.as_ref().is_some_and(|cage| cage.as_ptr() == Arc::as_ptr(&read.mesh))
+        {
+            return Ok(Some(Arc::clone(&cached.surface)));
+        }
+        let surface = Arc::new(Surface::of(&read.mesh)?);
+        cache.remember(key, Arc::clone(&surface), Some(Arc::downgrade(&read.mesh)));
+        Ok(Some(surface))
     }
 
     fn ray_index_item(
@@ -488,6 +512,42 @@ mod tests {
             let name = engine.value(h.object)?.id_name().to_string();
             Ok((name, h.position, h.normal, h.polygon, h.matrix))
         }).transpose()
+    }
+
+    #[test]
+    fn evaluated_rays_follow_changed_bevel_and_keep_diagnostics() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(&ResetSpec {
+            factory: true,
+            ..Default::default()
+        }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let bevel = engine.create_modifier(cube, "BEVEL", "Round")?;
+        engine.set_json(bevel, "width", 0.08.into())?;
+        let first = hit(&engine, 0.9, 0.9)?;
+        assert!(first.is_some());
+        assert_eq!(hit(&engine, 0.9, 0.9)?, first);
+
+        engine.set_json(bevel, "width", 0.4.into())?;
+        let moved = hit(&engine, 0.9, 0.9)?;
+        assert_ne!(first, moved);
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        assert_eq!(moved, hit(&reopened, 0.9, 0.9)?);
+
+        engine.edit(|edit| edit.int(bevel.key, "vmesh_method", 1))?;
+        let sampled = |engine: &NativeEngine, object| -> Result<Vec<String>> {
+            let mut warnings = Vec::new();
+            engine.object_polygon_mesh_in(object, true, &mut warnings, None)?;
+            Ok(warnings)
+        };
+        let warnings = sampled(&engine, cube)?;
+        assert!(warnings.iter().any(|warning| warning.contains("Cube")));
+        assert_eq!(sampled(&engine, cube)?, warnings);
+        engine.set_json(cube, "name", "Rounded".into())?;
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let after = sampled(&engine, cube)?;
+        assert_eq!(after, sampled(&reopened, reopened.find(Kind::Object, "Rounded")?)?);
+        assert!(after.iter().any(|warning| warning.contains("Rounded")));
+        Ok(())
     }
 
     #[test]

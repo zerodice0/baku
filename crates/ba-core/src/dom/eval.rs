@@ -2051,7 +2051,7 @@ mod tests {
 
     #[test]
     fn unrelated_edits_preserve_local_modifier_warnings() -> Result<()> {
-        let (mut engine, cube, _, _, tree) = material_edit_scene()?;
+        let (mut engine, cube, _, material, tree) = material_edit_scene()?;
         engine.defer_evaluation(|e| {
             e.mesh_upload(
                 "Open",
@@ -2065,6 +2065,30 @@ mod tests {
         })?;
         let warnings = engine.warnings().to_vec();
         assert!(warnings.iter().any(|warning| warning.contains("Open")), "{warnings:?}");
+        let open = engine.find(crate::dom::Kind::Object, "Open")?;
+        let scene = engine.active_scene()?;
+        let (_, counts) = count_eval(|| {
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|e| {
+                e.set_json(open, "hide_render", true.into())?;
+                e.set_json(scene, "render.resolution_x", 720.into())
+            })?;
+            engine.validate_command_edits(&checkpoint)
+        })?;
+        assert_eq!(counts.mesh_lowers, 0);
+        assert_eq!(engine.warnings(), warnings);
+        let failing = engine.modifiers(open)?[0];
+        for method in [0, 1] {
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|e| e.edit(|edit| edit.int(failing.key, "vmesh_method", method)))?;
+            engine.validate_command_edits(&checkpoint)?;
+            let mut cold = engine.doc.clone();
+            cold.local_edits = None;
+            cold.eval_cache = Default::default();
+            let cold = cold.lower_document(true)?;
+            assert_eq!(engine.snapshot().root(), cold.graph.root());
+            assert_eq!(engine.warnings(), cold.file.warnings());
+        }
         let shader = engine.find_node(tree, "Principled BSDF")?;
         let roughness = engine.find_socket(shader, "Roughness")?;
         for edit in 0..=1 {
@@ -2084,6 +2108,87 @@ mod tests {
             let cold = cold.lower_document(true)?;
             assert_eq!(engine.snapshot().root(), cold.graph.root());
             assert_eq!(warnings, cold.file.warnings());
+        }
+        let mesh = engine.ptr(open, "data")?.unwrap();
+        let collection = engine.ptr(scene, "collection")?.unwrap();
+        for edit in 0..3 {
+            let (_, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|e| {
+                    match edit {
+                        0 => e.append_material(mesh, material)?,
+                        1 => {
+                            let copy = e.copy_id(open)?;
+                            e.link_object(collection, copy)?;
+                        }
+                        _ => e.set_json(mesh, "name", "Renamed cage".into())?,
+                    }
+                    Ok(())
+                })?;
+                engine.validate_command_edits(&checkpoint)
+            })?;
+            assert_eq!(counts.full_lowers, 0, "failed stack edit {edit}");
+            let mut cold = engine.doc.clone();
+            cold.local_edits = None;
+            cold.eval_cache = Default::default();
+            let cold = cold.lower_document(true)?;
+            assert_eq!(engine.snapshot().root(), cold.graph.root());
+            assert_eq!(engine.warnings(), cold.file.warnings());
+        }
+        assert!(engine.warnings().iter().any(|warning| warning.contains("Open.001")));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_bevel_stack_keeps_the_authored_mesh_until_repaired() -> Result<()> {
+        let (mut engine, cube, mesh, material, _) = material_edit_scene()?;
+        let authored = evaluated_mesh_named(&engine.snapshot(), "Cube")?;
+        engine.defer_evaluation(|e| {
+            for _ in 0..6 {
+                e.create_modifier(cube, "BEVEL", "Bevel")?;
+            }
+            Ok(())
+        })?;
+        assert!(engine.warnings().iter().any(|warning| {
+            warning.contains("Object 'Cube': modifier stack failed:")
+        }), "{:?}", engine.warnings());
+
+        for step in 0..4 {
+            let (_, counts) = count_eval(|| {
+                let checkpoint = engine.checkpoint();
+                engine.defer_edit_no_flush(|e| {
+                    match step {
+                        0 => { e.add_object_modifier(cube, "BEVEL", None)?; }
+                        1 => {
+                            e.clear_materials(mesh)?;
+                            e.append_material(mesh, material)?;
+                        }
+                        2 => e.set_json(mesh, "name", "Renamed cage".into())?,
+                        _ => {
+                            for modifier in e.modifiers(cube)? {
+                                e.remove_modifier(cube, modifier)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                engine.validate_command_edits(&checkpoint)
+            })?;
+            if step < 3 {
+                assert_eq!(counts.full_lowers, 0, "step {step}");
+            }
+            let mut cold = engine.doc.clone();
+            cold.local_edits = None;
+            cold.eval_cache = Default::default();
+            let cold = cold.lower_document(true)?;
+            let current = engine.snapshot();
+            assert_eq!(current.root(), cold.graph.root(), "step {step}");
+            assert_eq!(engine.warnings(), cold.file.warnings(), "step {step}");
+            let actual = evaluated_mesh_named(&current, "Cube")?;
+            assert_eq!(actual.geometry, authored.geometry);
+            assert_eq!(actual.positions, authored.positions);
+            assert_eq!(actual.triangles, authored.triangles);
+            assert_eq!(engine.warnings().is_empty(), step == 3);
         }
         Ok(())
     }
