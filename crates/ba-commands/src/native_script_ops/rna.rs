@@ -884,7 +884,7 @@ fn set(args: Vec<HostValue>) -> Host {
 fn len(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
-        Ok(HostValue::Number(reference.items(run.engine)?.len() as f64))
+        Ok(HostValue::Number(reference.len(run.engine)? as f64))
     })
 }
 
@@ -938,21 +938,29 @@ fn item_named(args: Vec<HostValue>) -> Host {
 fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     step_vm(cx, |cx, run| {
         let reference = run.refs.get(vm_number(&args, 0)?)?;
-        let handles = reference.items(run.engine)?;
-        let object_list = args.get(1).as_bool() == Some(true)
-            && (matches!(reference, RnaRef::Ids(Kind::Object))
-                || matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects")));
-        let values: Vec<_> = handles.into_iter().map(|handle| {
-            let id = run.refs.intern(RnaRef::Record(handle));
-            if object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object") {
-                run.refs.record_names.entry(handle).or_insert(std::borrow::Cow::Borrowed("Object"));
+        let typed = args.get(1).as_bool() == Some(true);
+        let refs = &mut run.refs;
+        let mut encode = |handle, object| {
+            let id = refs.intern(RnaRef::Record(handle));
+            if object {
+                refs.record_names.entry(handle).or_insert(std::borrow::Cow::Borrowed("Object"));
                 // u32 handles occupy the lower half. Tag a validated object
                 // so bpy can build it without another metadata call.
                 Val::num(id + f64::from(u32::MAX) + 1.0)
             } else {
                 Val::num(id)
             }
-        }).collect();
+        };
+        let values: Vec<_> = if let RnaRef::Ids(kind) = reference {
+            RnaRef::map_ids(run.engine, kind, |handle, value| {
+                (handle, typed && kind == Kind::Object && value.ty() == "Object")
+            }).into_iter().map(|(handle, object)| encode(handle, object)).collect()
+        } else {
+            let object_list = typed && matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects"));
+            reference.items(run.engine)?.into_iter().map(|handle| {
+                encode(handle, object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object"))
+            }).collect()
+        };
         Ok(cx.array(&values))
     })
 }

@@ -250,8 +250,8 @@ mod tests {
         let child = engine.create_object("Child", None).unwrap();
         let other = engine.create_object("Other", None).unwrap();
         // Initialize the reverse index before writing any of these references.
-        assert_eq!(engine.document().pointer_blocks(camera.old())
-            .filter(|hit| hit.meta.code == *b"OB\0\0").count(), 0);
+        assert!(!engine.document().id_referrers().of(camera.old()).iter()
+            .any(|hit| hit.meta.code == *b"OB\0\0"));
         engine.set_ptr(scene, "camera", Some(camera)).unwrap();
         engine.set_ptr(child, "parent", Some(camera)).unwrap();
         engine.set_ptr(other, "parent", Some(child)).unwrap();

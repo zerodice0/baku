@@ -1274,12 +1274,11 @@ fn duplicate(
         None
     };
     let master = engine.ptr(engine.active_scene()?, "collection")?;
-    let memberships = master
+    let collections = master
         .into_iter()
         .chain(engine.items(Kind::Collection))
         .filter(|&collection| engine.value(collection).is_ok_and(|value| value.ptr("id.lib") == 0))
-        .map(|collection| Ok((collection, engine.collection_items(collection, "objects")?)))
-        .collect::<Rna<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     let mut copies = std::collections::HashMap::new();
     let mut data_copies = std::collections::HashMap::new();
     for &object in &objects {
@@ -1291,9 +1290,9 @@ fn duplicate(
             };
             engine.set_ptr(copy, "data", Some(new_data))?;
         }
-        for (collection, members) in &memberships {
-            if members.contains(&object) {
-                engine.link_object(*collection, copy)?;
+        for &collection in &collections {
+            if engine.collection_contains_object(collection, object)? {
+                engine.link_object(collection, copy)?;
             }
         }
         copies.insert(object.old(), copy);
@@ -1683,16 +1682,14 @@ fn execute(
                 "TOGGLE",
                 &["TOGGLE", "SELECT", "DESELECT", "INVERT"],
             )?;
-            let all = scene_objects(engine)?;
-            let selected = engine.selected_objects()?;
-            let next: Vec<Handle> = match action {
-                "SELECT" => all,
+            let next = match action {
+                "SELECT" => scene_objects(engine)?,
                 "DESELECT" => Vec::new(),
-                "INVERT" => all
-                    .into_iter()
-                    .filter(|object| !selected.contains(object))
-                    .collect(),
-                _ if selected.is_empty() => all,
+                "INVERT" => {
+                    let selected: std::collections::HashSet<_> = engine.selected_objects()?.into_iter().collect();
+                    scene_objects(engine)?.into_iter().filter(|object| !selected.contains(object)).collect()
+                }
+                _ if engine.selected_objects()?.is_empty() => scene_objects(engine)?,
                 _ => Vec::new(),
             };
             let active = engine.active_object();

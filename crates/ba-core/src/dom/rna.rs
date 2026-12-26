@@ -29,27 +29,42 @@ impl RnaRef {
             _ => Err(ShimError::invalid("expected data or context")),
         }
     }
+    fn id_rows(engine: &NativeEngine, kind: Kind) -> impl Iterator<Item = (Handle, ba_blend::Value<'_>)> {
+        engine.document().ids(kind.code()).filter_map(move |value| {
+            Some((engine.handle(super::Key::id(value.old())).ok()?, value))
+        })
+    }
+
+    /// Map an ID collection in RNA order, with its already resolved record.
+    pub fn map_ids<T>(
+        engine: &NativeEngine, kind: Kind,
+        mut map: impl FnMut(Handle, ba_blend::Value<'_>) -> T,
+    ) -> Vec<T> {
+        let mut ids: Vec<_> = Self::id_rows(engine, kind).map(|(handle, value)| {
+            let local_name = (value.ptr("id.lib") == 0).then(|| value.id_name());
+            (local_name, map(handle, value))
+        }).collect();
+        // Linked IDs compare equal so the stable sort preserves file order.
+        ids.sort_by(|(a, _), (b, _)| match (a, b) {
+            (Some(a), Some(b)) => a.bytes().map(|x| x.to_ascii_lowercase())
+                .cmp(b.bytes().map(|x| x.to_ascii_lowercase())),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        ids.into_iter().map(|(_, mapped)| mapped).collect()
+    }
+
+    pub fn len(&self, engine: &NativeEngine) -> Result<usize> {
+        match self {
+            Self::Ids(kind) => Ok(Self::id_rows(engine, *kind).count()),
+            _ => Ok(self.items(engine)?.len()),
+        }
+    }
+
     pub fn items(&self, engine: &NativeEngine) -> Result<Vec<Handle>> {
         match self {
-            Self::Ids(k) => {
-                let mut ids = engine.document().ids(k.code())
-                    .filter_map(|v| {
-                        let h = engine.handle(super::Key::id(v.old())).ok()?;
-                        let local_name = (v.ptr("id.lib") == 0).then(|| v.id_name());
-                        Some((local_name, h))
-                    })
-                    .collect::<Vec<_>>();
-                // Local IDs are sorted case-insensitively before linked IDs. Sorting
-                // linked IDs as equal preserves file order, including identical names.
-                ids.sort_by(|(a, _), (b, _)| match (a, b) {
-                    (Some(a), Some(b)) => a.bytes().map(|x| x.to_ascii_lowercase())
-                        .cmp(b.bytes().map(|x| x.to_ascii_lowercase())),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                });
-                Ok(ids.into_iter().map(|(_, h)| h).collect())
-            }
+            Self::Ids(kind) => Ok(Self::map_ids(engine, *kind, |handle, _| handle)),
             Self::Children(h, key) => engine.collection_items(*h, key),
             Self::Selected => engine.selected_objects(),
             _ => Err(ShimError::invalid("not an RNA collection")),
