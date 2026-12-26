@@ -1500,16 +1500,13 @@ impl EvalCache {
         for &owner in owners {
             let Some(raw) = blend.get(owner) else { return Ok(None); };
             if raw.ty() == "Mesh" {
-                if last.modifier_warning_owners.as_ref().is_some_and(|owners| {
-                    blend.object_data_users(owner).into_iter().any(|old| owners.contains(&old))
-                }) {
-                    return Ok(None);
-                }
-                // Mesh graph IDs use the datablock address, not its display name.
+                // Mesh bindings use the datablock address. The only warnings
+                // admitted here are from independent stacks, which identify
+                // the object and modifier rather than the mesh datablock.
                 continue;
             }
             if raw.ty() != "Object" || plan.geometry_targets.contains(&owner)
-                || last.modifier_warning_owners.as_ref().is_some_and(|owners| owners.contains(&owner))
+                || last.modifier_diagnostics.as_ref().is_some_and(|owners| owners.contains_key(&owner))
             {
                 return Ok(None);
             }
@@ -1636,11 +1633,10 @@ impl EvalCache {
         let mut animated = Vec::new();
         let mut static_ancestors = HashMap::new();
         let mut warnings = Vec::new();
+        let mut diagnostic_edits = Vec::new();
         let frame = last.base_scene.frame as f32 + last.base_scene.subframe;
         for old in affected {
-            if last.modifier_warning_owners.as_ref().is_some_and(|owners| owners.contains(&old)) {
-                return Ok(None);
-            }
+            let had_diagnostics = last.modifier_diagnostics.as_ref().is_some_and(|owners| owners.contains_key(&old));
             if blend.get(old).is_some_and(|raw| raw.ty() == "Mesh") {
                 // A data-block rename coalesced with other structural edits.
                 continue;
@@ -1697,7 +1693,7 @@ impl EvalCache {
                 {
                     return Ok(None);
                 }
-                let (geometry, cap_geometry) = match object.ty {
+                let (mut geometry, cap_geometry) = match object.ty {
                     ObjectType::Mesh if !object.material_slots.iter().any(|slot| slot.linked_to_object) => {
                         let Some(data) = blend.get(object.data).filter(|data| {
                             data.ty() == "Mesh" && data.ptr("id.lib") == 0 && data.ptr("key") == 0
@@ -1718,11 +1714,17 @@ impl EvalCache {
                 };
                 transforms.push((old, Some((object.parent, (count != 0).then_some(world)))));
                 if count == 0 {
+                    if had_diagnostics {
+                        diagnostic_edits.push((old, None));
+                    }
                     None
                 } else {
+                    if had_diagnostics && !evaluated {
+                        return Ok(None);
+                    }
                     if geometry != [0; 16]
                         && (mesh_edits.contains(&object.data) || !last.meshes.contains_key(&geometry))
-                        && let std::collections::hash_map::Entry::Vacant(entry) = mesh_updates.entry(geometry)
+                        && !mesh_updates.contains_key(&geometry)
                     {
                         let slots = if object.material_slots.is_empty() {
                             needs_default = true;
@@ -1747,22 +1749,36 @@ impl EvalCache {
                         if cap_geometry {
                             eval::nonmesh::polygon_caps::split(&mut source);
                         }
-                        let (mesh, polygon) = if evaluated {
+                        let (mesh, polygon, diagnostics, input) = if evaluated {
                             let Some(stack) = lower_isolated_stack(blend, &object, &mut source, &slots, &self.1)
                             else { return Ok(None); };
-                            if !stack.warnings.is_empty() {
-                                return Ok(None);
+                            if !stack.evaluated {
+                                if blend.object_data_users(object.data).as_slice() != [old] {
+                                    return Ok(None);
+                                }
+                                geometry = key(last.namespace, b"ME", object.data);
                             }
-                            (stack.mesh, stack.polygon)
+                            if had_diagnostics || !stack.warnings.is_empty() {
+                                diagnostic_edits.push((old, Some(geometry)));
+                            }
+                            let input = (stack.evaluated && eval::evaluated_geometry_cache::hash_stack(
+                                blend, &object, &mut blake3::Hasher::new(),
+                            )).then(|| mesh_input_hash(
+                                    blend, object.data, geometry, &slots, Some(&object),
+                                    &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                                    &last.material_fingerprints,
+                                ));
+                            (stack.mesh, stack.polygon, stack.warnings, input)
                         } else {
                             let Ok(mesh) = geometry::lower(&source, slots) else { return Ok(None); };
                             let polygon = preview_polygons(&source, &mesh);
-                            (Arc::new(mesh), polygon)
+                            (Arc::new(mesh), polygon, Vec::new(), None)
                         };
                         let safe_local_positions = !evaluated && mesh.positions.iter().flatten().copied().all(safe_local_position);
-                        entry.insert((CachedMesh {
-                            input_hash: 0, mesh, reusable: false, safe_local_positions,
-                            warnings: Vec::new(),
+                        mesh_updates.insert(geometry, (CachedMesh {
+                            input_hash: input.map_or(0, |(hash, _)| hash),
+                            reusable: input.is_some_and(|(_, frame_sensitive)| !frame_sensitive),
+                            mesh, safe_local_positions, warnings: diagnostics,
                         }, polygon));
                     }
                     let mut entity = Entity::new(id);
@@ -1800,6 +1816,9 @@ impl EvalCache {
                     entity.geometry == key(last.namespace, b"ME", old)
                         && plan.geometry_users.get(&entity.geometry).is_some_and(|&users| users > 1)
                 }) {
+                    return Ok(None);
+                }
+                if had_diagnostics {
                     return Ok(None);
                 }
                 membership.insert(old, 0);
@@ -1908,6 +1927,16 @@ impl EvalCache {
                 extras.materials_remove.push(default_id);
             }
         }
+        let warning_update = if diagnostic_edits.is_empty() {
+            None
+        } else {
+            let Some(update) = patch_modifier_warnings(
+                blend, last.namespace, &last.warnings,
+                last.modifier_diagnostics.as_ref(), &diagnostic_edits,
+                |id| mesh_updates.get(&id).map(|(cache, _)| cache.warnings.as_slice()),
+            ) else { return Ok(None); };
+            Some(update)
+        };
         let has_extras = !extras.lights_put.is_empty() || !extras.lights_remove.is_empty()
             || !extras.cameras_put.is_empty() || !extras.cameras_remove.is_empty()
             || !extras.materials_put.is_empty() || !extras.materials_remove.is_empty() || !mesh_updates.is_empty();
@@ -1993,6 +2022,10 @@ impl EvalCache {
                     polygons.remove(&id);
                 }
             }
+        }
+        if let Some((warnings, owners)) = warning_update {
+            last.warnings = warnings;
+            last.modifier_diagnostics = owners;
         }
         for (id, delta) in geometry {
             let users = plan.geometry_users.get(&id).copied().unwrap_or(0).checked_add_signed(delta).unwrap();
@@ -2142,9 +2175,15 @@ impl EvalCache {
             let (id, mut mesh, polygon, input, warnings) = if evaluated {
                 let Some(stack) = lower_isolated_stack(blend, &object, &mut mesh, &cached.mesh.slots, &self.1)
                 else { return Ok(None); };
-                let id = evaluated_id;
-                // A local subdivision can reuse this binding on a later pose-only edit.
-                let input = (!applied).then(|| mesh_input_hash(
+                let id = if stack.evaluated {
+                    evaluated_id
+                } else {
+                    if !matches!(blend.object_data_users(object.data).as_slice(), [user] if *user == old) {
+                        return Ok(None);
+                    }
+                    key(last.namespace, b"ME", object.data)
+                };
+                let input = (!applied && stack.evaluated).then(|| mesh_input_hash(
                     blend, object.data, id, &stack.mesh.slots, Some(&object),
                     &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &last.material_fingerprints,
                 ));
@@ -2197,41 +2236,20 @@ impl EvalCache {
         patch.meshes_remove.extend(users.iter().filter_map(|&(id, count)| (count == 0).then_some(id)));
         let removed = patch.meshes_remove.clone();
         let changed = patch.entities_put.clone();
-        let warning_update = if cache_updates.iter().any(|(old, _, cache)| {
-            !cache.warnings.is_empty()
-                || last.modifier_warning_owners.as_ref().is_some_and(|owners| owners.contains(old))
-        }) {
-            let mut previous_warnings = Vec::new();
-            let order = |owner| {
-                let mesh = blend.get(owner)?.ptr("data");
-                Some((blend.get(mesh)?.block_start(), key(last.namespace, b"evaluated", owner)))
-            };
-            for &owner in last.modifier_warning_owners.iter().flatten() {
-                let Some((mesh, binding)) = order(owner) else { return Ok(None); };
-                let Some(cache) = last.meshes.get(&binding) else { return Ok(None); };
-                previous_warnings.push((mesh, binding, owner, cache.warnings.as_slice()));
-            }
-            previous_warnings.sort_unstable_by_key(|row| (row.0, row.1));
-            if previous_warnings.iter().flat_map(|row| row.3).ne(&last.warnings) {
-                return Ok(None);
-            }
-            previous_warnings.retain(|row| !owners.contains(&row.2));
-            for (owner, _, cache) in &cache_updates {
-                if !cache.warnings.is_empty() {
-                    let Some((mesh, binding)) = order(*owner) else { return Ok(None); };
-                    previous_warnings.push((mesh, binding, *owner, &cache.warnings));
-                }
-            }
-            previous_warnings.sort_unstable_by_key(|row| (row.0, row.1));
-            let mut owners = HashSet::new();
-            let mut warnings = Vec::new();
-            for (_, _, owner, diagnostics) in previous_warnings {
-                owners.insert(owner);
-                warnings.extend_from_slice(diagnostics);
-            }
-            Some((warnings, (!owners.is_empty()).then_some(owners)))
-        } else {
+        let diagnostic_edits: Vec<_> = cache_updates.iter().filter_map(|(old, id, cache)| {
+            (!cache.warnings.is_empty()
+                || last.modifier_diagnostics.as_ref().is_some_and(|owners| owners.contains_key(old)))
+                .then_some((*old, Some(*id)))
+        }).collect();
+        let warning_update = if diagnostic_edits.is_empty() {
             None
+        } else {
+            let Some(update) = patch_modifier_warnings(
+                blend, last.namespace, &last.warnings,
+                last.modifier_diagnostics.as_ref(), &diagnostic_edits,
+                |id| cache_updates.iter().find_map(|(_, key, cache)| (*key == id).then_some(cache.warnings.as_slice())),
+            ) else { return Ok(None); };
+            Some(update)
         };
         let snapshot = Arc::new(previous.patch_incremental(patch)?);
         for (id, count) in users {
@@ -2256,7 +2274,7 @@ impl EvalCache {
         previews.extend(polygons);
         if let Some((warnings, owners)) = warning_update {
             last.warnings = warnings;
-            last.modifier_warning_owners = owners;
+            last.modifier_diagnostics = owners;
         }
         if !keep_plan {
             // The prior proof need not describe a stack that was not isolated.
@@ -2676,13 +2694,13 @@ struct CachedLower {
     canonical_materials: Vec<Id>,
     warnings: Vec<String>,
     // Present only when each warning came from a transform-independent stack.
-    modifier_warning_owners: Option<HashSet<u64>>,
+    modifier_diagnostics: Option<HashMap<u64, Vec<String>>>,
     row_geometry: std::sync::OnceLock<Option<RowGeometry>>,
 }
 
 impl CachedLower {
     fn has_nonlocal_warnings(&self) -> bool {
-        !self.warnings.is_empty() && self.modifier_warning_owners.is_none()
+        !self.warnings.is_empty() && self.modifier_diagnostics.is_none()
     }
 
     fn row_geometry(&self, file: &Blend<'_>) -> Option<&RowGeometry> {
@@ -2755,7 +2773,7 @@ impl CachedLower {
             plan,
             reused_mesh_ids: _,
             warnings,
-            modifier_warning_owners,
+            modifier_diagnostics,
         } = lowered;
         let meshes = cache_meshes(
             std::mem::take(&mut scene.meshes), &shared_meshes, &mesh_meta, mesh_warnings,
@@ -2800,7 +2818,7 @@ impl CachedLower {
             material_warnings,
             canonical_materials,
             warnings,
-            modifier_warning_owners,
+            modifier_diagnostics,
             row_geometry: Default::default(),
         }
     }
@@ -2873,7 +2891,7 @@ struct LoweredScene {
     plan: Option<eval_plan::DependencyPlan>,
     reused_mesh_ids: HashSet<Id>,
     warnings: Vec<String>,
-    modifier_warning_owners: Option<HashSet<u64>>,
+    modifier_diagnostics: Option<HashMap<u64, Vec<String>>>,
 }
 
 /// Assets rebuilt by `refresh_scene` (`surface::settings` + `apply_light_settings`)
@@ -3730,10 +3748,58 @@ fn sample_statically_parented(
     warnings.is_empty()
 }
 
+fn patch_modifier_warnings<'a>(
+    blend: &Blend<'_>,
+    namespace: Id,
+    warnings: &[String],
+    owners: Option<&'a HashMap<u64, Vec<String>>>,
+    edits: &[(u64, Option<Id>)],
+    updated: impl Fn(Id) -> Option<&'a [String]>,
+) -> Option<(Vec<String>, Option<HashMap<u64, Vec<String>>>)> {
+    let sort_authored = |rows: &mut [(u64, &[String])]| {
+        if rows.len() < 2 {
+            return Some(());
+        }
+        let mut has_order = true;
+        rows.sort_by_cached_key(|&(owner, _)| {
+            let position = blend.get(owner).and_then(|raw| blend.get(raw.ptr("data")))
+                .map(|mesh| (mesh.block_start(), key(namespace, b"evaluated", owner)));
+            has_order &= position.is_some();
+            position
+        });
+        has_order.then_some(())
+    };
+    let mut rows: Vec<_> = owners.into_iter().flatten()
+        .map(|(&owner, diagnostics)| (owner, diagnostics.as_slice())).collect();
+    sort_authored(&mut rows)?;
+    let mut seen = HashSet::new();
+    if rows.iter().flat_map(|row| row.1).filter(|warning| seen.insert(warning.as_str())).ne(warnings) {
+        return None;
+    }
+
+    rows.retain(|row| !edits.iter().any(|(owner, _)| *owner == row.0));
+    for &(owner, binding) in edits {
+        let Some(binding) = binding else { continue };
+        let diagnostics = updated(binding)?;
+        if !diagnostics.is_empty() {
+            rows.push((owner, diagnostics));
+        }
+    }
+    sort_authored(&mut rows)?;
+    let mut owners = HashMap::new();
+    let mut warnings = Vec::new();
+    for (owner, diagnostics) in rows {
+        owners.insert(owner, diagnostics.to_vec());
+        warnings.extend_from_slice(diagnostics);
+    }
+    Some((unique_warnings(warnings), (!owners.is_empty()).then_some(owners)))
+}
+
 struct IsolatedStack {
     mesh: Arc<graph::Mesh>,
     polygon: Option<Arc<PreviewPolygons>>,
     warnings: Vec<String>,
+    evaluated: bool,
 }
 
 fn lower_isolated_stack(
@@ -3751,17 +3817,39 @@ fn lower_isolated_stack(
     let mut warnings = Vec::new();
     let mut cage = None;
     let mut remaining = usize::MAX;
-    let result = eval::lower_in_with_cage_warnings(
-        blend, source, object, slots, None, &mut remaining,
-        &nodes, Some(&mut cage), &mut warnings,
-    ).ok()?;
+    let failure_key = eval::evaluated_geometry_cache::content_key(blend, source, object, slots).map(|key| {
+        eval::evaluated_geometry_cache::diagnostic_content_key(key, object, source, remaining)
+    });
+    let result = if let Some(remembered) = failure_key.and_then(|key| cache.isolated_failure(object.old, key)) {
+        warnings.extend_from_slice(&remembered);
+        None
+    } else {
+        match eval::lower_in_with_cage_warnings(
+            blend, source, object, slots, None, &mut remaining,
+            &nodes, Some(&mut cage), &mut warnings,
+        ) {
+            Ok(mesh) => Some(mesh),
+            Err(error) => {
+                warnings.push(format!("Object '{}': modifier stack failed: {error:#}", object.name));
+                if let Some(key) = failure_key {
+                    cache.remember_isolated_failure(object.old, key, &warnings);
+                }
+                None
+            }
+        }
+    };
+    let Some(result) = result else {
+        let mesh = Arc::new(geometry::lower(source, slots.to_vec()).ok()?);
+        let polygon = preview_polygons(source, &mesh);
+        return Some(IsolatedStack { mesh, polygon, warnings, evaluated: false });
+    };
     if !result.attrs.is_empty()
         || (result.indices.is_empty() && blend.evaluation() == ba_blend::scene::InstanceMode::Render)
     {
         return None;
     }
     let polygon = cage.as_deref().and_then(|cage| preview_polygons(cage, &result));
-    Some(IsolatedStack { mesh: result, polygon, warnings })
+    Some(IsolatedStack { mesh: result, polygon, warnings, evaluated: true })
 }
 
 fn ensure_material_uv(mesh: &mut graph::Mesh, scene: &Scene) {
@@ -4369,7 +4457,7 @@ fn lower_impl(
     let seeded = seed.is_some();
     let external_cache_inputs = CacheInputCapture::begin(collect_cache);
     let mut warnings = Vec::new();
-    let mut modifier_warning_owners = HashSet::new();
+    let mut modifier_diagnostics = HashMap::new();
     let mut modifier_warning_count = 0;
     let mut mesh_warnings = HashMap::new();
     let mut scene = match seed {
@@ -4845,7 +4933,7 @@ fn lower_impl(
                     && let Some(object) = evaluated.get(&id)
                     && eval::evaluated_geometry_cache::transform_independent(blend, object)
                 {
-                    modifier_warning_owners.insert(object.old);
+                    modifier_diagnostics.insert(object.old, cached_mesh.warnings.clone());
                     modifier_warning_count += cached_mesh.warnings.len();
                 }
                 if collect_cache {
@@ -5037,7 +5125,7 @@ fn lower_impl(
                 if warnings.len() != first_warning
                     && eval::evaluated_geometry_cache::transform_independent(blend, owner_object)
                 {
-                    modifier_warning_owners.insert(owner_object.old);
+                    modifier_diagnostics.insert(owner_object.old, warnings[first_warning..].to_vec());
                     modifier_warning_count += warnings.len() - first_warning;
                 }
             }
@@ -5280,8 +5368,8 @@ fn lower_impl(
         axes: recompute_axes.then_some(axes),
         plan,
         reused_mesh_ids,
-        modifier_warning_owners: (modifier_warning_count != 0 && modifier_warning_count == warnings.len())
-            .then_some(modifier_warning_owners),
+        modifier_diagnostics: (modifier_warning_count != 0 && modifier_warning_count == warnings.len())
+            .then_some(modifier_diagnostics),
         warnings: unique_warnings(warnings),
     })
 }
@@ -5602,7 +5690,7 @@ fn lower_cached_snapshot(
     cached.has_time_mods = lowered.has_time_mods;
     cached.external_cache_inputs = lowered.external_cache_inputs;
     cached.warnings = warnings.clone();
-    cached.modifier_warning_owners = lowered.modifier_warning_owners;
+    cached.modifier_diagnostics = lowered.modifier_diagnostics;
     cached.world_warnings = lowered.world_warnings;
     cached.material_warnings = lowered.material_warnings;
     cached.canonical_materials = lowered.canonical_materials;
@@ -6257,6 +6345,7 @@ pub(crate) struct PolygonFrame {
     inputs: PolygonInputs,
     by_old: HashMap<u64, usize>,
     warnings: Vec<String>,
+    failed_meshes: std::sync::Mutex<HashMap<u64, Arc<[String]>>>,
     last_read: std::sync::atomic::AtomicUsize,
 }
 
@@ -6276,6 +6365,7 @@ impl PolygonFrame {
         let by_old = inputs.objects.iter().enumerate().map(|(i, o)| (o.old,i)).collect();
         Self {
             file, directory: directory.into(), namespace, inputs, by_old, warnings,
+            failed_meshes: Default::default(),
             last_read: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }
     }
@@ -6296,6 +6386,16 @@ impl PolygonFrame {
         let index = *self.by_old.get(&object)?;
         let owner = &self.inputs.objects[index];
         let previous = self.last_read.swap(index, Relaxed);
+        // This frame is retained only when its inputs cannot change on disk.
+        // Slot readers must still receive the same partial output as on a miss.
+        let remember_failure = prefetch && slots.is_none();
+        if remember_failure
+            && let Some(messages) = self.failed_meshes.lock().unwrap_or_else(|e| e.into_inner()).get(&object)
+        {
+            warnings.extend_from_slice(messages);
+            return None;
+        }
+        let first_warning = warnings.len();
         let cache = Some((self.namespace, cache));
         let result = self.inputs.mesh(&self.file, &self.directory, owner, warnings, true, slots, cache, || {
             // A single random lookup does no speculative work. Once a read
@@ -6338,7 +6438,20 @@ impl PolygonFrame {
                 }
             }
         });
-        result.inspect_err(|error| warnings.push(format!("{error:#}"))).ok()
+        match result {
+            Ok(mesh) => Some(mesh),
+            Err(error) => {
+                warnings.push(format!("{error:#}"));
+                let added = &warnings[first_warning..];
+                if remember_failure && added.len() <= 64 && added.iter().map(String::len).sum::<usize>() <= 4096 {
+                    let mut failed = self.failed_meshes.lock().unwrap_or_else(|e| e.into_inner());
+                    if failed.len() < 64 {
+                        failed.insert(object, added.into());
+                    }
+                }
+                None
+            }
+        }
     }
 }
 

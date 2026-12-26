@@ -179,7 +179,7 @@ impl NativeEngine {
             cache.remember(key, Arc::clone(&surface), None);
             return Ok(Some(surface));
         }
-        let Some(read) = self.object_polygon_mesh_in(object, true, &mut Vec::new(), None)?
+        let Some(read) = self.object_polygon_columns(object, true, &mut Vec::new(), None)?
         else { return Ok(None); };
         let key = SurfaceKey::Evaluated(object.old());
         let mut cache = self.doc.cache.ray_meshes.lock().unwrap_or_else(|e| e.into_inner());

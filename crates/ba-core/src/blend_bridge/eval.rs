@@ -1231,13 +1231,23 @@ pub(super) fn lower_in_with_cage_warnings(
                 .map(|key| (cache, key))
         });
         let _flight = content.map(|(cache, key)| cache.reserve(key));
-        if let (Some((cache, revision)), Some((_, key))) = (cache_key, content)
-            && let Some(hit) = reuse(cache, key, remaining, warnings)?
-        {
-            cache.alias(revision, key, object.old);
-            return Ok(return_hit(hit, cage_out));
-        }
         let initial_budget = *remaining;
+        let partial_content = content.map(|(_, key)| {
+            evaluated_geometry_cache::diagnostic_content_key(key, object, mesh, initial_budget)
+        });
+        if let (Some((cache, revision)), Some((_, key))) = (cache_key, content) {
+            if let Some(hit) = reuse(cache, key, remaining, warnings)? {
+                cache.alias(revision, key, object.old);
+                return Ok(return_hit(hit, cage_out));
+            }
+            if let Some((partial, hit)) = partial_content.and_then(|key| {
+                cache.get(key, remaining, warnings).map(|hit| (key, hit))
+            }) {
+                let diagnostic = evaluated_geometry_cache::diagnostic_key(revision, &object.name, initial_budget);
+                cache.alias(diagnostic, partial, object.old);
+                return Ok(return_hit(hit, cage_out));
+            }
+        }
         let initial_warnings = warnings.len();
         let mut cage = None;
         let mut result = Arc::new(lower_stack(
@@ -1247,13 +1257,14 @@ pub(super) fn lower_in_with_cage_warnings(
         *cage_out = cage.map(Arc::new);
         if let Some((cache, revision)) = cache_key && let Some(cage) = cage_out {
             let diagnostics = &warnings[initial_warnings..];
-            let key = if diagnostics.is_empty() {
-                content.map_or(revision, |(_, key)| key)
+            let (key, alias) = if diagnostics.is_empty() {
+                (content.map_or(revision, |(_, key)| key), revision)
             } else {
-                evaluated_geometry_cache::diagnostic_key(revision, &object.name, initial_budget)
+                let diagnostic = evaluated_geometry_cache::diagnostic_key(revision, &object.name, initial_budget);
+                (partial_content.unwrap_or(diagnostic), diagnostic)
             };
             cache.insert(key, &mut result, cage, initial_budget - *remaining, diagnostics);
-            cache.alias(if diagnostics.is_empty() { revision } else { key }, key, object.old);
+            cache.alias(alias, key, object.old);
         }
         return Ok(result);
     }

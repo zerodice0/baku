@@ -2656,7 +2656,7 @@ pub(super) fn lower_frame_incremental(
     } else {
         let warnings = super::unique_warnings(warnings);
         cached.warnings.clone_from(&warnings);
-        cached.modifier_warning_owners = None;
+        cached.modifier_diagnostics = None;
         warnings
     };
     Ok(Some((next, warnings, Arc::clone(&cached.polygons))))

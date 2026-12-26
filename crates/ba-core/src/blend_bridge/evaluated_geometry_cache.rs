@@ -104,6 +104,18 @@ pub(super) fn diagnostic_key(revision: Key, name: &str, budget: usize) -> Key {
     *hash.finalize().as_bytes()
 }
 
+pub(in crate::blend_bridge) fn diagnostic_content_key(content: Key, object: &Object, mesh: &Mesh, budget: usize) -> Key {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"local stack diagnostic contents");
+    hash.update(&content);
+    hash.update(&object.old.to_le_bytes());
+    hash.update(&mesh.old.to_le_bytes());
+    slice(&mut hash, mesh.name.as_bytes());
+    hash.update(&budget.to_le_bytes());
+    hash.update(object.name.as_bytes());
+    *hash.finalize().as_bytes()
+}
+
 pub(in crate::blend_bridge) fn key(
     file: &Blend<'_>, mesh: Option<&Mesh>, object: &Object, slots: &[Id],
 ) -> Option<Key> {
@@ -147,7 +159,7 @@ pub(in crate::blend_bridge) fn key(
 
 /// Keys under different Blender IDs may still describe the same local stack.
 /// Only opt in when there are no unresolved attributes or external pointers.
-pub(super) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) -> Option<Key> {
+pub(in crate::blend_bridge) fn content_key(file: &Blend<'_>, mesh: &Mesh, object: &Object, slots: &[Id]) -> Option<Key> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"local mesh contents");
     let mode = if mode_independent(file, object) { 2 }
@@ -287,6 +299,7 @@ struct Cache {
     aliases: HashMap<Key, Alias>,
     streams: RenderStreams,
     stream_users: HashMap<usize, usize>,
+    isolated_failures: HashMap<u64, (Key, Arc<[String]>)>,
     bytes: usize,
     clock: u64,
 }
@@ -335,6 +348,24 @@ impl GeometryCache {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Cache::default();
     }
 
+    pub(in crate::blend_bridge) fn isolated_failure(&self, owner: u64, key: Key) -> Option<Arc<[String]>> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (input, warnings) = cache.isolated_failures.get(&owner)?;
+        (*input == key).then(|| Arc::clone(warnings))
+    }
+
+    pub(in crate::blend_bridge) fn remember_isolated_failure(&self, owner: u64, key: Key, warnings: &[String]) {
+        if warnings.len() > 64 || warnings.iter().map(String::len).sum::<usize>() > 4096 {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let failures = &mut cache.isolated_failures;
+        if failures.len() >= 64 && !failures.contains_key(&owner) {
+            failures.clear();
+        }
+        failures.insert(owner, (key, warnings.into()));
+    }
+
     pub(in crate::blend_bridge) fn get(
         &self, key: Key, remaining: &mut usize, warnings: &mut Vec<String>,
     ) -> Option<(Arc<RenderMesh>, Arc<Mesh>)> {
@@ -360,8 +391,8 @@ impl GeometryCache {
     ) -> Option<Arc<Mesh>> {
         let key = diagnostic_key(revision, name, *remaining);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let Cache { entries, clock, .. } = &mut *cache;
-        let entry = entries.get_mut(&key)?;
+        let Cache { entries, aliases, clock, .. } = &mut *cache;
+        let entry = entries.get_mut(aliases.get(&key).map_or(&key, |alias| &alias.entry))?;
         *remaining = remaining.checked_sub(entry.cost)?;
         *clock += 1;
         entry.used = *clock;
