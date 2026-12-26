@@ -10,8 +10,7 @@ use ba_blend::{
     scene::{Object, ObjectType},
 };
 use ba_geonodes_gpu::{AnimatedRig, Armature, Engine, Mesh as Cage, Topology};
-use glam::{Mat4, Vec3, Vec4};
-use rayon::prelude::*;
+use glam::{Mat4, Vec3};
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -565,7 +564,12 @@ pub(super) fn skin_generated(
         mesh.positions.as_slice()
     };
     let positions: Vec<Vec3> = input_coords.iter().map(|&p| Vec3::from(p)).collect();
-    ensure!(bind_mesh || !rig.segmented(), "segmented bones bind through the stored mesh");
+    let weights = if bind_mesh {
+        rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?
+    } else {
+        ensure!(!rig.segmented(), "segmented bones bind through the stored mesh");
+        rig.bind_point_weights(Mat4::IDENTITY, &mesh.vertex_groups, &mesh.weights, &positions)?
+    };
     let world = |old| nodes.worlds.get(&old).copied()
         .or_else(|| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m)));
     let pose = evaluate_rig_in(file, &rig, arm.old, frame, &world, nodes.poses)?;
@@ -597,50 +601,30 @@ pub(super) fn skin_generated(
         }
     };
 
-    let dual_quaternion = match skin {
-        Some(skin) => skin.dual_quaternion,
-        None => raw.int("deformflag") & 4 != 0,
+    let engine = Engine::cpu();
+    // Skinning moves points alone; faces only feed normals, so a caller may
+    // leave them out.
+    let topology = Topology {
+        indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
+        face_offsets: if mesh.corner_verts.is_empty() {
+            vec![0]
+        } else {
+            mesh.face_offsets.iter().map(|&i| i as u32).collect()
+        },
     };
-    let bones = rig.palette_rest();
-    // Skinning moves points alone; faces only feed normals.
-    let deform = |positions: &[Vec3], weights, topology| -> Result<Vec<Vec4>> {
-        let engine = Engine::cpu();
-        let cage = Cage::new(&engine, positions, topology, &[])?;
-        let armature = Armature { bones: vec![Mat4::IDENTITY; bones.len()], weights, dual_quaternion };
-        let mut program = armature.prepare_deform(&engine, &cage, &[])?;
-        program.bind_rest(bones.iter().copied());
-        let deformed = program.run_in_space(&engine, palette, &[], to_armature, to_mesh)?;
-        Ok(deformed.positions.cpu()?.to_vec())
+    let cage = Cage::new(&engine, &positions, topology, &[])?;
+    let armature = Armature {
+        bones: vec![Mat4::IDENTITY; rig.palette_rest().len()],
+        weights,
+        dual_quaternion: match skin {
+            Some(skin) => skin.dual_quaternion,
+            None => raw.int("deformflag") & 4 != 0,
+        },
     };
-    let points = if bind_mesh {
-        let weights = rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?;
-        let topology = Topology {
-            indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
-            face_offsets: if mesh.corner_verts.is_empty() {
-                vec![0]
-            } else {
-                mesh.face_offsets.iter().map(|&i| i as u32).collect()
-            },
-        };
-        deform(&positions, weights, topology)?
-    } else {
-        // Points skin independently of each other, so chunks of them run in
-        // parallel without faces.
-        const CHUNK: usize = 1 << 16;
-        ensure!(mesh.weights.len() == positions.len(), "vertex weight count");
-        let chunks: Vec<Result<Vec<Vec4>>> = positions.par_chunks(CHUNK)
-            .zip(mesh.weights.par_chunks(CHUNK))
-            .map(|(positions, weights)| {
-                let weights = rig.bind_point_weights(Mat4::IDENTITY, &mesh.vertex_groups, weights, positions)?;
-                deform(positions, weights, Topology { indices: Vec::new(), face_offsets: vec![0] })
-            })
-            .collect();
-        let mut points = Vec::with_capacity(positions.len());
-        for chunk in chunks {
-            points.extend(chunk?);
-        }
-        points
-    };
+    let mut program = armature.prepare_deform(&engine, &cage, &[])?;
+    program.bind_rest(rig.palette_rest().iter().copied());
+    let deformed = program.run_in_space(&engine, palette, &[], to_armature, to_mesh)?;
+    let points = deformed.positions.cpu()?;
     ensure!(points.iter().all(|p| p.is_finite()), "non-finite skin");
 
     let defgrp_name = raw.string("defgrp_name");

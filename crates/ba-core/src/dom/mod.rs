@@ -575,22 +575,52 @@ struct MeshTopologyEdits {
     /// Meshes written since a command boundary last checked them. Any edit
     /// that could change a checked cage drops this whole record instead.
     unchecked: im::HashSet<u64>,
+    validated: bool,
+    positions: im::HashMap<u64, std::ops::Range<usize>>,
+    unlinked_copies: im::HashSet<u64>,
     new_objects: im::HashSet<u64>,
 }
 
 impl MeshTopologyEdits {
     fn new(base: u64, plain_base: bool) -> Self {
-        Self { base, plain_base, meshes: im::HashMap::new(), unchecked: im::HashSet::new(), new_objects: im::HashSet::new() }
+        Self {
+            base, plain_base, meshes: Default::default(), unchecked: Default::default(), validated: false,
+            positions: Default::default(), unlinked_copies: Default::default(), new_objects: Default::default(),
+        }
     }
 
     fn record(&mut self, mesh: u64, proof: MeshTopologyProof) {
         self.unchecked.insert(mesh);
+        if proof != MeshTopologyProof::Local {
+            self.positions.remove(&mesh);
+        }
         let old = self.meshes.entry(mesh).or_insert(proof);
         // A local proof covers only the rows it wrote. It keeps an earlier
         // requirement to inspect other columns.
         if proof != MeshTopologyProof::Local {
             *old = proof;
         }
+    }
+
+    fn record_rows(&mut self, old: u64, kind: MeshEditKind, rows: &std::ops::Range<usize>) -> bool {
+        if kind == MeshEditKind::UnlinkedCopy {
+            self.unlinked_copies.insert(old);
+            return true;
+        }
+        if !self.meshes.contains_key(&old) {
+            return false;
+        }
+        match kind {
+            MeshEditKind::Positions => {
+                let range = self.positions.entry(old).or_insert_with(|| rows.clone());
+                range.start = range.start.min(rows.start);
+                range.end = range.end.max(rows.end);
+            }
+            MeshEditKind::Shading | MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Weights => {}
+            _ => return false,
+        }
+        self.unchecked.insert(old);
+        true
     }
 }
 
@@ -838,6 +868,12 @@ fn next_address(file: &Blend<'_>) -> u64 {
     let max = file.blocks().iter().map(|b| b.old).max().unwrap_or(0);
     let next = max.saturating_add(0x1000).saturating_add(7) & !7;
     next.max(max.saturating_add(8))
+}
+
+fn unlinked_mesh_copy(file: &Blend<'_>, old: u64) -> bool {
+    file.mesh_origin(old).is_some()
+        && file.get(old).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
+        && file.object_data_users(old).is_empty()
 }
 
 /// A mesh's translation does not invalidate validation of its local geometry
@@ -1284,7 +1320,11 @@ impl Document {
                 }
             }
         } else if !metadata_only {
-            self.mesh_topology = None;
+            self.mesh_topology = self.mesh_topology.take().and_then(|mut edits| {
+                finished.mesh_row.as_ref().is_some_and(|(old, kind, rows)| {
+                    edits.record_rows(*old, *kind, rows)
+                }).then_some(edits)
+            });
         }
 
         if let Some(kind) = kind {
@@ -2229,8 +2269,7 @@ impl NativeEngine {
                 };
                 match kind {
                     MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
-                    MeshEditKind::UnlinkedCopy => self.doc.blend().mesh_origin(old).is_some()
-                        && self.doc.blend().object_data_users(old).is_empty(),
+                    MeshEditKind::UnlinkedCopy => unlinked_mesh_copy(self.doc.blend(), old),
                     MeshEditKind::Positions => bulk::validated_position_rows(mesh, rows),
                     _ => false,
                 }
@@ -2281,8 +2320,16 @@ impl NativeEngine {
         }
         *self.doc.lazy.topology_validation.get_or_init(|| {
             let file = self.doc.blend();
+            if edits.unlinked_copies.iter().any(|&old| !unlinked_mesh_copy(file, old)) {
+                return false;
+            }
+            if edits.unchecked.is_empty() {
+                return true;
+            }
             let cache = &self.doc.eval_cache;
-            let basis = (edits.plain_base || edits.unchecked.is_empty()).then_some(None)
+            let basis = (edits.plain_base || (edits.validated
+                && edits.unchecked.iter().all(|old| edits.meshes.get(old) == Some(&MeshTopologyProof::Typed))))
+                .then_some(None)
                 .or_else(|| cache.topology_basis(&self.doc.file, &self.doc.path, edits.base).map(Some));
             let Some(basis) = basis else { return false };
             let mut evaluate = Vec::new();
@@ -2290,6 +2337,11 @@ impl NativeEngine {
             for &old in &edits.unchecked {
                 let Some(&proof) = edits.meshes.get(&old) else { return false };
                 let Some(mesh) = file.get(old).filter(|v| v.ty() == "Mesh") else { return false };
+                if let Some(rows) = edits.positions.get(&old)
+                    && !bulk::validated_position_rows(mesh, rows.clone())
+                {
+                    return false;
+                }
                 // The basis revision validated the retained rows; positions
                 // only need to stay in the range lowering never rechecks.
                 let typed = matches!(proof, MeshTopologyProof::Typed)
@@ -2377,6 +2429,9 @@ impl NativeEngine {
             && let Some(edits) = &mut self.doc.mesh_topology
         {
             edits.unchecked.clear();
+            edits.validated = true;
+            edits.positions.clear();
+            edits.unlinked_copies.clear();
         }
         Ok(())
     }
@@ -2946,17 +3001,12 @@ impl NativeEngine {
         if bases.is_empty() && selected {
             return Err(ShimError::missing("object outside view layer"));
         }
-        self.edit_view_state(|e| {
-            for (i, &base) in bases.iter().enumerate() {
-                let key = Key::data(layer.owner(), base);
-                let flag = e.value(key)?.int("flag");
-                let next = flag & !1 | i64::from(selected && i == 0);
-                if next != flag {
-                    e.int(key, "flag", next)?;
-                }
-            }
-            Ok(())
-        })
+        let changes = bases.iter().enumerate().filter_map(|(i, &base)| {
+            let select = selected && i == 0;
+            (view.selected.contains(&base) != select).then_some((base, select))
+        }).collect::<Vec<_>>();
+        drop(view);
+        self.apply_view_selection(layer, &changes, None)
     }
 
     /// Apply selection bits and the active Base pointer without invalidating
@@ -2968,7 +3018,7 @@ impl NativeEngine {
     fn edit_view_state_indexed(
         &mut self,
         stage: impl Fn(&mut Edit<'_>) -> Result<()>,
-        selection: Option<(Key, HashSet<u64>)>,
+        selection: Option<(Key, &[(u64, bool)])>,
     ) -> Result<()> {
         if self.has_live_observers() {
             // Keep the authored change notification used by live subscribers.
@@ -3018,10 +3068,18 @@ impl NativeEngine {
         self.doc.original = None;
         self.doc.doc_generation = fresh;
         self.doc.authored_rev = authored_rev;
-        if let Some((layer, selected)) = selection
+        if let Some((layer, changes)) = selection
+            && !changes.is_empty()
             && let Some(view) = self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).views.get_mut(&layer)
         {
-            Arc::make_mut(view).selected = selected;
+            let selected = &mut Arc::make_mut(view).selected;
+            for &(base, select) in changes {
+                if select {
+                    selected.insert(base);
+                } else {
+                    selected.remove(&base);
+                }
+            }
         }
         if self.in_transaction {
             self.transaction_edits = self.transaction_edits.saturating_add(1);
@@ -3029,20 +3087,24 @@ impl NativeEngine {
         Ok(())
     }
 
-    fn apply_view_selection(&mut self, layer: Handle, changes: &[(Key, bool)], active: u64, selected: HashSet<u64>) -> Result<()> {
+    fn apply_view_selection(&mut self, layer: Handle, changes: &[(u64, bool)], active: Option<u64>) -> Result<()> {
+        if changes.is_empty() && active.is_none() {
+            return Ok(());
+        }
         self.edit_view_state_indexed(|edit| {
-            for &(key, select) in changes {
+            for &(base, select) in changes {
+                let key = Key::data(layer.owner(), base);
                 let flag = edit.value(key)?.int("flag");
                 let next = flag & !1 | i64::from(select);
                 if flag != next {
                     edit.int(key, "flag", next)?;
                 }
             }
-            if edit.value(layer.key)?.ptr("basact") != active {
+            if let Some(active) = active && edit.value(layer.key)?.ptr("basact") != active {
                 edit.ptr(layer.key, "basact", active)?;
             }
             Ok(())
-        }, Some((layer.key, selected)))
+        }, Some((layer.key, changes)))
     }
 
     pub fn select(&mut self, selected: &[Handle], active: Option<Handle>) -> Result<()> {
@@ -3063,10 +3125,10 @@ impl NativeEngine {
         let active = active.map(|object| view.bases_for(object.old()).last().copied()
             .ok_or_else(missing)).transpose()?.unwrap_or(0);
         let changes = view.selected.symmetric_difference(&wanted)
-            .map(|&base| (Key::data(layer.owner(), base), wanted.contains(&base)))
+            .map(|&base| (base, wanted.contains(&base)))
             .collect::<Vec<_>>();
         drop(view);
-        self.apply_view_selection(layer, &changes, active, wanted)
+        self.apply_view_selection(layer, &changes, Some(active))
     }
 
     pub fn reset(&mut self, spec: ResetSpec) -> Result<()> {
