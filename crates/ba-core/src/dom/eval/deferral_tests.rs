@@ -55,7 +55,7 @@ fn scene() -> Result<NativeEngine> {
 #[derive(Clone, Copy, Debug)]
 enum Edit {
     Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
-    AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore,
+    AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
 }
 
 fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
@@ -133,7 +133,7 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
             e.keyframe_insert(object, "location", 0, Some((1 + value % 8) as f64))
         }
         Frame => e.frame_set(1 + (value % 8) as i32),
-        Undo | Redo | Restore => unreachable!(),
+        Undo | Redo | Restore | Reclaim => unreachable!(),
     }
 }
 
@@ -166,7 +166,7 @@ fn trial(seed: u32) -> Result<()> {
     };
     let mut trace = Vec::new();
     let mut deck = [Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
-        AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore];
+        AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim];
     for _ in 0..3 {
         for i in (1..deck.len()).rev() { deck.swap(i, next() % (i + 1)); }
         for edit in deck {
@@ -187,6 +187,13 @@ fn trial(seed: u32) -> Result<()> {
             let result = match edit {
                 Undo | Redo => e.editor_undo_step(matches!(edit, Redo)).map(|changed| assert!(changed)),
                 Restore => e.open_copy_blend(saved.clone_shared(), None, None).and_then(|_| e.editor_undo_push()),
+                Reclaim => {
+                    e.reclaim_idle_caches();
+                    if let Some(deadline) = e.edit_cage_deadline() {
+                        e.expire_edit_cage(deadline);
+                    }
+                    Ok(())
+                }
                 _ => (|| {
                     let checkpoint = e.checkpoint();
                     e.defer_edit_no_flush(|e| apply(e, edit, value))?;
@@ -197,7 +204,7 @@ fn trial(seed: u32) -> Result<()> {
                 })(),
             };
             if let Err(error) = result { panic!("seed={seed} trace={trace:?}: {error:?}"); }
-            if matches!(edit, Undo | Redo | Restore) { assert_cold(&e, seed, &trace)?; }
+            if matches!(edit, Undo | Redo | Restore | Reclaim) { assert_cold(&e, seed, &trace)?; }
         }
     }
     Ok(())
