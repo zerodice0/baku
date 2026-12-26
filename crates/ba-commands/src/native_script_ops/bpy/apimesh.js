@@ -145,10 +145,13 @@ function __apiFaceEdgeKeys(vertices) {
   });
 }
 const __apiMeshElementTypes={vertices:"MeshVertex",edges:"MeshEdge",loops:"MeshLoop",polygons:"MeshPolygon"};
-function __apiMeshElement(e, h, type, i) {
+function __apiMeshElement(e, type, temporary, index) {
+  const bound = temporary === undefined ? undefined : { h: temporary, i: index };
+  const ref = row => bound ?? __mesh_ref.get(row);
   __adRna(e,__apiMeshElementTypes[type]);
   if (type === "vertices") {
-    __member(e, "groups", () => {
+    __member(e, "groups", function () {
+      const {h,i} = ref(this);
       const groups = () => __apiMeshColumn(h, "weights")[i] ?? [];
       return __indexed_view({}, () => groups().length, index => {
         const item = {};
@@ -161,19 +164,22 @@ function __apiMeshElement(e, h, type, i) {
         return Object.preventExtensions(item);
       });
     });
-    __member(e, "undeformed_co", () => __apiVector(__apiMeshCall(h, "undeformed", i)));
+    __member(e, "undeformed_co", function () { const {h,i} = ref(this); return __apiVector(__apiMeshCall(h, "undeformed", i)); });
   } else if (type === "edges") {
-    __member(e, "key", () => { const [a,b] = e.vertices; return a < b ? [a,b] : [b,a]; });
-    __member(e, "is_loose", () => __apiMeshColumn(h,"loose_edges")[i]);
+    __member(e, "key", function () { const [a,b] = (bound ? e : this).vertices; return a < b ? [a,b] : [b,a]; });
+    __member(e, "is_loose", function () { const {h,i} = ref(this); return __apiMeshColumn(h,"loose_edges")[i]; });
   } else if (type === "polygons") {
-    __member(e, "edge_keys", () => __apiFaceEdgeKeys(e.vertices));
-    __method(e, "flip", () => { __apiMeshCall(h, "flip", i); __apiTangents.delete(h); });
+    __member(e, "edge_keys", function () { return __apiFaceEdgeKeys((bound ? e : this).vertices); });
+    __member(e, "flip", function () {
+      const row = ref(this);
+      return row.flip ??= () => { __apiMeshCall(row.h, "flip", row.i); __apiTangents.delete(row.h); };
+    });
   } else if (type === "loops") {
-    const tangent = () => __apiTangents.get(h)?.[i];
-    __member(e, "normal", () => __apiVector(__apiMeshColumn(h,"CORNER")[i]));
-    __member(e, "tangent", () => __apiVector(tangent()?.slice(0,3) ?? [0,0,0]));
-    __member(e, "bitangent_sign", () => tangent()?.[3] ?? 0);
-    __member(e, "bitangent", () => { const t = tangent(); return t ? e.normal.cross(t.slice(0,3)).mul(t[3]) : __apiVector([0,0,0]); });
+    const tangent = row => { const {h,i} = ref(row); return __apiTangents.get(h)?.[i]; };
+    __member(e, "normal", function () { const {h,i} = ref(this); return __apiVector(__apiMeshColumn(h,"CORNER")[i]); });
+    __member(e, "tangent", function () { return __apiVector(tangent(this)?.slice(0,3) ?? [0,0,0]); });
+    __member(e, "bitangent_sign", function () { return tangent(this)?.[3] ?? 0; });
+    __member(e, "bitangent", function () { const t = tangent(this); return t ? (bound ? e : this).normal.cross(t.slice(0,3)).mul(t[3]) : __apiVector([0,0,0]); });
   }
 }
 function __apiAnimationMembers(p, type) {

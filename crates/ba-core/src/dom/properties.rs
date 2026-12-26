@@ -1961,7 +1961,7 @@ impl NativeEngine {
         }))
     }
 
-    fn world_matrix_columns(&self, object: Handle) -> Result<[f32; 16]> {
+    pub(super) fn world_matrix_columns(&self, object: Handle) -> Result<[f32; 16]> {
         if self.doc.dirty
             && self.doc.lazy.flushed.get().is_none()
             && self.doc.stacks.is_empty()
@@ -1979,11 +1979,10 @@ impl NativeEngine {
             return Ok(columns);
         }
         let doc = self.doc.evaluation()?;
-        if let Some(ob) = doc.graph.entity(doc.evaluated().object_key(object.old())) {
+        if let Some(a) = doc.graph.entity_transform(doc.evaluated().object_key(object.old())) {
             if let Some(matrix) = self.world_matrix_with_held_animation(object) {
                 return Ok(matrix.to_cols_array());
             }
-            let a = ob.transform;
             return Ok([
                 a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0.,
                 a[3], a[7], a[11], 1.,

@@ -19,7 +19,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Refs {
     list: Vec<RnaRef>,
-    records: HashMap<Handle, u32>,
+    records: HashMap<Handle, (u32, u8)>,
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
     pub(super) record_names: HashMap<Handle, Cow<'static, str>>,
@@ -27,10 +27,27 @@ pub(super) struct Refs {
 }
 
 impl Refs {
+    pub(super) fn reserve_records(&mut self, count: usize) {
+        // A collection often introduces most of these records at once; a
+        // second walk over the same records reserves nothing.
+        let additional = count.saturating_sub(self.records.len());
+        self.records.reserve(additional);
+        self.list.reserve(additional);
+    }
+
     pub(super) fn intern(&mut self, reference: RnaRef) -> f64 {
+        self.intern_known(reference, "")
+    }
+
+    pub(super) fn intern_known(&mut self, reference: RnaRef, label: &str) -> f64 {
         let next = self.list.len() as u32;
         let slot = match &reference {
-            RnaRef::Record(handle) => *self.records.entry(*handle).or_insert(next),
+            RnaRef::Record(handle) => {
+                let tag = match label { "Object" => 1, "Mesh" => 2, _ => 0 };
+                let pair = self.records.entry(*handle).or_insert((next, 0));
+                if tag != 0 { pair.1 = tag; }
+                pair.0
+            }
             RnaRef::Ids(kind) => *self.ids.entry(*kind).or_insert(next),
             RnaRef::Children(handle, key) => {
                 *self.children.entry((*handle, key.clone())).or_insert(next)
@@ -45,19 +62,30 @@ impl Refs {
         f64::from(slot)
     }
 
+    pub(super) fn record_name(&self, handle: Handle) -> Option<&str> {
+        self.record_names.get(&handle).map(Cow::as_ref).or_else(|| match self.records.get(&handle)?.1 {
+            1 => Some("Object"),
+            2 => Some("Mesh"),
+            _ => None,
+        })
+    }
+
     pub(super) fn get(&self, id: f64) -> Result<RnaRef, ShimError> {
+        self.get_ref(id).cloned()
+    }
+
+    fn get_ref(&self, id: f64) -> Result<&RnaRef, ShimError> {
         if !id.is_finite() || id.fract() != 0. || !(0.0..=f64::from(u32::MAX)).contains(&id) {
             return Err(ShimError::invalid("invalid data handle"));
         }
         self.list
             .get(id as usize)
-            .cloned()
             .ok_or_else(|| ShimError::removed("unknown data handle"))
     }
 
     pub(super) fn record(&self, id: f64) -> Result<Handle, ShimError> {
-        match self.get(id)? {
-            RnaRef::Record(handle) => Ok(handle),
+        match self.get_ref(id)? {
+            RnaRef::Record(handle) => Ok(*handle),
             _ => Err(ShimError::invalid("expected a data-block or record")),
         }
     }

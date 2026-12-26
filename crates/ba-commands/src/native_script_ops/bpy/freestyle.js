@@ -7,12 +7,6 @@ function __freestyleMembers(proto, type) {
   }
 }
 
-function __freestyleMark(element, handle, collection, index) {
-  __member(element, "use_freestyle_mark",
-    function () { return !!__host.mget(handle, collection, "use_freestyle_mark", index); },
-    function (value) { __host.mset(handle, collection, "use_freestyle_mark", index, !!value); });
-}
-
 function __freestyleCollection(proto, info) {
   if (info.of !== "freestyle_settings.linesets") return;
   const layer = info.parent;

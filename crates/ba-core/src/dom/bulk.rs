@@ -2647,7 +2647,7 @@ fn create_attribute(
     e: &mut Edit,
     mesh_old: u64,
     plan: &TargetPlan,
-    payload: Payload,
+    put_data: impl FnOnce(&mut Edit) -> Result<Key>,
 ) -> Result<()> {
     let Location::Create {
         name,
@@ -2708,7 +2708,7 @@ fn create_attribute(
     } else {
         Vec::new()
     };
-    let data_key = e.add_owned_raw_data(mesh_old, payload.bytes)?;
+    let data_key = put_data(e)?;
     let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
     {
         let bytes = e.bytes_mut(arr_key)?;
@@ -2977,7 +2977,7 @@ fn apply_plan(
             Ok(())
         }
         Location::Create { ref name, domain, data_type, .. } => {
-            create_attribute(e, mesh_old, &plan, payload)?;
+            create_attribute(e, mesh_old, &plan, |e| e.add_owned_raw_data(mesh_old, payload.bytes))?;
             if mesh_row_kind(name, domain, data_type) == Some(MeshEditKind::Shading) {
                 e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
             }
@@ -4272,6 +4272,49 @@ impl NativeEngine {
         self.writable(self.handle(Key::id(mesh_old))?)?;
         self.check_driven(h, "polygons.use_smooth")?;
         let rows = if plan.single { 1 } else { plan.count };
+        if smooth && let Location::Existing { old, offset: 0, stride: 1, attr } = plan.location
+            && let Some(meta) = self.document().local_block_meta(mesh_old, old)
+            && meta.sdna == 0 && (rows..=rows.saturating_add(3)).contains(&meta.len)
+        {
+            return self.edit(|e| {
+                let key = Key::data(mesh_old, old);
+                let current = e.file.shared_local_payload(mesh_old, old)
+                    .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
+                static ZEROES: [u8; 4096] = [0; 4096];
+                if current.slice(0..rows).unwrap().chunks().any(|span| {
+                    span.chunks(ZEROES.len()).any(|chunk| chunk != &ZEROES[..chunk.len()])
+                }) {
+                    let mut cleared = BlockPayload::zeroed(meta.len);
+                    let mut tail = [0; 3];
+                    let tail = &mut tail[..meta.len - rows];
+                    current.read_at(rows, tail).unwrap();
+                    if tail.iter().any(|&byte| byte != 0) {
+                        cleared.write_at(rows, tail).unwrap();
+                    }
+                    e.set_shared_data(key, cleared)?;
+                }
+                if attr.and_then(|target| target.kind) == Some(MeshEditKind::Shading) {
+                    e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+                }
+                if let Some(attr) = attr.filter(|attr| attr.storage_type == 0) {
+                    clear_array_sharing(e, mesh_old, attr.data_ptr)?;
+                }
+                Ok(())
+            });
+        }
+        if smooth && matches!(plan.location, Location::Create { .. }) {
+            let len = plan.count.checked_next_multiple_of(4)
+                .ok_or_else(|| ShimError::range("block size overflow"))?;
+            return self.edit(|e| {
+                // A new smooth column is all zeroes on disk; leave its pages
+                // unallocated until an individual face needs to change.
+                create_attribute(e, mesh_old, &plan, |e| {
+                    e.add_shared_data(mesh_old, 0, 1, BlockPayload::zeroed(len))
+                })?;
+                e.note_mesh_row(mesh_old, MeshEditKind::Shading, 0..plan.count);
+                Ok(())
+            });
+        }
         let bytes = vec![u8::from(!smooth); rows];
         apply_plan(self, mesh_old, plan, Payload { bytes, item_bytes: 1, promote: false })
     }

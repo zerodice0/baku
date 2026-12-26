@@ -121,9 +121,26 @@ function __live(h, key, len) {
   /* mathutils' Color is three channels: an RGBA property is a plain live array. */
   if ((sub === "k" || sub === "u") && len !== 3) sub = undefined;
   if (sub === "q" && len !== 4) sub = undefined;
-  const v = Object.create(__vec_proto(len, sub));
+  return __live_vector(h, key, __vec_proto(len, sub));
+}
+function __live_vector(h, key, proto) {
+  const v = Object.create(proto);
   __hidden(v, "__o", h); __hidden(v, "__k", key);
   return Object.preventExtensions(v);
+}
+let __LOCATION;
+function __object_location(h) {
+  const other = __host.obloc(h, -2);
+  if (other !== undefined) return other;
+  if (__LOCATION === undefined) {
+    const p = Object.create(__vec_proto(3, "v"));
+    __hidden(p, "toArray", function () { return __host.obloc(this.__o); });
+    for (const [key, i] of [[0, 0], [1, 1], [2, 2], ["x", 0], ["y", 1], ["z", 2], ["r", 0], ["g", 1], ["b", 2]]) {
+      Object.defineProperty(p, key, { get() { return __host.obloc(this.__o, i); }, set(v) { __seti(this, i, v); } });
+    }
+    __LOCATION = p;
+  }
+  return __live_vector(h, "location", __LOCATION);
 }
 function __custom_vec(len, sub, get, set) {
   const v = Object.create(__vec_proto(len, sub));
@@ -222,8 +239,16 @@ function __sub(h, prefix, type) {
 }
 const __RG = function (k) {
   if (k === "then" || k === "toJSON") return undefined;
-  const subs = this.__subs, cycles = __CYCLES_SUBS[this.__type];
-  if (subs?.includes(k) || (cycles !== undefined && Object.hasOwn(cycles, k))) return __sub(this.__h, k, this.__type);
+  const type = this.__type;
+  if (type === "Object") {
+    if (k === "type") return __host.obtype(this.__h);
+    if (k === "location") return __object_location(this.__h);
+    if (k === "data") return __wrap(__host.obdata(this.__h));
+  } else if (type === "Mesh" && k === "name") {
+    return __host.obname(this.__h);
+  }
+  const subs = this.__subs, cycles = __CYCLES_SUBS[type];
+  if (subs?.includes(k) || (cycles !== undefined && Object.hasOwn(cycles, k))) return __sub(this.__h, k, type);
   const r = __host.get(this.__h, k);
   if (r !== undefined) return __out(this.__h, k, r);
   return __idprop_get(this.__h, k);
@@ -414,11 +439,20 @@ function __indexed_view(proto, get_len, make_item) {
     return idx < 0 ? undefined : make_item(idx);
   }, function () { throw __err(TypeError, "element collection is read-only; mutate element properties or use foreach_set", "RNA_READ_ONLY"); });
 }
+const __MESH_ROWS = new Map();
+const __mesh_ref = new WeakMap();
 function __mesh_elem(h, name, i) {
-  const e = { index: i };
-  __meshEditElement(e, h, name, i);
-  __apiMeshElement(e, h, name, i);
-  return e;
+  let proto = __MESH_ROWS.get(name);
+  if (proto === undefined) {
+    proto = {};
+    __meshEditElement(proto, name);
+    __apiMeshElement(proto, name);
+    __MESH_ROWS.set(name, proto);
+  }
+  const row = Object.create(proto);
+  row.index = i;
+  __mesh_ref.set(row, { h, i });
+  return row;
 }
 function __mesh_foreach(mesh, collection, attr, arr, write) {
   // Polygon.vertices is the concatenation of each polygon's corner vertices.
@@ -448,13 +482,14 @@ function __mesh_foreach(mesh, collection, attr, arr, write) {
 const __bool_column = new Set(["use_smooth","select","hide","use_seam","use_edge_sharp"]);
 function __mesh_column_number(value) { return +value; }
 function __elements(mesh, name) {
-  const p = {};
-  __member(p, "length", function () { return __host.mlen(mesh.__h, name); });
-  if (name === "vertices") __method(p, "add", function (count) { __apiMeshCall(mesh.__h, "add_vertices", count?.count ?? count); });
+  const p = {}, h = mesh.__h;
+  const len = () => __host.mlen(h, name);
+  __member(p, "length", len);
+  if (name === "vertices") __method(p, "add", function (count) { __apiMeshCall(h, "add_vertices", count?.count ?? count); });
   __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, name, attr, arr, false); });
   __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, name, attr, arr, true); });
   __method(p, "toString", function () { return "<Mesh " + name + ">"; });
-  return __indexed_view(p, () => __host.mlen(mesh.__h, name), (i) => __mesh_elem(mesh.__h, name, i));
+  return __indexed_view(p, len, (i) => __mesh_elem(h, name, i));
 }
 /* A mesh's attributes: all of them (attributes) and the colours among them (color_attributes,
    vertex_colors) are views of one list, each an array of the attributes with bpy's lookups. */
@@ -541,17 +576,74 @@ function __color_list(mesh, what, pick, make) {
   __member(list, "render_color_index", function () { const a = named("default_color_attribute"); return a === null ? -1 : list.indexOf(list.get(a.name)); });
   return list;
 }function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
+let __WORLD_MATRIX;
+function __world_matrix_proto() {
+  if (__WORLD_MATRIX !== undefined) return __WORLD_MATRIX;
+  const matrix = Object.create(__Matrix.prototype);
+  Object.defineProperty(matrix, "m", { get() { return new Float32Array(__host.obmat(this.__owner).buffer); } });
+  __hidden(matrix, "__wb", function (a) { __host.set(this.__owner, "matrix_world", Array.from(a)); });
+  for (let i = 0; i < 4; ++i) {
+    const row = Object.create(__Vector.prototype);
+    const base = Object.getOwnPropertyDescriptor(__Matrix.prototype, i);
+    Object.defineProperty(row, "v", { get() {
+      const {m,n} = this.__matrix;
+      if (n === 4) return Float32Array.of(m[i], m[i + 4], m[i + 8], m[i + 12]);
+      const values = new Float32Array(n);
+      for (let c = 0; c < n; c++) values[c] = m[c * n + i];
+      return values;
+    } });
+    __hidden(row, "__wb", function (v) { this.__matrix[i] = v; });
+    for (const [key, j] of [[0, 0], [1, 1], [2, 2], [3, 3], ["x", 0], ["y", 1], ["z", 2], ["w", 3]]) {
+      Object.defineProperty(row, key, {
+        get() { return this.__matrix.n === 4 ? __host.obmat(this.__matrix.__owner, 4 * j + i) : this.v[j]; },
+        set(v) { const a = this.v; a[j] = v; this.__wb(a); },
+      });
+    }
+    Object.defineProperty(matrix, i, {
+      configurable: true,
+      get() {
+        if (this.n !== 4) return base.get.call(this);
+        return __hidden(Object.create(row), "__matrix", this);
+      },
+      set: base.set,
+    });
+  }
+  __WORLD_MATRIX = matrix;
+  return matrix;
+}
+let __DIMENSION_VIEWS;
+function __set_dimensions(ob, target, ev) {
+  const cur = __host.obdim(ob.__h, ev), sc = ob.scale.toArray();
+  ob.scale = [cur[0] > 1e-8 ? sc[0] * (target[0] / cur[0]) : sc[0],
+              cur[1] > 1e-8 ? sc[1] * (target[1] / cur[1]) : sc[1],
+              cur[2] > 1e-8 ? sc[2] * (target[2] / cur[2]) : sc[2]];
+}
+function __dimensions_view(ob) {
+  if (__DIMENSION_VIEWS === undefined) __DIMENSION_VIEWS = [false, true].map(ev => {
+    const p = Object.create(__vec_proto(3, "v"));
+    __hidden(p, "__get", function () { return __host.obdim(this.__object.__h, ev); });
+    __hidden(p, "__set", function (v) { __set_dimensions(this.__object, v, ev); });
+    for (const [key, i] of [[0, 0], [1, 1], [2, 2], ["x", 0], ["y", 1], ["z", 2], ["r", 0], ["g", 1], ["b", 2]]) {
+      Object.defineProperty(p, key, { get() { return __host.obdim(this.__object.__h, ev, i); }, set(v) { __seti(this, i, v); } });
+    }
+    return p;
+  });
+  return Object.preventExtensions(__hidden(Object.create(__DIMENSION_VIEWS[+!!ob.__eval]), "__object", ob));
+}
 function __object_members(p) {
   __hidden(p, "__rna_label", "Object");
   __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { __RS.call(this, "name", name, false); });
   __member(p, "matrix_world", function () {
     const h = this.__h, nonfinite = __host.obmat(h, true);
     if (nonfinite !== undefined) return nonfinite;
-    return __Matrix.__owned(() => new Float32Array(__host.obmat(h).buffer), (a) => __host.set(h, "matrix_world", Array.from(a)), 4);
+    const matrix = Object.create(__world_matrix_proto());
+    matrix.n = 4;
+    return __hidden(matrix, "__owner", h);
   }, function (value) { __RS.call(this, "matrix_world", value, false); });
   __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
   __method(p, "select_get", function () { return __host.selget(this.__h); });
-  __member(p, "dimensions", function () { const ob = this, ev = !!this.__eval; return __custom_vec(3, "v", () => __host.obdim(ob.__h, ev), (target) => { const cur = __host.obdim(ob.__h, ev), sc = ob.scale.toArray(); ob.scale = [cur[0] > 1e-8 ? sc[0] * (target[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (target[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (target[2] / cur[2]) : sc[2]]; }); }, function (v) { const t = __unwrap(v), cur = __host.obdim(this.__h, !!this.__eval), sc = this.scale.toArray(); this.scale = [cur[0] > 1e-8 ? sc[0] * (t[0] / cur[0]) : sc[0], cur[1] > 1e-8 ? sc[1] * (t[1] / cur[1]) : sc[1], cur[2] > 1e-8 ? sc[2] * (t[2] / cur[2]) : sc[2]]; });
+  __member(p, "dimensions", function () { return __dimensions_view(this); },
+    function (v) { __set_dimensions(this, __unwrap(v), !!this.__eval); });
   __member(p, "bound_box", function () { return __host.obbb(this.__h, false); });
   __member(p, "light_linking", function () {
     const h = this.__h, settings = {};
@@ -910,7 +1002,11 @@ const __CB = {};
 __member(__CB, "length", function () { return __host.len(this.__h); });
 __method(__CB, "get", function (k, d) { const e = typeof k === "number" ? __host.at(this.__h, k) : __host.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); });
 __method(__CB, "at", function (i) { return this.get(i); });
-__method(__CB, "values", function () { return __host.items(this.__h, true).map(__wrap); });
+__method(__CB, "values", function () {
+  const items = __host.items(this.__h, true);
+  for (let i = 0; i < items.length; ++i) items[i] = __wrap(items[i]);
+  return items;
+});
 __method(__CB, Symbol.iterator, function () { return this.values()[Symbol.iterator](); });
 __collection_protocol(__CB);
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
@@ -925,15 +1021,27 @@ __method(__CB, "toString", function () { return "<" + this.__type + ">"; });
 
 /* ---- wrappers ---- */
 const __WC = new Map();
+let __OBJECT_PROTO;
 function __wrap(h) {
+  if (h >= 0x100000000 && h < 0x200000000) {
+    h -= 0x100000000;
+    const known = __WC.get(h); if (known !== undefined) return known;
+    const o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
+    __WC.set(h, __hidden(o, "__h", h));
+    return o;
+  }
   if (h === null || h === undefined || h < 0) return null;
-  const object = h >= 0x100000000;
-  if (object) h -= 0x100000000;
+  const mesh = h >= 0x200000000;
+  if (mesh) h -= 0x200000000;
   const known = __WC.get(h); if (known !== undefined) return known;
-  const info = object ? "Object" : __host.info(h, true);
+  const info = mesh ? "Mesh" : __host.info(h, true);
   let o;
-  if (info === "Object") {
-    o = __host.hi(__proto("Object"), __RG, __RS, __RD);
+  if (info === "Mesh") {
+    o = __host.hi(__proto(info), __RG, __RS, __RD);
+    __hidden(o, "__rna_label", info);
+  }
+  else if (info === "Object") {
+    o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
   }
   else if (info.k === "coll") {
     const p = Object.create(__CB); __hidden(p, "__type", info.t);

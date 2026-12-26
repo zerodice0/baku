@@ -4,7 +4,7 @@
 //! the code a program branches on (`RNA_LINKED`, `RNA_DRIVEN`, `RNA_RANGE`, `RNA_VALUE`,
 //! `RNA_READ_ONLY`, `RNA_REMOVED`) before any byte of the document changes.
 
-use super::scope::{Run, with_run};
+use super::scope::{Refs, Run, with_run};
 use ba_core::dom::{BA_ERR_NOT_FOUND, Handle, Kind, RnaRef, RnaValue, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{Args, HostCtx, HostError, HostValue, Val};
@@ -145,6 +145,51 @@ fn object_name<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<
     })
 }
 
+fn object_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let value = run.engine.value(handle).map_err(|error| at(run, &RnaRef::Record(handle), "type", error))?;
+        Ok(cx.string(ba_blend::scene::ObjectType::from_raw(value.int("type") as i16).as_str()))
+    })
+}
+
+fn object_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let data = run.engine.ptr(handle, "data").map_err(|error| at(run, &RnaRef::Record(handle), "data", error))?;
+        Ok(data.map_or(Val::null(), |data| {
+            let typed = run.engine.value(data).is_ok_and(|value| value.ty() == "Mesh");
+            let tag = if typed { 2. } else { 0. };
+            let id = run.refs.intern_known(RnaRef::Record(data), if typed { "Mesh" } else { "" });
+            Val::num(id + tag * REF_TAG)
+        }))
+    })
+}
+
+fn object_location<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let index = args.get(1).as_f64().unwrap_or(-1.) as i32;
+        let at = |e| at(run, &RnaRef::Record(handle), "location", e);
+        let value = run.engine.value(handle).map_err(at)?;
+        if let Some(loc) = value.field("loc").filter(|_| value.ptr("adt") == 0) {
+            let row = loc.floats::<3>("");
+            return Ok(match index {
+                -2 if row[0].is_finite() => Val::undefined(),
+                0..=2 => vm_float(row[index as usize]),
+                _ => cx.array(&row.map(vm_float)),
+            });
+        }
+        let row = animated(run, handle, "location", run.engine.get_json(handle, "location").map_err(at)?);
+        let row = row.as_array().ok_or_else(|| ShimError::value("Object.location is not a vector"))?;
+        Ok(match index {
+            -2 if row.first().is_some_and(Value::is_number) => Val::undefined(),
+            0..=2 => row.get(index as usize).and_then(Value::as_f64).map_or(Val::null(), Val::num),
+            _ => cx.array(&row.iter().map(|v| v.as_f64().map_or(Val::null(), Val::num)).collect::<Vec<_>>()),
+        })
+    })
+}
+
 fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     step_vm(cx, |cx, run| {
         let handle = run.refs.record(vm_number(&args, 0)?)?;
@@ -156,6 +201,11 @@ fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'
             } else {
                 cx.array(&columns.map(vm_float))
             });
+        }
+        if let Some(index) = args.get(1).as_f64() {
+            return Ok(columns.get(index as usize).map_or(Val::undefined(), |&value| {
+                Val::num(if value.is_finite() { f64::from(value) } else { 0. })
+            }));
         }
         let mut bytes = [0; 64];
         for (dst, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
@@ -405,7 +455,7 @@ fn typed_name(run: &Run<'_>, reference: &RnaRef) -> String {
 /// `Type.key: message`, the form bpy's own property errors take.
 fn at(run: &Run<'_>, reference: &RnaRef, key: &str, mut error: ShimError) -> ShimError {
     if error.kind == ba_core::dom::RNA_REMOVED && let RnaRef::Record(h) = reference
-        && let Some(name) = run.refs.record_names.get(h)
+        && let Some(name) = run.refs.record_name(*h)
     {
         error.message = format!("StructRNA of type {name} has been removed");
         return error;
@@ -440,7 +490,7 @@ fn info(args: Vec<HostValue>) -> Host {
             && let RnaRef::Record(handle) = reference
             && run.engine.value(handle)?.ty() == "Object"
         {
-            run.refs.record_names.entry(handle).or_insert_with(|| "Object".into());
+            run.refs.intern_known(RnaRef::Record(handle), "Object");
             return Ok(HostValue::from("Object"));
         }
         let (kind, of) = match &reference {
@@ -935,30 +985,36 @@ fn item_named(args: Vec<HostValue>) -> Host {
     })
 }
 
+const REF_TAG: f64 = 4_294_967_296.0; // 2^32, above the u32 handle space.
+
 fn items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     step_vm(cx, |cx, run| {
         let reference = run.refs.get(vm_number(&args, 0)?)?;
         let typed = args.get(1).as_bool() == Some(true);
         let refs = &mut run.refs;
-        let mut encode = |handle, object| {
-            let id = refs.intern(RnaRef::Record(handle));
-            if object {
-                refs.record_names.entry(handle).or_insert(std::borrow::Cow::Borrowed("Object"));
-                // u32 handles occupy the lower half. Tag a validated object
-                // so bpy can build it without another metadata call.
-                Val::num(id + f64::from(u32::MAX) + 1.0)
-            } else {
-                Val::num(id)
-            }
+        let encode = |refs: &mut Refs, handle, object| {
+            let id = refs.intern_known(RnaRef::Record(handle), if object { "Object" } else { "" });
+            Val::num(if object { id + REF_TAG } else { id })
         };
         let values: Vec<_> = if let RnaRef::Ids(kind) = reference {
-            RnaRef::map_ids(run.engine, kind, |handle, value| {
+            let items = RnaRef::map_ids(run.engine, kind, |handle, value| {
                 (handle, typed && kind == Kind::Object && value.ty() == "Object")
-            }).into_iter().map(|(handle, object)| encode(handle, object)).collect()
+            });
+            refs.reserve_records(items.len());
+            items.into_iter().map(|(handle, object)| encode(refs, handle, object)).collect()
         } else {
             let object_list = typed && matches!(&reference, RnaRef::Children(_, name) if matches!(name.as_str(), "objects" | "all_objects"));
-            reference.items(run.engine)?.into_iter().map(|handle| {
-                encode(handle, object_list && run.engine.value(handle).is_ok_and(|value| value.ty() == "Object"))
+            let document = run.engine.document();
+            let items = reference.items(run.engine)?;
+            refs.reserve_records(items.len());
+            items.into_iter().map(|handle| {
+                // Collection traversal already checked the handle's lifetime.
+                let object = object_list && handle.old() == handle.owner()
+                    && document.id_block_meta(handle.old()).is_some_and(|block| {
+                        document.dna().structure(block.sdna)
+                            .is_some_and(|record| record.name == "Object" && block.len >= record.size)
+                    });
+                encode(refs, handle, object)
             }).collect()
         };
         Ok(cx.array(&values))
@@ -2776,6 +2832,9 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
         ("obname", object_name),
+        ("obtype", object_type),
+        ("obdata", object_data),
+        ("obloc", object_location),
         ("obmat", object_matrix_world),
         ("items", items),
     ];

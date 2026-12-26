@@ -398,19 +398,31 @@ fn writes_reach_the_document_and_live_vectors_write_through() {
 fn direct_object_reads_preserve_live_matrices_bounds_and_removal_errors() {
     let mut bench = Bench::new();
     let out = bench.result(
-        "const ob = D.objects.get('Cube'), matrix = ob.matrix_world;\
-         const before = ob.bound_box[6];\
+        "const ob = D.objects.get('Cube'), matrix = ob.matrix_world, row = matrix[0], loc = ob.location;\
+         const before = ob.bound_box[6], dimensions = ob.dimensions;\
+         const scene = [...C.scene.objects], filtered = D.objects.filter(o=>o.type==='MESH');\
+         const mesh = ob.data, v = mesh.vertices[0], coord = v.co;\
+         const linked = [scene.find(o=>o.name==='Cube') === ob, filtered[0] === ob, D.meshes.get(mesh.name) === mesh];\
+         const detached = D.objects.new('Detached', null);\
+         const empty = [detached.type, detached.data];\
          ob.location.x = 3;\
-         const x = matrix[0][3];\
+         const x = row[3];\
          matrix.translation.y = 4;\
-         const y = ob.location.y;\
+         const y = loc.y;\
+         row[3] = 5;\
+         const write = loc.x;\
+         dimensions.x = 6;\
+         const dims = [ob.scale.x, dimensions[0], dimensions.toArray()];\
+         const vx = coord.x;\
+         v.co.x = vx + 2;\
+         const vertex = [coord.x - vx, mesh.vertices[0].co.x === coord.x];\
          D.objects.remove(ob);\
-         const errors = ['name','bound_box','matrix_world'].map(key => {\
-             try { return ob[key]; } catch (e) { return e.code; }\
+         const errors = [()=>ob.name, ()=>ob.bound_box, ()=>ob.matrix_world, ()=>row[3], ()=>loc.x, ()=>ob.type, ()=>ob.data, ()=>dimensions.x].map(read => {\
+             try { return read(); } catch (e) { return e.code; }\
          });\
-         return [before, x, y, errors];",
+         return [before, x, y, write, dims, linked, empty, vertex, errors];",
     );
-    assert_eq!(out, json!([[1, 1, 1], 3, 4, ["RNA_REMOVED", "RNA_REMOVED", "RNA_REMOVED"]]));
+    assert_eq!(out, json!([[1, 1, 1], 3, 4, 5, [3, 6, [6, 2, 2]], [true, true, true], ["EMPTY", null], [2, true], vec!["RNA_REMOVED"; 8]]));
 }
 
 #[test]

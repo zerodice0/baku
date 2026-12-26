@@ -653,14 +653,14 @@ function __meshSnapshot(raw, frame, graph) {
       });
       const pt=elem({ index:()=>i, co:get,
         normal:()=>__Vector((pointNormals ??= geometry("normals","POINT"))[i] || [0,0,0]),select:()=>false }, {co:set}, "MeshVertex");
-      __apiMeshElement(pt,geometry,"vertices",i);return pt;
+      __apiMeshElement(pt,"vertices",geometry,i);return pt;
     }, (attr,out)=>attr==="co"?packed("positions",out):undefined),
     edges: () => list(d => count(d,"edges"), i => {
       const edge=elem({ index:()=>i, vertices:()=>{
         const d=live();
         return __meshIndexArray(expanded.edges?d.edges[i].slice():Array.from(span("edges",2*i,2)));
       },use_edge_sharp:()=>!!scalarAt(live(),"sharpEdges",i),select:()=>false }, {}, "MeshEdge");
-      __apiMeshElement(edge,(...args)=>{live("MeshEdge");return geometry(...args);},"edges",i);return edge;
+      __apiMeshElement(edge,"edges",(...args)=>{live("MeshEdge");return geometry(...args);},i);return edge;
     }, (attr,out)=>attr==="vertices"?packed("edges",out):undefined),
     polygons: () => list(d => Math.max(count(d,"offsets") - 1,0), i => {
       const offsets=d=>expanded.offsets ? d.offsets.slice(i,i+2) : span("offsets",i,2);
@@ -671,11 +671,11 @@ function __meshSnapshot(raw, frame, graph) {
       },
         loop_start:()=>offsets(live())[0],loop_total:()=>{const [s,e]=offsets(live());return e-s;},
         material_index:()=>scalarAt(live(),"materialIndices",i) || 0,use_smooth:()=>!scalarAt(live(),"sharpFaces",i),select:()=>false}, {}, "MeshPolygon");
-      __apiMeshElement(face,(...args)=>{live("MeshPolygon");return geometry(...args);},"polygons",i);return face;
+      __apiMeshElement(face,"polygons",(...args)=>{live("MeshPolygon");return geometry(...args);},i);return face;
     }, (attr,out)=>attr==="vertices"?packed("corners",out):undefined),
     loops: () => list(d => count(d,"corners"), i => {
       const loop=elem({index:()=>i,vertex_index:()=>scalarAt(live(),"corners",i),edge_index:()=>scalarAt(live(),"cornerEdges",i)}, {}, "MeshLoop");
-      __apiMeshElement(loop,(...args)=>{live("MeshLoop");return geometry(...args);},"loops",i);return loop;
+      __apiMeshElement(loop,"loops",(...args)=>{live("MeshLoop");return geometry(...args);},i);return loop;
     }, (attr,out)=>attr==="vertex_index"?packed("corners",out):attr==="edge_index"?packed("cornerEdges",out):undefined),
   };
   for (const [key,makeView] of Object.entries(views)) {
@@ -707,35 +707,50 @@ function __meshIndexArray(values) {
   return values;
 }
 
-function __meshEditElement(e, h, name, i) {
-  if (name !== "loops") for (const flag of ["select","hide"]) {
-    __member(e, flag, () => __host.mget(h, name, flag, i), v => __host.mset(h, name, flag, i, !!v));
-  }
+function __meshEditElement(e, name) {
+  const read = (row, key) => __host.mget(row.h, name, key, row.i);
+  const write = (row, key, v) => __host.mset(row.h, name, key, row.i, v);
+  const scalar = (key, coerce) => __member(e, key, function () {
+    return read(__mesh_ref.get(this), key);
+  }, coerce === undefined ? undefined : function (v) { write(__mesh_ref.get(this), key, coerce(v)); });
+  if (name !== "loops") for (const flag of ["select", "hide"]) scalar(flag, Boolean);
+  const vector = (key, writable) => {
+    const set = (row, v) => {
+      if (!writable) throw __err(TypeError, "MeshPolygon." + key + " is read-only", "RNA_READ_ONLY");
+      write(row, key, v);
+    };
+    __member(e, key, function () {
+      const row = __mesh_ref.get(this);
+      return __custom_vec(3, "v", () => key === "co" ? __host.vco(row.h, row.i) : read(row, key), v => set(row, v));
+    }, writable ? function (v) { set(__mesh_ref.get(this), __unwrap(v)); } : undefined);
+  };
   if (name === "vertices") {
-    __member(e, "co", function () { return __custom_vec(3, "v", () => __host.mget(h, "vertices", "co", i), (a) => __host.mset(h, "vertices", "co", i, a)); }, function (v) { __host.mset(h, "vertices", "co", i, __unwrap(v)); });
-    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "vertices", "normal", i), (a) => __host.mset(h, "vertices", "normal", i, a)); }, function (v) { __host.mset(h, "vertices", "normal", i, __unwrap(v)); });
-  } else if (name === "polygons") {
-    __member(e, "material_index", function () { return __host.mget(h, "polygons", "material_index", i); }, function (v) { __host.mset(h, "polygons", "material_index", i, v); });
-    __member(e, "use_smooth", function () { return __host.mget(h, "polygons", "use_smooth", i); }, function (v) { __host.mset(h, "polygons", "use_smooth", i, !!v); });
-    __freestyleMark(e, h, name, i);
-    __member(e, "loop_start", function () { return __host.mget(h, "polygons", "loop_start", i); });
-    __member(e, "loop_total", function () { return __host.mget(h, "polygons", "loop_total", i); });
-    __member(e, "loop_indices", function () { const s = __host.mget(h, "polygons", "loop_start", i), n = __host.mget(h, "polygons", "loop_total", i), out = []; for (let k = 0; k < n; k++) out.push(s + k); return out; });
-    __member(e, "vertices", function () { return __meshIndexArray(__host.mget(h, "polygons", "vertices", i)); });
-    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "normal", i), () => { throw __err(TypeError, "MeshPolygon.normal is read-only", "RNA_READ_ONLY"); }); });
-    __member(e, "center", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "center", i), () => { throw __err(TypeError, "MeshPolygon.center is read-only", "RNA_READ_ONLY"); }); });
-    __member(e, "area", function () { return __host.mget(h, "polygons", "area", i); });
-  } else if (name === "edges") {
-    __member(e, "vertices", function () { return __meshIndexArray(__host.mget(h, "edges", "vertices", i)); });
-    __member(e, "use_seam", function () { return __host.mget(h, "edges", "use_seam", i); }, function (v) { __host.mset(h, "edges", "use_seam", i, !!v); });
-    __freestyleMark(e, h, name, i);
-    __member(e, "use_edge_sharp", function () { return __host.mget(h, "edges", "use_edge_sharp", i); }, function (v) { __host.mset(h, "edges", "use_edge_sharp", i, !!v); });
-    // Compatibility aliases; Blender 5.3 stores these as named edge attributes.
-    for (const prop of ["crease", "bevel_weight"]) {
-      __member(e, prop, () => __host.mget(h, "edges", prop, i), v => __host.mset(h, "edges", prop, Number(v)));
+    vector("co", true);
+    vector("normal", true);
+  } else if (name === "polygons" || name === "edges") {
+    __member(e, "vertices", function () { return __meshIndexArray(read(__mesh_ref.get(this), "vertices")); });
+    scalar("use_freestyle_mark", Boolean);
+    if (name === "polygons") {
+      scalar("material_index", v => v);
+      scalar("use_smooth", Boolean);
+      scalar("loop_start");
+      scalar("loop_total");
+      __member(e, "loop_indices", function () {
+        const row = __mesh_ref.get(this), s = read(row, "loop_start"), n = read(row, "loop_total"), out = [];
+        for (let k = 0; k < n; k++) out.push(s + k);
+        return out;
+      });
+      vector("normal", false);
+      vector("center", false);
+      scalar("area");
+    } else {
+      scalar("use_seam", Boolean);
+      scalar("use_edge_sharp", Boolean);
+      // Compatibility aliases; Blender 5.3 stores these as named edge attributes.
+      for (const prop of ["crease", "bevel_weight"]) scalar(prop, Number);
     }
-  } else if (name === "loops") {
-    __member(e, "vertex_index", function () { return __host.mget(h, "loops", "vertex_index", i); });
-    __member(e, "edge_index", function () { return __host.mget(h, "loops", "edge_index", i); });
+  } else {
+    scalar("vertex_index");
+    scalar("edge_index");
   }
 }

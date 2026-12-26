@@ -9,17 +9,15 @@ pub struct PointerBlock {
     start: usize,
 }
 
-// Owner first, then block, so added DATA follows the original DATA of its
-// owner rather than being sorted with the added IDs at the end of the file.
-type Order = (usize, usize, usize);
+// Within a target, order by the owning ID's raw start and then the block's
+// raw start. Added owners occupy a separate range inserted before DNA/ENDB.
+type Source = (u64, usize, usize);
 
 const AUTHORING_REFERENCE_LIMIT: usize = 262_144;
 
 #[derive(Clone)]
 pub(super) struct References {
-    // The last component of Order is the raw block start. Keep only the
-    // owner here; the block header already lives in the file directory.
-    blocks: OrdMap<(u64, Order), u64>,
+    blocks: OrdMap<Source, ()>,
     offsets: Arc<Vec<Vec<usize>>>,
     id_insert_at: usize,
     limit: Option<usize>,
@@ -65,10 +63,10 @@ impl References {
             id_insert_at: file.layout.blocks.iter().find(|b| matches!(&b.code, b"DNA1" | b"ENDB"))
                 .map_or(OVERLAY_START_BIT - 1, |block| block.start),
         };
-        let mut owner = (0, 0);
+        let mut owner = 0;
         let mut visit = |block: Block, raw| -> Result<(), ()> {
             if block.code != *b"DATA" {
-                owner = (block.old, raw);
+                owner = raw;
             }
             if refs.records_pointers(block.sdna) {
                 refs.update(file.header, dna, block, owner, &[], file.payload_by_raw_start(raw, block.len))?;
@@ -85,7 +83,7 @@ impl References {
         Some(refs)
     }
 
-    fn update(&mut self, header: Header, dna: &Dna, block: Block, (owner, owner_start): (u64, usize), before: &[u8], after: &[u8]) -> Result<(), ()> {
+    fn update(&mut self, header: Header, dna: &Dna, block: Block, owner_start: usize, before: &[u8], after: &[u8]) -> Result<(), ()> {
         let Some(offsets) = self.offsets.get(block.sdna).filter(|fields| !fields.is_empty()) else {
             return Ok(());
         };
@@ -93,11 +91,7 @@ impl References {
             return Err(());
         }
         let size = dna.structure(block.sdna).expect("indexed SDNA").size;
-        let order = if owner_start & OVERLAY_START_BIT == 0 {
-            (owner_start, usize::MAX, block.start)
-        } else {
-            (self.id_insert_at, owner_start, block.start)
-        };
+        let source = |target| (target, owner_start, block.start);
         // Process removals before insertions. A block may contain the same
         // address more than once or move it from one pointer field to another.
         let read = |payload: &[u8], at| {
@@ -119,7 +113,7 @@ impl References {
                     if old != read(after, at) {
                         changed = true;
                         if old != 0 {
-                            self.blocks.remove(&(old, order));
+                            self.blocks.remove(&source(old));
                         }
                     }
                 }
@@ -130,7 +124,12 @@ impl References {
                 for &offset in offsets {
                     let target = read(after, item * size + offset);
                     if target != 0 {
-                        self.blocks.insert((target, order), owner);
+                        let key = source(target);
+                        // Do not copy a path in the persistent tree for a
+                        // pointer that survived a change to another field.
+                        if before.is_empty() || !self.blocks.contains_key(&key) {
+                            self.blocks.insert(key, ());
+                        }
                     }
                 }
             }
@@ -150,7 +149,7 @@ impl References {
         };
         for &old in &delta.deleted_ids {
             if let Some(id) = file.global_raw(old) {
-                let owner = (old, id.start);
+                let owner = id.start;
                 update(id, owner, &[])?;
                 for block in file.owned_data_blocks(old) {
                     update(block, owner, &[])?;
@@ -161,19 +160,19 @@ impl References {
             if let Some(id) = file.global_raw(owner)
                 && let Some(block) = file.local_data_raw(id.start, old)
             {
-                update(block, (owner, id.start), &[])?;
+                update(block, id.start, &[])?;
             }
         }
         for (old, payload) in &delta.changed_ids {
             if let Some(block) = file.global_raw(*old) {
-                update(block, (*old, block.start), payload)?;
+                update(block, block.start, payload)?;
             }
         }
         for (owner, old, payload) in &delta.changed_data {
             if let Some(id) = file.global_raw(*owner)
                 && let Some(block) = file.local_data_raw(id.start, *old)
             {
-                update(block, (*owner, id.start), payload)?;
+                update(block, id.start, payload)?;
             }
         }
         if delta.added.is_empty() {
@@ -200,7 +199,7 @@ impl References {
                 }
             };
             let block = Block { code: spec.code, old: spec.old, sdna: spec.sdna, count: spec.count, len: spec.payload.len(), start };
-            self.update(file.header, file.dna(), block, (owner, anchor), &[], &spec.payload)?;
+            self.update(file.header, file.dna(), block, anchor, &[], &spec.payload)?;
         }
         Ok(())
     }
@@ -270,14 +269,23 @@ impl Blend<'_> {
     /// Visit only records that have an SDNA pointer to `target`, in file order.
     pub fn pointer_blocks(&self, target: u64) -> impl Iterator<Item = PointerBlock> + '_ {
         let refs = self.references.get_or_init(|| References::build(self, None).expect("unbounded reference index"));
-        refs.blocks.range((target, (0, 0, 0))..=(target, (usize::MAX, usize::MAX, usize::MAX)))
-            .map(|(&(_, (_, _, start)), &owner)| {
-                let block = if start & OVERLAY_START_BIT != 0 {
+        let insert = refs.id_insert_at;
+        let base = |start| {
+            let blocks = &self.layout.blocks;
+            blocks.binary_search_by_key(&start, |block| block.start).ok().map(|i| &blocks[i])
+        };
+        refs.blocks.range((target, 0, 0)..(target, insert, 0))
+            .chain(refs.blocks.range((target, OVERLAY_START_BIT, 0)..=(target, usize::MAX, usize::MAX)))
+            .chain(refs.blocks.range((target, insert, 0)..(target, OVERLAY_START_BIT, 0)))
+            .map(move |(&(_, anchor, start), ())| {
+                let (block, owner) = if start & OVERLAY_START_BIT != 0 {
                     let slot = start & !OVERLAY_START_BIT;
-                    &self.overlay.as_ref().unwrap().added[slot].as_ref().unwrap().block
+                    let entry = self.overlay.as_ref().unwrap().added[slot].as_ref().unwrap();
+                    (&entry.block, entry.owner_old)
                 } else {
-                    let blocks = &self.layout.blocks;
-                    &blocks[blocks.binary_search_by_key(&start, |block| block.start).unwrap()]
+                    let block = base(start).unwrap();
+                    let owner = if block.code == *b"DATA" { base(anchor).map_or(0, |b| b.old) } else { block.old };
+                    (block, owner)
                 };
                 PointerBlock { owner, meta: block.into(), start }
             })

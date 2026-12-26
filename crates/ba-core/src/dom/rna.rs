@@ -41,13 +41,23 @@ impl RnaRef {
         mut map: impl FnMut(Handle, ba_blend::Value<'_>) -> T,
     ) -> Vec<T> {
         let mut ids: Vec<_> = Self::id_rows(engine, kind).map(|(handle, value)| {
-            let local_name = (value.ptr("id.lib") == 0).then(|| value.id_name());
+            let local_name = (value.ptr("id.lib") == 0).then(|| {
+                let name = value.id_name().as_bytes();
+                // Compare the usual short ID names without folding every
+                // byte again on every comparison of the stable sort.
+                let mut prefix = [0; 8];
+                for (dst, src) in prefix.iter_mut().zip(name) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                (u64::from_be_bytes(prefix), name.get(prefix.len()..).unwrap_or_default())
+            });
             (local_name, map(handle, value))
         }).collect();
         // Linked IDs compare equal so the stable sort preserves file order.
         ids.sort_by(|(a, _), (b, _)| match (a, b) {
-            (Some(a), Some(b)) => a.bytes().map(|x| x.to_ascii_lowercase())
-                .cmp(b.bytes().map(|x| x.to_ascii_lowercase())),
+            (Some((a, rest_a)), Some((b, rest_b))) => a.cmp(b).then_with(|| {
+                rest_a.iter().map(u8::to_ascii_lowercase).cmp(rest_b.iter().map(u8::to_ascii_lowercase))
+            }),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,

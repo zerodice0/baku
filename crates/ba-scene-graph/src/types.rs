@@ -44,7 +44,19 @@ records! {
     ColorConfig {ocio_digest:H,linear_space:H,display:H,view:H,look:H,exposure:f32,gamma:f32}
 }
 
+impl Root {
+    pub(crate) fn pages_from_bytes(bytes: &[u8]) -> Option<H> {
+        const OFFSET: usize = 2 * size_of::<Id>() + 4 * size_of::<u32>() + size_of::<u64>();
+        bytes.get(OFFSET..OFFSET + size_of::<H>())?.try_into().ok()
+    }
+}
+
 impl Entity {
+    pub(crate) fn transform_from_bytes(bytes: &[u8]) -> Option<Affine> {
+        const OFFSET: usize = 3 * size_of::<Id>() + size_of::<H>() + 2 * size_of::<u32>();
+        Affine::decode(bytes.get(OFFSET..OFFSET + size_of::<Affine>())?).ok()
+    }
+
     /// A real object with all render rays disabled still participates in a
     /// Blender full-scene export. Synthetic invisible emitters/proxies do not.
     pub const AUTHORED_HIDDEN: u32 = 1;

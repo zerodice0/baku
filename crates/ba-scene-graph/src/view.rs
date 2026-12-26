@@ -30,11 +30,17 @@ macro_rules! accessors {
             pub fn root_record(&self) -> Root {
                 Root::decode(self.bytes(self.root()).unwrap()).unwrap()
             }
-            pub fn entity(&self, id: Id) -> Option<Entity> {
-                let pages = self.bytes(self.root_record().pages)?;
+            fn entity_bytes(&self, id: Id) -> Option<&[u8]> {
+                let pages = self.bytes(Root::pages_from_bytes(self.bytes(self.root())?)?)?;
                 let i = usize::from(id[0]) * 32;
-                let dir = self.bytes(H::decode(&pages[i..i + 32]).ok()?)?;
-                Entity::decode(self.bytes(slab::lookup(dir, id)?)?).ok()
+                let dir = self.bytes(pages.get(i..i + 32)?.try_into().ok()?)?;
+                self.bytes(slab::lookup(dir, id)?)
+            }
+            pub fn entity(&self, id: Id) -> Option<Entity> {
+                Entity::decode(self.entity_bytes(id)?).ok()
+            }
+            pub fn entity_transform(&self, id: Id) -> Option<Affine> {
+                Entity::transform_from_bytes(self.entity_bytes(id)?)
             }
             pub fn mesh(&self, id: Id) -> Option<MeshRecord> {
                 let hash = slab::lookup(self.bytes(self.root_record().geometry)?, id)?;
@@ -96,7 +102,19 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Scene, Slab, Validated};
+    use crate::{Entity, Scene, Slab, Validated};
+
+    #[test]
+    fn projects_transform_from_entity_page() {
+        let mut scene = Scene::default();
+        let id = [23; 16];
+        let mut entity = Entity::new(id);
+        entity.transform = [2., 0., 0., 3., 0., 4., 0., 5., 0., 0., 6., 7.];
+        scene.entities.insert(id, entity.clone());
+        let graph = scene.build().unwrap();
+        assert_eq!(graph.entity_transform(id), Some(entity.transform));
+        assert_eq!(graph.entity_transform([24; 16]), None);
+    }
 
     #[test]
     fn with_revision_shares_slabs_and_validates() {
