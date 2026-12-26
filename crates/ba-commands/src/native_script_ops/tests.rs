@@ -1025,6 +1025,32 @@ fn topology_edits_of_a_layered_skinned_mesh_defer_and_match_eager_evaluation() {
 }
 
 #[test]
+fn opening_a_layered_mesh_file_defers_evaluation_until_it_is_read() {
+    let mut bench = Bench::new();
+    bench.result(r#"
+        for (const object of [...D.objects]) D.objects.remove(object);
+        const mesh = D.meshes.new("Layered"), object = D.objects.new("Layered", mesh);
+        mesh.from_pydata([[0,0,0],[1,0,0],[1,1,0],[0,1,0],[2,0,0],[2,1,0]], [], [[0,1,2,3],[1,4,5,2]]);
+        C.scene.collection.objects.link(object);
+        for (const name of ["UVMap", "Second"]) mesh.uv_layers.new({name});
+        mesh.color_attributes.new({name: "Col", type: "FLOAT_COLOR", domain: "POINT"});
+        mesh.materials.append(D.materials.new("A"));
+        mesh.materials.append(D.materials.new("B"));
+        object.vertex_groups.new({name: "All"}).add([0,1,2,3,4,5], 0.5, "REPLACE");
+    "#);
+    bench.engine.flush_deferred_eval().unwrap();
+    let path = bench.scratch.path().join("layered.blend");
+    bench.engine.file_save(&path, true, false).unwrap();
+    let mut eager = ba_core::dom::NativeEngine::open(&path).unwrap();
+    let mut lazy = factory();
+    lazy.file_open_reclaiming_evaluation(&path).unwrap();
+    assert!(lazy.has_deferred_eval());
+    lazy.flush_deferred_eval().unwrap();
+    eager.flush_deferred_eval().unwrap();
+    assert_eq!(lazy.snapshot().root(), eager.snapshot().root());
+}
+
+#[test]
 fn topology_from_pydata_on_a_new_linked_mesh_defers_graph_publication() {
     let mut bench = Bench::new();
     bench.engine.flush_deferred_eval().unwrap();

@@ -1714,8 +1714,47 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
         bytes
     }
 }
+/// `fs::read`, splitting a large file so that copying it and faulting in the
+/// destination pages spread across threads.
+fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use rayon::{iter::{IndexedParallelIterator, ParallelIterator}, slice::ParallelSliceMut};
+    const CHUNK: usize = 8 << 20;
+    let file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+    if len < 4 * CHUNK {
+        return std::fs::read(path);
+    }
+    let mut bytes = vec![0; len];
+    let read = bytes.par_chunks_mut(CHUNK).enumerate()
+        .try_for_each(|(index, chunk)| read_exact_at(&file, chunk, (index * CHUNK) as u64));
+    // A file which changed meanwhile is read the ordinary way.
+    if read.is_err() {
+        return std::fs::read(path);
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let read = file.seek_read(buf, offset)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
 fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
-    let mut raw = std::fs::read(path)?;
+    let mut raw = read_file(path)?;
     raw.truncate(strip_fluid_trailer(&raw).len());
     if raw.starts_with(b"BLENDER") {
         Ok((Blend::from_raw(raw)?, None))
