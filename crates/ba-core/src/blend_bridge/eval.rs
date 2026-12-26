@@ -1199,9 +1199,9 @@ pub(super) fn lower_in_with_cage_warnings(
             }
             render
         };
-        let reuse = |cache: &evaluated_geometry_cache::GeometryCache, key,
-                     remaining: &mut usize| -> Result<Option<(Arc<RenderMesh>, Arc<Mesh>)>> {
-            if let Some(hit) = cache.get(key, remaining) {
+        let reuse = |cache: &evaluated_geometry_cache::GeometryCache, key, remaining: &mut usize,
+                     warnings: &mut Vec<String>| -> Result<Option<(Arc<RenderMesh>, Arc<Mesh>)>> {
+            if let Some(hit) = cache.get(key, remaining, warnings) {
                 return Ok(Some(hit));
             }
             let Some((cage, conversion, cost)) = cache.prepared_polygon(key) else { return Ok(None) };
@@ -1211,14 +1211,20 @@ pub(super) fn lower_in_with_cage_warnings(
                 CageRender::FlatCaps => lower_cage(&cage, slots)?,
             });
             *remaining = budget;
-            cache.insert(key, &mut render, &cage, cost);
+            cache.insert(key, &mut render, &cage, cost, &[]);
             Ok(Some((render, cage)))
         };
         let cache_key = nodes.geometry_cache.filter(|_| skin.is_none()).and_then(|cache| {
             evaluated_geometry_cache::key(file, Some(mesh), object, slots).map(|key| (cache, key))
         });
-        if let Some((cache, revision)) = cache_key && let Some(hit) = reuse(cache, revision, remaining)? {
-            return Ok(return_hit(hit, cage_out));
+        if let Some((cache, revision)) = cache_key {
+            if let Some(hit) = reuse(cache, revision, remaining, warnings)? {
+                return Ok(return_hit(hit, cage_out));
+            }
+            let diagnostic = evaluated_geometry_cache::diagnostic_key(revision, &object.name, *remaining);
+            if let Some(hit) = cache.get(diagnostic, remaining, warnings) {
+                return Ok(return_hit(hit, cage_out));
+            }
         }
         let content = cache_key.and_then(|(cache, _)| {
             evaluated_geometry_cache::content_key(file, mesh, object, slots)
@@ -1226,7 +1232,7 @@ pub(super) fn lower_in_with_cage_warnings(
         });
         let _flight = content.map(|(cache, key)| cache.reserve(key));
         if let (Some((cache, revision)), Some((_, key))) = (cache_key, content)
-            && let Some(hit) = reuse(cache, key, remaining)?
+            && let Some(hit) = reuse(cache, key, remaining, warnings)?
         {
             cache.alias(revision, key, object.old);
             return Ok(return_hit(hit, cage_out));
@@ -1239,13 +1245,15 @@ pub(super) fn lower_in_with_cage_warnings(
             StackEnd::Render, Some(&mut cage), warnings, true,
         )?.render());
         *cage_out = cage.map(Arc::new);
-        if let Some((cache, revision)) = cache_key
-            && let Some(cage) = cage_out
-            && warnings.len() == initial_warnings
-        {
-            let key = content.map_or(revision, |(_, key)| key);
-            cache.insert(key, &mut result, cage, initial_budget - *remaining);
-            cache.alias(revision, key, object.old);
+        if let Some((cache, revision)) = cache_key && let Some(cage) = cage_out {
+            let diagnostics = &warnings[initial_warnings..];
+            let key = if diagnostics.is_empty() {
+                content.map_or(revision, |(_, key)| key)
+            } else {
+                evaluated_geometry_cache::diagnostic_key(revision, &object.name, initial_budget)
+            };
+            cache.insert(key, &mut result, cage, initial_budget - *remaining, diagnostics);
+            cache.alias(if diagnostics.is_empty() { revision } else { key }, key, object.old);
         }
         return Ok(result);
     }
@@ -1641,11 +1649,21 @@ fn modifier_cage(
         .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
     let frame = nodes_mesh::saved_frame(&file)?;
     let local = if !include_prefix && include_modifier && source.is_some()
-        && file.get(object_old).is_some_and(|raw| raw.ptr("adt") == 0)
+        && file.get(object_old).is_some_and(|raw| {
+            raw.ptr("adt") == 0 || ba_anim::action::anim_data(raw).is_some_and(|data| {
+                data.tracks.is_empty() && raw.follow("adt").is_some_and(|a| a.ptr("drivers.first") == 0)
+                    && file.action(data.action).is_some_and(|action| action.all_fcurves().all(|curve| {
+                        crate::dom::eval::is_transform_animation_path(curve.path())
+                    }))
+            })
+        })
     {
         file.object(object_old).filter(|object| object.modifiers.iter().any(|modifier| {
             modifier.old == modifier_old && evaluated_geometry_cache::independent(&file, modifier)
-        }))
+        })).map(|mut object| {
+            super::animation::sample(&file, std::slice::from_mut(&mut object), frame);
+            object
+        })
     } else {
         None
     };

@@ -257,6 +257,10 @@ mod tests {
         let checkpoint = engine.checkpoint();
 
         engine.set_object_selected(light, true).unwrap();
+        for x in 1..=100 {
+            engine.set_vec(cube, "location", &[x as f32, 0., 0.]).unwrap();
+        }
+        assert!(engine.document().changed_owners_since(checkpoint.document()).is_some());
         engine.set_json(cube, "name", json!("Renamed")).unwrap();
         let other = engine.create(Kind::Object, "Other").unwrap();
         engine.link_object(scene, other).unwrap();
