@@ -161,7 +161,9 @@ impl CollectionData {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ViewData {
     bases: HashMap<u64, Vec<u64>>,
-    selected: HashSet<u64>,
+    selected: BTreeMap<usize, u64>,
+    positions: HashMap<u64, usize>,
+    next_position: usize,
 }
 
 impl ViewData {
@@ -170,6 +172,17 @@ impl ViewData {
     }
     pub(super) fn bases_for(&self, object: u64) -> &[u64] {
         self.bases.get(&object).map_or(&[], |bases| bases.as_slice())
+    }
+    fn is_selected(&self, base: u64) -> bool {
+        self.selected.contains_key(&self.positions[&base])
+    }
+    fn set_selected(&mut self, base: u64, select: bool) {
+        let position = self.positions[&base];
+        if select {
+            self.selected.insert(position, base);
+        } else {
+            self.selected.remove(&position);
+        }
     }
 }
 
@@ -216,12 +229,14 @@ fn scan_collection(value: Value<'_>) -> CollectionData {
 fn scan_view(value: Value<'_>) -> ViewData {
     let mut data = ViewData::default();
     for base in value.list("object_bases") {
+        data.positions.insert(base.old(), data.next_position);
+        data.next_position += 1;
         let object = base.ptr("object");
         if object != 0 {
             data.bases.entry(object).or_default().push(base.old());
         }
         if base.int("flag") & 1 != 0 {
-            data.selected.insert(base.old());
+            data.set_selected(base.old(), true);
         }
     }
     data
@@ -331,6 +346,7 @@ impl DomCache {
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut handled: HashSet<Key> = HashSet::new();
+        let mut prior_base_positions = HashMap::new();
         for op in ops {
             match op {
                 edit::CacheOp::ObjectCreated { old } => {
@@ -399,9 +415,16 @@ impl DomCache {
                     handled.insert(*view_layer);
                     if let Some(entry) = inner.views.get_mut(view_layer) {
                         let entry = Arc::make_mut(entry);
+                        let position = prior_base_positions.remove(&(*view_layer, *base))
+                            .unwrap_or_else(|| {
+                                let position = entry.next_position;
+                                entry.next_position += 1;
+                                position
+                            });
+                        entry.positions.insert(*base, position);
                         entry.bases.entry(*object).or_default().push(*base);
                         if *selected {
-                            entry.selected.insert(*base);
+                            entry.selected.insert(position, *base);
                         }
                     }
                 }
@@ -413,7 +436,11 @@ impl DomCache {
                     handled.insert(*view_layer);
                     if let Some(entry) = inner.views.get_mut(view_layer) {
                         let bases = Arc::make_mut(entry);
-                        bases.selected.remove(base);
+                        if let Some(position) = bases.positions.remove(base) {
+                            bases.selected.remove(&position);
+                            // A retargeted Base stays where it was in the list.
+                            prior_base_positions.insert((*view_layer, *base), position);
+                        }
                         if let Some(list) = bases.bases.get_mut(object) {
                             list.retain(|old| old != base);
                             if list.is_empty() {
@@ -3013,11 +3040,19 @@ impl NativeEngine {
         self.handle(Key::id(base.ptr("object"))).ok()
     }
     pub fn selected_objects(&self) -> Result<Vec<Handle>> {
-        self.value(self.view_layer()?)?
-            .list("object_bases")
-            .filter(|b| b.int("flag") & 1 != 0)
-            .map(|b| self.handle(Key::id(b.ptr("object"))))
-            .collect()
+        let layer = self.view_layer()?;
+        let record = self.value(layer)?;
+        let view = view_data(Some(&self.doc.cache), layer.key, record);
+        view.selected.values().copied().map(|base| {
+            let base = record.local_get(base).ok_or_else(|| ShimError::removed("missing selected base"))?;
+            self.handle(Key::id(base.ptr("object")))
+        }).collect()
+    }
+
+    /// Test direct membership without constructing all of a collection's object handles.
+    pub fn collection_contains_object(&self, collection: Handle, object: Handle) -> Result<bool> {
+        let value = self.value(collection)?;
+        Ok(!collection_data(Some(&self.doc.cache), collection.key, value).object_links(object.old()).is_empty())
     }
     pub fn object_selected(&self, object: Handle) -> Result<bool> {
         self.value(object)?;
@@ -3045,7 +3080,7 @@ impl NativeEngine {
         }
         let changes = bases.iter().enumerate().filter_map(|(i, &base)| {
             let select = selected && i == 0;
-            (view.selected.contains(&base) != select).then_some((base, select))
+            (view.is_selected(base) != select).then_some((base, select))
         }).collect::<Vec<_>>();
         drop(view);
         self.apply_view_selection(layer, &changes, None)
@@ -3114,13 +3149,9 @@ impl NativeEngine {
             && !changes.is_empty()
             && let Some(view) = self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).views.get_mut(&layer)
         {
-            let selected = &mut Arc::make_mut(view).selected;
+            let view = Arc::make_mut(view);
             for &(base, select) in changes {
-                if select {
-                    selected.insert(base);
-                } else {
-                    selected.remove(&base);
-                }
+                view.set_selected(base, select);
             }
         }
         if self.in_transaction {
@@ -3166,8 +3197,9 @@ impl NativeEngine {
         }
         let active = active.map(|object| view.bases_for(object.old()).last().copied()
             .ok_or_else(missing)).transpose()?.unwrap_or(0);
-        let changes = view.selected.symmetric_difference(&wanted)
-            .map(|&base| (base, wanted.contains(&base)))
+        let changes = view.selected.values().copied().filter(|base| !wanted.contains(base))
+            .map(|base| (base, false))
+            .chain(wanted.iter().copied().filter(|&base| !view.is_selected(base)).map(|base| (base, true)))
             .collect::<Vec<_>>();
         drop(view);
         self.apply_view_selection(layer, &changes, Some(active))
