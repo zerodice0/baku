@@ -115,6 +115,42 @@ pub(in crate::blend_bridge) fn holdout_objects(file: &Blend<'_>) -> HashSet<u64>
         .map_or_else(HashSet::new, |members| members.holdout)
 }
 
+/// Prove that layer membership adds no visibility flags to authored objects.
+pub(in crate::blend_bridge) fn plain_visibility(file: &Blend<'_>) -> bool {
+    let Some((scene, active)) = scene_and_layer(file) else { return false; };
+    let Some(layer) = scene.list("view_layers")
+        .find(|layer| active != 0 && layer.old() == active)
+        .or_else(|| scene.list("view_layers").next())
+    else { return false; };
+    let Some(root) = scene.follow("master_collection") else { return false; };
+    let mut seen = HashSet::new();
+    let mut pending: Vec<_> = layer.list("layer_collections").collect();
+    if !pending.iter().any(|layer| layer.ptr("collection") == root.old()) {
+        return false;
+    }
+    while let Some(layer) = pending.pop() {
+        if !seen.insert(layer.old()) {
+            continue;
+        }
+        let Some(collection) = layer.follow("collection") else { return false; };
+        if layer.ty() != "LayerCollection" || collection.ty() != "Collection"
+            || layer.int("flag") & (LAYER_COLLECTION_EXCLUDE | (1 << 5) | (1 << 6) | LAYER_COLLECTION_HIDE) != 0
+            || collection.int("flag") & (COLLECTION_HIDE_VIEWPORT | COLLECTION_HIDE_RENDER) != 0
+        {
+            return false;
+        }
+        pending.extend(layer.list("layer_collections"));
+    }
+    true
+}
+
+pub(in crate::blend_bridge) fn apply_plain_mode(file: &Blend<'_>, object: &mut ba_blend::scene::Object) {
+    if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+        object.visibility.hide_render = object.hide_viewport;
+        object.visible = !object.hide_viewport;
+    }
+}
+
 pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
     let Some((scene, active)) = scene_and_layer(file) else { return; };
     if scene.field("view_layers").is_none() {

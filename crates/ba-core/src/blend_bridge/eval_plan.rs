@@ -99,6 +99,8 @@ pub(super) struct DependencyPlan {
     /// no disk-backed evaluation inputs. Empty when that proof is unavailable.
     pub isolated_transforms: HashSet<u64>,
     pub plain_objects: Option<PlainObjects>,
+    /// Without derived geometry, a mesh row can be patched without a reverse scan.
+    pub all_plain_meshes: bool,
     pub geometry_users: HashMap<Id, usize>,
     /// Object geometry consumed by another object, including collection operands.
     pub geometry_targets: HashSet<u64>,
@@ -350,6 +352,19 @@ impl ActionInputs {
         let stacks = ba_anim::fmodifier::stacks(blend, &actions);
         Self { actions, stacks }
     }
+}
+
+pub(super) fn transform_action(blend: &Blend<'_>, raw: Value<'_>, inputs: &[ba_blend::rig::Action]) -> Option<u64> {
+    let data = ba_anim::action::anim_data(raw)?;
+    if raw.ptr("parent") != 0 || !data.tracks.is_empty()
+        || raw.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0)
+    {
+        return None;
+    }
+    let act = inputs.binary_search_by_key(&data.action, |a| a.old).ok().map(|i| &inputs[i])?;
+    (blend.get(act.old).is_some() && act.all_fcurves().all(|curve| {
+        crate::dom::eval::is_transform_animation_path(curve.path())
+    })).then_some(data.action)
 }
 
 impl DependencyPlan {
@@ -1142,61 +1157,85 @@ impl DependencyPlan {
             && !active_cam_has_constraints;
 
         let path_dependent = super::path_dependent(blend);
-        let static_object_transforms = can_incremental
-            && adt_owners.is_empty()
-            && !path_dependent
-            && objects.iter().all(|o| {
-                matches!(o.ty, ObjectType::Mesh | ObjectType::Empty | ObjectType::Camera | ObjectType::Light)
-                    && o.modifiers.is_empty()
-                    && (o.ty != ObjectType::Mesh || o.data == 0
-                        || blend.get(o.data).is_some_and(|data| data.ty() == "Mesh"))
-                    && blend.get(o.old).is_some_and(|raw| {
-                        raw.ptr("constraints.first") == 0 && raw.ptr("adt") == 0
-                            && raw.int("partype") & 15 == 0
+        let has_rigid_world = super::rigid::has_world(source);
+        // Pure transform F-curves are sampled separately. A sidecar containing
+        // sampled RNA or driver fields must still take the general path.
+        let has_channel_patches = !adt_owners.is_empty()
+            || ["AR", "KE", "ME"].into_iter().any(|code| blend.ids(code).any(value_has_adt));
+        let has_geometry_nodes = objects.iter().any(|o| o.modifiers.iter().any(|m| m.kind == "NODES"));
+        let mut geometry_targets: HashSet<_> = mod_targets.values().flatten().copied().collect();
+        geometry_targets.extend(con_targets.values().flatten().copied());
+        geometry_targets.extend(parent_info.values().filter_map(|&(parent, ty)| {
+            matches!(ty, 5 | 6).then_some(parent)
+        }));
+        let mut shader_targets = HashSet::new();
+        // Group datablocks are scanned too, independent of which tree links them.
+        // A name-only coordinate reference cannot prove that any rename is safe.
+        let mut unknown_shader_target = false;
+        let trees = ["MA", "WO", "LA", "SC"].into_iter().flat_map(|code| {
+            blend.ids(code).filter_map(|id| id.follow("nodetree"))
+        }).chain(blend.ids("NT"));
+        for tree in trees {
+            let mut name_lookup = false;
+            for node in tree.list("nodes") {
+                match node.string("idname") {
+                    "ShaderNodeTexCoord" if node.int("custom1") == 0 => {
+                        let target = node.ptr("id");
+                        if target != 0 {
+                            shader_targets.insert(target);
+                        } else {
+                            name_lookup = true;
+                        }
+                    }
+                    "ShaderNodeScript" | "ShaderNodeTexIES" => unknown_shader_target = true,
+                    _ => {}
+                }
+            }
+            if name_lookup {
+                // An unbound coordinate node has no serialized object matrix.
+                let parsed = ba_blend::material::NodeTree::from_value(tree);
+                unknown_shader_target |= parsed.nodes_of("ShaderNodeTexCoord").any(|coord| {
+                    coord.id == 0 && coord.tex_coord().is_some_and(|c| {
+                        !c.from_instancer && c.object_name.as_deref().is_some_and(|name| !name.is_empty())
                     })
-            })
-            && !["MA", "WO", "LA", "SC"].into_iter().any(|code| {
-                blend.ids(code).any(|id| id.follow("nodetree").is_some_and(|tree| {
-                    tree.list("nodes").any(|node| match node.string("idname") {
-                        // An object-space transform can be serialized into the shader.
-                        "ShaderNodeTexCoord" => true,
-                        // The path check above covers shader trees on materials, lamps and worlds.
-                        "ShaderNodeScript" | "ShaderNodeTexIES" => code == "SC",
-                        _ => false,
-                    })
-                }))
-            });
-        let camera_targets = || blend.cameras().filter_map(|cam| {
+                });
+            }
+        }
+        geometry_targets.extend(shader_targets);
+        let local_object_graph = can_incremental && !path_dependent && !has_rigid_world
+            && !has_channel_patches && !has_geometry_nodes && !unknown_shader_target
+            && animation::layer_geometry::plain_visibility(blend);
+        let camera_targets: HashSet<_> = blend.cameras().filter_map(|cam| {
             blend.get(cam.old).map(|raw| raw.ptr("dof.focus_object")).filter(|&old| old != 0)
-        }).collect::<HashSet<_>>();
-        let isolated_transforms = if static_object_transforms {
-            let mut blocked = camera_targets();
-            blocked.extend(objects.iter().filter_map(|o| o.parent));
+        }).collect();
+        let isolated_transforms = if local_object_graph {
+            let parents: HashSet<_> = objects.iter().filter_map(|o| o.parent).collect();
             objects.iter().filter_map(|o| {
-                (matches!(o.ty, ObjectType::Mesh | ObjectType::Empty) && !blocked.contains(&o.old))
+                (matches!(o.ty, ObjectType::Mesh | ObjectType::Empty)
+                    && !parents.contains(&o.old) && !camera_targets.contains(&o.old)
+                    && !geometry_targets.contains(&o.old) && !dyn_geom_obs.contains(&o.old)
+                    && eval::evaluated_geometry_cache::transform_independent(blend, o)
+                    && blend.get(o.old).is_some_and(|raw| {
+                        raw.ptr("constraints.first") == 0 && raw.int("partype") & 15 == 0
+                            && if dyn_xform_obs.contains(&o.old) {
+                                transform_action(blend, raw, &cached_actions).is_some()
+                            } else {
+                                raw.ptr("adt") == 0
+                            }
+                    }))
                     .then_some(o.old)
             }).collect()
         } else {
             HashSet::new()
         };
 
-        // Material inputs can reach geometry through node socket ID references
-        // or a driver on a different ID. Leave those scenes on the full path.
-        let isolated_materials = can_incremental && adt_owners.is_empty()
-            && !super::rigid::has_world(source)
-            && !objects.iter().any(|o| o.modifiers.iter().any(|m| m.kind == "NODES"))
-            && !["AR", "KE", "ME"].into_iter().any(|code| blend.ids(code).any(value_has_adt));
-
-        let mut geometry_targets: HashSet<_> = mod_targets.values().flatten().copied().collect();
-        geometry_targets.extend(con_targets.values().flatten().copied());
-        geometry_targets.extend(parent_info.values().filter_map(|&(parent, ty)| {
-            matches!(ty, 5 | 6).then_some(parent)
-        }));
-        let plain_objects = if static_object_transforms
-            && isolated_materials
-            && !objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object))
-            && scene.materials.values().all(super::isolated_surface)
-        {
+        // Material inputs can reach geometry through node socket references
+        // or drivers. Transform-only animation on other objects is independent.
+        let isolated_materials = can_incremental && !has_channel_patches && !has_rigid_world && !has_geometry_nodes;
+        let all_plain_meshes = objects.iter().all(|o| o.modifiers.is_empty()
+            && (o.ty != ObjectType::Mesh || o.data == 0
+                || blend.get(o.data).is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") == 0)));
+        let plain_objects = if local_object_graph && isolated_materials {
             source.and_then(|source| {
                 let mut links = HashMap::new();
                 let collections = super::visit_scene_collections(source, |old| {
@@ -1218,7 +1257,7 @@ impl DependencyPlan {
                     bytes[12..].as_chunks::<16>().0.iter().copied().eq(present).then_some(layer?)
                 });
                 let render_order = order.map(|(&id, _)| id);
-                Some(PlainObjects { collections, links, parents, children, camera_targets: camera_targets(), render_order, order_layer })
+                Some(PlainObjects { collections, links, parents, children, camera_targets, render_order, order_layer })
             })
         } else {
             None
@@ -1232,6 +1271,7 @@ impl DependencyPlan {
             path_dependent,
             isolated_transforms,
             plain_objects,
+            all_plain_meshes,
             geometry_users,
             geometry_targets,
             has_object_slot_overrides: objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object)),
@@ -1588,7 +1628,12 @@ pub(super) fn lower_frame_incremental(
     // An earlier sample's diagnostics may no longer apply at this frame.
     // Re-lower with the per-mesh cache instead of carrying stale warnings
     // forward for objects or stacks that will be resampled.
-    if !cached.warnings.is_empty() {
+    let retain_warnings = !cached.warnings.is_empty();
+    if retain_warnings
+        && (cached.has_nonlocal_warnings() || plan.dyn_has_constraints_or_rigs
+            || !plan.dyn_geom_obs.is_empty() || !plan.dyn_materials.is_empty()
+            || !plan.dyn_light_obs.is_empty() || !plan.dyn_camera_obs.is_empty() || plan.world_dynamic)
+    {
         return Ok(None);
     }
     let mut patch = SnapshotPatch {
@@ -1631,6 +1676,9 @@ pub(super) fn lower_frame_incremental(
 
     // 2) Sample actions & evaluate rigs ONLY on `dyn_objects` using pre-decoded actions!
     let influences = animation::sample_with_actions(blend, &mut dyn_objects, frame, &mut warnings, Some(actions_pair));
+    if retain_warnings && !warnings.is_empty() {
+        return Ok(None);
+    }
     let rigs::Sample {
         skins,
         poses,
@@ -2587,8 +2635,15 @@ pub(super) fn lower_frame_incremental(
             plan_mut.last_bacyc_asset = cur_bacyc;
         }
     }
-    let warnings = super::unique_warnings(warnings);
-    cached.warnings.clone_from(&warnings);
+    let warnings = if retain_warnings {
+        debug_assert!(warnings.is_empty());
+        cached.warnings.clone()
+    } else {
+        let warnings = super::unique_warnings(warnings);
+        cached.warnings.clone_from(&warnings);
+        cached.modifier_warning_owners = None;
+        warnings
+    };
     Ok(Some((next, warnings, Arc::clone(&cached.polygons))))
 }
 

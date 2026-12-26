@@ -500,7 +500,8 @@ enum LocalEditKind {
     Transform,
     ObjectName,
     ObjectStructure,
-    FirstModifier,
+    LocalAnimation,
+    LocalModifier,
     ApplyModifier,
     Material,
 }
@@ -511,7 +512,9 @@ struct LocalEdits {
     kind: LocalEditKind,
     base: u64,
     owners: im::HashSet<u64>,
+    meshes: im::HashSet<u64>,
     links: im::Vector<(u64, u64, bool)>,
+    child_links: im::Vector<(u64, u64)>,
     /// View-layer base changes as `(layer, object, added)`, in edit order.
     bases: im::Vector<(u64, u64, bool)>,
 }
@@ -520,6 +523,9 @@ impl LocalEditKind {
     fn merge(self, next: Self) -> Option<Self> {
         if self == next {
             return Some(self);
+        }
+        if matches!((self, next), (Self::Transform, Self::LocalAnimation) | (Self::LocalAnimation, Self::Transform)) {
+            return Some(Self::LocalAnimation);
         }
         let plain = |kind| matches!(kind, Self::Transform | Self::ObjectName | Self::ObjectStructure);
         (plain(self) && plain(next)).then_some(Self::ObjectStructure)
@@ -1244,15 +1250,14 @@ impl Document {
             Some(LocalEditKind::Transform)
         } else if finished.object_names_only {
             Some(LocalEditKind::ObjectName)
-        } else if finished.first_modifier_only {
-            Some(LocalEditKind::FirstModifier)
+        } else if finished.local_modifier_only {
+            Some(LocalEditKind::LocalModifier)
         } else if finished.plain_objects.is_some() {
             Some(LocalEditKind::ObjectStructure)
         } else if keys().all(|key| {
-            // Creation/deletion of the Material ID may change binding lookup;
-            // only edits to an existing ID and its owned records qualify.
             self.file.blend().id_block_meta(key.owner).is_some_and(|b| b.code == *b"MA\0\0")
-        }) && finished.added.iter().chain(&finished.deleted).all(|key| key.is_data()) {
+                || finished.delta.added.iter().any(|b| b.owner.is_none() && b.old == key.owner && b.code == *b"MA\0\0")
+        }) && finished.deleted.iter().all(|key| key.is_data()) {
             Some(LocalEditKind::Material)
         } else {
             None
@@ -1329,7 +1334,8 @@ impl Document {
         if let Some(kind) = kind {
             if let Some(base) = base {
                 self.local_edits = Some(LocalEdits {
-                    kind, base, owners: im::HashSet::new(), links: im::Vector::new(), bases: im::Vector::new(),
+                    kind, base, owners: im::HashSet::new(), meshes: im::HashSet::new(), links: im::Vector::new(),
+                    child_links: im::Vector::new(), bases: im::Vector::new(),
                 });
             }
             self.local_edits = self.local_edits.take().and_then(|mut edits| {
@@ -1337,11 +1343,16 @@ impl Document {
                 Some(edits)
             });
             if let Some(edits) = &mut self.local_edits {
-                if let Some(owners) = finished.plain_objects {
+                if let Some((owners, meshes)) = finished.plain_objects {
                     edits.owners.extend(owners);
+                    edits.meshes.extend(meshes);
                     edits.links.extend(finished.ops.iter().filter_map(|op| match *op {
                         edit::CacheOp::CollectionLinkAdded { collection, object, .. } => Some((object, collection.old, true)),
                         edit::CacheOp::CollectionLinkRemoved { collection, object, .. } => Some((object, collection.old, false)),
+                        _ => None,
+                    }));
+                    edits.child_links.extend(finished.ops.iter().filter_map(|op| match *op {
+                        edit::CacheOp::CollectionChildAdded { collection, child, .. } => Some((collection.old, child)),
                         _ => None,
                     }));
                     edits.bases.extend(finished.ops.iter().filter_map(|op| match *op {
@@ -1529,7 +1540,7 @@ impl Document {
         doc.plain_mesh_validated = false;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
-        if !refresh && self.stacks.is_empty()
+        if self.stacks.is_empty()
             && let Some(edits) = &self.mesh_rows
             && let Some((snapshot, polygons)) = self.eval_cache.lower_position_edits(
                 &self.file, &self.path, self.plan_rev, edits,
@@ -1543,7 +1554,6 @@ impl Document {
         }
         if self.stacks.is_empty()
             && let Some(edits) = &self.local_edits
-            && (edits.kind == LocalEditKind::Transform || !refresh)
             && let Some((sidecar, graph)) = eval::lower_local_edits(
                 &self.file, &self.path, &self.eval_cache, self.plan_rev, edits,
             )?
@@ -2386,6 +2396,30 @@ impl NativeEngine {
             }))
     }
 
+    fn transform_keyframe_basis(&self, object: Handle, path: &str) -> Option<LocalEdits> {
+        if self.transaction_pending_link.is_some() || object.key.is_data() || !eval::is_transform_animation_path(path)
+            || self.value(object).ok()?.ty() != "Object"
+        {
+            return None;
+        }
+        let mut edits = if !self.doc.dirty || self.doc.lazy.flushed.get().is_some() {
+            LocalEdits {
+                kind: LocalEditKind::LocalAnimation,
+                base: self.doc.plan_rev,
+                owners: im::HashSet::new(),
+                meshes: im::HashSet::new(),
+                links: im::Vector::new(),
+                child_links: im::Vector::new(),
+                bases: im::Vector::new(),
+            }
+        } else {
+            self.doc.local_edits.as_ref()?.clone()
+        };
+        edits.kind = edits.kind.merge(LocalEditKind::LocalAnimation)?;
+        edits.owners.insert(object.old());
+        Some(edits)
+    }
+
     fn modifier_apply_base(&self) -> Option<u64> {
         (self.transaction_pending_link.is_none()
             && (!self.doc.dirty || self.doc.lazy.flushed.get().is_some()))
@@ -2398,7 +2432,9 @@ impl NativeEngine {
                 kind: LocalEditKind::ApplyModifier,
                 base,
                 owners: [object.old()].into_iter().collect(),
+                meshes: im::HashSet::new(),
                 links: im::Vector::new(),
+                child_links: im::Vector::new(),
                 bases: im::Vector::new(),
             });
         }
