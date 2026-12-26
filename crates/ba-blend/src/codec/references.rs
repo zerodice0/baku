@@ -13,6 +13,8 @@ pub struct PointerBlock {
 // owner rather than being sorted with the added IDs at the end of the file.
 type Order = (usize, usize, usize);
 
+const AUTHORING_REFERENCE_LIMIT: usize = 262_144;
+
 #[derive(Clone)]
 pub(super) struct References {
     // The last component of Order is the raw block start. Keep only the
@@ -20,6 +22,7 @@ pub(super) struct References {
     blocks: OrdMap<(u64, Order), u64>,
     offsets: Arc<Vec<Vec<usize>>>,
     id_insert_at: usize,
+    limit: Option<usize>,
 }
 
 impl References {
@@ -27,7 +30,24 @@ impl References {
         self.offsets.get(sdna).is_some_and(|offsets| !offsets.is_empty())
     }
 
-    fn build(file: &Blend<'_>) -> Self {
+    /// Seed an index for a small source layout at its first authored insertion.
+    /// Large imported layouts remain lazy; edits to a new scene pay only for
+    /// the pointers they write rather than scanning all earlier insertions.
+    pub(super) fn start_authoring(file: &Blend<'_>, delta: &BlockDelta) -> Option<Self> {
+        if file.layout.blocks.len() > 256
+            || file.is_structural()
+            || !delta.shared_data.is_empty()
+            || !delta.shared_data_runs.is_empty()
+            || !delta.added.iter().any(|spec| {
+                spec.owner.is_none() && super::is_tracked_id(spec.code, spec.old)
+            })
+        {
+            return None;
+        }
+        Self::build(file, Some(AUTHORING_REFERENCE_LIMIT))
+    }
+
+    fn build(file: &Blend<'_>, limit: Option<usize>) -> Option<Self> {
         let dna = file.dna();
         let mut offsets = Vec::new();
         while dna.structure(offsets.len()).is_some() {
@@ -41,30 +61,37 @@ impl References {
         let mut refs = Self {
             blocks: OrdMap::new(),
             offsets: Arc::new(offsets),
+            limit,
             id_insert_at: file.layout.blocks.iter().find(|b| matches!(&b.code, b"DNA1" | b"ENDB"))
                 .map_or(OVERLAY_START_BIT - 1, |block| block.start),
         };
-        let layout = file.is_structural().then(|| file.materialize_layout());
         let mut owner = (0, 0);
-        for (i, block) in file.blocks().iter().enumerate() {
-            let raw = layout.map_or(block.start, |layout| layout.raw_starts[i]);
+        let mut visit = |block: Block, raw| -> Result<(), ()> {
             if block.code != *b"DATA" {
                 owner = (block.old, raw);
             }
-            if refs.offsets.get(block.sdna).is_some_and(|fields| !fields.is_empty()) {
-                refs.update(
-                    file.header, dna, Block { start: raw, ..*block }, owner, &[],
-                    file.payload_by_raw_start(raw, block.len),
-                );
+            if refs.records_pointers(block.sdna) {
+                refs.update(file.header, dna, block, owner, &[], file.payload_by_raw_start(raw, block.len))?;
+            }
+            Ok(())
+        };
+        if let Some(overlay) = file.overlay.as_deref().filter(|ov| ov.structural) {
+            file.for_each_live_block(overlay, &mut visit).ok()?;
+        } else {
+            for &block in &file.layout.blocks {
+                visit(block, block.start).ok()?;
             }
         }
-        refs
+        Some(refs)
     }
 
-    fn update(&mut self, header: Header, dna: &Dna, block: Block, (owner, owner_start): (u64, usize), before: &[u8], after: &[u8]) {
+    fn update(&mut self, header: Header, dna: &Dna, block: Block, (owner, owner_start): (u64, usize), before: &[u8], after: &[u8]) -> Result<(), ()> {
         let Some(offsets) = self.offsets.get(block.sdna).filter(|fields| !fields.is_empty()) else {
-            return;
+            return Ok(());
         };
+        if self.limit.is_some_and(|limit| !after.is_empty() && block.count.saturating_mul(offsets.len()) > limit) {
+            return Err(());
+        }
         let size = dna.structure(block.sdna).expect("indexed SDNA").size;
         let order = if owner_start & OVERLAY_START_BIT == 0 {
             (owner_start, usize::MAX, block.start)
@@ -108,20 +135,25 @@ impl References {
                 }
             }
         }
+        if self.limit.is_some_and(|limit| self.blocks.len() > limit) {
+            return Err(());
+        }
+        Ok(())
     }
 
-    pub(super) fn edited(&mut self, file: &Blend<'_>, delta: &BlockDelta) {
+    pub(super) fn edited(&mut self, file: &Blend<'_>, delta: &BlockDelta) -> Result<(), ()> {
         let mut update = |block: &Block, owner, payload| {
-            if block.sdna != 0 {
-                self.update(file.header, file.dna(), *block, owner, file.payload_raw(block), payload);
+            if !self.records_pointers(block.sdna) {
+                return Ok(());
             }
+            self.update(file.header, file.dna(), *block, owner, file.payload_raw(block), payload)
         };
         for &old in &delta.deleted_ids {
             if let Some(id) = file.global_raw(old) {
                 let owner = (old, id.start);
-                update(id, owner, &[]);
+                update(id, owner, &[])?;
                 for block in file.owned_data_blocks(old) {
-                    update(block, owner, &[]);
+                    update(block, owner, &[])?;
                 }
             }
         }
@@ -129,23 +161,23 @@ impl References {
             if let Some(id) = file.global_raw(owner)
                 && let Some(block) = file.local_data_raw(id.start, old)
             {
-                update(block, (owner, id.start), &[]);
+                update(block, (owner, id.start), &[])?;
             }
         }
         for (old, payload) in &delta.changed_ids {
             if let Some(block) = file.global_raw(*old) {
-                update(block, (*old, block.start), payload);
+                update(block, (*old, block.start), payload)?;
             }
         }
         for (owner, old, payload) in &delta.changed_data {
             if let Some(id) = file.global_raw(*owner)
                 && let Some(block) = file.local_data_raw(id.start, *old)
             {
-                update(block, (*owner, id.start), payload);
+                update(block, (*owner, id.start), payload)?;
             }
         }
         if delta.added.is_empty() {
-            return;
+            return Ok(());
         }
         let next = file.overlay.as_ref().map_or(0, |ov| ov.added.len());
         let additions: HashMap<_, _> = delta.added.iter().enumerate().filter_map(|(i, spec)| {
@@ -153,6 +185,9 @@ impl References {
         }).collect();
         let mut last_owner = None;
         for (i, spec) in delta.added.iter().enumerate() {
+            if !self.records_pointers(spec.sdna) {
+                continue;
+            }
             let start = OVERLAY_START_BIT | (next + i);
             let owner = spec.owner.unwrap_or(spec.old);
             let anchor = match last_owner {
@@ -165,8 +200,9 @@ impl References {
                 }
             };
             let block = Block { code: spec.code, old: spec.old, sdna: spec.sdna, count: spec.count, len: spec.payload.len(), start };
-            self.update(file.header, file.dna(), block, (owner, anchor), &[], &spec.payload);
+            self.update(file.header, file.dna(), block, (owner, anchor), &[], &spec.payload)?;
         }
+        Ok(())
     }
 }
 
@@ -200,17 +236,30 @@ fn collect_offsets(dna: &Dna, pointer_size: usize, sdna: usize, base: usize, dep
     }
 }
 
-/// Records pointing at ID addresses, in no particular order. Without the file's
-/// index this scans the live records once, which is far cheaper than
-/// materializing and indexing a heavily edited file for a few questions.
+/// Records pointing at ID addresses, in no particular order. Prefer the
+/// incrementally maintained index; very dense pointer tables use a transient
+/// scan instead of retaining an index entry for every weight row.
 pub struct IdReferrers<'f, 'b> {
     file: &'f Blend<'b>,
+    indexed: OnceCell<bool>,
     scanned: OnceCell<HashMap<u64, Vec<PointerBlock>>>,
 }
 
 impl IdReferrers<'_, '_> {
     pub fn of(&self, id: u64) -> Vec<PointerBlock> {
-        if self.file.references.get().is_some() {
+        if *self.indexed.get_or_init(|| {
+            if self.file.references.get().is_some() {
+                return true;
+            }
+            // Don't build a persistent pointer table for a bulk array merely
+            // to answer a few questions about its owning ID.
+            if let Some(index) = References::build(self.file, Some(AUTHORING_REFERENCE_LIMIT)) {
+                let _ = self.file.references.set(index);
+                true
+            } else {
+                false
+            }
+        }) {
             return self.file.pointer_blocks(id).collect();
         }
         self.scanned.get_or_init(|| self.file.scan_referrers()).get(&id).cloned().unwrap_or_default()
@@ -220,7 +269,7 @@ impl IdReferrers<'_, '_> {
 impl Blend<'_> {
     /// Visit only records that have an SDNA pointer to `target`, in file order.
     pub fn pointer_blocks(&self, target: u64) -> impl Iterator<Item = PointerBlock> + '_ {
-        let refs = self.references.get_or_init(|| References::build(self));
+        let refs = self.references.get_or_init(|| References::build(self, None).expect("unbounded reference index"));
         refs.blocks.range((target, (0, 0, 0))..=(target, (usize::MAX, usize::MAX, usize::MAX)))
             .map(|(&(_, (_, _, start)), &owner)| {
                 let block = if start & OVERLAY_START_BIT != 0 {
@@ -236,7 +285,7 @@ impl Blend<'_> {
 
     /// `pointer_blocks` for a caller that only asks about ID addresses.
     pub fn id_referrers(&self) -> IdReferrers<'_, '_> {
-        IdReferrers { file: self, scanned: OnceCell::new() }
+        IdReferrers { file: self, indexed: OnceCell::new(), scanned: OnceCell::new() }
     }
 
     /// Every record pointing anywhere, except weight rows.

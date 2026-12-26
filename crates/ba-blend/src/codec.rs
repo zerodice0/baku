@@ -1340,10 +1340,11 @@ impl<'a> Blend<'a> {
         // Infallible mutation phase.
         self.update_authoring_identity(&delta);
         if let Some(mut references) = self.references.take()
+            .or_else(|| References::start_authoring(self, &delta))
             && !shared_pointers
             && !delta.added.iter().any(|spec| spec.payload.bytes.is_none() && references.records_pointers(spec.sdna))
+            && references.edited(self, &delta).is_ok()
         {
-            references.edited(self, &delta);
             self.references = OnceLock::from(references);
         }
         let revision = next_revision();
@@ -2935,6 +2936,20 @@ impl<'a> Blend<'a> {
         }
     }
 
+    /// On a journal descendant, tombstones only grow and previously
+    /// allocated overlay slots can only be retired, never reused.
+    fn same_block_order_since(&self, before: &Blend<'_>) -> bool {
+        let overlay_counts = |file: &Blend<'_>| file.overlay.as_ref().map_or((0, 0, 0, 0), |ov| {
+            (ov.deleted_ids.len(), ov.deleted_data.len(), ov.live_added_count, ov.added.len())
+        });
+        let (del_ids, del_data, live, slots) = overlay_counts(self);
+        let (old_ids, old_data, old_live, old_slots) = overlay_counts(before);
+        (del_ids, del_data, live) == (old_ids, old_data, old_live)
+            && (slots == old_slots || self.overlay.as_ref().is_some_and(|ov| {
+                (old_slots..slots).all(|slot| ov.added[slot].is_none())
+            }))
+    }
+
     /// Compare exact raw streams without serializing either document.
     pub fn same_bytes(&self, other: &Blend<'_>) -> bool {
         let a = self.bytes.as_slice();
@@ -2948,10 +2963,10 @@ impl<'a> Blend<'a> {
         if self.header != other.header {
             return false;
         }
-        if let Some(keys) = self.edited_blocks_since(other).or_else(|| other.edited_blocks_since(self)) {
-            let mut same_order = true;
-            for (owner, data, structural) in keys {
-                same_order &= !structural;
+        let journal = self.edited_blocks_since(other).map(|keys| (self.same_block_order_since(other), keys))
+            .or_else(|| other.edited_blocks_since(self).map(|keys| (other.same_block_order_since(self), keys)));
+        if let Some((mut same_order, keys)) = journal {
+            for (owner, data, _) in keys {
                 match self.compare_edited_block(other, owner, data) {
                     Some(false) => return false,
                     Some(true) => {}
@@ -3385,6 +3400,31 @@ fn overlay_data_addresses_are_scoped_and_checkpoints_keep_their_payloads() {
     assert!(!checkpoint.same_bytes(&edited));
     let reopened = Blend::from_raw(edited.to_bytes(Compression::Raw).unwrap()).unwrap();
     assert_eq!(groups(&edited), groups(&reopened));
+}
+
+#[test]
+fn stream_comparison_after_transient_data_edits_preserves_distinct_owners() -> Result<()> {
+    let file = Blend::parse(include_bytes!("../tests/instances.blend"))?;
+    let object = file.ids("OB").next().unwrap().old();
+    let scene = file.ids("SC").next().unwrap().old();
+    let address = file.blocks().iter().map(|block| block.old).max().unwrap() + 8;
+    let data = |owner, old| AddedBlockSpec {
+        owner: Some(owner), code: *b"DATA", old, count: 1, sdna: 0, payload: vec![71].into(),
+    };
+    let before = file.with_delta(BlockDelta { added: vec![data(object, address)], ..Default::default() })?;
+    let added = before.with_delta(BlockDelta { added: vec![data(scene, address + 8)], ..Default::default() })?;
+    let restored = added.with_delta(BlockDelta {
+        deleted_data: vec![(scene, address + 8)], ..Default::default()
+    })?;
+    assert!(before.same_bytes(&restored) && restored.same_bytes(&before));
+    assert_eq!(before.as_bytes(), restored.as_bytes());
+
+    let moved = added.with_delta(BlockDelta {
+        deleted_data: vec![(object, address)], ..Default::default()
+    })?;
+    assert!(!before.same_bytes(&moved) && !moved.same_bytes(&before));
+    assert_ne!(before.as_bytes(), moved.as_bytes());
+    Ok(())
 }
 
 #[test]
