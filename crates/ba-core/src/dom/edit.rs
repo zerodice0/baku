@@ -1094,6 +1094,21 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
             "Object" if only(id, bytes, ["parent", "parentinv", "parsubstr", "partype", "id.us",
                 "visibility_flag", "restrictflag"]) || rewires(id, bytes)
                     && only(id, bytes, ["data", "mat", "matbits", "totcol", "actcol"]) => {
+                if id.ptr("modifiers.first") != 0
+                    && let Some(visibility) = id.field("visibility_flag").or_else(|| id.field("restrictflag"))
+                {
+                    let start = visibility.offset() - id.offset();
+                    let low = match file.header().endian {
+                        Endian::Little => start,
+                        Endian::Big => start + visibility.bytes().len() - 1,
+                    };
+                    let disabled = |flags: u8| flags & 5 == 5;
+                    if disabled(id.bytes()[low]) != disabled(bytes[low]) {
+                        // The stack changes between evaluated and authored geometry.
+                        // Rebuild its binding and revisit users of that geometry.
+                        return None;
+                    }
+                }
                 objects.push(*old);
             }
             "Object" if mesh(id.ptr("data")) && only(id, bytes, ["mat", "matbits", "totcol", "actcol"]) => {

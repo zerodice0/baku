@@ -1115,7 +1115,10 @@ impl DependencyPlan {
                                 !data.tracks.is_empty() || action_keys_vis(data.action)
                             }))
                 });
-                dyn_base_objects.push((o.clone(), has_patched_fields));
+                // Descendant sampling multiplies the parent's change against
+                // the authored world, not against the previous frame's result.
+                let authored = blend.object(o.old).unwrap_or_else(|| o.clone());
+                dyn_base_objects.push((authored, has_patched_fields));
             }
         }
         // Compute initial dynamic-material channel+texcoord digests at the base frame.

@@ -26,6 +26,9 @@ fn scene(complex: bool) -> Result<NativeEngine> {
         }
         let sub = e.create_modifier(a1, "SUBSURF", "Smooth")?;
         e.set_json(sub, "render_levels", 1.into())?;
+        e.keyframe_insert(a1, "location", 2, Some(1.))?;
+        e.set_vec(a1, "location", &[0., 0., 0.125])?;
+        e.keyframe_insert(a1, "location", 2, Some(8.))?;
         e.create_modifier(b0, "ARRAY", "Repeat")?;
         e.create_modifier(c0, "DISPLACE", "Displace")?;
         if complex {
@@ -37,8 +40,16 @@ fn scene(complex: bool) -> Result<NativeEngine> {
             points[0][2] += 0.5;
             e.key_block_set_points_flat(shape, points.as_flattened())?;
             e.set_json(shape, "value", json!(0.5))?;
-            let curve = e.driver_add(c1, "hide_render", 0)?[0];
-            e.driver_set_expression(curve, "frame > 3")?;
+            let sub = e.create_modifier(c1, "SUBSURF", "Operand")?;
+            e.set_json(sub, "render_levels", 1.into())?;
+            let bevel = e.create_modifier(b1, "BEVEL", "Instance edges")?;
+            e.set_json(bevel, "width", json!(0.04))?;
+            let curve = e.driver_add(c1, "scale", 2)?[0];
+            let channel = e.ptr(curve, "driver")?.unwrap();
+            let variable = e.driver_variable_add(channel, "cutoff")?;
+            e.idprop_set(b1, "Cutoff", json!(3.0))?;
+            e.driver_set_target(variable, 0, Some(b1), "[\"Cutoff\"]")?;
+            e.driver_set_expression(curve, "cutoff * 0.125 + frame * 0.0625")?;
         }
         let material = e.create(Kind::Material, "Sweep Surface")?;
         e.enable_nodes(material)?;
@@ -62,13 +73,17 @@ fn scene(complex: bool) -> Result<NativeEngine> {
 enum Edit {
     Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
     AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
-    AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, LinkUpdate,
+    AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, SourceName, Custom, LinkUpdate,
     StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply,
 }
 
 fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
     use Edit::*;
-    let object = |e: &NativeEngine, i| e.find(Kind::Object, OBJECTS[i]);
+    let object = |e: &NativeEngine, i: usize| {
+        e.find(Kind::Object, OBJECTS[i]).or_else(|error| {
+            if i == 3 { e.find(Kind::Object, "Renamed source") } else { Err(error) }
+        })
+    };
     let mesh = |e: &NativeEngine, i| Ok::<_, ShimError>(e.ptr(object(e, i)?, "data")?.unwrap());
     let transient = |e: &NativeEngine| e.find(Kind::Object, "Transient")
         .or_else(|_| e.find(Kind::Object, "Renamed"));
@@ -192,8 +207,18 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
             let tree = e.node_tree(material)?.unwrap();
             e.create_node(tree, "ShaderNodeTexNoise", "Noise").map(drop)
         }
-        Hide => e.set_json(object(e, value % 5)?, "hide_render", json!(value & 8 != 0)),
+        Hide => {
+            let object = object(e, (value / 4) % OBJECTS.len())?;
+            e.set_json(object, "hide_viewport", json!(value & 1 != 0))?;
+            e.set_json(object, "hide_render", json!(value & 2 != 0))
+        }
         MeshName => e.set_json(mesh(e, 2)?, "name", json!(format!("Mesh {}", value % 8))),
+        SourceName => {
+            let source = object(e, 3)?;
+            let name = if e.value(source)?.id_name() == OBJECTS[3] { "Renamed source" } else { OBJECTS[3] };
+            e.set_json(source, "name", name.into())
+        }
+        Custom => e.idprop_set(object(e, 3)?, "Cutoff", json!(f64::from(delta))),
         LinkUpdate => {
             let object = e.create_object("Refresh target", Some(mesh(e, 0)?))?;
             e.set_vec(object, "location", &[delta, 0., 0.])?;
@@ -214,6 +239,16 @@ fn assert_cold(e: &NativeEngine, seed: u32, trace: &[(Edit, usize)]) -> Result<(
     let expected = cold.lower_document(true)?.graph;
     // These are content hashes, not revision numbers. The root covers entity
     // transforms and visibility, mesh positions/topology, UVs and material graphs.
+    if matches!(trace.last(), Some((Edit::Hide, _))) {
+        let actual = super::evaluated_meshes(&actual)?;
+        let expected = super::evaluated_meshes(&expected)?;
+        assert_eq!(actual.len(), expected.len(), "seed={seed} trace={trace:?}");
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.entity, expected.entity, "seed={seed} trace={trace:?}");
+            assert_eq!(actual.triangles, expected.triangles, "seed={seed} trace={trace:?}");
+            assert_eq!(actual.positions, expected.positions, "seed={seed} trace={trace:?}");
+        }
+    }
     if actual.root() != expected.root() {
         for object in e.document().ids("OB") {
             let id = e.doc.file.object_key(object.old());
@@ -243,8 +278,21 @@ fn trial(seed: u32) -> Result<()> {
     let mut trace = Vec::new();
     let mut deck = [Position, Extrude, DeleteFace, Uv, Material, Move, Parent, Add, Delete, Rename,
         AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
-        AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, LinkUpdate,
-        StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply];
+        AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, SourceName, Custom,
+        LinkUpdate, StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply];
+    // Traverse both directions of the disabled-stack boundary, including at a
+    // sampled frame and for the instanced source and Boolean operand.
+    let targets: &[usize] = if seed & 1 != 0 { &[1, 3, 5] } else { &[1] };
+    e.frame_set_subframe(5, 0.5)?;
+    for &target in targets {
+        for flags in [1, 3, 2, 0] {
+            let value = target * 4 + flags;
+            let checkpoint = e.checkpoint();
+            e.defer_edit_no_flush(|e| apply(e, Hide, value))?;
+            e.validate_command_edits(&checkpoint)?;
+            assert_cold(&e, seed, &[(Hide, value)])?;
+        }
+    }
     for _ in 0..3 {
         for i in (1..deck.len()).rev() { deck.swap(i, next() % (i + 1)); }
         for edit in deck {
