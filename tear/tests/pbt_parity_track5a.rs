@@ -381,30 +381,31 @@ mod pc15 {
                 ..Default::default()
             };
             let flip = k & 1 != 0;
-            let stack = [
-                Step::Shell {
-                    op: Solidify {
-                        thickness: if k & 2 == 0 { thickness } else { -thickness },
-                        offset: 2. * t - 1.,
-                        rim: true,
-                    },
-                    even: true,
-                    flip,
-                },
-                Step::Geometry(
-                    Modifier::Mirror(Mirror {
-                        axes: [true, false, false],
-                        bisect: false,
-                        merge: None,
-                    }),
-                    None,
-                ),
-            ];
-            let shell = finish(&sheet, &stack, &[[1; 16]], &mut 1024)?;
+            let settings = solidify_extrude::Settings {
+                flag: solidify_extrude::RIM_FLAG
+                    | solidify_extrude::EVEN_FLAG
+                    | if flip { solidify_extrude::FLIP_FLAG } else { 0 },
+                offset: if k & 2 == 0 { thickness } else { -thickness },
+                offset_fac: 2. * t - 1.,
+                ..Default::default()
+            };
+            let mirror = Step::Geometry(
+                Modifier::Mirror(Mirror {
+                    axes: [true, false, false],
+                    bisect: false,
+                    merge: None,
+                }),
+                None,
+            );
+            let solidified = |budget: &mut usize| {
+                let shell = solidify_extrude::build(&settings, 0, &sheet, false, budget)?;
+                finish(&shell, std::slice::from_ref(&mirror), &[[1; 16]], budget)
+            };
+            let shell = solidified(&mut 1024)?;
             assert_eq!(shell.indices.len(), 24);
             let sign = if flip { -1. } else { 1. };
             assert!((volume(&shell) - sign * 2. * f64::from(thickness)).abs() < 1e-5);
-            assert!(finish(&sheet, &stack, &[[1; 16]], &mut 4).is_err());
+            assert!(solidified(&mut 4).is_err());
 
             let factor = 0.4 + 0.6 * t;
             file.set_scale(
@@ -413,7 +414,9 @@ mod pc15 {
             )?;
             let mut budget = 1_000_000;
             let operand = boolean::decode(&file, &owner, &owner.modifiers[0], &mut budget)?;
-            let hollow = finish(&cube, &[Step::Boolean(operand)], &[[1; 16]], &mut budget)?;
+            // The file asks for the exact solver.
+            let cut = boolean::apply_geometry(&file, &cube, false, &operand, &mut budget, None)?;
+            let hollow = finish(&cut, &[], &[[1; 16]], &mut budget)?;
             assert!((volume(&hollow) - (8. - 0.125 * f64::from(factor))).abs() < 1e-5);
 
             let width = 0.01 + 0.06 * t;

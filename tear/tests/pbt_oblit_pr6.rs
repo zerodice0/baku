@@ -145,8 +145,8 @@ mod native {
     ];
 
     impl CommandHost for Recorder {
-        fn commands(&self) -> Vec<String> {
-            COMMANDS.iter().map(|name| (*name).to_owned()).collect()
+        fn commands(&self) -> std::borrow::Cow<'static, [String]> {
+            COMMANDS.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>().into()
         }
 
         fn writes_scene(&self, cmd: &str, _params: &Value) -> bool {
@@ -403,16 +403,36 @@ if (ba[group] !== undefined && typeof ba[group][name] === 'function') {
   catch (e) { command = String(e.message).includes('PERMISSION_DENIED') ? 'denied' : 'failed'; }
 }
 const [og, on] = P.operator.split('.');
-let operator;
-try { bpy.ops[og][on](); operator = 'ran'; }
+const cube = D.objects.get('Cube');
+let cache, sample;
+if (P.operator === 'ptcache.bake_all') {
+  cache = cube.modifiers.new('Cloth', 'CLOTH').point_cache;
+  cache.frame_end = 3;
+  sample = frame => {
+    C.scene.frame_set(frame);
+    return cube.evaluated_get(C.evaluated_depsgraph_get()).data.vertices.get(0).co.z;
+  };
+}
+let operator, baked, operatorStatus = null;
+try {
+  const result = bpy.ops[og][on]();
+  operator = 'ran';
+  if (P.operator === 'wm.open_mainfile') operatorStatus = Array.from(result);
+  if (cache) {
+    const final = sample(3);
+    const start = sample(1);
+    baked = Array.from(result).includes('FINISHED') && cache.is_baked && final < start && sample(3) === final;
+  }
+}
 catch (e) { operator = String(e.message).includes('PERMISSION_DENIED') ? 'denied' : e.code; }
+if (cache && !cache.is_baked) baked = false;
 let library;
 try { D.libraries.load(P.library); library = 'ran'; }
 catch (e) { library = String(e.message).includes('PERMISSION_DENIED') ? 'denied' : 'failed'; }
 let file;
 try { fs.write('made.txt', 'x'); file = 'ran'; }
 catch (e) { file = 'refused'; }
-D.objects.get('Cube')['report'] = JSON.stringify({command, operator, library, file, names: Object.keys(ba).sort(), trial: P.trial});
+D.objects.get('Cube')['report'] = JSON.stringify({command, operator, operatorStatus, baked, library, file, names: Object.keys(ba).sort(), trial: P.trial});
 "#;
 
     const OPERATORS: &[(&str, bool)] = &[
@@ -487,7 +507,7 @@ return params.paths.map((path) => {
         ("C.scene.render.engine = 'ENGINE_' + params.n;", "RNA_VALUE"),
         (
             "D.objects.get('Cube').rotation_mode = 'ORDER_' + params.n;",
-            "RNA_VALUE",
+            "RNA_TYPE",
         ),
         ("C.scene.render.resolution_x = params.n % 4;", "RNA_RANGE"),
         (
@@ -505,13 +525,13 @@ return params.paths.map((path) => {
         ),
         ("D.objects.get('Cube').type = 'EMPTY';", "RNA_READ_ONLY"),
         (
-            "D.objects.get('Cube').matrix_world = Matrix.Identity(4);",
+            "D.objects.get('Cube').users = params.n;",
             "RNA_READ_ONLY",
         ),
         ("C.scene = D.scenes.get('Scene');", "RNA_READ_ONLY"),
         (
-            "D.objects.get('Cube')['typo' + params.n] = D.objects.get('Camera');",
-            "RNA_TYPE",
+            "D.objects.get('Cube')['typo' + params.n] = [params.n, 'text'];",
+            "RNA_INVALID",
         ),
         ("D.objects.get('Cube').typo = params.n;", "RNA_TYPE"),
         ("C.scene.render.typo = params.n;", "RNA_TYPE"),
@@ -593,14 +613,16 @@ return {
                 );
             }
             assert!(ScriptOrigin::Caller.permits_command(command));
-            let inputs = json!({
-                "command": command, "operator": operator, "library": library(), "trial": i,
-            });
-            let source = format!("const P = {inputs};\n{CONFINED}");
             let listed = !matches!(root_of, "script" | "job");
             // The caller's own program, a Text block the caller names, a block the file registers.
             for origin in 0..3 {
                 let confined = origin != 0;
+                // The caller's own program would write this user's real preferences file.
+                let operator = if !confined && operator == "wm.save_userpref" { "wm.open_mainfile" } else { operator };
+                let inputs = json!({
+                    "command": command, "operator": operator, "library": library(), "trial": i,
+                });
+                let source = format!("const P = {inputs};\n{CONFINED}");
                 let mut bench = Bench::new();
                 let before = bench.engine.exact_save().to_vec();
                 match origin {
@@ -646,11 +668,19 @@ return {
                 let operator_seen = match (confined, scene_operator) {
                     (_, true) => "ran",
                     (true, false) => "denied",
+                    (false, false) if operator == "bake.maps" => "NOT_FOUND",
+                    (false, false) if operator == "object.bake" => "INVALID_STATE",
                     // A file operator the session serves reaches its writer, which wants a path.
-                    (false, false) if operator == "export_scene.gltf" => "VALIDATION_ERROR",
-                    (false, false) => "RNA_ERROR",
+                    (false, false) if matches!(operator, "export_scene.gltf" | "wm.obj_export") => "VALIDATION_ERROR",
+                    (false, false) => "ran",
                 };
                 assert_eq!(seen["operator"], operator_seen, "{operator}");
+                if !confined && operator == "wm.open_mainfile" {
+                    assert_eq!(seen["operatorStatus"], json!(["CANCELLED"]));
+                }
+                if operator == "ptcache.bake_all" {
+                    assert_eq!(seen["baked"], !confined, "the caller alone may bake and seek cloth");
+                }
                 assert_eq!(seen["library"], if confined { "denied" } else { "ran" });
                 assert_eq!(seen["file"], "refused");
                 assert_ne!(bench.engine.exact_save(), before);

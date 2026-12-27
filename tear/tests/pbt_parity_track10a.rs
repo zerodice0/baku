@@ -464,6 +464,10 @@ mod cases {
                     flag: 0,
                     segments: 1,
                     inherit_scale_mode: 0,
+                    head_radius: 0.0,
+                    tail_radius: 0.0,
+                    envelope_distance: 0.0,
+                    envelope_weight: 0.0,
                 };
                 let skeleton = Skeleton {
                     old: 0,
@@ -1091,7 +1095,7 @@ mod cases {
                         to_socket_name: "Roughness".into(),
                         from_socket_identifier: "Value".into(),
                         to_socket_identifier: "Roughness".into(),
-                        flag: if muted { 1 << 4 } else { 0 },
+                        flag: (1 << 1) | if muted { 1 << 4 } else { 0 }, // NODE_LINK_VALID
                         multi_input_index: 0,
                         muted,
                     });
@@ -1202,7 +1206,7 @@ mod cases {
                 let axis = next() as usize % 3;
                 let mut scale = glam::Vec3::ONE;
                 scale[axis] = -1.;
-                let step = Step::Reflection(glam::Mat4::from_scale(scale), None, false);
+                let step = Step::Reflection(glam::Mat4::from_scale(scale), None, false, None);
                 let out = evaluate(&mesh, std::slice::from_ref(&step), &mut 1_000_000)?;
                 let n = mesh.positions.len();
                 let faces = mesh.face_count();
@@ -1354,8 +1358,8 @@ mod cases {
                 if i % 2 == 1 {
                     cage.uvs = vec![[0.25, 0.75]; 24].into();
                 }
-                // Vertex groups are not interpolated onto the new vertices, so
-                // none are handed on for a later modifier to misread.
+                // Blender creates the rounded corner vertices using the
+                // original BMesh vertex as their attribute template.
                 cage.vertex_groups = vec!["Group".to_string()];
                 cage.weights = (0..8).map(|v| vec![(0, (v % 2) as f32)]).collect();
                 let out = bevel(
@@ -1365,10 +1369,12 @@ mod cases {
                 )
                 .context("declined cuboid")?;
                 assert_eq!(closed_euler(&out), 2, "trial {i}");
-                assert!(
-                    out.weights.is_empty() && out.vertex_groups.is_empty(),
-                    "trial {i}: vertex groups"
-                );
+                assert_eq!(out.vertex_groups, cage.vertex_groups, "trial {i}: vertex groups");
+                assert_eq!(out.weights.len(), out.positions.len(), "trial {i}: weight count");
+                for (p, weights) in out.positions.iter().zip(&out.weights) {
+                    assert_eq!(weights.as_slice(), &[(0, f32::from(u8::from(p[0] > center[0])))],
+                        "trial {i}: vertex weights at {p:?}");
+                }
                 if i % 2 == 1 {
                     assert_eq!(out.uvs.len(), out.corner_verts.len(), "trial {i}");
                     assert!(
@@ -2151,8 +2157,7 @@ mod cases {
         // solidify, the authored edges with their sharp flags (and through
         // the solidify the face selection), or a decline: never edges
         // numbered by face traversal. Model: the array repeats the edge
-        // list and its flags per copy, loose edges included, and can do so
-        // only while the edges do not outnumber the corners; the shell has
+        // list and its flags per copy, loose edges included; the shell has
         // the edges and flags twice, then unflagged rim edges, and the
         // faces twice, then per boundary edge a rim face that takes the
         // flag of the one face on that edge.
@@ -2186,17 +2191,18 @@ mod cases {
                 let mut shell = cage.clone();
                 shell.sharp_edge = flag(&mut next, shell.edges.len());
                 let chosen = flag(&mut next, faces.len());
-                let mut carried = chosen.clone();
-                let step = Step::Shell {
-                    op: Solidify {
-                        thickness: 0.05 + 0.1 * unit(&mut next),
-                        offset: 0.,
-                        rim: true,
-                    },
-                    even: false,
-                    flip: false,
+                shell.layers.push(ba_blend::mesh::AttributeLayer::from_bools(
+                    ".select_poly",
+                    ba_blend::mesh::MeshDomain::Face,
+                    &chosen,
+                ));
+                let settings = solidify_extrude::Settings {
+                    flag: solidify_extrude::RIM_FLAG,
+                    offset: 0.05 + 0.1 * unit(&mut next),
+                    ..Default::default()
                 };
-                let out = evaluate_ordered(&shell, &[step], &mut { BUDGET }, Some(&mut carried))?;
+                let out = solidify_extrude::build(&settings, 0, &shell, false, &mut { BUDGET })?;
+                let carried = out.layer(".select_poly").context("face selection")?.bools();
                 let count = shell.edges.len();
                 for e in 0..count {
                     assert_eq!(out.edges[e], shell.edges[e], "trial {i}");
@@ -2251,8 +2257,9 @@ mod cases {
                 let step = Step::Geometry(Modifier::Array(array), None);
                 match evaluate_ordered(&cage, &[step], &mut { BUDGET }, None) {
                     Err(_) => assert!(loose, "trial {i}: declined a replayable edge list"),
+                    // Blender 5.3.1 keeps the whole edge list per copy, loose
+                    // edges included (9 edges on one quad, count 3: 27).
                     Ok(out) => {
-                        assert!(!loose, "trial {i}: edges numbered by face traversal");
                         assert_eq!(out.edges.len(), count * copies as usize, "trial {i}");
                         for (e, edge) in out.edges.iter().enumerate() {
                             let copy = (e / count) as i32;
@@ -2420,7 +2427,7 @@ mod cases {
                 .enumerate()
                 .map(|(i, e)| ((e[0].min(e[1]), e[0].max(e[1])), i as i32))
                 .collect();
-            geo.edges = edges;
+            geo.edges = edges.into();
             geo.face_offsets.push(0);
             for face in &list {
                 for i in 0..face.len() {
@@ -3214,7 +3221,7 @@ mod cases {
                     to_socket_name: String::new(),
                     from_socket_identifier: String::new(),
                     to_socket_identifier: String::new(),
-                    flag: 0,
+                    flag: 1 << 1, // NODE_LINK_VALID
                     multi_input_index: self.links.len() as i32,
                     muted: false,
                 });
@@ -4132,10 +4139,10 @@ mod cases {
             let normal = [0.6, 0., 0.8];
             let mut geo = Geo {
                 positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-                edges: vec![[0, 1], [1, 2], [2, 0]],
-                corner_verts: vec![0, 1, 2],
-                corner_edges: vec![0, 1, 2],
-                face_offsets: vec![0, 3],
+                edges: vec![[0, 1], [1, 2], [2, 0]].into(),
+                corner_verts: vec![0, 1, 2].into(),
+                corner_edges: vec![0, 1, 2].into(),
+                face_offsets: vec![0, 3].into(),
                 custom_normals: true,
                 complete: true,
                 ..Geo::default()
@@ -5836,6 +5843,10 @@ mod cases {
                         flag: 0,
                         segments: 1,
                         inherit_scale_mode: 0,
+                        head_radius: 0.0,
+                        tail_radius: 0.0,
+                        envelope_distance: 0.0,
+                        envelope_weight: 0.0,
                     });
                     channels.push(PoseChannel {
                         name,
@@ -6742,7 +6753,9 @@ mod cases {
                     bones: HashMap::new(),
                     rest: HashMap::new(),
                     local: HashMap::new(),
-                    special_bones: HashMap::new(),
+                    envelopes: HashMap::new(),
+                    bbones: HashMap::new(),
+                    node_channels: HashMap::new(),
                 };
                 let mut rests = Vec::new();
                 for (index, bone) in BONES.into_iter().enumerate() {
@@ -6904,7 +6917,6 @@ mod cases {
                         .collect(),
                     ..Mesh::default()
                 };
-                let mut positions = mesh.positions.clone();
                 let world = |old: u64| match old {
                     RIG => Some(authored_rig),
                     CAGE => Some(authored_cage),
@@ -6915,7 +6927,7 @@ mod cases {
                     &owner,
                     MODIFIER,
                     &mesh,
-                    &mut positions,
+                    &mesh.positions,
                     (RIG, &pose),
                     world,
                 );
@@ -6933,7 +6945,7 @@ mod cases {
                     declined += 1;
                     continue;
                 }
-                assert!(done.is_some(), "seed {seed}");
+                let positions = done.with_context(|| format!("seed {seed}"))?;
                 for hook in hooks.iter().filter(active) {
                     let target = match hook.target {
                         0 => rig_world.as_dmat4(),

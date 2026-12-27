@@ -408,16 +408,17 @@ fn remove(s: &mut Scene, names: &[String]) {
 /// the requested parent's inverted world (identity for none) and matrix_world back to the old
 /// world matrix.
 fn reparent(s: &mut Scene, name: &str, parent: Option<&str>, keep: bool) {
+    if parent == Some(name) {
+        return;
+    }
     let w = s.world(name);
     let pinv = parent
         .map(|p| model::inv(&s.world(p)).unwrap_or_else(model::ident))
         .unwrap_or_else(model::ident);
-    if parent != Some(name) {
-        let looped = parent.is_some_and(|p| s.is_ancestor(name, p));
-        let o = s.objects.get_mut(name).unwrap();
-        o.parent = parent.filter(|_| !looped).map(str::to_string);
-        o.parent_inverse = model::ident();
-    }
+    let looped = parent.is_some_and(|p| s.is_ancestor(name, p));
+    let o = s.objects.get_mut(name).unwrap();
+    o.parent = parent.filter(|_| !looped).map(str::to_string);
+    o.parent_inverse = model::ident();
     if !keep {
         return;
     }
@@ -1622,6 +1623,9 @@ impl AppTest for AuthoringTest {
             Op::Reparent { obj, parent, keep } => {
                 let n = get(*obj);
                 let p = parent.map(get);
+                if p.as_deref() == Some(n.as_str()) {
+                    expect = Some(Some(ErrorCode::ScriptError));
+                }
                 if *keep && (constrained(s, &n) || p.as_deref().is_some_and(|p| constrained(s, p)))
                 {
                     skip = Some(WORLD);

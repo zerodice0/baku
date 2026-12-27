@@ -322,7 +322,7 @@ mod cases {
             let r = 0.02 + i as f32 / 4096.;
             file.patch_f32(text, at, &[r])?;
             curve.patch_f32(tube, radius, &[r])?;
-            let glyph = ba_blend::font::tessellate(&file, text).context("glyph")?;
+            let glyph = ba_blend::font::tessellate(&file, text, None, None).context("glyph")?;
             let path = ba_blend::curves::tessellate(&curve, tube).context("curve")?;
             for (source, axis, span) in [(glyph, 2, 2. * r), (path, 0, 2. * r)] {
                 let output = geometry::lower_owned(source, vec![[1; 16]])?;

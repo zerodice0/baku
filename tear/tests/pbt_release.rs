@@ -93,7 +93,7 @@ fn verify_gates() {
 }
 
 /// Run the shipping package gate with deterministic tool output for both
-/// target formats. Missing any one of the three ABI exports must be fatal.
+/// target formats. Missing any required ABI export must be fatal.
 #[tear_pbt::test(profile = "pr")]
 fn codec_gate() {
     property(
@@ -101,6 +101,11 @@ fn codec_gate() {
             "avcodec_version",
             "avformat_version",
             "avutil_version",
+            "sws_getContext",
+            "sws_freeContext",
+            "sws_getCoefficients",
+            "sws_setColorspaceDetails",
+            "sws_scale",
         ]),
         |_, symbol| {
             let dir = tempfile::tempdir().unwrap();
@@ -112,7 +117,7 @@ fn codec_gate() {
             # Source just the gate definitions, before the CLI entry point.
             source <(sed '/^\[ \$# -ge 1 \]/,$d' tools/release-build.sh)
             nm() {
-                for name in avcodec_version avformat_version avutil_version; do
+                for name in avcodec_version avformat_version avutil_version sws_getContext sws_freeContext sws_getCoefficients sws_setColorspaceDetails sws_scale; do
                     if [ "$name" != "$omit" ]; then echo "00001 T $name"; fi
                 done
             }
@@ -149,6 +154,11 @@ fn codec_gate() {
     .example("avcodec_version")
     .example("avformat_version")
     .example("avutil_version")
+    .example("sws_getContext")
+    .example("sws_freeContext")
+    .example("sws_getCoefficients")
+    .example("sws_setColorspaceDetails")
+    .example("sws_scale")
     .runs(1)
     .property_id("P-RELEASE-2")
     .seed(0x0510_0246)

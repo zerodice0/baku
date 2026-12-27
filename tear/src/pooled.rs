@@ -154,15 +154,16 @@ impl Mcp {
                 format!("tools/list failed in modern mode: {reply}"),
             ));
         }
-        let has_reset = reply["result"]["tools"]
+        // tools/list is the compact surface; tools/call still takes every command's own tool.
+        let has_call = reply["result"]["tools"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|tool| tool["name"] == json!("session_reset"));
-        if !has_reset {
+            .any(|tool| tool["name"] == json!("ba_call"));
+        if !has_call {
             return Err(fail(
                 "M-POOL-1@mcp-start",
-                "the modern catalog has no session_reset",
+                "the modern catalog has no ba_call",
             ));
         }
         Ok(mcp)

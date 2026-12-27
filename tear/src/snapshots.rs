@@ -1162,8 +1162,8 @@ impl SnapshotsTest {
         Ok(())
     }
 
-    /// One .blend per model snapshot in the session's scratch dir, and Blender's session temp dir
-    /// (`blender_*`, which ba-daemon keeps there), nothing else.
+    /// One .blend per model snapshot in the session's scratch dir, with no Blender worker temp
+    /// dirs: these sessions are served directly by the native engine.
     fn check_files(&self, app: &App, m: &Model) -> Result<(), Failure> {
         let mut obs: BTreeSet<String> = BTreeSet::new();
         let mut blender_tmp = 0;
@@ -1177,11 +1177,11 @@ impl SnapshotsTest {
                 }
             }
         }
-        if blender_tmp != 1 {
+        if blender_tmp != 0 {
             return Err(Failure::assert(
                 "M-SNAP-2@files",
                 format!(
-                    "{} holds {blender_tmp} Blender session temp dirs (blender_*), not one",
+                    "{} holds {blender_tmp} Blender session temp dirs (blender_*), expected none",
                     app.d.scratch_dir().display()
                 ),
             ));

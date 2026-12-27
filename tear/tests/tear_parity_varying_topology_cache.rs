@@ -3,7 +3,7 @@
 //! Covers `MESH_SEQUENCE_CACHE` + `CacheFile` (`.usda` time-sampled `UsdGeomMesh`):
 //! - Varying vertex and face counts across frames
 //! - Time-sampled `primvars:st` UVs and `GeomSubset` face-sets / material indices
-//! - Velocity-driven deformation motion blur (`velocities` + `velocity_scale` + `BAMOT001`)
+//! - Renderer-ready evaluated velocity (`velocities` + `velocity_scale`)
 //! - Deterministic forward & backward frame seeks (no stale cached topology)
 //! - `CacheFile` `frame_offset`, `scale`, `override_frame`, and `read_flag` bitmasks
 //!   (`MOD_MESHSEQ_READ_VERT | POLY | UV | COLOR | ATTRIBUTES`).
@@ -12,7 +12,7 @@
 mod blend53;
 
 use ba_core::dom::{Kind, NativeEngine};
-use blend53::{BlendPatch, plane_mesh, snapshot_assets_with_prefix};
+use blend53::{BlendPatch, plane_mesh};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -227,11 +227,12 @@ fn cache_geom_subset_face_sets_map_to_material_indices() {
 }
 
 #[test]
-fn cache_file_offset_and_scale() {
+fn cache_file_offset_shifts_frames_and_scale_leaves_points_alone() {
     let tmp = tempfile::tempdir().unwrap();
     write_varying_usda(tmp.path());
 
-    // frame_offset = 10 -> scene frame 12 reads cache frame 2 (3 tris); scale = 2.5 scales points.
+    // frame_offset = 10 -> scene frame 12 reads cache frame 2 (3 tris); as in Blender,
+    // scale = 2.5 applies to object transforms, never to this modifier's points.
     let blend = build_cached_scene(tmp.path(), "//varying.usda", MOD_MESHSEQ_READ_ALL, 10.0, 2.5, false);
     let mut engine = NativeEngine::open(&blend).unwrap();
     engine.frame_set(12).unwrap();
@@ -239,8 +240,8 @@ fn cache_file_offset_and_scale() {
     assert_eq!(ev.triangles.len(), 3, "frame_offset=10 at frame 12 must sample cache frame 2");
     let max_x = ev.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
     assert!(
-        (max_x - 5.0).abs() < 1e-4,
-        "CacheFile.scale=2.5 must scale x=2.0 to 5.0, got {max_x}"
+        (max_x - 2.0).abs() < 1e-4,
+        "CacheFile.scale=2.5 must leave x=2.0 alone, got {max_x}"
     );
 }
 
@@ -278,17 +279,18 @@ fn cache_file_read_flags_suppress_uv_and_disable() {
 
 #[test]
 #[ignore = "parity-target:varying-topology-cache"]
-fn cache_varying_topology_velocity_motion_blur_emits_bamot() {
+fn cache_varying_topology_preserves_velocity_on_render_vertices() {
     let tmp = tempfile::tempdir().unwrap();
     write_varying_usda(tmp.path());
     let blend = build_cached_scene(tmp.path(), "//varying.usda", MOD_MESHSEQ_READ_ALL, 0.0, 1.0, true);
     let mut engine = NativeEngine::open(&blend).unwrap();
     engine.frame_set(2).unwrap();
     let snap = engine.snapshot();
-    let mot = snapshot_assets_with_prefix(&snap, b"BAMOT001");
-    assert_eq!(
-        mot.len(),
-        1,
-        "varying-topology cache with velocities and motion blur enabled must emit BAMOT001"
-    );
+    let mut scene = ba_core::scene::rebuild(&snap).unwrap();
+    let label = scene.resources.string(".ba_pv.velocity").unwrap();
+    assert!(scene.meshes.values().any(|mesh| {
+        mesh.attrs.iter().any(|attr| {
+            attr.name == label && attr.domain == 1 && attr.count as usize == mesh.positions.len()
+        })
+    }), "varying-topology cache velocity must address the evaluated vertices");
 }
