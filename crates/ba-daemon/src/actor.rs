@@ -791,10 +791,12 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         gone,
         scene_replace,
         studio_attached,
+        studio_enqueued,
     } = msg
     else {
         return;
     };
+    let studio_started=studio_enqueued.map(|_|Instant::now());
     actor.refresh_config(shared);
     // It has started: a job submitted from here is queued after it (server::submit_job
     // refuses jobs while it waits in the channel).
@@ -837,9 +839,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         | "snapshot.restore" => actor.engine.can_defer_mesh_row_evaluation(),
         _ => false,
     };
+    let eval_started=studio_started.filter(|_|!defer_preview).map(|_|Instant::now());
     if !defer_preview {
         let _ = actor.engine.flush_deferred_eval();
     }
+    let eval_us=eval_started.map_or(0,|started|started.elapsed().as_micros() as u64);
     let before = actor.state.producer_generation();
     let preferences_before=actor.engine.preferences_revision();
     let project_before=actor.engine.project_revision();
@@ -949,6 +953,13 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         if let Some(result) = resp.result.as_mut().and_then(Value::as_object_mut) {
             result.insert("scene_revision".to_owned(), (*shared.scene_revision.lock().unwrap()).into());
             result.insert("running_jobs".to_owned(), crate::server::studio::running_jobs(&actor.engine).into());
+            if let Some((queued,started))=studio_enqueued.zip(studio_started) {
+                result.insert("studio_timing".to_owned(),json!({
+                    "queue_us":started.duration_since(queued).as_micros() as u64,
+                    "actor_us":started.elapsed().as_micros() as u64,
+                    "eval_us":eval_us,
+                }));
+            }
             if let Some(error) = job_error {result.insert("job_error".to_owned(),error.into());}
             if !requests.is_empty() {
                 let entry=result.entry("editor_requests".to_owned()).or_insert_with(||Value::Array(Vec::new()));

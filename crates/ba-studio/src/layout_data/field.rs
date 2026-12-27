@@ -443,7 +443,7 @@ fn boolean(ui: &mut Ui, cx: &mut Cx<'_>, sink: &mut Sink<'_>, field: &Field<'_>,
     let shown = value != look.invert;
     let response = if look.toggle || look.icon_only {
         let mut text = if look.icon_only { "" } else { label };
-        let icon = look.icon;
+        let icon = if shown && look.icon=="SNAP_OFF" {"SNAP_ON"} else {look.icon};
         if text.is_empty() && !icons::shown(icon) {
             text = if label.is_empty() { "●" } else { label };
         }

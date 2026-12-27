@@ -381,6 +381,7 @@ fn dispatch(
             gone: gone.clone(),
             scene_replace: false,
             studio_attached: false,
+            studio_enqueued: None,
         })
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
     }

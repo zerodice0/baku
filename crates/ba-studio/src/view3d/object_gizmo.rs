@@ -58,7 +58,7 @@ pub(super) fn begin(cx:&mut Cx<'_>,camera:Camera,painter:&Painter,active:&Detail
     let origin=matrix.w_axis.truncate();
     let base=camera.project(origin)?;
     let key=format!("view3d.gizmo.{}.{}",cx.area,object.id);
-    let (revision,rows)=cx.client.query_versioned(&key,r#"
+    let (revision,rows)=cx.client.panel_query_versioned(&key,r#"
         const o=D.objects[params.name], d=o.data, rows=[];
         if (o.type === 'CAMERA') {
             if (d.type === 'PERSP') rows.push(['LENS',d.lens]);
@@ -74,7 +74,7 @@ pub(super) fn begin(cx:&mut Cx<'_>,camera:Camera,painter:&Painter,active:&Detail
         } else if (o.empty_display_type === 'IMAGE' && d) rows.push(['EMPTY',o.empty_display_size]);
         if (o.field && o.field.type === 'WIND') rows.push(['WIND',o.field.strength]);
         return rows;
-    "#,json!({"name":object.name}))?;
+    "#,json!({"name":object.name}),crate::client::PanelReadScope::SelectionInvariant)?;
     let rows=rows.as_ref().ok()?.as_array()?;
     let mut picked=None::<(Drag,f32)>;
     for (ordinal,row) in rows.iter().enumerate() {

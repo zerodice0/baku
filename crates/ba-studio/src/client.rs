@@ -95,16 +95,35 @@ pub trait Backend: Send + 'static {
     }
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum PanelReadScope { Contextual, MeshSelectionInvariant, SelectionInvariant }
+
+impl PanelReadScope {
+    fn survives_selection(self, mesh_only:bool)->bool {
+        self==Self::SelectionInvariant || mesh_only && self==Self::MeshSelectionInvariant
+    }
+}
+
+struct PanelRead {
+    key:String,
+    code:String,
+    params:Value,
+    ticket:u64,
+    scope:PanelReadScope,
+}
+
 enum Job {
     Query { window:Option<u64>, key:String, code:String, params:Value, ticket:u64, epoch:Option<u64>, root:Option<PathBuf> },
+    Panels { window:Option<u64>, reads:Vec<PanelRead> },
     Ui { window:Option<u64>, keys:Vec<(String,u64)>, requests:Vec<Value> },
     Edit { window:Option<u64>, serial:u64, label:String, code:String, params:Value, root:Option<PathBuf>,
-        queued:Option<std::time::Instant> },
+        queued:Option<std::time::Instant>, selection:bool },
     Sync,
     Disconnect,
     Tick { window:Option<u64>,value:i32,absolute:bool },
     CancelFile(String),
     Jobs(Option<u64>),
+    Nodes { window:Option<u64>, area:usize, socket:Socket },
 }
 
 /// Viewport input can pass panel refreshes, but not an explicit script read,
@@ -112,7 +131,7 @@ enum Job {
 fn next_job(work:&Receiver<Job>,pending:&mut VecDeque<Job>)->Option<Job> {
     if pending.is_empty() {pending.push_back(work.recv().ok()?);}
     pending.extend(work.try_iter());
-    let index=pending.iter().position(|job|!matches!(job,Job::Ui{..}|Job::Jobs(None)));
+    let index=pending.iter().position(|job|!matches!(job,Job::Panels{..}|Job::Ui{..}|Job::Jobs(None)));
     if let Some(index)=index.filter(|&index|index>0)
         && matches!(&pending[index],Job::Edit{params,..} if crate::view3d::input_operator(params).is_some())
     {
@@ -122,8 +141,27 @@ fn next_job(work:&Receiver<Job>,pending:&mut VecDeque<Job>)->Option<Job> {
     }
 }
 
+fn read_panels(backend:&mut impl Backend,window:Option<u64>,reads:&mut [PanelRead])->Result<Value,String> {
+    use std::fmt::Write;
+    let mut code=String::from("const __studio_reads=params.reads;return [");
+    let params=reads.iter_mut().enumerate().map(|(index,read)|{
+        let _=write!(code,"(()=>{{try{{return {{value:((params)=>{{\n{}\n}})(__studio_reads[{index}])}};}}catch(error){{return {{error:String(error)}};}}}})(),",read.code);
+        if read.params.is_null() {json!({})} else {std::mem::take(&mut read.params)}
+    }).collect::<Vec<_>>();
+    code.push_str("];");
+    backend.script(&window_script(&code,window),&json!({"reads":params}))
+}
+
+fn viewport_selection(code:&str,params:&Value)->bool {
+    code==CALL && params["studioRedo"]!=true
+        && params["calls"].as_array().is_some_and(|calls|!calls.is_empty() && calls.iter().all(|call|{
+            matches!(call["id"].as_str(),Some("view3d.select"|"view3d.select_box"|"view3d.select_circle"|
+                "view3d.select_lasso"|"object.select_all"|"mesh.select_all"))
+        }))
+}
+
 fn trace_background(kind:&str,label:&str,start:Option<std::time::Instant>) {
-    if let Some(us)=start.map(|at|at.elapsed().as_micros()).filter(|&us|us>=8_000) {
+    if let Some(us)=start.map(|at|at.elapsed().as_micros()) {
         eprintln!("BA_STUDIO_BACKGROUND {kind}={label} us={us}");
     }
 }
@@ -136,14 +174,17 @@ mod scheduling_tests {
     fn viewport_edit_passes_layout_refresh_but_keeps_explicit_read_order() {
         let (send,receive)=channel();
         let ui=||Job::Ui{window:None,keys:vec![("properties".into(),0)],requests:vec![json!({})]};
+        let panel=||Job::Panels{window:None,reads:vec![PanelRead{key:"timeline".into(),code:"return 1;".into(),
+            params:Value::Null,ticket:0,scope:PanelReadScope::SelectionInvariant}]};
         let edit=||Job::Edit{window:None,serial:0,label:String::new(),code:String::new(),
-            params:json!({"calls":[{"id":"view3d.select_box"}]}),root:None,queued:None};
+            params:json!({"calls":[{"id":"view3d.select_box"}]}),root:None,queued:None,selection:true};
         let query=Job::Query{window:None,key:"inspect".into(),code:"return C.active_object?.name;".into(),
             params:Value::Null,ticket:0,epoch:None,root:None};
-        for job in [ui(),edit(),ui(),query,edit()] {send.send(job).ok().unwrap();}
+        for job in [ui(),panel(),edit(),ui(),query,edit()] {send.send(job).ok().unwrap();}
         let mut pending=VecDeque::new();
         assert!(matches!(next_job(&receive,&mut pending),Some(Job::Edit{..})));
         assert!(matches!(next_job(&receive,&mut pending),Some(Job::Ui{..})));
+        assert!(matches!(next_job(&receive,&mut pending),Some(Job::Panels{..})));
         assert!(matches!(next_job(&receive,&mut pending),Some(Job::Ui{..})));
         assert!(matches!(next_job(&receive,&mut pending),Some(Job::Query{..})));
         assert!(matches!(next_job(&receive,&mut pending),Some(Job::Edit{..})));
@@ -152,13 +193,15 @@ mod scheduling_tests {
 
 enum Outcome {
     Query(Option<u64>,String,u64,Option<u64>,Result<Value,String>),
+    Panels(Option<u64>,Vec<PanelRead>,Result<Value,String>),
     Ui(Option<u64>,Vec<(String,u64)>,Result<Value,String>),
-    Edit(u64, String, Result<Value, String>),
+    Edit {serial:u64,label:String,result:Result<Value,String>,selection:bool,prior:Option<u64>},
     Sync(Result<u64, String>),
     Disconnected,
     Tick(Result<Value, String>),
     CancelFile(Result<(), String>),
     Jobs(Result<(), String>),
+    Nodes(Option<u64>,usize,NodesResult),
 }
 
 struct Done {
@@ -178,6 +221,7 @@ struct Cached {
     epoch:Option<u64>,
     /// The daemon's mark of an interface record, sent back so an unchanged one is not.
     etag:Option<u64>,
+    scope:PanelReadScope,
 }
 
 #[derive(Default)]
@@ -188,6 +232,18 @@ struct WindowCache {
     refresh:std::collections::HashSet<String>,
     /// Interface records asked for in this frame.
     batch:Vec<(String,u64,Value)>,
+    panel_reads:Vec<PanelRead>,
+    defer_refresh:bool,
+}
+
+pub(crate) type NodesResult=Result<std::sync::Arc<ba_ui_rpc::bku2::studio::Doc>,String>;
+
+#[derive(Default)]
+struct NodesCached {
+    value:Option<NodesResult>,
+    revision:Option<u64>,
+    serial:u64,
+    pending:bool,
 }
 
 // The session has no `eval`; the owners and members of records are data paths.
@@ -262,6 +318,7 @@ pub struct Client {
     disconnected: bool,
     /// Finished edits, oldest first, for the status bar and the info editor.
     pub reports: Vec<(String, Result<Value, String>)>,
+    nodes: HashMap<(Option<u64>,usize),NodesCached>,
 }
 
 fn adjustable(id:&str)->bool {
@@ -318,7 +375,10 @@ return C.temp_override(over,()=>{
         const status=result instanceof Set?Array.from(result):result;
         if(history && status.includes('FINISHED')) (C.window?.screen??s)._studio_history=true;
         if(status.length===1 && status[0]==='PASS_THROUGH' && params.calls.length>1) continue;
-        return {status,operator:id,args,history,
+        const meshSelection=id==='mesh.select_all'||(
+            ['view3d.select','view3d.select_box','view3d.select_circle','view3d.select_lasso'].includes(id)
+            && args?.object!==true && C.object?.type==='MESH' && C.object?.mode==='EDIT');
+        return {status,operator:id,args,history,meshSelection,
             context:history?{area:params.area,region:params.region,members:params.members}:null};
     }
     return ['CANCELLED'];
@@ -330,9 +390,10 @@ impl Client {
         let (finished, done) = channel();
         std::thread::spawn(move || {
             let mut pending=VecDeque::new();
+            let mut node_reader:Option<crate::studio_data::Reader>=None;
             while let Some(job)=next_job(&work,&mut pending) {
                 let window=match &job {
-                    Job::Query{window,..}|Job::Ui{window,..}|Job::Edit{window,..}|Job::Tick{window,..}=>*window,
+                    Job::Query{window,..}|Job::Panels{window,..}|Job::Ui{window,..}|Job::Edit{window,..}|Job::Tick{window,..}|Job::Nodes{window,..}=>*window,
                     _=>None,
                 };
                 let outcome = match job {
@@ -346,10 +407,19 @@ impl Client {
                         trace_background("query",&key,started);
                         Outcome::Query(window,key,ticket,epoch,result)
                     }
+                    Job::Panels {window,mut reads}=>{
+                        let start=crate::view3d::perf_enabled().then(std::time::Instant::now);
+                        let result=read_panels(&mut backend,window,&mut reads);
+                        if let Some(at)=start {
+                            let names=reads.iter().map(|read|read.key.as_str()).collect::<Vec<_>>().join(",");
+                            eprintln!("BA_STUDIO_BACKGROUND panels={names} us={}",at.elapsed().as_micros());
+                        }
+                        Outcome::Panels(window,reads,result)
+                    }
                     Job::Ui { window, keys, requests } => {
                         let started=crate::view3d::perf_enabled().then(std::time::Instant::now);
                         let result=backend.ui(&requests);
-                        if let Some(us)=started.map(|at|at.elapsed().as_micros()).filter(|&us|us>=8_000) {
+                        if let Some(us)=started.map(|at|at.elapsed().as_micros()) {
                             let names=requests.iter().map(|request| {
                                 let p=&request["params"];
                                 format!("{}/{}:{}",p["what"].as_str().unwrap_or("record"),
@@ -361,7 +431,8 @@ impl Client {
                         }
                         Outcome::Ui(window,keys,result)
                     }
-                    Job::Edit { serial, label, code, params, root, queued, .. } => {
+                    Job::Edit { serial, label, code, params, root, queued,selection, .. } => {
+                        let prior=if selection {backend.revision().ok()} else {None};
                         if let Some((at,id))=queued.zip(crate::view3d::perf_operator(&params)) {
                             eprintln!("BA_STUDIO_VIEW_DISPATCH id={id} queued_us={}",at.elapsed().as_micros());
                         }
@@ -370,9 +441,16 @@ impl Client {
                             Some(path) => backend.rooted_script(&code, &params, &path),
                             None => backend.script(&code, &params),
                         };
-                        Outcome::Edit(serial,label,result)
+                        Outcome::Edit {serial,label,result,selection,prior}
                     }
                     Job::Sync => Outcome::Sync(backend.sync()),
+                    Job::Nodes {area,socket,..} => {
+                        if node_reader.as_ref().is_some_and(|reader|!reader.matches(&socket)) {node_reader=None;}
+                        let started=crate::view3d::perf_enabled().then(std::time::Instant::now);
+                        let result=node_reader.get_or_insert_with(||crate::studio_data::Reader::new(socket)).nodes(window,area);
+                        trace_background("query","studio-nodes",started);
+                        Outcome::Nodes(window,area,result)
+                    }
                     Job::Disconnect => {backend.disconnect();Outcome::Disconnected}
                     Job::CancelFile(operator) => Outcome::CancelFile(backend.cancel_file(&operator)),
                     Job::Jobs(cancel) => {
@@ -411,7 +489,7 @@ impl Client {
             tick_pending: false, jobs_pending:false, running:Vec::new(),
             revision: 0, socket: None, editor_requests: Vec::new(), response_serial:0,
             request_serial:0, report_ids:HashMap::new(), layouts:Default::default(), connection_error: None,
-            disconnected: false, reports: Vec::new(),
+            disconnected: false, reports: Vec::new(), nodes: HashMap::new(),
         }
     }
 
@@ -422,6 +500,7 @@ impl Client {
                 self.socket = Some(socket);
                 self.socket_notice=true;
                 self.cache.clear();
+                self.nodes.clear();
                 self.editor_requests.clear();
                 self.connection_error = None;
                 self.revision = done.revision.unwrap_or(0);
@@ -453,7 +532,28 @@ impl Client {
                         continue;
                     }
                     self.response_serial=self.response_serial.wrapping_add(1);
-                    cache.values.insert(key,Cached{value:result,revision:reply_revision,serial:self.response_serial,epoch,etag:None});
+                    cache.values.insert(key,Cached{value:result,revision:reply_revision,serial:self.response_serial,epoch,etag:None,scope:PanelReadScope::Contextual});
+                }
+                Outcome::Panels(window,reads,result)=>{
+                    if done.disconnected {self.connection_error=result.as_ref().err().cloned();}
+                    let Some(cache)=self.cache.get_mut(&window) else {continue;};
+                    let (rows,failure)=match result {
+                        Ok(Value::Array(rows)) if rows.len()==reads.len()=>(rows,None),
+                        Ok(_)=>(Vec::new(),Some("The session returned incomplete panel reads".to_owned())),
+                        Err(error)=>(Vec::new(),Some(error)),
+                    };
+                    let mut rows=rows.into_iter();
+                    for read in reads {
+                        let mut row=rows.next().unwrap_or_default();
+                        if cache.pending.get(&read.key)!=Some(&read.ticket) {continue;}
+                        cache.pending.remove(&read.key);
+                        let value=if let Some(error)=failure.as_deref().or_else(||row["error"].as_str()) {
+                            Err(error.to_owned())
+                        } else {Ok(row["value"].take())};
+                        self.response_serial=self.response_serial.wrapping_add(1);
+                        cache.values.insert(read.key,Cached{value,revision:reply_revision,serial:self.response_serial,
+                            epoch:None,etag:None,scope:read.scope});
+                    }
                 }
                 Outcome::Ui(window,keys,result) => {
                     if done.disconnected { self.connection_error = result.as_ref().err().cloned(); }
@@ -480,14 +580,38 @@ impl Client {
                         };
                         let etag=reply["etag"].as_u64();
                         self.response_serial=self.response_serial.wrapping_add(1);
-                        cache.values.insert(key,Cached{value,revision:reply_revision,serial:self.response_serial,epoch:None,etag});
+                        cache.values.insert(key,Cached{value,revision:reply_revision,serial:self.response_serial,epoch:None,etag,scope:PanelReadScope::Contextual});
                     }
                 }
-                Outcome::Edit(serial, label, result) => {
+                Outcome::Edit {serial,label,result,selection,prior} => {
+                    // A jump could include an undo, file load, or an external script.
+                    if selection && let Some(prior)=prior.filter(|&before|done.revision==before.checked_add(1))
+                        && let Ok(reply)=&result
+                        && reply["status"].as_array().is_some_and(|status|status.iter().any(|item|item=="FINISHED"))
+                    {
+                        let mesh_only=reply["meshSelection"]==true;
+                        for cached in self.cache.values_mut().flat_map(|window|window.values.values_mut()) {
+                            if cached.scope.survives_selection(mesh_only) && cached.revision==prior && cached.value.is_ok() {
+                                cached.revision=reply_revision;
+                            }
+                        }
+                    }
                     for cache in self.cache.values_mut(){cache.values.retain(|key,_|!key.starts_with("python.draw."));}
                     if done.disconnected { self.connection_error = result.as_ref().err().cloned(); }
                     self.report_ids.insert(self.reports.len(),(serial,reply_revision));
                     self.reports.push((label, result));
+                }
+                Outcome::Nodes(window,area,result) => {
+                    if done.disconnected { self.connection_error = result.as_ref().err().cloned(); }
+                    let Some(cached)=self.nodes.get_mut(&(window,area))else{continue;};
+                    cached.pending=false;
+                    cached.revision=Some(reply_revision);
+                    let same=matches!((&cached.value,&result),(Some(Ok(old)),Ok(new)) if std::sync::Arc::ptr_eq(old,new));
+                    if !same {
+                        self.response_serial=self.response_serial.wrapping_add(1);
+                        cached.serial=self.response_serial;
+                        cached.value=Some(result);
+                    }
                 }
                 Outcome::Tick(result) => {
                     self.tick_pending = false;
@@ -556,12 +680,22 @@ impl Client {
     pub(crate) fn invalidate(&mut self, key: &str) {
         if let Some(cache)=self.cache.get_mut(&self.window){
             cache.values.remove(key);cache.pending.remove(key);cache.refresh.remove(key);
+            cache.panel_reads.retain(|read|read.key!=key);
         }
     }
     pub(crate) fn take_report_id(&mut self,index:usize)->Option<(u64,u64)> {self.report_ids.remove(&index)}
     pub fn connection_error(&self) -> Option<&str> { self.connection_error.as_deref() }
     pub fn is_disconnected(&self) -> bool { self.disconnected }
     pub fn socket(&self)->Option<&Socket> { self.socket.as_ref().filter(|_|!self.disconnected) }
+    /// The node editor's draw data, read in the background when the document changes.
+    pub(crate) fn studio_nodes(&mut self, area: usize) -> Option<(u64, &NodesResult)> {
+        let socket=self.socket().cloned();
+        let cached=self.nodes.entry((self.window,area)).or_default();
+        if cached.revision!=Some(self.revision)&&!cached.pending&&let Some(socket)=socket {
+            cached.pending=self.jobs.send(Job::Nodes{window:self.window,area,socket}).is_ok();
+        }
+        cached.value.as_ref().map(|value|(cached.serial,value))
+    }
     pub fn take_socket(&mut self) -> Option<Socket> {
         if std::mem::take(&mut self.socket_notice){self.socket().cloned()}else{None}
     }
@@ -627,6 +761,35 @@ impl Client {
         cache.values.get(key)
     }
 
+    fn panel_cached(&mut self,key:&str,code:&str,params:Value,scope:PanelReadScope)->Option<&Cached> {
+        let cache=self.cache.entry(self.window).or_default();
+        let fresh=cache.values.get_mut(key).is_some_and(|value|{
+            value.scope=scope;
+            value.revision==self.revision
+        });
+        if !fresh&&!self.disconnected&&!cache.pending.contains_key(key) {
+            self.request_serial=self.request_serial.wrapping_add(1);
+            let ticket=self.request_serial;
+            cache.panel_reads.push(PanelRead{key:key.to_owned(),code:code.to_owned(),params,ticket,scope});
+            cache.pending.insert(key.to_owned(),ticket);
+        }
+        cache.values.get(key)
+    }
+
+    /// Reads a visible panel's data with the other redraw queries in this frame.
+    /// Unlike an explicit query, an unstarted refresh can wait behind viewport input.
+    pub(crate) fn panel_query(&mut self,key:&str,code:&str,params:Value,scope:PanelReadScope)->Option<&Result<Value,String>> {
+        self.panel_cached(key,code,params,scope).map(|cached|&cached.value)
+    }
+
+    pub(crate) fn panel_query_versioned(&mut self,key:&str,code:&str,params:Value,scope:PanelReadScope)->Option<(u64,&Result<Value,String>)> {
+        self.panel_cached(key,code,params,scope).map(|cached|(cached.revision,&cached.value))
+    }
+
+    pub(crate) fn panel_query_serial(&mut self,key:&str,code:&str,params:Value,scope:PanelReadScope)->Option<(u64,&Result<Value,String>)> {
+        self.panel_cached(key,code,params,scope).map(|cached|(cached.serial,&cached.value))
+    }
+
     /// Poll session state that can change independently of the document. A null
     /// refresh reply leaves the existing answer and its content revision intact.
     pub(crate) fn poll_query(&mut self,key:&str,code:&str,params:Value,refresh:bool)->Option<(u64,&Result<Value,String>)>{
@@ -648,9 +811,17 @@ impl Client {
         self.cache.get(&self.window)?.values.get(key).map(|cached|(cached.serial,&cached.value))
     }
 
+    pub(crate) fn prioritize_viewport_frame(&mut self) {
+        self.cache.entry(self.window).or_default().defer_refresh=true;
+    }
+
     /// Sends the interface requests of this frame, one batch per window.
     pub(crate) fn flush(&mut self) {
         for (&window,cache) in &mut self.cache {
+            if std::mem::take(&mut cache.defer_refresh) {continue;}
+            if !cache.panel_reads.is_empty() {
+                let _=self.jobs.send(Job::Panels{window,reads:std::mem::take(&mut cache.panel_reads)});
+            }
             if cache.batch.is_empty() { continue; }
             let (keys,requests)=std::mem::take(&mut cache.batch).into_iter()
                 .map(|(key,ticket,request)|((key,ticket),request)).unzip();
@@ -700,7 +871,9 @@ impl Client {
         self.request_serial=self.request_serial.wrapping_add(1);
         let serial=self.request_serial;
         let queued=crate::view3d::perf_operator(&params).map(|_|std::time::Instant::now());
-        let _ = self.jobs.send(Job::Edit {window:self.window,serial,label:label.to_owned(),code:code.to_owned(),params,root,queued});
+        let selection=viewport_selection(code,&params);
+        let _=self.jobs.send(Job::Edit {window:self.window,serial,label:label.to_owned(),code:code.to_owned(),
+            params,root,queued,selection});
         serial
     }
 

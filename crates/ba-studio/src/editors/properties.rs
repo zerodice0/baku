@@ -1,5 +1,5 @@
 use crate::editor::{Cx, Editor, Space};
-use crate::fields::{self, group, query, text};
+use crate::fields::{self, group, text};
 use crate::layout_data::{self, icons};
 use egui::{Button, Color32, Frame, Layout, Margin, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 use serde_json::{Value, json};
@@ -63,7 +63,8 @@ impl Editor for Properties {
     fn body(&mut self, ui: &mut Ui, cx: &mut Cx<'_>) {
         let area = cx.area;
         let rev=cx.client.revision();
-        let state=cx.client.query_versioned(&format!("properties:tabs:{area}"),TAB_STATE,json!({"area":area}));
+        let state=cx.client.panel_query_versioned(&format!("properties:tabs:{area}"),TAB_STATE,json!({"area":area}),
+            crate::client::PanelReadScope::MeshSelectionInvariant);
         let Some((version,Ok(state)))=state else{ui.spinner();return;};
         let viewport_tab = text(state, "context");
         let object_type = text(state, "object");
@@ -179,7 +180,8 @@ if (!region)return [];
 return bpy.utils.registered_panels({...area.spaces.active.studio_panel_context,area,region,window,screen})
   .filter(p=>!p.region_type||p.region_type==='WINDOW');
 "#;
-    let Some(panels)=query(cx,&key,code,json!({"area":area})).and_then(Value::as_array) else{return;};
+    let Some(panels)=cx.client.panel_query(&key,code,json!({"area":area}),crate::client::PanelReadScope::Contextual)
+        .and_then(|r|r.as_ref().ok()).and_then(Value::as_array) else{return;};
     let panels=panels.iter().filter(|p|text(p,"context").is_empty()||text(p,"context").eq_ignore_ascii_case(tab)).cloned().collect::<Vec<_>>();
     addon_group(ui,cx,&panels,"",&mut Vec::new());
 }

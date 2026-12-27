@@ -17,6 +17,14 @@ pub const ACTIVE: u8 = 4;
 pub const ELEMENT_SELECTED: u8 = 1;
 pub const ELEMENT_HIDDEN: u8 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RenderMode {
+    Scene = 0,
+    Material = 1,
+    TexturePaint = 2,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Render {
     pub size: [u32; 2],
@@ -24,7 +32,7 @@ pub struct Render {
     pub clip: [f32; 2],
     pub vertical_fov: f32,
     pub ortho_scale: Option<f32>,
-    pub material: bool,
+    pub mode: RenderMode,
     pub area: Option<u32>,
     pub window:Option<u64>,
     pub area_token:Option<u64>,
@@ -38,7 +46,7 @@ impl Render {
         out.f32_array(&self.clip)?;
         out.f32(self.vertical_fov)?;
         out.option(&self.ortho_scale, |out, scale| out.f32(*scale))?;
-        out.bool(self.material);
+        out.u8(self.mode as u8);
         if self.area.is_some()||self.window.is_some(){out.u32(self.area.unwrap_or(u32::MAX));}
         if let Some(window)=self.window{out.u64(window);}
         if let Some(token)=self.area_token.filter(|_|self.window.is_some()){out.u64(token);}
@@ -48,7 +56,12 @@ impl Render {
     pub(super) fn decode(input: &mut BufDec<'_>) -> io::Result<Self> {
         Ok(Self { size: [input.u32()?,input.u32()?], camera_to_world: input.f32_array()?,
             clip: input.f32_array()?, vertical_fov: input.f32()?,
-            ortho_scale: input.option(|i| i.f32())?, material:input.bool()?,
+            ortho_scale: input.option(|i| i.f32())?, mode:match input.u8()? {
+                0 => RenderMode::Scene,
+                1 => RenderMode::Material,
+                2 => RenderMode::TexturePaint,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid viewport render mode")),
+            },
             area:if input.remaining()==0 {None} else {Some(input.u32()?).filter(|&area|area!=u32::MAX)},
             window:if input.remaining()==0 {None}else{Some(input.u64()?)},
             area_token:if input.remaining()==0 {None}else{Some(input.u64()?)},

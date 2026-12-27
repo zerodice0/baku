@@ -11,7 +11,7 @@ pub(crate) use media::{Lens,Media,MediaStamp};
 pub(crate) use menus::*;
 pub(crate) use spatial::Spatial;
 
-use crate::client::{Client, OpContext};
+use crate::client::{Client, OpContext, PanelReadScope};
 use crate::editor::Cx;
 use egui::{Align2, Color32, FontId, Modifiers, Painter, PointerButton, Pos2, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use serde_json::{Value, json};
@@ -196,7 +196,8 @@ impl Meta {
         let key = format!("timeline/meta/{area}");
         let revision = client.revision();
         if *version == Some(revision) { return None; }
-        match client.query_versioned(&key, META, json!({"area":area})) {
+        let scope=if self.mode=="TIMELINE" {PanelReadScope::SelectionInvariant} else {PanelReadScope::MeshSelectionInvariant};
+        match client.panel_query_versioned(&key,META,json!({"area":area}),scope) {
             Some((r, Ok(v))) if *version != Some(r) => {
                 *version = Some(r);
                 self.frame = num(v, "frame");
@@ -321,17 +322,25 @@ pub(crate) fn op(cx: &mut Cx<'_>, id: &str, args: Value, region: &str) {
 
 /// Some gestures begin on unselected elements. Select and transform in the same
 /// journaled edit, so undo never exposes the intermediate pointer selection.
-pub(crate) fn gesture(cx:&mut Cx<'_>,label:&str,region:&str,select:&str,select_args:Value,edit:&str,edit_args:Value) {
+pub(crate) fn gesture(cx:&mut Cx<'_>,label:&str,region:&str,select:(&str,Value),edit:(&str,Value),members:Value) {
     const SCRIPT:&str=r#"
 const window=C.window,area=window.screen.areas[params.area],region=area.regions.find(r=>r.type===params.region);
 return C.temp_override({window,area,region},()=>{
     const call=([id,kw])=>{const [m,n]=id.split('.');return bpy.ops[m][n]('EXEC_DEFAULT',kw);};
     const selected=Array.from(call(params.select));
     if(!selected.includes('FINISHED')&&!selected.includes('RUNNING_MODAL'))return selected;
-    return Array.from(call(params.edit));
+    return C.temp_override(params.members,()=>Array.from(call(params.edit)));
 });
 "#;
-    cx.client.edit(label,SCRIPT,json!({"area":cx.area,"region":region,"select":[select,select_args],"edit":[edit,edit_args]}));
+    cx.client.edit(label,SCRIPT,json!({"area":cx.area,"region":region,"select":select,"edit":edit,"members":members}));
+}
+
+pub(crate) fn first_drag_motion(ui:&Ui,origin:Pos2) -> Option<Pos2> {
+    ui.input(|input|input.events.iter().find_map(|event|{
+        let egui::Event::PointerMoved(point)=event else {return None;};
+        let delta=(*point-origin).abs();
+        (delta.x.max(delta.y)>3.).then_some(*point)
+    }))
 }
 
 pub(crate) fn invoke(cx: &mut Cx<'_>, id: &str, args: Value, region: &str, members: Value) {

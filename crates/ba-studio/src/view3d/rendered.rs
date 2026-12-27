@@ -1,5 +1,5 @@
 use super::{Session, camera::Camera, transport::{self, Endpoint}};
-use ba_ui_rpc::{bku2::viewport::Render, qoi::QoiImage};
+use ba_ui_rpc::{bku2::viewport::{Render,RenderMode}, qoi::QoiImage};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use glam::Vec3;
 use std::{sync::{Arc, mpsc},time::{Duration, Instant}};
@@ -21,6 +21,7 @@ pub(super) struct Rendered {
     desired: Option<(Key, Instant)>,
     pending: Option<(Key, mpsc::Receiver<Result<(u64, QoiImage), String>>)>,
     last: Option<(Key, Result<Image, String>)>,
+    raster_rect: Option<egui::Rect>,
 }
 
 fn image_point(image:&QoiImage,rect:egui::Rect,point:egui::Pos2)->[u32;2] {
@@ -71,14 +72,15 @@ impl Rendered {
     pub fn pixel(&self,camera:Camera,point:egui::Pos2)->Option<[f32;3]> {
         let (key,_)=self.last.as_ref()?;
         let image=&self.current(camera,key.revision)?.pixels;
-        Some(rgb(image,image_point(image,camera.rect,point)))
+        Some(rgb(image,image_point(image,self.raster_rect?,point)))
     }
 
     pub fn image(&mut self,context:&Context,session:&Session,camera:Camera,revision:u64,area:usize,area_token:Option<u64>,
-        material:bool,moving:bool)->Option<&Result<Image,String>>{
+        mode:RenderMode,moving:bool)->Option<&Result<Image,String>>{
         if !self.endpoint.as_ref().is_some_and(|old| Arc::ptr_eq(old,&session.endpoint)) {
             *self=Self {endpoint:Some(session.endpoint.clone()),..Self::default()};
         }
+        self.raster_rect=Some(camera.rect);
         let scale=context.pixels_per_point();
         let size=[camera.rect.width(),camera.rect.height()].map(|v|(v*scale).round() as u32);
         let inverse = camera.projection.inverse();
@@ -86,7 +88,7 @@ impl Rendered {
         let vertical_fov=if camera.orthographic {42.0} else {2.0 * camera.projection.y_axis.y.recip().atan().to_degrees()};
         let ortho_scale=camera.orthographic.then(||2.0*camera.projection.x_axis.x.recip().max(camera.projection.y_axis.y.recip()));
         let key=Key {revision,request:Render {size,camera_to_world:camera.view.inverse().to_cols_array(),clip,vertical_fov,
-            ortho_scale,material,area:u32::try_from(area).ok(),window:session.window,area_token:area_token.filter(|_|session.window.is_some())}};
+            ortho_scale,mode,area:u32::try_from(area).ok(),window:session.window,area_token:area_token.filter(|_|session.window.is_some())}};
         if moving || self.desired.as_ref().is_none_or(|(previous,_)|previous!=&key) {self.desired=Some((key.clone(),Instant::now()));}
         if let Some((key, job))=&self.pending {
             let completed=match job.try_recv() {
@@ -100,6 +102,9 @@ impl Rendered {
                         if rev!=key.revision {return Err("Scene changed during rendering".to_owned());}
                         let rgba=ColorImage::from_rgba_unmultiplied([image.width as usize,image.height as usize],&image.pixels);
                         let texture=context.load_texture("Viewport render",rgba,TextureOptions::LINEAR);
+                        if super::perf_enabled() {
+                            eprintln!("BA_STUDIO_RENDER_READY mode={:?} rev={rev}",key.request.mode);
+                        }
                         Ok(Image {texture,pixels:image})
                     });
                     self.last=Some((key.clone(),output));
@@ -108,7 +113,7 @@ impl Rendered {
             }
         }
         if let Some((_,ready))=self.last.as_ref().filter(|(last,_)|last==&key) {
-            return (!moving).then_some(ready);
+            return (!moving||mode==RenderMode::TexturePaint).then_some(ready);
         }
         let delay=Duration::from_millis(180);
         if !moving && self.pending.is_none() && size.into_iter().all(|p|p>0) {

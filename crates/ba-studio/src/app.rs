@@ -8,7 +8,7 @@ mod redraw;
 mod splash;
 
 use crate::backend::Daemon;
-use crate::client::{Client, EditorRequest, OpContext, SideRegionLayout};
+use crate::client::{Client, EditorRequest, OpContext, PanelReadScope, SideRegionLayout};
 use crate::editor::{Cx, Editor, Space};
 use crate::{editors,keymap,theme};
 use crate::editor::HostRequest;
@@ -213,8 +213,9 @@ impl Studio {
     fn status(&mut self,text:impl Into<String>,error:bool) {self.status=text.into();self.status_error=error;}
 
     fn live_preferences(&mut self,ctx:&Context) {
-        let Some(Ok(revisions))=self.client.query("studio.settings.revisions",
-            "const p=C.preferences;return [p._studio_preferences_revision,p._studio_translation_revision];",Value::Null)
+        let Some(Ok(revisions))=self.client.panel_query("studio.settings.revisions",
+            "const p=C.preferences;return [p._studio_preferences_revision,p._studio_translation_revision];",Value::Null,
+            PanelReadScope::SelectionInvariant)
         else{return;};
         let (prefs,lang)=(revisions[0].as_u64(),revisions[1].as_u64());
         if let Some(revision)=prefs {
@@ -383,7 +384,7 @@ impl Studio {
     }
 
     fn ingest_window(&mut self,ctx:&Context) {
-        if let Some((serial,result))=self.client.query_serial(KEY,layout::SCREEN,Value::Null)
+        if let Some((serial,result))=self.client.panel_query_serial(KEY,layout::SCREEN,Value::Null,PanelReadScope::Contextual)
             && serial!=self.screen_serial {
             self.screen_serial=serial;
             match result.as_ref().map_err(Clone::clone).and_then(|v|Snapshot::deserialize(v).map_err(|e|e.to_string())) {
@@ -394,8 +395,17 @@ impl Studio {
                         self.splash=screen.show_splash && screen.filepath.is_empty() && !screen.dirty;
                         if self.status=="Connected" {self.status("",false);}
                     }
-                    let changed=self.screen.screen!=screen.screen||self.screen.workspace!=screen.workspace;
+                    let reopened=self.screen.file_generation!=screen.file_generation;
+                    let changed=reopened||self.screen.screen!=screen.screen||self.screen.workspace!=screen.workspace;
                     let geometry_changed=changed||!self.screen.areas.iter().map(|a|a.raw_rect()).eq(screen.areas.iter().map(|a|a.raw_rect()));
+                    if reopened {
+                        self.panes.clear();
+                        self.projection=None;
+                        self.blends.clear();
+                        self.pointer_presses=[None;5];
+                        self.key_gesture=None;
+                        self.last_operator=None;
+                    }
                     if !changed {
                         let now=Instant::now();
                         for (old,new) in self.screen.areas.iter().zip(&screen.areas).filter(|(a,b)|a.id==b.id){
@@ -729,19 +739,24 @@ impl Studio {
         let metrics=crate::layout_data::rects::Metrics::new(ui.pixels_per_point(),self.appearance.line_width_adjustment);
         Panel::bottom("STATUSBAR_HT_header").resizable(false).exact_size(metrics.points(metrics.global_heights()[1])).frame(theme::bar(self.appearance.status))
             .show_inside(ui,|ui| {
-                ui.horizontal(|ui| {
-                    // A running modal operator or a lost session takes the whole bar.
-                    if let Some(transform)=&self.transform {ui.label(transform.status());}
-                    else if let Some(error)=self.client.connection_error() {ui.colored_label(ui.visuals().error_fg_color,error);}
-                    else {
-                        if self.status_error {ui.colored_label(ui.visuals().error_fg_color,&self.status);}
-                        let mut request=crate::layout_data::Request::header();
-                        request.space="STATUSBAR";
-                        let mut cx=Cx{client:&mut self.client,area,host:Vec::new()};
-                        crate::layout_data::draw(ui,&mut cx,request);
-                        host=cx.host;
-                    }
-                });
+                let panel=ui.available_rect_before_wrap();
+                let bounds=layout::header_controls(panel,4.0,metrics);
+                let mut bar=ui.new_child(UiBuilder::new().id_salt("status-contents").max_rect(bounds)
+                    .layout(Layout::left_to_right(Align::Center)));
+                bar.set_clip_rect(panel);
+                bar.visuals_mut().weak_text_color=Some(self.appearance.status_text);
+                // A running modal operator or a lost session takes the whole bar.
+                if let Some(transform)=&self.transform {bar.label(transform.status());}
+                else if let Some(error)=self.client.connection_error() {bar.colored_label(bar.visuals().error_fg_color,error);}
+                else {
+                    if self.status_error {bar.colored_label(bar.visuals().error_fg_color,&self.status);}
+                    let mut request=crate::layout_data::Request::header();
+                    request.space="STATUSBAR";
+                    let mut cx=Cx{client:&mut self.client,area,host:Vec::new()};
+                    let width=bar.available_width();
+                    crate::layout_data::draw_header(&mut bar,&mut cx,request,width);
+                    host=cx.host;
+                }
             });
         self.serve(ui.ctx(),area,host);
     }

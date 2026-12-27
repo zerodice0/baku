@@ -252,6 +252,45 @@ pub(crate) struct ActorBku2Cache {
     viewport_graphs: HashMap<(Handle,Handle),Arc<ba_scene_graph::Snapshot>>,
     viewport_graph_revision: u64,
     sequencer: handlers::render::SequencerPlayback,
+    studio_nodes: HashMap<(Option<u64>, u32), StudioNodesCache>,
+}
+
+struct StudioNodesCache {
+    serial: u64,
+    snapshot: ba_ui_rpc::bku2::studio::Snapshot,
+}
+
+/// Reads the editor's nodes and sends only what differs from the copy the client holds.
+fn studio_nodes_reply(
+    engine: &mut NativeEngine,
+    cache: &mut HashMap<(Option<u64>, u32), StudioNodesCache>,
+    window: Option<u64>,
+    area: u32,
+    known: u64,
+) -> Result<Vec<u8>, String> {
+    use ba_ui_rpc::bku2::studio;
+    let snapshot = ba_commands::native_script_ops::studio_node_snapshot(engine, window, area as usize)?;
+    let key = (window, area);
+    let Some(entry) = cache.get_mut(&key) else {
+        let reply = studio::encode_reply_full(1, &snapshot).map_err(|e| e.to_string())?;
+        cache.insert(key, StudioNodesCache { serial: 1, snapshot });
+        return Ok(reply);
+    };
+    let same = entry.snapshot == snapshot;
+    if same && entry.serial == known {
+        return Ok(studio::encode_reply_same(known));
+    }
+    let serial = if same { entry.serial } else { entry.serial.wrapping_add(1).max(1) };
+    let reply = if entry.serial == known {
+        let first = entry.snapshot.nodes.iter().zip(&snapshot.nodes).take_while(|(a, b)| a == b).count();
+        let changed: Vec<&[u8]> = snapshot.nodes[first..].iter().map(Vec::as_slice).collect();
+        let links = (snapshot.links != entry.snapshot.links).then_some(snapshot.links.as_slice());
+        studio::encode_reply_delta(serial, &snapshot.header, first, &changed, snapshot.nodes.len(), links)
+    } else {
+        studio::encode_reply_full(serial, &snapshot)
+    }.map_err(|e| e.to_string())?;
+    *entry = StudioNodesCache { serial, snapshot };
+    Ok(reply)
 }
 
 pub(crate) struct Bku2SceneSample {
@@ -369,6 +408,12 @@ pub(crate) enum Bku2ActorReq {
         request: sequencer::Request,
         cancelled: Arc<AtomicBool>,
         reply: Sender<Result<(u64, Vec<u8>), String>>,
+    },
+    StudioNodes {
+        window: Option<u64>,
+        area: u32,
+        known: u64,
+        reply: Sender<Result<Vec<u8>, String>>,
     },
 }
 
@@ -3118,6 +3163,10 @@ pub(crate) fn handle_actor_req(
             let res = cache.native_studio_panel(engine, rev, &selection, has_character_tab);
             let _ = reply.send(res);
         }
+        Bku2ActorReq::StudioNodes { window, area, known, reply } => {
+            let res = studio_nodes_reply(engine, &mut cache.studio_nodes, window, area, known);
+            let _ = reply.send(res);
+        }
         Bku2ActorReq::AnimKeysEdit {
             operation,
             params,
@@ -3191,13 +3240,15 @@ pub(crate) fn handle_actor_req(
             let _=reply.send(result);
         }
         Bku2ActorReq::ViewportRender { request, reply } => {
+            use ba_ui_rpc::bku2::viewport::RenderMode;
             let [width, height] = request.size;
             let params = json!({
                 "width": width, "height": height,
                 "viewport": {
                     "matrix_world": request.camera_to_world, "fov_v": request.vertical_fov,
                     "clip_start": request.clip[0], "clip_end": request.clip[1],
-                    "ortho_scale":request.ortho_scale,"material":request.material,"area":request.area,"window":request.window,
+                    "ortho_scale":request.ortho_scale,"material":request.mode==RenderMode::Material,
+                    "texture_paint":request.mode==RenderMode::TexturePaint,"area":request.area,"window":request.window,
                     "area_token":request.area_token,
                 },
             });
@@ -4905,6 +4956,23 @@ fn execute_action(
                 }
             }
         }
+        ActionCall::StudioNodes(request) => {
+            action_span.set_label("studio_nodes");
+            let (send, receive) = mpsc::channel();
+            if conn.peer_caps & bku2::CAP_STUDIO_DATA == 0 {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "INVALID_ARGS", "Studio data support was not negotiated")
+            } else if tx.send(ActorMsg::Bku2(Bku2ActorReq::StudioNodes {
+                window: request.window, area: request.area, known: request.known, reply: send,
+            })).is_err() {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+            } else {
+                match receive.recv() {
+                    Ok(Ok(bytes)) => Reply::ok(action.seq, action.trace_id, cur_rev(), Some(bytes)),
+                    Ok(Err(error)) => Reply::err(action.seq, action.trace_id, cur_rev(), "STUDIO_DATA_ERROR", error),
+                    Err(_) => Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor disconnected"),
+                }
+            }
+        }
         ActionCall::PerfDump => {
             action_span.set_label("perf_dump");
             // Drop action_span BEFORE flushing so THIS action span and all prior spans are captured in `.bperf`!
@@ -5432,6 +5500,7 @@ fn dispatch_ext_script(
             gone,
             scene_replace: false,
             studio_attached: false,
+            studio_enqueued: None,
         })
         .map_err(|_| "actor stopped".to_owned())?;
     }

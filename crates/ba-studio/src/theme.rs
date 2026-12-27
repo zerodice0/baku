@@ -42,6 +42,7 @@ pub(crate) fn region_header(space: Space) -> Color32 {
 pub(crate) struct Appearance {
     pub top:Color32,
     pub status:Color32,
+    pub status_text:Color32,
     pub header:Color32,
     pub panel:Color32,
     pub border:Color32,
@@ -63,7 +64,7 @@ pub(crate) struct Appearance {
 
 impl Default for Appearance {
     fn default()->Self{
-        Self{top:TOP,status:TOP,header:HEADER,panel:TAB,border:EDGE,area_border_width:2.0,line_width_adjustment:0,text:FOREGROUND,selected:SELECTED,
+        Self{top:TOP,status:TOP,status_text:Color32::from_gray(0x83),header:HEADER,panel:TAB,border:EDGE,area_border_width:2.0,line_width_adjustment:0,text:FOREGROUND,selected:SELECTED,
             selected_text:Color32::WHITE,option_selected:Color32::from_rgb(0x47,0x72,0xb3),
             button:Color32::from_gray(0x54),outline:HOVER,menu:TOP,
             scale:1.0,pie_radius:100.0,translate_interface:true,editors:HashMap::new(),addons:HashSet::new()}
@@ -82,7 +83,8 @@ impl Appearance {
         theme.line_width_adjustment=data["ui_line_width"].as_i64().unwrap_or(0) as i32;
         let colors=&data["colors"];
         for (key,current) in [
-            ("top",&mut theme.top),("status",&mut theme.status),("header",&mut theme.header),("panel",&mut theme.panel),
+            ("top",&mut theme.top),("status",&mut theme.status),("status_text",&mut theme.status_text),
+            ("header",&mut theme.header),("panel",&mut theme.panel),
             ("border",&mut theme.border),("text",&mut theme.text),("selected",&mut theme.selected),
             ("selected_text",&mut theme.selected_text),("option_selected",&mut theme.option_selected),
             ("button",&mut theme.button),("outline",&mut theme.outline),("menu",&mut theme.menu),
@@ -260,7 +262,7 @@ pub(crate) fn apply(ctx:&egui::Context){
     });
 }
 
-pub(crate) fn bar(fill:Color32)->Frame { Frame::new().fill(fill).inner_margin(Margin::symmetric(4,2)) }
+pub(crate) fn bar(fill:Color32)->Frame { Frame::new().fill(fill) }
 
 pub(crate) fn menus(ui:&mut egui::Ui) {
     let style=ui.style_mut();
