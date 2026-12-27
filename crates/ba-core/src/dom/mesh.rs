@@ -2602,6 +2602,7 @@ impl NativeEngine {
             };
             if !compatible {
                 if drop_incompatible {
+                    superseded.extend(attr.refs());
                     continue;
                 }
                 // A layer of an empty domain stores nothing: its new elements take the default.
