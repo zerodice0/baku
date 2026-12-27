@@ -20,6 +20,7 @@ struct MotionAssetRecord {
   Matrix center{};
   bool transform = false;
   bool deform = false;
+  bool subdivision_cage = false;
   std::vector<Matrix> transforms;
   uint32_t vertices = 0;
   // Triangle corners per step, or zero for one normal per vertex.
@@ -68,8 +69,11 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
     auto name = r.text();
     require(!name.empty(), "invalid motion asset name");
     const auto flags = r.u8();
-    require(flags == 1 || flags == 2 || flags == 3 || flags == 6 || flags == 7 || flags == 14 ||
-                flags == 15,
+    const auto channels = flags & ~16;
+    const bool subdivision_cage = flags & 16;
+    require(subdivision_cage ? (channels == 6 || channels == 7) :
+                (channels == 1 || channels == 2 || channels == 3 || channels == 6 ||
+                 channels == 7 || channels == 14 || channels == 15),
             "invalid motion asset flags");
     const auto stride = r.u8();
     require(stride && (count - 1) % stride == 0 && asset.zero % stride == 0 &&
@@ -81,6 +85,7 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
     const auto steps = record.times.size();
     record.transform = flags & 1;
     record.deform = flags & 2;
+    record.subdivision_cage = subdivision_cage;
     record.center = r.matrix();
     if (record.transform) {
       record.transforms.resize(steps);
@@ -152,11 +157,13 @@ class MotionBinding {
   static bool apply_deform(ccl::Scene &scene, ccl::Geometry *mesh, const MotionAssetRecord *record,
                            Shutter shutter)
   {
-    auto *position = mesh->attributes.find(ccl::ATTR_STD_POSITION);
-    const size_t points = mesh->is_hair() ?
-                              static_cast<ccl::Hair *>(mesh)->num_keys() :
-                              size_t(static_cast<ccl::Mesh *>(mesh)->num_verts());
-    if (!position || points != record->vertices)
+    auto *polygon = mesh->is_mesh() ? static_cast<ccl::Mesh *>(mesh) : nullptr;
+    const bool subdiv = polygon && polygon->get_subdivision_type() != ccl::Mesh::SUBDIVISION_NONE;
+    if (subdiv != record->subdivision_cage)
+      return false;
+    auto &attributes = subdiv ? polygon->subd_attributes : mesh->attributes;
+    auto *position = attributes.find(ccl::ATTR_STD_POSITION);
+    if (!position || position->size != record->vertices)
       return false;
     const auto *center = position->data<ccl::packed_float3>(0);
     const float *base = record->positions.data() + record->zero * size_t(record->vertices) * 3;

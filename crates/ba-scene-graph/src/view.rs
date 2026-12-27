@@ -59,8 +59,11 @@ macro_rules! accessors {
                     record: m,
                 })
             }
+            pub fn material_hash(&self, id: Id) -> Option<H> {
+                slab::lookup(self.bytes(self.root_record().materials)?,id)
+            }
             pub fn material(&self, id: Id) -> Option<MaterialGraph> {
-                let hash = slab::lookup(self.bytes(self.root_record().materials)?, id)?;
+                let hash = self.material_hash(id)?;
                 let graph = self.bytes(hash)?;
                 let strings = H::decode(graph.get(32..64)?).ok()?;
                 MaterialGraph::decode(graph, self.bytes(strings)?).ok()
@@ -93,6 +96,11 @@ accessors!(Validated<'_>);
 accessors!(ReadLease);
 
 impl Snapshot {
+    pub fn attributes(&self, hash: H) -> impl Iterator<Item = Attribute> + '_ {
+        self.bytes(hash).into_iter().flat_map(|bytes| bytes.chunks_exact(80))
+            .filter_map(|row| Attribute::decode(row).ok())
+    }
+
     /// Re-tag the same immutable payload and graph at a new revision in O(1).
     pub fn with_revision(&self, revision: u64) -> Result<Snapshot, Error> {
         let (snapshot, _, _) = self.apply(revision, &[])?;

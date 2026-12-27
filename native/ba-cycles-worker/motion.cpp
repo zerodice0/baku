@@ -280,6 +280,284 @@ void sync_asset_camera_motion(Scene &scene, const std::vector<float> &times,
   }
 }
 
+namespace
+{
+struct PolygonFans {
+  static constexpr uint32_t missing = UINT32_MAX;
+  struct Loop {
+    uint32_t vertex = missing, face = missing, fan = missing, rank = missing;
+    bool operator==(const Loop &) const = default;
+  };
+
+  struct Encoded {
+    int a = 0, b = 0;
+    bool open = false;
+  };
+  std::vector<Loop> loops;
+  std::vector<uint32_t> triangle_loops, order, offsets;
+  std::vector<float3> face_normals, fan_normals;
+  std::vector<Encoded> pairs;
+
+  PolygonFans(const ccl::Mesh &mesh, Bytes bytes, Bytes encoded)
+  {
+    if (bytes.empty())
+      return;
+    const size_t count = mesh.num_triangles() * 3;
+    require(bytes.size() == count * 16, "invalid polygon motion topology size");
+    Reader r{bytes};
+    // The wire uses finite float encodings, with sign preserving the low bit.
+    const auto word = [&] {
+      const uint32_t v = r.u32();
+      return v >> 31 ? ((v - 0x80000001u) << 1) | 1u : v << 1;
+    };
+    loops.resize(count);
+    triangle_loops.resize(count);
+    if (!encoded.empty()) {
+      require(encoded.size() == bytes.size(), "invalid encoded motion normal count");
+      pairs.resize(count);
+    }
+    Reader codes{encoded};
+    size_t used = 0;
+    for (size_t t = 0; t < mesh.num_triangles(); ++t) {
+      const auto tri = mesh.get_triangle(t);
+      for (size_t c = 0; c < 3; ++c) {
+        const auto i = word();
+        const Loop row{uint32_t(tri.v[c]), word(), word(), word()};
+        require(i < count && row.face < count && row.fan < count && row.rank < count,
+                "invalid polygon motion corner");
+        require(loops[i].vertex == missing || loops[i] == row, "inconsistent polygon motion corner");
+        loops[i] = row;
+        if (!pairs.empty()) {
+          const float a = codes.f32(), b = codes.f32(), open = codes.f32();
+          codes.take(4);
+          require(a >= -32768.0f && a <= 32767.0f && b >= -32768.0f && b <= 32767.0f &&
+                      (open == 0.0f || open == 1.0f), "invalid encoded motion normal");
+          pairs[i] = {int(a), int(b), open == 1.0f};
+        }
+        triangle_loops[t * 3 + c] = i;
+        used = std::max(used, size_t(i) + 1);
+      }
+    }
+    loops.resize(used);
+    order.resize(used, missing);
+    offsets.push_back(0);
+    for (size_t i = 0; i < used; ++i) {
+      const auto &loop = loops[i];
+      if (loop.vertex == missing || loop.face > offsets.size() || loop.fan >= used ||
+          loop.rank >= used || order[loop.rank] != missing ||
+          loops[loop.fan].vertex != loop.vertex) {
+        // Degenerate polygons may have no resident triangle at one or more corners.
+        offsets.clear();
+        return;
+      }
+      if (loop.face == offsets.size())
+        offsets.push_back(uint32_t(i));
+      if (loop.face + 1 != offsets.size()) {
+        offsets.clear();
+        return;
+      }
+      order[loop.rank] = uint32_t(i);
+    }
+    offsets.push_back(uint32_t(used));
+    face_normals.resize(offsets.size() - 1);
+    fan_normals.resize(used);
+  }
+
+  static float angle(float cosine)
+  {
+    const float m = 1.0f - (1.0f - std::min(std::abs(cosine), 1.0f));
+    const float a = sqrtf(1.0f - m) *
+        (1.5707963267948966f + m * (-0.21330099f + m * (0.07798048f - m * 0.02164095f)));
+    return cosine < 0.0f ? 3.1415926535897932f - a : a;
+  }
+
+  float3 edge(const packed_float3 *p, size_t i, bool outgoing) const
+  {
+    const auto &loop = loops[i];
+    const auto start = offsets[loop.face], end = offsets[loop.face + 1];
+    const auto other = outgoing ? (i + 1 == end ? start : i + 1) :
+                                  (i == start ? end - 1 : i - 1);
+    return safe_normalize(float3(p[loops[other].vertex]) - float3(p[loop.vertex]));
+  }
+
+  float3 decode(const packed_float3 *p, size_t begin, size_t end, float3 n) const
+  {
+    int64_t sum_a = 0, sum_b = 0;
+    for (size_t j = begin; j < end; ++j) {
+      sum_a += pairs[order[j]].a;
+      sum_b += pairs[order[j]].b;
+    }
+    const auto count = int64_t(end - begin);
+    const float a = float(sum_a / count), b = float(sum_b / count);
+    if (a == 0.0f)
+      return n;
+    const float3 first = edge(p, order[begin], true);
+    const float3 last = edge(p, order[end - 1], false);
+    const float da = dot(n, first), db = dot(n, last);
+    constexpr float limit = 1.0f - 1e-4f, tau = 6.2831853071795865f;
+    if (std::abs(da) >= limit || std::abs(db) >= limit)
+      return n;
+    const bool open = pairs[order[begin]].open;
+    float alpha = 0.0f;
+    for (size_t j = begin; j < end; ++j)
+      alpha += angle(dot(n, edge(p, order[j], true)));
+    if (open)
+      alpha += angle(db);
+    alpha /= float(count + int(open));
+    if (alpha == 0.0f)
+      return n;
+    const float3 x = safe_normalize(first - da * n);
+    const float3 y = safe_normalize(cross(n, x));
+    const float3 e = safe_normalize(last - db * n);
+    const float c = dot(x, e);
+    const float beta = c >= limit ? tau : (dot(y, e) < 0.0f ? tau - angle(c) : angle(c));
+    const float aa = a / 32767.0f * (a > 0.0f ? alpha : tau - alpha);
+    const float ab = b / 32767.0f * (b > 0.0f ? beta : tau - beta);
+    return cosf(aa) * n + sinf(aa) * (cosf(ab) * x + sinf(ab) * y);
+  }
+
+  bool sample(const packed_float3 *p, packed_normal *out)
+  {
+    if (offsets.empty())
+      return false;
+    std::fill(fan_normals.begin(), fan_normals.end(), zero_float3());
+    for (size_t face = 0; face < face_normals.size(); ++face) {
+      const auto start = offsets[face], end = offsets[face + 1];
+      float3 n = zero_float3();
+      float3 a = p[loops[end - 1].vertex];
+      for (size_t i = start; i < end; ++i) {
+        const float3 b = p[loops[i].vertex];
+        n += make_float3((a.y - b.y) * (a.z + b.z),
+                         (a.z - b.z) * (a.x + b.x),
+                         (a.x - b.x) * (a.y + b.y));
+        a = b;
+      }
+      face_normals[face] = len_squared(n) > 1e-35f ?
+                               safe_normalize(n) : make_float3(0.0f, 0.0f, 1.0f);
+    }
+    for (size_t begin = 0; begin < order.size();) {
+      const auto &start = loops[order[begin]];
+      auto end = begin + 1;
+      while (end < order.size() && loops[order[end]].fan == start.fan)
+        ++end;
+      float3 n = face_normals[start.face];
+      if (end - begin > 1) {
+        float3 sum = zero_float3();
+        for (size_t j = begin; j < end; ++j) {
+          const auto i = order[j];
+          sum += face_normals[loops[i].face] * angle(dot(edge(p, i, false), edge(p, i, true)));
+        }
+        if (len_squared(sum) > 0.0f)
+          n = safe_normalize(sum);
+      }
+      fan_normals[start.fan] = pairs.empty() ? n : decode(p, begin, end, n);
+      begin = end;
+    }
+    for (size_t i = 0; i < triangle_loops.size(); ++i)
+      out[i] = packed_normal(fan_normals[loops[triangle_loops[i]].fan]);
+    return true;
+  }
+};
+} // namespace
+
+bool sync_velocity_deform(Scene &scene, ccl::Geometry *geometry, Bytes velocity,
+                          size_t points, size_t stride, Shutter shutter, Bytes polygon_fans,
+                          Bytes encoded_normals)
+{
+  const float dt = (shutter.close - shutter.open) * shutter.seconds_per_frame * 0.5f;
+  if (!(dt > 0.0f) || !std::isfinite(dt) || velocity.empty())
+    return false;
+  require((stride == 12 || stride == 16) && velocity.size() == points * stride,
+          "invalid velocity attribute count");
+  auto *polygon = geometry->is_mesh() ? static_cast<ccl::Mesh *>(geometry) : nullptr;
+  auto &attributes = polygon && polygon->get_subdivision_type() != ccl::Mesh::SUBDIVISION_NONE ?
+                         polygon->subd_attributes : geometry->attributes;
+  auto *position = attributes.find(ATTR_STD_POSITION);
+  require(position && position->size == points, "velocity geometry has no matching positions");
+  position->remove_motion();
+  auto *radius = geometry->is_pointcloud() ? geometry->attributes.find(ATTR_STD_RADIUS) : nullptr;
+  if (radius)
+    radius->remove_motion();
+  auto *corners = geometry->is_mesh() ? geometry->attributes.find(ATTR_STD_CORNER_NORMAL) : nullptr;
+  const float normal_policy = stride == 16 ? Reader{velocity.subspan(12, 4)}.f32() : 0.0f;
+  auto *normals = normal_policy == 2.0f ? attributes.find(ATTR_STD_VERTEX_NORMAL) : nullptr;
+  if (corners)
+    corners->remove_motion();
+  if (normals)
+    normals->remove_motion();
+  geometry->set_motion_steps(3);
+  geometry->set_use_motion_blur(true);
+  position->add_motion(geometry);
+  const auto *center = position->data<packed_float3>(0);
+  auto *prev = position->data_for_write<packed_float3>(1);
+  auto *next = position->data_for_write<packed_float3>(2);
+  Reader input{velocity};
+  for (size_t i = 0; i < points; ++i) {
+    const float x = input.f32(), y = input.f32(), z = input.f32();
+    input.take(stride - 12);
+    const float3 offset = make_float3(x, y, z) * dt;
+    const float3 a = float3(center[i]) - offset, b = float3(center[i]) + offset;
+    if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z) ||
+        !std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.z)) {
+      position->remove_motion();
+      geometry->set_motion_steps(1);
+      geometry->set_use_motion_blur(false);
+      return false;
+    }
+    prev[i] = a;
+    next[i] = b;
+  }
+  if (radius) {
+    radius->add_motion(geometry);
+    const auto *r = radius->data<float>(0);
+    for (int step = 1; step <= 2; ++step)
+      std::copy_n(r, points, radius->data_for_write<float>(step));
+  }
+  if (normals) {
+    normals->add_motion(geometry);
+    const auto *base = normals->data<packed_normal>(0);
+    for (int step = 1; step <= 2; ++step)
+      std::copy_n(base, points, normals->data_for_write<packed_normal>(step));
+  }
+  if (corners) {
+    corners->add_motion(geometry);
+    const auto &mesh = *static_cast<const ccl::Mesh *>(geometry);
+    const auto *base = corners->data<packed_normal>(0);
+    PolygonFans fans(mesh, polygon_fans, encoded_normals);
+    // Legacy triangulated geometry has no polygon map. Carry split normals
+    // in each deformed triangle's frame rather than discarding them.
+    const auto frame = [](const packed_float3 *p, const ccl::Mesh::Triangle &t) {
+      const float3 e = float3(p[t.v[1]]) - float3(p[t.v[0]]);
+      const float3 n = safe_normalize(cross(e, float3(p[t.v[2]]) - float3(p[t.v[0]])));
+      const float3 u = safe_normalize(e);
+      return std::array<float3, 3>{u, cross(n, u), n};
+    };
+    for (int step = 1; step <= 2; ++step) {
+      auto *out = corners->data_for_write<packed_normal>(step);
+      if (normal_policy != 0.0f) {
+        std::copy_n(base, mesh.num_triangles() * 3, out);
+        continue;
+      }
+      const auto *p = step == 1 ? prev : next;
+      if (fans.sample(p, out))
+        continue;
+      for (size_t i = 0; i < mesh.num_triangles(); ++i) {
+        const auto t = mesh.get_triangle(i);
+        const auto from = frame(center, t), to = frame(p, t);
+        for (size_t j = 0; j < 3; ++j) {
+          const size_t corner = i * 3 + j;
+          const float3 n = base[corner].decode();
+          const float3 moved = to[0] * dot(from[0], n) +
+                               to[1] * dot(from[1], n) + to[2] * dot(from[2], n);
+          out[corner] = len_squared(moved) > 0.0f ? packed_normal(safe_normalize(moved)) : base[corner];
+        }
+      }
+    }
+  }
+  geometry->tag_update(&scene, true);
+  return true;
+}
+
 void sync_asset_deform(Scene &scene, ccl::Geometry *mesh, const std::vector<float> &times,
                        const std::vector<float> &positions, const std::vector<float> &normals,
                        uint32_t vertices, uint32_t corners, Shutter s)
@@ -288,7 +566,10 @@ void sync_asset_deform(Scene &scene, ccl::Geometry *mesh, const std::vector<floa
               positions.size() == times.size() * size_t(vertices) * 3,
           "invalid asset deformation samples");
   auto steps = steps_for(times, s);
-  auto *position = mesh->attributes.find(ATTR_STD_POSITION);
+  auto *polygon = mesh->is_mesh() ? static_cast<ccl::Mesh *>(mesh) : nullptr;
+  auto &attributes = polygon && polygon->get_subdivision_type() != ccl::Mesh::SUBDIVISION_NONE ?
+                         polygon->subd_attributes : mesh->attributes;
+  auto *position = attributes.find(ATTR_STD_POSITION);
   require(position != nullptr, "missing mesh positions");
   if (!steps.empty())
     for (float v : positions)
@@ -300,9 +581,9 @@ void sync_asset_deform(Scene &scene, ccl::Geometry *mesh, const std::vector<floa
   // Blender moves whichever normal domain the mesh shades with. Cycles
   // drops static corner normals that have no motion steps of their own.
   for (auto type : {ATTR_STD_VERTEX_NORMAL, ATTR_STD_CORNER_NORMAL})
-    if (auto *attr = mesh->attributes.find(type))
+    if (auto *attr = attributes.find(type))
       attr->remove_motion();
-  auto *normal = mesh->attributes.find(corners ? ATTR_STD_CORNER_NORMAL : ATTR_STD_VERTEX_NORMAL);
+  auto *normal = attributes.find(corners ? ATTR_STD_CORNER_NORMAL : ATTR_STD_VERTEX_NORMAL);
   const uint32_t shaded = corners ? corners : vertices;
   if (corners && (!normal || !mesh->is_mesh() ||
                   size_t(corners) != static_cast<ccl::Mesh *>(mesh)->num_triangles() * 3))

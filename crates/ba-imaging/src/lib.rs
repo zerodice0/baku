@@ -15,16 +15,54 @@
 pub mod align;
 mod compare;
 mod contact_sheet;
+pub mod editor_pixels;
+mod exr_deep;
 pub mod exr_io;
 mod font;
 pub use font::glyph;
 mod model_image;
 pub mod sequence;
+pub mod grease_svg;
+pub mod grease_vector;
 pub mod stats;
+pub mod smaa;
 pub mod texture;
 pub mod texture_cap;
 mod thumbnail;
 pub mod view;
+pub mod ocio;
+pub mod png_rows;
+
+/// Blender's SIMD `linearrgb_to_srgb_v3_v3` approximation, used when its
+/// rounding changes a serialized color channel.
+pub fn blender_linear_to_srgb(c: f32) -> f32 {
+    if c < 0.0031308 {
+        return (c * 12.92).max(0.);
+    }
+    fn power(exponent: u32, bias: u32, x: f32) -> f32 {
+        let guess = (x * f32::from_bits(bias)).to_bits() as i32 as f32;
+        f32::from_bits((guess * f32::from_bits(exponent)).round_ties_even() as i32 as u32)
+    }
+    fn inverse_sqrt(x: f32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+            // SAFETY: SSE is part of the x86_64 baseline.
+            let r = unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x))) };
+            1.5 * r + ((x * -0.5) * r) * (r * r)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            x.sqrt().recip()
+        }
+    }
+    let two_thirds = power(0x3f2a_aaab, 0x5eb5_04f3, c);
+    let mut value = (1. / (3. * 0.629_960_524_947_437_f32) * 0.999_852)
+        * (c * two_thirds + (c * c) * inverse_sqrt(two_thirds));
+    value *= inverse_sqrt(value);
+    value *= inverse_sqrt(value);
+    1.055 * value + -0.055
+}
 
 pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
 pub use contact_sheet::{
@@ -47,7 +85,7 @@ pub use stats::{
 };
 pub use exr_io::{
     COLOR_INTEROP_ID_ATTR, EXR_MAGIC, ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass,
-    ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_multilayer, encode_exr_single,
+    ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_flat_layers, encode_exr_multilayer, encode_exr_single,
     rec709_chromaticities, verify_exr,
 };
 pub use thumbnail::{

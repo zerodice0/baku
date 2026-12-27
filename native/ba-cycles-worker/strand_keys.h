@@ -20,7 +20,7 @@ struct StrandAttributes {
   Hash hash{};
   uint32_t keys = 0, strands = 0;
   bool has_active_uv = false;
-  Bytes body;
+  Bytes body, velocity;
 };
 
 inline StrandAttributes read_strand_attributes(Hash hash, Reader r)
@@ -49,7 +49,9 @@ inline StrandAttributes read_strand_attributes(Hash hash, Reader r)
     const size_t n = domain ? size_t(result.strands) : size_t(result.keys);
     const size_t stride = size_t(width) * 4;
     require(n <= scan.bytes.size() / stride, "truncated strand attribute");
-    scan.take(n * stride);
+    const auto values = scan.take(n * stride);
+    if (name == "velocity" && domain == 0 && width == 3)
+      result.velocity = values;
   }
   scan.end();
   return result;

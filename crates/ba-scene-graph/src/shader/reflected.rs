@@ -293,8 +293,8 @@ super::registry::registry! {
         vector: Vector,
     } -> { vector: Vector };
     vector_transform {
-        convert_from: Enum["camera", "object", "world"],
-        convert_to: Enum["camera", "object", "world"],
+        convert_from: Enum["camera", "light", "object", "world"],
+        convert_to: Enum["camera", "light", "object", "world"],
         transform_type: Enum["normal", "point", "vector"],
         vector: Vector,
     } -> { vector: Vector };
@@ -321,4 +321,51 @@ super::registry::registry! {
         size: F32,
         use_pixel_size: Bool,
     } -> { fac: F32 };
+    eevee_specular {
+        base_color: Color,
+        clear_coat: F32,
+        clear_coat_normal: Vector,
+        clear_coat_roughness: F32,
+        emissive_color: Color,
+        normal: Vector,
+        roughness: F32,
+        specular: Color,
+        transparency: F32,
+        weight: F32,
+    } -> { BSDF: Closure };
+    light_accumulation {
+        diffuse_color: Color,
+        diffuse_light: Color,
+        glossy_color: Color,
+        glossy_light: Color,
+        light_index: I32,
+        transmission_color: Color,
+        transmission_light: Color,
+        weight: F32,
+    } -> { shader: Closure };
+    light_evaluation {
+        light_index: I32,
+        mode: Enum["diffuse", "glossy"],
+        normal: Vector,
+        position: Vector,
+        roughness: F32,
+    } -> { direction: Vector, distance: F32, factor: F32, mask: F32 };
+    light_info {
+        light_index: I32,
+    } -> { color: Color, position: Vector, power: F32 };
+    light_iter_internal_input {
+    } -> { light_index: I32 };
+    shader_to_rgb {
+        shader: Closure,
+    } -> { alpha: F32, color: Color };
+    shadow_raycast {
+        light_index: I32,
+        position: Vector,
+        softness: F32,
+    } -> { color: Color };
+    squeeze {
+        center: F32,
+        value: F32,
+        width: F32,
+    } -> { value: F32 };
 }

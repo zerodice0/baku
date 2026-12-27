@@ -1,19 +1,19 @@
-//! Audio kernels used by the native Blender timeline; all buffers are 48 kHz stereo.
+//! Audio kernels used by the native Blender timeline.
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
-use std::{ffi::c_void, sync::OnceLock};
+use std::{ffi::c_void, sync::LazyLock};
 
 /// Apply Audaspace's minimum-phase graphic equalizer (20 Hz bins starting at DC).
-pub fn equalize(samples: &[f32], db: &[f32; 1000]) -> Vec<f32> {
+pub fn equalize(samples: &[f32], hz: u32, channels: usize, db: &[f32; 1000]) -> Vec<f32> {
     const N: usize = 2048;
     const CEP: usize = 524288;
     let mut planner = FftPlanner::<f32>::new();
     let mut response = vec![C::ZERO; N];
     for i in 0..N / 2 - 1 {
-        let f = i as f32 * 48_000. / N as f32;
+        let f = i as f32 * hz as f32 / N as f32;
         let gain = 10_f32.powf(db[((f / 20.) as usize).min(db.len() - 1)] / 10.);
-        let phase = -(N as f32 - 1.) * std::f32::consts::PI * f / 48_000.;
+        let phase = -(N as f32 - 1.) * std::f32::consts::PI * f / hz as f32;
         response[i] = C::from_polar(gain, phase);
         if i != 0 {
             response[N - i] = response[i].conj();
@@ -54,31 +54,34 @@ pub fn equalize(samples: &[f32], db: &[f32; 1000]) -> Vec<f32> {
     }
     forward.process(&mut filter);
     let mut work = vec![C::ZERO; FFT];
-    let mut out = vec![0.; samples.len() + (N - 2)];
-    for (i, block) in samples.chunks(BLOCK * 2).enumerate() {
-        work.fill(C::ZERO);
-        for (c, p) in work.iter_mut().zip(block.chunks_exact(2)) {
-            *c = C::new(p[0], p[1]);
-        }
-        forward.process(&mut work);
-        for (x, &k) in work.iter_mut().zip(&filter) {
-            *x *= k;
-        }
-        inverse.process(&mut work);
-        for (p, c) in out[i * BLOCK * 2..]
-            .chunks_exact_mut(2)
-            .zip(&work[..block.len() / 2 + N / 2 - 1])
-        {
-            p[0] += c.re;
-            p[1] += c.im;
+    let mut out = vec![0.; samples.len() + (N / 2 - 1) * channels];
+    for (i, block) in samples.chunks(BLOCK * channels).enumerate() {
+        for channel in (0..channels).step_by(2) {
+            let paired = channel + 1 < channels;
+            work.fill(C::ZERO);
+            for (c, p) in work.iter_mut().zip(block.chunks_exact(channels)) {
+                *c = C::new(p[channel], if paired { p[channel + 1] } else { 0. });
+            }
+            forward.process(&mut work);
+            for (x, &k) in work.iter_mut().zip(&filter) {
+                *x *= k;
+            }
+            inverse.process(&mut work);
+            for (p, c) in out[i * BLOCK * channels..]
+                .chunks_exact_mut(channels)
+                .zip(&work[..block.len() / channels + N / 2 - 1])
+            {
+                p[channel] += c.re;
+                if paired { p[channel + 1] += c.im; }
+            }
         }
     }
     out
 }
 
 /// Apply the dry/wet echo while retaining the unmixed feedback signal.
-pub fn echo(samples: &mut [f32], delay: f32, feedback: f32, mix: f32) {
-    let skip = (delay * 48_000.) as usize * 2;
+pub fn echo(samples: &mut [f32], hz: u32, channels: usize, delay: f32, feedback: f32, mix: f32) {
+    let skip = (delay * hz as f32) as usize * channels;
     if skip == 0 || skip >= samples.len() || feedback == 0. || mix == 0. {
         return;
     }
@@ -87,7 +90,7 @@ pub fn echo(samples: &mut [f32], delay: f32, feedback: f32, mix: f32) {
     for x in &mut samples[skip..] {
         let wet = feedback * history[index];
         history[index] = *x + wet;
-        *x += wet * mix;
+        *x = *x * (1. - mix) + history[index] * mix;
         index += 1;
         if index == skip {
             index = 0;
@@ -148,19 +151,20 @@ impl Drop for Stretcher<'_> {
     }
 }
 
-/// Time-stretch and/or shift pitch with the same real-time Rubber Band engine as Audaspace.
-/// `ratio` is called at each output read position, in stereo sample frames.
-pub fn stretch(
+/// Time-stretch or shift pitch at reader block boundaries in the native channel layout.
+pub fn stretch_reads(
     samples: &[f32],
     length: usize,
+    rate: u32,
+    channels: usize,
     pitch: f64,
     quality: i64,
     preserve_formant: bool,
-    mut ratio: impl FnMut(usize) -> f64,
+    mut read: impl FnMut(usize) -> (f64, usize),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>> {
-    static API: OnceLock<Result<RubberBand>> = OnceLock::new();
+    static API: LazyLock<Result<RubberBand>> = LazyLock::new(RubberBand::load);
     let api = API
-        .get_or_init(RubberBand::load)
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     let options = 1
@@ -173,58 +177,56 @@ pub fn stretch(
         }
         | if preserve_formant { 0x01000000 } else { 0 };
     let clamp = |x: f64| x.clamp(1. / 256., 256.);
-    let state = unsafe { (api.new)(48_000, 2, options, clamp(ratio(0)), clamp(pitch)) };
+    ensure!((1..=8).contains(&channels) && samples.len().is_multiple_of(channels), "invalid stretch channel layout");
+    let initial = read(0);
+    let state = unsafe { (api.new)(rate, channels as u32, options, clamp(initial.0), clamp(pitch)) };
     ensure!(!state.is_null(), "Rubber Band returned no stretcher");
     let _guard = Stretcher(api, state);
     let pad = unsafe { (api.pad)(state) } as usize;
     let mut drop = unsafe { (api.latency)(state) } as usize;
-    let mut buffers = [vec![0_f32; pad], vec![0_f32; pad]];
+    let mut buffers = (0..channels).map(|_| Vec::<f32>::new()).collect::<Vec<_>>();
     if pad > 0 {
-        unsafe {
-            (api.process)(
-                state,
-                buffers.each_ref().map(|v| v.as_ptr()).as_ptr(),
-                pad as u32,
-                0,
-            )
-        };
+        buffers[0].resize(pad, 0.);
+        let silence = [buffers[0].as_ptr(); 8];
+        unsafe { (api.process)(state, silence.as_ptr(), pad as u32, 0) };
     }
-    let mut out = Vec::with_capacity(length * 2);
+    let mut out = Vec::with_capacity(length * channels);
     let mut input = 0;
     let mut stalls = 0;
-    while out.len() / 2 < length {
-        let pos = out.len() / 2;
-        unsafe { (api.time_ratio)(state, clamp(ratio(pos))) };
+    let mut end = initial.1.max(1).min(length);
+    let mut eof = false;
+    while out.len() / channels < length {
+        ensure!(!cancelled(), "audio request cancelled");
+        let pos = out.len() / channels;
+        if pos == end {
+            let (ratio, count) = read(pos);
+            unsafe { (api.time_ratio)(state, clamp(ratio)) };
+            end = pos.saturating_add(count.max(1)).min(length);
+        }
         let request = unsafe { (api.required)(state) } as usize;
         let mut available = unsafe { (api.available)(state) };
-        if request != 0 && input < samples.len() / 2 {
-            let n = request.min(samples.len() / 2 - input);
-            for b in &mut buffers {
-                b.resize(n, 0.);
-            }
-            for (offset, pair) in samples[input * 2..(input + n) * 2]
-                .chunks_exact(2)
-                .enumerate()
-            {
-                buffers[0][offset] = pair[0];
-                buffers[1][offset] = pair[1];
+        if request != 0 && !eof {
+            let n = request.min(samples.len() / channels - input);
+            eof = n < request;
+            let mut pointers = [std::ptr::null(); 8];
+            if channels == 1 {
+                pointers[0] = samples[input..].as_ptr();
+            } else {
+                for (i, buffer) in buffers.iter_mut().enumerate() {
+                    buffer.clear();
+                    buffer.extend(samples[input * channels..(input + n) * channels].chunks_exact(channels).map(|row| row[i]));
+                    pointers[i] = buffer.as_ptr();
+                }
             }
             input += n;
-            unsafe {
-                (api.process)(
-                    state,
-                    buffers.each_ref().map(|v| v.as_ptr()).as_ptr(),
-                    n as u32,
-                    i32::from(input == samples.len() / 2),
-                )
-            };
+            unsafe { (api.process)(state, pointers.as_ptr(), n as u32, i32::from(eof)) };
             available = unsafe { (api.available)(state) };
         }
         if available < 0 {
             break;
         }
         if available == 0 {
-            stalls = if request == 0 || input == samples.len() / 2 {
+            stalls = if request == 0 || eof {
                 stalls + 1
             } else {
                 0
@@ -238,18 +240,14 @@ pub fn stretch(
         let n = (available as usize).min(if drop != 0 {
             drop
         } else {
-            (length - pos).min(1024)
+            end - pos
         });
-        for b in &mut buffers {
-            b.resize(n, 0.);
+        let mut pointers = [std::ptr::null_mut(); 8];
+        for (ptr, buffer) in pointers.iter_mut().zip(&mut buffers) {
+            buffer.resize(n, 0.);
+            *ptr = buffer.as_mut_ptr();
         }
-        let fetched = unsafe {
-            (api.retrieve)(
-                state,
-                buffers.each_mut().map(|v| v.as_mut_ptr()).as_ptr(),
-                n as u32,
-            )
-        } as usize;
+        let fetched = unsafe { (api.retrieve)(state, pointers.as_ptr(), n as u32) } as usize;
         if fetched == 0 {
             break;
         }
@@ -257,10 +255,10 @@ pub fn stretch(
             drop -= fetched;
         } else {
             for i in 0..fetched {
-                out.extend([buffers[0][i], buffers[1][i]]);
+                out.extend(buffers.iter().map(|buffer| buffer[i]));
             }
         }
     }
-    out.resize(length * 2, 0.);
+    out.resize(length * channels, 0.);
     Ok(out)
 }

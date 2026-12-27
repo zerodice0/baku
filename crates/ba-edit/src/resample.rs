@@ -106,6 +106,10 @@ impl Bank {
 }
 
 pub(crate) fn stereo(input: &[f32], rate: u32) -> Result<Vec<f32>> {
+    stereo_cancellable(input, rate, &|| false)
+}
+
+pub(crate) fn stereo_cancellable(input: &[f32], rate: u32, cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
     let input = input.as_chunks::<2>().0;
     let hz = u64::from(SAMPLE_RATE);
     let frames = ((input.len() as u64 * hz + u64::from(rate / 2)) / u64::from(rate)).max(1);
@@ -128,6 +132,7 @@ pub(crate) fn stereo(input: &[f32], rate: u32) -> Result<Vec<f32>> {
     out.try_reserve_exact(usize::try_from(frames * 2)?)?;
     let mut i = 0;
     while i < frames {
+        if i % 8192 == 0 { anyhow::ensure!(!cancelled(), "audio request cancelled"); }
         let pos = i * u64::from(rate);
         let center = (pos / hz) as usize;
         if !table.tiles.is_empty() && i.is_multiple_of(4) && i + 4 <= frames {

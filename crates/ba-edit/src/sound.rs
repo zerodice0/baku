@@ -160,9 +160,19 @@ pub(crate) struct Wave {
 pub(crate) fn wav_header<R: Read + Seek>(
     wav: WavReader<R>,
 ) -> Result<(R, hound::WavSpec, usize, usize)> {
+    wav_layout_header(wav,false)
+}
+
+fn wav_layout_header<R: Read + Seek>(
+    wav: WavReader<R>, native: bool,
+) -> Result<(R, hound::WavSpec, usize, usize)> {
     let spec = wav.spec();
-    crate::ingest::validate(spec.sample_rate, usize::from(spec.channels))?;
     let channels = usize::from(spec.channels);
+    if native {
+        ensure!(spec.sample_rate!=0&&(1..=8).contains(&channels),"invalid PCM format");
+    }else{
+        crate::ingest::validate(spec.sample_rate,channels)?;
+    }
     let frames = wav.duration() as usize;
     ensure!(frames > 0, "invalid PCM");
     let mut reader = wav.into_inner();
@@ -191,15 +201,23 @@ pub(crate) fn wav_header<R: Read + Seek>(
 }
 
 pub(crate) fn decode_with_channels(wav: WavReader<impl Read + Seek>) -> Result<Wave> {
-    let (mut reader, spec, frames, width) = wav_header(wav)?;
+    decode_layout_cancellable(wav, false, &|| false)
+}
+
+pub(crate) fn decode_layout_cancellable(
+    wav: WavReader<impl Read + Seek>, native: bool, cancelled: &dyn Fn() -> bool,
+) -> Result<Wave> {
+    let (mut reader, spec, frames, width) = wav_layout_header(wav,native)?;
     let channels = usize::from(spec.channels);
     let stride = channels * width;
-    let mut pcm = vec![0.; frames * 2];
+    let output_channels=if native{channels}else{2};
+    let mut pcm = vec![0.; frames.checked_mul(output_channels).ok_or_else(||anyhow::anyhow!("PCM size overflow"))?];
     // Keep the complete record clock, but never materialize another
     // file-sized byte buffer or fault in PCM pages for digital silence.
     let mut buf = vec![0; stride * 8192];
     let mut support = frames..0;
     for start in (0..frames).step_by(8192) {
+        ensure!(!cancelled(), "audio request cancelled");
         let end = (start + 8192).min(frames);
         let src = &mut buf[..(end - start) * stride];
         reader.read_exact(src)?;
@@ -210,8 +228,8 @@ pub(crate) fn decode_with_channels(wav: WavReader<impl Read + Seek>) -> Result<W
         support.end = end;
         decode_chunk(
             src,
-            &mut pcm[2 * start..2 * end],
-            channels,
+            &mut pcm[output_channels * start..output_channels * end],
+            channels==1&&output_channels==2,
             spec.sample_format,
             spec.bits_per_sample,
             width,
@@ -236,7 +254,7 @@ pub(crate) fn decode_with_channels(wav: WavReader<impl Read + Seek>) -> Result<W
 fn decode_chunk(
     src: &[u8],
     dest: &mut [f32],
-    channels: usize,
+    duplicate_mono: bool,
     format: SampleFormat,
     bits: u16,
     width: usize,
@@ -244,11 +262,11 @@ fn decode_chunk(
     fn convert<const N: usize>(
         src: &[u8],
         dest: &mut [f32],
-        channels: usize,
+        duplicate_mono: bool,
         decode: impl Fn([u8; N]) -> f32,
     ) {
         let samples = src.as_chunks::<N>().0;
-        if channels == 2 {
+        if !duplicate_mono {
             for (out, &s) in dest.iter_mut().zip(samples) {
                 *out = decode(s);
             }
@@ -261,15 +279,15 @@ fn decode_chunk(
     let i24 = |[a, b, c]: [u8; 3]| i32::from_le_bytes([0, a, b, c]) as f32 / 2147483648.;
     match (format, bits, width) {
         (SampleFormat::Float, 32, 4) => {
-            convert(src, dest, channels, f32::from_le_bytes);
+            convert(src, dest, duplicate_mono, f32::from_le_bytes);
             ensure!(dest.iter().all(|v| v.is_finite()), "invalid PCM");
         }
-        (SampleFormat::Int, 16, 2) => convert(src, dest, channels, |s| {
+        (SampleFormat::Int, 16, 2) => convert(src, dest, duplicate_mono, |s| {
             i16::from_le_bytes(s) as f32 / 32768.
         }),
-        (SampleFormat::Int, 24, 3) => convert(src, dest, channels, i24),
-        (SampleFormat::Int, 24, 4) => convert(src, dest, channels, |[a, b, c, _]| i24([a, b, c])),
-        (SampleFormat::Int, 32, 4) => convert(src, dest, channels, |s| {
+        (SampleFormat::Int, 24, 3) => convert(src, dest, duplicate_mono, i24),
+        (SampleFormat::Int, 24, 4) => convert(src, dest, duplicate_mono, |[a, b, c, _]| i24([a, b, c])),
+        (SampleFormat::Int, 32, 4) => convert(src, dest, duplicate_mono, |s| {
             i32::from_le_bytes(s) as f32 / 2147483648.
         }),
         _ => bail!("unsupported WAV depth; expected PCM16/24/32 or float32"),

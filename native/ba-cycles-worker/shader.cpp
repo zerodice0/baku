@@ -149,7 +149,12 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
     node.set(s, ustring(strings.at(value.u32()).c_str()));
   } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
     const auto &label = strings.at(value.u32());
-    node.set(s, label.empty() ? ustring() : ustring(("ba:" + label).c_str()));
+    if (label == ".cycles.random_per_island")
+      node.set(s, ustring(Attribute::standard_name(ATTR_STD_RANDOM_PER_ISLAND)));
+    else if (label.empty() || label == ".cycles.attr.")
+      node.set(s, ustring());
+    else
+      node.set(s, ustring(("ba:" + label).c_str()));
   } else if (tag == 10 && type == S::STRING && (name == "filename" || name == "ies")) {
     const auto hash = value.hash();
     asset_hashes.push_back(hash);
@@ -252,7 +257,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   auto g = std::make_unique<ShaderGraph>();
   std::map<uint32_t, Vertex> nodes;
   nodes.emplace(0, Vertex{g->output(), {}, {}});
-  bool generated = false, uv = false, has_assets = false;
+  bool generated = false, uv = false, has_assets = false, default_uv_tangent = false;
   std::vector<Hash> asset_hashes;
   DisplacementMethod method = DISPLACE_BUMP;
   bool has_method = false;
@@ -452,6 +457,12 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
                    ty == "brick_texture" || ty == "gradient_texture" || ty == "checker_texture" ||
                    ty == "white_noise_texture" || ty == "magic_texture" || ty == "gabor_texture";
     }
+    if (ty == "tangent") {
+      const auto &tangent = *static_cast<const TangentNode *>(v.node);
+      generated |= tangent.get_direction_type() == NODE_TANGENT_RADIAL;
+      default_uv_tangent |=
+          tangent.get_direction_type() == NODE_TANGENT_UVMAP && tangent.get_attribute().empty();
+    }
     if (!linked("tangent") &&
         (ty == "principled_bsdf" || ty == "glossy_bsdf" || ty == "glass_bsdf")) {
       const auto *socket = v.node->type->find_input(
@@ -475,6 +486,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   result->set_displacement_method(method);
   result->set_graph(std::move(g));
   result->tag_update(&scene);
-  return {result, generated, uv, has_assets, volume_marker, displaced, asset_hashes};
+  return {result, generated, uv, has_assets, volume_marker, displaced,
+          std::move(asset_hashes), default_uv_tangent};
 }
 } // namespace ba

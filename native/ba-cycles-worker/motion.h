@@ -35,6 +35,9 @@ void sync_asset_motion(ccl::Scene &scene, ccl::Object *object, const std::vector
                        const std::vector<Matrix> &samples, Shutter shutter);
 void sync_asset_camera_motion(ccl::Scene &scene, const std::vector<float> &times,
                               const std::vector<Matrix> &samples, Shutter shutter);
+bool sync_velocity_deform(ccl::Scene &scene, ccl::Geometry *geometry, Bytes velocity,
+                          size_t points, size_t stride, Shutter shutter, Bytes polygon_fans = {},
+                          Bytes encoded_normals = {});
 void sync_asset_deform(ccl::Scene &scene, ccl::Geometry *mesh, const std::vector<float> &times,
                        const std::vector<float> &positions, const std::vector<float> &normals,
                        uint32_t vertices, uint32_t corners, Shutter shutter);

@@ -19,15 +19,54 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <iostream>
+#ifdef _WIN32
+#  include <fcntl.h>
+#  include <io.h>
+#endif
 #ifdef WITH_OPENVDB
+#  include <openvdb/io/File.h>
 #  include <openvdb/io/Stream.h>
 #  include <openvdb/openvdb.h>
+#  include <openvdb/points/PointDataGrid.h>
 #  include <openvdb/tools/SignedFloodFill.h>
-#  include <sstream>
 #endif
 namespace ba
 {
 using namespace ccl;
+
+int inspect_vdb_file(const char *path)
+{
+#ifdef WITH_OPENVDB
+  try {
+    openvdb::initialize();
+    openvdb::io::File file(path);
+    file.open(false);
+    // Blender imports volume grid headers without reading the voxel payload.
+    const auto grids = file.readAllGridMetadata();
+    const auto metadata = file.getMetadata();
+    auto creator = metadata ? metadata->getMetadata<openvdb::StringMetadata>("creator") : nullptr;
+    if (metadata && !creator)
+      creator = metadata->getMetadata<openvdb::StringMetadata>("Creator");
+    const bool y_up = creator && creator->str().starts_with("Houdini");
+    const bool points_only = !grids->empty() &&
+                             std::all_of(grids->begin(), grids->end(), [](const auto &grid) {
+                               return grid->template isType<openvdb::points::PointDataGrid>();
+                             });
+    std::cout << "BAVDBINSPECT OK " << y_up << ' ' << points_only << '\n';
+    return 0;
+  }
+  catch (const std::exception &error) {
+    std::cout << "BAVDBINSPECT ERROR " << error.what() << '\n';
+    return 1;
+  }
+#else
+  (void)path;
+  std::cout << "BAVDBINSPECT UNAVAILABLE\n";
+  return 0;
+#endif
+}
+
 #ifdef WITH_OPENVDB
 namespace
 {
@@ -133,18 +172,14 @@ openvdb::GridPtrVecPtr read_volume_grids(Bytes bytes)
   return grids;
 }
 
-// BKE_volume_min_max merges the padded leaf bounds of all grids, not
-// just active density voxels. Transform the entire box for rotated grids.
-template<typename Grids> void add_generated_transform(Scene &scene, Volume &volume, const Grids &grids)
+// Include the padded leaves of every grid, including grids with no active density.
+template<typename Grids> BoundBox volume_bounds(const Grids &grids)
 {
-  if (!volume.need_attribute(&scene, ATTR_STD_GENERATED_TRANSFORM))
-    return;
   BoundBox box;
   for (const auto &grid : grids) {
     openvdb::CoordBBox bounds;
     if (!grid || !grid->baseTree().evalLeafBoundingBox(bounds))
       continue;
-    require(grid->transform().isLinear(), "nonlinear VDB transform");
     openvdb::BBoxd index(bounds.min().asVec3d(), bounds.max().asVec3d());
     index.expand(0.5);
     const auto world = grid->transform().indexToWorld(index);
@@ -154,6 +189,14 @@ template<typename Grids> void add_generated_transform(Scene &scene, Volume &volu
       box.grow(make_float3(float(p[0]), float(p[1]), float(p[2])));
     }
   }
+  return box;
+}
+
+template<typename Grids> void add_generated_transform(Scene &scene, Volume &volume, const Grids &grids)
+{
+  if (!volume.need_attribute(&scene, ATTR_STD_GENERATED_TRANSFORM))
+    return;
+  const auto box = volume_bounds(grids);
   if (box.valid()) {
     auto *attr = volume.attributes.add(ATTR_STD_GENERATED_TRANSFORM);
     *attr->data_for_write<Transform>() =
@@ -161,7 +204,41 @@ template<typename Grids> void add_generated_transform(Scene &scene, Volume &volu
   }
 }
 } // namespace
+#endif
 
+int inspect_vdb_bounds()
+{
+#ifdef WITH_OPENVDB
+#  ifdef _WIN32
+  _setmode(_fileno(stdin), _O_BINARY);
+#  endif
+  try {
+    const std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{std::cin},
+                                     std::istreambuf_iterator<char>{});
+    const auto grids = read_volume_grids(Bytes(bytes));
+    const auto box = volume_bounds(*grids);
+    if (!box.valid()) {
+      std::cout << "BAVDBBOUNDS EMPTY\n";
+      return 0;
+    }
+    std::cout.precision(std::numeric_limits<float>::max_digits10);
+    std::cout << "BAVDBBOUNDS OK ";
+    for (const auto &point : {box.min, box.max})
+      std::cout << point.x << ' ' << point.y << ' ' << point.z << ' ';
+    std::cout << '\n';
+    return 0;
+  }
+  catch (const std::exception &error) {
+    std::cout << "BAVDBBOUNDS ERROR " << error.what() << '\n';
+    return 1;
+  }
+#else
+  std::cout << "BAVDBBOUNDS UNAVAILABLE\n";
+  return 0;
+#endif
+}
+
+#ifdef WITH_OPENVDB
 Geometry *sync_volume(Scene &scene, Store &store, Reader &r, Geometry *node,
                       bool changed, Shader *&shader, float seconds)
 {

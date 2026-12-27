@@ -210,36 +210,66 @@ pub fn compute_image_stats_from_rgba8(width: u32, height: u32, rgba: &[u8]) -> I
         };
     }
 
-    let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
-    let (mut min_l, mut max_l) = (1.0f64, 0.0f64);
-    let (mut alpha_sum, mut alpha_sum_sq) = (0.0f64, 0.0f64);
-    let mut max_alpha = 0u8;
-    let mut clipped: u64 = 0;
-
-    for px in rgba.as_chunks::<4>().0 {
-        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-        let af = a as f64 / 255.0;
-        let l = (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) / 255.0 * af;
-        sum += l;
-        sum_sq += l * l;
-        alpha_sum += af;
-        alpha_sum_sq += af * af;
-        if l < min_l {
-            min_l = l;
-        }
-        if l > max_l {
-            max_l = l;
-        }
-        if l >= 0.995 {
-            clipped += 1;
-        }
-        max_alpha = max_alpha.max(a);
+    struct Moments {
+        sum: f64,
+        sum_sq: f64,
+        min: f64,
+        max: f64,
+        alpha_sum: u64,
+        alpha_sum_sq: u64,
+        max_alpha: u8,
+        clipped: u64,
     }
 
+    impl Moments {
+        fn empty() -> Self {
+            Self { sum: 0., sum_sq: 0., min: 1., max: 0., alpha_sum: 0, alpha_sum_sq: 0, max_alpha: 0, clipped: 0 }
+        }
+
+        fn scan(pixels: &[[u8; 4]]) -> Self {
+            let mut out = Self::empty();
+            for &[r, g, b, a] in pixels {
+                let l = (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) / 255.0 * (a as f64 / 255.0);
+                out.sum += l;
+                out.sum_sq += l * l;
+                out.min = out.min.min(l);
+                out.max = out.max.max(l);
+                let alpha = u64::from(a);
+                out.alpha_sum += alpha;
+                out.alpha_sum_sq += alpha * alpha;
+                out.max_alpha = out.max_alpha.max(a);
+                out.clipped += u64::from(l >= 0.995);
+            }
+            out
+        }
+
+        fn merge(mut self, other: Self) -> Self {
+            self.sum += other.sum;
+            self.sum_sq += other.sum_sq;
+            self.min = self.min.min(other.min);
+            self.max = self.max.max(other.max);
+            self.alpha_sum += other.alpha_sum;
+            self.alpha_sum_sq += other.alpha_sum_sq;
+            self.max_alpha = self.max_alpha.max(other.max_alpha);
+            self.clipped += other.clipped;
+            self
+        }
+    }
+
+    let pixels = rgba.as_chunks::<4>().0;
+    let Moments { sum, sum_sq, min: min_l, max: max_l, alpha_sum, alpha_sum_sq, max_alpha, clipped } =
+        if pixels.len() >= 65_536 {
+            use rayon::prelude::*;
+            // Fixed batches and ordered reduction keep rounded statistics independent of worker count.
+            pixels.par_chunks(16_384).map(Moments::scan).collect::<Vec<_>>()
+                .into_iter().fold(Moments::empty(), Moments::merge)
+        } else {
+            Moments::scan(pixels)
+        };
     let mean = sum / n;
     let std = (sum_sq / n - mean * mean).max(0.0).sqrt();
-    let alpha_mean = alpha_sum / n;
-    let alpha_std = (alpha_sum_sq / n - alpha_mean * alpha_mean).max(0.0).sqrt();
+    let alpha_mean = alpha_sum as f64 / (n * 255.0);
+    let alpha_std = (alpha_sum_sq as f64 / (n * 255.0 * 255.0) - alpha_mean * alpha_mean).max(0.0).sqrt();
     let max_alpha = max_alpha as f64 / 255.0;
     let visible_alpha = max_alpha >= MIN_VISIBLE_ALPHA;
     let visible_colour = max_l >= MIN_VISIBLE_ALPHA && std >= 1e-5;

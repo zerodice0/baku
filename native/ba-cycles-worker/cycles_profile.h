@@ -4,6 +4,8 @@
 #include <cmath>
 #include <locale>
 #include <sstream>
+#include <string>
+#include <string_view>
 
 namespace ba
 {
@@ -49,6 +51,7 @@ struct CyclesProfile {
   bool cam_is_pano = false;
   uint8_t pano_type = 2;
   float fisheye_fov = 3.14159265f, fisheye_lens = 10.5f;
+  SphericalStereo stereo;
 
   bool operator==(const CyclesProfile &) const = default;
 
@@ -57,7 +60,12 @@ struct CyclesProfile {
     CyclesProfile p;
     if (!source.starts_with("ba-blend "))
       return p;
-    std::istringstream in(source.substr(9));
+    std::string fields = source.substr(9);
+    // The vector pass marker is a flag of its own, not a profile field.
+    const std::string_view marker = "\nba-motion-vector-pass";
+    if (const auto at = fields.find(marker); at != std::string::npos)
+      fields.erase(at, marker.size());
+    std::istringstream in(fields);
     in.imbue(std::locale::classic());
     int version;
     std::string tag;
@@ -113,7 +121,7 @@ struct CyclesProfile {
 inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
 {
   const uint32_t version = r.u32();
-  require(version == 1 || version == 2, "unsupported Cycles profile version");
+  require(version >= 1 && version <= 3, "unsupported Cycles profile version");
   const uint32_t flags = r.u32();
   require(flags <= 31, "invalid Cycles profile flags");
   const float adaptive_threshold = r.f32();
@@ -136,7 +144,7 @@ inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
   bool cam_is_pano = false;
   uint8_t pano_type = 2;
   float fisheye_fov = 3.14159265f, fisheye_lens = 10.5f;
-  if (version == 2) {
+  if (version >= 2) {
     pixel_aspect_x = r.f32();
     pixel_aspect_y = r.f32();
     const uint8_t world_flags = r.u8();
@@ -155,6 +163,21 @@ inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
     world_use_shadows = (world_flags & 1u) != 0;
     world_use_caustics = (world_flags & 2u) != 0;
     cam_is_pano = pano_flag != 0;
+  }
+  SphericalStereo stereo;
+  if (version >= 3) {
+    stereo.enabled = true;
+    stereo.eye = r.u8();
+    const auto flags = r.u8();
+    stereo.merge_poles = flags != 0;
+    stereo.interocular = r.f32();
+    stereo.convergence = r.f32();
+    stereo.pole_from = r.f32();
+    stereo.pole_to = r.f32();
+    require(stereo.eye <= 2 && flags <= 1 && std::isfinite(stereo.interocular) &&
+                stereo.interocular >= 0.0f && std::isfinite(stereo.convergence) &&
+                stereo.convergence >= 0.0f && std::isfinite(stereo.pole_from) && std::isfinite(stereo.pole_to),
+            "invalid spherical stereo camera settings");
   }
   r.end();
   auto valid = [](float n) { return std::isfinite(n) && n >= 0.0f; };
@@ -199,5 +222,6 @@ inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
   p.pano_type = pano_type;
   p.fisheye_fov = fisheye_fov;
   p.fisheye_lens = fisheye_lens;
+  p.stereo = stereo;
 }
 } // namespace ba

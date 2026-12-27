@@ -16,6 +16,15 @@ serde_json.workspace = true
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 tobj = { version = "4", default-features = false }
 serde = { workspace = true }
+serde_yaml_ng = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = "0.42"
+regex-automata = "0.4"
+half = "2"
+libloading = "0.8"
+
+[build-dependencies]
+cc = "1"
 
 [features]
 # Work counters for this crate's own tests (contact_sheet::take_sheet_work); never in a release build.

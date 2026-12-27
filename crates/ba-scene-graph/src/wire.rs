@@ -20,6 +20,21 @@ pub static SCHEMA: LazyLock<H> = LazyLock::new(|| {
 pub(crate) trait Codec: Sized {
     fn put(&self, b: &mut Vec<u8>);
     fn read(c: &mut &[u8]) -> Result<Self, Error>;
+    fn put_slice(values: &[Self], b: &mut Vec<u8>) {
+        for value in values {
+            value.put(b);
+        }
+    }
+    fn read_array<const N: usize>(c: &mut &[u8]) -> Result<[Self; N], Error>
+    where
+        Self: Copy + Default,
+    {
+        let mut values = [Self::default(); N];
+        for value in &mut values {
+            *value = Self::read(c)?;
+        }
+        Ok(values)
+    }
     fn encode(&self) -> Vec<u8> {
         let mut b = Vec::new();
         self.put(&mut b);
@@ -47,7 +62,22 @@ macro_rules! number {
         }
     )*};
 }
-number!(u8, u16, u32, i32, u64);
+number!(u16, u32, i32, u64);
+
+impl Codec for u8 {
+    fn put(&self, b: &mut Vec<u8>) {
+        b.push(*self);
+    }
+    fn read(c: &mut &[u8]) -> Result<Self, Error> {
+        Ok(take(c, 1)?[0])
+    }
+    fn put_slice(values: &[Self], b: &mut Vec<u8>) {
+        b.extend_from_slice(values);
+    }
+    fn read_array<const N: usize>(c: &mut &[u8]) -> Result<[Self; N], Error> {
+        Ok(take(c, N)?.try_into().unwrap())
+    }
+}
 
 impl Codec for f32 {
     fn put(&self, b: &mut Vec<u8>) {
@@ -62,16 +92,10 @@ impl Codec for f32 {
 }
 impl<T: Codec + Copy + Default, const N: usize> Codec for [T; N] {
     fn put(&self, b: &mut Vec<u8>) {
-        for x in self {
-            x.put(b)
-        }
+        T::put_slice(self, b);
     }
     fn read(c: &mut &[u8]) -> Result<Self, Error> {
-        let mut v = [T::default(); N];
-        for x in &mut v {
-            *x = T::read(c)?
-        }
-        Ok(v)
+        T::read_array(c)
     }
 }
 
@@ -140,6 +164,8 @@ pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: &[u8]) 
     update_bytes(&mut hasher, bytes);
     hasher.finalize().into()
 }
+
+pub(crate) const SLAB_HASH_PREFIX_LEN: usize = b"BSG1/slab".len() + 32 + 2 + 2 + 4 + 8 + 8;
 
 pub fn slab_hasher(
     kind: u16,

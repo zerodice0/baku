@@ -18,6 +18,9 @@
 #include "util/path.h"
 #include "blender_passes.h"
 #include "compositor_denoise.h"
+#include "denoise.h"
+#include "texture_cache.h"
+#include "volume.h"
 
 #include <OpenImageIO/sysutil.h>
 
@@ -42,6 +45,8 @@
 namespace ba
 {
 using namespace ccl;
+
+int osl_compile_stdio();
 
 struct Scratch {
   fs::path path;
@@ -333,12 +338,22 @@ int run(int argc, char **argv)
   --lease-object HEX_ID --lease JSON
 ba-cycles-worker --serve stdio [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
 ba-cycles-worker --compositor-denoise
+ba-cycles-worker --inspect-vdb FILE
+ba-cycles-worker --inspect-vdb-bounds < FILE
 ba-cycles-worker --dump-node-registry | --version [--features] | --features | --list-devices | -h | --help
 )";
     return 0;
   }
   if (argc == 2 && arg1 == "--compositor-denoise")
     return compositor_denoise();
+  if (argc == 3 && arg1 == "--denoise-animation")
+    return denoise_animation(argv[2]);
+  if (argc == 2 && arg1 == "--osl-compile")
+    return osl_compile_stdio();
+  if (argc == 3 && arg1 == "--inspect-vdb")
+    return inspect_vdb_file(argv[2]);
+  if (argc == 2 && arg1 == "--inspect-vdb-bounds")
+    return inspect_vdb_bounds();
   bool want_version = false, want_features = false, want_list_devices = false;
   bool metadata = argc > 1;
   for (int i = 1; i < argc && metadata; ++i) {
@@ -389,6 +404,10 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
 #else
   require(!setenv("OCIO", config.c_str(), 1), "setting OCIO failed");
 #endif
+  if (argc == 3 && arg1 == "--generate-texture-cache") {
+    path_init(base.string(), fs::u8path(argv[2]).parent_path().string());
+    return generate_texture_cache(argv[2]);
+  }
   Scratch scratch;
   path_init(base.string(), scratch.path.string());
   if (argc == 2 && std::string_view(argv[1]) == "--dump-node-registry") {
@@ -691,6 +710,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     session.set_output_driver(std::move(driver));
   }
   session.reset(params, buffer);
+  trace_progress(session.progress);
   session.start();
   session.wait();
   if (session.progress.get_error())

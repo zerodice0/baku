@@ -53,7 +53,6 @@ struct Stream final : OutputDriver {
   Request request{};
   Settings settings{};
   Slot slots[2];
-  std::vector<float> pixels;
   uint64_t seq = 0;
   size_t index = 0;
   std::exception_ptr error;
@@ -140,7 +139,6 @@ struct Stream final : OutputDriver {
     BufferParams buffer;
     buffer.width = buffer.full_width = settings.width;
     buffer.height = buffer.full_height = settings.height;
-    pixels.resize(size_t(settings.width) * settings.height * 4);
     index = 0;
     const auto &d = sync.changes;
     transform_only = request.lease.empty() && d.objects && !d.structural && !d.meshes &&
@@ -156,6 +154,7 @@ struct Stream final : OutputDriver {
     last_preview_optix = preview_optix;
     last_denoise = request.denoise;
     session.progress.reset();
+    trace_progress(session.progress);
     session.reset(params, buffer);
   }
 
@@ -172,16 +171,31 @@ struct Stream final : OutputDriver {
       const bool denoised = request.denoise_start && spp >= request.denoise_start &&
                             (request.denoise.value_or(oidn) || spp != settings.samples);
       require(tile.size == tile.full_size && tile.size.x == settings.width &&
-                  tile.size.y == settings.height &&
-                  tile.get_pass_pixels(denoised ? "Combined" : "Raw", 4, pixels.data()),
+                  tile.size.y == settings.height,
               "incomplete progressive tile");
+      const size_t count = size_t(settings.width) * settings.height;
+      const auto before_read = Clock::now();
+      // The next request supersedes this frame. Only milestones within
+      // one request can still have readers when another frame is published.
+      auto &slot = slots[request.milestones.size() == 1 ? 0 : seq % 2];
+      auto *h = slot.prepare(count);
+      auto *rgba = reinterpret_cast<unsigned char *>(h + 1);
+      auto *linear = reinterpret_cast<float *>(rgba + count * 4);
+      require(tile.get_pass_pixels(denoised ? "Combined" : "Raw", 4, linear),
+              "incomplete progressive tile");
+      const auto before_convert = Clock::now();
       if (display_ready.valid())
         display_ready.wait();
-      auto &slot = slots[seq % 2];
-      auto *h = slot.prepare(pixels.size() / 4);
-      auto *rgba = reinterpret_cast<unsigned char *>(h + 1);
-      convert_frame(pixels, settings.width, settings.height, settings.display,
-                    reinterpret_cast<float *>(rgba + pixels.size()), rgba);
+      convert_frame(linear, settings.width, settings.height, settings.display, rgba);
+      if (phases_enabled()) {
+        const auto ms = [](auto a, auto b) {
+          return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr, "cycles-film %llu %.3f %.3f %.3f %.3f\n",
+                     static_cast<unsigned long long>(request.request_id),
+                     ms(request.received, before_read), ms(before_read, before_convert),
+                     ms(before_convert, Clock::now()), phase_ms(before_read));
+      }
       std::lock_guard lock(mail.publication);
       if (request.request_id != mail.latest)
         return;
@@ -230,7 +244,7 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles bake device initialization failed");
   Sync sync;
-  auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height);
+  auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height, false, false);
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
   BakeOptions bake_opts;
@@ -302,8 +316,13 @@ void render(std::unique_ptr<Session> &current, SessionParams params, SceneParams
         }
         const uint64_t seq = stream ? stream->seq : 0;
         current.reset();
+        const auto session_start = Clock::now();
         current = std::make_unique<Session>(params, scene_params);
         require(!current->device->have_error(), "Cycles device initialization failed");
+        if (phases_enabled())
+          std::fprintf(stderr, "cycles-session %.3f %d %d\n",
+                       std::chrono::duration<double, std::milli>(Clock::now() - session_start).count(),
+                       TaskScheduler::max_concurrency(), params.use_auto_tile);
         auto driver = std::make_unique<Stream>(*current, mail, oidn);
         driver->seq = seq;
         stream = driver.get();

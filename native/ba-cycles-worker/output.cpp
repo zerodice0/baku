@@ -424,15 +424,11 @@ void Display::apply_curves(float *pixel) const
 
 void validate_display(const Display &display) { cached_display_processor(display); }
 
-void convert_frame(const std::vector<float> &rgba, int width, int height, const Display &display,
-                   float *linear, unsigned char *pixels)
+void convert_frame(float *linear, int width, int height, const Display &display,
+                   unsigned char *pixels)
 {
   if (width <= 0 || height <= 0) {
     throw std::runtime_error("ba: invalid image dimensions");
-  }
-  const size_t expected = size_t(width) * size_t(height) * 4u;
-  if (rgba.size() != expected) {
-    throw std::runtime_error("ba: RGBA buffer size does not match dimensions");
   }
   if (!linear || !pixels) {
     throw std::runtime_error("ba: null output buffer");
@@ -442,25 +438,32 @@ void convert_frame(const std::vector<float> &rgba, int width, int height, const 
   const size_t row_values = static_cast<size_t>(width) * 4u;
 
   auto process_rows = [&](int begin, int end, std::vector<float> &row) {
-    for (int y = begin; y < end; ++y) {
-      const int blender_y = height - 1 - y;
-      const float *src = rgba.data() + size_t(blender_y) * row_values;
+    auto transform = [&](int y, const float *src, int blender_y) {
       if (!std::all_of(src, src + row_values, [](float v) { return std::isfinite(v); })) {
         throw std::runtime_error("nonfinite scene-linear pass");
       }
-      float *dst_linear = linear + size_t(y) * row_values;
-      std::copy(src, src + row_values, dst_linear);
       transform_row(src, row.data(), pixels + size_t(y) * row_values, width, blender_y, cpu,
                     display);
+    };
+    for (int y = begin; y < end; ++y) {
+      const int mirrored = height - 1 - y;
+      auto *top = linear + size_t(y) * row_values;
+      auto *bottom = linear + size_t(mirrored) * row_values;
+      transform(y, bottom, mirrored);
+      if (y != mirrored) {
+        transform(mirrored, top, y);
+        std::swap_ranges(top, top + row_values, bottom);
+      }
     }
   };
 
+  const int pairs = height / 2 + height % 2;
   if (serial_processing()) {
     std::vector<float> row(row_values);
-    process_rows(0, height, row);
+    process_rows(0, pairs, row);
   } else {
     tbb::parallel_for(
-        tbb::blocked_range<int>(0, height, 16), [&](const tbb::blocked_range<int> &range) {
+        tbb::blocked_range<int>(0, pairs, 8), [&](const tbb::blocked_range<int> &range) {
           std::vector<float> row(row_values);
           process_rows(range.begin(), range.end(), row);
         });

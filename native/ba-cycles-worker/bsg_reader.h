@@ -116,12 +116,14 @@ struct MeshUpdateMask {
 struct Mesh {
   uint32_t vertices, triangles;
   bool corner_normals;
-  Bytes p, i, n, uv, material, flags;
+  Bytes p, i, n, uv, material, flags, islands;
+  Bytes subdivision;
   std::map<std::string, MeshColor> colors;
   std::vector<ccl::Shader *> shaders;
   bool generated = false;
 };
 struct RaySettings {
+  static constexpr uint32_t NO_VELOCITY_MOTION = 1u << 10;
   uint32_t flags = 0, pass = 0;
   float spread = 3.14159265f;
   uint8_t receiver = 0, blocker = 0;
@@ -155,16 +157,26 @@ struct Light {
 };
 ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing,
                      const MeshUpdateMask &update);
+Bytes subd_velocity(Bytes cage);
+bool sync_subd_sampling(ccl::Mesh &mesh, Bytes cage, float rate, int max_level,
+                        const Matrix &object_matrix);
 ccl::Object *sync_instance(ccl::Scene &scene, ccl::Geometry *geometry, const Instance &i,
                            ccl::Object *existing);
 void clear_shader(ccl::Scene &scene, ccl::Shader *shader);
 void remove_object(ccl::Scene &scene, ccl::Object *object);
 void remove_geometry(ccl::Scene &scene, ccl::Geometry *geometry);
 void remove_light(ccl::Scene &scene, ccl::Object *object);
+struct SphericalStereo {
+  bool enabled = false, merge_poles = false;
+  uint8_t eye = 0;
+  float interocular = 0.0f, convergence = 0.0f, pole_from = 0.0f, pole_to = 0.0f;
+  bool operator==(const SphericalStereo &) const = default;
+};
 void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, int width,
                 int height, float pixel_aspect_x = 1.0f, float pixel_aspect_y = 1.0f,
                 bool is_pano = false, uint8_t pano_type = 2, float fisheye_fov = 3.14159265f,
-                float fisheye_lens = 10.5f);
+                float fisheye_lens = 10.5f, const SphericalStereo &stereo = {},
+                bool dicing = false);
 ccl::Object *add_light(ccl::Scene &scene, const Light &light, const Instance &instance,
                        ccl::Shader *&emission);
 ccl::Object *add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility,
@@ -179,6 +191,7 @@ struct Material {
   // Cycles moves the vertices of meshes with true displacement in place.
   bool displaced = false;
   std::vector<Hash> asset_hashes;
+  bool default_uv_tangent = false;
 };
 struct PixelTile {
   uint32_t number, width, height, component_bytes;

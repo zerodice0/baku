@@ -106,7 +106,8 @@ Object *instance(Scene &scene, Geometry *geometry, const Instance &i, Object *ex
 void generated(ccl::Mesh &mesh,
                const packed_float3 *positions,
                size_t count,
-               bool parallel)
+               bool parallel,
+               bool subdivided = false)
 {
   float3 lo = positions[0], hi = positions[0];
   for (size_t i = 1; i < count; ++i) {
@@ -121,11 +122,174 @@ void generated(ccl::Mesh &mesh,
   // rather than interpolating a surface vertex attribute.
   auto *matrix = mesh.attributes.add(ATTR_STD_GENERATED_TRANSFORM)->data_for_write<Transform>();
   *matrix = transform_translate(-offset) * transform_scale(scale);
-  auto *out = mesh.attributes.add(ATTR_STD_GENERATED)->data_for_write<packed_float3>();
+  auto &attributes = subdivided ? mesh.subd_attributes : mesh.attributes;
+  auto *out = attributes.add(ATTR_STD_GENERATED)->data_for_write<packed_float3>();
   populate_ranges(count, sizeof(packed_float3), parallel, [&](const auto &range) {
     for (size_t i = range.begin(); i != range.end(); ++i)
       out[i] = float3(positions[i]) * scale - offset;
   });
+}
+
+using Subdivision = ccl::Mesh;
+struct SubdHeader {
+  uint8_t kind, uv, boundary, space;
+  float size;
+};
+
+SubdHeader subd_header(Reader &r)
+{
+  const auto magic = r.take(8);
+  require(std::equal(magic.begin(), magic.end(), "BASUB001"), "subdivision cage version");
+  const SubdHeader header{r.u8(), r.u8(), r.u8(), r.u8(), r.f32()};
+  require((header.kind == 1 || header.kind == 2) && header.uv <= 5 &&
+              header.boundary <= 1 && header.space <= 1 && header.size >= 0,
+          "invalid subdivision settings");
+  return header;
+}
+
+void upload_subdivision(Subdivision &mesh, const Mesh &m, bool parallel)
+{
+  Reader r{m.subdivision};
+  const auto header = subd_header(r);
+  const auto vertices = r.u32(), faces = r.u32(), corners = r.u32();
+  const auto edges = r.u32(), sharp_vertices = r.u32(), channels = r.u32();
+  require(vertices > 0 && vertices <= INT32_MAX && faces > 0 &&
+              faces <= corners / 3 && corners <= INT32_MAX && sharp_vertices <= vertices,
+          "invalid subdivision dimensions");
+  const auto positions = r.take(size_t(vertices) * 12);
+  const auto normals = r.take(size_t(vertices) * 12);
+  Reader polygons{r.take(size_t(faces) * 9)};
+  Reader indices{r.take(size_t(corners) * 4)};
+  Reader edge_creases{r.take(size_t(edges) * 12)};
+  Reader vertex_creases{r.take(size_t(sharp_vertices) * 8)};
+
+  mesh.set_subdivision_type(static_cast<Subdivision::SubdivisionType>(header.kind));
+  if (header.kind == Subdivision::SUBDIVISION_CATMULL_CLARK) {
+    constexpr Subdivision::SubdivisionFVarInterpolation uv_modes[] = {
+        Subdivision::SUBDIVISION_FVAR_LINEAR_ALL,
+        Subdivision::SUBDIVISION_FVAR_LINEAR_CORNERS_ONLY,
+        Subdivision::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS1,
+        Subdivision::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS2,
+        Subdivision::SUBDIVISION_FVAR_LINEAR_BOUNDARIES,
+        Subdivision::SUBDIVISION_FVAR_LINEAR_NONE,
+    };
+    mesh.set_subdivision_fvar_interpolation(uv_modes[header.uv]);
+    mesh.set_subdivision_boundary_interpolation(header.boundary ?
+        Subdivision::SUBDIVISION_BOUNDARY_EDGE_AND_CORNER : Subdivision::SUBDIVISION_BOUNDARY_EDGE_ONLY);
+  }
+
+  mesh.resize_subd_faces(faces, corners);
+  mesh.resize_mesh(vertices, 0);
+  auto *attr = mesh.subd_attributes.add(ATTR_STD_POSITION);
+  attr->resize(vertices);
+  auto *verts = attr->data_for_write<packed_float3>();
+  populate_ranges(vertices, 12, parallel, [&](const auto &range) {
+    Reader xyz{positions.subspan(range.begin() * 12, range.size() * 12)};
+    for (auto v = range.begin(); v != range.end(); ++v) {
+      const float x = xyz.f32(), y = xyz.f32(), z = xyz.f32();
+      verts[v] = make_float3(x, y, z);
+    }
+  });
+  auto *vertex_normals = mesh.subd_attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
+  populate_ranges(vertices, 12, parallel, [&](const auto &range) {
+    Reader xyz{normals.subspan(range.begin() * 12, range.size() * 12)};
+    for (auto v = range.begin(); v != range.end(); ++v) {
+      const float x = xyz.f32(), y = xyz.f32(), z = xyz.f32();
+      vertex_normals[v] = packed_normal(make_float3(x, y, z));
+    }
+  });
+  auto *starts = mesh.get_subd_start_corner().data();
+  auto *sizes = mesh.get_subd_num_corners().data();
+  auto *shaders = mesh.get_subd_shader().data();
+  auto *smooth = mesh.get_subd_smooth().data();
+  auto *ptex_offsets = mesh.get_subd_ptex_offset().data();
+  auto *corner_verts = mesh.get_subd_face_corners().data();
+  uint32_t start = 0, ptex = 0;
+  for (uint32_t f = 0; f < faces; ++f) {
+    const auto size = polygons.u32(), slot = polygons.u32();
+    const auto shade_smooth = polygons.u8();
+    require(size >= 3 && size <= corners - start && slot < m.shaders.size() && shade_smooth <= 1,
+            "invalid subdivision face");
+    starts[f] = start;
+    sizes[f] = size;
+    shaders[f] = slot;
+    smooth[f] = shade_smooth != 0;
+    ptex_offsets[f] = ptex;
+    start += size;
+    ptex += size == 4 ? 1 : size;
+  }
+  require(start == corners, "invalid subdivision face sizes");
+  for (uint32_t i = 0; i < corners; ++i) {
+    const auto v = indices.u32();
+    require(v < vertices, "invalid subdivision vertex index");
+    corner_verts[i] = v;
+  }
+  mesh.tag_position_modified();
+  mesh.tag_subd_face_corners_modified();
+  mesh.tag_subd_start_corner_modified();
+  mesh.tag_subd_num_corners_modified();
+  mesh.tag_subd_shader_modified();
+  mesh.tag_subd_smooth_modified();
+  mesh.tag_subd_ptex_offset_modified();
+  mesh.reserve_subd_creases(edges);
+  for (uint32_t i = 0; i < edges; ++i) {
+    const auto a = edge_creases.u32(), b = edge_creases.u32();
+    const auto crease = edge_creases.f32();
+    require(a < vertices && b < vertices, "invalid edge crease");
+    mesh.add_edge_crease(a, b, crease);
+  }
+  mesh.get_subd_vert_creases().clear();
+  mesh.get_subd_vert_creases_weight().clear();
+  mesh.tag_subd_vert_creases_modified();
+  mesh.tag_subd_vert_creases_weight_modified();
+  mesh.get_subd_vert_creases().reserve(sharp_vertices);
+  mesh.get_subd_vert_creases_weight().reserve(sharp_vertices);
+  for (uint32_t i = 0; i < sharp_vertices; ++i) {
+    const auto v = vertex_creases.u32();
+    const auto crease = vertex_creases.f32();
+    require(v < vertices, "invalid vertex crease");
+    mesh.add_vertex_crease(v, crease);
+  }
+
+  for (uint32_t i = 0; i < channels; ++i) {
+    const auto kind = r.u8();
+    const auto name = r.text();
+    require(kind <= 4 && !name.empty(), "invalid subdivision attribute");
+    if (kind == 2 && name == ".ba_pv.velocity") {
+      r.take(size_t(vertices) * 16);
+    } else if (kind < 2) {
+      const auto data = r.take(size_t(corners) * 8);
+      const auto label = kind == 0 ? name : "ba:.cycles.uv." + name;
+      auto *uv = kind == 0 ? mesh.subd_attributes.add(ATTR_STD_UV, ustring(label.c_str())) :
+                            mesh.subd_attributes.add(ustring(label.c_str()), TypeFloat2, ATTR_ELEMENT_CORNER);
+      uv->flags |= ATTR_SUBDIVIDE_SMOOTH_FVAR;
+      auto *dst = uv->data_for_write<float2>();
+      populate_ranges(corners, 8, parallel, [&](const auto &range) {
+        Reader in{data.subspan(range.begin() * 8, range.size() * 8)};
+        for (auto j = range.begin(); j != range.end(); ++j) {
+          const auto x = in.f32(), y = in.f32();
+          dst[j] = make_float2(x, y);
+        }
+      });
+    } else {
+      const auto domain = kind == 2 ? ATTR_ELEMENT_VERTEX :
+                          kind == 3 ? ATTR_ELEMENT_CORNER : ATTR_ELEMENT_FACE;
+      const auto count = kind == 2 ? vertices : kind == 3 ? corners : faces;
+      const auto data = r.take(size_t(count) * 16);
+      auto *rgba = mesh.subd_attributes.add(ustring(("ba:" + name).c_str()), TypeRGBA, domain);
+      auto *dst = rgba->data_for_write<float4>();
+      populate_ranges(count, 16, parallel, [&](const auto &range) {
+        Reader in{data.subspan(range.begin() * 16, range.size() * 16)};
+        for (auto j = range.begin(); j != range.end(); ++j) {
+          const auto x = in.f32(), y = in.f32(), z = in.f32(), w = in.f32();
+          dst[j] = make_float4(x, y, z, w);
+        }
+      });
+    }
+  }
+  r.end();
+  if (m.generated)
+    generated(mesh, verts, vertices, parallel, true);
 }
 
 void light_shader(Scene &scene, ccl::Light *light, Shader *shader)
@@ -163,6 +327,43 @@ void remove_light(Scene &scene, Object *object)
   auto *light = static_cast<ccl::Light *>(object->get_geometry());
   scene.delete_node(object);
   scene.delete_node(light);
+}
+
+Bytes subd_velocity(Bytes cage)
+{
+  Reader r{cage};
+  subd_header(r);
+  const uint32_t vertices = r.u32(), faces = r.u32(), corners = r.u32();
+  const uint32_t edges = r.u32(), creases = r.u32(), channels = r.u32();
+  r.take(size_t(vertices) * 24 + size_t(faces) * 9 + size_t(corners) * 4 +
+         size_t(edges) * 12 + size_t(creases) * 8);
+  for (uint32_t i = 0; i < channels; ++i) {
+    const auto kind = r.u8();
+    const auto name = r.text();
+    require(kind <= 4, "invalid subdivision attribute");
+    const auto data = r.take(kind < 2 ? size_t(corners) * 8 :
+                            size_t(kind == 2 ? vertices : kind == 3 ? corners : faces) * 16);
+    if (kind == 2 && name == ".ba_pv.velocity")
+      return data;
+  }
+  return {};
+}
+
+bool sync_subd_sampling(ccl::Mesh &mesh, Bytes cage, float rate, int max_level,
+                        const Matrix &object_matrix)
+{
+  Reader r{cage};
+  const auto h = subd_header(r);
+  const float size = h.space == 0 ? std::max(0.1f, h.size * rate) : h.size * rate;
+  const auto tfm = h.space == 0 ? transform(object_matrix) : transform_identity();
+  const bool changed = mesh.get_subd_dicing_rate() != size || mesh.get_subd_max_level() != max_level ||
+                       mesh.get_subd_objecttoworld() != tfm ||
+                       mesh.get_subd_adaptive_space() != static_cast<Subdivision::SubdivisionAdaptiveSpace>(h.space);
+  mesh.set_subd_dicing_rate(size);
+  mesh.set_subd_max_level(max_level);
+  mesh.set_subd_adaptive_space(static_cast<Subdivision::SubdivisionAdaptiveSpace>(h.space));
+  mesh.set_subd_objecttoworld(tfm);
+  return changed;
 }
 
 ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,
@@ -229,6 +430,11 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,
     shaders.push_back_slow(shader);
   }
   mesh->set_used_shaders(shaders);
+  if (!m.subdivision.empty()) {
+    upload_subdivision(*mesh, m, parallel);
+    mesh->tag_update(&scene, true);
+    return mesh;
+  }
   mesh->resize_mesh(m.vertices, m.triangles);
   auto *verts = mesh->attributes.find(ATTR_STD_POSITION)->data_for_write<packed_float3>();
   static_assert(sizeof(packed_float3) == 12 && sizeof(float2) == 8 && sizeof(int) == 4);
@@ -281,6 +487,10 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,
   }
   if (m.generated)
     generated(*mesh, verts, m.vertices, parallel);
+  if (!m.islands.empty()) {
+    auto *values = mesh->attributes.add(ATTR_STD_RANDOM_PER_ISLAND)->data_for_write<float>();
+    copy_buffer(values, m.islands.data(), m.islands.size(), parallel);
+  }
   // Always tag both newly created and updated meshes in persistent live sessions
   // so Cycles refreshes custom attributes and geometry buffers across scene swaps.
   mesh->tag_update(&scene, true);
@@ -289,9 +499,16 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,
 
 void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h,
                 float pixel_aspect_x, float pixel_aspect_y, bool is_pano, uint8_t pano_type,
-                float fisheye_fov, float fisheye_lens)
+                float fisheye_fov, float fisheye_lens, const SphericalStereo &stereo, bool dicing)
 {
-  auto *cam = scene.camera;
+  auto *cam = dicing ? scene.dicing_camera : scene.camera;
+  cam->set_use_spherical_stereo(stereo.enabled);
+  cam->set_stereo_eye(static_cast<ccl::Camera::StereoEye>(stereo.eye));
+  cam->set_interocular_distance(stereo.interocular);
+  cam->set_convergence_distance(stereo.convergence);
+  cam->set_use_pole_merge(stereo.merge_poles);
+  cam->set_pole_merge_angle_from(stereo.pole_from);
+  cam->set_pole_merge_angle_to(stereo.pole_to);
   cam->set_full_width(w);
   cam->set_full_height(h);
   const float aw = float(w) * pixel_aspect_x;
