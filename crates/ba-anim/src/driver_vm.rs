@@ -10,8 +10,11 @@
 use crate::driver_noise::{self, NoiseBasis};
 use std::{cmp::Ordering, fmt, sync::Arc};
 
+mod format;
 mod intrinsics;
+mod machine;
 use intrinsics::{Intrinsic, exact_integer, round_digits};
+use machine::{CallSite, Closure, Function};
 
 /// `ChannelDriver.expression` is `char[256]` in Blender DNA (255 bytes + NUL).
 pub const MAX_EXPRESSION_BYTES: usize = 255;
@@ -55,9 +58,13 @@ pub struct CompiledExpr {
     ops: Vec<Op>,
     consts: Vec<f64>,
     texts: Vec<Arc<str>>,
+    functions: Vec<Function>,
+    sites: Vec<CallSite>,
     self_paths: Vec<String>,
     scalar_only: bool,
+    reads_frame: bool,
     max_stack: usize,
+    local_count: u16,
 }
 
 impl CompiledExpr {
@@ -83,13 +90,27 @@ impl CompiledExpr {
         allow_self: bool,
         enforce_dna_len: bool,
     ) -> Result<Self, CompileError> {
+        Self::compile_in_namespace(expression, names, allow_self, enforce_dna_len, true)
+    }
+
+    pub(crate) fn compile_blender(expression: &str, names: &[String], allow_self: bool) -> Result<Self, CompileError> {
+        Self::compile_in_namespace(expression, names, allow_self, true, false)
+    }
+
+    fn compile_in_namespace(
+        expression: &str,
+        names: &[String],
+        allow_self: bool,
+        enforce_dna_len: bool,
+        math_module: bool,
+    ) -> Result<Self, CompileError> {
         let byte_limit = if enforce_dna_len { MAX_EXPRESSION_BYTES } else { MAX_VM_EXPRESSION_BYTES };
         if expression.len() > byte_limit {
             return Err(CompileError::Syntax(
                 "expression exceeds length limit".into(),
             ));
         }
-        let mut parser = Parser::new(expression, names, allow_self)?;
+        let mut parser = Parser::new(expression, names, allow_self, math_module)?;
         let ast = parser.parse_expr()?;
         if !matches!(parser.token, Token::Eof) {
             if matches!(parser.token, Token::Semi) {
@@ -99,24 +120,36 @@ impl CompiledExpr {
             }
             return Err(CompileError::Syntax("unexpected trailing tokens".into()));
         }
+        let local_count = parser.local_count;
         let self_paths = parser.self_paths;
+        // A function object is never a driver result.
+        if matches!(ast, Ast::Builtin(_)) {
+            return Err(CompileError::Syntax("expected function arguments".into()));
+        }
         let ast = fold_constants(ast);
         let mut compiler = Compiler {
             ops: Vec::with_capacity(16),
             consts: Vec::new(),
             texts: Vec::new(),
+            functions: Vec::new(),
+            sites: Vec::new(),
             scalar_only: true,
             depth: 0,
             max_depth: 0,
         };
         compiler.emit_expr(&ast);
+        let reads_frame = compiler.ops.iter().any(|op| matches!(op, Op::LoadFrame));
         Ok(Self {
             ops: compiler.ops,
             consts: compiler.consts,
             texts: compiler.texts,
+            functions: compiler.functions,
+            sites: compiler.sites,
             self_paths,
             scalar_only: compiler.scalar_only,
+            reads_frame,
             max_stack: compiler.max_depth.max(1),
+            local_count,
         })
     }
 
@@ -129,6 +162,8 @@ impl CompiledExpr {
     pub fn is_scalar_only(&self) -> bool {
         self.scalar_only
     }
+
+    pub(crate) fn reads_frame(&self) -> bool { self.reads_frame }
 
     /// Number of bytecode instructions.
     pub fn op_count(&self) -> usize {
@@ -150,16 +185,20 @@ impl CompiledExpr {
         vars: &[f64],
         self_vals: &[f64],
     ) -> Result<f64, EvalError> {
-        self.eval_inputs(frame, vars, SelfInputs::Scalars(self_vals))
+        self.eval_inputs(frame, vars, &[], SelfInputs::Scalars(self_vals))
     }
 
-    pub(crate) fn eval_with_typed_self(
-        &self, frame: f64, vars: &[f64], self_vals: &[Val],
+    /// Evaluate with the Python types of `vars` (missing entries are `float`)
+    /// and typed `self` values.
+    pub(crate) fn eval_typed(
+        &self, frame: f64, vars: &[f64], kinds: &[NumKind], self_vals: &[Val],
     ) -> Result<f64, EvalError> {
-        self.eval_inputs(frame, vars, SelfInputs::Typed(self_vals))
+        self.eval_inputs(frame, vars, kinds, SelfInputs::Typed(self_vals))
     }
 
-    fn eval_inputs(&self, frame: f64, vars: &[f64], self_vals: SelfInputs<'_>) -> Result<f64, EvalError> {
+    fn eval_inputs(
+        &self, frame: f64, vars: &[f64], kinds: &[NumKind], self_vals: SelfInputs<'_>,
+    ) -> Result<f64, EvalError> {
         if self.scalar_only && self_vals.all_scalar() {
             if self.max_stack <= INLINE_STACK {
                 let mut stack = [0.0f64; INLINE_STACK];
@@ -169,7 +208,7 @@ impl CompiledExpr {
                 self.eval_scalar(frame, vars, self_vals, &mut stack)
             }
         } else {
-            self.eval_value(frame, vars, self_vals)
+            machine::evaluate(self, frame, vars, kinds, self_vals)
         }
     }
 
@@ -199,8 +238,12 @@ impl CompiledExpr {
             let op = ops[pc];
             pc += 1;
             match op {
-                Op::Const(i) => {
+                Op::Const(i) | Op::ConstInt(i) => {
                     stack[sp] = consts[i as usize];
+                    sp += 1;
+                }
+                Op::ConstBool(value) => {
+                    stack[sp] = f64::from(value);
                     sp += 1;
                 }
                 Op::ConstZero => {
@@ -237,13 +280,6 @@ impl CompiledExpr {
                 Op::Neg => {
                     let v = stack[sp - 1];
                     stack[sp - 1] = finish1(-v, v)?;
-                }
-                Op::BitNot => {
-                    let v = stack[sp - 1];
-                    if !v.is_finite() {
-                        return Err(EvalError::Math);
-                    }
-                    stack[sp - 1] = (!(v.trunc() as i64)) as f64;
                 }
                 Op::Not => {
                     stack[sp - 1] = if stack[sp - 1] == 0.0 { 1.0 } else { 0.0 };
@@ -334,7 +370,30 @@ impl CompiledExpr {
                     sp += 1;
                 }
                 Op::Text(_)
+                | Op::BitNot
+                | Op::Builtin(_)
+                | Op::MakeFunc(_)
+                | Op::Return
+                | Op::Call(_)
+                | Op::GetAttr(_)
+                | Op::Undefined
+                | Op::FormatValue(_)
+                | Op::Concat(_)
+                | Op::FreshLocal(_)
+                | Op::NoneConst
+                | Op::Is(_)
                 | Op::BuildSeq(_, _)
+                | Op::BuildSet(_)
+                | Op::BuildDict(_)
+                | Op::CompBegin
+                | Op::CompAdd
+                | Op::CompAddPair
+                | Op::CompEnd(_)
+                | Op::GetIter
+                | Op::ForIter(_)
+                | Op::Unpack(_)
+                | Op::StoreLocal(_)
+                | Op::LoadLocal(_)
                 | Op::Index
                 | Op::Slice(_)
                 | Op::Attr(_)
@@ -347,240 +406,6 @@ impl CompiledExpr {
         }
         if sp == 1 {
             Ok(stack[0])
-        } else {
-            Err(EvalError::Limit)
-        }
-    }
-
-    fn eval_value(&self, frame: f64, vars: &[f64], self_vals: SelfInputs<'_>) -> Result<f64, EvalError> {
-        let mut stack: Vec<Val> = Vec::with_capacity(self.max_stack);
-        let ops = self.ops.as_slice();
-        let consts = self.consts.as_slice();
-        let mut pc = 0usize;
-        while pc < ops.len() {
-            let op = ops[pc];
-            pc += 1;
-            match op {
-                Op::Const(i) => stack.push(Val::Num(consts[i as usize])),
-                Op::Text(i) => stack.push(Val::Text(self.texts[i as usize].clone())),
-                Op::ConstZero => stack.push(Val::Num(0.0)),
-                Op::ConstOne => stack.push(Val::Num(1.0)),
-                Op::LoadFrame => stack.push(Val::Num(frame)),
-                Op::LoadVar(i) => {
-                    stack.push(Val::Num(vars.get(i as usize).copied().unwrap_or(0.0)))
-                }
-                Op::LoadSelf(i) => {
-                    stack.push(self_vals.value(i as usize));
-                }
-                Op::Tuck => {
-                    let b = stack.pop().ok_or(EvalError::Limit)?;
-                    let a = stack.pop().ok_or(EvalError::Limit)?;
-                    stack.push(b.clone());
-                    stack.push(a);
-                    stack.push(b);
-                }
-                Op::Pop => {
-                    stack.pop().ok_or(EvalError::Limit)?;
-                }
-                Op::Neg => {
-                    let v = pop_num(&mut stack)?;
-                    stack.push(Val::Num(finish1(-v, v)?));
-                }
-                Op::BitNot => {
-                    let v = pop_num(&mut stack)?;
-                    if !v.is_finite() {
-                        return Err(EvalError::Math);
-                    }
-                    stack.push(Val::Num((!(v.trunc() as i64)) as f64));
-                }
-                Op::Not => {
-                    let v = stack.pop().ok_or(EvalError::Limit)?;
-                    stack.push(Val::Num(if v.is_truthy() { 0.0 } else { 1.0 }));
-                }
-                Op::Bin(bop) => {
-                    let b = stack.pop().ok_or(EvalError::Limit)?;
-                    let a = stack.pop().ok_or(EvalError::Limit)?;
-                    match (bop, a, b) {
-                        (BinOp::Add, Val::Seq(mut x, list), Val::Seq(y, rhs)) if list == rhs => {
-                            if x.len() + y.len() > MAX_VALUE_LEN {
-                                return Err(EvalError::Limit);
-                            }
-                            x.extend(y);
-                            stack.push(Val::Seq(x, list));
-                        }
-                        (BinOp::Add, Val::Text(x), Val::Text(y)) => {
-                            if x.len() + y.len() > MAX_VALUE_LEN {
-                                return Err(EvalError::Limit);
-                            }
-                            let mut text = String::with_capacity(x.len() + y.len());
-                            text.push_str(&x);
-                            text.push_str(&y);
-                            stack.push(Val::Text(text.into()));
-                        }
-                        (_, Val::Num(x), Val::Num(y)) => stack.push(Val::Num(eval_bin(bop, x, y)?)),
-                        _ => return Err(EvalError::Type),
-                    }
-                }
-                Op::Cmp(cop) => {
-                    let b = stack.pop().ok_or(EvalError::Limit)?;
-                    let a = stack.pop().ok_or(EvalError::Limit)?;
-                    let ok = a.compare(cop, &b)?;
-                    stack.push(Val::Num(if ok { 1.0 } else { 0.0 }));
-                }
-                Op::Jump(target) => pc = target as usize,
-                Op::JumpIfFalsePop(target) => {
-                    let v = stack.pop().ok_or(EvalError::Limit)?;
-                    if !v.is_truthy() {
-                        pc = target as usize;
-                    }
-                }
-                Op::JumpIfFalseKeep(target) => {
-                    let truthy = stack.last().ok_or(EvalError::Limit)?.is_truthy();
-                    if !truthy {
-                        pc = target as usize;
-                    } else {
-                        stack.pop();
-                    }
-                }
-                Op::JumpIfTrueKeep(target) => {
-                    let truthy = stack.last().ok_or(EvalError::Limit)?.is_truthy();
-                    if truthy {
-                        pc = target as usize;
-                    } else {
-                        stack.pop();
-                    }
-                }
-                Op::Func1(f) => {
-                    if matches!(f, Func1::Bool) {
-                        let v = stack.pop().ok_or(EvalError::Limit)?;
-                        stack.push(Val::Num(if v.is_truthy() { 1.0 } else { 0.0 }));
-                    } else {
-                        let a = pop_num(&mut stack)?;
-                        stack.push(Val::Num(eval_func1(f, a)?));
-                    }
-                }
-                Op::Func2(f) => {
-                    let b = pop_num(&mut stack)?;
-                    let a = pop_num(&mut stack)?;
-                    stack.push(Val::Num(eval_func2(f, a, b)?));
-                }
-                Op::Func3(f) => {
-                    let c = pop_num(&mut stack)?;
-                    let b = pop_num(&mut stack)?;
-                    let a = pop_num(&mut stack)?;
-                    stack.push(Val::Num(eval_func3(f, a, b, c)?));
-                }
-                Op::Min(n) | Op::Max(n) => {
-                    let cmp = if matches!(op, Op::Max(_)) { CmpOp::Gt } else { CmpOp::Lt };
-                    let base = stack.len().checked_sub(n as usize).ok_or(EvalError::Limit)?;
-                    let best = match &stack[base..] {
-                        [val @ (Val::Seq(..) | Val::Text(_))] => iterable_extremum(val, cmp)?,
-                        args => extremum(args, cmp)?.clone(),
-                    };
-                    stack.truncate(base);
-                    stack.push(best);
-                }
-                Op::Hypot(n) => {
-                    let n = n as usize;
-                    let base = stack.len().checked_sub(n).ok_or(EvalError::Limit)?;
-                    let out = stack[base..].iter().try_fold(0.0_f64, |acc, val| {
-                        Ok(acc.hypot(val.as_num()?))
-                    })?;
-                    stack.truncate(base);
-                    stack.push(Val::Num(out));
-                }
-                Op::BuildSeq(n, list) => {
-                    let base = stack.len().checked_sub(n as usize).ok_or(EvalError::Limit)?;
-                    let items = stack.drain(base..).collect();
-                    stack.push(Val::Seq(items, list));
-                }
-                Op::Index => {
-                    let index = exact_integer(pop_num(&mut stack)?).map_err(|_| EvalError::Index)?;
-                    let target = stack.pop().ok_or(EvalError::Limit)?;
-                    let len = target.len()? as i64;
-                    let index = if index < 0 { index + len } else { index };
-                    if !(0..len).contains(&index) {
-                        return Err(EvalError::Index);
-                    }
-                    let index = index as usize;
-                    stack.push(match target {
-                        Val::Seq(mut items, _) => items.swap_remove(index),
-                        Val::Text(text) => Val::Text(text.chars().nth(index).unwrap().to_string().into()),
-                        Val::Num(_) => return Err(EvalError::Type),
-                    });
-                }
-                Op::Slice(mask) => {
-                    let mut bound = |flag| {
-                        (mask & flag != 0)
-                            .then(|| exact_integer(pop_num(&mut stack)?))
-                            .transpose()
-                    };
-                    let step = bound(4)?.unwrap_or(1);
-                    let stop = bound(2)?;
-                    let start = bound(1)?;
-                    let target = stack.pop().ok_or(EvalError::Limit)?;
-                    let len = target.len()? as i64;
-                    let indices = slice_indices(len, start, stop, step)?;
-                    stack.push(match target {
-                        Val::Seq(items, list) => Val::Seq(indices.map(|i| items[i].clone()).collect(), list),
-                        Val::Text(text) => {
-                            let chars: Vec<_> = text.chars().collect();
-                            Val::Text(indices.map(|i| chars[i]).collect::<String>().into())
-                        }
-                        Val::Num(_) => return Err(EvalError::Type),
-                    });
-                }
-                Op::Attr(idx) => {
-                    let target = stack.pop().ok_or(EvalError::Limit)?;
-                    let Val::Seq(mut seq, _) = target else { return Err(EvalError::Type) };
-                    if usize::from(idx) >= seq.len() {
-                        return Err(EvalError::Index);
-                    }
-                    stack.push(seq.swap_remove(idx.into()));
-                }
-                Op::In(negated) => {
-                    let haystack = stack.pop().ok_or(EvalError::Limit)?;
-                    let needle = stack.pop().ok_or(EvalError::Limit)?;
-                    let found = match (haystack, needle) {
-                        (Val::Seq(items, _), needle) => items.iter().any(|v| v.equal(&needle)),
-                        (Val::Text(text), Val::Text(needle)) => text.contains(needle.as_ref()),
-                        _ => return Err(EvalError::Type),
-                    };
-                    let ok = if negated { !found } else { found };
-                    stack.push(Val::Num(if ok { 1.0 } else { 0.0 }));
-                }
-                Op::Intrinsic(fun, n) => {
-                    let base = stack.len().checked_sub(n as usize).ok_or(EvalError::Limit)?;
-                    let result = fun.eval(&stack[base..])?;
-                    stack.truncate(base);
-                    stack.push(result);
-                }
-                Op::NoiseRandom => stack.push(Val::Num(driver_noise::random())),
-                Op::Noise1(basis) => {
-                    let v = pop_vec3(&mut stack)?;
-                    stack.push(Val::Num(driver_noise::noise(v, basis)));
-                }
-                Op::NoiseTurb(basis) => {
-                    let freq = pop_num(&mut stack)? as f32;
-                    let amp = pop_num(&mut stack)? as f32;
-                    let hard = pop_num(&mut stack)? != 0.0;
-                    let oct = pop_num(&mut stack)?.trunc() as i32;
-                    let v = pop_vec3(&mut stack)?;
-                    stack.push(Val::Num(driver_noise::turbulence(
-                        v, oct, hard, basis, amp, freq,
-                    )));
-                }
-                Op::NoiseFractal(basis) => {
-                    let oct = pop_num(&mut stack)? as f32;
-                    let lac = pop_num(&mut stack)? as f32;
-                    let h = pop_num(&mut stack)? as f32;
-                    let v = pop_vec3(&mut stack)?;
-                    stack.push(Val::Num(driver_noise::fractal(v, h, lac, oct, basis)));
-                }
-            }
-        }
-        if stack.len() == 1 {
-            stack[0].as_num()
         } else {
             Err(EvalError::Limit)
         }
@@ -598,7 +423,7 @@ impl SelfInputs<'_> {
     fn all_scalar(&self) -> bool {
         match self {
             Self::Scalars(_) => true,
-            Self::Typed(values) => values.iter().all(|v| matches!(v, Val::Num(_))),
+            Self::Typed(values) => values.iter().all(|v| matches!(v, Val::Num(..))),
         }
     }
 
@@ -611,8 +436,8 @@ impl SelfInputs<'_> {
 
     fn value(&self, i: usize) -> Val {
         match self {
-            Self::Scalars(values) => Val::Num(values.get(i).copied().unwrap_or(0.0)),
-            Self::Typed(values) => values.get(i).cloned().unwrap_or(Val::Num(0.0)),
+            Self::Scalars(values) => Val::float(values.get(i).copied().unwrap_or(0.0)),
+            Self::Typed(values) => values.get(i).cloned().unwrap_or(Val::float(0.0)),
         }
     }
 }
@@ -620,58 +445,202 @@ impl SelfInputs<'_> {
 /// Values are owned only when constructed by the program; cloned text shares its buffer.
 #[derive(Clone, Debug)]
 pub(crate) enum Val {
-    Num(f64),
+    Num(f64, NumKind),
     Text(Arc<str>),
     Seq(Vec<Val>, bool), // true for lists, false for tuples and RNA vectors
+    None,
+    /// Members are unique.
+    Set(Vec<Val>),
+    /// Keys are unique and keep their insertion order.
+    Dict(Vec<(Val, Val)>),
+    /// Generators, `reversed`, `zip` and the other one-shot iterables.
+    Iter(std::vec::IntoIter<Val>),
+    Type(TypeTag),
+    Builtin(&'static str),
+    Func(Arc<Closure>),
+    /// A bound method and its receiver.
+    Method(Arc<Val>, &'static str),
+}
+
+/// The classes a driver expression can name or obtain from `type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TypeTag {
+    Float,
+    Int,
+    Bool,
+    Str,
+    List,
+    Tuple,
+    Set,
+    Dict,
+    Range,
+    Type,
+    NoneType,
+    Function,
+    BuiltinFunction,
+}
+
+impl TypeTag {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Float => "float",
+            Self::Int => "int",
+            Self::Bool => "bool",
+            Self::Str => "str",
+            Self::List => "list",
+            Self::Tuple => "tuple",
+            Self::Set => "set",
+            Self::Dict => "dict",
+            Self::Range => "range",
+            Self::Type => "type",
+            Self::NoneType => "NoneType",
+            Self::Function => "function",
+            Self::BuiltinFunction => "builtin_function_or_method",
+        }
+    }
+
+    /// The class a builtin name stands for.
+    fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Float, Self::Int, Self::Bool, Self::Str, Self::List, Self::Tuple, Self::Set, Self::Dict,
+            Self::Range, Self::Type,
+        ]
+        .into_iter()
+        .find(|tag| tag.name() == name)
+    }
+}
+
+fn unique(items: impl IntoIterator<Item = Val>) -> Vec<Val> {
+    let mut set: Vec<Val> = Vec::new();
+    for item in items {
+        if !set.iter().any(|member| member.equal(&item)) {
+            set.push(item);
+        }
+    }
+    set
+}
+
+fn insert_pair(pairs: &mut Vec<(Val, Val)>, key: Val, value: Val) {
+    match pairs.iter_mut().find(|(k, _)| k.equal(&key)) {
+        Some(pair) => pair.1 = value,
+        None => pairs.push((key, value)),
+    }
 }
 
 impl Val {
+    pub(crate) fn float(v: f64) -> Self {
+        Self::Num(v, NumKind::Float)
+    }
+
+    fn int(v: f64) -> Self {
+        Self::Num(v, NumKind::Int)
+    }
+
+    fn bool(v: bool) -> Self {
+        Self::Num(f64::from(v), NumKind::Bool)
+    }
+
     #[inline]
     fn is_truthy(&self) -> bool {
         match self {
-            Self::Num(v) => *v != 0.0,
-            Self::Seq(s, _) => !s.is_empty(),
+            Self::Num(v, _) => *v != 0.0,
+            Self::Seq(s, _) | Self::Set(s) => !s.is_empty(),
+            Self::Dict(pairs) => !pairs.is_empty(),
             Self::Text(s) => !s.is_empty(),
+            Self::None => false,
+            Self::Iter(_) | Self::Type(_) | Self::Builtin(_) | Self::Func(_) | Self::Method(..) => true,
+        }
+    }
+
+    /// The values a `for` loop visits.
+    fn into_elements(self) -> Result<Vec<Self>, EvalError> {
+        match self {
+            Self::Seq(items, _) | Self::Set(items) => Ok(items),
+            Self::Iter(items) => Ok(items.collect()),
+            Self::Dict(pairs) => Ok(pairs.into_iter().map(|(key, _)| key).collect()),
+            Self::Text(text) if text.len() <= MAX_VALUE_LEN => {
+                Ok(text.chars().map(|c| Self::Text(c.to_string().into())).collect())
+            }
+            Self::Text(_) => Err(EvalError::Limit),
+            Self::Num(..) | Self::None | Self::Type(_) | Self::Builtin(_) | Self::Func(_) | Self::Method(..) => {
+                Err(EvalError::Type)
+            }
         }
     }
 
     #[inline]
     fn as_num(&self) -> Result<f64, EvalError> {
         match self {
-            Self::Num(v) => Ok(*v),
+            Self::Num(v, _) => Ok(*v),
             _ => Err(EvalError::Type),
+        }
+    }
+
+    fn number(&self) -> Result<(f64, NumKind), EvalError> {
+        match self {
+            Self::Num(v, kind) => Ok((*v, *kind)),
+            _ => Err(EvalError::Type),
+        }
+    }
+
+    /// The Python type of a number, `float` for everything else.
+    fn kind(&self) -> NumKind {
+        match self {
+            Self::Num(_, kind) => *kind,
+            _ => NumKind::Float,
+        }
+    }
+
+    /// The `is` operator: identity of singletons, classes and functions.
+    fn is_same(&self, rhs: &Self) -> bool {
+        match (self, rhs) {
+            (Self::None, Self::None) => true,
+            (Self::Type(a), Self::Type(b)) => a == b,
+            (Self::Builtin(a), Self::Builtin(b)) => a == b,
+            (Self::Func(a), Self::Func(b)) => Arc::ptr_eq(a, b),
+            (Self::Num(a, NumKind::Bool), Self::Num(b, NumKind::Bool)) => a == b,
+            _ => false,
         }
     }
 
     fn len(&self) -> Result<usize, EvalError> {
         match self {
-            Self::Seq(items, _) => Ok(items.len()),
+            Self::Seq(items, _) | Self::Set(items) => Ok(items.len()),
+            Self::Dict(pairs) => Ok(pairs.len()),
             Self::Text(text) => Ok(text.chars().count()),
-            Self::Num(_) => Err(EvalError::Type),
+            _ => Err(EvalError::Type),
         }
     }
 
     fn items(&self) -> Result<&[Self], EvalError> {
         match self {
-            Self::Seq(items, _) => Ok(items),
+            Self::Seq(items, _) | Self::Set(items) => Ok(items),
+            Self::Iter(items) => Ok(items.as_slice()),
             _ => Err(EvalError::Type),
         }
     }
 
     fn equal(&self, rhs: &Self) -> bool {
         match (self, rhs) {
-            (Self::Num(a), Self::Num(b)) => a == b,
+            (Self::Num(a, _), Self::Num(b, _)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Type(_) | Self::Builtin(_) | Self::Func(_), _) => self.is_same(rhs),
             (Self::Seq(a, al), Self::Seq(b, bl)) => {
                 al == bl && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.equal(b))
             }
+            (Self::Set(a), Self::Set(b)) => a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| a.equal(b))),
+            (Self::Dict(a), Self::Dict(b)) => {
+                a.len() == b.len()
+                    && a.iter().all(|(key, value)| b.iter().any(|(k, v)| key.equal(k) && value.equal(v)))
+            }
+            (Self::None, Self::None) => true,
             _ => false,
         }
     }
 
     fn order(&self, rhs: &Self) -> Result<Option<Ordering>, EvalError> {
         Ok(match (self, rhs) {
-            (Self::Num(a), Self::Num(b)) => a.partial_cmp(b),
+            (Self::Num(a, _), Self::Num(b, _)) => a.partial_cmp(b),
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
             (Self::Seq(a, al), Self::Seq(b, bl)) if al == bl => {
                 for (a, b) in a.iter().zip(b) {
@@ -706,13 +675,20 @@ fn extremum(items: &[Val], cmp: CmpOp) -> Result<&Val, EvalError> {
 
 fn iterable_extremum(value: &Val, cmp: CmpOp) -> Result<Val, EvalError> {
     match value {
-        Val::Seq(items, _) => Ok(extremum(items, cmp)?.clone()),
+        Val::Seq(items, _) | Val::Set(items) => Ok(extremum(items, cmp)?.clone()),
+        Val::Iter(items) => Ok(extremum(items.as_slice(), cmp)?.clone()),
+        Val::Dict(pairs) => {
+            let (first, rest) = pairs.split_first().ok_or(EvalError::Math)?;
+            rest.iter().try_fold(&first.0, |best, (key, _)| -> Result<_, EvalError> {
+                Ok(if key.compare(cmp, best)? { key } else { best })
+            }).cloned()
+        }
         Val::Text(text) => {
             let best = if cmp == CmpOp::Gt { text.chars().max() } else { text.chars().min() }
                 .ok_or(EvalError::Math)?;
             Ok(Val::Text(best.to_string().into()))
         }
-        Val::Num(_) => Err(EvalError::Type),
+        _ => Err(EvalError::Type),
     }
 }
 
@@ -753,6 +729,18 @@ fn pop_vec3(stack: &mut Vec<Val>) -> Result<[f32; 3], EvalError> {
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Const(u32),
+    ConstInt(u32),
+    ConstBool(bool),
+    Builtin(&'static str),
+    MakeFunc(u16),
+    Return,
+    Call(u16),
+    GetAttr(&'static str),
+    /// A name that is not visible where it is read.
+    Undefined,
+    FormatValue(Option<char>),
+    Concat(u16),
+    FreshLocal(u16),
     Text(u32),
     ConstZero,
     ConstOne,
@@ -761,6 +749,19 @@ enum Op {
     LoadSelf(u32),
     Tuck,
     Pop,
+    NoneConst,
+    Is(bool),
+    BuildSet(u16),
+    BuildDict(u16),
+    CompBegin,
+    CompAdd,
+    CompAddPair,
+    CompEnd(CompKind),
+    GetIter,
+    ForIter(u32),
+    Unpack(u16),
+    StoreLocal(u16),
+    LoadLocal(u16),
     Neg,
     BitNot,
     Not,
@@ -819,6 +820,24 @@ enum ChainCmp {
     Ord(CmpOp),
     In,
     NotIn,
+    Is,
+    IsNot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompKind {
+    List,
+    Set,
+    Dict,
+    Gen,
+}
+
+/// Python type of a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumKind {
+    Float,
+    Int,
+    Bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -996,6 +1015,56 @@ fn eval_bin(op: BinOp, a: f64, b: f64) -> Result<f64, EvalError> {
             Ok(out as f64)
         }
     }
+}
+
+/// Python's arithmetic type: `float` if either side is one, else `int`.
+fn join_kind(a: NumKind, b: NumKind) -> NumKind {
+    if a == NumKind::Float || b == NumKind::Float { NumKind::Float } else { NumKind::Int }
+}
+
+fn is_bitwise(op: BinOp) -> bool {
+    matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr)
+}
+
+fn typed_bin(op: BinOp, (a, ak): (f64, NumKind), (b, bk): (f64, NumKind)) -> Result<(f64, NumKind), EvalError> {
+    let kind = if is_bitwise(op) {
+        if ak == NumKind::Float || bk == NumKind::Float {
+            return Err(EvalError::Type);
+        }
+        let logical = !matches!(op, BinOp::Shl | BinOp::Shr);
+        if logical && ak == NumKind::Bool && bk == NumKind::Bool { NumKind::Bool } else { NumKind::Int }
+    } else if op == BinOp::Div || op == BinOp::Pow && b < 0.0 {
+        NumKind::Float
+    } else {
+        join_kind(ak, bk)
+    };
+    Ok((eval_bin(op, a, b)?, kind))
+}
+
+fn apply_func1(f: Func1, value: &Val) -> Result<Val, EvalError> {
+    if f == Func1::Bool {
+        return Ok(Val::bool(value.is_truthy()));
+    }
+    let (a, kind) = value.number()?;
+    let kind = match f {
+        Func1::Abs => join_kind(kind, NumKind::Int),
+        Func1::Floor | Func1::Ceil | Func1::Trunc | Func1::Round | Func1::Isqrt => NumKind::Int,
+        Func1::IsFinite | Func1::IsInf | Func1::IsNan | Func1::IsNormal | Func1::IsSubnormal | Func1::Signbit => {
+            NumKind::Bool
+        }
+        _ => NumKind::Float,
+    };
+    Ok(Val::Num(eval_func1(f, a)?, kind))
+}
+
+fn apply_func2(f: Func2, a: &Val, b: &Val) -> Result<Val, EvalError> {
+    let (a, kind) = a.number()?;
+    let kind = if f == Func2::RoundN { join_kind(kind, NumKind::Int) } else { NumKind::Float };
+    Ok(Val::Num(eval_func2(f, a, b.as_num()?)?, kind))
+}
+
+fn apply_func3(f: Func3, a: &Val, b: &Val, c: &Val) -> Result<Val, EvalError> {
+    Ok(Val::float(eval_func3(f, a.as_num()?, b.as_num()?, c.as_num()?)?))
 }
 
 #[inline]
@@ -1204,8 +1273,55 @@ fn eval_func3(f: Func3, a: f64, b: f64, c: f64) -> Result<f64, EvalError> {
 // ---------------------------------------------------------------------------
 // AST & constant folding
 
+struct CompFor {
+    slots: Vec<u16>,
+    unpack: bool,
+    iter: Ast,
+    conditions: Vec<Ast>,
+}
+
+/// Names bound by one `for` clause, and whether the target is a tuple.
+type Target = (Vec<String>, bool);
+
+struct LambdaAst {
+    positional: Vec<String>,
+    positional_defaults: usize,
+    vararg: bool,
+    keyword_only: Vec<(String, bool)>,
+    kwarg: bool,
+    /// Positional defaults followed by keyword-only ones.
+    defaults: Vec<Ast>,
+    slots: std::ops::Range<u16>,
+    captures: Vec<u16>,
+    body: Ast,
+}
+
+/// A piece of an f-string.
+enum FAst {
+    Literal(String),
+    Field { value: Box<Ast>, conversion: Option<char>, spec: Vec<FAst> },
+}
+
 enum Ast {
     Const(f64),
+    /// An integer or boolean constant.
+    Typed(f64, NumKind),
+    Builtin(&'static str),
+    Lambda(Box<LambdaAst>),
+    Call { callee: Box<Ast>, args: Vec<Ast>, keywords: Vec<(String, Ast)> },
+    Attribute(Box<Ast>, &'static str),
+    FString(Vec<FAst>),
+    Undefined,
+    NoneConst,
+    Local(u16),
+    Set(Vec<Ast>),
+    Dict(Vec<(Ast, Ast)>),
+    Comp {
+        kind: CompKind,
+        element: Box<Ast>,
+        value: Option<Box<Ast>>,
+        clauses: Vec<CompFor>,
+    },
     Frame,
     Var(u32),
     SelfSlot(u32),
@@ -1257,59 +1373,77 @@ enum Ast {
     },
 }
 
+fn constant_of(ast: &Ast) -> Option<(f64, NumKind)> {
+    match ast {
+        Ast::Const(v) => Some((*v, NumKind::Float)),
+        Ast::Typed(v, kind) => Some((*v, *kind)),
+        _ => None,
+    }
+}
+
+fn constant((value, kind): (f64, NumKind)) -> Ast {
+    match kind {
+        NumKind::Float => Ast::Const(value),
+        _ => Ast::Typed(value, kind),
+    }
+}
+
 fn fold_constants(ast: Ast) -> Ast {
     match ast {
         Ast::Neg(a) => {
             let a = fold_constants(*a);
-            if let Ast::Const(v) = a
+            if let Some((v, kind)) = constant_of(&a)
                 && let Ok(r) = finish1(-v, v)
             {
-                return Ast::Const(r);
+                return constant((r, join_kind(kind, NumKind::Int)));
             }
             Ast::Neg(Box::new(a))
         }
         Ast::BitNot(a) => {
             let a = fold_constants(*a);
-            if let Ast::Const(v) = a
+            if let Some((v, kind)) = constant_of(&a)
+                && kind != NumKind::Float
                 && v.is_finite()
             {
-                return Ast::Const((!(v.trunc() as i64)) as f64);
+                return Ast::Typed((!(v.trunc() as i64)) as f64, NumKind::Int);
             }
             Ast::BitNot(Box::new(a))
         }
         Ast::Not(a) => {
             let a = fold_constants(*a);
-            if let Ast::Const(v) = a {
-                return Ast::Const(if v == 0.0 { 1.0 } else { 0.0 });
+            if let Some((v, _)) = constant_of(&a) {
+                return Ast::Typed(f64::from(v == 0.0), NumKind::Bool);
             }
             Ast::Not(Box::new(a))
         }
         Ast::Bin(op, a, b) => {
             let a = fold_constants(*a);
             let b = fold_constants(*b);
-            if let (Ast::Const(x), Ast::Const(y)) = (&a, &b)
-                && let Ok(r) = eval_bin(op, *x, *y)
+            if let (Some(x), Some(y)) = (constant_of(&a), constant_of(&b))
+                && let Ok(r) = typed_bin(op, x, y)
             {
-                return Ast::Const(r);
+                return constant(r);
             }
             Ast::Bin(op, Box::new(a), Box::new(b))
         }
         Ast::Func1(f, a) => {
             let a = fold_constants(*a);
-            if let Ast::Const(x) = a
-                && let Ok(r) = eval_func1(f, x)
+            if let Some((x, kind)) = constant_of(&a)
+                && let Ok(r) = apply_func1(f, &Val::Num(x, kind))
+                && let Ok(r) = r.number()
             {
-                return Ast::Const(r);
+                return constant(r);
             }
             Ast::Func1(f, Box::new(a))
         }
         Ast::Func2(f, a, b) => {
             let a = fold_constants(*a);
             let b = fold_constants(*b);
-            if let (Ast::Const(x), Ast::Const(y)) = (&a, &b)
-                && let Ok(r) = eval_func2(f, *x, *y)
+            if let (Some((x, xk)), Some((y, yk))) = (constant_of(&a), constant_of(&b))
+                && let Ok(r) = apply_func2(f, &Val::Num(x, xk), &Val::Num(y, yk))
+                && let Ok(r) = r.number()
             {
-                return Ast::Const(r);
+                return constant(r);
             }
             Ast::Func2(f, Box::new(a), Box::new(b))
         }
@@ -1317,8 +1451,8 @@ fn fold_constants(ast: Ast) -> Ast {
             let a = fold_constants(*a);
             let b = fold_constants(*b);
             let c = fold_constants(*c);
-            if let (Ast::Const(x), Ast::Const(y), Ast::Const(z)) = (&a, &b, &c)
-                && let Ok(r) = eval_func3(f, *x, *y, *z)
+            if let (Some((x, _)), Some((y, _)), Some((z, _))) = (constant_of(&a), constant_of(&b), constant_of(&c))
+                && let Ok(r) = eval_func3(f, x, y, z)
             {
                 return Ast::Const(r);
             }
@@ -1332,7 +1466,7 @@ fn fold_constants(ast: Ast) -> Ast {
             let cond = fold_constants(*cond);
             let then_e = fold_constants(*then_e);
             let else_e = fold_constants(*else_e);
-            if let Ast::Const(c) = cond {
+            if let Some((c, _)) = constant_of(&cond) {
                 return if c != 0.0 { then_e } else { else_e };
             }
             Ast::Cond {
@@ -1375,6 +1509,8 @@ struct Compiler {
     ops: Vec<Op>,
     consts: Vec<f64>,
     texts: Vec<Arc<str>>,
+    functions: Vec<Function>,
+    sites: Vec<CallSite>,
     scalar_only: bool,
     depth: usize,
     max_depth: usize,
@@ -1400,7 +1536,8 @@ impl Compiler {
             Op::Jump(d)
             | Op::JumpIfFalsePop(d)
             | Op::JumpIfFalseKeep(d)
-            | Op::JumpIfTrueKeep(d) => *d = t,
+            | Op::JumpIfTrueKeep(d)
+            | Op::ForIter(d) => *d = t,
             _ => unreachable!(),
         }
     }
@@ -1411,18 +1548,97 @@ impl Compiler {
         } else if v.to_bits() == 1.0f64.to_bits() {
             self.emit(Op::ConstOne);
         } else {
-            let bits = v.to_bits();
-            let idx = self
-                .consts
-                .iter()
-                .position(|c| c.to_bits() == bits)
-                .unwrap_or_else(|| {
-                    let i = self.consts.len();
-                    self.consts.push(v);
-                    i
-                });
-            self.emit(Op::Const(idx as u32));
+            let idx = self.intern_const(v);
+            self.emit(Op::Const(idx));
         }
+        self.push_depth(1);
+    }
+
+    fn intern_const(&mut self, v: f64) -> u32 {
+        let bits = v.to_bits();
+        let idx = self
+            .consts
+            .iter()
+            .position(|c| c.to_bits() == bits)
+            .unwrap_or_else(|| {
+                let i = self.consts.len();
+                self.consts.push(v);
+                i
+            });
+        idx as u32
+    }
+
+    fn emit_typed(&mut self, v: f64, kind: NumKind) {
+        match kind {
+            NumKind::Float => return self.emit_const(v),
+            NumKind::Int => {
+                let idx = self.intern_const(v);
+                self.emit(Op::ConstInt(idx));
+            }
+            NumKind::Bool => {
+                self.emit(Op::ConstBool(v != 0.0));
+            }
+        }
+        self.push_depth(1);
+    }
+
+    fn emit_text(&mut self, text: &str) {
+        self.scalar_only = false;
+        let index = self.texts.len() as u32;
+        self.texts.push(Arc::from(text));
+        self.emit(Op::Text(index));
+        self.push_depth(1);
+    }
+
+    fn emit_fstring(&mut self, parts: &[FAst]) {
+        self.scalar_only = false;
+        for part in parts {
+            match part {
+                FAst::Literal(text) => self.emit_text(text),
+                FAst::Field { value, conversion, spec } => {
+                    self.emit_expr(value);
+                    self.emit_fstring(spec);
+                    self.emit(Op::FormatValue(*conversion));
+                    self.depth -= 1;
+                }
+            }
+        }
+        self.emit(Op::Concat(parts.len() as u16));
+        if parts.is_empty() {
+            self.push_depth(1);
+        } else {
+            self.depth -= parts.len() - 1;
+        }
+    }
+
+    fn emit_lambda(&mut self, lambda: &LambdaAst) {
+        self.scalar_only = false;
+        for default in &lambda.defaults {
+            self.emit_expr(default);
+        }
+        let skip = self.emit(Op::Jump(0));
+        let entry = self.ops.len() as u32;
+        let depth = std::mem::replace(&mut self.depth, 0);
+        self.emit_expr(&lambda.body);
+        self.emit(Op::Return);
+        self.depth = depth;
+        let after = self.ops.len();
+        self.patch_jump(skip, after);
+        let index = self.functions.len() as u16;
+        self.functions.push(Function {
+            entry,
+            positional: lambda.positional.iter().map(|name| Arc::from(name.as_str())).collect(),
+            positional_defaults: lambda.positional_defaults,
+            vararg: lambda.vararg,
+            keyword_only: lambda.keyword_only.iter()
+                .map(|(name, default)| (Arc::from(name.as_str()), *default))
+                .collect(),
+            kwarg: lambda.kwarg,
+            slots: lambda.slots.clone(),
+            captures: lambda.captures.clone(),
+        });
+        self.emit(Op::MakeFunc(index));
+        self.depth -= lambda.defaults.len();
         self.push_depth(1);
     }
 
@@ -1439,13 +1655,130 @@ impl Compiler {
                 self.scalar_only = false;
                 self.emit(Op::In(true));
             }
+            ChainCmp::Is | ChainCmp::IsNot => {
+                self.scalar_only = false;
+                self.emit(Op::Is(op == ChainCmp::IsNot));
+            }
         }
+        self.depth -= 1;
+    }
+
+    fn emit_clause(&mut self, clauses: &[CompFor], element: &Ast, value: Option<&Ast>) {
+        let Some((clause, rest)) = clauses.split_first() else { return };
+        self.emit_expr(&clause.iter);
+        self.emit(Op::GetIter);
+        let start = self.emit(Op::ForIter(0));
+        self.push_depth(1);
+        if clause.unpack {
+            self.emit(Op::Unpack(clause.slots.len() as u16));
+            self.depth -= 1;
+            self.push_depth(clause.slots.len());
+        }
+        for &slot in &clause.slots {
+            self.emit(Op::StoreLocal(slot));
+            self.depth -= 1;
+        }
+        for condition in &clause.conditions {
+            self.emit_expr(condition);
+            self.emit(Op::JumpIfFalsePop(start as u32));
+            self.depth -= 1;
+        }
+        if !rest.is_empty() {
+            self.emit_clause(rest, element, value);
+        } else if let Some(value) = value {
+            self.emit_expr(element);
+            self.emit_expr(value);
+            self.emit(Op::CompAddPair);
+            self.depth -= 2;
+        } else {
+            self.emit_expr(element);
+            self.emit(Op::CompAdd);
+            self.depth -= 1;
+        }
+        self.emit(Op::Jump(start as u32));
+        let exit = self.ops.len();
+        self.patch_jump(start, exit);
         self.depth -= 1;
     }
 
     fn emit_expr(&mut self, ast: &Ast) {
         match ast {
             Ast::Const(v) => self.emit_const(*v),
+            Ast::Typed(v, kind) => self.emit_typed(*v, *kind),
+            Ast::Builtin(name) => {
+                self.scalar_only = false;
+                self.emit(Op::Builtin(*name));
+                self.push_depth(1);
+            }
+            Ast::Lambda(lambda) => self.emit_lambda(lambda),
+            Ast::Call { callee, args, keywords } => {
+                self.scalar_only = false;
+                self.emit_expr(callee);
+                for arg in args {
+                    self.emit_expr(arg);
+                }
+                for (_, value) in keywords {
+                    self.emit_expr(value);
+                }
+                let index = self.sites.len() as u16;
+                self.sites.push(CallSite {
+                    positional: args.len() as u16,
+                    keywords: keywords.iter().map(|(name, _)| Arc::from(name.as_str())).collect(),
+                });
+                self.emit(Op::Call(index));
+                self.depth -= args.len() + keywords.len();
+            }
+            Ast::Attribute(target, name) => {
+                self.scalar_only = false;
+                self.emit_expr(target);
+                self.emit(Op::GetAttr(*name));
+            }
+            Ast::FString(parts) => self.emit_fstring(parts),
+            Ast::Undefined => {
+                self.scalar_only = false;
+                self.emit(Op::Undefined);
+                self.push_depth(1);
+            }
+            Ast::NoneConst => {
+                self.scalar_only = false;
+                self.emit(Op::NoneConst);
+                self.push_depth(1);
+            }
+            Ast::Local(slot) => {
+                self.scalar_only = false;
+                self.emit(Op::LoadLocal(*slot));
+                self.push_depth(1);
+            }
+            Ast::Set(items) => {
+                self.scalar_only = false;
+                for item in items {
+                    self.emit_expr(item);
+                }
+                self.emit(Op::BuildSet(items.len() as u16));
+                self.depth -= items.len();
+                self.push_depth(1);
+            }
+            Ast::Dict(pairs) => {
+                self.scalar_only = false;
+                for (key, value) in pairs {
+                    self.emit_expr(key);
+                    self.emit_expr(value);
+                }
+                self.emit(Op::BuildDict(pairs.len() as u16));
+                self.depth -= 2 * pairs.len();
+                self.push_depth(1);
+            }
+            Ast::Comp { kind, element, value, clauses } => {
+                self.scalar_only = false;
+                self.emit(Op::CompBegin);
+                // Each run of a comprehension binds new variables.
+                for &slot in clauses.iter().flat_map(|clause| &clause.slots) {
+                    self.emit(Op::FreshLocal(slot));
+                }
+                self.emit_clause(clauses, element, value.as_deref());
+                self.emit(Op::CompEnd(*kind));
+                self.push_depth(1);
+            }
             Ast::Frame => {
                 self.emit(Op::LoadFrame);
                 self.push_depth(1);
@@ -1463,6 +1796,8 @@ impl Compiler {
                 self.emit(Op::Neg);
             }
             Ast::BitNot(a) => {
+                // Only the typed interpreter rejects `float` operands.
+                self.scalar_only = false;
                 self.emit_expr(a);
                 self.emit(Op::BitNot);
             }
@@ -1471,6 +1806,9 @@ impl Compiler {
                 self.emit(Op::Not);
             }
             Ast::Bin(op, a, b) => {
+                if is_bitwise(*op) {
+                    self.scalar_only = false;
+                }
                 self.emit_expr(a);
                 self.emit_expr(b);
                 self.emit(Op::Bin(*op));
@@ -1590,13 +1928,7 @@ impl Compiler {
                     self.depth -= args.len() - 1;
                 }
             }
-            Ast::Text(text) => {
-                self.scalar_only = false;
-                let index = self.texts.len() as u32;
-                self.texts.push(Arc::from(text.as_str()));
-                self.emit(Op::Text(index));
-                self.push_depth(1);
-            }
+            Ast::Text(text) => self.emit_text(text),
             Ast::Seq(items, list) => {
                 self.scalar_only = false;
                 for item in items {
@@ -1713,7 +2045,11 @@ impl Compiler {
 enum Token {
     Eof,
     Number(f64),
+    Integer(f64),
+    LBrace,
+    RBrace,
     Str(String),
+    FString(Vec<FPart>),
     Ident(String),
     Plus,
     Minus,
@@ -1749,6 +2085,14 @@ enum Token {
     In,
     If,
     Else,
+}
+
+/// A piece of an f-string as lexed; replacement expressions stay as byte
+/// ranges of the source so that the parser can read them in scope.
+#[derive(Clone, Debug, PartialEq)]
+enum FPart {
+    Text(String),
+    Field { start: usize, end: usize, conversion: Option<char>, spec: Vec<FPart> },
 }
 
 struct Lexer<'a> {
@@ -1793,7 +2137,10 @@ impl<'a> Lexer<'a> {
             return self.lex_number();
         }
         if byte == b'"' || byte == b'\'' {
-            return self.lex_string(byte);
+            return Ok(Token::Str(self.lex_string(byte, false)?));
+        }
+        if let Some(token) = self.lex_prefixed_string()? {
+            return Ok(token);
         }
         if let Some(next) = self.peek(1) {
             let two = match (byte, next) {
@@ -1831,6 +2178,8 @@ impl<'a> Lexer<'a> {
             b')' => Some(Token::RParen),
             b'[' => Some(Token::LBracket),
             b']' => Some(Token::RBracket),
+            b'{' => Some(Token::LBrace),
+            b'}' => Some(Token::RBrace),
             b'<' => Some(Token::Lt),
             b'>' => Some(Token::Gt),
             _ => None,
@@ -1893,7 +2242,7 @@ impl<'a> Lexer<'a> {
                 if !found {
                     return Err(CompileError::Syntax("invalid integer literal".into()));
                 }
-                return Ok(Token::Number(value));
+                return Ok(Token::Integer(value));
             }
         }
         let start = self.pos;
@@ -1946,77 +2295,229 @@ impl<'a> Lexer<'a> {
         };
         if !is_float && cleaned.starts_with('0') && cleaned.bytes().any(|b| b != b'0') {
             return Err(CompileError::Syntax(
-                "octal literals are not supported".into(),
+                "leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers".into(),
             ));
         }
         let value = cleaned.parse::<f64>()
             .map_err(|_| CompileError::Syntax("invalid number".into()))?;
-        Ok(Token::Number(value))
+        Ok(if is_float { Token::Number(value) } else { Token::Integer(value) })
     }
 
-    fn lex_string(&mut self, quote: u8) -> Result<Token, CompileError> {
+    /// `f'..'`, `r'..'`, `u'..'` and `rf'..'`.
+    fn lex_prefixed_string(&mut self) -> Result<Option<Token>, CompileError> {
+        let Some(len) = (1..=2).find(|&n| matches!(self.peek(n), Some(b'"' | b'\''))) else {
+            return Ok(None);
+        };
+        let mut prefix = [b' '; 2];
+        prefix[..len].copy_from_slice(&self.bytes[self.pos..self.pos + len]);
+        prefix.make_ascii_lowercase();
+        let (format, raw) = match (&prefix, len) {
+            (b"f ", 1) => (true, false),
+            (b"r ", 1) => (false, true),
+            (b"u ", 1) => (false, false),
+            (b"rf" | b"fr", 2) => (true, true),
+            _ => return Ok(None),
+        };
+        self.pos += len;
+        let quote = self.bytes[self.pos];
+        Ok(Some(if format {
+            self.pos += 1;
+            Token::FString(self.lex_fstring(quote, raw, false)?)
+        } else {
+            Token::Str(self.lex_string(quote, raw)?)
+        }))
+    }
+
+    fn lex_string(&mut self, quote: u8, raw: bool) -> Result<String, CompileError> {
         self.pos += 1;
         let mut out = String::new();
         while let Some(b) = self.peek(0) {
-            self.pos += 1;
             if b == quote {
-                return Ok(Token::Str(out));
-            }
-            if b == b'\\' {
-                let Some(esc) = self.peek(0) else {
-                    return Err(CompileError::Syntax("unterminated string".into()));
-                };
                 self.pos += 1;
-                match esc {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    b'\'' => out.push('\''),
-                    b'"' => out.push('"'),
-                    b'a' => out.push('\x07'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'v' => out.push('\x0b'),
-                    b'\n' => (),
-                    b'x' | b'u' | b'U' => {
-                        let count = if esc == b'x' { 2 } else if esc == b'u' { 4 } else { 8 };
-                        let end = self.pos + count;
-                        let digits = self.bytes.get(self.pos..end)
-                            .and_then(|x| std::str::from_utf8(x).ok())
-                            .filter(|x| x.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .ok_or_else(|| CompileError::Syntax("invalid string escape".into()))?;
-                        let ch = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32)
-                            .ok_or_else(|| CompileError::Syntax("invalid Unicode escape".into()))?;
-                        out.push(ch);
-                        self.pos = end;
-                    }
-                    b'0'..=b'7' => {
-                        let mut value = u32::from(esc - b'0');
-                        for _ in 0..2 {
-                            let Some(next @ b'0'..=b'7') = self.peek(0) else { break };
-                            self.pos += 1;
-                            value = value * 8 + u32::from(next - b'0');
-                        }
-                        out.push(char::from_u32(value).unwrap());
-                    }
-                    _ => {
-                        out.push('\\');
-                        self.pos -= 1;
-                        let ch = self.string_char()?;
-                        out.push(ch);
-                    }
+                return Ok(out);
+            }
+            self.lex_char(&mut out, raw)?;
+        }
+        Err(CompileError::Syntax("unterminated string".into()))
+    }
+
+    /// One character or escape sequence of a string literal.
+    fn lex_char(&mut self, out: &mut String, raw: bool) -> Result<(), CompileError> {
+        let b = self.bytes[self.pos];
+        if matches!(b, b'\n' | b'\r') {
+            return Err(CompileError::Syntax("unterminated string".into()));
+        }
+        if b != b'\\' {
+            out.push(self.string_char()?);
+            return Ok(());
+        }
+        self.pos += 1;
+        let Some(esc) = self.peek(0) else {
+            return Err(CompileError::Syntax("unterminated string".into()));
+        };
+        if raw {
+            out.push('\\');
+            out.push(self.string_char()?);
+            return Ok(());
+        }
+        self.pos += 1;
+        match esc {
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'\\' => out.push('\\'),
+            b'\'' => out.push('\''),
+            b'"' => out.push('"'),
+            b'a' => out.push('\x07'),
+            b'b' => out.push('\x08'),
+            b'f' => out.push('\x0c'),
+            b'v' => out.push('\x0b'),
+            b'\n' => (),
+            b'x' | b'u' | b'U' => {
+                let count = if esc == b'x' { 2 } else if esc == b'u' { 4 } else { 8 };
+                let end = self.pos + count;
+                let digits = self.bytes.get(self.pos..end)
+                    .and_then(|x| std::str::from_utf8(x).ok())
+                    .filter(|x| x.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| CompileError::Syntax("invalid string escape".into()))?;
+                let ch = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32)
+                    .ok_or_else(|| CompileError::Syntax("invalid Unicode escape".into()))?;
+                out.push(ch);
+                self.pos = end;
+            }
+            b'0'..=b'7' => {
+                let mut value = u32::from(esc - b'0');
+                for _ in 0..2 {
+                    let Some(next @ b'0'..=b'7') = self.peek(0) else { break };
+                    self.pos += 1;
+                    value = value * 8 + u32::from(next - b'0');
                 }
-            } else if matches!(b, b'\n' | b'\r') {
-                return Err(CompileError::Syntax("unterminated string".into()));
-            } else if b.is_ascii() {
-                out.push(b as char);
-            } else {
+                out.push(char::from_u32(value).unwrap());
+            }
+            _ => {
+                out.push('\\');
                 self.pos -= 1;
                 out.push(self.string_char()?);
             }
         }
-        Err(CompileError::Syntax("unterminated string".into()))
+        Ok(())
+    }
+
+    /// The body of an f-string through its closing quote, or of a format spec
+    /// up to (not including) the `}` that ends it.
+    fn lex_fstring(&mut self, quote: u8, raw: bool, spec: bool) -> Result<Vec<FPart>, CompileError> {
+        let invalid = |what: &str| CompileError::Syntax(format!("f-string: {what}"));
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        loop {
+            let b = self.peek(0).ok_or_else(|| invalid("unterminated string"))?;
+            if b == quote {
+                if spec {
+                    return Err(invalid("expecting '}'"));
+                }
+                self.pos += 1;
+                break;
+            }
+            match b {
+                // A backslash does not escape a brace.
+                b'\\' if matches!(self.peek(1), Some(b'{' | b'}')) => {
+                    text.push('\\');
+                    self.pos += 1;
+                }
+                b'{' if !spec && self.peek(1) == Some(b'{') => {
+                    text.push('{');
+                    self.pos += 2;
+                }
+                b'{' => {
+                    self.pos += 1;
+                    let mut debug = String::new();
+                    let field = self.lex_field(quote, raw, &mut debug)?;
+                    text.push_str(&debug);
+                    if !text.is_empty() {
+                        parts.push(FPart::Text(std::mem::take(&mut text)));
+                    }
+                    parts.push(field);
+                }
+                b'}' if spec => break,
+                b'}' if self.peek(1) == Some(b'}') => {
+                    text.push('}');
+                    self.pos += 2;
+                }
+                b'}' => return Err(invalid("single '}' is not allowed")),
+                _ => self.lex_char(&mut text, raw)?,
+            }
+        }
+        if !text.is_empty() {
+            parts.push(FPart::Text(text));
+        }
+        Ok(parts)
+    }
+
+    /// A replacement field after its `{`. The `=` form puts the source text
+    /// into `debug`.
+    fn lex_field(&mut self, quote: u8, raw: bool, debug: &mut String) -> Result<FPart, CompileError> {
+        let invalid = |what: &str| CompileError::Syntax(format!("f-string: {what}"));
+        let start = self.pos;
+        let mut depth = 0usize;
+        loop {
+            let b = self.peek(0).ok_or_else(|| invalid("expecting '}'"))?;
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth > 0 => depth -= 1,
+                b'"' | b'\'' => {
+                    self.lex_string(b, false)?;
+                    continue;
+                }
+                b'!' | b'<' | b'>' | b'=' if self.peek(1) == Some(b'=') => {
+                    self.pos += 2;
+                    continue;
+                }
+                b'}' | b':' | b'!' | b'=' if depth == 0 => break,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let end = self.pos;
+        if self.bytes[start..end].iter().all(u8::is_ascii_whitespace) {
+            return Err(invalid("empty expression is not allowed"));
+        }
+        let spaces = |lexer: &mut Self| {
+            while lexer.peek(0).is_some_and(|b| b.is_ascii_whitespace()) {
+                lexer.pos += 1;
+            }
+        };
+        let self_documenting = self.peek(0) == Some(b'=');
+        if self_documenting {
+            self.pos += 1;
+            spaces(self);
+            let source = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| invalid("invalid character"))?;
+            debug.push_str(source);
+        }
+        let mut conversion = None;
+        if self.peek(0) == Some(b'!') {
+            self.pos += 1;
+            conversion = match self.peek(0) {
+                Some(c @ (b's' | b'r' | b'a')) => Some(char::from(c)),
+                _ => return Err(invalid("invalid conversion character")),
+            };
+            self.pos += 1;
+            spaces(self);
+        }
+        let mut spec = Vec::new();
+        let has_spec = self.peek(0) == Some(b':');
+        if has_spec {
+            self.pos += 1;
+            spec = self.lex_fstring(quote, raw, true)?;
+        }
+        if self.peek(0) != Some(b'}') {
+            return Err(invalid("expecting '}'"));
+        }
+        self.pos += 1;
+        if self_documenting && conversion.is_none() && !has_spec {
+            conversion = Some('r');
+        }
+        Ok(FPart::Field { start, end, conversion, spec })
     }
 
     fn string_char(&mut self) -> Result<char, CompileError> {
@@ -2051,8 +2552,18 @@ struct Parser<'a> {
     token: Token,
     names: &'a [String],
     allow_self: bool,
+    math_module: bool,
     self_paths: Vec<String>,
     depth: usize,
+    /// Comprehension targets and parameters in scope, innermost last.
+    locals: Vec<(String, u16)>,
+    local_count: u16,
+    /// Inside a `lambda` or a generator expression, where Python does not
+    /// show the driver variables.
+    restricted: bool,
+    /// First slot of the innermost `lambda`, and the outer slots it reads.
+    function_start: u16,
+    captures: Vec<u16>,
 }
 
 fn is_python_only_ident(name: &str) -> bool {
@@ -2062,7 +2573,6 @@ fn is_python_only_ident(name: &str) -> bool {
             | "import"
             | "from"
             | "__import__"
-            | "lambda"
             | "eval"
             | "exec"
             | "compile"
@@ -2113,7 +2623,7 @@ fn known_vec_len(path: &str) -> Option<usize> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, names: &'a [String], allow_self: bool) -> Result<Self, CompileError> {
+    fn new(src: &'a str, names: &'a [String], allow_self: bool, math_module: bool) -> Result<Self, CompileError> {
         let mut lexer = Lexer::new(src);
         let token = lexer.next_token()?;
         Ok(Self {
@@ -2121,9 +2631,175 @@ impl<'a> Parser<'a> {
             token,
             names,
             allow_self,
+            math_module,
             self_paths: Vec::new(),
             depth: 0,
+            locals: Vec::new(),
+            local_count: 0,
+            restricted: false,
+            function_start: 0,
+            captures: Vec::new(),
         })
+    }
+
+    fn expect(&mut self, token: Token, what: &str) -> Result<(), CompileError> {
+        if self.token != token {
+            return Err(CompileError::Syntax(format!("expected {what}")));
+        }
+        self.advance()
+    }
+
+    /// Parses `for <target> ` and stops on `in`.
+    fn comprehension_target(&mut self) -> Result<Target, CompileError> {
+        self.advance()?;
+        let parenthesized = matches!(self.token, Token::LParen);
+        if parenthesized {
+            self.advance()?;
+        }
+        let mut names = Vec::new();
+        let mut unpack = false;
+        loop {
+            let Token::Ident(name) = self.token.clone() else {
+                return Err(CompileError::Syntax("expected a loop variable".into()));
+            };
+            names.push(name);
+            self.advance()?;
+            if !matches!(self.token, Token::Comma) {
+                break;
+            }
+            unpack = true;
+            self.advance()?;
+            if matches!(self.token, Token::In | Token::RParen) {
+                break;
+            }
+        }
+        if parenthesized {
+            self.expect(Token::RParen, "')' after loop variables")?;
+        }
+        if !matches!(self.token, Token::In) {
+            return Err(CompileError::Syntax("expected 'in'".into()));
+        }
+        Ok((names, unpack))
+    }
+
+    /// The loop targets when the bracketed expression starting at the current
+    /// token is a comprehension. The element uses them before the source binds them.
+    fn comprehension_targets(&mut self) -> Result<Option<Vec<Target>>, CompileError> {
+        let (pos, token) = (self.lexer.pos, self.token.clone());
+        let mut targets = Vec::new();
+        let mut depth = 0usize;
+        loop {
+            match &self.token {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Token::Comma if depth == 0 && targets.is_empty() => break,
+                Token::Ident(name) if depth == 0 && name == "for" => {
+                    targets.push(self.comprehension_target()?);
+                }
+                Token::Eof => break,
+                _ => {}
+            }
+            self.advance()?;
+        }
+        self.lexer.pos = pos;
+        self.token = token;
+        Ok((!targets.is_empty()).then_some(targets))
+    }
+
+    /// Parses a comprehension through its `close` token.
+    fn parse_comprehension(
+        &mut self, mut kind: CompKind, targets: Vec<Target>, close: Token,
+    ) -> Result<Ast, CompileError> {
+        let outer = self.locals.len();
+        let enclosing = self.restricted;
+        // Everything but the first iterable of a generator expression runs
+        // in the generator's own function.
+        self.restricted |= kind == CompKind::Gen;
+        let mut bindings = Vec::with_capacity(targets.len());
+        for (names, unpack) in &targets {
+            let slots: Vec<u16> = names.iter().map(|_| {
+                let slot = self.local_count;
+                self.local_count += 1;
+                slot
+            }).collect();
+            bindings.push((names.iter().cloned().zip(slots.iter().copied()).collect::<Vec<_>>(), slots, *unpack));
+        }
+        for (names, _, _) in &bindings {
+            self.locals.extend_from_slice(names);
+        }
+        let element = self.parse_expr()?;
+        let value = if kind == CompKind::Set && matches!(self.token, Token::Colon) {
+            self.advance()?;
+            kind = CompKind::Dict;
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        self.locals.truncate(outer);
+        let inner = self.restricted;
+        let mut clauses = Vec::with_capacity(bindings.len());
+        for (names, slots, unpack) in bindings {
+            if !matches!(&self.token, Token::Ident(word) if word == "for") {
+                return Err(CompileError::Syntax("expected 'for'".into()));
+            }
+            self.comprehension_target()?;
+            self.advance()?;
+            // Python's `for` source and conditions take no bare conditional.
+            self.restricted = if clauses.is_empty() { enclosing } else { inner };
+            let iter = self.parse_or()?;
+            self.restricted = inner;
+            self.locals.extend(names);
+            let mut conditions = Vec::new();
+            while matches!(self.token, Token::If) {
+                self.advance()?;
+                conditions.push(self.parse_or()?);
+            }
+            clauses.push(CompFor { slots, unpack, iter, conditions });
+        }
+        self.locals.truncate(outer);
+        self.restricted = enclosing;
+        self.expect(close, "the end of the comprehension")?;
+        Ok(Ast::Comp { kind, element: Box::new(element), value, clauses })
+    }
+
+    fn parse_brace(&mut self) -> Result<Ast, CompileError> {
+        self.advance()?;
+        if matches!(self.token, Token::RBrace) {
+            self.advance()?;
+            return Ok(Ast::Dict(Vec::new()));
+        }
+        if let Some(targets) = self.comprehension_targets()? {
+            return self.parse_comprehension(CompKind::Set, targets, Token::RBrace);
+        }
+        let first = self.parse_expr()?;
+        let mut pairs = Vec::new();
+        let mut items = Vec::new();
+        if matches!(self.token, Token::Colon) {
+            self.advance()?;
+            pairs.push((first, self.parse_expr()?));
+        } else {
+            items.push(first);
+        }
+        while matches!(self.token, Token::Comma) {
+            self.advance()?;
+            if matches!(self.token, Token::RBrace) {
+                break;
+            }
+            let key = self.parse_expr()?;
+            if items.is_empty() {
+                self.expect(Token::Colon, "':' in dictionary")?;
+                pairs.push((key, self.parse_expr()?));
+            } else {
+                items.push(key);
+            }
+        }
+        self.expect(Token::RBrace, "'}'")?;
+        Ok(if items.is_empty() { Ast::Dict(pairs) } else { Ast::Set(items) })
     }
 
     fn advance(&mut self) -> Result<(), CompileError> {
@@ -2152,7 +2828,121 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Ast, CompileError> {
+        if matches!(&self.token, Token::Ident(word) if word == "lambda") {
+            return self.descend(Self::parse_lambda);
+        }
         self.descend(Self::parse_conditional)
+    }
+
+    fn parameter_name(&mut self) -> Result<String, CompileError> {
+        let Token::Ident(name) = self.token.clone() else {
+            return Err(CompileError::Syntax("expected a parameter name".into()));
+        };
+        self.advance()?;
+        Ok(name)
+    }
+
+    fn parse_lambda(&mut self) -> Result<Ast, CompileError> {
+        self.advance()?;
+        let mut positional = Vec::new();
+        let mut vararg = None;
+        let mut keyword_only = Vec::new();
+        let mut kwarg = None;
+        let mut defaults = Vec::new();
+        let mut positional_defaults = 0;
+        let mut star = false;
+        let invalid = || CompileError::Syntax("invalid lambda parameters".into());
+        while !matches!(self.token, Token::Colon) {
+            if kwarg.is_some() {
+                return Err(invalid());
+            }
+            match self.token {
+                Token::Star => {
+                    if star {
+                        return Err(invalid());
+                    }
+                    star = true;
+                    self.advance()?;
+                    if matches!(self.token, Token::Ident(_)) {
+                        vararg = Some(self.parameter_name()?);
+                    }
+                }
+                Token::StarStar => {
+                    self.advance()?;
+                    kwarg = Some(self.parameter_name()?);
+                }
+                _ => {
+                    let name = self.parameter_name()?;
+                    let default = if matches!(self.token, Token::Assign) {
+                        self.advance()?;
+                        // Defaults belong to the enclosing scope.
+                        defaults.push(self.parse_expr()?);
+                        true
+                    } else {
+                        false
+                    };
+                    if star {
+                        keyword_only.push((name, default));
+                    } else {
+                        if !default && positional_defaults > 0 {
+                            return Err(invalid());
+                        }
+                        positional_defaults += usize::from(default);
+                        positional.push(name);
+                    }
+                }
+            }
+            if !matches!(self.token, Token::Comma) {
+                break;
+            }
+            self.advance()?;
+        }
+        if star && vararg.is_none() && keyword_only.is_empty() {
+            return Err(invalid());
+        }
+        self.expect(Token::Colon, "':' after lambda parameters")?;
+        let start = self.local_count;
+        let outer_locals = self.locals.len();
+        let names = positional.iter()
+            .chain(&vararg)
+            .chain(keyword_only.iter().map(|(name, _)| name))
+            .chain(&kwarg);
+        for name in names {
+            if self.locals[outer_locals..].iter().any(|(other, _)| other == name) {
+                return Err(invalid());
+            }
+            self.locals.push((name.clone(), self.local_count));
+            self.local_count += 1;
+        }
+        let restricted = std::mem::replace(&mut self.restricted, true);
+        let function_start = std::mem::replace(&mut self.function_start, start);
+        let outer_captures = std::mem::take(&mut self.captures);
+        let body = self.parse_expr()?;
+        let captures = std::mem::replace(&mut self.captures, outer_captures);
+        self.restricted = restricted;
+        self.function_start = function_start;
+        self.locals.truncate(outer_locals);
+        for &slot in &captures {
+            self.capture(slot);
+        }
+        Ok(Ast::Lambda(Box::new(LambdaAst {
+            positional,
+            positional_defaults,
+            vararg: vararg.is_some(),
+            keyword_only,
+            kwarg: kwarg.is_some(),
+            defaults,
+            slots: start..self.local_count,
+            captures,
+            body,
+        })))
+    }
+
+    /// Note that the innermost `lambda` reads `slot` of an enclosing scope.
+    fn capture(&mut self, slot: u16) {
+        if slot < self.function_start && !self.captures.contains(&slot) {
+            self.captures.push(slot);
+        }
     }
 
     fn parse_conditional(&mut self) -> Result<Ast, CompileError> {
@@ -2211,6 +3001,14 @@ impl<'a> Parser<'a> {
             Token::Gt => Some(ChainCmp::Ord(CmpOp::Gt)),
             Token::Ge => Some(ChainCmp::Ord(CmpOp::Ge)),
             Token::In => Some(ChainCmp::In),
+            Token::Ident(word) if word == "is" => {
+                self.advance()?;
+                if matches!(self.token, Token::Not) {
+                    self.advance()?;
+                    return Ok(Some(ChainCmp::IsNot));
+                }
+                return Ok(Some(ChainCmp::Is));
+            }
             Token::Not => {
                 self.advance()?;
                 if matches!(self.token, Token::In) {
@@ -2352,18 +3150,37 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     expr = self.parse_subscript(expr)?;
                 }
+                Token::LParen => {
+                    if matches!(expr, Ast::Const(_) | Ast::Typed(..) | Ast::Text(_)) {
+                        return Err(CompileError::Syntax("expression is not callable".into()));
+                    }
+                    let (args, _) = self.parse_call_args()?;
+                    expr = call(expr, args);
+                }
                 Token::Dot => {
                     self.advance()?;
                     let Token::Ident(attr) = self.token.clone() else {
                         return Err(CompileError::Syntax("expected attribute name".into()));
                     };
                     self.advance()?;
-                    let Some(idx) = swizzle_index(&attr) else {
+                    if attr == "__next__" {
+                        self.expect(Token::LParen, "'()' after __next__")?;
+                        self.expect(Token::RParen, "')'")?;
+                        expr = Ast::Intrinsic(Intrinsic::Next, vec![expr]);
+                        continue;
+                    }
+                    if let Some(idx) = swizzle_index(&attr) {
+                        expr = Ast::Attr(Box::new(expr), idx);
+                    } else if let Some(&name) = NUMBER_ATTRIBUTES.iter()
+                        .chain(&["is_integer", "format"])
+                        .find(|&&name| name == attr)
+                    {
+                        expr = Ast::Attribute(Box::new(expr), name);
+                    } else {
                         return Err(CompileError::RequiresPython(format!(
                             "unsupported attribute '.{attr}'"
                         )));
-                    };
-                    expr = Ast::Attr(Box::new(expr), idx);
+                    }
                 }
                 _ => break,
             }
@@ -2487,19 +3304,24 @@ impl<'a> Parser<'a> {
 
     fn parse_atom(&mut self) -> Result<Ast, CompileError> {
         match self.token.clone() {
-            Token::Str(text) => {
-                self.advance()?;
-                Ok(Ast::Text(text))
-            }
+            Token::Str(_) | Token::FString(_) => self.parse_strings(),
             Token::Number(v) => {
                 self.advance()?;
                 Ok(Ast::Const(v))
             }
+            Token::Integer(v) => {
+                self.advance()?;
+                Ok(Ast::Typed(v, NumKind::Int))
+            }
+            Token::LBrace => self.parse_brace(),
             Token::LParen => {
                 self.advance()?;
                 if matches!(self.token, Token::RParen) {
                     self.advance()?;
                     return Ok(Ast::Seq(Vec::new(), false));
+                }
+                if let Some(targets) = self.comprehension_targets()? {
+                    return self.parse_comprehension(CompKind::Gen, targets, Token::RParen);
                 }
                 let first = self.parse_expr()?;
                 if matches!(self.token, Token::Comma) {
@@ -2525,6 +3347,9 @@ impl<'a> Parser<'a> {
             }
             Token::LBracket => {
                 self.advance()?;
+                if let Some(targets) = self.comprehension_targets()? {
+                    return self.parse_comprehension(CompKind::List, targets, Token::RBracket);
+                }
                 let mut items = Vec::new();
                 if !matches!(self.token, Token::RBracket) {
                     loop {
@@ -2546,13 +3371,39 @@ impl<'a> Parser<'a> {
                 Ok(Ast::Seq(items, true))
             }
             Token::Ident(name) => {
-                if let Some(index) = self.names.iter().rposition(|item| item == &name) {
+                if let Some(&(_, slot)) = self.locals.iter().rev().find(|(local, _)| local == &name) {
                     self.advance()?;
-                    return Ok(if index == 0 {
-                        Ast::Frame
-                    } else {
-                        Ast::Var((index - 1) as u32)
-                    });
+                    self.capture(slot);
+                    return Ok(Ast::Local(slot));
+                }
+                match name.as_str() {
+                    "None" => {
+                        self.advance()?;
+                        return Ok(Ast::NoneConst);
+                    }
+                    "True" | "False" => {
+                        self.advance()?;
+                        return Ok(Ast::Typed(f64::from(name == "True"), NumKind::Bool));
+                    }
+                    _ => {}
+                }
+                if let Some(index) = self.names.iter().rposition(|item| item == &name) {
+                    if index == 0 || !self.restricted {
+                        self.advance()?;
+                        return Ok(if index == 0 {
+                            Ast::Frame
+                        } else {
+                            Ast::Var((index - 1) as u32)
+                        });
+                    }
+                    let global = builtin_name(&name).is_some()
+                        || math_const(&name).is_some()
+                        || matches!(name.as_str(), "self" | "noise")
+                        || self.math_module && name == "math";
+                    if !global {
+                        self.advance()?;
+                        return Ok(Ast::Undefined);
+                    }
                 }
                 if name == "self" && self.allow_self {
                     self.advance()?;
@@ -2564,6 +3415,10 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 if name == "math" {
+                    if !self.math_module {
+                        self.advance()?;
+                        return Ok(Ast::Undefined);
+                    }
                     self.advance()?;
                     if !matches!(self.token, Token::Dot) {
                         return Err(CompileError::RequiresPython(
@@ -2574,8 +3429,8 @@ impl<'a> Parser<'a> {
                     let Token::Ident(member) = self.token.clone() else {
                         return Err(CompileError::Syntax("expected member after 'math.'".into()));
                     };
+                    self.advance()?;
                     if let Some(c) = math_const(&member) {
-                        self.advance()?;
                         return Ok(Ast::Const(c));
                     }
                     let (args, _) = self.parse_call_args()?;
@@ -2594,15 +3449,41 @@ impl<'a> Parser<'a> {
                             "expected member after 'noise.'".into(),
                         ));
                     };
+                    self.advance()?;
                     let (args, _) = self.parse_call_args()?;
                     return make_noise_call(&member, args);
                 }
-                if let Some(c) = builtin_const(&name) {
+                if let Some(c) = math_const(&name) {
                     self.advance()?;
                     return Ok(Ast::Const(c));
                 }
+                let builtin = builtin_name(&name);
+                self.advance()?;
+                // Unknown names in a function only fail if the body runs.
+                if builtin.is_none() && self.restricted {
+                    return Ok(Ast::Undefined);
+                }
+                if let Some(builtin) = builtin
+                    && !matches!(self.token, Token::LParen)
+                {
+                    return Ok(Ast::Builtin(builtin));
+                }
                 let (args, trailing_comma) = self.parse_call_args()?;
-                make_builtin(&name, args, trailing_comma)
+                let Some(builtin) = builtin else {
+                    return Err(CompileError::Syntax("unknown function or wrong argument count".into()));
+                };
+                // Function arguments and classes only exist as runtime values.
+                let dynamic = matches!(builtin, "map" | "filter" | "type" | "isinstance" | "format")
+                    || args.iter().any(|arg| match arg {
+                        CallArg::Kw(key, _) => {
+                            key == "key" || key == "default" && matches!(builtin, "min" | "max")
+                        }
+                        CallArg::Pos(_) => false,
+                    });
+                if dynamic {
+                    return Ok(call(Ast::Builtin(builtin), args));
+                }
+                make_builtin(builtin, args, trailing_comma)
             }
             Token::Semi => Err(CompileError::RequiresPython(
                 "multi-statement Python expressions are not supported".into(),
@@ -2611,8 +3492,72 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_call_args(&mut self) -> Result<(Vec<CallArg>, bool), CompileError> {
+    /// Adjacent string literals and f-strings, which Python joins.
+    fn parse_strings(&mut self) -> Result<Ast, CompileError> {
+        let mut pieces = Vec::new();
+        let mut formatted = false;
+        loop {
+            match self.token.clone() {
+                Token::Str(text) => pieces.push(FAst::Literal(text)),
+                Token::FString(parts) => {
+                    formatted = true;
+                    pieces.extend(self.parse_fparts(parts)?);
+                }
+                _ => break,
+            }
+            self.advance()?;
+        }
+        if formatted {
+            return Ok(Ast::FString(pieces));
+        }
+        let text = pieces.into_iter().filter_map(|piece| match piece {
+            FAst::Literal(text) => Some(text),
+            FAst::Field { .. } => None,
+        });
+        Ok(Ast::Text(text.collect()))
+    }
+
+    fn parse_fparts(&mut self, parts: Vec<FPart>) -> Result<Vec<FAst>, CompileError> {
+        parts.into_iter().map(|part| -> Result<FAst, CompileError> {
+            Ok(match part {
+                FPart::Text(text) => FAst::Literal(text),
+                FPart::Field { start, end, conversion, spec } => FAst::Field {
+                    value: Box::new(self.parse_field(start, end)?),
+                    conversion,
+                    spec: self.parse_fparts(spec)?,
+                },
+            })
+        }).collect()
+    }
+
+    /// The expression of an f-string replacement field, in the current scope.
+    fn parse_field(&mut self, start: usize, end: usize) -> Result<Ast, CompileError> {
+        let bytes: &'a [u8] = self.lexer.bytes;
+        let outer = std::mem::replace(&mut self.lexer, Lexer { bytes: &bytes[start..end], pos: 0 });
+        let token = std::mem::replace(&mut self.token, Token::Eof);
         self.advance()?;
+        let mut value = self.parse_expr()?;
+        if matches!(self.token, Token::Comma) {
+            let mut items = vec![value];
+            while matches!(self.token, Token::Comma) {
+                self.advance()?;
+                if matches!(self.token, Token::Eof) {
+                    break;
+                }
+                items.push(self.parse_expr()?);
+            }
+            value = Ast::Seq(items, false);
+        }
+        if !matches!(self.token, Token::Eof) {
+            return Err(CompileError::Syntax("f-string: invalid expression".into()));
+        }
+        self.lexer = outer;
+        self.token = token;
+        Ok(value)
+    }
+
+    /// The arguments of a call, starting at its `(`.
+    fn parse_call_args(&mut self) -> Result<(Vec<CallArg>, bool), CompileError> {
         if !matches!(self.token, Token::LParen) {
             return Err(CompileError::Syntax("expected function arguments".into()));
         }
@@ -2620,6 +3565,11 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if matches!(self.token, Token::RParen) {
             self.advance()?;
+            return Ok((args, false));
+        }
+        // A sole generator argument needs no parentheses of its own.
+        if let Some(targets) = self.comprehension_targets()? {
+            args.push(CallArg::Pos(self.parse_comprehension(CompKind::Gen, targets, Token::RParen)?));
             return Ok((args, false));
         }
         let mut keyword_seen = false;
@@ -2676,14 +3626,6 @@ fn math_const(name: &str) -> Option<f64> {
         "inf" => Some(f64::INFINITY),
         "nan" => Some(f64::NAN),
         _ => None,
-    }
-}
-
-fn builtin_const(name: &str) -> Option<f64> {
-    match name {
-        "True" => Some(1.0),
-        "False" => Some(0.0),
-        _ => math_const(name),
     }
 }
 
@@ -2745,54 +3687,118 @@ fn parse_noise_basis(value: &str) -> Result<NoiseBasis, CompileError> {
     NoiseBasis::parse(value).ok_or_else(|| CompileError::Syntax(format!("unsupported noise_basis '{value}'")))
 }
 
-fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Result<Ast, CompileError> {
-    let keywords: &[(&str, f64)] = match name {
-        "int" => &[("base", 10.0)],
-        "sum" => &[("start", 0.0)],
-        "prod" => &[("start", 1.0)],
-        "round" => &[("ndigits", 0.0)],
-        "nextafter" => &[("steps", 1.0)],
-        "isclose" => &[("rel_tol", 1e-9), ("abs_tol", 0.0)],
+/// Attributes of numbers that read as values.
+const NUMBER_ATTRIBUTES: [&str; 4] = ["real", "imag", "numerator", "denominator"];
+
+/// The functions and classes a driver expression can name.
+const BUILTINS: &[&str] = &[
+    "abs", "acos", "acosh", "all", "any", "asin", "asinh", "atan", "atan2", "atanh", "bool", "cbrt", "ceil",
+    "chr", "clamp", "comb", "copysign", "cos", "cosh", "degrees", "dict", "dist", "divmod", "enumerate", "erf",
+    "erfc", "exp", "exp2", "expm1", "fabs", "factorial", "filter", "float", "floor", "fma", "fmax", "fmin",
+    "fmod", "format", "frexp", "fsum", "gamma", "gcd", "hypot", "int", "isclose", "isfinite", "isinf",
+    "isinstance", "isnan", "isnormal", "isqrt", "issubnormal", "iter", "lcm", "ldexp", "len", "lerp", "lgamma",
+    "list", "log", "log10", "log1p", "log2", "map", "max", "min", "modf", "next", "nextafter", "ord", "perm",
+    "pow", "prod", "radians", "range", "remainder", "repr", "reversed", "round", "set", "signbit", "sin",
+    "sinh", "smoothstep", "sorted", "sqrt", "str", "sum", "sumprod", "tan", "tanh", "trunc", "tuple", "type",
+    "ulp", "zip",
+];
+
+fn builtin_name(name: &str) -> Option<&'static str> {
+    BUILTINS.iter().find(|&&builtin| builtin == name).copied()
+}
+
+/// A call of `callee` whose arguments are bound at run time.
+fn call(callee: Ast, args: Vec<CallArg>) -> Ast {
+    let mut positional = Vec::new();
+    let mut keywords = Vec::new();
+    for arg in args {
+        match arg {
+            CallArg::Pos(value) => positional.push(value),
+            CallArg::Kw(name, value) => keywords.push((name, value)),
+        }
+    }
+    Ast::Call { callee: Box::new(callee), args: positional, keywords }
+}
+
+/// Keyword names, defaults and default types of the builtins that take them,
+/// in positional order.
+fn keyword_parameters(name: &str) -> &'static [(&'static str, f64, NumKind)] {
+    use NumKind::{Bool, Float, Int};
+    match name {
+        "sorted" => &[("reverse", 0.0, Bool)],
+        "enumerate" => &[("start", 0.0, Int)],
+        "int" => &[("base", 10.0, Int)],
+        "sum" => &[("start", 0.0, Int)],
+        "prod" => &[("start", 1.0, Int)],
+        "round" => &[("ndigits", 0.0, Int)],
+        "nextafter" => &[("steps", 1.0, Int)],
+        "isclose" => &[("rel_tol", 1e-9, Float), ("abs_tol", 0.0, Float)],
         _ => &[],
-    };
+    }
+}
+
+/// Place keyword arguments after the positional ones, filling the gaps with
+/// defaults.
+fn order_arguments<T>(
+    name: &str,
+    positional: Vec<T>,
+    keywords: Vec<(String, T)>,
+    default_value: impl Fn(f64, NumKind) -> T,
+) -> Result<Vec<T>, String> {
+    let parameters = keyword_parameters(name);
     let required = if matches!(name, "nextafter" | "isclose") { 2 } else { 1 };
     let max_positional = match name {
-        "prod" => 1,
+        "prod" | "sorted" => 1,
         "isclose" => 2,
         _ => usize::MAX,
     };
-    let mut args = Vec::with_capacity(raw_args.len());
-    let mut named: [Option<Ast>; 2] = [None, None];
-    for arg in raw_args {
-        match arg {
-            CallArg::Pos(e) if args.len() < max_positional => args.push(e),
-            CallArg::Kw(k, e) => {
-                let Some(i) = keywords.iter().position(|(key, _)| key == &k) else {
-                    return Err(CompileError::Syntax(format!("unexpected keyword '{k}' to '{name}'")));
-                };
-                if named[i].is_some() || args.len() < required || args.len() > required + i {
-                    return Err(CompileError::Syntax(format!("invalid keyword '{k}' to '{name}'")));
-                }
-                named[i] = Some(e);
-            }
-            _ => return Err(CompileError::Syntax(format!("too many positional arguments to '{name}'"))),
+    let mut args = positional;
+    if args.len() > max_positional {
+        return Err(format!("too many positional arguments to '{name}'"));
+    }
+    let mut named: [Option<T>; 2] = [None, None];
+    for (key, value) in keywords {
+        let Some(i) = parameters.iter().position(|(parameter, ..)| *parameter == key) else {
+            return Err(format!("unexpected keyword '{key}' to '{name}'"));
+        };
+        if named[i].is_some() || args.len() < required || args.len() > required + i {
+            return Err(format!("invalid keyword '{key}' to '{name}'"));
         }
+        named[i] = Some(value);
     }
     if let Some(last) = named.iter().rposition(Option::is_some) {
-        for (idx, (slot, &(_, default))) in named.into_iter().zip(keywords).take(last + 1).enumerate() {
+        for (idx, (slot, &(_, value, kind))) in named.into_iter().zip(parameters).take(last + 1).enumerate() {
             if args.len() <= required + idx {
-                args.push(slot.unwrap_or(Ast::Const(default)));
+                args.push(slot.unwrap_or_else(|| default_value(value, kind)));
             }
         }
     }
-    let count = args.len();
+    Ok(args)
+}
+
+/// The operation a builtin performs for a given argument count.
+#[derive(Clone, Copy, Debug)]
+enum Callee {
+    Constant(f64, NumKind),
+    Func1(Func1),
+    Func2(Func2),
+    Func3(Func3),
+    Min,
+    Max,
+    Hypot,
+    Intrinsic(Intrinsic),
+}
+
+fn select_builtin(name: &str, count: usize, trailing_comma: bool) -> Option<Callee> {
     let intrinsic = match (name, count) {
         ("min", 1) if trailing_comma => Some(Intrinsic::Min),
         ("max", 1) if trailing_comma => Some(Intrinsic::Max),
-        ("min", 1..) => return Ok(Ast::Min(args)),
-        ("max", 1..) => return Ok(Ast::Max(args)),
-        ("hypot", _) => return Ok(Ast::Hypot(args)),
-        ("bool" | "int" | "float", 0) => return Ok(Ast::Const(0.0)),
+        ("min", 1..) => return Some(Callee::Min),
+        ("max", 1..) => return Some(Callee::Max),
+        ("hypot", _) => return Some(Callee::Hypot),
+        ("bool", 0) => return Some(Callee::Constant(0.0, NumKind::Bool)),
+        ("int", 0) => return Some(Callee::Constant(0.0, NumKind::Int)),
+        ("float", 0) => return Some(Callee::Constant(0.0, NumKind::Float)),
         ("len", 1) => Some(Intrinsic::Len),
         ("float", 1) => Some(Intrinsic::Float),
         ("int", 1..=2) => Some(Intrinsic::Int),
@@ -2810,10 +3816,27 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Res
         ("modf", 1) => Some(Intrinsic::Modf),
         ("nextafter", 2..=3) => Some(Intrinsic::Nextafter),
         ("isclose", 2..=4) => Some(Intrinsic::Isclose),
+        ("str", 0..=1) => Some(Intrinsic::Str),
+        ("repr", 1) => Some(Intrinsic::Repr),
+        ("ord", 1) => Some(Intrinsic::Ord),
+        ("chr", 1) => Some(Intrinsic::Chr),
+        ("divmod", 2) => Some(Intrinsic::Divmod),
+        ("any", 1) => Some(Intrinsic::Any),
+        ("all", 1) => Some(Intrinsic::All),
+        ("sorted", 1..=2) => Some(Intrinsic::Sorted),
+        ("reversed", 1) => Some(Intrinsic::Reversed),
+        ("iter", 1) => Some(Intrinsic::Iter),
+        ("next", 1..=2) => Some(Intrinsic::Next),
+        ("list", 0..=1) => Some(Intrinsic::List),
+        ("tuple", 0..=1) => Some(Intrinsic::Tuple),
+        ("set", 0..=1) => Some(Intrinsic::Set),
+        ("enumerate", 1..=2) => Some(Intrinsic::Enumerate),
+        ("zip", _) => Some(Intrinsic::Zip),
+        ("range", 1..=3) => Some(Intrinsic::Range),
         _ => None,
     };
     if let Some(fun) = intrinsic {
-        return Ok(Ast::Intrinsic(fun, args));
+        return Some(Callee::Intrinsic(fun));
     }
     if count == 1 {
         let f = match name {
@@ -2861,9 +3884,7 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Res
             "isnan" => Some(Func1::IsNan),
             _ => None,
         };
-        if let Some(f) = f {
-            return Ok(Ast::Func1(f, Box::new(args.into_iter().next().unwrap())));
-        }
+        return f.map(Callee::Func1);
     } else if count == 2 {
         let f = match name {
             "atan2" => Some(Func2::Atan2),
@@ -2878,14 +3899,7 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Res
             "ldexp" => Some(Func2::Ldexp),
             _ => None,
         };
-        if let Some(f) = f {
-            let mut it = args.into_iter();
-            return Ok(Ast::Func2(
-                f,
-                Box::new(it.next().unwrap()),
-                Box::new(it.next().unwrap()),
-            ));
-        }
+        return f.map(Callee::Func2);
     } else if count == 3 {
         let f = match name {
             "lerp" => Some(Func3::Lerp),
@@ -2894,17 +3908,41 @@ fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Res
             "fma" => Some(Func3::Fma),
             _ => None,
         };
-        if let Some(f) = f {
-            let mut it = args.into_iter();
-            return Ok(Ast::Func3(
-                f,
-                Box::new(it.next().unwrap()),
-                Box::new(it.next().unwrap()),
-                Box::new(it.next().unwrap()),
-            ));
+        return f.map(Callee::Func3);
+    }
+    None
+}
+
+fn make_builtin(name: &str, raw_args: Vec<CallArg>, trailing_comma: bool) -> Result<Ast, CompileError> {
+    let mut positional = Vec::with_capacity(raw_args.len());
+    let mut keywords = Vec::new();
+    for arg in raw_args {
+        match arg {
+            CallArg::Pos(value) => positional.push(value),
+            CallArg::Kw(name, value) => keywords.push((name, value)),
         }
     }
-    Err(CompileError::Syntax(
-        "unknown function or wrong argument count".into(),
-    ))
+    if name == "dict" {
+        if !positional.is_empty() {
+            return Err(CompileError::RequiresPython("dict() takes keywords only".into()));
+        }
+        return Ok(Ast::Dict(keywords.into_iter().map(|(key, value)| (Ast::Text(key), value)).collect()));
+    }
+    let args = order_arguments(name, positional, keywords, |value, kind| constant((value, kind)))
+        .map_err(CompileError::Syntax)?;
+    let Some(callee) = select_builtin(name, args.len(), trailing_comma) else {
+        return Err(CompileError::Syntax("unknown function or wrong argument count".into()));
+    };
+    let mut rest = args.into_iter();
+    let mut next = || rest.next().map(Box::new).ok_or_else(|| CompileError::Syntax("missing argument".into()));
+    Ok(match callee {
+        Callee::Constant(value, kind) => constant((value, kind)),
+        Callee::Func1(f) => Ast::Func1(f, next()?),
+        Callee::Func2(f) => Ast::Func2(f, next()?, next()?),
+        Callee::Func3(f) => Ast::Func3(f, next()?, next()?, next()?),
+        Callee::Min => Ast::Min(rest.collect()),
+        Callee::Max => Ast::Max(rest.collect()),
+        Callee::Hypot => Ast::Hypot(rest.collect()),
+        Callee::Intrinsic(fun) => Ast::Intrinsic(fun, rest.collect()),
+    })
 }

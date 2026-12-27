@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use glam::{Mat4, Vec3};
 
+#[derive(Clone)]
 pub(super) struct Mapping {
     planes: Vec<(Vec3, f32)>,
     inverse_length: f32,

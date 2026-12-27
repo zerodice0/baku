@@ -89,6 +89,26 @@ impl Settings {
             paths,
         }
     }
+    pub(super) fn handle_bones<'a>(&'a self, arm: &'a Armature) -> impl Iterator<Item = usize> + 'a {
+        self.ends.iter().flat_map(|end| {
+            let parent = end.target.filter(|_| end.flags != 0).and_then(|handle| arm.bones[handle].parent);
+            end.target.into_iter().chain(parent)
+        })
+    }
+    pub(super) fn unchanged(
+        &self, settings: &[Settings], arm: &Armature, matrices: &[Mat4], previous: &[Mat4],
+        values: Option<&Values>, before: Option<&Values>,
+    ) -> bool {
+        if values.is_some() != before.is_some() { return false; }
+        let path_equal = |path: &(String, i32)| values.and_then(|v| v.get(path)) == before.and_then(|v| v.get(path));
+        self.paths.iter().all(path_equal) && self.ends.iter().enumerate().all(|(side, end)| {
+            let Some(handle) = end.target else { return true; };
+            matrices[handle] == previous[handle]
+                && (end.flags == 0 || arm.bones[handle].parent.is_none_or(|p| matrices[p] == previous[p]))
+                && (side != 0 || self.flags & 1 == 0 || path_equal(&settings[handle].paths[3]))
+        })
+    }
+
     fn offsets(&self, values: Option<&Values>) -> [f32; 8] {
         std::array::from_fn(|i| {
             self.base[i]

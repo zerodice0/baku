@@ -143,9 +143,13 @@ pub struct Skin {
     pub weights: Vec<Vec<(u32, f32)>>,
     pub dual_quaternion: bool,
     pub mask: Option<crate::armature::ArmatureMask>,
-    /// Mesh-to-armature transform at bind time, set for segmented rigs.
+    /// Mesh-to-armature transform at bind time, set for segmented rigs and envelopes.
     bind: Mat4,
+    sources: WeightSources,
     object: u64,
+    /// Group weights before envelopes, kept when the final weights depend on
+    /// where shape keys put the points.
+    unshaped: Option<Vec<Vec<(u32, f32)>>>,
     keys: Option<ShapeKeys>,
     animation: Option<AnimData>,
 }
@@ -249,17 +253,120 @@ fn bone_weights(
                 mapped.push((i as u32, w));
             }
         }
-        // BKE armature_deform skips negligible contributions rather than
-        // amplifying a near-zero influence to full weight.
-        let sum = mapped.iter().map(|pair| pair.1).sum::<f32>();
-        ensure!(sum.is_finite(), "vertex weight sum overflow");
-        if sum <= 1e-4 {
-            mapped.clear();
-        }
         weights.push(mapped);
     }
     weights.resize_with(count, Vec::new);
     Ok(weights)
+}
+
+/// Which `ArmatureModifierData.deformflag` weight sources a modifier reads.
+#[derive(Clone, Copy, Debug)]
+pub struct WeightSources {
+    pub groups: bool,
+    pub envelope: bool,
+}
+
+impl WeightSources {
+    pub fn from_deformflag(flags: i64) -> Self {
+        Self { groups: flags & 1 != 0, envelope: flags & 2 != 0 }
+    }
+}
+
+/// `BONE_MULT_VG_ENV`
+pub const MULT_VG_ENV: i32 = 1 << 11;
+pub use crate::bendy::BBone;
+
+/// The rest of `armature_vert_task_with_dvert`: envelope multipliers, the
+/// envelope fallback for vertices no group reached, and the contribution
+/// threshold below which a vertex stays where it is.
+fn finish_weights(
+    armature: &ba_blend::rig::Armature,
+    to_armature: Mat4,
+    positions: &[Vec3],
+    envelope: bool,
+    weights: &mut [Vec<(u32, f32)>],
+) -> Result<()> {
+    for (vertex, entries) in weights.iter_mut().enumerate() {
+        let deformed = !entries.is_empty();
+        let position = positions.get(vertex).map(|&p| to_armature.transform_point3(p));
+        for (bone, weight) in entries.iter_mut() {
+            let bone = &armature.bones[*bone as usize];
+            if bone.flag & MULT_VG_ENV != 0 && let Some(co) = position {
+                *weight *= Envelope::from(bone).factor(co);
+            }
+        }
+        if !deformed && envelope && let Some(co) = position {
+            for (i, bone) in armature.bones.iter().enumerate() {
+                if bone.flag & (1 << 12) == 0 && bone.envelope_weight != 0. {
+                    entries.push((i as u32, Envelope::from(bone).factor(co) * bone.envelope_weight));
+                }
+            }
+        }
+        entries.retain(|&(_, w)| w != 0.);
+        // BKE armature_deform skips negligible contributions rather than
+        // amplifying a near-zero influence to full weight.
+        let sum = entries.iter().map(|pair| pair.1).sum::<f32>();
+        ensure!(sum.is_finite(), "vertex weight sum overflow");
+        if sum <= 1e-4 {
+            entries.clear();
+        }
+    }
+    Ok(())
+}
+
+/// A bone's rest deform envelope in armature space.
+#[derive(Clone, Copy, Debug)]
+pub struct Envelope {
+    head: Vec3,
+    tail: Vec3,
+    head_radius: f32,
+    tail_radius: f32,
+    distance: f32,
+}
+
+impl From<&ba_blend::rig::Bone> for Envelope {
+    fn from(bone: &ba_blend::rig::Bone) -> Self {
+        Self {
+            head: Vec3::from_array(bone.arm_head),
+            tail: Vec3::from_array(bone.arm_tail),
+            head_radius: bone.head_radius,
+            tail_radius: bone.tail_radius,
+            distance: bone.envelope_distance,
+        }
+    }
+}
+
+impl Envelope {
+    /// `distfactor_to_bone`: full inside the bone capsule, quadratic falloff
+    /// over the envelope distance outside it.
+    pub fn factor(&self, co: Vec3) -> f32 {
+        let falloff = |distance_squared: f32, radius: f32| {
+            if distance_squared < radius * radius {
+                return 1.;
+            }
+            let limit = radius + self.distance;
+            if self.distance == 0. || distance_squared >= limit * limit {
+                return 0.;
+            }
+            let d = distance_squared.sqrt() - radius;
+            1. - d * d / (self.distance * self.distance)
+        };
+        let axis = self.tail - self.head;
+        let length = axis.length();
+        let height = (co - self.head).dot(axis.normalize_or_zero());
+        if height < 0. {
+            falloff(co.distance_squared(self.head), self.head_radius)
+        } else if height > length {
+            falloff(self.tail.distance_squared(co), self.tail_radius)
+        } else {
+            let radius = if length != 0. {
+                self.head_radius + (self.tail_radius - self.head_radius) * (height / length)
+            } else {
+                self.head_radius
+            };
+            falloff(co.distance_squared(self.head) - height * height, radius)
+        }
+    }
 }
 
 fn mapped_weight(map: &[Option<usize>], group: u32) -> Option<usize> {
@@ -306,7 +413,8 @@ impl Skin {
         }
         let modifier = modifier.context("no matching armature modifier")?;
         let flags = modifier.int("deformflag");
-        ensure!(flags & 1 != 0, "armature requires vertex groups");
+        let sources = WeightSources::from_deformflag(flags);
+        ensure!(sources.groups || sources.envelope, "armature uses neither vertex groups nor envelopes");
         let data = resolve(object.follow("data").context("missing skinned mesh")?)?;
         let mesh = data.file().mesh(data.old())?;
         let mask = crate::armature::modifier_mask(
@@ -315,13 +423,14 @@ impl Skin {
             flags & i64::from(crate::armature::ARM_DEF_INVERT_VGROUP) != 0,
         )?;
         let groups = group_names(object, &mesh);
-        let source = if mesh.weights.len() == mesh.positions.len() && !mesh.weights.is_empty() {
-            mesh.weights.clone()
-        } else if mesh.positions.is_empty() {
+        let source = if !sources.groups || mesh.positions.is_empty() {
             Vec::new()
+        } else if mesh.weights.len() == mesh.positions.len() && !mesh.weights.is_empty() {
+            mesh.weights.clone()
         } else {
             legacy_weights(data, mesh.positions.len())?
         };
+        // Envelopes need the bind transform; `Rig::read` finishes these.
         let weights = bone_weights(pose, &groups, &source, mesh.positions.len())?;
         let key = if data.ptr("key") != 0 {
             Some(resolve(data.follow("key").context("missing linked shape key")?)?)
@@ -373,6 +482,8 @@ impl Skin {
             dual_quaternion: flags & 4 != 0,
             mask,
             bind: Mat4::IDENTITY,
+            sources,
+            unshaped: None,
         })
     }
 
@@ -407,7 +518,7 @@ pub struct Rig {
     actions: Vec<Action>,
     stacks: crate::fmodifier::Stacks,
     dense: Option<crate::dense::DensePose>,
-    segments: crate::bendy::Segments,
+    segments: std::sync::Arc<crate::bendy::Segments>,
     skins: Vec<Skin>,
     /// Scene frame the file was saved at, when the file has a scene.
     saved_frame: Option<f32>,
@@ -437,6 +548,8 @@ pub struct Frame {
     pub world: Mat4,
     /// Matrices indexed like `Rig::pose().armature().bones`, in armature space.
     pub bones: Vec<Mat4>,
+    /// Evaluated location, rotation and scale channels, in the same bone order.
+    pub channels: Vec<Transform>,
     pub deform_palette: Vec<Mat4>,
     pub skins: Vec<SkinFrame>,
     /// Animated non-transform channels used by the B-Bone evaluator.
@@ -532,7 +645,24 @@ impl Rig {
         meshes: &[&str],
         resolve: impl Fn(Value<'a>) -> Result<Value<'a>>,
     ) -> Result<Self> {
-        Self::bind_resolved(file, name, meshes, &resolve, true)
+        Self::bind_resolved(file, name, meshes, &resolve, true, None)
+    }
+
+    /// Refresh authored transforms when only pose channels changed since this binding.
+    /// Constraint targets and dense animation bindings still use the complete rebind.
+    pub fn refresh_local_pose(&mut self, owner: Value<'_>, channels: impl Iterator<Item = u64>) -> Result<bool> {
+        if self.dense.is_some() {
+            return Ok(false);
+        }
+        self.pose.refresh_local_channels(owner, channels)
+    }
+
+    /// Re-read pose and dependencies while retaining an unchanged local mesh binding.
+    /// Call only after checking armature-data, mesh-data and modifier revisions.
+    pub fn refresh_pose_binding(&mut self, file: &Blend<'_>, name: &str, meshes: &[&str]) -> Result<()> {
+        let next = Self::bind_resolved(file, name, meshes, &Ok, true, Some(self))?;
+        *self = next;
+        Ok(())
     }
 
     fn bind_resolved<'a>(
@@ -541,6 +671,7 @@ impl Rig {
         meshes: &[&str],
         resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
         allow_external: bool,
+        previous: Option<&mut Self>,
     ) -> Result<Self> {
         let lookup = |name: &str| {
             let raw = file
@@ -572,6 +703,7 @@ impl Rig {
                 .is_some_and(|v| std::ptr::eq(v.file(), owner.file()) && v.old() == owner.old())
         })
         .ok();
+        let segments = std::sync::Arc::new(crate::bendy::Segments::new(&armature, data, owner)?);
         let bound = (|| -> Result<(PosePlan, external::Sources, Vec<Value<'a>>)> {
             let mut source = source.clone();
             let decoded = crate::constraints::transform_constraint::decode_pose(owner, &source)?;
@@ -650,26 +782,35 @@ impl Rig {
                             c.subtarget.clear();
                             required.push(obj);
                         } else if c.target != id && !c.subtarget.is_empty() && allow_external {
-                            external.bind(obj, c, resolve)?;
+                            let owner_rest = armature.bones.iter().find(|bone| bone.name == channel.name)
+                                .map_or(Mat4::IDENTITY, |bone| Mat4::from_cols_array_2d(&bone.rest));
+                            external.bind(obj, c, owner_rest, resolve)?;
                         } else {
                             required.push(obj);
                         }
                     }
-                    for (old, name) in [
-                        (&mut c.pole_target, &mut c.pole_subtarget),
-                        (&mut c.space_object, &mut c.space_subtarget),
+                    let ik = c.kind == ba_blend::pose::IK;
+                    for (old, name, ik_pole) in [
+                        (&mut c.pole_target, &mut c.pole_subtarget, ik),
+                        (&mut c.space_object, &mut c.space_subtarget, false),
                     ] {
                         if *old == 0 {
                             continue;
                         }
                         let obj = target(*old)?;
                         *old = scope.id(obj);
+                        let space = if ik_pole { c.target_space } else { 0 };
                         if obj.int("type") == 1 && !name.is_empty() {
-                            *old = external.bind_group(*old, obj.old(), name, 0);
+                            *old = external.bind_group(*old, obj.old(), name, space);
                             name.clear();
                             required.push(obj);
                         } else if *old != id && !name.is_empty() && allow_external {
-                            *old = external.bind_target(obj, *old, name, 0, 0., false, resolve)?;
+                            *old = if ik_pole {
+                                external.bind_sample(obj, *old, name, space, c.head_tail,
+                                    c.kind, c.flags, Mat4::IDENTITY, resolve)?
+                            } else {
+                                external.bind_target(obj, *old, name, 0, 0., false, resolve)?
+                            };
                             name.clear();
                         } else {
                             required.push(obj);
@@ -698,13 +839,14 @@ impl Rig {
                 &stretches,
                 Some((extras, constraint_actions)),
                 saved.as_ref(),
+                Some(segments.clone()),
+                Some(owner),
             )?;
             pose.set_paths(paths);
-            pose.set_ik_joints(owner);
             Ok((pose, external, required))
         })();
         let mut saved_pose_reason = None;
-        let (pose, external, mut required) = match bound {
+        let (mut pose, external, mut required) = match bound {
             Ok(bound) => bound,
             Err(error) => {
                 saved_pose_reason = Some(format!("{error:#}"));
@@ -718,13 +860,23 @@ impl Rig {
             }
         };
         let mut skins = Vec::new();
-        for &mesh in meshes {
+        let mut retained = Vec::new();
+        if let Some(old) = &previous {
+            ensure!(old.skins.len() == meshes.len(), "changed skin count");
+        }
+        for (i, &mesh) in meshes.iter().enumerate() {
             let obj = lookup(mesh)?;
             required.push(obj);
-            skins.push(
-                Skin::read(obj, &mut scope, id, &pose, resolve)
-                    .with_context(|| format!("binding {mesh}"))?,
-            );
+            if let Some(old) = &previous {
+                ensure!(old.skins[i].name == mesh && obj.follow("data").is_some_and(|m| m.ptr("key") == 0),
+                    "changed or animated shape-key binding");
+                retained.push(scope.id(obj));
+            } else {
+                skins.push(
+                    Skin::read(obj, &mut scope, id, &pose, resolve)
+                        .with_context(|| format!("binding {mesh}"))?,
+                );
+            }
         }
         let mut objects = Vec::new();
         let mut done = HashSet::new();
@@ -793,8 +945,12 @@ impl Rig {
             .and_then(|o| o.animation.as_ref())
             .filter(|_| drivers.as_ref().is_none_or(|d| !d.reads_animation()))
             .and_then(|data| crate::dense::DensePose::bind(data, &actions, &pose));
-        let segments = crate::bendy::Segments::new(pose.armature(), data, owner)?;
-        if segments.enabled() {
+        if let Some(old) = &previous {
+            ensure!(old.segments.rest() == segments.rest(), "changed B-Bone rest binding");
+        }
+        let envelopes = skins.iter().any(|s: &Skin| s.sources.envelope)
+            || !skins.is_empty() && pose.armature().bones.iter().any(|b| b.flag & MULT_VG_ENV != 0);
+        if segments.enabled() || envelopes {
             let mut world = HashMap::<u64, Mat4>::new();
             for obj in &objects {
                 let local = obj.local(&Values::new())?;
@@ -812,13 +968,33 @@ impl Rig {
                 rig.determinant().abs() > 1e-20,
                 "singular armature bind transform"
             );
+            if let Some(old) = &previous {
+                for (skin, object) in old.skins.iter().zip(&retained) {
+                    let mesh = world.get(object).context("missing skin bind transform")?;
+                    ensure!(skin.bind == rig.inverse() * *mesh, "changed B-Bone mesh bind space");
+                }
+            }
             for skin in &mut skins {
                 let mesh = world
                     .get(&skin.object)
                     .context("missing skin bind transform")?;
                 skin.bind = rig.inverse() * *mesh;
+            }
+        }
+        let multiplies = pose.armature().bones.iter().any(|b| b.flag & MULT_VG_ENV != 0);
+        for skin in &mut skins {
+            if !skin.deltas.is_empty() && (skin.sources.envelope || multiplies) {
+                skin.unshaped = Some(skin.weights.clone());
+            }
+            finish_weights(pose.armature(), skin.bind, &skin.basis, skin.sources.envelope, &mut skin.weights)?;
+            if segments.enabled() {
                 segments.split(pose.armature(), skin.bind, &skin.basis, &mut skin.weights);
             }
+        }
+        if let Some(old) = previous {
+            pose.retain_plain_evaluation(&mut old.pose);
+            skins = std::mem::take(&mut old.skins);
+            for (skin, object) in skins.iter_mut().zip(retained) { skin.object = object; }
         }
         let saved_frame = saved_frame(file);
         let drivers_failed =
@@ -868,6 +1044,9 @@ impl Rig {
     pub fn bbone_index(&self, i: usize, co: Vec3) -> Result<(usize, f32)> {
         self.segments.index(self.pose.armature(), i, co)
     }
+    pub fn bbone(&self, i: usize) -> Option<BBone> {
+        self.segments.bbone(self.pose.armature(), i)
+    }
     pub fn bbone_handles(&self, frame: &Frame, i: usize, rest: bool, ease: bool, offsets: bool) -> Result<[(Vec3, f32);2]> {
         self.segments.handle_vectors(self.pose.armature(), &frame.bones, i,
             if rest || self.rest_position { None } else { Some(&frame.bone_values) }, ease, offsets)
@@ -892,6 +1071,54 @@ impl Rig {
     pub fn skins(&self) -> &[Skin] {
         &self.skins
     }
+
+    /// Move the initial weights into a position-only deformation program.
+    /// Pose sampling and shape-dependent weight updates do not read them.
+    pub fn take_position_skin_weights(&mut self, index: usize) -> Vec<Vec<(u32, f32)>> {
+        std::mem::take(&mut self.skins[index].weights)
+    }
+
+    /// Once a position-only program owns its inputs, the rig only retains
+    /// streams that are needed to recompute shape-dependent weights.
+    pub fn release_position_skin_inputs(&mut self) {
+        for skin in &mut self.skins {
+            skin.indices = Vec::new();
+            skin.face_offsets = Vec::new();
+            if skin.unshaped.is_none() {
+                skin.basis = Vec::new();
+                skin.deltas = Vec::new();
+                skin.mask = None;
+            }
+        }
+    }
+
+    /// Whether the weights of skin `index` change with its shape keys, so
+    /// [`Self::shaped_weights`] replaces [`Skin::weights`] per sample.
+    pub fn weights_follow_shapes(&self, index: usize) -> bool {
+        self.skins.get(index).is_some_and(|skin| skin.unshaped.is_some())
+    }
+    /// The weights of skin `index` at the shape-key `coefficients` of a
+    /// sample: envelopes apply to the points the shape keys produced. `None`
+    /// when [`Skin::weights`] holds for every sample.
+    pub fn shaped_weights(&self, index: usize, coefficients: &[f32]) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
+        let skin = self.skins.get(index).context("missing skin")?;
+        let Some(unshaped) = &skin.unshaped else { return Ok(None) };
+        ensure!(coefficients.len() == skin.deltas.len(), "shape coefficient count");
+        let mut positions = skin.basis.clone();
+        for (delta, &coefficient) in skin.deltas.iter().zip(coefficients) {
+            if coefficient != 0. {
+                for (position, &offset) in positions.iter_mut().zip(delta) {
+                    *position += offset * coefficient;
+                }
+            }
+        }
+        let mut weights = unshaped.clone();
+        finish_weights(self.pose.armature(), skin.bind, &positions, skin.sources.envelope, &mut weights)?;
+        if self.segments.enabled() {
+            self.segments.split(self.pose.armature(), skin.bind, &positions, &mut weights);
+        }
+        Ok(Some(weights))
+    }
     /// Palette weights for vertices that are not the bound mesh of skin
     /// `index` but are deformed like it: groups resolve to deforming bones
     /// and segmented bones split at `positions`, as the skin's own weights.
@@ -901,9 +1128,30 @@ impl Rig {
         groups: &[String],
         weights: &[Vec<(u32, f32)>],
         positions: &[Vec3],
+        sources: WeightSources,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         let skin = self.skins.get(index).context("missing skin")?;
-        self.bind_point_weights(skin.bind,groups,weights,positions)
+        self.bind_deform_weights(skin.bind, groups, weights, positions, sources)
+    }
+
+    /// Armature-deform weights for any point stream: groups (when the
+    /// modifier uses them), envelopes and envelope multipliers.
+    pub fn bind_deform_weights(
+        &self,
+        to_armature: Mat4,
+        groups: &[String],
+        weights: &[Vec<(u32, f32)>],
+        positions: &[Vec3],
+        sources: WeightSources,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        ensure!(weights.len() <= positions.len(), "vertex weight count");
+        let weights = if sources.groups { weights } else { &[] };
+        let mut out = bone_weights(&self.pose, groups, weights, positions.len())?;
+        finish_weights(self.pose.armature(), to_armature, positions, sources.envelope, &mut out)?;
+        if self.segments.enabled() {
+            self.segments.split(self.pose.armature(), to_armature, positions, &mut out);
+        }
+        Ok(out)
     }
 
     /// Bind a point geometry stream that did not originate in a Mesh ID.
@@ -916,6 +1164,11 @@ impl Rig {
     ) -> Result<Vec<Vec<(u32,f32)>>> {
         ensure!(weights.len() <= positions.len(), "vertex weight count");
         let mut out = bone_weights(&self.pose, groups, weights, positions.len())?;
+        for entries in &mut out {
+            if entries.iter().map(|pair| pair.1).sum::<f32>() <= 1e-4 {
+                entries.clear();
+            }
+        }
         if self.segments.enabled() {
             self.segments.split(self.pose.armature(),to_armature,positions,&mut out);
         }
@@ -1076,6 +1329,7 @@ impl Rig {
         Ok(Frame {
             world,
             bones,
+            channels,
             deform_palette:deform,
             skins,
             bone_values: rig_values,

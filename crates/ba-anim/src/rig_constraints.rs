@@ -31,12 +31,21 @@ pub const CLAMP_TO: i32 = 18;
 pub const SPLINE_IK: i32 = 22;
 pub const ARMATURE: i32 = 30;
 pub const SHRINKWRAP: i32 = 20;
+pub const FOLLOW_TRACK: i32 = 26;
+pub const CAMERA_SOLVER: i32 = 27;
+pub const OBJECT_SOLVER: i32 = 28;
+pub const TRANSFORM_CACHE: i32 = 29;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct IkSettings {
     pub(crate) flags: i32,
     pub(crate) position_weight: f32,
     pub(crate) rotation_weight: f32,
+    /// `bKinematicConstraint.type`: 0 Copy Pose, 1 Distance.
+    pub(crate) kind: i32,
+    /// `LIMITDIST_*` and the distance of a Distance constraint.
+    pub(crate) mode: i32,
+    pub(crate) distance: f32,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -44,6 +53,10 @@ pub(crate) struct IkJoint {
     pub(crate) flags: i64,
     pub(crate) stiffness: [f32; 3],
     pub(crate) stretch: f32,
+    pub(crate) limit_min: [f32; 3],
+    pub(crate) limit_max: [f32; 3],
+    /// `ikrotweight` of the rotation target (`use_ik_rotation_control`).
+    pub(crate) rot_weight: f32,
 }
 
 impl IkJoint {
@@ -52,11 +65,15 @@ impl IkJoint {
             flags: raw.int("ikflag"),
             stiffness: raw.floats("stiffness"),
             stretch: raw.float("ikstretch"),
+            limit_min: raw.floats("limitmin"),
+            limit_max: raw.floats("limitmax"),
+            rot_weight: raw.float("ikrotweight"),
         }
     }
 
     pub(crate) fn active(self, stretch: bool) -> bool {
-        self.flags & 63 != 0 || self.stiffness.iter().any(|&v| v != 0.)
+        // Locks, limits and the transform-only temporary locks.
+        self.flags & (63 | (7 << 10)) != 0 || self.stiffness.iter().any(|&v| v != 0.)
             || stretch && self.stretch > 0.
     }
 }
@@ -89,10 +106,45 @@ impl SurfaceSettings {
     }
 }
 
+pub const GEOMETRY_ATTRIBUTE: i32 = 31;
+
+/// `bGeometryAttributeConstraint`: which element of the target mesh is read and
+/// how it combines with the owner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttributeSettings {
+    pub name: String,
+    pub domain: i8,
+    pub data_type: i64,
+    pub sample_index: i64,
+    pub mix_mode: i64,
+    pub flags: i64,
+    pub apply_target_transform: bool,
+}
+
+impl AttributeSettings {
+    pub fn read(data: Value<'_>) -> Result<Self> {
+        ensure!(data.ty() == "bGeometryAttributeConstraint", "invalid Geometry Attribute data");
+        let name = data.data("attribute_name").unwrap_or_default();
+        let name = std::str::from_utf8(name.split(|&b| b == 0).next().unwrap_or_default())
+            .context("invalid attribute name")?;
+        Ok(Self {
+            name: name.to_owned(),
+            domain: i8::try_from(data.int("domain")).context("invalid attribute domain")?,
+            data_type: data.int("data_type"),
+            sample_index: data.int("sample_index"),
+            mix_mode: data.int("mix_mode"),
+            flags: data.int("flags"),
+            apply_target_transform: data.int("apply_target_transform") != 0,
+        })
+    }
+}
+
 /// Dependencies that must be sampled by the scene evaluator.
 pub enum GeometryRequest<'a> {
     ObjectWorld { object: u64 },
+    SceneConstraint { bone: &'a str, constraint: &'a str, owner: Mat4 },
     Surface { object: u64, settings: SurfaceSettings, owner: Mat4, world: Mat4 },
+    Attribute { object: u64, settings: &'a AttributeSettings, owner: Mat4, world: Mat4 },
     VertexGroup { object: u64, name: &'a str, world: Mat4 },
 }
 
@@ -119,9 +171,8 @@ impl CurvePath {
             ensure!(adt.ptr("drivers.first") == 0, "unsupported constraint curve drivers");
             let data = crate::action::anim_data(adt).context("invalid curve animation")?;
             let mut actions: Vec<Action> = Vec::new();
-            let bindings = std::iter::once((data.action, data.slot_handle)).chain(
-                data.tracks.iter().flat_map(|track| &track.strips).map(|s| (s.action, s.slot_handle)),
-            );
+            let bindings = [(data.action, data.slot_handle), (data.temporary_action, data.temporary_slot)]
+                .into_iter().chain(data.strips().map(|s| (s.action, s.slot_handle)));
             for (id, slot) in bindings.filter(|&(id, _)| id != 0) {
                 let action = if let Some(index) = actions.iter().position(|a| a.old == id) {
                     &actions[index]
@@ -145,6 +196,37 @@ impl CurvePath {
                 .context("missing constraint curve bounds")?,
             animation,
         })
+    }
+
+    pub fn parent_transform(&self, frame: f32, flags: i64, track: i64, up: i64) -> Result<Mat4> {
+        let mut time = self.time(frame)?;
+        if self.duration != 0. { time /= self.duration; }
+        if self.clamp { time = time.clamp(0.,1.); }
+        self.frame_transform(time, flags & 16 != 0, flags & 4096 != 0, track, up)
+    }
+
+    fn frame_transform(&self, time: f32, follow: bool, radius: bool, track: i64, up: i64) -> Result<Mat4> {
+        let (co, [w, x, y, z], radius) = self.path.sample_radius(time, radius)
+            .context("cannot sample curve path")?;
+        let rotation = if follow {
+            let q = std::f32::consts::FRAC_1_SQRT_2;
+            let track = track.clamp(0, 5) as usize;
+            let [w0, x0, y0, z0] = [
+                [q, 0., -q, 0.], [0.5, 0.5, 0.5, 0.5], [q, 0., 0., q],
+                [q, 0., q, 0.], [0.5, -0.5, -0.5, 0.5], [0., q, q, 0.],
+            ][track];
+            let mut rotation = Quat::from_xyzw(x, y, z, w) * Quat::from_xyzw(x0, y0, z0, w0);
+            let axis = track % 3;
+            if up.clamp(0, 2) as usize != (2 - axis) >> 1 {
+                let mut v = Vec3::ZERO;
+                v[axis] = if axis == 1 { q } else { -q };
+                rotation *= Quat::from_xyzw(v.x, v.y, v.z, q);
+            }
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        Ok(Mat4::from_scale_rotation_translation(Vec3::splat(radius), rotation, co.into()))
     }
 
     fn time(&self, frame: f32) -> Result<f32> {
@@ -193,29 +275,7 @@ impl CurveConstraint {
                         time = time.clamp(0., 1.);
                     }
                 }
-                let (co, [w, x, y, z], radius) = curve.path.sample_radius(time, flags & 4 != 0)
-                    .context("cannot sample Follow Path")?;
-                let rotation = if flags & 1 != 0 {
-                    let q = std::f32::consts::FRAC_1_SQRT_2;
-                    let track = track.clamp(0, 5) as usize;
-                    let [w0, x0, y0, z0] = [
-                        [q, 0., -q, 0.], [0.5, 0.5, 0.5, 0.5], [q, 0., 0., q],
-                        [q, 0., q, 0.], [0.5, -0.5, -0.5, 0.5], [0., q, q, 0.],
-                    ][track];
-                    let mut rotation = Quat::from_xyzw(x, y, z, w) * Quat::from_xyzw(x0, y0, z0, w0);
-                    let axis = track % 3;
-                    if up.clamp(0, 2) as usize != (2 - axis) >> 1 {
-                        let mut v = Vec3::ZERO;
-                        v[axis] = if axis == 1 { q } else { -q };
-                        rotation *= Quat::from_xyzw(v.x, v.y, v.z, q);
-                    }
-                    rotation
-                } else {
-                    Quat::IDENTITY
-                };
-                let mut out = target * Mat4::from_scale_rotation_translation(
-                    Vec3::splat(radius), rotation, Vec3::from_array(co),
-                ) * owner;
+                let mut out = target * curve.frame_transform(time, flags & 1 != 0, flags & 4 != 0, track, up)? * owner;
                 if flags & 4 == 0 {
                     let (before, after) = (mat4_to_size(owner), mat4_to_size(out));
                     for i in 0..3 {
@@ -410,51 +470,216 @@ impl SplineIk {
     }
 }
 
-/// Accumulate the world-space skinning transforms of the listed bones.
+/// `geometry_attribute_evaluate`: `target` holds the sampled value (identity
+/// when the attribute is missing); `data_type` is vector, quaternion or
+/// matrix, `flags` the mixed matrix channels (bits 1..3).
+pub fn geometry_attribute(data_type: i64, mix: i64, flags: i64, owner: Mat4, target: Mat4) -> Mat4 {
+    let base = if mix == 0 { owner } else { Mat4::IDENTITY };
+    let split = |m: Mat4| {
+        let size = mat4_to_size(m);
+        let size = if m.determinant() < 0. { -size } else { size };
+        // A mirrored matrix keeps a proper rotation and negates all sizes.
+        let rotation = Mat3::from_cols(
+            (m.x_axis.truncate() / size.x).normalize_or_zero(),
+            (m.y_axis.truncate() / size.y).normalize_or_zero(),
+            (m.z_axis.truncate() / size.z).normalize_or_zero(),
+        );
+        (m.w_axis.truncate(), rotation, size)
+    };
+    let (mut loc, mut rot, mut size) = split(base);
+    let (next_loc, next_rot, next_size) = split(target);
+    let mut combined = None;
+    match data_type {
+        0 => loc = next_loc,
+        1 => rot = next_rot,
+        _ if flags & 14 == 14 => combined = Some(target),
+        _ => {
+            if flags & 2 != 0 { loc = next_loc; }
+            if flags & 4 != 0 { rot = next_rot; }
+            if flags & 8 != 0 { size = next_size; }
+        }
+    }
+    let value = combined.unwrap_or_else(|| {
+        let basis = Mat3::from_cols(rot.x_axis * size.x, rot.y_axis * size.y, rot.z_axis * size.z);
+        let mut out = Mat4::from_mat3(basis);
+        out.w_axis = loc.extend(1.);
+        out
+    });
+    match mix {
+        0 => value,
+        3 => value * owner,
+        4 => owner * value,
+        1 => mul_split_channels(value, owner),
+        _ => mul_split_channels(owner, value),
+    }
+}
+
+/// One Armature constraint target bone, sampled at the constraint's pivot.
+#[derive(Clone, Copy, Debug)]
+pub struct ArmatureSample {
+    /// Envelope multiplier of the target's weight.
+    pub factor: f32,
+    /// `(world deform, world rest, share)` for the bone, or for the two
+    /// B-bone segments around the pivot.
+    pub parts: [(Mat4, Mat4, f32); 2],
+}
+
+impl ArmatureSample {
+    pub fn bone(factor: f32, deform: Mat4, rest: Mat4) -> Self {
+        Self { factor, parts: [(deform, rest, 1.), (Mat4::IDENTITY, Mat4::IDENTITY, 0.)] }
+    }
+}
+
+/// `armdef_evaluate`: blend the target deforms (linearly, or as dual
+/// quaternions with scale when `CONSTRAINT_ARMATURE_QUATERNION` is set).
 pub fn armature(
     flags: i64,
+    pivot: Vec3,
     owner: Mat4,
-    targets: impl IntoIterator<Item = (f32, Option<Mat4>)>,
+    targets: impl IntoIterator<Item = (f32, Option<ArmatureSample>)>,
 ) -> Result<Mat4> {
-    ensure!(flags & 2 == 0, "unsupported Armature constraint bone envelopes");
     let mut total = 0.;
     let mut sum = Mat4::ZERO;
-    let mut real = Vec4::ZERO;
-    let mut dual = Vec4::ZERO;
-    for (weight, matrix) in targets {
+    let mut quat = DualQuat::default();
+    for (weight, sample) in targets {
         ensure!(weight.is_finite(), "invalid Armature weight");
         if weight <= 0. {
             continue;
         }
-        let Some(matrix) = matrix else { return Ok(owner) };
-        if flags & 1 == 0 {
-            sum += matrix * weight;
-        } else {
-            let basis = mat3_of(matrix);
-            ensure!((basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 2e-5)
-                && basis.determinant() > 0., "unsupported scaled Armature dual quaternion target");
-            let q = Quat::from_mat3(&basis);
-            let loc = matrix.w_axis.truncate();
-            let d = Quat::from_xyzw(loc.x, loc.y, loc.z, 0.) * q;
-            let q = Vec4::from_array(q.to_array());
-            let signed = if real.dot(q) < 0. { -weight } else { weight };
-            real += q * signed;
-            dual += Vec4::from_array(d.to_array()) * (0.5 * signed);
+        let Some(sample) = sample else { return Ok(owner) };
+        let weight = weight * sample.factor;
+        for (deform, rest, share) in sample.parts {
+            let w = weight * share;
+            if w == 0. {
+                continue;
+            }
+            if flags & 1 == 0 {
+                sum += deform * w;
+            } else {
+                let mut base = rest;
+                super::orthogonalize_m4_stable(&mut base, 1, true);
+                quat.accumulate(&DualQuat::new(base, deform), pivot, w);
+            }
         }
         total += weight;
     }
-    if total == 0. {
+    if !(total > 0.) {
         return Ok(owner);
     }
     if flags & 1 == 0 {
         return Ok((sum * total.recip()) * owner);
     }
-    let len = real.length();
-    ensure!(len > f32::EPSILON, "degenerate Armature dual quaternion blend");
-    let q = Quat::from_array((real / len).to_array());
-    let d = Quat::from_array((dual * (2. / len)).to_array()) * q.conjugate();
-    let [x, y, z, _] = d.to_array();
-    Ok(Mat4::from_rotation_translation(q, Vec3::new(x, y, z)) * owner)
+    Ok(quat.matrix(total) * owner)
+}
+
+/// Blender's `DualQuat` with its separate scale/shear matrix.
+#[derive(Clone, Copy)]
+struct DualQuat {
+    /// `w, x, y, z`
+    real: Vec4,
+    dual: Vec4,
+    scale: Mat4,
+    scale_weight: f32,
+}
+
+impl Default for DualQuat {
+    fn default() -> Self {
+        Self { real: Vec4::ZERO, dual: Vec4::ZERO, scale: Mat4::ZERO, scale_weight: 0. }
+    }
+}
+
+impl DualQuat {
+    /// `mat4_to_dquat`
+    fn new(base: Mat4, mat: Mat4) -> Self {
+        let base_rs = mat * base;
+        let size = mat4_to_size(base_rs) - Vec3::ONE;
+        let basis = mat3_of(mat);
+        let orthonormal = (basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 2e-5);
+        let mut scale = Mat4::ZERO;
+        let mut scale_weight = 0.;
+        let rotation = if !orthonormal || mat.determinant() < 0. || size.length_squared() > 1e-8 {
+            let y = base_rs.y_axis.truncate().normalize_or_zero();
+            let z = base_rs.x_axis.truncate().cross(y).normalize_or_zero();
+            let x = y.cross(z);
+            let tmp = Mat4::from_mat3(Mat3::from_cols(x, y, z));
+            let [w, qx, qy, qz] = super::mat4_to_quat_blender(tmp);
+            let mut base_r = Mat4::from_quat(Quat::from_xyzw(qx, qy, qz, w));
+            base_r.w_axis = base_rs.w_axis;
+            let base_inv = base.inverse();
+            scale = base * (base_r.inverse() * base_rs) * base_inv;
+            scale_weight = 1.;
+            base_r * base_inv
+        } else {
+            mat
+        };
+        let [w, x, y, z] = super::mat4_to_quat_blender(rotation);
+        let t = rotation.w_axis;
+        Self {
+            real: Vec4::new(w, x, y, z),
+            dual: 0.5 * Vec4::new(
+                -(t.x * x + t.y * y + t.z * z),
+                t.x * w + t.y * z - t.z * y,
+                -t.x * z + t.y * w + t.z * x,
+                t.x * y - t.y * x + t.z * w,
+            ),
+            scale,
+            scale_weight,
+        }
+    }
+
+    /// `add_weighted_dq_dq_pivot` with the scale matrix.
+    fn accumulate(&mut self, dq: &Self, pivot: Vec3, weight: f32) {
+        let mut dq = *dq;
+        if dq.scale_weight != 0. {
+            let dst = dq.scale.transform_point3(pivot) - pivot;
+            let [w, x, y, z] = dq.real.to_array();
+            dq.dual += 0.5 * Vec4::new(
+                -(x * dst.x + y * dst.y + z * dst.z),
+                w * dst.x + y * dst.z - z * dst.y,
+                w * dst.y + z * dst.x - x * dst.z,
+                w * dst.z + x * dst.y - y * dst.x,
+            );
+            dq.scale.w_axis -= dst.extend(0.);
+        }
+        let signed = if dq.real.dot(self.real) < 0. { -weight } else { weight };
+        self.real += dq.real * signed;
+        self.dual += dq.dual * signed;
+        if dq.scale_weight != 0. {
+            self.scale += dq.scale * weight;
+            self.scale_weight += weight;
+        }
+    }
+
+    /// `normalize_dq` then `dquat_to_mat4`
+    fn matrix(mut self, total: f32) -> Mat4 {
+        let inv = total.recip();
+        self.real *= inv;
+        self.dual *= inv;
+        let len = self.real.length();
+        let len = if len != 0. { len.recip() } else { 0. };
+        let [w, x, y, z] = (self.real * len).to_array();
+        let mut out = Mat4::from_quat(Quat::from_xyzw(x, y, z, w));
+        let [qw, qx, qy, qz] = [w, x, y, z];
+        let [t0, t1, t2, t3] = self.dual.to_array();
+        out.w_axis = Vec4::new(
+            2. * (-t0 * qx + t1 * qw - t2 * qz + t3 * qy) * len,
+            2. * (-t0 * qy + t1 * qz + t2 * qw - t3 * qx) * len,
+            2. * (-t0 * qz - t1 * qy + t2 * qx + t3 * qw) * len,
+            1.,
+        );
+        if self.scale_weight != 0. {
+            let extra = total - self.scale_weight;
+            let mut scale = self.scale;
+            if extra != 0. {
+                scale.x_axis.x += extra;
+                scale.y_axis.y += extra;
+                scale.z_axis.z += extra;
+                scale.w_axis.w += extra;
+            }
+            out *= scale * inv;
+        }
+        out
+    }
 }
 
 const ACTCON_BONE_USE_OBJECT_ACTION: i32 = 1 << 0;
@@ -500,11 +725,12 @@ pub struct ActionData {
 /// Type-specific constraint fields.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Data {
-    Kinematic { flags: i32, position_weight: f32, rotation_weight: f32 },
+    Kinematic { flags: i32, position_weight: f32, rotation_weight: f32, kind: i32, mode: i32, distance: f32 },
     Action(ActionData),
     Curve(CurveConstraint),
     Spline(SplineIk),
     Surface { target: u64, settings: SurfaceSettings },
+    Attribute { target: u64, settings: AttributeSettings },
     LockedTrack {
         track: i32,
         lock: i32,
@@ -572,7 +798,7 @@ pub fn decode_pose<'a>(
 ) -> Result<Vec<Vec<Option<Decoded>>>> {
     let wanted = |c: &Constraint| {
         matches!(c.kind, ba_blend::pose::IK | ACTION | LOCKED_TRACK | LIMIT_DISTANCE | FLOOR | MAINTAIN_VOLUME
-            | PIVOT | FOLLOW_PATH | CLAMP_TO | SPLINE_IK | SHRINKWRAP)
+            | PIVOT | FOLLOW_PATH | CLAMP_TO | SPLINE_IK | SHRINKWRAP | GEOMETRY_ATTRIBUTE)
             && c.flags & ((1 << 2) | (1 << 9)) == 0
     };
     if !pose
@@ -621,7 +847,7 @@ pub fn decode_pose<'a>(
 
 /// Decode a constraint for either owner type; an empty owner name selects object channels.
 pub fn decode_object<'a>(raw: Value<'a>, kind: i32, actions: &mut Vec<Action>) -> Result<Option<Decoded>> {
-    if matches!(kind, ba_blend::pose::IK | FOLLOW_PATH | CLAMP_TO | SPLINE_IK | SHRINKWRAP) {
+    if matches!(kind, ba_blend::pose::IK | FOLLOW_PATH | CLAMP_TO | SPLINE_IK | SHRINKWRAP | GEOMETRY_ATTRIBUTE) {
         return Ok(None);
     }
     decode(raw, kind, "", &Ok, actions, &mut Vec::new())
@@ -652,18 +878,21 @@ fn decode<'a>(
         PIVOT => "bPivotConstraint",
         SPLINE_IK => "bSplineIKConstraint",
         SHRINKWRAP => "bShrinkwrapConstraint",
+        GEOMETRY_ATTRIBUTE => "bGeometryAttributeConstraint",
         _ => return Ok(None),
     };
     let data = raw.follow("data").context("missing constraint data")?;
     ensure!(data.ty() == expected, "wrong constraint data type");
     let decoded = match kind {
-        ba_blend::pose::IK => {
-            let flags = int(data, "flag")?;
-            ensure!(data.int("type") == 0 && flags & (0x7f << 8) == 0,
-                "unsupported selective-axis or Distance IK");
-            Data::Kinematic { flags, position_weight: float(data, "weight")?,
-                rotation_weight: float(data, "orientweight")? }
-        }
+        // The legacy solver ignores the axis locks and the Distance type.
+        ba_blend::pose::IK => Data::Kinematic {
+            flags: int(data, "flag")?,
+            position_weight: float(data, "weight")?,
+            rotation_weight: float(data, "orientweight")?,
+            kind: int(data, "type")?,
+            mode: int(data, "mode")?,
+            distance: float(data, "dist")?,
+        },
         ACTION => {
             let slot = int(data, "action_slot_handle").unwrap_or(0);
             let flag = int(data, "flag")?;
@@ -723,10 +952,11 @@ fn decode<'a>(
         },
         SPLINE_IK => Data::Spline(SplineIk::read(data)?),
         SHRINKWRAP => Data::Surface { target: data.ptr("target"), settings: SurfaceSettings::read(data)? },
+        GEOMETRY_ATTRIBUTE => Data::Attribute { target: data.ptr("target"), settings: AttributeSettings::read(data)? },
         _ => unreachable!(),
     };
     Ok(Some(Decoded {
-        target: if kind == SHRINKWRAP { data.ptr("target") } else { data.ptr("tar") },
+        target: if matches!(kind, SHRINKWRAP | GEOMETRY_ATTRIBUTE) { data.ptr("target") } else { data.ptr("tar") },
         subtarget: data.string("subtarget").to_owned(),
         data: decoded,
     }))
@@ -1156,10 +1386,11 @@ mod parity_tests {
         let owner = Mat4::from_translation(Vec3::new(1., 2., 3.));
         let a = Mat4::from_translation(Vec3::X * 4.);
         let b = Mat4::from_translation(Vec3::Z * 8.);
-        let targets = [(0.5, Some(a)), (1.5, Some(b))];
+        let sample = |m| Some(ArmatureSample::bone(1., m, Mat4::IDENTITY));
+        let targets = [(0.5, sample(a)), (1.5, sample(b))];
         let out = Mat4::from_translation(Vec3::new(2., 2., 9.));
-        assert!(armature(0, owner, targets)?.abs_diff_eq(out, 1e-6));
-        assert!(armature(1, owner, targets)?.abs_diff_eq(out, 1e-6));
+        assert!(armature(0, Vec3::ZERO, owner, targets)?.abs_diff_eq(out, 1e-6));
+        assert!(armature(1, Vec3::ZERO, owner, targets)?.abs_diff_eq(out, 1e-6));
         Ok(())
     }
 }
@@ -1179,7 +1410,8 @@ impl Data {
         }
         let result = match (self, target) {
             (Self::Action(data), _) => data.evaluate(actions, bone, owner, target)?,
-            (Self::Kinematic { .. } | Self::Curve(_) | Self::Spline(_) | Self::Surface { .. }, _) => {
+            (Self::Kinematic { .. } | Self::Curve(_) | Self::Spline(_) | Self::Surface { .. }
+                | Self::Attribute { .. }, _) => {
                 bail!("constraint requires evaluated geometry")
             }
             (&Self::MaintainVolume { axis, mode, volume }, _) => {

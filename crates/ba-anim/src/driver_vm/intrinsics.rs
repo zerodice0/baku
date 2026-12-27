@@ -1,4 +1,8 @@
-use super::{CmpOp, EvalError, Val, finish2, iterable_extremum};
+use super::{
+    BinOp, CmpOp, EvalError, MAX_VALUE_LEN, NumKind, Val, finish2, format, iterable_extremum, join_kind,
+    typed_bin, unique,
+};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Intrinsic {
@@ -21,6 +25,23 @@ pub(super) enum Intrinsic {
     Modf,
     Nextafter,
     Isclose,
+    Str,
+    Repr,
+    Ord,
+    Chr,
+    Divmod,
+    Any,
+    All,
+    Sorted,
+    Reversed,
+    Iter,
+    Next,
+    List,
+    Tuple,
+    Set,
+    Enumerate,
+    Zip,
+    Range,
 }
 
 impl Intrinsic {
@@ -29,9 +50,100 @@ impl Intrinsic {
         let num = |i: usize| args[i].as_num();
         let default = |i: usize, fallback| args.get(i).map_or(Ok(fallback), Val::as_num);
         let nat = |i| u64::try_from(exact_integer(num(i)?)?).map_err(|_| EvalError::Math);
-        let pair = |a, b| Ok(Val::Seq(vec![Val::Num(a), Val::Num(b)], false));
-        let result = match self {
-            Len => args[0].len()? as f64,
+        let pair = |a, b| Ok(Val::Seq(vec![a, b], false));
+        let all_of = |i: usize| args.get(i).map_or(Ok(Cow::Borrowed(&[][..])), elements);
+        // `int` when the start value and every item are integers or booleans.
+        let total_kind = |items: &[Val], start: NumKind| {
+            items.iter().fold(start, |kind, item| join_kind(kind, item.kind()))
+        };
+        let (result, kind) = match self {
+            Str => return match args.first() {
+                None => Ok(Val::Text("".into())),
+                Some(value) => Ok(Val::Text(format::str_of(value)?)),
+            },
+            Repr => {
+                let mut out = String::new();
+                format::repr(&args[0], &mut out)?;
+                return Ok(Val::Text(out.into()));
+            }
+            Ord => match &args[0] {
+                Val::Text(t) => {
+                    let mut chars = t.chars();
+                    let (Some(c), None) = (chars.next(), chars.next()) else { return Err(EvalError::Type) };
+                    (f64::from(u32::from(c)), NumKind::Int)
+                }
+                _ => return Err(EvalError::Type),
+            },
+            Chr => {
+                let code = u32::try_from(exact_integer(num(0)?)?).map_err(|_| EvalError::Math)?;
+                let c = char::from_u32(code).ok_or(EvalError::Math)?;
+                return Ok(Val::Text(c.to_string().into()));
+            }
+            Divmod => {
+                let a = (num(0)?, args[0].kind());
+                let b = (num(1)?, args[1].kind());
+                let (q, qk) = typed_bin(BinOp::FloorDiv, a, b)?;
+                let (r, rk) = typed_bin(BinOp::Mod, a, b)?;
+                return pair(Val::Num(q, qk), Val::Num(r, rk));
+            }
+            Any => return Ok(Val::bool(all_of(0)?.iter().any(Val::is_truthy))),
+            All => return Ok(Val::bool(all_of(0)?.iter().all(Val::is_truthy))),
+            Sorted => {
+                let reverse = args.get(1).is_some_and(Val::is_truthy);
+                let items = all_of(0)?;
+                let order = sorted(&items, reverse)?;
+                return Ok(Val::Seq(order.into_iter().map(|i| items[i].clone()).collect(), true));
+            }
+            Reversed => {
+                if matches!(args[0], Val::Set(_) | Val::Iter(_)) {
+                    return Err(EvalError::Type);
+                }
+                let mut items = all_of(0)?.into_owned();
+                items.reverse();
+                return Ok(Val::Iter(items.into_iter()));
+            }
+            Iter => return Ok(Val::Iter(all_of(0)?.into_owned().into_iter())),
+            Next => {
+                let Val::Iter(items) = &args[0] else { return Err(EvalError::Type) };
+                return items.as_slice().first().or_else(|| args.get(1)).cloned().ok_or(EvalError::Math);
+            }
+            List => return Ok(Val::Seq(all_of(0)?.into_owned(), true)),
+            Tuple => return Ok(Val::Seq(all_of(0)?.into_owned(), false)),
+            Set => return Ok(Val::Set(unique(all_of(0)?.into_owned()))),
+            Enumerate => {
+                let start = default(1, 0.0)?;
+                let rows: Vec<_> = all_of(0)?.iter().enumerate()
+                    .map(|(i, item)| Val::Seq(vec![Val::int(start + i as f64), item.clone()], false))
+                    .collect();
+                return Ok(Val::Iter(rows.into_iter()));
+            }
+            Zip => {
+                let columns = args.iter().map(elements).collect::<Result<Vec<_>, _>>()?;
+                let len = columns.iter().map(|column| column.len()).min().unwrap_or(0);
+                let rows: Vec<_> = (0..len)
+                    .map(|i| Val::Seq(columns.iter().map(|column| column[i].clone()).collect(), false))
+                    .collect();
+                return Ok(Val::Iter(rows.into_iter()));
+            }
+            Range => {
+                let int = |i: usize| exact_integer(num(i)?);
+                let (start, stop) = if args.len() == 1 { (0, int(0)?) } else { (int(0)?, int(1)?) };
+                let step = if args.len() == 3 { int(2)? } else { 1 };
+                if step == 0 {
+                    return Err(EvalError::Math);
+                }
+                let mut items = Vec::new();
+                let mut value = start;
+                while if step > 0 { value < stop } else { value > stop } {
+                    if items.len() == MAX_VALUE_LEN {
+                        return Err(EvalError::Limit);
+                    }
+                    items.push(Val::int(value as f64));
+                    value = value.saturating_add(step);
+                }
+                return Ok(Val::Seq(items, false));
+            }
+            Len => (args[0].len()? as f64, NumKind::Int),
             Min => return iterable_extremum(&args[0], CmpOp::Lt),
             Max => return iterable_extremum(&args[0], CmpOp::Gt),
             Int | Float => {
@@ -48,9 +160,9 @@ impl Intrinsic {
                     if !value.is_finite() {
                         return Err(EvalError::Math);
                     }
-                    value.trunc()
+                    (value.trunc(), NumKind::Int)
                 } else {
-                    value
+                    (value, NumKind::Float)
                 }
             }
             Sum => {
@@ -68,13 +180,19 @@ impl Intrinsic {
                         Ok((joined, correction + delta))
                     },
                 )?;
-                if correction.is_finite() { sum + correction } else { sum }
+                let sum = if correction.is_finite() { sum + correction } else { sum };
+                let start = args.get(1).map_or(NumKind::Int, Val::kind);
+                (sum, total_kind(args[0].items()?, start))
             }
-            Fsum => compensated_sum(args[0].items()?.iter().map(Val::as_num))?,
-            Prod => args[0].items()?.iter().try_fold(default(1, 1.0)?, |a, b| {
-                let b = b.as_num()?;
-                finish2(a * b, a, b)
-            })?,
+            Fsum => (compensated_sum(args[0].items()?.iter().map(Val::as_num))?, NumKind::Float),
+            Prod => {
+                let product = args[0].items()?.iter().try_fold(default(1, 1.0)?, |a, b| {
+                    let b = b.as_num()?;
+                    finish2(a * b, a, b)
+                })?;
+                let start = args.get(1).map_or(NumKind::Int, Val::kind);
+                (product, total_kind(args[0].items()?, start))
+            }
             Dist | Sumprod => {
                 let (a, b) = (args[0].items()?, args[1].items()?);
                 if a.len() != b.len() {
@@ -82,28 +200,30 @@ impl Intrinsic {
                 }
                 let mut pairs = a.iter().zip(b).map(|(a, b)| Ok((a.as_num()?, b.as_num()?)));
                 if matches!(self, Dist) {
-                    pairs.try_fold(0.0_f64, |length, pair| {
+                    let length = pairs.try_fold(0.0_f64, |length, pair| {
                         let (a, b) = pair?;
                         Ok(length.hypot(a - b))
-                    })?
+                    })?;
+                    (length, NumKind::Float)
                 } else {
                     // Include the product residual, rather than compensating only
                     // for addition of the already rounded products.
-                    compensated_sum(pairs.flat_map(|pair| match pair {
+                    let sum = compensated_sum(pairs.flat_map(|pair| match pair {
                         Ok((a, b)) => {
                             let high = a * b;
                             let low = if high.is_finite() { a.mul_add(b, -high) } else { 0.0 };
                             [Ok(high), Ok(low)]
                         }
                         Err(error) => [Err(error), Ok(0.0)],
-                    }))?
+                    }))?;
+                    (sum, total_kind(args[1].items()?, total_kind(args[0].items()?, NumKind::Int)))
                 }
             }
             Factorial | Comb | Perm => {
                 let n = nat(0)?;
                 let mut k = if args.len() == 1 { n } else { nat(1)? };
                 if k > n {
-                    return Ok(Val::Num(0.0));
+                    return Ok(Val::int(0.0));
                 }
                 if matches!(self, Comb) {
                     k = k.min(n - k);
@@ -122,7 +242,7 @@ impl Intrinsic {
                         return Err(EvalError::Math);
                     }
                 }
-                if result < 2.0_f64.powi(53) { result.round() } else { result }
+                (if result < 2.0_f64.powi(53) { result.round() } else { result }, NumKind::Int)
             }
             Gcd | Lcm => {
                 let mut a = u64::from(matches!(self, Lcm));
@@ -133,17 +253,17 @@ impl Intrinsic {
                         (a / d).checked_mul(b).ok_or(EvalError::Limit)?
                     };
                 }
-                a as f64
+                (a as f64, NumKind::Int)
             }
             Frexp => {
                 let (fraction, exponent) = libm::frexp(num(0)?);
-                return pair(fraction, f64::from(exponent));
+                return pair(Val::float(fraction), Val::int(f64::from(exponent)));
             }
             Modf => {
                 let (fraction, integer) = libm::modf(num(0)?);
-                return pair(fraction, integer);
+                return pair(Val::float(fraction), Val::float(integer));
             }
-            Nextafter => next_steps(num(0)?, num(1)?, if args.len() == 2 { 1 } else { nat(2)? }),
+            Nextafter => (next_steps(num(0)?, num(1)?, if args.len() == 2 { 1 } else { nat(2)? }), NumKind::Float),
             Isclose => {
                 let (a, b) = (num(0)?, num(1)?);
                 let (rel, abs) = (default(2, 1e-9)?, default(3, 0.0)?);
@@ -151,12 +271,44 @@ impl Intrinsic {
                     return Err(EvalError::Math);
                 }
                 let difference = (a - b).abs();
-                f64::from(a == b || (a.is_finite() && b.is_finite()
-                    && (difference <= rel * a.abs() || difference <= rel * b.abs() || difference <= abs)))
+                return Ok(Val::bool(a == b || (a.is_finite() && b.is_finite()
+                    && (difference <= rel * a.abs() || difference <= rel * b.abs() || difference <= abs))));
             }
         };
-        Ok(Val::Num(result))
+        Ok(Val::Num(result, kind))
     }
+}
+
+/// The values iteration visits, borrowed where the value already holds them.
+fn elements(value: &Val) -> Result<Cow<'_, [Val]>, EvalError> {
+    match value.items() {
+        Ok(items) => Ok(Cow::Borrowed(items)),
+        Err(_) => Ok(Cow::Owned(value.clone().into_elements()?)),
+    }
+}
+
+/// Indices of `keys` in stable ascending order by `<`, as `sorted`; ties
+/// keep their order under `reverse` too.
+pub(super) fn sorted(keys: &[Val], reverse: bool) -> Result<Vec<usize>, EvalError> {
+    let mut out: Vec<usize> = Vec::with_capacity(keys.len());
+    let mut failed = None;
+    let mut insert = |index: usize| {
+        let at = out.partition_point(|&kept| match keys[index].compare(CmpOp::Lt, &keys[kept]) {
+            Ok(less) => !less,
+            Err(error) => {
+                failed = Some(error);
+                true
+            }
+        });
+        out.insert(at, index);
+    };
+    if reverse {
+        (0..keys.len()).rev().for_each(&mut insert);
+        out.reverse();
+    } else {
+        (0..keys.len()).for_each(&mut insert);
+    }
+    failed.map_or(Ok(out), Err)
 }
 
 pub(super) fn exact_integer(n: f64) -> Result<i64, EvalError> {

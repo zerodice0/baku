@@ -7,7 +7,7 @@ use crate::constraints::rig_constraints::{GeometryQuery, GeometryRequest};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Value,
-    pose::Constraint,
+    pose::{Constraint, IK},
 };
 use std::collections::HashMap;
 
@@ -17,6 +17,8 @@ struct Target {
     space: i32,
     head_tail: f32,
     deform: bool,
+    bbone: Option<bool>,
+    owner_rest: glam::Mat4,
 }
 struct Source {
     rig: Rig,
@@ -49,20 +51,41 @@ impl Sources {
         &mut self,
         object: Value<'a>,
         c: &mut Constraint,
+        owner_rest: glam::Mat4,
         resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
     ) -> Result<()> {
-        let proxy = self.bind_target(object, c.target, &c.subtarget, c.target_space,
-            c.head_tail, false, resolve)?;
-        if c.flags & (1 << 10) != 0 {
-            let source = &self.rigs[&c.target];
-            let target = source.targets.last().context("missing bound bone")?;
-            ensure!(source.rig.pose().armature().bones[target.bone].segments <= 1,
-                "unsupported B-Bone target shape");
+        let proxy = self.bind_sample(object, c.target, &c.subtarget, c.target_space,
+            c.head_tail, c.kind, c.flags, owner_rest, resolve)?;
+        if c.kind != IK {
+            if c.target_space == 6 {
+                c.target_space = 1;
+            }
+            c.head_tail = 0.;
         }
         c.target = proxy;
-        c.head_tail = 0.;
         c.subtarget.clear();
         Ok(())
+    }
+
+    pub(super) fn bind_sample<'a>(
+        &mut self,
+        object: Value<'a>,
+        id: u64,
+        name: &str,
+        space: i32,
+        head_tail: f32,
+        kind: i32,
+        flags: i32,
+        owner_rest: glam::Mat4,
+        resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
+    ) -> Result<u64> {
+        let proxy = self.bind_target(object, id, name, space, head_tail, false, resolve)?;
+        let target = self.rigs.get_mut(&id).and_then(|source| source.targets.last_mut())
+            .context("missing bound bone")?;
+        target.bbone = (flags & (1 << 10) != 0).then(|| kind == 23 || flags & (1 << 12) != 0);
+        // IK obtains its target matrix without an owner pose channel.
+        target.owner_rest = if kind == IK { glam::Mat4::IDENTITY } else { owner_rest };
+        Ok(proxy)
     }
 
     pub(super) fn bind_target<'a>(
@@ -75,10 +98,10 @@ impl Sources {
         deform: bool,
         resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
     ) -> Result<u64> {
-        ensure!(matches!(space, 0..=3 | 5), "unsupported external bone target space {space}");
+        ensure!(matches!(space, 0..=3 | 5 | 6), "invalid external bone target space {space}");
         if let std::collections::hash_map::Entry::Vacant(entry) = self.rigs.entry(id) {
             // One level only: never recurse through a dependency cycle.
-            let rig = Rig::bind_resolved(object.file(), object.id_name(), &[], resolve, false)?;
+            let rig = Rig::bind_resolved(object.file(), object.id_name(), &[], resolve, false, None)?;
             entry.insert(Source {
                 rig,
                 targets: Vec::new(),
@@ -107,6 +130,8 @@ impl Sources {
             space,
             head_tail,
             deform,
+            bbone: None,
+            owner_rest: glam::Mat4::IDENTITY,
         });
         Ok(proxy)
     }
@@ -134,13 +159,19 @@ impl Sources {
         }
         for source in self.rigs.values() {
             let sample = source.rig.evaluate_pose_with_geometry(frame, &[], geometry)?;
-            warnings.extend(sample.warnings);
             let armature = source.rig.pose().armature();
             for target in &source.targets {
                 let i = target.bone;
+                let bone = &armature.bones[i];
                 let mut m = sample.bones[i];
-                m.w_axis += m.y_axis * (target.head_tail * armature.bones[i].length);
-                let rest = glam::Mat4::from_cols_array_2d(&armature.bones[i].rest);
+                if let Some(full) = target.bbone.filter(|&full| bone.segments > 1 && (full || target.head_tail >= 1e-6)) {
+                    let joints = source.rig.bbone_joints(&sample, i, false)?;
+                    m = crate::constraints::bbone_shape(&joints, m, target.head_tail, full)
+                        .context("missing B-Bone target segments")?;
+                } else {
+                    m.w_axis += m.y_axis * (target.head_tail * bone.length);
+                }
+                let rest = glam::Mat4::from_cols_array_2d(&bone.rest);
                 let value = if target.deform {
                     sample.world * m * rest.inverse() * sample.world.inverse()
                 } else {
@@ -148,6 +179,11 @@ impl Sources {
                         0 | 5 => sample.world * m,
                         1 => convert_local(armature, i, &sample.bones, m, true)?,
                         3 => rest.inverse() * m,
+                        6 => {
+                            let mut axes = target.owner_rest.inverse() * rest;
+                            axes.w_axis = glam::Vec4::W;
+                            axes * convert_local(armature, i, &sample.bones, m, true)? * axes.inverse()
+                        }
                         _ => m,
                     }
                 };
@@ -160,6 +196,7 @@ impl Sources {
                     },
                 );
             }
+            warnings.extend(sample.warnings);
         }
         Ok(())
     }
