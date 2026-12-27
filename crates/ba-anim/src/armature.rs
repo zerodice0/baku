@@ -104,7 +104,7 @@ const INHERIT_NONE_LEGACY: i32 = 4;
 const INHERIT_ALIGNED: i32 = 5;
 
 /// Local pose-channel transform, matching Blender's `bPoseChannel` channels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     pub location: Vec3,
     pub rotation_euler: Vec3,
@@ -212,7 +212,7 @@ impl Transform {
 ///
 /// This ports `eulO_to_mat3()` directly, including its double-precision
 /// intermediates, so the axis permutation and parity signs match Blender.
-fn euler_to_mat3(euler: Vec3, mode: i32) -> Result<Mat3> {
+pub(crate) fn euler_to_mat3(euler: Vec3, mode: i32) -> Result<Mat3> {
     let (axes, parity): ([usize; 3], bool) = match mode {
         1 => ([0, 1, 2], false), // XYZ
         2 => ([0, 2, 1], true),  // XZY
@@ -258,7 +258,7 @@ fn euler_to_mat3(euler: Vec3, mode: i32) -> Result<Mat3> {
 
 /// Normalize a quaternion like `normalize_qt_qt()` and convert it to a
 /// rotation matrix like `quat_to_mat3_no_error()`.
-fn quat_to_mat3(quat: Quat) -> Mat3 {
+pub(crate) fn quat_to_mat3(quat: Quat) -> Mat3 {
     let [x, y, z, w] = quat.to_array();
     let len = (w * w + x * x + y * y + z * z).sqrt();
     let q = if len != 0.0 {
@@ -302,7 +302,7 @@ fn quat_to_mat3(quat: Quat) -> Mat3 {
 }
 
 /// Convert an axis-angle rotation like `axis_angle_to_mat3()`.
-fn axis_angle_to_mat3(axis: Vec3, angle: f32) -> Mat3 {
+pub(crate) fn axis_angle_to_mat3(axis: Vec3, angle: f32) -> Mat3 {
     let mut nor = axis;
     if normalize_vec3(&mut nor) == 0.0 {
         return Mat3::IDENTITY;
@@ -858,6 +858,10 @@ mod tests {
             flag,
             segments: 1,
             inherit_scale_mode: inherit,
+            head_radius: 0.,
+            tail_radius: 0.,
+            envelope_distance: 0.,
+            envelope_weight: 1.,
         }
     }
 

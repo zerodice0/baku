@@ -104,6 +104,110 @@ pub fn signed_noise(p: [f32; 3], basis: i64) -> f32 {
 
 include!("apidata_gradients.in");
 
+#[derive(Clone, Copy)]
+pub struct Musgrave {
+    pub mode: i64,
+    pub basis: i64,
+    pub offset: f32,
+    pub gain: f32,
+}
+
+impl Musgrave {
+    pub fn read(v: crate::Value<'_>) -> Self {
+        Self { mode:v.int("stype"), basis:v.int("noisebasis"), offset:v.float("mg_offset"), gain:v.float("mg_gain") }
+    }
+
+    pub fn sample(self, mut p: [f32; 3], h: f32, lac: f32, oct: f32) -> f32 {
+        let step = lac.powf(-h);
+        let sample = |p| signed_noise(p,self.basis);
+        let mut power = 1.0;
+        let mut signal = 0.0;
+        let mut value = match self.mode {
+            0 => 1.0,
+            1 => { signal = (self.offset-sample(p).abs()).powi(2); signal }
+            2 | 4 => self.offset+sample(p),
+            _ => 0.0,
+        };
+        let mut weight = self.gain*value;
+        let start = usize::from(matches!(self.mode,1|2|4));
+        if start != 0 { p = p.map(|x| x*lac); power = step; }
+        let end = oct as usize;
+        for _ in start..end {
+            if self.mode == 2 && weight <= 0.001 { break; }
+            let s = sample(p);
+            match self.mode {
+                0 => value *= 1.0 + power*s,
+                1 => {
+                    weight = (signal*self.gain).clamp(0.0,1.0);
+                    signal = (self.offset-s.abs()).powi(2)*weight;
+                    value += signal*power;
+                }
+                2 => {
+                    weight = weight.min(1.0);
+                    signal = (self.offset+s)*power;
+                    value += weight*signal;
+                    weight *= self.gain*signal;
+                }
+                4 => value += (self.offset+s)*power*value,
+                _ => value += power*s,
+            }
+            power *= step;
+            p = p.map(|x| x*lac);
+        }
+        let rest = oct-oct.floor();
+        if rest != 0.0 && self.mode != 1 {
+            let s = sample(p);
+            match self.mode {
+                0 => value *= 1.0 + rest*s*power,
+                2 => value += rest*((s+self.offset)*power),
+                4 => value += rest*((s+self.offset)*power*value),
+                _ => value += rest*s*power,
+            }
+        }
+        value
+    }
+}
+
+pub fn distorted_noise(p: [f32; 3], distortion: f32, basis: i64, displaced_basis: i64) -> f32 {
+    let delta = [13.5, 0.0, -13.5].map(|offset| signed_noise(p.map(|x| x+offset),basis)*distortion);
+    signed_noise(std::array::from_fn(|i| p[i]+delta[i]),displaced_basis)
+}
+
+/// Intensity, and optional ungraded cell colors for the three color modes.
+pub fn voronoi_texture(p: [f32; 3], metric: i64, exponent: f32, weights: [f32; 4], scale: f32, mode: i64) -> (f32, Option<[f32; 3]>) {
+    let sum = weights.iter().map(|w| w.abs()).sum::<f32>();
+    let scale = if sum == 0.0 { 0.0 } else { scale/sum };
+    let cells = voronoi_metric(p,metric,exponent);
+    let intensity = scale*cells.iter().zip(weights).map(|((d,_),w)| d*w).sum::<f32>().abs();
+    let color = matches!(mode,1..=3).then(|| {
+        let mut color = [0.0; 3];
+        for ((_,point),weight) in cells.iter().zip(weights) {
+            for (component,value) in color.iter_mut().zip(cell_color(*point)) { *component += weight.abs()*value; }
+        }
+        let edge = ((cells[1].0-cells[0].0)*10.0).min(1.0);
+        let scale = match mode { 2 => edge*scale, 3 => edge*intensity, _ => scale };
+        color.map(|x| x*scale)
+    });
+    (intensity,color)
+}
+
+pub fn random_texture_value(random: u32, depth: i64) -> f32 {
+    let mut value = 1_u32;
+    let mut divisor = 1.0;
+    for i in 0..=depth.clamp(0,14) {
+        value *= (random>>(29-2*i))&3;
+        divisor *= 3.0;
+    }
+    value as f32/divisor
+}
+
+pub fn texture_random() -> u32 {
+    thread_local! {
+        static RNG: std::cell::RefCell<TextureRng> = std::cell::RefCell::new(TextureRng::new());
+    }
+    RNG.with(|rng| rng.borrow_mut().sample())
+}
+
 pub struct TextureRng(super::rng::Rng);
 impl TextureRng {
     pub fn new() -> Self {

@@ -1,18 +1,28 @@
 //! Compile the active compositor output before requesting render passes.
 
+mod bundle;
+mod closure;
+mod context;
 mod cryptomatte;
 mod denoise;
 mod effects;
+mod exr_passes;
+mod fields;
+mod font;
+mod fusion;
+mod movie;
 pub(super) mod pixels;
 mod point;
 pub(super) use point::Curve;
 mod smaa;
 mod spatial;
+mod stage_cache;
+mod tracking;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ba_blend::Value as Record;
-use ba_core::dom::{Kind, NativeEngine};
+use ba_core::dom::{Kind, NativeEngine, NodeProfile};
 use ba_protocol::{CommandError, ErrorCode};
 use pixels::{Data, Pixel, Shape, ValueType};
 
@@ -35,6 +45,25 @@ pub struct Plan {
     sinks: Vec<(Sink, Vec<(usize, usize)>)>,
     warnings: Vec<String>,
     passes: BTreeSet<(String, String)>,
+    all: Execution,
+    only_composite: Option<Execution>,
+}
+
+struct Execution {
+    roots: Vec<usize>,
+    uses: Vec<usize>,
+    schedule: fusion::Schedule,
+    stage: Option<stage_cache::Candidate>,
+}
+
+impl Execution {
+    fn compile(steps: &[Step], roots: impl IntoIterator<Item = usize>, file: u64) -> Self {
+        let roots = roots.into_iter().collect::<Vec<_>>();
+        let uses = dependencies(steps, roots.iter().copied());
+        let stage = stage_cache::Candidate::compile(steps, &uses, &roots, file);
+        let schedule = fusion::Schedule::compile(steps, &uses, stage.map(|stage| stage.index));
+        Self { roots, uses, schedule, stage }
+    }
 }
 
 pub(super) struct Products {
@@ -44,14 +73,18 @@ pub(super) struct Products {
 
 enum Step {
     Constant(Pixel),
+    Context(context::Value),
+    Bundle(bundle::Bundle),
     Cast(usize, ValueType, ValueType),
     Pass {
         layer: String,
         pass: String,
     },
     Image(Data<'static>),
+    PackedImage(stage_cache::PackedRaster),
     Node {
         label: String,
+        offset: Option<usize>,
         kind: Kernel,
         args: Vec<usize>,
     },
@@ -65,6 +98,9 @@ enum Kernel {
     Cryptomatte(cryptomatte::Output, Box<[u32]>),
     Denoise(i64),
     ImageDomain(pixels::ImageDomainOutput),
+    MovieDistortion(ba_track::Intrinsics, [f64; 2]),
+    Tracking(Box<tracking::Op>),
+    Fields(Box<fields::Op>),
 }
 
 fn invalid(message: impl Into<String>) -> CommandError {
@@ -82,24 +118,39 @@ impl Step {
 }
 
 impl Plan {
+    pub(super) fn has_composite_output(&self) -> bool {
+        self.output.is_some()
+    }
+
+    pub(super) fn has_file_outputs(&self) -> bool {
+        !self.sinks.is_empty()
+    }
+
     pub fn required_passes(&self) -> &BTreeSet<(String, String)> {
         &self.passes
     }
 
     pub fn apply(&self, inputs: &dyn PassSource, width: u32, height: u32) -> Result<FloatImage, CommandError> {
+        self.apply_profiled(inputs, width, height, None)
+    }
+
+    pub(super) fn apply_profiled(
+        &self, inputs: &dyn PassSource, width: u32, height: u32, profile: Option<&mut NodeProfile>,
+    ) -> Result<FloatImage, CommandError> {
         let frame = Shape::new(width, height)?;
         let output = self.output.ok_or_else(|| invalid("missing compositor output"))?;
-        let mut cache = self.evaluate(inputs, frame, std::iter::once(output));
+        let mut cache = self.evaluate(inputs, frame, self.only_composite.as_ref().unwrap_or(&self.all), profile);
         let data = drop_or_share(&mut cache, output, true).map_err(|err| invalid(err.as_ref()))?;
         Ok(realize(data, frame))
     }
 
     pub(super) fn apply_all(
         &self, inputs: &dyn PassSource, width: u32, height: u32,
-        view: impl FnOnce() -> ba_imaging::view::DisplayView,
+        profile: Option<&mut NodeProfile>, require_composite: bool,
+        view: impl FnOnce() -> Result<ba_imaging::view::DisplayView,CommandError>,
     ) -> Result<Products, CommandError> {
         let frame = Shape::new(width, height)?;
-        let mut cache = self.evaluate(inputs, frame, self.roots());
+        let mut cache = self.evaluate(inputs, frame, &self.all, profile);
         let mut outputs = vec![0usize; self.steps.len()];
         for i in self.roots() { outputs[i] += 1; }
         let mut warnings = self.warnings.clone();
@@ -115,6 +166,9 @@ impl Plan {
             }
         };
         let composite = self.output.and_then(&mut extract).map(|data| realize(data, frame));
+        if require_composite && composite.is_none() {
+            return Ok(Products { composite, warnings });
+        }
         let mut view = Some(view);
         let mut display = None;
         let mut sink_warnings = Vec::new();
@@ -130,8 +184,10 @@ impl Plan {
                 Some((slot, realize(data, shape)))
             }).collect();
             if !images.is_empty() {
-                let view = display.get_or_insert_with(|| view.take().expect("one display view")());
-                sink_warnings.extend(sink.write(&images, view, &mut used));
+                if display.is_none() {
+                    display = Some(view.take().expect("one display view")()?);
+                }
+                sink_warnings.extend(sink.write(&images,display.as_ref().unwrap(),&mut used));
             }
         }
         warnings.extend(sink_warnings);
@@ -144,28 +200,65 @@ impl Plan {
         )
     }
 
-    fn evaluate<'a>(&self, inputs: &'a dyn PassSource, frame: Shape, roots: impl Iterator<Item = usize>) -> Vec<Option<Evaluated<'a>>> {
-        let mut uses = dependencies(&self.steps, roots);
+    fn evaluate<'a>(
+        &self, inputs: &'a dyn PassSource, frame: Shape, exec: &Execution,
+        mut profile: Option<&mut NodeProfile>,
+    ) -> Vec<Option<Evaluated<'a>>> {
+        let fused = profile.is_none().then_some(&exec.schedule);
+        let mut cached = if fused.is_some() { stage_cache::Candidate::acquire(exec.stage) } else { None };
+        let mut uses = if let Some((i, _)) = cached.as_ref() {
+            dependencies_until(&self.steps, exec.roots.iter().copied(), Some(*i))
+        } else {
+            exec.uses.clone()
+        };
         let mut cache = Vec::with_capacity(self.steps.len());
         for (index, step) in self.steps.iter().enumerate() {
-            if uses[index] == 0 {
+            if uses[index] == 0 || fused.is_some_and(|schedule| schedule.absorbed[index]) {
                 cache.push(None);
+                continue;
+            }
+            if cached.as_ref().is_some_and(|(slot, _)| *slot == index) {
+                cache.push(Some(Ok(cached.take().unwrap().1)));
                 continue;
             }
             let mut take = |i: usize| {
                 uses[i] -= 1;
                 drop_or_share(&mut cache, i, uses[i] == 0)
             };
+            if let Some(group) = fused.and_then(|schedule| schedule.groups[index].as_ref()) {
+                let mut values = Vec::with_capacity(group.inputs.len());
+                let mut error = None;
+                for &i in &group.inputs {
+                    match take(i) {
+                        Ok(data) => values.push(data),
+                        Err(err) => { error.get_or_insert(err); }
+                    }
+                }
+                let data = match error {
+                    Some(err) => Err(err),
+                    None => {
+                        let label = match step { Step::Node { label, .. } => label, _ => "compositor cast group" };
+                        super::timed_render_phase(label, || group.apply(&self.steps, values))
+                    }
+                };
+                if let Some(stage) = exec.stage && stage.index == index && let Ok(data) = &data {
+                    stage.store(data);
+                }
+                cache.push(Some(data));
+                continue;
+            }
             let data = match step {
                 Step::Constant(v) => Ok(Data::Constant(*v)),
+                Step::Context(_) | Step::Bundle(_) => Ok(Data::Constant([0.; 4])),
                 Step::Cast(i, from, to) => take(*i).map(|image| image.map_domain(|p| from.convert(*to, p))),
                 Step::Image(img) => Ok(img.clone()),
+                Step::PackedImage(img) => img.load(),
                 Step::Pass { layer, pass } => match inputs.pass(layer, pass) {
                     Some(plane) if plane.len() == frame.len() => Ok(Data::Borrowed(frame, plane)),
                     Some(_) => Err(format!("render pass {layer:?}/{pass:?} has the wrong size").into()),
                     None => Err(format!("render pass {layer:?}/{pass:?} is unavailable").into()),
                 },
-                Step::Node { label, kind, args } => {
+                Step::Node { label, offset, kind, args } => {
                     let mut values = Vec::with_capacity(args.len());
                     let mut error = None;
                     for &i in args {
@@ -177,18 +270,33 @@ impl Plan {
                     if let Some(error) = error {
                         Err(error)
                     } else {
-                        let result = match kind {
-                            Kernel::Point(op) => op.apply(&values),
+                        let sample = profile.as_deref_mut().zip(*offset);
+                        let started = sample.is_some().then(std::time::Instant::now);
+                        let result = super::timed_render_phase(label, || match kind {
+                            Kernel::Point(op) => op.apply_owned(values),
                             Kernel::Spatial(op) => op.apply(&values, frame),
                             Kernel::Glare(output) => effects::glare(&values, *output),
                             Kernel::Cryptomatte(output, selected) => cryptomatte::apply(&values, selected, *output),
                             Kernel::Denoise(quality) => denoise::apply(&values, *quality),
                             Kernel::ImageDomain(output) => Ok(values[0].image_domain(*output)),
-                        };
+                            Kernel::MovieDistortion(camera, calibration) => movie::remap(&values, *camera, *calibration),
+                            Kernel::Tracking(op) => op.apply(&values, frame),
+                            Kernel::Fields(op) => op.apply(&values, frame),
+                        });
+                        if let Some(((profile, offset), started)) = sample.zip(started) {
+                            let entry = profile.entry((0, offset as i64)).or_default();
+                            entry.elapsed += started.elapsed();
+                            if let Err(err) = &result {
+                                entry.warnings.push(err.to_string());
+                            }
+                        }
                         result.map_err(|err| format!("{label}: {err}").into())
                     }
                 }
             };
+            if fused.is_some() && let Some(stage) = exec.stage
+                && stage.index == index && let Ok(data) = &data
+            { stage.store(data); }
             cache.push(Some(data));
         }
         cache
@@ -198,10 +306,14 @@ impl Plan {
 type Evaluated<'a> = Result<Data<'a>, std::sync::Arc<str>>;
 
 fn dependencies(steps: &[Step], roots: impl Iterator<Item = usize>) -> Vec<usize> {
+    dependencies_until(steps, roots, None)
+}
+
+fn dependencies_until(steps: &[Step], roots: impl Iterator<Item = usize>, cached: Option<usize>) -> Vec<usize> {
     let mut remaining = vec![0usize; steps.len()];
     for i in roots { remaining[i] += 1; }
     for (i, step) in steps.iter().enumerate().rev() {
-        if remaining[i] != 0 {
+        if remaining[i] != 0 && cached != Some(i) {
             for &dep in step.dependencies() { remaining[dep] += 1; }
         }
     }
@@ -231,6 +343,44 @@ pub fn plan_viewer(eng: &NativeEngine) -> Result<Option<Plan>, CommandError> {
     scene_plan(eng, true)
 }
 
+pub(super) fn plan_viewer_tree(eng: &NativeEngine, tree: ba_core::dom::Handle) -> Result<Option<Plan>, CommandError> {
+    let scene = eng.active_scene().and_then(|h| eng.value(h)).map_err(super::render_err)?;
+    let tree = eng.value(tree).map_err(super::render_err)?;
+    if ba_core::compositor::scene_layers(scene,true).any(|(group,_)|group.old()==tree.old()) {
+        return plan_viewer(eng);
+    }
+    let mut compiler = Compiler::new(eng, scene, None);
+    compiler.scopes.push(Scope::new(tree, None));
+    compiler.previous.insert(0, None);
+    let mut viewer = None;
+    let mut sinks = Vec::new();
+    compiler.side_outputs(0, true, &eng.file_path(), &mut viewer, &mut sinks);
+    if viewer.is_none() && !compiler.warnings.is_empty() {
+        return Err(invalid(compiler.warnings.join("; ")));
+    }
+    Ok(viewer.map(|output| compiler.finish(Some(output), sinks)))
+}
+
+pub(super) fn plan_node_preview(
+    eng:&NativeEngine,tree:ba_core::dom::Handle,node:ba_core::dom::Handle,
+)->Result<Option<Plan>,CommandError> {
+    let scene=eng.active_scene().and_then(|h|eng.value(h)).map_err(super::render_err)?;
+    let tree=eng.value(tree).map_err(super::render_err)?;
+    let node=eng.value(node).map_err(super::render_err)?;
+    if tree.string("idname")!="CompositorNodeTree" || !tree.list("nodes").any(|n|n.old()==node.old()) {return Ok(None);}
+    let mut compiler=Compiler::new(eng,scene,None);
+    compiler.scopes.push(Scope::new(tree,None));
+    compiler.previous.insert(0,None);
+    let visible=|s:&Record<'_>|s.int("flag")&(SOCKET_UNAVAILABLE|(1<<9))==0&&s.string("idname")!="NodeSocketVirtual";
+    let output=if let Some(socket)=node.list("outputs").find(visible) {
+        let index=compiler.output(0,node,socket)?;
+        compiler.cast(index,ValueType::from_socket(socket),ValueType::Color)
+    } else if let Some(socket)=node.list("inputs").find(visible) {
+        compiler.input(0,socket,ValueType::Color)?
+    } else {return Ok(None);};
+    Ok(Some(compiler.finish(Some(output),Vec::new())))
+}
+
 fn scene_plan(eng: &NativeEngine, preview: bool) -> Result<Option<Plan>, CommandError> {
     let scene = eng
         .active_scene()
@@ -239,29 +389,34 @@ fn scene_plan(eng: &NativeEngine, preview: bool) -> Result<Option<Plan>, Command
     let mut compiler = Compiler::new(eng, scene, None);
     let mut previous = None;
     let mut roots = Vec::new();
-    for tree in ba_core::compositor::scene_trees(scene) {
+    for (tree,effect) in ba_core::compositor::scene_layers(scene,preview) {
         let scope = compiler.scopes.len();
-        compiler.scopes.push(Scope::new(tree, None));
+        let mut root=Scope::new(tree,None);
+        root.effect=effect;
+        compiler.scopes.push(root);
         compiler.previous.insert(scope, previous);
         roots.push(scope);
         // Blender uses the first output interface socket as the final result.
         if let Some(node) = group_output(tree).or_else(|| active_output(tree, "CompositorNodeComposite"))
             && let Some(socket) = node.list("inputs").find(|s| s.string("idname") != "NodeSocketVirtual")
+            && (effect.is_none()||ValueType::from_socket(socket)==ValueType::Color)
         {
             previous = match compiler.main_output(scope, node, socket) {
                 Ok(output) => Some(output),
                 Err(error) => { compiler.warnings.push(error.message); None }
             };
-        }
+        }else if effect.is_some(){previous=None;}
     }
     if roots.is_empty() { return Ok(None); }
     let mut viewer = None;
     let mut sinks = Vec::new();
     let path = eng.file_path();
+    let effects=compiler.scopes[roots[0]].effect.is_some();
     for scope in roots {
+        if preview&&compiler.scopes[scope].effect.is_some_and(|effect|effect.int("flags")&4==0){continue;}
         compiler.side_outputs(scope, preview, &path, &mut viewer, &mut sinks);
     }
-    let output = if preview { viewer } else { previous };
+    let output = if preview {viewer.or(if effects{previous}else{None})} else {previous};
     if output.is_none() && sinks.is_empty() {
         if !compiler.warnings.is_empty() { return Err(invalid(compiler.warnings.join("; "))); }
         return Ok(None);
@@ -274,10 +429,12 @@ pub(super) fn strip_group(
     eng: &NativeEngine,
     scene: Record<'_>,
     tree: Record<'_>,
+    strip: Record<'_>,
     width: u32,
     height: u32,
     images: [Option<&[Pixel]>; 2],
     factor: Option<f32>,
+    resolve: Option<&dyn Fn(&std::path::Path) -> anyhow::Result<std::path::PathBuf>>,
 ) -> Result<FloatImage, CommandError> {
     let socket = group_output(tree)
         .and_then(|out| {
@@ -289,7 +446,7 @@ pub(super) fn strip_group(
         .iter()
         .rposition(Option::is_some)
         .map_or(0, |i| i + 1);
-    let plan = compile(eng, scene, tree, socket, Some((input_count, factor)))?;
+    let plan = compile(eng, scene, tree, socket, Some((input_count, factor, strip)), resolve)?;
     struct Inputs<'a>([Option<&'a [Pixel]>; 2]);
     impl PassSource for Inputs<'_> {
         fn pass(&self, layer: &str, pass: &str) -> Option<&[[f32; 4]]> {
@@ -307,9 +464,11 @@ fn compile<'a>(
     scene: Record<'a>,
     tree: Record<'a>,
     socket: Record<'a>,
-    strip: Option<(usize, Option<f32>)>,
+    strip: Option<(usize, Option<f32>, Record<'a>)>,
+    resolve: Option<&'a dyn Fn(&std::path::Path) -> anyhow::Result<std::path::PathBuf>>,
 ) -> Result<Plan, CommandError> {
     let mut compiler = Compiler::new(eng, scene, strip);
+    compiler.image_resolve = resolve;
     compiler.scopes.push(Scope::new(tree, None));
     let output = compiler.input(0, socket, ValueType::Color)?;
     Ok(compiler.finish(Some(output), Vec::new()))
@@ -334,7 +493,9 @@ fn group_output(tree: Record<'_>) -> Option<Record<'_>> {
 struct Scope<'a> {
     tree: Record<'a>,
     parent: Option<(usize, Record<'a>)>,
-    incoming: HashMap<u64, Record<'a>>,
+    effect: Option<Record<'a>>,
+    incoming: std::rc::Rc<HashMap<u64, Record<'a>>>,
+    closure: Option<closure::Call<'a>>,
 }
 
 impl<'a> Scope<'a> {
@@ -347,23 +508,32 @@ impl<'a> Scope<'a> {
         Self {
             tree,
             parent,
-            incoming,
+            effect:None,
+            incoming: std::rc::Rc::new(incoming),
+            closure: None,
         }
     }
 }
 
 struct Compiler<'a> {
     eng: &'a NativeEngine,
+    image_resolve: Option<&'a dyn Fn(&std::path::Path) -> anyhow::Result<std::path::PathBuf>>,
     scene: Record<'a>,
-    strip: Option<(usize, Option<f32>)>,
+    strip: Option<(usize, Option<f32>, Record<'a>)>,
     scopes: Vec<Scope<'a>>,
     children: HashMap<(usize, u64), usize>,
+    closure_scopes: HashMap<(usize,u64),Option<usize>>,
+    closure_visiting: HashSet<(usize,u64)>,
     memo: HashMap<(usize, u64), usize>,
     visiting: HashSet<(usize, u64)>,
     previous: HashMap<usize, Option<usize>>,
     warnings: Vec<String>,
     pass_steps: HashMap<(String, String), usize>,
     image_steps: HashMap<u64, usize>,
+    layer_steps: HashMap<(u64, i64, i64, String), usize>,
+    movie_steps: HashMap<movie::Key, Option<usize>>,
+    keying_frames: HashMap<movie::Key, Option<std::sync::Arc<ba_core::dom::TrackingFrame>>>,
+    stabilization: HashMap<movie::Key, [f32;4]>,
     steps: Vec<Step>,
 }
 
@@ -390,6 +560,9 @@ impl Arg {
             default: [v, 0., 0., 0.],
         }
     }
+    const fn boolean(ids: &'static str, v: bool) -> Self {
+        Self { ids, ty: ValueType::Bool, default: [v as u8 as f32, 0., 0., 0.] }
+    }
     const fn color(ids: &'static str, v: Pixel) -> Self {
         Self {
             ids,
@@ -411,6 +584,9 @@ impl Arg {
             default: [x, y, z, 0.],
         }
     }
+    const fn vector4(ids: &'static str, v: Pixel) -> Self {
+        Self { ids, ty: ValueType::Vector4, default: v }
+    }
     const fn menu(ids: &'static str, v: i32) -> Self {
         Self {
             ids,
@@ -424,24 +600,30 @@ const WHITE: Pixel = [1.; 4];
 const BLACK: Pixel = [0., 0., 0., 1.];
 
 impl<'a> Compiler<'a> {
-    fn new(eng: &'a NativeEngine, scene: Record<'a>, strip: Option<(usize, Option<f32>)>) -> Self {
+    fn new(eng: &'a NativeEngine, scene: Record<'a>, strip: Option<(usize, Option<f32>, Record<'a>)>) -> Self {
         Self {
-            eng, scene, strip, scopes: Vec::new(), children: HashMap::new(),
+            eng, scene, strip, image_resolve: None, scopes: Vec::new(), children: HashMap::new(),
+            closure_scopes: HashMap::new(), closure_visiting: HashSet::new(),
             memo: HashMap::new(), visiting: HashSet::new(), pass_steps: HashMap::new(),
-            image_steps: HashMap::new(), steps: Vec::new(), previous: HashMap::new(), warnings: Vec::new(),
+            image_steps: HashMap::new(), layer_steps: HashMap::new(), movie_steps: HashMap::new(),
+            keying_frames: HashMap::new(), stabilization: HashMap::new(),
+            steps: Vec::new(), previous: HashMap::new(), warnings: Vec::new(),
         }
     }
 
     fn finish(self, output: Option<usize>, sinks: Vec<(Sink, Vec<(usize, usize)>)>) -> Plan {
-        let mut plan = Plan { steps: self.steps, output, sinks, warnings: self.warnings, passes: BTreeSet::new() };
-        let used = dependencies(&plan.steps, plan.roots());
-        plan.passes = plan.steps.iter().zip(used).filter_map(|(step, count)| {
+        let file = self.eng.file_generation();
+        let all = Execution::compile(&self.steps, output.into_iter().chain(
+            sinks.iter().flat_map(|(_, slots)| slots.iter().map(|&(_, i)| i)),
+        ), file);
+        let passes = self.steps.iter().zip(&all.uses).filter_map(|(step, &count)| {
             match (step, count) {
                 (Step::Pass { layer, pass }, 1..) => Some((layer.clone(), pass.clone())),
                 _ => None,
             }
         }).collect();
-        plan
+        let only_composite = (!sinks.is_empty()).then(|| Execution::compile(&self.steps, output, file));
+        Plan { steps: self.steps, output, sinks, warnings: self.warnings, passes, all, only_composite }
     }
 
     fn main_output(&mut self, scope: usize, node: Record<'a>, socket: Record<'a>) -> Result<usize, CommandError> {
@@ -458,7 +640,7 @@ impl<'a> Compiler<'a> {
         };
         let mode = self.push(Step::Constant(pixels::scalar(1.)));
         Ok(self.push(Step::Node {
-            label: label(node), kind: Kernel::Point(point::Op::SetAlpha), args: vec![image, alpha, mode],
+            label: label(node), offset: Some(node.offset()), kind: Kernel::Point(point::Op::SetAlpha), args: vec![image, alpha, mode],
         }))
     }
 
@@ -497,7 +679,7 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
-                    "CompositorNodeOutputFile" if !preview => {
+                    "CompositorNodeOutputFile" if !preview && !super::file_scope::suppress_file_outputs() => {
                         if !node.list("inputs").any(|s| self.scopes[scope].incoming.contains_key(&s.old())) { continue; }
                         let sink = match Sink::read(self.scene, tree, node, blend_path) {
                             Ok(sink) => sink,
@@ -531,6 +713,12 @@ impl<'a> Compiler<'a> {
     fn cast(&mut self, i: usize, from: ValueType, to: ValueType) -> usize {
         if from == to {
             return i;
+        }
+        if to == ValueType::Bundle {
+            return self.push(Step::Bundle(bundle::Bundle::default()));
+        }
+        if matches!(self.steps[i], Step::Context(_) | Step::Bundle(_)) {
+            return self.push(Step::Constant([0.; 4]));
         }
         if let Step::Constant(v) = self.steps[i] {
             return self.push(Step::Constant(from.convert(to, v)));
@@ -575,8 +763,18 @@ impl<'a> Compiler<'a> {
             let converted = self.cast(src, from, ty);
             Ok(self.cast(converted, ty, wanted))
         } else {
-            Ok(self.push(Step::Constant(ty.convert(wanted, ty.default_value(socket)))))
+            Ok(self.default_input(socket, ty, wanted))
         }
+    }
+
+    fn default_input(&mut self, socket: Record<'a>, ty: ValueType, wanted: ValueType) -> usize {
+        if wanted == ValueType::Bundle {
+            return self.push(Step::Bundle(bundle::Bundle::default()));
+        }
+        if wanted == ValueType::Context && let Some(value) = context::socket_default(socket) {
+            return self.push(Step::Context(value));
+        }
+        self.push(Step::Constant(ty.convert(wanted, ty.default_value(socket))))
     }
 
     fn arg(&mut self, scope: usize, node: Record<'a>, arg: Arg) -> Result<usize, CommandError> {
@@ -597,6 +795,7 @@ impl<'a> Compiler<'a> {
         node: Record<'a>,
         socket: Record<'a>,
     ) -> Result<usize, CommandError> {
+        let scope = self.lexical_scope(scope,node);
         let key = (scope, socket.old());
         if let Some(&result) = self.memo.get(&key) {
             return Ok(result);
@@ -664,13 +863,22 @@ impl<'a> Compiler<'a> {
                 });
             return match source {
                 Some(input) => self.input(scope, input, ty),
-                None => Ok(self.push(Step::Constant(ty.default_value(socket)))),
+                None => Ok(self.default_input(socket, ty, ty)),
             };
         }
         match idname {
+            "NodeClosureInput" => return self.closure_input(scope,node,socket,ty),
+            "NodeEvaluateClosure" => return self.evaluate_closure(scope,node,socket,ty),
+            "NodeCombineBundle" => return Ok(self.combine_bundle(scope, node)),
+            "NodeSeparateBundle" if ty != ValueType::Bundle && socket.int("type") == 18 =>
+                return self.separate_bundle(scope,node,socket,ty),
+            "NodeSeparateBundle" | "NodeStoreBundleItem" | "NodeGetBundleItem" =>
+                return self.bundle_item(scope, node, socket, ty),
+            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" if ty == ValueType::Bundle =>
+                return self.selected_bundle(scope, node, socket),
             "NodeGroupInput" => {
                 let Some((parent, group)) = self.scopes[scope].parent else {
-                    if let Some((count, factor)) = self.strip {
+                    if let Some((count, factor, _)) = self.strip {
                         let outputs = || {
                             node.list("outputs")
                                 .filter(|s| s.string("idname") != "NodeSocketVirtual")
@@ -700,10 +908,22 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
-                    if ty == ValueType::Color && let Some(Some(input)) = self.previous.get(&scope) {
+                    if let Some(effect)=self.scopes[scope].effect {
+                        let first=node.list("outputs").find(|s|s.string("idname")!="NodeSocketVirtual");
+                        if first.is_some_and(|s|s.old()==socket.old())&&ty==ValueType::Color {
+                            if let Some(Some(input))=self.previous.get(&scope){return Ok(*input);}
+                            if scope==0&&let Ok(layer)=self.eng.view_layer().and_then(|h|self.eng.value(h)){
+                                return Ok(self.pass(layer.string("name").to_owned(),"Combined".into()));
+                            }
+                        }else if let Some(property)=ba_core::compositor::effect_input(effect,oid)
+                            && let Some(pixel)=ty.effect_input(socket,property)
+                        {
+                            return Ok(self.push(Step::Constant(pixel)));
+                        }
+                    }else if ty == ValueType::Color && let Some(Some(input)) = self.previous.get(&scope) {
                         return Ok(*input);
                     }
-                    return Ok(self.push(Step::Constant(ty.default_value(socket))));
+                    return Ok(self.default_input(socket, ty, ty));
                 };
                 let si = group
                     .list("inputs")
@@ -725,7 +945,7 @@ impl<'a> Compiler<'a> {
                 return Ok(self.push(Step::Constant(ty.default_value(socket))));
             }
             "CompositorNodeSceneTime" => {
-                let frame = (self.scene.int("r.cfra") as f32) + self.scene.float("r.subframe");
+                let frame = self.scene.int("r.cfra") as f32;
                 let value = match oid {
                     "Frame" => frame,
                     "Seconds" => {
@@ -748,14 +968,38 @@ impl<'a> Compiler<'a> {
                 let on = self.arg(scope, node, on)?;
                 return Ok(self.push(Step::Node {
                     label: label(node),
+                    offset: Some(node.offset()),
                     kind: Kernel::Point(point::Op::Switch),
                     args: vec![test, off, on],
                 }));
+            }
+            "CompositorNodeSwitchView" => {
+                let mut inputs = node.list("inputs").filter(|s| s.int("flag") & SOCKET_UNAVAILABLE == 0);
+                let selected = match ba_core::dom::render::active_render_view(Some(self.scene)) {
+                    Some(view) => inputs.find(|socket| socket.string("identifier") == view),
+                    None => inputs.next(),
+                }.ok_or_else(|| node_error(node, "no input for the render view"))?;
+                return self.input(scope, selected, ty);
             }
             "CompositorNodeRLayers" => return self.render_pass(node, oid),
             "CompositorNodeCryptomatteV2" | "CompositorNodeCryptomatte" =>
                 return self.cryptomatte(scope, node, oid),
             "CompositorNodeImage" => return self.image(node, oid),
+            "CompositorNodeMovieClip" => return self.movie_clip(node,oid),
+            "CompositorNodeMask" | "CompositorNodeTrackPos" | "CompositorNodeStabilize"
+            | "CompositorNodePlaneTrackDeform" | "CompositorNodeKeyingScreen" =>
+                return self.tracking(scope, node, oid),
+            "CompositorNodeMovieDistortion" => {
+                let image=self.arg(scope,node,Arg::color("Image",[0.8,0.8,0.8,1.]))?;
+                let Some(clip) = node.follow("id").filter(|v| v.ty() == "MovieClip") else { return Ok(image); };
+                use ba_core::blend_bridge::motion_tracking::{clip_extent, lens};
+                let Some(camera) = lens(clip) else { return Ok(image); };
+                let mode = self.arg(scope, node, Arg::menu("Type", node.int("custom1") as i32))?;
+                return Ok(self.push(Step::Node {
+                    label: label(node), offset: Some(node.offset()),
+                    kind: Kernel::MovieDistortion(camera, clip_extent(clip)), args: vec![image, mode],
+                }));
+            }
             "CompositorNodeImageCoordinates" | "CompositorNodeImageInfo" => {
                 use pixels::ImageDomainOutput::*;
                 let output = match (idname, oid) {
@@ -778,6 +1022,7 @@ impl<'a> Compiler<'a> {
                 };
                 return Ok(self.push(Step::Node {
                     label: label(node),
+                    offset: Some(node.offset()),
                     kind: Kernel::ImageDomain(output),
                     args: vec![source],
                 }));
@@ -785,10 +1030,14 @@ impl<'a> Compiler<'a> {
             "CompositorNodeViewer" => return self.arg(scope, node, Arg::color("Image", BLACK)),
             _ => (),
         }
-        let (kind, args) = if let Some((op, a)) = point::operation(node, oid)? {
+        if let Some(step) = self.contextual_node(scope, node, socket)? {
+            return Ok(self.push(step));
+        }
+        let gpu = self.scene.int("r.compositor_device") == 1;
+        let (kind, args) = if let Some((op, a)) = point::operation(self.eng, node, oid, gpu)? {
             (Kernel::Point(op), a)
         } else if let Some((op, a)) =
-            spatial::operation(node, oid, self.scene.int("r.size") as f32 * 0.01)?
+            spatial::operation(node, oid, self.scene.int("r.size") as f32 * 0.01, gpu)?
         {
             (Kernel::Spatial(op), a)
         } else if idname == "CompositorNodeDenoise" {
@@ -809,6 +1058,8 @@ impl<'a> Compiler<'a> {
         } else if idname == "CompositorNodeGlare" {
             let (op, a) = effects::operation(node, oid, self.scene)?;
             (Kernel::Glare(op), a)
+        } else if fields::handles(idname) {
+            return self.field_node(scope, node, socket);
         } else {
             return Err(node_error(
                 node,
@@ -821,6 +1072,7 @@ impl<'a> Compiler<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(self.push(Step::Node {
             label: label(node),
+            offset: Some(node.offset()),
             kind,
             args,
         }))
@@ -843,6 +1095,7 @@ impl<'a> Compiler<'a> {
     fn extract_alpha(&mut self, node: Record<'a>, input: usize) -> usize {
         self.push(Step::Node {
             label: label(node),
+            offset: Some(node.offset()),
             kind: Kernel::Point(point::Op::Alpha),
             args: vec![input],
         })
@@ -870,32 +1123,59 @@ impl<'a> Compiler<'a> {
             }
         } else {
             if node.int("custom1") != 0 {
-                return Err(node_error(node, "Cryptomatte multilayer Image source is unsupported"));
-            }
-            if node.ptr("id") != 0 && node.ptr("id") != self.scene.old() {
-                return Err(node_error(node, "Cryptomatte from another scene is unsupported"));
-            }
-            let mut layers = self.scene.list("view_layers").flat_map(|layer| {
-                ["CryptoObject", "CryptoMaterial", "CryptoAsset"].into_iter().enumerate()
-                    .filter(move |(i, _)| layer.int("cryptomatte_flag") & (1 << i) != 0)
-                    .map(move |(_, kind)| (layer, kind))
-            });
-            let requested = st.string("layer_name");
-            let (layer, kind) = if requested.is_empty() {
-                layers.next()
-            } else {
-                layers.find(|(layer, kind)| requested.rsplit_once('.') == Some((layer.string("name"), *kind)))
-            }.ok_or_else(|| node_error(node, "selected Cryptomatte view layer and pass do not exist"))?;
-            let count = if output == Output::Pick { 1 }
-                else { (layer.int("cryptomatte_levels").clamp(0, 16) as usize).div_ceil(2) };
-            for i in 0..count {
-                args.push(self.pass(layer.string("name").to_owned(), format!("{kind}{i:02}")));
+                if let Some(image) = node.follow("id").filter(|image| image.ty() == "Image" && image.int("type") == 1) {
+                    for data in self.cryptomatte_image(node, image, st.string("layer_name"), output)? {
+                        args.push(self.push(Step::Image(data)));
+                    }
+                }
+            } else if let Some(scene) = node.follow("id").filter(|s| s.ty() == "Scene") {
+                let mut layers = scene.list("view_layers").flat_map(|layer| {
+                    ["CryptoObject", "CryptoMaterial", "CryptoAsset"].into_iter().enumerate()
+                        .filter(move |(i, _)| layer.int("cryptomatte_flag") & (1 << i) != 0)
+                        .map(move |(_, kind)| (layer, kind))
+                });
+                let requested = st.string("layer_name");
+                let selected = if requested.is_empty() { layers.next() } else {
+                    layers.find(|(layer, kind)| requested.rsplit_once('.') == Some((layer.string("name"), *kind)))
+                };
+                if let Some((layer, kind)) = selected {
+                    let count = if output == Output::Pick { 1 }
+                        else { (layer.int("cryptomatte_levels").max(0) as usize).div_ceil(2) };
+                    for i in 0..count {
+                        args.push(self.cached_scene_pass(node, scene, layer, &format!("{kind}{i:02}"))?);
+                    }
+                }
             }
         }
-        if args.len() == 1 { return Err(node_error(node, "no Cryptomatte rank passes connected")); }
+        if args.len() == 1 { return Ok(self.push(Step::Constant([0.; 4]))); }
         let selected = if output == Output::Pick { Box::default() }
             else { cryptomatte::selection(st).into_boxed_slice() };
-        Ok(self.push(Step::Node { label: label(node), kind: Kernel::Cryptomatte(output, selected), args }))
+        Ok(self.push(Step::Node { label: label(node), offset: Some(node.offset()), kind: Kernel::Cryptomatte(output, selected), args }))
+    }
+
+    fn cryptomatte_image(
+        &self, node: Record<'_>, image: Record<'_>, group: &str, output: cryptomatte::Output,
+    ) -> Result<Vec<Data<'static>>, CommandError> {
+        let handle = self.eng.find(Kind::Image, image.id_name()).map_err(super::render_err)?;
+        Ok(self.with_exr_bytes(node, handle, |bytes| {
+            cryptomatte::image_ranks(bytes, group, output == cryptomatte::Output::Pick)
+        })?.unwrap_or_default())
+    }
+
+    fn with_exr_bytes<T>(
+        &self, node: Record<'_>, handle: ba_core::dom::Handle, decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<Option<T>, CommandError> {
+        let packed = self.eng.image_shared_packed_bytes(handle).map_err(super::render_err)?;
+        let result = if let Some((data, len)) = packed {
+            decode(&data[..len])
+        } else {
+            let name = self.eng.image_filepath(handle).map_err(super::render_err)?;
+            if name.is_empty() { return Ok(None); }
+            let path = self.resolve_compositor_asset(node, &name)?;
+            let data = std::fs::read(path).map_err(|err| node_error(node, &err.to_string()))?;
+            decode(&data)
+        };
+        result.map(Some).map_err(|err| node_error(node, &err))
     }
 
     fn defocus(&self, node: Record<'a>) -> Result<spatial::Defocus, CommandError> {
@@ -946,16 +1226,30 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn render_pass(&mut self, node: Record<'a>, oid: &str) -> Result<usize, CommandError> {
-        if node.ptr("id") != 0 && node.ptr("id") != self.scene.old() {
-            return Err(node_error(node, "rendering another scene is unsupported"));
+    fn cached_scene_pass(&mut self, node: Record<'a>, scene: Record<'a>, layer: Record<'a>, pass: &str) -> Result<usize, CommandError> {
+        if scene.old() == self.scene.old() {
+            return Ok(self.pass(layer.string("name").to_owned(), pass.to_owned()));
         }
+        let scene_id = self.eng.library_id(&scene.old().to_string()).map_err(super::render_err)?;
+        let layer_id = self.eng.collection_items(scene_id, "view_layers").map_err(super::render_err)?
+            .into_iter().find(|h| h.old() == layer.old())
+            .ok_or_else(|| node_error(node, "render layer is not in the referenced scene"))?;
+        // Cached layers do not carry the current input-jail provenance.
+        if super::file_scope::jailed() {
+            return Ok(self.push(Step::Constant([0.; 4])));
+        }
+        let Some(([width, height], pixels)) = self.eng.editor_cached_render_pass(scene_id, layer_id, pass) else {
+            return Ok(self.push(Step::Constant([0.; 4])));
+        };
+        Ok(self.push(Step::Image(Data::owned(Shape::new(width, height)?, pixels.into_owned()))))
+    }
+
+    fn render_pass(&mut self, node: Record<'a>, oid: &str) -> Result<usize, CommandError> {
+        let scene = node.follow("id").filter(|s| s.ty() == "Scene").unwrap_or(self.scene);
         let layer = usize::try_from(node.int("custom1"))
             .ok()
-            .and_then(|i| self.scene.list("view_layers").nth(i))
-            .ok_or_else(|| node_error(node, "selected render layer does not exist"))?
-            .string("name")
-            .to_owned();
+            .and_then(|i| scene.list("view_layers").nth(i))
+            .ok_or_else(|| node_error(node, "selected render layer does not exist"))?;
         if oid.is_empty() {
             return Err(node_error(node, "invalid render pass socket"));
         }
@@ -979,7 +1273,7 @@ impl<'a> Compiler<'a> {
             "IndexMA" => "Material Index",
             _ => oid,
         };
-        let i = self.pass(layer, pass.to_owned());
+        let i = self.cached_scene_pass(node, scene, layer, pass)?;
         Ok(if oid == "Alpha" {
             self.extract_alpha(node, i)
         } else {
@@ -988,12 +1282,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn image(&mut self, node: Record<'a>, oid: &str) -> Result<usize, CommandError> {
-        if !matches!(oid, "Image" | "Alpha") {
-            return Err(node_error(node, "unsupported Image layer/pass socket"));
-        }
         let Some(image) = node.follow("id") else {
             return Ok(self.push(Step::Constant([0.; 4])));
         };
+        if !matches!(oid, "Image" | "Alpha") && image.int("type") != 1 {
+            return Ok(self.push(Step::Constant([0.; 4])));
+        }
         if let Some(&i) = self.image_steps.get(&image.old()) {
             return Ok(if oid == "Alpha" {
                 self.extract_alpha(node, i)
@@ -1007,39 +1301,61 @@ impl<'a> Compiler<'a> {
                 "only single-frame file and generated images are supported",
             ));
         }
-        if image.int("type") == 1 {
-            return Err(node_error(node, "multilayer Image files are unsupported"));
-        }
         let h = self
             .eng
             .find(Kind::Image, image.id_name())
             .map_err(super::render_err)?;
-        let data = self
-            .eng
-            .image_pixels(h)
-            .map_err(|e| node_error(node, &e.to_string()))?;
         let color_space = match image.string("colorspace_settings.name") {
             "" if image.int("source") != 4 && !self.eng.image_is_float(h) => "sRGB",
             name => name,
         };
-        let convert = ba_imaging::view::ColorTransform::new(color_space, "Linear Rec.709")
+        let color = ba_imaging::view::ColorTransform::new(color_space, "Linear Rec.709")
             .ok_or_else(|| node_error(node, &format!("unsupported image color space {color_space:?}")))?;
-        let shape = Shape::new(data.width, data.height)?;
-        let straight = image.int("alpha_mode") == 0;
-        let opaque = image.int("alpha_mode") == 3;
-        let mut pixels = Vec::with_capacity(shape.len());
-        for row in data.rgba.chunks_exact(data.width as usize * 4).rev() {
-            for p in row.as_chunks::<4>().0 {
-                let a = if opaque { 1. } else { p[3] };
-                let [r, g, b] = convert.apply([p[0], p[1], p[2]]);
-                let mut rgb = [r, g, b, a];
-                if straight {
-                    rgb = pixels::rgb_map(rgb, |c| c * a);
-                }
-                pixels.push(rgb);
-            }
+        let encoding = stage_cache::ImageEncoding {
+            alpha_mode: image.int("alpha_mode"), color,
+        };
+        if image.int("type") == 1 {
+            let user = node.follow("storage");
+            let layer = user.map_or(0, |user| user.int("layer"));
+            let view = user.map_or(0, |user| user.int("view"));
+            let key = (image.old(), layer, view, oid.to_owned());
+            if let Some(&i) = self.layer_steps.get(&key) { return Ok(i); }
+            let active = ba_core::dom::render::active_render_view(Some(self.scene));
+            let raster = self.with_exr_bytes(node, h, |data| {
+                exr_passes::get(&exr_passes::read_flat(data)?, layer.max(0) as usize,
+                    view.checked_sub(1).and_then(|v| usize::try_from(v).ok()), active, oid, color)
+            })?.flatten();
+            let i = self.push(raster.map_or(Step::Constant([0.; 4]), Step::Image));
+            self.layer_steps.insert(key, i);
+            return Ok(i);
         }
-        let i = self.push(Step::Image(Data::owned(shape, pixels)));
+        let packed = if image.int("flag") & (1 << 14) == 0 {
+            self.eng.image_shared_packed_bytes(h).map_err(|e| node_error(node, &e.to_string()))?
+        } else { None };
+        if let Some((data, size)) = packed {
+            let image_step = self.push(Step::PackedImage(stage_cache::PackedRaster::new(
+                format!("{} ({})", node.string("name"), node.string("idname")), data, size, encoding, color_space,
+            )));
+            self.image_steps.insert(image.old(), image_step);
+            return Ok(if oid == "Alpha" { self.extract_alpha(node, image_step) } else { image_step });
+        }
+        let view = ba_core::dom::render::active_render_view(Some(self.scene));
+        let data = if self.image_resolve.is_some() || super::file_scope::jailed() {
+            let document = self.eng.file_path();
+            self.eng.image_pixels_for_view_with(h, view, |raw| {
+                if raw.is_empty() { return Ok(None); }
+                let path = crate::expand_path(raw, &document)
+                    .map(std::path::PathBuf::from)
+                    .map_err(|e| ba_core::dom::ShimError::invalid(e.message))?;
+                let path = if let Some(resolve) = self.image_resolve {
+                    resolve(&path).map_err(ba_core::dom::ShimError::invalid)?
+                } else { path };
+                super::file_scope::approved_input(path).map(Some).map_err(ba_core::dom::ShimError::invalid)
+            })
+        } else {
+            self.eng.image_pixels_for_view(h, view)
+        }.map_err(|e| node_error(node, &e.to_string()))?;
+        let i = self.push(Step::Image(encoding.raster(data).map_err(|e| node_error(node, &e))?));
         self.image_steps.insert(image.old(), i);
         Ok(if oid == "Alpha" {
             self.extract_alpha(node, i)
@@ -1269,7 +1585,7 @@ mod tests {
         assert_eq!(mask.pixel(shape, 8, 8)[0], 1.);
         assert_eq!(mask.pixel(shape, 0, 0)[0], 0.);
         for mode in 0..4 {
-            let out = spatial::Op::Dilate.apply(&[mask.clone(), d(2.), d(mode as f32), d(1.), d(0.)], shape).unwrap();
+            let out = spatial::Op::Dilate(false).apply(&[mask.clone(), d(2.), d(mode as f32), d(1.), d(0.)], shape).unwrap();
             assert!(out.pixel(shape, 12, 8)[0] > 0., "dilate {mode}");
             assert_eq!(out.pixel(shape, 0, 0)[0], 0.);
         }
@@ -1282,22 +1598,102 @@ mod tests {
         let base = pixels::frame_pixels(shape, |x, _| [x as f32 / (w - 1) as f32, 0.25, 0.125, 1.]);
         let source = Step::Image(Data::owned(shape, base));
         let constant = |p| Step::Constant([p; 4]);
-        let node = |label: &str, kind, args| Step::Node { label: label.into(), kind, args };
+        let node = |label: &str, kind, args| Step::Node { label: label.into(), offset: None, kind, args };
+        let steps = vec![
+            source, constant(1.), constant(0.), constant(7.),
+            Step::Constant([6., 6., 0., 0.]),
+            node("Exposure", Kernel::Point(point::Op::Exposure), vec![0, 1]),
+            node("Blur", Kernel::Spatial(spatial::Op::Blur), vec![5, 4, 3, 2, 1]),
+            node("Gamma", Kernel::Point(point::Op::Gamma), vec![6, 1]),
+            node("Exposure", Kernel::Point(point::Op::Exposure), vec![7, 2]),
+        ];
+        let all = Execution::compile(&steps, [8], 0);
         let plan = Plan {
-            steps: vec![
-                source, constant(1.), constant(0.), constant(7.),
-                Step::Constant([6., 6., 0., 0.]),
-                node("Exposure", Kernel::Point(point::Op::Exposure), vec![0, 1]),
-                node("Blur", Kernel::Spatial(spatial::Op::Blur), vec![5, 4, 3, 2, 1]),
-                node("Gamma", Kernel::Point(point::Op::Gamma), vec![6, 1]),
-            ],
-            output: Some(7), sinks: Vec::new(), warnings: Vec::new(), passes: BTreeSet::new(),
+            steps, output: Some(8), sinks: Vec::new(), warnings: Vec::new(), passes: BTreeSet::new(),
+            all, only_composite: None,
         };
         let started = std::time::Instant::now();
         let result = plan.apply(&Source([[0.; 4]; 2]), w, h).unwrap();
         eprintln!("{w}×{h} compositor pipeline: {:?}", started.elapsed());
         let mid = result.pixels[shape.len() / 2 + shape.w / 2];
         assert!((mid[1] - 0.5).abs() < 1e-4 && (mid[3] - 1.).abs() < 1e-4, "{mid:?}");
+    }
+
+    #[test]
+    fn fused_raster_retains_fan_out_and_input_domain() {
+        let shape = Shape::new(320, 220).unwrap();
+        let plane = |s| Step::Image(Data::owned(s, pixels::frame_pixels(s, |x, y| {
+            [x as f32 * 0.01, y as f32 * 0.02, 0.125, 0.8]
+        })));
+        let node = |kind, args| Step::Node { label: "fixture".into(), offset: None, kind: Kernel::Point(kind), args };
+        for other in [shape, Shape::new(319, 221).unwrap()] {
+            let steps = vec![
+                plane(shape), plane(other), Step::Constant(pixels::scalar(1.)),
+                node(point::Op::Exposure, vec![0, 2]),
+                node(point::Op::MixValue { clamp: false, vector_factor: false }, vec![3, 1, 0]),
+                Step::Cast(4, ValueType::Color, ValueType::Float),
+                Step::Cast(5, ValueType::Float, ValueType::Color),
+            ];
+            let all = Execution::compile(&steps, [6], 0);
+            let plan = Plan {
+                steps, output: Some(6), sinks: Vec::new(), warnings: Vec::new(), passes: BTreeSet::new(),
+                all, only_composite: None,
+            };
+            let source = Source([[0.; 4]; 2]);
+            let mut stats = NodeProfile::default();
+            let reference = plan.apply_profiled(&source, 320, 220, Some(&mut stats)).unwrap();
+            let actual = plan.apply(&source, 320, 220).unwrap();
+            assert_eq!(actual.pixels, reference.pixels);
+        }
+    }
+
+    #[test]
+    fn cached_prefix_preserves_suffix_edits_and_invalidates_when_an_input_changes() {
+        use ba_imaging::{ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrWindow};
+        let size = Shape::new(320, 224).unwrap();
+        let input = vec![[0.25, 0.125, 0.375, 0.8]; size.len()];
+        let packed = ba_imaging::encode_exr_single(&input, ExrOptions {
+            channels: ExrChannels::Rgba, codec: ExrCodec::None, depth: ExrDepth::Float,
+            window: ExrWindow::full(size.w as u32, size.h as u32),
+        }).unwrap();
+        let len = packed.len();
+        let payload: ba_blend::codec::BlockPayload = packed.into();
+        let encoding = stage_cache::ImageEncoding {
+            alpha_mode: 1,
+            color: ba_imaging::view::ColorTransform::new("Linear Rec.709", "Linear Rec.709").unwrap(),
+        };
+        let draw = |upstream, prefix, suffix| {
+            let source = stage_cache::PackedRaster::new("Packed fixture".into(), payload.clone(), len, encoding, "Linear Rec.709");
+            let constant = |v| Step::Constant(pixels::scalar(v));
+            let node = |kind, args| Step::Node { label: "fixture".into(), offset: None, kind, args };
+            let steps = vec![
+                Step::PackedImage(source), constant(upstream), constant(suffix), constant(0.), constant(5.), constant(1.),
+                Step::Constant([1.5, 3.5, 0., 0.]),
+                node(Kernel::Point(point::Op::Exposure), vec![0, 1]),
+                node(Kernel::Spatial(spatial::Op::Blur), vec![7, 6, 4, 3, 5]),
+                node(Kernel::Point(point::Op::Exposure), vec![8, 5]),
+                constant(prefix),
+                node(Kernel::Point(point::Op::Exposure), vec![9, 10]),
+                node(Kernel::Point(point::Op::Exposure), vec![11, 2]),
+            ];
+            let all = Execution::compile(&steps, [12], 1);
+            let plan = Plan {
+                steps, output: Some(12), sinks: Vec::new(), warnings: Vec::new(), passes: BTreeSet::new(),
+                all, only_composite: None,
+            };
+            plan.apply(&Source([[0.; 4]; 2]), size.w as u32, size.h as u32).unwrap()
+        };
+        for (gain, (before, prefix, after)) in [
+            (1., (0., -1., 0.)), (2., (0., -1., 1.)), (4., (0., 0., 1.)), (8., (1., 0., 1.)),
+        ] {
+            let result = draw(before, prefix, after);
+            for ([r, g, b, a], base) in result.pixels.iter().zip(&input) {
+                assert!((r - base[0] * gain).abs() < 1e-5);
+                assert!((g - base[1] * gain).abs() < 1e-5);
+                assert!((b - base[2] * gain).abs() < 1e-5);
+                assert!((a - base[3]).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]
@@ -1547,11 +1943,11 @@ mod tests {
     }
 
     #[test]
-    fn parity_render_reachable_unsupported_node_aborts_plan() {
+    fn parity_render_kuwahara_preserves_a_uniform_color() {
         let mut e = NativeEngine::new().unwrap();
         let scene = e.active_scene().unwrap();
         let tree = e
-            .create_node_group("Unsupported Composite", "CompositorNodeTree")
+            .create_node_group("Kuwahara Composite", "CompositorNodeTree")
             .unwrap();
         e.set_ptr(scene, "compositing_node_group", Some(tree))
             .unwrap();
@@ -1566,26 +1962,21 @@ mod tests {
             .create_input_socket(out, "NodeSocketColor", &id, "Image")
             .unwrap();
         let node = e
-            .create_node_at(
-                tree,
-                "CompositorNodeKuwahara",
-                "Unsupported Kuwahara",
-                [0.; 2],
-            )
+            .create_node_at(tree, "CompositorNodeKuwahara", "Kuwahara", [0.; 2])
             .unwrap();
+        let color = [0.125, 0.25, 0.5, 1.];
+        let image = e
+            .create_input_socket(node, "NodeSocketColor", "Image", "Image")
+            .unwrap();
+        e.set_socket_color(image, color).unwrap();
         let output = e
             .create_output_socket(node, "NodeSocketColor", "Image", "Image")
             .unwrap();
-        assert!(plan(&e).unwrap().is_some());
         e.create_link(tree, node, output, out, input).unwrap();
-        let Err(err) = plan(&e) else {
-            panic!("unsupported reachable node produced a plan");
-        };
-        let message = err.to_string();
-        assert!(
-            message.contains("Unsupported Kuwahara")
-                && message.contains("CompositorNodeKuwahara"),
-            "{message}"
+        let source = Source([[0.; 4]; 2]);
+        assert_eq!(
+            plan(&e).unwrap().unwrap().apply(&source, 2, 1).unwrap().pixels,
+            [color; 2]
         );
     }
 }

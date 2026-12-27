@@ -526,6 +526,143 @@ impl Bevel {
         vm
     }
 
+    /// square_out_adj_vmesh: with a square profile and three or more beveled
+    /// edges the rings are parallel offset lines on each side of every edge.
+    /// Only used for an even segment count, as in Blender.
+    pub(super) fn square_out_adj_vmesh(&mut self, bv: usize) -> VMesh {
+        let n = self.bvs[bv].vmesh.count;
+        let ns = self.bvs[bv].vmesh.seg;
+        let ns2 = ns / 2;
+        let v = self.bvs[bv].v;
+        let vco = self.co(v);
+        let ns2_inv = 1. / ns2 as f32;
+        let mut vm = VMesh::new_adj(n, ns, self.bvs[bv].vmesh.boundstart);
+        let stride = ns2 + 1;
+        let mut center = vec![[0.; 3]; stride * n];
+        let mut set = vec![false; n];
+        let closer = |a: V3, b: V3| if len_sq(sub(a, vco)) < len_sq(sub(b, vco)) { a } else { b };
+        // Where the offset lines of each sector meet its bounding edges.
+        let mut bndv = vm.boundstart;
+        let mut i = 0;
+        while i < n {
+            let co = self.bnd[bndv].co;
+            let (e1, e2) = (self.bnd[bndv].efirst, self.bnd[bndv].elast);
+            let kind = if e1 != NONE && e2 != NONE {
+                self.edges_angle_kind(e1, e2, v)
+            } else {
+                AngleKind::Straight
+            };
+            if self.bnd[bndv].is_patch_start {
+                for _ in 0..2 {
+                    let next = self.bnd[bndv].next;
+                    center[stride * i] = mid(self.bnd[bndv].co, self.bnd[next].co);
+                    set[i] = true;
+                    bndv = next;
+                    i += 1;
+                }
+            } else if self.bnd[bndv].is_arc_start {
+                center[stride * i] = self.bnd[bndv].profile.middle;
+                bndv = self.bnd[bndv].next;
+                set[i] = true;
+                i += 1;
+            } else if kind == AngleKind::Smaller {
+                let [a1, b1] = self.ends(self.eh[e1].e);
+                let [a2, b2] = self.ends(self.eh[e2].e);
+                let (a1, b1, a2, b2) = (self.co(a1), self.co(b1), self.co(a2), self.co(b2));
+                let (co1, co2) = (add(co, sub(a1, b1)), add(co, sub(a2, b2)));
+                // Each edge meets the line through the BoundVert parallel to
+                // the other one.
+                let (kind1, on1, _) = isect_line_line(a1, b1, co, co2);
+                let (kind2, on2, _) = isect_line_line(a2, b2, co, co1);
+                let prev = (i + n - 1) % n;
+                if kind2 != 0 {
+                    let at = stride * i;
+                    center[at] = if set[i] { closer(center[at], on2) } else { on2 };
+                    set[i] = true;
+                }
+                if kind1 != 0 {
+                    let at = stride * prev;
+                    center[at] = if set[prev] { closer(center[at], on1) } else { on1 };
+                    set[prev] = true;
+                }
+            }
+            if i >= n {
+                break;
+            }
+            bndv = self.bnd[bndv].next;
+            i += 1;
+        }
+        bndv = vm.boundstart;
+        for i in 0..n {
+            if !set[i] {
+                let (prev, next) = (self.bnd[bndv].prev, self.bnd[bndv].next);
+                let e1 = self.bnd[next].efirst;
+                let (co1, co2) = (self.bnd[bndv].co, self.bnd[next].co);
+                if e1 != NONE {
+                    let [a, b] = self.ends(self.eh[e1].e);
+                    let (a, b) = (self.co(a), self.co(b));
+                    let (after_arc, before_arc) = (self.bnd[prev].is_arc_start, self.bnd[next].is_arc_start);
+                    if after_arc && before_arc {
+                        let (hit, meet, _) = isect_line_line(a, b, co1, co2);
+                        if hit != 0 {
+                            center[stride * i] = meet;
+                            set[i] = true;
+                        }
+                    } else {
+                        let from = if after_arc { co1 } else { co2 };
+                        center[stride * i] = closest_to_line_segment(from, a, b);
+                        set[i] = true;
+                    }
+                }
+                if !set[i] {
+                    center[stride * i] = mid(co1, co2);
+                    set[i] = true;
+                }
+            }
+            bndv = self.bnd[bndv].next;
+        }
+        // The rest of each centre line runs towards the vertex.
+        for line in center.chunks_exact_mut(stride) {
+            for j in 1..=ns2 {
+                line[j] = interp(line[0], vco, j as f32 * ns2_inv);
+            }
+        }
+        // Edges and the middle lines.
+        bndv = vm.boundstart;
+        for i in 0..n {
+            let co = self.bnd[bndv].co;
+            let before = center[stride * ((i + n - 1) % n)];
+            for j in 0..ns2 {
+                vm.set(i, j, 0, interp(co, before, j as f32 * ns2_inv));
+            }
+            for k in 1..=ns2 {
+                vm.set(i, 0, k, interp(co, center[stride * i], k as f32 * ns2_inv));
+            }
+            bndv = self.bnd[bndv].next;
+        }
+        vm.set(0, ns2, ns2, vco);
+        vm.copy_equiv_verts();
+        // Interior points are where the two parallel lines cross.
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            for j in 1..ns2 {
+                for k in 1..=ns2 {
+                    let (from, across) = (vm.co(i, 0, k), center[stride * prev + k]);
+                    let (hit, meet1, meet2) =
+                        isect_line_line(from, across, vm.co(i, j, 0), center[stride * i + j]);
+                    let co = match hit {
+                        0 => interp(from, across, j as f32 * ns2_inv),
+                        1 => meet1,
+                        _ => mid(meet1, meet2),
+                    };
+                    vm.set(i, j, k, co);
+                }
+            }
+        }
+        vm.copy_equiv_verts();
+        vm
+    }
+
     /// adj_vmesh: the vertex mesh bounded by the profiles around bv.
     pub(super) fn adj_vmesh(&mut self, bv: usize) -> VMesh {
         let n_bndv = self.bvs[bv].vmesh.count;

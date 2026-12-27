@@ -32,9 +32,10 @@ pub(crate) fn media_metadata(path: &Path, kind: &str, rate: f64) -> Rna<(i32, [u
             if std::fs::metadata(path).map_err(|e| failed(e.into()))?.len() > 512 << 20 {
                 return Err(ShimError::range("sound file exceeds 512 MiB"));
             }
-            let pcm = ba_edit::decode_audio_48k_stereo(path).map_err(failed)?;
+            let bytes=std::fs::read(path).map_err(|e|failed(e.into()))?;
+            let (hz,channels,pcm)=ba_edit::decode_source_audio_layout(&bytes).map_err(failed)?;
             (
-                ((pcm.len() / 2) as f64 * rate / 48000.0).round().max(1.0) as i32,
+                ((pcm.len()/channels) as f64 * rate / f64::from(hz)).round().max(1.0) as i32,
                 [0; 2],
                 0.0,
             )
@@ -101,6 +102,26 @@ fn dispatch(args: Vec<HostValue>) -> Host {
                     let copy = run.engine.vse_duplicate(h)?;
                     wrap_record(run, copy)
                 }
+                "preview_overlay" => {
+                    let area = record_of(run, args.get(2))?;
+                    let overlay = super::super::ops::vse::preview_overlay(run.engine, h, area, &run.jail)?;
+                    HostValue::from(overlay.to_string())
+                }
+                "studio_sequence_tools" => {
+                    // Active tool per view type: sequencer, preview and combined.
+                    let mut tools = Vec::with_capacity(3);
+                    for mode in 1..=3 {
+                        tools.push(run.engine.screen_workspace_tool(h, 8, mode, false)?.unwrap_or("").to_owned());
+                    }
+                    HostValue::from(json!(tools).to_string())
+                }
+                "studio_text_editing" => {
+                    let strip=run.engine.value(h)?;
+                    HostValue::from(strip.int("type")==41 && strip.int("flag")&64!=0)
+                }
+                "studio_media_stamp" => {
+                    HostValue::from(json!([h.old().to_string(),run.engine.authored_rev(),run.engine.doc_generation()]).to_string())
+                }
                 "elements" | "retiming_keys" => {
                     HostValue::from(json!(run.engine.vse_array(h, &action)?).to_string())
                 }
@@ -129,6 +150,72 @@ fn dispatch(args: Vec<HostValue>) -> Host {
                     run.touched = true;
                     run.engine.vse_eq_clear(h)?;
                     HostValue::Undefined
+                }
+                "mask_active_layer" | "mask_active_spline" => {
+                    let target = |run: &Run<'_>, value| match reference_of(run, value)? {
+                        Some(RnaRef::Record(h)) => Ok(Some(h)),
+                        Some(_) => Err(ShimError::value("expected a mask record")),
+                        None => Ok(None),
+                    };
+                    if let Some(value) = args.get(2) {
+                        let item = target(run, Some(value))?;
+                        if action == "mask_active_layer" {
+                            let mask = run.engine.value(h)?;
+                            let index = item.and_then(|item|
+                                mask.list("masklayers").position(|l| item.owner() == h.owner() && item.old() == l.old()))
+                                .map_or(-1, |i| i as i64);
+                            run.engine.vse_mask_set_active_layer(h, index)?;
+                        } else {
+                            run.engine.mask_set_active_spline(h, item)?;
+                        }
+                        run.touched = true;
+                        HostValue::Undefined
+                    } else {
+                        let item = if action == "mask_active_layer" {
+                            run.engine.mask_active_layer(h)?
+                        } else { run.engine.mask_active_spline(h)? };
+                        item.map_or(HostValue::Null, |item| wrap_record(run, item))
+                    }
+                }
+                "mask_active_point" => {
+                    if args.len() > 2 {
+                        let point = match args.get(2) {
+                            Some(HostValue::Null | HostValue::Undefined) => None,
+                            value => Some((record_of(run, value)?, usize::try_from(integer(&args, 3)?)
+                                .map_err(|_| ShimError::range("mask point index"))?)),
+                        };
+                        run.engine.mask_set_active_point(h, point)?;
+                        run.touched = true;
+                        HostValue::Undefined
+                    } else {
+                        match run.engine.mask_active_point(h)? {
+                            Some((spline, index)) => HostValue::object([
+                                ("spline", wrap_record(run, spline)), ("index", HostValue::Number(index as f64)),
+                            ]),
+                            None => HostValue::Null,
+                        }
+                    }
+                }
+                "mask_point_parent" => {
+                    let n = usize::try_from(integer(&args, 2)?).map_err(|_| ShimError::range("mask point index"))?;
+                    let field = text(&args, 3)?;
+                    if let Some(value) = args.get(4) {
+                        let (value, clip) = if field == "id" {
+                            let clip = match reference_of(run, Some(value))? {
+                                Some(RnaRef::Record(h)) => Some(h),
+                                Some(_) => return Err(ShimError::value("expected a MovieClip")),
+                                None => None,
+                            };
+                            (String::new(), clip)
+                        } else { (text(&args, 4)?, None) };
+                        run.engine.mask_point_parent_set(h, n, &field, &value, clip)?;
+                        run.touched = true;
+                        HostValue::Undefined
+                    } else if field == "id" {
+                        run.engine.mask_point_parent_clip(h, n)?.map_or(HostValue::Null, |clip| wrap_record(run, clip))
+                    } else {
+                        HostValue::from_json(&run.engine.mask_point_parent_get(h, n, &field)?)
+                    }
                 }
                 "mask_count" => HostValue::from(run.engine.value(h)?.int("tot_point") as f64),
                 "mask_add_points" | "mask_remove_point" => {

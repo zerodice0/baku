@@ -195,13 +195,86 @@ impl NativeEngine {
         }))
     }
 
+    fn gp_layer_locked(&self, layer: Handle) -> Result<bool> {
+        let mut node = Some(layer);
+        while let Some(n) = node {
+            if self.gp_get(n, "lock")?.as_bool() == Some(true) {
+                return Ok(true);
+            }
+            node = self.gp_ptr_get(n, "parent_group")?;
+        }
+        Ok(false)
+    }
+
+    fn gp_used_material_slots(&self, data: Handle) -> Result<BTreeSet<usize>> {
+        let v = self.value(data)?;
+        let mut used = BTreeSet::new();
+        for i in 0..v.int("drawing_array_size").max(0) as i32 {
+            let Some(d) = gp::drawing_at(v, i) else {
+                continue;
+            };
+            let Some((_, curves)) = gp::counts(d) else {
+                continue;
+            };
+            let attr = gp::attr(d, gp::GEOMETRY, "material_index");
+            used.extend((0..curves).map(|c| attr.and_then(|a| a.int(c)).unwrap_or(0).max(0) as usize));
+        }
+        Ok(used)
+    }
+
+    /// BKE_object_material_remove_unused for a Grease Pencil object with its own data.
+    fn gp_remove_unused_slots(&mut self, object: Handle, data: Handle) -> Result<()> {
+        let object_value = self.value(object)?;
+        let slots = object_value.int("totcol").max(0) as usize;
+        let own_table = object_value.ptr("mat") != 0;
+        let active = object_value.int("actcol");
+        let used = self.gp_used_material_slots(data)?;
+        let keep = (0..slots).filter(|i| used.contains(i)).collect::<Vec<_>>();
+        if keep.len() == slots {
+            return Ok(());
+        }
+        let materials = self.gp_materials(data)?;
+        let kept = keep.iter().map(|&i| materials.get(i).copied().flatten()).collect::<Vec<_>>();
+        let v = self.value(data)?;
+        let columns = (0..v.int("drawing_array_size").max(0) as i32)
+            .filter_map(|i| {
+                let d = gp::drawing_at(v, i)?;
+                let (_, curves) = gp::counts(d)?;
+                let attr = gp::attr(d, gp::GEOMETRY, "material_index")?;
+                let values = (0..curves)
+                    .flat_map(|c| {
+                        let old = attr.int(c).unwrap_or(0).max(0) as usize;
+                        (keep.iter().position(|&k| k == old).unwrap_or(0) as i32).to_le_bytes()
+                    })
+                    .collect::<Vec<_>>();
+                Some((d.old(), curves, values))
+            })
+            .collect::<Vec<_>>();
+        self.gp_write_materials(data, &kept)?;
+        let removed = (0..active.max(0) as usize).filter(|i| !keep.contains(i)).count() as i64;
+        let count = keep.len() as i64;
+        self.edit(|e| {
+            for (drawing, curves, values) in &columns {
+                attrs::store(e, Key::data(data.owner(), *drawing), gp::GEOMETRY, "material_index", AttrType(3), 4, *curves, values)?;
+            }
+            if own_table {
+                crate::dom::shader_slots::keep_object_slots(e, object.old(), &keep)
+            } else {
+                e.int(object.key, "actcol", (active - removed).clamp(count.min(1), count))
+            }
+        })
+    }
+
+    /// GREASE_PENCIL_OT_separate. Like Blender, every new object is a duplicate of the source,
+    /// its duplicated data stays behind unused and it receives its own copy of the data.
     pub fn gp_separate_object(&mut self, object: Handle, mode: &str) -> Result<bool> {
         let source = self
             .ptr(object, "data")?
             .ok_or_else(|| ShimError::missing("Grease Pencil object data"))?;
         let frame = self.frame();
         let layers = self.gp_nodes(source, None, gp::LAYER)?;
-        if layers.is_empty() {
+        let slots = usize::try_from(self.value(object)?.int("totcol")).unwrap_or(0);
+        if layers.is_empty() || mode == "MATERIAL" && slots <= 1 || mode == "LAYER" && layers.len() == 1 {
             return Ok(false);
         }
         let mut jobs = Vec::<(Handle, i32, i32, Vec<usize>, i32)>::new();
@@ -239,43 +312,57 @@ impl NativeEngine {
                     );
                 }
             }
-            if jobs.is_empty() {
-                return Ok(false);
-            }
         }
-        let object_name = self.value(object)?.id_name().to_owned();
-        let src = self.value(object)?;
-        let transform = (
-            src.floats::<3>("loc"),
-            src.floats::<3>("rot"),
-            src.floats::<3>("scale"),
-        );
+        let keys: BTreeSet<i32> = match mode {
+            "MATERIAL" => self
+                .gp_used_material_slots(source)?
+                .into_iter()
+                .filter(|&m| m > 0 && m < slots)
+                .map(|m| m as i32)
+                .collect(),
+            "LAYER" => {
+                let mut keys = BTreeSet::new();
+                for (i, &layer) in layers.iter().enumerate() {
+                    if !self.gp_layer_locked(layer)? {
+                        keys.insert(i as i32);
+                    }
+                }
+                keys
+            }
+            _ if jobs.is_empty() => return Ok(false),
+            _ => BTreeSet::from([0]),
+        };
+        let collections = self.object_collections(object)?;
+        let mut selected = self.selected_objects()?;
+        let select_copies = selected.contains(&object);
         self.transaction(|e| {
             e.defer_evaluation(|e| {
-                let mut outputs = BTreeMap::<i32, (Handle, Vec<Handle>)>::new();
-                let keys = jobs.iter().map(|j| j.4).collect::<BTreeSet<_>>();
+                let mut outputs = BTreeMap::<i32, (Handle, Handle, Vec<Handle>)>::new();
                 for key in keys {
-                    let data = e.copy_id(source)?;
-                    let new = e.create_object(&object_name, Some(data))?;
-                    for (field, v) in [
-                        ("location", transform.0),
-                        ("rotation_euler", transform.1),
-                        ("scale", transform.2),
-                    ] {
-                        e.set_json(new, field, json!(v))?;
+                    let new = e.copy_id(object)?;
+                    for &collection in &collections {
+                        e.link_object(collection, new)?;
                     }
-                    outputs.insert(key, (data, e.gp_nodes(data, None, gp::LAYER)?));
+                    e.set_i32(new, "mode", 0)?;
+                    e.copy_id(source)?;
+                    let data = e.copy_id(source)?;
+                    e.set_ptr(new, "data", Some(data))?;
+                    if select_copies {
+                        selected.push(new);
+                    }
+                    outputs.insert(key, (new, data, e.gp_nodes(data, None, gp::LAYER)?));
                 }
                 {
                     let mut removed = HashMap::<(Handle, i32), HashSet<usize>>::new();
-                    for (key, (_, copies)) in outputs {
+                    for (key, (new, data, copies)) in outputs {
                         for (i, layer) in copies.into_iter().enumerate() {
                             let src = layers[i];
                             let matching = jobs
                                 .iter()
                                 .filter(|j| j.0 == src && j.4 == key)
                                 .collect::<Vec<_>>();
-                            if matching.is_empty() {
+                            // A new object per layer keeps its layer even without strokes.
+                            if matching.is_empty() && !(mode == "LAYER" && i as i32 == key) {
                                 e.gp_remove_node(layer, false)?;
                                 continue;
                             }
@@ -310,6 +397,7 @@ impl NativeEngine {
                             frames.sort_unstable_by_key(|f| f.number);
                             e.edit(|edit| write_frames(edit, layer.key, &frames))?;
                         }
+                        e.gp_remove_unused_slots(new, data)?;
                     }
                     for ((layer, f), remove) in removed {
                         let d = e
@@ -319,6 +407,9 @@ impl NativeEngine {
                             subset(e, d.key, mode == "SELECTED", true, |i| !remove.contains(&i))
                         })?;
                     }
+                }
+                if select_copies {
+                    e.select(&selected, Some(object))?;
                 }
                 Ok(true)
             })

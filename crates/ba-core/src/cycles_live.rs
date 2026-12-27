@@ -472,6 +472,17 @@ fn resolve_ocio_with(
     None
 }
 
+/// Find installed profile data without requiring a Cycles worker binary.
+pub(crate) fn bundled_ocio_config() -> Option<PathBuf> {
+    let worker = discover_worker(&bundled_dirs_from_exe()).ok().unwrap_or_default();
+    resolve_ocio_with(
+        &worker,
+        &bundled_dirs_from_exe(),
+        |key| (key != "OCIO").then(|| std::env::var_os(key)).flatten(),
+        discovery_candidates,
+    )
+}
+
 /// Locate `colormanagement/config.ocio` for `worker`: first colocated beside
 /// `worker`, then the `OCIO` environment variable, then bundled/installed
 /// `lib/cycles/colormanagement/config.ocio`.
@@ -565,6 +576,18 @@ struct WorkerFeatures {
     profile_v2: bool,
     request_id: bool,
     delta_arena: bool,
+    reported: bool,
+    osl: bool,
+    oidn: bool,
+}
+
+pub fn cycles_addon_features() -> Result<(bool, bool)> {
+    let binary = discover_worker(&[])?;
+    let features = worker_features(&binary);
+    if !features.reported {
+        anyhow::bail!("Cycles worker did not report its features: {}", binary.display());
+    }
+    Ok((features.osl, features.oidn))
 }
 
 fn worker_features(binary: &Path) -> WorkerFeatures {
@@ -592,11 +615,14 @@ fn worker_features(binary: &Path) -> WorkerFeatures {
             .lines()
             .find_map(|line| line.strip_prefix("features="))
         {
+            features.reported = true;
             for feature in line.split(',').map(str::trim) {
                 match feature {
                     "profile_v2" => features.profile_v2 = true,
                     "request_id" => features.request_id = true,
                     "delta_arena" => features.delta_arena = true,
+                    "osl_runtime" => features.osl = true,
+                    "gpu_oidn" => features.oidn = true,
                     _ => {}
                 }
             }
@@ -1042,11 +1068,18 @@ fn render_view_with_cache<'a>(
     let mut actors: HashSet<_> = ids(snapshot, root.lights)
         .filter_map(|id| snapshot.light(id).map(|l| l.entity))
         .collect();
-    if let Some(id) = active {
+    let dicing = if strip_profile_v2 {
+        None
+    } else {
+        snapshot.dicing_settings().map(|settings| settings.camera).filter(|id| *id != [0; 16])
+    };
+    for id in active.into_iter().chain(dicing) {
         actors.insert(snapshot.camera(id).unwrap().entity);
     }
+    let render_settings = snapshot.render_settings();
+    let strip_dicing = strip_profile_v2 && render_settings.options != ba_scene_graph::NULL;
     let mut used = HashMap::new();
-    let mut project = strip_profile_v2 && ids(snapshot, root.cameras).count() > 1;
+    let mut project = strip_profile_v2 && ids(snapshot, root.cameras).count() > 1 || strip_dicing;
     let mut strip_cyc_assets = Vec::new();
     if strip_profile_v2 {
         for id in ids(snapshot, root.assets) {
@@ -1136,13 +1169,16 @@ fn render_view_with_cache<'a>(
         }
         patch.meshes_remove = unused_meshes;
         for cam_id in ids(snapshot, root.cameras) {
-            if Some(cam_id) != active {
+            if Some(cam_id) != active && Some(cam_id) != dicing {
                 patch.cameras_remove.push(cam_id);
             }
         }
-        if snapshot.render_settings().camera != active.unwrap_or_default() {
-            let mut render = snapshot.render_settings();
+        if render_settings.camera != active.unwrap_or_default() || strip_dicing {
+            let mut render = render_settings;
             render.camera = active.unwrap_or_default();
+            if strip_dicing {
+                render.options = ba_scene_graph::NULL;
+            }
             patch.render = Some(render);
         }
         if !canonical_lights {
@@ -1168,8 +1204,11 @@ fn render_view_with_cache<'a>(
         return Ok(std::borrow::Cow::Owned(view));
     }
     let mut scene = rebuild(snapshot)?;
-    scene.cameras.retain(|id, _| Some(*id) == active);
+    scene.cameras.retain(|id, _| Some(*id) == active || Some(*id) == dicing);
     scene.render.camera = active.unwrap_or_default();
+    if strip_dicing {
+        scene.render.options = ba_scene_graph::NULL;
+    }
     scene.meshes.retain(|id, _| used.contains_key(id));
     scene.entities.retain(|id, e| {
         // BSG1 transforms are already world space.
@@ -1399,6 +1438,7 @@ impl StagedInput {
         resident: Option<&std::collections::HashSet<ba_scene_graph::H>>,
         finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
     ) -> Result<Self> {
+        let trace = std::env::var_os("BA_CYCLES_TRACE_EXPORT").map(|path| (path, Instant::now()));
         let snapshot = render_view_with_cache(snapshot, strip_profile_v2, finite_uv_cache)?;
         let descriptor = snapshot.descriptor();
         let max_descriptor = ba_scene_graph::wire::HEADER
@@ -1469,6 +1509,12 @@ impl StagedInput {
         }
         writer.flush().context("flushing BSG1 arena lease")?;
         drop(writer);
+        if let Some((path, start)) = trace {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(log, "cycles-export {ms:.3}");
+            }
+        }
         Ok(Self {
             _dir: dir,
             bsg,
@@ -1641,6 +1687,7 @@ fn read_frame(
     verify_request_id: Option<u64>,
     need_linear: bool,
 ) -> Result<Option<LiveFrame>, String> {
+    let trace = std::env::var_os("BA_CYCLES_TRACE_EXPORT").map(|path| (path, Instant::now()));
     let mut file = match File::open(&notification.shm_path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1755,6 +1802,12 @@ fn read_frame(
             .fold(false, |bad, value| bad | !value.is_finite())
     {
         return Err("shm linear framebuffer contains a non-finite value".to_owned());
+    }
+    if let Some((path, start)) = trace {
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(log, "cycles-receive {ms:.3}");
+        }
     }
     Ok(Some(LiveFrame {
         revision: notification.revision,

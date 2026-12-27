@@ -1,11 +1,77 @@
 use super::*;
 
+impl NativeEngine {
+    pub fn editor_nla_tweak_solo(&mut self, ad: Handle, isolate: bool) -> Result<()> {
+        let raw = self.value(ad)?;
+        let track = if isolate { raw.ptr("act_track") } else { 0 };
+        if isolate && (track == 0 || raw.follow("act_track").is_some_and(|v| v.int("flag") & 8 != 0)) { return Ok(()); }
+        if !isolate && raw.int("flag") & 1 == 0 { return Ok(()); }
+        let updates: Vec<_> = raw.list("nla_tracks").filter_map(|v| {
+            let flag = v.int("flag");
+            let new = if v.old() == track { flag | 8 } else { flag & !8 };
+            (flag != new).then_some((v.old(), new))
+        }).collect();
+        let flag = (raw.int("flag") & !1) | i64::from(isolate);
+        self.writable(ad)?;
+        self.edit(|e| {
+            for (old, track_flag) in updates { e.int(Key::data(ad.owner(), old), "flag", track_flag)?; }
+            e.int(ad.key, "flag", flag)
+        })
+    }
+}
+
 const ACTIVE: i64 = 1;
 const SELECTED: i64 = 1 << 1;
 const REVERSE: i64 = 1 << 11;
 const SYNC_LENGTH: i64 = 1 << 9;
 const CLIP: i64 = 0;
 const META: i64 = 2;
+
+#[derive(Clone, Copy)]
+pub struct NlaEditTime {
+    action_start: f32,
+    scene_start: f32,
+    scale: f32,
+}
+
+impl Default for NlaEditTime {
+    fn default() -> Self { Self { action_start: 0., scene_start: 0., scale: 1. } }
+}
+
+impl NlaEditTime {
+    pub fn scene(self, frame: f32) -> f32 { self.scene_start + self.scale * (frame - self.action_start) }
+    pub fn action(self, frame: f32) -> f32 { self.action_start + (frame - self.scene_start) / self.scale }
+    pub fn delta(self, frames: f32) -> f32 { frames / self.scale }
+    pub fn reversed(self) -> bool { self.scale < 0. }
+    pub fn action_range(self, span: [f32; 2]) -> [f32; 2] {
+        let a = self.action(span[0]);
+        let b = self.action(span[1]);
+        [a.min(b), a.max(b)]
+    }
+}
+
+impl NativeEngine {
+    pub fn nla_edit_time(&self, ad: Handle) -> Result<Option<NlaEditTime>> {
+        let ad = self.value(ad)?;
+        if ad.int("flag") & 12 != 4 { return Ok(None); }
+        let Some(strip) = ad.follow("actstrip").or_else(|| {
+            ad.follow("act_track").or_else(|| ad.list("nla_tracks").find(|track| track.int("flag") & ACTIVE != 0))
+                .and_then(|track| track.list("strips").find(|strip| strip.int("flag") & ACTIVE != 0))
+        }) else { return Ok(None); };
+        if strip.int("flag") & (1 << 6) != 0 { return Ok(None); }
+        let reverse = strip.int("flag") & REVERSE != 0;
+        let transition = matches!(strip.int("type"), 1 | META);
+        let start = strip.float("start");
+        let end = strip.float("end");
+        let scale = if transition { end - start } else { strip.float("scale").abs() };
+        let scale = if scale == 0. { 1. } else { scale };
+        Ok(Some(NlaEditTime {
+            action_start: if transition { 0. } else { strip.float("actstart") },
+            scene_start: if reverse { end } else { start },
+            scale: if reverse { -scale } else { scale },
+        }))
+    }
+}
 
 fn strip_name(adt: Value<'_>, name: &str) -> String {
     available_name(name, adt.list("nla_tracks").flat_map(|t| t.list("strips")).map(|s| s.string("name")))
@@ -48,6 +114,236 @@ fn translate_strip(e: &mut Edit<'_>, strip: Key, delta: f32) -> Result<()> {
     }
     e.floats(strip, "start", &[start])?;
     e.floats(strip, "end", &[end])
+}
+
+impl NativeEngine {
+    pub fn nla_stash_active_action(&mut self, adt: Handle) -> Result<bool> {
+        let Some(action) = self.action_binding_get(adt, false)? else { return Ok(false); };
+        let slot = self.action_binding_get(adt, true)?.map(|s| self.value(s).map(|v| v.int("handle"))).transpose()?.unwrap_or(0);
+        let tracks = self.collection_items(adt, "nla_tracks")?;
+        let mut after = None;
+        for &track in &tracks {
+            let record = self.value(track)?;
+            if !record.string("name").contains("[Action Stash]") { continue; }
+            if record.list("strips").any(|s| s.ptr("act") == action.old() && s.int("action_slot_handle") == slot) {
+                return Ok(false);
+            }
+            after = Some(track);
+        }
+        let name = available_name("[Action Stash]", self.value(adt)?.list("nla_tracks").map(|t| t.string("name")));
+        let track = self.nla_track_new(adt, after)?;
+        let strip = self.nla_clip_try_new(track, "", None, action)?
+            .ok_or_else(|| ShimError::invalid("new stash track already has strips"))?;
+        self.edit(|e| {
+            if after.is_none() {
+                e.unlink(adt.key, "nla_tracks", track.key)?;
+                let mut order = records(e.value(adt.key)?, "nla_tracks");
+                order.insert(0, track.old());
+                write_list(e, adt.key, "nla_tracks", &order)?;
+            }
+            for other in tracks {
+                let flag = e.value(other.key)?.int("flag");
+                if flag & ACTIVE != 0 { e.int(other.key, "flag", flag & !ACTIVE)?; }
+            }
+            e.string(track.key, "name", &name)?;
+            let flag = e.value(track.key)?.int("flag") | ACTIVE | (1 << 2) | (1 << 4);
+            e.int(track.key, "flag", flag)?;
+            let flag = (e.value(strip.key)?.int("flag") & !(ACTIVE | SELECTED)) | SYNC_LENGTH;
+            e.int(strip.key, "flag", flag)
+        })?;
+        Ok(true)
+    }
+
+    pub fn editor_nla_add_sound_strip(&mut self, ad: Handle, track: Handle, start: f32, duration: f32) -> Result<()> {
+        let stop = start + duration;
+        let raw = self.value(track)?;
+        let overlap = raw.list("strips").any(|s| start < s.float("end") && stop > s.float("start"));
+        let override_id = raw.file().get(track.owner()).is_some_and(|v| v.ptr("id.override_library") != 0);
+        let track = if overlap {
+            let track = self.nla_track_new(ad, None)?;
+            if override_id { self.editor_animation_set_bits(track, "flag", 1 << 16, true)?; }
+            track
+        } else { track };
+        self.writable(track)?;
+        let name = available_name("NLA Strip", self.value(ad)?.list("nla_tracks").flat_map(|t| t.list("strips")).map(|s| s.string("name")));
+        let raw = self.value(track)?;
+        let mut order = records(raw, "strips");
+        let at = raw.list("strips").take_while(|s| s.float("start") < start).count();
+        self.edit(|e| {
+            let strip = e.add(track.owner(), "NlaStrip", 1)?;
+            e.string(strip, "name", &name)?;
+            e.int(strip, "flag", SELECTED)?;
+            e.int(strip, "type", 3)?;
+            e.int(strip, "extendmode", 2)?;
+            for (field, value) in [("start", start), ("end", stop), ("scale", 1.), ("repeat", 1.)] {
+                e.floats(strip, field, &[value])?;
+            }
+            order.insert(at, strip.old);
+            write_list(e, track.key, "strips", &order)
+        })
+    }
+
+    pub fn nla_strip_add_transitions(&mut self, adt: Handle, track: Handle) -> Result<usize> {
+        let track_value = self.value(track)?;
+        let originals: Vec<_> = track_value.list("strips").collect();
+        let mut add = Vec::new();
+        for (i, pair) in originals.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            if a.int("flag") & b.int("flag") & SELECTED == 0
+                || matches!(a.int("type"), 1 | 3) || matches!(b.int("type"), 1 | 3)
+                || (a.float("end") - b.float("start")).abs() <= f32::EPSILON { continue; }
+            add.push((i, a.float("end"), b.float("start")));
+        }
+        if add.is_empty() { return Ok(0); }
+        let mut order: Vec<_> = originals.iter().map(|s| s.old()).collect();
+        let mut names: Vec<_> = self.value(adt)?.list("nla_tracks").flat_map(|t| t.list("strips"))
+            .map(|s| s.string("name").to_owned()).collect();
+        self.writable(track)?;
+        self.edit(|e| {
+            for (offset, (index, start, end)) in add.iter().copied().enumerate() {
+                let name = available_name("Transition", names.iter().map(String::as_str));
+                let strip = e.add(track.owner(), "NlaStrip", 1)?;
+                e.string(strip, "name", &name)?;
+                names.push(name);
+                e.int(strip, "type", 1)?;
+                e.int(strip, "flag", SELECTED | (1 << 10))?;
+                for (field, value) in [("start", start), ("end", end), ("scale", 1.), ("repeat", 1.)] {
+                    e.floats(strip, field, &[value])?;
+                }
+                order.insert(index + offset + 1, strip.old);
+            }
+            write_list(e, track.key, "strips", &order)
+        })?;
+        Ok(add.len())
+    }
+
+    pub fn nla_strip_ungroup_selected(&mut self, track: Handle) -> Result<()> {
+        let mut remove = Vec::new();
+        let mut order = Vec::new();
+        for strip in self.value(track)?.list("strips") {
+            if strip.int("type") == META && strip.int("flag") & SELECTED != 0 {
+                remove.push(Key::data(track.owner(), strip.old()));
+                order.extend(strip.list("strips").map(|s| s.old()));
+            } else { order.push(strip.old()); }
+        }
+        if remove.is_empty() { return Ok(()); }
+        self.writable(track)?;
+        self.edit(|e| {
+            for meta in remove {
+                e.ptr(meta, "strips.first", 0)?;
+                e.ptr(meta, "strips.last", 0)?;
+                delete_strip(e, meta)?;
+            }
+            write_list(e, track.key, "strips", &order)
+        })
+    }
+
+    pub fn nla_swap_selected(&mut self, track: Handle, reports: &mut Vec<String>) -> Result<()> {
+        let raw = self.value(track)?;
+        let name = raw.string("name");
+        let strips: Vec<_> = raw.list("strips").map(|s| (s.old(), s.float("start"), s.float("end"), s.int("flag") & SELECTED != 0)).collect();
+        let mut selected = strips.chunk_by(|a, b| a.3 == b.3).filter(|c| c[0].3);
+        let Some(a) = selected.next() else { return Ok(()); };
+        let (a, b) = if let Some(b) = selected.next() {
+            if selected.next().is_some() {
+                reports.push(format!("Too many clusters of strips selected in NLA Track ({name}): needs exactly 2 to be selected"));
+                return Ok(());
+            }
+            (a, b)
+        } else if strips.first().is_some_and(|s| s.3) && a.len() == 2 {
+            a.split_at(1)
+        } else {
+            reports.push(format!("Too few clusters of strips selected in NLA Track ({name}): needs exactly 2 to be selected"));
+            return Ok(());
+        };
+        let start_a = a[0].1;
+        let start_b = b[0].1;
+        let end_a = start_b + a.last().unwrap().2 - start_a;
+        let end_b = start_a + b.last().unwrap().2 - start_b;
+        if end_b > start_b {
+            reports.push("Cannot swap selected strips because they will overlap each other in their new places".into());
+            return Ok(());
+        }
+        if strips.iter().any(|&(_, start, end, selected)| !selected && ((start_b < end && end_a > start) || (start_a < end && end_b > start))) {
+            reports.push("Cannot swap selected strips as they will not be able to fit in their new places".into());
+            return Ok(());
+        }
+        self.writable(track)?;
+        self.edit(|e| {
+            let mut order = Vec::with_capacity(strips.len());
+            for island in [a, b] {
+                let delta = if island[0].0 == a[0].0 { start_b - start_a } else { start_a - start_b };
+                for &(old, start, _, _) in island {
+                    translate_strip(e, Key::data(track.owner(), old), delta)?;
+                    order.push((start + delta, old));
+                }
+            }
+            order.extend(strips.iter().filter_map(|&(old, start, _, select)| (!select).then_some((start, old))));
+            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            write_list(e, track.key, "strips", &order.into_iter().map(|(_, old)| old).collect::<Vec<_>>())
+        })
+    }
+
+    pub fn nla_strip_sync_action_length(&mut self, strip: Handle) -> Result<()> {
+        let raw = self.value(strip)?;
+        if raw.int("type") != CLIP { return Ok(()); }
+        let Some(action) = raw.follow("act") else { return Ok(()); };
+        let slot = raw.int("action_slot_handle");
+        let parsed = ba_blend::rig::action(action).ok_or_else(|| ShimError::invalid("invalid action"))?;
+        let (first, last) = if action.int("flag") & (1 << 12) != 0 {
+            (parsed.frame_start, parsed.frame_end)
+        } else {
+            parsed.layers.iter().flat_map(|l| &l.strips).flat_map(|s| &s.channelbags)
+                .filter(|b| i64::from(b.slot_handle) == slot).flat_map(|b| &b.fcurves)
+                .chain(parsed.fcurves.iter()).flat_map(|c| c.keyframes.iter().map(|k| k.frame))
+                .fold(None::<(f32, f32)>, |range, f| Some(range.map_or((f, f), |(lo, hi)| (lo.min(f), hi.max(f)))))
+                .unwrap_or((0., 0.))
+        };
+        let last = if last == first { first + 1. } else { last };
+        let scale = raw.float("scale");
+        let start = raw.float("start") + (first - raw.float("actstart")) * scale;
+        let mapping = scale * raw.float("repeat");
+        let end = if mapping.abs() <= f32::EPSILON { raw.float("end") } else { start + (last - first) * mapping };
+        let neighbors = [raw.ptr("prev"), raw.ptr("next")];
+        self.writable(strip)?;
+        self.edit(|e| {
+            for (field, value) in [("actstart", first), ("actend", last), ("start", start), ("end", end)] {
+                e.floats(strip.key, field, &[value])?;
+            }
+            for (side, old) in neighbors.into_iter().enumerate() {
+                if old == 0 { continue; }
+                let mut neighbor = Key::data(strip.owner(), old);
+                let n = e.value(neighbor)?;
+                let low = n.float("start");
+                let high = n.float("end");
+                let limit = if side == 0 { start } else { end };
+                let transition = n.int("type") == 1;
+                let offset = if transition && side == 0 {
+                    let value = if limit > low { limit } else { low + 1. };
+                    e.floats(neighbor, "end", &[value])?;
+                    (value - limit).max(0.).ceil()
+                } else if transition {
+                    let value = if limit < high { limit } else { high - 1. };
+                    e.floats(neighbor, "start", &[value])?;
+                    (limit - value).max(0.).ceil()
+                } else if side == 0 { (high - limit).max(0.).ceil() }
+                else { (limit - low).max(0.).ceil() };
+                let offset = if side == 0 { -offset } else { offset };
+                let field = if side == 0 { "prev" } else { "next" };
+                while offset != 0. {
+                    let n = e.value(neighbor)?;
+                    let lo = n.float("start") + offset;
+                    let hi = n.float("end") + offset;
+                    let next = n.ptr(field);
+                    e.floats(neighbor, "start", &[lo])?;
+                    e.floats(neighbor, "end", &[hi])?;
+                    if next == 0 { break; }
+                    neighbor = Key::data(strip.owner(), next);
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 impl NativeEngine {

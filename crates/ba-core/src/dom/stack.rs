@@ -52,7 +52,8 @@ fn bound_to_evaluation(file: &BlendSidecar, graph: &Snapshot, object: u64) -> Re
     let entity = graph
         .entity(bridge_key(namespace, b"OB", object))
         .ok_or_else(|| ShimError::missing("the object has no evaluated entity"))?;
-    Ok(entity.geometry == bridge_key(namespace, b"evaluated", object))
+    // A stack that evaluates to no faces leaves the object without geometry.
+    Ok(entity.geometry == bridge_key(namespace, b"evaluated", object) || entity.geometry == [0; 16])
 }
 
 impl NativeEngine {
@@ -177,6 +178,19 @@ mod tests {
         })
     }
 
+    fn paint_with_missing_external_cache(
+        engine: &mut NativeEngine, cube: Handle, directory: &std::path::Path,
+    ) -> Result<Handle> {
+        let paint = engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
+        assert!(engine.dynamic_paint_type_toggle(cube, "CANVAS")?);
+        let canvas = engine.dynamic_paint_canvas(cube)?.unwrap();
+        let surface = engine.dynamic_paint_active_surface(canvas)?.unwrap();
+        let cache = engine.ptr(surface, "pointcache")?.unwrap();
+        engine.set_json(cache, "filepath", json!(directory))?;
+        engine.set_json(cache, "use_external", json!(true))?;
+        Ok(paint)
+    }
+
     #[test]
     fn a_stack_the_evaluator_runs_is_not_declined() -> Result<()> {
         let mut engine = factory()?;
@@ -198,8 +212,9 @@ mod tests {
     fn the_modifier_the_evaluator_stops_at_is_named() -> Result<()> {
         let mut engine = factory()?;
         let cube = engine.find(Kind::Object, "Cube")?;
-        engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
-        let paint = engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
+        let directory = tempfile::tempdir().unwrap();
+        let subdivision = engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
+        let paint = paint_with_missing_external_cache(&mut engine, cube, directory.path())?;
         engine.create_modifier(cube, "ARRAY", "Array")?;
         let before = engine.exact_save().to_vec();
         let revision = engine.snapshot().revision();
@@ -211,19 +226,19 @@ mod tests {
         );
         assert_eq!(engine.exact_save(), before);
         assert_eq!(engine.snapshot().revision(), revision);
-        // Last in the stack, first in the stack, and after one that renders skip.
-        let explode = engine.create_modifier(cube, "EXPLODE", "Explode")?;
-        engine.set_json(paint, "show_render", json!(false))?;
+        // Last in the stack and after a modifier that render evaluation skips.
+        engine.move_modifier(cube, 1, 2)?;
+        engine.set_json(subdivision, "show_render", json!(false))?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Explode", "EXPLODE", 3)
+            stopped_at("Paint", "DYNAMIC_PAINT", 2)
         );
-        engine.set_json(explode, "show_render", json!(false))?;
+        engine.set_json(paint, "show_render", json!(false))?;
         assert_eq!(engine.mesh_stack_decline(cube)?, None);
         assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         let mut engine = factory()?;
         let cube = engine.find(Kind::Object, "Cube")?;
-        engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
+        paint_with_missing_external_cache(&mut engine, cube, directory.path())?;
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
@@ -248,7 +263,8 @@ mod tests {
         assert!(slots[0].linked_to_object);
         engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
         assert_eq!(engine.mesh_stack_decline(cube)?, None);
-        engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint")?;
+        let directory = tempfile::tempdir().unwrap();
+        paint_with_missing_external_cache(&mut engine, cube, directory.path())?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
             stopped_at("Paint", "DYNAMIC_PAINT", 1)

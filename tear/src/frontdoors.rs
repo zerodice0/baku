@@ -778,7 +778,8 @@ impl Mcp {
             .flatten()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        for needed in ["scene_inspect", "session_ping"] {
+        // tools/list is the compact surface; tools/call still takes every command's own tool.
+        for needed in ["ba_call", "ba_status"] {
             if !names.contains(&needed) {
                 return Err(Failure::assert(
                     "mcp-start",

@@ -125,9 +125,16 @@ fn collect_styles(
         if value.eq_ignore_ascii_case("none") {
             Fill::default()
         } else {
-            let key = value.to_ascii_lowercase();
-            let material = *indices.entry(key).or_insert_with_key(|key| {
-                let (_, (r, g, b)) = colors::parse_color(key)?;
+            // `SVGGetMaterial` shares a material between `#000` and `#000000`, but not with
+            // a color name.
+            let value = value.to_ascii_lowercase();
+            let key = match value.strip_prefix('#') {
+                Some(hex) if hex.len() == 3 => hex.chars().flat_map(|c| [c, c]).collect(),
+                Some(hex) => hex.to_owned(),
+                None => value.clone(),
+            };
+            let material = *indices.entry(key).or_insert_with(|| {
+                let (_, (r, g, b)) = colors::parse_color(&value)?;
                 let index = palette.len();
                 palette.push([r, g, b]);
                 Some(index)

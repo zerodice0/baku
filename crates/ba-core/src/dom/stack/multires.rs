@@ -7,6 +7,15 @@ const PAINT_MASK: i64 = 35;
 const EXTERNAL: i64 = 1 << 3;
 const IN_MEMORY: i64 = 1 << 4;
 
+fn remap_rows<T: Copy>(values: &[T], map: &[usize], width: usize) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(map.len() * width);
+    for &i in map {
+        out.extend_from_slice(values.get(i * width..(i + 1) * width)
+            .ok_or_else(|| ShimError::invalid("truncated Multires base mesh attribute"))?);
+    }
+    Ok(out)
+}
+
 fn corner_data(mesh: Value<'_>) -> &'static str {
     if mesh.field("corner_data").is_some() { "corner_data" } else { "ldata" }
 }
@@ -186,7 +195,307 @@ fn write_grid_words(endian: Endian, data: &[u8], target: &mut [u8]) {
     }
 }
 
+fn insert_corner_layer(edit: &mut Edit<'_>, key: Key, kind: i64, data: Key) -> Result<()> {
+    use crate::dom::bulk::{put_i32, put_ptr};
+    let mesh = edit.value(key)?;
+    let domain = corner_data(mesh);
+    let path = format!("{domain}.layers");
+    let old = mesh.ptr(&path);
+    let count = mesh.int(&format!("{domain}.totlayer")).max(0) as usize;
+    let header = edit.file.header();
+    let dna = edit.file.dna();
+    let sdna = dna.find("CustomDataLayer").ok_or_else(|| ShimError::missing("CustomDataLayer"))?;
+    let width = dna.structure(sdna).ok_or_else(|| ShimError::missing("CustomDataLayer"))?.size;
+    let offset = |name| dna.field(sdna, name).map(|field| field.offset).ok_or_else(|| ShimError::missing(name));
+    let (type_at, data_at) = (offset("type")?, offset("data")?);
+    let at = mesh.array(&path).take(count).position(|layer| layer.int("type") > kind).unwrap_or(count);
+    let layers = edit.add(key.old, "CustomDataLayer", count + 1)?;
+    let output = edit.bytes_mut(layers)?;
+    let split = at * width;
+    if count != 0 {
+        let input = mesh.data(&path).and_then(|bytes| bytes.get(..count * width))
+            .ok_or_else(|| ShimError::invalid("truncated CustomData layers"))?;
+        output[..split].copy_from_slice(&input[..split]);
+        output[split + width..].copy_from_slice(&input[split..]);
+    }
+    put_i32(header.endian, &mut output[split + type_at..], kind as i32);
+    put_ptr(header.endian, header.pointer_size, &mut output[split + data_at..], data.old())?;
+    edit.ptr(key, &path, layers.old())?;
+    for field in ["totlayer", "maxlayer"] {
+        edit.int(key, &format!("{domain}.{field}"), (count + 1) as i64)?;
+    }
+    let typemap = edit.field(key, &format!("{domain}.typemap"))?;
+    for bytes in typemap.chunks_exact_mut(4) {
+        let previous = header.endian.u32((&*bytes).try_into().unwrap()) as i32;
+        if previous >= at as i32 { put_i32(header.endian, bytes, previous + 1); }
+    }
+    put_i32(header.endian, &mut typemap[kind as usize * 4..], at as i32);
+    if old != 0 { edit.delete(Key::data(key.old, old))?; }
+    Ok(())
+}
+
+fn rebuild_paint_masks(mesh: Value<'_>, map: &[usize]) -> Result<Option<Vec<(i64, Vec<u8>)>>> {
+    let Some(layer) = mesh.array(&format!("{}.layers", corner_data(mesh))).find(|layer| layer.int("type") == PAINT_MASK)
+        else { return Ok(None); };
+    let rows: Vec<_> = layer.array("data").collect();
+    let mapped = map.iter().map(|&i| {
+        let row = rows.get(i).ok_or_else(|| ShimError::invalid("truncated Multires paint mask table"))?;
+        let level = row.int("level");
+        if let Some(bytes) = row.data("data") {
+            let side = DisplacementGrids::side_for_level(level as u32)
+                .ok_or_else(|| ShimError::invalid("invalid Multires paint mask level"))?;
+            let bytes = bytes.get(..side * side * 4).ok_or_else(|| ShimError::invalid("truncated Multires paint grid"))?;
+            Ok((level, bytes.to_vec()))
+        } else { Ok((level, Vec::new())) }
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(Some(mapped))
+}
+
+fn write_paint_masks(edit: &mut Edit<'_>, key: Key, grids: &[(i64, Vec<u8>)]) -> Result<()> {
+    let header = edit.file.header();
+    let dna = edit.file.dna();
+    let sdna = dna.find("GridPaintMask").ok_or_else(|| ShimError::missing("GridPaintMask"))?;
+    let width = dna.structure(sdna).ok_or_else(|| ShimError::missing("GridPaintMask"))?.size;
+    let offset = |name| dna.field(sdna, name).map(|field| field.offset).ok_or_else(|| ShimError::missing(name));
+    let (data, level) = (offset("data")?, offset("level")?);
+    let table = edit.add(key.old, "GridPaintMask", grids.len())?;
+    for (i, (lvl, bytes)) in grids.iter().enumerate() {
+        let addr = if bytes.is_empty() { 0 } else { edit.raw(key.old, bytes)?.old() };
+        let row = &mut edit.bytes_mut(table)?[i * width..][..width];
+        crate::dom::bulk::put_ptr(header.endian, header.pointer_size, &mut row[data..], addr)?;
+        crate::dom::bulk::put_i32(header.endian, &mut row[level..], *lvl as i32);
+    }
+    insert_corner_layer(edit, key, PAINT_MASK, table)
+}
+
+fn write_displacement_grids(edit: &mut Edit<'_>, key: Key, grids: &DisplacementGrids, level: u32) -> Result<()> {
+    use crate::dom::bulk::{put_i32, put_ptr};
+    let mesh = edit.value(key)?;
+    let domain = corner_data(mesh);
+    let path = format!("{domain}.layers");
+    let old = mesh.ptr(&path);
+    let existing = displacements(mesh);
+    let dna = edit.file.dna();
+    let grid_sdna = dna.find("MDisps").ok_or_else(|| ShimError::missing("MDisps"))?;
+    let layer_sdna = dna.find("CustomDataLayer").ok_or_else(|| ShimError::missing("CustomDataLayer"))?;
+    let grid_width = dna.structure(grid_sdna).unwrap().size;
+    let layer_width = dna.structure(layer_sdna).unwrap().size;
+    let offset = |sdna, name| dna.field(sdna, name).map(|f| f.offset).ok_or_else(|| ShimError::missing(name));
+    let disps_offset = offset(grid_sdna, "disps")?;
+    let hidden_offset = offset(grid_sdna, "hidden")?;
+    let total_offset = offset(grid_sdna, "totdisp")?;
+    let level_offset = dna.field(grid_sdna, "level").map(|f| f.offset);
+    let type_offset = offset(layer_sdna, "type")?;
+    let data_offset = offset(layer_sdna, "data")?;
+    let header = edit.file.header();
+    let record_count = grids.grids.len();
+    let samples = grids.grid_size * grids.grid_size;
+    let previous = existing.map(|(layer, _)| layer.array("data").take(record_count).collect::<Vec<_>>()).unwrap_or_default();
+    let table = edit.add(key.old, "MDisps", record_count)?;
+    let mut dead = HashSet::new();
+    for (i, grid) in grids.grids.iter().enumerate() {
+        let old_grid = previous.get(i);
+        let addr = if let Some(grid) = grid {
+            if grid.len() != samples { return Err(ShimError::invalid("Multires grid sample count mismatch")); }
+            let addr = edit.raw_zeroed(key.old, samples * 12)?;
+            for (dst, xyz) in edit.bytes_mut(addr)?.chunks_exact_mut(12).zip(grid) {
+                for (chunk, sample) in dst.chunks_exact_mut(4).zip(xyz) {
+                    put_i32(header.endian, chunk, sample.to_bits() as i32);
+                }
+            }
+            addr.old
+        } else { 0 };
+        let row = &mut edit.bytes_mut(table)?[i * grid_width..][..grid_width];
+        put_ptr(header.endian, header.pointer_size, &mut row[disps_offset..], addr)?;
+        put_i32(header.endian, &mut row[total_offset..], if addr == 0 { 0 } else { samples as i32 });
+        if let Some(at) = level_offset { put_i32(header.endian, &mut row[at..], level as i32); }
+        if let Some(old_grid) = old_grid {
+            let hidden = old_grid.ptr("hidden");
+            if old_grid.int("totdisp") as usize == samples {
+                put_ptr(header.endian, header.pointer_size, &mut row[hidden_offset..], hidden)?;
+            } else if hidden != 0 { dead.insert(hidden); }
+            let addr = old_grid.ptr("disps");
+            if addr != 0 && old_grid.data("disps").is_some() { dead.insert(addr); }
+        }
+    }
+    if let Some((layer, index)) = existing {
+        if layer.ptr("data") != 0 { dead.insert(layer.ptr("data")); }
+        let layers = Key::data(key.old, old);
+        let data = &mut edit.bytes_mut(layers)?[index * layer_width..][..layer_width];
+        put_i32(header.endian, &mut data[type_offset..], MDISPS as i32);
+        put_ptr(header.endian, header.pointer_size, &mut data[data_offset..], table.old)?;
+    } else {
+        insert_corner_layer(edit, key, MDISPS, table)?;
+    }
+    for old in dead { edit.delete(Key::data(key.old, old))?; }
+    Ok(())
+}
+
 impl NativeEngine {
+    pub(in crate::dom) fn object_multires_patch_sculpt_rows(
+        &mut self, mesh: Handle, modifier: Handle, side: usize, vertices: &[usize],
+        frame: &crate::blend_bridge::multires_geometry::SculptDisplacementFrame,
+        rows: &[ba_sculpt::SculptPositionChange],
+    ) -> Result<bool> {
+        self.writable(modifier)?;
+        self.writable(mesh)?;
+        let value = self.value(mesh)?;
+        let Some((layer, _)) = displacements(value).filter(|(layer, _)| layer.int("flag") & EXTERNAL == 0) else {
+            return Ok(false);
+        };
+        let area = side * side;
+        let corners = vertices.len() / area;
+        let Some(payloads) = layer.array("data").take(corners + 1).map(|row| {
+            let key = Key::data(mesh.old(), row.ptr("disps"));
+            let block = self.document().local_block_meta(key.owner, key.old)?;
+            (row.int("totdisp") == area as i64 && block.len >= 12 * area).then_some(key)
+        }).collect::<Option<Vec<_>>>().filter(|keys| keys.len() == corners) else { return Ok(false); };
+        let endian = value.header().endian;
+
+        self.edit(|edit| {
+            let mut bytes = Vec::new();
+            for (key, chart) in payloads.into_iter().zip(vertices.chunks_exact(area)) {
+                let mut start = 0;
+                for (i, &v) in chart.iter().enumerate() {
+                    let Ok(row) = rows.binary_search_by_key(&v, |row| row.vertex) else { continue; };
+                    if !bytes.is_empty() && i != start + bytes.len() / 12 {
+                        edit.patch_data(key, 12 * start, &bytes)?;
+                        bytes.clear();
+                    }
+                    if bytes.is_empty() { start = i; }
+                    for sample in frame.sample(chart, side, i, rows[row].after) {
+                        if !sample.is_finite() {
+                            return Err(ShimError::invalid("non-finite Multires displacement"));
+                        }
+                        bytes.extend(match endian { Endian::Little => sample.to_le_bytes(), Endian::Big => sample.to_be_bytes() });
+                    }
+                }
+                if !bytes.is_empty() {
+                    edit.patch_data(key, 12 * start, &bytes)?;
+                    bytes.clear();
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn object_multires_reshape(&mut self, object: Handle, modifier: Handle, positions: &[[f32; 3]]) -> Result<bool> {
+        let level = self.value(modifier)?.int("lvl").max(0) as u32;
+        self.object_multires_reshape_at_level(object, modifier, level, positions)
+    }
+
+    pub fn object_multires_reshape_at_level(&mut self, object: Handle, modifier: Handle, level: u32, positions: &[[f32; 3]]) -> Result<bool> {
+        self.object_multires_reshape_from_cage(object,modifier,level,positions,None)
+    }
+
+    pub(in crate::dom) fn object_multires_reshape_from_cage(&mut self,object:Handle,modifier:Handle,level:u32,
+        positions:&[[f32;3]],cage:Option<&ba_blend::mesh::Mesh>)->Result<bool> {
+        use ba_blend::multires::MultiresSettings;
+        use crate::blend_bridge::multires_geometry::reshape_grids;
+        self.writable(modifier)?;
+        let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("Multires mesh"))?;
+        self.writable(mesh)?;
+        if self.multires_external_path(mesh)?.is_some_and(|(_, resident)| !resident) {
+            return Err(ShimError::unsupported("external Multires displacement grid must be loaded for reshape"));
+        }
+        let source = self.mesh_read_columns(mesh)?;
+        let settings = MultiresSettings::read(self.value(modifier)?).ok_or_else(|| ShimError::invalid("expected Multires modifier"))?;
+        let level = level.min(settings.total_level);
+        if level == 0 || source.corner_verts.is_empty() { return Ok(false); }
+        let grids = self.document().multires_displacements(&source)?;
+        let Some(next) = reshape_grids(cage.unwrap_or(&source), settings, grids, level, positions).map_err(|e| ShimError::invalid(e.to_string()))? else { return Ok(false); };
+        self.edit(|edit| write_displacement_grids(edit, mesh.key, &next, settings.total_level))?;
+        Ok(true)
+    }
+
+    pub fn object_multires_rebuild(&mut self, object: Handle, modifier: Handle, once: bool) -> Result<usize> {
+        use ba_blend::multires::MultiresSettings;
+        use crate::blend_bridge::multires_geometry::rebuild_grids;
+        self.writable(modifier)?;
+        let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("Multires mesh"))?;
+        self.writable(mesh)?;
+        if self.multires_external_path(mesh)?.is_some() {
+            return Err(ShimError::unsupported("pack external Multires displacement grids before rebuilding"));
+        }
+        let source = self.mesh_read_columns(mesh)?;
+        let settings = MultiresSettings::read(self.value(modifier)?).ok_or_else(|| ShimError::invalid("expected Multires modifier"))?;
+        let existing = self.document().multires_displacements(&source)?;
+        let Some((source, grids, added, maps)) = rebuild_grids(source, settings, existing, once).map_err(|err| ShimError::invalid(err.to_string()))? else { return Ok(0); };
+        let total = settings.total_level + added;
+        let row = self.value(mesh)?;
+        let paint_masks = rebuild_paint_masks(row, &maps[3])?;
+        let mut key_positions = Vec::new();
+        if let Some(key) = row.follow("key") {
+            self.writable(self.handle(Key::id(key.old()))?)?;
+            for block in key.list("block") {
+                let bytes = block.data("data").ok_or_else(|| ShimError::missing("shape key positions"))?;
+                let points = remap_rows(bytes, &maps[0], 12)?;
+                key_positions.push((Key::data(key.old(), block.old()), block.ptr("data"), points));
+            }
+        }
+        use crate::dom::{MeshAttributeColumn as Column, MeshAttributeDomain as Domain, MeshAttributeType as Ty, MeshAttributeValues as Values};
+        let mut attributes = Vec::new();
+        for attribute in Self::mesh_attributes_from_data(row)? {
+            let name = attribute.name;
+            if matches!(name.as_str(), "position" | ".edge_verts" | ".corner_vert" | ".corner_edge") || name.starts_with(".select_") {
+                continue;
+            }
+            let Some(domain) = Domain::from_name(attribute.domain) else { continue; };
+            let Some(ty) = Ty::from_name(attribute.data_type) else { continue; };
+            let width = ty.width();
+            let map = &maps[match domain { Domain::Point => 0, Domain::Edge => 1, Domain::Face => 2, Domain::Corner => 3 }];
+            let values = match Self::mesh_attribute_column(row, &name)? {
+                Some(Column::Floats(values)) => Column::Floats(remap_rows(&values, map, width)?),
+                Some(Column::Ints(values)) => Column::Ints(remap_rows(&values, map, width)?),
+                None => continue,
+            };
+            attributes.push((name, domain, ty, values));
+        }
+        let metadata = ["active_uv_map_attribute", "default_uv_map_attribute", "active_color_attribute", "default_color_attribute"]
+            .map(|field| (field, row.string(field).to_owned()));
+        self.transaction(|engine| {
+            if settings.total_level != 0 || paint_masks.is_some() {
+                engine.edit(|edit| resized_layers(edit, edit.value(mesh.key)?, mesh.key, 0, None, 0))?;
+            }
+            engine.mesh_replace_multires_base(mesh, &source)?;
+            if !source.weights.is_empty() { engine.replace_object_weights(object, &source.weights)?; }
+            for (name, domain, ty, values) in &attributes {
+                let values = match values {
+                    Column::Floats(values) => Values::Floats(values),
+                    Column::Ints(values) => Values::Ints(values),
+                };
+                engine.mesh_attribute_set(mesh, name, *domain, *ty, values)?;
+            }
+            engine.edit(|edit| {
+                for (field, name) in &metadata {
+                    let row = edit.value(mesh.key)?;
+                    if row.field(field).is_some() && row.string(field) != name {
+                        let next = if name.is_empty() { 0 } else { edit.c_string(mesh.old(), name)?.old() };
+                        edit.ptr(mesh.key, field, next)?;
+                    }
+                }
+                Ok(())
+            })?;
+            engine.edit(|edit| {
+                let mut old_blocks = HashSet::new();
+                for (block, previous, points) in &key_positions {
+                    let data = if points.is_empty() { 0 } else { edit.raw(block.owner, points)?.old() };
+                    edit.ptr(*block, "data", data)?;
+                    edit.int(*block, "totelem", source.positions.len() as i64)?;
+                    if *previous != 0 && old_blocks.insert(*previous) { edit.delete(Key::data(block.owner, *previous))?; }
+                }
+                write_displacement_grids(edit, mesh.key, &grids, total)?;
+                edit.int(modifier.key, "totlvl", i64::from(total))?;
+                edit.int(modifier.key, "lvl", if once { 0 } else { i64::from(settings.level + added) })?;
+                edit.int(modifier.key, "sculptlvl", if once { 0 } else { i64::from(settings.sculpt_level + added) })?;
+                edit.int(modifier.key, "renderlvl", i64::from(settings.render_level + added))
+            })?;
+            if let Some(masks) = &paint_masks { engine.edit(|edit| write_paint_masks(edit, mesh.key, masks))?; }
+            Ok(())
+        })?;
+        Ok(added as usize)
+    }
+
     pub fn multires_external_bytes(&self, mesh: Handle) -> Result<Option<Vec<u8>>> {
         let mesh = self.value(mesh)?;
         let Some((layer,_)) = displacements(mesh) else { return Ok(None); };

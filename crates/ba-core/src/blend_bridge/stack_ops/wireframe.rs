@@ -1,9 +1,9 @@
 use super::{NEW, Remap, face_normal, group, original_cage, weight};
-use crate::blend_bridge::eval::{charge, nodes_mesh::NodesContext};
+use crate::blend_bridge::eval::{charge, layer_maps, nodes_mesh::NodesContext, weighted_geometry};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    mesh::{ColorAttribute, Mesh, MeshDomain},
+    mesh::{AttributeLayer, ColorAttribute, Mesh, MeshDomain},
     scene::{ModifierSummary, Object},
 };
 use glam::Vec3;
@@ -63,14 +63,13 @@ pub(super) fn apply(
 }
 
 fn construct(mesh: &Mesh, s: &Settings) -> Result<Mesh> {
-    construct_mapped(mesh,s,true).map(|(mesh,_)|mesh)
+    construct_mapped(mesh,s,None).map(|(mesh,_)|mesh)
 }
 
-pub(crate) fn edit_wireframe(mesh:&Mesh, thickness:f32, offset:f32, boundary:bool, even:bool, relative:bool, crease:Option<f32>) -> Result<EditWireframe> {
-    let flags=2|4*i64::from(boundary)|8*i64::from(even)|16*i64::from(relative)|32*i64::from(crease.is_some());
+pub(crate) fn edit_wireframe(mesh:&Mesh, thickness:f32, offset:f32, boundary:bool, even:bool, crease:Option<f32>, normals:&[Vec3], relative:Option<&[f32]>) -> Result<EditWireframe> {
+    let flags=2|4*i64::from(boundary)|8*i64::from(even)|32*i64::from(crease.is_some());
     let options=Settings{thickness,offset,flags,crease:crease.unwrap_or_default(),min_weight:0.,mat_offset:0,max_mat:0,group:None};
-    let input=original_cage(mesh)?;
-    let (mesh, map)=construct_mapped(&input,&options,false)?;
+    let (mesh, map)=construct_mapped(mesh,&options,Some((normals,relative)))?;
     Ok(EditWireframe{mesh,points:map.point,faces:map.face,corners:map.corner})
 }
 
@@ -81,7 +80,7 @@ pub(crate) struct EditWireframe {
     pub(crate) corners:Vec<usize>,
 }
 
-fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(Mesh,Remap)> {
+fn construct_mapped(mesh: &Mesh, s: &Settings, edit:Option<(&[Vec3],Option<&[f32]>)>) -> Result<(Mesh,Remap)> {
     let replace = s.flags & 2 != 0;
     let boundary = s.flags & 4 != 0;
     let even = s.flags & 8 != 0;
@@ -92,7 +91,13 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
     let n = mesh.positions.len();
     let pos = |v: usize| Vec3::from(mesh.positions[v]);
     let vertex = |c: usize| mesh.corner_verts[c] as usize;
-    let mut normals = vec![Vec3::ZERO; n];
+    // Mesh::vert_normals, which mixes custom corner normals back to points.
+    let computed: Vec<Vec3> = if edit.is_none() {
+        weighted_geometry::vertex_normals(mesh).context("invalid Wireframe normals")?
+            .into_iter().map(Vec3::from_array).collect()
+    } else {
+        Vec::new()
+    };
     let mut faces = Vec::with_capacity(mesh.face_count());
     let mut used = vec![false; n];
     let mut edge_users = vec![0u32; mesh.edges.len()];
@@ -105,26 +110,15 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
         faces.push(face);
         for c in start..end {
             let i = vertex(c);
-            let prev = vertex(if c == start { end - 1 } else { c - 1 });
             let next = vertex(if c + 1 == end { start } else { c + 1 });
-            let angle = (pos(prev) - pos(i))
-                .normalize_or_zero()
-                .dot((pos(next) - pos(i)).normalize_or_zero())
-                .clamp(-1., 1.)
-                .acos();
-            normals[i] += angle * face;
             used[i] = true;
             let e = mesh.corner_edges[c] as usize;
             edge_users[e] += 1;
             edge_loop[e] = (f, i, next);
         }
     }
-    for (i, v) in normals.iter_mut().enumerate() {
-        *v = v
-            .try_normalize()
-            .unwrap_or_else(|| pos(i).normalize_or_zero());
-    }
-    let mut factors = vec![1.; n];
+    let normals=edit.map_or(computed.as_slice(),|(n,_)|n);
+    let mut factors = if relative||s.group.is_some() {vec![1.;n]}else{Vec::new()};
     let mut boundary_edges = vec![[NEW; 2]; if boundary { n } else { 0 }];
     if relative || boundary {
         let mut degree = vec![0u32; n];
@@ -165,6 +159,8 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
             *f *= s.min_weight + w * (1. - s.min_weight);
         }
     }
+    let factor=|i|edit.and_then(|(_,f)|f).and_then(|f|f.get(i))
+        .or_else(||factors.get(i)).copied().unwrap_or(1.);
     let mut map = Remap::default();
     let mut out = Mesh {
         face_offsets: vec![0],
@@ -187,7 +183,7 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
                 &mut out,
                 &mut map,
                 i,
-                pos(i) + normals[i] * (shift * factors[i]),
+                pos(i) + normals[i] * (shift * factor(i)),
             );
         }
     }
@@ -216,7 +212,7 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
                 &mut out,
                 &mut map,
                 i,
-                pos(i) + (dir * inset * scale + normals[i] * middle) * factors[i],
+                pos(i) + (dir * inset * scale + normals[i] * middle) * factor(i),
             ));
             if boundary && edge_users[mesh.corner_edges[c] as usize] == 1 {
                 for p in [i, next] {
@@ -264,7 +260,7 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
                         &mut out,
                         &mut map,
                         p,
-                        pos(p) + (dir * inset * scale + normals[p] * middle) * factors[p],
+                        pos(p) + (dir * inset * scale + normals[p] * middle) * factor(p),
                     ));
                 }
             }
@@ -301,9 +297,46 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
             }
         }
     }
-    super::stack_geometry::edges(&mut out)?;
+    // BM_face_create_verts inserts the closing edge before the other edges,
+    // although the face's first loop still refers to its first side.
+    let mut ids: rustc_hash::FxHashMap<(i32, i32), i32> = out.edges.iter().enumerate()
+        .map(|(i, &[a, b])| ((a.min(b), a.max(b)), i as i32))
+        .collect();
+    out.corner_edges.resize(out.corner_verts.len(), 0);
+    for range in out.face_offsets.windows(2) {
+        let (start, end) = (range[0] as usize, range[1] as usize);
+        let mut prev = end - 1;
+        for curr in start..end {
+            let (a, b) = (out.corner_verts[prev], out.corner_verts[curr]);
+            out.corner_edges[prev] = *ids.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                let id = out.edges.len() as i32;
+                out.edges.push([a, b]);
+                id
+            });
+            prev = curr;
+        }
+    }
     map.edge.resize(out.edges.len(), NEW);
-    if copy_attributes {map.attributes(mesh, &mut out);}
+    if edit.is_none() {
+        map.bmesh = true;
+        map.attributes(mesh, &mut out);
+        // `BM_elem_attrs_copy` keeps a new element's own selection flag.
+        let [points, edges, faces] = if replace { [0; 3] } else { [n, mesh.edges.len(), mesh.face_count()] };
+        for layer in &mut out.layers {
+            let originals = match layer.name.as_str() {
+                ".select_vert" => points,
+                ".select_edge" => edges,
+                ".select_poly" => faces,
+                _ => continue,
+            };
+            if layer.data.len() > originals {
+                let mut data = layer.data.to_vec();
+                data[originals..].fill(0);
+                layer.data = data.into();
+            }
+        }
+        layer_maps::bmesh_round_trip(&mut out, true);
+    }
     if s.mat_offset != 0 {
         out.material_indices.resize(out.face_count(), 0);
         for mat in &mut out.material_indices[first_wire..] {
@@ -333,6 +366,16 @@ fn construct_mapped(mesh: &Mesh, s: &Settings, copy_attributes:bool) -> Result<(
                 domain: MeshDomain::Edge,
                 values,
             });
+        }
+        if !out.layers.is_empty() {
+            let mut values = out.layer("crease_edge").map_or_else(Vec::new, AttributeLayer::floats);
+            values.resize(out.edges.len(), 0.);
+            for (&[a, b], value) in out.edges.iter().zip(&mut values) {
+                if creases.contains(&(a.min(b), a.max(b))) {
+                    *value = s.crease;
+                }
+            }
+            out.set_layer(AttributeLayer::from_floats("crease_edge", MeshDomain::Edge, &values));
         }
     }
     Ok((out,map))

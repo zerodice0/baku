@@ -7,13 +7,20 @@ description = "Pure Rust lossless Blender file reader, editor and scene writer"
 
 [dependencies]
 thiserror.workspace = true
+twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash3_128"] }
 flate2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 ruzstd = "0.9.1"
 rayon = "1.12"
 rustc-hash = "2"
 openusd = "0.9.0"
+glam = "0.30"
 im = "15.1"
+unicode-width = "0.2"
+skrifa = "0.49"
+brotli-decompressor = "4.0.2"
+robust = "1.2"
 
 [dev-dependencies]
 tempfile.workspace = true

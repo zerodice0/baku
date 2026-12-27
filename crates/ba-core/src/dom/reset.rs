@@ -11,37 +11,6 @@ use ba_blend::{Blend, Compression, writer};
 // Regenerate with `cargo run -q -p ba-core --example default_document` from the workspace.
 pub(super) const DEFAULT_DOCUMENT: &[u8] = include_bytes!("default.blend");
 
-// The default CLI session used to start in the native stage with Cycles. Build
-// its otherwise identical document at compile time to keep the cold parse path
-// allocation-free. The reset fixture contains exactly one render-engine field.
-pub(super) static CLI_DOCUMENT: [u8; DEFAULT_DOCUMENT.len()] = {
-    let mut bytes = *include_bytes!("default.blend");
-    let before = b"BLENDER_EEVEE";
-    let after = b"CYCLES";
-    let mut i = 0;
-    let mut found = false;
-    while i + before.len() < bytes.len() {
-        if bytes[i] == before[0] {
-            let mut n = 1;
-            while n < before.len() && bytes[i + n] == before[n] {
-                n += 1;
-            }
-            if n == before.len() && bytes[i + n] == 0 {
-                assert!(!found);
-                found = true;
-                let mut j = 0;
-                while j < n {
-                    bytes[i + j] = if j < after.len() { after[j] } else { 0 };
-                    j += 1;
-                }
-            }
-        }
-        i += 1;
-    }
-    assert!(found);
-    bytes
-};
-
 const MIN_SIZE: i32 = 4;
 const MAX_SIZE: i32 = 65_536;
 const MIN_SAMPLES: i32 = 1;
@@ -152,7 +121,7 @@ impl ResetSpec {
                 }
             }
             e.ptr(sc, "camera", 0)?;
-            for screen in file.ids("SN").chain(file.ids("SR")) {
+            for screen in file.ids("SR") {
                 for area in screen.list("areabase") {
                     for space in area
                         .list("spacedata")

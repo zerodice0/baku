@@ -1,8 +1,10 @@
 //! Native mesh editing and object mesh operators.
 
 use super::{
-    Handle, MeshGeometry, NativeEngine, Op, Placement, Rna, Shape, ShimError, Targets, delete,
+    Handle, MeshGeometry, NativeEngine, Op, Placement, Rna, ShimError, Targets,
 };
+use super::mesh_topology::view;
+use std::collections::HashSet;
 use ba_core::bmesh::{EditSelection, Face, Mesh};
 use glam::{DMat4, DQuat, DVec3, EulerRot, Vec2, Vec3};
 use serde_json::{Map, Value, json};
@@ -37,15 +39,13 @@ pub(super) const OPS: &[Op] = &[
     mesh_op!("faces_shade_smooth"),
     mesh_op!("faces_shade_flat"),
     mesh_op!("loop_multi_select", "ring", "edge_index"),
-    mesh_op!("select_edge_loop_multi"),
-    mesh_op!("select_edge_ring_multi"),
-    mesh_op!("loop_select", "edge_index", "extend", "deselect", "toggle"),
+    mesh_op!("select_edge_loop_multi","delimit_edge_loop"),
+    mesh_op!("select_edge_ring_multi","delimit_edge_ring"),
+    mesh_op!("loop_select","object_index","vert_index","edge_index","face_index","extend","deselect","toggle","delimit_edge_loop","delimit_face_loop"),
     mesh_op!(
         "edgering_select",
-        "edge_index",
-        "extend",
-        "deselect",
-        "toggle"
+        "object_index","vert_index","edge_index","face_index",
+        "extend","deselect","toggle","delimit_edge_ring","delimit_face_loop"
     ),
     mesh_op!("select_next_item"),
     mesh_op!("select_prev_item"),
@@ -86,7 +86,8 @@ pub(super) const OPS: &[Op] = &[
         "xend",
         "ystart",
         "yend",
-        "flip"
+        "flip",
+        "cursor"
     ),
     mesh_op!(
         "bridge_edge_loops",
@@ -224,9 +225,10 @@ pub(super) const OPS: &[Op] = &[
     mesh_op!("mark_freestyle_edge", "clear"),
     mesh_op!("mark_freestyle_face", "clear"),
     mesh_op!("normals_make_consistent", "inside"),
-    mesh_op!("flip_normals"),
+    mesh_op!("flip_normals","only_clnors"),
     mesh_op!("quads_convert_to_tris", "quad_method", "ngon_method"),
-    mesh_op!("separate", "type"),
+    Op {id:"mesh.separate",keys:&["type"],poll:|e,t,_|t.scene(e).is_ok(),
+        run:|e,k,t,_|separate(e,k,t)},
     Op {
         id: "object.convert",
         keys: &[
@@ -238,49 +240,48 @@ pub(super) const OPS: &[Op] = &[
             "faces",
         ],
         poll: |e, t, mode| {
-            mode == "OBJECT"
-                && t.active(e).is_some_and(|o| {
-                    e.value(o)
-                        .is_ok_and(|v| matches!(v.int("type"), 1..=5 | 27 | 30))
-                })
+            mode == "OBJECT" && t.scene(e).is_ok_and(|s| e.value(s).is_ok_and(|v| v.ptr("id.lib") == 0))
         },
         run: |e, k, t, w| convert_objects(e, k, t, w),
     },
     Op {
         id: "object.join",
         keys: &[],
-        poll: |e, t, mode| {
-            mode == "OBJECT"
-                && t.active(e)
-                    .is_some_and(|o| e.value(o).is_ok_and(|v| matches!(v.int("type"), 1 | 30)))
+        poll: |e, t, _| {
+            t.active(e).is_some_and(|o| e.value(o).is_ok_and(|v| matches!(v.int("type"), 1 | 25 | 30)
+                && v.ptr("data")!=0 && v.ptr("id.lib")==0 && v.ptr("id.override_library")==0
+                && v.follow("data").is_some_and(|d|d.ptr("id.override_library")==0)))
         },
         run: |engine, _, targets, warnings| {
-            if let Some(ob) = targets
-                .active(engine)
-                .filter(|&o| engine.value(o).is_ok_and(|v| v.int("type") == 30))
-            {
-                let selected = targets.selected(engine)?;
-                Ok(if engine.gp_join_objects(ob, &selected, warnings)? {
-                    "FINISHED"
-                } else {
-                    "CANCELLED"
-                })
-            } else {
-                join_objects(engine, targets)
+            let Some(ob)=targets.active(engine) else {return Ok("CANCELLED");};
+            if engine.value(ob)?.int("mode")&1!=0 {
+                return Err(ShimError::value("This data does not support joining in edit mode"));
+            }
+            match engine.value(ob)?.int("type") {
+                25 => {
+                    let selected=targets.member_list("selected_editable_objects")
+                        .map_or_else(||targets.selected(engine),|list|Ok(list.to_vec()))?;
+                    Ok(if engine.join_armature_objects(ob,&selected,warnings)? {"FINISHED"}else{"CANCELLED"})
+                }
+                30 => {
+                    let selected = targets.selected(engine)?;
+                    Ok(if engine.gp_join_objects(ob, &selected, warnings)? {"FINISHED"}else{"CANCELLED"})
+                }
+                _ => join_objects(engine, targets),
             }
         },
     },
     Op {
         id: "object.shade_smooth",
         keys: &["keep_sharp_edges"],
-        poll: |_, _, _| true,
-        run: |engine, _, targets, _| shade(engine, targets, true),
+        poll: super::object_geometry::shade_poll,
+        run: |engine, k, targets, _| super::object_geometry::shade(engine, k, targets, super::object_geometry::Shade::Smooth),
     },
     Op {
         id: "object.shade_flat",
         keys: &["keep_sharp_edges"],
-        poll: |_, _, _| true,
-        run: |engine, _, targets, _| shade(engine, targets, false),
+        poll: super::object_geometry::shade_poll,
+        run: |engine, k, targets, _| super::object_geometry::shade(engine, k, targets, super::object_geometry::Shade::Flat),
     },
 ];
 
@@ -334,6 +335,475 @@ fn reject(k: &Map<String, Value>, name: &str, default: Value) -> Rna<()> {
     Ok(())
 }
 
+fn bisect(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets) -> Rna<&'static str> {
+    let cursor=Vec3::from_array(e.value(t.scene(e)?)?.floats::<3>("cursor.location"));
+    let mut point=json_vec(k.get("plane_co"),cursor.as_dvec3())?;
+    let mut normal=json_vec(k.get("plane_no"),view::view_up(e,t).as_dvec3())?;
+    if t.invoked() && (!k.contains_key("plane_no") || !k.contains_key("plane_co"))
+        && let Some(region)=view::region_data(e,t)
+    {
+        let Some((start,end))=view::mouse(t,false).zip(view::mouse(t,true)) else {
+            return Ok(if view::mouse(t,false).is_some() {"RUNNING_MODAL"} else {"CANCELLED"});
+        };
+        let projection=view::Projection::read(e,t)?;
+        let depth=Vec3::from_array(region.floats::<3>("ofs"));
+        let a=projection.at_depth(start,depth);
+        let b=projection.at_depth(end,depth);
+        point=a.as_dvec3();
+        normal=projection.ray(start).1.cross(a-b).normalize_or_zero().as_dvec3();
+        if boolean(k,"flip",false)? { normal=-normal; }
+    }
+    if normal==DVec3::ZERO { return Ok("CANCELLED"); }
+    let mut op=json!({
+        "threshold":super::number(k,"threshold",0.0001,0.,10.)?,
+        "clear_inner":boolean(k,"clear_inner",false)?,
+        "clear_outer":boolean(k,"clear_outer",false)?,
+        "use_fill":boolean(k,"use_fill",false)?,
+    });
+    let mode=e.mesh_select_mode()?;
+    let mut done=false;
+    for o in edit_objects(e,t)? {
+        let world=object_world_dmat4(e,o)?;
+        let origin = world.inverse().transform_point3(point);
+        let direction = world.transpose().transform_vector3(normal);
+        op["plane_co"]=json!(origin.to_array());
+        op["plane_no"]=json!(direction.to_array());
+        if let Some(changed) = e.mesh_bisect_plane(o, origin.as_vec3(), direction.as_vec3(), &op, mode)? {
+            done |= changed;
+            continue;
+        }
+        done|=edit_selected_region(e,o,|_,mut mesh,state| {
+            if state.domain_ids(1).next().is_none() {return Ok(None);}
+            let after=mesh.bisect_edit(&op,&state,mode).map_err(mesh_error)?;
+            Ok(Some((mesh,after)))
+        })?;
+    }
+    Ok(if done {"FINISHED"} else {"CANCELLED"})
+}
+
+fn edge_pick(e:&NativeEngine,t:&Targets,k:&Map<String,Value>) -> Rna<Option<(Handle,usize)>> {
+    let nested=k.get("MESH_OT_loopcut").and_then(Value::as_object).unwrap_or(k);
+    let layer=e.view_layer()?;
+    let local_view=t.area_space(e).filter(|&(ty,_)| ty==1)
+        .and_then(|(_,h)| e.value(h).ok()).map_or(0,|v|v.int("local_view_uid"));
+    let local=if local_view!=0 {
+        Some(e.value(layer)?.list("object_bases").filter(|b|b.int("local_view_bits")&local_view!=0)
+            .map(|b|b.ptr("object")).collect::<std::collections::HashSet<_>>())
+    } else {None};
+    let objects=e.collection_items(layer,"objects")?.into_iter().filter(|&o| {
+        local.as_ref().is_none_or(|set|set.contains(&o.old()))
+            && e.value(o).is_ok_and(|v|v.int("mode")&1!=0 && v.int("type")==1)
+    });
+    let redo=nested.contains_key("object_index") && nested.contains_key("edge_index");
+    if t.invoked() && !redo && let Some(mouse)=view::mouse(t,false) {
+        let projection=view::Projection::read(e,t)?;
+        let mut best=None;
+        let mut limit=50.0f32.powi(2);
+        for object in objects {
+            let mesh=e.mesh_read_columns(object)?;
+            let cage=e.object_edit_cage_positions(object,&mesh)?;
+            let xyz=cage.as_deref().unwrap_or(&mesh.positions);
+            let world=object_world_dmat4(e,object)?.as_mat4();
+            let hidden=e.mesh_edit_selection(object)?;
+            for (i,&[a,b]) in mesh.edges.iter().enumerate() {
+                if hidden.hidden[1][i]!=0 {continue;}
+                let [a,b]=[a,b].map(|v| projection.screen(world.transform_point3(Vec3::from_array(xyz[v as usize]))));
+                let d=b-a;
+                let t=if d.length_squared()>0. { ((mouse-a).dot(d)/d.length_squared()).clamp(0.,1.) } else {0.};
+                let score=mouse.distance_squared(a+t*d);
+                if score<limit {limit=score;best=Some((object,i));}
+            }
+        }
+        return Ok(best);
+    }
+    let nonnegative=|key| nested.get(key).or_else(||k.get(key)).filter(|v|v.as_f64()!=Some(-1.))
+        .map(|v|index(v,key)).transpose();
+    let Some((base,edge))=nonnegative("object_index")?.zip(nonnegative("edge_index")?) else {return Ok(None);};
+    let Some(object)=objects.into_iter().nth(base) else {return Ok(None);};
+    Ok((edge<e.mesh_collection_len(object,"edges")?).then_some((object,edge)))
+}
+
+pub(super) fn loop_delimit<'a>(k:&'a Map<String,Value>,key:&str,default:&[&'a str],values:&[&str]) -> Rna<Vec<&'a str>> {
+    let Some(value)=k.get(key) else {return Ok(default.to_vec());};
+    value.as_array().ok_or_else(||ShimError::expected_enum_flag_set("mesh loop selection",key,value))?
+        .iter().map(|v| {
+            let s=v.as_str().ok_or_else(||ShimError::rna_type("expected enum flag string"))?;
+            if values.contains(&s) {Ok(s)} else {Err(ShimError::invalid_enum_flag(s,values.iter().copied()))}
+        }).collect()
+}
+
+pub(super) const EDGE_LOOP:&[&str]=&["SEAM","SHARP","NGONS","INNER_CORNERS","OUTER_CORNERS"];
+const EDGE_RING:&[&str]=&["SEAM","SHARP","MATERIAL","NGONS"];
+const FACE_LOOP:&[&str]=&["SEAM","SHARP","MATERIAL"];
+
+/// How a loop or ring pick changes the selection it lands in.
+#[derive(Clone,Copy)]
+struct LoopPick {
+    single:bool,
+    faces:bool,
+    mode:u8,
+    extend:bool,
+    deselect:bool,
+    toggle:bool,
+    /// The picked vertex and face, which join the history.
+    vertex:Option<usize>,
+    face:Option<usize>,
+}
+
+/// Flag the walked `members` in `state`. `full` is the walk without delimiters, taken
+/// when the delimited one would change nothing.
+fn flag_loop(state:&mut EditSelection,mesh:&Mesh,seed:usize,mut members:Vec<usize>,full:Option<Vec<usize>>,pick:LoopPick) {
+    let LoopPick {single,faces,mode,extend,deselect,toggle,vertex,face}=pick;
+    let select=extend || !deselect && (!toggle || state.flags[1][seed]==0);
+    let domain=if faces {2}else{1};
+    if let Some(full)=full && members.iter().all(|&i|(state.flags[domain][i]!=0)==select)
+        && full.iter().any(|&i|(state.flags[domain][i]!=0)!=select)
+    {
+        members=full;
+    }
+    if single && !extend && !deselect && !toggle {state.flags.iter_mut().for_each(|a|a.fill(0));}
+    for i in members {state.flags[domain][i]=i32::from(select);}
+    state.reconcile(mesh,if faces {4}else{2});
+    // Vertex mode flushes from the verts, which takes the edges between picked loops too.
+    if !faces && mode&1!=0 {
+        if !select {
+            let cleared:Vec<usize>=state.flags[1].iter().zip(&mesh.edges).filter(|&(&on,_)|on==0)
+                .flat_map(|(_,&e)|e).collect();
+            let kept:std::collections::HashSet<usize>=state.flags[1].iter().zip(&mesh.edges).filter(|&(&on,_)|on!=0)
+                .flat_map(|(_,&e)|e).collect();
+            for v in cleared {if !kept.contains(&v) {state.flags[0][v]=0;}}
+        }
+        state.reconcile(mesh,mode);
+    }
+    if single && select {
+        for (d,i) in [(0,vertex),(2,face)] {
+            if let Some(i)=i && state.flags[d].get(i).is_some_and(|&v|v!=0) {
+                if d==2 {state.active_face=Some(i);}
+                state.history.retain(|pair|*pair!=[d,i]);
+                state.history.push([d,i]);
+                break;
+            }
+        }
+    }
+    state.validate_history();
+}
+
+fn select_loops(e:&mut NativeEngine,name:&str,k:&Map<String,Value>,t:&Targets) -> Rna<&'static str> {
+    let single=matches!(name,"loop_select"|"edgering_select");
+    let ring=matches!(name,"edgering_select"|"select_edge_ring_multi") || boolean(k,"ring",false)?;
+    let mode=e.mesh_select_mode()?;
+    let faces=single && mode&4!=0;
+    let delimit=if !single && name=="loop_multi_select" {Vec::new()}
+        else if faces {loop_delimit(k,"delimit_face_loop",&[],FACE_LOOP)?}
+        else if ring {loop_delimit(k,"delimit_edge_ring",&["NGONS"],EDGE_RING)?}
+        else {loop_delimit(k,"delimit_edge_loop",&["OUTER_CORNERS","NGONS"],EDGE_LOOP)?};
+    let target=if single {
+        let Some(target)=edge_pick(e,t,k)? else {return Ok("CANCELLED");};
+        let mut hidden=[0];
+        e.mesh_int_row(target.0,"edges","hide",target.1,&mut hidden)?;
+        if hidden[0]!=0 {return Ok("CANCELLED");}
+        Some(target)
+    } else {None};
+    let extend=boolean(k,"extend",false)?;
+    let deselect=boolean(k,"deselect",false)?;
+    let toggle=boolean(k,"toggle",false)?;
+    let clear=single && !extend && !deselect && !toggle;
+    let picked_index=|key:&str|k.get(key).and_then(Value::as_u64).and_then(|n|usize::try_from(n).ok());
+    let [vertex,face]=["vert_index","face_index"].map(picked_index);
+    let pick=LoopPick {single,faces,mode,extend,deselect,toggle,vertex,face};
+    let objects=if let Some((target,_))=target {
+        let mut all=if clear {edit_objects(e,t)?}else{Vec::new()};
+        if !all.contains(&target) {all.push(target);}
+        all
+    } else {edit_objects(e,t)?};
+    for object in objects {
+        if target.is_some_and(|(picked,_)|picked!=object) {
+            if let Some(mut patch)=e.mesh_patch(object,[&[],&[],&[]])? {
+                let (_,mut state)=patch.take_input();
+                state.flags.iter_mut().for_each(|a|a.fill(0));
+                state.validate_history();
+                e.mesh_patch_select(patch,state)?;
+            } else {
+                let mut state=e.mesh_edit_selection(object)?;
+                state.flags.iter_mut().for_each(|a|a.fill(0));
+                state.validate_history();
+                e.mesh_write_edit_selection(object,&state)?;
+            }
+            continue;
+        }
+        let seeds:Vec<_>=if let Some((_,seed))=target {vec![seed]}
+            else if name=="loop_multi_select" && let Some(i)=k.get("edge_index") {
+                let i=index(i,"edge_index")?;
+                if i>=e.mesh_collection_len(object,"edges")? {return Ok("CANCELLED");}
+                vec![i]
+            } else {e.mesh_selected_rows(object,"edges",true)?};
+        if seeds.is_empty() {continue;}
+        let unbounded=single && !faces && !delimit.is_empty();
+        if let Some(members)=e.mesh_loop_members(object,&seeds,ring,faces,&delimit)? {
+            let full=if unbounded {e.mesh_loop_members(object,&seeds,ring,false,&[])?}else{None};
+            let mut edges=seeds.clone();
+            edges.extend(full.iter().flatten().copied());
+            let mut face_rows=Vec::new();
+            if faces {face_rows.extend_from_slice(&members);} else {edges.extend_from_slice(&members);}
+            let vertex=match vertex {
+                Some(v) if v<e.mesh_collection_len(object,"vertices")? => Some(v),
+                _ => None,
+            };
+            let face=match face {
+                Some(f) if f<e.mesh_collection_len(object,"polygons")? => Some(f),
+                _ => None,
+            };
+            face_rows.extend(face);
+            if let Some(mut patch)=e.mesh_patch(object,[vertex.as_slice(),&edges,&face_rows])? {
+                let (mesh,mut state)=patch.take_input();
+                let domain=if faces {2}else{1};
+                let local=|rows:Vec<usize>|rows.into_iter().filter_map(|row|patch.local(domain,row)).collect::<Vec<_>>();
+                let pick=LoopPick {
+                    vertex:vertex.and_then(|v|patch.local(0,v)),
+                    face:face.and_then(|f|patch.local(2,f)),
+                    ..pick
+                };
+                let (members,full)=(local(members),full.map(local));
+                if let Some(seed)=patch.local(1,seeds[0]) {
+                    flag_loop(&mut state,&mesh,seed,members,full,pick);
+                }
+                e.mesh_patch_select(patch,state)?;
+                continue;
+            }
+        }
+        let mut state=e.mesh_edit_selection(object)?;
+        let mesh=e.bmesh_read(object)?;
+        let members=state.loop_members(&mesh,&seeds,ring,faces,&delimit);
+        let full=unbounded.then(||state.loop_members(&mesh,&seeds,ring,false,&[]));
+        flag_loop(&mut state,&mesh,seeds[0],members,full,pick);
+        e.mesh_write_edit_selection(object,&state)?;
+    }
+    Ok("FINISHED")
+}
+
+/// Run one kernel over `mesh`, the whole cage or a neighbourhood of it, with Blender's
+/// selection, history and active-face rules. `None` when it has nothing to work on.
+#[allow(clippy::too_many_arguments)]
+fn apply_kernel(
+    e:&NativeEngine,o:Handle,name:&str,props:&Map<String,Value>,mode:u8,
+    mut mesh:Mesh,mut state:EditSelection,warnings:&mut Vec<String>,
+) -> Rna<Option<(Mesh,EditSelection)>> {
+    let ids=[0,1,2].map(|d|state.domain_ids(d).collect());
+    let Some(op) = edit_kernel_with_ids(e,o,name,props,ids,&state.history,warnings)? else {
+        return Ok(None);
+    };
+    let verts = mesh.positions.len();
+    let faces = mesh.faces.len();
+    let winding_only = matches!(op["op"].as_str(), Some("recalc_normals" | "flip_normals"));
+    if op["op"] == "subdivide" {
+        // Subdivision propagates vertex flags and derives the
+        // other domains after rebuilding the topology.
+        state.attach_domains(&mut mesh, 1);
+    } else if !winding_only {
+        state.attach(&mut mesh);
+    }
+    let preserve_active = matches!(
+        op["op"].as_str(),
+        Some(
+            "dissolve_degenerate"
+                | "dissolve_edges"
+                | "dissolve_faces"
+                | "dissolve_limited"
+                | "dissolve_verts"
+                | "extrude"
+                | "inset"
+                | "merge_by_distance"
+                | "subdivide"
+                | "triangulate"
+        )
+    );
+    let marker = preserve_active
+        .then_some(state.active_face)
+        .flatten()
+        .map(|active| {
+            use ba_core::bmesh::attrs::{AttrElem, DomainAttr};
+            let index = mesh.attrs.face_attrs.len();
+            let mut values = vec![AttrElem::Bool(false); faces];
+            values[active] = AttrElem::Bool(true);
+            // Internal provenance; removed from the evaluated cage before writing.
+            mesh.attrs.face_attrs.push(DomainAttr {
+                name: String::new(),
+                data_type: 0,
+                values,
+            });
+            index
+        });
+    let history = state.capture_history(&mesh, marker.is_none());
+    let mut output = mesh.apply_owned(std::slice::from_ref(&op)).map_err(mesh_error)?;
+    // Blender cancels a fill that adds no face.
+    if op["op"] == "triangle_fill" && output.faces.len() == faces {
+        return Ok(None);
+    }
+    let active = marker.map(|index| output.attrs.face_attrs.remove(index).values);
+    let mut after = if winding_only { std::mem::take(&mut state) } else { EditSelection::from_mesh(&output) };
+    if op["op"] == "loop_cut" {
+        after.flags.iter_mut().for_each(|a| a.fill(0));
+        for v in &mut after.flags[0][verts..] {
+            *v = 1;
+        }
+        after.reconcile(&output, 1);
+    } else if op["op"] == "delete" {
+        after.flags.iter_mut().for_each(|flags|flags.fill(0));
+    } else if op["op"] == "inset" {
+        after.flags[2][..faces].copy_from_slice(&state.flags[2]);
+        let select_rim=boolean(props,"use_select_inset",false)?;
+        if select_rim {after.flags[2][..faces].fill(0);}
+        after.flags[2][faces..].fill(i32::from(select_rim));
+        after.reconcile(&output, 4);
+    } else if op["op"] == "dissolve_limited" {
+        // Blender only adds the joined faces to what stays selected.
+        let mut walls=std::collections::HashSet::new();
+        let [verts_on,edges_on,faces_on]=&mut after.flags;
+        for (face,_) in output.faces.iter().zip(faces_on.iter()).filter(|&(_,&on)|on!=0) {
+            for (a,b) in face.pairs() {
+                verts_on[a.vertex]=1;
+                walls.insert([a.vertex.min(b.vertex),a.vertex.max(b.vertex)]);
+            }
+        }
+        for (flag,&[a,b]) in edges_on.iter_mut().zip(&output.edges) {
+            if walls.contains(&[a.min(b),a.max(b)]) {*flag=1;}
+        }
+        after.validate_history();
+    } else if matches!(op["op"].as_str(), Some("dissolve_edges" | "dissolve_verts")) {
+        after.flush_up(&output, mode);
+    } else if op["op"] == "subdivide" {
+        for v in &mut after.flags[0][verts..] {
+            *v = 1;
+        }
+        after.reconcile_rebuilt_vertices(&output);
+    } else if op["op"] == "bevel" {
+        // The kernel selects the new faces; Blender flushes again only without face mode.
+        if mode&4!=0 {after.validate_history();}
+        else if mode&1!=0 {after.reconcile_rebuilt_vertices(&output);}
+        else {after.reconcile(&output, mode);}
+    } else if op["op"] == "solidify" {
+        let copies = state.domain_ids(2).count();
+        after.flags[2].fill(0);
+        after.flags[2][faces..faces + copies].fill(1);
+        after.reconcile(&output, 4);
+    } else if op["op"] == "extrude" && op["selection"].get("verts").is_some() {
+        // Blender deselects the source vertices, flushes, then selects the new ones.
+        after.flags[0].fill(0);
+        for d in [1,2] {after.flags[d][..state.flags[d].len()].copy_from_slice(&state.flags[d]);}
+        after.flush_up(&output, mode);
+        after.flags[0][verts..].fill(1);
+    } else if op["op"] == "extrude" {
+        if op["selection"].get("faces").is_some() {
+            after.reconcile(&output, 4);
+        } else {
+            after.flags.iter_mut().for_each(|a| a.fill(0));
+            for v in &mut after.flags[0][verts..] {
+                *v = 1;
+            }
+            after.reconcile(&output, 1);
+        }
+    } else if mode == 1 && (winding_only || op["op"] == "merge_by_distance" || op["op"] == "triangulate") {
+        after.reconcile_rebuilt_vertices(&output);
+    } else {
+        after.reconcile(&output, mode);
+    }
+    after.remap_captured_history(&output, history);
+    if let Some(active) = active {
+        use ba_core::bmesh::attrs::AttrElem;
+        let mut candidates = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &item)| (item == AttrElem::Bool(true)).then_some(i));
+        let original = candidates.next();
+        after.active_face = if op["op"] == "extrude"
+            && op["individual"] == true
+            && state.active_face.is_some_and(|i| state.flags[2][i] != 0)
+        {
+            None
+        } else if matches!(op["op"].as_str(), Some("extrude" | "inset"))
+            && original.is_some_and(|i| after.flags[2][i] == 0)
+        {
+            candidates.find(|&i| after.flags[2][i] != 0).or(original)
+        } else {
+            original
+        };
+    }
+    if op["op"] == "solidify" && output.faces.len() > faces {
+        after.active_face = Some(faces);
+    }
+    Ok(Some((output,after)))
+}
+
+/// Operators whose kernel reaches no further than the neighbourhood of the selection.
+fn runs_on_neighbourhood(name:&str,k:&Map<String,Value>) -> bool {
+    name.starts_with("extrude_") || matches!(name,
+        "inset"|"delete"|"subdivide"|"bevel"|"merge"|"quads_convert_to_tris"|"flip_normals"
+        |"dissolve_verts"|"dissolve_edges"|"dissolve_faces"|"dissolve_limited"|"dissolve_degenerate"
+        |"edge_face_add"|"fill"|"spin"|"solidify")
+        || name=="remove_doubles" && k.get("use_unselected")!=Some(&Value::Bool(true))
+            && k.get("use_sharp_edge_from_normals")!=Some(&Value::Bool(true))
+}
+
+/// Run `edit` on the neighbourhood of the selection, or on the whole mesh when that
+/// is not enough, and write what it returns. `edit` returns `None` to leave the mesh.
+fn edit_selected_region(
+    e:&mut NativeEngine,o:Handle,
+    mut edit:impl FnMut(&NativeEngine,Mesh,EditSelection)->Rna<Option<(Mesh,EditSelection)>>,
+) -> Rna<bool> {
+    if let Some(mut patch)=e.mesh_patch(o,[&[],&[],&[]])? {
+        let (mesh,state)=patch.take_input();
+        let Some((output,after))=edit(e,mesh,state)? else {
+            e.mesh_patch_release(patch);
+            return Ok(false);
+        };
+        if e.mesh_patch_apply(patch,output,after)? {return Ok(true);}
+    }
+    let (mesh,state)=(e.bmesh_read(o)?,e.mesh_edit_selection(o)?);
+    let Some((output,after))=edit(e,mesh,state)? else {return Ok(false);};
+    e.mesh_write_edit_geometry(o,output,&after,false)?;
+    Ok(true)
+}
+
+/// Run a kernel on the neighbourhood of the selection and write only that back.
+/// `Some` says whether the mesh changed; `None` that the whole mesh has to be read.
+fn edit_neighbourhood(
+    e:&mut NativeEngine,o:Handle,name:&str,k:&Map<String,Value>,mode:u8,warnings:&mut Vec<String>,
+) -> Rna<Option<bool>> {
+    let Some(mut patch)=e.mesh_patch(o,[&[],&[],&[]])? else {return Ok(None);};
+    let (mesh,state)=patch.take_input();
+    if matches!(name, "quads_convert_to_tris" | "dissolve_edges" | "dissolve_faces"
+        | "dissolve_limited" | "dissolve_verts") && mesh.has_packed_custom_normals()
+    {
+        e.mesh_patch_release(patch);
+        return Ok(None);
+    }
+    if name=="inset"&&state.domain_ids(2).next().is_none() {
+        let loose=state.domain_ids(0).next().is_some();
+        e.mesh_patch_release(patch);
+        if loose {e.mesh_clear_visible_selection(o)?;}
+        return Ok(Some(loose));
+    }
+    if name=="edge_face_add" {
+        let (output,after,changed)=edge_face_add(e,o,mode,mesh,&state)?;
+        if changed {
+            if !e.mesh_patch_apply(patch,output,after)? {return Ok(None);}
+        } else if after!=state {
+            e.mesh_patch_select(patch,after)?;
+        } else {
+            e.mesh_patch_release(patch);
+        }
+        return Ok(Some(changed));
+    }
+    let mut reported=Vec::new();
+    let Some((output,after))=apply_kernel(e,o,name,k,mode,mesh,state,&mut reported)? else {
+        e.mesh_patch_release(patch);
+        return Ok(Some(false));
+    };
+    if !e.mesh_patch_apply(patch,output,after)? {return Ok(None);}
+    warnings.append(&mut reported);
+    Ok(Some(true))
+}
+
 pub(super) fn run_edit(
     e: &mut NativeEngine,
     name: &str,
@@ -341,6 +811,92 @@ pub(super) fn run_edit(
     targets: &Targets,
     warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
+    if name=="bisect" { return bisect(e,k,targets); }
+    if name=="flip_normals" && boolean(k,"only_clnors",false)? {
+        return super::mesh_tools::flip_custom_normals(e,targets);
+    }
+    if name=="symmetrize" {
+        let direction=super::choice(k,"direction","NEGATIVE_X",
+            &["NEGATIVE_X","NEGATIVE_Y","NEGATIVE_Z","POSITIVE_X","POSITIVE_Y","POSITIVE_Z"])?;
+        let threshold=super::number(k,"threshold",0.0001,0.,10.)?;
+        let op=json!({"direction":direction,"threshold":threshold});
+        let mode=e.mesh_select_mode()?;
+        let merge_distance=e.ptr(targets.scene(e)?,"tool_settings")?
+            .map(|h|e.value(h).map(|t|if t.int("automerge")&1!=0 {t.float("doublimit")}else{0.}))
+            .transpose()?.unwrap_or(0.);
+        for object in edit_objects(e,targets)? {
+            let state=e.mesh_edit_selection(object)?;
+            if state.domain_ids(0).next().is_none() {continue;}
+            let mut mesh=e.bmesh_read(object)?;
+            state.attach_domains(&mut mesh,0);
+            let mut out=mesh.symmetrize_edit(&op,&state,mode).map_err(mesh_error)?;
+            if merge_distance>0. {
+                out.attach(&mut mesh);
+                let visible=out.hidden[0].iter().enumerate().filter_map(|(i,&h)|(h==0).then_some(i as i32)).collect::<Vec<_>>();
+                if mesh.weld_connected_keep(Some(&visible),Some(&out.flags[0]),merge_distance).map_err(mesh_error)? {
+                    out=EditSelection::from_mesh(&mesh);
+                    out.reconcile(&mesh,mode);
+                }
+            }
+            e.mesh_write_edit_geometry(object,mesh,&out,false)?;
+            if let Some(data)=e.ptr(object,"data")? {e.image_editor_clear_uv_sync(data);}
+        }
+        return Ok("FINISHED");
+    }
+    if name=="bridge_edge_loops" {
+        let opts=json!({
+            "type":super::choice(k,"type","SINGLE",&["SINGLE","CLOSED","PAIRS"])?,
+            "use_merge":boolean(k,"use_merge",false)?,
+            "merge_factor":super::number(k,"merge_factor",0.5,0.,1.)?,
+            "twist_offset":k.get("twist_offset").cloned().unwrap_or(json!(0)),
+            "number_cuts":super::count(k,"number_cuts",0,0,1000)?,
+            "interpolation":super::choice(k,"interpolation","PATH",&["LINEAR","PATH","SURFACE"])?,
+            "smoothness":super::number(k,"smoothness",1.,0.,1000.)?,
+            "profile_shape_factor":super::number(k,"profile_shape_factor",0.,-1000.,1000.)?,
+            "profile_shape":super::choice(k,"profile_shape","SMOOTH",&["SMOOTH","SPHERE","ROOT","INVERSE_SQUARE","SHARP","LINEAR"])?,
+        });
+        let mode=e.mesh_select_mode()?;
+        for object in edit_objects(e,targets)? {
+            edit_selected_region(e,object,|_,mut mesh,state| {
+                if state.domain_ids(0).next().is_none() {return Ok(None);}
+                state.attach(&mut mesh);
+                let before=mesh.clone();
+                if !mesh.bridge_edit(&opts,&state,mode).map_err(mesh_error)? {return Ok(None);}
+                let mut after=EditSelection::from_mesh(&mesh);
+                after.remap_history(&before,&mesh,&state);
+                Ok(Some((mesh,after)))
+            })?;
+        }
+        return Ok("FINISHED");
+    }
+    if matches!(name,"fill_grid"|"grid_fill") {
+        let mut opts=json!({
+            "offset":k.get("offset").cloned().unwrap_or(json!(0)),
+            "use_interp_simple":boolean(k,"use_interp_simple",false)?,
+        });
+        if k.contains_key("span") {opts["span"]=json!(super::count(k,"span",1,1,1000)?);}
+        for object in edit_objects(e,targets)? {
+            let material=(e.value(object)?.int("actcol")-1).max(0) as u32;
+            edit_selected_region(e,object,|_,mut mesh,state| {
+                if state.domain_ids(1).next().is_none() {return Ok(None);}
+                state.attach(&mut mesh);
+                if !mesh.grid_fill_edit(&opts,&state,material).map_err(mesh_error)? {return Ok(None);}
+                let after=EditSelection::from_mesh(&mesh);
+                Ok(Some((mesh,after)))
+            })?;
+        }
+        return Ok("FINISHED");
+    }
+    if matches!(name,"loop_multi_select"|"select_edge_loop_multi"|"select_edge_ring_multi"|"loop_select"|"edgering_select") {
+        return select_loops(e,name,k,targets);
+    }
+    let loopcut=if matches!(name,"loopcut" | "loopcut_slide") {
+        let Some((object,edge))=edge_pick(e,targets,k)? else { return Ok("CANCELLED"); };
+        let mut nested=k.get("MESH_OT_loopcut").and_then(Value::as_object).unwrap_or(k).clone();
+        nested.insert("edge_index".into(),json!(edge));
+        if let Some(slide)=k.get("TRANSFORM_OT_edge_slide") { nested.insert("TRANSFORM_OT_edge_slide".into(),slide.clone()); }
+        Some((object,nested))
+    } else {None};
     if let Some(value) = k.get("delimit") {
         let items = value.as_array().ok_or_else(|| {
             ShimError::expected_enum_flag_set(&format!("MESH_OT_{name}"), "delimit", value)
@@ -367,26 +923,13 @@ pub(super) fn run_edit(
             _ => 4,
         };
         let extend = boolean(k, "use_extend", false)?;
-        mode = match super::choice(k, "action", "TOGGLE", &["ENABLE", "DISABLE", "TOGGLE"])? {
-            "ENABLE" => {
-                if extend {
-                    mode | bit
-                } else {
-                    bit
-                }
-            }
-            "DISABLE" => mode & !bit,
-            _ => {
-                if extend {
-                    mode ^ bit
-                } else {
-                    bit
-                }
-            }
+        let next = match super::choice(k,"action","TOGGLE",&["ENABLE","DISABLE","TOGGLE"])? {
+            "ENABLE" if mode&bit==0 => mode|bit,
+            "DISABLE" if mode&bit!=0 && mode!=bit => mode&!bit,
+            "TOGGLE" if mode!=bit => mode^bit,
+            _ => return Ok("CANCELLED"),
         };
-        if mode == 0 {
-            return Ok("CANCELLED");
-        }
+        mode=if extend {next} else {bit};
         if mode != old_mode {
             e.mesh_set_select_mode(mode)?;
         }
@@ -398,57 +941,134 @@ pub(super) fn run_edit(
     }
     let mut opts = Value::Object(k.clone());
     if name == "select_linked" && !k.contains_key("delimit") {
-        opts["delimit"] = json!(["SEAM"]);
+        opts["delimit"] = if mode&3==0 {json!(["SEAM"])}else{json!([])};
     }
     let mut done = false;
     let mut boundary_changed = false;
-    for o in edit_objects(e, targets)? {
-        if name == "separate" && mode == 4
-            && super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])? == "SELECTED"
-            && e.mesh_separate_face_flat(o)?
+    let objects=if let Some((object,_))=&loopcut {vec![*object]} else {edit_objects(e,targets)?};
+    for &o in &objects {
+        let mut seam_changes=Vec::new();
+        if edit_flag_column(e,o,name,k,&mut seam_changes)?.is_some() {
+            if !seam_changes.is_empty() {super::uv::live_unwrap(e,targets,o,&seam_changes,warnings)?;}
+            done=true;
+            continue;
+        }
+        if name=="select_all" {
+            let action=super::choice(k,"action","TOGGLE",&["SELECT","DESELECT","INVERT","TOGGLE"])?;
+            if action=="DESELECT" || action=="SELECT" {
+                if action=="DESELECT" {e.mesh_clear_visible_selection(o)?;}
+                else {e.mesh_select_all_visible(o)?;}
+                done=true;
+                continue;
+            }
+            if action=="INVERT" && e.mesh_invert_edit_selection(o,mode)? {
+                done=true;
+                continue;
+            }
+            let mut state=e.mesh_edit_selection(o)?;
+            if action=="INVERT" {
+                invert_selection(e,o,mode,&mut state)?;
+            } else {
+                let on=!state.flags.iter().flatten().any(|&v|v!=0);
+                for (flags,hidden) in state.flags.iter_mut().zip(&state.hidden) {
+                    for (f,&h) in flags.iter_mut().zip(hidden) {
+                        if h==0 {*f=i32::from(on);}
+                    }
+                }
+            }
+            state.validate_history();
+            e.mesh_write_edit_selection(o,&state)?;
+            done=true;
+            continue;
+        }
+        if name=="select_linked" && mode&3==0
+            && let Some(delimit)=opts["delimit"].as_array()
+            && delimit.iter().all(|v|v=="SEAM"||v=="SHARP")
+            && e.mesh_linked_face_selection(o,delimit.iter().any(|v|v=="SEAM"),delimit.iter().any(|v|v=="SHARP"))?
+        {
+            done=true;
+            continue;
+        }
+        // One face of one mesh leaves its flat columns directly.
+        if name=="delete" && mode==4 && objects.len()==1
+            && k.get("type").and_then(Value::as_str)==Some("ONLY_FACE")
+            && e.mesh_delete_selected_face_flat(o)?
+        {
+            done=true;
+            continue;
+        }
+        // A loop cut reaches along the ring from the picked edge.
+        if let Some((_,props))=&loopcut
+            && let Some(edge)=props.get("edge_index").and_then(Value::as_u64)
+            && let Some(ring)=e.mesh_ring_faces(o,edge as usize)?
+            && let Some(mut patch)=e.mesh_patch(o,[&[],&[edge as usize],&ring])?
+            && let Some(local)=patch.local(1,edge as usize)
+        {
+            let mut props=props.clone();
+            props.insert("edge_index".into(),json!(local));
+            let (mesh,state)=patch.take_input();
+            let Some((output,after))=apply_kernel(e,o,name,&props,mode,mesh,state,warnings)? else {
+                e.mesh_patch_release(patch);
+                continue;
+            };
+            if e.mesh_patch_apply(patch,output,after)? {
+                done=true;
+                continue;
+            }
+        }
+        if name == "flip_normals" && e.mesh_flip_winding(o)? {
+            done = true;
+            continue;
+        }
+        if runs_on_neighbourhood(name,k)
+            && let Some(changed)=edit_neighbourhood(e,o,name,k,mode,warnings)?
+        {
+            done|=changed;
+            continue;
+        }
+        if name=="edge_face_add" {
+            let state=e.mesh_edit_selection(o)?;
+            let mesh=e.bmesh_read(o)?;
+            let (output,after,changed)=edge_face_add(e,o,mode,mesh,&state)?;
+            if changed {
+                e.mesh_write_edit_geometry(o,output,&after,false)?;
+                done=true;
+            } else if after!=state {
+                e.mesh_write_edit_selection(o,&after)?;
+            }
+            continue;
+        }
+        if name == "normals_make_consistent"
+            && e.mesh_recalculate_winding(o, boolean(k, "inside", false)?)?
         {
             done = true;
             continue;
         }
-        if name == "bevel" {
-            let mut local_warnings = Vec::new();
-            if e.mesh_bevel_patch_flat(o, |e, flags| {
-                edit_kernel_with_ids(e, o, name, k, || e.mesh_collection_len(o, "edges"),
-                    flags, &[], &mut local_warnings)
-            })? {
-                warnings.extend(local_warnings);
-                done = true;
-                continue;
-            }
-        }
-        let mut mesh = e.bmesh_read(o)?;
-        let mut state = e.mesh_edit_selection(o)?;
-        match name {
-            "select_mode" => state.reconcile(
-                &mesh,
-                if boolean(k, "use_expand", false)? {
-                    mode | old_mode
-                } else {
-                    mode
-                },
-            ),
-            "select_all" => {
-                let action = super::choice(
-                    k,
-                    "action",
-                    "TOGGLE",
-                    &["SELECT", "DESELECT", "INVERT", "TOGGLE"],
-                )?;
-                let on = action == "SELECT"
-                    || (action == "TOGGLE" && !state.flags.iter().flatten().any(|&v| v != 0));
-                for (flags, hidden) in state.flags.iter_mut().zip(&state.hidden) {
-                    for (f, &h) in flags.iter_mut().zip(hidden) {
-                        if h == 0 {
-                            *f = i32::from(if action == "INVERT" { *f == 0 } else { on });
-                        }
+        // These change flags only, next to what is already selected.
+        let nearby=matches!(name,"select_mode"|"select_more"|"select_less"|"region_to_loop")
+            || name=="hide"&&!boolean(k,"unselected",false)?;
+        let mut patch=if nearby {e.mesh_patch(o,[&[],&[],&[]])?} else {None};
+        let (mesh,mut state)=match &mut patch {
+            Some(patch)=>patch.take_input(),
+            None=>{
+                let state=e.mesh_edit_selection(o)?;
+                if name=="inset"&&state.domain_ids(2).next().is_none() {
+                    if state.domain_ids(0).next().is_some() {
+                        e.mesh_clear_visible_selection(o)?;
+                        done=true;
                     }
+                    continue;
                 }
-                state.validate_history();
+                (e.bmesh_read(o)?,state)
+            }
+        };
+        match name {
+            "select_mode" => {
+                if boolean(k, "use_expand", false)? && !boolean(k, "use_extend", false)? {
+                    // From the highest mode that was on to the one picked.
+                    state.convert_mode(&mesh, 1 << old_mode.ilog2(), mode);
+                }
+                state.reconcile(&mesh, mode);
             }
             "select_linked" => state.linked(&mesh, &opts, mode).map_err(mesh_error)?,
             "select_more" | "select_less" => {
@@ -467,257 +1087,157 @@ pub(super) fn run_edit(
                     _ => sides == number,
                 });
             }
-            "region_to_loop" => {
-                let next_mode = mode & !4;
-                boundary_changed |= state.region_boundary(&mesh, if next_mode == 0 { 2 } else { next_mode });
-            }
+            "region_to_loop" => boundary_changed |= state.region_boundary(&mesh),
             "hide" => {
                 if !state.hide_region(&mesh, mode, boolean(k, "unselected", false)?) {
+                    if let Some(patch)=patch {e.mesh_patch_release(patch);}
                     continue;
                 }
             }
             "reveal" => state.reveal_region(&mesh, mode, boolean(k, "select", true)?),
-            "faces_shade_smooth" | "faces_shade_flat" => {
-                let mut selected = state.domain_ids(2).peekable();
-                if selected.peek().is_some() {
-                    let value = i32::from(name == "faces_shade_smooth");
-                    let mut smooth = e.foreach_get_ints(o, "polygons", "use_smooth", 1)?;
-                    for i in selected {
-                        smooth[i] = value;
-                    }
-                    e.foreach_set_ints(o, "polygons", "use_smooth", &smooth)?;
-                }
-                done = true;
-                continue;
-            }
             "select_non_manifold" => {
                 state.non_manifold(&mesh, &opts);
                 state.reconcile(&mesh, mode);
-            }
-            "loop_multi_select"
-            | "select_edge_loop_multi"
-            | "select_edge_ring_multi"
-            | "loop_select"
-            | "edgering_select" => {
-                if matches!(name, "loop_select" | "edgering_select") {
-                    reject(k, "deselect", json!(false))?;
-                    reject(k, "toggle", json!(false))?;
-                    if !k.contains_key("edge_index") {
-                        return Err(ShimError::value(
-                            "an explicit edge_index is required without a viewport",
-                        ));
-                    }
-                    if !boolean(k, "extend", false)? {
-                        state.flags.iter_mut().for_each(|f| f.fill(0));
-                    }
-                }
-                state
-                    .loops(
-                        &mesh,
-                        matches!(name, "edgering_select" | "select_edge_ring_multi")
-                            || boolean(k, "ring", false)?,
-                        k.get("edge_index")
-                            .map(|v| index(v, "edge_index"))
-                            .transpose()?,
-                    )
-                    .map_err(mesh_error)?;
-                state.reconcile(&mesh, 2);
             }
             "select_next_item" | "select_prev_item" => {
                 if !state.step_history(&mesh, name == "select_next_item", mode) {
                     continue;
                 }
             }
-            "mark_freestyle_edge" | "mark_freestyle_face" => {
-                let (domain, collection) = if name == "mark_freestyle_edge" {
-                    (1, "edges")
-                } else {
-                    (2, "polygons")
-                };
-                let mut marked = state
-                    .domain_ids(domain)
-                    .filter(|&i| state.hidden[domain][i] == 0)
-                    .peekable();
-                if marked.peek().is_some() {
-                    let mut column = e.foreach_get_ints(o, collection, "use_freestyle_mark", 1)?;
-                    let on = i32::from(!boolean(k, "clear", false)?);
-                    for i in marked {
-                        column[i] = on;
-                    }
-                    e.foreach_set_ints(o, collection, "use_freestyle_mark", &column)?;
-                }
-                done = true;
-                continue;
-            }
-            "mark_seam" | "mark_sharp" => {
-                reject(k, "use_verts", json!(false))?;
-                let attr = if name == "mark_seam" {
-                    "use_seam"
-                } else {
-                    "use_edge_sharp"
-                };
-                let mut col = e.foreach_get_ints(o, "edges", attr, 1)?;
-                let on = i32::from(!boolean(k, "clear", false)?);
-                for i in state.domain_ids(1) {
-                    col[i] = on;
-                }
-                e.foreach_set_ints(o, "edges", attr, &col)?;
-                done = true;
-                continue;
-            }
-            "separate" => {
-                done |= separate_object(e, o, k, mesh, &state)?;
-                continue;
-            }
             _ => {
-                let Some(op) = edit_kernel(e, o, name, k, &mesh, &state, warnings)? else {
+                let props=loopcut.as_ref().map_or(k,|(_,props)|props);
+                let Some((output,after))=apply_kernel(e,o,name,props,mode,mesh,state,warnings)? else {
                     continue;
                 };
-                let verts = mesh.positions.len();
-                let faces = mesh.faces.len();
-                let winding_only = matches!(op["op"].as_str(), Some("recalc_normals" | "flip_normals"));
-                if op["op"] == "subdivide" {
-                    // Subdivision propagates vertex flags and derives the
-                    // other domains after rebuilding the topology.
-                    state.attach_domains(&mut mesh, 1);
-                } else if !winding_only {
-                    state.attach(&mut mesh);
-                }
-                let preserve_active = matches!(
-                    op["op"].as_str(),
-                    Some(
-                        "dissolve_degenerate"
-                            | "dissolve_edges"
-                            | "dissolve_faces"
-                            | "dissolve_limited"
-                            | "dissolve_verts"
-                            | "extrude"
-                            | "inset"
-                            | "merge_by_distance"
-                            | "subdivide"
-                            | "triangulate"
-                    )
-                );
-                let marker = preserve_active
-                    .then_some(state.active_face)
-                    .flatten()
-                    .map(|active| {
-                        use ba_core::bmesh::attrs::{AttrElem, DomainAttr};
-                        let index = mesh.attrs.face_attrs.len();
-                        let mut values = vec![AttrElem::Bool(false); faces];
-                        values[active] = AttrElem::Bool(true);
-                        // Internal provenance; removed from the evaluated cage before writing.
-                        mesh.attrs.face_attrs.push(DomainAttr {
-                            name: String::new(),
-                            data_type: 0,
-                            values,
-                        });
-                        index
-                    });
-                let history = state.capture_history(&mesh, marker.is_none());
-                let mut output = mesh.apply_owned(std::slice::from_ref(&op)).map_err(mesh_error)?;
-                let active = marker.map(|index| output.attrs.face_attrs.remove(index).values);
-                let mut after = if winding_only { std::mem::take(&mut state) } else { EditSelection::from_mesh(&output) };
-                if op["op"] == "loop_cut" {
-                    after.flags.iter_mut().for_each(|a| a.fill(0));
-                    for v in &mut after.flags[0][verts..] {
-                        *v = 1;
-                    }
-                    after.reconcile(&output, 1);
-                } else if op["op"] == "inset" {
-                    after.flags[2][faces..].fill(0);
-                    after.reconcile(&output, 4);
-                } else if op["op"] == "subdivide" {
-                    for v in &mut after.flags[0][verts..] {
-                        *v = 1;
-                    }
-                    after.reconcile_rebuilt_vertices(&output);
-                } else if op["op"] == "bevel" {
-                    after.reconcile_rebuilt_vertices(&output);
-                } else if op["op"] == "spin" {
-                    let count = state.domain_ids(0).count();
-                    let steps = op["steps"].as_f64().unwrap_or(12.) as usize;
-                    let expected = verts + steps * count;
-                    if output.positions.len() == expected {
-                        after.flags[0].fill(0);
-                        after.flags[0][expected - count..].fill(1);
-                        after.reconcile(&output, 1);
-                    }
-                } else if op["op"] == "solidify" {
-                    let copies = state.domain_ids(2).count();
-                    after.flags[2].fill(0);
-                    after.flags[2][faces..faces + copies].fill(1);
-                    after.reconcile(&output, 4);
-                } else if op["op"] == "bisect" {
-                    after.flags.iter_mut().for_each(|a| a.fill(0));
-                    let normal = json_vec(op.get("plane_no"), DVec3::Z)?.normalize();
-                    let origin = json_vec(op.get("plane_co"), DVec3::ZERO)?;
-                    let threshold = op["threshold"].as_f64().unwrap_or(0.0001).max(1e-7);
-                    for (pos, flag) in output.positions.iter().zip(&mut after.flags[0]) {
-                        *flag = i32::from(normal.dot(pos.as_dvec3() - origin).abs() <= threshold);
-                    }
-                    after.reconcile(&output, 1);
-                } else if op["op"] == "extrude" {
-                    if op["selection"].get("faces").is_some() {
-                        after.reconcile(&output, 4);
-                    } else {
-                        after.flags.iter_mut().for_each(|a| a.fill(0));
-                        for v in &mut after.flags[0][verts..] {
-                            *v = 1;
-                        }
-                        after.reconcile(&output, 1);
-                    }
-                } else if matches!(
-                    op["op"].as_str(),
-                    Some("bridge_loops" | "fill" | "grid_fill")
-                ) && output.faces.len() > faces
-                {
-                    for v in &mut after.flags[2][faces..] {
-                        *v = 1;
-                    }
-                    after.reconcile(&output, mode | 4);
-                } else if mode == 1 && (winding_only || op["op"] == "merge_by_distance" || op["op"] == "triangulate") {
-                    after.reconcile_rebuilt_vertices(&output);
-                } else {
-                    after.reconcile(&output, mode);
-                }
-                after.remap_captured_history(&output, history);
-                if let Some(active) = active {
-                    use ba_core::bmesh::attrs::AttrElem;
-                    let mut candidates = active
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &item)| (item == AttrElem::Bool(true)).then_some(i));
-                    let original = candidates.next();
-                    after.active_face = if op["op"] == "extrude"
-                        && op["individual"] == true
-                        && state.active_face.is_some_and(|i| state.flags[2][i] != 0)
-                    {
-                        None
-                    } else if matches!(op["op"].as_str(), Some("extrude" | "inset"))
-                        && original.is_some_and(|i| after.flags[2][i] == 0)
-                    {
-                        candidates.find(|&i| after.flags[2][i] != 0).or(original)
-                    } else {
-                        original
-                    };
-                }
-                if op["op"] == "solidify" && output.faces.len() > faces {
-                    after.active_face = Some(faces);
-                }
                 e.mesh_write_edit_geometry(o, output, &after, false)?;
                 done = true;
                 continue;
             }
         }
-        e.mesh_write_edit_selection(o, &state)?;
+        match patch {
+            Some(patch)=>e.mesh_patch_select(patch,state)?,
+            None=>e.mesh_write_edit_selection(o, &state)?,
+        }
         done = true;
     }
     if boundary_changed && mode & 4 != 0 {
         let next_mode = mode & !4;
         e.mesh_set_select_mode(if next_mode == 0 { 2 } else { next_mode })?;
     }
-    Ok(if done { "FINISHED" } else { "CANCELLED" })
+    let completes_without_faces=matches!(name,
+        "bevel" | "dissolve_faces" | "dissolve_edges" | "dissolve_verts" | "dissolve_limited" | "extrude_faces_indiv" | "extrude_faces_move" |
+        "flip_normals" | "normals_make_consistent" | "poke" | "quads_convert_to_tris" |
+        "solidify" | "subdivide" | "select_next_item" | "select_prev_item");
+    Ok(if done||completes_without_faces { "FINISHED" } else { "CANCELLED" })
+}
+
+/// `EDBM_select_swap` and the flush after it, on the flat topology columns: invert
+/// the elements of the lowest select mode and derive the others from them.
+fn invert_selection(e:&NativeEngine,o:Handle,mode:u8,state:&mut EditSelection) -> Rna<()> {
+    let edges=e.foreach_get_ints(o,"edges","vertices",2)?;
+    let corner_edges=e.foreach_get_ints(o,"loops","edge_index",1)?;
+    let starts=e.foreach_get_ints(o,"polygons","loop_start",1)?;
+    let face_edges=|f:usize| {
+        let end=starts.get(f+1).map_or(corner_edges.len(),|&s|s as usize);
+        &corner_edges[starts[f] as usize..end]
+    };
+    let [verts,edge_flags,faces]=&mut state.flags;
+    let [hidden_verts,hidden_edges,hidden_faces]=&state.hidden;
+    let domain=if mode&1!=0 {0}else if mode&2!=0 {1}else{2};
+    let (flags,hidden)=match domain {0=>(&mut *verts,hidden_verts),1=>(&mut *edge_flags,hidden_edges),_=>(&mut *faces,hidden_faces)};
+    for (flag,&hide) in flags.iter_mut().zip(hidden) {
+        if hide==0 {*flag=i32::from(*flag==0);}
+    }
+    if domain==0 {
+        for ((flag,ends),&hide) in edge_flags.iter_mut().zip(edges.chunks_exact(2)).zip(hidden_edges) {
+            if hide==0 {*flag=i32::from(ends.iter().all(|&v|verts[v as usize]!=0));}
+        }
+    } else {
+        // Elements nothing else is made of keep their own flag.
+        let mut selected_verts=vec![0u8;verts.len()];
+        if domain==2 {
+            let mut used=vec![0u8;edge_flags.len()];
+            for (f,&on) in faces.iter().enumerate() {
+                for &edge in face_edges(f) {used[edge as usize]|=if on!=0 {3}else{1};}
+            }
+            for (flag,&used) in edge_flags.iter_mut().zip(&used) {
+                if used!=0 {*flag=i32::from(used&2!=0);}
+            }
+        }
+        for (&flag,ends) in edge_flags.iter().zip(edges.chunks_exact(2)) {
+            for &v in ends {selected_verts[v as usize]|=if flag!=0 {3}else{1};}
+        }
+        for ((flag,&used),&hide) in verts.iter_mut().zip(&selected_verts).zip(hidden_verts) {
+            if used!=0 {*flag=i32::from(used&2!=0&&hide==0);}
+        }
+    }
+    if mode&3!=0 {
+        for (f,(flag,&hide)) in faces.iter_mut().zip(hidden_faces).enumerate() {
+            if hide==0 {*flag=i32::from(face_edges(f).iter().all(|&edge|edge_flags[edge as usize]!=0));}
+        }
+    }
+    state.validate_history();
+    Ok(())
+}
+
+fn edit_flag_column(e:&mut NativeEngine,o:Handle,name:&str,k:&Map<String,Value>,seam_changes:&mut Vec<usize>) -> Rna<Option<bool>> {
+    let (collection,field,skip_hidden)=match name {
+        "faces_shade_smooth"|"faces_shade_flat"=>("polygons","use_smooth",false),
+        "mark_freestyle_edge"=>("edges","use_freestyle_mark",true),
+        "mark_freestyle_face"=>("polygons","use_freestyle_mark",true),
+        "mark_seam"=>("edges","use_seam",true),
+        "mark_sharp"=>("edges","use_edge_sharp",false),
+        _=>return Ok(None),
+    };
+    let verts=name=="mark_sharp"&&boolean(k,"use_verts",false)?;
+    let on=i32::from(match name {
+        "faces_shade_smooth"=>true,
+        "faces_shade_flat"=>false,
+        _=>!boolean(k,"clear",false)?,
+    });
+    if field == "use_smooth" && e.mesh_set_full_selection_shading(o, on != 0)? {
+        return Ok(Some(true));
+    }
+    let ids=if verts {
+        let selected=e.foreach_get_ints(o,"vertices","select",1)?;
+        if !selected.iter().any(|&v|v!=0) {return Ok(Some(false));}
+        let edges=e.foreach_get_ints(o,"edges","vertices",2)?;
+        edges.chunks_exact(2).enumerate().filter_map(|(i,edge)| {
+            edge.iter().any(|&v|selected[v as usize]!=0).then_some(i)
+        }).collect()
+    }else{
+        e.mesh_selected_rows(o,collection,skip_hidden)?
+    };
+    if name=="mark_seam"&&!ids.is_empty() {
+        seam_changes.extend(e.mesh_int_rows_unlike(o,collection,field,&ids,on)?);
+    }
+    if matches!(name,"mark_freestyle_edge"|"mark_freestyle_face") {
+        // Blender adds no layer to a mesh with nothing selected.
+        if ids.is_empty() {return Ok(Some(false));}
+        let (domain,attribute)=if name=="mark_freestyle_face" {
+            (ba_core::dom::MeshAttributeDomain::Face,"freestyle_face")
+        }else{
+            (ba_core::dom::MeshAttributeDomain::Edge,"freestyle_edge")
+        };
+        if !e.mesh_attributes(o)?.iter().any(|a|a.name==attribute) {
+            let count=e.mesh_attribute_domain_count(o,domain)?;
+            let mut values=vec![0;count];
+            if on!=0 {for i in ids {values[i]=1;}}
+            e.mesh_attribute_set(o,attribute,domain,ba_core::dom::MeshAttributeType::Bool,
+                ba_core::dom::MeshAttributeValues::Ints(&values))?;
+            return Ok(Some(true));
+        }
+    }
+    e.mesh_set_flag_rows(o,collection,field,&ids,on!=0).map(Some)
+}
+
+/// Blender's Make Edge/Face on one mesh; the flag says whether geometry changed.
+fn edge_face_add(
+    e:&NativeEngine,o:Handle,mode:u8,mut mesh:Mesh,state:&EditSelection,
+) -> Rna<(Mesh,EditSelection,bool)> {
+    let material=(e.value(o)?.int("actcol")-1).max(0) as i32;
+    let (after,changed)=mesh.edge_face_add(state,mode,material).map_err(mesh_error)?;
+    Ok((mesh,after,changed))
 }
 
 fn mesh_error(error: anyhow::Error) -> ShimError {
@@ -734,68 +1254,15 @@ pub(super) fn json_vec(v: Option<&Value>, default: DVec3) -> Rna<DVec3> {
     })
 }
 
-pub(super) fn local_edit_candidate(op: &str, k: &Map<String, Value>) -> bool {
-    matches!(op, "mesh.inset" | "mesh.extrude_region" | "mesh.extrude_region_move"
-        | "mesh.extrude_faces_move" | "mesh.extrude_faces_indiv" | "mesh.extrude_context"
-        | "mesh.extrude_context_move")
-        || (op == "mesh.delete" && k.get("type").and_then(Value::as_str) == Some("ONLY_FACE"))
-}
-
-pub(super) fn run_local_edit(
-    run: &mut super::super::scope::Run<'_>, op: &str, k: &Map<String, Value>, targets: &Targets,
-) -> Rna<Option<&'static str>> {
-    let e = &mut *run.engine;
-    if e.mesh_select_mode()? != 4 {
-        return Ok(None);
-    }
-    let objects = edit_objects(e, targets)?;
-    let &[object] = objects.as_slice() else { return Ok(None); };
-    if run.edit_cage.as_ref().is_some_and(|(target, _)| *target != object) {
-        run.flush_edit_cage()?;
-    }
-    let e = &mut *run.engine;
-    if run.edit_cage.is_none() {
-        if op == "mesh.delete" && e.mesh_delete_selected_face_flat(object)? {
-            return Ok(Some("FINISHED"));
-        }
-        // After the first write, batch same-script repeats in one cage.
-        if op != "mesh.delete" && !run.flat_face_edited && let Some(done) = e.mesh_edit_face_region_flat(object, |e, face| {
-            edit_kernel_with_ids(e, object, &op[5..], k, || e.mesh_collection_len(object, "edges"),
-                [Vec::new(), Vec::new(), vec![face]], &[], &mut Vec::new())
-        })? {
-            run.flat_face_edited |= done;
-            return Ok(Some(if done { "FINISHED" } else { "CANCELLED" }));
-        }
-        run.edit_cage = e.mesh_edit_cage(object)?.map(|cage| (object, cage));
-    }
-    let Some((_, cage)) = &mut run.edit_cage else { return Ok(None); };
-    let Some(face) = cage.face() else { return Ok(Some("CANCELLED")); };
-    let Some(kernel) = edit_kernel_with_ids(e, object, &op[5..], k, || Ok(cage.mesh().edges.len()),
-        [Vec::new(), Vec::new(), vec![face]], &[], &mut Vec::new())? else {
-        return Ok(Some("CANCELLED"));
-    };
-    Ok(cage.apply(&kernel).map_err(mesh_error)?.then_some("FINISHED"))
-}
-
-fn edit_kernel(
-    e: &NativeEngine,
-    o: Handle,
-    name: &str,
-    k: &Map<String, Value>,
-    mesh: &Mesh,
-    state: &EditSelection,
-    warnings: &mut Vec<String>,
-) -> Rna<Option<Value>> {
-    edit_kernel_with_ids(e, o, name, k, || Ok(mesh.edges.len()),
-        [0, 1, 2].map(|d| state.domain_ids(d).collect()), &state.history, warnings)
-}
-
 fn edit_kernel_with_ids(
-    e: &NativeEngine, o: Handle, name: &str, k: &Map<String, Value>, edge_count: impl FnOnce() -> Rna<usize>,
+    e: &NativeEngine, o: Handle, name: &str, k: &Map<String, Value>,
     [v, edges, f]: [Vec<usize>; 3], history: &[[usize; 2]], warnings: &mut Vec<String>,
 ) -> Rna<Option<Value>> {
     let mut domain = "faces";
     let mut op = Value::Object(k.clone());
+    if matches!(name, "dissolve_edges" | "dissolve_faces" | "dissolve_limited" | "dissolve_verts") {
+        op["edit_dissolve"] = true.into();
+    }
     let kernel = match name {
         "delete" => {
             let t = super::choice(
@@ -807,40 +1274,37 @@ fn edit_kernel_with_ids(
                     "EDGE",
                     "FACE",
                     "EDGE_FACE",
-                    "ONLY_EDGE",
                     "ONLY_FACE",
                 ],
             )?;
             domain = match t {
                 "VERT" => "verts",
-                "EDGE" | "EDGE_FACE" | "ONLY_EDGE" => "edges",
+                "EDGE" | "EDGE_FACE" => "edges",
                 _ => "faces",
             };
             "delete"
         }
         "dissolve_verts" => {
             domain = "verts";
-            reject(k, "use_boundary_tear", json!(false))?;
+            for key in ["use_face_split","use_boundary_tear"] {op[key]=json!(boolean(k,key,false)?);}
             name
         }
         "dissolve_edges" => {
             domain = "edges";
-            reject(k, "use_face_split", json!(false))?;
-            reject(k, "use_preserve_quads", json!(true))?;
-            if k.get("angle_threshold").is_some_and(|a| {
-                a.as_f64()
-                    .is_none_or(|f| (f - std::f64::consts::PI).abs() > 1e-6)
-            }) {
-                return Err(ShimError::unsupported(
-                    "non-default dissolve edge angle threshold",
-                ));
-            }
+            op["use_verts"]=json!(boolean(k,"use_verts",true)?);
+            op["use_face_split"]=json!(boolean(k,"use_face_split",false)?);
+            op["use_preserve_quads"]=json!(boolean(k,"use_preserve_quads",true)?);
+            op["angle_threshold"]=json!(super::number(k,"angle_threshold",std::f64::consts::PI,0.,std::f64::consts::PI)?);
             name
         }
-        "dissolve_faces" => name,
+        "dissolve_faces" => {
+            op["use_verts"]=json!(boolean(k,"use_verts",false)?);
+            op["select_region"]=json!(true);
+            name
+        }
         "dissolve_limited" => {
             domain = "verts";
-            reject(k, "use_dissolve_boundaries", json!(false))?;
+            op["edit_mode"] = json!(e.mesh_select_mode()?);
             if !k.contains_key("delimit") {
                 op["delimit"] = json!(["NORMAL"]);
             }
@@ -848,10 +1312,11 @@ fn edit_kernel_with_ids(
         }
         "dissolve_degenerate" | "remove_doubles" => {
             domain = "verts";
-            reject(k, "use_unselected", json!(false))?;
-            reject(k, "use_sharp_edge_from_normals", json!(false))?;
             op["distance"] = k.get("threshold").cloned().unwrap_or(json!(0.0001));
             if name == "remove_doubles" {
+                // Only custom normals can turn into sharp edges.
+                op["sharp_from_normals"] = json!(boolean(k, "use_sharp_edge_from_normals", false)?);
+                op["use_unselected"] = json!(boolean(k, "use_unselected", false)?);
                 op["use_centroid"] = json!(boolean(k, "use_centroid", true)?);
                 "merge_by_distance"
             } else {
@@ -866,16 +1331,21 @@ fn edit_kernel_with_ids(
                 "CENTER",
                 &["CENTER", "CURSOR", "FIRST", "LAST", "COLLAPSE"],
             )?;
-            reject(k, "uvs", json!(false))?;
+            let uvs = boolean(k, "uvs", false)?;
+            if kind == "COLLAPSE" {
+                op["edges"] = json!(edges);
+            }
+            op["uvs"] = json!(uvs);
             if matches!(kind, "FIRST" | "LAST") {
-                let filter = |pair: &&[usize; 2]| pair[0] == 0 && v.contains(&pair[1]);
-                let target = if kind == "FIRST" {
-                    history.iter().find(filter)
-                } else {
-                    history.iter().rev().find(filter)
-                };
-                let Some(&[_, i]) = target else {
-                    return Ok(None);
+                // Blender lists these only when that end of the selection history is a vert.
+                let vert = |pair: Option<&[usize; 2]>| pair.filter(|p| p[0] == 0 && v.contains(&p[1])).map(|p| p[1]);
+                let [first, last] = [vert(history.first()), vert(history.last())];
+                let Some(i) = (if kind == "FIRST" { first } else { last }) else {
+                    let mut items = vec!["'CENTER'", "'CURSOR'", "'COLLAPSE'"];
+                    if first.is_some() {items.push("'FIRST'");}
+                    if last.is_some() {items.push("'LAST'");}
+                    return Err(ShimError::value(format!(
+                        "Converting py args to operator properties: enum \"{kind}\" not found in ({})", items.join(", "))));
                 };
                 op["target"] = json!(i);
             } else if kind == "CURSOR" {
@@ -887,50 +1357,13 @@ fn edit_kernel_with_ids(
             }
             name
         }
-        "bisect" => {
-            domain = "verts";
-            if !k.contains_key("plane_co") || !k.contains_key("plane_no") {
-                return Err(ShimError::value(
-                    "headless bisect requires plane_co and plane_no",
-                ));
-            }
-            for key in ["xstart", "xend", "ystart", "yend"] {
-                reject(k, key, json!(0))?;
-            }
-            reject(k, "flip", json!(false))?;
-            name
-        }
-        "bridge_edge_loops" => {
+        "fill" => {
             domain = "edges";
-            reject(k, "number_cuts", json!(0))?;
-            reject(k, "type", json!("SINGLE"))?;
-            for (key, default) in [
-                ("interpolation", json!("PATH")),
-                ("smoothness", json!(1)),
-                ("profile_shape_factor", json!(0)),
-                ("profile_shape", json!("SMOOTH")),
-            ] {
-                reject(k, key, default)?;
+            if edges.is_empty() {
+                return Err(ShimError::value("Error: No edges selected"));
             }
-            "bridge_loops"
-        }
-        "fill" | "fill_grid" | "grid_fill" | "edge_face_add" => {
-            domain = "edges";
-            if name == "edge_face_add" {
-                if edges.is_empty() && v.len() >= 2 {
-                    return Ok(Some(
-                        json!({"op":"contextual_create","selection":{"verts":v}}),
-                    ));
-                }
-                op["edge_face_add"] = true.into();
-            }
-            if matches!(name, "grid_fill" | "fill_grid") {
-                reject(k, "use_interp_simple", json!(false))?;
-                "grid_fill"
-            } else {
-                reject(k, "use_beauty", json!(true))?;
-                "fill"
-            }
+            op["use_beauty"] = json!(boolean(k, "use_beauty", true)?);
+            "triangle_fill"
         }
         "extrude_region"
         | "extrude_region_move"
@@ -958,9 +1391,10 @@ fn edit_kernel_with_ids(
             } else {
                 "verts"
             };
-            reject(k, "use_normal_flip", json!(false))?;
-            reject(k, "use_dissolve_ortho_edges", json!(false))?;
-            reject(k, "mirror", json!(false))?;
+            op["use_normal_flip"] = json!(boolean(k, "use_normal_flip", false)?);
+            op["use_dissolve_ortho_edges"] = json!(boolean(k, "use_dissolve_ortho_edges", false)?);
+            // Blender's `mirror` is a dummy property without effect in exec.
+            boolean(k, "mirror", false)?;
             op["individual"] = json!(face_only);
             if matches!(name, "extrude_region_shrink_fatten" | "extrude_region_repeat_step") {
                 op["blender_side_uv"] = json!(true);
@@ -1006,11 +1440,14 @@ fn edit_kernel_with_ids(
                         if !matches!(
                             key.as_str(),
                             "use_normal_flip" | "use_dissolve_ortho_edges" | "mirror"
-                        ) || value != &json!(false)
+                        ) || !value.is_boolean()
                         {
                             return Err(ShimError::unsupported(format!(
                                 "unsupported extrude option '{key}'"
                             )));
+                        }
+                        if key != "mirror" {
+                            op[key.as_str()] = value.clone();
                         }
                     }
                 }
@@ -1018,52 +1455,31 @@ fn edit_kernel_with_ids(
             "extrude"
         }
         "inset" => {
-            for (key, value) in [
-                ("use_boundary", true),
-                ("use_outset", false),
-                ("use_relative_offset", false),
-                ("use_edge_rail", false),
-                ("use_select_inset", false),
-                ("use_interpolate", true),
-            ] {
-                reject(k, key, json!(value))?;
-            }
-            op["thickness"] = k.get("thickness").cloned().unwrap_or(json!(0));
+            for (key,default) in [("use_boundary",true),("use_even_offset",true),("use_outset",false),
+                ("use_relative_offset",false),("use_edge_rail",false),("use_select_inset",false),("use_interpolate",true)]
+            {op[key]=json!(boolean(k,key,default)?);}
+            op["thickness"]=json!(super::number(k,"thickness",0.,0.,1e12)?);
+            op["depth"]=json!(super::number(k,"depth",0.,-1e12,1e12)?);
             op["individual"] = json!(boolean(k, "use_individual", false)?);
+            op["edit_inset"]=json!(true);
             name
         }
         "subdivide" => {
             domain = "edges";
-            reject(k, "quadcorner", json!("STRAIGHT_CUT"))?;
-            reject(k, "fractal_along_normal", json!(0))?;
-            reject(k, "smooth_falloff", json!("SMOOTH"))?;
+            let ngon=boolean(k,"ngon",true)?;
+            let corner=super::choice(k,"quadcorner","STRAIGHT_CUT",&["STRAIGHT_CUT","INNERVERT","FAN","PATH"])?;
+            op["quadcorner"]=json!(if !ngon&&corner=="STRAIGHT_CUT" {"INNERVERT"}else{corner});
+            op["edit_subdivide"]=json!(true);
+            op["fractal"]=json!(super::number(k,"fractal",0.,0.,1e6)?/2.5);
+            op["fractal_along_normal"]=json!(super::number(k,"fractal_along_normal",0.,0.,1.)?);
             op["cuts"] = k.get("number_cuts").cloned().unwrap_or(json!(1));
-            op["ring_only"] = json!(boolean(k, "ngon", true)?);
+            op["ring_only"] = json!(ngon);
             name
         }
         "loopcut" | "loopcut_slide" => {
-            let nested = k
-                .get("MESH_OT_loopcut")
-                .and_then(Value::as_object)
-                .unwrap_or(k);
-            let edge = nested
-                .get("edge_index")
-                .or_else(|| k.get("edge_index"))
-                .ok_or_else(|| ShimError::value("headless loop cut requires edge_index"))?;
-            let i = index(edge, "edge_index")?;
-            if i >= edge_count()? {
-                return Err(ShimError::range("edge_index out of range"));
-            }
-            if nested
-                .get("object_index")
-                .is_some_and(|v| !matches!(v.as_f64(), Some(0.) | Some(-1.)))
-            {
-                return Err(ShimError::unsupported(
-                    "loopcut object_index can only address the active object",
-                ));
-            }
-            reject(nested, "falloff", json!("SMOOTH"))?;
-            reject(nested, "mesh_select_mode_init", json!(false))?;
+            let i=index(&k["edge_index"],"edge_index")?;
+            let falloff=super::choice(k,"falloff","INVERSE_SQUARE",
+                &["SMOOTH","SPHERE","ROOT","SHARP","LINEAR","CONSTANT","INVERSE_SQUARE"])?;
             let slide =
                 if let Some(slide) = k.get("TRANSFORM_OT_edge_slide").and_then(Value::as_object) {
                     if slide.keys().any(|k| k != "value") {
@@ -1074,40 +1490,38 @@ fn edit_kernel_with_ids(
                     0.
                 };
             return Ok(Some(
-                json!({"op":"loop_cut","selection":{"edges":[i]},"cuts":nested.get("number_cuts").or_else(|| k.get("number_cuts")).cloned().unwrap_or(json!(1)),"smoothness":nested.get("smoothness").cloned().unwrap_or(json!(0)),"slide":slide}),
+                json!({"op":"loop_cut","selection":{"edges":[i]},"cuts":super::count(k,"number_cuts",1,1,1_000_000)?,"smoothness":super::number(k,"smoothness",0.,-1e3,1e3)?,"smooth_falloff":falloff,"use_smooth_even":true,"slide":slide}),
             ));
         }
         "bevel" => {
-            domain = if op["affect"] == "VERTICES" {
-                "verts"
-            } else {
-                "edges"
-            };
-            for (key, value) in [
-                ("offset_type", json!("OFFSET")),
-                ("offset_pct", json!(0)),
-                ("loop_slide", json!(true)),
-                ("mark_seam", json!(false)),
-                ("mark_sharp", json!(false)),
-                ("material", json!(-1)),
-                ("harden_normals", json!(false)),
-                ("face_strength_mode", json!("NONE")),
-                ("miter_outer", json!("SHARP")),
-                ("miter_inner", json!("SHARP")),
-                ("spread", json!(0.1)),
-                ("vmesh_method", json!("ADJ")),
-                ("profile_type", json!("SUPERELLIPSE")),
-            ] {
-                reject(k, key, value)?;
-            }
-            op["offset"] = k.get("offset").cloned().unwrap_or(json!(0));
+            let affect=super::choice(k,"affect","EDGES",&["VERTICES","EDGES"])?;
+            domain=if affect=="VERTICES" {"verts"}else{"edges"};
+            let offset_type=super::choice(k,"offset_type","OFFSET",&["OFFSET","WIDTH","DEPTH","PERCENT","ABSOLUTE"])?;
+            let offset=if offset_type=="PERCENT" {super::number(k,"offset_pct",0.,0.,100.)?}
+                else {super::number(k,"offset",0.,0.,f64::from(f32::MAX))?};
+            if offset==0. {return Ok(None);}
+            for key in ["mark_seam","mark_sharp","harden_normals"] {op[key]=json!(boolean(k,key,false)?);}
+            op["vmesh_method"]=json!(super::choice(k,"vmesh_method","ADJ",&["ADJ","CUTOFF"])?);
+            op["profile_type"]=json!(super::choice(k,"profile_type","SUPERELLIPSE",&["SUPERELLIPSE","CUSTOM"])?);
+            let slots=e.material_slots(o)?.len() as i64;
+            let material=k.get("material").map(|raw|index(raw,"material").map(|i|i as i64))
+                .filter(|_|k["material"].as_f64()!=Some(-1.)).transpose()?.unwrap_or(-1).clamp(-1,slots-1);
+            op["offset_type"]=json!(offset_type);
+            op["offset"]=json!(offset);
+            op["material"]=json!(material);
+            op["affect"]=json!(affect);
+            op["edit_bevel"]=json!(true);
             op["segments"] = k.get("segments").cloned().unwrap_or(json!(1));
             op["clamp_overlap"] = k.get("clamp_overlap").cloned().unwrap_or(json!(false));
-            warnings.push("bevel uses the native indexed bevel solver; vertex junctions can differ from Blender".into());
+            op["loop_slide"] = k.get("loop_slide").cloned().unwrap_or(json!(true));
             name
         }
-        "normals_make_consistent" => "recalc_normals",
+        "normals_make_consistent" => {
+            op["bmesh"] = true.into();
+            "recalc_normals"
+        }
         "quads_convert_to_tris" => {
+            op["edit_triangulate"] = true.into();
             if op["quad_method"] == "FIXED_ALTERNATE" {
                 op["quad_method"] = "ALTERNATE".into();
             }
@@ -1118,7 +1532,6 @@ fn edit_kernel_with_ids(
         }
         "spin" => {
             domain = "verts";
-            reject(k, "use_normal_flip", json!(false))?;
             // The Edit Mode operator negates its angle before calling BMesh spin.
             op["angle"] = json!(-super::number(
                 k,
@@ -1128,21 +1541,11 @@ fn edit_kernel_with_ids(
                 f64::from(f32::MAX),
             )?);
             op["use_duplicate"] = json!(boolean(k, "dupli", false)?);
-            let inverse = object_world_dmat4(e, o)?.inverse();
-            op["center"] = json!(
-                inverse
-                    .transform_point3(json_vec(k.get("center"), DVec3::ZERO)?)
-                    .to_array()
-            );
-            op["axis"] = json!(
-                inverse
-                    .transform_vector3(json_vec(k.get("axis"), DVec3::Z)?)
-                    .to_array()
-            );
-            name
-        }
-        "symmetrize" => {
-            domain = "verts";
+            op["edit_selection"] = json!(true);
+            let world = object_world_dmat4(e, o)?;
+            op["space"] = json!(world.transpose().to_cols_array_2d());
+            op["center"] = json!(json_vec(k.get("center"), DVec3::ZERO)?.to_array());
+            op["axis"] = json!(json_vec(k.get("axis"), DVec3::Z)?.to_array());
             name
         }
         "solidify" => {
@@ -1172,7 +1575,7 @@ fn edit_kernel_with_ids(
 pub(super) fn add_edit_primitive(
     e: &mut NativeEngine,
     t: &Targets,
-    shape: Shape,
+    shape: crate::primitive_mesh::Shape,
     placement: &Placement,
     calc_uvs: bool,
 ) -> Rna<&'static str> {
@@ -1228,6 +1631,11 @@ pub(super) fn add_edit_primitive(
         attrs: Default::default(),
     })
     .map_err(mesh_error)?;
+    // BMesh initializes new primitive vertices' inactive shape layers to zero
+    // coordinates, while the active basis uses the actual generated positions.
+    for (v, &p) in mesh.positions.iter().enumerate().skip(starts[0]) {
+        mesh.attrs.offset_untransformed_shape_keys(v, -p);
+    }
     let mut selection = EditSelection::from_mesh(&mesh);
     for (flags, start) in selection.flags.iter_mut().zip(starts) {
         flags[..start].fill(0);
@@ -1237,44 +1645,71 @@ pub(super) fn add_edit_primitive(
     Ok("FINISHED")
 }
 
-pub(super) fn select_primitive(e: &mut NativeEngine, mesh: Handle, active_face: Option<usize>) -> Rna<()> {
-    let mut state = e.mesh_edit_selection(mesh)?;
-    state.flags.iter_mut().for_each(|f| f.fill(1));
-    state.active_face = active_face;
-    e.mesh_write_edit_selection(mesh, &state)
+
+fn separate(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str> {
+    if t.invoked() {return Ok("INTERFACE");}
+    let kind=super::choice(k,"type","SELECTED",&["SELECTED","MATERIAL","LOOSE"])?;
+    let edit=edit_poll(e,t,"EDIT")&&t.active(e).is_some_and(|o|e.value(o).is_ok_and(|v|v.int("mode")==1));
+    if !edit&&kind=="SELECTED" {return Err(ShimError::invalid("Selection not supported in object mode"));}
+    let objects=if edit {edit_objects(e,t)?}else{t.selected(e)?};
+    let mut changed=false;
+    for object in objects {
+        if e.value(object)?.int("type")!=1 {continue;}
+        if kind=="SELECTED" {
+            changed|=e.mesh_separate_selected(object)?;
+            continue;
+        }
+        let mesh=e.bmesh_read(object)?;
+        let active=e.mesh_edit_selection(object)?.active_face;
+        changed|=separate_object(e,object,kind,mesh,active)?;
+    }
+    if kind=="SELECTED" && !changed {
+        return Err(ShimError::invalid("Nothing selected"));
+    }
+    Ok(if changed {"FINISHED"}else{"CANCELLED"})
+}
+
+fn separate_material_slots(e:&mut NativeEngine,o:Handle,slot:usize)->Rna<()> {
+    let count=e.material_slots(o)?.len();
+    if count==0 {return Ok(());}
+    if slot>=count {
+        e.clear_materials(o)?;
+        e.append_empty_material_slot(o)?;
+    }else{
+        for i in (0..count).rev() {
+            if i!=slot {e.remove_material_slot(o,i)?;}
+        }
+    }
+    Ok(())
 }
 
 fn separate_object(
     e: &mut NativeEngine,
     o: Handle,
-    k: &Map<String, Value>,
-    mesh: Mesh,
-    selection: &EditSelection,
+    kind: &str,
+    mut mesh: Mesh,
+    active: Option<usize>,
 ) -> Rna<bool> {
-    let kind = super::choice(k, "type", "SELECTED", &["SELECTED", "MATERIAL", "LOOSE"])?;
-    let mut groups = std::collections::BTreeMap::<usize, [Vec<usize>; 3]>::new();
-    if kind == "SELECTED" {
-        let mut parts = <[[Vec<usize>; 3]; 2]>::default();
-        for (d, flags) in selection.flags.iter().enumerate() {
-            for (i, &on) in flags.iter().enumerate() {
-                parts[usize::from(on != 0)][d].push(i);
-            }
-        }
-        let [retained, selected] = parts;
-        if selected.iter().all(Vec::is_empty) { return Ok(false); }
-        groups.extend([(0, retained), (1, selected)]);
-    } else if kind == "MATERIAL" {
+    let mut materials=Vec::new();
+    let mut groups = Vec::<[Vec<usize>; 3]>::new();
+    if kind == "MATERIAL" {
         let mut used = std::collections::BTreeSet::new();
         let mut verts = std::collections::BTreeSet::new();
+        let mut slots=std::collections::HashMap::new();
         for (i, f) in mesh.faces.iter().enumerate() {
-            groups.entry(f.material as usize).or_default()[2].push(i);
+            let slot=f.material as usize;
+            let group=*slots.entry(slot).or_insert_with(||{
+                materials.push(slot);
+                groups.push(Default::default());
+                groups.len()-1
+            });
+            groups[group][2].push(i);
             for (a, b) in f.pairs() {
                 used.insert([a.vertex.min(b.vertex), a.vertex.max(b.vertex)]);
                 verts.insert(a.vertex);
             }
         }
-        let loose = groups.first_entry().map(|first| first.into_mut());
-        if let Some(loose) = loose {
+        if let Some(loose)=groups.last_mut() {
             loose[1].extend(
                 mesh.edges.iter().enumerate().filter_map(|(i, &[a, b])| {
                     (!used.contains(&[a.min(b), a.max(b)])).then_some(i)
@@ -1283,62 +1718,42 @@ fn separate_object(
             loose[0].extend((0..mesh.positions.len()).filter(|v| !verts.contains(v)));
         }
     } else {
-        let mut graph = vec![Vec::new(); mesh.positions.len()];
-        for &[a, b] in &mesh.edges {
-            graph[a].push(b);
-            graph[b].push(a);
-        }
-        let mut ids = vec![usize::MAX; mesh.positions.len()];
-        for i in 0..ids.len() {
-            if ids[i] != usize::MAX {
-                continue;
-            }
-            let mut queue = vec![i];
-            ids[i] = i;
-            let mut at = 0;
-            while at < queue.len() {
-                for &j in &graph[queue[at]] {
-                    if ids[j] == usize::MAX {
-                        ids[j] = i;
-                        queue.push(j);
-                    }
-                }
-                at += 1;
-            }
-            groups.entry(i).or_default()[0] = queue;
-        }
-        for (i, &[a, _]) in mesh.edges.iter().enumerate() {
-            groups.entry(ids[a]).or_default()[1].push(i);
-        }
-        for (i, f) in mesh.faces.iter().enumerate() {
-            groups.entry(ids[f.corners[0].vertex]).or_default()[2].push(i);
-        }
+        groups = mesh.loose_separate_groups();
     }
     if groups.len() < 2 {
+        if let Some(&slot)=materials.first() {
+            separate_material_slots(e,o,slot)?;
+            e.mesh_prune_separate_material(o)?;
+        }
         return Ok(false);
     }
+    let packed=NativeEngine::mesh_separate_normals_to_vectors(&mut mesh)?;
+    let packed=if kind=="LOOSE" {packed}else{None};
     let data = e
         .ptr(o, "data")?
         .ok_or_else(|| ShimError::missing("Object.data"))?;
-    if e.value(data)?.ptr("key") != 0 {
-        return Err(ShimError::unsupported(
-            "separate cannot copy shape-key IDs yet",
-        ));
-    }
-    let mut parts = groups.into_values();
-    let retained = parts.next().unwrap();
-    let history = selection.capture_history(&mesh, true);
-    for [v, ed, f] in parts {
-        let part = mesh.extract_geometry(&v, &ed, &f);
+    let mut parts=groups.into_iter().enumerate();
+    let (retained_group,[v,ed,mut f])=if kind=="MATERIAL" {parts.next_back().unwrap()}else{parts.next().unwrap()};
+    for (group,[v,ed,f]) in parts {
+        let mut part = if kind=="LOOSE" {mesh.extract_geometry_ordered(&v,&ed,&f)}else{mesh.extract_geometry(&v,&ed,&f)};
+        NativeEngine::mesh_separate_normals_from_vectors(&mut part)?;
         let mut state = EditSelection::from_mesh(&part);
-        state.flags.iter_mut().for_each(|flags| flags.fill(1));
-        e.mesh_write_separated_part(o, data, part, &state)?;
+        state.flags.iter_mut().for_each(|a|a.fill(0));
+        let object=e.mesh_write_separated_part(o,data,part,&state)?;
+        if let Some(&slot)=materials.get(group) {separate_material_slots(e,object,slot)?;}
+        e.mesh_prune_separate_material(object)?;
     }
-    let [v, ed, f] = retained;
-    let retained = mesh.retain_geometry(&v, &ed, &f);
+    f.sort_unstable();
+    // Loose islands did not share a corner fan with the retained mesh.
+    if kind=="LOOSE" {NativeEngine::mesh_loose_keep_packed_normals(&mut mesh,packed);}
+    let mut retained = mesh.retain_geometry(&v, &ed, &f);
+    if kind!="LOOSE" {NativeEngine::mesh_separate_normals_from_vectors(&mut retained)?;}
     let mut state = EditSelection::from_mesh(&retained);
-    state.remap_captured_history(&retained, history);
+    state.flags.iter_mut().for_each(|a|a.fill(0));
+    state.active_face = active.and_then(|i| f.binary_search(&i).ok());
     e.mesh_write_edit_geometry(o, retained, &state, false)?;
+    if let Some(&slot)=materials.get(retained_group) {separate_material_slots(e,o,slot)?;}
+    e.mesh_prune_separate_material(o)?;
     Ok(true)
 }
 
@@ -1348,21 +1763,47 @@ fn convert_objects(
     targets: &Targets,
     warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
+    // Replacing geometry on each selected object must not publish a partial
+    // scene and re-evaluate all the other objects.
+    e.defer_edit_no_flush(|e| convert_geometry(e, k, targets, warnings))
+}
+
+fn convert_geometry(
+    e: &mut NativeEngine,
+    k: &Map<String, Value>,
+    targets: &Targets,
+    warnings: &mut Vec<String>,
+) -> Rna<&'static str> {
     let kind = super::choice(
         k,
         "target",
         "MESH",
-        &["MESH", "CURVE", "CURVES", "GREASEPENCIL"],
+        &["MESH", "CURVE", "CURVES", "POINTCLOUD", "GREASEPENCIL"],
     )?;
     let keep = boolean(k, "keep_original", false)?;
-    reject(k, "merge_customdata", json!(true))?;
+    let merge = boolean(k, "merge_customdata", true)?;
     let active = targets.active(e);
+    let selected = targets.selected(e)?;
+    // Edit Mode data would not survive, so one such object cancels the whole conversion.
+    if selected.is_empty() || selected.iter().any(|&o| e.value(o).is_ok_and(|v| v.int("mode") & 1 != 0)) {
+        return Ok("CANCELLED");
+    }
+    // Blender tags the data the object has after conversion. Replacing a mesh
+    // with a different type must not skip the other users of the original.
+    let mut converted = HashSet::new();
     let mut made = Vec::new();
     let mut new_active = None;
-    for o in targets.selected(e)? {
+    for o in selected {
         let value = e.value(o)?;
         let ty = value.int("type");
-        let object_name = value.id_name().to_owned();
+        let source = e.ptr(o, "data")?;
+        if !keep && source.is_some_and(|data| converted.contains(&data)) {
+            if ty == 1 { remove_modifiers(e, o)?; }
+            if !matches!((ty, kind), (1, "MESH") | (2, "CURVE") | (27, "CURVES") | (28, "POINTCLOUD") | (30, "GREASEPENCIL")) {
+                e.set_object_selected(o, false)?;
+            }
+            continue;
+        }
         let gp_conversion = match (ty, kind) {
             (30, "MESH" | "CURVES") => Some(e.gp_convert_to(o, kind, warnings)?),
             (1 | 27, "GREASEPENCIL") => {
@@ -1382,80 +1823,104 @@ fn convert_objects(
             _ => None,
         };
         if let Some(data) = gp_conversion {
+            if !keep { converted.insert(data); }
             let target = if keep { e.object_copy_linked(o)? } else { o };
+            if keep { e.set_object_selected(o, false)?; }
             e.object_replace_geometry(target, data)?;
-            for modifier in e.modifiers(target)? {
-                e.remove_modifier(target, modifier)?;
-            }
-            made.push(target);
-            if Some(o) == active {
-                new_active = Some(target);
-            }
+            e.reset_object_slots(target, kind == "GREASEPENCIL")?;
+            remove_modifiers(e, target)?;
+            if keep { made.push(target); }
+            if Some(o) == active { new_active = Some(target); }
             continue;
         }
+        // A plain mesh has no curves component, so `CURVES` leaves it alone.
         if kind == "GREASEPENCIL" || kind == "CURVES" || !matches!(ty, 1..=5) {
             continue;
         }
-        if ty == 2 && kind == "CURVE" {
-            if keep {
-                let copy = e.object_copy_linked(o)?;
-                made.push(copy);
-                if Some(o) == active {
-                    new_active = Some(copy);
-                }
-            } else {
-                made.push(o);
-            }
-            continue;
-        }
-        let Some(mesh) = e.object_polygon_mesh(o, true, warnings)? else {
-            return Err(ShimError::unsupported(format!(
-                "{object_name}: no evaluated polygon mesh"
-            )));
+        if matches!((ty, kind), (2 | 3, "CURVE" | "POINTCLOUD") | (4, "POINTCLOUD")) { continue; }
+        let Some(mut polygon) = e.object_polygon_mesh_in(o, true, warnings, None)? else {
+            let name = e.value(o)?.id_name();
+            return Err(ShimError::unsupported(format!("{name}: no evaluated polygon mesh")));
         };
-        let materials = if matches!(ty, 2 | 3) && mesh.face_count() == 0 {
+        if merge && kind == "MESH" {
+            NativeEngine::merge_polygon_uvs(std::sync::Arc::make_mut(&mut polygon.mesh));
+        }
+        let mesh = &polygon.mesh;
+        let undeformed = ty == 1 && e.modifiers(o)?.into_iter()
+            .all(|m| e.value(m).is_ok_and(|v| v.ty() == "ParticleSystemModifierData"));
+        let materials = if kind == "CURVE" || matches!(ty, 2 | 3) && mesh.face_count() == 0 {
             Vec::new()
         } else {
             e.object_conversion_materials(o)?
         };
-        let data = if kind == "MESH" {
-            e.mesh_from_polygon_result(&object_name, &mesh, mesh.old, &materials)?
-        } else {
-            e.curve_from_polygon_result(&object_name, &mesh, &materials)?
-        };
         let target = if keep { e.object_copy_linked(o)? } else { o };
-        e.object_replace_geometry(target, data)?;
-        for modifier in e.modifiers(target)? {
-            e.remove_modifier(target, modifier)?;
+        if keep {
+            e.set_object_selected(o, false)?;
+            made.push(target);
         }
-        made.push(target);
-        if Some(o) == active {
-            new_active = Some(target);
+        if Some(o) == active { new_active = Some(target); }
+        let object_name = e.value(target)?.id_name().to_owned();
+        match (ty, kind) {
+            (1, "MESH") => {
+                let mut data = source.ok_or_else(|| ShimError::missing("mesh data"))?;
+                if keep {
+                    data = e.copy_id(data)?;
+                    e.object_replace_geometry(target, data)?;
+                }
+                e.mesh_assign_polygon_result(data, mesh, &materials)?;
+            }
+            (_, "MESH") => {
+                let data = e.mesh_from_polygon_result(&object_name, mesh, polygon.source_old, &materials)?;
+                e.object_replace_geometry(target, data)?;
+            }
+            (_, "POINTCLOUD") => {
+                let authored = undeformed.then_some(o);
+                let data = e.pointcloud_from_mesh_points(&object_name, mesh, authored, &materials)?;
+                e.object_replace_geometry(target, data)?;
+                e.reset_object_slots(target, false)?;
+            }
+            _ => {
+                let Some(data) = e.curve_from_polygon_result(&object_name, mesh)? else {
+                    // Without wire or boundary edges the object stays a mesh with its modifiers.
+                    if keep && let Some(source) = source {
+                        let data = e.copy_id(source)?;
+                        e.object_replace_geometry(target, data)?;
+                    }
+                    if !keep && let Some(source) = source { converted.insert(source); }
+                    continue;
+                };
+                e.object_replace_geometry(target, data)?;
+                e.reset_object_slots(target, false)?;
+            }
         }
+        remove_modifiers(e, target)?;
+        if !keep && let Some(data) = e.ptr(target, "data")? { converted.insert(data); }
     }
-    if made.is_empty() {
-        return Ok("CANCELLED");
-    }
-    if keep {
-        e.select(&made, new_active.or_else(|| made.first().copied()))?;
+    if !made.is_empty() {
+        for &object in &made { e.set_object_selected(object, true)?; }
+        let active = new_active.or(active);
+        let mut all = e.selected_objects()?;
+        for object in made {
+            if !all.contains(&object) { all.push(object); }
+        }
+        e.select(&all, active)?;
     }
     Ok("FINISHED")
 }
 
-pub(super) fn object_world_dmat4(engine: &NativeEngine, handle: Handle) -> Rna<glam::DMat4> {
-    let raw = engine.get_json(handle, "matrix_world")?;
-    let arr = raw
-        .as_array()
-        .filter(|a| a.len() == 16)
-        .ok_or_else(|| ShimError::invalid("invalid object matrix_world"))?;
-    let mut cols = [0.0_f64; 16];
-    for (slot, item) in cols.iter_mut().zip(arr) {
-        *slot = item
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| ShimError::invalid("non-finite object matrix_world"))?;
+fn remove_modifiers(e: &mut NativeEngine, object: Handle) -> Rna<()> {
+    for modifier in e.modifiers(object)? {
+        e.remove_modifier(object, modifier)?;
     }
-    Ok(glam::DMat4::from_cols_array(&cols))
+    Ok(())
+}
+
+pub(super) fn object_world_dmat4(engine: &NativeEngine, handle: Handle) -> Rna<glam::DMat4> {
+    let cols = engine.edit_object_world_matrix(handle)?;
+    if cols.iter().any(|value| !value.is_finite()) {
+        return Err(ShimError::invalid("non-finite object matrix_world"));
+    }
+    Ok(glam::DMat4::from_cols_array(&cols.map(f64::from)))
 }
 
 fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static str> {
@@ -1514,8 +1979,15 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
             mesh_objects.push(obj);
         }
     }
-    if mesh_objects.len() == 1 {
-        return Ok("FINISHED");
+    // "No mesh data to join": the others contribute no vertex.
+    let mut others = false;
+    for &obj in &mesh_objects[1..] {
+        let mesh = engine.ptr(obj, "data")?.ok_or_else(|| ShimError::invalid("object.join: mesh object without data"))?;
+        let mesh = engine.value(mesh)?;
+        others |= mesh.int("verts_num").max(mesh.int("totvert")) > 0;
+    }
+    if !others {
+        return Ok("CANCELLED");
     }
 
     let active_world = object_world_dmat4(engine, active)?;
@@ -1541,12 +2013,11 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
     }
 
     struct SourceSnapshot {
-        object: Handle,
         rel: glam::DMat4,
         mesh: ba_blend::mesh::Mesh,
         materials: Vec<Option<Handle>>,
-        uv_layers: Vec<(String, Vec<[f32; 2]>)>,
         attrs: Vec<SourceAttr>,
+        keys: Vec<(String, Handle)>,
     }
 
     let active_mesh_val = engine.value(active_mesh_handle)?;
@@ -1558,33 +2029,36 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
     let default_color_attr = active_mesh_val.string("default_color_attribute").to_owned();
 
     // Consumed objects which nothing references leave evaluation unchanged.
-    let mut rewrite = mesh_objects[1..].iter().all(|&obj| engine.only_listed_in_scene(obj))
+    let mut rewrite = engine.objects_only_listed_in_scene(&mesh_objects[1..])
         .then(|| engine.begin_mesh_rewrite());
 
     let mut snapshots: Vec<SourceSnapshot> = Vec::with_capacity(mesh_objects.len());
     for &obj in &mesh_objects {
-        let world = object_world_dmat4(engine, obj)?;
-        let rel = if obj == active {
-            glam::DMat4::IDENTITY
-        } else {
-            active_inv * world
-        };
-        let mesh = engine.mesh_read_columns(obj)?;
+        let rel = if obj == active { glam::DMat4::IDENTITY }
+            else { active_inv * object_world_dmat4(engine, obj)? };
+        let mut mesh = engine.mesh_read_columns(obj)?;
+        if mesh.vertex_groups.is_empty() {
+            mesh.vertex_groups = engine.mesh_vertex_group_names(obj)?;
+        }
         let materials = engine.material_slots(obj)?;
-        let uv_layers: Vec<(String, Vec<[f32; 2]>)> = mesh
-            .uv_maps
-            .iter()
-            .map(|u| (u.name.clone(), u.values.as_ref().to_vec()))
-            .collect();
-        let uv_names: HashSet<&str> = uv_layers.iter().map(|(n, _)| n.as_str()).collect();
+        let data = engine.ptr(obj, "data")?.ok_or_else(|| ShimError::missing("mesh data"))?;
+        let mut keys = Vec::new();
+        if let Some(key) = engine.ptr(data, "shape_keys")? {
+            for block in engine.collection_items(key, "key_blocks")? {
+                keys.push((engine.value(block)?.string("name").to_owned(), block));
+            }
+        }
+        let uv_names: HashSet<&str> = mesh.uv_maps.iter().map(|layer| layer.name.as_str()).collect();
         let mut attrs = Vec::new();
+        let mut has_sharp_edge = false;
+        let mut has_sharp_face = false;
         for info in engine.mesh_attributes(obj)? {
             let name = info.name.as_str();
-            if name.starts_with('.')
-                || matches!(
-                    name,
-                    "position" | "material_index" | "sharp_face" | "sharp_edge"
-                )
+            has_sharp_edge |= name == "sharp_edge";
+            has_sharp_face |= name == "sharp_face";
+            if name.starts_with(".ba_")
+                || matches!(name, "position" | "material_index" | "sharp_face" | "sharp_edge"
+                    | ".edge_verts" | ".corner_vert" | ".corner_edge" | "custom_normal" | ".sculpt_face_set")
                 || uv_names.contains(name)
             {
                 continue;
@@ -1597,8 +2071,9 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
             };
             let coll = format!("attributes.{name}");
             let data = match ty {
-                MeshAttributeType::Int | MeshAttributeType::Bool => {
-                    AttrData::Ints(engine.foreach_get_ints(obj, &coll, "value", 1)?)
+                MeshAttributeType::Int | MeshAttributeType::Bool | MeshAttributeType::Int8
+                | MeshAttributeType::Int16_2D | MeshAttributeType::Int32_2D => {
+                    AttrData::Ints(engine.foreach_get_ints(obj, &coll, "value", ty.width())?)
                 }
                 MeshAttributeType::Float => {
                     AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", 1)?)
@@ -1609,8 +2084,8 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
                 MeshAttributeType::FloatVector => {
                     AttrData::Floats(engine.foreach_get_floats(obj, &coll, "vector", 3)?)
                 }
-                MeshAttributeType::Quaternion => {
-                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", 4)?)
+                MeshAttributeType::Quaternion | MeshAttributeType::Float4x4 => {
+                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", ty.width())?)
                 }
                 MeshAttributeType::FloatColor | MeshAttributeType::ByteColor => {
                     AttrData::Floats(engine.foreach_get_floats(obj, &coll, "color", 4)?)
@@ -1623,13 +2098,16 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
                 data,
             });
         }
+        // The editable columns synthesize false flags for missing attributes.
+        // Only an authored layer participates in Blender's attribute union.
+        if !has_sharp_edge { mesh.sharp_edge.clear(); }
+        if !has_sharp_face { mesh.sharp_face.clear(); }
         snapshots.push(SourceSnapshot {
-            object: obj,
             rel,
             mesh,
             materials,
-            uv_layers,
             attrs,
+            keys,
         });
     }
 
@@ -1654,8 +2132,25 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         slot_remaps.push(remap);
     }
 
-    // Merge geometry: positions, edges, polygons, corners, sharp flags, material_indices.
-    let mut positions: Vec<[f32; 3]> = Vec::new();
+    // Geometry rows remain in selection order, including across parallel
+    // transform batches. Offsets are independent of the transformed values.
+    let vertex_count = snapshots.iter().map(|snap| snap.mesh.positions.len()).sum::<usize>();
+    i32::try_from(vertex_count).map_err(|_| ShimError::range("object.join: too many vertices"))?;
+    let point = |rel: glam::DMat4, co: [f32; 3]| {
+        rel.transform_point3(glam::Vec3::from_array(co).as_dvec3()).as_vec3().to_array()
+    };
+    let positions = if vertex_count >= 32_768 && snapshots.len() > 1 {
+        use rayon::prelude::*;
+        snapshots.par_iter().flat_map(|snap| {
+            snap.mesh.positions.par_iter().map(|&co| point(snap.rel, co))
+        }).collect::<Vec<_>>()
+    } else {
+        let mut positions = Vec::with_capacity(vertex_count);
+        for snap in &snapshots {
+            positions.extend(snap.mesh.positions.iter().map(|&co| point(snap.rel, co)));
+        }
+        positions
+    };
     let mut edges: Vec<[i32; 2]> = Vec::new();
     let mut sharp_edge: Vec<bool> = Vec::new();
     let mut corner_verts: Vec<i32> = Vec::new();
@@ -1667,15 +2162,8 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
     let any_sharp_face = snapshots.iter().any(|s| !s.mesh.sharp_face.is_empty());
     let any_materials = !merged_materials.is_empty();
 
+    let mut v_offset = 0i32;
     for (snap_idx, snap) in snapshots.iter().enumerate() {
-        let v_offset = i32::try_from(positions.len())
-            .map_err(|_| ShimError::range("object.join: too many vertices"))?;
-        for &p in &snap.mesh.positions {
-            let world_p =
-                snap.rel
-                    .transform_point3(glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
-            positions.push([world_p.x as f32, world_p.y as f32, world_p.z as f32]);
-        }
         let e_offset = i32::try_from(edges.len())
             .map_err(|_| ShimError::range("object.join: too many edges"))?;
         corner_edges.extend(snap.mesh.corner_edges.iter().map(|&edge| edge + e_offset));
@@ -1715,15 +2203,16 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
                 sharp_face.push(snap.mesh.sharp_face.get(face).copied().unwrap_or(false));
             }
         }
+        v_offset += snap.mesh.positions.len() as i32;
     }
 
     // Collect union of UV layer names in order (active's first).
     let mut uv_order: Vec<String> = Vec::new();
-    let mut uv_seen: HashSet<String> = HashSet::new();
+    let mut uv_seen = HashSet::new();
     for snap in &snapshots {
-        for (name, _) in &snap.uv_layers {
-            if uv_seen.insert(name.clone()) {
-                uv_order.push(name.clone());
+        for layer in &snap.mesh.uv_maps {
+            if uv_seen.insert(layer.name.as_str()) {
+                uv_order.push(layer.name.clone());
             }
         }
     }
@@ -1733,10 +2222,10 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
             let mut flat = Vec::with_capacity(corner_verts.len() * 2);
             for snap in &snapshots {
                 let ncorners = snap.mesh.corner_verts.len();
-                if let Some((_, vals)) = snap.uv_layers.iter().find(|(n, _)| n == name)
-                    && vals.len() == ncorners
+                if let Some(layer) = snap.mesh.uv_maps.iter().find(|layer| &layer.name == name)
+                    && layer.values.len() == ncorners
                 {
-                    for &[u, v] in vals {
+                    for &[u, v] in layer.values.iter() {
                         flat.push(u);
                         flat.push(v);
                     }
@@ -1768,7 +2257,9 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         }
     }
 
-    // Replace geometry on active's mesh datablock.
+    // The snapshots own the old group order and weights. Unlink the old
+    // vertex-sized deform layer before installing the combined geometry.
+    engine.mesh_clear_vertex_groups(active_mesh_handle)?;
     let geometry = MeshGeometry {
         positions,
         edges,
@@ -1779,9 +2270,43 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         sharp_face,
         sharp_edge,
     };
-    match &mut rewrite {
-        Some(rewrite) => engine.mesh_replace_within(rewrite, active_mesh_handle, &geometry, &corner_edges)?,
-        None => engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?,
+    if snapshots.iter().any(|source| !source.keys.is_empty()) {
+        let original_active = engine.get_json(active, "active_shape_key_index")?;
+        let mut names: Vec<&str> = snapshots[0].keys.iter().map(|(name, _)| name.as_str()).collect();
+        for source in &snapshots[1..] {
+            for (name, block) in &source.keys {
+                if names.contains(&name.as_str()) { continue; }
+                names.push(name);
+                let relative = source.keys.get(engine.value(*block)?.int("relative") as usize)
+                    .and_then(|(relative, _)| names.iter().position(|&name| name == relative))
+                    .unwrap_or(0);
+                let target = engine.shape_key_add(active, name, false)?;
+                engine.key_block_copy_join_settings(*block, target, relative)?;
+            }
+        }
+        let mut key_positions = Vec::with_capacity(names.len());
+        for name in names {
+            let mut positions = Vec::with_capacity(geometry.positions.len());
+            for source in &snapshots {
+                let coords = source.keys.iter().find(|(key, _)| key == name)
+                    .map(|(_, key)| engine.key_block_points(*key)).transpose()?;
+                let count = source.mesh.positions.len();
+                let coords = coords.as_deref().filter(|coords| coords.len() == count)
+                    .unwrap_or(&source.mesh.positions);
+                positions.extend(coords.iter().map(|&p| {
+                    source.rel.transform_point3(glam::Vec3::from(p).as_dvec3()).as_vec3().to_array()
+                }));
+            }
+            key_positions.push(positions);
+        }
+        engine.mesh_replace_dropping_attrs_with_key_positions(active_mesh_handle, &geometry, &key_positions)?;
+        engine.set_json(active, "active_shape_key_index", original_active)?;
+        rewrite = None;
+    } else {
+        match &mut rewrite {
+            Some(rewrite) => engine.mesh_replace_within(rewrite, active_mesh_handle, &geometry, &corner_edges)?,
+            None => engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?,
+        }
     }
 
     // Write merged UV layers.
@@ -1794,14 +2319,14 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
             MeshAttributeValues::Floats(flat),
         )?;
     }
-    if !active_uv_attr.is_empty() && uv_seen.contains(&active_uv_attr) {
+    if !active_uv_attr.is_empty() && uv_seen.contains(active_uv_attr.as_str()) {
         let _ = engine.set_json(
             active_mesh_handle,
             "active_uv_map_attribute",
             json!(active_uv_attr),
         );
     }
-    if !default_uv_attr.is_empty() && uv_seen.contains(&default_uv_attr) {
+    if !default_uv_attr.is_empty() && uv_seen.contains(default_uv_attr.as_str()) {
         let _ = engine.set_json(
             active_mesh_handle,
             "default_uv_map_attribute",
@@ -1819,10 +2344,11 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
             MeshAttributeDomain::Corner => snap.mesh.corner_verts.len(),
         };
         match ty {
-            MeshAttributeType::Int | MeshAttributeType::Bool => {
+            MeshAttributeType::Int | MeshAttributeType::Bool | MeshAttributeType::Int8
+            | MeshAttributeType::Int16_2D | MeshAttributeType::Int32_2D => {
                 let mut merged = Vec::new();
                 for snap in &snapshots {
-                    let n = count_of(snap);
+                    let n = count_of(snap) * width;
                     if let Some(src) = snap
                         .attrs
                         .iter()
@@ -1896,12 +2422,37 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
         );
     }
 
-    // Remove consumed non-active source objects and leave active selected.
-    let consumed: Vec<Handle> = snapshots[1..].iter().map(|s| s.object).collect();
-    delete(engine, &consumed)?;
+    // Group indices are local to each source mesh. Preserve the active mesh's
+    // order and append new names before assigning the merged sparse weights.
+    let mut groups = Vec::<(String, Vec<i32>, Vec<f32>)>::new();
+    let mut indices = HashMap::<&str, usize>::new();
+    let mut start = 0;
+    for snapshot in &snapshots {
+        let remap: Vec<_> = snapshot.mesh.vertex_groups.iter().map(|name| {
+            *indices.entry(name).or_insert_with(|| {
+                let index = groups.len();
+                groups.push((name.clone(), Vec::new(), Vec::new()));
+                index
+            })
+        }).collect();
+        for (vertex, row) in snapshot.mesh.weights.iter().enumerate() {
+            for &(group, weight) in row {
+                if let Some(&mapped) = remap.get(group as usize) {
+                    groups[mapped].1.push((start + vertex) as i32);
+                    groups[mapped].2.push(weight);
+                }
+            }
+        }
+        start += snapshot.mesh.positions.len();
+    }
+    engine.vertex_groups_assign_batch(active, &groups)?;
+
+    // Remove the consumed objects as one edit, so shared links and bases are
+    // visited only once.
+    engine.remove_objects_unlinking(&mesh_objects[1..])?;
     engine.select(&[active], Some(active))?;
     if let Some(mut rewrite) = rewrite {
-        if !attr_order.is_empty() {
+        if !attr_order.is_empty() || !groups.is_empty() {
             engine.note_unchecked_columns(&mut rewrite, active_mesh_handle);
         }
         engine.finish_mesh_rewrite(rewrite);
@@ -1912,6 +2463,35 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parity_mesh_edit_join_remaps_vertex_group_indices() -> Rna<()> {
+        use ba_core::dom::Kind;
+        let mut e = NativeEngine::new()?;
+        let positions = &[0., 0., 0., 1., 0., 0., 0., 1., 0.];
+        for name in ["Active", "Source"] {
+            e.mesh_upload(name, positions, &[0, 1, 2], &[3], false)?;
+        }
+        let active = e.find(Kind::Object, "Active")?;
+        let source = e.find(Kind::Object, "Source")?;
+        e.vertex_groups_assign_batch(active, &[("Shared".into(), vec![1], vec![0.25])])?;
+        e.vertex_groups_assign_batch(source, &[
+            ("Only Source".into(), vec![0], vec![0.5]),
+            ("Shared".into(), vec![2], vec![0.75]),
+        ])?;
+        let targets = Targets {
+            selected: Some(vec![active, source]),
+            explicit_selected: true,
+            override_active: Some(active),
+            ..Default::default()
+        };
+        assert_eq!(join_objects(&mut e, &targets)?, "FINISHED");
+        let mesh = e.mesh_read(active)?;
+        assert_eq!(mesh.vertex_groups, ["Shared", "Only Source"]);
+        assert_eq!(mesh.weights, [vec![], vec![(0, 0.25)], vec![], vec![(1, 0.5)], vec![], vec![(0, 0.75)]]);
+        assert!(e.find(Kind::Object, "Source").is_err());
+        Ok(())
+    }
 
     #[test]
     fn parity_mesh_edit_convert_keep_original_preserves_slot_links() -> Rna<()> {
@@ -2027,17 +2607,3 @@ return result;
     }
 }
 
-fn shade(engine: &mut NativeEngine, targets: &Targets, smooth: bool) -> Rna<&'static str> {
-    let mut any = false;
-    for object in targets.selected(engine)? {
-        let is_mesh = engine.value(object)?.int("type") == 1;
-        if is_mesh {
-            engine.mesh_set_smooth_by_handle(object, smooth)?;
-        }
-        any |= is_mesh;
-    }
-    if !any {
-        return Ok("CANCELLED");
-    }
-    Ok("FINISHED")
-}

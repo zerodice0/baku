@@ -43,6 +43,7 @@ pub(in crate::dom::properties) fn menu_items(
         ],
         ("CompositorNodeSetAlpha", "Type") => &[("Apply Mask", 0), ("Replace Alpha", 1)],
         ("CompositorNodeLensdist", "Type") => &[("Radial", 0), ("Horizontal", 1)],
+        ("CompositorNodeMovieDistortion", "Type") => &[("Undistort",0),("Distort",1)],
         ("CompositorNodeBoxMask" | "CompositorNodeEllipseMask", "Operation") => {
             &[("Add", 0), ("Subtract", 1), ("Multiply", 2), ("Not", 3)]
         }

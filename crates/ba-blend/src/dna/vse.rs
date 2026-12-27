@@ -1,5 +1,4 @@
-//! Blender's sequencer uses modern RNA names but writes legacy SDNA names.
-//! The aliases below match `makesdna/intern/dna_rename_defs.h`; never rewrite DNA1.
+//! Blender's sequencer uses modern RNA type names but writes legacy SDNA ones.
 use super::Dna;
 
 impl Dna {
@@ -31,26 +30,4 @@ impl Dna {
             _ => disk,
         }
     }
-}
-
-pub(super) fn member(ty: &str, name: &str) -> Option<&'static str> {
-    Some(match (ty, name) {
-        ("Editing", "act_strip") => "act_seq",
-        ("MetaStack", "parent_strip") => "parseq",
-        ("Sequence", "channel") => "machine",
-        ("Sequence", "data") => "strip",
-        ("Sequence", "input1") => "seq1",
-        ("Sequence", "input2") => "seq2",
-        ("Sequence", "retiming_keys") => "retiming_handles",
-        ("Sequence", "retiming_keys_num") => "retiming_handle_num",
-        ("Strip", "color_balance_legacy") => "color_balance",
-        ("Strip" | "StripProxy", "dirpath") => "dir",
-        ("StripProxy", "filename") => "file",
-        ("StripElem", "filename") => "name",
-        ("SeqConnection", "strip_ref") => "seq_ref",
-        ("SequenceModifierData", "mask_strip") => "mask_sequence",
-        ("TextVars", "text_legacy") => "text",
-        ("bSound", "filepath") => "name",
-        _ => return None,
-    })
 }

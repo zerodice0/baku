@@ -3,14 +3,16 @@
 mod pack;
 mod clipboard;
 pub use clipboard::ClipboardIsland;
+pub mod editor_topology;
 mod project;
 mod solve;
 
-pub use pack::{Box2, Island, Margin, PackOptions, Rotation, Transform, pack};
+pub(super) use pack::blenlib::beautify as beautify_polygon;
+pub use pack::{Box2, IslandTransform, Margin, PackIsland, PackParams, Pin, Rotation, Shape, pack_islands};
 pub use project::{
     Bounds, Projection, bound_projection, correct_face_aspect, project, reset, smart_project,
 };
-pub use solve::{UnwrapMethod, minimize_stretch, unwrap};
+pub use solve::{LiveUnwrap, UnwrapMethod, UnwrapOptions, minimize_stretch, unwrap, unwrap_charts_with_options, unwrap_with_options};
 
 use anyhow::{Result, ensure};
 use ba_blend::mesh::Mesh;
@@ -19,21 +21,17 @@ use std::ops::Range;
 
 pub type Chart = Vec<usize>;
 
-#[derive(Clone, Copy)]
-struct Loop {
-    face: usize,
-    next: usize,
-    vert: usize,
-    edge: usize,
-}
+const NO_CORNER: u32 = u32::MAX;
 
-/// Validated polygon/corner references and the two-sided edge adjacency.
+/// Validated polygon/corner references and circular edge adjacency.
 pub struct Topology<'a> {
-    mesh: &'a Mesh,
-    loops: Vec<Loop>,
-    radial: Vec<Option<usize>>,
-    first: Vec<Option<usize>>,
-    edge_use: Vec<usize>,
+    positions: &'a [[f32; 3]],
+    face_offsets: &'a [i32],
+    corner_verts: &'a [i32],
+    corner_edges: &'a [i32],
+    face_of: Vec<u32>,
+    radial_next: Vec<u32>,
+    first: Vec<u32>,
     pub selected: &'a [bool],
     pub seams: &'a [bool],
 }
@@ -44,70 +42,65 @@ fn point(co: [f32; 3]) -> DVec3 {
 
 impl<'a> Topology<'a> {
     pub fn new(mesh: &'a Mesh, selected: &'a [bool], seams: &'a [bool]) -> Result<Self> {
-        let n = mesh.corner_verts.len();
+        ensure!(mesh.edges.len() == seams.len(), "invalid UV seam buffer");
+        Self::from_columns(&mesh.positions, &mesh.face_offsets, &mesh.corner_verts, &mesh.corner_edges, selected, seams)
+    }
+
+    pub(crate) fn from_columns(
+        positions: &'a [[f32; 3]], face_offsets: &'a [i32], corner_verts: &'a [i32],
+        corner_edges: &'a [i32], selected: &'a [bool], seams: &'a [bool],
+    ) -> Result<Self> {
+        let n = corner_verts.len();
+        ensure!(face_offsets.len().saturating_sub(1) == selected.len(), "invalid UV selection buffer");
+        ensure!(corner_edges.len() == n, "invalid mesh corner edges");
+        ensure!(n < NO_CORNER as usize && u32::try_from(selected.len()).is_ok(),
+            "mesh is not representable by 32-bit corner and face indices");
         ensure!(
-            mesh.face_count() == selected.len() && mesh.edges.len() == seams.len(),
-            "invalid UV selection or seam buffer"
-        );
-        ensure!(mesh.corner_edges.len() == n, "invalid mesh corner edges");
-        ensure!(
-            mesh.positions.iter().flatten().all(|v| v.is_finite()),
+            positions.iter().flatten().all(|v| v.is_finite()),
             "non-finite mesh coordinates"
         );
         let mut this = Self {
-            mesh,
-            loops: Vec::with_capacity(n),
-            radial: vec![None; n],
-            first: vec![None; seams.len()],
-            edge_use: vec![0; seams.len()],
+            positions, face_offsets, corner_verts, corner_edges,
+            face_of: Vec::with_capacity(n),
+            radial_next: vec![0; n],
+            first: vec![NO_CORNER; seams.len()],
             selected,
             seams,
         };
         for f in 0..selected.len() {
             let r = this.face(f);
             ensure!(
-                r.start == this.loops.len() && r.start <= r.end && r.end <= n,
+                r.start == this.face_of.len() && r.start <= r.end && r.end <= n,
                 "invalid mesh face offsets"
             );
-            for l in r.clone() {
-                let vert = mesh.corner_verts[l] as usize;
-                let edge = mesh.corner_edges[l] as usize;
+            this.face_of.resize(r.end, f as u32);
+            for l in r {
+                let vert = corner_verts[l] as usize;
+                let edge = corner_edges[l] as usize;
                 ensure!(
-                    vert < mesh.positions.len() && edge < seams.len(),
+                    vert < positions.len() && edge < seams.len(),
                     "invalid UV corner reference"
                 );
-                let next = if l + 1 == r.end { r.start } else { l + 1 };
-                this.loops.push(Loop {
-                    face: f,
-                    next,
-                    vert,
-                    edge,
-                });
-                if let Some(other) = this.first[edge] {
-                    match this.edge_use[edge] {
-                        1 if this.loops[other].face != f => {
-                            this.radial[l] = Some(other);
-                            this.radial[other] = Some(l);
-                        }
-                        2 => {
-                            if let Some(prev) = this.radial[other].take() {
-                                this.radial[prev] = None;
-                            }
-                        }
-                        _ => (),
-                    }
+                // Append after the tail and preserve face/corner iteration order.
+                let tail = std::mem::replace(&mut this.first[edge], l as u32);
+                this.radial_next[l] = if tail == NO_CORNER {
+                    l as u32
                 } else {
-                    this.first[edge] = Some(l);
-                }
-                this.edge_use[edge] += 1;
+                    std::mem::replace(&mut this.radial_next[tail as usize], l as u32)
+                };
             }
         }
-        ensure!(this.loops.len() == n, "invalid mesh corner count");
+        ensure!(this.face_of.len() == n, "invalid mesh corner count");
+        for corner in &mut this.first {
+            if *corner != NO_CORNER {
+                *corner = this.radial_next[*corner as usize];
+            }
+        }
         Ok(this)
     }
 
     pub fn face(&self, face: usize) -> Range<usize> {
-        self.mesh.face_offsets[face] as usize..self.mesh.face_offsets[face + 1] as usize
+        self.face_offsets[face] as usize..self.face_offsets[face + 1] as usize
     }
 
     pub fn selected_faces(&self) -> impl Iterator<Item = usize> + '_ {
@@ -121,8 +114,34 @@ impl<'a> Topology<'a> {
         chart.iter().flat_map(|&f| self.face(f))
     }
 
+    #[inline]
+    fn vert(&self, l: usize) -> usize { self.corner_verts[l] as usize }
+
+    #[inline]
+    fn edge(&self, l: usize) -> usize { self.corner_edges[l] as usize }
+
+    #[inline]
+    fn corner_face(&self, l: usize) -> usize { self.face_of[l] as usize }
+
+    #[inline]
+    fn next(&self, l: usize) -> usize {
+        let f = self.corner_face(l);
+        if l + 1 == self.face_offsets[f + 1] as usize {
+            self.face_offsets[f] as usize
+        } else {
+            l + 1
+        }
+    }
+
+    #[inline]
+    fn radial(&self, l: usize) -> Option<usize> {
+        let m = self.radial_next[l] as usize;
+        (m != l && self.radial_next[m] as usize == l && self.corner_face(l) != self.corner_face(m))
+            .then_some(m)
+    }
+
     fn position(&self, l: usize) -> DVec3 {
-        point(self.mesh.positions[self.loops[l].vert])
+        point(self.positions[self.vert(l)])
     }
 
     fn normal(&self, f: usize) -> DVec3 {
@@ -131,14 +150,14 @@ impl<'a> Topology<'a> {
             return DVec3::ZERO;
         }
         let origin = self.position(r.start);
-        r.map(|l| (self.position(l) - origin).cross(self.position(self.loops[l].next) - origin))
+        r.map(|l| (self.position(l) - origin).cross(self.position(self.next(l)) - origin))
             .sum()
     }
 
     fn pair(&self, l: usize) -> Option<[(usize, usize); 2]> {
-        let m = self.radial[l]?;
-        let (a, b) = (self.loops[l].next, self.loops[m].next);
-        let vert = |c: usize| self.loops[c].vert;
+        let m = self.radial(l)?;
+        let (a, b) = (self.next(l), self.next(m));
+        let vert = |c: usize| self.vert(c);
         if vert(l) == vert(a) {
             return None;
         }
@@ -156,17 +175,15 @@ impl<'a> Topology<'a> {
         loop_id: usize,
         uvs: Option<&[DVec2]>,
         pins: Option<(&[DVec2], &[bool])>,
-        labels: Option<&[usize]>,
     ) -> bool {
-        let l = self.loops[loop_id];
-        if self.seams[l.edge] {
+        if self.seams[self.edge(loop_id)] {
             return false;
         }
-        let Some(m) = self.radial[loop_id] else {
+        let Some(m) = self.radial(loop_id) else {
             return false;
         };
-        let other = self.loops[m].face;
-        if !self.selected[other] || labels.is_some_and(|v| v[l.face] != v[other]) {
+        let other = self.corner_face(m);
+        if !self.selected[other] {
             return false;
         }
         self.pair(loop_id).is_some_and(|pairs| {
@@ -181,7 +198,6 @@ impl<'a> Topology<'a> {
         &self,
         uvs: Option<&[DVec2]>,
         pins: Option<(&[DVec2], &[bool])>,
-        labels: Option<&[usize]>,
     ) -> Vec<Chart> {
         let mut visited = vec![false; self.selected.len()];
         let mut charts = Vec::new();
@@ -194,8 +210,8 @@ impl<'a> Topology<'a> {
             let mut cursor = 0;
             while cursor < chart.len() {
                 for l in self.face(chart[cursor]) {
-                    if self.joined(l, uvs, pins, labels) {
-                        let f = self.loops[self.radial[l].unwrap()].face;
+                    if self.joined(l, uvs, pins) {
+                        let f = self.corner_face(self.radial_next[l] as usize);
                         if !std::mem::replace(&mut visited[f], true) {
                             chart.push(f);
                         }
@@ -208,9 +224,98 @@ impl<'a> Topology<'a> {
         charts
     }
 
+    /// Both sides of a changed seam are seeds: opening a seam can split an
+    /// island, and closing it can connect a previously separate island.
+    pub fn unwrap_charts_near(
+        &self, edges: &[usize], corners: &[usize], uv: &[DVec2], pin: &[bool],
+    ) -> Vec<Chart> {
+        let mut seeds = Vec::new();
+        for &edge in edges {
+            if let Some(&l) = self.first.get(edge)
+                && l != NO_CORNER
+                && let Some(other) = self.radial(l as usize)
+            {
+                seeds.extend([self.corner_face(l as usize), self.corner_face(other)]);
+            }
+        }
+        seeds.extend(corners.iter().map(|&l| self.corner_face(l)));
+        seeds.sort_unstable();
+        seeds.dedup();
+        let mut visited = vec![false; self.selected.len()];
+        let walk = |seed: usize, visited: &mut [bool], chart: &mut Chart| {
+            chart.push(seed);
+            visited[seed] = true;
+            let mut cursor = 0;
+            while cursor < chart.len() {
+                for l in self.face(chart[cursor]) {
+                    if self.joined(l, None, Some((uv, pin))) {
+                        let f = self.corner_face(self.radial_next[l] as usize);
+                        if !std::mem::replace(&mut visited[f], true) { chart.push(f); }
+                    }
+                }
+                cursor += 1;
+            }
+        };
+        let mut charts = Vec::new();
+        for seed in seeds {
+            if !self.selected[seed] || visited[seed] { continue; }
+            let mut chart = Vec::new();
+            walk(seed, &mut visited, &mut chart);
+            let first = *chart.iter().min().unwrap();
+            if first != seed {
+                for &face in &chart { visited[face] = false; }
+                chart.clear();
+                walk(first, &mut visited, &mut chart);
+            }
+            charts.push(chart);
+        }
+        charts.sort_unstable_by_key(|chart| chart[0]);
+        charts
+    }
+
     /// Charts are connected across complete, UV-continuous edges, never by touching corners.
     pub fn charts(&self, uvs: &[DVec2]) -> Vec<Chart> {
-        self.groups(Some(uvs), None, None)
+        self.groups(Some(uvs), None)
+    }
+
+    /// The UV islands packing works on (`bm_mesh_calc_uv_islands`): selected
+    /// faces joined across edges whose UVs agree, in Blender's face order.
+    pub fn uv_islands(&self, uv: &[DVec2], use_seams: bool) -> Vec<Chart> {
+        let mut visited = vec![false; self.selected.len()];
+        let mut stack = Vec::new();
+        let mut charts = Vec::new();
+        for seed in self.selected_faces() {
+            if std::mem::replace(&mut visited[seed], true) {
+                continue;
+            }
+            let mut chart = Vec::new();
+            stack.push(seed);
+            while let Some(f) = stack.pop() {
+                chart.push(f);
+                for l in self.face(f) {
+                    if use_seams && self.seams[self.edge(l)] {
+                        continue;
+                    }
+                    let mut m = self.radial_next[l] as usize;
+                    while m != l {
+                        let other = self.corner_face(m);
+                        if self.selected[other] && !visited[other] {
+                            let (mut a, mut b) = (uv[m], uv[self.next(m)]);
+                            if self.vert(m) != self.vert(l) {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            if uv[l] == a && uv[self.next(l)] == b {
+                                visited[other] = true;
+                                stack.push(other);
+                            }
+                        }
+                        m = self.radial_next[m] as usize;
+                    }
+                }
+            }
+            charts.push(chart);
+        }
+        charts
     }
 
     /// Mesh and unsigned UV areas, using the same polygon tessellation for both.
@@ -228,6 +333,44 @@ impl<'a> Topology<'a> {
             }
         }
         (mesh, mapped)
+    }
+
+    /// Unit-determinant correction of the chart's U/V stretch and shear.
+    pub fn average_scale_transform(&self,chart:&[usize],uv:&[DVec2],scale_uv:bool,shear:bool) -> glam::DMat2 {
+        use glam::DMat2;
+        let mut faces=Vec::new();
+        let mut tris=Vec::new();
+        for &face in chart {
+            self.triangles(face,&mut tris);
+            for &[a,b,c] in &tris {
+                let p=self.position(a)-self.position(c);
+                let q=self.position(b)-self.position(c);
+                let area=p.cross(q).length()*0.5;
+                if area>0. {faces.push((uv[a]-uv[c],uv[b]-uv[c],p,q,area));}
+            }
+        }
+        let mut transform=DMat2::IDENTITY;
+        for _ in 0..10 {
+            let (mut u,mut v,mut cross,mut weight)=(0.,0.,0.,0.);
+            for &(a,b,p,q,area) in &faces {
+                let a=transform*a;
+                let b=transform*b;
+                let det=a.perp_dot(b);
+                if det==0. {continue;}
+                let du=(p*b.y-q*a.y)/det;
+                let dv=(q*a.x-p*b.x)/det;
+                u+=du.length()*area;
+                v+=dv.length()*area;
+                if shear {cross+=du.normalize_or_zero().dot(dv.normalize_or_zero())*area;}
+                weight+=area;
+            }
+            if u*v<1e-10 {break;}
+            let r=if scale_uv {(u/v).sqrt()}else{1.};
+            let skew=(cross/weight).clamp(-0.5,0.5);
+            transform=DMat2::from_cols(DVec2::new(r,0.),DVec2::new(skew,1./r))*transform;
+            if (r-1.).abs()+skew.abs()+(1./r-1.).abs()<1e-6 {break;}
+        }
+        transform
     }
 
     /// Triangulate the UV polygons themselves, which need not be concave in
@@ -262,7 +405,7 @@ impl<'a> Topology<'a> {
         shapes
     }
 
-    fn triangles(&self, face: usize, out: &mut Vec<[usize; 3]>) {
+    pub(crate) fn triangles(&self, face: usize, out: &mut Vec<[usize; 3]>) {
         let r = self.face(face);
         out.clear();
         if r.len() < 3 {
@@ -274,7 +417,7 @@ impl<'a> Topology<'a> {
         }
         if crate::triangulate::triangles(
             r.len(),
-            |i| self.mesh.positions[self.loops[r.start + i].vert],
+            |i| self.positions[self.vert(r.start + i)],
             out,
         )
         .is_ok()
@@ -299,26 +442,24 @@ impl<'a> Topology<'a> {
         let mut eligible = vec![false; self.seams.len()];
         for f in self.selected_faces() {
             for l in self.face(f) {
-                let e = self.loops[l].edge;
+                let e = self.edge(l);
                 eligible[e] |= edge_selected(l, e);
             }
         }
         let mut edges = vec![false; self.seams.len()];
-        for (l, item) in self.loops.iter().enumerate() {
-            if !eligible[item.edge] || self.edge_use[item.edge] < 2 {
+        for l in 0..self.face_of.len() {
+            let edge = self.edge(l);
+            let m = self.first[edge] as usize;
+            if !eligible[edge] || edges[edge] || l == m {
                 continue;
             }
-            let m = self.first[item.edge].unwrap();
-            if l == m {
-                continue;
-            }
-            let (a, b) = (item.next, self.loops[m].next);
-            let (m, b) = if item.vert == self.loops[m].vert {
+            let (a, b) = (self.next(l), self.next(m));
+            let (m, b) = if self.vert(l) == self.vert(m) {
                 (m, b)
             } else {
                 (b, m)
             };
-            edges[item.edge] |= uv[l] != uv[m] || uv[a] != uv[b];
+            edges[edge] = uv[l] != uv[m] || uv[a] != uv[b];
         }
         edges
     }

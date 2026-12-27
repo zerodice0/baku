@@ -22,7 +22,7 @@ struct ElementComponent {
     inputs: Vec<(String, Rc<Data>)>,
 }
 
-fn element_value(data: &Data, index: usize) -> Value {
+pub(super) fn element_value(data: &Data, index: usize) -> Value {
     match data {
         Data::Bool(v) => literal(Scalar::Bool(v[index])),
         Data::Int(v) => literal(Scalar::Int(v[index])),
@@ -31,7 +31,7 @@ fn element_value(data: &Data, index: usize) -> Value {
         Data::Matrix(v) => Value::Matrix(v[index]),
     }
 }
-fn assign(data: &mut Data, index: usize, value: Scalar) -> Result<()> {
+pub(super) fn assign(data: &mut Data, index: usize, value: Scalar) -> Result<()> {
     match (data, value) {
         (Data::Bool(v), Scalar::Bool(a)) => v[index] = a,
         (Data::Int(v), Scalar::Int(a)) => v[index] = a,
@@ -190,15 +190,19 @@ impl Interp<'_, '_> {
         domain: i64,
     ) -> Result<Value> {
         let name = self.text(frame, index, "Name")?;
-        if name.is_empty() {
+        if !procedural_attribute_name(&name) || matches!(name.as_str(),
+            "position" | "material_index" | "sharp_face" | "sharp_edge" | "custom_normal")
+        {
             return Ok(Value::Geo(Some(geo.clone())));
         }
-        ensure!(
-            !name.starts_with('.') && name != "position" && name != "custom_normal",
-            "unsupported attribute name"
-        );
         let mask = self.field(frame, index, &["Selection"])?;
         let value = convert(self.field(frame, index, &["Value"])?, kind);
+        self.store_extended_columns(geo, domain, &mask, &[(name, value)])
+    }
+
+    pub(super) fn store_extended_columns(
+        &mut self, geo: &Rc<Geo>, domain: i64, mask: &Rc<Field>, columns: &[(String, Rc<Field>)],
+    ) -> Result<Value> {
         let component = match domain {
             4 => simzone_components::Component::Curves,
             6 => simzone_components::Component::Layers,
@@ -231,52 +235,48 @@ impl Interp<'_, '_> {
             }
             _ => bail!("invalid extended attribute domain"),
         };
+        let mut out = self.copy(geo)?;
         let mut fields =
             FieldEval::shared(&evaluation, inner_domain, self.remaining, &mut self.normals);
-        let selected = fields.bools(&mask)?;
-        let values = fields.eval(&value)?;
-        drop(fields);
-        let mut data = if selected.iter().all(|&keep| keep) {
-            Rc::unwrap_or_clone(values)
-        } else {
-            let mut data = if let Some(attr) = evaluation.attr(&name) {
-                evaluation.read_attr(attr, inner_domain)?.0.convert(kind)
+        let selected = fields.bools(mask)?;
+        let partial = selected.contains(&false);
+        for (name, value) in columns {
+            let values = fields.eval(value)?;
+            let kind = values.kind();
+            let data = if partial {
+                let old = if let Some(attr) = evaluation.attr(name) {
+                    evaluation.read_attr(attr, inner_domain)?.0.convert(kind)
+                } else { Data::zeros(kind, selected.len()) };
+                select(&selected, &values, &old)
+            } else { Rc::unwrap_or_clone(values) };
+            if domain == 5 {
+                let attrs = &mut out.instances.as_mut().expect("instance component").attrs;
+                mesh_nodes::remove_shadowed_columns(attrs, name);
+                if let Some(old) = attrs.iter_mut().find(|a| a.name == *name) {
+                    old.data = data;
+                    old.storage = Storage::Array;
+                } else {
+                    attrs.push(mesh_nodes::Attr {
+                        name: name.clone(),
+                        domain: Domain::Point,
+                        data,
+                        storage: Storage::Array,
+                    });
+                }
             } else {
-                Data::zeros(kind, selected.len())
-            };
-            let sources: Vec<_> = selected.iter().enumerate().map(|(i, &keep)| keep.then_some(i)).collect();
-            data.fill_from(&values, &sources);
-            data
-        };
-        let mut out = self.copy(geo)?;
-        if domain == 5 {
-            let attrs = &mut out.instances.as_mut().expect("instance component").attrs;
-            if let Some(old) = attrs.iter_mut().find(|a| a.name == name) {
-                std::mem::swap(&mut old.data, &mut data);
-                old.storage = Storage::Array;
-            } else {
-                attrs.push(mesh_nodes::Attr {
-                    name,
-                    domain: Domain::Point,
-                    data,
-                    storage: Storage::Array,
-                });
-            }
-        } else {
-            let out = if simzone_components::kind(&out) == component {
-                &mut out
-            } else {
-                Rc::make_mut(
-                    out.components
-                        .iter_mut()
+                let out = if simzone_components::kind(&out) == component {
+                    &mut out
+                } else {
+                    Rc::make_mut(out.components.iter_mut()
                         .find(|g| simzone_components::kind(g) == component)
-                        .expect("extended domain component"),
-                )
-            };
-            if let Some(layers) = &mut out.layers {
-                Rc::make_mut(layers).set(&name, data, Storage::Array);
-            } else {
-                out.set_attr(&name, inner_domain, data, Storage::Array);
+                        .expect("extended domain component"))
+                };
+                if let Some(layers) = &mut out.layers {
+                    Rc::make_mut(layers).set(name, data, Storage::Array);
+                } else {
+                    out.clear_shadowed_attributes(name);
+                    out.set_attr(name, inner_domain, data, Storage::Array);
+                }
             }
         }
         Ok(Value::Geo(Some(Rc::new(out))))
@@ -361,28 +361,8 @@ impl Interp<'_, '_> {
         }
         self.capture_component_field(geo, attribute_domain(domain)?, field, name)
     }
-    pub(super) fn foreach_node(
-        &mut self,
-        frame: &Rc<Frame>,
-        index: usize,
-        out: &Socket,
-    ) -> Result<Value> {
+    fn foreach_prepare(&mut self, frame: &Rc<Frame>, index: usize) -> Result<Option<(usize,Domain,i64)>> {
         let node = &frame.tree.nodes[index];
-        if node.idname == "GeometryNodeForeachGeometryElementInput" {
-            let mut scope = frame;
-            while let Some((parent, input)) = &scope.repeat {
-                if *input == index {
-                    return self
-                        .foreach
-                        .get(&(parent.id, index))
-                        .and_then(|state| state.values.get(&out.identifier))
-                        .cloned()
-                        .context("missing foreach input value");
-                }
-                scope = parent;
-            }
-            bail!("foreach input used outside its zone");
-        }
         let input = frame
             .tree
             .nodes
@@ -399,15 +379,6 @@ impl Interp<'_, '_> {
                         == Some(i64::from(node.identifier))
             })
             .context("unpaired foreach output")?;
-        if out.identifier.starts_with("Main_")
-            || !is_geometry(out) && out.identifier.starts_with("Generation_")
-        {
-            let kind = socket_kind(out).context("unsupported foreach attribute socket")?;
-            return Ok(Value::Field(Rc::new(Field::Attribute(
-                anon(frame, node, &out.identifier),
-                kind,
-            ))));
-        }
         let raw_domain =
             self.storage_int(node, "NodeGeometryForeachGeometryElementOutput", "domain")?;
         let domain = match raw_domain {
@@ -417,9 +388,7 @@ impl Interp<'_, '_> {
         };
         let key = (frame.id, input);
         if !self.foreach.contains_key(&key) {
-            let Some(source) = self.geo(frame, input, &["Geometry"])? else {
-                return Ok(Value::Geo(None));
-            };
+            let Some(source) = self.geo(frame, input, &["Geometry"])? else { return Ok(None); };
             let input_node = &frame.tree.nodes[input];
             let selection = self.field(frame, input, &["Selection"])?;
             let fields = input_node
@@ -521,6 +490,61 @@ impl Interp<'_, '_> {
                 },
             );
         }
+        Ok(Some((input,domain,raw_domain)))
+    }
+
+    fn foreach_body(&mut self, frame: &Rc<Frame>, input: usize, domain: Domain, point: usize, wants_element: bool) -> Result<Rc<Frame>> {
+        let state = self.foreach.get_mut(&(frame.id,input)).expect("foreach state");
+        if let Some(body) = &state.body { return Ok(body.clone()); }
+        let source = &state.components[state.at_component];
+        charge(self.remaining,1)?;
+        self.frame_count += 1;
+        let mut values = HashMap::from([("Index".into(),literal(Scalar::Int(point as i32)))]);
+        if wants_element {
+            values.insert("Element".into(),element(&source.geo,domain,point,self.remaining)?);
+        }
+        for (id,data) in &source.inputs { values.insert(id.clone(),element_value(data,point)); }
+        let body = Rc::new(Frame { id:self.frame_count,depth:frame.depth,tree:frame.tree.clone(),
+            parent:frame.parent.clone(),repeat:Some((frame.clone(),input)),closure:frame.closure.clone() });
+        state.values = values;
+        state.body = Some(body.clone());
+        Ok(body)
+    }
+
+    pub(super) fn foreach_viewer_frame(&mut self, frame: &Rc<Frame>, index: usize, mut inspection: usize) -> Result<Rc<Frame>> {
+        let (input,domain,_) = self.foreach_prepare(frame,index)?.context("Viewer foreach zone has no geometry")?;
+        let state = self.foreach.get_mut(&(frame.id,input)).expect("foreach state");
+        for (component,source) in state.components.iter().enumerate() {
+            if let Some(&point) = source.indices.get(inspection) {
+                state.at_component = component;
+                state.at_element = inspection;
+                state.body = None;
+                return self.foreach_body(frame,input,domain,point,true);
+            }
+            inspection -= source.indices.len();
+        }
+        anyhow::bail!("Viewer foreach inspection index is outside the zone")
+    }
+
+    pub(super) fn foreach_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let node = &frame.tree.nodes[index];
+        if node.idname == "GeometryNodeForeachGeometryElementInput" {
+            let mut scope = frame;
+            while let Some((parent, input)) = &scope.repeat {
+                if *input == index {
+                    return self.foreach.get(&(parent.id,index)).and_then(|state| state.values.get(&out.identifier))
+                        .cloned().context("missing foreach input value");
+                }
+                scope = parent;
+            }
+            bail!("foreach input used outside its zone");
+        }
+        if out.identifier.starts_with("Main_") || !is_geometry(out) && out.identifier.starts_with("Generation_") {
+            let kind = socket_kind(out).context("unsupported foreach attribute socket")?;
+            return Ok(Value::Field(Rc::new(Field::Attribute(anon(frame,node,&out.identifier),kind))));
+        }
+        let Some((input,domain,raw_domain)) = self.foreach_prepare(frame,index)? else { return Ok(Value::Geo(None)); };
+        let key = (frame.id,input);
         let wants_element = frame.tree.nodes[input]
             .outputs
             .iter()
@@ -550,33 +574,7 @@ impl Interp<'_, '_> {
                 state.at_element = 0;
                 continue;
             };
-            let body = if let Some(body) = &state.body {
-                body.clone()
-            } else {
-                charge(self.remaining, 1)?;
-                self.frame_count += 1;
-                let mut values = HashMap::new();
-                values.insert("Index".into(), literal(Scalar::Int(which as i32)));
-                if wants_element {
-                    values.insert(
-                        "Element".into(),
-                        element(&src.geo, domain, which, self.remaining)?,
-                    );
-                }
-                for (id, data) in &src.inputs {
-                    values.insert(id.clone(), element_value(data, which));
-                }
-                let body = Rc::new(Frame {
-                    id: self.frame_count,
-                    depth: frame.depth,
-                    tree: frame.tree.clone(),
-                    parent: frame.parent.clone(),
-                    repeat: Some((frame.clone(), input)),
-                });
-                state.values = values;
-                state.body = Some(body.clone());
-                body
-            };
+            let body = self.foreach_body(frame,input,domain,which,wants_element)?;
             let outputs = fields
                 .iter()
                 .map(|s| self.input(&body, index, s))

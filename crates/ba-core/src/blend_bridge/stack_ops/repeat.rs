@@ -2,7 +2,7 @@
 use super::super::{ExtraLayers, Step, charge};
 use crate::blend_bridge::shared_plan::SharedPlans;
 use anyhow::{Result, ensure};
-use ba_blend::mesh::{Mesh, MeshDomain};
+use ba_blend::mesh::{Mesh, MeshDomain, gather_layers};
 use ba_geonodes_gpu::{Direction, Modifier};
 use glam::{Mat4, Vec3};
 use rustc_hash::FxHashMap;
@@ -40,9 +40,10 @@ struct PlanKey {
     offsets: Vec<i32>,
     corners: Vec<i32>,
     edges: Vec<[i32; 2]>,
+    corner_edges: Vec<i32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Plan {
     offsets: Vec<i32>,
     corners: Vec<i32>,
@@ -67,17 +68,25 @@ fn compile(mesh: &Mesh, layout: &Layout) -> Option<Plan> {
     let loops = mesh.corner_verts.len();
     let faces = mesh.face_count();
     let edges = mesh.edges.len();
+    if mesh.edges.iter().flatten().any(|&v| v as usize >= layout.points) {
+        return None;
+    }
     let edge_key = |a: i32, b: i32| (a.min(b), a.max(b));
-    let mut lookup = FxHashMap::default();
-    let mut base_edges = Vec::new();
-    if edges != 0 && edges <= loops {
+    let mut reconstructed = Vec::new();
+    let authored = mesh.corner_edges.len() == loops
+        && mesh.face_offsets.windows(2).all(|w| {
+            let range = w[0] as usize..w[1] as usize;
+            let verts = &mesh.corner_verts[range.clone()];
+            verts.iter().zip(verts.iter().cycle().skip(1)).zip(&mesh.corner_edges[range])
+                .all(|((&a, &b), &e)| mesh.edges.get(e as usize)
+                    .is_some_and(|&[x, y]| (x, y) == (a, b) || (x, y) == (b, a)))
+        });
+    if !authored && edges != 0 {
+        let mut lookup = FxHashMap::default();
         for (e, &[a, b]) in mesh.edges.iter().enumerate() {
-            if a as usize >= layout.points || b as usize >= layout.points {
-                return None;
-            }
             lookup.insert(edge_key(a, b), e as i32);
         }
-        base_edges.reserve(loops);
+        reconstructed.reserve(loops);
         'faces: for w in mesh.face_offsets.windows(2) {
             let face = &mesh.corner_verts[w[0] as usize..w[1] as usize];
             for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
@@ -87,14 +96,15 @@ fn compile(mesh: &Mesh, layout: &Layout) -> Option<Plan> {
                     }
                     // Array follows the generic builder when authored edges
                     // do not cover all faces: leave edge reconstruction lazy.
-                    base_edges.clear();
+                    reconstructed.clear();
                     break 'faces;
                 };
-                base_edges.push(e);
+                reconstructed.push(e);
             }
         }
     }
-    let has_edges = !base_edges.is_empty();
+    let base_edges = if authored { &mesh.corner_edges } else { &reconstructed };
+    let has_edges = edges != 0 && base_edges.len() == loops;
     let mut plan = Plan {
         offsets: Vec::with_capacity(copies * faces + 1),
         corners: Vec::with_capacity(copies * loops),
@@ -135,25 +145,33 @@ fn compile(mesh: &Mesh, layout: &Layout) -> Option<Plan> {
     Some(plan)
 }
 
-fn plan(mesh: &Mesh, layout: Layout) -> Option<Arc<Plan>> {
+fn plan(mesh: &Mesh, layout: Layout) -> Option<Plan> {
+    let bytes = (mesh.face_offsets.len() + mesh.corner_verts.len()) * size_of::<i32>()
+        + mesh.edges.len() * size_of::<[i32; 2]>();
+    let output = (bytes + mesh.corner_verts.len() * size_of::<i32>()).saturating_mul(layout.copies);
+    if (bytes + mesh.corner_edges.len() * size_of::<i32>()).saturating_add(output) >= 32 << 20 {
+        return compile(mesh, &layout);
+    }
     PLANS.get(
         |key| key.layout == layout && key.offsets == mesh.face_offsets
-            && key.corners == mesh.corner_verts && key.edges == mesh.edges,
+            && key.corners == mesh.corner_verts && key.edges == mesh.edges
+            && key.corner_edges == mesh.corner_edges,
         || PlanKey {
             layout,
             offsets: mesh.face_offsets.clone(),
             corners: mesh.corner_verts.clone(),
             edges: mesh.edges.clone(),
+            corner_edges: mesh.corner_edges.clone(),
         },
         || {
             let Some(plan) = compile(mesh, &layout) else { return (None, usize::MAX) };
             let bytes = size_of::<PlanKey>() + size_of::<Plan>()
                 + (plan.offsets.capacity() + plan.corners.capacity() + plan.corner_edges.capacity()
-                    + mesh.face_offsets.len() + mesh.corner_verts.len()) * size_of::<i32>()
+                    + mesh.face_offsets.len() + mesh.corner_verts.len() + mesh.corner_edges.len()) * size_of::<i32>()
                 + (plan.edges.capacity() + mesh.edges.len()) * size_of::<[i32; 2]>();
             (Some(Arc::new(plan)), bytes)
         },
-    )
+    ).map(Arc::unwrap_or_clone)
 }
 
 fn duplicate<T: Clone>(source: &[T], copies: usize) -> Vec<T> {
@@ -164,7 +182,10 @@ fn duplicate<T: Clone>(source: &[T], copies: usize) -> Vec<T> {
     out
 }
 
-fn write_layers(source: &Mesh, result: &mut Mesh, copies: usize, winding: Winding, finite: bool) -> Result<()> {
+fn write_layers(
+    source: &Mesh, result: &mut Mesh, copies: usize, winding: Winding, finite: bool,
+    uv_offset: Option<[f32; 2]>,
+) -> Result<()> {
     fn corners<T: Copy>(source: &[T], offsets: &[i32], copies: usize, winding: Winding) -> Vec<T> {
         if source.is_empty() || winding == Winding::Forward {
             return duplicate(source, copies);
@@ -189,12 +210,26 @@ fn write_layers(source: &Mesh, result: &mut Mesh, copies: usize, winding: Windin
         }
     }
 
+    let repeat_uvs = |base: &[[f32; 2]]| {
+        let mut values = corners(base, &source.face_offsets, copies, winding);
+        if let Some([u, v]) = uv_offset && (u != 0. || v != 0.) && !base.is_empty() {
+            for (copy, chunk) in values.chunks_exact_mut(base.len()).enumerate().skip(1) {
+                let du = u * copy as f32;
+                let dv = v * copy as f32;
+                for [x, y] in chunk {
+                    *x += du;
+                    *y += dv;
+                }
+            }
+        }
+        values
+    };
     ensure!(source.uvs.is_empty() || source.uvs.len() == source.corner_verts.len(), "invalid UV domain");
     ensure!(!finite || source.uvs.iter().flatten().all(|v| v.is_finite()), "invalid evaluated UV domain");
     result.uvs = if copies == 1 {
         Arc::clone(&source.uvs)
     } else {
-        corners(&source.uvs, &source.face_offsets, copies, winding).into()
+        repeat_uvs(&source.uvs).into()
     };
     let mut extra = ExtraLayers::from_mesh(source);
     extra.uv_maps.retain_mut(|(_, active, values)| {
@@ -205,7 +240,7 @@ fn write_layers(source: &Mesh, result: &mut Mesh, copies: usize, winding: Windin
             return false;
         }
         if copies > 1 {
-            *values = corners(values, &source.face_offsets, copies, winding);
+            *values = repeat_uvs(values);
         }
         true
     });
@@ -232,6 +267,15 @@ fn write_layers(source: &Mesh, result: &mut Mesh, copies: usize, winding: Windin
     }
     extra.attach(result);
     let faces = source.face_count();
+    if !source.layers.is_empty() {
+        let each = |len: usize| duplicate(&(0..len).collect::<Vec<_>>(), copies);
+        let corner_map = corners(
+            &(0..source.corner_verts.len()).collect::<Vec<_>>(), &source.face_offsets, copies, winding,
+        );
+        result.layers = gather_layers(
+            &source.layers, &each(source.positions.len()), &each(source.edges.len()), &each(faces), &corner_map,
+        );
+    }
     result.material_indices = (0..copies).flat_map(|_| {
         (0..faces).map(|f| source.material_indices.get(f).copied().unwrap_or(0).max(0))
     }).collect();
@@ -242,13 +286,26 @@ fn write_layers(source: &Mesh, result: &mut Mesh, copies: usize, winding: Windin
 }
 
 pub(in crate::blend_bridge::eval) fn evaluate(mesh: &Mesh, step: &Step, remaining: &mut usize) -> Result<Option<Mesh>> {
+    evaluate_repeat(mesh, step, remaining, None)
+}
+
+pub(super) fn array_unmerged(mesh: &Mesh, array: ba_geonodes_gpu::Array, uv_offset: [f32; 2], remaining: &mut usize) -> Result<Option<Mesh>> {
+    evaluate_repeat(mesh, &Step::Geometry(Modifier::Array(array), None), remaining, Some(uv_offset))
+}
+
+fn evaluate_repeat(mesh: &Mesh, step: &Step, remaining: &mut usize, array_uv_offset: Option<[f32; 2]>) -> Result<Option<Mesh>> {
     let points = mesh.positions.len();
     let loops = mesh.corner_verts.len();
     let (copies, winding, attr_winding, array, reflection) = match step {
         Step::Geometry(Modifier::Array(a), None) if a.merge.is_none() => {
-            (a.count as usize, Winding::Forward, if a.object.determinant() < 0. { Winding::Reverse } else { Winding::Forward }, Some(a), None)
+            let winding = if array_uv_offset.is_none() && a.object.determinant() < 0. {
+                Winding::Reverse
+            } else {
+                Winding::Forward
+            };
+            (a.count as usize, Winding::Forward, winding, Some(a), None)
         }
-        Step::Reflection(matrix, None, _) => (2, Winding::Reflect, Winding::Reflect, None, Some(*matrix)),
+        Step::Reflection(matrix, None, _, None) => (2, Winding::Reflect, Winding::Reflect, None, Some(*matrix)),
         Step::Geometry(Modifier::Displace(d), None) if !matches!(d.direction, Direction::Normal) => {
             if !checked_domain(mesh) {
                 return Ok(None);
@@ -262,12 +319,12 @@ pub(in crate::blend_bridge::eval) fn evaluate(mesh: &Mesh, step: &Step, remainin
                 ..Mesh::default()
             };
             d.apply_axis_cpu(&mut out.positions)?;
-            write_layers(mesh, &mut out, 1, Winding::Forward, true)?;
+            write_layers(mesh, &mut out, 1, Winding::Forward, true, None)?;
             return Ok(Some(out));
         }
         _ => return Ok(None),
     };
-    if points == 0 || mesh.sharp_edge.contains(&true) {
+    if points == 0 || (array_uv_offset.is_none() && mesh.sharp_edge.contains(&true)) {
         // Authored sharp-edge semantics also depend on selection and edge
         // merging; retain the general implementation for those streams.
         return Ok(None);
@@ -281,17 +338,17 @@ pub(in crate::blend_bridge::eval) fn evaluate(mesh: &Mesh, step: &Step, remainin
     ensure!(work <= *remaining, "scene modifier work limit");
     let transforms = array.map(|a| a.replication_transforms(mesh.positions.iter().copied().map(Vec3::from))).transpose()?;
     let winding = match &transforms {
-        Some((true, _)) => Winding::Reverse,
+        Some((true, _)) if array_uv_offset.is_none() => Winding::Reverse,
         _ => winding,
     };
     let Some(plan) = plan(mesh, Layout { points, copies, winding }) else { return Ok(None) };
     charge(remaining, work)?;
     let mut out = Mesh {
         positions: Vec::with_capacity(points * copies),
-        face_offsets: plan.offsets.clone(),
-        corner_verts: plan.corners.clone(),
-        edges: plan.edges.clone(),
-        corner_edges: plan.corner_edges.clone(),
+        face_offsets: plan.offsets,
+        corner_verts: plan.corners,
+        edges: plan.edges,
+        corner_edges: plan.corner_edges,
         old: mesh.old,
         ..Mesh::default()
     };
@@ -308,6 +365,16 @@ pub(in crate::blend_bridge::eval) fn evaluate(mesh: &Mesh, step: &Step, remainin
             out.positions.push(q.truncate().to_array());
         }
     }
-    write_layers(mesh, &mut out, copies, attr_winding, reflection.is_none())?;
+    write_layers(mesh, &mut out, copies, attr_winding, reflection.is_none(), array_uv_offset)?;
+    if array_uv_offset.is_some() {
+        if out.vertex_groups.is_empty() {
+            out.vertex_groups.clone_from(&mesh.vertex_groups);
+        }
+        out.crease_vertices = duplicate(&mesh.crease_vertices, copies);
+        if out.edges.len() == mesh.edges.len() * copies {
+            out.crease_edges = duplicate(&mesh.crease_edges, copies);
+            out.sharp_edge = duplicate(&mesh.sharp_edge, copies);
+        }
+    }
     Ok(Some(out))
 }

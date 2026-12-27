@@ -398,8 +398,8 @@ fn cli_and_mcp_submit_background_jobs() {
         error.message
     );
 
-    // MCP: tools/list advertises the job keys on long-running tools, and a background
-    // tools/call queues a job on any tool (the daemon validates the full job options).
+    // MCP lists compact entry points; ba_describe supplies each command's job schema.
+    // A background call still queues a job and the daemon validates its options.
     let mut mcp = Command::new(&ba_bin)
         .args(["--session", "lat-test", "--no-start", "mcp"])
         .env("BAKU_RUNTIME_DIR", daemon.runtime_dir())
@@ -415,6 +415,8 @@ fn cli_and_mcp_submit_background_jobs() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-jobs", "version": "0"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ba_describe", "arguments": {"command": "render.sequence", "full": true}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "ba_describe", "arguments": {"command": "job.wait", "full": true}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"background": true, "job_name": "mcp-bg"}}}),
         ] {
             writeln!(stdin, "{message}").expect("write mcp");
@@ -432,20 +434,21 @@ fn cli_and_mcp_submit_background_jobs() {
             .unwrap_or_else(|| panic!("no MCP response {id}: {responses:?}"))
     };
     let tools = by_id(2)["result"]["tools"].as_array().expect("tools");
-    let schema_of = |name: &str| {
-        tools
-            .iter()
-            .find(|t| t["name"] == name)
-            .map(|t| t["inputSchema"].clone())
-            .unwrap_or_else(|| panic!("tool {name} missing"))
+    assert!(tools.iter().any(|tool| tool["name"] == "ba_call"));
+    let schema_of = |id| {
+        let reply = by_id(id);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        reply["result"]["structuredContent"]["params_schema"]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("missing command properties: {reply}"))
     };
     for key in ["background", "job_name"] {
         assert!(
-            schema_of("render_sequence")["properties"][key].is_object(),
-            "render_sequence inputSchema lacks {key}"
+            schema_of(4).get(key).is_some_and(Value::is_object),
+            "render.sequence params_schema lacks {key}"
         );
     }
-    assert!(schema_of("job_wait")["properties"]["background"].is_null());
+    assert!(!schema_of(5).contains_key("background"));
     let call = by_id(3);
     assert_ne!(call["result"]["isError"], true, "{call}");
     let text = call["result"]["content"][0]["text"].as_str().expect("text");

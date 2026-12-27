@@ -781,6 +781,12 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  verify [--project DIR]                                 re-verify lock, blobs & index\n",
             "  remove <id> [--project DIR]                            remove from lock & re-index\n"
         ),
+        "studio" => concat!(
+            "Usage: ba [--session NAME] [--no-start] studio [--script FILE]\n\n",
+            "Open Baku Studio on a daemon session. Closing Studio leaves the session running.\n",
+            "--script takes a JSON array of steps (open, move, click, key, text, wait_idle, screenshot).\n",
+            "Positions are window points from the top left. Paths are relative to the script.\n"
+        ),
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
         }

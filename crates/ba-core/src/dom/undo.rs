@@ -1,15 +1,12 @@
 //! Explicit Blender editor undo steps over the document's shared block revisions.
 use super::{Checkpoint, Document, NativeEngine, Result, generation};
 use crate::blend_bridge::path_dependent;
-use std::collections::VecDeque;
+use im::Vector;
 use std::sync::Arc;
-
-const MAX_STEPS: usize = 32;
-const MAX_CHANGED_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub(super) struct History {
-    steps: VecDeque<(Arc<Checkpoint>, usize)>,
+    steps: Vector<(Arc<Checkpoint>, usize)>,
     cursor: usize,
 }
 
@@ -19,15 +16,28 @@ impl History {
         (index < self.steps.len()).then_some(index)
     }
 
-    fn push(&mut self, checkpoint: Checkpoint, bytes: usize) {
-        self.steps.truncate(self.cursor + 1);
+    fn push(&mut self, checkpoint: Checkpoint, bytes: usize, steps: usize, memory_limit: usize) {
+        let at_tip = self.cursor + 1 == self.steps.len();
+        // `im::Vector::truncate` panics past the end, which the first step reaches.
+        if self.cursor + 1 < self.steps.len() {
+            self.steps.truncate(self.cursor + 1);
+        }
+        if at_tip && self.steps.len() > steps {
+            self.steps = self.steps.split_off(self.steps.len() - steps);
+        }
         self.steps.push_back((Arc::new(checkpoint), bytes));
-        // The first frame is the baseline. Only deltas between retained frames
-        // count toward the extra authored-block budget.
-        while self.steps.len() > MAX_STEPS || self.steps.iter().skip(1)
-            .fold(0usize, |total, (_, bytes)| total.saturating_add(*bytes)) > MAX_CHANGED_BYTES
-        {
-            self.steps.pop_front();
+        if memory_limit != 0 {
+            // Keep the step that crosses the limit as the baseline: its delta
+            // belongs to the predecessor we are dropping.
+            let mut bytes = 0usize;
+            let discard = self.steps.iter().enumerate().skip(1).rev()
+                .find_map(|(index, (_, size))| {
+                    bytes = bytes.saturating_add(*size);
+                    (bytes > memory_limit).then_some(index.min(self.steps.len() - 2))
+                });
+            if let Some(discard) = discard {
+                self.steps = self.steps.split_off(discard);
+            }
         }
         self.cursor = self.steps.len() - 1;
     }
@@ -36,10 +46,30 @@ impl History {
 impl NativeEngine {
     /// Record an explicit editor step without serializing the scene.
     pub fn editor_undo_push(&mut self) -> Result<()> {
+        self.editor_undo_push_inner(true)
+    }
+
+    /// Record an authored modal edit before rebuilding its viewport geometry.
+    /// A live observer still receives the evaluated graph on transaction publication.
+    pub fn editor_undo_push_deferred(&mut self) -> Result<()> {
+        self.editor_undo_push_inner(false)
+    }
+
+    fn editor_undo_push_inner(&mut self, pin_graph: bool) -> Result<()> {
+        let (steps, memory_limit) = self.with_user_preferences(|user| {
+            let root = user.root();
+            Ok((
+                user.int(root, "undosteps").unwrap_or(32).max(0) as usize,
+                (user.int(root, "undomemory").unwrap_or(0).max(0) as usize).saturating_mul(1024 * 1024),
+            ))
+        })?;
+        if steps == 0 {
+            return Ok(());
+        }
         self.materialize_pending_link()?;
         // The next step's edits can use the pinned graph as their incremental
         // base. Leave files and unsupported intermediate states deferred.
-        if self.in_transaction && self.doc.dirty && !path_dependent(self.document())
+        if pin_graph && self.in_transaction && self.doc.dirty && !path_dependent(self.document())
             && let Ok(evaluated) = self.doc.evaluation()
         {
             let mut doc = evaluated.clone();
@@ -52,18 +82,63 @@ impl NativeEngine {
         checkpoint.document.editor_undo = None;
         checkpoint.document.undo_bytes = 0;
         let history = self.doc.editor_undo.get_or_insert_with(Arc::default);
-        Arc::make_mut(history).push(checkpoint, std::mem::take(&mut self.doc.undo_bytes));
+        Arc::make_mut(history).push(checkpoint, std::mem::take(&mut self.doc.undo_bytes), steps, memory_limit);
         Ok(())
+    }
+
+    /// Replace an explicitly recorded result when Blender's Adjust Last
+    /// Operation reruns it, rather than accumulating a second undo step.
+    pub fn editor_undo_replace_repeated(&mut self, replaced: &Checkpoint) -> Result<()> {
+        let Some(history) = &replaced.document.editor_undo else { return Ok(()); };
+        let Some((current, _)) = history.steps.get(history.cursor) else { return Ok(()); };
+        if history.cursor == 0 || current.document.doc_generation != replaced.document.doc_generation {
+            return Ok(());
+        }
+        let mut previous = history.clone();
+        Arc::make_mut(&mut previous).cursor -= 1;
+        self.doc.editor_undo = Some(previous);
+        self.editor_undo_push()
+    }
+
+    /// The current authored state must be the predecessor of a new editor operation.
+    pub fn editor_undo_ensure_baseline(&mut self) -> Result<()> {
+        if self.doc.editor_undo.as_ref().is_some_and(|history| {
+            history.steps.get(history.cursor).is_some_and(|(checkpoint,_)| {
+                !self.authored_changed_since(checkpoint)
+            })
+        }) { return Ok(()); }
+        self.editor_undo_push()
     }
 
     pub fn editor_undo_available(&self, redo: bool) -> bool {
         self.doc.editor_undo.as_ref().and_then(|h| h.target(redo)).is_some()
     }
 
+    pub fn editor_undo_initialized(&self) -> bool {
+        self.doc.editor_undo.is_some()
+    }
+
+    /// Native operator arguments live in the dispatcher, outside undo checkpoints.
+    pub fn editor_repeat_operator<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.editor_repeat_operator.as_ref().cloned()?.downcast().ok()
+    }
+
+    pub fn set_editor_repeat_operator<T: std::any::Any + Send + Sync>(&mut self, step: Option<Arc<T>>) {
+        self.editor_repeat_operator = step.map(|step| step as Arc<dyn std::any::Any + Send + Sync>);
+    }
+
     pub fn editor_undo_step(&mut self, redo: bool) -> Result<bool> {
+        let Some(index) = self.doc.editor_undo.as_ref().and_then(|history| history.target(redo)) else { return Ok(false); };
+        self.editor_undo_jump(index)
+    }
+
+    pub fn editor_undo_jump(&mut self, index: usize) -> Result<bool> {
         let Some(mut history) = self.doc.editor_undo.clone() else { return Ok(false); };
-        let Some(index) = history.target(redo) else { return Ok(false); };
-        self.restore(&history.steps[index].0)?;
+        let Some((step, _)) = history.steps.get(index) else { return Ok(false); };
+        if history.cursor == index { return Ok(false); }
+        self.restore(step)?;
+        self.session_jobs_clear();
+        self.tracking_cache_clear();
         Arc::make_mut(&mut history).cursor = index;
         self.doc.editor_undo = Some(history);
         Ok(true)
@@ -83,7 +158,7 @@ impl NativeEngine {
             return None;
         }
         let mut portable = doc.blend().clone_shared();
-        if portable.clean_file_paths() {
+        if !matches!(portable.clean_file_paths(), Ok(false)) {
             return None;
         }
         let source = doc.evaluation().ok()?;
@@ -98,7 +173,7 @@ impl NativeEngine {
         doc.pending_rna_warnings.clear();
         doc.apidata_buffers = Arc::default();
         doc.apidata_cleared_users = Arc::default();
-        doc.local_asset_catalogs = Arc::default();
+        doc.asset_catalog_session = Arc::default();
         doc.denoise_use_gpu_override = None;
         doc.driver_state = Arc::default();
         doc.lazy = Arc::default();
@@ -125,6 +200,8 @@ impl NativeEngine {
             let graph = (*doc.graph).clone();
             self.publish(doc, graph)?;
         }
+        self.session_jobs_clear();
+        self.tracking_cache_clear();
         Ok(true)
     }
 }
@@ -159,15 +236,49 @@ mod tests {
     }
 
     #[test]
+    fn editor_history_retains_the_configured_number_of_undo_steps() -> Result<()> {
+        let mut engine = NativeEngine::from_bytes(&crate::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }.encode()?)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        engine.edit_user_preference(|user| Ok(user.set_int(user.root(), "undosteps", 50)?))?;
+        engine.transaction(|scene| {
+            scene.editor_undo_push()?;
+            for x in 1..=51 {
+                scene.set_vec(cube, "location", &[x as f32, 0., 0.])?;
+                scene.editor_undo_push()?;
+            }
+            for x in (1..=50).rev() {
+                assert!(scene.editor_undo_step(false)?);
+                assert_eq!(scene.get_json(cube, "location")?[0].as_f64(), Some(f64::from(x)));
+            }
+            assert!(!scene.editor_undo_step(false)?);
+            for x in 2..=51 {
+                assert!(scene.editor_undo_step(true)?);
+                assert_eq!(scene.get_json(cube, "location")?[0].as_f64(), Some(f64::from(x)));
+            }
+            assert!(!scene.editor_undo_step(true)?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn editor_history_survives_transactions_and_discards_the_redo_branch() -> Result<()> {
         let mut engine = NativeEngine::from_bytes(&crate::dom::ResetSpec {
             factory: true,
             ..Default::default()
         }.encode()?)?;
         let cube = engine.find(Kind::Object, "Cube")?;
+        let camera = engine.find(Kind::Object, "Camera")?;
+        let camera_revision = engine.document().id_revision(camera.old());
+        let cube_bytes = engine.document().id_payload(cube.old()).unwrap().len();
         engine.editor_undo_push()?;
         engine.set_vec(cube, "location", &[1., 0., 0.])?;
         engine.editor_undo_push()?;
+        let history = engine.doc.editor_undo.as_ref().unwrap();
+        assert_eq!(history.steps[history.cursor].1, cube_bytes);
+        assert_eq!(engine.document().id_revision(camera.old()), camera_revision);
         assert!(engine.editor_undo_step(false)?);
         assert_eq!(engine.get_json(cube, "location")?[0], serde_json::json!(0.));
         let failed: Result<()> = engine.transaction(|scene| {

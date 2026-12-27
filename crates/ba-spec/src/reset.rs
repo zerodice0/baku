@@ -27,6 +27,8 @@ pub struct ResetSpec {
     pub fps: i32,
     /// Also delete this session's snapshots.
     pub clear_snapshots: bool,
+    /// Keep the objects from the factory startup scene.
+    pub factory_startup: bool,
 }
 
 impl Default for ResetSpec {
@@ -38,6 +40,7 @@ impl Default for ResetSpec {
             samples: 16,
             fps: 24,
             clear_snapshots: false,
+            factory_startup: false,
         }
     }
 }
@@ -61,13 +64,14 @@ impl ResetSpec {
                 .get("clear_snapshots")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.clear_snapshots),
+            factory_startup: params.get("factory_startup").and_then(Value::as_bool).unwrap_or(defaults.factory_startup),
         }
     }
 
     /// The daemon's reply for a successful reset.
     pub fn result(&self) -> Value {
         json!({
-            "object_count": 0,
+            "object_count": if self.factory_startup { 3 } else { 0 },
             "engine": RESET_ENGINE,
             "resolution": [self.width, self.height, RESET_PERCENTAGE],
             "fps": self.fps,

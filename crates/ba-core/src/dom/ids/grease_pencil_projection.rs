@@ -1,12 +1,12 @@
 use super::*;
 use crate::dom::{
     geom::bvh::TriBvh,
-    render::grease_pencil::{entity_matrix, record_transform},
+    render::grease_pencil::entity_matrix,
 };
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use std::{
     collections::{BTreeMap, HashMap},
-    f32::consts::{PI, TAU},
+    f32::consts::TAU,
 };
 
 struct Geometry {
@@ -135,27 +135,35 @@ fn pf(d: Value<'_>, name: &str, p: usize, fallback: f32) -> f32 {
         .map_or(fallback, |x| x[0])
 }
 
+/// Counter-clockwise arc from `center + from` to `center + to`, sampled like Blender: the
+/// angle and point count are rounded in double precision, the points rotate incrementally,
+/// and a zero direction leaves only the center.
 fn arc(center: Vec3, from: Vec2, to: Vec2, res: u32) -> impl Iterator<Item = Vec3> {
-    let angle = (-from.perp_dot(to)).atan2(-from.dot(to)) + PI;
-    let n = if from == Vec2::ZERO || to == Vec2::ZERO {
-        1
+    use std::f64::consts::PI;
+    let xy = center.truncate();
+    let (from, to) = ((xy + from) - xy, (xy + to) - xy);
+    let (from, angle) = if from == Vec2::ZERO || to == Vec2::ZERO {
+        (Vec2::ZERO, 0.)
     } else {
-        (((1 << (res + 1)) + 1) as f32 * angle.abs() / PI) as u32
-    }
-    .max(1);
-    let delta = angle / (n - 1).max(1) as f32;
-    (0..n).map(move |i| center + (glam::Mat2::from_angle(i as f32 * delta) * from).extend(0.))
+        (from, (f64::from((-from.perp_dot(to)).atan2(-from.dot(to))) + PI) as f32)
+    };
+    let full = ((1u32 << (res + 1)) + 1) as f32;
+    let n = ((f64::from(full * angle.abs()) / PI) as u32).max(1);
+    let (sin, cos) = (angle / (n - 1).max(1) as f32).sin_cos();
+    std::iter::successors(Some(from), move |v| Some(Vec2::new(cos * v.x - sin * v.y, sin * v.x + cos * v.y)))
+        .take(n as usize)
+        .map(move |v| center + v.extend(0.))
 }
-struct Perimeter<'a> {
-    d: Value<'a>,
-    coords: Vec<Vec3>,
+struct Perimeter<'a, F> {
+    coords: &'a [Vec3],
+    attributes: F,
     scale: f32,
     offset: f32,
     subdiv: u32,
 }
-impl Perimeter<'_> {
+impl<F:Fn(usize,bool)->f32> Perimeter<'_, F> {
     fn radius(&self, i: usize) -> f32 {
-        (pf(self.d, "radius", i, 0.01) * self.scale + self.offset).max(0.)
+        ((self.attributes)(i,false) * self.scale + self.offset).max(0.)
     }
     fn normal(dir: Vec2) -> Vec2 {
         Vec2::new(dir.y, -dir.x)
@@ -198,7 +206,7 @@ impl Perimeter<'_> {
         );
         let (n, m) = (Self::normal(dd), Self::normal(dp));
         let outer = dp.perp_dot(dd) >= 0.;
-        let limit = pf(self.d, "miter_angle", b, 0.);
+        let limit = (self.attributes)(b,true);
         let r = self.radius(b);
         if outer && limit <= 0. {
             return Self::append(out, b, arc(point, m * r, n * r, self.subdiv));
@@ -221,6 +229,82 @@ impl Perimeter<'_> {
     }
 }
 
+pub(in crate::dom) fn outline_perimeter(
+    coords: &[Vec3],
+    attributes: impl Fn(usize, bool) -> f32,
+    cyclic: bool,
+    caps: [bool; 2],
+    scale: f32,
+    offset: f32,
+    subdiv: u32,
+    mut emit: impl FnMut(Vec<(usize, Vec3)>) -> Result<()>,
+) -> Result<()> {
+    let perimeter = Perimeter { coords, attributes, scale, offset, subdiv };
+    let n = perimeter.coords.len();
+    let mut points = Vec::new();
+    if n == 1 {
+        let count = 1 << (subdiv + 2);
+        let (sin, cos) = (TAU / count as f32).sin_cos();
+        let center = perimeter.coords[0];
+        let radius = perimeter.radius(0);
+        Perimeter::<fn(usize, bool) -> f32>::append(
+            &mut points, 0,
+            std::iter::successors(Some(Vec2::new(radius, 0.)), |v|
+                Some(Vec2::new(cos * v.x - sin * v.y, sin * v.x + cos * v.y)))
+                .take(count).map(|v| center + v.extend(0.)),
+        )?;
+        emit(points)?;
+    } else if cyclic && n > 1 {
+        for reverse in [false, true] {
+            let index = |j| if reverse { n - 1 - j } else { j };
+            for j in 0..n {
+                perimeter.corner(&mut points, index((j + n - 1) % n), index(j), index((j + 1) % n))?;
+            }
+            emit(std::mem::take(&mut points))?;
+        }
+    } else if n > 1 {
+        perimeter.cap(&mut points, 0, 1, caps[0])?;
+        for j in 1..n - 1 { perimeter.corner(&mut points, j - 1, j, j + 1)?; }
+        perimeter.cap(&mut points, n - 1, n - 2, caps[1])?;
+        for j in (1..n - 1).rev() { perimeter.corner(&mut points, j + 1, j, j - 1)?; }
+        emit(points)?;
+    }
+    Ok(())
+}
+
+pub(super) fn vector_outline(coords:Vec<Vec3>,attributes:impl Fn(usize,bool)->f32,
+                             cyclic:bool,flat:[bool;2],layer_to_view:Mat4) -> Result<Vec<Vec<Vec3>>> {
+    let scale = (layer_to_view.x_axis.truncate().length() +
+                 layer_to_view.y_axis.truncate().length() +
+                 layer_to_view.z_axis.truncate().length()) / 3.;
+    let perimeter = Perimeter {coords:&coords,attributes,scale,offset:0.,subdiv:3};
+    let mut result = Vec::with_capacity(2);
+    let mut add = |points: Vec<(usize,Vec3)>| { result.push(points.into_iter().map(|(_,p)|p).collect()); };
+    let n = perimeter.coords.len();
+    if n == 1 {
+        let r = perimeter.radius(0);
+        let p = perimeter.coords[0];
+        add((0..32).map(|j| (0,p + (Vec2::from_angle(TAU*j as f32/32.)*r).extend(0.))).collect());
+    } else if cyclic {
+        for reverse in [false,true] {
+            let index = |j| if reverse { n-1-j } else { j };
+            let mut points = Vec::new();
+            for j in 0..n {
+                perimeter.corner(&mut points,index((j+n-1)%n),index(j),index((j+1)%n))?;
+            }
+            add(points);
+        }
+    } else if n > 1 {
+        let mut points = Vec::new();
+        perimeter.cap(&mut points,0,1,flat[0])?;
+        for j in 1..n-1 { perimeter.corner(&mut points,j-1,j,j+1)?; }
+        perimeter.cap(&mut points,n-1,n-2,flat[1])?;
+        for j in (1..n-1).rev() { perimeter.corner(&mut points,j+1,j,j-1)?; }
+        add(points);
+    }
+    Ok(result)
+}
+
 fn cursor(scene: Value<'_>) -> Quat {
     match scene.int("cursor.rotation_mode") {
         0 => {
@@ -237,13 +321,31 @@ fn cursor(scene: Value<'_>) -> Quat {
         }
     }
 }
+/// The 3D view a reprojection is seen from.
+pub struct GpView<'a> {
+    /// World to view.
+    pub view: Mat4,
+    pub perspective: bool,
+    /// The clipped world ray under the region pixel a world point projects to.
+    pub ray: &'a dyn Fn(Vec3) -> Option<(Vec3, Vec3)>,
+}
+
 impl NativeEngine {
-    pub fn gp_reproject_surface(
+    /// GREASE_PENCIL_OT_reproject: move editable selected points and Bézier handles onto the
+    /// drawing plane, or onto the surface under them, along the rays of `view`.
+    pub fn gp_reproject(
         &mut self,
         object: Handle,
         data: Handle,
         k: &serde_json::Map<String, Json>,
+        view: &GpView<'_>,
     ) -> Result<()> {
+        let mode = k.get("type").and_then(Json::as_str).unwrap_or("VIEW");
+        if !matches!(mode, "FRONT" | "SIDE" | "TOP" | "VIEW" | "SURFACE" | "CURSOR") {
+            return Err(ShimError::value("invalid Grease Pencil reprojection mode"));
+        }
+        let keep = k.get("keep_original").and_then(Json::as_bool).unwrap_or(false);
+        let surface = mode == "SURFACE";
         let frame = self.frame();
         let subframe = self.subframe();
         let mut drawings = BTreeMap::<i32, Vec<_>>::new();
@@ -257,343 +359,237 @@ impl NativeEngine {
         }
         self.transaction(|e| {
             for (number, layers) in drawings {
-                e.frame_set_subframe(number, subframe)?;
-                let snap = e.preview_snapshot_and_sidecar().0;
-                let mut vertices = Vec::new();
-                let mut triangles = Vec::new();
-                for entity in crate::scene::entities(&snap).filter(|m| m.visibility & 1 != 0) {
-                    let Some(mesh) = snap.mesh_view(entity.geometry) else {
-                        continue;
-                    };
-                    if vertices.len() + mesh.positions.len() > gp::MAX_POINTS
-                        || triangles.len() + mesh.indices.len() > 2 * gp::MAX_POINTS
-                    {
-                        return Err(ShimError::range("Grease Pencil projection mesh budget"));
+                if keep {
+                    for &(_, drawing) in &layers {
+                        e.gp_selection_edit(data, drawing, GpSelectionEdit::Duplicate)?;
                     }
-                    let [a, b, c, d, e, f, g, h, i, j, k, l] = entity.transform;
-                    let model = Mat4::from_cols_array(&[
-                        a, e, i, 0., b, f, j, 0., c, g, k, 0., d, h, l, 1.,
-                    ]);
-                    let base = vertices.len() as u32;
-                    vertices.extend(mesh.positions.iter().map(|p| {
-                        let xyz = p
-                            .as_chunks::<4>()
-                            .0
-                            .first_chunk::<3>()
-                            .unwrap()
-                            .map(f32::from_le_bytes);
-                        model
-                            .transform_point3(Vec3::from_array(xyz))
-                            .to_array()
-                            .map(f64::from)
-                    }));
-                    triangles.extend(mesh.indices.iter().map(|t| {
-                        t.as_chunks::<4>()
-                            .0
-                            .first_chunk::<3>()
-                            .unwrap()
-                            .map(|i| u32::from_le_bytes(i) + base)
-                    }));
                 }
-                let surface = TriBvh::build(&vertices, &triangles);
+                let bvh = if surface {
+                    e.frame_set_subframe(number, subframe)?;
+                    Some(e.gp_surface_bvh()?)
+                } else {
+                    None
+                };
                 e.defer_evaluation(|e| {
                     for (layer, drawing) in layers {
-                        e.project_grease_pencil(object, layer, drawing, false, k, Some(&surface))?;
+                        e.gp_reproject_drawing(object, data, layer, drawing, k, view, bvh.as_ref())?;
                     }
                     Ok(())
                 })?;
             }
-            e.frame_set_subframe(frame, subframe)
+            if surface {
+                e.frame_set_subframe(frame, subframe)?;
+            }
+            Ok(())
         })
     }
 
-    pub fn gp_projection_edit(
-        &mut self,
-        object: Handle,
-        layer: Handle,
-        drawing: Handle,
-        outline: bool,
-        k: &serde_json::Map<String, Json>,
-    ) -> Result<()> {
-        self.project_grease_pencil(object, layer, drawing, outline, k, None)
+    fn gp_surface_bvh(&self) -> Result<TriBvh> {
+        let snap = self.preview_snapshot_and_sidecar().0;
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for entity in crate::scene::entities(&snap).filter(|m| m.visibility & 1 != 0) {
+            let Some(mesh) = snap.mesh_view(entity.geometry) else {
+                continue;
+            };
+            if vertices.len() + mesh.positions.len() > gp::MAX_POINTS
+                || triangles.len() + mesh.indices.len() > 2 * gp::MAX_POINTS
+            {
+                return Err(ShimError::range("Grease Pencil projection mesh budget"));
+            }
+            let [a, b, c, d, e, f, g, h, i, j, k, l] = entity.transform;
+            let model = Mat4::from_cols_array(&[a, e, i, 0., b, f, j, 0., c, g, k, 0., d, h, l, 1.]);
+            let base = vertices.len() as u32;
+            vertices.extend(mesh.positions.iter().map(|p| {
+                let xyz = p.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(f32::from_le_bytes);
+                model.transform_point3(Vec3::from_array(xyz)).to_array().map(f64::from)
+            }));
+            triangles.extend(mesh.indices.iter().map(|t| {
+                t.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(|i| u32::from_le_bytes(i) + base)
+            }));
+        }
+        Ok(TriBvh::build(&vertices, &triangles))
     }
-    fn project_grease_pencil(
+
+    #[allow(clippy::too_many_arguments)]
+    fn gp_reproject_drawing(
         &mut self,
         object: Handle,
+        data: Handle,
         layer: Handle,
         drawing: Handle,
-        outline: bool,
         k: &serde_json::Map<String, Json>,
+        view: &GpView<'_>,
         surface: Option<&TriBvh>,
     ) -> Result<()> {
-        self.writable(drawing)?;
-        let scene = self.value(self.active_scene()?)?;
-        let (snap, side) = self.preview_snapshot_and_sidecar();
-        let lw = self.value(layer)?;
-        let obj = entity_matrix(&side, &snap, object.old())
-            .ok_or_else(|| ShimError::missing("Grease Pencil object transform"))?;
-        let loc = record_transform(lw, "translation", "rotation", "scale");
-        let parent = entity_matrix(&side, &snap, lw.ptr("parent"));
-        let world =
-            parent.map_or(obj, |m| m * Mat4::from_cols_array(&lw.floats("parentinv"))) * loc;
+        let world = self.gp_layer_world(object, layer)?;
         let inverse = world.inverse();
         if !inverse.is_finite() {
             return Err(ShimError::invalid("singular Grease Pencil layer transform"));
         }
         let mode = k.get("type").and_then(Json::as_str).unwrap_or("VIEW");
-        let (camera, perspective) = if let Some(o) = scene.follow("camera") {
-            (
-                entity_matrix(&side, &snap, o.old()),
-                o.follow("data").is_some_and(|d| d.int("type") == 0),
-            )
-        } else {
-            (None, false)
+        let offset = k.get("offset").and_then(Json::as_f64).unwrap_or(0.).clamp(0., 10.) as f32;
+        let locked = self
+            .gp_materials(data)?
+            .into_iter()
+            .map(|m| {
+                m.is_some_and(|m| {
+                    self.value(m).is_ok_and(|v| v.follow("gp_style").is_some_and(|s| s.int("flag") & 6 != 0))
+                })
+            })
+            .collect::<Vec<_>>();
+        let inverse_view = view.view.inverse();
+        let eye = inverse_view.w_axis.truncate();
+        let view_z = inverse_view.z_axis.truncate();
+        let scene = self.value(self.active_scene()?)?;
+        let axis = |v: Vec3| inverse.transpose().transform_vector3(v);
+        let normal = match mode {
+            "FRONT" => axis(Vec3::Y),
+            "SIDE" => axis(Vec3::X),
+            "TOP" => axis(Vec3::Z),
+            "CURSOR" => cursor(scene) * Vec3::Z,
+            _ => view_z,
         };
-        let view = match mode {
-            "FRONT" => Mat4::from_cols(
-                Vec3::X.extend(0.),
-                Vec3::Z.extend(0.),
-                Vec3::Y.extend(0.),
-                Vec3::ZERO.extend(1.),
-            ),
-            "SIDE" => Mat4::from_cols(
-                Vec3::Z.extend(0.),
-                Vec3::Y.extend(0.),
-                Vec3::X.extend(0.),
-                Vec3::ZERO.extend(1.),
-            ),
-            "TOP" => Mat4::IDENTITY,
-            "CURSOR" => Mat4::from_quat(cursor(scene)),
-            "VIEW" | "CAMERA" | "SURFACE" => camera.map_or(Mat4::IDENTITY, |m| m.inverse()),
-            _ => return Err(ShimError::value("invalid Grease Pencil projection mode")),
+        let origin = if mode == "CURSOR" {
+            Vec3::from_array(scene.floats("cursor.location"))
+        } else {
+            world.w_axis.truncate()
+        };
+        let project = |local: Vec3| {
+            let p = world.transform_point3(local);
+            if let Some(bvh) = surface {
+                let Some((near, far)) = (view.ray)(p) else {
+                    return local;
+                };
+                let length = (far - near).length();
+                if length <= 0. {
+                    return local;
+                }
+                let direction = (far - near) / length;
+                return bvh
+                    .raycast(
+                        near.to_array().map(f64::from),
+                        direction.to_array().map(f64::from),
+                        f64::from(length),
+                    )
+                    .map_or(local, |hit| {
+                        let hit = Vec3::from_array(hit.point.map(|x| x as f32));
+                        inverse.transform_point3(hit + (near - hit).normalize_or_zero() * offset)
+                    });
+            }
+            let ray = if view.perspective { (p - eye).normalize_or_zero() } else { -view_z };
+            let det = ray.dot(normal);
+            if det == 0. {
+                return local;
+            }
+            inverse.transform_point3(p + ray * ((origin - p).dot(normal) / det))
         };
         let d = self.value(drawing)?;
-        let source_offsets =
-            gp::offsets(d).ok_or_else(|| ShimError::range("Grease Pencil drawing offsets"))?;
-        let mut geometry = Geometry::new();
-        if !outline {
-            if surface.is_some() && camera.is_none() {
-                return Err(ShimError::missing(
-                    "Grease Pencil surface reprojection requires a scene camera in headless mode",
-                ));
-            }
-            let camera_data = scene.follow("camera").and_then(|c| c.follow("data"));
-            let clip = |names: [&str; 2], fallback: f32| {
-                camera_data
-                    .and_then(|v| {
-                        names
-                            .into_iter()
-                            .find(|name| v.field(name).is_some())
-                            .map(|name| v.float(name))
-                    })
-                    .unwrap_or(fallback)
-            };
-            let start = clip(["clip_start", "clipsta"], 0.1).max(0.);
-            let end = clip(["clip_end", "clipend"], 1000.).max(start);
-            let surface_offset = k
-                .get("offset")
-                .and_then(Json::as_f64)
-                .unwrap_or(0.)
-                .clamp(0., 10.) as f32;
-            let cursor = Vec3::from_array(scene.floats("cursor.location"));
-            let normal = Mat3::from_mat4(view).transpose().z_axis.normalize_or_zero();
-            let keep = k
-                .get("keep_original")
-                .and_then(Json::as_bool)
-                .unwrap_or(false);
-            let project = |local: Vec3| {
-                let p = world.transform_point3(local);
-                if let Some(bvh) = &surface {
-                    let cam = camera.unwrap();
-                    let eye = cam.w_axis.truncate();
-                    let forward = -cam.z_axis.truncate().normalize_or_zero();
-                    let depth = (p - eye).dot(forward);
-                    if perspective && depth <= 0. {
-                        return local;
-                    }
-                    let direction = if perspective {
-                        (p - eye).normalize_or_zero()
-                    } else {
-                        forward
-                    };
-                    let cosine = direction.dot(forward);
-                    if cosine <= 1e-8 {
-                        return local;
-                    }
-                    let origin = if perspective {
-                        eye + direction * (start / cosine)
-                    } else {
-                        p + forward * (start - depth)
-                    };
-                    let hit = bvh.raycast(
-                        origin.to_array().map(f64::from),
-                        direction.to_array().map(f64::from),
-                        f64::from((end - start) / cosine),
-                    );
-                    return hit.map_or(local, |hit| {
-                        inverse.transform_point3(
-                            Vec3::from_array(hit.point.map(|x| x as f32))
-                                - direction * surface_offset,
-                        )
-                    });
-                }
-                let dir = if let Some(cam) = camera.filter(|_| perspective) {
-                    p - cam.w_axis.truncate()
-                } else {
-                    camera.map_or(normal, |cam| cam.z_axis.truncate())
-                };
-                let div = normal.dot(dir);
-                if div.abs() <= 1e-8 {
-                    return inverse.transform_point3(p);
-                }
-                inverse.transform_point3(p - dir * (normal.dot(p - cursor) / div))
-            };
-            for (c, r) in source_offsets.windows(2).enumerate() {
-                geometry.curve(
-                    c,
-                    (r[0]..r[1]).map(|p| {
-                        (
-                            p,
-                            if !keep && selected(d, c, p) {
-                                project(pos(d, p))
-                            } else {
-                                pos(d, p)
-                            },
-                        )
-                    }),
-                )?;
-            }
-            if keep {
-                for (c, r) in source_offsets
-                    .windows(2)
-                    .enumerate()
-                    .filter(|(c, r)| (r[0]..r[1]).any(|p| selected(d, *c, p)))
-                {
-                    geometry.curve(
-                        c,
-                        (r[0]..r[1]).map(|p| {
-                            (
-                                p,
-                                if selected(d, c, p) {
-                                    project(pos(d, p))
-                                } else {
-                                    pos(d, p)
-                                },
-                            )
-                        }),
-                    )?;
+        let offsets = gp::offsets(d).ok_or_else(|| ShimError::range("Grease Pencil drawing offsets"))?;
+        let attr = |name: &str| gp::attr(d, gp::GEOMETRY, name);
+        let (materials, types) = (attr("material_index"), attr("curve_type"));
+        let editable = |c: usize| {
+            !locked
+                .get(materials.and_then(|a| a.int(c)).unwrap_or(0).max(0) as usize)
+                .is_some_and(|&l| l)
+        };
+        let mut positions = Vec::new();
+        let mut radii = Vec::new();
+        for (c, r) in offsets.windows(2).enumerate().filter(|(c, _)| editable(*c)) {
+            for p in (r[0]..r[1]).filter(|&p| selected(d, c, p)) {
+                let old = pos(d, p);
+                let new = project(old);
+                positions.push((p, new.to_array()));
+                // Blender measures both against the world space eye, whatever the layer transform.
+                if view.perspective {
+                    radii.push((p, [pf(d, "radius", p, 0.01) * (new - eye).length() / (old - eye).length()]));
                 }
             }
-            if surface.is_none() {
-                return self
-                    .edit(|e| geometry.write(e, drawing.key, e.value(drawing.key)?, |_| false));
-            }
-            let before = source_offsets.len() - 1;
-            let matrix = view * world;
-            let radius = geometry
-                .points
-                .iter()
-                .enumerate()
-                .flat_map(|(i, &p)| {
-                    let old = matrix.transform_point3(pos(d, p));
-                    let new = matrix.transform_point3(geometry.positions[i]);
-                    let ratio = if perspective && old.z.abs() > 1e-8 {
-                        (new.z / old.z).abs()
-                    } else {
-                        1.
-                    };
-                    (pf(d, "radius", p, 0.01) * ratio).to_le_bytes()
-                })
-                .collect::<Vec<_>>();
-            let vectors = ["handle_left", "handle_right"].map(|name| {
-                let a = gp::attr(d, gp::GEOMETRY, name)?;
-                let selection_name = if name == "handle_left" {
-                    ".selection_handle_left"
-                } else {
-                    ".selection_handle_right"
-                };
-                let sel = gp::attr(d, gp::GEOMETRY, selection_name);
+        }
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let handles = [("handle_left", ".selection_handle_left"), ("handle_right", ".selection_handle_right")]
+            .map(|(name, selection)| {
+                let (values, selection) = (attr(name), attr(selection));
                 let mut out = Vec::new();
-                for (j, &c) in geometry.curves.iter().enumerate() {
-                    for &p in &geometry.points[geometry.offsets[j]..geometry.offsets[j + 1]] {
-                        let xyz = Vec3::from_array(a.float(p).unwrap_or_default());
-                        out.push(
-                            if (!keep || j >= before)
-                                && sel
-                                    .and_then(|s| s.int(if s.domain == 4 { c } else { p }))
-                                    .map_or_else(|| selected(d, c, p), |n| n != 0)
-                            {
-                                project(xyz)
-                            } else {
-                                xyz
-                            },
-                        );
+                if values.is_some() {
+                    for (c, r) in offsets.windows(2).enumerate() {
+                        if !editable(c) || types.and_then(|a| a.int(c)) != Some(2) {
+                            continue;
+                        }
+                        for p in (r[0]..r[1]).filter(|&p| gp_point_selection(selection, c, p)) {
+                            let old = Vec3::from_array(values.and_then(|a| a.float(p)).unwrap_or_default());
+                            out.push((p, project(old).to_array()));
+                        }
                     }
                 }
-                Some((name, out))
+                (name, out)
             });
-            return self.edit(|e| {
-                geometry.write(e, drawing.key, e.value(drawing.key)?, |name| {
-                    matches!(name, "radius" | "handle_left" | "handle_right")
-                })?;
-                attrs::store(
-                    e,
-                    drawing.key,
-                    gp::GEOMETRY,
-                    "radius",
-                    AttrType(5),
-                    0,
-                    geometry.points.len(),
-                    &radius,
-                )?;
-                for (name, values) in vectors.into_iter().flatten() {
-                    attrs::store(
-                        e,
-                        drawing.key,
-                        gp::GEOMETRY,
-                        name,
-                        AttrType(7),
-                        0,
-                        values.len(),
-                        &bytes_vec3(&values),
-                    )?;
-                }
-                Ok(())
-            });
+        self.gp_patch_samples::<3, 12>(drawing, "position", AttrType(7), false, [0.; 3], &positions)?;
+        self.gp_patch_samples::<1, 4>(drawing, "radius", AttrType(5), false, [0.01], &radii)?;
+        for (name, values) in handles {
+            self.gp_patch_samples::<3, 12>(drawing, name, AttrType(7), false, [0.; 3], &values)?;
         }
-        if mode == "CAMERA" && camera.is_none() {
-            return Err(ShimError::missing("Grease Pencil outline camera"));
-        }
-        let matrix = view * world;
+        Ok(())
+    }
+
+    /// GREASE_PENCIL_OT_outline on one drawing; `view` is the region view matrix.
+    pub fn gp_outline_edit(
+        &mut self,
+        object: Handle,
+        layer: Handle,
+        drawing: Handle,
+        k: &serde_json::Map<String, Json>,
+        view: Mat4,
+    ) -> Result<()> {
+        self.writable(drawing)?;
+        let world = self.gp_layer_world(object, layer)?;
+        let scene = self.value(self.active_scene()?)?;
+        let view = match k.get("type").and_then(Json::as_str).unwrap_or("VIEW") {
+            "VIEW" => view,
+            "FRONT" => Mat4::from_cols(Vec3::X.extend(0.), Vec3::Z.extend(0.), Vec3::Y.extend(0.), Vec3::ZERO.extend(1.)),
+            "SIDE" => Mat4::from_cols(Vec3::Z.extend(0.), Vec3::Y.extend(0.), Vec3::X.extend(0.), Vec3::ZERO.extend(1.)),
+            "TOP" => Mat4::IDENTITY,
+            "CURSOR" => Mat4::from_rotation_translation(cursor(scene), Vec3::from_array(scene.floats("cursor.location"))),
+            "CAMERA" => {
+                let (snap, side) = self.preview_snapshot_and_sidecar();
+                scene
+                    .follow("camera")
+                    .and_then(|o| entity_matrix(&side, &snap, o.old()))
+                    .ok_or_else(|| ShimError::missing("Grease Pencil outline camera"))?
+                    .inverse()
+            }
+            _ => return Err(ShimError::value("invalid Grease Pencil outline mode")),
+        };
+        self.gp_outline_geometry(drawing,view*world,k,None,None,|p|p)
+    }
+
+    pub fn gp_outline_geometry(&mut self,drawing:Handle,matrix:Mat4,k:&serde_json::Map<String,Json>,
+                               active:Option<usize>,material:Option<i32>,reproject:impl Fn(Vec3)->Vec3)->Result<()> {
+        self.writable(drawing)?;
+        let d=self.value(drawing)?;
+        let source_offsets=gp::offsets(d).ok_or_else(||ShimError::range("Grease Pencil drawing offsets"))?;
+        let mut geometry=Geometry::new();
+        let selected=|d,c,p|active.map_or_else(||selected(d,c,p),|i|c==i);
         let inv = matrix.inverse();
+        if !inv.is_finite(){return Err(ShimError::invalid("singular Grease Pencil outline transform"));}
         let radius = k
             .get("radius")
             .and_then(Json::as_f64)
             .unwrap_or(0.01)
             .clamp(0., 10.) as f32;
-        let perimeter = Perimeter {
-            d,
-            coords: (0..*source_offsets.last().unwrap())
-                .map(|p| matrix.transform_point3(pos(d, p)))
-                .collect(),
-            scale: (matrix.x_axis.truncate().length()
-                + matrix.y_axis.truncate().length()
-                + matrix.z_axis.truncate().length())
-                / 3.,
-            offset: radius
-                * k.get("offset_factor")
-                    .and_then(Json::as_f64)
-                    .unwrap_or(-1.)
-                    .clamp(-1., 1.) as f32,
-            subdiv: k
-                .get("corner_subdivisions")
-                .and_then(Json::as_u64)
-                .unwrap_or(2)
-                .min(10) as u32,
-        };
+        let projected: Vec<_> = (0..*source_offsets.last().unwrap())
+            .map(|p| matrix.transform_point3(pos(d, p))).collect();
+        let scale = (matrix.x_axis.truncate().length()
+            + matrix.y_axis.truncate().length() + matrix.z_axis.truncate().length()) / 3.;
+        let offset = radius * k.get("offset_factor").and_then(Json::as_f64).unwrap_or(-1.)
+            .clamp(-1., 1.) as f32;
+        let subdiv = k.get("corner_subdivisions").and_then(Json::as_u64).unwrap_or(2).min(10) as u32;
         let mut fill = Vec::<i32>::new();
         let mut cyclic = Vec::new();
         let mut output_radii = Vec::new();
+        let mut materials=Vec::new();
         let mut groups = HashMap::new();
         let mut next_fill = source_offsets
             .windows(2)
@@ -604,26 +600,24 @@ impl NativeEngine {
             .max(0)
             .checked_add(1)
             .ok_or_else(|| ShimError::range("outline fill ID"))?;
-        for (c, r) in source_offsets
-            .windows(2)
-            .enumerate()
-            .filter(|(c, r)| !(r[0]..r[1]).any(|p| selected(d, *c, p)))
-        {
-            geometry.curve(c, (r[0]..r[1]).map(|p| (p, pos(d, p))))?;
-            fill.push(ci(d, "fill_id", c));
-            cyclic.push((ci(d, "cyclic", c) != 0) as u8);
-            output_radii.extend((r[0]..r[1]).map(|p| pf(d, "radius", p, 0.01)));
-        }
-        for (c, r) in source_offsets
-            .windows(2)
-            .enumerate()
-            .filter(|(c, r)| (r[0]..r[1]).any(|p| selected(d, *c, p)))
-        {
+        let outline_first=active==Some(0);
+        let rows=source_offsets.windows(2).enumerate();
+        let mut rows=rows.clone().filter(|(c,r)|(r[0]..r[1]).any(|p|selected(d,*c,p)))
+            .chain(rows.filter(|(c,r)|!(r[0]..r[1]).any(|p|selected(d,*c,p)))).collect::<Vec<_>>();
+        if !outline_first{rows.sort_by_key(|(c,r)|(r[0]..r[1]).any(|p|selected(d,*c,p)));}
+        for (c,r) in rows {
+            if !(r[0]..r[1]).any(|p|selected(d,c,p)){
+                geometry.curve(c,(r[0]..r[1]).map(|p|(p,pos(d,p))))?;
+                fill.push(ci(d,"fill_id",c));
+                cyclic.push(u8::from(ci(d,"cyclic",c)!=0));
+                output_radii.extend((r[0]..r[1]).map(|p|pf(d,"radius",p,0.01)));
+                if material.is_some(){materials.push(ci(d,"material_index",c));}
+                continue;
+            }
             let a = r[0];
-            let n = r[1] - a;
             let closed = ci(d, "cyclic", c) != 0;
             let old = ci(d, "fill_id", c);
-            let mut commit = |points: Vec<(usize, Vec3)>| -> Result<()> {
+            let commit = |points: Vec<(usize, Vec3)>| -> Result<()> {
                 let id = if let Some(&id) = groups.get(&old) {
                     id
                 } else {
@@ -641,57 +635,30 @@ impl NativeEngine {
                     c,
                     points
                         .into_iter()
-                        .map(|(p, co)| (p, inv.transform_point3(co))),
+                        .map(|(p, co)| (a + p, reproject(inv.transform_point3(co)))),
                 )?;
                 fill.push(id);
                 cyclic.push(1);
+                if let Some(material)=material{materials.push(material);}
                 output_radii.extend(std::iter::repeat_n(radius, count));
                 Ok(())
             };
-            let mut points = Vec::new();
-            if n == 1 {
-                let num = 1 << (perimeter.subdiv + 2);
-                let r = perimeter.radius(a);
-                Perimeter::append(
-                    &mut points,
-                    a,
-                    (0..num).map(|j| {
-                        perimeter.coords[a]
-                            + (Vec2::from_angle(TAU * j as f32 / num as f32) * r).extend(0.)
-                    }),
-                )?;
-                commit(points)?;
-            } else if closed {
-                for rev in [false, true] {
-                    let index = |i| a + if rev { n - 1 - i } else { i };
-                    let mut points = Vec::new();
-                    for j in 0..n {
-                        perimeter.corner(
-                            &mut points,
-                            index((j + n - 1) % n),
-                            index(j),
-                            index((j + 1) % n),
-                        )?;
-                    }
-                    commit(points)?;
-                }
-            } else {
-                perimeter.cap(&mut points, a, a + 1, ci(d, "start_cap", c) != 0)?;
-                for j in 1..n - 1 {
-                    perimeter.corner(&mut points, a + j - 1, a + j, a + j + 1)?;
-                }
-                perimeter.cap(&mut points, a + n - 1, a + n - 2, ci(d, "end_cap", c) != 0)?;
-                for j in (1..n - 1).rev() {
-                    perimeter.corner(&mut points, a + j + 1, a + j, a + j - 1)?;
-                }
-                commit(points)?;
-            }
+            outline_perimeter(
+                &projected[a..r[1]],
+                |i, miter| if miter { pf(d, "miter_angle", a+i, 0.) } else { pf(d, "radius", a+i, 0.01) },
+                closed, [ci(d, "start_cap", c) != 0, ci(d, "end_cap", c) != 0],
+                scale, offset, subdiv, commit,
+            )?;
         }
         self.edit(|e| {
             let id = drawing.key;
             geometry.write(e, id, e.value(id)?, |n| {
-                matches!(n, "radius" | "fill_id" | "cyclic")
+                matches!(n, "radius" | "fill_id" | "cyclic") || material.is_some() && n=="material_index"
             })?;
+            if material.is_some() {
+                attrs::store(e,id,gp::GEOMETRY,"material_index",AttrType(3),4,materials.len(),
+                    &materials.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>())?;
+            }
             let n = output_radii.len();
             attrs::store(
                 e,

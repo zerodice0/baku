@@ -6,7 +6,9 @@ use crate::dom::nested::geometry::{
 };
 use crate::dom::{Edit, Key};
 use serde_json::json;
+use rustc_hash::FxHashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const SOCKET_NAMES: &[(&str, i64)] = &[
     ("CUSTOM", -1),
@@ -170,6 +172,25 @@ const GEO_NODE_ASSET_MODIFIER: i64 = 1 << 6;
 
 pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Value>> {
     let v = e.value(h)?;
+    let panel = if v.ty() == "bNodeTreeInterfacePanel" {
+        Some((v, path))
+    } else if v.ty() == "bNodeTree" {
+        path.strip_prefix("interface.root_panel.")
+            .and_then(|key| v.field("tree_interface.root_panel").map(|panel| (panel, key)))
+    } else {
+        None
+    };
+    if let Some((panel, key)) = panel {
+        match key {
+            "item_type" => return Ok(Some(json!("PANEL"))),
+            "name" | "description" => return Ok(Some(json!(panel.string(key)))),
+            "identifier" | "persistent_uid" => return Ok(Some(json!(panel.int("identifier")))),
+            "default_closed" => return Ok(Some(json!(panel.int("flag") & 1 != 0))),
+            "select" => return Ok(Some(json!(panel.int("flag") & (1 << 4) != 0))),
+            "position" | "index" if v.ty() == "bNodeTree" => return Ok(Some(json!(-1))),
+            _ => {}
+        }
+    }
     match (v.ty(), path) {
         ("bNodeTree", "is_modifier") if v.string("idname") == "GeometryNodeTree" => {
             Ok(Some(json!(
@@ -207,7 +228,6 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
         ("bNodeTreeInterfaceSocket" | "bNodeTreeInterfacePanel", "name" | "description") => {
             Ok(Some(json!(v.string(path))))
         }
-        ("bNodeTreeInterfacePanel", "default_closed") => Ok(Some(json!(v.int("flag") & 1 != 0))),
         ("bNodeTreeInterfaceSocket", "is_panel_toggle") => Ok(Some(json!(v.int("flag") & (1 << 8) != 0))),
         ("bNodeTreeInterfaceSocket", "identifier" | "socket_type" | "default_attribute_name") => {
             Ok(Some(json!(v.string(path))))
@@ -333,6 +353,28 @@ fn write_default(
 
 pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) -> Result<bool> {
     let v = e.value(h)?;
+    if v.ty() == "bNodeTree" && let Some(key) = path.strip_prefix("interface.root_panel.") {
+        let prefix = "tree_interface.root_panel";
+        match key {
+            "name" | "description" => {
+                let text = value.as_str().ok_or_else(|| ShimError::value("expected text"))?;
+                let field = format!("{prefix}.{key}");
+                let old = v.ptr(&field);
+                e.edit(|edit| interface::set_text(edit, h.key, &field, text, old))?;
+            }
+            "default_closed" | "select" => {
+                let bit = if key == "default_closed" { 1 } else { 1 << 4 };
+                let on = value.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
+                let field = "tree_interface.root_panel.flag";
+                let flag = v.int(field);
+                e.edit(|edit| edit.int(h.key, field, if on { flag | bit } else { flag & !bit }))?;
+            }
+            "identifier" | "persistent_uid" | "item_type" | "parent" | "position" | "index" | "interface_items" =>
+                return Err(ShimError::read_only(path)),
+            _ => return Ok(false),
+        }
+        return Ok(true);
+    }
     match (v.ty(), path) {
         ("bNodeTree", "is_modifier") if v.string("idname") == "GeometryNodeTree" => {
             let enable = value
@@ -401,14 +443,15 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
                 Ok(true)
             })
         }
-        ("bNodeTreeInterfacePanel", "default_closed") => {
+        ("bNodeTreeInterfacePanel", "default_closed" | "select") => {
+            let bit = if path == "default_closed" { 1 } else { 1 << 4 };
             let next = if value
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected boolean"))?
             {
-                v.int("flag") | 1
+                v.int("flag") | bit
             } else {
-                v.int("flag") & !1
+                v.int("flag") & !bit
             };
             e.edit(|edit| edit.int(h.key, "flag", next))?;
             Ok(true)
@@ -467,7 +510,7 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
             "bNodeTreeInterfaceSocket",
             "identifier" | "socket_type" | "bl_socket_idname" | "in_out" | "item_type" | "is_panel_toggle",
         )
-        | ("bNodeTreeInterfacePanel", "item_type") => Err(ShimError::read_only(path)),
+        | ("bNodeTreeInterfacePanel", "identifier" | "persistent_uid" | "item_type") => Err(ShimError::read_only(path)),
         _ => Ok(false),
     }
 }
@@ -493,48 +536,74 @@ fn node_menu(node: Record<'_>, id: &str) -> Menu {
         .collect()
 }
 
-fn graph_menu(tree: Record<'_>, socket: Record<'_>, seen: &mut HashSet<(u64, u64)>) -> Menu {
+#[derive(Default)]
+struct SocketMenuGraph {
+    owners: FxHashMap<u64, u64>,
+    links: FxHashMap<u64, Vec<u64>>,
+}
+
+#[derive(Default)]
+pub(in crate::dom) struct SocketMenuGraphs {
+    generation: u64,
+    trees: FxHashMap<u64, Arc<SocketMenuGraph>>,
+}
+
+fn socket_menu_graph(engine: &NativeEngine, tree: Record<'_>) -> Arc<SocketMenuGraph> {
+    let mut graphs = engine.socket_menu_graphs.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = engine.doc_generation();
+    if graphs.generation != generation {
+        graphs.generation = generation;
+        graphs.trees.clear();
+    }
+    Arc::clone(graphs.trees.entry(tree.old()).or_insert_with(|| {
+        let mut graph = SocketMenuGraph::default();
+        for node in tree.list("nodes") {
+            for socket in node.list("inputs").chain(node.list("outputs")) {
+                graph.owners.entry(socket.old()).or_insert(node.old());
+            }
+        }
+        for link in tree.list("links") {
+            let a = link.ptr("fromsock");
+            let b = link.ptr("tosock");
+            if a == 0 || b == 0 { continue; }
+            graph.links.entry(a).or_default().push(b);
+            if b != a { graph.links.entry(b).or_default().push(a); }
+        }
+        Arc::new(graph)
+    }))
+}
+
+fn graph_menu(engine: &NativeEngine, tree: Record<'_>, graph: &SocketMenuGraph, socket: Record<'_>,
+              seen: &mut HashSet<(u64, u64)>) -> Menu {
     if !seen.insert((tree.old(), socket.old())) {
         return Vec::new();
     }
     let identifier = socket.string("identifier");
-    if let Some(node) = tree.list("nodes").find(|n| {
-        n.list("inputs")
-            .chain(n.list("outputs"))
-            .any(|s| s.old() == socket.old())
-    }) {
+    if let Some(node) = graph.owners.get(&socket.old()).and_then(|old| tree.get(*old)) {
         let options = node_menu(node, identifier);
         if !options.is_empty() {
             return options;
         }
         if node.string("idname") == "GeometryNodeGroup" {
             if let Some(child) = node.follow("id") {
-                let options = interface_menu(child, identifier, seen);
+                let options = interface_menu(engine, child, identifier, seen);
                 if !options.is_empty() {
                     return options;
                 }
             }
         }
     }
-    for link in tree.list("links") {
-        let other = if link.ptr("fromsock") == socket.old() {
-            link.follow("tosock")
-        } else if link.ptr("tosock") == socket.old() {
-            link.follow("fromsock")
-        } else {
-            None
-        };
-        if let Some(other) = other {
-            let choices = graph_menu(tree, other, seen);
-            if !choices.is_empty() {
-                return choices;
-            }
+    for old in graph.links.get(&socket.old()).into_iter().flatten() {
+        if let Some(other) = tree.get(*old) {
+            let choices = graph_menu(engine, tree, graph, other, seen);
+            if !choices.is_empty() { return choices; }
         }
     }
     Vec::new()
 }
 
-fn interface_menu(tree: Record<'_>, id: &str, seen: &mut HashSet<(u64, u64)>) -> Menu {
+fn interface_menu(engine: &NativeEngine, tree: Record<'_>, id: &str, seen: &mut HashSet<(u64, u64)>) -> Menu {
+    let mut graph = None;
     for node in tree.list("nodes") {
         let group = match node.string("idname") {
             "NodeGroupInput" => "outputs",
@@ -542,7 +611,8 @@ fn interface_menu(tree: Record<'_>, id: &str, seen: &mut HashSet<(u64, u64)>) ->
             _ => continue,
         };
         if let Some(s) = node.list(group).find(|s| s.string("identifier") == id) {
-            let choices = graph_menu(tree, s, seen);
+            let graph = graph.get_or_insert_with(|| socket_menu_graph(engine, tree));
+            let choices = graph_menu(engine, tree, graph, s, seen);
             if !choices.is_empty() {
                 return choices;
             }
@@ -565,7 +635,8 @@ fn menu_options(e: &NativeEngine, h: Handle) -> Result<Menu> {
         own.follow("nodetree")
             .ok_or_else(|| ShimError::missing("missing socket tree"))?
     };
-    Ok(graph_menu(tree, v, &mut seen))
+    let graph = socket_menu_graph(e, tree);
+    Ok(graph_menu(e, tree, &graph, v, &mut seen))
 }
 
 fn menu_name(code: i64, options: &Menu) -> &str {
@@ -605,6 +676,6 @@ impl NativeEngine {
         tree: Record<'_>,
         id: &str,
     ) -> Result<Menu> {
-        Ok(interface_menu(tree, id, &mut HashSet::new()))
+        Ok(interface_menu(self, tree, id, &mut HashSet::new()))
     }
 }

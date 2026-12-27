@@ -1104,9 +1104,9 @@ pub(super) fn write_at_with_textures(
                 let cols: Vec<Vec4> = col_vals
                     .iter()
                     .map(|c| Vec4 {
-                        x: f64::from(super::ply::linear_to_srgb(c[0])),
-                        y: f64::from(super::ply::linear_to_srgb(c[1])),
-                        z: f64::from(super::ply::linear_to_srgb(c[2])),
+                        x: f64::from(ba_blend::mesh::linear_to_srgb(c[0])),
+                        y: f64::from(ba_blend::mesh::linear_to_srgb(c[1])),
+                        z: f64::from(ba_blend::mesh::linear_to_srgb(c[2])),
                         w: f64::from(c[3]),
                     })
                     .collect();
@@ -2163,11 +2163,11 @@ mod import_tests {
         fbx.prepare(true);
         let bytes = fbx.save_memory(FBX_VERSION_7400, false, Some(BLENDER_COMPAT_CREATOR)).unwrap();
 
-        let model = read_for_scene(&bytes, 2.25, true, &|_| None).unwrap();
+        let mut model = read_for_scene(&bytes, 2.25, true, &|_| None).unwrap();
         let mut engine = NativeEngine::new().unwrap();
         scene::build(
             &mut engine,
-            &model,
+            &mut model,
             &scene::BuildOptions { merge_vertices: false, merge_material_slots: false },
         ).unwrap();
         // At 30 fps an offset of 2.25 puts the keys at 3.75 and 6.75.

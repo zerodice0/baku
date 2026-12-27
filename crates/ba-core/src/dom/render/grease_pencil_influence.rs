@@ -35,6 +35,38 @@ pub(super) fn rand_components(m: Value<'_>, name: &str, index: usize, uniform: b
         Vec3::from_array(r)
     })
 }
+pub(crate) fn offset_components(m:Value<'_>,local:bool)->[Vec3;3]{
+    let fields=if local{["stroke_loc","stroke_rot","stroke_scale"]}else{["loc","rot","scale"]};
+    fields.map(|field|Vec3::from_array(m.floats(field)))
+}
+
+pub(crate) fn offset_factors(m:Value<'_>,name:&str,index:usize,curves:usize,
+                             layer:usize,layers:usize,material:i32,materials:usize)->[Vec3;3]{
+    let mode=m.int("offset_mode");
+    if mode==0{return rand_components(m,name,index,m.int("flag")&1!=0);}
+    let (size,i)=match mode{
+        1=>(layers,layer as i64),2=>(materials,i64::from(material)),_=>(curves,index as i64),
+    };
+    let size=size as i64;
+    let step=m.int("stroke_step").max(1);
+    let f=if size>0{
+        (size-((i/step+m.int("stroke_start_offset")%size)%size)*step%size-1) as f32/size as f32
+    }else{0.};
+    [Vec3::splat(f);3]
+}
+
+pub(crate) fn apply_offset(mut p:Vec3,local:[Vec3;3],global:[Vec3;3],f:[Vec3;3],w:f32)->(Vec3,f32){
+    if local!=[Vec3::ZERO;3]{
+        p=trs(local[0]*f[0]*w,local[1]*f[1]*w,Vec3::ONE+local[2]*f[2]*w).transform_point3(p);
+    }
+    let scale=if global!=[Vec3::ZERO;3]{
+        let scale=Vec3::ONE+global[2]*w;
+        p=trs(global[0]*w,global[1]*w,scale).transform_point3(p);
+        scale.abs().element_sum()/3.
+    }else{1.};
+    (p,scale)
+}
+
 pub(super) fn offset(
     m: Value<'_>,
     name: &str,
@@ -46,53 +78,15 @@ pub(super) fn offset(
     materials: usize,
     weight: impl Fn(&Point) -> f32,
 ) {
-    let v = |field| Vec3::from_array(m.floats(field));
-    let a = [v("stroke_loc"), v("stroke_rot"), v("stroke_scale")];
-    let b = [v("loc"), v("rot"), v("scale")];
-    let has_a = a != [Vec3::ZERO; 3];
-    let has_b = b != [Vec3::ZERO; 3];
-    if !has_a && !has_b {
-        return;
-    }
-    let factors = if has_a {
-        let mode = m.int("offset_mode");
-        if mode == 0 {
-            rand_components(m, name, index, m.int("flag") & 1 != 0)
-        } else {
-            let (size, i) = match mode {
-                1 => (layers, layer as i64),
-                2 => (materials, i64::from(s.material_index)),
-                _ => (curves, index as i64),
-            };
-            let size = size as i64;
-            let step = m.int("stroke_step").max(1);
-            let f = if size > 0 {
-                (size - ((i / step + m.int("stroke_start_offset") % size) % size) * step % size - 1)
-                    as f32
-                    / size as f32
-            } else {
-                0.
-            };
-            [Vec3::splat(f); 3]
-        }
-    } else {
-        [Vec3::ZERO; 3]
-    };
-    for p in &mut s.points {
-        let w = weight(p);
-        if has_a {
-            p.xyz = trs(
-                a[0] * factors[0] * w,
-                a[1] * factors[1] * w,
-                Vec3::ONE + a[2] * factors[2] * w,
-            )
-            .transform_point3(p.xyz);
-        }
-        if has_b {
-            let scale = Vec3::ONE + b[2] * w;
-            p.xyz = trs(b[0] * w, b[1] * w, scale).transform_point3(p.xyz);
-            p.radius *= scale.abs().element_sum() / 3.;
-        }
+    let local=offset_components(m,true);
+    let global=offset_components(m,false);
+    if local==[Vec3::ZERO;3] && global==[Vec3::ZERO;3]{return;}
+    let factors=if local==[Vec3::ZERO;3]{[Vec3::ZERO;3]}
+        else{offset_factors(m,name,index,curves,layer,layers,s.material_index,materials)};
+    for p in &mut s.points{
+        let (position,scale)=apply_offset(p.xyz,local,global,factors,weight(p));
+        p.xyz=position;
+        p.radius*=scale;
     }
 }
 

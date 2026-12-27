@@ -1,5 +1,5 @@
 use super::{Op, choice};
-use ba_core::dom::{NativeEngine, ShimError};
+use ba_core::dom::NativeEngine;
 
 fn editable_scene(e: &NativeEngine) -> bool {
     e.active_scene().and_then(|s| e.value(s)).is_ok_and(|s| s.ptr("id.lib") == 0)
@@ -33,10 +33,7 @@ pub(super) const OPS: &[Op] = &[
         poll: |e, _, _| editable_scene(e),
         run: |e, args, _, _| {
             let kind = choice(args, "type", "NEW", &["NEW", "EMPTY", "COPY"])?;
-            if kind == "COPY" {
-                return Err(ShimError::unsupported("copying view layer settings is not supported"));
-            }
-            e.add_active_view_layer(kind == "EMPTY")?;
+            e.add_active_view_layer(kind)?;
             Ok("FINISHED")
         },
     },

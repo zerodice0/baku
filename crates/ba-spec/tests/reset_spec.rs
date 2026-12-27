@@ -47,6 +47,7 @@ fn params_are_taken_as_given() {
             samples: 4,
             fps: 25,
             clear_snapshots: true,
+            factory_startup: false,
         }
     );
     // Params are validated before this is called; anything else reads as the defaults.

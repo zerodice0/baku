@@ -10,16 +10,20 @@ use super::{
     MeshDomain,
     cache::{
         MeshSeqReadOptions, append_crease_attributes, build_edges_from_faces,
-        resolve_material_slot, reverse_per_face,
+        resolve_material_slot, reverse_per_face, sharpness_to_crease,
     },
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod composed;
+mod nonmesh;
 mod stage;
+mod xform;
 pub use composed::{read_composed_cache_mesh, read_composed_mesh_local};
+pub use nonmesh::read_composed_cache_nonmesh;
 pub use stage::with_stage;
+pub use xform::{has_ops, imageable, local_transform, read_composed_transform, resets_stack, xformable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsdInterpolation {
@@ -356,6 +360,38 @@ impl UsdStage {
         build_mesh(prim, self.up_axis.as_deref(), time, opts)
     }
 
+    /// Read the optional motion column without materializing archive topology.
+    pub fn velocities_at(
+        &self, object_path: &str, time: f64, opts: &MeshSeqReadOptions<'_>, points: usize,
+    ) -> Option<Vec<[f32; 3]>> {
+        let prim = select_prim(&self.meshes, object_path)?;
+        let interpolate = opts.interpolate && topology_static_at(prim, time);
+        let y_up = self.up_axis.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("Y"));
+        sample_velocities(prim, time, interpolate, y_up, opts, points)
+    }
+
+    pub fn point_data_at(
+        &self, object_path: &str, time: f64, interpolate: bool, points: usize,
+    ) -> (Option<CustomNormals>, Vec<GenericAttribute>) {
+        let Some(prim) = select_prim(&self.meshes, object_path) else {
+            return (None, Vec::new());
+        };
+        let allow_interp = interpolate && topology_static_at(prim, time);
+        let y_up = self.up_axis.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("Y"));
+        let normals = sample_normals(prim, time, allow_interp)
+            .filter(|(interp, values)| {
+                matches!(interp, UsdInterpolation::Vertex | UsdInterpolation::Varying)
+                    && values.len() == points
+            })
+            .map(|(_, mut values)| {
+                if y_up {
+                    for v in &mut values { *v = [v[0], -v[2], v[1]]; }
+                }
+                CustomNormals::Float(MeshDomain::Point, values)
+            });
+        (normals, sample_vertex_creases(prim, time, points).into_iter().collect())
+    }
+
     /// Fast path: read only `points` (converted to Z-up if `upAxis == "Y"`).
     pub fn positions_at(
         &self,
@@ -506,6 +542,73 @@ fn prim_topology_varying(prim: &UsdMeshPrim) -> bool {
     false
 }
 
+fn sample_velocities(
+    prim: &UsdMeshPrim, time: f64, interpolate: bool, y_up: bool,
+    opts: &MeshSeqReadOptions<'_>, points: usize,
+) -> Option<Vec<[f32; 3]>> {
+    if !opts.read_velocity { return None; }
+    let custom;
+    let name = match opts.velocity_name {
+        "" | ".velocities" | "velocities" => ["velocities", "primvars:v", "primvars:velocity"]
+            .into_iter().find(|name| prim.attrs.contains_key(*name))?,
+        name if prim.attrs.contains_key(name) => name,
+        name => {
+            custom = format!("primvars:{name}");
+            &custom
+        }
+    };
+    let attr = prim.attrs.get(name)?;
+    let mut value = attr.sample(time, interpolate)?;
+    if let Some(UsdValue::Int(indices)) = prim.attrs.get(&format!("{name}:indices"))
+            .and_then(|a| a.sample(time, false))
+    {
+        value = value.index_expand(&indices)?;
+    }
+    let UsdValue::Vec3(mut velocities) = value else { return None; };
+    if velocities.len() != points { return None; }
+    let scale = if opts.scale.is_finite() && opts.scale > 0. { opts.scale } else { 1. };
+    let factor = opts.velocity_factor * scale;
+    for v in &mut velocities {
+        *v = if y_up { [v[0] * factor, -v[2] * factor, v[1] * factor] }
+             else { v.map(|x| x * factor) };
+        if !v.iter().all(|x| x.is_finite()) { return None; }
+    }
+    Some(velocities)
+}
+
+fn sample_normals(
+    prim: &UsdMeshPrim, time: f64, interpolate: bool,
+) -> Option<(UsdInterpolation, Vec<[f32; 3]>)> {
+    let indexed = prim.attrs.contains_key("primvars:normals");
+    let attr = prim.attrs.get(if indexed { "primvars:normals" } else { "normals" })?;
+    let mut value = attr.sample(time, interpolate)?;
+    if indexed
+        && let Some(UsdValue::Int(indices)) = prim.attrs.get("primvars:normals:indices")
+            .and_then(|attr| attr.sample(time, false))
+    {
+        value = value.index_expand(&indices)?;
+    }
+    let UsdValue::Vec3(values) = value else { return None; };
+    if values.is_empty() || !values.iter().flatten().all(|c| c.is_finite()) { return None; }
+    Some((attr.interpolation.unwrap_or(UsdInterpolation::Vertex), values))
+}
+
+fn sample_vertex_creases(prim: &UsdMeshPrim, time: f64, points: usize) -> Option<GenericAttribute> {
+    let UsdValue::Int(indices) = prim.attrs.get("cornerIndices")?.sample(time, false)? else { return None; };
+    let UsdValue::Float(sharpness) = prim.attrs.get("cornerSharpnesses")?.sample(time, false)? else { return None; };
+    if indices.is_empty() || indices.len() > points || indices.len() != sharpness.len() { return None; }
+    let mut creases = vec![0.; points];
+    for (i, sharpness) in indices.into_iter().zip(sharpness) {
+        if let Some(crease) = creases.get_mut(i as usize) {
+            *crease = sharpness_to_crease(sharpness);
+        }
+    }
+    Some(GenericAttribute {
+        name: "crease_vert".to_owned(), domain: MeshDomain::Point,
+        values: AttributeValues::Float(creases), single: false,
+    })
+}
+
 fn build_mesh(
     prim: &UsdMeshPrim,
     up_axis: Option<&str>,
@@ -651,26 +754,7 @@ fn build_mesh(
     // Normals: prefer `primvars:normals` over `normals` per the OpenUSD spec.
     let mut sharp_face = Vec::new();
     let mut custom_normals = None;
-    let norm_src = prim
-        .attrs
-        .get("primvars:normals")
-        .map(|a| (a, Some("primvars:normals:indices")))
-        .or_else(|| prim.attrs.get("normals").map(|a| (a, None)));
-    if let Some((norm_attr, idx_key)) = norm_src
-        && let Some(mut val) = norm_attr.sample(time, allow_interp)
-    {
-        if let Some(ik) = idx_key
-            && let Some(UsdValue::Int(ni)) =
-                prim.attrs.get(ik).and_then(|a| a.sample(time, false))
-            && let Some(exp) = val.index_expand(&ni)
-        {
-            val = exp;
-        }
-        if let UsdValue::Vec3(mut vals) = val
-            && !vals.is_empty()
-            && vals.iter().flatten().all(|c| c.is_finite())
-        {
-            let interp = norm_attr.interpolation.unwrap_or(UsdInterpolation::Vertex);
+    if let Some((interp, mut vals)) = sample_normals(prim, time, allow_interp) {
             let domain = match interp {
                 UsdInterpolation::FaceVarying if vals.len() == corner_count => {
                     Some(MeshDomain::Corner)
@@ -707,7 +791,6 @@ fn build_mesh(
                 }
                 custom_normals = Some(CustomNormals::Float(domain, vals));
             }
-        }
     }
 
     // Process custom primvars:* attributes.
@@ -726,6 +809,9 @@ fn build_mesh(
     primvar_names.sort_unstable();
 
     for raw_name in primvar_names {
+        if opts.attribute_names.is_some_and(|names| !names.contains(&raw_name)) {
+            continue;
+        }
         let attr_key = format!("primvars:{raw_name}");
         let Some(attr) = prim.attrs.get(&attr_key) else {
             continue;
@@ -931,8 +1017,6 @@ fn build_mesh(
     let ci = sample_ints("creaseIndices");
     let cl = sample_ints("creaseLengths");
     let cs = sample_floats("creaseSharpnesses");
-    let cni = sample_ints("cornerIndices");
-    let cns = sample_floats("cornerSharpnesses");
     append_crease_attributes(
         edges.len(),
         nverts,
@@ -940,48 +1024,24 @@ fn build_mesh(
         ci.as_deref(),
         cl.as_deref(),
         cs.as_deref(),
-        cni.as_deref(),
-        cns.as_deref(),
+        None,
+        None,
         &mut generic_attributes,
     );
+    if let Some(crease) = sample_vertex_creases(prim, time, nverts) {
+        generic_attributes.retain(|a| a.name != "crease_vert");
+        generic_attributes.push(crease);
+    }
 
-    // Velocities (`velocities`, or custom `velocity_name`, or `primvars:v` / `primvars:velocity`).
-    let vel_attr = match opts.velocity_name {
-        "" | ".velocities" | "velocities" => prim
-            .attrs
-            .get("velocities")
-            .or_else(|| prim.attrs.get("primvars:v"))
-            .or_else(|| prim.attrs.get("primvars:velocity")),
-        name => prim
-            .attrs
-            .get(name)
-            .or_else(|| prim.attrs.get(&format!("primvars:{name}"))),
-    };
-    let mut velocities = None;
-    if let Some(va) = vel_attr
-        && opts.velocity_factor.is_finite()
-        && let Some(UsdValue::Vec3(mut vels)) = va.sample(time, allow_interp)
-        && vels.len() == nverts
-        && vels.iter().flatten().all(|c| c.is_finite())
-    {
-        let vf = opts.velocity_factor * s;
-        for v in &mut vels {
-            if y_up {
-                *v = [v[0] * vf, -v[2] * vf, v[1] * vf];
-            } else {
-                *v = [v[0] * vf, v[1] * vf, v[2] * vf];
-            }
-        }
-        if vels.iter().flatten().all(|c| c.is_finite()) {
-            generic_attributes.retain(|a| a.name != "velocity");
-            generic_attributes.push(GenericAttribute {
-                name: "velocity".to_owned(),
-                domain: MeshDomain::Point,
-                values: AttributeValues::Vector(vels.clone()),
-                single: false,
-            });
-            velocities = Some(vels);
-        }
+    let velocities = sample_velocities(prim, time, allow_interp, y_up, opts, nverts);
+    if let Some(values) = &velocities {
+        generic_attributes.retain(|a| a.name != "velocity");
+        generic_attributes.push(GenericAttribute {
+            name: "velocity".to_owned(),
+            domain: MeshDomain::Point,
+            values: AttributeValues::Vector(values.clone()),
+            single: false,
+        });
     }
 
     let uvs = uv_maps
@@ -1010,6 +1070,7 @@ fn build_mesh(
         uv_maps,
         float2_attributes,
         material_indices,
+        evaluated_material_slots: None,
         sharp_face,
         sharp_edge: Vec::new(),
         crease_edges: Vec::new(),
@@ -1017,6 +1078,7 @@ fn build_mesh(
         normals: Vec::new(),
         custom_normals,
         colors,
+        layers: Vec::new(),
         vertex_groups: Vec::new(),
         weights: Vec::new(),
     };

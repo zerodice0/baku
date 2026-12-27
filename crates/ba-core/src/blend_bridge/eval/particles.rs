@@ -14,7 +14,7 @@ mod boids;
 mod cache_read;
 pub use cache_read::from_cache;
 pub(crate) use cache_read::cache_storage;
-pub(in crate::blend_bridge) use cache_read::from_cache_indexed;
+pub(crate) use cache_read::from_cache_indexed;
 #[path = "particle_collisions.rs"]
 mod collisions;
 #[path = "particle_coupling.rs"]
@@ -27,13 +27,290 @@ pub(crate) mod hair_dynamics;
 mod history;
 #[path = "particle_influences.rs"]
 pub(crate) mod influences;
+#[path = "particle_playback.rs"]
+pub(crate) mod playback;
 #[path = "particle_paths.rs"]
 pub(crate) mod paths;
 #[path = "particle_sph.rs"]
 mod sph;
 #[path = "particle_texture.rs"]
 mod texture;
+pub(in crate::blend_bridge) use texture::{Texture as LegacyTexture, ValueAt as LegacyTextureValue};
 use fields::{Field, Sample as FieldSample};
+
+pub(crate) struct PhysicsHistory<'a>(history::History<'a>);
+pub(crate) struct PhysicsFrame(history::Frame);
+
+pub(crate) fn evaluate_texture(tex: Value<'_>, dir: Option<&Path>, p: [f32; 3]) -> Option<[f32; 4]> {
+    texture::Texture::from_tex(tex, dir)?.evaluate(Vec3::from_array(p))
+}
+
+pub(crate) fn preview_texture_graph(tree: Value<'_>, dir: Option<&Path>, node: Option<u64>, size: usize) -> Option<Vec<f32>> {
+    texture::preview_graph(tree,dir,node,size)
+}
+
+pub(crate) fn paint_texture(tex: Value<'_>, dir: &Path) -> Option<impl Fn(Vec3) -> glam::Vec4 + use<>> {
+    let texture = texture::Texture::from_tex(tex, Some(dir))?;
+    Some(move |point| {
+        let sample = texture.at(point);
+        let alpha = sample.scalar();
+        match sample {
+            texture::ValueAt::Scalar(_) => Vec3::splat(alpha),
+            texture::ValueAt::Rgb(rgb) => rgb,
+        }.extend(alpha)
+    })
+}
+
+impl<'a> PhysicsHistory<'a> {
+    pub(crate) fn bake_deformable(
+        file: &Blend<'_>, dir: &Path, scene: Value<'_>, object: &ba_blend::scene::Object,
+        modifier: Value<'_>, range: [i32;3], cancelled: impl FnMut() -> bool,
+        write: impl FnMut(i32, &[Vec3], &[Vec3], &[[f32;3]]),
+    ) -> Result<()> {
+        super::cache_geometry::bake_deformable(file, dir, scene, object, modifier, range, cancelled, write)
+    }
+
+    pub(crate) fn new(file: &'a Blend<'a>, dir: &'a Path) -> Self {
+        Self(history::History::new(file, dir))
+    }
+    pub(crate) fn sample(&mut self, time: f32) -> Result<PhysicsFrame> {
+        self.0.sample_unbounded(time, false).map(PhysicsFrame)
+    }
+}
+
+impl PhysicsFrame {
+    pub(crate) fn world(&self, file: &Blend<'_>, old: u64) -> Mat4 {
+        self.0.world(file, old)
+    }
+    pub(crate) fn scale(&self, old: u64) -> Vec3 {
+        self.0.objects().find(|o| o.old == old).map_or(Vec3::ONE, |o| o.scale.into())
+    }
+
+    pub(crate) fn cloth_rest(
+        &self, file: &Blend<'_>, old: u64, modifier: Value<'_>,
+    ) -> Result<Option<Vec<[f32; 3]>>> {
+        let Some(index) = cloth_rest_index(modifier) else { return Ok(None); };
+        self.0.cloth_rest(file, old, modifier.old(), index)
+    }
+
+    pub(crate) fn cage(&self, file: &Blend<'_>, old: u64, modifier: u64) -> Result<Mesh> {
+        let mut remaining = usize::MAX;
+        self.0.cage_with_budget(file, old, modifier, true, &mut remaining)
+    }
+    pub(crate) fn objects(&self) -> impl Iterator<Item = ba_blend::scene::Object> + '_ {
+        self.0.objects().cloned()
+    }
+}
+
+pub(crate) fn cloth_rest_index(modifier: Value<'_>) -> Option<usize> {
+    let settings = modifier.follow("sim_parms")?;
+    if settings.int("flags") & (1 << 15) != 0 { return None; }
+    usize::try_from(settings.int("shapekey_rest")).ok().filter(|&index| index != 0)
+}
+
+/// A paint brush can borrow particle states from an authored cache or keep its
+/// emitter simulation alive between consecutive frames of an image bake.
+pub(crate) struct PhysicsParticles<'a> {
+    file: &'a Blend<'a>,
+    dir: &'a Path,
+    owner: ba_blend::scene::Object,
+    system: Value<'a>,
+    simulation: Option<Simulation<'a>>,
+}
+
+impl<'a> PhysicsParticles<'a> {
+    pub(crate) fn new(file: &'a Blend<'a>, dir: &'a Path, owner: ba_blend::scene::Object, system: Value<'a>) -> Self {
+        Self { file, dir, owner, system, simulation: None }
+    }
+
+    pub(crate) fn sample(&mut self, frame: f32, accept: impl FnOnce(&[Particle])) -> Result<()> {
+        let part = self.system.follow("part").context("missing paint brush particle settings")?;
+        if let Some(cache) = cache_storage(self.system)
+            && let Some(particles) = from_cache(self.system, part, cache, frame, (&self.owner, self.dir))?
+        {
+            accept(&particles);
+            return Ok(());
+        }
+        if self.simulation.as_ref().is_some_and(|s| s.current > frame) {
+            self.simulation = None;
+        }
+        let simulation = if let Some(s) = &mut self.simulation { s } else {
+            let mesh = self.file.mesh(self.owner.data)?;
+            self.simulation.insert(Simulation::new(self.file, self.dir, &self.owner, self.system, &mesh)?)
+        };
+        accept(simulation.advance(frame)?);
+        Ok(())
+    }
+}
+
+pub(crate) struct DeformableFields<'a> {
+    fields: Vec<Field<'a>>,
+    occluders: Vec<collisions::Collider<'a>>,
+    sources: std::collections::BTreeMap<u64, PhysicsParticles<'a>>,
+    snapshots: coupling::Snapshots<'a>,
+    fps: f32,
+}
+
+impl<'a> DeformableFields<'a> {
+    pub(crate) fn new(
+        file: &'a Blend<'_>,
+        owner: u64,
+        weights: Option<Value<'a>>,
+        objects: impl Iterator<Item = ba_blend::scene::Object>,
+        dir: &'a Path,
+        notices: &mut Vec<String>,
+    ) -> Self {
+        Self::new_impl(file, Some(owner), weights, objects, dir, notices,false)
+    }
+
+    pub(in crate::blend_bridge) fn particle_emitters(
+        file: &'a Blend<'a>, weights: Option<Value<'a>>,
+        objects: impl Iterator<Item = ba_blend::scene::Object>,
+        dir: &'a Path, notices: &mut Vec<String>,
+    ) -> Self {
+        Self::new_impl(file, None, weights, objects, dir, notices,false)
+    }
+
+    pub(crate) fn fluid(
+        file:&'a Blend<'a>,owner:u64,weights:Option<Value<'a>>,
+        objects:impl Iterator<Item=ba_blend::scene::Object>,dir:&'a Path,notices:&mut Vec<String>,
+    )->Self {
+        Self::new_impl(file,Some(owner),weights,objects,dir,notices,true)
+    }
+
+    fn new_impl(
+        file: &'a Blend<'a>, owner: Option<u64>, weights: Option<Value<'a>>,
+        objects: impl Iterator<Item = ba_blend::scene::Object>,
+        dir: &'a Path, notices: &mut Vec<String>, fluid:bool,
+    ) -> Self {
+        let collection = weights.and_then(|w| w.follow("group"));
+        let weights = weights.map_or([1.; 14], |w| w.floats::<14>("weight"));
+        let filter = collection.map(crate::dom::deformable::collection_objects);
+        let strength = |pd: Value<'_>| {
+            let kind = pd.int("forcefield") as usize;
+            if kind == 0 || (fluid && kind==13) { 0. } else { weights.get(kind).copied().unwrap_or(0.) * weights[0] }
+        };
+        let mut fields = Vec::new();
+        let mut sources = std::collections::BTreeMap::new();
+        let mut snapshots = coupling::Snapshots::new();
+        for o in objects.filter(|o| Some(o.old) != owner && filter.as_ref().is_none_or(|set| set.contains(&o.old))) {
+            let Some(raw) = file.get(o.old) else { continue; };
+            if owner.is_some() && let Some(pd) = raw.follow("pd") && strength(pd) != 0.
+                && let Some(mut field) = Field::new(file, &o, pd, strength(pd), dir, notices)
+            {
+                field.transform(Mat4::from_cols_array_2d(&o.matrix_world));
+                fields.push(field);
+            }
+            for modifier in &o.modifiers {
+                if modifier.kind != "PARTICLE_SYSTEM" || !super::modifier_visible(file, modifier) { continue; }
+                let Some(system) = file.get(modifier.old).and_then(|m| m.follow("psys")) else { continue; };
+                let Some(part) = system.follow("part").filter(|p| p.int("type") == 0) else { continue; };
+                let mut used = false;
+                for pd in [part.follow("pd"), part.follow("pd2")].into_iter().flatten() {
+                    if strength(pd) != 0. && let Some(field) = Field::from_particles(system, part, pd, false, o.old, strength(pd), notices) {
+                        fields.push(field);
+                        used = true;
+                    }
+                }
+                if used {
+                    sources.entry(system.old()).or_insert_with(|| PhysicsParticles::new(file, dir, o.clone(), system));
+                    snapshots.entry(system.old()).or_insert_with(|| coupling::Snapshot { part, rows: Vec::new() });
+                }
+            }
+        }
+        let occluders = if fields.iter().any(Field::uses_visibility) {
+            let members = scene(file).and_then(crate::blend_bridge::members);
+            file.objects().filter(|o| members.as_ref().is_none_or(|set| set.contains(&o.old))
+                && o.modifiers.iter().any(|m| m.kind == "COLLISION" && super::modifier_visible(file, m)))
+                .filter_map(|o| {
+                    let pd = file.get(o.old)?.follow("pd")?;
+                    if pd.float("absorption") <= 0. { return None; }
+                    collisions::Collider::new(file, &o, pd)
+                }).collect()
+        } else { Vec::new() };
+        let fps = scene(file).map_or(24., |s| {
+            let fps=s.int("r.frs_sec").max(1) as f32;
+            if fluid {fps/s.float("r.frs_sec_base").max(f32::EPSILON)}else{fps}
+        });
+        Self { fields, occluders, sources, snapshots, fps }
+    }
+
+    pub(crate) fn has_effectors(&self)->bool {
+        !self.fields.is_empty()
+    }
+
+    pub(crate) fn sample_fluid(&mut self,index:usize,position:Vec3,velocity:Vec3)->Vec3 {
+        let point=FieldSample{index,position,velocity,size:0.,charge:0.,timestep:0.,rotation:None,velocity_to_seconds:self.fps};
+        let mut angular=Vec3::ZERO;
+        self.fields.iter_mut().map(|field|field.apply(&point,&[],Some(&self.snapshots),&self.occluders,&mut angular)).sum()
+    }
+
+    pub(crate) fn prepare(&mut self, frame: f32) -> Result<()> {
+        for field in &mut self.fields { field.prepare(frame); }
+        for (id, source) in &mut self.sources {
+            let snapshot = self.snapshots.get_mut(id).expect("registered particle effector");
+            source.sample(frame, |rows| {
+                snapshot.rows.clear();
+                snapshot.rows.extend_from_slice(rows);
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_at(&mut self, file: &Blend<'_>, pose: &PhysicsFrame, frame: f32) -> Result<()> {
+        self.update_worlds(file, &pose.0)?;
+        self.prepare(frame)
+    }
+
+    pub(super) fn update_worlds(&mut self, file: &Blend<'_>, frame: &history::Frame) -> Result<()> {
+        for field in &mut self.fields {
+            if field.peer().is_none() { field.transform(frame.world(file, field.object())); }
+            if let Some(domain) = field.fluid_domain() { field.fluid_world(frame.world(file, domain)); }
+        }
+        for occluder in &mut self.occluders { occluder.sample_occluder(file, frame)?; }
+        Ok(())
+    }
+
+    pub(crate) fn animated(&self, file: &Blend<'_>) -> bool {
+        self.fields.iter().any(|field| field.moving_object.is_some() || field.fluid_domain().is_some_and(|id| {
+            file.object(id).is_some_and(|o| history::moving(file, &o))
+        })) || self.occluders.iter().any(|collider| collider.motion_object().is_some())
+    }
+
+    pub(in crate::blend_bridge) fn has_particle_sources(&self) -> bool { !self.sources.is_empty() }
+
+    pub(in crate::blend_bridge) fn rigid_force(&mut self, owner: u64, p: Vec3, v: Vec3) -> Vec3 {
+        let point = FieldSample {
+            index: 0, position: p, velocity: v, size: 0., charge: 0., timestep: 1., rotation: None, velocity_to_seconds: self.fps,
+        };
+        let mut angular = Vec3::ZERO;
+        self.fields.iter_mut().filter(|field| field.object() != owner)
+            .map(|field| field.apply(&point, &[], Some(&self.snapshots), &self.occluders, &mut angular)).sum()
+    }
+
+    /// Cloth splits fields into total and surface-normal forces. Soft body
+    /// receives the full force and an inverted legacy moving-media impulse.
+    pub(crate) fn sample(&mut self, index: usize, position: Vec3, velocity: Vec3, soft: bool) -> (Vec3, Vec3) {
+        let point = FieldSample {
+            index, position, velocity, size: 0., charge: 0., timestep: 0., rotation: None, velocity_to_seconds: self.fps,
+        };
+        let mut force = Vec3::ZERO;
+        let mut wind = Vec3::ZERO;
+        let mut angular = Vec3::ZERO;
+        for field in &mut self.fields {
+            let f = field.apply(&point, &[], Some(&self.snapshots), &self.occluders, &mut angular);
+            if soft {
+                force += f;
+                if field.kind() != 6 { wind -= f; }
+            } else {
+                let fraction = field.wind_factor();
+                force += f * (1. - fraction);
+                wind += f * fraction;
+            }
+        }
+        (force, wind)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Particle {
@@ -47,6 +324,7 @@ pub struct Particle {
     pub boid_mode: i16,
     sph_density: f32,
     boid_down: Vec3,
+    boid_wander: Vec3,
     boid_ground: u64,
     pub birth: f32,
     pub death: f32,
@@ -100,6 +378,7 @@ pub struct Simulation<'a> {
     frame_cage: Option<(f32, history::Frame)>,
     seed: i64,
     particles: Vec<Particle>,
+    step_snapshot: Vec<Particle>,
     initial: Vec<Particle>,
     roots: Vec<Root>,
     texture: Option<(influences::Influences, Mesh)>,
@@ -172,6 +451,43 @@ impl EmitterMotion {
     }
 }
 
+/// The emitter as the particle modifier at `index` sees it, when modifiers before it change
+/// the mesh.
+pub(crate) fn emitter_mesh(
+    file: &Blend<'_>,
+    object: &ba_blend::scene::Object,
+    part: Value<'_>,
+    mesh: &Mesh,
+    index: usize,
+    notices: &mut Vec<String>,
+) -> Option<Mesh> {
+    if !object.modifiers[..index]
+        .iter()
+        .any(|m| m.show_render && !super::skip_in_stack(&m.kind))
+    {
+        return None;
+    }
+    let (skins, worlds, poses) = (Default::default(), Default::default(), Default::default());
+    let nodes = super::NodesContext::new(&[], &skins, &worlds, &poses);
+    match super::hair_emitter_pair(
+        file,
+        mesh,
+        object,
+        object.modifiers[index].old,
+        part.int("use_modifier_stack") != 0,
+        &mut 2_000_000,
+        &nodes,
+    ) {
+        Ok((mesh, _)) => Some(mesh),
+        Err(e) => {
+            notices.push(format!(
+                "emitter modifier stack uses its undeformed cage: {e:#}"
+            ));
+            None
+        }
+    }
+}
+
 impl<'a> Simulation<'a> {
     pub fn new(
         file: &'a Blend<'a>,
@@ -222,33 +538,7 @@ impl<'a> Simulation<'a> {
         let deform = history::deforming(file, object);
         let source = mesh;
         let evaluated = modifier
-            .filter(|i| {
-                object.modifiers[..*i]
-                    .iter()
-                    .any(|m| m.show_render && !super::skip_in_stack(&m.kind))
-            })
-            .and_then(|i| {
-                let (skins, worlds, poses) =
-                    (Default::default(), Default::default(), Default::default());
-                let nodes = super::NodesContext::new(&[], &skins, &worlds, &poses);
-                match super::hair_emitter_pair(
-                    file,
-                    mesh,
-                    object,
-                    object.modifiers[i].old,
-                    part.int("use_modifier_stack") != 0,
-                    &mut 2_000_000,
-                    &nodes,
-                ) {
-                    Ok((mesh, _)) => Some(mesh),
-                    Err(e) => {
-                        notices.push(format!(
-                            "emitter modifier stack uses its undeformed cage: {e:#}"
-                        ));
-                        None
-                    }
-                }
-            });
+            .and_then(|i| emitter_mesh(file, object, part, mesh, i, &mut notices));
         let mesh = evaluated.as_ref().unwrap_or(mesh);
         let mut sample = roots(mesh, system, part, count)
             .context("particle emission distribution or topology is not evaluated")?;
@@ -421,18 +711,12 @@ impl<'a> Simulation<'a> {
             }
         }
         let boids = if physics == 3 {
-            ensure!(
-                count <= 4096,
-                "boid neighbor search exceeds the evaluation limit"
-            );
-            let flock = boids::Flock::new(file, system, owner, part, &mut notices)?;
-            Some(flock)
+            Some(boids::Flock::new(file, system, owner, part, &mut notices)?)
         } else {
             None
         };
         let mut fluid_targets = Vec::new();
         let fluid = if physics == 4 {
-            ensure!(count <= 16384, "particle fluid count exceeds SPH budget");
             for target in system.list("targets").take(9) {
                 let Some(target) = coupling::Target::resolve(file, owner, target) else {
                     notices.push("SPH target chain stops at an unresolved particle system".into());
@@ -470,7 +754,8 @@ impl<'a> Simulation<'a> {
             }
         }
         let history = (emitter.is_some()
-            || fields.iter().any(|f| f.moving_object.is_some())
+            || boids.as_ref().is_some_and(boids::Flock::animated_targets)
+            || fields.iter().any(|f| f.moving_object.is_some() || f.fluid_domain().is_some())
             || colliders.iter().any(|c| c.motion_object().is_some()))
         .then(|| history::History::new(file, dir));
         let mut sim = Self {
@@ -515,6 +800,7 @@ impl<'a> Simulation<'a> {
             steps,
             current,
             notices,
+            step_snapshot: Vec::new(),
             path_births: None,
         };
         if sim.history.is_some() {
@@ -531,8 +817,27 @@ impl<'a> Simulation<'a> {
         Ok(sim)
     }
 
+    /// The time one substep before `frame`, when the simulation has a step to take to it.
+    pub(crate) fn substep_before(&self, frame: f32) -> Option<f32> {
+        let before = frame - 1. / self.steps as f32;
+        (before >= self.current).then_some(before)
+    }
+
     pub(crate) fn rows(&self) -> &[Particle] {
         &self.particles
+    }
+
+    pub(crate) fn visit_keyed_emission(
+        &mut self,
+        frame: f32,
+        mut visit: impl FnMut(usize, Particle),
+    ) -> Result<()> {
+        self.prepare_motion(frame)?;
+        for i in 0..self.particles.len() {
+            let source = self.sample_emitter(i, frame.ceil(), frame, 0.)?.unwrap_or(self.initial[i]);
+            visit(i, source);
+        }
+        Ok(())
     }
 
     fn step_cost(&self) -> usize {
@@ -542,7 +847,7 @@ impl<'a> Simulation<'a> {
             .iter()
             .map(Field::cost)
             .sum::<usize>()
-            .max(if self.boids.is_some() { rows } else { 1 });
+            .max(1);
         rows.saturating_mul(neighbors).saturating_mul(self.steps)
     }
 
@@ -583,9 +888,7 @@ impl<'a> Simulation<'a> {
             passes <= 100_000
                 && work <= 100_000_000
                 && work.saturating_mul(self.fields.iter().map(Field::cost).sum::<usize>().max(1))
-                    <= 250_000_000
-                && (self.boids.is_none()
-                    || work.saturating_mul(self.particles.len()) <= 250_000_000),
+                    <= 250_000_000,
             "particle evaluation step budget exceeded"
         );
         let mut at = self.current;
@@ -645,8 +948,12 @@ impl<'a> Simulation<'a> {
             if let Some(ob) = f.moving_object {
                 f.transform(stage.world(self.file, ob));
             }
+            if let Some(domain) = f.fluid_domain() {
+                f.fluid_world(stage.world(self.file, domain));
+            }
         }
-        if self.colliders.iter().any(|c| c.motion_object().is_some()) {
+        let moving_boids = self.boids.as_ref().is_some_and(boids::Flock::animated_targets);
+        if moving_boids || self.colliders.iter().any(|c| c.motion_object().is_some()) {
             let before = if self
                 .frame_cage
                 .as_ref()
@@ -658,6 +965,9 @@ impl<'a> Simulation<'a> {
             };
             for c in &mut self.colliders {
                 c.sample_motion(self.file, &before, &stage, end)?;
+            }
+            if moving_boids && let Some(flock) = &mut self.boids {
+                flock.update_targets(self.file, &before, &stage);
             }
         }
         self.frame_cage = Some((end, stage));
@@ -730,13 +1040,29 @@ impl<'a> Simulation<'a> {
         let parameters = self.part;
         let physics = parameters.int("phystype");
         let flags = parameters.int("flag");
+        let base_mass = parameters.float("mass");
+        let base_size = parameters.float("size");
+        let random_size = parameters.float("randsize");
+        let drag_factor = parameters.float("dragfac");
+        let brown = parameters.float("brownfac");
+        let damping = parameters.float("dampfac");
+        let integrator = parameters.int("integrator");
         for field in &mut self.fields {
             field.prepare(frame);
         }
-        let prev = (self.boids.is_some() || self.fluid.is_some() || self.own_fields)
-            .then(|| self.particles.clone());
+        let mut snapshot = std::mem::take(&mut self.step_snapshot);
+        let prev = if self.boids.is_some() || self.fluid.is_some() || self.own_fields {
+            snapshot.clear();
+            snapshot.extend_from_slice(&self.particles);
+            Some(snapshot.as_slice())
+        } else {
+            None
+        };
+        if let (Some(flock), Some(previous)) = (&mut self.boids, prev) {
+            flock.index_neighbors(previous);
+        }
         let own = if self.own_fields {
-            prev.as_deref().unwrap_or(&[])
+            prev.unwrap_or(&[])
         } else {
             &[]
         };
@@ -801,12 +1127,12 @@ impl<'a> Simulation<'a> {
                 .as_ref()
                 .is_some_and(|(t, _)| t.any(influences::SIZE))
             {
-                p.size = parameters.float("size")
-                    * (1. - parameters.float("randsize") * psys_frand(self.seed, i as u32 + 1))
+                p.size = base_size
+                    * (1. - random_size * psys_frand(self.seed, i as u32 + 1))
                     * factors[3];
             }
             let previous = *p;
-            let mass = (parameters.float("mass")
+            let mass = (base_mass
                 * if flags & (1 << 16) != 0 { p.size } else { 1. })
             .max(1e-8);
             match physics {
@@ -815,8 +1141,7 @@ impl<'a> Simulation<'a> {
                     if dt > 0. {
                         let gravity = self.gravity * factors[10];
                         let radius = p.size;
-                        let drag = parameters.float("dragfac") * radius * radius;
-                        let brown = parameters.float("brownfac");
+                        let drag = drag_factor * radius * radius;
                         let mut angular = previous.angular;
                         let mut sample = FieldSample {
                             index: i,
@@ -825,6 +1150,7 @@ impl<'a> Simulation<'a> {
                             size: radius,
                             charge: self.charge,
                             timestep: self.timestep,
+                            velocity_to_seconds: 1.,
                             rotation: (flags & (1 << 14) != 0).then_some(p.rotation),
                         };
                         let mut acceleration = |x: Vec3, v: Vec3, _stage: f32| {
@@ -835,7 +1161,8 @@ impl<'a> Simulation<'a> {
                                 force +=
                                     f.apply(&sample, own, peers, &self.colliders, &mut angular);
                             }
-                            force = force * factors[6] - v * (drag * v.length());
+                            force *= factors[6];
+                            if drag != 0. { force -= v * (drag * v.length()); }
                             if brown != 0. {
                                 force += Vec3::new(
                                     rng.get_float() - 0.5,
@@ -845,9 +1172,9 @@ impl<'a> Simulation<'a> {
                             }
                             force * (1. / mass) + gravity
                         };
-                        integrate(p, &mut acceleration, dt, parameters.int("integrator"), born);
+                        integrate(p, &mut acceleration, dt, integrator, born);
                         p.angular = angular;
-                        p.velocity *= 1. - parameters.float("dampfac") * factors[11] * 25. * dt;
+                        p.velocity *= 1. - damping * factors[11] * 25. * dt;
                         if self.has_guides {
                             let age =
                                 ((frame - p.birth) / (p.death - p.birth).max(1e-8)).clamp(0., 1.);
@@ -883,6 +1210,7 @@ impl<'a> Simulation<'a> {
                             end,
                             self.timestep,
                             flags,
+                            None,
                             &mut rng,
                         );
                     }
@@ -900,7 +1228,7 @@ impl<'a> Simulation<'a> {
                     }
                 }
                 3 => {
-                    if let (Some(b), Some(prev)) = (&self.boids, &prev) {
+                    if let (Some(b), Some(prev)) = (&self.boids, prev) {
                         let dt = (frame - old) * self.timestep;
                         let sample = FieldSample {
                             index: i,
@@ -909,6 +1237,7 @@ impl<'a> Simulation<'a> {
                             size: p.size,
                             charge: self.charge,
                             timestep: self.timestep,
+                            velocity_to_seconds: 1.,
                             rotation: None,
                         };
                         let mut angular = Vec3::ZERO;
@@ -930,6 +1259,7 @@ impl<'a> Simulation<'a> {
                             &sample,
                             mass,
                             self.boid_gravity,
+                            self.gravity,
                             &mut rng,
                             &self.colliders,
                             peers,
@@ -939,6 +1269,7 @@ impl<'a> Simulation<'a> {
                         );
                         if dt > 0. && p.alive != Alive::Dying {
                             let radius = p.size;
+                            let landed = b.landing_collision(p);
                             collisions::check(
                                 &self.colliders,
                                 p,
@@ -949,6 +1280,7 @@ impl<'a> Simulation<'a> {
                                 frame,
                                 self.timestep,
                                 flags,
+                                landed,
                                 &mut rng,
                             );
                         }
@@ -957,7 +1289,7 @@ impl<'a> Simulation<'a> {
                 _ => unreachable!(),
             }
         }
-        if let (Some(fluid), Some(previous)) = (&mut self.fluid, prev.as_deref()) {
+        if let (Some(fluid), Some(previous)) = (&mut self.fluid, prev) {
             let adaptive = parameters.int("time_flag") & 1 != 0;
             let targets = self
                 .fluid_targets
@@ -974,7 +1306,7 @@ impl<'a> Simulation<'a> {
                 if dt <= 0. {
                     continue;
                 }
-                let external = (p.velocity - before.velocity) / dt;
+                let external = (p.velocity - before.velocity) * dt.recip();
                 let alive = p.alive;
                 let (birth, death, size) = (p.birth, p.death, p.size);
                 *p = Particle {
@@ -1003,7 +1335,7 @@ impl<'a> Simulation<'a> {
                     p,
                     &mut acceleration,
                     dt,
-                    parameters.int("integrator"),
+                    integrator,
                     false,
                 );
                 let radius = if flags & (1 << 13) != 0 { size } else { 0.001 };
@@ -1017,6 +1349,7 @@ impl<'a> Simulation<'a> {
                     end,
                     self.timestep,
                     flags,
+                    None,
                     &mut rng,
                 );
                 if flags & (1 << 9) == 0 {
@@ -1047,6 +1380,7 @@ impl<'a> Simulation<'a> {
                 p.alive = Alive::Dead;
             }
         }
+        self.step_snapshot = snapshot;
         Ok(())
     }
 }
@@ -1096,6 +1430,7 @@ fn birth(
             sph_density: 0.,
             boid_ground: 0,
             boid_down: random,
+            boid_wander: Vec3::ZERO,
             birth,
             death,
             size,
@@ -1104,8 +1439,9 @@ fn birth(
     }
     let axes = [transform.x_axis, transform.y_axis, transform.z_axis]
         .map(|v| v.truncate().normalize_or_zero());
+    let rot_mode = part.int("rotmode");
     let mut tangent = Vec3::ZERO;
-    if part.float("tanfac") != 0.
+    if (part.float("tanfac") != 0. || rot_mode == 9)
         && let [Some(a), Some(b), Some(c), _] = root.corners.map(|i| mesh.corner_verts
             .get(i as usize).and_then(|&v| mesh.positions.get(v as usize)).copied())
     {
@@ -1125,26 +1461,48 @@ fn birth(
         let random = Vec3::from(psys_frand_vec(seed, i + 10)) * 2. - Vec3::ONE;
         velocity += transform.transform_vector3(random).normalize_or_zero() * part.float("randfac");
     }
-    let rot_mode = part.int("rotmode");
-    let orientation = match rot_mode {
-        1 | 9 => normal,
-        2 => velocity,
-        3..=5 => [Vec3::X, Vec3::Y, Vec3::Z][rot_mode as usize - 3],
-        6..=8 => axes[rot_mode as usize - 6],
-        _ => Vec3::ZERO,
-    };
-    let mut rotation = track(orientation);
+    let mut rotation = Quat::IDENTITY;
     if rot_mode != 0 {
+        let object_rotation = transform.to_scale_rotation_translation().1;
+        let local = matches!(rot_mode, 1 | 6..=9);
+        let aligned = match rot_mode {
+            1 => normal,
+            2 => velocity,
+            3..=5 => [Vec3::X, Vec3::Y, Vec3::Z][rot_mode as usize - 3],
+            6..=8 => axes[rot_mode as usize - 6],
+            _ => Vec3::ZERO,
+        };
+        rotation = if rot_mode == 9 {
+            // Normal-Tangent keeps the normal as it is; the others point it backwards.
+            let along = object_rotation.inverse() * normal;
+            let side = object_rotation.inverse() * tangent;
+            let up = side.cross(along);
+            Quat::from_mat3(&Mat3::from_cols(
+                along.normalize_or_zero(),
+                up.cross(along).normalize_or_zero(),
+                up.normalize_or_zero(),
+            ))
+        } else if local {
+            vec_to_quat((object_rotation.inverse() * -aligned).normalize_or_zero())
+        } else {
+            vec_to_quat(-aligned)
+        };
         let random = part.float("randrotfac");
         if random != 0. {
-            let q = (Quat::from_xyzw(
+            let mut q = Quat::from_xyzw(
                 psys_frand(seed, i + 17) * 2. - 1.,
                 psys_frand(seed, i + 18) * 2. - 1.,
                 psys_frand(seed, i + 19) * 2. - 1.,
                 psys_frand(seed, i + 16) * 2. - 1.,
-            ))
+            )
             .normalize();
+            if local {
+                q *= object_rotation.inverse();
+            }
             rotation = rotation.slerp(q, random);
+        }
+        if local {
+            rotation = object_rotation * rotation;
         }
         rotation *= Quat::from_rotation_x(
             std::f32::consts::PI
@@ -1169,6 +1527,7 @@ fn birth(
         sph_density: 0.,
         boid_ground: 0,
         boid_down: Vec3::ZERO,
+        boid_wander: Vec3::ZERO,
         birth,
         death,
         size,
@@ -1176,16 +1535,27 @@ fn birth(
     }
 }
 
-fn track(direction: Vec3) -> Quat {
-    let x = -direction.normalize_or_zero();
-    if x == Vec3::ZERO {
+/// Blender's `vec_to_quat(q, vec, OB_POSX, OB_POSZ)`: point the X axis along `vec`, Z up.
+fn vec_to_quat(vec: Vec3) -> Quat {
+    let length = vec.length();
+    if length == 0. {
         return Quat::IDENTITY;
     }
-    let mut y = Vec3::Z.cross(x).normalize_or_zero();
-    if y == Vec3::ZERO {
-        y = Vec3::Y;
+    let target = -vec;
+    let mut axis = Vec3::new(0., -target.z, target.y);
+    if target.y.abs() + target.z.abs() < 1e-4 {
+        axis.y = 1.;
     }
-    Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))).normalize()
+    let angle = (target.x / length).clamp(-1., 1.).acos();
+    let q = Quat::from_axis_angle(axis.normalize(), angle);
+    let up = q * Vec3::Z;
+    let (sin, cos) = (-0.5 * up.y.atan2(up.z)).sin_cos();
+    let side = target * (sin / length);
+    Quat::from_xyzw(side.x, side.y, side.z, cos) * q
+}
+
+fn track(direction: Vec3) -> Quat {
+    vec_to_quat(-direction)
 }
 
 fn spin_axis(mode: i64, velocity: Vec3) -> Vec3 {
@@ -1243,15 +1613,19 @@ fn integrate(
             p.velocity = v + a(x + v * half, mid, half) * dt;
         }
         2 => {
+            let dx1 = v * dt;
             let dv1 = dv * dt;
             let v2 = v + dv1 * 0.5;
-            let dv2 = a(x + v * half, v2, half) * dt;
+            let dx2 = v2 * dt;
+            let dv2 = a(x + dx1 * 0.5, v2, half) * dt;
             let v3 = v + dv2 * 0.5;
-            let dv3 = a(x + v2 * half, v3, half) * dt;
+            let dx3 = v3 * dt;
+            let dv3 = a(x + dx2 * 0.5, v3, half) * dt;
             let v4 = v + dv3;
-            let dv4 = a(x + v3 * dt, v4, dt) * dt;
-            p.position = x + v * (dt / 6.) + v2 * (dt / 3.) + v3 * (dt / 3.) + v4 * (dt / 6.);
-            p.velocity = v + dv1 / 6. + dv2 / 3. + dv3 / 3. + dv4 / 6.;
+            let dx4 = v4 * dt;
+            let dv4 = a(x + dx3, v4, dt) * dt;
+            p.position = x + dx1 * (1. / 6.) + dx2 * (1. / 3.) + dx3 * (1. / 3.) + dx4 * (1. / 6.);
+            p.velocity = v + dv1 * (1. / 6.) + dv2 * (1. / 3.) + dv3 * (1. / 3.) + dv4 * (1. / 6.);
         }
         3 if !born => {
             p.position = x + (v + dv * dt) * dt;
@@ -1317,6 +1691,31 @@ fn keyed_targets(
     }
     keys
 }
+pub(super) fn stored_instance_states(system:Value<'_>)->Result<Vec<Particle>>{
+    let count=usize::try_from(system.int("totpart"))?;
+    ensure!(count<=u32::MAX as usize,"stored particle index overflow");
+    let mut rows=Vec::new();
+    for (i,p) in system.array("particles").take(count).enumerate(){
+        ensure!(p.ty()=="ParticleData","invalid stored emitter particle");
+        let [w,x,y,z]=p.floats::<4>("state.rot");
+        let q=Quat::from_xyzw(x,y,z,w);
+        let position=Vec3::from_array(p.floats("state.co"));
+        let valid=p.int("flag")&1==0 && p.int("alive")!=0 && q.is_finite()
+            && q.length_squared()>f32::EPSILON*f32::EPSILON && position.is_finite();
+        let alive=match p.int("alive"){2=>Alive::Unborn,3=>Alive::Alive,4=>Alive::Dying,_=>Alive::Dead};
+        rows.push(Particle{
+            index:i as u32,position,rotation:if valid{q.normalize()}else{Quat::IDENTITY},
+            velocity:Vec3::from_array(p.floats("state.vel")),
+            angular:Vec3::ZERO,boid_acceleration:Vec3::ZERO,boid_health:0.,boid_mode:0,
+            sph_density:0.,boid_down:Vec3::ZERO,boid_ground:0,boid_wander:Vec3::ZERO,
+            birth:p.float("time"),death:p.float("dietime"),size:if valid{p.float("size")}else{f32::NAN},
+            alive,
+        });
+    }
+    ensure!(rows.len()==count,"truncated stored emitter particles");
+    Ok(rows)
+}
+
 pub(super) fn render_states<'a>(
     file: &'a Blend<'a>,
     dir: &'a Path,

@@ -1,5 +1,5 @@
-use super::{Box2, Chart, Topology};
-use glam::{DMat3, DVec2, DVec3};
+use super::{Box2, Topology};
+use glam::{DMat3, DVec2, DVec3, Vec2, Vec3};
 use std::f64::consts::{PI, TAU};
 
 #[derive(Clone, Copy)]
@@ -17,6 +17,7 @@ pub enum Projection {
     Radial {
         sphere: bool,
         matrix: DMat3,
+        origin: Option<DVec3>,
         fan: bool,
         seams: bool,
     },
@@ -210,9 +211,11 @@ pub fn project(t: &Topology<'_>, uv: &mut [DVec2], pin: &[bool], projection: Pro
         Projection::Radial {
             sphere,
             matrix,
+            origin,
             fan,
             seams,
         } => {
+            let center = origin.unwrap_or(center);
             let mut coords = Vec::new();
             let mut visited = if seams {
                 vec![false; t.selected.len()]
@@ -231,16 +234,26 @@ pub fn project(t: &Topology<'_>, uv: &mut [DVec2], pin: &[bool], projection: Pro
                     if seams && std::mem::replace(&mut visited[face], true) {
                         continue;
                     }
+                    if !t.selected[face] {
+                        continue;
+                    }
                     let r = t.face(face);
                     coords.clear();
                     for l in r.clone() {
                         let co = radial(matrix * (t.position(l) - center), sphere);
-                        if seams
-                            && let Some(m) = t.radial[l].filter(|_| t.joined(l, None, None, None))
-                        {
-                            let next = t.loops[m].face;
-                            if !visited[next] {
-                                stack.push((next, co.0.x + (branch - 0.5 - co.0.x).ceil()));
+                        let edge = t.edge(l);
+                        if seams && !t.seams[edge] {
+                            let first = t.first[edge] as usize;
+                            let mut m = first;
+                            loop {
+                                let next = t.corner_face(m);
+                                if !visited[next] {
+                                    stack.push((next, co.0.x + (branch - 0.5 - co.0.x).ceil()));
+                                }
+                                m = t.radial_next[m] as usize;
+                                if m == first {
+                                    break;
+                                }
                             }
                         }
                         coords.push(co);
@@ -260,81 +273,89 @@ pub fn project(t: &Topology<'_>, uv: &mut [DVec2], pin: &[bool], projection: Pro
     }
 }
 
-fn basis(n: DVec3) -> (DVec3, DVec3) {
-    let reference = if n.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
-    let x = reference.cross(n).normalize_or_zero();
-    (x, n.cross(x))
+pub(super) fn basis(n: Vec3) -> (Vec3, Vec3) {
+    let len2 = n.truncate().length_squared();
+    if len2 > f32::EPSILON {
+        let d = len2.sqrt().recip();
+        let x = Vec3::new(n.y * d, -n.x * d, 0.);
+        (x, n.cross(x))
+    } else {
+        (Vec3::X * if n.z < 0. { -1. } else { 1. }, Vec3::Y)
+    }
 }
 
-/// Find representative projection normals and then split disconnected faces or
-/// seams within each normal group before packing.
-pub fn smart_project(
-    t: &Topology<'_>,
-    uv: &mut [DVec2],
-    pin: &[bool],
-    angle: f64,
-    area_weight: f64,
-    aspect: f64,
-) -> Vec<Chart> {
+/// Project each face along the representative normal closest to its own.
+pub fn smart_project(t: &Topology<'_>, uv: &mut [DVec2], angle: f32, area_weight: f32) {
     struct FaceNormal {
         face: usize,
-        area: f64,
-        n: DVec3,
+        area: f32,
+        n: Vec3,
         used: bool,
-        closest: f64,
+        closest: f32,
         group: usize,
     }
+    let point = |l: usize| Vec3::from_array(t.positions[t.vert(l)]);
+    let newell = |sum: Vec3, a: Vec3, b: Vec3| {
+        let (d, s) = (a - b, a + b);
+        sum + Vec3::new(d.y * s.z, d.z * s.x, d.x * s.y)
+    };
     let mut faces = Vec::new();
-    let mut labels = vec![usize::MAX; t.selected.len()];
     for f in t.selected_faces() {
-        let normal = t.normal(f);
-        let area = normal.length() * 0.5;
-        if area <= 1e-12 {
-            for l in t.face(f) {
-                if !pin[l] {
-                    uv[l] = DVec2::ZERO;
-                }
-            }
-        } else {
-            faces.push(FaceNormal {
-                face: f,
-                area,
-                n: normal / (2. * area),
-                used: false,
-                closest: -2.,
-                group: 0,
-            });
+        let r = t.face(f);
+        let loop_sum = r.clone().fold(Vec3::ZERO, |n, l| {
+            newell(n, point(l), point(t.next(l)))
+        });
+        let area = loop_sum.length() * 0.5;
+        if !area.is_finite() || area <= 1e-12 {
+            uv[r].fill(DVec2::ZERO);
+            continue;
         }
+        let a = r.start;
+        let normal = match r.len() {
+            3 => (point(a) - point(a + 1)).cross(point(a + 1) - point(a + 2)),
+            4 => (point(a) - point(a + 2)).cross(point(a + 1) - point(a + 3)),
+            _ => r.fold(Vec3::ZERO, |n, l| {
+                let previous = if l == a { t.face(f).end - 1 } else { l - 1 };
+                newell(n, point(previous), point(l))
+            }),
+        };
+        faces.push(FaceNormal {
+            face: f, area, n: normal.normalize_or_zero(), used: false, closest: -1., group: 0,
+        });
     }
     faces.sort_unstable_by(|a, b| b.area.total_cmp(&a.area).then(a.face.cmp(&b.face)));
-    let Some(mut seed) = (!faces.is_empty()).then_some(0) else {
-        return Vec::new();
-    };
+    if faces.is_empty() {
+        return;
+    }
     let (limit, half) = (angle.cos(), (angle * 0.5).cos());
+    let weight = |f: &FaceNormal| (1. - area_weight) + f.area * area_weight;
     let mut groups = Vec::new();
+    let mut seed = 0;
     loop {
         let n = faces[seed].n;
-        faces[seed].used = true;
-        let weight = |s: &FaceNormal| (1. - area_weight) + s.area * area_weight;
-        let mut avg = n * weight(&faces[seed]);
-        for f in &mut faces {
-            if !f.used && f.n.dot(n) >= half {
+        let mut avg = if groups.is_empty() { Vec3::ZERO } else { n * weight(&faces[seed]) };
+        for f in faces.iter_mut().rev() {
+            if !f.used && f.n.dot(n) > half {
                 f.used = true;
                 avg += f.n * weight(f);
             }
         }
-        avg = avg.normalize_or_zero();
+        if groups.is_empty() && avg == Vec3::ZERO {
+            avg = n;
+            faces[seed].used = true;
+        }
+        let avg = avg.normalize_or_zero();
         let id = groups.len();
         groups.push(basis(avg));
         let mut worst = None;
         let mut value = limit;
-        for (i, f) in faces.iter_mut().enumerate() {
+        for (i, f) in faces.iter_mut().enumerate().rev() {
             let similarity = f.n.dot(avg);
-            if similarity > f.closest {
+            if id == 0 || similarity > f.closest {
                 f.closest = similarity;
                 f.group = id;
             }
-            if !f.used && f.closest < value - 1e-14 {
+            if !f.used && f.closest < value {
                 value = f.closest;
                 worst = Some(i);
             }
@@ -343,24 +364,13 @@ pub fn smart_project(
             break;
         };
         seed = i;
+        faces[seed].used = true;
     }
     for f in faces {
-        labels[f.face] = f.group;
         let (x, y) = groups[f.group];
-        let scale = if aspect > 1. {
-            DVec2::new(1. / aspect, 1.)
-        } else {
-            DVec2::new(1., aspect)
-        };
         for l in t.face(f.face) {
-            if !pin[l] {
-                let p = t.position(l);
-                uv[l] = DVec2::new(x.dot(p), y.dot(p)) * scale;
-            }
+            let p = point(l);
+            uv[l] = Vec2::new(x.dot(p), y.dot(p)).as_dvec2();
         }
     }
-    t.groups(None, None, Some(&labels))
-        .into_iter()
-        .filter(|chart| labels[chart[0]] != usize::MAX)
-        .collect()
 }

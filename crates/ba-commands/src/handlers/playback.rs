@@ -805,18 +805,57 @@ pub struct ClipChunkRef {
     pub byte_len: u32,
 }
 
+#[derive(Clone, Debug)]
+pub enum BsgColumn {
+    Bytes(std::sync::Arc<Vec<u8>>),
+    Slab(std::sync::Arc<ba_scene_graph::Slab>),
+}
+
+impl BsgColumn {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bytes(data) => data.len(),
+            Self::Slab(slab) => slab.entry.byte_len as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Option<()> {
+        match self {
+            Self::Bytes(data) => {
+                out.copy_from_slice(data.get(offset..offset.checked_add(out.len())?)?);
+                Some(())
+            }
+            Self::Slab(slab) => slab.read_at(offset, out),
+        }
+    }
+}
+
+impl std::ops::Deref for BsgColumn {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Slab(slab) => slab.bytes(),
+        }
+    }
+}
+
 /// Split `BSG1`-aligned mesh attribute slabs (`positions`, `normals`, `indices`, `uv`, `edge`).
 #[derive(Clone, Debug)]
 pub struct BsgSplitMesh {
     pub mesh_hash: [u8; 32],
     pub vertices: u32,
     pub triangles: u32,
+    pub corner_normals: bool,
     pub pos_hash: [u8; 32],
-    pub pos_bytes: std::sync::Arc<Vec<u8>>,
+    pub pos_bytes: BsgColumn,
     pub norm_hash: [u8; 32],
-    pub norm_bytes: std::sync::Arc<Vec<u8>>,
+    pub norm_bytes: BsgColumn,
     pub idx_hash: [u8; 32],
-    pub idx_bytes: std::sync::Arc<Vec<u8>>,
+    pub idx_bytes: BsgColumn,
     pub uv_hash: [u8; 32],
     pub uv_bytes: Option<std::sync::Arc<Vec<u8>>>,
     pub edge_hash: [u8; 32],
@@ -874,6 +913,73 @@ pub fn split_evaluated_mesh(
     mesh: &ba_core::dom::eval::EvaluatedMesh,
     authored: Option<&ba_blend::mesh::Mesh>,
 ) -> Result<BsgSplitMesh> {
+    split_mesh(graph, mesh, authored, false)
+}
+
+pub fn uses_viewport_columns(
+    graph: &ba_scene_graph::Snapshot, record: &ba_scene_graph::MeshRecord, direct_corner_normals: bool,
+) -> bool {
+    let corner = record.flags & 1 != 0;
+    (!corner || direct_corner_normals && record.vertices < 1 << 31)
+        && graph.slab(record.normals).is_some_and(|normals| normals.entry.count ==
+            if corner { u64::from(record.triangles) * 3 } else { u64::from(record.vertices) })
+}
+
+pub fn split_viewport_mesh(
+    graph: &ba_scene_graph::Snapshot,
+    entity: ba_scene_graph::Id,
+    record: &ba_scene_graph::MeshRecord,
+    authored: Option<&ba_blend::mesh::Mesh>,
+    direct_corner_normals: bool,
+    cached_edges: Option<([u8; 32], std::sync::Arc<Vec<u8>>)>,
+) -> Result<BsgSplitMesh> {
+    let corner_normals = record.flags & 1 != 0;
+    if uses_viewport_columns(graph, record, direct_corner_normals) {
+        use std::sync::Arc;
+        // Snapshot columns are already validated BSG1 little-endian data.
+        // Leave corners indexed into the position column instead of building
+        // a new vertex/index array each time the normal discontinuities change.
+        let column = |hash| BsgColumn::Slab(graph.shared_slab(hash).unwrap());
+        let [pos_bytes, norm_bytes, idx_bytes] = [record.positions, record.normals, record.indices].map(column);
+        let (edge_hash, edge_bytes) = cached_edges.unwrap_or_else(|| {
+            let positions = (0..record.vertices as usize).map(|i| {
+                let mut row = [0; 12];
+                pos_bytes.read_at(i * 12, &mut row).expect("validated BSG1 position row");
+                row.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(f32::from_le_bytes)
+            });
+            let triangles = idx_bytes.as_chunks::<12>().0.iter().map(|t| t.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(u32::from_le_bytes));
+            let edges = watch::triangle_edge_masks_from(positions, triangles, authored);
+            (*blake3::hash(&edges).as_bytes(), Arc::new(edges))
+        });
+        let mut hash = blake3::Hasher::new();
+        for column in [record.positions, record.normals, record.indices, edge_hash] { hash.update(&column); }
+        if corner_normals { hash.update(&[1]); }
+        return Ok(BsgSplitMesh {
+            mesh_hash: *hash.finalize().as_bytes(),
+            vertices: record.vertices,
+            triangles: record.triangles,
+            corner_normals,
+            pos_hash: record.positions, pos_bytes,
+            norm_hash: record.normals, norm_bytes,
+            idx_hash: record.indices, idx_bytes,
+            uv_hash: [0; 32], uv_bytes: None,
+            edge_hash, edge_bytes,
+        });
+    }
+    let mesh=ba_core::dom::eval::evaluated_mesh(graph,entity).map_err(|e|e.to_string())?;
+    let mut split=split_mesh(graph, &mesh, authored, true)?;
+    let mut hash = blake3::Hasher::new();
+    for column in [split.pos_hash, split.norm_hash, split.idx_hash, split.edge_hash] { hash.update(&column); }
+    split.mesh_hash=*hash.finalize().as_bytes();
+    Ok(split)
+}
+
+fn split_mesh(
+    graph: &ba_scene_graph::Snapshot,
+    mesh: &ba_core::dom::eval::EvaluatedMesh,
+    authored: Option<&ba_blend::mesh::Mesh>,
+    viewport: bool,
+) -> Result<BsgSplitMesh> {
     use std::sync::Arc;
 
     let v = mesh.positions.len();
@@ -882,8 +988,11 @@ pub fn split_evaluated_mesh(
     let triangles = u32::try_from(t).map_err(|_| "mesh triangle count overflow".to_owned())?;
 
     let bsg_view = graph.mesh_view(mesh.geometry);
+    let corner_stream = viewport && mesh.corner_normals && mesh.normals.len() == t * 3;
 
-    let (pos_hash, pos_bytes) = if let Some(ref view) = bsg_view
+    let (pos_hash, pos_bytes) = if corner_stream {
+        ([0; 32], Arc::default())
+    } else if let Some(ref view) = bsg_view
         && view.positions.len() == v
         && let Some(raw) = graph.bytes(view.record.positions)
         && raw.len() == v * 12
@@ -899,7 +1008,9 @@ pub fn split_evaluated_mesh(
         (*blake3::hash(&buf).as_bytes(), Arc::new(buf))
     };
 
-    let (norm_hash, norm_bytes) = if !mesh.corner_normals
+    let (norm_hash, norm_bytes) = if corner_stream {
+        ([0; 32], Arc::default())
+    } else if !mesh.corner_normals
         && mesh.normals.len() == v
         && let Some(ref view) = bsg_view
         && view.normals.is_some_and(|n| n.len() == v)
@@ -918,7 +1029,9 @@ pub fn split_evaluated_mesh(
         (*blake3::hash(&buf).as_bytes(), Arc::new(buf))
     };
 
-    let (idx_hash, idx_bytes) = if let Some(ref view) = bsg_view
+    let (idx_hash, idx_bytes) = if corner_stream {
+        ([0; 32], Arc::default())
+    } else if let Some(ref view) = bsg_view
         && view.indices.len() == t
         && let Some(raw) = graph.bytes(view.record.indices)
         && raw.len() == t * 12
@@ -942,7 +1055,48 @@ pub fn split_evaluated_mesh(
         (*blake3::hash(&buf).as_bytes(), Arc::new(buf))
     };
 
-    let (uv_hash, uv_bytes) = if let Some(ref view) = bsg_view
+    let (vertices, pos_hash, pos_bytes, norm_hash, norm_bytes, idx_hash, idx_bytes) = if corner_stream {
+        let mut normals = vec![[0.0f32; 3]; v];
+        let mut used = vec![false; v];
+        let mut split = std::collections::HashMap::<(u32, [u32; 3]), u32>::new();
+        let mut extra = Vec::new();
+        let mut indices = Vec::with_capacity(t * 12);
+        for (&vertex, &normal) in mesh.triangles.iter().flatten().zip(&mesh.normals) {
+            let i = vertex as usize;
+            let n = normals.get_mut(i).ok_or("invalid index")?;
+            let index = if !used[i] {
+                *n = normal;
+                used[i] = true;
+                vertex
+            } else if normal == *n {
+                vertex
+            } else {
+                let next = u32::try_from(v + extra.len()).map_err(|_| "mesh vertex count overflow")?;
+                *split.entry((vertex, normal.map(f32::to_bits))).or_insert_with(|| {
+                    extra.push((mesh.positions[i], normal));
+                    next
+                })
+            };
+            indices.extend_from_slice(&index.to_le_bytes());
+        }
+        let vertex_count = v + extra.len();
+        let mut positions = Vec::with_capacity(vertex_count * 12);
+        let mut normal_bytes = Vec::with_capacity(vertex_count * 12);
+        for (p, n) in mesh.positions.iter().copied().zip(normals).chain(extra) {
+            for f in p { positions.extend_from_slice(&f.to_le_bytes()); }
+            for f in n { normal_bytes.extend_from_slice(&f.to_le_bytes()); }
+        }
+        let slab = |bytes: Vec<u8>| (*blake3::hash(&bytes).as_bytes(), Arc::new(bytes));
+        let (pos_hash, pos_bytes) = slab(positions);
+        let (norm_hash, norm_bytes) = slab(normal_bytes);
+        let (idx_hash, idx_bytes) = slab(indices);
+        (vertex_count as u32, pos_hash, pos_bytes, norm_hash, norm_bytes, idx_hash, idx_bytes)
+    } else {
+        (vertices, pos_hash, pos_bytes, norm_hash, norm_bytes, idx_hash, idx_bytes)
+    };
+
+    let (uv_hash, uv_bytes) = if !viewport
+        && let Some(ref view) = bsg_view
         && let Some(corner_uvs) = view.uv
         && !corner_uvs.is_empty()
         && v > 0
@@ -995,12 +1149,13 @@ pub fn split_evaluated_mesh(
         mesh_hash,
         vertices,
         triangles,
+        corner_normals: false,
         pos_hash,
-        pos_bytes,
+        pos_bytes: BsgColumn::Bytes(pos_bytes),
         norm_hash,
-        norm_bytes,
+        norm_bytes: BsgColumn::Bytes(norm_bytes),
         idx_hash,
-        idx_bytes,
+        idx_bytes: BsgColumn::Bytes(idx_bytes),
         uv_hash,
         uv_bytes,
         edge_hash,
@@ -2141,6 +2296,33 @@ mod tests {
         assert_eq!(j, [1, 3, 6, 8]);
         assert!((w.iter().sum::<f32>() - 1.).abs() < 1e-6);
         assert_eq!(top_four(&mut [], 9), ([9, 0, 0, 0], [1., 0., 0., 0.]));
+    }
+
+    #[test]
+    fn viewport_corner_stream_preserves_legacy_triangle_attributes() {
+        // The startup cube is flat shaded, so it publishes one normal per corner.
+        let engine = NativeEngine::from_bytes(NativeEngine::factory_startup_bytes()).unwrap();
+        let file = engine.document();
+        let cube = file.ids("OB").find(|object| object.id_name() == "Cube").unwrap();
+        let authored = file.mesh_for_weight_paint(cube.ptr("data")).unwrap();
+        let graph = engine.snapshot();
+        let entity = ba_core::scene::entities(&graph).find(|entity| {
+            entity.geometry != [0; 16] && graph.bytes(entity.name).and_then(watch::decode_entity_name).as_deref() == Some("Cube")
+        }).unwrap();
+        let record = graph.mesh(entity.geometry).unwrap();
+        let direct = split_viewport_mesh(&graph, entity.id, &record, Some(&authored), true, None).unwrap();
+        let legacy = split_viewport_mesh(&graph, entity.id, &record, Some(&authored), false, None).unwrap();
+        assert!(direct.corner_normals);
+        assert!(!legacy.corner_normals);
+        assert!(direct.vertices < legacy.vertices);
+        assert_eq!(direct.triangles, legacy.triangles);
+        assert_eq!(direct.edge_bytes, legacy.edge_bytes);
+        for (corner, (a, b)) in direct.idx_bytes.chunks_exact(4).zip(legacy.idx_bytes.chunks_exact(4)).enumerate() {
+            let a = u32::from_le_bytes(a.try_into().unwrap()) as usize;
+            let b = u32::from_le_bytes(b.try_into().unwrap()) as usize;
+            assert_eq!(direct.pos_bytes[a * 12..a * 12 + 12], legacy.pos_bytes[b * 12..b * 12 + 12]);
+            assert_eq!(direct.norm_bytes[corner * 12..corner * 12 + 12], legacy.norm_bytes[b * 12..b * 12 + 12]);
+        }
     }
 
     #[test]

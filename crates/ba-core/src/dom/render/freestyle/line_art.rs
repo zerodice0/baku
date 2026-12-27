@@ -1,6 +1,6 @@
 //! Scene-specific Line Art inputs and shadow projection. Kept out of the Freestyle style pipeline.
 use super::{
-    freestyle_stroke::{Chain, Knot, chain, simplify},
+    freestyle_stroke::{Chain, Knot, chain_lineart, simplify},
     view_map::{
         CONTOUR, Edge, INTERSECTION, LIGHT_CONTOUR, LOOSE, PROJECTED_SHADOW, Projector, edge,
     },
@@ -270,7 +270,7 @@ pub(super) fn chains(edges: &[Edge], settings: Value<'_>, size: [u32; 2]) -> Vec
     let geometry = flags & (1 << 13) != 0;
     let mut result = Vec::new();
     for ((kind, _, _, _, _), edges) in groups {
-        let paths = chain(&edges, true, !fuzzy);
+        let paths = chain_lineart(&edges, !fuzzy);
         let paths = if threshold >= 0.0001 && (kind != LOOSE || loose) {
             // Independent chains represent different feature loops. Blender
             // only joins these within one tenth of the same-loop threshold.

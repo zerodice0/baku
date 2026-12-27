@@ -41,6 +41,15 @@ pub struct BphysParticleFrame {
     pub sizes: Option<Vec<f32>>,
     /// `[time, dietime, lifetime]` per cached particle.
     pub times: Option<Vec<[f32; 3]>>,
+    pub boids: Option<Vec<BphysBoid>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BphysBoid {
+    pub health: f32,
+    pub acceleration: [f32; 3],
+    pub state_id: i16,
+    pub mode: i16,
 }
 
 /// Read a regular cache file, validating sample spans in the decoder.
@@ -471,6 +480,27 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
     decode_vec3(fields[1].as_ref()?, totpoint)
 }
 
+/// Position and velocity channels for interpolation between cloth or soft-body frames.
+pub fn parse_bphys_motion(data: &[u8], kind: PointCacheKind) -> Option<(Vec<[f32; 3]>, Option<Vec<[f32; 3]>>)> {
+    let (count, fields) = parse_bphys_fields(data, kind)?;
+    if count == 0 { return None; }
+    Some((decode_vec3(fields[1].as_ref()?, count)?, fields[2].as_ref().and_then(|v| decode_vec3(v, count))))
+}
+
+/// Read the `DPAINT_CACHE_VERSION` 1.01 stream for a matching vertex canvas.
+pub fn parse_bphys_paint(data: &[u8], surface: u32, count: usize) -> Option<Vec<u8>> {
+    if data.get(..8)? != b"BPHYSICS"
+        || u32::from_le_bytes(data.get(8..12)?.try_into().ok()?) & 0xffff != 5
+        || u32::from_le_bytes(data.get(12..16)?.try_into().ok()?) as usize != count
+        || data.get(20..24)? != b"1.01"
+        || u32::from_le_bytes(data.get(24..28)?.try_into().ok()?) != surface
+    {
+        return None;
+    }
+    let stride = match surface { 0 => 40, 1 | 2 => 4, 3 => 16, _ => return None };
+    read_bphys_field(data, &mut 28, count, stride, true)
+}
+
 /// Decode a baked particle `.bphys` frame (including empty frames and sparse
 /// indexed records with velocity, rotation, angular velocity, size and times).
 pub fn parse_bphys_particles(data: &[u8]) -> Option<BphysParticleFrame> {
@@ -527,6 +557,24 @@ pub fn parse_bphys_particles(data: &[u8]) -> Option<BphysParticleFrame> {
         Some(b) => Some(decode_vec3(b, totpoint)?),
         None => None,
     };
+    let boids = match fields[7].as_deref() {
+        Some(bytes) => {
+            if bytes.len() != totpoint.checked_mul(20)? { return None; }
+            let mut out = Vec::new();
+            out.try_reserve_exact(totpoint).ok()?;
+            for offset in (0..bytes.len()).step_by(20) {
+                out.push(BphysBoid {
+                    health: read_f32_at(bytes, offset, false)?,
+                    acceleration: [read_f32_at(bytes, offset + 4, false)?, read_f32_at(bytes, offset + 8, false)?,
+                        read_f32_at(bytes, offset + 12, false)?],
+                    state_id: i16::from_le_bytes(bytes[offset + 16..offset + 18].try_into().ok()?),
+                    mode: i16::from_le_bytes(bytes[offset + 18..offset + 20].try_into().ok()?),
+                });
+            }
+            Some(out)
+        }
+        None => None,
+    };
     Some(BphysParticleFrame {
         totpoint,
         indices,
@@ -536,6 +584,7 @@ pub fn parse_bphys_particles(data: &[u8]) -> Option<BphysParticleFrame> {
         avelocities,
         sizes,
         times,
+        boids,
     })
 }
 
@@ -551,6 +600,9 @@ pub struct MeshSeqReadOptions<'a> {
     pub read_uv: bool,
     pub read_color: bool,
     pub read_attributes: bool,
+    pub read_velocity: bool,
+    /// Explicitly named consumers; `None` permits all layers in the read mask.
+    pub attribute_names: Option<&'a [&'a str]>,
     pub interpolate: bool,
     /// Uniform scale applied to positions and velocities (1.0 preserves local cache space).
     pub scale: f32,
@@ -573,6 +625,8 @@ impl Default for MeshSeqReadOptions<'_> {
             read_uv: true,
             read_color: true,
             read_attributes: true,
+            read_velocity: true,
+            attribute_names: None,
             interpolate: false,
             scale: 1.0,
             velocity_name: "",
@@ -2064,6 +2118,46 @@ impl AlembicArchive {
         Some(points)
     }
 
+    /// Read the optional motion column without rebuilding faces or other attributes.
+    pub fn velocities_at(
+        &self, data: &[u8], object_path: &str, time: f64,
+        opts: &MeshSeqReadOptions<'_>, points: usize,
+    ) -> Option<Vec<[f32; 3]>> {
+        let h = self.resolve_handle(data, object_path)?;
+        let interpolate = opts.interpolate && self.topology_static_at(data, &h, time);
+        self.sample_velocities(data, &h, time, interpolate, opts, points)
+    }
+
+    fn sample_velocities(
+        &self, data: &[u8], h: &AlembicMeshHandle, time: f64, interpolate: bool,
+        opts: &MeshSeqReadOptions<'_>, points: usize,
+    ) -> Option<Vec<[f32; 3]>> {
+        if !opts.read_velocity { return None; }
+        let native = matches!(opts.velocity_name, "" | ".velocities").then(|| h.velocities.as_ref()).flatten();
+        let param = if native.is_some() || opts.velocity_name == ".velocities" { None } else {
+            h.arb_params.iter().find(|p| {
+                let name = p.source_name.as_deref().unwrap_or(&p.name);
+                if opts.velocity_name.is_empty() { matches!(name, "v" | "velocity") }
+                else { name == opts.velocity_name || p.name == opts.velocity_name }
+            })
+        };
+        let extra = || h.extra_geom_props.iter().find(|p| p.header.name == opts.velocity_name);
+        let prop = native.or_else(|| param.map(|p| &p.vals))
+            .or_else(|| (!opts.velocity_name.is_empty() && opts.velocity_name != ".velocities").then(extra).flatten())?;
+        let mut velocities = self.sample_vec3_prop(data, prop, time, interpolate)?;
+        if let Some(param) = param.filter(|p| p.indices.is_some()) {
+            velocities = expand_indexed(&velocities, &self.sample_geom_param_indices(data, param, time)?)?;
+        }
+        if velocities.len() != points { return None; }
+        let scale = if opts.scale.is_finite() && opts.scale > 0. { opts.scale } else { 1. };
+        let factor = opts.velocity_factor * scale;
+        for v in &mut velocities {
+            *v = [v[0] * factor, -v[2] * factor, v[1] * factor];
+            if !v.iter().all(|v| v.is_finite()) { return None; }
+        }
+        Some(velocities)
+    }
+
     /// Read a complete `PolyMesh` or `SubD` frame at `time` (in seconds),
     /// supporting varying topology, empty frames, UVs, colors, normals,
     /// creases, `FaceSet` material indices, arbitrary geom params, and velocities.
@@ -2293,6 +2387,10 @@ impl AlembicArchive {
 
         // Arbitrary geometry parameters (`.geom/.arbGeomParams`).
         for gp in &h.arb_params {
+            let out_name = gp.source_name.as_deref().unwrap_or(&gp.name);
+            if opts.attribute_names.is_some_and(|names| !names.contains(&out_name)) {
+                continue;
+            }
             let ext = gp.vals.header.extent as usize;
             let pod = gp.vals.header.pod;
             let is_color = (ext == 3 && gp.interpretation == "rgb")
@@ -2305,14 +2403,13 @@ impl AlembicArchive {
                     continue;
                 }
             } else if is_uv_like {
-                if !opts.read_uv && !opts.read_attributes {
+                if !opts.read_uv {
                     continue;
                 }
-            } else if !opts.read_attributes && !(is_cd && opts.read_color) {
+            } else if !(is_cd && opts.read_color) {
                 continue;
             }
 
-            let out_name = gp.source_name.as_deref().unwrap_or(&gp.name);
             let idx_opt = if gp.indices.is_some() {
                 let Some(idx) = self.sample_geom_param_indices(data, gp, time) else {
                     continue;
@@ -2397,7 +2494,7 @@ impl AlembicArchive {
                 if domain == MeshDomain::Corner && opts.read_uv {
                     uv_maps.push(layer.clone());
                 }
-                if opts.read_uv || opts.read_attributes {
+                if opts.read_uv {
                     float2_attributes.push(layer);
                 }
             } else if ext == 3 && matches!(pod, POD_FLOAT16 | POD_FLOAT32 | POD_FLOAT64) {
@@ -2431,129 +2528,8 @@ impl AlembicArchive {
                         values: v3.iter().map(|&[r, g, b]| [r, g, b, 1.0]).collect(),
                     });
                 }
-                if opts.read_attributes {
-                    if !is_cd
-                        && matches!(
-                            gp.interpretation.as_str(),
-                            "point" | "vector" | "normal"
-                        )
-                    {
-                        for v in &mut v3 {
-                            *v = [v[0], -v[2], v[1]];
-                        }
-                    }
-                    generic_attributes.push(GenericAttribute {
-                        name: out_name.to_owned(),
-                        domain,
-                        values: AttributeValues::Vector(v3),
-                        single: false,
-                    });
-                }
-            } else if ext == 1 && matches!(pod, POD_FLOAT16 | POD_FLOAT32 | POD_FLOAT64) {
-                let Some((mut vf, _)) =
-                    self.sample_f32_flat_prop(data, &gp.vals, time, allow_interp)
-                else {
-                    continue;
-                };
-                if let Some(idx) = &idx_opt {
-                    let Some(exp) = expand_indexed(&vf, idx) else {
-                        continue;
-                    };
-                    vf = exp;
-                }
-                let Some((domain, expected, broadcast)) =
-                    resolve_scope_domain(gp.scope, vf.len(), nverts, face_count, corner_count)
-                else {
-                    continue;
-                };
-                if broadcast {
-                    let Some(&first) = vf.first() else {
-                        continue;
-                    };
-                    vf = vec![first; expected];
-                }
-                if domain == MeshDomain::Corner {
-                    reverse_per_face(&mut vf, &face_offsets);
-                }
-                generic_attributes.push(GenericAttribute {
-                    name: out_name.to_owned(),
-                    domain,
-                    values: AttributeValues::Float(vf),
-                    single: false,
-                });
-            } else if ext == 1 && pod == POD_BOOL {
-                let Some((floor, _, _)) = self.bracket_prop(&gp.vals, time) else {
-                    continue;
-                };
-                let Some((payload, count)) = raw_array_sample(data, &gp.vals, floor) else {
-                    continue;
-                };
-                let mut vb: Vec<bool> = payload.iter().take(count).map(|&b| b != 0).collect();
-                if let Some(idx) = &idx_opt {
-                    let Some(exp) = expand_indexed(&vb, idx) else {
-                        continue;
-                    };
-                    vb = exp;
-                }
-                let Some((domain, expected, broadcast)) =
-                    resolve_scope_domain(gp.scope, vb.len(), nverts, face_count, corner_count)
-                else {
-                    continue;
-                };
-                if broadcast {
-                    let Some(&first) = vb.first() else {
-                        continue;
-                    };
-                    vb = vec![first; expected];
-                }
-                if domain == MeshDomain::Corner {
-                    reverse_per_face(&mut vb, &face_offsets);
-                }
-                generic_attributes.push(GenericAttribute {
-                    name: out_name.to_owned(),
-                    domain,
-                    values: AttributeValues::Bool(vb),
-                    single: false,
-                });
-            } else if ext == 1
-                && matches!(
-                    pod,
-                    POD_INT8 | POD_UINT8 | POD_INT16 | POD_UINT16 | POD_INT32 | POD_UINT32
-                )
-            {
-                let Some((floor, _, _)) = self.bracket_prop(&gp.vals, time) else {
-                    continue;
-                };
-                let Some(mut vi) = decode_i32_sample(data, &gp.vals, floor) else {
-                    continue;
-                };
-                if let Some(idx) = &idx_opt {
-                    let Some(exp) = expand_indexed(&vi, idx) else {
-                        continue;
-                    };
-                    vi = exp;
-                }
-                let Some((domain, expected, broadcast)) =
-                    resolve_scope_domain(gp.scope, vi.len(), nverts, face_count, corner_count)
-                else {
-                    continue;
-                };
-                if broadcast {
-                    let Some(&first) = vi.first() else {
-                        continue;
-                    };
-                    vi = vec![first; expected];
-                }
-                if domain == MeshDomain::Corner {
-                    reverse_per_face(&mut vi, &face_offsets);
-                }
-                generic_attributes.push(GenericAttribute {
-                    name: out_name.to_owned(),
-                    domain,
-                    values: AttributeValues::Int(vi),
-                    single: false,
-                });
             }
+            // Blender's Alembic reader takes no other geometry parameters.
         }
 
         // SubD edge and corner creases.
@@ -2584,46 +2560,15 @@ impl AlembicArchive {
             &mut generic_attributes,
         );
 
-        // Velocities (`.velocities` or custom `velocity_name`, e.g. Houdini `v`).
-        let vel_prop: Option<&PropRef> = match opts.velocity_name {
-            "" => h
-                .velocities
-                .as_ref()
-                .or_else(|| {
-                    h.arb_params
-                        .iter()
-                        .find(|p| p.name == "v" || p.name == "velocity")
-                        .map(|p| &p.vals)
-                }),
-            ".velocities" => h.velocities.as_ref(),
-            name => h
-                .arb_params
-                .iter()
-                .find(|p| p.name == name)
-                .map(|p| &p.vals)
-                .or_else(|| h.extra_geom_props.iter().find(|p| p.header.name == name)),
-        };
-        let mut velocities = None;
-        if let Some(vp) = vel_prop
-            && opts.velocity_factor.is_finite()
-            && let Some(mut vels) = self.sample_vec3_prop(data, vp, time, allow_interp)
-            && vels.len() == nverts
-            && vels.iter().flatten().all(|c| c.is_finite())
-        {
-            let vf = opts.velocity_factor * s;
-            for v in &mut vels {
-                *v = [v[0] * vf, -v[2] * vf, v[1] * vf];
-            }
-            if vels.iter().flatten().all(|c| c.is_finite()) {
-                generic_attributes.retain(|a| a.name != "velocity");
-                generic_attributes.push(GenericAttribute {
-                    name: "velocity".to_owned(),
-                    domain: MeshDomain::Point,
-                    values: AttributeValues::Vector(vels.clone()),
-                    single: false,
-                });
-                velocities = Some(vels);
-            }
+        let velocities = self.sample_velocities(data, &h, time, allow_interp, opts, nverts);
+        if let Some(values) = &velocities {
+            generic_attributes.retain(|a| a.name != "velocity");
+            generic_attributes.push(GenericAttribute {
+                name: "velocity".to_owned(),
+                domain: MeshDomain::Point,
+                values: AttributeValues::Vector(values.clone()),
+                single: false,
+            });
         }
 
         let uvs = uv_maps
@@ -2646,6 +2591,7 @@ impl AlembicArchive {
             uv_maps,
             float2_attributes,
             material_indices,
+            evaluated_material_slots: None,
             sharp_face,
             sharp_edge: Vec::new(),
             normals: Vec::new(),
@@ -2653,6 +2599,7 @@ impl AlembicArchive {
             crease_edges: Vec::new(),
             crease_vertices: Vec::new(),
             colors,
+            layers: Vec::new(),
             vertex_groups: Vec::new(),
             weights: Vec::new(),
         };
@@ -2692,7 +2639,7 @@ pub fn alembic_positions(
 
 /// Decode a Blender rigid-body `.bphys` (position and WXYZ rotation channels).
 pub fn parse_rigid_bphys(data: &[u8], expected: usize) -> Option<Vec<([f32; 3], [f32; 4])>> {
-    if data.get(..8)? != b"BPHYSICS" || expected == 0 || expected > 4096 {
+    if data.get(..8)? != b"BPHYSICS" || expected == 0 {
         return None;
     }
     let [kind, count, mask] = data.get(8..20)?.as_chunks::<4>().0 else {
@@ -2718,7 +2665,7 @@ pub fn parse_rigid_bphys(data: &[u8], expected: usize) -> Option<Vec<([f32; 3], 
             .map(|(p, q)| unpack(p, q)).collect()
     } else {
         let bytes = data.get(20..)?;
-        if bytes.len() != expected * 28 {
+        if bytes.len() != expected.checked_mul(28)? {
             return None;
         }
         bytes.chunks_exact(28).map(|chunk| unpack(&chunk[..12], &chunk[12..])).collect()

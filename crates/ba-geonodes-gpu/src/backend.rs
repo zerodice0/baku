@@ -52,6 +52,16 @@ impl<T> Buf<T> {
             _ => bail!("expected CPU buffer"),
         }
     }
+    pub(crate) fn cpu_make_mut(&mut self) -> Result<&mut [T]>
+    where
+        T: Clone,
+    {
+        match &mut self.0 {
+            Storage::Cpu(data) => Ok(Arc::make_mut(data).as_mut_slice()),
+            _ => bail!("expected CPU buffer"),
+        }
+    }
+
     pub fn buffer(&self) -> Option<&wgpu::Buffer> {
         match &self.0 {
             Storage::Gpu { buffer, .. } => Some(buffer),

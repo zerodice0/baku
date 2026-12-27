@@ -105,6 +105,7 @@ pub(super) fn store(
     cfg: i64,
     range: [i64; 4],
     baked: bool,
+    disk_index: Option<i64>,
     cloth: &HairBake,
 ) -> Result<()> {
     let [start, end, last, step] = range;
@@ -116,7 +117,7 @@ pub(super) fn store(
     }
     remove_frames(e, cache)?;
     let endian = e.file.header().endian;
-    for (frame, points) in &cloth.frames {
+    for (frame, points) in cloth.frames.iter().filter(|_| disk_index.is_none()) {
         let mem = e.add(system.owner, "PTCacheMem", 1)?;
         e.int(mem, "frame", *frame)?;
         e.int(mem, "totpoint", points.len() as i64)?;
@@ -137,6 +138,7 @@ pub(super) fn store(
         }
         e.push(cache, "mem_cache", mem)?;
     }
+    if let Some(index) = disk_index { e.int(cache, "index", index)?; }
     for (name, val) in [
         ("startframe", start),
         ("endframe", end),

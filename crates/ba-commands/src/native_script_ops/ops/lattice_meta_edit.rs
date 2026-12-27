@@ -131,7 +131,8 @@ fn meta(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'stat
             "hide_metaelems" if !hidden&&selected!=unselected=>next|=8,
             "reveal_metaelems" if hidden=>next=(next&!9)|i64::from(select),
             "select_all" if !hidden=>next=(next&!1)|i64::from(picked(action,selected,toggle)),
-            "select_random_metaelems" if !hidden=>{if rng.probability()<ratio{next=(next&!1)|i64::from(action=="SELECT");}}
+            // Blender skips a fully selected ball, and draws for hidden elements too.
+            "select_random_metaelems" if state.iter().any(|&(_,f)|f&1==0)=>{if rng.probability()<ratio{next=(next&!1)|i64::from(action=="SELECT");}}
             "select_similar" if !hidden&&!selected=>{
                 let a=e.value(el)?;
                 for &(other,f) in &state {

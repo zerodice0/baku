@@ -45,12 +45,15 @@ fn write_rotation(e: &mut Edit<'_>, target: Key, mode: i32, values: [f32; 4]) ->
             e.floats(target, "rotAxis", &values[1..])
         }
         0 => e.floats(target, "quat", &values),
-        _ => e.floats(target, "rot", &values[..3]),
+        _ => {
+            let field = if e.value(target)?.ty() == "bPoseChannel" { "eul" } else { "rot" };
+            e.floats(target, field, &values[..3])
+        }
     }
 }
 
 fn read_rotation(v: Value<'_>) -> [[f32; 4]; 3] {
-    let [x, y, z] = v.floats::<3>("rot");
+    let [x, y, z] = v.floats::<3>(if v.ty() == "bPoseChannel" { "eul" } else { "rot" });
     let [a, b, c] = v.floats::<3>("rotAxis");
     [[v.float("rotAngle"), a, b, c], v.floats::<4>("quat"), [x, y, z, 0.]]
 }

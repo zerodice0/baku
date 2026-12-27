@@ -1368,46 +1368,20 @@ mod tests {
         assert!((reach * 1000.0 - between).abs() < 1e-3, "{reach} {between}");
     }
 
-    /// A file saved by Blender 2.93, whose mesh keeps its attributes in layers.
-    fn older_file() -> Vec<u8> {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../ba-blend/tests/cube293.blend"
-        );
-        let read = std::fs::read(path).unwrap();
-        ba_blend::Blend::parse(&read).unwrap().as_bytes().to_vec()
-    }
-
     #[test]
-    fn layers_of_an_older_file_are_counted_not_scanned() {
-        let bytes = older_file();
-        let file = ba_blend::Blend::parse(&bytes).unwrap();
-        let mesh = file.ids("ME").next().unwrap();
-        for name in ["UVMap", "NGon Face-Vertex", "NGon Face"] {
-            assert!(layered(mesh, name), "{name}");
-        }
-        assert!(!layered(mesh, REGION_ID));
-        // The second corner layer is past the count: a slot left over, not a layer.
-        let count = mesh.field("ldata.totlayer").unwrap();
-        assert_eq!(count.bytes(), 2i32.to_le_bytes());
-        let at = count.file_offset();
-        let mut fewer = bytes.clone();
-        fewer[at..at + 4].copy_from_slice(&1i32.to_le_bytes());
-        let file = ba_blend::Blend::parse(&fewer).unwrap();
-        let mesh = file.ids("ME").next().unwrap();
+    fn mesh_layers_are_counted_not_scanned() {
+        use super::super::evaluate::fixture_layers;
+
+        let make = |count| fixture_layers("corner_data", &[("UVMap", 0), (REGION_ID, 0)], count);
+        let both = make(2);
+        let mesh = both.ids("ME").next().unwrap();
         assert!(layered(mesh, "UVMap"));
-        assert!(!layered(mesh, "NGon Face-Vertex"));
-        // A layer of the region's name is found, for the read to refuse.
-        let layers = mesh.field("ldata").unwrap();
-        let named = layers
-            .array("layers")
-            .find(|layer| layer.string("name") == "UVMap");
-        let text = named.unwrap().field("name").unwrap();
-        let at = text.file_offset();
-        let mut renamed = bytes.clone();
-        renamed[at..at + REGION_ID.len() + 1].copy_from_slice(b"regionId\0");
-        let file = ba_blend::Blend::parse(&renamed).unwrap();
-        assert!(layered(file.ids("ME").next().unwrap(), REGION_ID));
+        assert!(layered(mesh, REGION_ID));
+        assert!(!layered(mesh, "Unknown"));
+        let shorter = make(1);
+        let mesh = shorter.ids("ME").next().unwrap();
+        assert!(layered(mesh, "UVMap"));
+        assert!(!layered(mesh, REGION_ID), "an allocated slot beyond the count is not a layer");
     }
 
     #[test]

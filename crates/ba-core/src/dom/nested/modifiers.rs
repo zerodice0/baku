@@ -475,6 +475,11 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
                 floats_if(e, key, ty, field, &[1.0])?;
             }
         }
+        16 => {
+            floats_if(e, key, ty, "fac", &[0.5])?;
+            int_if(e, key, ty, "flag", 0b1110)?;
+            int_if(e, key, ty, "repeat", 1)?;
+        }
         34 => {
             int_if(e, key, ty, "axis", 2)?;
             int_if(e, key, ty, "steps", 16)?;

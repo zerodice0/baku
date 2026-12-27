@@ -275,6 +275,28 @@ impl NativeEngine {
         })
     }
 
+    pub fn outliner_copy_effect(&mut self, object: Handle, effect: Handle) -> Result<()> {
+        self.writable(object)?;
+        if self.value(object)?.int("type") != 30 { return Err(ShimError::value("expected a Grease Pencil object")); }
+        let v = self.value(effect)?;
+        let ty = v.ty().to_owned();
+        let reference = v.ptr("object");
+        self.edit(|e| {
+            let key = e.add(object.old(), &ty, 1)?;
+            let bytes = e.bytes(effect.key)?.to_vec();
+            e.bytes_mut(key)?.copy_from_slice(&bytes);
+            for field in ["shaderfx.next", "shaderfx.prev", "shaderfx.error", "runtime.fx_sh", "runtime.fx_sh_b", "runtime.fx_sh_c"] {
+                if e.value(key)?.field(field).is_some() { e.ptr(key, field, 0)?; }
+            }
+            if reference != 0 {
+                let ref_key = Key::id(reference);
+                let users = e.value(ref_key)?.int("id.us");
+                e.int(ref_key, "id.us", users.saturating_add(1))?;
+            }
+            e.push(object.key, LIST, key)
+        })
+    }
+
     pub fn gp_move_effect(&mut self, object: Handle, from: usize, to: usize) -> Result<()> {
         self.writable(object)?;
         let mut effects = self.gp_effects(object)?;

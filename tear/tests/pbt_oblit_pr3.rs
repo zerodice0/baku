@@ -153,8 +153,9 @@ mod native {
     #[test]
     fn p_ob_2_all_operations() {
         let mut rng = Rng(0x173911ea);
+        // The ops that take a closed prism to a closed mesh; the topology ops that open, cut or
+        // join surfaces are covered beside their kernels.
         let names = ba_spec::specs::mesh::op_names();
-        assert_eq!(names.len(), 13);
         let mut counts = BTreeMap::new();
         for i in 0..TRIALS {
             let n = 3 + (rng.next() as usize % 7);
@@ -201,8 +202,10 @@ mod native {
                 *counts.entry(name.to_owned()).or_insert(0) += 1;
             }
         }
-        for name in names {
-            assert_eq!(counts[&name], TRIALS);
+        assert_eq!(counts.len(), 13);
+        for (name, count) in counts {
+            assert!(names.contains(&name), "{name}");
+            assert_eq!(count, TRIALS, "{name}");
         }
     }
 

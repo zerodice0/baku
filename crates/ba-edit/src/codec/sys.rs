@@ -36,8 +36,8 @@ pub struct Params {
     pub tag: u32,
     pub extra: *mut u8,
     pub extra_len: i32,
-    _coded: Ptr,
-    _side: i32,
+    pub coded_side_data: *mut PacketSideData,
+    pub nb_coded_side_data: i32,
     pub format: i32,
     pub bitrate: i64,
     _coded_bits: i32,
@@ -60,6 +60,13 @@ pub struct Params {
     _block: i32,
     pub frame_size: i32,
     pub priming: i32,
+}
+
+#[repr(C)]
+pub struct PacketSideData {
+    pub data: *mut u8,
+    pub size: usize,
+    pub kind: i32,
 }
 
 #[repr(C)]
@@ -128,9 +135,16 @@ pub struct Stream {
     pub frames: i64,
     pub disposition: i32,
     _discard: i32,
-    _aspect: Rational,
+    pub aspect: Rational,
     _metadata: Ptr,
     pub fps: Rational,
+}
+
+impl Stream {
+    pub fn end_pts(&self) -> Option<i64> {
+        if self._start == i64::MIN || self._duration <= 0 { return None; }
+        self._start.checked_add(self._duration)
+    }
 }
 
 #[repr(C)]
@@ -143,6 +157,31 @@ pub struct Format {
     _flags: i32,
     pub count: u32,
     pub streams: *mut *mut Stream,
+    _stream_group_count: u32,
+    _stream_groups: Ptr,
+    _chapter_count: u32,
+    _chapters: Ptr,
+    _url: Str,
+    _start_time: i64,
+    _duration: i64,
+    _bit_rate: i64,
+    _packet_size: u32,
+    _max_delay: i32,
+    _format_flags: i32,
+    _probe_size: i64,
+    _max_analyze_duration: i64,
+    _key: *const u8,
+    _key_len: i32,
+    _program_count: u32,
+    _programs: Ptr,
+    _codec_ids: [i32; 4],
+    pub metadata: Ptr,
+}
+
+#[repr(C)]
+pub struct DictEntry {
+    pub key: Str,
+    pub value: Str,
 }
 
 // Offsets checked against the SDK's record layouts, not internal FFmpeg data.
@@ -151,6 +190,7 @@ const _: () = {
     assert!(offset_of!(Frame, layout) == 384 && offset_of!(Frame, pts) == 136);
     assert!(offset_of!(Params, priming) == 164 && offset_of!(Params, layout) == 128);
     assert!(offset_of!(Stream, fps) == 88 && offset_of!(Format, streams) == 48);
+    assert!(offset_of!(Format, metadata) == 192);
     assert!(offset_of!(Packet, duration) == 64);
 };
 
@@ -211,9 +251,12 @@ api! {
     av_get_pix_fmt(Str)->i32;
     av_opt_set(Ptr,Str,Str,i32)->i32;
     av_dict_set(*mut Ptr,Str,Str,i32)->i32;
+    av_dict_iterate(Ptr,*const DictEntry)->*const DictEntry;
     av_dict_free(*mut Ptr);
     av_mallocz(usize)->Ptr;
+    av_free(Ptr);
     av_channel_layout_default(*mut Layout,i32);
+    av_channel_layout_from_mask(*mut Layout,u64)->i32;
     avcodec_parameters_alloc()->*mut Params;
     avcodec_parameters_free(*mut *mut Params);
     avcodec_parameters_from_context(*mut Params,Ptr)->i32;
@@ -235,6 +278,8 @@ api! {
     av_packet_alloc()->*mut Packet;
     av_packet_free(*mut *mut Packet);
     av_packet_unref(*mut Packet);
+    av_packet_rescale_ts(*mut Packet,Rational,Rational);
+    av_packet_side_data_new(*mut *mut PacketSideData,*mut i32,i32,usize,i32)->*mut PacketSideData;
     av_new_packet(*mut Packet,i32)->i32;
     avformat_alloc_output_context2(*mut *mut Format,Ptr,Str,Str)->i32;
     avformat_new_stream(*mut Format,*const Codec)->*mut Stream;
@@ -244,10 +289,17 @@ api! {
     avformat_free_context(*mut Format);
     avio_open(*mut Ptr,Str,i32)->i32;
     avio_closep(*mut Ptr)->i32;
+    avio_open_dyn_buf(*mut Ptr)->i32;
+    avio_close_dyn_buf(Ptr,*mut *mut u8)->i32;
     avformat_open_input(*mut *mut Format,Str,Ptr,*mut Ptr)->i32;
     avformat_find_stream_info(*mut Format,*mut Ptr)->i32;
     av_read_frame(*mut Format,*mut Packet)->i32;
     avformat_close_input(*mut *mut Format);
+    sws_getContext(i32,i32,i32,i32,i32,i32,i32,Ptr,Ptr,*const f64)->Ptr;
+    sws_freeContext(Ptr);
+    sws_getCoefficients(i32)->*const i32;
+    sws_setColorspaceDetails(Ptr,*const i32,i32,*const i32,i32,i32,i32,i32)->i32;
+    sws_scale(Ptr,*const *const u8,*const i32,i32,i32,*const *mut u8,*const i32)->i32;
 }
 
 static EXTRA_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());

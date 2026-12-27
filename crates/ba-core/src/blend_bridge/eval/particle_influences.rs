@@ -152,6 +152,11 @@ impl Influences {
         }
     }
 
+    pub(crate) fn hair_add_velocity(&self,mesh:&Mesh,root:Root,world:Vec3,count:usize)->f32 {
+        let normalized_index=root.birth_index as f32/count.max(1) as f32;
+        self.sample(mesh,root,Coordinate {world,age:0.,normalized_index},VELOCITY,[1.;14])[5]
+    }
+
     const HAIR_MASK: i64 =
         (1 << 2) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 13);
 

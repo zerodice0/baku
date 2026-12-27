@@ -54,10 +54,27 @@ struct EdgeRec {
     flipped: bool,
 }
 
-struct Plan {
+struct Stencil {
     offsets: Vec<u32>,
     ids: Vec<u32>,
     weights: Vec<f32>,
+}
+
+impl Stencil {
+    fn len(&self) -> usize { self.offsets.len() - 1 }
+
+    fn apply<T>(&self, mut row: impl FnMut(&[u32], &[f32]) -> T, dst: &mut Vec<T>) {
+        dst.clear();
+        dst.reserve(self.len());
+        for offsets in self.offsets.windows(2) {
+            let range = offsets[0] as usize..offsets[1] as usize;
+            dst.push(row(&self.ids[range.clone()], &self.weights[range]));
+        }
+    }
+}
+
+struct Plan {
+    stencils: Vec<Stencil>,
     topology: Arc<Topology>,
     face_owner: Vec<u32>,
     vertex_count: usize,
@@ -101,10 +118,12 @@ fn shared_plan(mesh: &Mesh, levels: u32, simple: bool) -> Result<Arc<Plan>> {
     // using it can start building the same plan on a different worker.
     let plan = Arc::new(build_plan(mesh, levels, simple)?);
     let plan_bytes = size_of::<Plan>() + size_of::<CachedPlan>()
-        + size_of::<u32>() * (plan.offsets.capacity() + plan.ids.capacity() + plan.face_owner.capacity()
+        + plan.stencils.iter().map(|s| size_of::<Stencil>() +
+            size_of::<u32>() * (s.offsets.capacity() + s.ids.capacity()) +
+            size_of::<f32>() * s.weights.capacity()).sum::<usize>()
+        + size_of::<u32>() * (plan.face_owner.capacity()
             + 2 * (plan.topology.indices.capacity() + plan.topology.face_offsets.capacity())
-            + mesh.topology.indices.capacity() + mesh.topology.face_offsets.capacity())
-        + size_of::<f32>() * plan.weights.capacity();
+            + mesh.topology.indices.capacity() + mesh.topology.face_offsets.capacity());
     if plan_bytes <= MAX_BYTES {
         if let Some(old) = plans.remove(&key) {
             *bytes -= old.bytes;
@@ -149,65 +168,16 @@ fn normalize_atom(atom: &mut Vec<(u32, f32)>) {
     });
 }
 
-fn append_composed(
-    atom: &[(u32, f32)],
-    previous: Option<(&[u32], &[u32], &[f32])>,
-    (new_off, new_ids, new_w): (&mut Vec<u32>, &mut Vec<u32>, &mut Vec<f32>),
-    entries: &mut Vec<(u32, f32)>,
-) -> Result<()> {
-    let Some((cur_off, cur_ids, cur_w)) = previous else {
-        let end = new_ids.len().checked_add(atom.len())
+impl Stencil {
+    fn push(&mut self, atom: &[(u32, f32)]) -> Result<()> {
+        let end = self.ids.len().checked_add(atom.len())
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| anyhow!("subsurf: stencil table index overflow"))?;
-        new_ids.extend(atom.iter().map(|&(id, _)| id));
-        new_w.extend(atom.iter().map(|&(_, w)| w));
-        new_off.push(end);
-        return Ok(());
-    };
-    entries.clear();
-    for &(old_v, aw) in atom {
-        let ov = old_v as usize;
-        let start = *cur_off
-            .get(ov)
-            .ok_or_else(|| anyhow!("subsurf: invalid stencil offset"))?
-            as usize;
-        let end = *cur_off
-            .get(ov + 1)
-            .ok_or_else(|| anyhow!("subsurf: invalid stencil offset"))? as usize;
-        ensure!(
-            end <= cur_ids.len() && end <= cur_w.len(),
-            "subsurf: invalid stencil range"
-        );
-        for k in start..end {
-            let id = *cur_ids
-                .get(k)
-                .ok_or_else(|| anyhow!("subsurf: invalid stencil id"))?;
-            let cw = *cur_w
-                .get(k)
-                .ok_or_else(|| anyhow!("subsurf: invalid stencil weight"))?;
-            entries.push((id, aw * cw));
-        }
+        self.ids.extend(atom.iter().map(|&(id, _)| id));
+        self.weights.extend(atom.iter().map(|&(_, w)| w));
+        self.offsets.push(end);
+        Ok(())
     }
-    entries.sort_unstable_by_key(|&(id, _)| id);
-    let start = new_ids.len();
-    for &(id, w) in entries.iter() {
-        if new_ids.len() != start && new_ids.last() == Some(&id) {
-            *new_w.last_mut().unwrap() += w;
-        } else {
-            ensure!(
-                new_ids
-                    .len()
-                    .checked_add(1)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .is_some(),
-                "subsurf: stencil table index overflow"
-            );
-            new_ids.push(id);
-            new_w.push(w);
-        }
-    }
-    new_off.push(new_ids.len() as u32);
-    Ok(())
 }
 
 fn validate_topology(t: &Topology) -> Result<()> {
@@ -237,7 +207,24 @@ fn validate_topology(t: &Topology) -> Result<()> {
 pub fn subdivision_junctions(mesh: &Mesh) -> Result<Vec<bool>> {
     let topology = &mesh.topology;
     validate_topology(topology)?;
-    let mut parent: Vec<usize> = (0..topology.indices.len()).collect();
+    let vertices = mesh.vertex_count();
+    let mut offsets = vec![0u32; vertices + 1];
+    for &v in &topology.indices {
+        *offsets.get_mut(v as usize + 1).ok_or_else(|| anyhow!("subsurf: invalid vertex"))? += 1;
+    }
+    for i in 0..vertices { offsets[i + 1] += offsets[i]; }
+    let mut cursor = offsets[..vertices].to_vec();
+    let mut neighbors = vec![[0; 2]; topology.indices.len()];
+    for face in topology.faces() {
+        let n = face.len();
+        for (i, &v) in face.iter().enumerate() {
+            let dst = &mut cursor[v as usize];
+            neighbors[*dst as usize] = [face[(i + n - 1) % n], face[(i + 1) % n]];
+            *dst += 1;
+        }
+    }
+    drop(cursor);
+
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -245,34 +232,37 @@ pub fn subdivision_junctions(mesh: &Mesh) -> Result<Vec<bool>> {
         }
         i
     }
-    let mut halves = DetHashMap::default();
-    for (f, face) in topology.faces().enumerate() {
-        let n = face.len();
-        let start = topology.face_offsets[f] as usize;
-        for (i, &v) in face.iter().enumerate() {
-            for w in [face[(i + n - 1) % n], face[(i + 1) % n]] {
-                if let Some(&other) = halves.get(&(v, w)) {
-                    let a = root(&mut parent, start + i);
-                    let b = root(&mut parent, other);
-                    parent[a] = b;
+    let mut parent = Vec::new();
+    let mut local = Vec::<(u32, usize)>::new();
+    let mut high_valence = DetHashMap::default();
+    let pins = offsets.windows(2).map(|w| {
+        let arcs = &neighbors[w[0] as usize..w[1] as usize];
+        let mut components = arcs.len();
+        if components < 2 { return false; }
+        parent.clear();
+        parent.extend(0..components);
+        local.clear();
+        high_valence.clear();
+        for (i, pair) in arcs.iter().enumerate() {
+            for &neighbor in pair {
+                let other = if arcs.len() > 16 {
+                    *high_valence.entry(neighbor).or_insert(i)
+                } else if let Some(&(_, j)) = local.iter().find(|&&(v, _)| v == neighbor) {
+                    j
                 } else {
-                    halves.insert((v, w), start + i);
+                    local.push((neighbor, i));
+                    i
+                };
+                let a = root(&mut parent, i);
+                let b = root(&mut parent, other);
+                if a != b {
+                    parent[a] = b;
+                    components -= 1;
                 }
             }
         }
-    }
-    let mut seen = vec![None; mesh.vertex_count()];
-    let mut pins = vec![false; mesh.vertex_count()];
-    for (i, &v) in topology.indices.iter().enumerate() {
-        let v = v as usize;
-        ensure!(v < seen.len(), "subsurf: invalid vertex");
-        let component = root(&mut parent, i);
-        if let Some(old) = seen[v].replace(component)
-            && old != component
-        {
-            pins[v] = true;
-        }
-    }
+        components > 1
+    }).collect();
     Ok(pins)
 }
 
@@ -294,11 +284,8 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
     let mut cur_face_offsets = m.topology.face_offsets.clone();
     let mut cur_owner: Vec<u32> = (0..orig_faces).map(|i| i as u32).collect();
 
-    let mut off = Vec::<u32>::new();
-    let mut ids = Vec::<u32>::new();
-    let mut weights = Vec::<f32>::new();
+    let mut stencils = Vec::with_capacity(levels as usize);
     let mut atom = Vec::new();
-    let mut composed = Vec::new();
     let mut source_has_two_faces_per_edge = false;
 
     for level in 0..levels {
@@ -425,11 +412,12 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                 *dst += 1;
             }
         }
-        let mut new_off: Vec<u32> = Vec::with_capacity(new_v + 1);
-        new_off.push(0);
-        let mut new_ids: Vec<u32> = Vec::new();
-        let mut new_w: Vec<f32> = Vec::new();
-        let previous = (level != 0).then_some((off.as_slice(), ids.as_slice(), weights.as_slice()));
+        let mut stencil = Stencil {
+            offsets: Vec::with_capacity(new_v + 1),
+            ids: Vec::new(),
+            weights: Vec::new(),
+        };
+        stencil.offsets.push(0);
 
         for vi in 0..cur_v {
             let v = vi as u32;
@@ -502,12 +490,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
                 }
                 normalize_atom(&mut atom);
             }
-            append_composed(
-                &atom,
-                previous,
-                (&mut new_off, &mut new_ids, &mut new_w),
-                &mut composed,
-            )?;
+            stencil.push(&atom)?;
         }
 
         for ei in 0..e_count {
@@ -532,12 +515,7 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             } else {
                 atom.extend([(ed.a, 0.5), (ed.b, 0.5)]);
             }
-            append_composed(
-                &atom,
-                previous,
-                (&mut new_off, &mut new_ids, &mut new_w),
-                &mut composed,
-            )?;
+            stencil.push(&atom)?;
         }
 
         for face in faces.iter() {
@@ -545,15 +523,10 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
             atom.clear();
             atom.extend(face.iter().map(|&v| (v, w)));
             normalize_atom(&mut atom);
-            append_composed(
-                &atom,
-                previous,
-                (&mut new_off, &mut new_ids, &mut new_w),
-                &mut composed,
-            )?;
+            stencil.push(&atom)?;
         }
         ensure!(
-            new_off.len() == new_v + 1,
+            stencil.len() == new_v,
             "subsurf: stencil offset count mismatch"
         );
 
@@ -594,15 +567,11 @@ fn build_plan(m: &Mesh, levels: u32, simple: bool) -> Result<Plan> {
         cur_indices = new_indices;
         cur_face_offsets = new_face_offsets;
         cur_owner = new_owner;
-        off = new_off;
-        ids = new_ids;
-        weights = new_w;
+        stencils.push(stencil);
     }
 
     Ok(Plan {
-        offsets: off,
-        ids,
-        weights,
+        stencils,
         topology: Arc::new(Topology {
             indices: cur_indices,
             face_offsets: cur_face_offsets,
@@ -641,67 +610,53 @@ impl Subsurf {
         let plan = shared_plan(m, self.levels, self.simple)?;
 
         let (out_pos, out_uv) = if e.is_gpu() {
-            let off_buf = e.upload(&plan.offsets)?;
-            let id_buf = e.upload(&plan.ids)?;
-            let w_buf = e.upload(&plan.weights)?;
-            let uv_in = if m.uvs.is_empty() {
-                let zeros = vec![Vec2::ZERO; orig_v];
-                e.upload(&zeros)?
+            let mut pos = m.positions.clone();
+            let mut uv = if m.uvs.is_empty() {
+                e.upload_owned(vec![Vec2::ZERO; orig_v])?
             } else {
                 m.uvs.clone()
             };
-            let out_pos = e.alloc::<Vec4>(plan.vertex_count)?;
-            let out_uv = e.alloc::<Vec2>(plan.vertex_count)?;
-            e.dispatch(
-                "subsurf",
-                WGSL,
-                plan.vertex_count,
-                &[
-                    &m.positions,
-                    &uv_in,
-                    &off_buf,
-                    &id_buf,
-                    &w_buf,
-                    &out_pos,
-                    &out_uv,
-                ],
-            )?;
-            (out_pos, out_uv)
+            for stencil in &plan.stencils {
+                let off = e.upload(&stencil.offsets)?;
+                let ids = e.upload(&stencil.ids)?;
+                let weights = e.upload(&stencil.weights)?;
+                let next_pos = e.alloc::<Vec4>(stencil.len())?;
+                let next_uv = e.alloc::<Vec2>(stencil.len())?;
+                e.dispatch("subsurf", WGSL, stencil.len(),
+                    &[&pos, &uv, &off, &ids, &weights, &next_pos, &next_uv])?;
+                pos = next_pos;
+                uv = next_uv;
+            }
+            (pos, uv)
         } else {
-            let src_pos = m.positions.cpu()?;
-            ensure!(
-                src_pos.len() >= orig_v,
-                "subsurf: position buffer is too short"
-            );
-            let src_uv = if m.uvs.is_empty() {
-                None
-            } else {
-                Some(m.uvs.cpu()?)
-            };
-            if let Some(uvs) = src_uv {
-                ensure!(uvs.len() >= orig_v, "subsurf: uv buffer is too short");
-            }
-            let mut out_pos = Vec::with_capacity(plan.vertex_count);
-            let mut out_uv = Vec::with_capacity(src_uv.map_or(0, |_| plan.vertex_count));
-            for row in plan.offsets.windows(2) {
-                let range = row[0] as usize..row[1] as usize;
-                let ids = &plan.ids[range.clone()];
-                let weights = &plan.weights[range];
-                let mut position = Vec4::ZERO;
-                for (&id, &weight) in ids.iter().zip(weights) {
-                    position += src_pos[id as usize] * weight;
-                }
-                position.w = 1.0;
-                out_pos.push(position);
-                if let Some(uvs) = src_uv {
-                    let mut uv = Vec2::ZERO;
-                    for (&id, &weight) in ids.iter().zip(weights) {
-                        uv += uvs[id as usize] * weight;
+            let source_pos = m.positions.cpu()?;
+            let source_uv = m.uvs.cpu()?;
+            let (mut pos, mut next_pos) = (Vec::new(), Vec::new());
+            let (mut uv, mut next_uv) = (Vec::new(), Vec::new());
+            for (level, stencil) in plan.stencils.iter().enumerate() {
+                let src = if level == 0 { source_pos } else { &pos };
+                stencil.apply(|ids, weights| {
+                    let mut p = Vec4::ZERO;
+                    for (&i, &w) in ids.iter().zip(weights) {
+                        p += src[i as usize] * w;
                     }
-                    out_uv.push(uv);
+                    p.w = 1.;
+                    p
+                }, &mut next_pos);
+                std::mem::swap(&mut pos, &mut next_pos);
+                if !source_uv.is_empty() {
+                    let src = if level == 0 { source_uv } else { &uv };
+                    stencil.apply(|ids, weights| {
+                        let mut p = Vec2::ZERO;
+                        for (&i, &w) in ids.iter().zip(weights) {
+                            p += src[i as usize] * w;
+                        }
+                        p
+                    }, &mut next_uv);
+                    std::mem::swap(&mut uv, &mut next_uv);
                 }
             }
-            (e.upload_owned(out_pos)?, e.upload_owned(out_uv)?)
+            (e.upload_owned(pos)?, e.upload_owned(uv)?)
         };
 
         let out_materials = gather(e, &m.materials, &plan.face_owner)?;
@@ -726,8 +681,14 @@ impl Subsurf {
         if self.levels == 0 || m.vertex_count() == 0 || faces == 0 {
             return Ok((0..faces as u32).collect());
         }
-        let plan = shared_plan(m, self.levels, self.simple)?;
-        Ok(plan.face_owner.clone())
+        let subdivisions = 4usize.checked_pow(self.levels - 1).ok_or_else(|| anyhow!("subsurf: too many faces"))?;
+        let count = m.topology.indices.len().checked_mul(subdivisions).ok_or_else(|| anyhow!("subsurf: too many faces"))?;
+        check_size(count)?;
+        let mut owners = Vec::with_capacity(count);
+        for (face, vertices) in m.topology.faces().enumerate() {
+            owners.extend(std::iter::repeat_n(face as u32, vertices.len() * subdivisions));
+        }
+        Ok(owners)
     }
 
     /// Apply the subdivision vertex stencil to arbitrary per-point values.
@@ -745,44 +706,21 @@ impl Subsurf {
             return Ok(values.to_vec());
         }
         let plan = shared_plan(m, self.levels, self.simple)?;
-        let mut out = Vec::with_capacity(plan.vertex_count);
-        for i in 0..plan.vertex_count {
-            let start = plan
-                .offsets
-                .get(i)
-                .copied()
-                .ok_or_else(|| anyhow!("subsurf: missing stencil offset"))?
-                as usize;
-            let end = plan
-                .offsets
-                .get(i + 1)
-                .copied()
-                .ok_or_else(|| anyhow!("subsurf: missing stencil offset"))?
-                as usize;
-            let mut acc = [0.0f32; N];
-            for k in start..end {
-                let id = *plan
-                    .ids
-                    .get(k)
-                    .ok_or_else(|| anyhow!("subsurf: missing stencil id"))?
-                    as usize;
-                let weight = *plan
-                    .weights
-                    .get(k)
-                    .ok_or_else(|| anyhow!("subsurf: missing stencil weight"))?;
-                let value = values
-                    .get(id)
-                    .ok_or_else(|| anyhow!("subsurf: stencil vertex out of range"))?;
-                for (slot, component) in acc.iter_mut().zip(value) {
-                    *slot += component * weight;
+        let (mut out, mut next) = (Vec::new(), Vec::new());
+        for (level, stencil) in plan.stencils.iter().enumerate() {
+            let src = if level == 0 { values } else { &out };
+            stencil.apply(|ids, weights| {
+                let mut acc = [0.; N];
+                for (&id, &weight) in ids.iter().zip(weights) {
+                    for (slot, component) in acc.iter_mut().zip(src[id as usize]) {
+                        *slot += component * weight;
+                    }
                 }
-            }
-            ensure!(
-                acc.iter().all(|value| value.is_finite()),
-                "subsurf: non-finite interpolated point"
-            );
-            out.push(acc);
+                acc
+            }, &mut next);
+            std::mem::swap(&mut out, &mut next);
         }
+        ensure!(out.iter().flatten().all(|v| v.is_finite()), "subsurf: non-finite interpolated point");
         Ok(out)
     }
 }
@@ -805,6 +743,28 @@ mod tests {
         ];
         let mesh = Mesh::new(&engine, &positions, topology, &[]).unwrap();
         (engine, mesh)
+    }
+
+    #[test]
+    fn subdivision_pins_only_disconnected_vertex_fans() -> Result<()> {
+        let engine = Engine::cpu();
+        let mut topology = Topology::default();
+        let mut positions = vec![Vec3::ZERO];
+        for i in 0..17u32 {
+            let theta = i as f32 * std::f32::consts::TAU / 17.;
+            positions.push(Vec3::new(theta.cos(), theta.sin(), 0.));
+            topology.push(&[0, i + 1, (i + 1) % 17 + 1]);
+        }
+        let connected = Mesh::new(&engine, &positions, topology.clone(), &[])?;
+        assert!(!subdivision_junctions(&connected)?.contains(&true));
+
+        positions.extend([Vec3::Z, Vec3::X + Vec3::Z]);
+        topology.push(&[0, 18, 19]);
+        let disconnected = Mesh::new(&engine, &positions, topology, &[])?;
+        let mut expected = vec![false; positions.len()];
+        expected[0] = true;
+        assert_eq!(subdivision_junctions(&disconnected)?, expected);
+        Ok(())
     }
 
     #[test]

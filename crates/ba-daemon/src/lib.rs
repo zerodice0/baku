@@ -917,11 +917,8 @@ fn serve_in_runtime(
     // The default CLI route requests idle parking on a fresh session. A restore
     // instead gets its document and reset policy from its checkpoint.
     let cli_scene_defaults = park_on_idle && restore.is_none();
-    let mut engine = if cli_scene_defaults {
-        NativeEngine::init_cli_default(local_gpu)
-    } else {
-        NativeEngine::init_default(local_gpu)
-    }.map_err(|e| format!("ba_init failed: {e}"))?;
+    let mut engine = NativeEngine::init_default(local_gpu)
+        .map_err(|e| format!("ba_init failed: {e}"))?;
     if !local_gpu {
         ba_commands::handlers::gpu::renderer_state(
             serde_json::json!({

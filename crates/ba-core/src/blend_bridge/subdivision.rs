@@ -86,6 +86,10 @@ thread_local! {
     static LIMIT_TANGENTS: RefCell<Option<LimitTangents>> = const { RefCell::new(None) };
 }
 
+pub(super) fn capturing_tangents() -> bool {
+    CAPTURE_TANGENTS.with(Cell::get)
+}
+
 pub(super) fn begin_limit_tangents() {
     CAPTURE_TANGENTS.with(|a| a.set(true));
     LIMIT_TANGENTS.with(|t| *t.borrow_mut() = None);
@@ -216,14 +220,6 @@ fn build_limit_tangents(positions: &[Vec4], mesh: &Cage) -> Option<LimitTangents
     })
 }
 
-#[derive(Default, Clone, Copy)]
-struct Ring {
-    valence: u32,
-    boundary: [u32; 2],
-    ends: u32,
-    non_manifold: u32,
-}
-
 enum LimitRow {
     Identity,
     Boundary { vertices: [u32; 2], control: bool },
@@ -249,60 +245,71 @@ static RING_PLANS: SharedPlans<RingKey, Option<Arc<RingPlan>>> = SharedPlans::ne
 
 impl RingPlan {
     fn compile(mesh: &Cage, coarse: Option<&Cage>) -> Result<Self> {
-        let mut rings = vec![Ring::default(); mesh.vertex_count()];
-        let mut incidence = rustc_hash::FxHashMap::with_capacity_and_hasher(
-            mesh.topology.indices.len() / 2, Default::default(),
-        );
-        for face in mesh.topology.faces() {
-            ensure!(face.len() == 4, "invalid subdivision quad");
-            for i in 0..4 {
-                let a = face[i];
-                let b = face[(i + 1) % 4];
-                rings[a as usize].valence += 1;
-                let (count, balance) = incidence.entry(base_edge_key(a, b)).or_insert((0u32, 0i32));
-                *count += 1;
-                *balance += if a < b { 1 } else { -1 };
-            }
+        let vertices = mesh.vertex_count();
+        let corners = &mesh.topology.indices;
+        ensure!(mesh.topology.face_offsets.windows(2).all(|w| w[1] - w[0] == 4), "invalid subdivision quad");
+        let mut offsets = vec![0u32; vertices + 1];
+        for &vertex in corners {
+            offsets[vertex as usize + 1] += 1;
         }
-        for ((a, b), (count, balance)) in incidence {
-            if count == 2 && balance == 0 {
-                continue;
-            }
-            for (v, w) in [(a, b), (b, a)] {
-                let ring = &mut rings[v as usize];
-                if ring.ends < 2 {
-                    ring.boundary[ring.ends as usize] = w;
-                }
-                ring.ends += 1;
-                ring.non_manifold += u32::from(count >= 2);
-            }
+        for i in 0..vertices { offsets[i + 1] += offsets[i]; }
+        let mut cursor = offsets[..vertices].to_vec();
+        let mut incidences = vec![0; corners.len()];
+        for (corner, &vertex) in corners.iter().enumerate() {
+            let slot = &mut cursor[vertex as usize];
+            incidences[*slot as usize] = corner as u32;
+            *slot += 1;
         }
+        drop(cursor);
         let pins = coarse.map(ba_geonodes_gpu::subdivision_junctions).transpose()?.unwrap_or_default();
-        let mut size = 0;
-        let rows: Vec<_> = rings.iter_mut().enumerate().map(|(index, ring)| {
-            match ring.ends {
-                _ if pins.get(index) == Some(&true) => LimitRow::Identity,
-                0 if ring.valence >= 3 => {
-                    let from = size;
-                    let valence = std::mem::take(&mut ring.valence);
-                    size += valence;
-                    LimitRow::Interior { from, valence }
+        // Count half-edges of one vertex at a time. The corner CSR is
+        // already needed for the limit stencil; no global edge hash table.
+        let mut edges: Vec<(u32, u32, i32)> = Vec::new();
+        let mut high_valence = rustc_hash::FxHashMap::<u32, (u32, i32)>::default();
+        let rows = offsets.windows(2).enumerate().map(|(index, w)| {
+            if pins.get(index) == Some(&true) { return LimitRow::Identity; }
+            let [from, to] = [w[0], w[1]];
+            let valence = to - from;
+            edges.clear();
+            high_valence.clear();
+            for &corner in &incidences[from as usize..to as usize] {
+                let q = corner as usize;
+                let quad = q & !3;
+                for (neighbor, direction) in [
+                    (corners[quad | ((q + 1) & 3)], 1),
+                    (corners[quad | ((q + 3) & 3)], -1),
+                ] {
+                    if valence > 16 {
+                        let (count, balance) = high_valence.entry(neighbor).or_default();
+                        *count += 1;
+                        *balance += direction;
+                    } else if let Some((_, count, balance)) = edges.iter_mut().find(|e| e.0 == neighbor) {
+                        *count += 1;
+                        *balance += direction;
+                    } else {
+                        edges.push((neighbor, 1, direction));
+                    }
                 }
-                2 if ring.non_manifold != 1 => {
-                    LimitRow::Boundary { vertices: ring.boundary, control: ring.valence == 1 }
-                }
+            }
+            let mut boundary = [0; 2];
+            let (mut ends, mut non_manifold) = (0, 0);
+            let mut count_boundary = |neighbor, count, balance| {
+                if count == 2 && balance == 0 { return; }
+                if let Some(end) = boundary.get_mut(ends) { *end = neighbor; }
+                ends += 1;
+                non_manifold += usize::from(count >= 2);
+            };
+            if valence > 16 {
+                for (&neighbor, &(count, balance)) in &high_valence { count_boundary(neighbor, count, balance); }
+            } else {
+                for &(neighbor, count, balance) in &edges { count_boundary(neighbor, count, balance); }
+            }
+            match ends {
+                0 if valence >= 3 => LimitRow::Interior { from, valence },
+                2 if non_manifold != 1 => LimitRow::Boundary { vertices: boundary, control: valence == 1 },
                 _ => LimitRow::Identity,
             }
-        }).collect();
-        let mut incidences = vec![0; size as usize];
-        for (corner, &vertex) in mesh.topology.indices.iter().enumerate() {
-            let vertex = vertex as usize;
-            if let LimitRow::Interior { from, .. } = rows[vertex] {
-                let cursor = &mut rings[vertex].valence;
-                incidences[(from + *cursor) as usize] = corner as u32;
-                *cursor += 1;
-            }
-        }
+        }).collect::<Vec<_>>();
         let topology_bytes = |topology: &Topology| {
             (topology.indices.capacity() + topology.face_offsets.capacity()) * size_of::<u32>()
         };
@@ -467,17 +474,15 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
             attr.values = vals.into();
         }
     }
-    for v in &mut output.corner_verts {
-        if let Some(&index) = (*v as usize)
-            .checked_sub(first)
-            .and_then(|i| indices.get(i))
-        {
-            *v = index as i32;
-        }
+    let points = output.positions.len();
+    let mut order: Vec<usize> = (0..points).collect();
+    for (k, &dest) in indices.iter().enumerate() {
+        order[dest] = first + k;
     }
-    // Multires reads its displacement grids in planner order first.
-    if !CAPTURE_TANGENTS.with(Cell::get) {
-        restore_loop_order(original, 1, output);
+    super::layer_maps::reorder(output, Some(&order), None, None);
+    // Edge endpoints and face corners use the same remapped point indices.
+    for v in output.corner_verts.iter_mut().chain(output.edges.iter_mut().flatten()) {
+        *v = map[*v as usize] as i32;
     }
 }
 
@@ -855,7 +860,10 @@ fn compile_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &Mesh)
     Some(LevelOrder { base, target })
 }
 
-pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh) {
+pub(super) fn restore_level_order(
+    authored: &Mesh, cage: &Cage, levels: u32, output: &mut Mesh,
+    provenance: Option<&mut super::layer_maps::Provenance>,
+) {
     if !(1..=11).contains(&levels) {
         return;
     }
@@ -902,8 +910,18 @@ pub(super) fn restore_level_order(authored: &Mesh, cage: &Cage, levels: u32, out
     };
     let target = &plan.target;
     remap_limit_tangents(target);
-    // Every corner index and permutation slot was validated above.
-    for index in &mut output.corner_verts {
+    if let Some(provenance) = provenance {
+        provenance.renumber_points(|v| target[v as usize]);
+    }
+    if !output.layers.is_empty() {
+        let mut source = vec![0; vcount];
+        for (old, &new) in target.iter().enumerate() {
+            source[new as usize] = old;
+        }
+        super::layer_maps::reorder(output, Some(&source), None, None);
+    }
+    // Explicit edges and polygon corners use the same vertex numbering.
+    for index in output.corner_verts.iter_mut().chain(output.edges.iter_mut().flatten()) {
         *index = target[*index as usize] as i32;
     }
     let mut positions = vec![[0.0f32; 3]; vcount];
@@ -1084,12 +1102,10 @@ fn loop_order(
     if loops.len() != quads.len() {
         return None;
     }
-    // Level one produces one child per coarse corner, grouped by coarse
-    // face in both layouts. All children of a face include its unique
-    // center; matching within each short group proves the full permutation.
-    if levels == 1
-        && let Some(order) = first_level_loop_order(base, &starts, quads, &loops)
-    {
+    // Each native coarse face's descendants are contiguous at every level.
+    // Match within the face before using a map of the entire refined cage.
+    let descendants = 1usize << (2 * (levels - 1));
+    if let Some(order) = grouped_loop_order(base, descendants, quads, &loops) {
         return Some(order);
     }
     let mut lookup = HashMap::with_capacity(quads.len());
@@ -1110,37 +1126,50 @@ fn loop_order(
     Some((corners, faces))
 }
 
-fn first_level_loop_order(
-    base: &BaseCage, centers: &[usize], quads: &[[i32; 4]], expected: &[[usize; 4]],
+fn grouped_loop_order(
+    base: &BaseCage, descendants: usize, quads: &[[i32; 4]], expected: &[[usize; 4]],
 ) -> Option<LoopOrder> {
     let mut corners = Vec::with_capacity(quads.len() * 4);
     let mut faces = Vec::with_capacity(quads.len());
     let mut start = 0;
-    for (face, &center) in base.faces.iter().zip(centers) {
-        let n = face.len();
-        if !(3..=4).contains(&n) || face.iter().enumerate().any(|(i, v)| face[..i].contains(v)) {
-            return None;
+    let mut lookup = HashMap::new();
+    let mut push = |face, rotation| {
+        faces.push(face);
+        corners.extend((0..4).map(|k| 4 * face + ((rotation + k) & 3)));
+    };
+    for coarse in &base.faces {
+        let n = coarse.len().checked_mul(descendants)?;
+        let end = start + n;
+        let source = quads.get(start..end)?;
+        let target = expected.get(start..end)?;
+        if n <= 16 {
+            let mut canonical_source = [([0; 4], 0); 16];
+            let rows = &mut canonical_source[..n];
+            for (row, &quad) in rows.iter_mut().zip(source) {
+                *row = canonical(quad);
+            }
+            let mut used = 0u16;
+            for &quad in target {
+                let (wanted, shift) = canonical(quad.map(|v| v as i32));
+                let i = rows.iter().position(|row| row.0 == wanted)?;
+                if used & (1 << i) != 0 { return None; }
+                used |= 1 << i;
+                push(start + i, rows[i].1 + 4 - shift);
+            }
+        } else {
+            lookup.clear();
+            lookup.reserve(n);
+            for (i, &quad) in source.iter().enumerate() {
+                let (key, shift) = canonical(quad);
+                if lookup.insert(key, (i, shift)).is_some() { return None; }
+            }
+            for &quad in target {
+                let (key, shift) = canonical(quad.map(|v| v as i32));
+                let (i, source_shift) = lookup.remove(&key)?;
+                push(start + i, source_shift + 4 - shift);
+            }
         }
-        let source = quads.get(start..start + n)?;
-        let target = expected.get(start..start + n)?;
-        let mut used = 0u8;
-        for wanted in target {
-            debug_assert!(wanted.contains(&center));
-            let first = wanted[0] as i32;
-            let (child, rotation) = source.iter().enumerate().find_map(|(i, quad)| {
-                if used & (1 << i) != 0 {
-                    return None;
-                }
-                let shift = quad.iter().position(|&v| v == first)?;
-                (1..4).all(|k| quad[(shift + k) & 3] == wanted[k] as i32).then_some((i, shift))
-            })?;
-            used |= 1 << child;
-            let face = start + child;
-            faces.push(face);
-            corners.extend((0..4).map(|k| 4 * face + ((rotation + k) & 3)));
-        }
-        debug_assert_eq!(used.count_ones() as usize, n);
-        start += n;
+        start = end;
     }
     (start == quads.len()).then_some((corners, faces))
 }
@@ -1185,7 +1214,10 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
             .colors
             .iter()
             .any(|c| !valid_domain(c.domain, c.values.len()))
-        || output.custom_normals.is_some()
+        || output.custom_normals.as_ref().is_some_and(|normals| {
+            !matches!(normals, ba_blend::mesh::CustomNormals::Float(
+                ba_blend::mesh::MeshDomain::Corner, values) if values.len() == corners)
+        })
     {
         return None;
     }
@@ -1260,6 +1292,11 @@ fn apply_loop_order(output: &mut Mesh, order: &[usize], faces: &[usize]) {
             _ => {}
         }
     }
+    if let Some(ba_blend::mesh::CustomNormals::Float(ba_blend::mesh::MeshDomain::Corner, values)) =
+        &mut output.custom_normals
+    {
+        *values = order.iter().map(|&c| values[c]).collect();
+    }
     if !output.corner_edges.is_empty() {
         output.corner_edges = order.iter().map(|&c| output.corner_edges[c]).collect();
     }
@@ -1269,6 +1306,7 @@ fn apply_loop_order(output: &mut Mesh, order: &[usize], faces: &[usize]) {
     if !output.sharp_face.is_empty() {
         output.sharp_face = faces.iter().map(|&f| output.sharp_face[f]).collect();
     }
+    super::layer_maps::reorder(output, None, Some(faces), Some(order));
 }
 
 /// Reorders a subdivided authored cage whose vertices follow Blender's

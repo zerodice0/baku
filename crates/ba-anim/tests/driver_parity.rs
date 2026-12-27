@@ -261,7 +261,6 @@ fn math_aliases_swizzles_random_and_python_fallback() {
         "import math",
         "__import__('os')",
         "1; 2",
-        "lambda x: x",
     ] {
         assert!(
             matches!(
@@ -271,6 +270,9 @@ fn math_aliases_swizzles_random_and_python_fallback() {
             "{py_expr:?} should report RequiresPython"
         );
     }
+    // A function object is a valid expression but not a driver result.
+    let expr = CompiledExpr::compile("lambda x: x", &names).unwrap();
+    assert_eq!(expr.eval(1.0, &[2.0]), Err(ba_anim::driver::EvalError::Type));
 }
 
 #[test]

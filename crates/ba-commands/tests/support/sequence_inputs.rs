@@ -1,7 +1,7 @@
 //! Native CPU oracle shared with Tear. Compare the actual raster produced
 //! after a mutation to an empty-store render, not just the cache statistics.
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
-use ba_core::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+use ba_core::dom::{Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
 use serde_json::json;
@@ -288,7 +288,7 @@ pub fn attribute(eng: &mut NativeEngine, authored_end: i32) {
             .unwrap();
     }
     let mat = p.eng.create(Kind::Material, "Range").unwrap();
-    let tree = p.eng.ensure_node_tree(mat, "Shader Nodetree").unwrap();
+    let tree = bare_tree(p.eng, mat);
     let emission = p
         .eng
         .create_node(tree, "ShaderNodeEmission", "Emission")
@@ -345,6 +345,15 @@ pub fn attribute(eng: &mut NativeEngine, authored_end: i32) {
     });
 }
 
+/// A new material's node tree without the Principled BSDF and output it starts with.
+fn bare_tree(eng: &mut NativeEngine, material: Handle) -> Handle {
+    let tree = eng.ensure_node_tree(material, "Shader Nodetree").unwrap();
+    for node in eng.collection_items(tree, "nodes").unwrap() {
+        eng.remove_node(tree, node).unwrap();
+    }
+    tree
+}
+
 fn write_half_png(path: &std::path::Path, right_lit: bool) {
     let img = image::RgbaImage::from_fn(16, 16, |px, _| {
         let lit = if right_lit { px >= 8 } else { px < 8 };
@@ -382,7 +391,7 @@ pub fn geometry(eng: &mut NativeEngine, x: f64) {
         .set_image_filepath(img, "//external_half.png")
         .unwrap();
     let mat = p.eng.create(Kind::Material, "ExtMat").unwrap();
-    let tree = p.eng.ensure_node_tree(mat, "Shader Nodetree").unwrap();
+    let tree = bare_tree(p.eng, mat);
     let tex = p
         .eng
         .create_node(tree, "ShaderNodeTexImage", "Image Texture")

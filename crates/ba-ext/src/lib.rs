@@ -17,6 +17,7 @@ pub mod assets;
 pub mod overlay;
 pub mod panel;
 mod transport;
+pub use transport::{download as download_public_https, download_authenticated as download_asset_https};
 pub use overlay::{
     GizmoMode, MAX_OVERLAY_BYTES, OverlayBone, OverlayHandle, OverlaySpec, validate_overlay,
 };

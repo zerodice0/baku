@@ -413,6 +413,15 @@ pub(in crate::blend_bridge) fn stage(
             ];
             let sampler_fn=|face,corners,weights:&[f32;4],length|mapping.hair(mesh,ow,face,corners,weights,length);
             let sampler_opt:Option<ba_blend::hair::HairTexSampler<'_>>=mapping.has_hair().then_some(&sampler_fn);
+            let mut notices = Vec::new();
+            let dir = nodes.simzone_dir.unwrap_or_else(|| std::path::Path::new("."));
+            let positions = match super::particles::hair_dynamics::playback_in(
+                file, dir, o, system, part, rest_mesh, frame, &mut notices, nodes.paint_programs,
+            ) {
+                Ok(points) => points,
+                Err(error) => { warn(warnings, &format!("{error:#}")); continue; }
+            };
+            for notice in notices { warn(warnings, &notice); }
             let Some(strands) = ba_blend::hair::particle_strands_with_sampler(
                 raw,
                 mesh,
@@ -422,9 +431,11 @@ pub(in crate::blend_bridge) fn stage(
                 use_simplify,
                 &obmat_rot,
                 sampler_opt,
-                (dynamic || system.int("flag") & 2 != 0).then(||ba_blend::hair::HairFrame {frame,world_to_local:ow.inverse().to_cols_array_2d()}),
+                (dynamic || system.int("flag") & 2 != 0).then(||ba_blend::hair::HairFrame {
+                    frame, world_to_local: ow.inverse().to_cols_array_2d(), positions: positions.as_deref(),
+                }),
             ) else {
-                warn(warnings, if dynamic {"hair dynamics require an embedded cloth bake"}else{"emission or path settings could not be evaluated"});
+                warn(warnings, if dynamic {"hair cloth topology or cache could not be evaluated"}else{"emission or path settings could not be evaluated"});
                 continue;
             };
             let slot = if o.material_slots.is_empty() {

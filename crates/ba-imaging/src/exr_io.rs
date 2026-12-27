@@ -4,16 +4,74 @@
 //! `DWAB`), uncropped render-border `dataWindow` within full-canvas
 //! `displayWindow`, and multilayer AOV passes.
 use crate::{ImageStats, PngChannels, compute_image_stats_from_pixels, compute_image_stats_from_rgb8};
-use exr::meta::attribute::Chromaticities;
+use exr::image::{Blocks, Layers};
+use exr::meta::attribute::{ChannelDescription, Chromaticities, LineOrder};
 use exr::prelude::{
     AnyChannel, AnyChannels, AttributeValue, Compression, Encoding, FlatSamples,
     Image, ImageAttributes, IntegerBounds, Layer, LayerAttributes, MetaData, ReadChannels,
-    ReadLayers, SampleType, SmallVec, Text, Vec2, WritableImage, f16,
+    ReadLayers, SampleType, SmallVec, SpecificChannels, Text, Vec2, WritableImage, f16,
 };
 use std::io::Cursor;
+mod packed_scanline;
+mod zip_codec;
+pub use packed_scanline::decode_rgb as decode_uncompressed_exr_rgba;
 
 /// OpenEXR file magic bytes (`0x76, 0x2f, 0x31, 0x01`).
 pub const EXR_MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
+
+/// OpenEXR reconstructs absent scanline offsets from the chunks. In particular,
+/// Blender can pack a complete scanline EXR with an entirely zeroed offset table.
+pub fn recover_scanline_offsets(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut cursor = Cursor::new(bytes);
+    let meta = MetaData::read_from_buffered(&mut cursor, false).ok()?;
+    let [header] = meta.headers.as_slice() else { return None; };
+    if meta.requirements.is_multilayer() || header.deep
+        || !matches!(header.blocks, exr::meta::BlockDescription::ScanLines)
+    {
+        return None;
+    }
+    let table = usize::try_from(cursor.position()).ok()?;
+    let mut chunk = table.checked_add(header.chunk_count.checked_mul(8)?)?;
+    let entries = bytes.get(table..chunk)?.as_chunks::<8>().0;
+    if !entries.contains(&[0; 8]) {
+        return None;
+    }
+    let first_line = header.own_attributes.layer_position.1;
+    let lines_per_chunk = header.compression.scan_lines_per_block();
+    let mut offsets = vec![0u64; entries.len()];
+    for _ in entries {
+        let [line, size] = bytes.get(chunk..chunk.checked_add(8)?)?.as_chunks::<4>().0 else {
+            return None;
+        };
+        let line = usize::try_from(i32::from_le_bytes(*line).checked_sub(first_line)?).ok()?;
+        if line % lines_per_chunk != 0 || line >= header.layer_size.1 {
+            return None;
+        }
+        let i = line / lines_per_chunk;
+        let offset = offsets.get_mut(i)?;
+        if *offset != 0 {
+            return None;
+        }
+        *offset = chunk as u64;
+        let declared = u64::from_le_bytes(entries[i]);
+        if declared != 0 && declared != *offset {
+            return None;
+        }
+        let size = usize::try_from(i32::from_le_bytes(*size)).ok()?;
+        chunk = chunk.checked_add(8)?.checked_add(size)?;
+    }
+    if chunk > bytes.len() {
+        return None;
+    }
+    let mut restored = bytes.to_vec();
+    for (dst, offset) in restored[table..table + entries.len() * 8].chunks_exact_mut(8).zip(offsets) {
+        dst.copy_from_slice(&offset.to_le_bytes());
+    }
+    Some(restored)
+}
+
+/// Decode flat parts and the composited representation of deep scanline parts.
+pub use crate::exr_deep::decode as decode_deep_scanline;
 
 /// Standard OpenEXR / Color Interop Forum attribute identifying the color space.
 pub const COLOR_INTEROP_ID_ATTR: &str = "colorInteropID";
@@ -249,58 +307,273 @@ pub fn encode_exr_single(
             linear_rgba.len()
         ));
     }
-    let mut chans: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
-    match options.channels {
-        ExrChannels::Grey => {
-            let y: Vec<f32> = linear_rgba
-                .iter()
-                .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2])
-                .collect();
-            chans.push(make_channel("Y", y, options.depth));
-        }
-        ExrChannels::Rgb => {
-            // OpenEXR stores channels sorted alphabetically by name (B, G, R).
-            let b: Vec<f32> = linear_rgba.iter().map(|p| p[2]).collect();
-            let g: Vec<f32> = linear_rgba.iter().map(|p| p[1]).collect();
-            let r: Vec<f32> = linear_rgba.iter().map(|p| p[0]).collect();
-            chans.push(make_channel("B", b, options.depth));
-            chans.push(make_channel("G", g, options.depth));
-            chans.push(make_channel("R", r, options.depth));
-        }
-        ExrChannels::Rgba => {
-            // OpenEXR stores channels sorted alphabetically by name (A, B, G, R).
-            let a: Vec<f32> = linear_rgba.iter().map(|p| p[3]).collect();
-            let b: Vec<f32> = linear_rgba.iter().map(|p| p[2]).collect();
-            let g: Vec<f32> = linear_rgba.iter().map(|p| p[1]).collect();
-            let r: Vec<f32> = linear_rgba.iter().map(|p| p[0]).collect();
-            chans.push(make_channel("A", a, options.depth));
-            chans.push(make_channel("B", b, options.depth));
-            chans.push(make_channel("G", g, options.depth));
-            chans.push(make_channel("R", r, options.depth));
-        }
-    }
+    let channel = |name| ChannelDescription::named(name, match options.depth {
+        ExrDepth::Half => SampleType::F16,
+        ExrDepth::Float => SampleType::F32,
+    });
+    let sample = |Vec2(x, y): Vec2<usize>| linear_rgba[y * dw as usize + x];
     let mut layer_attrs = LayerAttributes {
         layer_position: Vec2(options.window.data_origin[0], options.window.data_origin[1]),
         ..LayerAttributes::default()
     };
     tag_scene_linear_layer(&mut layer_attrs);
-    let layer = Layer::new(
-        (dw as usize, dh as usize),
-        layer_attrs,
-        encoding_for(options.codec),
-        AnyChannels::sort(chans),
-    );
     let img_attrs = scene_linear_image_attributes(disp_w, disp_h);
-    let image = Image {
-        attributes: img_attrs,
-        layer_data: layer,
+    if matches!(options.codec, ExrCodec::Zip | ExrCodec::Zips) {
+        let layout: &[(&str, i32)] = match options.channels {
+            ExrChannels::Grey => &[("Y", -1)],
+            ExrChannels::Rgb => &[("B", 2), ("G", 1), ("R", 0)],
+            ExrChannels::Rgba => &[("A", 3), ("B", 2), ("G", 1), ("R", 0)],
+        };
+        let channel_indices: SmallVec<[i32; 4]> = layout.iter().map(|(_, i)| *i).collect();
+        let header = exr::meta::header::Header::new(
+            Text::from(""),
+            (dw as usize, dh as usize),
+            layout.iter().map(|&(name, _)| channel(name)).collect(),
+        )
+        .with_encoding(options.codec.to_exr_compression(), exr::meta::BlockDescription::ScanLines, LineOrder::Increasing)
+        .with_attributes(layer_attrs)
+        .with_shared_attributes(img_attrs);
+        return encode_scanline_zip(linear_rgba, header, &channel_indices, options.depth)
+            .map_err(|e| format!("EXR encode failed: {e}"));
+    }
+    let encoding = Encoding {
+        compression: options.codec.to_exr_compression(),
+        blocks: Blocks::ScanLines,
+        line_order: LineOrder::Increasing,
     };
     let mut buf = Cursor::new(Vec::new());
-    image
-        .write()
-        .to_buffered(&mut buf)
-        .map_err(|e| format!("EXR encode failed: {e}"))?;
+    // The EXR writer extracts and converts one block at a time from the borrowed RGB(A) pixels.
+    macro_rules! write_image {
+        ($channels:expr) => {
+            Image::new(
+                img_attrs,
+                Layer::new((dw as usize, dh as usize), layer_attrs, encoding, $channels),
+            ).write().to_buffered(&mut buf)
+        };
+    }
+    match options.channels {
+        ExrChannels::Grey => write_image!(SpecificChannels::new((channel("Y"),), |p| {
+            let [r, g, b, _] = sample(p);
+            (0.2126 * r + 0.7152 * g + 0.0722 * b,)
+        })),
+        ExrChannels::Rgb => write_image!(SpecificChannels::new(
+            (channel("R"), channel("G"), channel("B")), |p| {
+                let [r, g, b, _] = sample(p);
+                (r, g, b)
+            },
+        )),
+        ExrChannels::Rgba => write_image!(SpecificChannels::new(
+            (channel("R"), channel("G"), channel("B"), channel("A")), |p| {
+                let [r, g, b, a] = sample(p);
+                (r, g, b, a)
+            },
+        )),
+    }.map_err(|e| format!("EXR encode failed: {e}"))?;
     Ok(buf.into_inner())
+}
+
+// Pack a single component per scanline as little endian, separating the even
+// and odd bytes for the ZIP predictor when requested.
+#[inline]
+fn scanline_bytes<const N: usize>(
+    pixels: &[[f32; 4]],
+    channels: &[i32],
+    width: usize,
+    sample: impl Fn(f32) -> [u8; N],
+    output: &mut [u8],
+    predict: bool,
+) {
+    let stride = width * N * channels.len();
+    if predict {
+        let (even, odd) = output.split_at_mut(output.len() / 2);
+        let combine = |(even, odd): (&mut [u8], &mut [u8]), bytes: [u8; N]| {
+            for i in 0..N / 2 {
+                even[i] = bytes[2 * i];
+                odd[i] = bytes[2 * i + 1];
+            }
+        };
+        for ((row, e), o) in pixels.chunks_exact(width).zip(even.chunks_exact_mut(stride / 2)).zip(odd.chunks_exact_mut(stride / 2)) {
+            for ((&channel, e), o) in channels.iter().zip(e.chunks_exact_mut(width * N / 2)).zip(o.chunks_exact_mut(width * N / 2)) {
+                let targets = e.chunks_exact_mut(N / 2).zip(o.chunks_exact_mut(N / 2));
+                if channel < 0 {
+                    for (&[r, g, b, _], target) in row.iter().zip(targets) {
+                        combine(target, sample(0.2126 * r + 0.7152 * g + 0.0722 * b));
+                    }
+                } else {
+                    for (pixel, target) in row.iter().zip(targets) {
+                        combine(target, sample(pixel[channel as usize]));
+                    }
+                }
+            }
+        }
+        zip_codec::predict(output);
+    } else {
+        for (row, dst) in pixels.chunks_exact(width).zip(output.chunks_exact_mut(stride)) {
+            for (&channel, dst) in channels.iter().zip(dst.chunks_exact_mut(width * N)) {
+                if channel < 0 {
+                    for (&[r, g, b, _], chunk) in row.iter().zip(dst.chunks_exact_mut(N)) {
+                        chunk.copy_from_slice(&sample(0.2126 * r + 0.7152 * g + 0.0722 * b));
+                    }
+                } else {
+                    for (pixel, chunk) in row.iter().zip(dst.chunks_exact_mut(N)) {
+                        chunk.copy_from_slice(&sample(pixel[channel as usize]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn encode_scanline_zip(
+    pixels: &[[f32; 4]],
+    header: exr::meta::header::Header,
+    channels: &[i32],
+    depth: ExrDepth,
+) -> exr::error::Result<Vec<u8>> {
+    let width = header.layer_size.0;
+    encode_zip_parts(std::iter::once(header).collect(), |_, rows, work, predict| {
+        let pixels = &pixels[rows.start * width..rows.end * width];
+        match depth {
+            ExrDepth::Half => scanline_bytes(pixels, channels, width, |x| f16::from_f32(x).to_bits().to_le_bytes(), work, predict),
+            ExrDepth::Float => {
+                #[cfg(target_arch = "x86_64")]
+                if predict && channels == [3, 2, 1, 0] {
+                    return zip_codec::pack_rgba32(pixels, width, work);
+                }
+                scanline_bytes(pixels, channels, width, f32::to_le_bytes, work, predict);
+            }
+        }
+    })
+}
+
+fn encode_zip_parts(
+    headers: exr::meta::Headers,
+    pack: impl Fn(usize, std::ops::Range<usize>, &mut [u8], bool) + Sync,
+) -> exr::error::Result<Vec<u8>> {
+    use exr::block::chunk::{Chunk, CompressedBlock, CompressedScanLineBlock};
+    use exr::block::writer::{ChunksWriter, write_chunks_with};
+    use rayon::prelude::*;
+    use zip_codec::Encoder;
+
+    let mut destination = Cursor::new(Vec::new());
+    write_chunks_with(&mut destination, headers, true, |meta, writer| {
+        for (layer_index, header) in meta.headers.iter().enumerate() {
+            let height = header.layer_size.1;
+            let width = header.layer_size.0;
+            let data_origin_y = header.own_attributes.layer_position.1;
+            let lines = header.compression.scan_lines_per_block();
+            let count = height.div_ceil(lines);
+            let bytes_per_line = width * header.channels.bytes_per_pixel;
+            let chunk = |(work, compressor): &mut (Vec<u8>, Encoder), index: usize| -> exr::error::Result<Chunk> {
+                let start = index * lines;
+                let rows = lines.min(height - start);
+                let len = rows * bytes_per_line;
+                work.resize(len, 0);
+                pack(layer_index, start..start + rows, work, true);
+                let mut bytes = Vec::with_capacity(len);
+                if !compressor.compress(work, &mut bytes)? || bytes.len() >= len {
+                    // OpenEXR stores uncompressed data when compression is not smaller.
+                    bytes.resize(len, 0);
+                    pack(layer_index, start..start + rows, &mut bytes, false);
+                }
+                Ok(Chunk {
+                    layer_index,
+                    compressed_block: CompressedBlock::ScanLine(CompressedScanLineBlock {
+                        y_coordinate: data_origin_y + start as i32,
+                        compressed_pixels_le: bytes,
+                    }),
+                })
+            };
+            let worker = || (Vec::new(), Encoder::new());
+            if count < 4 {
+                let mut state = worker();
+                for index in 0..count {
+                    writer.write_chunk(index, chunk(&mut state, index)?)?;
+                }
+            } else {
+                // Bound the live compressed chunk buffers independently of image height.
+                let batch = rayon::current_num_threads().clamp(1, 16) * 2;
+                let mut result = Vec::with_capacity(batch);
+                for start in (0..count).step_by(batch) {
+                    (start..(start + batch).min(count)).into_par_iter()
+                        .map_init(worker, |state, index| chunk(state, index))
+                        .collect_into_vec(&mut result);
+                    for (index, block) in (start..).zip(result.drain(..)) {
+                        writer.write_chunk(index, block?)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(destination.into_inner())
+}
+
+fn flat_scanline_bytes<const N: usize, T: Copy>(samples: &[T], bytes: impl Fn(T) -> [u8; N], dst: &mut [u8], base: usize, predict: bool) {
+    if predict {
+        let (even, odd) = dst.split_at_mut(dst.len() / 2);
+        let range = base / 2..(base + samples.len() * N) / 2;
+        for ((e, o), &sample) in even[range.clone()].chunks_exact_mut(N/2)
+            .zip(odd[range].chunks_exact_mut(N/2)).zip(samples) {
+            let value = bytes(sample);
+            for i in 0..N/2 {
+                e[i] = value[2*i];
+                o[i] = value[2*i+1];
+            }
+        }
+    } else {
+        for (d, &sample) in dst[base..][..samples.len() * N].chunks_exact_mut(N).zip(samples) {
+            d.copy_from_slice(&bytes(sample));
+        }
+    }
+}
+
+/// Encode flat EXR layers, keeping the lossless ZIP encoder on scanline images.
+pub fn encode_exr_flat_layers(image: &Image<Layers<AnyChannels<FlatSamples>>>) -> exr::error::Result<Vec<u8>> {
+    let writer = image.write();
+    if image.layer_data.iter().all(|l| l.encoding.blocks == Blocks::ScanLines
+        && matches!(l.encoding.compression, Compression::ZIP16 | Compression::ZIP1)
+        && l.encoding.line_order == LineOrder::Increasing
+        && l.channel_data.list.iter().all(|c| c.sampling == Vec2(1, 1)))
+    {
+        for layer in &image.layer_data {
+            let pixels = layer.size.0.checked_mul(layer.size.1)
+                .ok_or(exr::error::Error::Invalid("EXR layer pixel count overflow".into()))?;
+            if layer.channel_data.list.iter().any(|c| c.sample_data.len() != pixels) {
+                return Err(exr::error::Error::Invalid("EXR channel sample count does not match layer dimensions".into()));
+            }
+        }
+        let headers = writer.infer_meta_data();
+        return encode_zip_parts(headers, |part, rows, dst, predict| {
+            let layer = &image.layer_data[part];
+            let width = layer.size.0;
+            let mut base = 0;
+            for y in rows {
+                let span = y * width..(y + 1) * width;
+                for channel in &layer.channel_data.list {
+                    let count = match &channel.sample_data {
+                        FlatSamples::F16(data) => {
+                            flat_scanline_bytes(&data[span.clone()], |x| x.to_bits().to_le_bytes(), dst, base, predict);
+                            2
+                        }
+                        FlatSamples::F32(data) => {
+                            flat_scanline_bytes(&data[span.clone()], f32::to_le_bytes, dst, base, predict);
+                            4
+                        }
+                        FlatSamples::U32(data) => {
+                            flat_scanline_bytes(&data[span.clone()], u32::to_le_bytes, dst, base, predict);
+                            4
+                        }
+                    };
+                    base += width * count;
+                }
+            }
+            if predict { zip_codec::predict(dst); }
+        });
+    }
+    let mut output = Cursor::new(Vec::new());
+    writer.to_buffered(&mut output)?;
+    Ok(output.into_inner())
 }
 
 /// Encode a multilayer OpenEXR containing one or more named AOV / render pass
@@ -789,6 +1062,86 @@ mod tests {
     }
 
     #[test]
+    fn zip_scanlines_preserve_pixels_across_blocks_and_border_origin() {
+        let (w, h) = (17, 67);
+        let pixels = gradient(w, h);
+        for codec in [ExrCodec::Zip, ExrCodec::Zips] {
+            for depth in [ExrDepth::Half, ExrDepth::Float] {
+                let bytes = encode_exr_single(&pixels, ExrOptions {
+                    depth, channels: ExrChannels::Rgba, codec,
+                    window: ExrWindow { display_size: [32, 80], data_origin: [3, 5], data_size: [w, h] },
+                }).unwrap();
+                let decoded = exr::prelude::read().no_deep_data().largest_resolution_level()
+                    .rgba_channels(
+                        |size, _| vec![[0.; 4]; size.width() * size.height()],
+                        move |out, pos, (r, g, b, a): (f32, f32, f32, f32)| {
+                            out[pos.y() * w as usize + pos.x()] = [r, g, b, a];
+                        },
+                    )
+                    .first_valid_layer().all_attributes().from_buffered(Cursor::new(&bytes)).unwrap();
+                assert_eq!(decoded.layer_data.attributes.layer_position, Vec2(3, 5));
+                let expected: Vec<_> = pixels.iter().map(|p| match depth {
+                    ExrDepth::Half => p.map(|v| f16::from_f32(v).to_f32()),
+                    ExrDepth::Float => *p,
+                }).collect();
+                assert_eq!(decoded.layer_data.channel_data.pixels, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn zip_multipart_preserves_mixed_channels_and_independent_data_windows() {
+        let mut layers = Layers::new();
+        let half = AnyChannel::new(Text::from("R"), FlatSamples::F16(vec![f16::from_f32(0.25); 3 * 65]));
+        let ids = AnyChannel::new(Text::from("ID"), FlatSamples::U32((0..3 * 65).map(|i| 0xf0000000 + i).collect()));
+        let z = AnyChannel::new(Text::from("Z"), FlatSamples::F32((0..5 * 41).map(|i| i as f32 * 0.125).collect()));
+        let mut a = LayerAttributes::named("Mixed");
+        a.layer_position = Vec2(1, 3);
+        layers.push(Layer::new((3, 65), a, Encoding::SMALL_LOSSLESS,
+            AnyChannels::sort(SmallVec::from_vec(vec![ids, half]))));
+        let mut b = LayerAttributes::named("Depth");
+        b.layer_position = Vec2(4, 7);
+        layers.push(Layer::new((5, 41), b, Encoding { compression: Compression::ZIP1, ..Encoding::SMALL_LOSSLESS },
+            AnyChannels::sort(SmallVec::from_vec(vec![z]))));
+        let input = Image::from_layers(ImageAttributes::new(IntegerBounds::from_dimensions((12, 80))), layers);
+        let bytes = encode_exr_flat_layers(&input).unwrap();
+        let decoded = exr::prelude::read().no_deep_data().largest_resolution_level()
+            .all_channels().all_layers().all_attributes().pedantic().from_buffered(Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded.layer_data.len(), input.layer_data.len());
+        for (read, source) in decoded.layer_data.iter().zip(&input.layer_data) {
+            assert_eq!(read.attributes.layer_position, source.attributes.layer_position);
+            assert_eq!(read.encoding.compression, source.encoding.compression);
+            assert_eq!(read.channel_data, source.channel_data);
+        }
+    }
+
+    #[test]
+    fn uncompressed_scanlines_read_zeroed_offsets_in_file_order() {
+        let (w, h) = (13, 5);
+        let pixels = gradient(w, h);
+        for depth in [ExrDepth::Half, ExrDepth::Float] {
+            let mut bytes = encode_exr_single(&pixels, ExrOptions {
+                depth, channels: ExrChannels::Rgb, codec: ExrCodec::None,
+                window: ExrWindow { display_size: [w, h], data_origin: [0, 0], data_size: [w, h] },
+            }).unwrap();
+            let mut cursor = Cursor::new(&bytes);
+            MetaData::read_from_buffered(&mut cursor, false).unwrap();
+            let table_start = cursor.position() as usize;
+            bytes[table_start..table_start + h as usize * 8].fill(0);
+            let (shape, read) = decode_uncompressed_exr_rgba(&bytes, usize::MAX).unwrap();
+            assert_eq!(shape, [w as usize, h as usize]);
+            for (decoded, &[r, g, b, _]) in read.iter().zip(&pixels) {
+                let expected = match depth {
+                    ExrDepth::Half => [r, g, b, 1.].map(|v| f16::from_f32(v).to_f32()),
+                    ExrDepth::Float => [r, g, b, 1.],
+                };
+                assert_eq!(*decoded, expected);
+            }
+            assert!(decode_uncompressed_exr_rgba(&bytes[..bytes.len() - 1], usize::MAX).is_none());
+        }
+    }
+
+    #[test]
     fn uncropped_border_sets_distinct_data_window_and_display_window() {
         let px = gradient(8, 6);
         let bytes = encode_exr_single(
@@ -936,6 +1289,37 @@ mod tests {
         // Utility/non-color passes must not be tagged as scene-linear color.
         assert_eq!(mmeta.headers[2].own_attributes.other.get(&cid_key), None);
         assert_eq!(mmeta.headers[3].own_attributes.other.get(&cid_key), None);
+    }
+
+    #[test]
+    fn packed_scanline_exr_recovers_a_missing_chunk_table_but_not_missing_chunks() {
+        let mut channels = SmallVec::new();
+        channels.push(make_channel(
+            "Y", gradient(8, 24).into_iter().map(|p| p[1]).collect(), ExrDepth::Half,
+        ));
+        let layer = Layer::new(
+            (8usize, 24usize), LayerAttributes::default(),
+            Encoding {
+                blocks: exr::prelude::Blocks::ScanLines,
+                compression: Compression::ZIP16,
+                line_order: exr::prelude::LineOrder::Increasing,
+            },
+            AnyChannels::sort(channels),
+        );
+        let image = Image { attributes: scene_linear_image_attributes(8, 24), layer_data: layer };
+        let mut buffer = Cursor::new(Vec::new());
+        image.write().to_buffered(&mut buffer).unwrap();
+        let original = buffer.into_inner();
+        let mut cursor = Cursor::new(original.as_slice());
+        let meta = MetaData::read_from_buffered(&mut cursor, false).unwrap();
+        let table = cursor.position() as usize;
+        let end = table + meta.headers[0].chunk_count * 8;
+        assert!(end > table + 8);
+        let mut packed = original.clone();
+        packed[table..end].fill(0);
+        assert_eq!(recover_scanline_offsets(&packed), Some(original));
+        packed.pop();
+        assert!(recover_scanline_offsets(&packed).is_none());
     }
 
     #[test]

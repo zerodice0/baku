@@ -68,6 +68,7 @@ pub struct Field {
     pub ty: usize,
 }
 
+mod renames;
 mod vse;
 
 impl Dna {
@@ -200,7 +201,7 @@ impl Dna {
                 let full = dna.member_name(field.name);
                 full == needle || &full[bare_name_range(full)] == needle
             });
-            find(name).or_else(|| find(vse::member(&structure.name, name)?))
+            find(name).or_else(|| find(renames::member(&structure.name, name)?))
         };
         dna.id_name_ranges = (0..dna.structures.len()).map(|sdna| {
             let (offset, id) = if dna.structures[sdna].name == "ID" {
@@ -309,7 +310,7 @@ impl Dna {
             }
             index
         });
-        let field = index.get(name).or_else(|| index.get(vse::member(&structure.name, name)?))?;
+        let field = index.get(name).or_else(|| index.get(renames::member(&structure.name, name)?))?;
         structure.fields.get(*field)
     }
 

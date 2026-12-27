@@ -1644,6 +1644,48 @@ pub fn point_cloud_points(file: &crate::Blend<'_>, old: u64) -> Option<(Vec<[f32
     position_and_radius(file, &storage, count)
 }
 
+/// One stored attribute of a Curves or PointCloud ID.
+pub struct StoredAttribute<'a> {
+    pub name: String,
+    /// `AttrDomain`: 0 point, 4 curve.
+    pub domain: i8,
+    /// `AttrType`.
+    pub data_type: i16,
+    pub bytes: &'a [u8],
+    /// One element stands for the whole domain.
+    pub single: bool,
+}
+
+/// Every stored attribute of a Curves or PointCloud ID.
+pub fn stored_attributes<'a>(file: &'a crate::Blend<'a>, old: u64) -> Option<Vec<StoredAttribute<'a>>> {
+    let id = file.get(old)?;
+    let storage = match id.ty() {
+        "Curves" => id.field("geometry.attribute_storage")?,
+        "PointCloud" => id.field("attribute_storage")?,
+        _ => return None,
+    };
+    Some(
+        read_storage_attrs(file, storage)?
+            .into_iter()
+            .map(|a| StoredAttribute {
+                name: a.name,
+                domain: a.domain,
+                data_type: a.dtype,
+                bytes: a.bytes,
+                single: a.single,
+            })
+            .collect(),
+    )
+}
+
+/// Authored point-domain velocity in the same order as `point_cloud_points`.
+pub fn point_cloud_velocity(file: &crate::Blend<'_>, old: u64) -> Option<Vec<[f32; 3]>> {
+    let id = file.get(old).filter(|id| id.ty() == "PointCloud")?;
+    let count = usize::try_from(int_field(&id, &["totpoint"])?).ok()?;
+    let storage = read_storage_attrs(file, id.field("attribute_storage")?)?;
+    decode_f32x3(find_attr(&storage, "velocity", DOMAIN_POINT)?, count, file.header().endian)
+}
+
 /// Authored polygon curves whose cyclic flag is uniform across the data block.
 pub struct Polylines {
     pub positions: Vec<[f32; 3]>,

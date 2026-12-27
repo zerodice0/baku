@@ -220,7 +220,7 @@ pub fn surface(engine: &NativeEngine, name: &str) -> Result<Surface, CommandErro
 pub fn surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
     let snapshot = engine.snapshot();
     let file = engine.document();
-    let known = named_objects(engine);
+    let known = named_objects_in(engine, true);
     let mut seen = HashSet::new();
     let mut out: Vec<Surface> = evaluated_meshes(&snapshot)
         .map_err(shim)?
@@ -245,7 +245,7 @@ pub fn surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
 pub(crate) fn render_surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
     let snapshot = engine.snapshot();
     let file = engine.document();
-    let known = named_objects(engine);
+    let known = named_objects_in(engine, true);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for entity in ba_core::scene::entities(&snapshot) {
@@ -284,7 +284,7 @@ pub(crate) fn render_surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, Com
 /// The same names as `surfaces`, without decoding any vertex or corner stream.
 pub fn surface_names(engine: &NativeEngine) -> HashSet<String> {
     let snapshot = engine.snapshot();
-    let known = named_objects(engine);
+    let known = named_objects_in(engine, true);
     ba_core::scene::entities(&snapshot)
         .filter(|entity| snapshot.mesh(entity.geometry).is_some_and(|m| m.triangles != 0))
         .filter_map(|entity| {
@@ -429,10 +429,17 @@ fn name_rank(members: &Option<HashSet<u64>>, object: Value<'_>) -> (bool, bool) 
 
 /// The address of the object each name stands for ([`name_rank`]).
 pub(crate) fn named_objects(engine: &NativeEngine) -> HashMap<&str, u64> {
+    named_objects_in(engine, false)
+}
+
+fn named_objects_in(engine: &NativeEngine, scene_only: bool) -> HashMap<&str, u64> {
     let members = scene_members(active_scene(engine));
     let mut best: HashMap<&str, ((bool, bool), u64)> = HashMap::new();
     for object in engine.document().ids("OB") {
         let rank = name_rank(&members, object);
+        if scene_only && rank.0 {
+            continue;
+        }
         let held = best.entry(object.id_name()).or_insert((rank, object.old()));
         if rank < held.0 {
             *held = (rank, object.old());

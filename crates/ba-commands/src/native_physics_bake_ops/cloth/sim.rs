@@ -14,6 +14,8 @@ use glam::{Mat4, Vec3};
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 
+pub(crate) mod cpu;
+
 pub(crate) type Result<T> = std::result::Result<T, CommandError>;
 
 /// One simulation family and the names it goes by.
@@ -350,7 +352,7 @@ pub(crate) fn input_supported(
                 && value.ptr("texture") == 0
                 && (0..=3).contains(&value.int("direction"))
         }
-        "ARMATURE" => index == 0 && value.int("deformflag") & 3 == 1 && value.ptr("object") != 0,
+        "ARMATURE" => index == 0 && value.int("deformflag") & 3 != 0 && value.ptr("object") != 0,
         "SIMPLE_DEFORM" => {
             value.ptr("origin") == 0
                 && value.string("vgroup_name").is_empty()
@@ -406,6 +408,16 @@ pub(crate) fn expose_inputs(
             }
         }
     }
+    Ok(())
+}
+
+/// The GPU solvers address the mesh's own vertices, so they refuse an input stack that
+/// [`input_supported`] does not cover. The CPU solver follows any evaluated mesh.
+pub(crate) fn require_gpu_inputs(
+    engine: &NativeEngine,
+    family: Family,
+    subjects: &[Subject],
+) -> Result<()> {
     for subject in subjects {
         let object = scene::object(engine, &subject.name)?;
         let stack = scene::modifiers(engine, object)?;
@@ -542,6 +554,8 @@ pub(crate) struct Layer<S> {
     previous: Vec<Point>,
     /// Solved world positions, one entry per frame from the first.
     pub samples: Vec<Vec<Point>>,
+    /// Exact solver velocities, when the backend exposes that channel.
+    pub velocities: Vec<Vec<Point>>,
     /// The evaluated input positions of each frame, in world space. Kept only for a family
     /// whose cache stores them.
     pub goals: Vec<Vec<Point>>,
@@ -569,6 +583,7 @@ impl<S> Layer<S> {
             stretch: 0.,
             previous: Vec::new(),
             samples: Vec::new(),
+            velocities: Vec::new(),
             goals: Vec::new(),
             keep_goals: matches!(family.cache, PointCacheKind::Cloth),
             ms: 0.,
@@ -610,6 +625,7 @@ impl<S> Layer<S> {
             stretch,
             previous,
             samples,
+            velocities,
             goals,
             keep_goals,
             ms,
@@ -625,6 +641,7 @@ impl<S> Layer<S> {
             stretch,
             previous,
             samples,
+            velocities,
             goals,
             keep_goals,
             ms,
@@ -739,18 +756,20 @@ pub(crate) fn bake<S>(
     family: Family,
     request: &PhysicsRequest,
     batch: &mut Vec<point_cache::Swap>,
+    solver: &str,
     solve: impl FnOnce(&mut NativeContext<'_>, &Selection) -> Result<Outcome<S>>,
     metrics: impl Fn(&Layer<S>) -> Value,
 ) -> Result<Value> {
     let begin = Instant::now();
     let (start, end) = (request.frame_start as i32, request.frame_end as i32);
-    let frames = (end - start + 1) as usize;
+    let range = point_cache::Frames { start, end, step: request.frame_step as i32 };
+    let frames = range.len();
     let selection = select(
         ctx.engine,
         &request.objects,
         family,
         !request.overwrite,
-        frames,
+        if solver == "GPU" { frames } else { 0 },
     )?;
     let skipped: Vec<Value> = selection
         .skipped
@@ -759,9 +778,9 @@ pub(crate) fn bake<S>(
         .collect();
     let mut result = json!({
         "baked": [], "skipped": skipped, "errors": [], "count": 0,
-        "frame_start": start, "frame_end": end, "frame_step": 1, "total_frames": 0,
+        "frame_start": start, "frame_end": end, "frame_step": range.step, "total_frames": 0,
         "types": [family.ty], "requested_objects": request.objects,
-        "solver": "GPU", "solver_used": "GPU",
+        "solver": solver, "solver_used": solver,
     });
     if !selection.subjects.is_empty() {
         let folder = point_cache::Folder::beside(ctx.engine)?;
@@ -770,10 +789,9 @@ pub(crate) fn bake<S>(
             family,
             &folder,
             &selection.subjects,
-            start,
-            frames,
+            range,
         )?;
-        let _slot = ctx.host.gpu_slot()?;
+        let _slot = if solver == "GPU" { Some(ctx.host.gpu_slot()?) } else { None };
         let checkpoint = ctx.engine.checkpoint();
         let outcome = solve(ctx, &selection);
         ctx.engine
@@ -787,10 +805,11 @@ pub(crate) fn bake<S>(
             .map(|layer| point_cache::Take {
                 subject: &layer.subject,
                 positions: &layer.samples,
+                velocities: &layer.velocities,
                 goals: &layer.goals,
             })
             .collect();
-        point_cache::publish(ctx, family, &folder, &takes, start, batch)?;
+        point_cache::publish(ctx, family, &folder, &takes, range, batch)?;
         let baked: Vec<Value> = outcome
             .layers
             .iter()
@@ -805,7 +824,14 @@ pub(crate) fn bake<S>(
         result["count"] = json!(baked.len());
         result["total_frames"] = json!(frames * baked.len());
         result["baked"] = json!(baked);
-        result[family.diagnostics] = json!({
+        let diagnostics = if solver == "GPU" {
+            family.diagnostics
+        } else if family.kind == "CLOTH" {
+            "cpu_cloth"
+        } else {
+            "cpu_softbody"
+        };
+        result[diagnostics] = json!({
             "colliders": outcome.bodies.receipt,
             "collider_eval": outcome.bodies.statistics(),
             "evaluate_ms": outcome.timings.evaluate_ms,

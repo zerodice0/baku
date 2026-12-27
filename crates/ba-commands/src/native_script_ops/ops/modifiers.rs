@@ -66,7 +66,7 @@ pub(super) const OPS: &[Op] = &[
     Op {
         id: "object.multires_subdivide",
         keys: &["modifier", "mode"],
-        poll: can_apply,
+        poll: super::object_geometry::multires_poll,
         run: multires_subdivide,
     },
 ];
@@ -179,6 +179,10 @@ fn add(
             ));
             continue;
         }
+        if engine.modifier_limit_reached(object, kind)? {
+            warnings.push("Only one modifier of this type is allowed".into());
+            continue;
+        }
         engine.add_object_modifier(object, kind, None)?;
         changed = true;
     }
@@ -213,17 +217,7 @@ fn multires_subdivide(
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
     let object = active_object(engine, targets)?;
-    let name = text(args, "modifier", "")?;
-    let modifier = if name.is_empty() {
-        engine.modifiers(object)?.into_iter().find(|&modifier| {
-            engine
-                .modifier_kind(modifier)
-                .is_ok_and(|kind| kind == "MULTIRES")
-        })
-    } else {
-        engine.modifier_named(object, name)?
-    };
-    let Some(modifier) = modifier else {
+    let Some(modifier) = super::object_geometry::multires_modifier(engine, object, args, targets)? else {
         return Ok(CANCELLED);
     };
     match text(args, "mode", "CATMULL_CLARK")? {

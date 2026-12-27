@@ -1,8 +1,40 @@
-use crate::dom::{Kind, NativeEngine, ResetSpec, Result, ShimError};
+use crate::bmesh::{EditSelection, Mesh};
+use crate::dom::{Handle, Kind, NativeEngine, ResetSpec, Result, ShimError};
 use ba_blend::codec::Blend;
 use serde_json::json;
 
 const OBJECTS: [&str; 6] = ["Cube", "Shared A", "Object B", "Shared B", "Object C", "Shared C"];
+
+#[test]
+fn isolated_subsurf_keeps_viewport_and_render_levels_distinct() -> Result<()> {
+    let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
+    for lazy in [false, true] {
+        let mut engine = if lazy {
+            let blend = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
+            NativeEngine::open_blend(blend, std::path::Path::new("PlainCube.blend"), None, None, true)?
+        } else {
+            NativeEngine::from_bytes(&bytes)?
+        };
+        assert_eq!(engine.doc.plain_mesh_validated, lazy);
+        engine.depsgraph_update()?;
+        assert_eq!(engine.doc.plain_mesh_validated, lazy);
+        let cube = engine.find(Kind::Object, "Cube")?;
+        engine.defer_edit_no_flush(|engine| {
+            let sub = engine.create_modifier(cube, "SUBSURF", "Subdivision")?;
+            engine.set_json(sub, "levels", json!(1))?;
+            engine.set_json(sub, "render_levels", json!(2))
+        })?;
+        assert!(engine.update_local_modifier_viewport(), "lazy file import: {lazy}");
+        assert!(engine.has_deferred_eval());
+        let cage = engine.object_polygon_columns(cube, true, &mut Vec::new(), None)?.unwrap();
+        assert_eq!(cage.mesh.face_count(), 24);
+        let graph = engine.apidata_evaluated_copy(engine.view_layer()?, Some(&engine.checkpoint()))?;
+        let read = graph.object_polygon_columns(cube, true, &mut Vec::new(), None)?.unwrap();
+        assert_eq!(read.mesh.face_count(), 24);
+        assert_eq!(engine.evaluated_mesh_named("Cube")?.triangles.len(), 192);
+    }
+    Ok(())
+}
 
 fn scene(complex: bool) -> Result<NativeEngine> {
     let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
@@ -77,6 +109,30 @@ enum Edit {
     StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply,
 }
 
+/// Extrude the selected faces the way the edit operator does: on the neighbourhood,
+/// or on the whole mesh when a row edit cannot carry it.
+fn extrude_selected(e: &mut NativeEngine, object: Handle, delta: f32) -> Result<()> {
+    let extrude = |mut mesh: Mesh, state: EditSelection| {
+        state.attach(&mut mesh);
+        let faces: Vec<usize> = state.domain_ids(2).collect();
+        let op = json!({"op":"extrude", "selection":{"faces":faces}, "offset":[0., 0., delta]});
+        let output = mesh.apply_owned(&[op]).unwrap();
+        let mut after = EditSelection::from_mesh(&output);
+        after.reconcile(&output, 4);
+        (output, after)
+    };
+    if let Some(mut patch) = e.mesh_patch(object, [&[], &[], &[]])? {
+        let (mesh, state) = patch.take_input();
+        let (output, after) = extrude(mesh, state);
+        if e.mesh_patch_apply(patch, output, after)? {
+            return Ok(());
+        }
+    }
+    let state = e.mesh_edit_selection(object)?;
+    let (output, after) = extrude(e.bmesh_read(object)?, state);
+    e.mesh_write_edit_geometry(object, output, &after, false)
+}
+
 fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
     use Edit::*;
     let object = |e: &NativeEngine, i: usize| {
@@ -107,12 +163,7 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
             if matches!(edit, DeleteFace) {
                 assert!(e.mesh_delete_selected_face_flat(object)?);
             } else {
-                let op = json!({"op":"extrude", "offset":[0., 0., delta]});
-                if e.mesh_edit_face_region_flat(object, |_, _| Ok(Some(op.clone())))? != Some(true) {
-                    let mut cage = e.mesh_edit_cage(object)?.unwrap();
-                    assert!(cage.apply(&op).unwrap());
-                    e.mesh_commit_edit_cage(object, cage)?;
-                }
+                extrude_selected(e, object, delta)?;
             }
             e.mesh_finish_edit_uv_selection(object)?;
             e.mesh_set_edit_mode(object, 0)
@@ -315,9 +366,6 @@ fn trial(seed: u32) -> Result<()> {
                 Restore => e.open_copy_blend(saved.clone_shared(), None, None).and_then(|_| e.editor_undo_push()),
                 Reclaim => {
                     e.reclaim_idle_caches();
-                    if let Some(deadline) = e.edit_cage_deadline() {
-                        e.expire_edit_cage(deadline);
-                    }
                     Ok(())
                 }
                 _ => (|| {

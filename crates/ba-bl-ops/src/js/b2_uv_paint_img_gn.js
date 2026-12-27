@@ -70,7 +70,9 @@ function __bl2_mesh(me) {
   const edge_verts = new Int32Array(ne * 2);
   me.edges.foreach_get("vertices", edge_verts);
   const eselect = __bl2_mesh_flag(attributes, ".select_edge", ne);
-  const eseam = __bl2_mesh_flag(attributes, attributes.get("uv_seam") ? "uv_seam" : ".uv_seam", ne);
+  // Seams are a native edit-mesh flag, not an edit-mode attribute.
+  const eseam = new Uint8Array(ne);
+  me.edges.foreach_get("use_seam", eseam);
 
   const v = {
     nv: nv,
@@ -136,7 +138,7 @@ function __bl2_mesh(me) {
   const uv_layer = me.uv_layers.active;
   if (uv_layer !== null && uv_layer !== undefined) {
     const flat = new Float32Array(nl * 2);
-    uv_layer.data.foreach_get("uv", flat);
+    attributes.get(uv_layer.name).data.foreach_get("vector", flat);
     const uvs = new Array(nl);
     for (let l = 0; l < nl; l++) {
       uvs[l] = [flat[l * 2], flat[l * 2 + 1]];
@@ -148,14 +150,14 @@ function __bl2_mesh(me) {
 }
 
 /* Write the UVs the port computed back into the mesh's active UV layer. */
-function __bl2_write_uvs(me, v, uvs) {
+function __bl2_write_uvs(me, v, uvs, preserve_pins = true) {
   const flat = new Float32Array(v.nl * 2);
   for (let l = 0; l < v.nl; l++) {
-    const uv = v.uvpin && v.uvpin[l] ? v.uvs[l] : uvs[l];
+    const uv = preserve_pins && v.uvpin && v.uvpin[l] ? v.uvs[l] : uvs[l];
     flat[l * 2] = uv[0];
     flat[l * 2 + 1] = uv[1];
   }
-  me.uv_layers.active.data.foreach_set("uv", flat);
+  me.attributes.get(me.uv_layers.active.name).data.foreach_set("vector", flat);
   me.update();
 }
 
@@ -1517,7 +1519,19 @@ function __bl2_box_isect(a, b) {
 }
 
 function __bl2_vert_bias_update(vert) {
-  vert.bias = vert.x * vert.y * __BL2_EPSILON_BIAS;
+  vert.bias = Math.fround(Math.fround(vert.x * vert.y) * __BL2_EPSILON_BIAS);
+}
+
+function __bl2_merge_box_verts(a, ai, b, bi, mask) {
+  const av = a.v[ai];
+  const bv = b.v[bi];
+  if (av.used) {
+    av.free &= bv.free & ~mask;
+    b.v[bi] = av;
+  } else {
+    bv.free &= av.free & ~mask;
+    a.v[ai] = bv;
+  }
 }
 
 function __bl2_box_pack_2d(boxes) {
@@ -1535,7 +1549,7 @@ function __bl2_box_pack_2d(boxes) {
   });
 
   const by_id = new Map();
-  let vert_index = 0;
+  const verts = [];
   let box_id = 0;
   for (const box of boxes) {
     box.id = box_id++;
@@ -1547,7 +1561,8 @@ function __bl2_box_pack_2d(boxes) {
       __bl2_box_vert(__BL2_TLF, box.id),
     ];
     for (const vert of box.v) {
-      vert.index = vert_index++;
+      vert.index = verts.length;
+      verts.push(vert);
     }
   }
   const box_of = function (id) { return id < 0 ? null : by_id.get(id); };
@@ -1576,22 +1591,18 @@ function __bl2_box_pack_2d(boxes) {
     box = boxes[box_index];
     const box_width = box.w;
     const box_height = box.h;
-    const verts = new Map();
-    for (const candidate of boxes) {
-      for (const vert of candidate.v) {
-        verts.set(vert.index, vert);
-      }
-    }
+    const cost = (v) => Math.fround(Math.max(Math.fround(v.x + box_width),
+      Math.fround(v.y + box_height)) + v.bias);
     /* vertex_sort sorts the packed verts only: entries past verts_pack_len are stale. */
     const sorted_head = vertex_pack_indices.slice(0, verts_pack_len);
     __bl2_qsort(sorted_head, function (i1, i2) {
-      const v1 = verts.get(i1);
-      const v2 = verts.get(i2);
+      const v1 = verts[i1];
+      const v2 = verts[i2];
       if (v1.free === 0 && v2.free === 0) { return 0; }
       if (v1.free === 0) { return 1; }
       if (v2.free === 0) { return -1; }
-      const a1 = Math.max(v1.x + box_width, v1.y + box_height) + v1.bias;
-      const a2 = Math.max(v2.x + box_width, v2.y + box_height) + v2.bias;
+      const a1 = cost(v1);
+      const a2 = cost(v2);
       if (a1 > a2) { return 1; }
       if (a1 < a2) { return -1; }
       return 0;
@@ -1600,14 +1611,14 @@ function __bl2_box_pack_2d(boxes) {
       vertex_pack_indices[head] = sorted_head[head];
     }
     let i = verts_pack_len - 1;
-    while (i !== 0 && verts.get(vertex_pack_indices[i]).free === 0) {
+    while (i !== 0 && verts[vertex_pack_indices[i]].free === 0) {
       i--;
     }
     verts_pack_len = i + 1;
 
     let isect = true;
     for (let vi = 0; vi < verts_pack_len && isect; vi++) {
-      const vert = verts.get(vertex_pack_indices[vi]);
+      const vert = verts[vertex_pack_indices[vi]];
       for (let j = 0; j < 4 && isect; j++) {
         if (!(vert.free & (1 << j))) {
           continue;
@@ -1671,16 +1682,7 @@ function __bl2_box_pack_2d(boxes) {
         /* The logical checks between two adjacent boxes, with the merge for equal sizes. */
         if (vert.tlb >= 0 && vert.trb >= 0 && (box.id === vert.tlb || box.id === vert.trb)) {
           if (Math.abs(box_of(vert.tlb).h - box_of(vert.trb).h) < __BL2_EPSILON_MERGE) {
-            let A = box_of(vert.trb).v[2];
-            let B = box_of(vert.tlb).v[1];
-            const MASK = __BL2_BLF | __BL2_BRF;
-            if (A.used) {
-              A.free &= B.free & ~MASK;
-              B = A;
-            } else {
-              B.free &= A.free & ~MASK;
-              A = B;
-            }
+            __bl2_merge_box_verts(box_of(vert.trb), 2, box_of(vert.tlb), 1, __BL2_BLF | __BL2_BRF);
           } else if (box_of(vert.tlb).h > box_of(vert.trb).h) {
             box_of(vert.trb).v[2].free &= ~(__BL2_TLF | __BL2_BLF);
           } else {
@@ -1688,16 +1690,7 @@ function __bl2_box_pack_2d(boxes) {
           }
         } else if (vert.blb >= 0 && vert.brb >= 0 && (box.id === vert.blb || box.id === vert.brb)) {
           if (Math.abs(box_of(vert.blb).h - box_of(vert.brb).h) < __BL2_EPSILON_MERGE) {
-            let A = box_of(vert.blb).v[3];
-            let B = box_of(vert.brb).v[0];
-            const MASK = __BL2_TRF | __BL2_TLF;
-            if (A.used) {
-              A.free &= B.free & ~MASK;
-              B = A;
-            } else {
-              B.free &= A.free & ~MASK;
-              A = B;
-            }
+            __bl2_merge_box_verts(box_of(vert.blb), 3, box_of(vert.brb), 0, __BL2_TRF | __BL2_TLF);
           } else if (box_of(vert.blb).h > box_of(vert.brb).h) {
             box_of(vert.brb).v[0].free &= ~(__BL2_TLF | __BL2_BLF);
           } else {
@@ -1706,16 +1699,7 @@ function __bl2_box_pack_2d(boxes) {
         }
         if (vert.tlb >= 0 && vert.blb >= 0 && (box.id === vert.tlb || box.id === vert.blb)) {
           if (Math.abs(box_of(vert.tlb).w - box_of(vert.blb).w) < __BL2_EPSILON_MERGE) {
-            let A = box_of(vert.blb).v[2];
-            let B = box_of(vert.tlb).v[0];
-            const MASK = __BL2_TRF | __BL2_BRF;
-            if (A.used) {
-              A.free &= B.free & ~MASK;
-              B = A;
-            } else {
-              B.free &= A.free & ~MASK;
-              A = B;
-            }
+            __bl2_merge_box_verts(box_of(vert.blb), 2, box_of(vert.tlb), 0, __BL2_TRF | __BL2_BRF);
           } else if (box_of(vert.tlb).w > box_of(vert.blb).w) {
             box_of(vert.blb).v[2].free &= ~(__BL2_TLF | __BL2_TRF);
           } else {
@@ -1723,16 +1707,7 @@ function __bl2_box_pack_2d(boxes) {
           }
         } else if (vert.trb >= 0 && vert.brb >= 0 && (box.id === vert.trb || box.id === vert.brb)) {
           if (Math.abs(box_of(vert.trb).w - box_of(vert.brb).w) < __BL2_EPSILON_MERGE) {
-            let A = box_of(vert.brb).v[1];
-            let B = box_of(vert.trb).v[3];
-            const MASK = __BL2_TLF | __BL2_BLF;
-            if (A.used) {
-              A.free &= B.free & ~MASK;
-              B = A;
-            } else {
-              B.free &= A.free & ~MASK;
-              A = B;
-            }
+            __bl2_merge_box_verts(box_of(vert.brb), 1, box_of(vert.trb), 3, __BL2_TLF | __BL2_BLF);
           } else if (box_of(vert.trb).w > box_of(vert.brb).w) {
             box_of(vert.brb).v[1].free &= ~(__BL2_TLF | __BL2_TRF);
           } else {
@@ -2038,7 +2013,11 @@ function __bl2_lightmap_uvpack(meshes, PREF_SEL_ONLY, PREF_NEW_UVLAYER, PREF_PAC
   const mds = [];
   for (const me of meshes) {
     if (PREF_NEW_UVLAYER) {
+      const active = me.uv_layers.active;
       me.uv_layers.new();
+      if (active && me.uv_layers.active.name !== active.name) {
+        me.uv_layers.active = active;
+      }
     }
     if (me.uv_layers.length === 0) {
       me.uv_layers.new();
@@ -2336,7 +2315,7 @@ function __bl2_lightmap_uvpack(meshes, PREF_SEL_ONLY, PREF_NEW_UVLAYER, PREF_PAC
   }
 
   for (const md of mds) {
-    __bl2_write_uvs(md.me, md.v, md.uvs);
+    __bl2_write_uvs(md.me, md.v, md.uvs, false);
   }
 }
 
@@ -2360,6 +2339,9 @@ __bl_register("uv.lightmap_pack", {
     const margin_div = Math.trunc(1.0 / (Math.fround(p.PREF_MARGIN_DIV) / 100.0));
 
     const objects = is_editmode ? __bl2_objects_in_mode_unique_data(C) : __bl_selected(C);
+    if (is_editmode) {
+      __bl_bpy_().ops.object.mode_set({ mode: "OBJECT", toggle: false });
+    }
     const meshes = [];
     const seen = new Set();
     for (const ob of objects) {
@@ -2384,6 +2366,9 @@ __bl_register("uv.lightmap_pack", {
       p.PREF_BOX_DIV,
       margin_div,
     );
+    if (is_editmode) {
+      __bl_bpy_().ops.object.mode_set({ mode: "EDIT", toggle: false });
+    }
     return ["FINISHED"];
   },
 });

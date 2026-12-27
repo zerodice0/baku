@@ -1,14 +1,12 @@
 //! KHR_draco_mesh_compression: compress exclusively owned triangle meshes.
 type Result<T> = std::result::Result<T, String>;
-use draco_gltf::{
-    ComponentType, CompressionOptions, DracoAccessor, DracoPrimitiveEncoding, PackedAttribute,
-    PackedGeometry, PackedIndices, PrimitiveMode, QuantizationBits,
-};
+use draco_core::{DataType, EncodedMeshInfo, EncoderBuffer, EncoderOptions, GeometryAttributeType as Semantic, Mesh, MeshEncoder, PointAttribute};
+use draco_gltf::{ComponentType, CompressionOptions, QuantizationBits};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 const EXTENSION: &str = "KHR_draco_mesh_compression";
 const TYPES: [&str; 4] = ["SCALAR", "VEC2", "VEC3", "VEC4"];
-type Read = (usize, usize, ComponentType, bool, Vec<u8>);
+type Read<'a> = (usize, usize, ComponentType, bool, &'a [u8]);
 /// The Draco bit depths and encoder level the export settings ask for.
 fn compression_options(settings: &Value) -> CompressionOptions {
     let bits = |key: &str, default: u8| -> Option<u8> {
@@ -34,7 +32,7 @@ fn compression_options(settings: &Value) -> CompressionOptions {
     };
     // Blender's level 0 is fastest and 10 compresses hardest; Draco's speed is the inverse.
     options.encoding_speed = 10 - level;
-    options.decoding_speed = 5;
+    options.decoding_speed = options.encoding_speed;
     options
 }
 
@@ -48,21 +46,31 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>, settings: &Value) -> Result
             if value["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
             }
-            let encoded = encode(&value, root, bin, &options)
+            let mut attrs = attrs(&value).ok_or("invalid attributes")?;
+            // Accessors are emitted in Blender's semantic order; JSON objects
+            // are maps and would visit e.g. COLOR before POSITION.
+            attrs.sort_unstable_by_key(|&(_, index)| index);
+            let index = u64_at(&value, "indices").ok_or("missing indices")?;
+            let morphs = len(&value["targets"]) != 0;
+            let (output, info) = encode(root, bin, &attrs, index, morphs, &options)
                 .map_err(|e| format!("Draco mesh {mesh}, primitive {primitive}: {e}"))?;
-            let bytes = encoded.bytes();
-            let index_count = encoded.index_count();
-            for (semantic, accessor) in attrs(&value).unwrap_or_default() {
-                dropped.extend(u64_at(&root["accessors"][accessor], "bufferView"));
-                if let Some(encoded) = encoded
-                    .accessors()
-                    .iter()
-                    .find(|a| a.semantic() == semantic)
-                {
-                    root["accessors"][accessor] = layout(encoded);
+            let bytes = output.data();
+            let index_count = info.num_encoded_faces * 3;
+            let mut attributes = BTreeMap::new();
+            for row in &info.attributes {
+                let (semantic, accessor) = attrs[row.source_attribute_id as usize];
+                let target = &mut root["accessors"][accessor];
+                dropped.extend(u64_at(target, "bufferView"));
+                let object = target.as_object_mut().ok_or("invalid attribute accessor")?;
+                object.remove("bufferView");
+                object.remove("byteOffset");
+                object.insert("count".into(), json!(info.num_encoded_points));
+                if let (Some(min), Some(max)) = (&row.position_min, &row.position_max) {
+                    object.insert("min".into(), json!(min));
+                    object.insert("max".into(), json!(max));
                 }
+                attributes.insert(semantic, row.unique_id);
             }
-            let index = u64_at(&value, "indices").unwrap_or(0);
             dropped.extend(u64_at(&root["accessors"][index], "bufferView"));
             root["accessors"][index] = json!({
                 "count": index_count, "componentType": 5125, "type": "SCALAR"
@@ -73,11 +81,6 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>, settings: &Value) -> Result
             let views = root["bufferViews"].as_array_mut().ok_or("no bufferViews")?;
             let view = views.len();
             views.push(json!({"buffer": 0, "byteLength": bytes.len(), "byteOffset": offset}));
-            let attributes = encoded
-                .extension(view)
-                .attributes()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect::<BTreeMap<_, _>>();
             let target = &mut root["meshes"][mesh]["primitives"][primitive];
             target["extensions"][EXTENSION] = json!({"bufferView": view, "attributes": attributes});
             target["mode"] = Value::from(4);
@@ -98,44 +101,111 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>, settings: &Value) -> Result
     Ok(())
 }
 
-// Mesh gathering emits tightly packed, exclusively owned accessors for each
-// triangle primitive. Keep morph target accessors raw and preserve their point
-// order by forcing the sequential codec when there are targets.
 fn encode(
-    prim: &Value,
     doc: &Value,
     bin: &[u8],
+    attrs: &[(&str, usize)],
+    index: usize,
+    morphs: bool,
     options: &CompressionOptions,
-) -> Result<DracoPrimitiveEncoding> {
-    let mut packed = Vec::new();
-    for (semantic, accessor) in attrs(prim).ok_or("invalid attributes")? {
-        let (n, c, k, norm, data) = read(doc, bin, accessor).ok_or("invalid attribute view")?;
-        packed.push(
-            PackedAttribute::new(semantic, n, c as u8, k, norm, data).map_err(|e| e.to_string())?,
-        );
+) -> Result<(EncoderBuffer, EncodedMeshInfo)> {
+    let position = attrs.iter().find(|&&(name, _)| name == "POSITION").ok_or("missing POSITION")?.1;
+    let (points, _, _, _, _) = read(doc, bin, position).ok_or("invalid POSITION view")?;
+    let mut geometry = Mesh::new();
+    geometry.set_num_points(points);
+    let mut opts = EncoderOptions::new();
+    opts.set_global_int("encoding_speed", i32::from(options.encoding_speed));
+    opts.set_global_int("decoding_speed", i32::from(options.decoding_speed));
+    if morphs {
+        opts.set_encoding_method(0);
     }
-    let index = u64_at(prim, "indices").ok_or("missing indices")?;
-    let (count, _, kind, _, bytes) = read(doc, bin, index).ok_or("invalid index view")?;
-    let indices = PackedIndices::new(count, kind, bytes).map_err(|e| e.to_string())?;
-    let geometry = PackedGeometry::new(PrimitiveMode::Triangles, packed, Some(indices))
-        .map_err(|e| e.to_string())?;
-    let mut opts = *options;
-    if prim["targets"].is_array() {
-        opts.encoding_method = 1;
+    for &(name, index) in attrs {
+        let (n, width, component, normalized, bytes) = read(doc, bin, index).ok_or("invalid attribute view")?;
+        if n != points {
+            return Err(format!("{name} has {n} elements, expected {points}"));
+        }
+        let q = &options.quantization;
+        let (semantic, bits) = match name {
+            "POSITION" => (Semantic::Position, q.position),
+            "NORMAL" => (Semantic::Normal, q.normal),
+            _ if name.starts_with("TEXCOORD_") => (Semantic::TexCoord, q.tex_coord),
+            _ if name.starts_with("COLOR_") => (Semantic::Color, q.color),
+            _ => (Semantic::Generic, q.generic),
+        };
+        let storage = match component {
+            ComponentType::I8 => DataType::Int8,
+            ComponentType::U8 => DataType::Uint8,
+            ComponentType::I16 => DataType::Int16,
+            ComponentType::U16 => DataType::Uint16,
+            ComponentType::I32 => DataType::Int32,
+            ComponentType::U32 => DataType::Uint32,
+            ComponentType::F32 => DataType::Float32,
+            ComponentType::F64 => DataType::Float64,
+            ComponentType::I64 => DataType::Int64,
+            ComponentType::U64 => DataType::Uint64,
+            ComponentType::F16 => return Err("Draco has no half-float attribute type".into()),
+        };
+        // Blender adds identity-mapped attributes. Do not finalize the mesh
+        // as triangle soup: that welds separate vertices across attribute seams.
+        let mut attribute = PointAttribute::new();
+        attribute.try_init(semantic, width as u8, storage, normalized, n).map_err(|e| e.to_string())?;
+        if !attribute.buffer_mut().try_write(0, bytes) {
+            return Err("invalid attribute buffer length".into());
+        }
+        let id = geometry.add_attribute(attribute);
+        if let Some(bits) = bits {
+            opts.set_attribute_int(id, "quantization_bits", i32::from(bits));
+        }
     }
-    let result = DracoPrimitiveEncoding::encode(&geometry, &opts).map_err(|e| e.to_string())?;
-    if prim["targets"].is_array()
-        && result
-            .accessors()
-            .iter()
-            .any(|a| a.count() != geometry.vertex_count())
-    {
+    let (count, width, component, _, bytes) = read(doc, bin, index).ok_or("invalid index view")?;
+    if width != 1 || count % 3 != 0 {
+        return Err("Draco requires a complete triangle index list".into());
+    }
+    let index: fn(&[u8]) -> u32 = match component {
+        ComponentType::U8 => |b| u32::from(b[0]),
+        ComponentType::U16 => |b| u32::from(u16::from_le_bytes(b.try_into().unwrap())),
+        ComponentType::U32 => |b| u32::from_le_bytes(b.try_into().unwrap()),
+        _ => return Err("invalid Draco index component type".into()),
+    };
+    geometry.try_set_num_faces(count / 3).map_err(|e| e.to_string())?;
+    let row = component.byte_width();
+    for (face, bytes) in bytes.chunks_exact(row * 3).enumerate() {
+        let ids = [index(&bytes[..row]), index(&bytes[row..row * 2]), index(&bytes[row * 2..])];
+        if ids.iter().any(|&id| id as usize >= points) {
+            return Err("Draco index outside POSITION".into());
+        }
+        geometry.set_face_from_indices(face, ids);
+    }
+    let mut encoder = MeshEncoder::new();
+    encoder.set_mesh(geometry);
+    let mut output = EncoderBuffer::new();
+    let info = encoder.encode_with_info(&opts, &mut output).map_err(|e| e.to_string())?;
+    if morphs && info.num_encoded_points != points {
         return Err("Draco changed the morph point count".into());
     }
-    Ok(result)
+    Ok((output, info))
 }
 
-fn read(doc: &Value, bin: &[u8], index: usize) -> Option<Read> {
+#[test]
+fn parity_files_draco_does_not_weld_disconnected_identical_triangles() {
+    let triangle = [0.0f32, 0., 0., 1., 0., 0., 0., 1., 0.];
+    let mut bytes: Vec<_> = triangle.iter().chain(&triangle).flat_map(|&v| v.to_le_bytes()).collect();
+    bytes.extend([0, 1, 2, 3, 4, 5]);
+    let doc = json!({
+        "bufferViews": [{"byteLength": 72}, {"byteOffset": 72, "byteLength": 6}],
+        "accessors": [
+            {"bufferView": 0, "count": 6, "type": "VEC3", "componentType": 5126},
+            {"bufferView": 1, "count": 6, "type": "SCALAR", "componentType": 5121}
+        ]
+    });
+    let (encoded, _) = encode(&doc, &bytes, &[("POSITION", 0)], 1, false, &compression_options(&Value::Null)).unwrap();
+    let mut decoded = Mesh::new();
+    draco_core::MeshDecoder::new().decode(&mut draco_core::DecoderBuffer::new(encoded.data()), &mut decoded).unwrap();
+    let [first, second] = decoded.faces() else { panic!("expected two faces"); };
+    assert!(first.iter().all(|i| !second.contains(i)));
+}
+
+fn read<'a>(doc: &Value, bin: &'a [u8], index: usize) -> Option<Read<'a>> {
     let accessor = doc["accessors"].as_array()?.get(index)?;
     let count = accessor["count"].as_u64()? as usize;
     let components = TYPES
@@ -164,7 +234,7 @@ fn read(doc: &Value, bin: &[u8], index: usize) -> Option<Read> {
         components,
         kind,
         normalized,
-        bin.get(start..end)?.to_vec(),
+        bin.get(start..end)?,
     ))
 }
 /// Drops the removed views and re-packs the surviving ranges at the front of `bin`.
@@ -207,26 +277,11 @@ pub(super) fn compact(root: &mut Value, bin: &mut Vec<u8>, drop: &HashSet<usize>
     *bin = packed;
     Ok(())
 }
-fn layout(accessor: &DracoAccessor) -> Value {
-    let mut value = json!({
-        "count": accessor.count() as u64,
-        "componentType": accessor.component_type().to_gltf(),
-        "type": TYPES[accessor.components() as usize - 1],
-    });
-    if accessor.normalized() {
-        value["normalized"] = Value::Bool(true);
-    }
-    if let Some((min, max)) = accessor.bounds() {
-        value["min"] = json!(min);
-        value["max"] = json!(max);
-    }
-    value
-}
-fn attrs(primitive: &Value) -> Option<Vec<(String, usize)>> {
+fn attrs(primitive: &Value) -> Option<Vec<(&str, usize)>> {
     let attributes = primitive["attributes"].as_object()?;
     let mut values = Vec::with_capacity(attributes.len());
     for (semantic, accessor) in attributes {
-        values.push((semantic.clone(), usize::try_from(accessor.as_u64()?).ok()?));
+        values.push((semantic.as_str(), usize::try_from(accessor.as_u64()?).ok()?));
     }
     Some(values)
 }

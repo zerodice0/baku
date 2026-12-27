@@ -1,4 +1,5 @@
 use super::*;
+use crate::dom::animation::{vse_animation_prefix, vse_clipboard_curves, vse_paste_curves};
 use crate::dom::authoring::{read_uint_slice, walk_pointer_offsets};
 use crate::dom::editor_clipboard::IdClipboard;
 use std::collections::{BTreeMap, HashMap};
@@ -14,8 +15,6 @@ struct StripState {
     old: u64,
     label: String,
     start: f32,
-    range: [i32; 2],
-    channel: i32,
     flag: i64,
     parent: Option<u64>,
     transform: Option<(u64, f32, f32)>,
@@ -30,12 +29,9 @@ pub(in crate::dom) struct VseClipboard {
     frame: i32,
     source_scene: u64,
     left: i32,
-    animated_strip: Option<String>,
+    animation: Option<std::sync::Arc<crate::blend_bridge::BlendSidecar>>,
 }
 
-fn parent(e: &NativeEngine, editor: Handle) -> Result<Handle> {
-    Ok(e.collection_items(editor, "meta_stack")?.last().copied().unwrap_or(editor))
-}
 
 fn collect_strips(v: Value<'_>, parent: Option<u64>, fps: f64, rows: &mut Vec<StripState>, depth: u8) -> Result<()> {
     if depth >= 64 { return Err(ShimError::range("clipboard meta strip nesting exceeds 64 levels")); }
@@ -43,19 +39,20 @@ fn collect_strips(v: Value<'_>, parent: Option<u64>, fps: f64, rows: &mut Vec<St
     let users = id_references(v).chain(v.list("modifiers").flat_map(|m| {
         [m.ptr("modifier.mask_id"), m.ptr("node_group")].into_iter().filter(|&p| p != 0)
     })).collect();
-    rows.push(StripState { old:v.old(), label:name(v).to_owned(), start:v.float("start"), range:bounds(v,fps), channel:v.int("machine") as i32, flag:v.int("flag"), parent, transform, users });
+    rows.push(StripState { old:v.old(), label:name(v).to_owned(), start:v.float("start"), flag:v.int("flag"), parent, transform, users });
     for child in v.list("seqbase") { collect_strips(child, Some(v.old()), fps, rows, depth + 1)?; }
     Ok(())
 }
 
-fn capture_records(e: &NativeEngine, scene: Handle, rows: &[StripState]) -> Result<(BTreeMap<u64, Record>, Option<IdClipboard>)> {
+fn capture_records(
+    e: &NativeEngine, scene: Handle, rows: &[StripState], mut dependencies: HashSet<u64>,
+) -> Result<(BTreeMap<u64, Record>, Option<IdClipboard>)> {
     let file = e.document();
     let width = file.header().pointer_size;
     let owner = scene.old();
     let strip_ids: HashSet<_> = rows.iter().map(|s| s.old).collect();
     let mut queue: Vec<_> = rows.iter().map(|s| (s.old,false)).collect();
     let mut records = BTreeMap::new();
-    let mut dependencies = HashSet::new();
     while let Some((old,is_array)) = queue.pop() {
         if records.contains_key(&old) { continue; }
         let Some(meta) = file.local_block_meta(owner,old) else {
@@ -83,39 +80,11 @@ fn capture_records(e: &NativeEngine, scene: Handle, rows: &[StripState]) -> Resu
     Ok((records,deps))
 }
 
-fn animated_strip(scene: Value<'_>, strips: &[StripState]) -> Option<String> {
-    let adt = scene.follow("adt")?;
-    let labels: HashSet<_> = strips.iter().map(|strip| strip.label.as_str()).collect();
-    let find = |curve: Value<'_>| {
-        let path = curve.string("rna_path");
-        let literal = ["sequence_editor.strips_all[", "sequence_editor.sequences_all["]
-            .into_iter().find_map(|prefix| path.strip_prefix(prefix))?;
-        let mut strings = serde_json::Deserializer::from_str(literal).into_iter::<String>();
-        let name = strings.next()?.ok()?;
-        (literal.get(strings.byte_offset()..)?.starts_with(']') && labels.contains(name.as_str()))
-            .then_some(name)
-    };
-    if let Some(name) = adt.list("drivers").find_map(find) {
-        return Some(name);
-    }
-    let action = adt.follow("action")?;
-    let slot = adt.int("slot_handle");
-    action.list("curves").chain(action
-        .pointers("strip_keyframe_data_array")
-        .filter_map(|ptr| action.get(ptr))
-        .flat_map(|strip| strip.pointers("channelbag_array"))
-        .filter_map(|ptr| action.get(ptr))
-        .filter(|bag| bag.int("slot_handle") == slot)
-        .flat_map(|bag| bag.pointers("fcurve_array"))
-        .filter_map(|ptr| action.get(ptr)))
-        .find_map(find)
-}
 
-fn overlaps(a: [i32; 2], b: [i32; 2]) -> bool { a[0] < b[1] && b[0] < a[1] }
 
 impl NativeEngine {
     pub fn vse_copy_clipboard(&mut self, scene: Handle, editor: Handle) -> Result<bool> {
-        let root = parent(self,editor)?;
+        let root = self.vse_current_parent(editor)?;
         let scene_raw = self.value(scene)?;
         let rate = fps(scene_raw);
         let active = self.value(editor)?.ptr("act_strip");
@@ -140,36 +109,45 @@ impl NativeEngine {
             left = left.min(bounds(s, rate)[0]);
             collect_strips(s,None,rate,&mut rows,0)?;
         }
-        let animated_strip = animated_strip(scene_raw, &rows);
-        let (records,ids) = capture_records(self,scene,&rows)?;
+        let mut dependencies = HashSet::new();
+        let prefixes = rows.iter().map(|row| vse_animation_prefix(&row.label)).collect();
+        let curves = vse_clipboard_curves(scene_raw, &prefixes)?;
+        for (curve, _) in &curves {
+            if let Some(driver) = curve.follow("driver") {
+                for variable in driver.list("variables") {
+                    if let Some(targets) = variable.field("targets") {
+                        for target in (0..8).filter_map(|i| targets.at(i)) {
+                            let id = target.ptr("id");
+                            if id != scene.old() && scene_raw.file().id_block_meta(id).is_some() {
+                                dependencies.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let animation = (!curves.is_empty()).then(|| self.doc.file.clone());
+        let (records,ids) = capture_records(self,scene,&rows,dependencies)?;
         self.edit(|e| {
             for row in rows.iter().filter(|row| row.parent.is_none() && row.flag & 1 == 0) {
                 e.int(Key::data(scene.old(),row.old),"flag",row.flag | 1)?;
             }
             Ok(())
         })?;
-        self.editor_clipboard.sequencer = Some(std::sync::Arc::new(VseClipboard {rows,records,ids,active,frame,source_scene:scene.old(),left,animated_strip}));
+        self.editor_clipboard.sequencer = Some(std::sync::Arc::new(VseClipboard {rows,records,ids,active,frame,source_scene:scene.old(),left,animation}));
         Ok(true)
     }
 
-    pub fn vse_paste_clipboard(&mut self, scene: Handle, editor: Handle, keep_offset: bool, preview: Option<Option<[f32; 2]>>) -> Result<()> {
+    pub fn vse_paste_clipboard(&mut self, scene: Handle, editor: Handle, keep_offset: bool, preview: Option<Option<[f32; 2]>>) -> Result<Vec<Handle>> {
         let clip = self.editor_clipboard.sequencer.clone().ok_or_else(|| ShimError::value("No data to paste"))?;
-        if let Some(name) = &clip.animated_strip {
-            return Err(ShimError::unsupported(format!(
-                "cannot paste sequencer strip {name:?}: sequencer clipboard does not transfer F-Curves or drivers"
-            )));
-        }
-        let root = parent(self,editor)?;
+        let root = self.vse_current_parent(editor)?;
         self.writable(root)?;
         let scene_raw = self.value(scene)?;
         let shift = (scene_raw.int("r.cfra") as i32).checked_sub(if keep_offset || preview.is_some() {clip.frame} else {clip.left})
             .ok_or_else(|| ShimError::range("sequencer paste frame offset"))?;
-        let rate = fps(scene_raw);
         let mut used: HashSet<String> = tree(self.value(editor)?).into_iter().map(|(_,v)| name(v).to_owned()).collect();
-        let mut occupied = Vec::new();
         let mut selections = Vec::new();
         for v in self.value(root)?.list("seqbase") {
-            occupied.push((v.int("machine") as i32,bounds(v,rate)));
             if v.int("flag") & 7 != 0 { selections.push((v.old(), v.int("flag") & !7)); }
         }
         let ids = clip.ids.as_ref().map(|d| d.paste(self,true)).transpose()?.unwrap_or_default();
@@ -179,8 +157,10 @@ impl NativeEngine {
         let preview_origins: Vec<_> = if preview.flatten().is_some() { clip.rows.iter().filter(|s| s.parent.is_none()).filter_map(|s| s.transform).collect() } else {Vec::new()};
         let mean = [preview_origins.iter().map(|(_,x,_)| *x as i32).sum::<i32>(),preview_origins.iter().map(|(_,_,y)| *y as i32).sum::<i32>()]
             .map(|v| (v / preview_origins.len().max(1) as i32) as f32);
-        self.edit(|e| {
+        let pasted = self.edit(|e| {
             let mut remap = HashMap::with_capacity(clip.records.len());
+            let mut pasted = Vec::new();
+            let mut curves = HashMap::new();
             for (&old,r) in &clip.records {
                 let key = if let Some(ty) = &r.ty {
                     let key = e.add(owner,ty,r.count)?;
@@ -202,19 +182,17 @@ impl NativeEngine {
             for row in &clip.rows {
                 let k = remap[&row.old];
                 let label = unique_name(&row.label,&used.iter().map(String::as_str).collect())?;
+                if clip.animation.is_some() {
+                    curves.insert(vse_animation_prefix(&row.label), vse_animation_prefix(&label));
+                }
                 used.insert(label.clone());
                 e.string(k,"name",&format!("SQ{label}"))?;
                 e.floats(k,"start",&[row.start+shift as f32])?;
-                e.int(k,"flag",row.flag | 1)?;
+                e.int(k,"flag",if row.parent.is_none() { row.flag | 1 } else { row.flag })?;
                 if row.parent.is_none() {
-                    let range = [row.range[0].saturating_add(shift), row.range[1].saturating_add(shift)];
-                    let mut channel = row.channel;
-                    while occupied.iter().any(|&(c,r)| c == channel && overlaps(r,range)) { channel += 1; }
-                    if !(1..=MAX_CHANNEL).contains(&channel) { return Err(ShimError::range("no free sequencer channel for pasted strip")); }
-                    e.int(k,"machine",channel.into())?;
-                    occupied.push((channel,range));
                     for field in ["next","prev"] { e.ptr(k,field,0)?; }
                     e.push(root.key,"seqbase",k)?;
+                    pasted.push(k);
                     if clip.active == row.old { e.ptr(editor.key,"act_strip",k.old)?; }
                     if let Some([x,y]) = preview.flatten() && let Some((old, xofs, yofs)) = row.transform {
                         let v = remap[&old];
@@ -226,7 +204,14 @@ impl NativeEngine {
                     if let Some(id) = ids.get(old) { adjust_user(e,id.old(),1)?; }
                 }
             }
-            Ok(())
-        })
+            if let Some(source) = &clip.animation {
+                let source = source.blend().get(clip.source_scene).ok_or_else(|| ShimError::missing("clipboard animation scene"))?;
+                let destination = Key::id(owner).value(e.file)?;
+                vse_paste_curves(e, source, destination, shift as f32, &curves, &ids)?;
+            }
+            Ok(pasted)
+        })?;
+        self.vse_refresh_ranges(owner)?;
+        pasted.into_iter().map(|key| self.handle(key)).collect()
     }
 }

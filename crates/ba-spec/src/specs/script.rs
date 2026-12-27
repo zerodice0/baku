@@ -31,6 +31,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "boolean",
                     "description": "Strip erasable TypeScript in the entry program. Defaults to true for .ts and .mts paths; imports use their own extensions."
                 },
+                "_studio_clipboard_png": {
+                    "type": ["string", "null"],
+                    "description": "Studio clipboard PNG in base64. A null value supplies an empty system clipboard."
+                },
                 "params": {
                     "title": "JSON the program reads as the global params",
                     "type": "object",
@@ -197,6 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
                 "result_bytes": {"type": "integer", "description": "result_file's size."},
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs."},
+                "editor_requests": {"type": "array", "items": {"type": "object"}, "description": "Studio editor actions emitted by the script."},
                 "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 distinct command/host-operator warnings (plus bl_ops.warnings() and any omitted trial paths)."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths (at most 20 from the program's commands), plus fs.write and fs.write_bytes files and posted saves and renders."},
                 "previews": {"type": "array", "items": {"type": "string"}, "description": "All preview paths in call order. On post.save + preview, MCP attaches only the final view unless detail:true; trials_omitted counts earlier paths. Read trials before rendering to the same path again. The next posted view replaces the previous scratch preview; saved images persist. attach:none makes no preview."},

@@ -208,6 +208,9 @@ fn object_settings(
         .or_else(|| o.field("restrictflag"))
         .map_or(0, |v| v.int(""));
     let mut flags = (((visibility as u32) >> 9) & 3) | u32::from(holdouts.contains(&o.old()));
+    if number(properties(*o, "cycles"), "use_motion_blur") == Some(0.) {
+        flags |= 1 << 10;
+    }
     let pass = o.int("index").clamp(0, 32767) as u32;
     let mut spread = std::f32::consts::PI;
     let mut light_flags = 0u32;

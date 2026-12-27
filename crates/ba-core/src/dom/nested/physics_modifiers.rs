@@ -4,6 +4,9 @@ use super::{Edit, Handle, Key, NativeEngine, Result, ShimError, floats_if, int_i
 use ba_blend::{Blend, Endian, Value};
 use std::collections::HashSet;
 
+mod cache;
+mod paint;
+
 pub(super) fn weights(e: &mut Edit<'_>, owner: u64) -> Result<Key> {
     let key = e.add(owner, "EffectorWeights", 1)?;
     e.floats(key, "weight", &[1.; 14])?;
@@ -409,10 +412,14 @@ fn paint_canvas(e: &mut Edit<'_>, canvas: Key, range: [i64; 2], path: &str) -> R
         ],
     )?;
     e.floats(surface, "init_color", &[1.; 4])?;
+    let canvas_data = e.value(canvas).ok();
+    let names = canvas_data.into_iter().flat_map(|v| v.list("surfaces")).map(|v| v.string("name")).collect();
+    let name = super::super::ids::view_layers::unique_name(&names, "Surface");
+    let outputs = paint::output_names(canvas_data, surface.old, 0, 1);
     for (field, value) in [
-        ("name", "Surface"),
-        ("output_name", "dp_paintmap"),
-        ("output_name2", "dp_wetmap"),
+        ("name", name.as_ref()),
+        ("output_name", outputs[0].as_str()),
+        ("output_name2", outputs[1].as_str()),
         ("image_output_path", path),
     ] {
         e.string(surface, field, value)?;
@@ -434,7 +441,7 @@ fn ptrs(file: &Blend<'_>, ty: usize, data: &[u8], visit: &mut impl FnMut(u64)) {
             // These point back to the containing modifier, or at a separate particle system.
             if matches!(
                 dna.field_name(field).trim_start_matches('*'),
-                "fmd" | "pmd" | "psys"
+                "fmd" | "pmd" | "psys" | "canvas"
             ) {
                 continue;
             }
@@ -505,7 +512,12 @@ pub(in crate::dom) fn free(e: &mut Edit<'_>, object: Key, modifier: Key) -> Resu
             ],
         ),
         "FluidModifierData" => delete_graph(e, owner, FLUID_FIELDS.map(|name| v.ptr(name))),
-        "DynamicPaintModifierData" => delete_graph(e, owner, [v.ptr("canvas"), v.ptr("brush")]),
+        "DynamicPaintModifierData" => {
+            let canvas = v.ptr("canvas");
+            let brush = v.ptr("brush");
+            paint::delete_canvas(e, owner, canvas)?;
+            delete_graph(e, owner, [brush])
+        }
         "SoftbodyModifierData" => {
             delete_graph(e, owner, [owner.ptr("soft")])?;
             e.ptr(object, "soft", 0)?;
@@ -607,7 +619,12 @@ impl NativeEngine {
         self.edit(|e| {
             let old = e.value(modifier.key)?.ptr(field);
             if old != 0 {
-                delete_graph(e, e.value(object.key)?, [old])?;
+                let object = e.value(object.key)?;
+                if field == "canvas" {
+                    paint::delete_canvas(e, object, old)?;
+                } else {
+                    delete_graph(e, object, [old])?;
+                }
                 e.ptr(modifier.key, field, 0)?;
             } else {
                 let data = e.add(object.old(), ty, 1)?;
@@ -661,27 +678,95 @@ impl NativeEngine {
         let borders = record.int("border_collisions");
         let field = record.int("coba_field");
         let depth = record.int("openvdb_data_depth");
-        self.edit(|e| {
-            e.int(h.key, "type", i64::from(liquid))?;
-            e.int(
-                h.key,
-                "border_collisions",
-                if liquid {
-                    borders | 126
-                } else {
-                    borders & !126
-                },
-            )?;
-            e.int(Key::id(h.owner()), "dt", if liquid { 3 } else { 2 })?;
-            if liquid && matches!(field, 0..=2 | 4 | 8..=10) {
-                e.int(h.key, "coba_field", 14)?;
-            } else if !liquid && matches!(field, 14..=17) {
-                e.int(h.key, "coba_field", 0)?;
+        let particle_type = record.int("particle_type");
+        let object = self.handle(Key::id(h.owner()))?;
+        let object_record = self.value(object)?;
+        let flip_system = object_record.list("particlesystem")
+            .find(|system| system.follow("part").is_some_and(|part| part.int("type") == 4));
+        let flip_modifier = flip_system.and_then(|system| object_record.list("modifiers")
+            .find(|modifier| modifier.ty() == "ParticleSystemModifierData" && modifier.ptr("psys") == system.old()))
+            .map(|modifier| self.handle(Key::data(object.old(), modifier.old()))).transpose()?;
+        let use_flip = liquid && object_record.int("type") == 1;
+        self.transaction(|e| {
+            if use_flip && flip_modifier.is_none() {
+                let modifier = e.create_modifier_record(object, "PARTICLE_SYSTEM", "Liquid Particle System", false)?;
+                e.edit(|edit| super::particles::attach_fluid(edit, object.key, modifier.key, 4))?;
+            } else if !use_flip && let Some(modifier) = flip_modifier {
+                e.remove_modifier(object, modifier)?;
             }
-            if !liquid && depth == 2 {
-                e.int(h.key, "openvdb_data_depth", 0)?;
+            e.edit(|e| {
+                e.int(h.key, "type", i64::from(liquid))?;
+                e.int(h.key, "particle_type", particle_type & !1 | i64::from(use_flip))?;
+                e.int(h.key, "border_collisions", if liquid { borders | 126 } else { borders & !126 })?;
+                e.int(object.key, "dt", if liquid { 3 } else { 2 })?;
+                if liquid && matches!(field, 0..=2 | 4 | 8..=10) {
+                    e.int(h.key, "coba_field", 14)?;
+                } else if !liquid && matches!(field, 14..=17) {
+                    e.int(h.key, "coba_field", 0)?;
+                }
+                if !liquid && depth == 2 {
+                    e.int(h.key, "openvdb_data_depth", 0)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub(in crate::dom) fn set_fluid_particle_system(&mut self,h:Handle,kind:i64,combined:bool)->Result<()> {
+        let domain=self.value(h)?;
+        let liquid=domain.int("type")==1;
+        let mut enabled=domain.int("particle_type");
+        let object=self.handle(Key::id(h.owner()))?;
+        let raw=self.value(object)?;
+        let mesh=raw.int("type")==1;
+        let mut systems=[None;9];
+        for m in raw.list("modifiers").filter(|m|m.ty()=="ParticleSystemModifierData") {
+            if let Some(part)=m.follow("psys").and_then(|s|s.follow("part")) {
+                let ty=part.int("type");
+                if (4..=12).contains(&ty) {
+                    systems[(ty-4) as usize]=Some(self.handle(Key::data(object.old(),m.old()))?);
+                }
             }
-            Ok(())
+        }
+        let bits=|k|super::particles::fluid_channels(k).unwrap();
+        self.transaction(|engine| {
+            let create=|engine:&mut NativeEngine,k:i64| {
+                let modifier=[
+                    "Liquid Particle System","Spray Particle System","Bubble Particle System",
+                    "Foam Particle System","Tracer Particle System","Spray + Foam Particle System",
+                    "Spray + Bubble Particle System","Foam + Bubble Particle System","Spray + Foam + Bubble Particle System",
+                ][(k-4) as usize];
+                let m=engine.create_modifier_record(object,"PARTICLE_SYSTEM",modifier,false)?;
+                engine.edit(|edit|super::particles::attach_fluid(edit,object.key,m.key,k))
+            };
+            if combined {
+                let target=kind+8;
+                if kind==0 || (mesh && systems[(target-4) as usize].is_none()) {
+                    let combined_bits=if kind==0 {0}else{
+                        create(engine,target)?;
+                        bits(target)
+                    };
+                    enabled|=combined_bits;
+                    for k in [5,7,6,9,10,11,12] {
+                        if k==target {continue;}
+                        if k>=9 || bits(k)&combined_bits!=0 {
+                            if let Some(m)=systems[(k-4) as usize] {engine.remove_modifier(object,m)?;}
+                        } else if mesh && enabled&bits(k)!=0 && systems[(k-4) as usize].is_none() {
+                            create(engine,k)?;
+                        }
+                    }
+                }
+                engine.edit(|edit|edit.int(h.key,"sndparticle_combined_export",kind))?;
+            } else if let Some(m)=systems[(kind-4) as usize] {
+                engine.remove_modifier(object,m)?;
+                enabled&=!bits(kind);
+            } else if mesh && (kind!=4 || liquid) {
+                create(engine,kind)?;
+                enabled|=bits(kind);
+            } else {
+                enabled&=!bits(kind);
+            }
+            engine.edit(|edit|edit.int(h.key,"particle_type",enabled))
         })
     }
 

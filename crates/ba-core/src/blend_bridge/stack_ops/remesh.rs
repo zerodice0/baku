@@ -5,7 +5,7 @@ use ba_blend::{
     mesh::Mesh,
     scene::{ModifierSummary, Object},
 };
-use ba_remesh_gpu::{ContourMode, contour_mesh};
+use ba_remesh_gpu::{ContourMode, adaptive_voxel_mesh, contour_mesh};
 
 pub(super) fn apply(
     file: &Blend<'_>,
@@ -17,6 +17,18 @@ pub(super) fn apply(
     _: bool,
 ) -> Result<Mesh> {
     let raw = file.get(m.old).context("missing remesh settings")?;
+    // Blender cannot solve a zero grid and outputs no geometry.
+    if (raw.int("mode") == 3 && raw.float("voxel_size") == 0.)
+        || (raw.int("mode") != 3 && raw.float("scale") == 0.)
+    {
+        return Ok(Mesh {
+            old: mesh.old,
+            name: mesh.name.clone(),
+            ..Default::default()
+        });
+    }
+    let flags = raw.int("flag");
+    let adaptivity = raw.float("adaptivity");
     let depth = raw.int("depth").max(0) as u32;
     let scale = raw.float("scale");
     let mode = match raw.int("mode") {
@@ -27,16 +39,9 @@ pub(super) fn apply(
             scale,
             sharpness: raw.float("hermite_num"),
         },
-        3 => {
-            ensure!(
-                raw.float("adaptivity") == 0.,
-                "adaptive voxel Remesh is unsupported"
-            );
-            ContourMode::Voxel(raw.float("voxel_size"))
-        }
+        3 => ContourMode::Voxel(raw.float("voxel_size")),
         _ => anyhow::bail!("invalid Remesh mode"),
     };
-    let flags = raw.int("flag");
     let threshold =
         (flags & 1 != 0 && !matches!(mode, ContourMode::Voxel(_))).then(|| raw.float("threshold"));
     let mut triangles = Vec::new();
@@ -51,24 +56,37 @@ pub(super) fn apply(
         )?;
         triangles.extend(local.iter().map(|t| t.map(|i| vs[i] as u32)));
     }
-    let contour = contour_mesh(&mesh.positions, &triangles, mode, threshold, budget)?;
+    let contour = match mode {
+        ContourMode::Voxel(size) if adaptivity > 1e-7 => {
+            adaptive_voxel_mesh(&mesh.positions, &triangles, size, adaptivity, budget)?
+        }
+        _ => contour_mesh(&mesh.positions, &triangles, mode, threshold, budget)?,
+    };
     ensure!(
         !contour.quads.is_empty() || triangles.is_empty() || matches!(mode, ContourMode::Voxel(_)),
         "legacy Remesh produced no closed surface"
     );
     // Blender creates a new surface rather than reprojecting the input UV,
     // material index, normal and deform layers (unlike Object voxel remesh).
+    let quad_corners = contour.quads.len() * 4;
+    let mut corners = Vec::with_capacity(quad_corners + contour.triangles.len() * 3);
+    let offsets = (0..=contour.quads.len()).map(|i| (4 * i) as i32)
+        .chain((1..=contour.triangles.len()).map(|i| (quad_corners + 3 * i) as i32))
+        .collect();
+    corners.extend(contour.quads.into_iter().flatten());
+    corners.extend(contour.triangles.into_iter().flatten());
     let mut result = Mesh {
         old: mesh.old,
         name: mesh.name.clone(),
         positions: contour.positions,
-        face_offsets: (0..=contour.quads.len()).map(|i| (4 * i) as i32).collect(),
-        corner_verts: contour.quads.into_iter().flatten().collect(),
+        face_offsets: offsets,
+        corner_verts: corners,
         ..Default::default()
     };
     if flags & 2 == 0 {
         result.sharp_face = vec![true; result.face_count()];
     }
-    stack_geometry::edges(&mut result)?;
+    stack_geometry::calc_edges(&mut result)?;
     Ok(result)
 }
+

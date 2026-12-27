@@ -14,7 +14,8 @@ pub(super) mod physics_modifiers;
 pub(super) mod particles;
 mod clip_editor;
 mod particle_cache;
-mod curves_particles;
+mod point_cache_disk;
+pub(super) mod curves_particles;
 mod render;
 pub(crate) mod vse;
 pub(super) mod freestyle;
@@ -869,9 +870,7 @@ impl NativeEngine {
     /// Whether the typed data has the standard object target pointer.
     pub fn constraint_accepts_target(&self, constraint: Handle) -> Result<bool> {
         let value = self.value(constraint)?;
-        Ok(value.follow("data").is_some_and(|data| {
-            data.field(if data.ty() == "bShrinkwrapConstraint" { "target" } else { "tar" }).is_some()
-        }))
+        Ok(super::paths::constraint_target_field(value, "target").is_some())
     }
 
     pub fn set_active_object_constraint(&mut self, object: Handle, constraint: Handle) -> Result<()> {
@@ -953,24 +952,24 @@ impl NativeEngine {
         self.handle(sb_key)
     }
 
-    /// Return the embedded shader node tree of a Material or World, if present.
+    /// Return the owner's embedded node tree, if present.
     pub fn node_tree(&self, owner: Handle) -> Result<Option<Handle>> {
         let ty = self.value(owner)?.ty();
-        if !matches!(ty, "Material" | "World" | "Scene") {
-            return Err(ShimError::invalid("expected a Material, World or Scene"));
+        if !matches!(ty, "Material" | "World" | "Lamp" | "Scene" | "FreestyleLineStyle") {
+            return Err(ShimError::invalid("expected a Material, World, Light, Scene or Line Style"));
         }
         self.ptr(owner, "nodetree")
     }
 
-    /// Create an embedded shader `bNodeTree` and attach it to a Material or
-    /// World through `nodetree`, enabling `use_nodes`.
+    /// Create and enable the owner's embedded `bNodeTree`.
     pub fn create_node_tree(&mut self, owner: Handle, name: &str) -> Result<Handle> {
         text_arg(name, 255, "node tree name")?;
         let owner_ty = self.value(owner)?.ty();
-        if !matches!(owner_ty, "Material" | "World" | "Scene") {
-            return Err(ShimError::invalid("expected a Material, World or Scene"));
+        if !matches!(owner_ty, "Material" | "World" | "Lamp" | "Scene" | "FreestyleLineStyle") {
+            return Err(ShimError::invalid("expected a Material, World, Light, Scene or Line Style"));
         }
         let is_scene = owner_ty == "Scene";
+        let has_use_nodes = self.value(owner)?.field("use_nodes").is_some();
         self.writable(owner)?;
         if self.value(owner)?.ptr("nodetree") != 0 {
             return Err(ShimError::value("owner already has a node tree"));
@@ -996,10 +995,42 @@ impl NativeEngine {
             int_if(e, tree, "bNodeTree", "default_group_node_width", 140)?;
             ptr_if(e, tree, "bNodeTree", "owner_id", owner_old)?;
             e.ptr(owner_key, "nodetree", tree.old)?;
-            e.int(owner_key, "use_nodes", 1)?;
+            if has_use_nodes { e.int(owner_key, "use_nodes", 1)?; }
             Ok(tree)
         })?;
         self.handle(key)
+    }
+
+    pub(super) fn initialize_light_nodes(&mut self, light: Handle) -> Result<()> {
+        let tree = self.create_node_tree(light, "Shader Nodetree")?;
+        let emission = self.create_node_at(tree, "ShaderNodeEmission", "Emission", [-200., 100.])?;
+        let output = self.create_node_at(tree, "ShaderNodeOutputLight", "Light Output", [200., 100.])?;
+        self.populate_stock_node_sockets(tree, emission)?;
+        self.populate_stock_node_sockets(tree, output)?;
+        self.create_link(tree, emission, self.outputs(emission)?[0], output, self.inputs(output)?[0])?;
+        self.node_tree_active_set(tree, Some(output))
+    }
+
+    pub(super) fn enable_linestyle_nodes(&mut self, style: Handle) -> Result<()> {
+        self.writable(style)?;
+        if self.node_tree(style)?.is_some() {
+            return self.edit(|e| e.int(style.key, "use_nodes", 1));
+        }
+        self.transaction(|e| {
+            let tree = e.create_node_tree(style, "stroke_shader")?;
+            let uv = e.create_node_at(tree, "ShaderNodeUVAlongStroke", "UV Along Stroke", [-200., 100.])?;
+            let texture = e.create_node_at(tree, "ShaderNodeTexImage", "Image Texture", [0., 100.])?;
+            let output = e.create_node_at(tree, "ShaderNodeOutputLineStyle", "Line Style Output", [300., 100.])?;
+            for node in [uv, texture, output] {
+                e.populate_stock_node_sockets(tree, node)?;
+            }
+            e.create_link(tree, uv, e.outputs(uv)?[0], texture, e.inputs(texture)?[0])?;
+            e.create_link(tree, texture, e.outputs(texture)?[0], output, e.inputs(output)?[0])?;
+            e.edit(|edit| {
+                let flag = edit.value(texture.key)?.int("flag");
+                edit.int(texture.key, "flag", flag | (1 << 4) | (1 << 14))
+            })
+        })
     }
 
     /// Return an existing embedded tree or create one when absent.
@@ -1535,6 +1566,39 @@ impl NativeEngine {
         to_node: Handle,
         to_socket: Handle,
     ) -> Result<Handle> {
+        self.create_link_with_dynamic(tree, from_node, from_socket, to_node, to_socket, true)
+    }
+
+    pub fn create_rna_link(
+        &mut self,
+        tree: Handle,
+        from: (Handle, Handle),
+        to: (Handle, Handle),
+        verify_limits: bool,
+        handle_dynamic_sockets: bool,
+    ) -> Result<Handle> {
+        let old = if verify_limits && self.value(to.1)?.int("flag") & geometry::SOCK_MULTI_INPUT == 0 {
+            self.value(tree)?.list("links").filter(|link| link.ptr("tosock") == to.1.old())
+                .map(|link| self.handle(Key::data(tree.owner(), link.old())))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        self.transaction(|engine| {
+            engine.remove_node_links(tree, &old)?;
+            engine.create_link_with_dynamic(tree, from.0, from.1, to.0, to.1, handle_dynamic_sockets)
+        })
+    }
+
+    fn create_link_with_dynamic(
+        &mut self,
+        tree: Handle,
+        from_node: Handle,
+        from_socket: Handle,
+        to_node: Handle,
+        to_socket: Handle,
+        handle_dynamic_sockets: bool,
+    ) -> Result<Handle> {
         if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
@@ -1586,7 +1650,8 @@ impl NativeEngine {
         if to_value.int("in_out") & 1 == 0 {
             return Err(ShimError::invalid("to socket is not an input"));
         }
-        if let Some((node, items, ty, name, source)) = self.simzone_extend_socket(from_node, from_socket, to_socket)?
+        if handle_dynamic_sockets
+            && let Some((node, items, ty, name, source)) = self.simzone_extend_socket(from_node, from_socket, to_socket)?
             .map(|(node,items,ty,name)|(node,items,ty,name,true))
             .or(self.simzone_extend_socket(to_node,to_socket,from_socket)?
                 .map(|(node,items,ty,name)|(node,items,ty,name,false)))
@@ -2035,6 +2100,29 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    pub fn set_armature_bone_name(&mut self, handle: Handle, name: &str) -> Result<()> {
+        self.writable(handle)?;
+        let value = self.value(handle)?;
+        let (armature, bone) = match value.ty() {
+            "Bone" => (self.handle(Key::id(handle.owner()))?, handle),
+            "bPoseChannel" => {
+                let object = self.value(self.handle(Key::id(handle.owner()))?)?;
+                let armature = self.handle(Key::id(object.ptr("data")))?;
+                // Newer files keep the rest-bone binding in the pose runtime,
+                // not in the serialized channel. Resolve it like PoseBone.bone.
+                (armature, self.find_bone(armature, value.string("name"))?)
+            }
+            _ => return Err(ShimError::value("expected a bone")),
+        };
+        let old = self.value(bone)?.string("name");
+        let name = fit_prefix(name.split('\0').next().unwrap_or_default(), MAX_TEXT);
+        if name == old {
+            return Ok(());
+        }
+        self.rename_armature_bones(armature, &[(bone, old.to_owned(),
+            if name.is_empty() { "Bone".to_owned() } else { name.to_owned() })], false)
+    }
+
     /// Rename a set of bones simultaneously, retaining their pose channel records.
     pub fn rename_armature_bones(
         &mut self,
@@ -2069,12 +2157,31 @@ impl NativeEngine {
         let rigs: HashSet<_> = objects.iter().copied().filter(|&obj| {
             self.value(obj).is_ok_and(|v| v.ptr("data") == armature.old())
         }).map(Handle::old).collect();
+        let paths = by_name.iter().map(|(old, new)| {
+            let old = serde_json::to_string(old).map_err(ShimError::invalid)?;
+            let new = serde_json::to_string(new).map_err(ShimError::invalid)?;
+            Ok((format!("pose.bones[{old}]"), format!("pose.bones[{new}]")))
+        }).collect::<Result<Vec<_>>>()?;
+        let rename_path = |path: &str| paths.iter().find_map(|(old,new)|
+            path.strip_prefix(old).map(|suffix| format!("{new}{suffix}")));
+        let mut curve_paths = HashMap::new();
+        let mut actions = HashSet::new();
         let mut meshes = HashSet::new();
+        let path_field = super::animation::fcurve_path_field(self.document())?;
         for object in objects {
             let v = self.value(object)?;
             if rigs.contains(&object.old()) {
-                if v.ptr("adt") != 0 {
-                    return Err(ShimError::unsupported("renaming bones with animation data is not supported"));
+                if let Some(anim) = ba_blend::rig::anim_data(v) {
+                    actions.extend(std::iter::once((anim.action, anim.slot_handle)).chain(
+                        anim.tracks.into_iter().flat_map(|track| track.strips).map(|s| (s.action, s.slot_handle))
+                    ).filter(|&(id, _)| id != 0));
+                }
+                if let Some(adt) = v.follow("adt") {
+                    for curve in adt.list("drivers") {
+                        if let Some(path) = rename_path(curve.string(path_field)) {
+                            curve_paths.insert(Key::data(object.old(), curve.old()), (curve.ptr(path_field), path));
+                        }
+                    }
                 }
                 if let Some(pose) = v.follow("pose") {
                     for chan in pose.list("chanbase") {
@@ -2084,7 +2191,7 @@ impl NativeEngine {
                     }
                 }
             }
-            if rigs.contains(&v.ptr("parent")) && v.int("partype") & 15 == 4 {
+            if rigs.contains(&v.ptr("parent")) && v.int("partype") & 15 == 7 {
                 if let Some(name) = by_name.get(v.string("parsubstr")) {
                     writes.push((object.key, "parsubstr", name.clone()));
                 }
@@ -2118,9 +2225,29 @@ impl NativeEngine {
                 }
             }
         }
+        for (old, slot) in actions {
+            let Some(action) = self.document().action(old) else { continue };
+            if self.document().get(old).is_some_and(|a| a.ptr("id.lib") != 0) { continue }
+            for curve in action.fcurves.iter().chain(action.slot_fcurves(slot)) {
+                if let Some(path) = rename_path(&curve.rna_path)
+                    && let Some(raw) = self.document().get(curve.old)
+                {
+                    curve_paths.insert(Key::data(old, curve.old), (raw.ptr(path_field), path));
+                    if let Some(group) = raw.follow("grp")
+                        && let Some(name) = by_name.get(group.string("name"))
+                    {
+                        writes.push((Key::data(old, group.old()), "name", name.clone()));
+                    }
+                }
+            }
+        }
         self.edit(|edit| {
             for (key, name) in bone_writes { edit.string(key, "name", &name)?; }
             for (key, field, name) in writes { edit.string(key, field, &name)?; }
+            for (key, (old, path)) in curve_paths {
+                super::animation::write_text_field(edit, key.owner, key, "FCurve", path_field, &path)?;
+                if old != 0 { edit.delete(Key::data(key.owner, old))?; }
+            }
             Ok(())
         })
     }
@@ -2136,9 +2263,66 @@ impl NativeEngine {
         if bones.is_empty() {
             return Ok(());
         }
+        let mut selection = HashMap::new();
+        for &(bone, flag) in bones {
+            let v = self.value(bone)?;
+            if (v.int("flag") ^ flag) & 7 != 0 {
+                selection.entry(bone.owner()).or_insert_with(HashMap::new)
+                    .insert(v.string("name").to_owned(), (flag & 7) << 6);
+            }
+        }
+        let mut pose_writes = Vec::new();
+        if !selection.is_empty() {
+            for object in self.items(Kind::Object) {
+                let v = self.value(object)?;
+                if v.int("mode") != 1 || v.ptr("id.lib") != 0 { continue }
+                let Some(changes) = selection.get(&v.ptr("data")) else { continue };
+                if let Some(pose) = v.follow("pose") {
+                    for channel in pose.list("chanbase") {
+                        if let Some(&flags) = changes.get(channel.string("name")) {
+                            let old = channel.int("flag");
+                            let next = (old & !(7 << 6)) | flags;
+                            if old != next {
+                                pose_writes.push((Key::data(object.old(), channel.old()), next));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.edit(|edit| {
             for &(bone, flag) in bones {
                 edit.int(bone.key, "flag", flag)?;
+            }
+            for (channel, flags) in pose_writes { edit.int(channel, "flag", flags)?; }
+            Ok(())
+        })
+    }
+
+    pub fn reorder_armature_bones(&mut self, armature: Handle, edit_order: &[Handle]) -> Result<()> {
+        let ranks: HashMap<_,_> = edit_order.iter().enumerate().map(|(i,b)| (b.old(),i)).collect();
+        let mut siblings: HashMap<u64, Vec<Key>> = HashMap::new();
+        for bone in self.bones(armature)? {
+            siblings.entry(self.value(bone)?.ptr("parent")).or_default().push(bone.key);
+        }
+        let mut changes = Vec::new();
+        for (parent, list) in siblings {
+            let rank = |bone: &Key| ranks.get(&bone.old).copied().unwrap_or(usize::MAX);
+            if list.windows(2).all(|pair| rank(&pair[0]) <= rank(&pair[1])) { continue }
+            let mut sorted = list.clone();
+            sorted.sort_by_key(rank);
+            let (owner, field) = if parent == 0 {
+                (armature.key, "bonebase")
+            } else {
+                (Key::data(armature.old(), parent), "childbase")
+            };
+            changes.push((owner, field, list, sorted));
+        }
+        if changes.is_empty() { return Ok(()) }
+        self.edit(|e| {
+            for (owner, field, list, sorted) in changes {
+                for bone in list { e.unlink(owner, field, bone)?; }
+                for bone in sorted { e.push(owner, field, bone)?; }
             }
             Ok(())
         })
@@ -2308,11 +2492,19 @@ impl NativeEngine {
         override_self: Option<([f32; 3], [f32; 3], f32, i64, u64)>,
         parent_state: Option<([f32; 3], [f32; 9])>,
     ) -> Result<()> {
-        let children: Vec<u64> = e
-            .value(bone_key)?
-            .list("childbase")
-            .map(|c| c.old())
-            .collect();
+        let state=Self::write_bone_geometry_node(e,owner,bone_key,override_self,parent_state)?;
+        for child in e.value(bone_key)?.list("childbase") {
+            Self::recompute_bone_subtree(e,owner,Key::data(owner,child.old()),None,Some(state))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn write_bone_geometry_node(
+        e:&mut Edit<'_>,owner:u64,bone_key:Key,
+        override_self:Option<([f32;3],[f32;3],f32,i64,u64)>,
+        parent_state:Option<([f32;3],[f32;9])>,
+    )->Result<([f32;3],[f32;9])> {
         let (mut arm_head, arm_tail, arm_roll, flag, parent_old) = match override_self {
             Some(s) => s,
             None => {
@@ -2390,11 +2582,39 @@ impl NativeEngine {
         e.floats(bone_key, "length", &[length])?;
         e.floats(bone_key, "arm_mat", &arm_mat)?;
         e.floats(bone_key, "bone_mat", &bone_mat)?;
-        let my_state = Some((arm_tail, arm_orientation));
-        for child_old in children {
-            Self::recompute_bone_subtree(e, owner, Key::data(owner, child_old), None, my_state)?;
-        }
-        Ok(())
+        Ok((arm_tail,arm_orientation))
+    }
+
+    /// Set posed rest geometry in a single depth-first pass, leaving authored radii intact.
+    pub fn set_armature_rest_geometries(
+        &mut self,armature:Handle,updates:impl IntoIterator<Item=(Handle,[f32;3],[f32;3],f32)>,
+    )->Result<()> {
+        self.writable(armature)?;
+        let entries=updates.into_iter().map(|(bone,head,tail,roll)|{
+            finite3(head,"bone head")?;
+            finite3(tail,"bone tail")?;
+            if !roll.is_finite(){return Err(ShimError::value("non-finite bone roll"));}
+            let raw=self.value(bone)?;
+            if bone.owner()!=armature.old()||raw.ty()!="Bone" {
+                return Err(ShimError::invalid("expected a bone of this armature"));
+            }
+            Ok((bone.old(),(head,tail,roll,raw.int("flag"),raw.ptr("parent"))))
+        }).collect::<Result<HashMap<_,_>>>()?;
+        if entries.is_empty(){return Ok(());}
+        let bones=self.bones(armature)?;
+        self.edit(|e|{
+            let mut states=HashMap::with_capacity(entries.len());
+            for bone in bones {
+                let parent=e.value(bone.key)?.ptr("parent");
+                let state=states.get(&parent).copied();
+                let entry=entries.get(&bone.old()).copied();
+                if entry.is_some()||state.is_some() {
+                    states.insert(bone.old(),Self::write_bone_geometry_node(
+                        e,armature.old(),bone.key,entry,state)?);
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn sync_edit_bone_radii(e: &mut Edit<'_>, bone: Key) -> Result<()> {
@@ -2496,7 +2716,7 @@ impl NativeEngine {
         self.writable(bone)?;
         let owner = bone.owner();
         let bone_key = bone.key;
-        let flag = if connect && parent_old != 0 {
+        let flag = if connect {
             old_flag | (1 << 4)
         } else {
             old_flag & !(1 << 4)
@@ -2554,7 +2774,11 @@ impl NativeEngine {
         }
         let new_parent = parent.map_or(0, Handle::old);
         if old_parent == new_parent {
-            return Ok(());
+            return if new_parent == 0 && old_flag & (1 << 4) != 0 {
+                self.set_edit_bone_use_connect(bone, false)
+            } else {
+                Ok(())
+            };
         }
         let flag = if new_parent == 0 {
             old_flag & !(1 << 4)
@@ -2644,6 +2868,10 @@ impl NativeEngine {
             }
         }
         Ok(out)
+    }
+
+    pub fn editor_socket_type_code(idname: &str) -> Option<i64> {
+        socket_type_from_idname(idname).ok().map(i64::from)
     }
 
     /// Add an interface socket to `tree.tree_interface.root_panel` and sync any existing

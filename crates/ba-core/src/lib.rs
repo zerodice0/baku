@@ -3,12 +3,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod blend_bridge;
 pub mod bmesh;
+pub mod brush_essentials;
 pub mod cam_sidecar;
 pub mod broker;
 pub mod compiler;
 pub mod compositor;
 pub mod cycles_live;
 pub mod dom;
+pub mod file_source;
+pub mod format_string;
+mod eevee;
+pub mod spz;
 mod grease_pencil_curve_fit;
 mod grease_pencil_potrace;
 pub mod geonodes_bridge;
@@ -29,6 +34,10 @@ pub mod studio;
 mod tandem;
 mod triangulate;
 pub mod viewport;
+pub const VIEWPORT_SHADER_WGSL: &str = include_str!("viewport_shader.wgsl");
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod xr_vulkan;
 
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]

@@ -10,6 +10,20 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Flat {
     pub tree: NodeTree,
     pub original: HashMap<u64, u64>,
+    pub zone_inputs: HashMap<u64, u64>,
+}
+
+pub(super) fn paired_inputs(file: &Blend<'_>, tree: &NodeTree) -> HashMap<u64, u64> {
+    let entries = tree.nodes.iter().filter(|node| matches!(node.idname.as_str(),
+        "NodeClosureInput" | "GeometryNodeRepeatInput"));
+    let ends: HashMap<_, _> = tree.nodes.iter().filter(|node| matches!(node.idname.as_str(),
+        "NodeClosureOutput" | "GeometryNodeRepeatOutput"))
+        .map(|node| (node.identifier, node.old)).collect();
+    entries.filter_map(|node| {
+        let storage = file.get(node.old)?.follow("storage")?;
+        let output = *ends.get(&(storage.int("output_node_id") as i32))?;
+        Some((output, node.old))
+    }).collect()
 }
 
 fn group_instance(node: &ba_blend::material::Node) -> bool {
@@ -52,8 +66,11 @@ fn aov_groups(file: &Blend<'_>, tree: &NodeTree) -> HashSet<u64> {
     groups
 }
 
-fn reachable(tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>) -> HashSet<u64> {
+fn reachable(tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>, zones: &HashMap<u64, u64>) -> HashSet<u64> {
     let mut inputs: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (&end, &entry) in zones {
+        inputs.entry(end).or_default().push(entry);
+    }
     for link in tree.links.iter().filter(|l| !l.muted) {
         inputs.entry(link.to_node).or_default().push(link.from_node);
     }
@@ -72,15 +89,15 @@ fn reachable(tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>) -> HashSet
 }
 
 fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64, aovs: &HashSet<u64>) -> bool {
-    fn groups(tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>) -> Vec<(u64, bool)> {
-        let reachable = reachable(tree, root, aovs);
+    fn groups(file: &Blend<'_>, tree: &NodeTree, root: Option<u64>, aovs: &HashSet<u64>) -> Vec<(u64, bool)> {
+        let reachable = reachable(tree, root, aovs, &paired_inputs(file, tree));
         tree.nodes.iter()
             .filter(|n| group_instance(n) && n.id != 0 && reachable.contains(&n.old))
             .map(|n| (n.id, false))
             .collect()
     }
     let mut state = HashMap::<u64, u8>::new();
-    let mut stack = groups(tree, Some(root), aovs);
+    let mut stack = groups(file, tree, Some(root), aovs);
     while let Some((id, done)) = stack.pop() {
         if done {
             state.insert(id, 2);
@@ -97,7 +114,7 @@ fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64, aovs: &HashSet<
             let inner = NodeTree::from_value(group);
             let output = inner.nodes.iter().filter(|n| n.idname == "NodeGroupOutput")
                 .max_by_key(|n| n.flag & 0x40).map(|n| n.old);
-            stack.extend(groups(&inner, output, aovs));
+            stack.extend(groups(file, &inner, output, aovs));
         }
     }
     false
@@ -114,12 +131,13 @@ pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Fl
     let mut flat = Flat {
         tree: tree.clone(),
         original: HashMap::new(),
+        zone_inputs: paired_inputs(file, tree),
     };
     let mut next = tree.nodes.iter().map(|n| n.old).max()?;
     loop {
         // A disconnected group may have no datablock or no output at all.
         // Never let such an instance invalidate an unrelated active path.
-        let reachable = reachable(&flat.tree, Some(root), &aovs);
+        let reachable = reachable(&flat.tree, Some(root), &aovs, &flat.zone_inputs);
         let Some(index) = flat.tree.nodes.iter().position(|n| {
             group_instance(n) && reachable.contains(&n.old)
         }) else {
@@ -167,6 +185,8 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
             flat.original.insert(*next, node.old);
         }
     }
+    flat.zone_inputs.extend(paired_inputs(file, &inner).into_iter()
+        .filter_map(|(end, entry)| Some((*remap.get(&end)?, *remap.get(&entry)?))));
     let mut into = HashMap::new();
     let mut outgoing = Vec::new();
     tree.links.retain(|l| {

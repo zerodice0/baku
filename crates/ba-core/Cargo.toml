@@ -10,36 +10,58 @@ bevy_mikktspace = "1"
 anyhow.workspace = true
 flate2.workspace = true
 exr.workspace = true
+rustfft = "6.4.1"
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
 ba-alembic = { path = "../ba-alembic" }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
+ba-manta = { path = "../ba-manta" }
 ba-edit = { path = "../ba-edit" }
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+ba-imaging = { path = "../ba-imaging" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
+ba-softcpu = { path = "../ba-softcpu" }
+ba-sculpt = { path = "../ba-sculpt" }
+ba-track = { path = "../ba-track" }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
 ba-protocol = { path = "../ba-protocol" }
 blake3.workspace = true
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 getrandom.workspace = true
 glam = "0.30"
 parry3d = "0.28"
 memmap2 = "0.9"
+pollster = "0.4"
 im = "15.1"
+libc.workspace = true
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+num-bigint = "0.5"
+num-integer = "0.1"
+num-traits = "0.2"
 rayon = "1.12"
 rustc-hash = "2"
+self_cell = "1.3"
+ruzstd = "0.9.1"
 spade = "2.15"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = "2.6"
 tempfile.workspace = true
 thiserror.workspace = true
+toml = "0.9"
+unicode-width = "0.2"
 wide = "1.8"
+wgpu = "30"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+ash = "0.38"
+gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
+openxr = { version = "0.23", default-features = false, features = ["loaded"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["fs", "net", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -53,7 +75,6 @@ cc = "1"
 
 [dev-dependencies]
 ba-spec = { path = "../ba-spec" }
-ruzstd = "0.9.1"
 tar = { version = "0.4", default-features = false }
 
 [features]

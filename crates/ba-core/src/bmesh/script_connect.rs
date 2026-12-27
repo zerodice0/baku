@@ -34,30 +34,30 @@ fn legal(coords:&[Vec3],i:usize,j:usize,n:Vec3)->bool {
 }
 
 impl Mesh {
-    pub fn connect_edit_path(&mut self,s:&EditSelection)->Result<bool> {
-        let selected:Vec<_>=s.domain_ids(0).collect();
-        if selected.len()<2 {return Ok(false);}
-        let history=s.history.iter().filter_map(|&[d,i]|(d==0 && s.flags[0][i]!=0).then_some(i)).collect::<Vec<_>>();
-        ensure!(history.len()==selected.len(),"vertex connection requires selected vertex history in path order");
-        for pair in history.windows(2) {
-            let (a,b)=(pair[0],pair[1]);
-            if self.edges.iter().any(|&[x,y]|key(x,y)==key(a,b)) {continue;}
-            let mut options=self.faces.iter().enumerate().filter_map(|(i,f)| {
-                let p=f.corners.iter().position(|c|c.vertex==a)?;
-                let q=f.corners.iter().position(|c|c.vertex==b)?;
-                Some((i,p.min(q),p.max(q)))
-            });
-            let Some((f,i,j))=options.next() else {anyhow::bail!("vertex path {a} to {b} crosses face interiors and requires surface tracing");};
-            ensure!(options.next().is_none(),"vertex path {a} to {b} is ambiguous across multiple faces");
-            let coords=self.faces[f].corners.iter().map(|c|self.positions[c.vertex]).collect::<Vec<_>>();
-            let normal=newell(&coords,&(0..coords.len()).collect::<Vec<_>>());
-            ensure!(legal(&coords,i,j,normal),"vertex path {a} to {b} crosses the exterior of a face");
-            self.split_edit_ngon(f,&arcs(coords.len(),i,j));
-        }
+    /// `mesh.vert_connect` and, with `path`, `mesh.vert_connect_path`.
+    /// `Ok(Some(why))` is Blender's report on failure.
+    pub fn connect_edit_vertices(&mut self,s:&EditSelection,mode:u8,path:bool)->Result<Option<&'static str>> {
+        let visible=|domain:usize,count:usize| {
+            (0..count).filter(|&i|s.flags[domain][i]!=0&&s.hidden[domain][i]==0).collect::<Vec<_>>()
+        };
+        let hidden=|domain:usize,count:usize|(0..count).filter(|&i|s.hidden[domain][i]!=0).collect::<Vec<_>>();
+        let verts=visible(0,self.positions.len());
+        if verts.is_empty() {return Ok(None);}
+        let edges=visible(1,self.edges.len());
+        let history=s.history.iter().copied().filter(|&[d,i]|s.flags[d][i]!=0).collect::<Vec<_>>();
+        let (hidden_verts,hidden_faces)=(hidden(0,self.positions.len()),hidden(2,self.faces.len()));
+        let done=self.apply_bm(crate::blend_bridge::BmEditOp::ConnectPath(crate::blend_bridge::ConnectInput {
+            path,verts:&verts,edges:&edges,history:&history,hidden_verts:&hidden_verts,hidden_faces:&hidden_faces,
+        }))?;
+        if done.failed.is_some() {return Ok(done.failed);}
         let mut out=EditSelection::from_mesh(self);
-        out.reconcile(self,7);
+        for e in done.edges {
+            out.flags[1][e]=1;
+            for v in self.edges[e] {out.flags[0][v]=1;}
+        }
+        out.reconcile(self,mode);
         out.attach(self);
-        Ok(true)
+        Ok(None)
     }
 
     pub fn connect_edit_nonplanar(&mut self,s:&EditSelection,angle_limit:f32)->Result<()> {

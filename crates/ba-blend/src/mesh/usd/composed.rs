@@ -45,13 +45,20 @@ pub fn read_composed_cache_mesh(
         };
         for attr in prim.authored_attributes().map_err(|e| e.to_string())? {
             let name = attr.name();
-            if !matches!(
-                name,
-                "points" | "faceVertexIndices" | "faceVertexCounts" | "normals" | "velocities"
-            ) && !name.starts_with("primvars:")
-            {
-                continue;
-            }
+            let base = name.strip_suffix(":indices").unwrap_or(name);
+            let primvar = base.strip_prefix("primvars:");
+            let velocity = opts.read_velocity && match opts.velocity_name {
+                "" | ".velocities" | "velocities" => matches!(base, "velocities" | "primvars:v" | "primvars:velocity"),
+                velocity => base == velocity || primvar == Some(velocity),
+            };
+            let geometry = matches!(base, "points" | "faceVertexIndices" | "faceVertexCounts"
+                | "normals" | "primvars:normals" | "cornerIndices" | "cornerSharpnesses")
+                || (opts.read_poly && matches!(base, "creaseIndices" | "creaseLengths" | "creaseSharpnesses"));
+            let named = primvar.is_some_and(|layer| {
+                (opts.read_uv || opts.read_color || opts.read_attributes)
+                    && opts.attribute_names.is_none_or(|names| names.contains(&layer))
+            });
+            if !(geometry || velocity || named) { continue; }
             let Some(value) = attr
                 .get_at::<Value>(t)
                 .map_err(|e| format!("{}.{name}: {e}", prim.path()))?

@@ -657,6 +657,17 @@ fn bind_armature_modifier(
     Ok(mod_name)
 }
 
+pub(super) fn max_influences(params: &Value) -> Result<usize, CommandError> {
+    match params.get("max_influences") {
+        None | Some(Value::Null) => Ok(4),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (1..=32).contains(&n))
+            .ok_or_else(|| invalid("max_influences must be an integer in 1..=32")),
+    }
+}
+
 pub fn handle_rig_transfer_weights(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -681,14 +692,7 @@ pub fn handle_rig_transfer_weights(
             )));
         }
     };
-    let max_influences = match params.get("max_influences") {
-        None | Some(Value::Null) => 4usize,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| (1..=32).contains(&n))
-            .ok_or_else(|| invalid("max_influences must be an integer in 1..=32"))?,
-    };
+    let max_influences = max_influences(params)?;
     let min_weight = params
         .get("min_weight")
         .and_then(Value::as_f64)
@@ -886,14 +890,7 @@ pub fn handle_rig_reduce_game_rig(
         .and_then(Value::as_str)
         .unwrap_or("ue_mannequin");
     let preset = GameRigPreset::parse(preset_str).map_err(|e| invalid(e.to_string()))?;
-    let max_influences = match params.get("max_influences") {
-        None | Some(Value::Null) => 4usize,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| (1..=32).contains(&n))
-            .ok_or_else(|| invalid("max_influences must be an integer in 1..=32"))?,
-    };
+    let max_influences = max_influences(params)?;
     let min_weight = params
         .get("min_weight")
         .and_then(Value::as_f64)

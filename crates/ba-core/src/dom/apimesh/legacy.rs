@@ -4,25 +4,29 @@ use glam::{Mat3, Quat};
 use serde_json::{Value, json};
 
 impl NativeEngine {
+    fn legacy_skin_data(&self,object:Handle)->Result<Option<(Handle,Key,usize)>> {
+        let mesh=self.value(object)?.follow("data").filter(|v|v.ty()=="Mesh")
+            .ok_or_else(||ShimError::value("expected a mesh object"))?;
+        let Some(layer)=mesh.array("vert_data.layers").chain(mesh.array("vdata.layers"))
+            .find(|layer|layer.int("type")==36) else{return Ok(None);};
+        let addr=layer.ptr("data");
+        if addr==0 {return Ok(None);}
+        let mesh=self.handle(Key::id(mesh.old()))?;
+        let count=self.mesh_attribute_domain_count(mesh,crate::dom::MeshAttributeDomain::Point)?;
+        Ok(Some((mesh,Key::data(mesh.old(),addr),count)))
+    }
+
     /// Blender writes Skin modifier properties as MVertSkin even in current .blend files.
     pub fn edit_legacy_skin_vertices(
         &mut self, object: Handle, mut update: impl FnMut(usize, &mut [f32; 2], &mut u32),
     ) -> Result<bool> {
-        let mesh = self.value(object)?.follow("data").filter(|v| v.ty() == "Mesh")
-            .ok_or_else(|| ShimError::value("expected a mesh object"))?;
-        let Some(layer) = mesh.array("vert_data.layers").chain(mesh.array("vdata.layers"))
-            .find(|layer| layer.int("type") == 36)
-        else { return Ok(false); };
-        let addr = layer.ptr("data");
-        if addr == 0 { return Ok(false); }
-        let mesh = self.handle(Key::id(mesh.old()))?;
-        let count = self.mesh_attribute_domain_count(mesh, crate::dom::MeshAttributeDomain::Point)?;
+        let Some((mesh,key,count))=self.legacy_skin_data(object)? else{return Ok(false);};
         self.writable(mesh)?;
         self.edit(|edit| {
             let (stride, radius, _) = field_layout(edit.file, "MVertSkin", "radius")?;
             let (_, flag, _) = field_layout(edit.file, "MVertSkin", "flag")?;
             let endian = edit.file.header().endian;
-            let data = edit.bytes_mut(Key::data(mesh.old(), addr))?;
+            let data = edit.bytes_mut(key)?;
             if count > data.len() / stride { return Err(ShimError::invalid("truncated skin vertex data")); }
             for (i, row) in data.chunks_exact_mut(stride).take(count).enumerate() {
                 let mut radii = [f32_at(row, radius, endian), f32_at(row, radius + 4, endian)];
@@ -34,6 +38,38 @@ impl NativeEngine {
                     Endian::Little => flags.to_le_bytes(),
                     Endian::Big => flags.to_be_bytes(),
                 });
+            }
+            Ok(true)
+        })
+    }
+
+    /// Transform only the radius rows selected by the edit, leaving skin flags untouched.
+    pub fn transform_legacy_skin_radii(
+        &mut self,object:Handle,updates:&[(usize,[f32;2])],
+        copies:impl Iterator<Item=(usize,usize)>,
+    )->Result<bool> {
+        let Some((mesh,key,count))=self.legacy_skin_data(object)? else{return Ok(false);};
+        self.writable(mesh)?;
+        self.edit(|edit| {
+            let (stride,radius,_)=field_layout(edit.file,"MVertSkin","radius")?;
+            let endian=edit.file.header().endian;
+            let data=edit.bytes_mut(key)?;
+            if count>data.len()/stride {return Err(ShimError::invalid("truncated skin vertex data"));}
+            for &(i,factors) in updates {
+                let a=i*stride+radius;
+                for (c,f) in factors.into_iter().enumerate() {
+                    let at=a+4*c;
+                    let value=f32_at(data,at,endian)*f;
+                    put_f32(data,at,value,endian);
+                }
+            }
+            let copies=copies.map(|(dst,src)|{
+                let a=src*stride+radius;
+                (dst,< [u8;8] >::try_from(&data[a..a+8]).unwrap())
+            }).collect::<Vec<_>>();
+            for (dst,bytes) in copies {
+                let a=dst*stride+radius;
+                data[a..a+8].copy_from_slice(&bytes);
             }
             Ok(true)
         })
@@ -124,7 +160,7 @@ pub(in crate::dom) fn curve_texspace(v: Record<'_>) -> ([f32; 3], [f32; 3]) {
     }
     if v.int("type") == 4
         && min.x > max.x
-        && let Some(splines) = ba_blend::font::builtin_text_splines(v)
+        && let Some(splines) = ba_blend::font::text_splines(v, None)
     {
         for p in splines.iter().flatten().flat_map(|p| p.vectors) {
             let p = Vec3::from_array(p);
@@ -140,6 +176,49 @@ pub(in crate::dom) fn curve_texspace(v: Record<'_>) -> ([f32; 3], [f32; 3]) {
         .to_array()
         .map(|s| if s == 0. { 1. } else { s.max(1e-5) });
     (((max + min) * 0.5).to_array(), size)
+}
+
+impl NativeEngine {
+    /// Apply an origin correction to the explicitly stored positions and handles.
+    pub fn api_origin_attribute_transform(&mut self,h:Handle,matrix:Mat4)->Result<()> {
+        self.writable(h)?;
+        let value=self.value(h)?;
+        let mut columns=Vec::new();
+        let mut add=|v:Record<'_>,field:&str,handles:bool| {
+            for layer in v.array(field) {
+                let name=layer.string("name");
+                if layer.int("data_type")!=7
+                    ||!(name=="position"||handles&&matches!(name,"handle_left"|"handle_right")) {continue;}
+                if let Some(storage)=layer.follow("data")&&storage.ptr("data")!=0 {
+                    columns.push(Key::data(h.owner(),storage.ptr("data")));
+                }
+            }
+        };
+        match value.ty() {
+            "Curves"=>add(value,"geometry.attribute_storage.dna_attributes",true),
+            "PointCloud"=>add(value,"attribute_storage.dna_attributes",false),
+            "GreasePencil"=>{
+                for drawing in value.pointers("drawing_array").filter_map(|p|value.get(p))
+                    .filter(|d|d.ty()==ba_blend::grease_pencil::DRAWING)
+                {
+                    add(drawing,"geometry.attribute_storage.dna_attributes",true);
+                }
+            }
+            _=>return Err(ShimError::value("data does not use point-position attributes")),
+        }
+        if columns.is_empty() {return Ok(());}
+        columns.sort_unstable_by_key(|key| key.old);
+        columns.dedup();
+        let endian=value.header().endian;
+        self.edit(|e| {
+            for column in columns {
+                for row in e.bytes_mut(column)?.chunks_exact_mut(12) {
+                    transform_point(row,0,matrix,endian);
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 impl NativeEngine {
@@ -428,8 +507,19 @@ impl NativeEngine {
         })
     }
 
+    /// The visualization settings an object keeps for its motion path; `last` is inclusive.
+    pub fn set_object_motion_path_settings(&mut self, object: Handle, display: i32, range: i32, first: i32, last: i32) -> Result<()> {
+        self.writable(object)?;
+        self.edit(|e| {
+            e.int(object.key, "avs.path_type", display.into())?;
+            e.int(object.key, "avs.path_range", range.into())?;
+            e.int(object.key, "avs.path_sf", first.into())?;
+            e.int(object.key, "avs.path_ef", last.into())
+        })
+    }
+
     /// Store an object's sampled world-space translations as a Blender motion path.
-    pub fn store_object_motion_path(&mut self, object: Handle, start: i32, samples: &[[f32; 3]], settings: Option<(i32, i32)>) -> Result<()> {
+    pub fn store_object_motion_path(&mut self, object: Handle, start: i32, samples: &[[f32; 3]]) -> Result<()> {
         self.writable(object)?;
         let ob = self.value(object)?;
         let flags = ob.int("avs.path_bakeflag");
@@ -460,12 +550,6 @@ impl NativeEngine {
             e.int(path, "length", samples.len() as i64)?;
             e.ptr(object.key, "mpath", path.old)?;
             e.int(object.key, "avs.path_bakeflag", flags | 4)?;
-            if let Some((display, range)) = settings {
-                e.int(object.key, "avs.path_type", display.into())?;
-                e.int(object.key, "avs.path_range", range.into())?;
-                e.int(object.key, "avs.path_sf", start.into())?;
-                e.int(object.key, "avs.path_ef", end - 1)?;
-            }
             Ok(())
         })
     }
@@ -570,8 +654,7 @@ impl NativeEngine {
                 let m = value
                     .as_i64()
                     .ok_or_else(|| ShimError::value("expected integer material index"))?
-                    .clamp(0, v.int("totcol").saturating_sub(1).max(0))
-                    + 1;
+                    .clamp(0, v.int("totcol").saturating_sub(1).max(0));
                 let (stride, offset, width) = field_layout(self.document(), ty, "mat_nr")?;
                 let at = index * stride + offset;
                 let endian = v.header().endian;
@@ -590,7 +673,8 @@ impl NativeEngine {
                 })?;
                 return Ok(Value::Null);
             }
-            return Ok(json!((row.int("mat_nr") - 1).max(0)));
+            // Blender reports the stored value, -1 for text typed without a slot.
+            return Ok(json!(row.int("mat_nr")));
         }
         if let Some(value) = set {
             self.writable(h)?;

@@ -315,12 +315,15 @@ fn create_socket_data(e: &mut Edit<'_>, owner: u64, decl: &SocketDecl) -> Result
 
 pub(in crate::dom) fn node_tree(e: &NativeEngine, node: Handle) -> Result<Handle> {
     let owner = e.handle(Key::id(node.owner()))?;
-    if e.value(owner)?.ty() == "bNodeTree" {
-        Ok(owner)
-    } else {
-        e.node_tree(owner)?
-            .ok_or_else(|| ShimError::missing("missing owning node tree"))
+    let record = e.value(owner)?;
+    if record.ty() == "bNodeTree" {
+        return Ok(owner);
     }
+    if record.ty() == "Scene" && record.ptr("compositing_node_group") != 0 {
+        return e.ptr(owner, "compositing_node_group")?
+            .ok_or_else(|| ShimError::missing("missing compositor tree"));
+    }
+    e.ptr(owner, "nodetree")?.ok_or_else(|| ShimError::missing("missing owning node tree"))
 }
 
 /// Blender 5.3 exposes these legacy RNA names as aliases for menu input values.

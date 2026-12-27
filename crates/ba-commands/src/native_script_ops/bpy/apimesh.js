@@ -49,15 +49,15 @@ function __apiAuthoredMeshMembers(p) {
   __method(p,"validate_material_indices",function () {return __host.apimeshCurve(this.__h,"validate_material_indices");});
   __method(p, "calc_loop_triangles", function () { __apiMeshCall(this.__h, "triangulate"); });
   __member(p, "loop_triangles", function () {
-    return __apiArray(() => __apiMeshCall(this.__h, "triangles"), ([loops, vertices, polygon_index, normal, split_normals, area, material_index, use_smooth, center], index) => ({
+    return __apiArray(() => __apiMeshCall(this.__h, "triangles"), ([loops, vertices, polygon_index, normal, split_normals, area, material_index, use_smooth, center], index) => __typedValue({
       loops: __custom_vec(3, undefined, () => loops),
       vertices: __custom_vec(3, undefined, () => vertices),
       edge_keys: __apiFaceEdgeKeys(vertices), polygon_index, normal: __apiVector(normal),
       split_normals: split_normals.map(__apiVector), center: __apiVector(center),
       area, material_index, use_smooth, index,
-    }));
+    }, "MeshLoopTriangle"));
   });
-  __member(p, "loop_triangle_polygons", function () { return __apiArray(() => __apiMeshCall(this.__h, "triangle_polygons"), value => ({value})); });
+  __member(p, "loop_triangle_polygons", function () { return __apiArray(() => __apiMeshCall(this.__h, "triangle_polygons"), value => __typedValue({value}, "ReadOnlyInteger")); });
   for (const [name, domain] of [["vertex_normals", "POINT"], ["polygon_normals", "FACE"], ["corner_normals", "CORNER"]]) {
     __member(p, name, function () {
       return __apiArray(() => __apiMeshCall(this.__h, "normals", domain), v =>
@@ -249,6 +249,8 @@ function __apiLegacyMembers(p,type) {
     });
   }
   if (type!=="TextCurve") return;
+  __member(p,"body",function () {return __out(this.__h,"body",__host.get(this.__h,"body"));},
+    function (v) {__RS.call(this,"body",v);});
   const item=(h,collection,index)=>{
     const record={};
     __adRna(record,collection==="text_boxes" ? "TextBox" : "TextCharacterFormat");
@@ -314,7 +316,8 @@ function __apiCurveMembers(p, type) {
   __method(p, "reorder_curves", function (indices) { __host.apimeshCurve(this.__h,"reorder",__unwrap(indices?.new_indices ?? indices)); });
   __method(p, "set_types", function (type, indices) { __host.apimeshCurve(this.__h,"set_types",type?.type ?? type,__unwrap(type?.indices ?? indices)); });
   __member(p, "curve_offset_data", function () {
-    return __apiArray(() => __host.apimeshCurve(this.__h,"offsets"), value => {
+    // Offsets delimit curves, so there are none without curves.
+    return __apiArray(() => { const offsets = __host.apimeshCurve(this.__h,"offsets"); return offsets.length > 1 ? offsets : []; }, value => {
       const item = __typedValue({}, "IntAttributeValue");
       __member(item, "value", () => value, () => {
         throw __err(TypeError, "Curve offsets require a topology edit; use Curves.resize_curves()", "RNA_READ_ONLY");
@@ -354,7 +357,7 @@ function __apiCurveMembers(p, type) {
     __member(base,"length",() => offsets.length-1);
     return __indexed_view(base,() => offsets.length-1,index => {
       const first=offsets[index], last=offsets[index+1];
-      return {index,first_point_index:first,points:points(h,first,() => last-first)};
+      return {index,first_point_index:first,points_length:last-first,points:points(h,first,() => last-first)};
     });
   });
 }
@@ -421,7 +424,7 @@ function __apiRigMembers(p,type) {
   for (const key of vectors) __member(p,key,function () { return __apiVector(__host.apimeshRig(this.__h,op,key)); });
   __member(p,"matrix",matrix("matrix"),pose?function (m) { __host.apimeshRig(this.__h,"pose_matrix_set",__apiMatrixRows(m)); }:undefined);
   __member(p,"parent",function () { return __wrap(__host.apimeshRig(this.__h,"bones","parent")); });
-  __member(p,"children",function () { return __host.apimeshRig(this.__h,"bones","children").map(__wrap); });
+  if (pose) __member(p,"children",function () { return __host.apimeshRig(this.__h,"bones","children").map(__wrap); });
   __method(p,"evaluate_envelope",function (point) { return __host.apimeshRig(this.__h,"envelope",__unwrap(point?.point ?? point)); });
   if (!pose) {
     __member(p,"matrix_local",matrix("matrix_local"));
@@ -585,6 +588,9 @@ function __apiObjectMembers(p) {
       const ob=this;return __custom_vec(4,kind,()=>call(ob,"property",name),v=>call(ob,"property",name,__unwrap(v)));
     },function (v) {call(this,"property",name,__unwrap(v));});
   }
+  __method(p,"evaluated_viewer_geometry",function (modifier,groups,viewer,item=null,page={}) {
+    return JSON.parse(__host.geometryviewer(this.__h, JSON.stringify({modifier,groups,viewer,item,page})));
+  });
   __method(p,"evaluated_geometry",function () {
     if (!this.__eval) throw new TypeError("Expected an evaluated object");
     const geometry={name:"",mesh:null,mesh_base:null,curves:null,pointcloud:null,volume:null,grease_pencil:null};
@@ -620,6 +626,19 @@ function __apiObjectMembers(p) {
       ]);
       instances={name:"PointCloud",points:[{co:attributes[0].data[0].vector}],attributes};
     } else throw new TypeError("Expected a geometry object, not "+type);
+    if (type!=="EMPTY") {
+      const raw=__host.geometryset(this.__h);
+      if (raw!==null) {
+        const set=JSON.parse(raw.layout);
+        if (set.curves) geometry.curves=__apiGeometryColumns("Curves",set.curves);
+        if (set.pointcloud) geometry.pointcloud=__apiGeometryColumns("PointCloud",set.pointcloud);
+        if (set.instances) {
+          instances=__apiGeometryColumns("PointCloud",set.instances,raw);
+          refs=Array.from({length:set.instances.references},()=>null);
+        }
+        if (set.volume) geometry.volume={grids:__array_collection(set.volume.map(([name,data_type])=>({name,data_type})))};
+      }
+    }
     return geometry;
   });
   __method(p,"to_curve",function (depsgraph,opts) {
@@ -637,6 +656,29 @@ function __apiObjectMembers(p) {
     if (temp!==undefined) {temp.invalidate();curves.delete(this);}
   });
 }
+function __apiGeometryColumns(name, component, native) {
+  const item=(type,value)=>
+    type==="FLOAT_VECTOR"||type==="FLOAT2" ? {vector:__apiVector(value)}
+    : type==="FLOAT_COLOR" ? {color:__apiVector(value)}
+    : {value};
+  const attributes=__array_collection(component.attributes.map(a=>({
+    name:a.name,domain:a.domain,data_type:a.data_type,
+    data:a.data===null
+      ? __indexed_view({
+          foreach_get(key,out) {
+            if(key!==(a.data_type==="FLOAT_VECTOR"?"vector":"value"))
+              throw __err(TypeError,"unknown collection property "+key,"RNA_TYPE");
+            const width=a.data_type==="FLOAT_VECTOR"?3:a.data_type==="FLOAT4X4"?16:1;
+            if(out.length!==native.count*width) throw new RangeError("collection buffer length does not match");
+            const values=native.columns(a.name);
+            if(ArrayBuffer.isView(out)) out.set(values);
+            else for(let i=0;i<values.length;++i) out[i]=values[i];
+          }
+        },()=>native.count,i=>item(a.data_type,native.columns(a.name,i)))
+      : __apiArray(()=>a.data,value=>item(a.data_type,value)),
+  })));
+  return {name,attributes};
+}
 function __apiLegacyGeometryCurves(curve) {
   if (curve===null || curve.splines.length===0) return null;
   const offsets=[0],positions=[],attributes={radius:[],tilt:[]};
@@ -653,7 +695,7 @@ function __apiLegacyGeometryCurves(curve) {
     return {index,first_point_index:start,points_length:input.length};
   });
   const position_data=__apiArray(()=>positions,co=>({vector:__apiVector(co)}));
-  const curve_offset_data=__apiArray(()=>offsets,value=>({value}));
+  const curve_offset_data=__apiArray(()=>offsets.length>1?offsets:[],value=>({value}));
   const attrs=__array_collection([
     {name:"position",data_type:"FLOAT_VECTOR",domain:"POINT",data:position_data},
     ...Object.entries(attributes).map(([name,arr])=>({name,data_type:"FLOAT",domain:"POINT",data:__apiArray(()=>arr,value=>({value}))})),

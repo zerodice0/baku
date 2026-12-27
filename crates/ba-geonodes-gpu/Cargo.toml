@@ -12,9 +12,11 @@ ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
 anyhow.workspace = true
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+ba-scene-graph = { path = "../ba-scene-graph", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 pollster = "0.4"
+rayon = "1.12"
 wgpu = "30"
 
 [dev-dependencies]

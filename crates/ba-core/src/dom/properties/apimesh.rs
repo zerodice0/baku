@@ -97,6 +97,9 @@ pub(super) fn get(e: &NativeEngine, h: Handle, v: Record<'_>, path: &str) -> Res
         {
             json!(data.int("mix_mode") != 0)
         }
+        ("Mesh", "use_mirror_x" | "use_mirror_y" | "use_mirror_z") => {
+            json!(v.int("symmetry") & mirror_bit(path) != 0)
+        }
         ("Object", "use_mesh_mirror_x" | "use_mesh_mirror_y" | "use_mesh_mirror_z") => {
             json!(
                 v.follow("data").is_some_and(
@@ -221,6 +224,12 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
                     Ok(())
                 })?;
             }
+        }
+        ("Mesh", "use_mirror_x" | "use_mirror_y" | "use_mirror_z") => {
+            let bit = mirror_bit(path);
+            let enabled = value.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
+            let flags = (v.int("symmetry") & !bit) | (i64::from(enabled) * bit);
+            e.edit(|e| e.int(h.key, "symmetry", flags))?;
         }
         ("Object", "use_mesh_mirror_x" | "use_mesh_mirror_y" | "use_mesh_mirror_z") => {
             let Some(mesh) = v.follow("data").filter(|data| data.ty() == "Mesh") else {

@@ -223,16 +223,30 @@ impl Actor {
         !limit.is_zero() && self.is_idle(shared) && shared.idle_for() >= limit
     }
 
+    fn xr_mirror_pose(&self) -> Option<(ba_core::dom::xr::Pose,f32,[f32;2])> {
+        if !self.engine.screen_editor_attached() || !self.engine.xr_is_running() { return None; }
+        let screen=self.engine.screen_active(None)?;
+        let mirrored=self.engine.collection_items(screen,"areas").ok()?.into_iter().any(|area| {
+            self.engine.ptr(area,"spaces.active").ok().flatten()
+                .and_then(|space|self.engine.value(space).ok())
+                .is_some_and(|space|space.ty()=="View3D" && space.int("flag")&(1<<4)!=0)
+        });
+        let xr=self.engine.xr_sample();
+        (mirrored && xr.ready).then_some((xr.viewer,xr.focal_length,xr.clip))
+    }
+
     fn next_wake(&self, shared: &Shared) -> Option<Duration> {
         if !shared.observers.lock().unwrap().is_empty() {
             return Some(Duration::ZERO);
         }
         // An active renderer can report device changes or exit independently.
-        let renderer = crate::renderer::local_worker_active().then_some(Duration::from_millis(200));
-        let cage = self.engine.edit_cage_deadline().map(|at| at.saturating_duration_since(Instant::now()));
-        let background = renderer.into_iter().chain(cage);
+        let renderer = if self.engine.screen_editor_attached() && self.engine.xr_is_running() {
+            Some(Duration::from_millis(16))
+        } else {
+            crate::renderer::local_worker_active().then_some(Duration::from_millis(200))
+        };
         if !self.is_idle(shared) {
-            return background.min();
+            return renderer;
         }
         let idle_for = shared.idle_for();
         let limit = self.idle_limit();
@@ -243,7 +257,7 @@ impl Actor {
         let reclaim = self.reclaim_heap_when_idle.then(|| RECLAIM_IDLE.saturating_sub(idle_for));
         let reclaim_caches = self.reclaim_caches_when_idle
             .then(|| RECLAIM_CACHES_IDLE.saturating_sub(idle_for));
-        background.chain(idle).chain(lease).chain(reclaim).chain(reclaim_caches).min()
+        renderer.into_iter().chain(idle).chain(lease).chain(reclaim).chain(reclaim_caches).min()
     }
 
     /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
@@ -477,12 +491,80 @@ fn scene_changed(shared: &Shared) {
     shared.changed.notify_all();
 }
 
+fn poll_session_jobs(actor: &mut Actor, shared: &Shared) -> Option<String> {
+    if actor.engine.session_jobs().next().is_none() {
+        return None;
+    }
+    let before = actor.engine.published_scene_revision();
+    let error = actor.engine.session_jobs_poll().err().map(|error| error.to_string());
+    if actor.engine.published_scene_revision() != before {
+        actor.playback.invalidate();
+        scene_changed(shared);
+    }
+    error
+}
+
+#[cfg(feature = "script")]
+fn studio_ui(actor: &mut Actor, requests: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, CommandError> {
+    actor.engine.set_screen_editor_attached(true);
+    let result = handlers::script::studio_ui(
+        &mut CommandContext {
+            engine: &mut actor.engine,
+            state: &mut actor.state,
+            config: &mut actor.config,
+            registry: &actor.specs,
+            registered_commands: &actor.registered_names,
+        },
+        requests,
+    );
+    actor.engine.set_screen_editor_attached(false);
+    result
+}
+
+#[cfg(not(feature = "script"))]
+fn studio_ui(_: &mut Actor, _: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, CommandError> {
+    Err(CommandError::new(ErrorCode::InvalidState, "This ba-daemon was built without scripts"))
+}
+
 fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
         // A wake is only a nudge to look at the queue: it changes nothing, so it is not activity.
         ActorMsg::Wake => {}
         ActorMsg::ConfigChanged => actor.refresh_config(shared),
+        ActorMsg::StudioCancelFile(operator) => actor.engine.cancel_file_editor_request(&operator),
+        ActorMsg::StudioUi { requests, reply } => {
+            let result = studio_ui(actor, &requests).map(|results| {
+                json!({"results": results, "scene_revision": *shared.scene_revision.lock().unwrap()})
+            });
+            match reply {
+                Some(reply) => {
+                    let _ = reply.send(result);
+                }
+                None => {
+                    if let Err(error) = result {
+                        log(&format!("interface VM did not start: {}", error.message));
+                    }
+                }
+            }
+        }
+        ActorMsg::StudioJobs { cancel, reply } => {
+            let error = if let Some(id) = cancel {
+                if !actor.engine.session_job_cancel(id) {
+                    let _ = reply.send(Err(CommandError::new(ErrorCode::InvalidState, "Job is no longer running")));
+                    return;
+                }
+                None
+            } else {
+                poll_session_jobs(actor, shared)
+            };
+            let rev = *shared.scene_revision.lock().unwrap();
+            let _ = reply.send(Ok(json!({
+                "running_jobs":crate::server::studio::running_jobs(&actor.engine),
+                "job_error":error,"scene_revision":rev
+            })));
+        }
         ActorMsg::BinRpc { call, reply, gone } => {
+            let _ = poll_session_jobs(actor, shared);
             use ba_ui_rpc::binary::{Call, RenderedFrame, Response as BinResp};
             let is_render = matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
             if is_render {
@@ -674,6 +756,7 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             }
         }
         ActorMsg::Bku2(req) => {
+            let _ = poll_session_jobs(actor, shared);
             actor.reclaim_caches_when_idle = true;
             crate::server::bku2_session::handle_actor_req(
                 req,
@@ -707,6 +790,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         reply,
         gone,
         scene_replace,
+        studio_attached,
     } = msg
     else {
         return;
@@ -729,6 +813,15 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         let _ = reply.send(refused(&req));
         return;
     }
+    let job_error = if scene_replace { None } else { poll_session_jobs(actor, shared) };
+    if studio_attached && req.cmd == "script.run"
+        && let Some(expected) = req.params["params"]["studioExpectedRevision"].as_u64()
+        && expected != *shared.scene_revision.lock().unwrap()
+    {
+        let error = CommandError::new(ErrorCode::InvalidState, "The scene changed after the last operation");
+        let _ = reply.send(Response::err(req.id.clone(), error.to_body(), 0.0));
+        return;
+    }
     actor.reclaim_caches_when_idle = true;
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::server::Running {
         gone: Arc::clone(&gone),
@@ -737,15 +830,22 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     });
     // Validated geometry can stay authored-only for metadata and script reads.
     // Do not lower the old scene just to discard it on open, reset or restore.
-    let defer_preview = matches!(
-        req.cmd.as_str(),
+    // A save writes the authored stream, so it evaluates nothing either.
+    let defer_preview = match req.cmd.as_str() {
+        "session.save" => !actor.engine.save_needs_evaluation(),
         "script.run" | "program.run" | "session.info" | "session.open" | "session.reset"
-            | "snapshot.restore"
-    ) && actor.engine.can_defer_mesh_row_evaluation();
+        | "snapshot.restore" => actor.engine.can_defer_mesh_row_evaluation(),
+        _ => false,
+    };
     if !defer_preview {
         let _ = actor.engine.flush_deferred_eval();
     }
     let before = actor.state.producer_generation();
+    let preferences_before=actor.engine.preferences_revision();
+    let project_before=actor.engine.project_revision();
+    if studio_attached {
+        actor.engine.set_screen_editor_attached(true);
+    }
     let mut resp = if gone.load(Ordering::SeqCst) {
         let error = CommandError::new(
             ErrorCode::JobCancelled,
@@ -824,8 +924,14 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         })
     };
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let studio_tool_changed = studio_attached && req.params["params"]["calls"].is_array()
+        && resp.result.as_ref().and_then(|value| value["result"]["status"].as_array())
+            .is_some_and(|status| status.iter().any(|item| item=="RUNNING_MODAL"||item=="FINISHED"
+                ||item=="CANCELLED"&&["phase","modal_action"].into_iter().any(|key|
+                    req.params["params"]["members"]["event"][key]=="CANCEL")));
     if (resp.ok && matches!(work, Work::Invoke(_) | Work::SetFrame(_)))
-        || (matches!(work, Work::Command(_)) && before != actor.state.producer_generation())
+        || (matches!(work, Work::Command(_)) && (studio_tool_changed||before!=actor.state.producer_generation()
+            ||preferences_before!=actor.engine.preferences_revision()||project_before!=actor.engine.project_revision()))
     {
         if matches!(work, Work::Command(_)) {
             shared.last_actor_role.store(1, Ordering::Release);
@@ -835,6 +941,19 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             && let Some(result) = resp.result.as_mut()
         {
             result["scene_revision"] = (*shared.scene_revision.lock().unwrap()).into();
+        }
+    }
+    if studio_attached {
+        let requests = crate::server::studio::editor_requests(&mut actor.engine);
+        actor.engine.set_screen_editor_attached(false);
+        if let Some(result) = resp.result.as_mut().and_then(Value::as_object_mut) {
+            result.insert("scene_revision".to_owned(), (*shared.scene_revision.lock().unwrap()).into());
+            result.insert("running_jobs".to_owned(), crate::server::studio::running_jobs(&actor.engine).into());
+            if let Some(error) = job_error {result.insert("job_error".to_owned(),error.into());}
+            if !requests.is_empty() {
+                let entry=result.entry("editor_requests".to_owned()).or_insert_with(||Value::Array(Vec::new()));
+                if let Some(combined)=entry.as_array_mut() {combined.extend(requests);}
+            }
         }
     }
     shared.publish_config(&actor.config);
@@ -913,6 +1032,8 @@ pub(crate) fn run(
     actor.publish_status(&shared);
 
     let mut handoff = None;
+    let mut mirror_pose = None;
+    let mut mirror_tick = Instant::now();
     let reason: &str = loop {
         // Re-check writers between samples, even when multiple observers'
         // Wake messages were coalesced by the preceding drain.
@@ -947,6 +1068,16 @@ pub(crate) fn run(
             break "session.shutdown";
         }
         ba_commands::render_executor::tick();
+        let xr_running=actor.engine.xr_is_running();
+        if (mirror_pose.is_some() && !xr_running) || (xr_running && mirror_tick.elapsed() >= Duration::from_millis(16)) {
+            mirror_tick = Instant::now();
+            let next = actor.xr_mirror_pose();
+            if next != mirror_pose {
+                mirror_pose = next;
+                *shared.scene_revision.lock().unwrap() += 1;
+                shared.changed.notify_all();
+            }
+        }
         let pending = shared.observers.lock().unwrap().pop_front();
         if let Some(request) = pending
             && !request.gone.load(Ordering::Acquire)
@@ -965,7 +1096,7 @@ pub(crate) fn run(
             actor.engine.reclaim_idle_caches();
             actor.reclaim_caches_when_idle = false;
         }
-        if actor.engine.expire_edit_cage(Instant::now()) || reclaim_caches
+        if reclaim_caches
             || (actor.reclaim_heap_when_idle && idle.is_some_and(|elapsed| elapsed >= RECLAIM_IDLE))
         {
             trim_heap();
@@ -1124,11 +1255,18 @@ pub(crate) fn run(
     }
     // Stop honouring cross-thread cancel before the engine is dropped below.
     cmd_jobs::set_engine_ready(false);
+    if let Err(error) = ba_core::file_source::settle() {
+        log(&format!("autosave failed: {error}"));
+    }
     let _ = ba_core::perf_ring::global().flush(ba_core::perf_ring::FlushTrigger::Shutdown);
     log(&format!(
         "shutting down ({}) - dropping Blender to release VRAM",
         reason
     ));
+    // Discard resident renderer buffers before wgpu's thread locals unwind.
+    if let Err(error) = actor.engine.gpu_release() {
+        log(&format!("GPU release at shutdown failed: {error}"));
+    }
     Ok(handoff)
 }
 
@@ -1162,7 +1300,9 @@ impl Actor {
                 .map_err(|e| e.to_string());
         }
         if let crate::observe::Read::Preview(params) = read {
-            if self.engine.gpu_enabled() && !render_executor::enabled() {
+            if handlers::render::watch_uses_realtime(&self.engine)
+                || (self.engine.gpu_enabled() && !render_executor::enabled())
+            {
                 let samples = params["samples"]
                     .as_u64()
                     .and_then(|n| u8::try_from(n).ok())

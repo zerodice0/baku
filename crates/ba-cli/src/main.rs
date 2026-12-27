@@ -45,7 +45,12 @@ use serde_json::Value;
 fn main() {
     #[cfg(feature = "farm")]
     cloud::capture_keys();
-    std::process::exit(run());
+    let code = run();
+    // An autosave written behind the last command finishes before the process does.
+    if let Err(error) = ba_core::file_source::settle() {
+        eprintln!("autosave failed: {error}");
+    }
+    std::process::exit(code);
 }
 
 fn run() -> i32 {
@@ -205,6 +210,45 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::RunScript(args) => run_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "diag" => diag_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
+        Invocation::Run { cmd, args } if cmd == "studio" => {
+            let studio_usage = "Usage: ba [--session NAME] [--no-start] studio [--script FILE] (requires ba-daemon)";
+            let script = match args.as_slice() {
+                [] => None,
+                [flag, path] if flag=="--script" && !path.is_empty() => Some(std::path::PathBuf::from(path)),
+                _ => {
+                    let error = CliError::validation(studio_usage);
+                    out::print_error(&error, globals.pretty);
+                    return error.exit;
+                }
+            };
+            if globals.native_strict {
+                let error = CliError::validation(studio_usage);
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+            let name = globals.session_name();
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let extensions = ba_ext::env_extensions_project();
+            let connector: ba_studio::backend::Connector = Box::new(move || {
+                let start = session::Start::for_command("studio", globals.no_start);
+                // Materialize logical pending or parked sessions just as an ordinary script call does.
+                session::logical_dispatch(&globals, "session.info", &serde_json::json!({}))
+                    .map_err(|e| e.message)?;
+                let resolved = session::resolve_for_call(&globals, start).map_err(|e| e.message)?;
+                Ok(ba_studio::client::Socket {
+                    path: resolved.socket_path,
+                    token: resolved.token,
+                    session: resolved.session_id,
+                })
+            });
+            match ba_studio::launch(&name, connector, extensions, root, script) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Studio: {error}");
+                    1
+                }
+            }
+        }
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => {
             diff_cmd::run(&globals, &cmd, &args)

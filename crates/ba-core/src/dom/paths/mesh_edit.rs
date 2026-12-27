@@ -19,7 +19,7 @@ pub(super) fn items(e: &NativeEngine, h: Handle, key: &str) -> Result<Option<Vec
             } else if let Some(data) = e
                 .value(h)?
                 .follow("data")
-                .filter(|d| d.ty() == "Mesh" && d.field("vertex_group_names").is_some())
+                .filter(|d| matches!(d.ty(),"Mesh"|"Lattice"|"GreasePencil") && d.field("vertex_group_names").is_some())
             {
                 let mesh_h = e.handle(Key::id(data.old()))?;
                 Some(e.paths_list_handles(mesh_h, "vertex_group_names")?)

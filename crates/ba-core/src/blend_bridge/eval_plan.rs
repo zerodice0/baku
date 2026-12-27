@@ -10,10 +10,10 @@
 //! re-evaluating, cloning, or re-hashing.
 
 use super::{
-    CachedLower, PreviewPolygonMap, PreviewTopology, animation, background, camera, constraints,
+    CachedLower, ParentCage, PreviewPolygonMap, PreviewTopology, animation, background, camera, constraints,
     eval, generated, geometry, key, lower_light_with_context, matrix, mesh_key_animated,
     modifier_targets, object_color_property, rigs, shapes, source_scene, surface, time_modifier,
-    triangle_parent_matrix, visibility, world_transform,
+    parent_vertex, triangle_parent_matrix, vertex_parent_objects, visibility, world_transform,
 };
 use anyhow::{Context, Result};
 use ba_blend::{
@@ -22,7 +22,7 @@ use ba_blend::{
     scene::{Object, ObjectType},
 };
 use ba_scene_graph::{
-    self as graph, Entity, H, Id, MaterialGraph, MeshDeformPatch, Scene, Snapshot, SnapshotPatch,
+    self as graph, Entity, H, Id, MaterialGraph, MeshDeformPatch, RenderSettings, Scene, Snapshot, SnapshotPatch,
     wire,
 };
 use glam::{Mat4, Vec3};
@@ -92,6 +92,8 @@ pub(super) struct DependencyPlan {
     /// Whether this authored revision is eligible for incremental frame-only
     /// snapshot patching.
     pub can_incremental: bool,
+    /// Local pose transforms can be resampled without rebuilding topology or reading files.
+    pub can_pose_incremental: bool,
     /// Disk-affecting features that require an explicit refresh even when
     /// the current engine has not changed an authored block or frame.
     pub path_dependent: bool,
@@ -106,6 +108,8 @@ pub(super) struct DependencyPlan {
     pub geometry_targets: HashSet<u64>,
     pub has_object_slot_overrides: bool,
     pub isolated_materials: bool,
+    /// Local cages can be validated before any render attribute staging.
+    pub can_validate_mesh_rows: bool,
     /// Active scene block address.
     pub scene_old: u64,
     /// Active world datablock address (authored on Scene).
@@ -254,11 +258,14 @@ fn material_uses_staged_attributes(graph: &MaterialGraph) -> bool {
 }
 
 /// Collect constraint target object addresses (both object-level and pose-bone constraints).
-fn object_constraint_targets(raw: Value<'_>, out: &mut Vec<u64>) {
+fn object_constraint_targets(raw: Value<'_>, scene:Option<Value<'_>>, out: &mut Vec<u64>) {
     if raw.ptr("constraints.first") != 0 {
         for con in raw.list("constraints") {
             out.extend(Some(con.ptr("space_object")).filter(|p| *p != 0));
             if let Some(data) = con.follow("data") {
+                if matches!(con.int("type"),26|28){
+                    out.extend(super::motion_tracking::targets(data,scene).into_iter().filter(|&p|p!=0));
+                }
                 for field in ["tar", "target"] {
                     let p = data.ptr(field);
                     if p != 0 {
@@ -366,17 +373,18 @@ pub(super) fn remember_dynamic_pose(plan: &mut DependencyPlan, object: Object, a
     }
 }
 
-pub(super) fn transform_action(blend: &Blend<'_>, raw: Value<'_>, inputs: &[ba_blend::rig::Action]) -> Option<u64> {
+fn single_undriven_action(raw: Value<'_>) -> Option<u64> {
     let data = ba_anim::action::anim_data(raw)?;
-    if !data.tracks.is_empty()
-        || raw.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0)
-    {
-        return None;
-    }
-    let act = inputs.binary_search_by_key(&data.action, |a| a.old).ok().map(|i| &inputs[i])?;
+    (data.action != 0 && data.tracks.is_empty()
+        && raw.follow("adt").is_none_or(|adt| adt.ptr("drivers.first") == 0)).then_some(data.action)
+}
+
+pub(super) fn transform_action(blend: &Blend<'_>, raw: Value<'_>, inputs: &[ba_blend::rig::Action]) -> Option<u64> {
+    let id = single_undriven_action(raw)?;
+    let act = inputs.binary_search_by_key(&id, |a| a.old).ok().map(|i| &inputs[i])?;
     (blend.get(act.old).is_some() && act.all_fcurves().all(|curve| {
         crate::dom::eval::is_transform_animation_path(curve.path())
-    })).then_some(data.action)
+    })).then_some(id)
 }
 
 impl DependencyPlan {
@@ -403,16 +411,20 @@ impl DependencyPlan {
         // Object transforms are sampled separately; only patched channels need a payload edit.
         // skipping the ~99% of animated objects with pure transform F-curves eliminates
         // hundreds of redundant per-frame SDNA action scans.
-        let action_keys_vis = |act_old: u64| -> bool {
-            cached_actions
-                .binary_search_by_key(&act_old, |a| a.old)
-                .ok()
-                .is_some_and(|i| {
-                    cached_actions[i]
-                        .all_fcurves()
-                        .any(|c| crate::dom::eval::needs_object_patch(c.path()))
-                })
-        };
+        let mut patching_actions = HashSet::new();
+        let mut transform_actions = HashSet::new();
+        for action in cached_actions.iter() {
+            let mut transform_only = true;
+            let mut patches = false;
+            for curve in action.all_fcurves() {
+                transform_only &= crate::dom::eval::is_transform_animation_path(curve.path());
+                patches |= crate::dom::eval::needs_object_patch(curve.path());
+                if patches && !transform_only { break; }
+            }
+            if patches { patching_actions.insert(action.old); }
+            if transform_only { transform_actions.insert(action.old); }
+        }
+        let transform_only = |raw| single_undriven_action(raw).is_some_and(|id| transform_actions.contains(&id));
         let mut adt_owners = Vec::new();
         for (code_str, pair) in [
             ("SC", *b"SC"),
@@ -432,7 +444,7 @@ impl DependencyPlan {
                         .follow("adt")
                         .is_some_and(|a| a.ptr("drivers.first") != 0);
                     let has_vis = ba_anim::action::anim_data(id).is_some_and(|d| {
-                        !d.tracks.is_empty() || (d.action != 0 && action_keys_vis(d.action))
+                        !d.tracks.is_empty() || patching_actions.contains(&d.action)
                     });
                     if !has_drivers && !has_vis {
                         continue;
@@ -460,6 +472,7 @@ impl DependencyPlan {
                 matches!(
                     m.kind.as_str(),
                     "PARTICLE_SYSTEM"
+                        | "OCEAN"
                         | "MESH_SEQUENCE_CACHE"
                         | "MESH_CACHE"
                         | "CLOTH"
@@ -486,6 +499,12 @@ impl DependencyPlan {
             )
         });
 
+        let pose_inputs_local = objects.iter().any(|o| o.ty == ObjectType::Armature)
+            && !has_linked_libs && !has_particles && !has_nonmesh_special
+            && !super::polygon_path_dependent(blend)
+            && !blend.ids("OB").any(|object| object.follow("pose").is_some_and(|pose|
+                pose.list("chanbase").any(|channel| channel.ptr("constraints.first") != 0)));
+
         let mut dyn_xform_obs = HashSet::<u64>::new();
         let mut dyn_geom_obs = HashSet::<u64>::new();
         let mut dyn_meshes = HashSet::<u64>::new();
@@ -510,7 +529,7 @@ impl DependencyPlan {
             let ob_has_adt = raw.is_some_and(value_has_adt);
             let data_has_adt = o.data != 0 && blend.get(o.data).is_some_and(value_has_adt);
 
-            if ob_has_adt || (o.ty == ObjectType::Armature && data_has_adt) {
+            if ob_has_adt || (o.ty == ObjectType::Armature && (data_has_adt || pose_inputs_local)) {
                 dyn_xform_obs.insert(o.old);
             }
             if let Some(raw) = raw {
@@ -521,14 +540,14 @@ impl DependencyPlan {
                 if p != 0 {
                     parent_info.insert(o.old, (p, raw.int("partype") & 15));
                 }
-                let transform_cache = raw.ptr("constraints.first") != 0
-                    && raw.list("constraints").any(|constraint| constraint.int("type") == 29);
-                if transform_cache {
+                let time_constraint = raw.ptr("constraints.first") != 0
+                    && raw.list("constraints").any(|constraint| matches!(constraint.int("type"),26..=29));
+                if time_constraint {
                     dyn_xform_obs.insert(o.old);
                 }
                 let mut ct = Vec::new();
-                object_constraint_targets(raw, &mut ct);
-                if transform_cache || !ct.is_empty() {
+                object_constraint_targets(raw, source, &mut ct);
+                if time_constraint || !ct.is_empty() {
                     ct.sort_unstable();
                     ct.dedup();
                     con_targets.insert(o.old, ct);
@@ -545,7 +564,7 @@ impl DependencyPlan {
                 }
                 if !o.modifiers.is_empty()
                     && (patched_objects.contains(&o.old)
-                        || (ob_has_adt && (raw.and_then(|raw| transform_action(blend, raw, &cached_actions)).is_none()
+                        || (ob_has_adt && (!raw.is_some_and(transform_only)
                             || !super::eval::evaluated_geometry_cache::transform_independent(blend, o))))
                 {
                     dyn_geom_obs.insert(o.old);
@@ -858,20 +877,7 @@ impl DependencyPlan {
                 let (deform_topo, base_indices_hash) = if let Some(base_scene_mesh) =
                     scene.meshes.get(&geom_id)
                 {
-                    let t_bytes: Vec<u8> = base_scene_mesh
-                        .indices
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .flat_map(u32::to_le_bytes)
-                        .collect();
-                    let ih = wire::slab_hash(
-                        13,
-                        9,
-                        12,
-                        base_scene_mesh.indices.len() as u64,
-                        &t_bytes,
-                    );
+                    let ih = canonical_indices_hash(&base_scene_mesh.indices);
                     let topo = if base_scene_mesh.corner_normals {
                         None
                     } else {
@@ -1112,7 +1118,7 @@ impl DependencyPlan {
                     v.follow("adt").is_some_and(|a| a.ptr("drivers.first") != 0)
                         || (!o.modifiers.is_empty()
                             && ba_anim::action::anim_data(v).is_some_and(|data| {
-                                !data.tracks.is_empty() || action_keys_vis(data.action)
+                                !data.tracks.is_empty() || patching_actions.contains(&data.action)
                             }))
                 });
                 // Descendant sampling multiplies the parent's change against
@@ -1161,7 +1167,7 @@ impl DependencyPlan {
             static_asset_ids.insert(aid);
         }
 
-        let can_incremental = !has_motion_blur
+        let local_scene_inputs = !has_motion_blur
             && !has_linked_libs
             && !has_volumes
             && !super::image::has_movies(blend)
@@ -1169,8 +1175,8 @@ impl DependencyPlan {
             && !has_collection_instances
             && !has_particles
             && !has_nonmesh_special
-            && !dyn_unsupported_staged_attrs
             && !active_cam_has_constraints;
+        let can_incremental = local_scene_inputs && !dyn_unsupported_staged_attrs;
 
         let path_dependent = super::path_dependent(blend);
         let has_rigid_world = super::rigid::has_world(source);
@@ -1234,7 +1240,7 @@ impl DependencyPlan {
                     && blend.get(o.old).is_some_and(|raw| {
                         raw.ptr("constraints.first") == 0 && raw.int("partype") & 15 == 0
                             && if dyn_xform_obs.contains(&o.old) {
-                                transform_action(blend, raw, &cached_actions).is_some()
+                                transform_only(raw)
                             } else {
                                 raw.ptr("adt") == 0
                             }
@@ -1247,7 +1253,8 @@ impl DependencyPlan {
 
         // Material inputs can reach geometry through node socket references
         // or drivers. Transform-only animation on other objects is independent.
-        let isolated_materials = can_incremental && !has_channel_patches && !has_rigid_world && !has_geometry_nodes;
+        let can_validate_mesh_rows = local_scene_inputs && !has_channel_patches && !has_rigid_world && !has_geometry_nodes;
+        let isolated_materials = can_validate_mesh_rows && !dyn_unsupported_staged_attrs;
         let all_plain_meshes = objects.iter().all(|o| o.modifiers.is_empty()
             && (o.ty != ObjectType::Mesh || o.data == 0
                 || blend.get(o.data).is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") == 0)));
@@ -1284,6 +1291,7 @@ impl DependencyPlan {
         }
         Self {
             can_incremental,
+            can_pose_incremental: pose_inputs_local && can_incremental && !has_channel_patches,
             path_dependent,
             isolated_transforms,
             plain_objects,
@@ -1292,6 +1300,7 @@ impl DependencyPlan {
             geometry_targets,
             has_object_slot_overrides: objects.iter().any(|o| o.material_slots.iter().any(|slot| slot.linked_to_object)),
             isolated_materials,
+            can_validate_mesh_rows,
             scene_old,
             world_old,
             membership,
@@ -1404,13 +1413,13 @@ fn find_baattr02_values(
     None
 }
 
-fn current_bacyc_asset(blend: &Blend<'_>, _dir: &Path) -> Result<Option<(Id, Vec<u8>)>> {
+fn current_cycles(blend: &Blend<'_>) -> Result<(u32, Option<(Id, Vec<u8>)>)> {
     let mut s = Scene::default();
     surface::world_settings::apply(blend, &mut s)?;
-    Ok(s.assets
+    Ok((s.render.seed,s.assets
         .0
         .into_iter()
-        .find(|(_, data)| data.starts_with(b"BACYC001")))
+        .find(|(_, data)| data.starts_with(b"BACYC001"))))
 }
 
 fn current_active_camera_id(
@@ -1419,7 +1428,9 @@ fn current_active_camera_id(
     prev_snap: &Snapshot,
 ) -> Option<(u64, Id)> {
     let source = source_scene(blend)?;
-    let cam_old = source.ptr("camera");
+    let cam_old = super::render_camera_old(blend, source,
+        (source.int("r.views_format") == 1 && crate::dom::render::active_render_view(Some(source)).is_some())
+            .then(|| super::members(source)).flatten().as_ref());
     if cam_old == 0 {
         return Some((0, prev_snap.render_settings().camera));
     }
@@ -1432,10 +1443,9 @@ fn current_active_camera_id(
 }
 
 /// Fast check for same-frame cache hits when `plan_rev` matches: ensure neither
-/// `scene.camera` nor `BACYC001` (e.g. `cycles.denoising_use_gpu`) changed.
+/// `scene.camera` nor the Cycles seed or profile changed.
 pub(super) fn camera_and_cycles_unchanged(
     blend: &Blend<'_>,
-    dir: &Path,
     namespace: Id,
     cached: &CachedLower,
 ) -> bool {
@@ -1454,8 +1464,8 @@ pub(super) fn camera_and_cycles_unchanged(
     } else {
         return false;
     }
-    match current_bacyc_asset(blend, dir) {
-        Ok(cur) => cur == plan.last_bacyc_asset,
+    match current_cycles(blend) {
+        Ok((seed,cur)) => seed == snap.render_settings().seed && cur == plan.last_bacyc_asset,
         Err(_) => false,
     }
 }
@@ -1495,7 +1505,7 @@ fn refresh_object_visibility(blend: &Blend<'_>, o: &mut Object) {
     o.visible = !o.hide_render;
 }
 
-fn canonical_positions_hash(positions: &[[f32; 3]]) -> H {
+pub(super) fn canonical_positions_hash(positions: &[[f32; 3]]) -> H {
     let count = positions.len() as u64;
     let mut h = wire::slab_hasher(13, 7, 12, count, count * 12);
     // Fast chunked canonicalization without allocating a multi-MB Vec.
@@ -1554,18 +1564,28 @@ pub(super) fn lower_frame_incremental(
     cached: &mut CachedLower,
     geometry_cache: &super::GeometryCache,
     programs: Option<(u64, &rigs::SkinPrograms)>,
+    pose_edits: Option<rigs::PoseEdits<'_>>,
 ) -> Result<Option<IncrementalFrameOutput>> {
+    let resample_pose = pose_edits.is_some();
+    let profile = resample_pose && std::env::var_os("BAKU_PROFILE_POSE").is_some();
+    let mut trace = profile.then(std::time::Instant::now);
+    let mut elapsed = |phase: &str| {
+        if let Some(start) = &mut trace {
+            let end = std::time::Instant::now();
+            eprintln!("pose profile: {phase} {:.3} ms", (end - *start).as_secs_f64() * 1000.);
+            *start = end;
+        }
+    };
     let Some(prev_snap) = cached.snapshot.as_ref().map(Arc::clone) else {
         return Ok(None);
     };
     let Some(plan) = cached.plan.as_ref() else {
         return Ok(None);
     };
-    if !plan.can_incremental {
+    let source = source_scene(blend);
+    if !plan.can_incremental || crate::dom::render::active_render_view(source).is_some() {
         return Ok(None);
     }
-
-    let source = source_scene(blend);
     if super::rigid::has_world(source) || source.map_or(0, |s| s.old()) != plan.scene_old {
         return Ok(None);
     }
@@ -1578,10 +1598,11 @@ pub(super) fn lower_frame_incremental(
     if plan.cameras_with_constraints.contains(&cur_cam_old) {
         return Ok(None);
     }
-    let cur_bacyc = current_bacyc_asset(blend, dir)?;
+    let (seed,cur_bacyc) = current_cycles(blend)?;
     let bacyc_changed = cur_bacyc != plan.last_bacyc_asset;
     let prev_render = prev_snap.render_settings();
-    let cam_changed = cur_cam_id != prev_render.camera;
+    let render_changed = cur_cam_id != prev_render.camera || seed != prev_render.seed;
+    let next_render = RenderSettings { camera:cur_cam_id,seed,..prev_render };
 
     let (frame_i32, subframe) = super::scene_frame(blend);
     let frame = frame_i32 as f32 + subframe;
@@ -1594,7 +1615,7 @@ pub(super) fn lower_frame_incremental(
     }
 
     // Fast path for a completely static scene OR a camera/BACYC001-only update on the same frame!
-    if same_frame
+    if (same_frame && !resample_pose)
         || (plan.dyn_closure_obs.is_empty()
             && plan.dyn_materials.is_empty()
             && !plan.world_dynamic)
@@ -1605,11 +1626,7 @@ pub(super) fn lower_frame_incremental(
             subframe: Some(subframe),
             ..SnapshotPatch::default()
         };
-        if cam_changed {
-            let mut render = prev_render;
-            render.camera = cur_cam_id;
-            patch.render = Some(render);
-        }
+        if render_changed { patch.render = Some(next_render); }
         if bacyc_changed {
             if let Some((old_id, _)) = &plan.last_bacyc_asset {
                 patch.assets_remove.push(*old_id);
@@ -1625,8 +1642,9 @@ pub(super) fn lower_frame_incremental(
         cached.base_scene.subframe = subframe;
         cached.frame_bits = fb;
         cached.subframe_bits = sb;
-        if cam_changed {
+        if render_changed {
             cached.base_scene.render.camera = cur_cam_id;
+            cached.base_scene.render.seed = seed;
         }
         if bacyc_changed && let Some(plan_mut) = cached.plan.as_mut() {
             plan_mut.last_bacyc_asset = cur_bacyc;
@@ -1658,11 +1676,7 @@ pub(super) fn lower_frame_incremental(
         subframe: Some(subframe),
         ..SnapshotPatch::default()
     };
-    if cam_changed {
-        let mut render = prev_render;
-        render.camera = cur_cam_id;
-        patch.render = Some(render);
-    }
+    if render_changed { patch.render = Some(next_render); }
     if bacyc_changed {
         if let Some((old_id, _)) = &plan.last_bacyc_asset {
             patch.assets_remove.push(*old_id);
@@ -1689,23 +1703,27 @@ pub(super) fn lower_frame_incremental(
     }
 
     let actions_pair = (plan.cached_actions.as_slice(), plan.cached_stacks.as_ref());
+    elapsed("prepare objects");
 
     // 2) Sample actions & evaluate rigs ONLY on `dyn_objects` using pre-decoded actions!
     let influences = animation::sample_with_actions(blend, &mut dyn_objects, frame, &mut warnings, Some(actions_pair));
     if retain_warnings && !warnings.is_empty() {
         return Ok(None);
     }
+    elapsed("sample actions");
     let rigs::Sample {
         skins,
+        skin_deltas,
         poses,
         linked,
         cache_meshes,
         cache_warnings,
     } = if plan.dyn_has_constraints_or_rigs {
-        rigs::evaluate_with_programs(blend, dir, &dyn_objects, frame, programs)
+        rigs::evaluate_with_pose_base(blend, dir, cached.source_stem.as_deref(), &dyn_objects, frame, programs, pose_edits)
     } else {
         rigs::Sample::default()
     };
+    elapsed("sample skin programs");
     if !linked.is_empty() || !cache_meshes.is_empty() {
         return Ok(None);
     }
@@ -1801,9 +1819,9 @@ pub(super) fn lower_frame_incremental(
     }
 
     if plan.dyn_has_constraints_or_rigs {
-        constraints::solve(blend, dir, &mut local_scene, &poses, &influences, &|old| {
+        constraints::solve_with_previous(blend, dir, &mut local_scene, &poses, &influences, &|old| {
             key(b"OB", old)
-        }, &mut warnings);
+        }, &mut warnings, Some(&prev_snap), None);
     }
 
     // Build combined worlds map: only allocate a merged view if needed by materials or modifiers/vertex parenting.
@@ -2018,7 +2036,8 @@ pub(super) fn lower_frame_incremental(
     }
 
     // 5) Re-evaluate ONLY dynamic meshes (`dyn_bindings`)!
-    let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
+    let vertex_parents = vertex_parent_objects(blend, &dyn_objects);
+    let mut eval_cages = HashMap::<u64, ParentCage>::new();
     // Track (positions_hash, indices_hash, optional deformed positions+normals for pointiness)
     // for dynamic meshes that have staged BAATTR02 attributes.
     let mut preview_topology = PreviewTopology::default();
@@ -2034,9 +2053,11 @@ pub(super) fn lower_frame_incremental(
         .map(|e| e.geom_id)
         .collect();
     let mut dyn_mesh_hashes: HashMap<Id, (H, H, usize)> = HashMap::new();
+    let mut skin_row_digests = Vec::new();
     type PointinessInput = (graph::MeshArray<[f32; 3]>, graph::MeshArray<[f32; 3]>);
     let mut dyn_pointiness_data: HashMap<Id, PointinessInput> = HashMap::new();
 
+    elapsed("build graph deltas");
     if !dyn_bindings.is_empty() {
         let mut remaining = usize::MAX;
         // Temporary scene to intern color attribute streams for dynamic meshes.
@@ -2054,28 +2075,62 @@ pub(super) fn lower_frame_incremental(
                 dyn_evaluated.get(&id).and_then(|&idx| {
                     let owner = &dyn_objects[idx];
                     armature_only(blend, owner)
-                        .then(|| skins.get(&owner.old).map(|positions| (id, positions)))
+                        .then(|| skins.get(&owner.old).map(|positions| (id, positions, skin_deltas.get(&owner.old))))
                         .flatten()
                 })
             } else {
                 None
             };
+            let previous_skin = plain_skin.and_then(|(id, _, _)| prev_snap.mesh(id));
+            if let Some((id, positions, Some(delta))) = plain_skin
+                && !any_generated_axis && !pointiness_geom_ids.contains(&id)
+                && let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old)
+                && let Some(deform_topo) = cached_dm.deform_topo.as_ref()
+                && let Some(previous) = &previous_skin
+                && previous.indices == cached_dm.base_indices_hash
+                && previous.vertices as usize == positions.len()
+                && delta.ranges.iter().map(|range| range.len()).sum::<usize>() <= positions.len() / 32
+                && previous.positions == delta.previous_hash()
+            {
+                let staged = staged_geom_ids.contains(&id);
+                elapsed("match sparse skin streams");
+                if delta.ranges.is_empty() {
+                    if staged {
+                        dyn_mesh_hashes.insert(id, (previous.positions, previous.indices, positions.len()));
+                    }
+                    continue;
+                }
+                if previous.flags == 0 && previous.normals != graph::NULL
+                    && let Some(normals) = deform_topo.try_patch_skin_normals(&cached_dm.base_mesh, positions, &delta.ranges)
+                {
+                    if staged {
+                        dyn_mesh_hashes.insert(id, (delta.positions_hash(positions), previous.indices, positions.len()));
+                    }
+                    elapsed("update sparse normal fans");
+                    let rows = delta.ranges.iter().flat_map(|range| range.clone()).map(|row| (row, positions[row])).collect();
+                    patch.mesh_rows.push(graph::MeshRowsPatch { id, positions: rows, normals });
+                    skin_row_digests.push((id, &delta.current));
+                    elapsed("stage sparse skin positions");
+                    continue;
+                }
+            }
             if (all_no_mods || plain_skin.is_some())
                 && !any_generated_axis
                 && let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old)
                 && let Some(deform_topo) = cached_dm.deform_topo.as_ref()
-                && let Some(deformed_positions) = if let Some((id, positions)) = plain_skin {
-                    prev_snap.mesh_stream_hashes(id)
-                        .filter(|(_, indices)| *indices == cached_dm.base_indices_hash)
+                && let Some(deformed_positions) = if let Some((_, positions, _)) = plain_skin {
+                    previous_skin.as_ref()
+                        .filter(|mesh| mesh.indices == cached_dm.base_indices_hash)
                         .map(|_| positions.clone())
                 } else {
                     cached_dm.prepared_shapes.as_ref().and_then(|prepared| {
-                        prepared.evaluate(blend, frame, Some(actions_pair), &mut warnings).ok()
+                        prepared.evaluate(blend, frame, Some(actions_pair), &mut warnings).ok().map(graph::MeshArray::from)
                     })
                 }
                 && let Some(deformed_normals) =
                     deform_topo.try_deform_normals(&cached_dm.base_mesh, &deformed_positions)
             {
+                elapsed("rebuild full normal stream");
                 let any_baattr = users.keys().any(|id| staged_geom_ids.contains(id));
                 let p_hash_opt = any_baattr.then(|| canonical_positions_hash(&deformed_positions));
                 if users.len() == 1 {
@@ -2089,7 +2144,7 @@ pub(super) fn lower_frame_incremental(
                     if pointiness_geom_ids.contains(&id) {
                         dyn_pointiness_data.insert(
                             id,
-                            (deformed_positions.clone().into(), deformed_normals.clone().into()),
+                            (deformed_positions.clone(), deformed_normals.clone().into()),
                         );
                     }
                     patch.meshes_deform_put.push(MeshDeformPatch {
@@ -2113,7 +2168,7 @@ pub(super) fn lower_frame_incremental(
                         if pointiness_geom_ids.contains(&id) {
                             dyn_pointiness_data.insert(
                                 id,
-                                (deformed_positions.clone().into(), deformed_normals.clone().into()),
+                                (deformed_positions.clone(), deformed_normals.clone().into()),
                             );
                         }
                         patch.meshes_deform_put.push(MeshDeformPatch {
@@ -2129,6 +2184,7 @@ pub(super) fn lower_frame_incremental(
                 continue;
             }
 
+            elapsed("enter full modifier fallback");
             let mut mesh = if let Some(cached_dm) = plan.dyn_mesh_cache.get(&mesh_old) {
                 cached_dm.base_mesh.clone()
             } else {
@@ -2181,6 +2237,7 @@ pub(super) fn lower_frame_incremental(
                     let owner_object = &dyn_objects[owner_idx];
                     let worlds_ref = merged_worlds.get_or_insert_with(build_merged_worlds);
                     let nodes_context = eval::NodesContext::new(&dyn_objects, &skins, worlds_ref, &poses)
+                        .with_vertex_parents(&vertex_parents)
                         .with_simzone_dir(dir)
                         .with_geometry_cache(Some(geometry_cache));
                     match eval::lower_in_with_cage_warnings(
@@ -2188,7 +2245,7 @@ pub(super) fn lower_frame_incremental(
                         mesh,
                         owner_object,
                         &slots,
-                        skins.get(&owner_object.old).cloned(),
+                        skins.get(&owner_object.old).map(|points| points.to_vec()),
                         &mut remaining,
                         &nodes_context,
                         Some(&mut eval_cage),
@@ -2200,8 +2257,10 @@ pub(super) fn lower_frame_incremental(
                             {
                                 return Ok(None);
                             }
-                            if let Some(cage) = &eval_cage {
-                                eval_cages.insert(owner_object.old, cage.positions.clone());
+                            if vertex_parents.contains(&owner_object.old)
+                                && let Some(cage) = &eval_cage
+                            {
+                                eval_cages.insert(owner_object.old, ParentCage::new(cage));
                             }
                             if result.indices.is_empty()
                                 && blend.evaluation() == ba_blend::scene::InstanceMode::Render
@@ -2253,6 +2312,8 @@ pub(super) fn lower_frame_incremental(
                 }
                 generated::project(&mut lowered, &cached.axes);
                 let color_source = eval_cage.as_deref().unwrap_or(&mesh);
+                geometry::island_attribute(&color_source.edges, color_source.positions.len(),
+                    &mut lowered, &cached.base_scene.materials, &mut mesh_res_scene.resources)?;
                 if !color_source.colors.is_empty() {
                     let default_color = plan
                         .dyn_mesh_cache
@@ -2271,6 +2332,7 @@ pub(super) fn lower_frame_incremental(
                     geometry::colors_with_default(
                         color_source,
                         default_color.as_deref(),
+                        geometry::workbench_active_color(blend.get(mesh.old)),
                         &mut lowered,
                         &cached.base_scene.materials,
                         &mut mesh_res_scene.resources,
@@ -2316,6 +2378,7 @@ pub(super) fn lower_frame_incremental(
 
     // 5b) Emit updated BAATTR02 assets for dynamic geometry objects in parallel,
     //     and remove previous frame's dynamic BAATTR02 assets so RSS stays flat!
+    elapsed("finish dynamic meshes");
     let mut new_dyn_baattr_ids: Vec<Id> = Vec::new();
     if !plan.dyn_staged_attrs.is_empty() {
         enum BaattrJob {
@@ -2525,13 +2588,13 @@ pub(super) fn lower_frame_incremental(
             }
             let parent = raw.ptr("parent");
             let parent_eval_id = key(b"evaluated", parent);
-            let verts = eval_cages
-                .get(&parent)
-                .or_else(|| skins.get(&parent))
-                .or_else(|| cached.cages.get(&parent_eval_id));
-            let Some(verts) = verts else {
-                continue;
-            };
+            let cage = eval_cages.get(&parent)
+                .or_else(|| cached.cages.get(&parent_eval_id).map(Arc::as_ref));
+            let vertices = skins.get(&parent);
+            if cage.is_none() && vertices.is_none() {
+                // The full path also resolves unmodified and non-mesh parents.
+                return Ok(None);
+            }
             let Some(&par_world) = dyn_worlds
                 .get(&parent)
                 .or_else(|| plan.static_worlds.get(&parent))
@@ -2541,12 +2604,9 @@ pub(super) fn lower_frame_incremental(
             let Some(parent_local) = animation::parent_local(blend, raw, frame) else {
                 continue;
             };
-            let get_v = |idx: i64| -> Option<Vec3> {
-                usize::try_from(idx)
-                    .ok()
-                    .and_then(|i| verts.get(i))
-                    .copied()
-                    .map(Vec3::from)
+            let get_v = |idx: i64| {
+                if let Some(cage) = cage { cage.vertex(raw, idx) }
+                else { parent_vertex(vertices?.as_slice(), idx) }
             };
             let parmat = if partype == 5 {
                 let Some(v1) = get_v(raw.int("par1")) else {
@@ -2629,14 +2689,22 @@ pub(super) fn lower_frame_incremental(
     }
 
     // 8) Patch the previous validated snapshot incrementally!
+    elapsed("finish material and entity deltas");
     let next = Arc::new(prev_snap.patch_incremental(patch)?);
+    elapsed("patch and validate snapshot");
+    for (id, digest) in skin_row_digests {
+        if let Some((positions, _)) = next.mesh_stream_hashes(id) {
+            let _ = digest.set(positions);
+        }
+    }
     cached.snapshot = Some(Arc::clone(&next));
     cached.base_scene.frame = frame_i32;
     cached.base_scene.subframe = subframe;
     cached.frame_bits = fb;
     cached.subframe_bits = sb;
-    if cam_changed {
+    if render_changed {
         cached.base_scene.render.camera = cur_cam_id;
+        cached.base_scene.render.seed = seed;
     }
     if let Some(plan_mut) = cached.plan.as_mut() {
         plan_mut.dyn_asset_ids = new_dyn_asset_ids;
@@ -2707,6 +2775,11 @@ impl BlendHashes {
             .unwrap_or_default();
         if let Some(scene) = source {
             scene_h.update(&scene.old().to_le_bytes());
+            if let Some(view) = crate::dom::render::active_render_view(source) {
+                scene_h.update(&[1]).update(view.as_bytes());
+                scene_h.update(&scene.int("r.views_format").to_le_bytes());
+                mat_h.update(&[1]).update(view.as_bytes());
+            }
             for field in ["world", "master_collection", "toolsettings", "adt"] {
                 scene_h.update(&scene.ptr(field).to_le_bytes());
             }
@@ -3036,6 +3109,42 @@ mod tests {
         eng.file_reset(320, 240, 4, 24).unwrap();
         assert_ne!(eng.authored_rev(), rev_before_reset);
         assert!(eng.find(Kind::Object, "StaticProp_0").is_err());
+    }
+
+    #[test]
+    fn same_frame_pose_edit_updates_skinned_mesh_and_bone_children() {
+        let mut eng = factory();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        let data = eng.create(Kind::Armature, "Rig").unwrap();
+        let rig = eng.create_object("Rig", Some(data)).unwrap();
+        eng.create_bone(data, "Bone", [0.; 3], [0., 1., 0.], None).unwrap();
+        eng.ensure_object_pose(rig).unwrap();
+        let bone = eng.find_pose_bone(rig, "Bone").unwrap();
+        eng.vertex_group_assign(cube, "Bone", &[], &[1.; 8], 0).unwrap();
+        let modifier = eng.create_modifier(cube, "ARMATURE", "Skin").unwrap();
+        eng.set_ptr(modifier, "object", Some(rig)).unwrap();
+        let child_mesh = eng.copy_id(eng.ptr(cube, "data").unwrap().unwrap()).unwrap();
+        let child = eng.create_object("Bone Child", Some(child_mesh)).unwrap();
+        eng.set_ptr(child, "parent", Some(rig)).unwrap();
+        eng.set_json(child, "parent_type", json!("BONE")).unwrap();
+        eng.set_json(child, "parent_bone", json!("Bone")).unwrap();
+        eng.depsgraph_update().unwrap();
+        let mesh_positions = |eng: &NativeEngine| {
+            let id = eng.object_entity_id("Cube").unwrap();
+            crate::dom::eval::evaluated_mesh(&eng.snapshot(), id).unwrap().positions
+        };
+        let start = mesh_positions(&eng);
+        for z in [0.5f32, -0.25] {
+            let (hits, misses) = eng.eval_cache_stats();
+            eng.set_json(bone, "location", json!([0., 0., z])).unwrap();
+            eng.depsgraph_update().unwrap();
+            let (after_hits, after_misses) = eng.eval_cache_stats();
+            assert!(after_hits > hits && after_misses == misses, "pose edit rebuilt the scene");
+            for (before, after) in start.iter().zip(mesh_positions(&eng)) {
+                assert!((after[2] - before[2] - z).abs() < 1e-5);
+            }
+            assert_matches_uncached(&eng, &["Cube", "Bone Child"], "same-frame pose edit");
+        }
     }
 
     /// Vertex colours stay on a mesh that moves, with a material that reads them and with

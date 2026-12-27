@@ -14,6 +14,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Default)]
+pub struct PythonSession {
+    pub(super) child: Option<ba_pybridge::Python>,
+    pub(super) refs: Refs,
+    pub(super) registered: HashSet<String>,
+    pub(super) repeatable: HashSet<String>,
+    pub(super) enabled: HashSet<String>,
+    pub(super) storm_registered: bool,
+    pub(super) panels: Vec<ba_pybridge::Value>,
+    pub(super) draw_spaces: HashSet<String>,
+    pub(super) gpu: Option<ba_edit::python_draw::Offscreen>,
+    pub(super) consoles: HashSet<String>,
+    pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
+    pub(super) active_text_preset: Option<String>,
+}
+
 /// The program's references to the document: one number per data-block, record, collection or
 /// root, for the whole run, so one data-block is one JavaScript object.
 #[derive(Default)]
@@ -23,6 +39,7 @@ pub(super) struct Refs {
     ids: HashMap<Kind, u32>,
     children: HashMap<(Handle, String), u32>,
     pub(super) record_names: HashMap<Handle, Cow<'static, str>>,
+    pub(super) mesh_float_columns: Vec<(Handle, String)>,
     fixed: [Option<u32>; 3],
 }
 
@@ -74,7 +91,11 @@ impl Refs {
         self.get_ref(id).cloned()
     }
 
-    fn get_ref(&self, id: f64) -> Result<&RnaRef, ShimError> {
+    pub(super) fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub(super) fn get_ref(&self, id: f64) -> Result<&RnaRef, ShimError> {
         if !id.is_finite() || id.fract() != 0. || !(0.0..=f64::from(u32::MAX)).contains(&id) {
             return Err(ShimError::invalid("invalid data handle"));
         }
@@ -140,6 +161,7 @@ impl Stats {
 /// Everything a host function of the running program may reach.
 pub(super) struct Run<'a> {
     pub(super) config: &'a ba_protocol::BaConfig,
+    pub(super) background: bool,
     pub(super) engine: &'a mut NativeEngine,
     pub(super) commands: &'a mut dyn CommandHost,
     pub(super) cancel: Option<CancelCheck>,
@@ -149,9 +171,9 @@ pub(super) struct Run<'a> {
     pub(super) refs: Refs,
     pub(super) apidata_mains: super::rna::apidata::TempMains,
     pub(super) apidata_graphs: super::rna::apidata::ApiGraphs,
+    pub(super) mesh_float_column: Option<super::rna::mesh_edit::BoundFloatColumn>,
+    pub(super) scalar_property: Option<super::rna::BoundScalarProperty>,
     pub(super) bmeshes: Vec<Option<super::rna::mesh_edit::ScriptBMesh>>,
-    pub(super) edit_cage: Option<(Handle, ba_core::bmesh::EditCage)>,
-    pub(super) flat_face_edited: bool,
     pub(super) shapes: ba_native_script::ShapeArena,
     pub(super) shape_pending_pose: std::collections::HashMap<ba_core::dom::Handle, [f32; 16]>,
     pub(super) shape_pending_presentation: Option<Value>,
@@ -171,6 +193,8 @@ pub(super) struct Run<'a> {
     /// The document as it was before each operator with a script body now running, innermost
     /// last: one that fails is put back to it.
     pub(super) operators: Vec<ba_core::dom::Checkpoint>,
+    pub(super) redo_operator: Option<Arc<super::ops::RedoOperator>>,
+    pub(super) script_repeat: Option<Arc<super::ops::RedoOperator>>,
     /// The command that last replaced the open document during the run, if one did.
     pub(super) replaced: Option<serde_json::Value>,
     pub(super) max_array_length: u64,
@@ -194,11 +218,9 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
-    pub(super) fn flush_edit_cage(&mut self) -> ba_core::dom::Result<()> {
-        if let Some((object, cage)) = self.edit_cage.take() {
-            self.engine.mesh_commit_edit_cage(object, cage)?;
-        }
-        Ok(())
+    pub(super) fn flush_rna_scalars(&mut self) -> ba_core::dom::Result<()> {
+        self.flush_mesh_float_column()?;
+        self.flush_scalar_property()
     }
 
     pub(super) fn flush_keyframes(&mut self) -> ba_core::dom::Result<()> {
@@ -273,10 +295,17 @@ pub fn active_jail() -> Option<Arc<Jail>> {
     JAIL.with(|slot| slot.borrow().clone())
 }
 
-/// Whether a program is running on this thread. A command that would start another VM here
-/// must refuse: it would replace the running program's state.
+/// Whether a program is running on this thread.
 pub fn in_script() -> bool {
     DEPTH.with(Cell::get) > 0
+}
+
+pub(super) fn can_run_open_text() -> bool {
+    DEPTH.with(Cell::get) == 1 && ACTIVE.with(|active| active.get().is_null())
+}
+
+pub(super) fn nested_script() -> bool {
+    DEPTH.with(Cell::get) > 1
 }
 
 /// Run `f` with `run` as this thread's run: its host functions find it through [`with_run`].

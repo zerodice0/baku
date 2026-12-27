@@ -1,6 +1,8 @@
 //! Blender's `BLI_noise` hash and Perlin noise functions, following the
 //! operation order of `blenlib/intern/noise.cc`.
 
+use wide::{CmpEq, CmpLt, f32x4, u32x4};
+
 #[inline]
 fn mix_parts(a: &mut u32, b: &mut u32, c: &mut u32) {
     *a = a.wrapping_sub(*c);
@@ -40,7 +42,7 @@ fn final_parts(a: &mut u32, b: &mut u32, c: &mut u32) {
     *c = c.wrapping_sub((*b).rotate_left(24));
 }
 
-pub(super) fn hash1(kx: u32) -> u32 {
+pub(in crate::blend_bridge) fn hash1(kx: u32) -> u32 {
     let mut a = 0xdeadbeefu32.wrapping_add((1 << 2) + 13);
     let mut b = a;
     let mut c = a;
@@ -70,7 +72,7 @@ pub(super) fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
     c
 }
 
-pub(super) fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
+pub(crate) fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
     let mut a = 0xdeadbeefu32.wrapping_add((4 << 2) + 13);
     let mut b = a;
     let mut c = a;
@@ -83,15 +85,15 @@ pub(super) fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
     c
 }
 
-pub(super) fn uint_to_float_01(k: u32) -> f32 {
+pub(crate) fn uint_to_float_01(k: u32) -> f32 {
     k as f32 / 0xFFFF_FFFFu32 as f32
 }
 
-pub(super) fn hash_to_float2(kx: u32, ky: u32) -> f32 {
+pub(crate) fn hash_to_float2(kx: u32, ky: u32) -> f32 {
     uint_to_float_01(hash2(kx, ky))
 }
 
-pub(super) fn hash_to_float3(kx: u32, ky: u32, kz: u32) -> f32 {
+pub(crate) fn hash_to_float3(kx: u32, ky: u32, kz: u32) -> f32 {
     uint_to_float_01(hash3(kx, ky, kz))
 }
 
@@ -99,11 +101,11 @@ pub(super) fn hash_float(k: f32) -> u32 {
     hash1(k.to_bits())
 }
 
-pub(super) fn hash_float_to_float(k: f32) -> f32 {
+pub(crate) fn hash_float_to_float(k: f32) -> f32 {
     uint_to_float_01(hash_float(k))
 }
 
-pub(super) fn hash_float2_to_float(k: [f32; 2]) -> f32 {
+pub(crate) fn hash_float2_to_float(k: [f32; 2]) -> f32 {
     uint_to_float_01(hash2(k[0].to_bits(), k[1].to_bits()))
 }
 
@@ -111,7 +113,7 @@ pub(super) fn hash_float3(k: [f32; 3]) -> u32 {
     hash3(k[0].to_bits(), k[1].to_bits(), k[2].to_bits())
 }
 
-pub(super) fn hash_float_to_float3(k: [f32; 3]) -> f32 {
+pub(crate) fn hash_float_to_float3(k: [f32; 3]) -> f32 {
     uint_to_float_01(hash_float3(k))
 }
 
@@ -264,6 +266,10 @@ fn perlin_noise4(position: [f32; 4]) -> f32 {
                 + v * (vals[a + 6] * x1 + vals[a + 7] * u))
     };
     (1.0 - s) * m(&vals, 0) + s * m(&vals, 8)
+}
+
+pub fn paint_noise2(p:[f32;2])->f32 {
+    perlin_signed(2,[p[0],p[1],0.,0.])*0.5+0.5
 }
 
 fn perlin_signed(dim: usize, p: [f32; 4]) -> f32 {
@@ -463,7 +469,7 @@ pub(super) fn fractal_distorted(
 /// Fractal noise channels share the distorted input; additional channels
 /// translate that input by Blender's seeded offsets.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fractal_distorted_channels<const N: usize>(
+pub(crate) fn fractal_distorted_channels<const N: usize>(
     dim: usize,
     position: [f32; 4],
     detail: f32,
@@ -475,9 +481,11 @@ pub(super) fn fractal_distorted_channels<const N: usize>(
     ty: i32,
     normalize: bool,
 ) -> [f32; N] {
-    let d = perlin_distortion(dim, position, distortion);
     let mut p = position;
-    for i in 0..dim { p[i] += d[i]; }
+    if distortion != 0.0 || !position[..dim].iter().all(|v| v.is_finite()) {
+        let d = perlin_distortion(dim, position, distortion);
+        for i in 0..dim { p[i] += d[i]; }
+    }
     std::array::from_fn(|channel| {
         let mut q = p;
         if channel != 0 {
@@ -486,4 +494,115 @@ pub(super) fn fractal_distorted_channels<const N: usize>(
         }
         perlin_select(dim, q, detail, roughness, lacunarity, offset, gain, ty, normalize)
     })
+}
+
+#[inline]
+fn hash_lanes<const DIM: usize>(k: [u32x4; 4]) -> u32x4 {
+    let base = u32x4::splat(0xdeadbeef + ((DIM as u32) << 2) + 13);
+    let (mut a, mut b, mut c) = (base + k[0], base + k[1], base + k[2]);
+    #[inline(always)]
+    fn rot<const N: u32>(v: u32x4) -> u32x4 { (v << N) | (v >> (32 - N)) }
+    if DIM == 4 {
+        a = (a - c) ^ rot::<4>(c); c += b;
+        b = (b - a) ^ rot::<6>(a); a += c;
+        c = (c - b) ^ rot::<8>(b); b += a;
+        a = (a - c) ^ rot::<16>(c); c += b;
+        b = (b - a) ^ rot::<19>(a); a += c;
+        c = (c - b) ^ rot::<4>(b); b += a;
+        a += k[3];
+    }
+    c = (c ^ b) - rot::<14>(b);
+    a = (a ^ c) - rot::<11>(c);
+    b = (b ^ a) - rot::<25>(a);
+    c = (c ^ b) - rot::<16>(b);
+    a = (a ^ c) - rot::<4>(c);
+    b = (b ^ a) - rot::<14>(a);
+    (c ^ b) - rot::<24>(b)
+}
+
+#[inline]
+fn perlin_lanes<const DIM: usize>(p: [f32x4; 4]) -> f32x4 {
+    let one = f32x4::splat(1.0);
+    let mut integer = [u32x4::splat(0); 4];
+    let mut fraction = [f32x4::splat(0.0); 4];
+    for axis in 0..DIM {
+        let values = p[axis].to_array();
+        let q = if values.iter().all(|v| v.abs() < 100_000.0) { p[axis] } else {
+            f32x4::new(values.map(|v| v % 100_000.0 + if v.abs() >= 1_000_000.0 { 0.5 } else { 0.0 }))
+        };
+        let floor = q.floor();
+        integer[axis] = u32x4::new(floor.to_array().map(|v| v as i32 as u32));
+        fraction[axis] = q - floor;
+    }
+    let weights = fraction.map(|t| t*t*t*(t*(t*6.0-15.0)+10.0));
+    let mut v = [f32x4::splat(0.0); 16];
+    for (corner, result) in v.iter_mut().enumerate().take(1 << DIM) {
+        let offset = |axis| ((corner >> axis) & 1usize) as u32;
+        let hash = hash_lanes::<DIM>(std::array::from_fn(|axis| integer[axis] + offset(axis)));
+        let [x,y,z,w] = std::array::from_fn(|axis| fraction[axis] - offset(axis) as f32);
+        let neg = |v: f32x4, flag: u32, shift: u32| {
+            let sign = (hash & flag) << shift;
+            v ^ bytemuck::cast::<u32x4, f32x4>(sign)
+        };
+        let h = hash & if DIM == 3 { 15 } else { 31 };
+        let select = |mask: u32x4, a, b| bytemuck::cast::<u32x4, f32x4>(mask).blend(a,b);
+        *result = if DIM == 3 {
+            let u = select(h.simd_lt(8), x, y);
+            let vt = select((h & 13).simd_eq(12), x, z);
+            let v = select(h.simd_lt(4), y, vt);
+            neg(u,1,31) + neg(v,2,30)
+        } else {
+            let u = select(h.simd_lt(24), x, y);
+            let v = select(h.simd_lt(16), y, z);
+            let s = select(h.simd_lt(8), z, w);
+            neg(u,1,31) + neg(v,2,30) + neg(s,4,29)
+        };
+    }
+    for (axis, weight) in weights.into_iter().enumerate().take(DIM) {
+        for i in 0..(1 << (DIM - axis - 1)) {
+            v[i] = v[2*i] * (one - weight) + v[2*i+1] * weight;
+        }
+    }
+    v[0] * if DIM == 3 { 0.982 } else { 0.8344 }
+}
+
+/// Evaluate four independent points of the same fBM field. The octave
+/// accumulation and corner interpolation keep Blender's operation order.
+pub(super) fn fbm_lanes<const DIM: usize, const N: usize>(
+    positions: [[f32; 4]; 4], detail: f32, roughness: f32, lacunarity: f32, normalize: bool,
+) -> [[f32; N]; 4] {
+    let input: [f32x4; 4] = std::array::from_fn(|axis| f32x4::new(positions.map(|p| p[axis])));
+    let channels: [[f32; 4]; N] = std::array::from_fn(|channel| {
+        let p = if channel == 0 { input } else {
+            let shift = random_offset((DIM + channel - 1) as f32, 0, DIM);
+            std::array::from_fn(|i| input[i] + shift[i])
+        };
+        let (mut amp, mut maxamp, mut scale) = (1.0, 0.0, 1.0);
+        let mut sum = f32x4::splat(0.0);
+        for _ in 0..=(detail as i32) {
+            sum += perlin_lanes::<DIM>(p.map(|v| v * scale)) * amp;
+            maxamp += amp;
+            amp *= roughness;
+            scale *= lacunarity;
+        }
+        let remainder = detail - detail.floor();
+        let normalize_value = |v: f32x4, max| if normalize { v * 0.5 / max + 0.5 } else { v };
+        let a = normalize_value(sum, maxamp);
+        if remainder == 0.0 { return a.to_array(); }
+        let b = normalize_value(sum + perlin_lanes::<DIM>(p.map(|v| v * scale)) * amp, maxamp + amp);
+        (a * (1.0 - remainder) + b * remainder).to_array()
+    });
+    std::array::from_fn(|i| channels.map(|c| c[i]))
+}
+
+#[test]
+fn gn_noise_fbm_lanes_match_scalar() {
+    let p = [[-1.2, 3.5, 0.2, -0.75], [36.7, -0.4, 5.3, 1.0], [0.8, -0.9, 5.7, 0.03], [1_200_015.0, -3.2, 0.74, 19.0]];
+    for (detail, rough, octave, norm) in [(0.0,0.5,2.0,true), (2.4,0.67,1.9,true), (5.5,0.46,2.1,false)] {
+        for dim in [3,4] {
+            let got = if dim == 3 { fbm_lanes::<3,3>(p, detail, rough, octave, norm) } else { fbm_lanes::<4,3>(p, detail, rough, octave, norm) };
+            let want = p.map(|v| fractal_distorted_channels::<3>(dim, v, detail, rough, octave, 0.0, 0.0, 0.0, 1, norm));
+            assert_eq!(got, want);
+        }
+    }
 }

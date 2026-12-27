@@ -1,0 +1,13 @@
+[package]
+name = "ba-pybridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Optional out-of-process Python host for bpy scripts and add-ons"
+
+[dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

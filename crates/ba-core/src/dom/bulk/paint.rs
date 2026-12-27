@@ -21,6 +21,29 @@ const BYTE_INVERT: [u8; 256] = [
 ];
 
 impl NativeEngine {
+    pub fn request_weight_group_menu(&mut self, object: Handle, groups: Vec<String>) {
+        self.editor_clipboard.weight_group_menu = Some((object, groups.into()));
+    }
+
+    pub fn take_weight_group_menu(&mut self) -> Option<(Handle, std::sync::Arc<[String]>)> {
+        self.editor_clipboard.weight_group_menu.take()
+    }
+
+    pub fn clear_weight_group_menu(&mut self) {
+        self.editor_clipboard.weight_group_menu = None;
+    }
+
+    pub fn mesh_stored_point_selection(&self, object: Handle) -> Result<Vec<i32>> {
+        let (mesh, _) = self.mesh_and_object(object)?;
+        let counts = mesh_counts(mesh)?;
+        let attrs = collect_attrs(mesh, &counts)?;
+        if let Some(col) = find_attr(&attrs, ".select_vert", Some(DOMAIN_POINT), Some(DT_BOOL)) {
+            read_attr_ints(mesh, &col, None, 1)
+        } else {
+            Ok(vec![0; counts.verts])
+        }
+    }
+
     pub fn mesh_paint_selection(&mut self, object: Handle, face: bool, action: &str, extend: bool) -> Result<()> {
         let geo=self.mesh_geometry(object)?;
         let mut state=self.mesh_edit_selection(object)?;
@@ -133,6 +156,20 @@ impl NativeEngine {
         let ty=if col.data_type==DT_BYTE_COLOR{MeshAttributeType::ByteColor}else{MeshAttributeType::FloatColor};
         self.mesh_attribute_set(object,&name,domain,ty,MeshAttributeValues::Floats(&color))?;
         Ok(true)
+    }
+
+    pub fn set_weight_paint_sample(&mut self, scene: Handle, unified: bool, weight: f32) -> Result<()> {
+        let scene_record = self.value(scene)?;
+        let wp = scene_record.follow("toolsettings").and_then(|s| s.follow("wpaint"))
+            .ok_or_else(|| ShimError::missing("no weight paint settings"))?;
+        let paint = wp.field("paint").ok_or_else(|| ShimError::missing("no weight paint settings"))?;
+        let (key, field) = if unified {
+            (Key::data(scene.old(), wp.old()), "paint.unified_paint_settings.weight")
+        } else {
+            let brush = paint.follow("brush").ok_or_else(|| ShimError::missing("no weight paint brush"))?;
+            (Key::id(brush.old()), "weight")
+        };
+        self.edit(|e| e.floats(key, field, &[weight.clamp(0.,1.)]))
     }
 
     pub fn mesh_paint_weight(&mut self, object: Handle, weight: f32) -> Result<bool> {

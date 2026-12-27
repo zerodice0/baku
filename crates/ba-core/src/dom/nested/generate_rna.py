@@ -34,6 +34,24 @@ SDNA = {
 TYPE_OP = {'BOOLEAN': 'b', 'INT': 'i', 'FLOAT': 'f', 'STRING': 's', 'ENUM': 'e', 'POINTER': 'p'}
 UPDATE_MARKERS = ('render', 'depsgraph', 'physics', 'geometry', 'object', 'mesh', 'curve',
                   'shading', 'curve', 'modifier', 'pose', 'camera', 'world', 'image', 'texture', 'node')
+SCREEN_TYPES = {
+    'Screen', 'Area', 'Region', 'View2D', 'View3DOverlay', 'View3DShading',
+    'RegionView3D', 'Histogram', 'Scopes', 'MovieClipScopes', 'NodeTreePath',
+    'FileSelectParams', 'FileAssetSelectParams', 'ConsoleLine', 'FileBrowserFSMenuEntry',
+    'SequencerPreviewOverlay', 'SequencerTimelineOverlay', 'SequencerCacheOverlay',
+}
+SCREEN_DNA = {'bScreen', 'ScrArea', 'ARegion', 'View3D', 'bNodeTreePath', 'FileSelectParams',
+              'FileAssetSelectParams', 'ConsoleLine', 'FileBrowserFSMenuEntry',
+              'View2D', 'View3DOverlay', 'View3DShading', 'RegionView3D', 'Histogram',
+              'Scopes', 'MovieClipScopes'}
+
+def screen_type(name):
+    return name in SCREEN_TYPES or name.startswith(('Space', 'Spreadsheet', 'ViewerPath'))
+
+def write_table(output, rows):
+    output.write_text('{\n' + ',\n'.join(json.dumps(name) + ':' + json.dumps(props, separators=(',', ':'),
+                                                         allow_nan=False)
+                      for name, props in sorted(rows.items()) if props) + '\n}\n')
 
 
 def uncomment(source):
@@ -268,7 +286,7 @@ def table(source, work):
                if hasattr(v := getattr(bpy.types, n), 'bl_rna')}
     def extended_family(owner):
         while (rna := runtime.get(owner)) is not None:
-            if owner in {'Light', 'Texture', 'Modifier', 'ParticleSettings', 'Particle',
+            if screen_type(owner) or owner in {'Light', 'Texture', 'Modifier', 'ParticleSettings', 'Particle',
                          'ParticleSystem', 'ParticleDupliWeight', 'ParticleTarget', 'ChildParticle',
                          'Material', 'World', 'Collection', 'NodeTree', 'Node', 'NodeSocket',
                          'RenderSettings', 'Scene', 'ViewLayer', 'SceneRenderView', 'Image', 'Text',
@@ -291,6 +309,15 @@ def table(source, work):
         ('World', 'mist_settings'): ('WorldMistSettings', 'rna_World_mist_get'),
         ('Object', 'display'): ('ObjectDisplay', 'rna_Object_display_get'),
         ('AnimViz', 'motion_path'): ('AnimVizMotionPaths', 'rna_AnimViz_motion_paths_get'),
+        ('SpaceView3D', 'overlay'): ('View3DOverlay', 'rna_SpaceView3D_overlay_get'),
+        ('SpaceImageEditor', 'overlay'): ('SpaceImageOverlay', 'rna_SpaceImage_overlay_get'),
+        ('SpaceSequenceEditor', 'preview_overlay'): ('SequencerPreviewOverlay', 'rna_SpaceSequenceEditor_preview_overlay_get'),
+        ('SpaceSequenceEditor', 'timeline_overlay'): ('SequencerTimelineOverlay', 'rna_SpaceSequenceEditor_timeline_overlay_get'),
+        ('SpaceSequenceEditor', 'cache_overlay'): ('SequencerCacheOverlay', 'rna_SpaceSequenceEditor_cache_overlay_get'),
+        ('SpaceDopeSheetEditor', 'overlay'): ('SpaceDopeSheetOverlay', 'rna_SpaceDopeSheet_overlay_get'),
+        ('SpaceNodeEditor', 'overlay'): ('SpaceNodeOverlay', 'rna_SpaceNode_overlay_get'),
+        ('SpaceClipEditor', 'overlay'): ('SpaceClipOverlay', 'rna_SpaceClip_overlay_get'),
+        ('SpaceImageEditor', 'uv_editor'): ('SpaceUVEditor', 'rna_SpaceImageEditor_uvedit_get'),
     }
     view_types = {kind for kind, _ in views.values()}
     # These setters live in the native physics authoring path; here we bind
@@ -309,6 +336,9 @@ def table(source, work):
         # library path consumers resolve it from the stored form when used.
         ('Library', 'filepath'): 'rna_Library_filepath_set',
         ('KinematicConstraint', 'ik_type'): 'rna_Constraint_ik_type_set',
+        # `set_ik_solver` keeps the parameter block in step with the solver.
+        ('Pose', 'ik_solver'): 'rna_Pose_ik_solver_set',
+        ('Pose', 'ik_param'): 'rna_Pose_ikparam_typef',
         ('Camera', 'custom_mode'): 'rna_Camera_custom_mode_set',
         ('Curve', 'bevel_mode'): 'rna_Curve_bevel_mode_set',
         # These callbacks update the transient audio-engine speaker; the saved
@@ -557,11 +587,35 @@ def table(source, work):
 if __name__ == '__main__':
     if bpy.app.version[:2] != (5, 3):
         raise RuntimeError('Blender 5.3 is required')
-    source, work = map(pathlib.Path, sys.argv[sys.argv.index('--') + 1:])
+    args = sys.argv[sys.argv.index('--') + 1:]
+    source, work = map(pathlib.Path, args[:2])
     rows, excluded, coverage = table(source.resolve(), work.resolve())
     output = pathlib.Path(__file__).with_name('rna53.json')
-    output.write_text('{\n' + ',\n'.join(json.dumps(name) + ':' + json.dumps(props, separators=(',', ':'), allow_nan=False)
-                      for name, props in sorted(rows.items()) if props) + '\n}\n')
+    # Rows the declarations cannot give (computed or callback storage, and Python-defined
+    # properties) are written by hand in the supplement; a null drops a generated row.
+    supplement = json.loads(output.with_name('rna53_supplement.json').read_text())
+    for struct, properties in supplement.items():
+        target = rows.setdefault(struct, {})
+        for name, row in properties.items():
+            if row is None:
+                target.pop(name, None)
+            else:
+                target[name] = row
+        if not target:
+            del rows[struct]
+    if args[2:] == ['--screen']:
+        authored = json.loads(output.read_text())
+        for name, props in rows.items():
+            if name in SCREEN_DNA or screen_type(name):
+                authored.setdefault(name, {}).update(props)
+        write_table(output, authored)
+        (work / 'screen-exclusions.json').write_text(json.dumps({
+            key: value for key, value in excluded.items() if screen_type(key.partition('.')[0])
+        }, indent=2) + '\n')
+        sys.exit(0)
+    if args[2:]:
+        raise RuntimeError('expected SOURCE WORKDIR [--screen]')
+    write_table(output, rows)
     write_node_metadata(bpy, output.with_name('node_metadata53.json'))
     write_grease_modifier_defaults(bpy, work, output.with_name('grease_modifiers53.json'))
     (work / 'rna-exclusions.json').write_text(json.dumps(excluded, indent=2) + '\n')

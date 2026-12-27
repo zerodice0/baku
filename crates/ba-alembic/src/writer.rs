@@ -1,13 +1,33 @@
 use crate::{
     Attribute, Curves, Error, Geometry, Mesh, Points, Result, Scope, Values, basis,
     convert_vectors,
-    ogawa::{DATA, MAX_FILE_BYTES},
+    ogawa::DATA,
     to_abc_point, validate_counts, x_rotation,
 };
 use glam::DMat4;
-use std::collections::{BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::{Cursor, Seek, SeekFrom, Write},
+};
 
-#[derive(Clone, Debug)]
+/// One Alembic user property: Blender writes ID properties as array
+/// properties and its own tags as scalars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserProperty {
+    pub name: String,
+    pub value: UserValue,
+    pub scalar: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserValue {
+    Bools(Vec<bool>),
+    Ints(Vec<i32>),
+    Doubles(Vec<f64>),
+    Strings(Vec<String>),
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ExportNode {
     pub name: String,
     pub shape_name: String,
@@ -16,14 +36,68 @@ pub struct ExportNode {
     pub hidden: Vec<bool>,
     pub shapes: Vec<Geometry>,
     pub extra_shapes: Vec<(String, Vec<Geometry>)>,
+    pub properties: Vec<UserProperty>,
+    pub shape_properties: Vec<UserProperty>,
+    /// Full path of an earlier shape object that this node's shape instances.
+    pub instance: Option<(String, &'static str)>,
+    /// Geometry already written with [`Encoder::push`]; `shapes` and
+    /// `extra_shapes` are only the input of [`encode`].
+    pub stream: ShapeStream,
+    pub extra_streams: Vec<(String, ShapeStream)>,
 }
 #[derive(Clone, Debug)]
 pub struct Sampling {
     pub cycle: f64,
     pub times: Vec<f64>,
 }
-struct Writer {
-    bytes: Vec<u8>,
+/// One sample written to the archive.
+#[derive(Clone, Copy, Debug)]
+struct Stored {
+    offset: u64,
+    hash: [u8; 16],
+    len: u64,
+}
+enum Data {
+    Raw(Vec<u8>),
+    Written(Stored),
+}
+#[derive(Clone, Debug)]
+struct Track {
+    name: String,
+    meta: String,
+    body: Body,
+}
+#[derive(Clone, Debug)]
+enum Body {
+    Group(Vec<Track>),
+    Sample {
+        pod: u8,
+        extent: u8,
+        array: bool,
+        /// False for a property written once, without time sampling.
+        sampled: bool,
+        data: Vec<Stored>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Mesh { subd: bool },
+    Curves,
+    Points,
+    Camera,
+}
+/// The samples of one shape object. Their values are already in the archive;
+/// this keeps where, so the property headers can be written at the end.
+#[derive(Clone, Debug, Default)]
+pub struct ShapeStream {
+    samples: usize,
+    shape: Option<Shape>,
+    tracks: Vec<Track>,
+    face_sets: BTreeMap<String, Vec<Stored>>,
+}
+struct Writer<W> {
+    out: W,
+    pos: u64,
     data: HashMap<[u8; 16], u64>,
     meta: Vec<u8>,
     meta_ids: HashMap<String, u8>,
@@ -43,7 +117,7 @@ enum Kind {
         extent: u8,
         array: bool,
         time: u8,
-        data: Vec<Vec<u8>>,
+        data: Vec<Data>,
     },
 }
 impl Property {
@@ -63,7 +137,7 @@ impl Property {
                 extent,
                 array: false,
                 time,
-                data,
+                data: data.into_iter().map(Data::Raw).collect(),
             },
         }
     }
@@ -76,16 +150,24 @@ impl Property {
                 extent,
                 array: true,
                 time,
-                data,
+                data: data.into_iter().map(Data::Raw).collect(),
             },
         }
     }
 }
+fn words(values: impl IntoIterator<Item = [u8; 4]>) -> Vec<u8> {
+    let values = values.into_iter();
+    let mut out = Vec::with_capacity(values.size_hint().0 * 4);
+    for word in values {
+        out.extend_from_slice(&word);
+    }
+    out
+}
 fn u32s(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
-    values.into_iter().flat_map(u32::to_le_bytes).collect()
+    words(values.into_iter().map(u32::to_le_bytes))
 }
 fn f32s(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
-    values.into_iter().flat_map(f32::to_le_bytes).collect()
+    words(values.into_iter().map(f32::to_le_bytes))
 }
 fn f64s(values: impl IntoIterator<Item = f64>) -> Vec<u8> {
     values.into_iter().flat_map(f64::to_le_bytes).collect()
@@ -94,39 +176,34 @@ fn hash(raw: &[u8]) -> [u8; 16] {
     blake3::hash(raw).as_bytes()[..16].try_into().unwrap()
 }
 
-impl Writer {
-    fn offset(&self, additional: usize) -> Result<u64> {
-        if self.bytes.len().saturating_add(additional) as u64 > MAX_FILE_BYTES {
-            return Err(Error::Invalid("encoded archive exceeds size limit"));
+impl<W: Write + Seek> Writer<W> {
+    fn append(&mut self, parts: &[&[u8]]) -> Result<u64> {
+        let offset = self.pos;
+        for part in parts {
+            self.out.write_all(part)?;
+            self.pos += part.len() as u64;
         }
-        Ok(self.bytes.len() as u64)
+        Ok(offset)
     }
     fn raw(&mut self, raw: &[u8]) -> Result<u64> {
         if raw.is_empty() {
             return Ok(DATA);
         }
-        let offset = self.offset(raw.len().saturating_add(8))?;
-        self.bytes
-            .extend_from_slice(&(raw.len() as u64).to_le_bytes());
-        self.bytes.extend_from_slice(raw);
-        Ok(offset | DATA)
+        Ok(self.append(&[&(raw.len() as u64).to_le_bytes(), raw])? | DATA)
     }
-    fn sample(&mut self, raw: &[u8], array: bool) -> Result<u64> {
-        if raw.is_empty() && array {
-            return Ok(DATA);
-        }
+    /// Write one property sample, once for equal contents.
+    fn sample(&mut self, raw: &[u8], array: bool) -> Result<Stored> {
         let digest = hash(raw);
-        if let Some(&offset) = self.data.get(&digest) {
-            return Ok(offset);
-        }
-        let offset = self.offset(raw.len().saturating_add(24))?;
-        self.bytes
-            .extend_from_slice(&((raw.len() + 16) as u64).to_le_bytes());
-        self.bytes.extend_from_slice(&digest);
-        self.bytes.extend_from_slice(raw);
-        let offset = offset | DATA;
-        self.data.insert(digest, offset);
-        Ok(offset)
+        let offset = if raw.is_empty() && array {
+            DATA
+        } else if let Some(&offset) = self.data.get(&digest) {
+            offset
+        } else {
+            let offset = self.append(&[&((raw.len() + 16) as u64).to_le_bytes(), &digest, raw])? | DATA;
+            self.data.insert(digest, offset);
+            offset
+        };
+        Ok(Stored { offset, hash: digest, len: raw.len() as u64 })
     }
     fn group(&mut self, children: &[u64]) -> Result<u64> {
         if children.is_empty() {
@@ -135,13 +212,120 @@ impl Writer {
         if children.len() > 1 << 20 {
             return Err(Error::Invalid("too many group children"));
         }
-        let offset = self.offset((children.len() + 1) * 8)?;
-        self.bytes
-            .extend_from_slice(&(children.len() as u64).to_le_bytes());
+        let mut block = Vec::with_capacity((children.len() + 1) * 8);
+        block.extend_from_slice(&(children.len() as u64).to_le_bytes());
         for child in children {
-            self.bytes.extend_from_slice(&child.to_le_bytes());
+            block.extend_from_slice(&child.to_le_bytes());
         }
-        Ok(offset)
+        self.append(&[&block])
+    }
+    /// Append one time sample of a shape's properties to `tracks`.
+    fn record(&mut self, tracks: &mut Vec<Track>, properties: Vec<Property>, index: usize) -> Result<()> {
+        let mut at = 0;
+        for Property { name, meta, kind } in properties {
+            let found = tracks.iter().position(|t| t.name == name);
+            match kind {
+                Kind::Group(children) => {
+                    let i = found.unwrap_or_else(|| {
+                        tracks.insert(at, Track { name, meta, body: Body::Group(Vec::new()) });
+                        at
+                    });
+                    let Body::Group(existing) = &mut tracks[i].body else {
+                        return Err(Error::Invalid("animated geometry parameter changed type"));
+                    };
+                    self.record(existing, children, index)?;
+                    at = i + 1;
+                }
+                Kind::Sample { pod, extent, array, time, mut data } => {
+                    // Only the first sample writes a property without sampling.
+                    if time == 0 && index > 0 {
+                        continue;
+                    }
+                    let Some(Data::Raw(raw)) = data.pop() else {
+                        return Err(Error::Invalid("invalid number of samples"));
+                    };
+                    let stored = self.sample(&raw, array)?;
+                    let i = match found {
+                        Some(i) => i,
+                        None => {
+                            let mut data = Vec::new();
+                            for _ in 0..index {
+                                data.push(self.sample(&[], array)?);
+                            }
+                            let body = Body::Sample { pod, extent, array, sampled: time != 0, data };
+                            tracks.insert(at, Track { name, meta, body });
+                            at
+                        }
+                    };
+                    match &mut tracks[i].body {
+                        Body::Sample { pod: p, extent: e, array: a, data, .. }
+                            if (*p, *e, *a) == (pod, extent, array) =>
+                        {
+                            data.push(stored);
+                        }
+                        _ => return Err(Error::Invalid("animated geometry parameter changed type or extent")),
+                    }
+                    at = i + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Give every sampled property that this sample lacks an empty value.
+    fn pad(&mut self, tracks: &mut [Track], count: usize) -> Result<()> {
+        for track in tracks {
+            match &mut track.body {
+                Body::Group(children) => self.pad(children, count)?,
+                Body::Sample { array, sampled: true, data, .. } => {
+                    while data.len() < count {
+                        data.push(self.sample(&[], *array)?);
+                    }
+                }
+                Body::Sample { .. } => {}
+            }
+        }
+        Ok(())
+    }
+    fn push(&mut self, stream: &mut ShapeStream, geometry: &Geometry) -> Result<()> {
+        let index = stream.samples;
+        if index >= 1 << 19 {
+            return Err(Error::Invalid("invalid number of samples"));
+        }
+        let (shape, properties) = match geometry {
+            Geometry::Mesh(m) => (Shape::Mesh { subd: m.subd }, mesh_props(&[m], 2, self.pack_uv)?),
+            Geometry::Curves(c) => (Shape::Curves, curve_props(&[c], 2)?),
+            Geometry::Points(p) => (Shape::Points, point_props(&[p], 2)?),
+            Geometry::Camera(c) => (Shape::Camera, vec![Property::s(".core", "", 11, 16, 2, vec![f64s(*c)])]),
+        };
+        if *stream.shape.get_or_insert(shape) != shape {
+            return Err(Error::Invalid("animated object changed geometry schema"));
+        }
+        self.record(&mut stream.tracks, properties, index)?;
+        self.pad(&mut stream.tracks, index + 1)?;
+        if let Geometry::Mesh(mesh) = geometry {
+            for (name, faces) in &mesh.face_sets {
+                if !stream.face_sets.contains_key(name) {
+                    let mut data = Vec::new();
+                    for _ in 0..index {
+                        data.push(self.sample(&[], true)?);
+                    }
+                    stream.face_sets.insert(name.clone(), data);
+                }
+                let stored = self.sample(&u32s(faces.iter().copied()), true)?;
+                if let Some(data) = stream.face_sets.get_mut(name)
+                    && data.len() == index
+                {
+                    data.push(stored);
+                }
+            }
+            for data in stream.face_sets.values_mut() {
+                if data.len() == index {
+                    data.push(self.sample(&[], true)?);
+                }
+            }
+        }
+        stream.samples += 1;
+        Ok(())
     }
     fn meta_index(&mut self, meta: &str) -> u8 {
         if meta.is_empty() {
@@ -188,10 +372,17 @@ impl Writer {
                     if data.is_empty() || data.len() > 1 << 19 {
                         return Err(Error::Invalid("invalid number of samples"));
                     }
+                    let data = data
+                        .into_iter()
+                        .map(|d| match d {
+                            Data::Raw(raw) => self.sample(&raw, array),
+                            Data::Written(stored) => Ok(stored),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     let n = data.len();
-                    let first = (1..n).find(|&i| data[i] != data[0]);
+                    let first = (1..n).find(|&i| data[i].hash != data[0].hash);
                     let (first, last) = first
-                        .map(|f| (f, (f..n).rfind(|&i| data[i] != data[i - 1]).unwrap()))
+                        .map(|f| (f, (f..n).rfind(|&i| data[i].hash != data[i - 1].hash).unwrap_or(f)))
                         .unwrap_or((0, 0));
                     let repeated = first != 0 && (first != 1 || last != n - 1);
                     info |= if array { 2 } else { 1 };
@@ -202,7 +393,7 @@ impl Writer {
                     if repeated {
                         info |= 0x200;
                     }
-                    if data.iter().all(|d| d.len() == data[0].len()) {
+                    if data.iter().all(|d| d.len == data[0].len) {
                         info |= 0x400;
                     }
                     if first == 0 {
@@ -220,13 +411,12 @@ impl Writer {
                     let mut children = Vec::with_capacity(
                         (if last == 0 { 1 } else { last - first + 2 }) * if array { 2 } else { 1 },
                     );
-                    for (i, raw) in data.iter().enumerate() {
+                    for (i, stored) in data.iter().enumerate() {
                         if i != 0 && !(first..=last).contains(&i) {
                             continue;
                         }
-                        let offset = self.sample(raw, array)?;
-                        digest.update(&hash(raw));
-                        children.push(offset);
+                        digest.update(&stored.hash);
+                        children.push(stored.offset);
                         if array {
                             children.push(DATA);
                         }
@@ -316,111 +506,158 @@ fn unique_name(name: &str, names: &mut BTreeSet<String>) -> String {
     unreachable!()
 }
 
+/// Writes an archive as its samples arrive: values go straight to `out`, the
+/// object hierarchy and property headers follow in [`Encoder::finish`].
+pub struct Encoder<W> {
+    writer: Writer<W>,
+}
+
+impl<W: Write + Seek> Encoder<W> {
+    /// `out` must be empty and positioned at its start.
+    pub fn new(mut out: W, pack_uv: bool) -> Result<Self> {
+        // The root group offset at byte 8 is filled in by `finish`.
+        let header = b"Ogawa\xff\0\x01\0\0\0\0\0\0\0\0";
+        out.write_all(header)?;
+        Ok(Self {
+            writer: Writer {
+                out,
+                pos: header.len() as u64,
+                data: HashMap::new(),
+                meta: Vec::new(),
+                meta_ids: HashMap::new(),
+                maxima: [0; 3],
+                pack_uv,
+            },
+        })
+    }
+
+    /// Append the next geometry sample of one shape object.
+    pub fn push(&mut self, stream: &mut ShapeStream, geometry: &Geometry) -> Result<()> {
+        self.writer.push(stream, geometry)
+    }
+
+    /// Write the hierarchy of `nodes` and return the output with its length.
+    pub fn finish(self, nodes: Vec<ExportNode>, xforms: Sampling, geometry: Sampling) -> Result<(W, u64)> {
+        let mut w = self.writer;
+        if nodes.len() > 1 << 19 {
+            return Err(Error::Invalid("too many export objects"));
+        }
+        for ts in [&xforms, &geometry] {
+            if ts.times.is_empty()
+                || ts.times.len() > 128
+                || !ts.cycle.is_finite()
+                || ts.cycle <= 0.
+                || !ts.times.iter().all(|t| t.is_finite())
+                || !ts.times.windows(2).all(|w| w[0] < w[1])
+                || ts.times[ts.times.len() - 1] - ts.times[0] >= ts.cycle
+            {
+                return Err(Error::Invalid("invalid export time sampling"));
+            }
+        }
+        let cameras: Vec<_> = nodes
+            .iter()
+            .map(|n| n.stream.shape == Some(Shape::Camera))
+            .collect();
+        let mut parents = Vec::with_capacity(nodes.len());
+        for (i, node) in nodes.iter().enumerate() {
+            let depth = if let Some(parent) = node.parent {
+                if parent >= i {
+                    return Err(Error::Invalid("export parents must precede their children"));
+                }
+                parents[parent] + 1
+            } else {
+                0
+            };
+            if depth > 128 {
+                return Err(Error::Invalid("export hierarchy too deep"));
+            }
+            parents.push(depth);
+        }
+        let mut pending: Vec<Vec<Child>> = (0..=nodes.len()).map(|_| Vec::new()).collect();
+        for (i, n) in nodes.into_iter().enumerate().rev() {
+            let mut children = std::mem::take(&mut pending[i]);
+            children.reverse();
+            for (name, stream) in n.extra_streams.into_iter().rev() {
+                if stream.samples > 0 {
+                    children.insert(0, encode_shape(&mut w, name, stream, Vec::new())?);
+                }
+            }
+            if let Some((source, schema)) = n.instance {
+                children.insert(0, encode_instance(&mut w, n.shape_name, &source, schema)?);
+            } else if n.stream.samples > 0 {
+                children.insert(0, encode_shape(&mut w, n.shape_name, n.stream, n.shape_properties)?);
+            }
+            let props = encode_xform(
+                n.transforms,
+                n.hidden,
+                cameras[i],
+                n.parent.is_some_and(|p| cameras[p]),
+                n.properties,
+            )?;
+            let (handle, hash) = w.object(props, children)?;
+            let schema = "AbcGeom_Xform_v3";
+            let p = n.parent.unwrap_or(pending.len() - 1);
+            pending[p].push(Child {
+                name: n.name,
+                meta: format!("schema={schema};schemaObjTitle={schema}:.xform"),
+                handle,
+                hash,
+            });
+        }
+        let mut roots = pending.pop().unwrap();
+        roots.reverse();
+        let (top, _) = w.object(Vec::new(), roots)?;
+        let version = w.raw(&0u32.to_le_bytes())?;
+        let library = w.raw(&10803u32.to_le_bytes())?;
+        let archive = w.raw(b"_ai_Application=Baku;_ai_AlembicVersion=Alembic 1.8.3")?;
+        let mut times = Vec::new();
+        for (i, ts) in [
+            Sampling {
+                cycle: 1.,
+                times: vec![0.],
+            },
+            xforms,
+            geometry,
+        ]
+        .iter()
+        .enumerate()
+        {
+            times.extend_from_slice(&w.maxima[i].to_le_bytes());
+            times.extend_from_slice(&ts.cycle.to_le_bytes());
+            times.extend_from_slice(&(ts.times.len() as u32).to_le_bytes());
+            times.extend_from_slice(&f64s(ts.times.iter().copied()));
+        }
+        let times = w.raw(&times)?;
+        let meta = std::mem::take(&mut w.meta);
+        let meta = w.raw(&meta)?;
+        let root = w.group(&[version, library, top, archive, times, meta])?;
+        w.out.seek(SeekFrom::Start(8))?;
+        w.out.write_all(&root.to_le_bytes())?;
+        w.out.flush()?;
+        Ok((w.out, w.pos))
+    }
+}
+
 pub fn encode(
-    nodes: Vec<ExportNode>,
+    mut nodes: Vec<ExportNode>,
     xforms: Sampling,
     geometry: Sampling,
     pack_uv: bool,
 ) -> Result<Vec<u8>> {
-    if nodes.len() > 1 << 19 {
-        return Err(Error::Invalid("too many export objects"));
-    }
-    for ts in [&xforms, &geometry] {
-        if ts.times.is_empty()
-            || ts.times.len() > 128
-            || !ts.cycle.is_finite()
-            || ts.cycle <= 0.
-            || !ts.times.iter().all(|t| t.is_finite())
-            || !ts.times.windows(2).all(|w| w[0] < w[1])
-            || ts.times[ts.times.len() - 1] - ts.times[0] >= ts.cycle
-        {
-            return Err(Error::Invalid("invalid export time sampling"));
+    let mut encoder = Encoder::new(Cursor::new(Vec::new()), pack_uv)?;
+    for node in &mut nodes {
+        for shape in std::mem::take(&mut node.shapes) {
+            encoder.push(&mut node.stream, &shape)?;
         }
-    }
-    let mut w = Writer {
-        bytes: b"Ogawa\xff\0\x01\0\0\0\0\0\0\0\0".to_vec(),
-        data: HashMap::new(),
-        meta: Vec::new(),
-        meta_ids: HashMap::new(),
-        maxima: [0; 3],
-        pack_uv,
-    };
-    let cameras: Vec<_> = nodes
-        .iter()
-        .map(|n| matches!(n.shapes.first(), Some(Geometry::Camera(_))))
-        .collect();
-    let mut parents = Vec::with_capacity(nodes.len());
-    for (i, node) in nodes.iter().enumerate() {
-        let depth = if let Some(parent) = node.parent {
-            if parent >= i {
-                return Err(Error::Invalid("export parents must precede their children"));
+        for (name, shapes) in std::mem::take(&mut node.extra_shapes) {
+            let mut stream = ShapeStream::default();
+            for shape in shapes {
+                encoder.push(&mut stream, &shape)?;
             }
-            parents[parent] + 1
-        } else {
-            0
-        };
-        if depth > 128 {
-            return Err(Error::Invalid("export hierarchy too deep"));
+            node.extra_streams.push((name, stream));
         }
-        parents.push(depth);
     }
-    let mut pending: Vec<Vec<Child>> = (0..=nodes.len()).map(|_| Vec::new()).collect();
-    for (i, n) in nodes.into_iter().enumerate().rev() {
-        let mut children = std::mem::take(&mut pending[i]);
-        children.reverse();
-        for (name, shapes) in n.extra_shapes.into_iter().rev() {
-            if !shapes.is_empty() {
-                children.insert(0, encode_shape(&mut w, name, shapes)?);
-            }
-        }
-        if !n.shapes.is_empty() {
-            children.insert(0, encode_shape(&mut w, n.shape_name, n.shapes)?);
-        }
-        let props = encode_xform(
-            n.transforms,
-            n.hidden,
-            cameras[i],
-            n.parent.is_some_and(|p| cameras[p]),
-        )?;
-        let (handle, hash) = w.object(props, children)?;
-        let schema = "AbcGeom_Xform_v3";
-        let p = n.parent.unwrap_or(pending.len() - 1);
-        pending[p].push(Child {
-            name: n.name,
-            meta: format!("schema={schema};schemaObjTitle={schema}:.xform"),
-            handle,
-            hash,
-        });
-    }
-    let mut roots = pending.pop().unwrap();
-    roots.reverse();
-    let (top, _) = w.object(Vec::new(), roots)?;
-    let version = w.raw(&0u32.to_le_bytes())?;
-    let library = w.raw(&10803u32.to_le_bytes())?;
-    let archive = w.raw(b"_ai_Application=Baku;_ai_AlembicVersion=Alembic 1.8.3")?;
-    let mut times = Vec::new();
-    for (i, ts) in [
-        Sampling {
-            cycle: 1.,
-            times: vec![0.],
-        },
-        xforms,
-        geometry,
-    ]
-    .iter()
-    .enumerate()
-    {
-        times.extend_from_slice(&w.maxima[i].to_le_bytes());
-        times.extend_from_slice(&ts.cycle.to_le_bytes());
-        times.extend_from_slice(&(ts.times.len() as u32).to_le_bytes());
-        times.extend_from_slice(&f64s(ts.times.iter().copied()));
-    }
-    let times = w.raw(&times)?;
-    let meta = std::mem::take(&mut w.meta);
-    let meta = w.raw(&meta)?;
-    let root = w.group(&[version, library, top, archive, times, meta])?;
-    w.bytes[8..16].copy_from_slice(&root.to_le_bytes());
-    Ok(w.bytes)
+    Ok(encoder.finish(nodes, xforms, geometry)?.0.into_inner())
 }
 
 fn encode_xform(
@@ -428,6 +665,7 @@ fn encode_xform(
     hidden: Vec<bool>,
     camera: bool,
     parent_camera: bool,
+    properties: Vec<UserProperty>,
 ) -> Result<Vec<Property>> {
     if transforms.is_empty() {
         return Err(Error::Invalid("object has no transform sample"));
@@ -473,6 +711,10 @@ fn encode_xform(
     if animated {
         props.push(Property::a(".animChans", "", 5, 1, 1, vec![u32s(channels)]));
     }
+    let mut props = props;
+    if !properties.is_empty() {
+        props.push(user_properties(Vec::new(), properties));
+    }
     let mut props = vec![Property::group(".xform", "schema=AbcGeom_Xform_v3", props)];
     if !hidden.is_empty() {
         if hidden.len() != count {
@@ -498,124 +740,128 @@ fn encode_xform(
     Ok(props)
 }
 
-fn encode_shape(w: &mut Writer, name: String, mut shapes: Vec<Geometry>) -> Result<Child> {
-    let mut fast = false;
-    if shapes.iter().skip(1).all(|s| s == &shapes[0]) {
-        shapes.truncate(1);
-        fast = true;
-    }
-    let time = if fast { 0 } else { 2 };
-    let (schema, base, props, children) = match &shapes[0] {
-        Geometry::Mesh(first) => {
-            let schema = if first.subd {
-                "AbcGeom_SubD_v1"
-            } else {
-                "AbcGeom_PolyMesh_v1"
-            };
-            let mesh: Vec<_> = shapes
-                .iter()
-                .map(|s| {
-                    if let Geometry::Mesh(m) = s {
-                        Ok(m)
-                    } else {
-                        Err(Error::Invalid("animated object changed geometry schema"))
-                    }
-                })
-                .collect::<Result<_>>()?;
-            let props = mesh_props(&mesh, time, w.pack_uv)?;
-            let sets: BTreeSet<_> = mesh
-                .iter()
-                .flat_map(|m| m.face_sets.iter().map(|(name, _)| name.as_str()))
-                .collect();
-            let mut children = Vec::new();
-            for set in sets {
-                let faces = mesh
-                    .iter()
-                    .map(|m| {
-                        u32s(
-                            m.face_sets
-                                .iter()
-                                .find(|(n, _)| n == set)
-                                .into_iter()
-                                .flat_map(|(_, faces)| faces.iter().copied()),
-                        )
-                    })
-                    .collect();
-                let schema = "AbcGeom_FaceSet_v1";
-                let meta = format!("schema={schema};schemaBaseType=AbcGeom_GeomBase_v1");
-                let props = vec![Property::group(
-                    ".faceset",
-                    &meta,
-                    vec![
-                        bounds(mesh.iter().map(|m| m.positions.as_slice()), time),
-                        Property::a(".faces", "", 6, 1, time, faces),
-                    ],
-                )];
-                let (handle, hash) = w.object(props, Vec::new())?;
-                children.push(Child {
-                    name: set.into(),
-                    meta: format!("{meta};schemaObjTitle={schema}:.faceset"),
-                    handle,
-                    hash,
-                });
+fn user_properties(mut existing: Vec<Property>, properties: Vec<UserProperty>) -> Property {
+    for property in properties {
+        let (pod, data) = match property.value {
+            UserValue::Bools(v) => (0, v.into_iter().map(u8::from).collect()),
+            UserValue::Ints(v) => (6, v.into_iter().flat_map(i32::to_le_bytes).collect()),
+            UserValue::Doubles(v) => (11, f64s(v)),
+            UserValue::Strings(v) => {
+                let mut data = Vec::new();
+                for text in v {
+                    data.extend_from_slice(text.as_bytes());
+                    data.push(0);
+                }
+                (12, data)
             }
-            (schema, true, props, children)
-        }
-        Geometry::Curves(_) => {
-            let curves: Vec<_> = shapes
-                .iter()
-                .map(|s| {
-                    if let Geometry::Curves(c) = s {
-                        Ok(c)
-                    } else {
-                        Err(Error::Invalid("animated object changed geometry schema"))
+        };
+        let make = if property.scalar { Property::s } else { Property::a };
+        existing.push(make(&property.name, "", pod, 1, 0, vec![data]));
+    }
+    Property::group(".userProperties", "", existing)
+}
+
+/// An instance is an object of the source's schema whose only property names it.
+fn encode_instance<W: Write + Seek>(w: &mut Writer<W>, name: String, source: &str, schema: &str) -> Result<Child> {
+    let mut path = source.as_bytes().to_vec();
+    path.push(0);
+    let meta = format!(
+        "isInstance=1;schema={schema};schemaBaseType=AbcGeom_GeomBase_v1;schemaObjTitle={schema}:.geom"
+    );
+    let (handle, hash) = w.object(
+        vec![Property::s(".instanceSource", "", 12, 1, 0, vec![path])],
+        Vec::new(),
+    )?;
+    Ok(Child { name, meta, handle, hash })
+}
+
+fn constant(data: &[Stored]) -> bool {
+    data.iter().all(|d| d.hash == data[0].hash)
+}
+fn unchanging(tracks: &[Track]) -> bool {
+    tracks.iter().all(|t| match &t.body {
+        Body::Group(children) => unchanging(children),
+        Body::Sample { data, .. } => constant(data),
+    })
+}
+/// The headers of recorded tracks; an unchanging shape keeps one sample.
+fn recorded(tracks: Vec<Track>, fast: bool) -> Vec<Property> {
+    tracks
+        .into_iter()
+        .map(|Track { name, meta, body }| {
+            let kind = match body {
+                Body::Group(children) => Kind::Group(recorded(children, fast)),
+                Body::Sample { pod, extent, array, sampled, mut data } => {
+                    if fast {
+                        data.truncate(1);
                     }
-                })
-                .collect::<Result<_>>()?;
-            (
-                "AbcGeom_Curve_v2",
-                true,
-                curve_props(&curves, time)?,
-                Vec::new(),
-            )
-        }
-        Geometry::Points(_) => {
-            let points: Vec<_> = shapes
-                .iter()
-                .map(|s| {
-                    if let Geometry::Points(p) = s {
-                        Ok(p)
-                    } else {
-                        Err(Error::Invalid("animated object changed geometry schema"))
+                    Kind::Sample {
+                        pod,
+                        extent,
+                        array,
+                        time: if sampled && !fast { 2 } else { 0 },
+                        data: data.into_iter().map(Data::Written).collect(),
                     }
-                })
-                .collect::<Result<_>>()?;
-            (
-                "AbcGeom_Points_v1",
-                true,
-                point_props(&points, time)?,
-                Vec::new(),
-            )
-        }
-        Geometry::Camera(_) => {
-            let core = shapes
-                .iter()
-                .map(|s| {
-                    if let Geometry::Camera(c) = s {
-                        Ok(f64s(*c))
-                    } else {
-                        Err(Error::Invalid("animated object changed geometry schema"))
-                    }
-                })
-                .collect::<Result<_>>()?;
-            (
-                "AbcGeom_Camera_v1",
-                false,
-                vec![Property::s(".core", "", 11, 16, time, core)],
-                Vec::new(),
-            )
-        }
+                }
+            };
+            Property { name, meta, kind }
+        })
+        .collect()
+}
+
+fn encode_shape<W: Write + Seek>(
+    w: &mut Writer<W>,
+    name: String,
+    stream: ShapeStream,
+    user: Vec<UserProperty>,
+) -> Result<Child> {
+    let shape = stream.shape.ok_or(Error::Invalid("shape without samples"))?;
+    let fast = unchanging(&stream.tracks) && stream.face_sets.values().all(|data| constant(data));
+    let (schema, base) = match shape {
+        Shape::Mesh { subd: true } => ("AbcGeom_SubD_v1", true),
+        Shape::Mesh { subd: false } => ("AbcGeom_PolyMesh_v1", true),
+        Shape::Curves => ("AbcGeom_Curve_v2", true),
+        Shape::Points => ("AbcGeom_Points_v1", true),
+        Shape::Camera => ("AbcGeom_Camera_v1", false),
     };
+    // A face set's bounds are its mesh's.
+    let bounds = stream
+        .tracks
+        .iter()
+        .find(|t| t.name == ".selfBnds" && !stream.face_sets.is_empty())
+        .cloned();
+    let mut children = Vec::new();
+    for (set, faces) in stream.face_sets {
+        let schema = "AbcGeom_FaceSet_v1";
+        let meta = format!("schema={schema};schemaBaseType=AbcGeom_GeomBase_v1");
+        let mut tracks: Vec<_> = bounds.iter().cloned().collect();
+        tracks.push(Track {
+            name: ".faces".into(),
+            meta: String::new(),
+            body: Body::Sample { pod: 6, extent: 1, array: true, sampled: true, data: faces },
+        });
+        let props = vec![Property::group(".faceset", &meta, recorded(tracks, fast))];
+        let (handle, hash) = w.object(props, Vec::new())?;
+        children.push(Child {
+            name: set,
+            meta: format!("{meta};schemaObjTitle={schema}:.faceset"),
+            handle,
+            hash,
+        });
+    }
+    let props = recorded(stream.tracks, fast);
+    let mut props = props;
+    if !user.is_empty() {
+        // The SubD writer already made the group that holds its levels.
+        let existing = match props.iter().position(|p| p.name == ".userProperties") {
+            Some(i) => match props.remove(i).kind {
+                Kind::Group(children) => children,
+                Kind::Sample { .. } => return Err(Error::Invalid("invalid user properties")),
+            },
+            None => Vec::new(),
+        };
+        props.push(user_properties(existing, user));
+    }
     let mut meta = format!("schema={schema}");
     if base {
         meta.push_str(";schemaBaseType=AbcGeom_GeomBase_v1");
@@ -655,16 +901,29 @@ fn position<'a>(v: impl Iterator<Item = &'a [[f32; 3]]>, scope: &str, time: u8) 
         10,
         3,
         time,
-        v.map(|p| f32s(p.iter().copied().flat_map(to_abc_point)))
-            .collect(),
+        v.map(|points| {
+            let mut out = Vec::with_capacity(std::mem::size_of_val(points));
+            for &point in points {
+                out.extend_from_slice(to_abc_point(point).map(f32::to_le_bytes).as_flattened());
+            }
+            out
+        }).collect(),
     )
 }
-fn corner_map(counts: &[u32], indices: &[u32]) -> Vec<u32> {
+fn face_index_bytes(counts: &[u32], indices: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(std::mem::size_of_val(indices));
+    if counts.iter().all(|&n| n == 3) {
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            out.extend_from_slice([c, b, a].map(u32::to_le_bytes).as_flattened());
+        }
+        return out;
+    }
     let mut start = 0;
-    let mut out = Vec::with_capacity(indices.len());
     for &n in counts {
         let end = start + n as usize;
-        out.extend(indices[start..end].iter().rev());
+        for &index in indices[start..end].iter().rev() {
+            out.extend_from_slice(&index.to_le_bytes());
+        }
         start = end;
     }
     out
@@ -746,7 +1005,7 @@ fn param(
         match v.values {
             Values::Floats(v) if pod == 10 => {
                 if uv {
-                    let mut map = HashMap::new();
+                    let mut map = FxHashMap::default();
                     let mut packed = Vec::new();
                     let index = v.chunks_exact(2).enumerate().map(|(i, xy)| {
                         if !pack {
@@ -766,7 +1025,7 @@ fn param(
                 }
             }
             Values::Integers(v) if pod == 6 => {
-                data.push(v.into_iter().flat_map(i32::to_le_bytes).collect())
+                data.push(words(v.into_iter().map(i32::to_le_bytes)))
             }
             Values::Booleans(v) if pod == 0 => data.push(v.into_iter().map(u8::from).collect()),
             _ => return Err(Error::Invalid("animated geometry parameter changed type")),
@@ -788,6 +1047,7 @@ fn param(
 fn arbitrary<'a>(
     samples: impl Clone + Iterator<Item = (&'a [Attribute], Option<&'a Mesh>)>,
     time: u8,
+    pack_uv: bool,
 ) -> Result<Option<Property>> {
     let names: BTreeSet<_> = samples
         .clone()
@@ -796,16 +1056,14 @@ fn arbitrary<'a>(
         .collect();
     let mut props = Vec::new();
     for name in names {
-        let values = samples
-            .clone()
-            .map(|(attrs, mesh)| {
-                attrs
-                    .iter()
-                    .find(|a| a.name == name)
-                    .map(|a| prepared_attr(a, mesh, a.name == "velocity"))
-            })
-            .collect();
-        props.extend(param(name, values, time, false, false)?);
+        let values: Vec<_> = samples.clone().map(|(attrs, mesh)| {
+            attrs.iter().find(|a| a.name == name).map(|a| prepared_attr(a, mesh, false))
+        }).collect();
+        let uv = values.iter().flatten().next().is_some_and(|a| {
+            a.scope == Scope::FaceVarying && a.extent == 2 && a.interpretation == "vector"
+                && matches!(a.values, Values::Floats(_))
+        });
+        props.extend(param(name, values, time, uv, pack_uv)?);
     }
     Ok((!props.is_empty()).then(|| Property::group(".arbGeomParams", "", props)))
 }
@@ -849,7 +1107,7 @@ fn mesh_props(mesh: &[&Mesh], time: u8, pack_uv: bool) -> Result<Vec<Property>> 
             1,
             time,
             mesh.iter()
-                .map(|m| u32s(corner_map(&m.counts, &m.indices)))
+                .map(|m| face_index_bytes(&m.counts, &m.indices))
                 .collect(),
         ),
         Property::a(
@@ -892,6 +1150,7 @@ fn mesh_props(mesh: &[&Mesh], time: u8, pack_uv: bool) -> Result<Vec<Property>> 
     p.extend(arbitrary(
         mesh.iter().map(|&m| (m.attributes.as_slice(), Some(m))),
         time,
+        pack_uv,
     )?);
     Ok(p)
 }
@@ -1081,9 +1340,11 @@ fn curve_props(curves: &[&Curves], time: u8) -> Result<Vec<Property>> {
                 .collect(),
         ));
     }
+    p.extend(velocities(curves.iter().map(|c| c.attributes.as_slice()), time)?);
     p.extend(arbitrary(
         curves.iter().map(|c| (c.attributes.as_slice(), None)),
         time,
+        false,
     )?);
     Ok(p)
 }
@@ -1152,6 +1413,7 @@ fn point_props(points: &[&Points], time: u8) -> Result<Vec<Property>> {
     p.extend(arbitrary(
         points.iter().map(|p| (p.attributes.as_slice(), None)),
         time,
+        false,
     )?);
     Ok(p)
 }

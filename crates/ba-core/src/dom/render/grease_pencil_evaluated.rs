@@ -47,7 +47,11 @@ impl Origin {
             out.extend_from_slice(a.element(*i)?);
             return Some(());
         }
-        let kind = a.kind.0;
+        let kind=a.kind.0;
+        if kind==12 {
+            out.resize(out.len()+width,0);
+            return Some(());
+        }
         let count = a.kind.components();
         let mut result = [0.; 16];
         for &(i, w) in weights {
@@ -89,9 +93,11 @@ impl Origin {
 }
 
 pub(in crate::dom) struct Drawing<'a> {
+    pub(in crate::dom) layer: Value<'a>,
     pub(in crate::dom) source: Value<'a>,
     pub(in crate::dom) curves: Vec<Stroke>,
     pub(in crate::dom) groups: Vec<String>,
+    pub(in crate::dom) edit_hint:Option<Vec<Vec3>>,
 }
 impl Stroke {
     pub(in crate::dom) fn vertices(&self) -> impl Iterator<Item = ([f32; 3], &[(usize, f32)])> {
@@ -105,6 +111,8 @@ impl Stroke {
     pub(in crate::dom) fn count(&self) -> usize {
         self.points.len()
     }
+    pub(in crate::dom) fn into_spline(self) -> Spline { self.spline }
+    pub(in crate::dom) fn is_bezier(&self) -> bool { matches!(self.spline, Spline::Bezier { .. }) }
     pub(in crate::dom) fn derived_attributes(
         &self,
     ) -> impl Iterator<Item = (&'static str, (gp::AttrType, u8))> {
@@ -158,6 +166,7 @@ impl Stroke {
     ) -> Option<()> {
         let width = kind.size()?;
         if domain == 0 {
+            let first=out.len()/width;
             for p in &self.points {
                 match name {
                     "position" => {
@@ -171,6 +180,12 @@ impl Stroke {
                         out.extend(p.color.to_array().into_iter().flat_map(f32::to_le_bytes))
                     }
                     "miter_angle" => out.extend(p.miter.to_le_bytes()),
+                    "handle_left" | "handle_right" if matches!(self.spline,Spline::Bezier{..}) => {
+                        let Spline::Bezier {handles,..}=&self.spline else { unreachable!() };
+                        let i=(out.len()/width).wrapping_sub(first);
+                        let h=handles[i][usize::from(name=="handle_right")].0;
+                        out.extend(h.to_array().into_iter().flat_map(f32::to_le_bytes));
+                    },
                     _ => {
                         if let Some(a) = a {
                             p.origin.write(a, out)?;
@@ -221,6 +236,13 @@ pub(in crate::dom) fn drawing<'a>(
     mesh: bool,
     warnings: &mut Vec<String>,
 ) -> Option<Vec<Drawing<'a>>> {
+    layer_drawings(engine,side,snapshot,object_old,mesh,false,false,warnings)
+}
+
+pub(in crate::dom) fn layer_drawings<'a>(
+    engine: &NativeEngine, side:&'a BlendSidecar, snapshot:&Snapshot,
+    object_old:u64,mesh:bool,include_hidden:bool,edit_hints:bool,warnings:&mut Vec<String>,
+)->Option<Vec<Drawing<'a>>> {
     let file = side.blend();
     let obj = file.get(object_old)?;
     let data = obj.follow("data")?;
@@ -229,8 +251,12 @@ pub(in crate::dom) fn drawing<'a>(
     let frame = root_record.frame;
     let model = entity_matrix(side, snapshot, object_old)?;
     let driver = |old| entity_matrix(side, snapshot, old);
+    let outline_view = engine.active_scene().ok().and_then(|h| engine.value(h).ok())
+        .and_then(|scene| driver(scene.ptr("camera")))
+        .map(|camera| camera.inverse()).filter(|m| m.is_finite());
     let inv = model.inverse();
-    let mut poses = deform::PoseCache::new(file, frame as f32 + root_record.subframe);
+    let dir = engine.doc.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut poses = deform::PoseCache::new(file, dir, frame as f32 + root_record.subframe);
     let mods = obj
         .list("modifiers")
         .filter(|m| m.int("modifier.mode") & 1 != 0)
@@ -254,7 +280,7 @@ pub(in crate::dom) fn drawing<'a>(
             }
             parent = node.follow("base.parent");
         }
-        if parent.is_some() {
+        if !include_hidden && parent.is_some() {
             continue;
         }
         let timeline = time::frame_at(
@@ -298,6 +324,17 @@ pub(in crate::dom) fn drawing<'a>(
         } else {
             Vec::new()
         };
+        let tint=Vec4::from_array(gp::attr(data,gp::LAYER_ATTRIBUTES,"tint_color").and_then(|a|a.float(index)).unwrap_or([0.;4]));
+        let radius=gp::attr(data,gp::LAYER_ATTRIBUTES,"radius_offset").and_then(|a|a.float::<1>(index)).map_or(0.,|a|a[0]);
+        if radius!=0. || tint.w!=0. {
+            for curve in &mut curves {
+                curve.fill_vertex=curve.fill_vertex*(1.-tint.w)+tint*tint.w;
+                for point in &mut curve.points {
+                    point.radius+=radius;
+                    point.color=point.color*(1.-tint.w)+tint*tint.w;
+                }
+            }
+        }
         let mut group_names = groups.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let mut lineart = HashMap::new();
         if mods.iter().any(|m| {
@@ -319,22 +356,34 @@ pub(in crate::dom) fn drawing<'a>(
                 warnings,
             );
         }
-        if curves.is_empty() && lineart.values().all(Vec::is_empty) {
+        if curves.is_empty() && lineart.values().all(Vec::is_empty) && !(include_hidden && raw.is_some()) {
             continue;
         }
         let groups = group_names.iter().map(String::as_str).collect::<Vec<_>>();
         // Blender turns Beziers into polyline control geometry before deformers
         // that would otherwise invalidate the tangent handles.
-        if mods
-            .iter()
-            .any(|m| modifiers::changes_control_points(*m, layer, data, index))
-        {
+        let first_deformer=mods.iter().find(|&&m|modifiers::changes_control_points(m,layer,data,index));
+        let use_edit_controls=edit_hints && first_deformer.is_some_and(|m|m.ty()=="GreasePencilArmatureModifierData");
+        if first_deformer.is_some() && !use_edit_controls {
             for s in &mut curves {
                 if matches!(s.spline, Spline::Bezier { .. }) {
                     evaluated_polyline(s);
                 }
             }
         }
+        let outline_view = outline_view.filter(|_| mods.iter().any(|m|
+            m.ty() == "GreasePencilOutlineModifierData" && modifiers::allow_layer(*m, layer, data, index)));
+        let layer_transform = (mesh || outline_view.is_some()).then(|| {
+            let parent = layer.ptr("parent");
+            driver(parent).map_or(Mat4::IDENTITY, |w| {
+                inv * w
+                    * poses.bone(parent, layer.string("parsubstr")).unwrap_or(Mat4::IDENTITY)
+                    * Mat4::from_cols_array(&layer.floats("parentinv"))
+            }) * record_transform(layer, "translation", "rotation", "scale")
+        });
+        let original_count=timeline.original.key.and_then(|k|gp::drawing_at(data,k.index))
+            .and_then(gp::counts).map_or(0,|(points,_)|points);
+        let mut hint:Option<Vec<Vec3>>=None;
         modifiers::evaluate(
             &mods,
             layer,
@@ -344,6 +393,7 @@ pub(in crate::dom) fn drawing<'a>(
             &timeline,
             obj,
             model,
+            outline_view.zip(layer_transform).map(|(camera, layer)| camera * model * layer),
             driver,
             &mut poses,
             &groups,
@@ -353,17 +403,20 @@ pub(in crate::dom) fn drawing<'a>(
             &[],
             &mut lineart,
             &mut curves,
+            |strokes,after| {
+                if !edit_hints {return;}
+                if !after && hint.is_none() {
+                    hint=Some(if strokes.iter().map(Stroke::count).sum::<usize>()==original_count {
+                        strokes.iter().flat_map(|s|s.points.iter().map(|p|p.xyz)).collect()
+                    }else{Vec::new()});
+                }else if after && let Some(positions)=&mut hint && !positions.is_empty()
+                    && strokes.iter().map(Stroke::count).sum::<usize>()==positions.len() {
+                    for (p,q) in positions.iter_mut().zip(strokes.iter().flat_map(|s|&s.points)) {*p=q.xyz;}
+                }
+            },
             |m, detail| modifier_warning(warnings, obj, m, detail),
         );
-        if mesh {
-            let parent = layer.ptr("parent");
-            let to_object = driver(parent).map_or(Mat4::IDENTITY, |w| {
-                inv * w
-                    * poses
-                        .bone(parent, layer.string("parsubstr"))
-                        .unwrap_or(Mat4::IDENTITY)
-                    * Mat4::from_cols_array(&layer.floats("parentinv"))
-            }) * record_transform(layer, "translation", "rotation", "scale");
+        if let Some(to_object) = layer_transform.filter(|_| mesh) {
             if !to_object.is_finite() {
                 return None;
             }
@@ -380,9 +433,11 @@ pub(in crate::dom) fn drawing<'a>(
             }
         }
         output.push(Drawing {
+            layer,
             source,
             curves,
             groups: group_names,
+            edit_hint:hint,
         });
     }
     Some(output)

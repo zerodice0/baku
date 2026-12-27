@@ -1,6 +1,6 @@
 //! Geometry group interface and its mirrors on group nodes.
 
-use super::{EncodedField, RecordData, SocketDecl, node_tree, sync_sockets};
+use super::{EncodedField, RecordData, SocketDecl, field_layout, node_tree, sync_sockets};
 use crate::dom::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::Value as Record;
 use std::collections::HashSet;
@@ -30,7 +30,7 @@ fn children(panel: Record<'_>) -> Vec<u64> {
         .collect()
 }
 
-fn walk(tree: Record<'_>) -> Result<Vec<(Option<u64>, u64)>> {
+pub(in crate::dom) fn walk(tree: Record<'_>) -> Result<Vec<(Option<u64>, u64)>> {
     let mut out = Vec::new();
     let mut pending = children(root(tree)?)
         .into_iter()
@@ -227,7 +227,7 @@ impl NativeEngine {
     }
 
     pub fn geometry_interface_parent(&self, item: Handle) -> Result<Option<Handle>> {
-        let tree = self.handle(Key::id(item.owner()))?;
+        let tree = node_tree(self, item)?;
         let v = self.value(tree)?;
         let (parent, _) = walk(v)?
             .into_iter()
@@ -236,6 +236,16 @@ impl NativeEngine {
         parent
             .map(|p| self.handle(Key::data(tree.owner(), p)))
             .transpose()
+    }
+
+    pub fn editor_mark_inspect_output(&mut self, tree: Handle, identifier: &str) -> Result<()> {
+        let item = self.geometry_interface_items(tree)?.into_iter()
+            .find(|&h| self.value(h).is_ok_and(|v| v.string("identifier") == identifier))
+            .ok_or_else(|| ShimError::missing("inspect output socket"))?;
+        self.edit(|edit| {
+            let flags = edit.value(item.key)?.int("flag") | (1 << 7);
+            edit.int(item.key, "flag", flags)
+        })
     }
 
     pub fn node_editor_interface_active(&self, tree: Handle) -> Result<Option<Handle>> {
@@ -277,6 +287,55 @@ impl NativeEngine {
         Ok((!existing).then_some(active))
     }
 
+    pub fn node_editor_panel_toggle_target(&self, tree: Handle, unlink: bool) -> Result<Option<(Handle, Handle)>> {
+        let Some(active) = self.node_editor_interface_active(tree)? else { return Ok(None); };
+        let value = self.value(active)?;
+        let panel = if unlink {
+            if value.ty() != "bNodeTreeInterfacePanel" { return Ok(None); }
+            active
+        } else {
+            if value.ty() != "bNodeTreeInterfaceSocket" || value.string("socket_type") != "NodeSocketBool"
+                || value.int("flag") & (INPUT | OUTPUT) != INPUT
+            { return Ok(None); }
+            let Some(panel) = self.geometry_interface_parent(active)? else { return Ok(None); };
+            panel
+        };
+        let value = self.value(panel)?;
+        let first = children(value).into_iter().next().and_then(|old| value.get(old));
+        let toggle = first.filter(|first| first.ty() == "bNodeTreeInterfaceSocket" && first.int("flag") & (1 << 8) != 0);
+        if unlink {
+            toggle.map(|v| self.handle(Key::data(tree.owner(), v.old())).map(|socket| (panel, socket))).transpose()
+        } else {
+            Ok(toggle.is_none().then_some((panel, active)))
+        }
+    }
+
+    pub fn node_editor_change_panel_toggle(&mut self, tree: Handle, unlink: bool) -> Result<bool> {
+        let Some((panel, socket)) = self.node_editor_panel_toggle_target(tree, unlink)? else { return Ok(false); };
+        let name = self.value(panel)?.string("name").to_owned();
+        self.transaction(|e| {
+            if !unlink { e.geometry_interface_move(tree, socket, Some(panel), 0)?; }
+            e.set_str(socket, "name", &name)?;
+            let active = if unlink { socket } else { panel };
+            let items = e.geometry_interface_items(tree)?;
+            e.edit(|edit| {
+                for item in items {
+                    let v = edit.value(item.key)?;
+                    let old = v.int("flag");
+                    let select = if v.ty() == "bNodeTreeInterfacePanel" { 16 } else { 1 << 11 };
+                    let mut flag = old & !select;
+                    if item == socket {
+                        flag = if unlink { flag & !(1 << 8) } else { flag | (1 << 8) };
+                    }
+                    if flag != old { edit.int(item.key, "flag", flag)?; }
+                }
+                Ok(())
+            })?;
+            e.node_editor_set_active_interface(tree, active)?;
+            Ok(true)
+        })
+    }
+
     pub fn node_editor_interface_add_panel_toggle(&mut self, tree: Handle) -> Result<bool> {
         let Some(panel) = self.node_editor_interface_panel_without_toggle(tree)? else { return Ok(false); };
         let name = self.value(panel)?.string("name").to_owned();
@@ -297,6 +356,18 @@ impl NativeEngine {
             let copied = e.copy_editor_interface_item(tree, item, parent)?;
             e.node_editor_place_interface_after(tree, copied, parent, item)?;
             e.node_editor_set_active_interface(tree, copied)
+        })
+    }
+
+    /// `NodeTreeInterface.copy`: a copy of the item placed right after it.
+    pub fn geometry_interface_copy(&mut self, tree: Handle, item: Handle) -> Result<Handle> {
+        self.writable(tree)?;
+        checked_item(tree, item, &walk(self.value(tree)?)?)?;
+        let parent = self.geometry_interface_parent(item)?;
+        self.transaction(|e| {
+            let copied = e.copy_editor_interface_item(tree, item, parent)?;
+            e.node_editor_place_interface_after(tree, copied, parent, item)?;
+            Ok(copied)
         })
     }
 
@@ -377,9 +448,10 @@ impl NativeEngine {
     ) -> Result<Handle> {
         self.writable(tree)?;
         let view = self.value(tree)?;
-        if view.string("idname") != "GeometryNodeTree" {
-            return Err(ShimError::value("expected a GeometryNodeTree"));
+        if view.ty() != "bNodeTree" {
+            return Err(ShimError::value("expected a node tree"));
         }
+        let shader = view.string("idname") == "ShaderNodeTree";
         let items = walk(view)?;
         let parent = checked_parent(tree, parent, &items)?;
         let panel = panel(view, parent)?;
@@ -440,9 +512,9 @@ impl NativeEngine {
                             | "NodeSocketSound"
                             | "NodeSocketBundle"
                             | "NodeSocketClosure"
-                    ) {
+                    ) && !(shader && idname == "NodeSocketShader") {
                         return Err(ShimError::value(format!(
-                            "invalid geometry group socket type {idname:?}"
+                            "invalid group socket type {idname:?}"
                         )));
                     }
                     let code = socket_type(idname)?;
@@ -588,6 +660,49 @@ impl NativeEngine {
         })
     }
 
+    pub fn editor_ensure_node_panel_state(&mut self, node: Handle, id: i32, closed: bool) -> Result<()> {
+        self.writable(node)?;
+        let value=self.value(node)?;
+        if value.ty()!="bNode" {return Err(ShimError::value("expected a node"));}
+        let id=i64::from(id);
+        let mut states=value.array("panel_states_array").map(|row|(row.int("identifier"),row.int("flag")&1!=0)).collect::<Vec<_>>();
+        if states.iter().any(|&(existing,_)|existing==id) {return Ok(());}
+        states.push((id,closed));
+        self.sync_group_node_panels(node,&states)
+    }
+
+    fn sync_group_node_panels(&mut self, node: Handle, panels: &[(i64,bool)]) -> Result<()> {
+        let value = self.value(node)?;
+        let old = value.ptr("panel_states_array");
+        let saved = value.array("panel_states_array").map(|row| (row.int("identifier"),row.int("flag"))).collect::<Vec<_>>();
+        if saved.iter().map(|&(id,_)| id).eq(panels.iter().map(|&(id,_)| id)) { return Ok(()); }
+        let flags = saved.into_iter().collect::<std::collections::HashMap<_,_>>();
+        self.edit(|edit| {
+            let new = if panels.is_empty() {
+                0
+            } else {
+                let (id,_,stride) = field_layout(edit,"bNodePanelState","identifier")?;
+                let (flag,_,_) = field_layout(edit,"bNodePanelState","flag")?;
+                let endian = edit.file.header().endian;
+                let array = edit.add(node.owner(),"bNodePanelState",panels.len())?;
+                let bytes = edit.bytes_mut(array)?;
+                for (row,&(identifier,default_closed)) in bytes.chunks_exact_mut(stride).zip(panels) {
+                    let identifier32 = identifier as i32;
+                    row[id..id+4].copy_from_slice(&match endian {
+                        ba_blend::Endian::Little => identifier32.to_le_bytes(),
+                        ba_blend::Endian::Big => identifier32.to_be_bytes(),
+                    });
+                    row[flag] = flags.get(&identifier).map_or(u8::from(default_closed),|&flag| flag as u8);
+                }
+                array.old
+            };
+            edit.ptr(node.key,"panel_states_array",new)?;
+            edit.int(node.key,"num_panel_states",panels.len() as i64)?;
+            if old != 0 { edit.delete(Key::data(node.owner(),old))?; }
+            Ok(())
+        })
+    }
+
     /// Reconcile sockets by interface identifier, dropping links only when a socket is removed.
     pub fn sync_group_node_sockets(&mut self, node: Handle, tree: Option<Handle>) -> Result<()> {
         let host = node_tree(self, node)?;
@@ -595,9 +710,13 @@ impl NativeEngine {
         let group_io = matches!(idname, "NodeGroupInput" | "NodeGroupOutput");
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
+        let mut panels = Vec::new();
         if let Some(tree) = tree {
             for h in self.geometry_interface_items(tree)? {
                 let item = self.value(h)?;
+                if item.ty() == "bNodeTreeInterfacePanel" && !group_io {
+                    panels.push((item.int("identifier"),item.int("flag") & 1 != 0));
+                }
                 if item.ty() != "bNodeTreeInterfaceSocket" {
                     continue;
                 }
@@ -638,19 +757,20 @@ impl NativeEngine {
                 inputs.push(simple_socket("NodeSocketVirtual", "__extend__", "", true)?);
             }
         }
-        sync_sockets(self, host, node, [&inputs, &outputs])
+        self.transaction(|e| {
+            sync_sockets(e,host,node,[&inputs,&outputs])?;
+            if !group_io { e.sync_group_node_panels(node,&panels)?; }
+            Ok(())
+        })
     }
 
     pub(in crate::dom) fn refresh_geometry_interface(&mut self, tree: Handle) -> Result<()> {
         for candidate in self.items(Kind::ShaderNodeTree) {
-            if self.value(candidate)?.string("idname") != "GeometryNodeTree" {
-                continue;
-            }
             for node in self.nodes(candidate)? {
                 let value = self.value(node)?;
                 if (candidate == tree
                     && matches!(value.string("idname"), "NodeGroupInput" | "NodeGroupOutput"))
-                    || (value.string("idname") == "GeometryNodeGroup"
+                    || (matches!(value.string("idname"),"GeometryNodeGroup" | "ShaderNodeGroup" | "CompositorNodeGroup" | "TextureNodeGroup")
                         && value.ptr("id") == tree.old())
                 {
                     self.sync_group_node_sockets(node, Some(tree))?;

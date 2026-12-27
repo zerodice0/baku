@@ -2,13 +2,15 @@ use super::author::deform_only;
 use super::{Handle, Key, NativeEngine, Result, ShimError};
 use crate::bmesh::{Edge, attrs::{AttrElem, ShapeKeyLayer}};
 use crate::blend_bridge::modifiers::DirectModifier;
-use crate::dom::mesh::{MeshGeometry, ModifierLayer, mesh_shape_layers};
-use ba_blend::mesh::{ColorAttribute, CustomNormals, Mesh, MeshDomain};
+use crate::dom::mesh::{
+    MeshGeometry, ModifierLayer, decode_attr_elems, encode_attr_elems, mesh_shape_layers,
+};
+use ba_blend::Endian;
+use ba_blend::mesh::{ATTR_FLOAT2, ATTR_STRING, AttributeLayer, CustomNormals, Mesh, MeshDomain};
 use glam::{Vec2, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const NOT_FIRST: &str = "Applied modifier was not first, result may not be as expected";
-const CARRIER: &str = ".baku_apply_attr.";
 
 fn non_geometrical(kind: &str) -> bool {
     matches!(
@@ -32,104 +34,25 @@ fn slot_kind(domain: MeshDomain) -> Result<&'static str> {
     }
 }
 
-struct Carry {
-    names: Vec<String>,
-    domain: MeshDomain,
-    shape: AttrElem,
-    values: Vec<Vec<[f32; 4]>>,
-}
-
-fn int_channels(value: i32) -> [f32; 2] {
-    [(value >> 16) as f32, (value as u16) as f32]
-}
-
-fn int_value(v: [f32; 2]) -> i32 {
-    (f64::from(v[0]) * 65536.0 + f64::from(v[1])).round() as i32
-}
-
-fn pack(value: AttrElem, part: usize) -> [f32; 4] {
-    match value {
-        AttrElem::Bool(b) => [u8::from(b).into(), 0., 0., 0.],
-        AttrElem::Int8(i) => [i.into(), 0., 0., 0.],
-        AttrElem::Int16_2([i, j]) => [i.into(), j.into(), 0., 0.],
-        AttrElem::Float4x4(m) => m[part * 4..part * 4 + 4].try_into().expect("matrix column"),
-        AttrElem::Int(i) => {
-            let [a, b] = int_channels(i);
-            [a, b, 0., 0.]
-        }
-        AttrElem::Int2([i, j]) => {
-            let [a, b] = int_channels(i);
-            let [c, d] = int_channels(j);
-            [a, b, c, d]
-        }
-        AttrElem::Float(x) => [x, 0., 0., 0.],
-        AttrElem::Float2([x, y]) => [x, y, 0., 0.],
-        AttrElem::Float3([x, y, z]) => [x, y, z, 0.],
-        AttrElem::ColorFloat(c) => c,
-        AttrElem::ColorByte(c) => c.map(f32::from),
-    }
-}
-
-fn unpack(shape: AttrElem, [a, b, c, d]: [f32; 4]) -> AttrElem {
-    match shape {
-        AttrElem::Bool(_) => AttrElem::Bool(a >= 0.5),
-        AttrElem::Int8(_) => AttrElem::Int8(a.round() as i8),
-        AttrElem::Int16_2(_) => AttrElem::Int16_2([a.round() as i16, b.round() as i16]),
-        AttrElem::Float4x4(_) => unreachable!("matrices use four carriers"),
-        AttrElem::Int(_) => AttrElem::Int(int_value([a, b])),
-        AttrElem::Int2(_) => AttrElem::Int2([int_value([a, b]), int_value([c, d])]),
-        AttrElem::Float(_) => AttrElem::Float(a),
-        AttrElem::Float2(_) => AttrElem::Float2([a, b]),
-        AttrElem::Float3(_) => AttrElem::Float3([a, b, c]),
-        AttrElem::ColorFloat(_) => AttrElem::ColorFloat([a, b, c, d]),
-        AttrElem::ColorByte(_) => AttrElem::ColorByte([a, b, c, d].map(|v| v.round() as u8)),
-    }
-}
-
-fn carry(carries: &mut Vec<Carry>, domain: MeshDomain, values: impl IntoIterator<Item = AttrElem>) {
-    let mut values = values.into_iter();
-    let first = values.next();
-    let shape = first.unwrap_or(AttrElem::Float(0.));
-    let width = if matches!(shape, AttrElem::Float4x4(_)) { 4 } else { 1 };
-    let mut packed: Vec<Vec<[f32; 4]>> = (0..width).map(|_| Vec::new()).collect();
-    for value in first.into_iter().chain(values) {
-        for (part, column) in packed.iter_mut().enumerate() {
-            column.push(pack(value, part));
-        }
-    }
-    carries.push(Carry {
-        names: (0..width).map(|part| format!("{CARRIER}{}.{}", carries.len(), part)).collect(),
-        domain,
-        shape,
-        values: packed,
-    });
-}
-
-fn unpack_carry(cage: &Mesh, channel: &Carry, count: usize) -> Option<Vec<AttrElem>> {
-    if matches!(channel.shape, AttrElem::Float4x4(_)) {
-        let [a, b, c, d] = channel.names.as_slice() else { unreachable!("matrix carrier layout") };
-        let (a, b, c, d) = (find_carry(cage, a, count)?, find_carry(cage, b, count)?, find_carry(cage, c, count)?, find_carry(cage, d, count)?);
-        Some((0..count).map(|i| {
-            let mut matrix = [0.; 16];
-            for (part, values) in [a, b, c, d].into_iter().enumerate() {
-                matrix[part * 4..part * 4 + 4].copy_from_slice(&values[i]);
-            }
-            AttrElem::Float4x4(matrix)
-        }).collect())
-    } else {
-        Some(find_carry(cage, &channel.names[0], count)?.iter().map(|&v| unpack(channel.shape, v)).collect())
-    }
-}
-
 fn edge(a: usize, b: usize) -> Edge {
     [a.min(b), a.max(b)]
 }
 
-fn find_carry<'a>(cage: &'a Mesh, carrier: &str, len: usize) -> Option<&'a [[f32; 4]]> {
-    cage.colors
+/// The values of a generic layer the evaluated mesh still carries.
+fn layer_values(cage: &Mesh, layer: &ModifierLayer, count: usize) -> Option<Vec<AttrElem>> {
+    let carried = cage.layer(&layer.name).filter(|c| {
+        c.domain == layer.domain && c.data_type == layer.data_type && c.len() == count
+    });
+    if let Some(carried) = carried {
+        return decode_attr_elems(carried.data_type, &carried.data, count, false, Endian::Little);
+    }
+    if layer.data_type != ATTR_FLOAT2 {
+        return None;
+    }
+    cage.float2_attributes
         .iter()
-        .find(|c| c.name == carrier && c.values.len() == len)
-        .map(|c| c.values.as_slice())
+        .find(|a| a.name == layer.name && a.domain == layer.domain && a.values.len() == count)
+        .map(|a| a.values.iter().copied().map(AttrElem::Float2).collect())
 }
 
 fn missing(name: &str, domain: MeshDomain) -> ShimError {
@@ -143,6 +66,8 @@ struct FlatBake {
     geometry: MeshGeometry,
     corner_edges: Vec<i32>,
     layers: Vec<ModifierLayer>,
+    // String layers travel as their stored 256-byte elements.
+    strings: Vec<AttributeLayer>,
     // `None` when the stored vertex groups stay as they are.
     weights: Option<Vec<Vec<(u32, f32)>>>,
     has_groups: bool,
@@ -184,6 +109,25 @@ fn merge_uvs(
         for (&v, value) in vertices.iter().zip(&mut layer.values) {
             if let AttrElem::Float2(uv) = value {
                 merge(&mut first, &mut seams, v, uv);
+            }
+        }
+    }
+}
+
+impl NativeEngine {
+    /// `BKE_mesh_merge_customdata_for_apply_modifier` on an evaluated polygon mesh.
+    pub fn merge_polygon_uvs(mesh: &mut Mesh) {
+        let points = mesh.positions.len();
+        let corners = &mesh.corner_verts;
+        let merged = |values: &std::sync::Arc<[[f32; 2]]>| {
+            let mut copy = values.to_vec();
+            merge_uvs(corners, &mut copy, &mut [], points);
+            std::sync::Arc::<[[f32; 2]]>::from(copy)
+        };
+        if mesh.uvs.len() == corners.len() { mesh.uvs = merged(&mesh.uvs); }
+        for attr in mesh.uv_maps.iter_mut().chain(&mut mesh.float2_attributes) {
+            if attr.domain == MeshDomain::Corner && attr.values.len() == corners.len() {
+                attr.values = merged(&attr.values);
             }
         }
     }
@@ -268,33 +212,27 @@ fn bake_flat(
     }
     let mut layers = engine.modifier_layers(authored, &source)?;
     let shapes = mesh_shape_layers(engine.document(), authored, source.positions.len(), |i| Vec3::from(source.positions[i]));
-    let mut carriers = Vec::new();
-    let mut provenance = None;
     let remaps = !deform_only(kind) && !non_geometrical(kind);
-    let mut channels = vec![None; layers.len()];
-    if remaps {
-        for domain in [MeshDomain::Point, MeshDomain::Face, MeshDomain::Corner] {
-            for (i, layer) in layers.iter().enumerate().filter(|(_, l)| l.domain == domain) {
-                channels[i] = Some(carriers.len());
-                carry(&mut carriers, domain, layer.values.iter().copied());
-            }
-        }
-        if matches!(kind, "ARRAY" | "MIRROR" | "BUILD") && layers.iter().any(|l| l.domain == MeshDomain::Edge) {
-            provenance = Some(carriers.len());
-            carry(&mut carriers, MeshDomain::Point, (0..source.positions.len()).map(|i| AttrElem::Int(i as i32)));
-        }
+    if !deform_only(kind) {
+        // `float2` layers of points, faces and corners travel in typed fields.
+        source.layers = layers
+            .iter()
+            .filter(|l| l.data_type != ATTR_FLOAT2 || l.domain == MeshDomain::Edge)
+            .map(|l| AttributeLayer {
+                name: l.name.clone(),
+                domain: l.domain,
+                data_type: l.data_type,
+                single: l.single,
+                data: encode_attr_elems(l.data_type, &l.values, Endian::Little).into(),
+            })
+            .collect();
     }
-    for packed in &mut carriers {
-        for (name, values) in packed.names.iter_mut().zip(&mut packed.values) {
-            while source.colors.iter().any(|c| c.name == *name) {
-                name.push('_');
-            }
-            source.colors.push(ColorAttribute {
-                name: name.clone(),
-                domain: packed.domain,
-                values: std::mem::take(values),
-            });
-        }
+    let mut strings: Vec<AttributeLayer> = engine.document().attribute_layers(&source).map_err(ShimError::from)?
+        .into_iter()
+        .filter(|layer| layer.data_type == ATTR_STRING)
+        .collect();
+    if !deform_only(kind) {
+        source.layers.extend(strings.iter().cloned());
     }
     let mut evaluated = crate::blend_bridge::apply_modifier_cage(
         engine.document(), object.old(), modifier.old(), &source,
@@ -321,26 +259,31 @@ fn bake_flat(
     if !evaluated.vertex_groups.is_empty() && evaluated.vertex_groups != source.vertex_groups {
         return Err(ShimError::unsupported("Modifier evaluation changed the mesh vertex group list"));
     }
-    let provenance = provenance.and_then(|i| find_carry(&evaluated, &carriers[i].names[0], points));
     let mut edge_ids = None;
-    for (layer, channel) in layers.iter_mut().zip(channels) {
+    for layer in &mut layers {
         let count = match layer.domain {
             MeshDomain::Point => points,
             MeshDomain::Face => faces,
             MeshDomain::Corner => corners,
             MeshDomain::Edge => {
-                if identical {
+                if identical && !non_geometrical(kind) {
                     continue;
                 }
                 if edges == 0 || (layer.name == "sharp_edge" && evaluated.sharp_edge.len() == edges) {
                     layer.values.clear();
                     continue;
                 }
-                let origins = match provenance {
-                    Some(origins) => Some(origins),
-                    None if kept && edges == source.edges.len() => None,
-                    None => return Err(missing(&layer.name, layer.domain)),
-                };
+                if let Some(values) = layer_values(&evaluated, layer, edges) {
+                    layer.values = values;
+                    continue;
+                }
+                if identical {
+                    continue;
+                }
+                if !kept || edges != source.edges.len() {
+                    return Err(missing(&layer.name, layer.domain));
+                }
+                // A deformation renumbered the edges; match them by their points.
                 let ids = edge_ids.get_or_insert_with(|| {
                     source.edges.iter().enumerate().map(|(i, &[a, b])| {
                         (edge(a as usize, b as usize), i)
@@ -348,25 +291,18 @@ fn bake_flat(
                 });
                 let previous = &layer.values;
                 layer.values = evaluated.edges.iter().map(|&[a, b]| {
-                    let [ai, bi] = [a, b].map(|i| match origins {
-                        Some(origins) => {
-                            let v = origins[i as usize];
-                            int_value([v[0], v[1]]) as usize
-                        }
-                        None => i as usize,
-                    });
-                    ids.get(&edge(ai, bi)).and_then(|&i| previous.get(i)).copied()
+                    ids.get(&edge(a as usize, b as usize)).and_then(|&i| previous.get(i)).copied()
                         .ok_or_else(|| missing(&layer.name, layer.domain))
                 }).collect::<Result<_>>()?;
                 continue;
             }
             MeshDomain::Other => unreachable!("modifier storage layer has a mesh domain"),
         };
-        if layer.domain == MeshDomain::Corner && layer.data_type == 6
+        if layer.domain == MeshDomain::Corner && layer.data_type == ATTR_FLOAT2
             && let Some(uv) = evaluated.uv_map(&layer.name).filter(|u| u.values.len() == corners)
         {
             layer.values = uv.values.iter().copied().map(AttrElem::Float2).collect();
-        } else if let Some(values) = channel.and_then(|i| unpack_carry(&evaluated, &carriers[i], count)) {
+        } else if let Some(values) = layer_values(&evaluated, layer, count) {
             layer.values = values;
         } else if count == 0 {
             layer.values.clear();
@@ -374,11 +310,13 @@ fn bake_flat(
             return Err(missing(&layer.name, layer.domain));
         }
     }
-    if !evaluated.sharp_edge.is_empty() {
+    if !evaluated.sharp_edge.is_empty() && (evaluated.sharp_edge.contains(&true)
+        || layers.iter().any(|layer| layer.domain == MeshDomain::Edge && layer.name == "sharp_edge"))
+    {
         layers.retain(|layer| layer.domain != MeshDomain::Edge || layer.name != "sharp_edge");
         let mut values: Vec<_> = evaluated.sharp_edge.iter().take(edges).copied().map(AttrElem::Bool).collect();
         values.resize(edges, AttrElem::Bool(false));
-        layers.push(ModifierLayer { name: "sharp_edge".into(), data_type: 0, domain: MeshDomain::Edge, values });
+        layers.push(ModifierLayer { name: "sharp_edge".into(), data_type: 0, domain: MeshDomain::Edge, single: false, values });
     }
     if let Some(CustomNormals::Float(domain, normals)) = evaluated.custom_normals.take() {
         let expected = match domain {
@@ -399,7 +337,7 @@ fn bake_flat(
             _ => unreachable!(),
         };
         layers.retain(|l| l.domain != MeshDomain::Corner || l.name != "custom_normal");
-        layers.push(ModifierLayer { name: "custom_normal".into(), data_type: 7, domain: MeshDomain::Corner, values });
+        layers.push(ModifierLayer { name: "custom_normal".into(), data_type: 7, domain: MeshDomain::Corner, single: false, values });
     }
     let mut uvs = if evaluated.uvs.len() == corners {
         evaluated.uvs.to_vec()
@@ -409,6 +347,23 @@ fn bake_flat(
     if merge_customdata && remaps && !evaluated.uvs.is_empty() {
         merge_uvs(&evaluated.corner_verts, &mut uvs, &mut layers, points);
     }
+    let domain_len = |domain| match domain {
+        MeshDomain::Point => points,
+        MeshDomain::Edge => edges,
+        MeshDomain::Face => faces,
+        MeshDomain::Corner => corners,
+        MeshDomain::Other => 0,
+    };
+    strings.retain_mut(|layer| {
+        if let Some(result) = evaluated.layer(&layer.name)
+            .filter(|l| l.data_type == ATTR_STRING && l.len() == domain_len(l.domain))
+        {
+            layer.clone_from(result);
+            return true;
+        }
+        // Unchanged elements keep their stored values.
+        (identical || (kept && layer.domain != MeshDomain::Edge)) && layer.len() == domain_len(layer.domain)
+    });
     evaluated.material_indices.resize(faces, 0);
     evaluated.sharp_face.resize(faces, false);
     // Unchanged weights keep their stored blocks.
@@ -427,6 +382,7 @@ fn bake_flat(
         },
         corner_edges: evaluated.corner_edges,
         layers,
+        strings,
         weights,
         has_groups: !source.vertex_groups.is_empty(),
         shapes,
@@ -606,7 +562,7 @@ impl NativeEngine {
                 }
             }
             engine.write_modifier_geometry(
-                target, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+                target, baked.geometry, &baked.corner_edges, baked.layers, baked.strings, baked.weights, baked.has_groups, &baked.shapes,
             )?;
             let proof = engine.topology_proof(target);
             engine.remove_object_modifier(object, modifier)?;
@@ -765,8 +721,19 @@ mod tests {
             new.apply_modifier(object, modifier, false, true)?;
             let expected = old.exact_save();
             let actual = new.exact_save();
-            let diff = actual.iter().zip(expected).position(|(a, b)| a != b);
-            assert!(actual == expected, "{kind}: flat bake changed the saved file ({} vs {} bytes; first difference {diff:?})", actual.len(), expected.len());
+            if actual != expected {
+                let describe = |bytes: &[u8]| -> Vec<_> {
+                    ba_blend::Blend::parse(bytes).ok().and_then(|file| {
+                        let mesh = file.ids("ME").find(|v| v.id_name() == "Cube")?;
+                        Some(mesh.field("attribute_storage")?.array("dna_attributes")
+                            .map(|attr| (attr.string("name").to_owned(), attr.int("storage_type")))
+                            .collect())
+                    }).unwrap_or_default()
+                };
+                let diff = actual.iter().zip(expected).position(|(a, b)| a != b);
+                panic!("{kind}: flat bake changed the saved file ({} vs {} bytes; first difference {diff:?}); actual attrs {:?}; expected attrs {:?}",
+                    actual.len(),expected.len(),describe(actual),describe(expected));
+            }
         }
         Ok(())
     }
@@ -809,7 +776,7 @@ mod tests {
             let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
             let baked = bake_flat(&expected, object, modifier, kind, true)?;
             expected.write_modifier_geometry(
-                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.strings, baked.weights, baked.has_groups, &baked.shapes,
             )?;
             expected.remove_object_modifier(object, modifier)?;
 
@@ -887,7 +854,7 @@ mod tests {
             let baked = bake_flat(&expected, object, modifier, kind, true)?;
             assert!(baked.weights.is_none(), "{kind}: unchanged vertex groups would be rewritten");
             expected.write_modifier_geometry(
-                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.strings, baked.weights, baked.has_groups, &baked.shapes,
             )?;
             expected.remove_object_modifier(object, modifier)?;
             let applied = expected.mesh_read(mesh)?;
@@ -958,7 +925,7 @@ mod tests {
             let mesh = expected.handle(Key::id(expected.value(object)?.ptr("data")))?;
             let baked = bake_flat(&expected, object, modifier, kind, true)?;
             expected.write_modifier_geometry(
-                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.weights, baked.has_groups, &baked.shapes,
+                mesh, baked.geometry, &baked.corner_edges, baked.layers, baked.strings, baked.weights, baked.has_groups, &baked.shapes,
             )?;
             expected.remove_object_modifier(object, modifier)?;
 

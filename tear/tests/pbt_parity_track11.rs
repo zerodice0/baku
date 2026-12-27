@@ -543,8 +543,8 @@ mod cases {
             let corner_verts: Vec<i32> = tris.iter().flatten().map(|&v| v as i32).collect();
             let geo = Geo {
                 positions,
-                corner_verts,
-                face_offsets,
+                corner_verts: corner_verts.into(),
+                face_offsets: face_offsets.into(),
                 complete: true,
                 ..Geo::default()
             };
@@ -708,6 +708,7 @@ mod cases {
                     output: SurfaceOutput::Attribute(values, false),
                     position: Rc::new(Field::Position),
                     ray: None,
+                    groups: None,
                 });
                 let got = nodes_mesh::evaluate_field(&query_geo, Domain::Point, &field, &mut {
                     usize::MAX
@@ -935,7 +936,7 @@ mod cases {
                     to_socket_name: String::new(),
                     from_socket_identifier: String::new(),
                     to_socket_identifier: String::new(),
-                    flag: 0,
+                    flag: 1 << 1, // NODE_LINK_VALID
                     multi_input_index: self.links.len() as i32,
                     muted: false,
                 });
@@ -1500,10 +1501,10 @@ mod cases {
                     .collect();
                 let mut geo = Geo {
                     positions: positions.clone(),
-                    edges: edges.clone(),
-                    corner_verts: corner_verts.clone(),
-                    corner_edges: corner_edges.clone(),
-                    face_offsets: face_offsets.clone(),
+                    edges: edges.clone().into(),
+                    corner_verts: corner_verts.clone().into(),
+                    corner_edges: corner_edges.clone().into(),
+                    face_offsets: face_offsets.clone().into(),
                     complete: true,
                     ..Geo::default()
                 };
@@ -1943,10 +1944,10 @@ mod cases {
             }
             Geo {
                 positions,
-                edges,
-                corner_verts,
-                corner_edges,
-                face_offsets,
+                edges: edges.into(),
+                corner_verts: corner_verts.into(),
+                corner_edges: corner_edges.into(),
+                face_offsets: face_offsets.into(),
                 complete: true,
                 ..Geo::default()
             }
@@ -2433,10 +2434,10 @@ mod cases {
                 let source_id = (seed % 2 == 0).then_some(99);
                 let src = Geo {
                     positions: src_positions.clone(),
-                    edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-                    corner_verts: vec![0, 1, 2, 3],
-                    corner_edges: vec![0, 1, 2, 3],
-                    face_offsets: vec![0, 4],
+                    edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]].into(),
+                    corner_verts: vec![0, 1, 2, 3].into(),
+                    corner_edges: vec![0, 1, 2, 3].into(),
+                    face_offsets: vec![0, 4].into(),
                     attrs: source_id
                         .map(|id| Attr {
                             name: "id".into(),
@@ -2636,10 +2637,10 @@ mod cases {
             }
             Geo {
                 positions,
-                edges,
-                corner_verts,
-                corner_edges,
-                face_offsets,
+                edges: edges.into(),
+                corner_verts: corner_verts.into(),
+                corner_edges: corner_edges.into(),
+                face_offsets: face_offsets.into(),
                 complete: true,
                 ..Geo::default()
             }
@@ -2829,10 +2830,10 @@ mod cases {
                         [5, 6],
                         [6, 7],
                         [7, 4],
-                    ],
-                    corner_verts: vec![0, 1, 2, 3, 4, 5, 6, 7],
-                    corner_edges: vec![0, 1, 2, 3, 4, 5, 6, 7],
-                    face_offsets: vec![0, 4, 8],
+                    ].into(),
+                    corner_verts: vec![0, 1, 2, 3, 4, 5, 6, 7].into(),
+                    corner_edges: vec![0, 1, 2, 3, 4, 5, 6, 7].into(),
+                    face_offsets: vec![0, 4, 8].into(),
                     complete: true,
                     ..Geo::default()
                 };
@@ -3925,7 +3926,7 @@ mod cases {
                 to_socket_name: to_socket.name.clone(),
                 from_socket_identifier: from_socket.identifier.clone(),
                 to_socket_identifier: to_socket.identifier.clone(),
-                flag: 0,
+                flag: 1 << 1, // NODE_LINK_VALID
                 multi_input_index: 0,
                 muted: false,
             };
@@ -5865,6 +5866,10 @@ mod cases {
                 flag: 0,
                 segments: 1,
                 inherit_scale_mode: 0,
+                head_radius: 0.0,
+                tail_radius: 0.0,
+                envelope_distance: 0.0,
+                envelope_weight: 0.0,
             }
         }
 
@@ -7213,7 +7218,7 @@ mod cases {
                 to_socket_name: String::new(),
                 from_socket_identifier: String::new(),
                 to_socket_identifier: String::new(),
-                flag: 0,
+                flag: 1 << 1, // NODE_LINK_VALID
                 multi_input_index: 0,
                 muted: false,
             }
@@ -8411,7 +8416,7 @@ mod cases {
                     to_socket_name: String::new(),
                     from_socket_identifier: String::new(),
                     to_socket_identifier: String::new(),
-                    flag: 0,
+                    flag: 1 << 1, // NODE_LINK_VALID
                     multi_input_index: self.links.len() as i32,
                     muted: false,
                 });
@@ -8519,10 +8524,10 @@ mod cases {
                 let face_offsets = vec![0, 4];
                 let input = Geo {
                     positions: positions.clone(),
-                    edges: edges.clone(),
-                    corner_verts: corner_verts.clone(),
-                    corner_edges,
-                    face_offsets,
+                    edges: edges.clone().into(),
+                    corner_verts: corner_verts.clone().into(),
+                    corner_edges: corner_edges.into(),
+                    face_offsets: face_offsets.into(),
                     complete: true,
                     ..Geo::default()
                 };
@@ -9139,7 +9144,7 @@ mod cases {
                 }
             }
 
-            let base_font = ba_blend::font::tessellate(&bl, FONT_CU).context("base font")?;
+            let base_font = ba_blend::font::tessellate(&bl, FONT_CU, None, None).context("base font")?;
             ensure!(base_font.positions.len() > 500);
 
             for seed in 0..TRIALS {
@@ -9182,7 +9187,7 @@ mod cases {
                         write_f32(d, b_fac1, a);
                         write_f32(d, b_fac2, b);
                     }
-                    let fmesh = ba_blend::font::tessellate(&bl, FONT_CU).context("dilated font")?;
+                    let fmesh = ba_blend::font::tessellate(&bl, FONT_CU, None, None).context("dilated font")?;
                     ensure!(
                         fmesh.positions.len() >= 400
                             && fmesh.positions.iter().flatten().all(|v| v.is_finite()),

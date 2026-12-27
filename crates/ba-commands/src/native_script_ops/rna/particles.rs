@@ -5,6 +5,7 @@ use super::{
 
 pub(super) const PLAIN: &[(&str, fn(Vec<HostValue>) -> Host)] = &[
     ("particleFrame", frame),
+    ("particleEmitterValues", emitter_values),
     ("particleActive", active),
     ("particleSetActive", set_active),
     ("particleTextureSlots", texture_slots),
@@ -72,16 +73,44 @@ fn frame(args: Vec<HostValue>) -> Host {
     step("ParticleSystem.particles", |run| {
         let system = run.refs.record(number(&args, 0)?)?;
         let include_hair_keys = matches!(args.get(1), Some(HostValue::Bool(true)));
-        let (data, warnings) = run.engine.particle_frame_data_with_keys(system, None, include_hair_keys)?;
-        for w in warnings {
-            if run.warnings.len() >= 20 {
-                break;
-            }
-            if !run.warnings.contains(&w) {
-                run.warnings.push(w);
-            }
+        // Simulation results live on the evaluated copy; the original holds only stored particles.
+        if !matches!(args.get(2), Some(HostValue::Bool(true))) && run.engine.value(system)?.ptr("particles") == 0 {
+            return Ok(HostValue::from_json(&serde_json::json!({"particles": []})));
         }
+        if include_hair_keys && let Some((bytes, warnings)) = run.engine.particle_rna_live_buffer(system)? {
+            append_warnings(run, warnings);
+            return Ok(HostValue::TypedArray(
+                psychoscript::TypedArray::new(psychoscript::TypedKind::F32, bytes).expect("whole particle words"),
+            ));
+        }
+        let (data, warnings) = if include_hair_keys {
+            run.engine.particle_rna_data(system, None)?
+        } else {
+            run.engine.particle_frame_data(system, None)?
+        };
+        append_warnings(run, warnings);
         Ok(HostValue::from_json(&data))
+    })
+}
+
+fn append_warnings(run: &mut Run<'_>, warnings: Vec<String>) {
+    for w in warnings {
+        if run.warnings.len() >= 20 { break; }
+        if !run.warnings.contains(&w) { run.warnings.push(w); }
+    }
+}
+fn emitter_values(args: Vec<HostValue>) -> Host {
+    step("ParticleSystem.uv_on_emitter", |run| {
+        let system = run.refs.record(number(&args, 0)?)?;
+        let color = matches!(args.get(1), Some(HostValue::Bool(true)));
+        let layer = match args.get(2) {
+            None | Some(HostValue::Undefined | HostValue::Null) => None,
+            _ => Some(number(&args, 2)? as usize),
+        };
+        let values = run.engine.particle_emitter_values(system, color, layer)?;
+        Ok(HostValue::array(values.into_iter().map(|v| {
+            HostValue::array(v.map(|c| HostValue::Number(f64::from(c))))
+        })))
     })
 }
 fn active(args: Vec<HostValue>) -> Host {

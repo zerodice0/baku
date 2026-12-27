@@ -440,6 +440,15 @@ impl fmt::Display for ObjectType {
     }
 }
 
+/// `Object.visibility_flag`, which files store under its former name `restrictflag`.
+pub fn object_restrict_bits(object: crate::Value<'_>) -> i64 {
+    if object.field("visibility_flag").is_some() {
+        object.int("visibility_flag")
+    } else {
+        object.int("restrictflag")
+    }
+}
+
 /// Object display/render visibility flags from `Object.visibility_flag`
 /// (stored as `restrictflag` in older 5.x files).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -912,12 +921,7 @@ impl Object {
         let quat = floats_or::<4>(v, "quat", [1.0, 0.0, 0.0, 0.0]);
         let scale = object_scale(v);
         let rotmode = int_any(v, &["rotmode"], 1) as i32;
-        let raw_bits = if v.field("visibility_flag").is_some() {
-            v.int("visibility_flag")
-        } else {
-            v.int("restrictflag")
-        };
-        let visibility = Visibility::from_bits(raw_bits);
+        let visibility = Visibility::from_bits(object_restrict_bits(v));
         let visible = visibility.viewport() && visibility.render();
         let data = v.ptr("data");
         let data_name = if data == 0 {

@@ -1,6 +1,59 @@
 use super::*;
 
 #[test]
+fn parity_vse_empty_scene_copy_keeps_settings_without_copying_contents() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+        const original = C.scene;
+        original.render.resolution_x = 777;
+        original.tool_settings.use_snap = true;
+        const window = C.window;
+        const area = Array.from(window.screen.areas).find(a => a.type === 'VIEW_3D');
+        area.type = 'SEQUENCE_EDITOR';
+        const region = Array.from(area.regions).find(r => r.type === 'WINDOW');
+        C.temp_override({window, area, region, sequencer_scene: original}, () => {
+            bpy.ops.sequencer.scene_strip_add_new({type:'EMPTY', move_strips_after_add:false});
+        });
+        const stripScene = original.sequence_editor.active_strip.scene;
+        bpy.ops.scene.new({type:'EMPTY'});
+        const active = C.scene;
+        active.tool_settings.use_snap = false;
+        return [active !== original, stripScene !== active, original.objects.length > 0,
+                active.objects.length, stripScene.objects.length, active.render.resolution_x,
+                stripScene.render.resolution_x, original.tool_settings.use_snap,
+                stripScene.tool_settings.use_snap, active.sequence_editor];
+    "#);
+    assert_eq!(result, json!([true, true, true, 0, 0, 777, 777, true, true, null]));
+}
+
+#[test]
+fn parity_vse_gap_insert_moves_meta_children_and_effect_ranges_but_not_locked_markers() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+        const s = C.scene, e = s.sequence_editor_create();
+        const a = e.strips.new_effect('Past', 'COLOR', 1, 1, {length:16});
+        const meta = e.strips.new_meta('Meta', 2, 7);
+        const b = meta.strips.new_effect('Child', 'COLOR', 1, 7, {length:16});
+        const cross = e.strips.new_effect('Cross', 'CROSS', 3, 7, {input1:a,input2:meta});
+        const marker = s.timeline_markers.new('Future', {frame:10});
+        s.frame_set(6);
+        s.tool_settings.lock_markers = true;
+        const window = C.window;
+        const area = Array.from(window.screen.areas).find(a => a.type === 'VIEW_3D');
+        area.type = 'SEQUENCE_EDITOR';
+        const region = Array.from(area.regions).find(r => r.type === 'WINDOW');
+        const gap = () => C.temp_override({window, area, region, sequencer_scene:s}, () =>
+            bpy.ops.sequencer.gap_insert({frames:3}));
+        gap();
+        const locked = [a.left_handle, meta.left_handle, b.left_handle, cross.left_handle, marker.frame];
+        s.tool_settings.lock_markers = false;
+        gap();
+        return [locked, a.left_handle, meta.left_handle, b.left_handle, cross.left_handle, marker.frame];
+    "#);
+    assert_eq!(result, json!([[1, 10, 10, 10, 10], 1, 13, 13, 13, 13]));
+}
+
+#[test]
 fn parity_vse_bpy_roundtrip_effect_inputs_and_removal() {
     let mut b = Bench::new();
     let result=b.result(r#"

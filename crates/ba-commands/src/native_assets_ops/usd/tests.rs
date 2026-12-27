@@ -1,16 +1,16 @@
-use super::{Geometry, read, write};
+use super::{ImportOptions, Imported, import_stage};
 use crate::native_assets_ops::{
     NativeContext,
-    files::{FileHost, Output},
+    export,
+    files::{DirectFiles, FileHost, Output},
     import,
-    model::Target,
-    scene::{self, BuildOptions},
+    scene::{self, Selection},
 };
-use ba_core::dom::{Kind, NativeEngine, ResetSpec};
+use ba_core::dom::{Handle, Kind, NativeEngine, ResetSpec};
 use ba_protocol::CommandError;
 use glam::{Mat4, Vec3};
 use serde_json::json;
-use std::{io::Cursor, path::{Path, PathBuf}};
+use std::path::{Path, PathBuf};
 
 const FIXTURE: &str = r#"#usda 1.0
 (
@@ -62,6 +62,8 @@ def Xform "Parent" (prepend apiSchemas = ["MaterialBindingAPI"])
         color3f[] primvars:displayColor = [(1, 0, 0), (0, 0, 1)] (interpolation = "uniform")
         float[] primvars:displayOpacity = [0.5, 1, 0.5, 1] (interpolation = "varying")
         float[] primvars:weight = [1, 2, 3, 4] (interpolation = "vertex")
+        matrix4d[] primvars:basis = [((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16))] (interpolation = "vertex")
+        int[] primvars:basis:indices = [0, 0, 0, 0]
         uniform token subsetFamily:materialBind:familyType = "nonOverlapping"
         def GeomSubset "BlueFaces" (prepend apiSchemas = ["MaterialBindingAPI"])
         {
@@ -93,121 +95,139 @@ fn unavailable(name: &str) -> Result<Vec<u8>, String> {
     Err(format!("unexpected resource {name}"))
 }
 
+/// `wm.usd_import` with its defaults on an in-memory stage.
+fn import_bytes(
+    engine: &mut NativeEngine,
+    source: &[u8],
+    origin: &str,
+    load: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Imported {
+    let options = ImportOptions::from_params(&json!({})).unwrap();
+    import_stage(engine, source.to_vec(), Path::new(origin), load, &options).unwrap()
+}
+
+fn world(engine: &NativeEngine, object: Handle) -> Mat4 {
+    let value = engine.get_json(object, "matrix_world").unwrap();
+    Mat4::from_cols_array(&serde_json::from_value::<[f32; 16]>(value).unwrap())
+}
+
+fn data(engine: &NativeEngine, object: Handle) -> Handle {
+    engine.ptr(object, "data").unwrap().unwrap()
+}
+
 #[test]
 fn parity_usd_hierarchy_pivots_units_and_indexed_primvars() {
-    let model = read(
-        FIXTURE.as_bytes().to_vec(),
-        "parity.usda",
-        &unavailable,
-        24.,
-    )
-    .unwrap();
-    let panel = model.meshes.iter().find(|m| m.name == "Panel").unwrap();
-    let p = panel.matrix().transform_point3(Vec3::X);
-    // T(1,2,3) Rz(90) S(2,3,4) [T(.2,0,0) Rz(90) T(-.2,0,0)] * (1,0,0), then Y-up to Z-up.
-    assert!(p.abs_diff_eq(Vec3::new(-1.4, -3., 2.4), 1e-6), "{p:?}");
-    assert_eq!(
-        panel.uvs,
-        [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]
-    );
-    assert_eq!(panel.normals, [[0., 0., 1.]; 6]);
-    assert_eq!(panel.colors[0].1[4], [0., 0., 1., 0.5]);
-    assert_eq!(panel.custom_attrs[0].2, [1., 2., 3., 1., 3., 4.]);
-    assert_eq!(
-        panel
-            .slots
-            .iter()
-            .map(|s| &model.materials[s.unwrap()].name)
-            .collect::<Vec<_>>(),
-        ["Red", "Blue"]
-    );
-    assert_eq!(panel.face_slots, [0, 1]);
-    let cloud = model.meshes.iter().find(|m| m.name == "Cloud").unwrap();
-    assert!(
-        cloud
-            .matrix()
-            .w_axis
-            .truncate()
-            .abs_diff_eq(Vec3::new(0.1, -0.5, 0.3), 1e-6)
-    );
-    assert!(
-        model.usd.nodes.iter().any(
-            |n| n.name == "Line" && matches!(n.geometry, Geometry::Curves { cyclic: true, .. })
-        )
-    );
-
-    let bytes = ResetSpec {
-        factory: true,
-        ..Default::default()
-    }
-    .encode()
-    .unwrap();
-    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
-    scene::build(
-        &mut engine,
-        &model,
-        &BuildOptions {
-            merge_vertices: false,
-            merge_material_slots: true,
-        },
-    )
-    .unwrap();
+    let mut engine = factory();
+    import_bytes(&mut engine, FIXTURE.as_bytes(), "parity.usda", &unavailable);
     engine.depsgraph_update().unwrap();
     let panel = engine.find(Kind::Object, "Panel").unwrap();
     let parent = engine.ptr(panel, "parent").unwrap().unwrap();
     assert_eq!(engine.value(parent).unwrap().id_name(), "Parent");
-    let value = engine.get_json(panel, "matrix_world").unwrap();
-    let cols: [f32; 16] = serde_json::from_value(value).unwrap();
-    assert!(
-        Mat4::from_cols_array(&cols)
-            .transform_point3(Vec3::X)
-            .abs_diff_eq(p, 1e-5)
+    // T(1,2,3) Rz(90) S(2,3,4) [T(.2,0,0) Rz(90) T(-.2,0,0)] * (1,0,0), then Y-up to Z-up.
+    let p = world(&engine, panel).transform_point3(Vec3::X * 100.);
+    assert!(p.abs_diff_eq(Vec3::new(-1.4, -3., 2.4), 1e-5), "{p:?}");
+    let mesh = engine.mesh_read_columns(data(&engine, panel)).unwrap();
+    let st = mesh.uv_maps.iter().find(|layer| layer.name == "st").unwrap();
+    assert_eq!(*st.values, [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]]);
+    assert!(mesh.normals.iter().all(|n| Vec3::from_array(*n).abs_diff_eq(Vec3::Z, 1e-6)));
+    let color = mesh.colors.iter().find(|layer| layer.name == "displayColor").unwrap();
+    assert_eq!(color.values[4], [0., 0., 1., 1.]);
+    let floats = |name: &str| {
+        engine
+            .foreach_get_floats(data(&engine, panel), &format!("attributes.{name}"), "value", 1)
+            .unwrap()
+    };
+    assert_eq!(floats("displayOpacity"), [0.5, 1., 0.5, 1.]);
+    assert_eq!(floats("weight"), [1., 2., 3., 4.]);
+    let matrix = [1., 5., 9., 13., 2., 6., 10., 14., 3., 7., 11., 15., 4., 8., 12., 16.];
+    let matrices = engine
+        .foreach_get_floats(data(&engine, panel), "attributes.basis", "value", 16)
+        .unwrap();
+    assert_eq!(matrices, matrix.repeat(4));
+    // As Blender does: only the subset's material becomes a slot.
+    let slots = engine.material_slots(data(&engine, panel)).unwrap();
+    assert_eq!(
+        slots.iter().map(|slot| engine.value(slot.unwrap()).unwrap().id_name().to_owned()).collect::<Vec<_>>(),
+        ["Blue"]
     );
+    assert_eq!(mesh.material_indices, [0, 0]);
+    // Blender parents a `!resetXformStack!` prim like any other.
+    let cloud = engine.find(Kind::Object, "Cloud").unwrap();
+    assert!(world(&engine, cloud).w_axis.truncate().abs_diff_eq(Vec3::new(0.1, -5., 2.2), 1e-5));
     assert!(engine.find(Kind::PointCloud, "Cloud").is_ok());
-    assert!(engine.find(Kind::Curves, "Line").is_ok());
+    let line = engine.find(Kind::Curves, "Line").unwrap();
+    let cyclic = engine
+        .value(line)
+        .unwrap()
+        .array("geometry.attribute_storage.dna_attributes")
+        .find(|attribute| attribute.string("name") == "cyclic")
+        .and_then(|attribute| attribute.get(attribute.ptr("data")))
+        .and_then(|array| array.data("data").and_then(|bytes| bytes.first().copied()));
+    assert_eq!(cyclic, Some(1));
+}
+
+fn factory() -> NativeEngine {
+    let bytes = ResetSpec { factory: true, ..Default::default() }.encode().unwrap();
+    NativeEngine::from_bytes(&bytes).unwrap()
+}
+
+fn command(
+    engine: &mut NativeEngine,
+    run: fn(&mut NativeContext<'_>, &serde_json::Value) -> Result<serde_json::Value, CommandError>,
+    params: serde_json::Value,
+) {
+    let mut files = DirectFiles;
+    let mut ctx = NativeContext { engine, files: &mut files };
+    run(&mut ctx, &params).unwrap();
 }
 
 #[test]
 fn parity_usd_roundtrip_usda_crate_and_aligned_package() {
-    let model = read(
-        FIXTURE.as_bytes().to_vec(),
-        "fixture.usda",
-        &unavailable,
-        24.,
-    )
-    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("fixture.usda");
+    std::fs::write(&fixture, FIXTURE).unwrap();
+    let mut engine = factory();
+    command(&mut engine, import::asset_import, json!({"path": fixture}));
+    let objects = ["Parent", "Panel"];
+    let selection = Selection {
+        objects: objects.map(str::to_owned).to_vec(),
+        selected_only: false,
+        apply_modifiers: true,
+    };
+    let (model, _) = scene::collect(&engine, &selection).unwrap();
     for (ext, magic) in [
         ("usda", b"#usda".as_slice()),
         ("usd", b"PXR-USDC"),
         ("usdc", b"PXR-USDC"),
         ("usdz", b"PK\x03\x04"),
     ] {
-        let mut file = Cursor::new(Vec::new());
-        write(&model, ext, "sample", &mut file).unwrap();
-        let stage = file.into_inner();
-        assert!(stage.starts_with(magic));
-        let roundtrip = read(stage, format!("sample.{ext}"), &unavailable, 24.).unwrap();
-        let panel = |model: &crate::native_assets_ops::model::Model| {
-            model.meshes.iter().position(|m| m.name == "Panel").unwrap()
-        };
-        let lhs = &model.meshes[panel(&model)];
-        let rhs = &roundtrip.meshes[panel(&roundtrip)];
+        let path = directory.path().join(format!("sample.{ext}"));
+        command(&mut engine, export::asset_export, json!({"path": path, "objects": objects}));
+        assert!(std::fs::read(&path).unwrap().starts_with(magic));
+        let mut fresh = factory();
+        command(&mut fresh, import::asset_import, json!({"path": path}));
+        let (roundtrip, _) = scene::collect(&fresh, &selection).unwrap();
+        let lhs = model.meshes.iter().find(|m| m.name == "Panel").unwrap();
+        let rhs = roundtrip.meshes.iter().find(|m| m.name == "Panel").unwrap();
         assert_eq!(lhs.positions, rhs.positions, "{ext}");
         assert_eq!(lhs.corners, rhs.corners, "{ext}");
-        assert!(lhs.matrix().abs_diff_eq(rhs.matrix(), 1e-6), "{ext}");
+        assert!(lhs.matrix().abs_diff_eq(rhs.matrix(), 1e-5), "{ext}");
         assert_eq!(lhs.uvs, rhs.uvs, "{ext}");
-        assert_eq!(lhs.colors, rhs.colors, "{ext}");
-        assert_eq!(lhs.face_slots, rhs.face_slots, "{ext}");
-        assert!(roundtrip.usd.nodes.iter().any(|n| n.name == "Panel"
-            && n.target == Some(Target::Mesh(panel(&roundtrip)))
-            && n.parent.is_some()));
-        for (left, right) in lhs.slots.iter().zip(&rhs.slots) {
-            assert_eq!(
-                model.materials[left.unwrap()].base_color,
-                roundtrip.materials[right.unwrap()].base_color,
-                "{ext}"
-            );
-        }
+        // As in Blender, `displayColor` is written without its alpha.
+        let rgb = |mesh: &crate::native_assets_ops::model::Mesh| {
+            mesh.colors[0].1.iter().map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>()
+        };
+        assert_eq!(rgb(lhs), rgb(rhs), "{ext}");
+        let panel = fresh.find(Kind::Object, "Panel").unwrap();
+        assert!(fresh.ptr(panel, "parent").unwrap().is_some(), "{ext}");
+        let per_face = |model: &crate::native_assets_ops::model::Model,
+                        mesh: &crate::native_assets_ops::model::Mesh| {
+            mesh.face_slots
+                .iter()
+                .map(|&slot| model.materials[mesh.slots[slot as usize].unwrap()].base_color)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(per_face(&model, lhs), per_face(&roundtrip, rhs), "{ext}");
     }
 }
 
@@ -247,135 +267,116 @@ def Xform "Geometry" (
 }
 "#;
     let base = b"#usda 1.0\ndef Xform \"Base\" {}\n";
-    let model = read(
-        main.to_vec(),
-        "root.usda",
-        &|path| match path {
-            "library/base.usda" => Ok(base.to_vec()),
-            "library/geometry.usda" => Ok(geometry.to_vec()),
-            _ => panic!("unconfined or unexpected host read {path}"),
-        },
-        24.,
-    )
-    .unwrap();
-    assert!(model.usd.nodes.iter().any(|n| n.name == "Base"));
-    assert_eq!(
-        model
-            .meshes
-            .iter()
-            .map(|m| m.name.as_str())
-            .collect::<Vec<_>>(),
-        ["Selected", "Selected"]
-    );
-    assert!(model.warnings.iter().any(|w| w.contains("composition")));
+    let mut engine = factory();
+    let imported = import_bytes(&mut engine, main, "root.usda", &|path| match path {
+        "library/base.usda" => Ok(base.to_vec()),
+        "library/geometry.usda" => Ok(geometry.to_vec()),
+        _ => panic!("unconfined or unexpected host read {path}"),
+    });
+    assert!(imported.objects.iter().any(|(name, ..)| name == "Base"));
+    let mut meshes: Vec<&str> = imported
+        .objects
+        .iter()
+        .filter(|(_, _, mesh)| *mesh)
+        .map(|(name, ..)| name.as_str())
+        .collect();
+    meshes.sort_unstable();
+    assert_eq!(meshes, ["Selected", "Selected.001"]);
+    assert!(imported.warnings.iter().any(|w| w.contains("composition")));
+}
+
+/// One attribute of a composed stage, read at `time` or at its default.
+fn authored(path: &Path, prim: &str, attribute: &str, time: Option<f64>) -> openusd::vt::Value {
+    ba_blend::mesh::usd::with_stage(std::fs::read(path).unwrap(), path, &unavailable, |stage, _| {
+        stage
+            .prim(prim)
+            .map_err(|e| e.to_string())?
+            .attribute(attribute)
+            .get_at::<openusd::vt::Value>(time.map(openusd::usd::TimeCode::new))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{prim}.{attribute} is not authored"))
+    })
+    .unwrap()
 }
 
 #[test]
 fn parity_usd_preview_texture_resolves_from_file_and_package() {
     use base64::Engine as _;
+    use std::io::Read as _;
     let texture = base64::engine::general_purpose::STANDARD
         .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a764AAAAASUVORK5CYII=").unwrap();
-    let mut model = read(
-        FIXTURE.as_bytes().to_vec(),
-        "fixture.usda",
-        &unavailable,
-        24.,
-    )
-    .unwrap();
-    model
-        .textures
-        .push(crate::native_assets_ops::model::Texture {
-            name: "checker.png".into(),
-            bytes: texture.clone(),
-        });
-    let red = model
-        .materials
-        .iter_mut()
-        .find(|m| m.name == "Red")
-        .unwrap();
-    red.texture = Some(0);
-    red.uv_names.insert("base_color".into(), "UVMap".into());
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("checker.png"), &texture).unwrap();
+    // Only the material of the face subset is bound, so it gets the texture.
+    let textured = FIXTURE.replacen(
+        "color3f inputs:diffuseColor = (0.125, 0.25, 0.75)\n            token outputs:surface\n        }",
+        "color3f inputs:diffuseColor.connect = </Looks/Blue/Image.outputs:rgb>\n            token outputs:surface\n        }\n        def Shader \"Image\"\n        {\n            uniform token info:id = \"UsdUVTexture\"\n            asset inputs:file = @./checker.png@\n            float2 inputs:st.connect = </Looks/Blue/Reader.outputs:result>\n            float3 outputs:rgb\n        }\n        def Shader \"Reader\"\n        {\n            uniform token info:id = \"UsdPrimvarReader_float2\"\n            string inputs:varname = \"st\"\n            float2 outputs:result\n        }",
+        1,
+    );
+    assert_ne!(textured, FIXTURE);
+    std::fs::write(source.join("fixture.usda"), textured).unwrap();
+    let mut engine = factory();
+    command(&mut engine, import::asset_import, json!({"path": source.join("fixture.usda")}));
     for ext in ["usda", "usdc", "usdz"] {
-        let mut file = Cursor::new(Vec::new());
-        let textures = write(&model, ext, "textured", &mut file).unwrap();
-        let parsed = read(
-            file.into_inner(),
-            format!("textured.{ext}"),
-            &|path| {
-                let (_, bytes) = textures
-                    .iter()
-                    .find(|(resource, _)| resource == path)
-                    .unwrap_or_else(|| panic!("{ext}: unexpected external read {path}"));
-                Ok(bytes.clone())
-            },
-            24.,
-        )
+        let out = directory.path().join(ext);
+        std::fs::create_dir(&out).unwrap();
+        let path = out.join(format!("textured.{ext}"));
+        command(&mut engine, export::asset_export, json!({"path": path, "objects": ["Parent", "Panel"]}));
+        let written = if ext == "usdz" {
+            let mut package = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            package.by_name("textures/checker.png").unwrap().read_to_end(&mut bytes).unwrap();
+            bytes
+        } else {
+            std::fs::read(out.join("textures/checker.png")).unwrap()
+        };
+        assert_eq!(written, texture, "{ext}");
+        ba_blend::mesh::usd::with_stage(std::fs::read(&path).unwrap(), &path, &unavailable, |stage, _| {
+            let material = stage.prim("/root/_materials/Blue").map_err(|e| e.to_string())?;
+            let mut files = Vec::new();
+            for shader in material.children().map_err(|e| e.to_string())? {
+                let file = shader
+                    .attribute("inputs:file")
+                    .get_at::<openusd::vt::Value>(None::<openusd::usd::TimeCode>)
+                    .map_err(|e| e.to_string())?;
+                if let Some(openusd::vt::Value::AssetPath(file)) = file {
+                    files.push(format!("{file:?}"));
+                }
+            }
+            assert!(files.iter().any(|file| file.contains("textures/checker.png")), "{files:?}");
+            Ok(())
+        })
         .unwrap();
-        let mat = parsed.materials.iter().find(|m| m.name == "Red").unwrap();
-        assert_eq!(
-            mat.uv_names.get("base_color").map(String::as_str),
-            Some("UVMap"),
-            "{ext}: {:?}",
-            parsed.warnings
-        );
-        assert_eq!(
-            parsed.textures[mat.texture.unwrap()].bytes,
-            texture,
-            "{ext}"
-        );
     }
 }
 
 #[test]
 fn parity_usd_transform_times_are_local_and_serialized_in_crate() {
-    let src = br#"#usda 1.0
-(
-    upAxis = "Z"
-    metersPerUnit = 1
-    startTimeCode = 1
-    endTimeCode = 5
-    timeCodesPerSecond = 24
-)
-def Xform "Root"
-{
-    double3 xformOp:translate.timeSamples = { 1: (1, 0, 0), 5: (5, 0, 0) }
-    uniform token[] xformOpOrder = ["xformOp:translate"]
-    def Xform "Child"
-    {
-        double3 xformOp:translate = (0, 2, 0)
-        uniform token[] xformOpOrder = ["xformOp:translate"]
+    let mut engine = factory();
+    let root = engine.find(Kind::Object, "Cube").unwrap();
+    let child = engine.find(Kind::Object, "Light").unwrap();
+    engine.set_ptr(child, "parent", Some(root)).unwrap();
+    engine.set_json(child, "location", json!([0., 2., 0.])).unwrap();
+    for (frame, x) in [(1., 1.), (5., 5.)] {
+        engine.set_json(root, "location", json!([x, 0., 0.])).unwrap();
+        engine.keyframe_insert(root, "location", 0, Some(frame)).unwrap();
     }
-}
-"#;
-    let mut model = read(src.to_vec(), "moves.usda", &unavailable, 24.).unwrap();
-    assert_eq!(
-        model.usd.nodes[0]
-            .samples
-            .iter()
-            .map(|(frame, matrix)| (*frame, matrix.w_axis.x))
-            .collect::<Vec<_>>(),
-        [(1., 1.), (5., 5.)]
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("moves.usdc");
+    command(
+        &mut engine,
+        export::asset_export,
+        json!({"path": path, "objects": ["Cube", "Light"], "export_animations": true, "frame_start": 1, "frame_end": 5}),
     );
-    assert!(model.usd.nodes[1].samples.is_empty());
-    model.usd.fps = Some(24.);
-    model.usd.range = Some((1, 5));
-    let mut file = Cursor::new(Vec::new());
-    write(&model, "usdc", "moves", &mut file).unwrap();
-    let roundtrip = read(file.into_inner(), "moves.usdc", &unavailable, 24.).unwrap();
-    let root = roundtrip
-        .usd
-        .nodes
-        .iter()
-        .find(|node| node.name == "Root")
-        .unwrap();
-    let child = roundtrip
-        .usd
-        .nodes
-        .iter()
-        .find(|node| node.name == "Child")
-        .unwrap();
-    assert_eq!(root.samples, model.usd.nodes[0].samples);
-    assert_eq!(child.local.w_axis.y, 2.);
+    let translation = |prim: &str, time: Option<f64>| match authored(&path, prim, "xformOp:translate", time) {
+        openusd::vt::Value::Vec3d(v) => [v.x, v.y, v.z],
+        other => panic!("{prim}: {other:?}"),
+    };
+    assert_eq!(translation("/root/Cube", Some(1.)), [1., 0., 0.]);
+    assert_eq!(translation("/root/Cube", Some(5.)), [5., 0., 0.]);
+    assert_eq!(translation("/root/Cube/Light", None)[1], 2.);
 }
 
 #[test]
@@ -410,23 +411,8 @@ def Xform "Stage"
     }
 }
 "#;
-    let model = read(source.to_vec(), "optics.usda", &unavailable, 24.).unwrap();
-    let bytes = ResetSpec {
-        factory: true,
-        ..Default::default()
-    }
-    .encode()
-    .unwrap();
-    let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
-    scene::build(
-        &mut engine,
-        &model,
-        &BuildOptions {
-            merge_vertices: false,
-            merge_material_slots: true,
-        },
-    )
-    .unwrap();
+    let mut engine = factory();
+    import_bytes(&mut engine, source, "optics.usda", &unavailable);
     let view = engine.find(Kind::Camera, "View").unwrap();
     let pool = engine.find(Kind::Light, "Pool").unwrap();
     let number = |handle, key| engine.get_json(handle, key).unwrap().as_f64().unwrap();
@@ -436,7 +422,8 @@ def Xform "Stage"
     assert_eq!(engine.get_json(pool, "shape").unwrap(), json!("DISK"));
     assert_eq!(number(pool, "size"), 1.25);
     assert_eq!(number(pool, "exposure"), 1.);
-    assert!((number(pool, "spread") - std::f64::consts::FRAC_PI_3).abs() < 1e-6);
+    // Blender reads no shaping cone into area lights.
+    assert!((number(pool, "spread") - std::f64::consts::PI).abs() < 1e-6);
     assert!((number(pool, "energy") - 16. * std::f64::consts::PI).abs() < 1e-4);
     let unshaped = engine.find(Kind::Light, "Unshaped").unwrap();
     assert!((number(unshaped, "spread") - std::f64::consts::PI).abs() < 1e-6);
@@ -473,24 +460,25 @@ def Xform "root" (customData = { dictionary Blender = { bool generated = true } 
     }
 }
 "#;
-    let model = read(source.to_vec(), "stock.usda", &unavailable, 24.).unwrap();
-    assert_eq!(model.usd.nodes.len(), 2);
-    let root = &model.usd.nodes[0];
-    assert_eq!(root.name, "USD_Root");
-    assert_eq!(root.parent, None);
-    let panel = &model.usd.nodes[1];
-    assert_eq!(panel.name, "USD_Panel");
-    assert_eq!(panel.parent, Some(0));
-    assert_eq!(panel.target, Some(Target::Mesh(0)));
-    assert_eq!(model.meshes[0].name, "USD_Panel");
-    assert_eq!(
-        panel
-            .samples
-            .iter()
-            .map(|(frame, value)| (*frame, value.w_axis.x))
-            .collect::<Vec<_>>(),
-        [(1., 0.3), (9., -0.2)]
-    );
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stock.usda");
+    std::fs::write(&path, source).unwrap();
+    let mut engine = factory();
+    command(&mut engine, import::asset_import, json!({"path": path}));
+    // Blender names a merged object after the mesh and skips the generated root.
+    assert!(engine.find(Kind::Object, "root").is_err());
+    assert!(engine.find(Kind::Object, "USD_Panel").is_err());
+    let root = engine.find(Kind::Object, "USD_Root").unwrap();
+    assert!(engine.ptr(root, "data").unwrap().is_none());
+    let panel = engine.find(Kind::Object, "USD_PanelMesh").unwrap();
+    assert_eq!(engine.ptr(panel, "parent").unwrap(), Some(root));
+    assert_eq!(engine.value(data(&engine, panel)).unwrap().id_name(), "USD_PanelMesh");
+    for (frame, x) in [(1, 0.3), (9, -0.2)] {
+        engine.frame_set(frame).unwrap();
+        engine.depsgraph_update().unwrap();
+        let at = world(&engine, panel).w_axis.x;
+        assert!((at - x).abs() < 1e-5, "frame {frame}: {at}");
+    }
 }
 
 struct Broken(Vec<u8>);

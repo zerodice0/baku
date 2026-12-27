@@ -557,6 +557,7 @@ mod native {
             "frame_end": frame_end,
             "frame_step": step,
             "rigid_preset": preset,
+            "solver": "GPU",
         });
         if !filter.is_empty() {
             params["objects"] = json!(filter);
@@ -689,8 +690,8 @@ mod native {
 
     /// A cloth or soft-body solve writes a point cache that the engine plays back: the first
     /// frame is the authored shape, pinned cloth stays put, nothing sinks through the floor,
-    /// a document saved and opened again plays the same frames, and `bake.clear` returns the
-    /// object to its rest shape.
+    /// a document saved and opened again plays the same frames, and `bake.clear` removes
+    /// the bake without disabling the live simulation.
     fn deformable_playback(i: usize, r: &mut u32, cloth: bool) -> Outcome {
         if !testing::gpu() {
             return Ok(());
@@ -807,9 +808,27 @@ mod native {
         check(files.iter().all(|file| !file.exists()), || {
             "a frame file survived".into()
         })?;
-        session.engine.frame_set(frame_end as i32).map_err(text)?;
+        check(
+            test_support::baked_caches(&session.engine, owner).map_err(text)?
+                == [(if cloth { 2 } else { 0 }, false)],
+            || "the cleared cache is still marked baked".into(),
+        )?;
+        session.engine.frame_set(frame_start as i32).map_err(text)?;
         check(positions(&session.engine, owner)? == rest, || {
-            "a cleared cache still plays back".into()
+            "the cleared simulation does not restart at its authored shape".into()
+        })?;
+        let cleared_bytes = session.engine.exact_save().to_vec();
+        let mut cold = NativeEngine::from_bytes(&cleared_bytes).map_err(text)?;
+        for frame in frame_start + 1..=frame_end {
+            session.engine.frame_set(frame as i32).map_err(text)?;
+            cold.frame_set(frame as i32).map_err(text)?;
+            check(
+                positions(&session.engine, owner)? == positions(&cold, owner)?,
+                || format!("frame {frame} still depends on the cleared bake"),
+            )?;
+        }
+        check(positions(&session.engine, owner)? != rest, || {
+            "the live simulation stopped after clearing the bake".into()
         })
     }
 

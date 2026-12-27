@@ -1,8 +1,8 @@
 //! Removing vertex groups from a mesh.
 
 use super::{
-    Placement, draw_i16, dvert_cleanup_and_layer, extracted_mesh, group_names, mesh_counts,
-    put_i16, rebuild_weights,
+    DeformLayout, MeshEditKind, Placement, deform_payload, draw_i16, dvert_cleanup_and_layer,
+    extracted_mesh, group_names, mesh_counts, put_i16, rebuild_weight_rows, rebuild_weights,
 };
 use crate::dom::edit::Key;
 use crate::dom::{Handle, NativeEngine, Result, ShimError};
@@ -46,6 +46,88 @@ impl NativeEngine {
         self.writable(object)?;
         self.writable(mesh)?;
         self.replace_mesh_weights(mesh, weights)
+    }
+
+    /// Read the authored geometry separately from the deform weights a dab touches.
+    pub fn object_weight_paint_geometry(&self, object: Handle) -> Result<ba_blend::mesh::Mesh> {
+        let (mesh, _) = self.mesh_and_object(object)?;
+        Ok(self.document().mesh_for_weight_paint(mesh.old())?)
+    }
+
+    pub fn object_paint_weight_rows(&self, object: Handle, rows: &[i32]) -> Result<Vec<Vec<(u32, f32)>>> {
+        let (mesh, _) = self.mesh_and_object(object)?;
+        self.mesh_weight_rows(self.handle(Key::id(mesh.old()))?, rows)
+    }
+
+    /// Replace the deform weights of the listed vertices without touching other rows.
+    pub fn patch_object_weight_rows<'a>(
+        &mut self, object: Handle, rows: impl IntoIterator<Item=(usize,&'a [(u32,f32)])>,
+    ) -> Result<()> {
+        let mut rows=rows.into_iter().peekable();
+        if rows.peek().is_none(){return Ok(());}
+        let (mesh,owner)=self.mesh_and_object(object)?;
+        let old_mesh=mesh.old();
+        let count=mesh_counts(mesh)?.verts;
+        let groups=group_names(mesh,owner).0.len();
+        let source=deform_payload(mesh)?;
+        let (cleanup,layer)=if source.is_none(){dvert_cleanup_and_layer(mesh,count)?}else{(Vec::new(),None)};
+        self.writable(object)?;
+        self.writable(self.handle(Key::id(old_mesh))?)?;
+        self.edit(|e|{
+            let mut previous=None;
+            let mut verify=|(vertex,entries):(usize,&[(u32,f32)])|->Result<()>{
+                if vertex>=count||previous.is_some_and(|prev|vertex<=prev) {
+                    return Err(ShimError::range("paint weight indices must be increasing and within the mesh"));
+                }
+                previous=Some(vertex);
+                if entries.iter().any(|&(g,w)|g as usize>=groups || !(0.0..=1.0).contains(&w)){
+                    return Err(ShimError::value("invalid mesh deform weight"));
+                }
+                Ok(())
+            };
+            let Some((layer,mut vertices))=source else {
+                let mut used=Vec::new();
+                for row in rows {verify(row)?;if !row.1.is_empty(){used.push(row);}}
+                if used.is_empty(){return Ok(());}
+                e.note_mesh_row(old_mesh,MeshEditKind::Weights,used[0].0..used.last().unwrap().0+1);
+                return rebuild_weight_rows(e,old_mesh,count,used,&cleanup,layer,true);
+            };
+            let mesh=e.value(Key::id(old_mesh))?;
+            let layout=DeformLayout::new(e.file)?;
+            let mut record=vec![0;layout.vert_size];
+            let mut first=None;
+            let mut last=0;
+            let mut pointers_changed=false;
+            let mut recent=None;
+            for (vertex,entries) in rows {
+                verify((vertex,entries))?;
+                let (old,n)=layout.vertex(&vertices,vertex,&mut record)?;
+                let before=if n==0{&[][..]}else{layout.weights(mesh,old,n)?};
+                if n==entries.len()&&before.chunks_exact(layout.weight_size)
+                    .zip(entries).all(|(raw,&pair)|layout.weight(raw)==pair){continue;}
+                first.get_or_insert(vertex);
+                last=vertex;
+                let payload=if let [(group,weight)]=entries{layout.one(&mut recent,*group,*weight)?}
+                    else{layout.encode(entries)?};
+                if n!=0&&n==entries.len(){
+                    e.set_shared_data(Key::data(old_mesh,old),payload)?;
+                }else{
+                    let new=if entries.is_empty(){0}else{
+                        e.add_shared_data(old_mesh,layout.weight_sdna,entries.len(),payload)?.old
+                    };
+                    if old!=0{e.delete(Key::data(old_mesh,old))?;}
+                    layout.write_vertex(&mut record,new,entries.len())?;
+                    vertices.write_at(vertex*layout.vert_size,&record)
+                        .ok_or_else(||ShimError::range("paint weight row exceeds deform storage"))?;
+                    pointers_changed=true;
+                }
+            }
+            if let Some(first)=first{
+                e.note_mesh_row(old_mesh,MeshEditKind::Weights,first..last+1);
+            }
+            if pointers_changed{e.set_shared_data(Key::data(old_mesh,layer.data_old),vertices)?;}
+            Ok(())
+        })
     }
 
     pub fn mirrored_vertex_groups(&self, object: Handle) -> Result<Vec<u32>> {

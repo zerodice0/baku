@@ -2,6 +2,7 @@
 //! shape keys, polygon modifiers, geometry nodes and material graphs. The
 //! sidecar owns the parsed document; the store receives the same evaluation.
 use super::{Handle, NativeEngine, Result, ShimError, edit::{Edit, Key}};
+pub mod fluid_cache;
 use crate::blend_bridge::{self, BlendSidecar};
 use anyhow::{anyhow, bail, ensure};
 use ba_geonodes_gpu::{Engine, Modifier, NodeGraph};
@@ -50,6 +51,7 @@ pub(super) fn lower_blend_rev(
         document_id,
         cache,
         authored_rev,
+        false,
     )?;
     let snapshot = Arc::clone(loaded.sidecar.original());
     Ok((Arc::new(loaded.sidecar), snapshot))
@@ -73,6 +75,7 @@ pub(super) fn lower_existing_sidecar_rev(
         sidecar.document_id(),
         cache,
         authored_rev,
+        Some(sidecar.original()),
     )?;
     Ok((
         Arc::new(sidecar.with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)),
@@ -99,6 +102,9 @@ pub(super) fn lower_local_edits(
             Some(lowered) => Ok(Some(lowered)),
             None => structural(),
         },
+        super::LocalEditKind::Pose => cache.lower_pose_edits(
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.pose_channels,
+        ),
         super::LocalEditKind::LocalAnimation => cache.lower_transform_edits(
             sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, true,
         ),
@@ -219,6 +225,7 @@ pub fn evaluated_mesh(snapshot: &Snapshot, entity: Id) -> Result<EvaluatedMesh> 
     evaluated_mesh_inner(snapshot, entity).map_err(ShimError::from)
 }
 
+#[derive(Clone)]
 pub struct PolygonRead {
     pub mesh: Arc<ba_blend::mesh::Mesh>,
     /// The polygon buffers come directly from the authored Mesh ID.
@@ -227,13 +234,105 @@ pub struct PolygonRead {
     source_name: Option<String>,
 }
 
+enum PaintPointSource {
+    Evaluated(Arc<ba_blend::mesh::Mesh>),
+    Authored(ba_blend::Blend<'static>, u64, usize),
+}
+
+pub(super) struct PaintPointCache {
+    source: PaintPointSource,
+    index: Arc<ba_sculpt::PointIndex>,
+}
+
+impl NativeEngine {
+    /// Use the evaluated cage's identity or the authored position payload's
+    /// identity. Weight and color edits alone do not invalidate authored BVHs.
+    pub fn paint_point_index(
+        &self, authored: &ba_blend::mesh::Mesh, cage: Option<&PolygonRead>,
+    ) -> Arc<ba_sculpt::PointIndex> {
+        let mesh = cage.map_or(authored, |c| c.mesh.as_ref());
+        let positions = &mesh.positions;
+        let evaluated = cage.filter(|c| !c.authored);
+        let file = self.document();
+        let current = evaluated.is_none().then(|| file.mesh_position_storage(mesh.old)).flatten();
+        let mut cache = self.paint_points.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = cache.as_mut() {
+            let hit = match (&mut cache.source, evaluated) {
+                (PaintPointSource::Evaluated(previous), Some(c)) => Arc::ptr_eq(previous, &c.mesh),
+                (PaintPointSource::Authored(previous, id, len), None) if *id == mesh.old && *len == positions.len() => {
+                    let hit = previous.mesh_position_storage(*id).zip(current).is_some_and(|((a, single), (b, now))| {
+                        single == now && std::ptr::eq(a, b)
+                    });
+                    if hit { *previous = file.clone_shared(); }
+                    hit
+                }
+                _ => false,
+            };
+            if hit { return Arc::clone(&cache.index); }
+        }
+        let index = Arc::new(ba_sculpt::PointIndex::new(positions));
+        let source = if let Some(c) = evaluated {
+            PaintPointSource::Evaluated(Arc::clone(&c.mesh))
+        } else if current.is_some() {
+            PaintPointSource::Authored(file.clone_shared(), mesh.old, positions.len())
+        } else {
+            return index;
+        };
+        *cache = Some(PaintPointCache { source, index: Arc::clone(&index) });
+        index
+    }
+}
+
+pub struct PaintMeshSource<'a> {
+    points: Option<&'a [[f32;4]]>,
+    faces: Option<&'a [[f32;4]]>,
+    aligned: bool,
+    point_count: usize,
+    face_count: usize,
+}
+
+impl PaintMeshSource<'_> {
+    pub fn point(&self,index:usize)->Option<usize> {
+        let source=if let Some(tags)=self.points { blend_bridge::eval::paint_source_point(*tags.get(index)?)? }
+            else if self.aligned { index } else { return None; };
+        (source<self.point_count).then_some(source)
+    }
+
+    pub fn face(&self,index:usize)->Option<usize> {
+        let source=if let Some(tags)=self.faces { tags.get(index)?[0].to_bits().checked_sub(1)? as usize }
+            else if self.aligned { index } else { return None; };
+        (source<self.face_count).then_some(source)
+    }
+
+    pub fn points_are_aligned(&self)->bool { self.points.is_none()&&self.aligned }
+}
+
 impl PolygonRead {
     pub fn name(&self) -> &str {
         self.source_name.as_deref().unwrap_or(&self.mesh.name)
     }
 
+    /// The mesh under its source's identity.
+    pub fn into_mesh(self) -> ba_blend::mesh::Mesh {
+        let mut mesh = Arc::unwrap_or_clone(self.mesh);
+        mesh.old = self.source_old;
+        if let Some(name) = self.source_name {
+            mesh.name = name;
+        }
+        mesh
+    }
+
     fn from_mesh(mesh: Arc<ba_blend::mesh::Mesh>, authored: bool) -> Self {
         Self { source_old: mesh.old, mesh, authored, source_name: None }
+    }
+
+    /// Source rows in the authored paint target. Generated rows have no source.
+    pub fn paint_source<'a>(&'a self, authored:&ba_blend::mesh::Mesh)->PaintMeshSource<'a> {
+        let (points,faces)=blend_bridge::eval::paint_provenance_columns(&self.mesh);
+        let point_count=authored.positions.len();
+        let aligned=(points.is_none()||faces.is_none()) && self.mesh.positions.len()==point_count
+            && self.mesh.face_offsets==authored.face_offsets && self.mesh.corner_verts==authored.corner_verts;
+        PaintMeshSource{points,faces,aligned,point_count,face_count:authored.face_count()}
     }
 }
 
@@ -251,6 +350,18 @@ impl NativeEngine {
     pub fn object_authored_mesh_columns(
         &self, object: Handle, evaluated: bool,
     ) -> Result<Option<(ba_blend::Value<'_>, super::AuthoredMeshColumns)>> {
+        let column_base = self.doc.mesh_rows.as_ref().map_or(self.doc.plan_rev, |edits| edits.base_plan_rev());
+        Ok(self.object_authored_polygon_columns(object, evaluated)?.map(|(mesh, columns)| {
+            (mesh, columns.with_normal_topology(|| self.doc.eval_cache.authored_normal_topology(
+                &self.doc.file, column_base, mesh.old(),
+            )))
+        }))
+    }
+
+    /// Borrow the source columns without building adjacency for smooth vertex normals.
+    pub fn object_authored_polygon_columns(
+        &self, object: Handle, evaluated: bool,
+    ) -> Result<Option<(ba_blend::Value<'_>, super::AuthoredMeshColumns)>> {
         let value = self.value(object)?;
         let Some(mesh) = value.follow("data").filter(|mesh| {
             value.int("type") == 1 && mesh.ty() == "Mesh" && (!evaluated || undeformed_mesh(value, *mesh))
@@ -263,12 +374,58 @@ impl NativeEngine {
             // The eager reader still diagnoses any invalid, unvalidated edit.
             return Ok(None);
         }
-        let column_base = self.doc.mesh_rows.as_ref().map_or(self.doc.plan_rev, |edits| edits.base_plan_rev());
-        Ok(super::AuthoredMeshColumns::new(mesh).map(|columns| {
-            (mesh, columns.with_normal_topology(|| self.doc.eval_cache.authored_normal_topology(
-                &self.doc.file, column_base, mesh.old(),
-            )))
-        }))
+        Ok(super::AuthoredMeshColumns::new(mesh).map(|columns| (mesh, columns)))
+    }
+
+    /// Use the graph's already evaluated, topology-preserving armature stream.
+    /// Other modifiers, different viewport settings, and file-dependent inputs
+    /// must go through the polygon evaluator instead.
+    pub fn object_skin_snapshot(
+        &self, object: Handle,
+    ) -> Result<Option<(Arc<Snapshot>, Id)>> {
+        let value = self.value(object)?;
+        if value.int("type") != 1 || value.ptr("id.lib") != 0 {
+            return Ok(None);
+        }
+        let mut modifiers = value.list("modifiers").filter(|m| m.int("modifier.mode") & 3 != 0);
+        let Some(armature) = modifiers.next() else { return Ok(None); };
+        if armature.ty() != "ArmatureModifierData" || armature.int("modifier.mode") & 3 != 3
+            || armature.ptr("object") == 0 || modifiers.next().is_some()
+        {
+            return Ok(None);
+        }
+        let file = self.document();
+        if *self.doc.lazy.polygon_path_dependent.get_or_init(|| blend_bridge::polygon_path_dependent(file))
+            || file.ids("OB").any(|ob| ob.list("modifiers").any(|m| {
+                let mode = m.int("modifier.mode") & 3;
+                matches!(mode, 1 | 2) || (mode == 3 && match m.ty() {
+                    "SubsurfModifierData" => m.int("levels") != m.int("renderLevels"),
+                    "MultiresModifierData" => m.int("lvl") != m.int("renderlvl"),
+                    _ => false,
+                })
+            }))
+        {
+            return Ok(None);
+        }
+        let doc = self.doc.evaluation()?;
+        let sidecar = doc.evaluated.as_ref().unwrap_or(&doc.file);
+        let Some(entity) = doc.graph.entity(sidecar.object_key(object.old())) else {
+            return Ok(None);
+        };
+        let Some(poly) = sidecar.polygons(entity.geometry) else { return Ok(None); };
+        let Some(view) = doc.graph.mesh_view(entity.geometry) else { return Ok(None); };
+        let count = value.follow("data").map_or(0, |m| m.int("verts_num"));
+        Ok((poly.vertex_count == view.positions.len() && usize::try_from(count) == Ok(poly.vertex_count))
+            .then(|| (Arc::clone(&doc.graph), entity.geometry)))
+    }
+
+    /// Evaluated Curves point positions and the displacement basis for the authored controls.
+    pub fn curves_sculpt_deformation(&self,object:Handle)->Result<Option<(Vec<[f32;3]>,Vec<glam::Mat3>)>> {
+        let object=self.value(object)?;
+        if object.int("type")!=27 || object.ptr("modifiers.first")==0 {return Ok(None);}
+        let dir=self.doc.path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let file=self.document().clone_shared().with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+        Ok(blend_bridge::eval::curve_edit_deformation(&file,object.old(),dir)?)
     }
 
     /// Extract the object-local polygon cage used by Object.to_mesh and conversion.
@@ -281,14 +438,7 @@ impl NativeEngine {
         slots: Option<&mut Vec<Option<Handle>>>,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
         self.object_polygon_mesh_in(object, evaluated, warnings, slots)
-            .map(|mesh| mesh.map(|read| {
-                let mut mesh = Arc::unwrap_or_clone(read.mesh);
-                mesh.old = read.source_old;
-                if let Some(name) = read.source_name {
-                    mesh.name = name;
-                }
-                mesh
-            }))
+            .map(|read| read.map(PolygonRead::into_mesh))
     }
 
     pub fn object_polygon_mesh_in(
@@ -302,6 +452,44 @@ impl NativeEngine {
         Ok(result)
     }
 
+    /// [`Self::object_polygon_mesh_in`] with the modifiers a render applies.
+    pub fn object_render_polygon_mesh(
+        &self, object: Handle, warnings: &mut Vec<String>,
+        slots: Option<&mut Vec<Option<Handle>>>,
+    ) -> Result<Option<PolygonRead>> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" { return Err(ShimError::value("expected an Object")); }
+        if value.int("type") != 1 || value.follow("data").is_none_or(|mesh| undeformed_mesh(value, mesh)) {
+            return self.object_polygon_mesh_in(object, true, warnings, slots);
+        }
+        let materialized = self.doc.with_materialized_studio_edits()?;
+        let doc = materialized.as_ref().unwrap_or(&self.doc);
+        let authored = doc.blend();
+        let owners = doc.eval_cache.adt_owners_for_rev(doc.plan_rev);
+        let actions = doc.eval_cache.actions_for_rev(doc.plan_rev);
+        let actions = actions.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
+        let file = compute_channel_patches_blend(authored, owners.as_deref(), Some(&doc.driver_state), actions)?
+            .unwrap_or_else(|| authored.clone_shared())
+            .with_evaluation(ba_blend::scene::InstanceMode::Render);
+        let frame = blend_bridge::PolygonFrame::new(file, &doc.path, self.doc.file.namespace(), actions, None);
+        // Cached cages are keyed for the viewport.
+        let cache = blend_bridge::EvalCache::default();
+        let mut ids = Vec::new();
+        let mesh = frame.mesh(object.old(), warnings, slots.is_some().then_some(&mut ids), &cache, false);
+        if let Some(slots) = slots {
+            slots.extend(ids.into_iter().map(|id| self.handle(Key::id(id)).ok()));
+        }
+        let data = value.ptr("data");
+        Ok(mesh.map(|mut mesh| {
+            blend_bridge::complete_polygon_edges(&mut mesh);
+            let mut read = PolygonRead::from_mesh(mesh, false);
+            if read.source_old != 0 {
+                read.source_old = data;
+            }
+            read
+        }))
+    }
+
     pub(super) fn validate_topology_cages(&self, owners: &mut Vec<u64>) -> bool {
         if owners.is_empty() {
             return true;
@@ -310,7 +498,25 @@ impl NativeEngine {
         owners.dedup();
         let doc = &self.doc;
         let authored = doc.blend();
-        let dir = doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        // A plain owner has no evaluated inputs other than its authored cage.
+        // Validate only that cage instead of decoding the scene for a join.
+        owners.retain(|&owner| {
+            let Some(raw) = authored.get(owner).filter(|o| o.ty() == "Object"
+                && o.int("type") == 1 && o.ptr("modifiers.first") == 0)
+            else { return true; };
+            let Some(mesh) = raw.follow("data").filter(|m| m.ty() == "Mesh"
+                && m.ptr("key") == 0 && m.ptr("adt") == 0)
+            else { return true; };
+            if blend_bridge::standalone_world_matrix(authored, owner, || true).is_none() {
+                return true;
+            }
+            !doc.eval_cache.authored_cage(authored, mesh.old()).is_ok_and(|cage| {
+                blend_bridge::EvalCache::cage_valid_without_lowering(&cage)
+            })
+        });
+        if owners.is_empty() {
+            return true;
+        }
         let action_cache = doc.eval_cache.actions_for_rev(doc.plan_rev);
         let actions = action_cache.as_ref().map(|(a, s)| (a.as_slice(), s.as_ref()));
         let Ok(patched) = compute_channel_patches_blend(
@@ -318,7 +524,7 @@ impl NativeEngine {
         ) else { return false };
         let programs = patched.is_none().then_some((doc.plan_rev, doc.eval_cache.as_ref()));
         let file = patched.unwrap_or_else(|| authored.clone_shared()).with_evaluation(authored.evaluation());
-        let frame = blend_bridge::PolygonFrame::new(file, dir, doc.file.namespace(), actions, programs);
+        let frame = blend_bridge::PolygonFrame::new(file, &doc.path, doc.file.namespace(), actions, programs);
         let mut warnings = Vec::new();
         owners.iter().all(|&owner| {
             let Some(raw) = authored.get(owner) else { return false };
@@ -327,6 +533,13 @@ impl NativeEngine {
                     .is_some_and(|mesh| blend_bridge::EvalCache::cage_valid_without_lowering(&mesh)))
                 && warnings.is_empty()
         })
+    }
+
+    /// Vertex rows of the editable cage; `None` means the authored rows are used.
+    pub fn object_edit_cage_positions(&self, object: Handle, authored: &ba_blend::mesh::Mesh) -> Result<Option<Vec<[f32;3]>>> {
+        let document=self.document();
+        let marked=blend_bridge::last_edit_cage_modifier(document,object.old());
+        Ok(blend_bridge::edit_cage(document,object.old(),marked,authored)?)
     }
 
     /// Read the polygon columns before reconstructing an optional edge domain.
@@ -340,6 +553,12 @@ impl NativeEngine {
         let data = value.ptr("data");
         match ty {
             1 if evaluated => {
+                if let Some((read, materials)) = self.doc.lazy.viewport_modifiers.get()
+                    .and_then(Option::as_ref).and_then(|reads| reads.get(&object.old()))
+                {
+                    if let Some(slots) = slots { slots.clone_from(materials); }
+                    return Ok(Some(read.clone()));
+                }
                 // An undeformed mesh uses its authored cage, including loose edges
                 // and repeated corners. Subdivision also leaves isolated points intact.
                 if value.follow("data").is_some_and(|mesh| undeformed_mesh(value, mesh)) {
@@ -350,7 +569,6 @@ impl NativeEngine {
                         self.doc.eval_cache.authored_cage(self.document(), data)?, true,
                     )));
                 }
-                let dir = self.doc.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let prepare = || -> Result<_> {
                     let materialized = self.doc.with_materialized_studio_edits()?;
                     let doc = materialized.as_ref().unwrap_or(&self.doc);
@@ -362,7 +580,7 @@ impl NativeEngine {
                     let programs = patched.is_none().then_some((doc.plan_rev, doc.eval_cache.as_ref()));
                     let file = patched.unwrap_or_else(|| authored.clone_shared())
                         .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
-                    Ok(blend_bridge::PolygonFrame::new(file, dir, self.doc.file.namespace(), actions, programs))
+                    Ok(blend_bridge::PolygonFrame::new(file, &doc.path, self.doc.file.namespace(), actions, programs))
                 };
                 let lazy = &self.doc.lazy;
                 let prepared;
@@ -405,10 +623,13 @@ impl NativeEngine {
                 Ok(Some(PolygonRead::from_mesh(mesh, true)))
             }
             2..=5 => {
-                if evaluated && self.modifiers(object)?.iter().any(|m| self.value(*m).is_ok_and(|v| v.int("mode") & 1 != 0)) {
+                let surface = (evaluated && ty == 3).then(||self.document().object(object.old()))
+                    .flatten().and_then(|object|blend_bridge::evaluated_surface(self.document(),&object));
+                if evaluated && surface.is_none() && self.modifiers(object)?.iter().any(|m| self.value(*m).is_ok_and(|v| v.int("mode") & 1 != 0)) {
                     warnings.push(format!("{}: converting the legacy geometry without its modifiers",value.id_name()));
                 }
-                let mesh = blend_bridge::conversion_mesh(self.document(),data,ty);
+                let mesh = surface.or_else(||blend_bridge::conversion_mesh(self.document(),
+                    if ty==4 {object.old()}else{data},ty,self.doc.path.parent()));
                 if let Some(slots) = slots
                     && (!matches!(ty, 2 | 3) || mesh.as_ref().is_some_and(|m| m.face_count() != 0))
                 {
@@ -438,6 +659,7 @@ impl NativeEngine {
             "Mesh" => 1,
             "Curve" => 2,
             "Curves" => 27,
+            "PointCloud" => 28,
             "GreasePencil" => 30,
             _ => return Err(ShimError::value("unsupported converted geometry type")),
         };
@@ -452,17 +674,7 @@ impl NativeEngine {
     }
 
     pub fn object_copy_linked(&mut self, source: Handle) -> Result<Handle> {
-        let mut collections = self.items(super::Kind::Collection);
-        if let Some(master) = self.ptr(self.active_scene()?,"collection")? {
-            collections.push(master);
-        }
-        let mut seen = HashSet::new();
-        let mut linked = Vec::new();
-        for collection in collections {
-            if seen.insert(collection) && self.collection_items(collection,"objects")?.contains(&source) {
-                linked.push(collection);
-            }
-        }
+        let linked = self.object_collections(source)?;
         let copy = self.copy_id(source)?;
         let v = self.value(copy)?;
         let data = v.ptr("data");
@@ -973,6 +1185,19 @@ impl NativeEngine {
         blend_bridge::shapes::coefficients(file, key, keys, frame, warnings).map_err(ShimError::from)
     }
 
+    /// Sample the RNA key values themselves, before mute and slider limits are applied.
+    pub fn evaluated_shape_key_values(
+        &self,
+        keys: &ba_blend::shape::ShapeKeys,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<f32>> {
+        let file = self.document();
+        let key = file.get(keys.old).ok_or_else(|| ShimError::missing("shape key"))?;
+        let frame = self.frame() as f32 + self.subframe();
+        blend_bridge::shapes::values_at_frame(file, key, keys, frame, warnings, None)
+            .map(|(values, _)| values).map_err(ShimError::from)
+    }
+
     /// A private transform-only export sample, when the dependency plan
     /// proves that the authored frame need not be changed.
     pub fn sample_export_transforms(
@@ -1342,9 +1567,7 @@ pub(crate) fn visit_foreign_modifier_targets(
         }
     };
     if let Some(data) = ba_anim::action::anim_data(owner) {
-        let actions = std::iter::once(data.action).chain(
-            data.tracks.iter().flat_map(|track| track.strips.iter().map(|strip| strip.action)),
-        );
+        let actions = [data.action, data.temporary_action].into_iter().chain(data.strips().map(|strip| strip.action));
         let mut visit_action = |action: &ba_blend::rig::Action| {
             for curve in action.all_fcurves().filter(|curve| curve.flag & (1 << 4) == 0) {
                 path(curve.path());
@@ -1375,28 +1598,21 @@ impl NativeEngine {
     }
 }
 
-/// Whether an object's animation can mutate its geometry or visibility beyond its transform.
-/// Whether an object's animation patches object visibility or modifier channels.
+/// Whether an action can animate an object's visibility or modifier channels.
 fn keys_object_patch(
     file: &ba_blend::Blend<'_>,
-    data: &ba_blend::rig::AnimData,
+    action_id: u64,
     preloaded: Option<&[ba_blend::rig::Action]>,
 ) -> bool {
-    if !data.tracks.is_empty() {
-        return true;
-    }
-    if data.action == 0 {
-        return false;
-    }
     if let Some(actions) = preloaded {
         let found = if actions.len() >= 16 {
             actions
-                .binary_search_by_key(&data.action, |a| a.old)
+                .binary_search_by_key(&action_id, |a| a.old)
                 .ok()
                 .map(|i| &actions[i])
-                .or_else(|| actions.iter().find(|a| a.old == data.action))
+                .or_else(|| actions.iter().find(|a| a.old == action_id))
         } else {
-            actions.iter().find(|a| a.old == data.action)
+            actions.iter().find(|a| a.old == action_id)
         };
         return found.is_some_and(|action| {
             action
@@ -1404,8 +1620,7 @@ fn keys_object_patch(
                 .any(|curve| needs_object_patch(curve.path()))
         });
     }
-    file.get(data.action)
-        .and_then(ba_blend::rig::action)
+    file.action(action_id)
         .is_some_and(|action| {
             action
                 .all_fcurves()
@@ -1608,6 +1823,7 @@ fn collect_channel_patches(
     let endian = file.header().endian;
     let frame = super::scene(file).map_or(1f32, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
     let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> = None;
+    let mut patching_actions = std::collections::HashMap::new();
     let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
     let mut flags = Vec::new();
 
@@ -1669,7 +1885,11 @@ fn collect_channel_patches(
             }
             let sample_action = code != "OB"
                 || ba_anim::action::anim_data(id).is_some_and(|data| {
-                    keys_object_patch(file, &data, preloaded_actions.map(|(a, _)| a))
+                    !data.tracks.is_empty()
+                        || data.action != 0 && *patching_actions.entry(data.action).or_insert_with(|| {
+                            keys_object_patch(file, data.action,
+                                preloaded_actions.map(|(a, _)| a).or_else(|| actions_cache.as_ref().map(|(a, _)| a.as_slice())))
+                        })
                 });
             if let Some((action_vals, driver_vals)) =
                 eval_adt(id, sample_action, code == "OB", &mut actions_cache)
@@ -1847,6 +2067,23 @@ impl NativeEngine {
 
 #[cfg(test)]
 mod deferral_tests;
+
+#[cfg(test)]
+pub(super) fn missing_dynamic_paint_cache(
+    engine: &mut NativeEngine,
+    object: Handle,
+    directory: &Path,
+) -> Result<Handle> {
+    engine.create_modifier(object, "DYNAMIC_PAINT", "Paint")?;
+    engine.dynamic_paint_type_toggle(object, "CANVAS")?;
+    let canvas = engine.dynamic_paint_canvas(object)?.ok_or_else(|| anyhow!("missing canvas"))?;
+    let surface = engine.dynamic_paint_active_surface(canvas)?
+        .ok_or_else(|| anyhow!("missing active surface"))?;
+    let cache = engine.ptr(surface, "pointcache")?.ok_or_else(|| anyhow!("missing point cache"))?;
+    engine.set_json(cache, "filepath", serde_json::json!(directory))?;
+    engine.set_json(cache, "use_external", true.into())?;
+    Ok(cache)
+}
 
 #[cfg(test)]
 mod tests {
@@ -2052,19 +2289,21 @@ mod tests {
     #[test]
     fn unrelated_edits_preserve_local_modifier_warnings() -> Result<()> {
         let (mut engine, cube, _, material, tree) = material_edit_scene()?;
-        engine.defer_evaluation(|e| {
+        let decimate = engine.defer_evaluation(|e| {
             e.mesh_upload(
                 "Open",
                 &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.1],
                 &[0, 1, 2, 3], &[4], true,
             )?;
             let open = e.find(crate::dom::Kind::Object, "Open")?;
-            let bevel = e.create_modifier(open, "BEVEL", "Bevel")?;
-            // Blender's cutoff vertex mesh is not implemented by this evaluator.
-            e.edit(|edit| edit.int(bevel.key, "vmesh_method", 1))
+            // A modifier that reads files or time is lowered again on every edit.
+            let decimate = e.create_modifier(open, "DECIMATE", "Decimate")?;
+            e.set_json(decimate, "ratio", 0.5.into())?;
+            Ok(decimate)
         })?;
         let warnings = engine.warnings().to_vec();
-        assert!(warnings.iter().any(|warning| warning.contains("Open")), "{warnings:?}");
+        assert!(warnings.iter().any(|warning| warning.contains("Open")
+            && warning.contains("Decimate requires more than three")), "{warnings:?}");
         let open = engine.find(crate::dom::Kind::Object, "Open")?;
         let scene = engine.active_scene()?;
         let (_, counts) = count_eval(|| {
@@ -2077,10 +2316,9 @@ mod tests {
         })?;
         assert_eq!(counts.mesh_lowers, 0);
         assert_eq!(engine.warnings(), warnings);
-        let failing = engine.modifiers(open)?[0];
-        for method in [0, 1] {
+        for symmetry in [false, true] {
             let checkpoint = engine.checkpoint();
-            engine.defer_edit_no_flush(|e| e.edit(|edit| edit.int(failing.key, "vmesh_method", method)))?;
+            engine.defer_edit_no_flush(|e| e.set_json(decimate, "use_symmetry", symmetry.into()))?;
             engine.validate_command_edits(&checkpoint)?;
             let mut cold = engine.doc.clone();
             cold.local_edits = None;

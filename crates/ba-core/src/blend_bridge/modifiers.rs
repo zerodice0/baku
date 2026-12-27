@@ -11,8 +11,8 @@ use glam::{Mat4, Vec3};
 
 #[path = "modifier_geometry.rs"]
 mod modifier_geometry;
-pub(super) use modifier_geometry::mirror_axis_matrix;
-use modifier_geometry::{bounds_size, fit_length_count, object_offset_matrix};
+pub(super) use modifier_geometry::{bounds_size, mirror_axis_matrix};
+use modifier_geometry::{fit_length_count, object_offset_matrix};
 
 #[derive(Clone, Debug)]
 pub(super) struct Wave {
@@ -32,7 +32,7 @@ pub(super) struct Wave {
 }
 
 pub(super) fn decode_wave(v: ba_blend::Value<'_>) -> Option<Wave> {
-    if v.ty() != "WaveModifierData" || v.ptr("texture") != 0 {
+    if v.ty() != "WaveModifierData" {
         return None;
     }
     let flag = v.int("flag");
@@ -96,11 +96,10 @@ pub(super) fn decode_checked(
     match ty {
         "SubsurfModifierData" => {
             if !(matches!(v.int("subdivType"), 0 | 1)
-                && v.int("flags") & (32 | 64 | 128) == 0
                 && matches!(v.int("boundary_smooth"), 0 | 1))
             {
                 return Err(
-                    "SubsurfModifierData subdivision type, adaptive subdivision, or custom normals are unsupported"
+                    "SubsurfModifierData subdivision type or boundary mode is unsupported"
                         .to_string(),
                 );
             }
@@ -119,7 +118,7 @@ pub(super) fn decode_checked(
         }
         "ArrayModifierData" => {
             let (constant, relative, offset_ptr) = array_offsets(v).ok_or_else(|| {
-                "ArrayModifierData option (caps, uv_offset, merge_first_last, or non-leading fit) is unsupported"
+                "ArrayModifierData fit or offset configuration is unsupported"
                     .to_string()
             })?;
             let object = if offset_ptr != 0 {
@@ -143,23 +142,26 @@ pub(super) fn decode_checked(
             } else {
                 let size = bounds_size(mesh)
                     .ok_or_else(|| "ArrayModifierData fit bounds are unsupported".to_string())?;
-                let length = if fit_type == 2 {
+                let mut length = v.float("length");
+                if fit_type == 2 {
                     let curve = v.ptr("curve_ob");
-                    let matrix = Mat4::from_cols_array_2d(&file.object_world(curve).ok_or_else(
-                        || "ArrayModifierData curve transform is unavailable".to_string(),
-                    )?);
-                    let scale = matrix
-                        .transform_vector3(Vec3::splat(1. / 3f32.sqrt()))
-                        .length();
-                    ba_blend::curves::DeformPath::read(file, curve)
-                        .ok_or_else(|| {
-                            "ArrayModifierData fit curve is unsupported".to_string()
-                        })?
-                        .length()
-                        * scale
-                } else {
-                    v.float("length")
-                };
+                    if curve != 0 {
+                        let object = file.get(curve)
+                            .ok_or_else(|| "ArrayModifierData curve object is unavailable".to_string())?;
+                        let empty = object.list("modifiers").next().is_none()
+                            && object.follow("data").is_some_and(|data| {
+                                data.ty() == "Curve" && data.list("nurb").next().is_none()
+                            });
+                        if !empty {
+                            let matrix = Mat4::from_cols_array_2d(&file.object_world(curve)
+                                .ok_or_else(|| "ArrayModifierData curve transform is unavailable".to_string())?);
+                            let path = ba_blend::curves::DeformPath::read(file, curve)
+                                .ok_or_else(|| "ArrayModifierData fit curve is unsupported".to_string())?;
+                            let scale = matrix.transform_vector3(Vec3::splat(1. / 3f32.sqrt())).length();
+                            length = path.length() * scale;
+                        }
+                    }
+                }
                 fit_length_count(
                     length,
                     constant + relative * size,
@@ -177,11 +179,6 @@ pub(super) fn decode_checked(
             }))
         }
         "MirrorModifierData" => {
-            if !mirror_options_supported(v) {
-                return Err(
-                    "MirrorModifierData option (bisect or uv_offset) is unsupported".to_string(),
-                );
-            }
             let axes = m
                 .axes
                 .ok_or_else(|| "MirrorModifierData axes are missing".to_string())?;
@@ -193,17 +190,8 @@ pub(super) fn decode_checked(
             }))
         }
         "SolidifyModifierData" => {
-            if !(v.int("mode") == 0
-                && flags & !(7 | 32) == 0
-                && v.string("defgrp_name").is_empty()
-                && v.int("mat_ofs") == 0
-                && v.int("mat_ofs_rim") == 0
-                && v.float("offset_clamp") == 0.)
-            {
-                return Err(
-                    "SolidifyModifierData option (complex mode, vertex group, material offset, or clamp) is unsupported"
-                        .to_string(),
-                );
+            if v.int("mode") != 0 || flags & !(15 | 32 | 64 | 128) != 0 {
+                return Err("SolidifyModifierData mode or shell flags are unsupported".to_string());
             }
             let thickness = m
                 .thickness
@@ -270,12 +258,17 @@ pub(super) fn decode_checked(
     }
 }
 
+pub(super) fn has_deform_weights(file: &Blend<'_>, mesh: &ba_blend::mesh::Mesh) -> ba_blend::Result<bool> {
+    if mesh.weights.iter().any(|row| !row.is_empty()) {
+        return Ok(true);
+    }
+    file.get(mesh.old).filter(|raw| raw.ty() == "Mesh")
+        .map_or(Ok(false), |raw| ba_blend::mesh::has_deform_weights(file, raw))
+}
+
 fn array_offsets(raw: ba_blend::Value<'_>) -> Option<(Vec3, Vec3, u64)> {
     let mode = raw.int("offset_type");
-    if !matches!(raw.int("fit_type"), 0..=2) || raw.ptr("start_cap") != 0
-        || raw.ptr("end_cap") != 0 || raw.floats::<2>("uv_offset") != [0.; 2]
-        || raw.int("flags") & 2 != 0 || mode & !7 != 0
-    {
+    if !matches!(raw.int("fit_type"), 0..=2) || mode & !7 != 0 {
         return None;
     }
     let offset = |bit, field| {
@@ -284,9 +277,38 @@ fn array_offsets(raw: ba_blend::Value<'_>) -> Option<(Vec3, Vec3, u64)> {
     Some((offset(1, "offset"), offset(2, "scale"), if mode & 4 != 0 { raw.ptr("offset_ob") } else { 0 }))
 }
 
-fn mirror_options_supported(raw: ba_blend::Value<'_>) -> bool {
-    raw.floats::<2>("uv_offset") == [0.; 2] && raw.floats::<2>("uv_offset_copy") == [0.; 2]
-        && raw.int("flag") & (6 | (7 << 8) | (1 << 14)) == 0
+#[derive(Clone, Copy)]
+pub(super) struct MirrorUv {
+    flags: i64,
+    center_offset: [f32; 2],
+    copy_offset: [f32; 2],
+}
+
+impl MirrorUv {
+    pub(super) fn new(raw: ba_blend::Value<'_>) -> Option<Self> {
+        let flags = raw.int("flag");
+        let copy_offset = raw.floats::<2>("uv_offset_copy");
+        (flags & 6 != 0 || copy_offset != [0.; 2]).then(|| Self {
+            flags,
+            center_offset: raw.floats::<2>("uv_offset"),
+            copy_offset,
+        })
+    }
+
+    pub(super) fn transform(self, uv: &mut [[f32; 2]]) {
+        for corner in uv {
+            for (axis, value) in corner.iter_mut().enumerate() {
+                if self.flags & (2 << axis) != 0 {
+                    *value = if self.flags & (1 << 14) == 0 {
+                        1. - *value
+                    } else {
+                        value.ceil() - *value % 1.
+                    } + self.center_offset[axis];
+                }
+                *value += self.copy_offset[axis];
+            }
+        }
+    }
 }
 
 /// The subset of modifier settings with a direct, independent column plan.
@@ -302,15 +324,17 @@ pub(crate) enum DirectModifier {
 pub(crate) fn direct_modifier(raw: ba_blend::Value<'_>) -> Option<DirectModifier> {
     match raw.ty() {
         "DisplaceModifierData" => constant_axis_displace(raw).map(DirectModifier::Displace),
-        "ArrayModifierData" if raw.int("fit_type") == 0 && raw.int("flags") & 1 == 0 => {
+        "ArrayModifierData" if raw.int("fit_type") == 0 && raw.int("flags") & 1 == 0
+            && raw.ptr("start_cap") == 0 && raw.ptr("end_cap") == 0 => {
             let (constant, relative, offset) = array_offsets(raw)?;
-            if offset != 0 || raw.field("count").is_none() {
+            if offset != 0 || raw.field("count").is_none() || raw.floats::<2>("uv_offset") != [0.; 2] {
                 return None;
             }
             let count = raw.int("count").clamp(0, u32::MAX as i64) as u32;
             Some(DirectModifier::Array(Array { count, constant, relative, object: Mat4::IDENTITY, merge: None }))
         }
-        "MirrorModifierData" if raw.ptr("mirror_ob") == 0 && mirror_options_supported(raw) => {
+        "MirrorModifierData" if raw.ptr("mirror_ob") == 0
+            && raw.int("flag") & (7 << 8) == 0 && MirrorUv::new(raw).is_none() => {
             let flags = raw.int("flag");
             if flags & 128 == 0 {
                 return None;

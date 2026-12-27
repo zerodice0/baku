@@ -1,5 +1,5 @@
 use super::{Edit, Handle, Key, NativeEngine, Result, ShimError};
-use crate::dom::BA_ERR_NOT_FOUND;
+use crate::dom::{BA_ERR_NOT_FOUND, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
 use ba_blend::{Dna, Endian, Value as Record};
 use std::collections::HashMap;
 
@@ -12,6 +12,8 @@ pub(super) fn deform_only(kind: &str) -> bool {
         kind,
         "ARMATURE"
             | "CAST"
+            | "CLOTH"
+            | "COLLISION"
             | "CORRECTIVE_SMOOTH"
             | "CURVE"
             | "DISPLACE"
@@ -21,10 +23,13 @@ pub(super) fn deform_only(kind: &str) -> bool {
             | "LATTICE"
             | "MESH_CACHE"
             | "MESH_DEFORM"
+            | "PARTICLE_SYSTEM"
+            | "SHAPEKEY"
             | "SHRINKWRAP"
             | "SIMPLE_DEFORM"
             | "SMOOTH"
             | "SOFT_BODY"
+            | "SURFACE"
             | "SURFACE_DEFORM"
             | "WARP"
             | "WAVE"
@@ -32,18 +37,7 @@ pub(super) fn deform_only(kind: &str) -> bool {
 }
 
 fn needs_original(kind: &str) -> bool {
-    matches!(
-        kind,
-        "CLOTH"
-            | "COLLISION"
-            | "DYNAMIC_PAINT"
-            | "FLUID"
-            | "MULTIRES"
-            | "PARTICLE_SYSTEM"
-            | "SKIN"
-            | "SOFT_BODY"
-            | "SURFACE"
-    )
+    matches!(kind, "MULTIRES" | "SOFT_BODY")
 }
 
 fn single(kind: &str) -> bool {
@@ -53,10 +47,7 @@ fn single(kind: &str) -> bool {
             | "COLLISION"
             | "DYNAMIC_PAINT"
             | "FLUID"
-            | "MULTIRES"
-            | "SKIN"
             | "SOFT_BODY"
-            | "SURFACE"
     )
 }
 
@@ -78,6 +69,8 @@ fn modifier_label(kind: &str) -> String {
         "LAPLACIAN_DEFORM" => "LaplacianDeform".into(),
         "LAPLACIAN_SMOOTH" => "LaplacianSmooth".into(),
         "SOFT_BODY" => "Softbody".into(),
+        "DYNAMIC_PAINT" => "Dynamic Paint".into(),
+        "VOLUME_TO_MESH" => "Volume to Mesh".into(),
         "VERTEX_WEIGHT_EDIT" => "VertexWeightEdit".into(),
         "VERTEX_WEIGHT_MIX" => "VertexWeightMix".into(),
         "VERTEX_WEIGHT_PROXIMITY" => "VertexWeightProximity".into(),
@@ -399,19 +392,13 @@ impl NativeEngine {
                     Curve | Surface | Font => {
                         matches!(
                             kind,
-                            "ARMATURE"
-                                | "CAST"
-                                | "CURVE"
-                                | "HOOK"
-                                | "LATTICE"
-                                | "MESH_CACHE"
-                                | "MESH_SEQUENCE_CACHE"
-                                | "SIMPLE_DEFORM"
-                                | "SMOOTH"
-                                | "SOFT_BODY"
-                                | "WARP"
-                                | "WAVE"
-                        ) || (o.int("type") != i64::from(Surface.raw()) && kind == "NODES")
+                            "ARMATURE" | "ARRAY" | "BEVEL" | "BUILD" | "CAST" | "CURVE"
+                                | "DECIMATE" | "EDGE_SPLIT" | "HOOK" | "LATTICE" | "MESH_CACHE"
+                                | "MESH_DEFORM" | "MIRROR" | "REMESH" | "SCREW" | "SHRINKWRAP"
+                                | "SIMPLE_DEFORM" | "SMOOTH" | "SOFT_BODY" | "SOLIDIFY" | "SUBSURF"
+                                | "SURFACE" | "TRIANGULATE" | "WARP" | "WAVE" | "WELD"
+                        ) || (!matches!(ba_blend::scene::ObjectType::from_raw(o.int("type") as i16), Surface)
+                            && matches!(kind, "NODES" | "MESH_SEQUENCE_CACHE"))
                     }
                     Lattice => matches!(
                         kind,
@@ -420,14 +407,17 @@ impl NativeEngine {
                             | "CURVE"
                             | "HOOK"
                             | "LATTICE"
+                            | "MESH_CACHE"
+                            | "MESH_DEFORM"
+                            | "SHRINKWRAP"
                             | "SIMPLE_DEFORM"
-                            | "SMOOTH"
                             | "SOFT_BODY"
                             | "WARP"
                             | "WAVE"
                     ),
                     Curves | PointCloud => matches!(kind, "NODES" | "MESH_SEQUENCE_CACHE"),
-                    Volume => matches!(kind, "NODES" | "MESH_TO_VOLUME" | "VOLUME_DISPLACE"),
+                    Volume => matches!(kind, "NODES" | "MESH_TO_VOLUME" | "VOLUME_DISPLACE" | "MESH_SEQUENCE_CACHE" | "LINEART")
+                        || kind.starts_with("GREASE_PENCIL_"),
                     GreasePencil => {
                         matches!(kind, "NODES" | "LINEART") || kind.starts_with("GREASE_PENCIL_")
                     }
@@ -515,11 +505,31 @@ impl NativeEngine {
                 e.int(h.key, "modifier.flag", flag | LOCAL_OVERRIDE)
             })?;
             engine.set_active_modifier(object, Some(h))?;
+            if kind == "SKIN" {
+                engine.ensure_skin_attributes(object)?;
+            }
             if kind.starts_with("GREASE_PENCIL_") {
                 engine.warn_stored_rna(object, &format!("{kind} modifier"))?;
             }
             Ok(h)
         })
+    }
+
+    pub fn ensure_skin_attributes(&mut self, object: Handle) -> Result<()> {
+        let Some(mesh) = self.ptr(object, "data")? else { return Ok(()); };
+        let attrs = self.mesh_attributes(mesh)?;
+        let count = self.mesh_attribute_domain_count(mesh, MeshAttributeDomain::Point)?;
+        if !attrs.iter().any(|a| a.name == "skin_modifier_radius") {
+            self.mesh_attribute_set(mesh, "skin_modifier_radius", MeshAttributeDomain::Point,
+                MeshAttributeType::Float2, MeshAttributeValues::Floats(&vec![0.25; 2 * count]))?;
+        }
+        if !attrs.iter().any(|a| a.name == "skin_modifier_root") {
+            let mut roots = vec![0; count];
+            if let Some(root) = roots.first_mut() { *root = 1; }
+            self.mesh_attribute_set(mesh, "skin_modifier_root", MeshAttributeDomain::Point,
+                MeshAttributeType::Bool, MeshAttributeValues::Ints(&roots))?;
+        }
+        Ok(())
     }
 
     /// Remove a modifier through the editor, keeping a neighboring modifier active.
@@ -607,16 +617,20 @@ impl NativeEngine {
                 self.value(object)?.id_name()
             )));
         }
-        if single(kind) {
-            for h in self.modifiers(object)? {
-                if self.modifier_kind(h)? == kind {
-                    return Err(ShimError::invalid(
-                        "Only one modifier of this type is allowed",
-                    ));
-                }
-            }
+        if self.modifier_limit_reached(object, kind)? {
+            return Err(ShimError::invalid("Only one modifier of this type is allowed"));
         }
         Ok(())
+    }
+
+    pub fn modifier_limit_reached(&self, object: Handle, kind: &str) -> Result<bool> {
+        let kind = canonical(kind);
+        if single(kind) {
+            for h in self.modifiers(object)? {
+                if self.modifier_kind(h)? == kind { return Ok(true); }
+            }
+        }
+        Ok(false)
     }
 
     fn next_modifier_uid(&self, object: Handle) -> Result<i64> {
@@ -643,11 +657,16 @@ impl NativeEngine {
             }
         }
         if needs_original(kind) || kind == "HOOK" {
-            for (i, &h) in stack[..index].iter().enumerate() {
-                if !deform_only(self.modifier_kind(h)?) {
-                    return Ok(i);
+            let mut i = 0;
+            while let Some(&h) = stack.get(i) {
+                if !deform_only(self.modifier_kind(h)?)
+                    || stack.get(i + 1).map(|&next| self.value(next).map(flags)).transpose()?.is_some_and(|flag| flag & PIN_LAST != 0)
+                {
+                    break;
                 }
+                i += 1;
             }
+            return Ok(i);
         }
         Ok(index)
     }
@@ -859,12 +878,13 @@ impl NativeEngine {
             ));
         }
         let kind = self.modifier_kind(modifier)?;
-        if matches!(kind, "COLLISION" | "PARTICLE_SYSTEM" | "SKIN") || kind == "HOOK" && source != target {
+        if kind == "PARTICLE_SYSTEM" || source != target && matches!(kind, "COLLISION" | "HOOK") {
             return Err(ShimError::unsupported(format!(
                 "Copying {kind} modifiers in this context is not supported"
             )));
         }
-        self.check_modifier_add(target, kind)?;
+        if source != target { self.check_modifier_add(target, kind)?; }
+        else { self.writable(target)?; }
         let src_flags = flags(record);
         let particle = match kind {
             "FLUID" => record.follow("flow"),
@@ -959,8 +979,8 @@ impl NativeEngine {
             let owner = e.value(source.key)?;
             let key = e.add_id(Kind::Scene, &unique_name(e.file, Kind::Scene, name)?)?;
             let mut copy = OwnedDataCopy { source: owner, owner: key.old, addresses: HashMap::new() };
-            for field in ["r", "unit", "physics_settings", "eevee", "display_settings", "view_settings",
-                          "sequencer_colorspace_settings", "display"] {
+            for field in ["r", "unit", "physics_settings", "audio", "eevee", "display_settings",
+                          "view_settings", "sequencer_colorspace_settings", "display"] {
                 let Some(record) = owner.field(field) else { continue; };
                 let sdna = e.file.dna().find(record.ty()).ok_or_else(|| ShimError::missing(field))?;
                 let staged = e.add(key.old, record.ty(), 1)?;
@@ -970,30 +990,97 @@ impl NativeEngine {
                 e.delete(staged)?;
             }
             if owner.field("lay").is_some() { e.int(key, "lay", owner.int("lay"))?; }
-            init_scene(e, key)?;
+            let new_tools = init_scene(e, key)?;
+            if let Some(tools) = owner.follow("toolsettings") {
+                let sdna = e.file.dna().find("ToolSettings").ok_or_else(|| ShimError::missing("ToolSettings SDNA"))?;
+                copy.addresses.insert(tools.old(), new_tools.old());
+                copy.write(e, new_tools, sdna, 1, tools.bytes(), 1)?;
+            }
             Ok(key)
         })?;
         self.handle(key)
     }
 
-    /// Replace an object's constraint list with independent copies of the source list.
-    pub fn replace_object_constraints(&mut self, source: Handle, target: Handle) -> Result<()> {
-        if source == target { return Ok(()); }
-        self.writable(target)?;
+    pub(in crate::dom) fn copy_view_layer(&mut self, scene: Handle, source: Handle, name: &str) -> Result<Handle> {
+        let key = self.edit(|e| {
+            let owner = e.value(scene.key)?;
+            let layer = e.value(source.key)?;
+            let key = e.add(scene.owner(), "ViewLayer", 1)?;
+            let sdna = e.file.dna().find("ViewLayer").ok_or_else(|| ShimError::missing("ViewLayer SDNA"))?;
+            let master = owner.ptr("master_collection");
+            let mut copy = OwnedDataCopy { source: owner, owner: scene.owner(), addresses: HashMap::from([
+                (source.old(), key.old()), (master, master),
+            ]) };
+            copy.write(e, key, sdna, 1, layer.bytes(), 0)?;
+            e.ptr(key, "next", 0)?;
+            e.ptr(key, "prev", 0)?;
+            e.string(key, "name", name)?;
+            e.push(scene.key, "view_layers", key)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    /// Share actions while giving each ID independent drivers and NLA.
+    pub fn replace_animation_data_batch(&mut self, pairs: &[(Handle, Handle)]) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut changes = Vec::new();
+        for &(source, target) in pairs {
+            if source == target || !seen.insert((source, target)) { continue; }
+            let from = self.value(source)?;
+            let to = self.value(target)?;
+            if from.ty() != to.ty() || to.field("adt").is_none() { continue; }
+            let old = to.ptr("adt");
+            if old == 0 && from.ptr("adt") == 0 { continue; }
+            self.writable(target)?;
+            let remove = if old == 0 { Vec::new() } else {
+                ba_blend::linker::apidata_owned_subtree(self.document(), target.owner(), old)?
+            };
+            changes.push((source, target, remove));
+        }
+        if changes.is_empty() { return Ok(()); }
+        self.edit(|e| {
+            for (source, target, remove) in &changes {
+                let from = e.value(source.key)?;
+                let new = if let Some(adt) = from.follow("adt") {
+                    let key = e.add(target.owner(), "AnimData", 1)?;
+                    let sdna = e.file.dna().find("AnimData").ok_or_else(|| ShimError::missing("AnimData SDNA"))?;
+                    let mut copy = OwnedDataCopy { source: from, owner: target.owner(), addresses: HashMap::from([(adt.old(), key.old())]) };
+                    copy.write(e, key, sdna, 1, adt.bytes(), 1)?;
+                    key.old()
+                } else { 0 };
+                e.ptr(target.key, "adt", new)?;
+                for &old in remove { e.delete(Key::data(target.owner(), old))?; }
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace the destination lists with independent copies of the source constraints.
+    pub fn replace_object_constraint_lists(&mut self, source: Handle, targets: &[Handle]) -> Result<()> {
         self.transaction(|engine| {
-            for old in engine.constraints(target)? { engine.remove_constraint(target, old)?; }
+            let mut seen = std::collections::HashSet::new();
+            let mut destinations = Vec::new();
+            for &target in targets {
+                if source == target || !seen.insert(target) { continue; }
+                engine.writable(target)?;
+                for old in engine.constraints(target)? { engine.remove_constraint(target, old)?; }
+                destinations.push(target);
+            }
+            if destinations.is_empty() { return Ok(()); }
             engine.edit(|e| {
                 let owner = e.value(source.key)?;
-                let mut copy = OwnedDataCopy { source: owner, owner: target.old(), addresses: HashMap::new() };
-                let sdna = e.file.dna().find("bConstraint")
-                    .ok_or_else(|| ShimError::missing("bConstraint SDNA"))?;
-                for constraint in owner.list("constraints") {
-                    let item = e.add(target.old(), "bConstraint", 1)?;
-                    copy.addresses.insert(constraint.old(), item.old());
-                    copy.write(e, item, sdna, 1, constraint.bytes(), 0)?;
-                    e.ptr(item, "next", 0)?;
-                    e.ptr(item, "prev", 0)?;
-                    e.push(target.key, "constraints", item)?;
+                let sdna = e.file.dna().find("bConstraint").ok_or_else(|| ShimError::missing("bConstraint SDNA"))?;
+                for target in destinations {
+                    let mut copy = OwnedDataCopy { source: owner, owner: target.old(), addresses: HashMap::new() };
+                    for constraint in owner.list("constraints") {
+                        let item = e.add(target.old(), "bConstraint", 1)?;
+                        copy.addresses.insert(constraint.old(), item.old());
+                        copy.write(e, item, sdna, 1, constraint.bytes(), 0)?;
+                        e.ptr(item, "next", 0)?;
+                        e.ptr(item, "prev", 0)?;
+                        e.push(target.key, "constraints", item)?;
+                    }
                 }
                 Ok(())
             })

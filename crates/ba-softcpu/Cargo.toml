@@ -1,0 +1,11 @@
+[package]
+name = "ba-softcpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CPU cloth, soft body, hair and boid solvers matching Blender 5.3"
+
+[dependencies]
+rayon = "1"
+glam = "0.30"

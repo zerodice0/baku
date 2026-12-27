@@ -278,6 +278,41 @@ fn setup_humanoid_studio_scene(session_name: &str) -> Result<(SessionGuard, Path
 }
 
 #[test]
+fn bku2_delivers_the_final_throttled_revision_without_another_edit() -> Result<()> {
+    let root = common::root("bku2-throttled");
+    let rt = root.join("rt");
+    let mut manager = SessionManager::new(Some(rt.clone()), Default::default());
+    manager.set_init_gpu(false);
+    manager.set_daemon_launcher(DaemonLauncher::new(BIN).env("BA_OFFLINE", "1"));
+    let name = "throttled";
+    let author = manager.ensure_running(name)?;
+    let _guard = SessionGuard { manager, name: name.into(), root };
+    let mut client = Bku2TestClient::connect_direct(&rt, name, ALL_LOCAL_CAPS)?;
+    client.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.send(
+        &Frame::Control(Control::Subscribe {
+            topic: Topic::SceneRevision, subject: String::new(), max_hz: 1, base_rev: 0,
+        }),
+        PRIO_CONTROL,
+    )?;
+    let Frame::State(initial) = client.recv_frame()?.frame else {
+        anyhow::bail!("expected initial scene revision");
+    };
+    author.call("script.run", json!({"code": "C.scene.name='First Edit';"}))?;
+    let Frame::State(first) = client.recv_frame()?.frame else {
+        anyhow::bail!("expected first edit revision");
+    };
+    assert!(first.rev > initial.rev);
+    author.call("script.run", json!({"code": "C.scene.name='Last Edit';"}))?;
+    let Frame::State(last) = client.recv_frame()?.frame else {
+        anyhow::bail!("expected final edit revision");
+    };
+    assert_eq!(last.base_rev, first.rev);
+    assert!(last.rev > first.rev);
+    Ok(())
+}
+
+#[test]
 fn bku2_realtime_scene_scm_rights_clip_select_drag_ik_preemption_and_bperf() -> Result<()> {
     let session_name = "bku2-studio";
     let (_guard, rt) = setup_humanoid_studio_scene(session_name)?;

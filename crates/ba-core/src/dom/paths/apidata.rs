@@ -2,7 +2,7 @@ use crate::dom::{
     Edit, Handle, Key, NativeEngine, Result, ShimError, ids::apidata::movieclip_path_field,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 pub(super) fn items(engine: &NativeEngine, h: Handle, key: &str) -> Result<Option<Vec<Handle>>> {
     let ty = engine.value(h)?.ty();
@@ -17,6 +17,8 @@ pub(super) fn items(engine: &NativeEngine, h: Handle, key: &str) -> Result<Optio
         ("Scene", "keying_sets") => "keyingsets",
         ("KeyingSet", "paths") => "paths",
         ("Collection", "exporters") => "exporters",
+        ("CacheFile", "layers") => "layers",
+        ("CacheFile", "object_paths") => "object_paths",
         _ => return Ok(None),
     };
     engine.paths_list_handles(h, list).map(Some)
@@ -37,6 +39,18 @@ pub(super) fn pointer(ty: &str, key: &str) -> Option<(&'static str, bool)> {
 }
 
 type GraphInstance = (Handle, Option<Handle>, [f32; 16], u32, [i32; 8], bool, bool);
+
+fn object_visibility(object: ba_blend::Value<'_>) -> i64 {
+    if object.field("visibility_flag").is_some() {
+        object.int("visibility_flag")
+    } else {
+        object.int("restrictflag")
+    }
+}
+
+fn graph_base_enabled(visibility: i64, base_flags: i64) -> bool {
+    visibility & 1 == 0 && base_flags & (1 << 6) != 0
+}
 
 fn preview_data(v: ba_blend::Value<'_>, i: usize) -> u64 {
     v.field("rect")
@@ -157,34 +171,27 @@ impl NativeEngine {
         Ok(false)
     }
 
-    pub fn apidata_layer_visible(&self, h: Handle, prior: &ba_blend::Blend<'_>) -> Result<bool> {
-        let v = self.value(h)?;
-        if v.ty() != "LayerCollection" {
+    pub fn apidata_layer_visible(&self, h: Handle) -> Result<bool> {
+        if self.value(h)?.ty() != "LayerCollection" {
             return Err(ShimError::value("expected LayerCollection"));
         }
-        let sc = self.value(self.handle(Key::id(h.owner()))?)?;
-        let earlier = prior.get(h.owner());
-        for layer in sc.list("view_layers") {
-            let mut stack: Vec<_> = layer.list("layer_collections").map(|v| (v, true)).collect();
+        let scene = self.value(self.handle(Key::id(h.owner()))?)?;
+        for layer in scene.list("view_layers") {
+            let mut stack: Vec<_> = layer.list("layer_collections").map(|c| (c, false)).collect();
             let mut seen = HashSet::new();
-            while let Some((c, visible)) = stack.pop() {
+            while let Some((c, inherited_hidden)) = stack.pop() {
                 if !seen.insert(c.old()) {
                     continue;
                 }
-                let mut blocked = c.int("flag") & (1 << 4) != 0;
-                blocked |= earlier
-                    .and_then(|sc| sc.get(c.old()))
-                    .is_some_and(|c| c.int("flag") & (1 << 7) != 0);
-                let visible = visible
-                    && !blocked
-                    && c.follow("collection").is_some_and(|col| {
-                        let v = prior.get(col.old()).unwrap_or(col);
-                        v.int("flag") & 1 == 0
-                    });
+                let Some(collection) = c.follow("collection") else { continue };
+                let master = collection.int("flag") & (1 << 5) != 0;
+                let hidden = inherited_hidden
+                    || !master && (collection.int("flag") & 1 != 0 || c.int("flag") & (1 << 7) != 0);
                 if c.old() == h.old() {
-                    return Ok(visible);
+                    return Ok(!master && !hidden && c.int("flag") & (1 << 4) == 0);
                 }
-                stack.extend(c.list("layer_collections").map(|c| (c, visible)));
+                // Restriction and hiding propagate; exclude is applied to each layer collection.
+                stack.extend(c.list("layer_collections").map(|child| (child, hidden)));
             }
         }
         Ok(false)
@@ -243,9 +250,14 @@ impl NativeEngine {
         frames: u32,
     ) -> Result<()> {
         self.writable(h)?;
+        let new_focal = self.value(h)?.float("tracking.camera.focal") == 0. && size[0] != 0;
         self.edit(|e| {
             e.int(h.key, "source", source)?;
             e.int(h.key, "len", frames.into())?;
+            if new_focal {
+                let sensor = e.value(h.key)?.float("tracking.camera.sensor_width");
+                if sensor > 0. { e.floats(h.key, "tracking.camera.focal", &[24. * size[0] as f32 / sensor])?; }
+            }
             apidata_array_int(e, h.key, "lastsize", 0, size[0].into())?;
             apidata_array_int(e, h.key, "lastsize", 1, size[1].into())
         })
@@ -567,10 +579,11 @@ impl NativeEngine {
             | ("Scene", "gpd" | "master_collection")
             | ("bScreen", "workspace")
             | ("wmWindowManager", "windows.first")
-            | ("wmWindow", "scene" | "workspace_hook")
+            | ("wmWindow", "parent" | "scene" | "workspace_hook")
             | ("WorkSpaceInstanceHook", "active" | "act_layout")
             | ("WorkSpaceLayout", "screen")
-            | ("KS_Path", "id") => {
+            | ("KS_Path", "id")
+            | ("Library", "packedfile" | "archive_parent_library") => {
                 let a = v.ptr(field);
                 if a == 0 {
                     Ok(None)
@@ -584,6 +597,23 @@ impl NativeEngine {
 
     pub fn apidata_raw(&mut self, h: Handle, p: &str, set: Option<Value>) -> Result<Option<Value>> {
         let v = self.value(h)?;
+        if set.is_none() && v.ty() == "ScrArea" && matches!(p, "x" | "y" | "winx" | "winy") {
+            if v.int("winx") > 0 && v.int("winy") > 0 {
+                let field = match p {
+                    "x" => "totrct.xmin",
+                    "y" => "totrct.ymin",
+                    size => size,
+                };
+                return Ok(Some(json!(v.int(field))));
+            }
+            let axis = if matches!(p, "x" | "winx") { "vec.x" } else { "vec.y" };
+            let mut corners = ["v1", "v2", "v3", "v4"].into_iter()
+                .filter_map(|key| v.follow(key).map(|vertex| vertex.int(axis)));
+            if let Some(first) = corners.next() {
+                let (min, max) = corners.fold((first, first), |(lo, hi), n| (lo.min(n), hi.max(n)));
+                return Ok(Some(json!(if matches!(p, "x" | "y") { min } else { max - min + 1 })));
+            }
+        }
         let (field, ty) = match (v.ty(), p) {
             ("ScrArea", "winx" | "winy") => (p, "int"),
             ("ARegion", "regiontype") => ("regiontype", "int"),
@@ -635,6 +665,24 @@ impl NativeEngine {
             ("KS_Path", "group") => ("group", "text"),
             ("KS_Path", "groupmode") => ("groupmode", "int"),
             ("wmWindow", "view_layer_name") => ("view_layer_name", "text"),
+            ("RegionView3D", "camdx" | "camdy") => (p, "float"),
+            ("PointCache", "flag" | "startframe" | "endframe" | "step" | "index") => (p, "int"),
+            ("PointCache", "name" | "path") => (p, "text"),
+            ("FreestyleLineStyle", "texact") => (p, "int"),
+            ("RegionView3D", "view") | ("View3D", "object_type_exclude_viewport" | "object_type_exclude_select") => (p, "int"),
+            ("wmWindowManager", "xr_session_settings.object_type_exclude_viewport") => ("xr.session_settings.object_type_exclude_viewport", "int"),
+            ("WorkSpace", "asset_library_type") => ("asset_library_ref.type", "int"),
+            ("Scene", "display.shading.studio_light" | "display.shading.matcap" | "display.shading.lookdev_light")
+            | ("View3D", "shading.studio_light" | "shading.matcap" | "shading.lookdev_light") => (p, "text"),
+            ("ToolSettings", "image_paint.missing_data") => ("imapaint.missing_data", "int"),
+            ("Brush", "texture_slot.r") => ("mtex.r", "float"),
+            ("Brush", "texture_slot.g") => ("mtex.g", "float"),
+            ("Brush", "texture_slot.b") => ("mtex.b", "float"),
+            ("Brush", "mask_texture_slot.r") => ("mask_mtex.r", "float"),
+            ("Brush", "mask_texture_slot.g") => ("mask_mtex.g", "float"),
+            ("Brush", "mask_texture_slot.b") => ("mask_mtex.b", "float"),
+            ("wmWindow", "posx" | "posy" | "sizex" | "sizey") => (p, "int"),
+            ("ImagePaintSettings", "missing_data") => ("missing_data", "int"),
             ("Collection", "active_exporter_index") => ("active_exporter_index", "int"),
             ("CollectionExport", "name") => ("name", "text"),
             ("CollectionExport", "fh_idname") => ("fh_idname", "text"),
@@ -745,6 +793,27 @@ impl NativeEngine {
             owned(self, h, old)
         }
     }
+    /// A visible direct root is a graph member without walking its dependency closure.
+    /// Objects excluded from the layer may still enter as dependencies.
+    pub fn apidata_graph_object_root(&self, layer: Handle, object: Handle) -> Result<bool> {
+        let ob = self.value(object)?;
+        if ob.ty() != "Object" {
+            return Ok(false);
+        }
+        let layer_value = self.value(layer)?;
+        if layer_value.ty() != "ViewLayer" {
+            return Err(ShimError::value("expected a ViewLayer"));
+        }
+        let visibility = object_visibility(ob);
+        if visibility & 1 != 0 {
+            return Ok(false);
+        }
+        let view = crate::dom::view_data(Some(&self.doc.cache), layer.key, layer_value);
+        Ok(view.bases_for(object.old()).iter().any(|&base| {
+            layer_value.local_get(base).is_some_and(|base| graph_base_enabled(visibility, base.int("flag")))
+        }))
+    }
+
     pub fn apidata_context_objects(&self, layer: Handle, filter: &str) -> Result<Vec<Handle>> {
         let v = self.value(layer)?;
         if v.ty() != "ViewLayer" {
@@ -756,20 +825,17 @@ impl NativeEngine {
             let Some(ob) = b.follow("object") else {
                 continue;
             };
-            let visibility = if ob.field("visibility_flag").is_some() {
-                ob.int("visibility_flag")
-            } else {
-                ob.int("restrictflag")
-            };
-            let editable = ob.ptr("id.lib") == 0 || ob.ptr("id.override_library") != 0;
-            let visible = visibility & 1 == 0 && flag & (1 << 8) == 0 && flag & (1 << 6) != 0;
+            let visibility = object_visibility(ob);
+            let editable = || ob.ptr("id.lib") == 0 || ob.ptr("id.override_library") != 0;
+            let enabled = graph_base_enabled(visibility, flag);
+            let visible = enabled && flag & (1 << 8) == 0;
             let include = match filter {
                 "selected_objects" => visible && flag & 1 != 0,
-                "selected_editable_objects" => visible && flag & 1 != 0 && editable,
+                "selected_editable_objects" => visible && flag & 1 != 0 && editable(),
                 "visible_objects" => visible,
                 "selectable_objects" => visible && visibility & 2 == 0 && flag & 4 != 0,
-                "editable_objects" => visible && editable,
-                "depsgraph" => visibility & 1 == 0 && flag & (1 << 6) != 0,
+                "editable_objects" => visible && editable(),
+                "depsgraph" => enabled,
                 _ => true,
             };
             if include {
@@ -808,9 +874,37 @@ impl NativeEngine {
                 v.ptr("particlesystem.first") != 0,
             ));
             if v.int("transflag") & (1 << 8) != 0 {
-                parents.insert(h.old());
+                parents.insert(h);
+            }
+            // A legacy curve or text mesh is a separate geometry-set component.
+            if v.follow("data").is_some_and(|curve| match v.int("type") {
+                2 | 3 => curve.list("nurb").next().is_some() && (v.int("type") == 3
+                    || curve.float("ext1") != 0.0 || curve.float("ext2") != 0.0
+                    || curve.ptr("bevobj") != 0 || curve.int("flag") & 6 != 0),
+                4 => curve.int("len") != 0,
+                _ => false,
+            }) {
+                let mut persistent = [i32::MAX; 8];
+                persistent[0] = 0;
+                out.push((h, Some(h), a, 0, persistent, true, false));
             }
         }
+        out.extend(self.object_collection_instances(parents)?);
+        Ok(out)
+    }
+
+    pub fn object_particle_instances(&self, emitter: Handle) -> Result<Vec<(Handle, [f32; 16], [i32; 8])>> {
+        if self.value(emitter)?.ptr("particlesystem.first") == 0 { return Ok(Vec::new()); }
+        let (snapshot, side) = self.preview_snapshot_and_sidecar();
+        let scene = snapshot.root_record();
+        let dir = self.doc.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        crate::blend_bridge::viewport_particle_placements(side.blend(), dir, emitter.old(), scene.frame as f32 + scene.subframe)?
+            .into_iter().map(|(id, world, path)| Ok((self.handle(Key::id(id))?, world, path))).collect()
+    }
+
+    pub fn object_collection_instances(&self, roots: impl IntoIterator<Item = Handle>) -> Result<Vec<GraphInstance>> {
+        let parents: HashSet<_> = roots.into_iter().map(Handle::old).collect();
+        let mut out = Vec::new();
         if !parents.is_empty() {
             let file = self.document();
             let all: Vec<_> = file.objects().collect();
@@ -856,50 +950,69 @@ impl NativeEngine {
         Ok(out)
     }
 
-    pub fn apidata_graph_ids(&self, layer: Handle) -> Result<Vec<Handle>> {
+    pub fn apidata_graph_ids(&self, layer: Handle, references: &[(u64, u64)]) -> Result<Vec<Handle>> {
         let file = self.document();
         let scene = self.handle(Key::id(layer.owner()))?;
         let scene_value = self.value(scene)?;
         let layer_value = self.value(layer)?;
-        let mut roots = self.apidata_context_objects(layer, "depsgraph")?;
-        let world = scene_value.follow("world");
-        for (key, address) in [
-            (Some(scene.old()), scene_value.ptr("master_collection")),
-            (None, scene_value.ptr("camera")),
-            (None, scene_value.follow("rigidbody_world").map_or(0, |r| r.ptr("group"))),
-            (None, scene_value.follow("adt").map_or(0, |a| a.ptr("action"))),
-            (None, world.map_or(0, |w| w.old())),
-        ] {
-            if address != 0 && let Ok(id) = self.handle(key.map_or(Key::id(address), |owner| Key::data(owner, address))) {
-                roots.push(id);
+        let root = scene_value.ptr("master_collection");
+        let mut roots: Vec<_> = self.apidata_context_objects(layer, "depsgraph")?
+            .into_iter().map(|object| (object, false)).collect();
+        let mut visit: Vec<_> = layer_value.list("layer_collections").collect();
+        visit.reverse();
+        while let Some(row) = visit.pop() {
+            let Some(collection) = row.follow("collection") else { continue; };
+            if collection.int("flag") & 1 != 0 {
+                continue;
             }
+            if row.int("flag") & (1 << 4) == 0 {
+                let old = collection.old();
+                let key = if old == root { Key::data(scene.old(), old) } else { Key::id(old) };
+                roots.push((self.handle(key)?, false));
+            }
+            let from = visit.len();
+            visit.extend(row.list("layer_collections"));
+            visit[from..].reverse();
         }
+        let id = |old| self.handle(Key::id(old)).ok();
+        roots.extend(id(scene_value.ptr("camera")).map(|h| (h, false)));
+        roots.extend(
+            scene_value.follow("rigidbody_world").and_then(|world| id(world.ptr("group"))).map(|h| (h, true)),
+        );
+        roots.extend([
+            scene_value.follow("adt").map_or(0, |a| a.ptr("action")),
+            scene_value.ptr("world"),
+        ].into_iter().filter_map(id).map(|h| (h, false)));
         for kind in [crate::dom::Kind::CacheFile, crate::dom::Kind::Mask, crate::dom::Kind::MovieClip] {
-            roots.extend(crate::dom::RnaRef::Ids(kind).items(self)?);
+            roots.extend(crate::dom::RnaRef::Ids(kind).items(self)?.into_iter().map(|h| (h, false)));
         }
-        let extra = [
+        roots.extend([
             layer_value.ptr("mat_override"),
             layer_value.ptr("world_override"),
-        ].into_iter().chain(layer_value.list("freestyle_config.linesets").map(|v| v.ptr("linestyle")));
-        roots.extend(extra.filter_map(|address| self.handle(Key::id(address)).ok()));
+        ].into_iter().filter_map(id).map(|h| (h, false)));
+        for line in layer_value.list("freestyle_config.linesets") {
+            roots.extend(id(line.ptr("group")).map(|h| (h, true)));
+            roots.extend(id(line.ptr("linestyle")).map(|h| (h, false)));
+        }
         if let Some(editor) = scene_value.follow("ed") {
             for (_, strip) in crate::dom::nested::vse::tree(editor) {
                 let dependencies = [strip.ptr("sound"), strip.ptr("scene"),
                     strip.follow("effectdata").map_or(0, |data| data.ptr("node_group"))]
                     .into_iter().chain(strip.list("modifiers").map(|modifier| modifier.ptr("node_group")));
-                roots.extend(dependencies.filter_map(|address| self.handle(Key::id(address)).ok()));
+                roots.extend(dependencies.filter_map(id).map(|h| (h, false)));
             }
         }
         if let Some(tree) = scene_value.follow("compositing_node_group")
             && let Ok(tree) = self.handle(Key::id(tree.old()))
         {
-            roots.push(tree);
+            roots.push((tree, false));
         }
-        let mut stack: Vec<_> = roots.into_iter().rev().map(|h| (h, false)).collect();
+        let mut stack = roots;
+        stack.reverse();
         let mut seen = HashSet::from([scene]);
         let mut visited_instance_collections = HashSet::new();
         let mut refs = std::collections::HashMap::<u64, Vec<u64>>::new();
-        for (a, b) in ba_blend::linker::apidata_references(file)? {
+        for &(a, b) in references {
             refs.entry(a).or_default().push(b);
         }
         let mut ids = vec![scene];
@@ -921,20 +1034,11 @@ impl NativeEngine {
                 ids.push(h);
             }
             if v.ty() == "Collection" {
-                let children: Vec<_> = v.list("children").collect();
-                for node in children.into_iter().rev() {
-                    if let Some(child) = node.follow("collection") {
-                        if instance || self.apidata_layer_has_collection(layer, child.old())? {
-                            stack.push((self.handle(Key::id(child.old()))?, instance));
-                        }
-                    }
-                }
                 if expand_instance {
-                    for node in v.list("gobject") {
-                        if let Some(ob) = node.follow("ob") {
-                            stack.push((self.handle(Key::id(ob.old()))?, false));
-                        }
-                    }
+                    let from = stack.len();
+                    stack.extend(v.list("gobject").filter_map(|node| id(node.ptr("ob"))).map(|h| (h, false)));
+                    stack.extend(v.list("children").filter_map(|node| id(node.ptr("collection"))).map(|h| (h, true)));
+                    stack[from..].reverse();
                 }
             } else if v.ty() != "Scene" {
                 let instance_collection = if v.ty() == "Object" { v.ptr("instance_collection") } else { 0 };
@@ -957,10 +1061,18 @@ impl NativeEngine {
                 } else {
                     HashSet::new()
                 };
+                let shape_key = v.ptr("key");
+                let action = v.follow("adt").map_or(0, |a| a.ptr("action"));
+                let material = |old| file.get(old).is_some_and(|record| record.ty() == "Material");
                 stack.extend(dependencies.iter().rev().copied()
-                    .filter(|old| ![instance_collection, parent, data].contains(old)
-                        && !modifier_dependencies.contains(old))
+                    .filter(|old| ![instance_collection, parent, data, shape_key, action].contains(old)
+                        && !modifier_dependencies.contains(old) && !material(*old))
                     .filter_map(id).map(|dep| (dep, false)));
+                stack.extend(dependencies.iter().rev().copied().filter(|old| material(*old))
+                    .filter(|old| !modifier_dependencies.contains(old))
+                    .filter_map(id).map(|dep| (dep, false)));
+                stack.extend(id(shape_key).map(|h| (h, false)));
+                stack.extend(id(action).map(|h| (h, false)));
                 if let Some(data) = id(data) {
                     stack.push((data, false));
                 }
@@ -978,30 +1090,58 @@ impl NativeEngine {
         Ok(ids)
     }
 
-    fn apidata_layer_has_collection(&self, layer: Handle, id: u64) -> Result<bool> {
-        let v = self.value(layer)?;
-        let mut stack: Vec<_> = v.list("layer_collections").collect();
-        while let Some(c) = stack.pop() {
-            if c.int("flag") & (1 << 4) != 0 {
-                continue;
+    pub fn apidata_system_props(
+        &mut self,
+        h: Handle,
+        embedded: Option<&str>,
+        child: Option<&str>,
+        create: bool,
+    ) -> Result<(Value, bool)> {
+        use super::super::custom::{init_record_system_group, init_record_system_root, prop_to_json};
+        let record = self.value(h)?;
+        let field = if let Some(path) = embedded {
+            if !record.field(path).is_some_and(|v| v.ty() == "View3DShading") {
+                return Ok((Value::Null, false));
             }
-            if c.ptr("collection") == id {
-                return Ok(true);
-            }
-            stack.extend(c.list("layer_collections"));
-        }
-        Ok(false)
-    }
-    pub fn apidata_system_props(&self, h: Handle) -> Result<Value> {
-        let v = self.value(h)?;
-        let field = if v.field("id.system_properties").is_some() {
-            "id.system_properties"
+            Cow::Owned(format!("{path}.prop"))
         } else {
-            "system_properties"
+            let path = match record.ty() {
+                "bNodeSocket" | "View3DShading" => "prop",
+                "bNodeTreeInterfaceSocket" => "properties",
+                _ if record.field("id.system_properties").is_some() => "id.system_properties",
+                _ if record.field("modifier.system_properties").is_some() => "modifier.system_properties",
+                _ => "system_properties",
+            };
+            Cow::Borrowed(path)
         };
-        v.follow(field).map_or(Ok(Value::Null), |p| {
-            super::super::custom::prop_to_json(p, 0)
-        })
+        if record.field(&field).is_none() {
+            return Ok((Value::Null, false));
+        }
+        let lookup = |v: ba_blend::Value<'_>| -> Result<Option<Value>> {
+            let group = v.follow(&field).and_then(|root| {
+                if let Some(name) = child {
+                    root.list("data.group").find(|item| item.string("name") == name)
+                } else {
+                    Some(root)
+                }
+            });
+            group.map(|group| prop_to_json(group, 0)).transpose()
+        };
+        if let Some(group) = lookup(record)? {
+            return Ok((group, false));
+        }
+        if !create {
+            return Ok((Value::Null, false));
+        }
+        self.writable(h)?;
+        self.edit(|edit| {
+            if let Some(name) = child {
+                init_record_system_group(edit, h.key, &field, name, &Value::Object(Default::default()))
+            } else {
+                init_record_system_root(edit, h.key, &field).map(|_| ())
+            }
+        })?;
+        Ok((lookup(self.value(h)?)?.unwrap_or(Value::Null), true))
     }
     pub fn apidata_preview_field(&self, h: Handle, prop: &str) -> Result<Value> {
         if prop == "icon_id" {

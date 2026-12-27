@@ -1,4 +1,5 @@
 use super::*;
+use crate::dom::ShimError;
 use std::collections::BTreeMap;
 
 pub(super) const TYPE: &str = "GreasePencilTimeModifierData";
@@ -268,6 +269,66 @@ impl Timeline {
         }
     }
 }
+/// Track whether each prefix modifier operated on the drawing that survives the Time stack.
+pub(crate) fn node_input_modifier_layers(
+    file:&ba_blend::Blend<'_>,object:Value<'_>,mods:&[Value<'_>],frame:i32,
+)->crate::dom::Result<std::collections::HashMap<u64,std::collections::HashSet<u64>>>{
+    let data=object.follow("data").ok_or_else(||ShimError::missing("Grease Pencil time input"))?;
+    let root=data.follow("root_group_ptr").ok_or_else(||ShimError::missing("Grease Pencil layer tree"))?;
+    let scene=file.ids("GLOB").next().and_then(|v|v.follow("curscene")).or_else(||file.ids("SC").next())
+        .ok_or_else(||ShimError::missing("Grease Pencil time scene"))?;
+    let mut layers=mods.iter().filter(|m|m.ty()!=TYPE)
+        .map(|m|(m.old(),std::collections::HashSet::new())).collect::<std::collections::HashMap<_,_>>();
+    for (i,layer) in gp::nodes(root).into_iter().filter(|l|l.ty()==gp::LAYER).enumerate(){
+        let mut failed=None;
+        let timeline=frame_at(layer,data,i,mods,scene,frame,|_,detail|failed=Some(ShimError::unsupported(detail)));
+        if let Some(error)=failed{return Err(error);}
+        let last=timeline.finish().key.map(|f|f.index);
+        if last.is_none(){continue;}
+        let mut stage=timeline.original.key.map(|f|f.index);
+        let mut changes=timeline.changes.iter().peekable();
+        for &m in mods{
+            if m.ty()==TYPE{
+                if let Some((_,time))=changes.next_if(|&(id,_)|*id==m.old()){stage=time.key.map(|f|f.index);}
+            }else if stage==last{
+                layers.get_mut(&m.old()).unwrap().insert(layer.old());
+            }
+        }
+    }
+    Ok(layers)
+}
+
+pub(crate) fn evaluated_keys(file:&ba_blend::Blend<'_>,object:Value<'_>,layer:Value<'_>,
+                             index:usize,frame:i32,node_input:bool)->Result<Vec<gp::Frame>>{
+    let mut keys=gp::frames(layer).collect::<Vec<_>>();
+    let mods=object.list("modifiers").filter(|m|m.int("modifier.mode")&1!=0)
+        .take_while(|m|!node_input || m.ty()!="NodesModifierData" || m.ptr("node_group")==0)
+        .filter(|m|m.ty()==TYPE);
+    let data=object.follow("data").ok_or_else(||ShimError::missing("Grease Pencil time input"))?;
+    let mut mods=mods.filter(|m|modifiers::allow_layer(*m,layer,data,index)).peekable();
+    if mods.peek().is_none(){return Ok(keys);}
+    let scene=file.ids("GLOB").next().and_then(|v|v.follow("curscene")).or_else(||file.ids("SC").next())
+        .ok_or_else(||ShimError::missing("Grease Pencil time scene"))?;
+    let range=Range(scene.int("r.sfra"),scene.int("r.efra"));
+    for m in mods{keys=remap(&keys,m,range,frame)?;}
+    Ok(keys)
+}
+
+/// Geometry Nodes reads the drawing from the input timeline at the evaluated frame.
+pub(crate) fn node_input_frame(file:&ba_blend::Blend<'_>,object:Value<'_>,layer:Value<'_>,index:usize,frame:i32,mode:i64) -> crate::dom::Result<Option<gp::Frame>> {
+    let mods=object.list("modifiers").filter(|m|m.int("modifier.mode")&mode!=0)
+        .take_while(|m|m.ty()!="NodesModifierData" || m.ptr("node_group")==0)
+        .filter(|m|m.ty()==TYPE).collect::<Vec<_>>();
+    if mods.is_empty(){return Ok(gp::frame_at(layer,frame));}
+    let data=object.follow("data").ok_or_else(||ShimError::missing("Grease Pencil time input"))?;
+    let scene=file.ids("GLOB").next().and_then(|v|v.follow("curscene")).or_else(||file.ids("SC").next())
+        .ok_or_else(||ShimError::missing("Grease Pencil time scene"))?;
+    let mut failed=None;
+    let time=frame_at(layer,data,index,&mods,scene,frame,|_,detail|failed=Some(ShimError::unsupported(detail)));
+    if let Some(err)=failed{return Err(err);}
+    Ok(time.finish().key)
+}
+
 pub(super) fn frame_at(
     layer: Value<'_>,
     data: Value<'_>,

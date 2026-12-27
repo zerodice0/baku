@@ -25,6 +25,9 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         }
         ("job.list", "limit") => json!(jobs::JobFilter::from_params(&none).limit),
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
+        ("rig.transfer_weights" | "rig.reduce_game_rig", "max_influences") => {
+            json!(super::anim_studio::max_influences(&none).unwrap())
+        }
         ("scene.lint", "rig_max_influences") => json!(spatial::MAX_INFLUENCES),
         ("scene.lint", "rig_max_area_ratio") => json!(spatial::MAX_AREA_RATIO),
         ("scene.lint", "rig_max_edge_strain") => json!(spatial::MAX_EDGE_STRAIN),

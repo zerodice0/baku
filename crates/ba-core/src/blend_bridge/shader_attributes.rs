@@ -7,7 +7,7 @@ use ba_blend::{
     material::Material,
     mesh::{AttributeValues, Mesh, MeshDomain},
 };
-use ba_scene_graph::wire;
+use ba_scene_graph::{MeshArray, wire};
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -22,8 +22,13 @@ pub(super) fn aov_output(file: &Blend<'_>, node: &BlenderNode) -> Option<Definit
 }
 
 const POINTINESS: &str = ".cycles.pointiness";
+pub(in crate::blend_bridge) const RANDOM_PER_ISLAND: &str = ".cycles.random_per_island";
 const UV: &str = ".cycles.uv.";
 const ATTR: &str = ".cycles.attr.";
+
+pub(super) fn uv_label(name: &str) -> String {
+    format!("{UV}{name}")
+}
 
 fn generic_label(name: &str) -> String {
     if name.starts_with(ATTR) {
@@ -227,17 +232,22 @@ fn attribute_values(
     None
 }
 
-pub(super) fn pointiness_socket(node: &BlenderNode, socket: &str) -> bool {
-    matches!(
-        node.idname.as_str(),
-        "ShaderNodeNewGeometry" | "ShaderNodeGeometry"
-    ) && socket == "Pointiness"
+pub(super) fn geometry_output(node: &BlenderNode, socket: &str) -> Option<&'static str> {
+    if !matches!(node.idname.as_str(), "ShaderNodeNewGeometry" | "ShaderNodeGeometry") {
+        return None;
+    }
+    match socket {
+        "Pointiness" => Some("Pointiness"),
+        "Random Per Island" => Some("Random Per Island"),
+        _ => None,
+    }
 }
 
-pub(super) fn curvature() -> Definition {
+pub(super) fn geometry_attribute(output: &'static str) -> Definition {
+    let attribute = if output == "Pointiness" { POINTINESS } else { RANDOM_PER_ISLAND };
     Definition::new("attribute")
-        .param("attribute", Value::Str(POINTINESS.into()))
-        .out("Pointiness", "fac")
+        .param("attribute", Value::Str(attribute.into()))
+        .out(output, "fac")
 }
 
 pub(super) fn named_uv(file: &Blend<'_>, node: &BlenderNode) -> Option<Definition> {
@@ -390,14 +400,16 @@ fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
 }
 
 pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, scene: &mut Scene) {
+    let tangent_uvs = named_tangent_uvs(graph);
     let wanted: BTreeSet<_> = graph
         .nodes
         .values()
         .filter(|n| n.ty == "attribute")
         .filter_map(|n| match n.params.get("attribute") {
-            Some(Value::Str(name)) if !name.is_empty() => Some(name.clone()),
+            Some(Value::Str(name)) if valid_attribute_name(name) => Some(name.clone()),
             _ => None,
         })
+        .chain(tangent_uvs.iter().cloned())
         .collect();
     if wanted.is_empty() {
         return;
@@ -435,7 +447,8 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     }
     let active = |label: &str| present.contains(label) && !auxiliary.contains(label);
     for (&id, node) in &mut graph.nodes {
-        if let Some(Value::Str(name)) = node.params.get("attribute")
+        if node.ty == "attribute"
+            && let Some(Value::Str(name)) = node.params.get("attribute")
             && name.starts_with(UV)
             && active(name)
         {
@@ -453,7 +466,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             if name.as_str() == POINTINESS {
                 true
             } else if name.starts_with(UV) {
-                present.contains(*name) && !active(name)
+                present.contains(*name) && (!active(name) || tangent_uvs.contains(*name))
             } else {
                 true
             }
@@ -467,7 +480,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     // Use the same convex-polygon loop order as the main mesh pipeline.
     super::super::eval::nonmesh::prepare(file, &mut objects);
     let mut evaluated = BTreeMap::new();
-    super::super::eval::nonmesh::collect(file, &objects, &mut evaluated);
+    super::super::eval::nonmesh::collect(file, &objects, &mut evaluated,None);
     const STAGE_PREFIX: &str = ".ba_stage.";
     for o in objects {
         let Some(mut base_mesh) = evaluated
@@ -744,12 +757,24 @@ struct EvaluatedMesh {
 }
 
 #[allow(dead_code)]
+fn named_tangent_uvs(graph: &MaterialGraph) -> BTreeSet<String> {
+    graph.nodes.values().filter_map(|node| {
+        if node.ty == "tangent"
+            && let Some(Value::Str(name)) = node.params.get("attribute")
+            && name.starts_with(UV)
+        {
+            return Some(name.clone());
+        }
+        None
+    }).collect()
+}
+
 fn valid_attribute_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(".cycles.obj.")
         && !name.starts_with(".cycles.inst.")
         && !name.starts_with(".cycles.view_layer.")
-        && name != ".cycles.default_color"
+        && !matches!(name, ".cycles.default_color" | RANDOM_PER_ISLAND | ATTR)
 }
 
 #[allow(dead_code)]
@@ -779,7 +804,7 @@ fn apply_shape_keys(
     file: &Blend<'_>,
     object: &ba_blend::scene::Object,
     mesh: &mut Mesh,
-    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    skins: &HashMap<u64, MeshArray<[f32; 3]>>,
     frame: f32,
 ) -> bool {
     if file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
@@ -806,7 +831,7 @@ fn evaluate_attribute_mesh(
     generic_names: &[String],
     needs_pointiness: bool,
     evaluated_meshes: &BTreeMap<u64, Mesh>,
-    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    skins: &HashMap<u64, MeshArray<[f32; 3]>>,
     nodes_context: &super::super::eval::NodesContext<'_>,
     frame: f32,
     remaining: &mut usize,
@@ -869,7 +894,7 @@ fn evaluate_attribute_mesh(
     let mut cage = None;
     let has_stack = object.modifiers.iter().any(|m| m.show_render);
     let lowered = if has_stack {
-        let skin = skins.get(&object.old).cloned();
+        let skin = skins.get(&object.old).map(|points| points.to_vec());
         match super::super::eval::lower_in_with_cage_warnings(
             file,
             &mut mesh,
@@ -931,7 +956,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     blend_materials: &[Material],
     objects: &[ba_blend::scene::Object],
     membership: Option<&HashSet<u64>>,
-    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    skins: &HashMap<u64, MeshArray<[f32; 3]>>,
     nodes_context: &super::super::eval::NodesContext<'_>,
     key: &impl Fn(&[u8], u64) -> ba_scene_graph::Id,
     scene: &mut Scene,
@@ -982,7 +1007,8 @@ pub(in crate::blend_bridge) fn stage_evaluated(
             continue;
         };
         let users = users_by_material.get(&m.old).cloned().unwrap_or_default();
-        let mut wanted_scan = BTreeSet::new();
+        let tangent_uvs = named_tangent_uvs(graph);
+        let mut wanted_scan = tangent_uvs.clone();
         for node in graph.nodes.values() {
             if !matches!(node.ty, "attribute" | "normal_map") {
                 continue;
@@ -1037,7 +1063,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 if name.as_str() == POINTINESS {
                     true
                 } else if name.starts_with(UV) {
-                    present.contains(name) && !active(name)
+                    present.contains(name) && (!active(name) || tangent_uvs.contains(name))
                 } else {
                     true
                 }
@@ -1077,7 +1103,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     }
     super::super::eval::nonmesh::prepare(file, &mut stage_objects);
     let mut evaluated_meshes = BTreeMap::new();
-    super::super::eval::nonmesh::collect(file, &stage_objects, &mut evaluated_meshes);
+    super::super::eval::nonmesh::collect(file, &stage_objects, &mut evaluated_meshes,None);
     let frame = scene.frame as f32 + scene.subframe;
     let mut budget = usize::MAX;
     let mut warnings = Vec::new();

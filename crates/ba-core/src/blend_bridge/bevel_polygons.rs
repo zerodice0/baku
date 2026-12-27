@@ -1,6 +1,7 @@
 //! Face construction of `bmesh_bevel.cc`: representative faces, corner data
 //! interpolation, vertex meshes, edge strips and rebuilt original faces.
 use super::*;
+use super::super::super::geometry::{blender_face_normal, corner_angle};
 
 const UV_CONNECT_LIMIT: f32 = 0.0001;
 
@@ -45,7 +46,7 @@ fn closest_on_segment_v2(p: [f32; 2], l1: [f32; 2], l2: [f32; 2]) -> [f32; 2] {
 }
 
 /// interp_weights_poly_v2: mean value coordinates of co in polygon v.
-fn interp_weights_poly(v: &[[f32; 2]], co: [f32; 2]) -> Vec<f32> {
+pub(crate) fn interp_weights_poly(v: &[[f32; 2]], co: [f32; 2]) -> Vec<f32> {
     let n = v.len();
     let mut w = vec![0f32; n];
     let mut max_value = 0f32;
@@ -234,13 +235,15 @@ impl Bevel {
         (axes, cos, loops)
     }
 
-    /// BM_loop_interp_from_face for the float2 corner layers.
+    /// BM_loop_interp_from_face for UVs, the edit mesh's other corner layers and vertex data.
     fn loop_interp_from_face(&mut self, l: u32, f_src: u32, co: V3) {
-        if self.bm.uv.is_empty() {
+        if self.bm.uv.is_empty() && self.bm.corner_data.is_empty() && !self.bm.has_vert_data() {
             return;
         }
         let (axes, cos, loops) = self.face_cos_2d(f_src);
         let w = interp_weights_poly(&cos, project(&axes, co));
+        let verts: Vec<u32> = loops.iter().map(|&src| self.bm.loops.items[src as usize].v).collect();
+        self.bm.interp_vert_data(self.bm.loops.items[l as usize].v, &verts, &w);
         for layer in 0..self.bm.uv.len() {
             let mut mix = [0f32; 2];
             for (&src, &weight) in loops.iter().zip(&w) {
@@ -250,6 +253,7 @@ impl Bevel {
             }
             self.bm.set_uv(layer, l, mix);
         }
+        self.bm.interp_corner_data(l, &loops, &w);
     }
 
     fn update_uv_vert_map(
@@ -373,14 +377,15 @@ impl Bevel {
             face_arr.map_or(NIL, |a| a[0])
         };
         if source != NIL {
-            let (no, mat, smooth) = {
+            let (no, mat, smooth, src) = {
                 let s = &self.bm.faces.items[source as usize];
-                (s.no, s.mat, s.smooth)
+                (s.no, s.mat, s.smooth, s.src)
             };
             let face = &mut self.bm.faces.items[f as usize];
             face.no = no;
             face.mat = mat;
             face.smooth = smooth;
+            face.src = src;
             for (i, l) in self.bm.loops_of_face(f).into_iter().enumerate() {
                 let interp_f = face_arr.map_or(facerep, |a| a[i]);
                 if interp_f == NIL {
@@ -555,7 +560,7 @@ impl Bevel {
         vm.mesh[at] = value;
     }
 
-    fn vm_vert(&self, bv: usize, i: usize, j: usize, k: usize) -> u32 {
+    pub(super) fn vm_vert(&self, bv: usize, i: usize, j: usize, k: usize) -> u32 {
         let vm = &self.bvs[bv].vmesh;
         vm.mesh[vm.at(i, j, k)].v
     }
@@ -588,7 +593,13 @@ impl Bevel {
         let ns2 = ns / 2;
         let odd = ns % 2;
         let bmv = self.bvs[bv].v;
-        let vm1 = if vpipe != NONE {
+        let square_out = self.pro_super_r == PRO_SQUARE_R
+            && self.bvs[bv].selcount >= 3
+            && odd == 0
+            && self.extra.custom_profile.is_none();
+        let vm1 = if square_out {
+            self.square_out_adj_vmesh(bv)
+        } else if vpipe != NONE {
             self.pipe_adj_vmesh(bv, vpipe)
         } else if self.tri_corner_test(bv) == 1 {
             let corner = self.tri_corner_adj_vmesh(bv);
@@ -957,24 +968,157 @@ impl Bevel {
             }
         }
         match self.bvs[bv].vmesh.kind {
-            MeshKind::None => {}
+            MeshKind::None => {
+                if n == 2 && self.extra.affect_vertices {
+                    self.bevel_vert_two_edges(bv);
+                }
+            }
             MeshKind::Poly => {
                 self.bevel_build_poly(bv);
             }
             MeshKind::Adj => self.bevel_build_rings(bv, vpipe),
+            MeshKind::Cutoff => self.bevel_build_cutoff(bv),
             MeshKind::TriFan => self.bevel_build_trifan(bv),
+        }
+        if self.gn.as_ref().is_some_and(|gn| gn.outputs[3].is_some())
+            && self.bvs[bv].vmesh.kind == MeshKind::Adj
+        {
+            let mid = ns / 2;
+            for i in 0..n {
+                for j in 0..mid {
+                    let a = self.vm_vert(bv, i, j, mid);
+                    let b = self.vm_vert(bv, i, j + 1, mid);
+                    if a != NIL && b != NIL && let e = self.bm.edge_exists(a, b) && e != NIL {
+                        self.bm.edges.items[e as usize].bevel_kind = 2;
+                    }
+                }
+            }
+        }
+    }
+
+    /// bevel_build_cutoff: every profile is closed by a face running down
+    /// towards the vertex, and the faces' lower corners by one more face.
+    fn bevel_build_cutoff(&mut self, bv: usize) {
+        let n = self.bvs[bv].vmesh.count;
+        let seg = self.bvs[bv].vmesh.seg;
+        let start = self.bvs[bv].vmesh.boundstart;
+        let v = self.bvs[bv].v;
+        let normal = self.vno(v);
+        let mut bndv = start;
+        loop {
+            let (i, prev) = (self.bnd[bndv].index, self.bnd[bndv].prev);
+            let (here, before) = (&self.bnd[bndv].profile, &self.bnd[prev].profile);
+            let mut down = cross(here.plane_no, before.plane_no);
+            if dot(down, normal) > 0. {
+                down = mul(down, -1.);
+            }
+            let length = (here.height + before.height) / (2. * 2f32.sqrt());
+            let co = madd(self.bnd[bndv].co, down, length);
+            let j = self.bnd[prev].index;
+            let vm = &mut self.bvs[bv].vmesh;
+            let (first, second) = (vm.at(i, 1, 0), vm.at(j, 1, 1));
+            vm.mesh[first].co = co;
+            vm.mesh[second].co = co;
+            bndv = self.bnd[bndv].next;
+            if bndv == start {
+                break;
+            }
+        }
+        // Corners only collapse in a three-way vertex mesh.
+        let center = n != 3 || {
+            let vm = &self.bvs[bv].vmesh;
+            let at = |i| vm.mesh[vm.at(i, 1, 0)].co;
+            [(0, 1), (0, 2), (1, 2)].iter().all(|&(a, b)| len_sq(sub(at(a), at(b))) > EPSILON)
+        };
+        if center {
+            loop {
+                let (i, prev) = (self.bnd[bndv].index, self.bnd[bndv].prev);
+                self.create_mesh_bmvert(bv, i, 1, 0);
+                let vert = self.vm_vert(bv, i, 1, 0);
+                let j = self.bnd[prev].index;
+                let vm = &mut self.bvs[bv].vmesh;
+                let at = vm.at(j, 1, 1);
+                vm.mesh[at].v = vert;
+                bndv = self.bnd[bndv].next;
+                if bndv == start {
+                    break;
+                }
+            }
+        } else {
+            self.create_mesh_bmvert(bv, 0, 1, 0);
+            let vert = self.vm_vert(bv, 0, 1, 0);
+            for i in 1..n {
+                let vm = &mut self.bvs[bv].vmesh;
+                let at = vm.at(i, 1, 0);
+                vm.mesh[at].v = vert;
+            }
+        }
+        let mut verts = Vec::with_capacity((seg + 3).max(n));
+        loop {
+            let i = self.bnd[bndv].index;
+            verts.clear();
+            verts.push(self.vm_vert(bv, i, 1, 0));
+            verts.extend((0..=seg).map(|k| self.vm_vert(bv, i, 0, k)));
+            if center {
+                verts.push(self.vm_vert(bv, i, 1, 1));
+            }
+            self.bev_create_ngon(&verts, None, NIL, None, v, None, self.p.mat_nr);
+            bndv = self.bnd[bndv].next;
+            if bndv == start {
+                break;
+            }
+        }
+        if center {
+            verts.clear();
+            verts.extend((0..n).map(|i| self.vm_vert(bv, i, 1, 0)));
+            self.bev_create_ngon(&verts, None, NIL, None, v, None, self.p.mat_nr);
+        }
+    }
+
+    /// A vertex bevel of a vertex with two edges replaces it by one profile.
+    fn bevel_vert_two_edges(&mut self, bv: usize) {
+        let ns = self.bvs[bv].vmesh.seg;
+        let start = self.bvs[bv].vmesh.boundstart;
+        if ns > 1 {
+            for k in 1..ns {
+                let co = self.get_profile_point(&self.bnd[start].profile, k, ns);
+                let at = self.bvs[bv].vmesh.at(0, 0, k);
+                self.bvs[bv].vmesh.mesh[at].co = co;
+                self.create_mesh_bmvert(bv, 0, 0, k);
+            }
+            let vm = &mut self.bvs[bv].vmesh;
+            let (from, to) = (vm.at(1, 0, 0), vm.at(0, 0, ns));
+            vm.mesh[to].co = vm.mesh[from].co;
+            for k in 1..ns {
+                self.copy_mesh_vert(bv, [1, 0, ns - k], [0, 0, k]);
+            }
+        }
+        // A wire vertex gets no face rebuild, so its profile edges are made here.
+        let v = self.bvs[bv].v;
+        if self.bm.edges_of_vert(v).iter().any(|&e| self.bm.edges.items[e as usize].l != NIL) {
+            return;
+        }
+        let source = self.eh[self.bvs[bv].edges].e;
+        for k in 0..ns {
+            let (a, b) = (self.vm_vert(bv, 0, 0, k), self.vm_vert(bv, 0, 0, k + 1));
+            if self.bm.edge_exists(a, b) == NIL {
+                let edge = self.bm.edge_create(a, b);
+                self.bm.edges.items[edge as usize].profile_out = true;
+                self.copy_edge_attrs(source, edge);
+            }
         }
     }
 
     fn copy_edge_attrs(&mut self, from: u32, to: u32) {
-        let (smooth, seam, weight) = {
+        let (smooth, seam, weight, src) = {
             let e = &self.bm.edges.items[from as usize];
-            (e.smooth, e.seam, e.weight)
+            (e.smooth, e.seam, e.weight, e.src)
         };
         let e = &mut self.bm.edges.items[to as usize];
         e.smooth = smooth;
         e.seam = seam;
         e.weight = weight;
+        e.src = src;
     }
 
     fn bevvert_is_weld_cross(&self, bv: usize) -> bool {
@@ -1088,6 +1232,10 @@ impl Bevel {
                 mat_nr,
             );
             self.bm.faces.items[f_edge as usize].fkind = 2;
+            if k == midk && self.gn.as_ref().is_some_and(|gn| gn.outputs[3].is_some()) {
+                let edge = self.bm.edge_exists(verts[3], verts[2]);
+                if edge != NIL { self.bm.edges.items[edge as usize].bevel_kind = 2; }
+            }
             let l0 = self.bm.faces.items[f_edge as usize].l_first;
             let l1 = self.bm.loops.items[l0 as usize].next;
             let l2 = self.bm.loops.items[l1 as usize].next;
@@ -1098,11 +1246,11 @@ impl Bevel {
         }
         let bme1 = self.bm.edge_exists(bmv1, bmv2);
         let bme2 = self.bm.edge_exists(bmv3, bmv4);
-        if bme1 != NIL {
-            self.copy_edge_attrs(bme, bme1);
-        }
-        if bme2 != NIL {
-            self.copy_edge_attrs(bme, bme2);
+        for edge in [bme1, bme2] {
+            if edge != NIL {
+                self.copy_edge_attrs(bme, edge);
+                if self.gn.is_some() { self.bm.edges.items[edge as usize].bevel_kind = 1; }
+            }
         }
         if self.bevvert_is_weld_cross(bv1) {
             self.weld_cross_attrs_copy(bv1, i1, e1);
@@ -1281,20 +1429,12 @@ impl Bevel {
                 continue;
             }
             let loops = self.bm.loops_of_face(f as u32);
-            let mut n = [0.0f32; 3];
             let len = loops.len();
-            if len >= 3 {
-                let mut a =
-                    self.bm.verts.items[self.bm.loops.items[loops[len - 1] as usize].v as usize].co;
-                for &li in &loops {
-                    let b = self.bm.verts.items[self.bm.loops.items[li as usize].v as usize].co;
-                    n[0] += (a[1] - b[1]) * (a[2] + b[2]);
-                    n[1] += (a[2] - b[2]) * (a[0] + b[0]);
-                    n[2] += (a[0] - b[0]) * (a[1] + b[1]);
-                    a = b;
-                }
-            }
-            let fno = norm3(n);
+            let fno = blender_face_normal(
+                len,
+                |i| self.bm.verts.items[self.bm.loops.items[loops[i] as usize].v as usize].co,
+                true,
+            );
             self.bm.faces.items[f].no = fno;
             for (k, &li) in loops.iter().enumerate() {
                 let vi = self.bm.loops.items[li as usize].v as usize;
@@ -1303,7 +1443,7 @@ impl Bevel {
                 let p = self.bm.verts.items[vi].co;
                 let dp = norm3(sub(self.bm.verts.items[vp].co, p));
                 let dn = norm3(sub(self.bm.verts.items[vn].co, p));
-                let ang = dot(dp, dn).clamp(-1.0, 1.0).acos();
+                let ang = corner_angle(dot(dp, dn));
                 v_acc[vi] = madd(v_acc[vi], fno, ang);
             }
         }

@@ -52,7 +52,7 @@ pub(crate) fn rigid_solver_schema() -> Value {
         "type": "string",
         "enum": RIGID_SOLVERS,
         "default": "AUTO",
-        "description": "Rigid-body backend. AUTO (default) and CPU replay the authored world (including joints) and bake to an embedded point cache or keyframes. GPU selects the separate rigid-body GPU solver for supported keyframe bakes. BULLET is not linked."
+        "description": "Rigid-body backend. AUTO (default), CPU and BULLET use Bullet to replay the authored world (including joints) and bake to a point cache or keyframes. GPU selects the separate rigid-body GPU solver for supported keyframe bakes."
     })
 }
 

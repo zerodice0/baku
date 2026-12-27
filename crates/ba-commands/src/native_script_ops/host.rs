@@ -10,15 +10,10 @@ pub(super) enum Boundary<'a> {
     Document,
     Rna(&'a str, &'a [HostValue]),
     ObjectLocation(f64),
-    EditOperator,
 }
 
 pub(super) fn publish(run: &mut Run<'_>, boundary: Boundary<'_>) -> Result<()> {
-    if !matches!(boundary, Boundary::EditOperator
-        | Boundary::Rna("opcheck" | "fnrefuse" | "cwd" | "warn", _))
-    {
-        run.flush_edit_cage()?;
-    }
+    run.flush_rna_scalars()?;
     let Some((handle, path, index)) = run.engine.pending_keyframe_target() else { return Ok(()) };
     if let Boundary::ObjectLocation(id) = boundary
         && path == "location"

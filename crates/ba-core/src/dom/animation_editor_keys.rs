@@ -112,13 +112,417 @@ fn subdivide(prev: &mut KeyData, key: &mut KeyData, next: &mut KeyData, smoothin
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum KeyValueEdit {
+    Smooth,
+    MatchSlope(f32),
+    TimeOffset(f32),
+    ScaleAverage(f32),
+    PushPull(f32),
+}
+
+fn move_value(key: &mut KeyData, value: f32) {
+    let delta = value - key.value;
+    key.value = value;
+    key.handle_left[1] += delta;
+    key.handle_right[1] += delta;
+}
+
+fn evaluate_curve(data: &ba_blend::rig::FCurve, frame: f32) -> Result<f32> {
+    ba_anim::fcurve::evaluate(data, frame).map_err(|error| ShimError::value(error.to_string()))
+}
+
+impl NativeEngine {
+    pub fn editor_fcurve_any_sample(&self, curve: Handle, times: impl Iterator<Item = f32>, mut matched: impl FnMut(f32, f32) -> bool) -> Result<bool> {
+        let data = ba_blend::rig::driver_curve(self.value(curve)?).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        for time in times {
+            if matched(time, evaluate_curve(&data, time)?) { return Ok(true); }
+        }
+        Ok(false)
+    }
+
+    pub fn editor_fcurve_sample_span(&self, curve: Handle, start: i32, end: i32, mapping: NlaEditTime) -> Result<Vec<[f32; 2]>> {
+        let raw = self.value(curve)?;
+        let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        (start..=end).map(|t| {
+            let time = mapping.action(t as f32);
+            Ok([time, evaluate_curve(&data, time)?])
+        }).collect()
+    }
+}
+
+impl NativeEngine {
+    pub fn fcurve_change_selected_parts(&mut self, curve: Handle, actions: [Option<bool>; 3]) -> Result<()> {
+        self.fcurve_change_selection(curve, |_, flags| flags.iter().any(|&flag| flag).then_some(actions))
+    }
+
+    pub fn fcurve_change_selection(
+        &mut self, curve: Handle, mut change: impl FnMut(usize, [bool; 3]) -> Option<[Option<bool>; 3]>,
+    ) -> Result<()> {
+        let raw = self.value(curve)?;
+        let mut edits = Vec::new();
+        for (index, key) in raw.array("bezt").take(raw.int("totvert").max(0) as usize).enumerate() {
+            let flags = ["f1", "f2", "f3"].map(|field| key.int(field) & 1 != 0);
+            if let Some(actions) = change(index, flags) {
+                let delta = std::array::from_fn::<_, 3, _>(|i| actions[i].filter(|&bit| bit != flags[i]));
+                if delta.iter().any(Option::is_some) { edits.push((index, delta)); }
+            }
+        }
+        if edits.is_empty() { return Ok(()); }
+        self.writable(curve)?;
+        let storage = Key::data(curve.owner(), raw.ptr("bezt"));
+        self.edit(|e| {
+            let l = bez_layout(e.file)?;
+            let offsets = [l.f1, l.f2, l.f3];
+            let bytes = e.bytes_mut(storage)?;
+            for (index, delta) in edits {
+                for (action, field) in delta.into_iter().zip(offsets) {
+                    if let Some(bit) = action {
+                        let field = field.ok_or_else(|| ShimError::missing("BezTriple selection field"))?;
+                        let flag = &mut bytes[index * l.size + field.offset];
+                        *flag = (*flag & !1) | u8::from(bit);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn fcurve_edit_selected_values(&mut self, curve: Handle, edit: KeyValueEdit) -> Result<Option<bool>> {
+        let raw = self.value(curve)?;
+        if raw.ptr("bezt") == 0 { return Ok(None); }
+        let mut data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut keys: Vec<_> = decoded_keys(Some(raw), &data).collect();
+        let mut updates = Vec::new();
+        let mut last_slope_valid = None;
+        if matches!(edit, KeyValueEdit::Smooth) {
+            let selected: Vec<_> = keys.iter().enumerate().filter_map(|(i, k)| ((k.f1 | k.f2 | k.f3) & 1 != 0).then_some(i)).collect();
+            for i in 1..selected.len().saturating_sub(1) {
+                let p1 = keys[selected[i - 1]].value;
+                let p2 = if i > 2 { keys[selected[i - 2]].value } else { p1 };
+                let c1 = keys[selected[i]].value;
+                let n1 = keys[selected[i + 1]].value;
+                let n2 = selected.get(i + 2).map_or(n1, |&next| keys[next].value);
+                let before = (3. * p2 + 5. * p1 + 2. * c1 + n1 + n2) / 12.;
+                let after = (p2 + p1 + 2. * c1 + 5. * n1 + 3. * n2) / 12.;
+                let key = keys[selected[i]];
+                updates.push((selected[i], [key.handle_left[1] * 0.7 + before * 0.3, (before + after) * 0.5, key.handle_right[1] * 0.7 + after * 0.3]));
+            }
+        } else {
+            let selected = |k: &KeyData| k.f2 & 5 == 1;
+            let mut start = 0;
+            while let Some(next) = keys[start..].iter().position(selected) {
+                start += next;
+                let end = start + keys[start..].iter().take_while(|k| selected(k)).count();
+                let left = keys[start.saturating_sub(1)];
+                let right = keys[end.min(keys.len() - 1)];
+                let span = right.frame - left.frame;
+                let slope = if let KeyValueEdit::MatchSlope(factor) = edit {
+                    let points = if factor < 0. {
+                        start.checked_sub(2).map(|i| (left, keys[i]))
+                    } else {
+                        keys.get(end + 1).map(|&beyond| (right, beyond))
+                    };
+                    let slope = points.filter(|(a, b)| a.frame != b.frame);
+                    last_slope_valid = Some(slope.is_some());
+                    slope
+                } else { None };
+                let mean = if matches!(edit, KeyValueEdit::ScaleAverage(_)) {
+                    keys[start..end].iter().map(|k| k.value).sum::<f32>() / (end - start) as f32
+                } else { 0. };
+                let first = keys[0];
+                let last = keys[keys.len() - 1];
+                let duration = last.frame - first.frame;
+                let segment_start = updates.len();
+                for (i, key) in keys.iter().enumerate().take(end).skip(start) {
+                    let value = match edit {
+                        KeyValueEdit::Smooth => unreachable!(),
+                        KeyValueEdit::ScaleAverage(factor) => mean * (1. - factor) + key.value * factor,
+                        KeyValueEdit::PushPull(factor) if span.abs() > f32::EPSILON => {
+                            let linear = left.value + (right.value - left.value) * ((key.frame - left.frame) / span);
+                            linear + (key.value - linear) * factor
+                        }
+                        KeyValueEdit::MatchSlope(factor) if let Some((a, b)) = slope => {
+                            let y = (key.frame - a.frame) * (b.value - a.value) / (b.frame - a.frame);
+                            key.value + (a.value + y - key.value) * factor.abs()
+                        }
+                        KeyValueEdit::TimeOffset(offset) if duration != 0. => {
+                            let time = key.frame + offset - first.frame;
+                            let modulo = time % duration;
+                            let wrapped = (if modulo < 0. { modulo + duration } else { modulo }) + first.frame;
+                            evaluate_curve(&data, wrapped)? + (last.value - first.value) * (time / duration).floor()
+                        }
+                        _ => continue,
+                    };
+                    if value == key.value { continue; }
+                    let mut changed = *key;
+                    move_value(&mut changed, value);
+                    updates.push((i, [changed.handle_left[1], changed.value, changed.handle_right[1]]));
+                }
+                if matches!(edit, KeyValueEdit::TimeOffset(_)) {
+                    for &(i, [left, value, right]) in &updates[segment_start..] {
+                        keys[i].value = value;
+                        let key = &mut data.keyframes[i];
+                        key.handle_left[1] = left;
+                        key.value = value;
+                        key.handle_right[1] = right;
+                    }
+                }
+                start = end;
+            }
+        }
+        if !updates.is_empty() {
+            self.writable(curve)?;
+            let storage = Key::data(curve.owner(), raw.ptr("bezt"));
+            self.edit(|e| {
+                let l = bez_layout(e.file)?;
+                let endian = e.file.header().endian;
+                let bytes = e.bytes_mut(storage)?;
+                for (i, values) in updates {
+                    for (axis, value) in [1, 4, 7].into_iter().zip(values) {
+                        put_f32(bytes, i * l.size + l.vec.offset + axis * 4, value, endian)?;
+                    }
+                }
+                Ok(())
+            })?;
+            self.editor_recalculate_handles(curve)?;
+        }
+        Ok(last_slope_valid)
+    }
+
+    pub fn fcurve_editor_bake_selection(&mut self, curve: Handle) -> Result<()> {
+        let raw = self.value(curve)?;
+        if raw.ptr("bezt") == 0 { return Ok(()); }
+        let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut keys: Vec<_> = decoded_keys(Some(raw), &data).enumerate().map(|(i, key)| (Some(i), key)).collect();
+        let selected = |key: &KeyData| (key.f1 | key.f2 | key.f3) & 1 != 0;
+        let times: Vec<_> = keys.iter().map(|(_, key)| (key.frame, selected(key))).collect();
+        let mut start = None::<f32>;
+        let mut samples = Vec::new();
+        let mut wrote = false;
+        let mut evaluated = data;
+        for (i, &(end, is_selected)) in times.iter().enumerate() {
+            if !is_selected { continue; }
+            let Some(first) = start else { start = Some(end); continue; };
+            if times.get(i + 1).is_some_and(|p| p.1) { continue; }
+            start = None;
+            let interval = (end - first).ceil() as i64;
+            if interval <= 1 { continue; }
+            if wrote {
+                let raw = self.value(curve)?;
+                evaluated = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+                keys = decoded_keys(Some(raw), &evaluated).enumerate().map(|(i, key)| (Some(i), key)).collect();
+            }
+            for i in 1..interval {
+                let time = (first.floor() as i64 + i) as f32;
+                samples.push((time, evaluate_curve(&evaluated, time)?));
+            }
+            let smoothing = self.value(curve)?.int("auto_smoothing") != 0;
+            let mut active = -1;
+            for (time, value) in samples.drain(..) {
+                let at = keys.partition_point(|(_, key)| key.frame < time);
+                if let Some(i) = [at.checked_sub(1), Some(at)].into_iter().flatten()
+                    .find(|&i| keys.get(i).is_some_and(|k| (k.1.frame - time).abs() <= KEY_TIME_EPSILON))
+                {
+                    let key = &mut keys[i].1;
+                    move_value(key, value);
+                    key.f1 |= 1;
+                    key.f2 |= 1;
+                    key.f3 |= 1;
+                    active = i as i64;
+                    continue;
+                }
+                let mut key = KeyData::new(time, value);
+                key.key_type = 2;
+                key.interpolation = if keys.len() >= 2 { keys[at.saturating_sub(1)].1.interpolation }
+                    else if evaluated.flag & (1 << 12) != 0 { 0 } else if evaluated.flag & (1 << 11) != 0 { 1 } else { 2 };
+                if let Some(before) = at.checked_sub(1).filter(|_| at < keys.len()) {
+                    let (head, tail) = keys.split_at_mut(at);
+                    subdivide(&mut head[before].1, &mut key, &mut tail[0].1, smoothing);
+                }
+                keys.insert(at, (None, key));
+                active = at as i64;
+            }
+            self.editor_store_keys(curve, keys.drain(..), active)?;
+            self.editor_recalculate_handles(curve)?;
+            wrote = true;
+        }
+        Ok(())
+    }
+
+    pub fn fcurve_editor_bake_range(
+        &mut self, curve: Handle, range: [i32; 2], step: f32, remove_outside: bool,
+        interpolation: u8, bake_modifiers: bool,
+    ) -> Result<()> {
+        let raw = self.value(curve)?;
+        if raw.ptr("bezt") == 0 { return Ok(()); }
+        let mut data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        if !bake_modifiers {
+            data.modifiers.clear();
+            data.cycles = None;
+        }
+        let [start, end] = range.map(|frame| frame as f32);
+        let last = data.keyframes.partition_point(|key| key.frame < end - KEY_TIME_EPSILON);
+        let last_ipo = data.keyframes.get(last).or(data.keyframes.last()).map_or(interpolation, |key| key.interpolation);
+        let count = ((end - start) / step).trunc();
+        if !count.is_finite() || count >= i32::MAX as f32 {
+            return Err(ShimError::range("too many F-Curve bake samples"));
+        }
+        let mut generated = Vec::with_capacity(count as usize + 1);
+        for i in 0..=count as usize {
+            let time = start + i as f32 * step;
+            let value = evaluate_curve(&data, start + i as f32 / step.recip())?;
+            let mut key = KeyData::new(time, value);
+            key.interpolation = if data.flag & (1 << 12) != 0 { 0 }
+                else if data.flag & (1 << 11) != 0 { 1 } else { 2 };
+            generated.push((None, key));
+        }
+        let has_after = !remove_outside && data.keyframes.last().is_some_and(|key| key.frame > end + KEY_TIME_EPSILON);
+        let mut existing = decoded_keys(Some(raw), &data).enumerate();
+        let mut keys = Vec::new();
+        if !remove_outside {
+            let mut iter = existing.by_ref().peekable();
+            while iter.peek().is_some_and(|(_, key)| key.frame < start - KEY_TIME_EPSILON) {
+                let (i, key) = iter.next().unwrap();
+                keys.push((Some(i), key));
+            }
+            if let Some((i, key)) = iter.find(|(_, key)| key.frame > end + KEY_TIME_EPSILON) {
+                keys.append(&mut generated);
+                keys.push((Some(i), key));
+                keys.extend(iter.map(|(i, key)| (Some(i), key)));
+            }
+        }
+        drop(existing);
+        keys.append(&mut generated);
+        self.editor_store_keys(curve, keys.iter().copied(), -1)?;
+        self.editor_recalculate_handles(curve)?;
+        if bake_modifiers {
+            for modifier in self.collection_items(curve, "modifiers")? {
+                self.fmodifier_remove(curve, modifier)?;
+            }
+        }
+        let raw = self.value(curve)?;
+        let storage = Key::data(curve.owner(), raw.ptr("bezt"));
+        self.edit(|e| {
+            let l = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let bytes = e.bytes_mut(storage)?;
+            let last = keys.iter().rposition(|(_, key)| key.frame <= end);
+            for (i, (_, key)) in keys.into_iter().enumerate() {
+                if key.frame < start || key.frame > end { continue; }
+                let mode = if has_after && last == Some(i) { last_ipo } else { interpolation };
+                put_optional_uint(bytes, i * l.size, l.ipo, u64::from(mode), endian)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn fcurve_editor_duplicate_translate(
+        &mut self, curve: Handle, offset: [f32; 2], move_handles: bool, cull_coincident: bool,
+    ) -> Result<bool> {
+        let raw = self.value(curve)?;
+        if raw.ptr("bezt") == 0 { return Ok(false); }
+        let count = raw.int("totvert").max(0) as usize;
+        if !raw.array("bezt").take(count).any(|key| key.int("f2") & 1 != 0) { return Ok(false); }
+        let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
+        let mut edits = Vec::with_capacity(count);
+        for (i, mut key) in decoded_keys(Some(raw), &data).enumerate() {
+            if key.f2 & 1 == 0 {
+                let left = move_handles && key.f1 & 1 != 0;
+                let right = move_handles && key.f3 & 1 != 0;
+                if left || right {
+                    for (handle_type, handle, selected) in [
+                        (&mut key.handle_left_type, &mut key.handle_left, left),
+                        (&mut key.handle_right_type, &mut key.handle_right, right),
+                    ] {
+                        if is_auto_handle(*handle_type) { *handle_type = 3; }
+                        else if selected && *handle_type == 2 { *handle_type = 0; }
+                        if selected {
+                            handle[0] += offset[0];
+                            handle[1] += offset[1];
+                        }
+                    }
+                }
+                edits.push((Some(i), key));
+                continue;
+            }
+            let mut original = key;
+            original.f1 &= !1;
+            original.f2 &= !1;
+            original.f3 &= !1;
+            edits.push((Some(i), original));
+            key.frame += offset[0];
+            key.value += offset[1];
+            key.handle_left = [key.handle_left[0] + offset[0], key.handle_left[1] + offset[1]];
+            key.handle_right = [key.handle_right[0] + offset[0], key.handle_right[1] + offset[1]];
+            key.f1 |= 1;
+            key.f2 |= 1;
+            key.f3 |= 1;
+            edits.push((Some(i), key));
+        }
+        edits.sort_by(|a, b| a.1.frame.total_cmp(&b.1.frame));
+        if cull_coincident {
+            edits.dedup_by(|next, previous| {
+                if (next.1.frame - previous.1.frame).abs() > KEY_TIME_EPSILON || next.1.f2 & 1 == 0 && previous.1.f2 & 1 == 0 {
+                    return false;
+                }
+                if next.1.f2 & 1 != 0 { *previous = *next; }
+                true
+            });
+        }
+        self.editor_store_keys(curve, edits.into_iter(), raw.int("active_keyframe_index"))?;
+        self.editor_recalculate_handles(curve)?;
+        Ok(true)
+    }
+
+    pub fn fcurve_editor_samples_to_keys(&mut self, curve: Handle, start: i32, end: i32) -> Result<()> {
+        let raw = self.value(curve)?;
+        if raw.ptr("fpt") == 0 || end < start { return Ok(()); }
+        let count = raw.int("totvert").max(0) as usize;
+        let mut points = raw.array("fpt").take(count).map(|p| p.floats::<2>("vec"));
+        let Some(mut sample) = points.next() else { return Ok(()); };
+        let mut have_sample = true;
+        while sample[0] < start as f32 {
+            let Some(next) = points.next() else { have_sample = false; break; };
+            sample = next;
+        }
+        let leading = have_sample && sample[0] > start as f32;
+        let mut keys = Vec::with_capacity((i64::from(end) - i64::from(start)) as usize);
+        for frame in start..end {
+            let time = if have_sample && !leading { sample[0] } else { frame as f32 };
+            let mut key = KeyData::new(time, sample[1]);
+            key.interpolation = 1;
+            key.back = 0.;
+            key.amplitude = 0.;
+            key.period = 0.;
+            key.handle_left = [0.; 2];
+            key.handle_right = [0.; 2];
+            keys.push(key);
+            if have_sample && !leading {
+                if let Some(next) = points.next() { sample = next; } else { have_sample = false; }
+            }
+        }
+        drop(points);
+        self.writable(curve)?;
+        self.edit(|e| replace_keys(e, curve.key, &keys))?;
+        self.editor_recalculate_handles(curve)
+    }
+}
+
 impl NativeEngine {
     /// Insert a key using the selected editor's time and value. Subdivide manual
     /// Bézier handles so inserting at a point on the curve preserves its shape.
     pub fn fcurve_editor_insert(&mut self, curve: Handle, time: f32, value: f32, key_type: u8) -> Result<()> {
         if !time.is_finite() || !value.is_finite() { return Err(ShimError::value("non-finite key coordinates")); }
         let raw = self.value(curve)?;
-        if raw.ptr("fpt") != 0 || raw.int("flag") & 8 != 0 || raw.list("modifiers").next().is_some() {
+        let blocking_modifier = raw.list("modifiers").any(|m| m.int("flag") & 9 == 0 && !match m.int("type") {
+            4 | 5 | 9 => true,
+            1 | 2 => m.follow("data").is_some_and(|d| d.int("flag") & 1 != 0),
+            _ => false,
+        });
+        if raw.ptr("fpt") != 0 || raw.int("flag") & 8 != 0
+            || raw.follow("grp").is_some_and(|g| g.int("flag") & 4 != 0) || blocking_modifier
+        {
             return Err(ShimError::unsupported("inserting keys in a sampled, locked or modified F-Curve"));
         }
         let smoothing = raw.int("auto_smoothing") != 0;

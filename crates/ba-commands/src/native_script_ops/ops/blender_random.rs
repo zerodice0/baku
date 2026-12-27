@@ -25,6 +25,10 @@ impl BlenderRandom {
         (self.0 >> 17) as u32
     }
 
+    pub(super) fn index(&mut self, end:usize) -> usize {
+        self.next() as usize % end
+    }
+
     pub(super) fn probability(&mut self) -> f32 {
         self.next() as f32 / 2_147_483_648.
     }

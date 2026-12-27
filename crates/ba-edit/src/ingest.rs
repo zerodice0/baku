@@ -71,7 +71,16 @@ fn charge(p: Option<&Project>, frames: usize) -> Result<()> {
 
 pub fn decode_audio_48k_stereo(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(decode(None, &bytes)?.pcm)
+    decode_audio_bytes_48k_stereo(&bytes)
+}
+
+pub fn decode_audio_bytes_48k_stereo(bytes: &[u8]) -> Result<Vec<f32>> {
+    Ok(decode(None, bytes)?.pcm)
+}
+
+pub fn decode_audio_with_channels(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
+    let wave=decode(None,bytes)?;
+    Ok((wave.pcm,wave.channels))
 }
 
 pub(crate) fn inspect(p: &Project, file: &Path) -> Result<Wave> {
@@ -142,16 +151,51 @@ fn normalized(p: &Project, bytes: &[u8], hash: &str) -> Result<Wave> {
     Ok(cache::cached(&p.state, &id, || decode(Some(p), bytes))?.value)
 }
 
-fn decode(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
+pub fn decode_source_audio_stereo(bytes: &[u8]) -> Result<(u32, usize, Vec<f32>)> {
+    let wave = decode_source(None, bytes)?;
+    Ok((wave.rate, wave.channels, wave.pcm))
+}
+
+pub fn decode_source_audio_layout(bytes: &[u8]) -> Result<(u32, usize, Vec<f32>)> {
+    decode_playback_audio(bytes, true, &|| false)
+}
+
+pub fn decode_playback_audio(
+    bytes: &[u8], native: bool, cancelled: &dyn Fn() -> bool,
+) -> Result<(u32, usize, Vec<f32>)> {
     let mut wave = if bytes.starts_with(b"RIFF") {
+        sound::decode_layout_cancellable(WavReader::new(Cursor::new(bytes))?, native, cancelled)?
+    } else {
+        let layout = if native { AudioLayout::Source } else { AudioLayout::Stereo };
+        compressed_cancellable(None, bytes, layout, cancelled)?
+    };
+    if !native && wave.rate != SAMPLE_RATE {
+        wave.pcm = resample::stereo_cancellable(&wave.pcm, wave.rate, cancelled)?;
+        wave.rate = SAMPLE_RATE;
+    }
+    Ok((wave.rate, wave.channels, wave.pcm))
+}
+
+/// Decode at the source rate and fold the Audaspace channel order to mono.
+pub fn decode_source_audio_sum(bytes: &[u8]) -> Result<(u32, Vec<f32>)> {
+    let wave = compressed(None, bytes, AudioLayout::MonoSum)?;
+    Ok((wave.rate, wave.pcm))
+}
+
+fn decode_source(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
+    if bytes.starts_with(b"RIFF") {
         let wav = WavReader::new(Cursor::new(bytes))?;
         charge(p, wav.duration() as usize)?;
-        sound::decode_with_channels(wav)?
+        sound::decode_with_channels(wav)
     } else {
-        compressed(p, bytes).context(
-            "invalid or unsupported audio (expected WAV, MP3, AAC/M4A, FLAC or Ogg Vorbis)",
-        )?
-    };
+        compressed(p, bytes, AudioLayout::Stereo).context(
+            "invalid or unsupported audio (expected WAV, AIFF, MPEG audio, AAC/M4A, FLAC or Ogg Vorbis)",
+        )
+    }
+}
+
+fn decode(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
+    let mut wave = decode_source(p, bytes)?;
     if wave.rate != SAMPLE_RATE {
         charge(
             p,
@@ -165,10 +209,11 @@ fn decode(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
 
 // A streaming Ogg reader may skip broken pages or accept EOF before EOS.
 // On disk require whole, checksummed pages and an explicit end marker.
-fn check_ogg(mut bytes: &[u8]) -> Result<()> {
+fn check_ogg(mut bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<()> {
     use symphonia::core::{checksum::Crc32, io::Monitor};
     let mut ended = false;
     while !bytes.is_empty() {
+        ensure!(!cancelled(), "audio request cancelled");
         let header = bytes.get(..27).context("truncated Ogg header")?;
         ensure!(header.starts_with(b"OggS"), "invalid Ogg page");
         let table_end = 27 + usize::from(header[26]);
@@ -190,9 +235,19 @@ fn check_ogg(mut bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioLayout { Stereo, MonoSum, Source }
+
+fn compressed(p: Option<&Project>, bytes: &[u8], layout: AudioLayout) -> Result<Wave> {
+    compressed_cancellable(p, bytes, layout, &|| false)
+}
+
+fn compressed_cancellable(
+    p: Option<&Project>, bytes: &[u8], layout: AudioLayout, cancelled: &dyn Fn() -> bool,
+) -> Result<Wave> {
+    let sum_to_mono=layout==AudioLayout::MonoSum;
     if bytes.starts_with(b"OggS") {
-        check_ogg(bytes)?;
+        check_ogg(bytes, cancelled)?;
     }
     let m4a = bytes.get(4..8) == Some(b"ftyp");
     let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
@@ -211,10 +266,14 @@ fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
         .and_then(|c| c.audio())
         .context("missing audio parameters")?;
     let codec = match params.codec {
+        CODEC_ID_MP1 => "mp1",
+        CODEC_ID_MP2 => "mp2",
         CODEC_ID_MP3 => "mp3",
         CODEC_ID_AAC => "aac",
         CODEC_ID_FLAC => "flac",
         CODEC_ID_VORBIS => "vorbis",
+        _ if bytes.starts_with(b"FORM") => "aiff",
+        _ if layout!=AudioLayout::Stereo => "audio",
         _ => bail!("unsupported audio codec"),
     };
     let id = track.id;
@@ -228,11 +287,13 @@ fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default().verify(true))?;
     // Bound reservations from untrusted container metadata.
-    let mut pcm = Vec::with_capacity(2 * expected.unwrap_or_default().min(8_000_000) as usize);
+    let reserve_channels = if sum_to_mono { 1 } else { 2 };
+    let mut pcm = Vec::with_capacity(reserve_channels * expected.unwrap_or_default().min(8_000_000) as usize);
     let mut samples = Vec::<f32>::new();
     let mut spec = None;
     let mut last = None;
     while let Some(packet) = format.next_packet().context("damaged audio packet")? {
+        ensure!(!cancelled(), "audio request cancelled");
         if packet.track_id != id {
             continue;
         }
@@ -241,13 +302,26 @@ fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
             .with_context(|| format!("corrupt {codec} packet"))?;
         let rate = buf.spec().rate();
         let channels = buf.spec().channels().count();
-        validate(rate, channels)?;
+        if sum_to_mono {
+            ensure!(rate != 0 && channels != 0, "invalid audio frame format");
+        } else if layout==AudioLayout::Source {
+            ensure!(rate!=0 && (1..=8).contains(&channels),"unsupported audio frame format");
+        } else {
+            validate(rate, channels)?;
+        }
         ensure!(
             *spec.get_or_insert((rate, channels)) == (rate, channels),
             "audio format changed mid-stream"
         );
         charge(p, buf.samples_interleaved() / channels)?;
-        if channels == 1 {
+        if sum_to_mono && channels > 1 {
+            samples.resize(buf.samples_interleaved(), 0.);
+            buf.copy_to_slice_interleaved(&mut samples);
+            let lfe = match channels { 3 => Some(2), 6.. => Some(3), _ => None };
+            pcm.extend(samples.chunks_exact(channels).map(|frame| {
+                frame.iter().copied().take(8).enumerate().filter_map(|(i, sample)| (Some(i) != lfe).then_some(sample)).sum::<f32>()
+            }));
+        } else if layout==AudioLayout::Stereo && channels == 1 {
             samples.resize(buf.samples_interleaved(), 0.);
             buf.copy_to_slice_interleaved(&mut samples);
             pcm.extend(samples.iter().flat_map(|&s| [s; 2]));
@@ -256,11 +330,12 @@ fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
             pcm.resize(start + buf.samples_interleaved(), 0.);
             buf.copy_to_slice_interleaved(&mut pcm[start..]);
         }
-        if !m4a && matches!(codec, "mp3" | "aac") {
+        if !m4a && matches!(codec, "mp1" | "mp2" | "mp3" | "aac") {
             last = Some(packet.data);
         }
     }
     let (rate, channels) = spec.context("no audio packets")?;
+    let output_channels=match layout{AudioLayout::Stereo=>2,AudioLayout::MonoSum=>1,AudioLayout::Source=>channels};
     ensure!(
         !pcm.is_empty() && pcm.iter().all(|x| x.is_finite()),
         "empty or invalid decoded audio"
@@ -270,13 +345,13 @@ fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
         "audio checksum mismatch"
     );
     if let Some(n) = expected.filter(|&n| n > 0) {
-        ensure!(pcm.len() as u64 / 2 >= n, "truncated {codec} audio");
-        pcm.truncate(usize::try_from(n)? * 2);
+        ensure!((pcm.len() / output_channels) as u64 >= n, "truncated {codec} audio");
+        pcm.truncate(usize::try_from(n)? * output_channels);
     }
     if m4a && let Some((start, len)) = crate::mp4::audio_edit(bytes, id, rate)? {
-        ensure!(start < pcm.len() / 2 && len > 0, "empty M4A edit");
-        pcm.drain(..2 * start);
-        pcm.truncate(len.saturating_mul(2));
+        ensure!(start < pcm.len() / output_channels && len > 0, "empty M4A edit");
+        pcm.drain(..output_channels * start);
+        pcm.truncate(len.saturating_mul(output_channels));
     }
     // MPEG readers treat an EOF in the last frame as a normal stream end.
     if let Some(frame) = last {
@@ -295,7 +370,7 @@ fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
         rate,
         channels,
         codec: codec.into(),
-        support: 0..pcm.len() / 2,
+        support: 0..pcm.len() / output_channels,
         pcm,
     })
 }

@@ -1,7 +1,7 @@
 //! Background pose tools using the same pose records and evaluator as RNA.
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, number};
 use super::armature_edit::{CANCELLED, FINISHED, boolean, flipped_name, is_armature, object_and_data, rename_selected, text};
-use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, Vec4};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
@@ -39,8 +39,122 @@ pub(super) fn pose(e: &NativeEngine, object: Handle, arm: Handle) -> Rna<Vec<Pos
     }).collect()
 }
 
+fn keying_path_bone(path: &str) -> Option<String> {
+    let path = path.strip_prefix("pose.bones[")?;
+    let end = path.char_indices().skip(1).scan(false, |escape, (i, ch)| {
+        let quote = !*escape && ch == '"';
+        *escape = !*escape && ch == '\\';
+        Some((i, quote))
+    }).find_map(|(i, quote)| quote.then_some(i))?;
+    serde_json::from_str(&path[..=end]).ok()
+}
+
+fn select_keyed_bones(
+    e: &mut NativeEngine, t: &Targets, object: Handle, arm: Handle,
+    active_pose: Vec<PoseBone>, extend: bool,
+) -> Rna<&'static str> {
+    let scene=t.scene(e)?;
+    let index=e.value(scene)?.int("active_keyingset");
+    let mut paths=HashSet::new();
+    let builtin=if index<0 {
+        Some(super::super::rna::apidata::builtin_keying_set((index.unsigned_abs()-1) as usize)
+            .ok_or_else(||ShimError::value("No active Keying Set to use"))?)
+    }else{
+        let set=e.apidata_active_keying_set(scene)?
+            .ok_or_else(||ShimError::value("No active Keying Set to use"))?;
+        let record=e.value(set)?;
+        if record.ptr("paths.first")==0 {
+            return Err(ShimError::value("Keying Set does not contain any paths"));
+        }
+        paths.extend(record.list("paths").filter_map(|p|
+            Some((p.ptr("id"),keying_path_bone(p.string("rna_path"))?))));
+        None
+    };
+    let mut rigs=vec![(object,arm,active_pose)];
+    let others=if let Some(objects)=t.member_list("objects_in_mode"){objects.to_vec()}
+    else{
+        let layer=t.member("view_layer").map_or_else(||e.view_layer(),Ok)?;
+        let mut bases=e.value(layer)?.list("object_bases");
+        e.collection_items(layer,"objects")?.into_iter().filter(|owner|
+            bases.find(|base|base.ptr("object")==owner.old())
+                .is_some_and(|base|base.int("flag")&((1<<4)|(1<<8))==1<<4)).collect()
+    };
+    for owner in others {
+        if owner==object {continue;}
+        let value=e.value(owner)?;
+        if value.int("type")==25&&value.int("mode")&64!=0
+            &&let Some(data)=e.ptr(owner,"data")? {
+            rigs.push((owner,data,pose(e,owner,data)?));
+        }
+    }
+    let selected=|b:&PoseBone|t.member_list("selected_pose_bones")
+        .map_or(b.visible&&b.selected,|bones|bones.contains(&b.channel));
+    match builtin {
+        Some("BUILTIN_KSI_DeltaLocation"|"BUILTIN_KSI_DeltaRotation"|"BUILTIN_KSI_DeltaScale")|None=>{}
+        Some("Available")=>{
+            for (owner,_,bones) in &rigs {
+                let Some(adt)=e.value(*owner)?.follow("adt")else{continue;};
+                let Some(action)=adt.follow("action").and_then(ba_blend::rig::action)else{continue;};
+                let selection:HashSet<_>=bones.iter().filter(|b|selected(b)).map(|b|b.name.as_str()).collect();
+                let slot=adt.int("slot_handle") as i32;
+                paths.extend(action.channelbags().filter(|bag|bag.slot_handle==slot)
+                    .flat_map(|bag|&bag.fcurves).filter_map(|curve|keying_path_bone(&curve.rna_path))
+                    .filter(|name|selection.contains(name.as_str())).map(|name|(owner.old(),name)));
+            }
+        }
+        Some(name@("WholeCharacter"|"WholeCharacterSelected"))=>{
+            let bones=&rigs[0].2;
+            let selected=|b:&PoseBone|t.member_list("selected_pose_bones_from_active_object")
+                .map_or(b.visible&&b.selected,|bones|bones.contains(&b.channel));
+            let filter_selection=name=="WholeCharacterSelected"&&bones.iter().any(selected);
+            for bone in bones {
+                if filter_selection&&!selected(bone)
+                    || ["DEF","GEO","MCH","ORG","COR","VIS"].iter().any(|p|bone.name.starts_with(p)) {
+                    continue;
+                }
+                let channel=e.value(bone.channel)?;
+                let raw=e.value(bone.bone)?;
+                let locks=channel.int("protectflag");
+                let rotation=locks&56;
+                let can_rotate=if channel.int("rotmode")>0{rotation!=56}
+                    else if locks&1024!=0{locks&512==0||rotation!=56}
+                    else{rotation==0};
+                if can_rotate||locks&448!=448||raw.int("flag")&16==0&&locks&7!=7
+                    ||raw.int("segments")>1
+                    ||channel.follow("prop").is_some_and(|root|root.list("data.group")
+                        .any(|p|matches!(p.int("type"),1|2|8|10))) {
+                    paths.insert((object.old(),bone.name.clone()));
+                }
+            }
+        }
+        Some(_)=>{
+            for (owner,_,bones) in &rigs {
+                paths.extend(bones.iter().filter(|b|selected(b)).map(|b|(owner.old(),b.name.clone())));
+            }
+        }
+    }
+    if builtin.is_some()&&paths.is_empty(){
+        return Err(ShimError::value("Use another Keying Set, as the active one depends on the currently selected items or cannot find any targets due to unsuitable context"));
+    }
+    let mut owners=HashSet::new();
+    let mut matched=false;
+    for (owner,data,bones) in rigs {
+        let select=owners.insert(data);
+        for bone in bones {
+            if e.value(bone.bone)?.int("flag")&(1<<21)!=0{continue;}
+            let keyed=select&&bone.visible&&paths.contains(&(owner.old(),bone.name));
+            let visible=t.member_list("visible_pose_bones").map_or(bone.visible,|bones|bones.contains(&bone.channel));
+            matched|=keyed;
+            if keyed&&!bone.selected||!extend&&visible&&bone.selected&&!keyed {
+                e.set_bool(bone.channel,"select",keyed)?;
+            }
+        }
+    }
+    Ok(if matched||!extend{FINISHED}else{CANCELLED})
+}
+
 fn euler_order(mode: i64) -> EulerRot {
-    match mode { 2 => EulerRot::XZY, 3 => EulerRot::YXZ, 4 => EulerRot::YZX, 5 => EulerRot::ZXY, 6 => EulerRot::ZYX, _ => EulerRot::XYZ }
+    match mode { 2 => EulerRot::XZYEx, 3 => EulerRot::YXZEx, 4 => EulerRot::YZXEx, 5 => EulerRot::ZXYEx, 6 => EulerRot::ZYXEx, _ => EulerRot::XYZEx }
 }
 
 fn euler_axes(mode: i64) -> [usize;3] {
@@ -67,13 +181,7 @@ fn pose_clipboard(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,copy:bool)
     let bones=pose(e,object,arm)?;
     let selected=|b:&PoseBone|b.visible&&b.selected;
     if copy {
-        let mut channels=Vec::new();
-        for bone in bones.iter().filter(|b|selected(b)) {
-            if e.value(bone.bone)?.int("segments")>1 {
-                return Err(ShimError::unsupported("copying B-Bone segment controls is not supported"));
-            }
-            channels.push(bone.channel);
-        }
+        let channels=bones.iter().filter(|b|selected(b)).map(|b|b.channel).collect::<Vec<_>>();
         e.pose_copy_to_clipboard(&channels)?;
         return Ok(FINISHED);
     }
@@ -86,9 +194,6 @@ fn pose_clipboard(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,copy:bool)
         let mirrored=flipped.then(||flipped_name(&bone.name,false));
         let Some(source)=entries.get(mirrored.as_deref().unwrap_or(&bone.name)) else { continue };
         let value=e.value(bone.channel)?;
-        if e.value(bone.bone)?.int("segments")>1 {
-            return Err(ShimError::unsupported("pasting B-Bone segment controls is not supported"));
-        }
         let mode=value.int("rotmode");
         let mut loc=Vec3::from(source.location);
         let mut rotation=stored_rotation(source.rotation,source.rotation_mode);
@@ -112,12 +217,13 @@ fn pose_clipboard(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,copy:bool)
         let scale=Vec3::from(value.floats::<3>(if value.field("scale").is_some(){"scale"}else{"size"}))
             .lerp(Vec3::from(source.scale),factor);
         let rotation=stored_rotation(previous,mode).slerp(rotation,factor).normalize();
-        changes.push((bone.channel,mode,position,scale,rotation));
+        changes.push((bone.channel,mode,position,scale,rotation,source.bendy));
     }
     if factor==0. {return Ok(FINISHED);}
-    for (channel,mode,location,scale,rotation) in changes {
+    for (channel,mode,location,scale,rotation,bendy) in changes {
         e.set_vec(channel,"location",&location.to_array())?;
         e.set_vec(channel,"scale",&scale.to_array())?;
+        e.pose_blend_bendy_clipboard(channel,bendy,factor,flipped)?;
         match mode {
             0=>e.set_vec(channel,"rotation_quaternion",&[rotation.w,rotation.x,rotation.y,rotation.z])?,
             -1=>{
@@ -166,8 +272,8 @@ fn clear(e: &mut NativeEngine, channel: Handle, components: u8, locks: bool) -> 
     } else {
         let old = if mode == 0 { Quat::from_xyzw(q[1],q[2],q[3],q[0]).normalize() }
             else { Quat::from_axis_angle(Vec3::new(x,y,z).normalize_or_zero(),axis_angle[0]) };
-        let (x,y,z) = old.to_euler(EulerRot::XYZ);
-        let next = Quat::from_euler(EulerRot::XYZ,
+        let (x,y,z) = old.to_euler(EulerRot::XYZEx);
+        let next = Quat::from_euler(EulerRot::XYZEx,
             if mask & 8 != 0 { x } else { 0. }, if mask & 16 != 0 { y } else { 0. }, if mask & 32 != 0 { z } else { 0. });
         if mode == 0 {
             let next = if next.dot(old) < 0. { -next } else { next };
@@ -190,8 +296,12 @@ fn transform(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
         e.api_pose_visual_apply(object,&selected)?;
         return Ok(FINISHED);
     }
-    if op == "user_transforms_clear" && e.value(object)?.ptr("adt") != 0 {
-        return Err(ShimError::unsupported("restoring keyed pose channels is not supported"));
+    if op == "user_transforms_clear" {
+        let channels = if only_selected { selected } else { pose.iter().map(|b| b.channel).collect() };
+        if !e.restore_pose_channels_from_animation(object, &channels)? {
+            for channel in channels { clear(e, channel, 7, false)?; }
+        }
+        return Ok(FINISHED);
     }
     let rotation = if op == "rotation_mode_set" {
         Some(choice(kw,"type","QUATERNION",&["QUATERNION","XYZ","XZY","YXZ","YZX","ZXY","ZYX","AXIS_ANGLE"])?)
@@ -210,21 +320,30 @@ fn transform(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
                 let mode = e.value(b.channel)?.int("rotmode");
                 let to = match r { "QUATERNION"=>0, "AXIS_ANGLE"=>-1, "XYZ"=>1,"XZY"=>2,"YXZ"=>3,"YZX"=>4,"ZXY"=>5,_=>6 };
                 if mode == to { continue }
+                if mode > 0 && to > 0 {
+                    e.set_str(b.channel, "rotation_mode", r)?;
+                    continue;
+                }
                 let v = e.value(b.channel)?;
-                let q = match mode {
-                    0 => { let [w,x,y,z] = v.floats::<4>("quat"); Quat::from_xyzw(x,y,z,w).normalize() }
-                    -1 => Quat::from_axis_angle(Vec3::from(v.floats::<3>("rotAxis")).normalize_or_zero(), v.float("rotAngle")),
-                    _ => { let [x,y,z] = v.floats::<3>("eul"); let order = euler_order(mode); let xyz = [x,y,z];
-                        let axes = match mode { 2=>[0,2,1],3=>[1,0,2],4=>[1,2,0],5=>[2,0,1],6=>[2,1,0],_=>[0,1,2] };
-                        Quat::from_euler(order,xyz[axes[0]],xyz[axes[1]],xyz[axes[2]]) }
-                };
+                let q = stored_rotation(match mode {
+                    0 => v.floats("quat"),
+                    -1 => {
+                        let [x,y,z] = v.floats("rotAxis");
+                        [v.float("rotAngle"),x,y,z]
+                    }
+                    _ => {
+                        let [x,y,z] = v.floats("eul");
+                        [x,y,z,0.]
+                    }
+                }, mode);
                 e.set_str(b.channel,"rotation_mode",r)?;
                 if to == 0 { e.set_vec(b.channel,"rotation_quaternion",&[q.w,q.x,q.y,q.z])?; }
                 else if to == -1 { let (axis,a) = q.to_axis_angle(); e.set_vec(b.channel,"rotation_axis_angle",&[a,axis.x,axis.y,axis.z])?; }
                 else {
-                    let (a,beta,c) = q.to_euler(euler_order(to));
-                    let vec = match to {2=>[a,c,beta],3=>[beta,a,c],4=>[c,a,beta],5=>[beta,c,a],6=>[c,beta,a],_=>[a,beta,c]};
-                    e.set_vec(b.channel,"rotation_euler",&vec)?;
+                    let (x,y,z) = q.to_euler(euler_order(to));
+                    let mut angles = [0.; 3];
+                    for (axis, angle) in euler_axes(to).into_iter().zip([x,y,z]) { angles[axis] = angle; }
+                    e.set_vec(b.channel,"rotation_euler",&angles)?;
                 }
             }
             _ => clear(e,b.channel,match op { "loc_clear"=>1, "rot_clear"=>2,"scale_clear"=>4,_=>7 }, op != "user_transforms_clear")?,
@@ -236,55 +355,86 @@ fn transform(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
 fn armature_apply(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
     let (object,arm) = object_and_data(e,t)?;
     let only_selected = boolean(kw,"selected",false)?;
-    for other in e.items(super::Kind::Object).into_iter().filter(|&h| h != object) {
-        let v = e.value(other)?;
-        if v.ptr("data") == arm.old() || (v.ptr("parent") == object.old() && v.int("partype") & 15 == 4) {
-            return Err(ShimError::unsupported("rest pose application needs single-user armature data and no bone-parented objects"));
+    let pose = pose(e,object,arm)?;
+    let selected=|b:&PoseBone|t.member_list("selected_pose_bones")
+        .map_or(b.visible&&b.selected,|bones|bones.contains(&b.channel));
+    if only_selected&&!pose.iter().any(selected){return Ok(CANCELLED);}
+    let mut children=Vec::new();
+    for other in e.items(super::Kind::Object) {
+        let v=e.value(other)?;
+        if v.ptr("id.lib")==0&&v.ptr("parent")==object.old()&&v.int("partype")&15==7 {
+            children.push((other,e.object_world_matrix(other)?));
         }
     }
-    let pose = pose(e,object,arm)?;
     let eval = e.evaluated_bone_matrices(object)?;
     let matrices: HashMap<_,_> = eval.bones.iter().map(|b| (b.name.as_str(),b.matrix)).collect();
-    let rest: Vec<_> = pose.iter().map(|b| {
-        let value=e.value(b.bone)?;
-        Ok((e.edit_bone_info(b.bone)?,Mat4::from_cols_array(&value.floats::<16>("arm_mat")),
-            [value.float("rad_head"),value.float("rad_tail")]))
-    }).collect::<Rna<_>>()?;
-    let mut out: HashMap<Handle,(Mat4,Mat4)> = HashMap::new();
-    for (b,&((head,_,roll,len,connected,_),rest,_)) in pose.iter().zip(&rest) {
-        let current = *matrices.get(b.name.as_str()).ok_or_else(|| ShimError::missing("evaluated pose bone is missing"))?;
-        let apply = !only_selected || (b.visible && b.selected);
-        let matrix = if apply {
-            if let Some(&(parent_pose,parent_next)) = b.parent.and_then(|p| out.get(&p)) {
-                if parent_pose.determinant() == 0.0 { return Err(ShimError::value("pose parent matrix is singular")) }
-                if only_selected { parent_next * parent_pose.inverse() * current } else { current }
-            } else { current }
-        } else { rest };
-        if apply {
-            let mut next_head = matrix.w_axis.truncate();
-            let mut next_tail = matrix.transform_point3(Vec3::Y*len);
-            if connected {
-                let delta = Vec3::from(head) - next_head;
-                // A connected joint cannot move independently of its parent's tail.
-                if only_selected && b.parent.is_some_and(|p| out.get(&p).is_some_and(|(a,n)| a != n)) {
-                    next_head += delta; next_tail += delta;
-                }
-            }
-            if !next_head.is_finite() || !next_tail.is_finite() || next_head == next_tail {
-                return Err(ShimError::value("evaluated bone has zero or non-finite length"));
-            }
-            let zero = Mat3::from_cols_array(&NativeEngine::bone_rest_matrix((next_tail-next_head).to_array(),0.0));
-            let z = matrix.z_axis.truncate();
-            let next_roll = if z.length_squared() > 0. { z.dot(zero.x_axis).atan2(z.dot(zero.z_axis)) } else { roll };
-            e.set_edit_bone_geometry(b.bone,next_head.to_array(),next_tail.to_array(),next_roll)?;
-            clear(e,b.channel,7,false)?;
+    let rig=e.document().armatures().find(|data|data.old==arm.old())
+        .ok_or_else(||ShimError::missing("armature data"))?;
+    let channels:HashMap<_,_>=pose.iter().map(|b|(b.name.as_str(),b)).collect();
+    let mut inherited:Vec<Option<(Mat4,Mat4)>>=Vec::with_capacity(rig.bones.len());
+    let mut edits=Vec::with_capacity(rig.bones.len());
+    for bone in &rig.bones {
+        let b=channels.get(bone.name.as_str()).copied().ok_or_else(||ShimError::missing("pose bone"))?;
+        let current=*matrices.get(bone.name.as_str()).ok_or_else(||ShimError::missing("evaluated pose bone"))?;
+        let apply=!only_selected||selected(b);
+        let parent=bone.parent.and_then(|i|inherited[i]);
+        if !apply&&parent.is_none() {
+            inherited.push(None);
+            continue;
         }
-        out.insert(b.channel,(current,matrix));
+        let rest=Mat4::from_cols_array_2d(&bone.rest);
+        let matrix=if only_selected&&let Some(pi)=bone.parent {
+            let pb=&rig.bones[pi];
+            let parent_rest=Mat4::from_cols_array_2d(&pb.rest);
+            let next=parent.map_or(parent_rest,|(pose,_)|pose);
+            let convert=|m,p,invert|ba_anim::armature::convert_bone_space(bone,m,rest,Some((p,parent_rest)),invert)
+                .map_err(ShimError::value);
+            let basis=if apply{
+                let parent=*matrices.get(pb.name.as_str()).ok_or_else(||ShimError::missing("evaluated parent bone"))?;
+                convert(current,parent,true)?
+            }else{Mat4::IDENTITY};
+            convert(basis,next,false)?
+        }else{current};
+        let head=matrix.w_axis.truncate();
+        let tail=matrix.transform_point3(Vec3::Y*bone.length);
+        if !head.is_finite()||!tail.is_finite()||head==tail {
+            return Err(ShimError::value("evaluated bone has zero or non-finite length"));
+        }
+        let axis=tail-head;
+        let zero=Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(axis.to_array(),0.));
+        let z=matrix.z_axis.truncate();
+        let roll=if z.length_squared()>0.{z.dot(zero.x_axis).atan2(z.dot(zero.z_axis))}else{bone.arm_roll};
+        let rest_basis=Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(axis.to_array(),roll));
+        let new_rest=Mat4::from_cols(rest_basis.x_axis.extend(0.),rest_basis.y_axis.extend(0.),
+            rest_basis.z_axis.extend(0.),head.extend(1.));
+        let mut location=None;
+        if !apply&&bone.flag&(1<<4)==0
+            &&let (Some(pi),Some((parent_scaled,parent_new_rest)))=(bone.parent,parent) {
+            let authored=Vec3::from_array(e.evaluated_value(b.channel)?.floats("loc"));
+            if authored!=Vec3::ZERO{
+                let parent_rest=Mat4::from_cols_array_2d(&rig.bones[pi].rest);
+                let moved=ba_anim::armature::convert_bone_space(bone,Mat4::from_translation(authored),rest,
+                    Some((parent_scaled,parent_rest)),false).map_err(ShimError::value)?;
+                location=Some(ba_anim::armature::convert_bone_space(bone,Mat4::from_cols(Vec4::X,Vec4::Y,Vec4::Z,moved.w_axis),
+                    new_rest,Some((parent_new_rest,parent_new_rest)),true).map_err(ShimError::value)?.w_axis.truncate());
+            }
+        }
+        let bendy=if apply{e.evaluated_bendy_bone_rest_delta(b.bone,b.channel)?}else{None};
+        inherited.push(Some((matrix,new_rest)));
+        edits.push((b,head,tail,roll,apply,bendy,location));
     }
-    for (b,&(_,_,[head,tail])) in pose.iter().zip(&rest) {
-        let value=e.value(b.bone)?;
-        if value.float("rad_head")!=head||value.float("rad_tail")!=tail {
-            e.set_armature_bone_radii(b.bone,head,tail)?;
+    e.set_armature_rest_geometries(arm,edits.iter().map(|(b,head,tail,roll,..)|
+        (b.bone,head.to_array(),tail.to_array(),*roll)))?;
+    for (b,_,_,_,apply,bendy,location) in edits {
+        if apply {e.apply_pose_channel_rest_properties(b.bone,b.channel,bendy.as_ref())?;}
+        else if let Some(location)=location {e.set_vec(b.channel,"location",&location.to_array())?;}
+    }
+    e.restore_rest_pose_child_worlds(object,arm,&children)?;
+    for b in pose.iter().filter(|b|!only_selected||selected(b)) {
+        for c in e.constraints(b.channel)? {
+            if e.value(c)?.follow("data").is_some_and(|c|c.ty()=="bStretchToConstraint") {
+                e.set_f64(c,"rest_length",0.)?;
+            }
         }
     }
     Ok(FINISHED)
@@ -334,29 +484,61 @@ fn constraint(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &s
     if op == "ik_add" && e.constraints(bone.channel)?.iter().any(|&c| e.constraint_kind(c).is_ok_and(|k|k=="IK")) { return Ok(CANCELLED) }
     let with_target = if op == "ik_add" { boolean(kw,"with_targets",true)? } else { op == "constraint_add_with_targets" };
     let c=e.create_constraint(bone.channel,kind,&constraint_name(kind))?;
-    if with_target {
-        let data=e.value(c)?.follow("data").ok_or_else(|| ShimError::missing("constraint data"))?;
-        if data.field("tar").is_some() || data.field("target").is_some() {
-            if let Some(target)=pose.iter().find(|b| b.visible && b.selected && b.bone != bone.bone) {
-                e.set_ptr(c,"target",Some(object))?;
-                e.set_str(c,"subtarget",&target.name)?;
-            } else if let Some(target)=t.selected(e)?.into_iter().find(|&b| b!=object) {
-                e.set_ptr(c,"target",Some(target))?;
-            } else {
-                let matrix=e.evaluated_bone_matrices(object)?;
-                let b=matrix.bones.iter().find(|b|b.name==bone.name).ok_or_else(||ShimError::missing("evaluated bone"))?;
-                let len=e.value(bone.bone)?.float("length");
-                let end=(matrix.world*b.matrix).transform_point3(Vec3::Y*len);
-                let empty=e.create_object("Empty",None)?;
-                e.set_vec(empty,"location",&end.to_array())?;
-                e.set_ptr(c,"target",Some(empty))?;
+    if with_target && (e.constraint_accepts_target(c)? || kind == "ARMATURE") {
+        let required_type = match kind {
+            "CLAMP_TO" | "FOLLOW_PATH" | "SPLINE_IK" => Some(2),
+            "SHRINKWRAP" => Some(1),
+            "ARMATURE" => Some(25),
+            _ => None,
+        };
+        let accepts_bone = matches!(required_type, None | Some(25));
+        let target_bone = accepts_bone.then(|| pose.iter().find(|b|
+            b.visible && b.selected && b.bone != bone.bone
+        )).flatten();
+        let mut chosen = target_bone.map(|target| (object,target.name.clone()));
+        if chosen.is_none() {
+            for candidate in t.selected(e)? {
+                if candidate==object {continue}
+                let raw=e.value(candidate)?;
+                let kind=raw.int("type");
+                if kind==25&&raw.int("mode")&64!=0&&accepts_bone {
+                    if let Some(armature)=e.ptr(candidate,"data")? {
+                        let active=e.armature_active_bone(armature)?;
+                        let candidates=self::pose(e,candidate,armature)?;
+                        if let Some(target)=candidates.iter().find(|b|b.visible&&b.selected&&Some(b.bone)==active)
+                            .or_else(||candidates.iter().find(|b|b.visible&&b.selected))
+                        {
+                            chosen=Some((candidate,target.name.clone()));
+                        }
+                    }
+                    break;
+                }
+                if required_type.is_none_or(|ty|kind==ty){
+                    if required_type==Some(2){e.enable_curve_parent_path(candidate,false)?;}
+                    chosen=Some((candidate,String::new()));
+                    break;
+                }
             }
-        } else if kind == "ARMATURE" {
-            for target in pose.iter().filter(|b| b.visible && b.selected && b.bone!=bone.bone) {
-                let row=e.create_constraint_target(c)?;
-                e.set_ptr(row,"target",Some(object))?;
-                e.set_str(row,"subtarget",&target.name)?;
-            }
+        }
+        let (target, subtarget) = if let Some(target) = chosen {
+            target
+        } else if required_type.is_none() {
+            let matrices = e.evaluated_bone_matrices(object)?;
+            let b = matrices.bones.iter().find(|b| b.name == bone.name)
+                .ok_or_else(|| ShimError::missing("evaluated bone"))?;
+            let point = if kind == "IK" { Vec3::Y * e.value(bone.bone)?.float("length") } else { Vec3::ZERO };
+            let location = (matrices.world * b.matrix).transform_point3(point);
+            let empty = e.create_object("Empty",None)?;
+            e.set_vec(empty,"location",&location.to_array())?;
+            (empty, String::new())
+        } else {
+            return Ok(FINISHED);
+        };
+        let subtarget_supported = e.value(c)?.follow("data").is_some_and(|d| d.field("subtarget").is_some());
+        let row = if kind == "ARMATURE" { e.create_constraint_target(c)? } else { c };
+        e.set_ptr(row,"target",Some(target))?;
+        if !subtarget.is_empty() && (subtarget_supported || kind == "ARMATURE") {
+            e.set_str(row,"subtarget",&subtarget)?;
         }
     }
     Ok(FINISHED)
@@ -399,14 +581,49 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
             let extend=boolean(kw,"extend",false)?;
             for b in pose.iter().filter(|b|b.visible) {
                 let mirror=flipped_name(&b.name,false);
-                let from=pose.iter().find(|p|p.visible && p.name==mirror && p.bone!=b.bone);
-                if from.is_some_and(|p|Some(p.bone)==active) { new_active=Some(b.bone); }
-                if only && !from.is_some_and(|p|Some(p.bone)==active) && Some(b.bone)!=active { continue }
-                let on=(extend && b.selected) || from.is_some_and(|p|p.selected && (!only || Some(p.bone)==active));
+                let Some(from) = pose.iter().find(|p| p.name == mirror && p.bone != b.bone) else { continue };
+                if e.value(b.bone)?.int("flag") & (1 << 21) != 0 { continue }
+                if Some(from.bone) == active { new_active = Some(b.bone); }
+                if only && Some(from.bone) != active && Some(b.bone) != active { continue }
+                let on = (extend && b.selected) || (from.visible && from.selected);
                 e.set_bool(b.channel,"select",on)?;
             }
         }
-        "select_parent"|"select_hierarchy" => {
+        "select_hierarchy" => {
+            let direction = choice(kw,"direction","PARENT",&["PARENT","CHILD"])?;
+            let extend = boolean(kw,"extend",false)?;
+            let is_parent = direction == "PARENT";
+            let mut wanted = HashSet::new();
+            for source in pose.iter().filter(selected) {
+                if is_parent {
+                    if let Some(parent) = source.parent { wanted.insert(parent); }
+                } else {
+                    wanted.extend(pose.iter().filter(|b| b.parent == Some(source.channel)).map(|b| b.channel));
+                }
+            }
+            if wanted.is_empty() { return Ok(CANCELLED) }
+            let mut changed = false;
+            for b in pose.iter().filter(|b| b.visible) {
+                let select = wanted.contains(&b.channel) && e.value(b.bone)?.int("flag") & (1 << 21) == 0;
+                changed |= select;
+                if select || (!extend && b.selected) { e.set_bool(b.channel, "select", select)?; }
+            }
+            if !changed { return Ok(CANCELLED) }
+            if let Some(source) = pose.iter().find(|b| b.visible && b.selected && Some(b.bone) == active) {
+                let target = if is_parent {
+                    pose.iter().find(|b| Some(b.channel) == source.parent)
+                } else {
+                    let mut children = pose.iter().filter(|b| b.parent == Some(source.channel));
+                    let first = children.next();
+                    first.filter(|b| e.value(b.bone).is_ok_and(|v| v.int("flag") & 16 != 0))
+                        .or_else(|| children.find(|b| e.value(b.bone).is_ok_and(|v| v.int("flag") & 16 != 0)))
+                        .or(first)
+                };
+                new_active = target.filter(|b| b.visible && e.value(b.bone).is_ok_and(|v| v.int("flag") & (1 << 21) == 0))
+                    .map(|b| b.bone);
+            }
+        }
+        "select_parent" => {
             let dir=choice(kw,"direction","PARENT",&["PARENT","CHILD"])?;
             let extend=boolean(kw,"extend",false)?;
             let Some(src)=pose.iter().find(|b|Some(b.bone)==active && b.visible) else {return Ok(CANCELLED)};
@@ -435,18 +652,22 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
         "select_grouped" => {
             let extend=boolean(kw,"extend",false)?;
             let kind=choice(kw,"type","COLLECTION",&["COLLECTION","COLOR","KEYINGSET","CHILDREN","CHILDREN_IMMEDIATE","PARENT","SIBLINGS"])?;
-            if kind=="KEYINGSET" {return Err(ShimError::unsupported("'type' = 'KEYINGSET' is not supported"))}
-            let mut memberships=HashSet::new();
-            let mut colors=HashSet::new();
-            for b in pose.iter().filter(selected) {
-                if kind=="COLLECTION" { memberships.extend(e.bone_collection_items(b.bone,"collections")?); }
-                else if kind=="COLOR" { colors.insert(e.value(b.channel)?.int("color.palette_index")); }
-            }
+            if kind=="KEYINGSET" {return select_keyed_bones(e,t,object,arm,pose,extend);}
+            let active_bone = pose.iter().find(|b| Some(b.bone) == active && b.visible);
+            if matches!(kind, "COLLECTION" | "COLOR") && active_bone.is_none() { return Ok(CANCELLED) }
+            let memberships = if kind == "COLLECTION" {
+                e.bone_collection_items(active_bone.unwrap().bone,"collections")?
+            } else { Vec::new() };
+            let color = |e: &NativeEngine, b: &PoseBone| -> Rna<i64> {
+                let palette = e.value(b.channel)?.int("color.palette_index");
+                if palette == 0 { Ok(e.value(b.bone)?.int("color.palette_index")) } else { Ok(palette) }
+            };
+            let wanted_color = if kind == "COLOR" { Some(color(e,active_bone.unwrap())?) } else { None };
             let mut changed = false;
             for b in pose.iter().filter(|b|b.visible) {
                 let matched=match kind {
                     "COLLECTION"=>e.bone_collection_items(b.bone,"collections")?.iter().any(|c|memberships.contains(c)),
-                    "COLOR"=>colors.contains(&e.value(b.channel)?.int("color.palette_index")),
+                    "COLOR"=>Some(color(e,b)?) == wanted_color,
                     "CHILDREN"|"CHILDREN_IMMEDIATE"=>{
                         let mut parent=b.parent;
                         let mut found=false;
@@ -459,10 +680,11 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
                         found
                     }
                     "PARENT"=>pose.iter().filter(selected).any(|x|x.parent==Some(b.channel)),
-                    "SIBLINGS"=>pose.iter().filter(selected).any(|x|x.parent==b.parent&&x.channel!=b.channel),
+                    "SIBLINGS"=>b.parent.is_some() && pose.iter().filter(selected).any(|x|x.parent==b.parent),
                     _=>unreachable!(),
                 };
-                let on = matched || (extend && b.selected);
+                let selectable = e.value(b.bone)?.int("flag") & (1 << 21) == 0;
+                let on = (matched && selectable) || (extend && b.selected);
                 if b.selected != on {
                     e.set_bool(b.channel,"select",on)?;
                     changed = true;

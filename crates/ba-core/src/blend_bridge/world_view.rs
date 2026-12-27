@@ -26,7 +26,7 @@ impl Channel {
     }
 }
 
-fn channel(map: Value<'_>, index: usize) -> Option<Channel> {
+pub(super) fn channel(map: Value<'_>, index: usize) -> Option<Channel> {
     let cm = map.field("cm")?.at(index)?;
     let n = usize::try_from(cm.int("totpoint")).ok()?;
     if n < 2 {
@@ -169,8 +169,12 @@ pub(super) fn bake_bytes(file: &Blend<'_>) -> Option<Vec<u8>> {
         .ids("GLOB")
         .next()
         .and_then(|g| g.follow("curscene"))
-        .or_else(|| file.ids("SC").next())?
-        .field("view_settings")?;
+        .or_else(|| file.ids("SC").next())?;
+    bake_scene_bytes(view)
+}
+
+pub(super) fn bake_scene_bytes(scene: ba_blend::Value<'_>) -> Option<Vec<u8>> {
+    let view = scene.field("view_settings")?;
     if view.int("flag") & 1 == 0 {
         return None;
     }

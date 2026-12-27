@@ -3,6 +3,7 @@ use crate::dom::edit::Edit;
 use ba_blend::Value;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value as Json, json};
+use std::path::Path;
 
 const MODES: [&str; 8] = [
     "AXIS_ANGLE",
@@ -85,9 +86,16 @@ fn write_rot(e: &mut Edit<'_>, key: Key, mode: i64, q: Quat, object: bool) -> Re
     }
 }
 impl NativeEngine {
-    pub fn clear_object_transform(&mut self, h: Handle, component: &str, delta: bool) -> Result<()> {
-        self.writable(h)?;
-        let object = self.value(h)?;
+    pub fn clear_object_transforms(&mut self, objects: &[Handle], component: &str, delta: bool) -> Result<()> {
+        for &object in objects { self.writable(object)?; }
+        self.edit(|edit| {
+            for &object in objects { Self::clear_object_transform(edit, object.key, component, delta)?; }
+            Ok(())
+        })
+    }
+
+    fn clear_object_transform(e: &mut Edit<'_>, key: Key, component: &str, delta: bool) -> Result<()> {
+        let object = e.value(key)?;
         let locks = object.int("protectflag");
         let mode = object.int("rotmode");
         let masked3 = |field, shift, identity| {
@@ -111,7 +119,7 @@ impl NativeEngine {
             if mode == 0 && object.floats::<4>("quat")[0].is_sign_negative() != rotation.w.is_sign_negative() {
                 rotation = -rotation;
             }
-            return self.edit(|e| write_rot(e, h.key, mode, rotation, true));
+            return write_rot(e, key, mode, rotation, true);
         }
         let (normal, offset, shift, identity) = match component {
             "location" => ("loc", "dloc", 0, 0.0),
@@ -128,11 +136,9 @@ impl NativeEngine {
                 };
                 let q = zero("quat");
                 let dq = delta.then(|| zero("dquat"));
-                return self.edit(|e| {
-                    e.floats(h.key, "quat", &q)?;
-                    if let Some(dq) = dq { e.floats(h.key, "dquat", &dq)?; }
-                    Ok(())
-                });
+                e.floats(key, "quat", &q)?;
+                if let Some(dq) = dq { e.floats(key, "dquat", &dq)?; }
+                return Ok(());
             }
             "rotation" => {
                 let axis = |field| {
@@ -146,25 +152,21 @@ impl NativeEngine {
                 };
                 let normal = axis("rotAxis");
                 let offset = delta.then(|| axis("drotAxis"));
-                return self.edit(|e| {
-                    e.floats(h.key, "rotAxis", &normal)?;
-                    if locks & (1 << 9) == 0 { e.floats(h.key, "rotAngle", &[0.0])?; }
-                    if let Some(offset) = offset {
-                        e.floats(h.key, "drotAxis", &offset)?;
-                        if locks & (1 << 9) == 0 { e.floats(h.key, "drotAngle", &[0.0])?; }
-                    }
-                    Ok(())
-                });
+                e.floats(key, "rotAxis", &normal)?;
+                if locks & (1 << 9) == 0 { e.floats(key, "rotAngle", &[0.0])?; }
+                if let Some(offset) = offset {
+                    e.floats(key, "drotAxis", &offset)?;
+                    if locks & (1 << 9) == 0 { e.floats(key, "drotAngle", &[0.0])?; }
+                }
+                return Ok(());
             }
             _ => return Err(ShimError::value("unknown transform component")),
         };
         let value = masked3(normal, shift, identity);
         let delta = delta.then(|| masked3(offset, shift, identity));
-        self.edit(|e| {
-            e.floats(h.key, normal, &value)?;
-            if let Some(delta) = delta { e.floats(h.key, offset, &delta)?; }
-            Ok(())
-        })
+        e.floats(key, normal, &value)?;
+        if let Some(delta) = delta { e.floats(key, offset, &delta)?; }
+        Ok(())
     }
 }
 
@@ -671,36 +673,29 @@ impl NativeEngine {
         name: &str,
         hide: Option<bool>,
     ) -> Result<bool> {
-        let ob = self.value(h)?;
+        if name != "hide" || hide.is_none() {
+            return self.api_object_visibility_get(h, view, name);
+        }
+        self.value(h)?;
         let layer = view.unwrap_or(self.view_layer()?);
+        let base = self.value(layer)?.list("object_bases")
+            .find(|b| b.ptr("object") == h.old())
+            .ok_or_else(|| ShimError::value("object is not in the view layer"))?;
+        let hide = hide.unwrap();
+        let flags = base.int("flag");
+        let key = Key::data(layer.owner(), base.old());
+        self.edit(|e| e.int(key, "flag", if hide { flags | 1 << 8 } else { flags & !(1 << 8) }))?;
+        Ok(hide)
+    }
+
+    pub fn api_object_visibility_get(&self, h: Handle, view: Option<Handle>, name: &str) -> Result<bool> {
+        let ob = self.value(h)?;
+        let layer = match view { Some(layer) => layer, None => self.view_layer()? };
         let view = self.value(layer)?;
-        let base = view
-            .list("object_bases")
-            .find(|b| b.ptr("object") == h.old());
+        let data = crate::dom::view_data(Some(&self.doc.cache), layer.key, view);
+        let base = data.bases_for(h.old()).first().and_then(|&old| view.local_get(old));
         if name == "hide" {
-            let Some(base) = base else {
-                if hide.is_some() {
-                    return Err(ShimError::value("object is not in the view layer"));
-                }
-                return Ok(false);
-            };
-            let flags = base.int("flag");
-            if let Some(hide) = hide {
-                let key = Key::data(layer.owner(), base.old());
-                self.edit(|e| {
-                    e.int(
-                        key,
-                        "flag",
-                        if hide {
-                            flags | 1 << 8
-                        } else {
-                            flags & !(1 << 8)
-                        },
-                    )
-                })?;
-                return Ok(hide);
-            }
-            return Ok(flags & 1 << 8 != 0);
+            return Ok(base.is_some_and(|b| b.int("flag") & (1 << 8) != 0));
         }
         let mut visible = false;
         let mut present = false;
@@ -708,6 +703,7 @@ impl NativeEngine {
         let mut indirect = false;
         let mut selectable = false;
         let mut todo: Vec<_> = view.list("layer_collections").map(|v| (v, 0, 0)).collect();
+        let master = self.document().get(layer.owner()).map_or(0, |scene| scene.ptr("master_collection"));
         let mut seen = std::collections::HashSet::new();
         while let Some((node, inherited, col_flags)) = todo.pop() {
             if !seen.insert(node.old()) {
@@ -721,9 +717,8 @@ impl NativeEngine {
                 continue;
             };
             let col_flags = col_flags | c.int("flag");
-            if c.list("gobject")
-                .any(|o| o.ptr("ob") == h.old() || o.ptr("object") == h.old())
-            {
+            let key = if c.old() == master { Key::data(layer.owner(), master) } else { Key::id(c.old()) };
+            if !self.doc.collection_data(key, c).object_links(h.old()).is_empty() {
                 present = true;
                 let show = flags & 128 == 0 && col_flags & 1 == 0;
                 visible |= show;
@@ -901,28 +896,103 @@ impl NativeEngine {
         };
         Ok((co.to_array(), 1.))
     }
+    /// Per-vertex transform spaces used by edit tools that transform local
+    /// attributes rather than positions. No mesh columns are read on undeformed cages.
+    pub fn object_edit_deform_spaces(
+        &self,h:Handle,object_space:glam::DMat3,warnings:&mut Vec<String>,
+    )->Result<Option<Vec<glam::DMat3>>> {
+        let object=self.value(h)?;
+        let active=|m:Value<'_>|m.int("modifier.mode")&0x8000_0005==5&&modifier_enabled(m);
+        let Some(last)=object.list("modifiers").enumerate()
+            .filter(|(_,m)|active(*m)&&m.int("modifier.mode")&8!=0).map(|(i,_)|i).last()
+        else{return Ok(None);};
+        let modifiers=||object.list("modifiers").take(last+1).filter(|m|active(*m));
+        let key=object.follow("data").and_then(|m|m.follow("key"));
+        let key_index=object.int("shapenr").saturating_sub(1).max(0) as usize;
+        let active_key=key.and_then(|key|key.list("block").nth(key_index));
+        if active_key.is_none()&&!modifiers().any(|m|m.ty()=="ArmatureModifierData"){return Ok(None);}
+        let mesh=self.document().mesh_for_edit(object.ptr("data"))?;
+        let frame=self.frame() as f32+self.subframe();
+        let file=self.document().clone_shared().with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+        let mut coords=mesh.positions.iter().copied().map(Vec3::from_array).collect::<Vec<_>>();
+        let edited=active_key.filter(|b|b.int("totelem")==coords.len() as i64&&key.is_some_and(|k|b.old()!=k.ptr("refkey")));
+        if let Some(raw)=edited.and_then(|b|b.data("data")) {
+            let endian=file.header().endian;
+            for (p,row) in coords.iter_mut().zip(raw.chunks_exact(12)) {
+                *p=Vec3::from_array(std::array::from_fn(|i|f32::from_bits(endian.u32(row[4*i..4*i+4].try_into().unwrap()))));
+            }
+        }
+        let scale=edited.map_or(1.,|b|b.float("curval"));
+        let mut matrices=vec![Mat3::from_diagonal(Vec3::splat(scale));coords.len()];
+        let mut prefix=true;
+        let mut direct=active_key.is_some();
+        let mut remaining=false;
+        for modifier in modifiers() {
+            if modifier.ty()=="ArmatureModifierData" {
+                if prefix {
+                    crazyspace_armature(&file,self.doc.path.parent().unwrap_or_else(|| Path::new(".")),modifier,self.api_object_world(h.old()),frame,&mesh,
+                        &mut coords,&mut matrices,warnings)
+                        .map_err(|error|ShimError::value(format!("edit cage armature: {error:#}")))?;
+                    direct=true;
+                } else {remaining=true;}
+            } else {prefix=false;}
+        }
+        let mut spaces=matrices.iter().map(|m|object_space*m.as_dmat3()).collect::<Vec<_>>();
+        if remaining && let Some(mapped)=self.object_edit_cage_positions(h,&mesh)? {
+            let basis=|p:Vec3,n:Vec3,b:Vec3| {
+                let u=p-n;
+                let v=p-b;
+                let z=u.cross(v);
+                if z.length()<=f32::EPSILON {return Mat3::IDENTITY;}
+                let z=z.normalize();
+                let x=u.normalize();
+                Mat3::from_cols(x,z.cross(x),z)
+            };
+            let mut seen=vec![false;coords.len()];
+            for range in mesh.face_offsets.windows(2) {
+                let face=&mesh.corner_verts[range[0] as usize..range[1] as usize];
+                for (j,&i) in face.iter().enumerate() {
+                    let i=i as usize;
+                    if std::mem::replace(&mut seen[i],true) {continue;}
+                    let n=face[(j+1)%face.len()] as usize;
+                    let b=face[(j+face.len()-1)%face.len()] as usize;
+                    let new=basis(mapped[i].into(),mapped[n].into(),mapped[b].into());
+                    let rotate=(new*basis(coords[i],coords[n],coords[b]).transpose()).as_dmat3();
+                    spaces[i]=if direct {matrices[i].as_dmat3()*rotate*object_space}
+                        else {object_space*rotate};
+                }
+            }
+        }
+        Ok(Some(spaces))
+    }
+
     pub fn api_object_crazyspace(
         &self,
         h: Handle,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<[[f32; 3]; 3]>> {
-        let object = self.value(h)?;
-        if object.int("type") != 1 {
-            return Err(ShimError::value(
-                "Crazyspace is only available for mesh objects",
-            ));
-        }
+        if self.value(h)?.int("type")!=1 {return Err(ShimError::value("Crazyspace is only available for mesh objects"));}
         let mesh = self.mesh_read(h)?;
-        let mut matrices = vec![Mat3::IDENTITY; mesh.positions.len()];
-        let mods: Vec<_> = object
-            .list("modifiers")
-            .filter(|m| {
-                m.int("modifier.mode") & 1 != 0 && modifier_enabled(*m) && def_modifier(m.ty())
-            })
-            .collect();
-        if mods.is_empty() {
-            return Ok(matrices.into_iter().map(|m| m.to_cols_array_2d()).collect());
+        Ok(self.object_crazyspace_cage(h,&mesh,false,warnings)?
+            .map_or_else(||vec![Mat3::IDENTITY.to_cols_array_2d();mesh.positions.len()],|(_,matrices)|
+                matrices.into_iter().map(|m|m.to_cols_array_2d()).collect()))
+    }
+
+    pub(in crate::dom) fn object_crazyspace_cage(
+        &self,h:Handle,mesh:&ba_blend::mesh::Mesh,shapes:bool,warnings:&mut Vec<String>,
+    )->Result<Option<(Vec<[f32;3]>,Vec<Mat3>)>> {
+        let object=self.value(h)?;
+        if object.int("type")!=1 {return Err(ShimError::value("Crazyspace is only available for mesh objects"));}
+        let sculpt=object.int("mode")&2!=0;
+        let active=||object.list("modifiers").filter(|m|m.int("modifier.mode")&1!=0 && modifier_enabled(*m));
+        if sculpt && active().find(|m|m.ty()=="MultiresModifierData")
+            .is_some_and(|m|m.int("sculptlvl")>0 && m.int("flags")&(1<<4)==0){
+            return Ok(None);
         }
+        let mods:Vec<_>=active().filter(|m|def_modifier(m.ty()) || m.ty()=="SubsurfModifierData" ||
+            (!sculpt && m.ty()=="MultiresModifierData")).collect();
+        if mods.is_empty(){return Ok(None);}
+        let mut matrices=vec![Mat3::IDENTITY;mesh.positions.len()];
         let frame = self.frame() as f32 + self.subframe();
         let name = object.id_name();
         let file = self.document();
@@ -930,12 +1000,10 @@ impl NativeEngine {
         let dir = std::path::Path::new(&path)
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
-        let scene_view = file
-            .with_in_place_bytes(file.as_bytes().to_vec())?
-            .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
+        let scene_view=file.clone_shared().with_evaluation(ba_blend::scene::InstanceMode::Viewport);
         let leading = mods
             .iter()
-            .take_while(|m| m.ty() == "ArmatureModifierData")
+            .take_while(|m| matches!(m.ty(),"ArmatureModifierData"|"SubsurfModifierData"|"MultiresModifierData"))
             .count();
         let mut coords: Vec<_> = mesh
             .positions
@@ -944,13 +1012,43 @@ impl NativeEngine {
             .map(Vec3::from_array)
             .collect();
         let object_world = self.api_object_world(h.old());
+        let mut coarse=false;
         for modifier in &mods[..leading] {
+            if modifier.ty()=="SubsurfModifierData" {
+                if modifier.int("levels")>0 && modifier.int("subdivType")==0 {
+                    coords=crate::blend_bridge::coarse_limit_coordinates(mesh,coords.into_iter(),modifier.int("flags")&16!=0)
+                        .map_err(|e|ShimError::invalid(format!("sculpt subdivision cage: {e:#}")))?
+                        .into_iter().map(Vec3::from_array).collect();
+                    coarse=true;
+                }
+                continue;
+            }
+            if modifier.ty()=="MultiresModifierData" {
+                let settings=ba_blend::multires::MultiresSettings::read(*modifier)
+                    .ok_or_else(||ShimError::invalid("invalid crazyspace Multires settings"))?;
+                let level=settings.active_level(false);
+                if level>0 {
+                    let mut source=mesh.clone();
+                    source.positions=coords.iter().map(|p|p.to_array()).collect();
+                    source.normals.clear();
+                    let mut work=usize::MAX;
+                    let stage=crate::blend_bridge::multires_geometry::Multires{
+                        settings,grids:scene_view.multires_displacements(mesh)?,
+                    };
+                    let evaluated=stage.evaluate_level(&source,level,&mut work)
+                        .map_err(|e|ShimError::invalid(format!("crazyspace Multires cage: {e:#}")))?;
+                    coords=evaluated.positions.into_iter().take(coords.len()).map(Vec3::from_array).collect();
+                    coarse=true;
+                }
+                continue;
+            }
             crazyspace_armature(
                 &scene_view,
+                self.doc.path.parent().unwrap_or_else(|| Path::new(".")),
                 *modifier,
                 object_world,
                 frame,
-                &mesh,
+                mesh,
                 &mut coords,
                 &mut matrices,
                 warnings,
@@ -960,22 +1058,33 @@ impl NativeEngine {
             })?;
         }
         if leading == mods.len() {
-            return Ok(matrices.into_iter().map(|m| m.to_cols_array_2d()).collect());
+            return Ok(Some((coords.into_iter().map(|p|p.to_array()).collect(),matrices)));
         }
-        let picked: std::collections::HashSet<_> = mods.into_iter().map(|m| m.old()).collect();
-        let eval = crate::blend_bridge::evaluate_polygon_mesh_filtered(
+        let eval=if coarse {
+            let mut cage=mesh.clone();
+            cage.positions=coords.iter().map(|v|v.to_array()).collect();
+            cage.normals.clear();
+            for modifier in mods[leading..].iter().filter(|modifier|def_modifier(modifier.ty())){
+                cage=crate::blend_bridge::apply_modifier_cage(&scene_view,h.old(),modifier.old(),&cage)
+                    .map_err(|e|ShimError::unsupported(format!("Object '{name}': crazyspace modifier evaluation failed: {e:#}")))?;
+            }
+            cage
+        }else{
+        let picked: std::collections::HashSet<_> = mods.into_iter().filter(|m|def_modifier(m.ty())).map(|m| m.old()).collect();
+        crate::blend_bridge::evaluate_polygon_mesh_filtered(
             &scene_view,
             dir,
             h.old(),
             warnings,
-            false,
+            shapes,
             |m| picked.contains(&m.old),
         )
         .map_err(|error| {
             ShimError::unsupported(format!(
                 "Object '{name}': crazyspace modifier evaluation failed: {error:#}"
             ))
-        })?;
+        })?
+        };
         let source: Vec<_> = coords.into_iter().map(|v| v.to_array()).collect();
         if eval.positions.len() != source.len() {
             return Err(ShimError::unsupported(format!(
@@ -1011,7 +1120,7 @@ impl NativeEngine {
                     * matrices[i];
             }
         }
-        Ok(matrices.into_iter().map(|m| m.to_cols_array_2d()).collect())
+        Ok(Some((eval.positions,matrices)))
     }
 
     pub fn api_to_curve(&self, h: Handle) -> Result<Option<Handle>> {
@@ -1138,8 +1247,9 @@ impl NativeEngine {
             let file = self.document();
             let rig = ba_anim::rig::Rig::read(file, target.id_name(), &[]).map_err(invalid)?;
             if let Some(&index) = rig.pose().names().get(name) {
-                let sample = crate::blend_bridge::rigs::evaluate_rig(
+                let sample = crate::blend_bridge::rigs::evaluate_rig_with_path(
                     file,
+                    self.doc.path.parent().unwrap_or_else(|| Path::new(".")),
                     &rig,
                     target.old(),
                     self.frame() as f32 + self.subframe(),
@@ -1213,6 +1323,7 @@ impl NativeEngine {
 /// modifiers sample each B-Bone at the coordinate produced by their predecessor.
 fn crazyspace_armature(
     file: &ba_blend::Blend<'_>,
+    dir: &Path,
     modifier: Value<'_>,
     object_world: Mat4,
     frame: f32,
@@ -1228,7 +1339,7 @@ fn crazyspace_armature(
         .follow("data")
         .ok_or_else(|| anyhow::anyhow!("missing armature data"))?;
     let rig = ba_anim::rig::Rig::read(file, target.id_name(), &[])?;
-    let sample = crate::blend_bridge::rigs::evaluate_rig(file, &rig, target.old(), frame)?;
+    let sample = crate::blend_bridge::rigs::evaluate_rig_with_path(file, dir, &rig, target.old(), frame)?;
     let palette = rig.deformation_palette(&sample)?;
     warnings.extend(sample.warnings);
     let post = object_world.inverse() * sample.world;

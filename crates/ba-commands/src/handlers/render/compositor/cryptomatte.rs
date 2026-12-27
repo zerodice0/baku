@@ -1,6 +1,6 @@
 use ba_blend::Value as Record;
 
-use super::pixels::{Data, frame_pixels, scalar};
+use super::pixels::{Data, Shape, frame_pixels, scalar};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Output {
@@ -27,6 +27,45 @@ pub(super) fn apply<'a>(a: &[Data<'a>], targets: &[u32], output: Output) -> Resu
         }
         if output == Output::Matte { scalar(matte) } else { image.pixel(shape, x, y).map(|v| v * matte) }
     })))
+}
+
+pub(super) fn image_ranks(bytes: &[u8], requested: &str, first: bool) -> Result<Vec<Data<'static>>, String> {
+    use exr::prelude::FlatSamples;
+    use std::collections::BTreeMap;
+
+    let image = super::exr_passes::read_flat(bytes)?;
+    let mut groups = BTreeMap::<String, BTreeMap<u32, (Shape, [Option<&FlatSamples>; 4])>>::new();
+    for layer in &image.layer_data {
+        let shape = Shape { w: layer.size.width(), h: layer.size.height() };
+        let part = layer.attributes.layer_name.as_ref().map(ToString::to_string);
+        for ch in &layer.channel_data.list {
+            let name = ch.name.to_string();
+            let (pass, channel) = if let Some((pass, channel)) = name.rsplit_once('.') {
+                if let Some(part) = &part {
+                    let name = if pass.starts_with(part) { pass.to_owned() } else { format!("{part}.{pass}") };
+                    (name, channel)
+                } else { (pass.to_owned(), channel) }
+            } else if let Some(part) = &part {
+                (part.clone(), name.as_str())
+            } else { continue; };
+            let rank_at = pass.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let (group, rank) = pass.split_at(rank_at);
+            let Ok(rank) = rank.parse::<u32>() else { continue; };
+            let short = group.rsplit('.').next().unwrap_or(group);
+            if !short.starts_with("Crypto") || (!requested.is_empty() && group != requested) { continue; }
+            let i = match channel { "R" | "r" => 0, "G" | "g" => 1, "B" | "b" => 2, "A" | "a" => 3, _ => continue };
+            let (_, channels) = groups.entry(group.to_owned()).or_default().entry(rank).or_insert((shape, [None; 4]));
+            channels[i] = Some(&ch.sample_data);
+        }
+    }
+    let Some((_, ranks)) = groups.into_iter().next() else { return Ok(Vec::new()); };
+    Ok(ranks.into_values().take(if first { 1 } else { usize::MAX }).filter_map(|(shape, channels)| {
+        let [Some(r), Some(g), Some(b), Some(a)] = channels else { return None; };
+        Some(Data::owned(shape, frame_pixels(shape, |x, y| {
+            let i = y * shape.w + x;
+            [r, g, b, a].map(|samples| super::exr_passes::sample(samples, i))
+        })))
+    }).collect())
 }
 
 pub(super) fn selection(store: Record<'_>) -> Vec<u32> {

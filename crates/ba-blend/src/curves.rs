@@ -1,13 +1,20 @@
 //! Native tessellation of legacy Curve data-blocks (Poly, Bezier and NURBS splines).
 //!
 //! Geometry follows Blender's legacy curve evaluator: splines are sampled at
-//! their U resolution, non-beveled curves become loose polylines, and beveled or
-//! extruded curves sweep the round bevel profile along the sampled path.
+//! their U resolution, bevelled or extruded curves sweep a profile along the
+//! sampled path, and 2D curves fill their closed polygons with Blender's scanfill
+//! or constrained Delaunay solver.
 
-use crate::mesh::{Float2Attribute, Mesh, MeshDomain};
+use crate::mesh::Mesh;
 use crate::{Blend, Value};
-use std::collections::HashMap;
-use std::sync::Arc;
+
+mod cdt;
+mod displist;
+mod scanfill;
+
+pub(crate) use displist::{DispList, FillSettings, Kind, Piece, compose};
+
+use displist::{DL_BACK_CURVE, DL_CYCL_U, DL_CYCL_V, DL_FRONT_CURVE, DL_REVERSED, cdt_group_order, fill_group};
 
 const CU_3D: i64 = 1 << 0;
 const CU_FRONT: i64 = 1 << 1;
@@ -18,8 +25,6 @@ const CU_FILL_CAPS: i64 = 1 << 14;
 const CU_NURB_CYCLIC: i64 = 1 << 0;
 const CU_NURB_ENDPOINT: i64 = 1 << 1;
 const CU_NURB_BEZIER: i64 = 1 << 2;
-
-const CU_SMOOTH: i64 = 1 << 0;
 
 const CU_TWIST_MINIMUM: i64 = 3;
 const CU_TWIST_TANGENT: i64 = 4;
@@ -32,273 +37,726 @@ const CU_POLY: i64 = 0;
 const CU_BEZIER: i64 = 1;
 const CU_NURBS: i64 = 4;
 const HD_VECT: i64 = 2;
+const CU_BEV_MODE_OBJECT: i64 = 1;
+const CU_BEV_MODE_PROFILE: i64 = 2;
+const CU_MAP_TAPER: i64 = 1 << 15;
 
-const DL_FRONT_CURVE: u32 = 1 << 0;
-const DL_BACK_CURVE: u32 = 1 << 1;
-const DL_CYCL_U: u32 = 1 << 2;
-const DL_CYCL_V: u32 = 1 << 3;
-const DL_REVERSED: u32 = 1 << 4;
+/// Curve datablock settings that drive display lists and filling.
+pub(crate) struct CurveParams {
+    pub three_d: bool,
+    front: bool,
+    back: bool,
+    fill_caps: bool,
+    offset: f32,
+    extrude: f32,
+    bevel: f32,
+    twist_mode: i64,
+    twist_smooth: f32,
+    do_radius: bool,
+    shapes: Vec<BevelShape>,
+    taper: Option<Vec<[f32; 3]>>,
+    map_taper: bool,
+    taper_mode: i64,
+    bevfac: [f32; 2],
+    mapping: [i64; 2],
+    pub fill: FillSettings,
+    pub render: bool,
+}
+
+impl CurveParams {
+    /// Hash of every setting that affects evaluated geometry.
+    pub(crate) fn fingerprint(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_u32(
+            u32::from(self.three_d)
+                | u32::from(self.front) << 1
+                | u32::from(self.back) << 2
+                | u32::from(self.fill_caps) << 3
+                | u32::from(self.do_radius) << 4
+                | u32::from(self.map_taper) << 5
+                | u32::from(self.fill.cdt) << 6
+                | u32::from(self.fill.nonzero) << 7
+                | u32::from(self.render) << 8,
+        );
+        for v in [self.offset, self.extrude, self.bevel, self.twist_smooth, self.bevfac[0], self.bevfac[1]] {
+            h.write_u32(v.to_bits());
+        }
+        for v in [self.twist_mode, self.taper_mode, self.mapping[0], self.mapping[1]] {
+            h.write_i64(v);
+        }
+        for shape in &self.shapes {
+            h.write_u32(shape.flags | u32::from(shape.poly) << 31);
+            h.write_usize(shape.pts.len());
+            for v in shape.pts.iter().flatten() {
+                h.write_u32(v.to_bits());
+            }
+        }
+        if let Some(taper) = &self.taper {
+            for v in taper.iter().flatten() {
+                h.write_u32(v.to_bits());
+            }
+        }
+        h.finish()
+    }
+
+    /// Blender's `CU_DO_2DFILL`.
+    pub fn filled_2d(&self) -> bool {
+        !self.three_d && (self.front || self.back)
+    }
+
+    pub(crate) fn read(file: &Blend<'_>, cu: Value<'_>, render: bool) -> Option<Self> {
+        Self::read_at(file, cu, render, 0)
+    }
+
+    fn read_at(file: &Blend<'_>, cu: Value<'_>, render: bool, depth: u8) -> Option<Self> {
+        let flag = int_field(cu, &["flag"], 0);
+        let extrude = float_field(cu, &["extrude", "ext1"], 0.0);
+        let bevel = float_field(cu, &["bevel_radius", "bevel_depth", "ext2"], 0.0);
+        let bevel_mode = int_field(cu, &["bevel_mode"], CU_BEV_MODE_ROUND);
+        let bevresol = i32::try_from(int_field(cu, &["bevresol"], 4).clamp(0, 512)).ok()?;
+        let bevel_object = (bevel_mode == CU_BEV_MODE_OBJECT)
+            .then(|| cu.ptr("bevobj"))
+            .filter(|&p| p != 0);
+        let shapes = match bevel_mode {
+            CU_BEV_MODE_OBJECT => match bevel_object {
+                Some(object) if depth < 2 => object_bevel_shapes(file, object, render, depth)?,
+                _ => Vec::new(),
+            },
+            CU_BEV_MODE_PROFILE => {
+                let profile = cu.follow("bevel_profile")
+                    .and_then(crate::curve_profile::CurveProfileSamples::from_record);
+                let quarter = profile.map(|profile| {
+                    let mut quarter = vec![[bevel, 0.0]];
+                    quarter.extend((1..=bevresol as usize).filter_map(|i| {
+                        profile.segments.get(i).map(|(p, _)| [p[0] * bevel, p[1] * bevel])
+                    }));
+                    quarter
+                });
+                make_bevel_shapes(extrude, bevel, bevresol, flag, quarter.as_deref())
+            }
+            _ => make_bevel_shapes(extrude, bevel, bevresol, flag, None),
+        };
+        let taper_object = cu.field("taperobj").map(|_| cu.ptr("taperobj")).filter(|&p| p != 0);
+        let taper = match taper_object {
+            Some(object) if depth < 2 => Some(taper_profile(file, object, render, depth)?),
+            _ => None,
+        };
+        let has_bevel_object = cu.field("bevobj").is_some() && cu.ptr("bevobj") != 0;
+        let bevfac = if cu.field("bevfac2").is_some() {
+            [
+                float_field(cu, &["bevfac1"], 0.0).clamp(0.0, 1.0),
+                float_field(cu, &["bevfac2"], 1.0).clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0, 1.0]
+        };
+        Some(Self {
+            three_d: flag & CU_3D != 0,
+            front: flag & CU_FRONT != 0,
+            back: flag & CU_BACK != 0,
+            fill_caps: flag & CU_FILL_CAPS != 0,
+            offset: float_field(cu, &["offset", "width"], 1.0),
+            extrude,
+            bevel,
+            twist_mode: int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM),
+            twist_smooth: float_field(cu, &["twist_smooth"], 0.0),
+            do_radius: flag & (CU_PATH_RADIUS | CU_3D) != 0
+                || extrude != 0.0
+                || bevel != 0.0
+                || has_bevel_object,
+            shapes,
+            taper,
+            map_taper: flag & CU_MAP_TAPER != 0,
+            taper_mode: int_field(cu, &["taper_radius_mode"], 0),
+            bevfac,
+            mapping: [
+                int_field(cu, &["bevfac1_mapping"], CU_BEVFAC_MAP_RESOLU),
+                int_field(cu, &["bevfac2_mapping"], CU_BEVFAC_MAP_RESOLU),
+            ],
+            fill: FillSettings {
+                cdt: int_field(cu, &["fill_solver"], 0) == 1,
+                nonzero: int_field(cu, &["fill_rule"], 0) == 1,
+            },
+            render,
+        })
+    }
+}
+
+/// The evaluated display lists of another curve object, such as a bevel or
+/// taper object, in Blender's final list order.
+fn object_display_lists<'a>(
+    file: &'a Blend<'_>,
+    object: u64,
+    render: bool,
+    depth: u8,
+) -> Option<(Vec<DispList>, [f32; 3], Value<'a>)> {
+    let Some(ob) = file.get(object).filter(|ob| ob.ty() == "Object" && ob.int("type") == 2) else {
+        return None;
+    };
+    let cu = ob.follow("data").filter(|cu| cu.ty() == "Curve")?;
+    let params = CurveParams::read_at(file, cu, render, depth + 1)?;
+    let nurbs = read_nurbs(cu, render);
+    let unit = evaluate_unit(&nurbs, &params)?;
+    let scale = if ob.field("scale").is_some() {
+        ob.floats::<3>("scale")
+    } else {
+        ob.floats::<3>("size")
+    };
+    Some((unit.into_ordered(params.fill.cdt), scale, cu))
+}
+
+fn object_bevel_shapes(file: &Blend<'_>, object: u64, render: bool, depth: u8) -> Option<Vec<BevelShape>> {
+    let Some((lists, [sx, sy, _], cu)) = object_display_lists(file, object, render, depth) else {
+        return Some(Vec::new());
+    };
+    if float_field(cu, &["extrude", "ext1"], 0.0) != 0.0
+        || float_field(cu, &["bevel_radius", "bevel_depth", "ext2"], 0.0) != 0.0
+    {
+        return Some(Vec::new());
+    }
+    Some(
+        lists
+            .into_iter()
+            .filter(|dl| matches!(dl.kind, Kind::Poly | Kind::Segm))
+            .map(|dl| BevelShape {
+                poly: dl.kind == Kind::Poly,
+                flags: if dl.kind == Kind::Segm {
+                    dl.flags | DL_FRONT_CURVE | DL_BACK_CURVE
+                } else {
+                    dl.flags
+                },
+                pts: dl.verts.iter().map(|&[x, y, _]| [0.0, -x * sx, y * sy]).collect(),
+            })
+            .collect(),
+    )
+}
+
+fn taper_profile(file: &Blend<'_>, object: u64, render: bool, depth: u8) -> Option<Vec<[f32; 3]>> {
+    let lists = object_display_lists(file, object, render, depth).map(|(lists, ..)| lists);
+    Some(lists.and_then(|lists| lists.into_iter().next()).map_or_else(Vec::new, |dl| dl.verts))
+}
+
+/// Radius of a taper curve at `fac` of its horizontal extent.
+fn calc_taper(verts: &[[f32; 3]], fac: f32) -> f32 {
+    let (Some(first), Some(last)) = (verts.first(), verts.last()) else {
+        return 1.0;
+    };
+    let minx = first[0];
+    let dx = last[0] - minx;
+    if dx <= 0.0 {
+        return 1.0;
+    }
+    for (a, p) in verts.iter().enumerate() {
+        if (p[0] - minx) / dx >= fac {
+            if a > 0 {
+                let prev = verts[a - 1];
+                let fac1 = (prev[0] - minx) / dx;
+                let fac2 = (p[0] - minx) / dx;
+                if fac1 != fac2 {
+                    return p[1] * (fac1 - fac) / (fac1 - fac2) + prev[1] * (fac - fac2) / (fac1 - fac2);
+                }
+            }
+            return p[1];
+        }
+    }
+    last[1]
+}
+
+/// The splines of a curve data-block that can be evaluated.
+fn read_nurbs(cu: Value<'_>, render: bool) -> Vec<NurbSpec> {
+    let resolu_ren = if render { int_field(cu, &["resolu_ren"], 0) } else { 0 };
+    cu.list("nurb")
+        .filter(|n| !(n.int("type") == CU_NURBS && n.int("pntsv") > 1))
+        .filter_map(|n| read_nurb(n, resolu_ren))
+        .collect()
+}
+
+/// Display lists of the splines of one character (curve objects are one),
+/// with the fills that Blender prepends to the list.
+pub(crate) struct Unit {
+    /// Fill groups per phase: front ring, back ring, then flat polygons.
+    pub fills: [Vec<Fill>; 3],
+    /// Filled end caps of open bevelled splines, in list order.
+    pub caps: Vec<DispList>,
+    /// Lists in spline order, tagged with the spline index.
+    pub body: Vec<(usize, DispList)>,
+}
+
+pub(crate) struct Fill {
+    pub col: i32,
+    /// Index of the first spline contributing a polygon to the group.
+    pub first: usize,
+    pub dl: Option<DispList>,
+}
+
+/// One character group's mesh pieces, ready to be joined with others.
+pub(crate) struct PieceUnit {
+    fills: [Vec<(i32, usize, Option<Piece>)>; 3],
+    caps: Vec<Piece>,
+    body: Vec<(usize, Piece)>,
+}
+
+pub(crate) use displist::GlyphFillCache;
+
+impl PieceUnit {
+    pub(crate) fn evaluate_text(nurbs: &[NurbSpec], p: &CurveParams, cache: &GlyphFillCache) -> Option<Self> {
+        if p.shapes.is_empty() && p.offset == 1.0 && p.fill.cdt && p.filled_2d()
+            && let Some(first) = nurbs.first()
+            && nurbs.iter().all(|spec| spec.cyclic && spec.mat_nr == first.mat_nr)
+        {
+            let mut lists = Vec::with_capacity(nurbs.len());
+            let mut first_spline = None;
+            for (i, spec) in nurbs.iter().enumerate() {
+                if let Some(list) = wire_displist(spec, false)? {
+                    if list.kind != Kind::Poly {
+                        return Self::evaluate(nurbs, p);
+                    }
+                    first_spline.get_or_insert(i);
+                    lists.push(list);
+                }
+            }
+            let mut fills = [Vec::new(), Vec::new(), Vec::new()];
+            if let Some(i) = first_spline {
+                let polys: Vec<_> = lists.iter().collect();
+                fills[2].push((first.mat_nr, i, cache.fill(&polys, p.fill.nonzero)));
+            }
+            return Some(Self { fills, caps: Vec::new(), body: Vec::new() });
+        }
+        Self::evaluate(nurbs, p)
+    }
+
+    fn evaluate(nurbs: &[NurbSpec], p: &CurveParams) -> Option<Self> {
+        let unit = evaluate_unit(nurbs, p)?;
+        let filled = p.filled_2d();
+        Some(Self {
+            fills: unit.fills.map(|phase| {
+                phase
+                    .into_iter()
+                    .map(|f| (f.col, f.first, f.dl.and_then(|dl| Piece::new(dl, filled))))
+                    .collect()
+            }),
+            caps: unit.caps.into_iter().filter_map(|dl| Piece::new(dl, filled)).collect(),
+            body: unit
+                .body
+                .into_iter()
+                .filter_map(|(i, dl)| Some((i, Piece::new(dl, filled)?)))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn vertex_count(&self) -> usize {
+        self.fills
+            .iter()
+            .flatten()
+            .filter_map(|f| f.2.as_ref())
+            .chain(&self.caps)
+            .chain(self.body.iter().map(|(_, p)| p))
+            .map(Piece::vertex_count)
+            .sum()
+    }
+}
+
+/// Join character groups `(charidx, pieces, spline order)` into one mesh in
+/// display-list order.
+pub(crate) fn compose_units(units: &[(i32, &PieceUnit, &[usize])], cdt: bool) -> Option<Mesh> {
+    let mut pieces: Vec<&Piece> = Vec::new();
+    for phase in [2, 1, 0] {
+        let mut keys = Vec::new();
+        let mut fills = Vec::new();
+        for &(charidx, unit, order) in units {
+            for (col, first, piece) in &unit.fills[phase] {
+                keys.push((charidx, *col, order.get(*first).copied().unwrap_or(0)));
+                fills.push(piece.as_ref());
+            }
+        }
+        pieces.extend(fill_order(&keys, cdt).into_iter().filter_map(|i| fills[i]));
+    }
+    for &(_, unit, _) in units {
+        pieces.extend(&unit.caps);
+    }
+    let mut body: Vec<(usize, &Piece)> = units
+        .iter()
+        .flat_map(|&(_, unit, order)| {
+            unit.body.iter().map(move |(i, p)| (order.get(*i).copied().unwrap_or(0), p))
+        })
+        .collect();
+    body.sort_by_key(|b| b.0);
+    pieces.extend(body.into_iter().map(|(_, p)| p));
+    compose(&pieces)
+}
+
+/// Order of fill groups `(charidx, col, first spline)` in the display list,
+/// which Blender prepends one group at a time.
+pub(crate) fn fill_order(keys: &[(i32, i32, usize)], cdt: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    if cdt {
+        order.sort_by_key(|&i| keys[i].2);
+        let pairs: Vec<(i32, i32)> = order.iter().map(|&i| (keys[i].0, keys[i].1)).collect();
+        order = cdt_group_order(&pairs).into_iter().map(|k| order[k]).collect();
+    } else {
+        order.sort_by_key(|&i| (keys[i].0, keys[i].1));
+    }
+    order.reverse();
+    order
+}
+
+impl Unit {
+    /// The complete display list of a single unit.
+    fn into_ordered(mut self, cdt: bool) -> Vec<DispList> {
+        let mut out = Vec::new();
+        for phase in [2, 1, 0] {
+            let fills = &mut self.fills[phase];
+            let keys: Vec<_> = fills.iter().map(|f| (0, f.col, f.first)).collect();
+            for i in fill_order(&keys, cdt) {
+                out.extend(fills[i].dl.take());
+            }
+        }
+        out.append(&mut self.caps);
+        out.extend(self.body.into_iter().map(|(_, dl)| dl));
+        out
+    }
+}
+
+/// Fill the polygons of `lists` grouped by material.
+fn fill_phase(
+    lists: &[(usize, &DispList)],
+    normal: [f32; 3],
+    flip: bool,
+    fill: FillSettings,
+) -> Vec<Fill> {
+    let mut groups: Vec<(i32, usize, Vec<&DispList>)> = Vec::new();
+    for &(spline, dl) in lists {
+        if dl.kind != Kind::Poly {
+            continue;
+        }
+        match groups.iter_mut().find(|g| g.0 == dl.col) {
+            Some(g) => g.2.push(dl),
+            None => groups.push((dl.col, spline, vec![dl])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(col, first, polys)| Fill { col, first, dl: fill_group(&polys, normal, flip, fill, col) })
+        .collect()
+}
+
+/// Blender's `bevevel`/fill evaluation for the splines of one character.
+pub(crate) fn evaluate_unit(nurbs: &[NurbSpec], p: &CurveParams) -> Option<Unit> {
+    evaluate_unit_with_wire(nurbs, p, true)
+}
+
+fn evaluate_unit_with_wire(nurbs: &[NurbSpec], p: &CurveParams, evaluated_wire: bool) -> Option<Unit> {
+    let mut body: Vec<(usize, DispList)> = Vec::new();
+    // Caps are prepended to the list one fill at a time.
+    let mut caps: Vec<DispList> = Vec::new();
+    if p.shapes.is_empty() && p.offset == 1.0 {
+        for (i, spec) in nurbs.iter().enumerate() {
+            if let Some(dl) = wire_displist(spec, evaluated_wire && !p.filled_2d())? {
+                body.push((i, dl));
+            }
+        }
+    } else {
+        let mut lists: Vec<(usize, Vec<BevPoint>, bool)> = Vec::new();
+        for (i, spec) in nurbs.iter().enumerate() {
+            if let Some(Some((bl, cyclic))) =
+                make_bev_list(spec, p.three_d, p.do_radius, p.twist_mode, p.twist_smooth)
+                && !bl.is_empty()
+            {
+                lists.push((i, bl, cyclic));
+            }
+        }
+        let reversed = if p.three_d {
+            vec![false; lists.len()]
+        } else {
+            apply_2d_winding(&mut lists, nurbs)
+        };
+        let widfac = p.offset - 1.0;
+        for ((index, mut bl, cyclic), reversed) in lists.into_iter().zip(reversed) {
+            let spec = &nurbs[index];
+            orient_2d_or_3d(&mut bl, cyclic, p.three_d, p.twist_mode, p.twist_smooth, spec.resolution);
+            if p.shapes.is_empty() {
+                let verts: Vec<[f32; 3]> = bl
+                    .iter()
+                    .map(|b| [b.vec[0] + widfac * b.sina, b.vec[1] + widfac * b.cosa, b.vec[2]])
+                    .collect();
+                let mut flags = if cyclic { 0 } else { DL_FRONT_CURVE | DL_BACK_CURVE };
+                if reversed {
+                    flags |= DL_REVERSED;
+                }
+                body.push((index, DispList {
+                    kind: if cyclic { Kind::Poly } else { Kind::Segm },
+                    parts: 1,
+                    nr: verts.len(),
+                    verts,
+                    flags,
+                    col: spec.mat_nr,
+                    rt: spec.flag,
+                    tris: Vec::new(),
+                }));
+            } else {
+                bevel_surfaces(p, spec, index, &bl, cyclic, reversed, &mut body, &mut caps)?;
+            }
+        }
+    }
+    caps.reverse();
+
+    let mut fills = [Vec::new(), Vec::new(), Vec::new()];
+    if p.filled_2d() {
+        let surface_first = caps.is_empty() && body.first().is_some_and(|(_, dl)| dl.kind == Kind::Surf);
+        let normal = [0.0, 0.0, -1.0];
+        if surface_first {
+            let mut front: Vec<(usize, DispList)> = Vec::new();
+            let mut back: Vec<(usize, DispList)> = Vec::new();
+            for &(index, ref dl) in &body {
+                if dl.kind != Kind::Surf || dl.flags & DL_CYCL_V == 0 || dl.flags & DL_CYCL_U != 0 {
+                    continue;
+                }
+                let ring = |offset: usize, side: u32| DispList {
+                    kind: Kind::Poly,
+                    verts: (0..dl.parts).map(|a| dl.verts[a * dl.nr + offset]).collect(),
+                    parts: 1,
+                    nr: dl.parts,
+                    flags: side | (dl.flags & DL_REVERSED),
+                    col: dl.col,
+                    rt: 0,
+                    tris: Vec::new(),
+                };
+                if p.back && dl.flags & DL_BACK_CURVE != 0 {
+                    front.push((index, ring(0, DL_BACK_CURVE)));
+                }
+                if p.front && dl.flags & DL_FRONT_CURVE != 0 {
+                    back.push((index, ring(dl.nr - 1, DL_FRONT_CURVE)));
+                }
+            }
+            fn refs(v: &[(usize, DispList)]) -> Vec<(usize, &DispList)> {
+                v.iter().map(|(i, dl)| (*i, dl)).collect()
+            }
+            fills[0] = fill_phase(&refs(&front), normal, true, p.fill);
+            fills[1] = fill_phase(&refs(&back), normal, false, p.fill);
+        }
+        let flat: Vec<(usize, &DispList)> = body.iter().map(|(i, dl)| (*i, dl)).collect();
+        fills[2] = fill_phase(&flat, normal, false, p.fill);
+    }
+    Some(Unit { fills, caps, body })
+}
+
+/// Sweep the bevel profile along one spline, filling its end caps.
+#[allow(clippy::too_many_arguments)]
+fn bevel_surfaces(
+    p: &CurveParams,
+    spec: &NurbSpec,
+    index: usize,
+    bl: &[BevPoint],
+    cyclic: bool,
+    reversed: bool,
+    body: &mut Vec<(usize, DispList)>,
+    caps: &mut Vec<DispList>,
+) -> Option<()> {
+    let widfac = p.offset - 1.0;
+    let nr = bl.len();
+    let (start, first_blend, steps, last_blend) = if cyclic {
+        (0usize, 1.0f32, nr, 1.0f32)
+    } else {
+        if (p.bevfac[1] - p.bevfac[0]).abs() < f32::EPSILON {
+            return Some(());
+        }
+        calc_bevfac_mapping(bl, spec, p.bevfac[0], p.bevfac[1], p.mapping[0], p.mapping[1])
+    };
+    let cap_ends = p.fill_caps && !spec.cyclic;
+    let mut bottom: Vec<DispList> = Vec::new();
+    let mut top: Vec<DispList> = Vec::new();
+    let mut bottom_normal = [0.0; 3];
+    let mut top_normal = [0.0; 3];
+    for shape in &p.shapes {
+        let profile = shape.pts.len();
+        if profile == 0 || steps == 0 {
+            continue;
+        }
+        let total = steps.checked_mul(profile)?;
+        i32::try_from(total).ok()?;
+        let mut verts: Vec<[f32; 3]> = Vec::new();
+        verts.try_reserve_exact(total).ok()?;
+        for a in 0..steps {
+            let i = start + a;
+            let point = bl.get(i)?;
+            let radius = match &p.taper {
+                None => point.radius,
+                Some(taper) => {
+                    let factor = if p.map_taper {
+                        let len = (steps as f32 - 3.0) + first_blend + last_blend;
+                        if a == 0 {
+                            0.0
+                        } else if a == steps - 1 {
+                            1.0
+                        } else {
+                            (a as f32 - (1.0 - first_blend)) / len
+                        }
+                    } else {
+                        let len = (nr - 1) as f32;
+                        let mut factor = i as f32 / len;
+                        if a == 0 {
+                            factor += (1.0 - first_blend) / len;
+                        } else if a == steps - 1 {
+                            factor -= (1.0 - last_blend) / len;
+                        }
+                        factor
+                    };
+                    let value = calc_taper(taper, factor);
+                    match p.taper_mode {
+                        1 => value * point.radius,
+                        2 => value + point.radius,
+                        _ => value,
+                    }
+                }
+            };
+            let (next, blend) = if a == 0 && i + 1 < nr {
+                (Some(&bl[i + 1]), 1.0 - first_blend)
+            } else if a == steps - 1 && i > 0 {
+                (Some(&bl[i - 1]), 1.0 - last_blend)
+            } else {
+                (None, 0.0)
+            };
+            let base = match next {
+                Some(n) => {
+                    let s = 1.0 - blend;
+                    std::array::from_fn(|k| s * point.vec[k] + blend * n.vec[k])
+                }
+                None => point.vec,
+            };
+            if p.three_d {
+                let q = match next {
+                    Some(n) => qt_slerp(point.quat, n.quat, blend),
+                    None => point.quat,
+                };
+                for fp in &shape.pts {
+                    let v = qt_mul_vec(q, [fp[1] + widfac, fp[2], 0.0]);
+                    verts.push(std::array::from_fn(|k| base[k] + radius * v[k]));
+                }
+            } else {
+                let (sina, cosa) = match next {
+                    Some(n) => (
+                        n.sina * blend + point.sina * (1.0 - blend),
+                        n.cosa * blend + point.cosa * (1.0 - blend),
+                    ),
+                    None => (point.sina, point.cosa),
+                };
+                for fp in &shape.pts {
+                    verts.push([
+                        base[0] + radius * (widfac + fp[1]) * sina,
+                        base[1] + radius * (widfac + fp[1]) * cosa,
+                        base[2] + radius * fp[2],
+                    ]);
+                }
+            }
+            if cap_ends {
+                let cap = |ring: &[[f32; 3]]| DispList {
+                    kind: Kind::Poly,
+                    verts: ring.to_vec(),
+                    parts: 1,
+                    nr: profile,
+                    flags: 0,
+                    col: spec.mat_nr,
+                    rt: spec.flag,
+                    tris: Vec::new(),
+                };
+                let finite = point.dir.iter().map(|d| d * d).sum::<f32>() > 0.0;
+                if a == 1 && finite {
+                    bottom.push(cap(&verts[0..profile]));
+                    bottom_normal = point.dir;
+                }
+                if a == steps - 1 && finite {
+                    top.push(cap(&verts[a * profile..]));
+                    top_normal = std::array::from_fn(|k| -point.dir[k]);
+                }
+            }
+        }
+        let mut flags = shape.flags & (DL_FRONT_CURVE | DL_BACK_CURVE);
+        if shape.poly {
+            flags |= DL_CYCL_U;
+        }
+        if cyclic && steps > 2 {
+            flags |= DL_CYCL_V;
+        }
+        if reversed {
+            flags |= DL_REVERSED;
+        }
+        body.push((index, DispList {
+            kind: Kind::Surf,
+            verts,
+            parts: steps,
+            nr: profile,
+            flags,
+            col: spec.mat_nr,
+            rt: spec.flag,
+            tris: Vec::new(),
+        }));
+    }
+    for (list, normal) in [(bottom, bottom_normal), (top, top_normal)] {
+        let lists: Vec<(usize, &DispList)> = list.iter().map(|dl| (index, dl)).collect();
+        let mut fills = fill_phase(&lists, normal, false, p.fill);
+        let keys: Vec<_> = fills.iter().map(|f| (0, f.col, f.first)).collect();
+        // `caps` is reversed at the end, so push in prepend order.
+        for i in fill_order(&keys, p.fill.cdt).into_iter().rev() {
+            caps.extend(fills[i].dl.take());
+        }
+    }
+    Some(())
+}
 
 /// Tessellate the legacy Curve data-block `old` into an owned polygon mesh.
 /// Returns None when `old` is not a Curve or the result would exceed safety bounds.
 pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
-    let cu = file.get(old)?;
+    let curve = file.get(old)?;
+    tessellated_curve(curve, file.evaluation() == crate::scene::InstanceMode::Render, true)
+}
+
+/// `BKE_mesh_new_nomain_from_curve` reads the legacy display list, not
+/// the Curves geometry component's knot-span samples.
+pub fn legacy_display_mesh(curve: Value<'_>, render: bool) -> Option<Mesh> {
+    tessellated_curve(curve, render, false)
+}
+
+fn tessellated_curve(cu: Value<'_>, render: bool, evaluated_wire: bool) -> Option<Mesh> {
     if cu.ty() != "Curve" {
         return None;
     }
-    let cu_flag = int_field(cu, &["flag"], 0);
-    let cu_3d = cu_flag & CU_3D != 0;
-    let extrude = float_field(cu, &["extrude", "ext1"], 0.0);
-    let bevel = float_field(cu, &["bevel_radius", "bevel_depth", "ext2"], 0.0);
-    let offset = float_field(cu, &["offset", "width"], 1.0);
-    let bevel_mode = int_field(cu, &["bevel_mode"], CU_BEV_MODE_ROUND);
-    let bevresol = i32::try_from(int_field(cu, &["bevresol"], 4).max(0)).ok()?;
-    let resolu_ren = int_field(cu, &["resolu_ren"], 0);
-    let twist_mode = int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM);
-    let twist_smooth = float_field(cu, &["twist_smooth"], 0.0);
-    let do_radius = cu_flag & (CU_PATH_RADIUS | CU_3D) != 0 || extrude != 0.0 || bevel != 0.0;
-    let (bevfac1, bevfac2) = if cu.field("bevfac2").is_some() {
-        (
-            float_field(cu, &["bevfac1"], 0.0).clamp(0.0, 1.0),
-            float_field(cu, &["bevfac2"], 1.0).clamp(0.0, 1.0),
-        )
-    } else {
-        (0.0, 1.0)
-    };
-    let bevfac1_mapping = int_field(cu, &["bevfac1_mapping"], CU_BEVFAC_MAP_RESOLU);
-    let bevfac2_mapping = int_field(cu, &["bevfac2_mapping"], CU_BEVFAC_MAP_RESOLU);
-
-    let bevel_shapes = if bevel_mode == CU_BEV_MODE_ROUND {
-        make_bevel_shapes(extrude, bevel, bevresol, cu_flag)
-    } else {
-        Vec::new()
-    };
-
-    let mut disp = Vec::new();
-    let mut nurbs = Vec::new();
-    let resolv_ren = int_field(cu, &["resolv_ren"], 0);
-    for n in cu.list("nurb") {
-        if n.int("type") == CU_NURBS && n.int("pntsv") > 1 {
-            if let Some(surface) = nurb_make_surface(n, [resolu_ren, resolv_ren]) {
-                disp.push(surface);
-            }
-        } else if let Some(spec) = read_nurb(n, resolu_ren) {
-            nurbs.push(spec);
-        }
-    }
-    if nurbs.is_empty() && disp.is_empty() {
-        return Some(Mesh::default());
-    }
-    let is_filled_2d = !cu_3d && (cu_flag & (CU_FRONT | CU_BACK)) != 0;
-
-    if bevel_shapes.is_empty() && offset == 1.0 {
-        for spec in &nurbs {
-            if let Some(dl) = wire_displist(spec)? {
-                disp.push(dl);
-            }
-        }
-    } else if bevel_shapes.is_empty() {
-        // Width correction only: offset the sampled path along its 2D cosine.
-        for spec in &nurbs {
-            let Some(Some((mut bl, cyclic))) =
-                make_bev_list(spec, cu_3d, do_radius, twist_mode, twist_smooth)
-            else {
-                continue;
-            };
-            if bl.is_empty() {
-                continue;
-            }
-            orient_2d_or_3d(
-                &mut bl,
-                cyclic,
-                cu_3d,
-                twist_mode,
-                twist_smooth,
-                spec.resolution,
-            );
-            let widfac = offset - 1.0;
-            let mut verts = Vec::with_capacity(bl.len());
-            for p in &bl {
-                verts.push([
-                    p.vec[0] + widfac * p.sina,
-                    p.vec[1] + widfac * p.cosa,
-                    p.vec[2],
-                ]);
-            }
-            let kind = if cyclic { Kind::Poly } else { Kind::Segm };
-            let dl = DispList {
-                kind,
-                verts,
-                parts: 1,
-                nr: bl.len(),
-                flags: if cyclic {
-                    0
-                } else {
-                    DL_FRONT_CURVE | DL_BACK_CURVE
-                },
-                col: spec.mat_nr,
-                rt: spec.flag,
-                tris: Vec::new(),
-            };
-            disp.push(dl);
-        }
-    } else {
-        let mut bevel_lists: Vec<(usize, Vec<BevPoint>, bool)> = Vec::new();
-        for (idx, spec) in nurbs.iter().enumerate() {
-            let Some(Some((bl, cyclic))) =
-                make_bev_list(spec, cu_3d, do_radius, twist_mode, twist_smooth)
-            else {
-                continue;
-            };
-            if !bl.is_empty() {
-                bevel_lists.push((idx, bl, cyclic));
-            }
-        }
-        let reversed_flags = if cu_3d {
-            vec![false; bevel_lists.len()]
-        } else {
-            apply_2d_winding(&mut bevel_lists, &nurbs)
-        };
-        for (list_idx, (nurb_idx, mut bl, cyclic)) in bevel_lists.into_iter().enumerate() {
-            let spec = &nurbs[nurb_idx];
-            let reversed = reversed_flags.get(list_idx).copied().unwrap_or(false);
-            orient_2d_or_3d(
-                &mut bl,
-                cyclic,
-                cu_3d,
-                twist_mode,
-                twist_smooth,
-                spec.resolution,
-            );
-            let widfac = offset - 1.0;
-            let (start, first_blend, steps, last_blend) = if cyclic {
-                (0usize, 1.0f32, bl.len(), 1.0f32)
+    let params = CurveParams::read(cu.file(), cu, render)?;
+    let surfaces: Vec<DispList> = cu
+        .list("nurb")
+        .filter(|n| n.int("type") == CU_NURBS && n.int("pntsv") > 1)
+        .filter_map(|n| {
+            let resolution = if render {
+                [int_field(cu, &["resolu_ren"], 0), int_field(cu, &["resolv_ren"], 0)]
             } else {
-                if (bevfac2 - bevfac1).abs() < f32::EPSILON {
-                    continue;
-                }
-                calc_bevfac_mapping(
-                    &bl,
-                    spec,
-                    bevfac1,
-                    bevfac2,
-                    bevfac1_mapping,
-                    bevfac2_mapping,
-                )
+                [0, 0]
             };
-            let nr = bl.len();
-            for shape in &bevel_shapes {
-                let prof_n = shape.pts.len();
-                if prof_n == 0 || steps == 0 {
-                    continue;
-                }
-                let total = steps.checked_mul(prof_n)?;
-                i32::try_from(total).ok()?;
-                let mut verts = Vec::new();
-                verts.try_reserve_exact(total).ok()?;
-                for a in 0..steps {
-                    let i = start + a;
-                    let p = &bl[i];
-                    let radius_factor = p.radius;
-                    let (nbevp, bev_blend) = if a == 0 && i + 1 < nr {
-                        (Some(&bl[i + 1]), 1.0 - first_blend)
-                    } else if a + 1 == steps && i > 0 {
-                        (Some(&bl[i - 1]), 1.0 - last_blend)
-                    } else {
-                        (None, 0.0)
-                    };
-                    let base_vec = match nbevp {
-                        Some(nb) => [
-                            p.vec[0] + (nb.vec[0] - p.vec[0]) * bev_blend,
-                            p.vec[1] + (nb.vec[1] - p.vec[1]) * bev_blend,
-                            p.vec[2] + (nb.vec[2] - p.vec[2]) * bev_blend,
-                        ],
-                        None => p.vec,
-                    };
-                    if cu_3d {
-                        let q = match nbevp {
-                            Some(nb) => qt_slerp(p.quat, nb.quat, bev_blend),
-                            None => p.quat,
-                        };
-                        for fp in &shape.pts {
-                            let v = qt_mul_vec(q, [fp[1] + widfac, fp[2], 0.0]);
-                            verts.push([
-                                base_vec[0] + radius_factor * v[0],
-                                base_vec[1] + radius_factor * v[1],
-                                base_vec[2] + radius_factor * v[2],
-                            ]);
-                        }
-                    } else {
-                        let (sina, cosa) = match nbevp {
-                            Some(nb) => (
-                                nb.sina * bev_blend + p.sina * (1.0 - bev_blend),
-                                nb.cosa * bev_blend + p.cosa * (1.0 - bev_blend),
-                            ),
-                            None => (p.sina, p.cosa),
-                        };
-                        for fp in &shape.pts {
-                            let r = radius_factor * (widfac + fp[1]);
-                            verts.push([
-                                base_vec[0] + r * sina,
-                                base_vec[1] + r * cosa,
-                                base_vec[2] + radius_factor * fp[2],
-                            ]);
-                        }
-                    }
-                }
-                let mut flags = shape.flags & (DL_FRONT_CURVE | DL_BACK_CURVE);
-                if shape.poly {
-                    flags |= DL_CYCL_U;
-                }
-                if cyclic && steps > 2 {
-                    flags |= DL_CYCL_V;
-                }
-                if reversed {
-                    flags |= DL_REVERSED;
-                }
-                let mut tris = Vec::new();
-                // A round profile is convex. Share the end rings with the
-                // caps rather than duplicating their vertices in a second
-                // display list. Opposite end rings have opposite winding.
-                if cu_flag & CU_FILL_CAPS != 0 && shape.poly && !cyclic && steps >= 2 {
-                    let top = ((steps - 1) * prof_n) as i32;
-                    for i in 1..prof_n as i32 - 1 {
-                        tris.push([0, i + 1, i]);
-                        tris.push([top, top + i, top + i + 1]);
-                    }
-                }
-                let dl = DispList {
-                    kind: Kind::Surf,
-                    verts,
-                    parts: steps,
-                    nr: prof_n,
-                    flags,
-                    col: spec.mat_nr,
-                    rt: spec.flag,
-                    tris,
-                };
-                disp.push(dl);
-            }
-        }
-    }
-
-    if is_filled_2d {
-        fill_2d_disp(&mut disp, cu_flag)?;
-    }
-
-    disp_to_mesh(disp).map(|mut mesh| {
-        if cu.field("totcol").is_some() {
-            let last = cu
-                .int("totcol")
-                .saturating_sub(1)
-                .clamp(0, i64::from(i32::MAX)) as i32;
-            for index in &mut mesh.material_indices {
-                *index = (*index).clamp(0, last);
-            }
-        }
-        mesh.old = old;
+            nurb_make_surface(n, resolution, None)
+        })
+        .collect();
+    let mut lists = evaluate_unit_with_wire(&read_nurbs(cu, render), &params, evaluated_wire)?
+        .into_ordered(params.fill.cdt);
+    lists.extend(surfaces);
+    mesh_from_lists(lists, params.filled_2d()).map(|mut mesh| {
+        clamp_materials(cu, &mut mesh);
+        mesh.old = cu.old();
         mesh
     })
+}
+
+fn mesh_from_lists(lists: impl IntoIterator<Item = DispList>, filled_2d: bool) -> Option<Mesh> {
+    let pieces: Vec<Piece> = lists.into_iter().filter_map(|dl| Piece::new(dl, filled_2d)).collect();
+    compose(&pieces.iter().collect::<Vec<_>>())
+}
+
+/// Clamp face material slots to the data-block's slot count.
+pub(crate) fn clamp_materials(cu: Value<'_>, mesh: &mut Mesh) {
+    if cu.field("totcol").is_some() {
+        let last = cu.int("totcol").saturating_sub(1).clamp(0, i64::from(i32::MAX)) as i32;
+        for index in &mut mesh.material_indices {
+            *index = (*index).clamp(0, last);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -330,23 +788,23 @@ fn read_f32(bytes: &[u8], index: usize) -> Option<f32> {
 }
 
 #[derive(Clone, Copy, Default)]
-struct BPointData {
-    vec: [f32; 4],
-    tilt: f32,
-    radius: f32,
+pub(crate) struct BPointData {
+    pub vec: [f32; 4],
+    pub tilt: f32,
+    pub radius: f32,
 }
 
 #[derive(Clone, Copy, Default)]
-struct BezData {
-    vec: [[f32; 3]; 3],
-    tilt: f32,
-    radius: f32,
-    h1: i64,
-    h2: i64,
+pub(crate) struct BezData {
+    pub vec: [[f32; 3]; 3],
+    pub tilt: f32,
+    pub radius: f32,
+    pub h1: i64,
+    pub h2: i64,
 }
 
 #[derive(Clone)]
-enum NurbKind {
+pub(crate) enum NurbKind {
     Poly(Vec<BPointData>),
     Bezier(Vec<BezData>),
     Nurbs {
@@ -357,16 +815,69 @@ enum NurbKind {
 }
 
 #[derive(Clone)]
-struct NurbSpec {
-    kind: NurbKind,
-    pntsu: usize,
-    resolution: i32,
-    mat_nr: i32,
-    flag: i64,
-    cyclic: bool,
-    tilt_interp: i64,
-    radius_interp: i64,
-    charidx: i32,
+pub(crate) struct NurbSpec {
+    pub kind: NurbKind,
+    pub pntsu: usize,
+    pub resolution: i32,
+    pub mat_nr: i32,
+    pub flag: i64,
+    pub cyclic: bool,
+    pub tilt_interp: i64,
+    pub radius_interp: i64,
+    pub charidx: i32,
+}
+
+/// Coordinates in the point order used by the legacy surface modifier stack.
+pub fn surface_control_points(curve: Value<'_>) -> Vec<[f32;3]> {
+    curve.list("nurb").flat_map(|n| {
+        let count = n.int("pntsu").max(0) as usize * n.int("pntsv").max(0) as usize;
+        n.array("bp").take(count).map(|p| {
+            let [x,y,z,_] = p.floats::<4>("vec");
+            [x,y,z]
+        })
+    }).collect()
+}
+
+/// Tessellate a legacy surface; replace only the spatial components of its cage.
+pub fn tessellate_surface(curve: Value<'_>, render: bool, mut deformed: Option<&[[f32;3]]>) -> Option<Mesh> {
+    let resolution = if render { [curve.int("resolu_ren"),curve.int("resolv_ren")] } else {[0,0]};
+    let mut disp = Vec::new();
+    for n in curve.list("nurb") {
+        let count = n.int("pntsu").max(0) as usize * n.int("pntsv").max(0) as usize;
+        let positions = if let Some(points) = deformed {
+            let (control, rest) = points.split_at_checked(count)?;
+            deformed=Some(rest);
+            Some(control)
+        } else {None};
+        if n.int("type") != CU_NURBS || (!render && n.int("hide")!=0) {continue;}
+        if n.int("pntsv") > 1 {
+            if let Some(dl) = nurb_make_surface(n,resolution,positions) {disp.push(dl);}
+        } else if let Some(mut spec) = read_nurb(n,resolution[0]) {
+            if let (Some(positions), NurbKind::Nurbs {points,..}) = (positions,&mut spec.kind) {
+                for (p,xyz) in points.iter_mut().zip(positions) {p.vec[..3].copy_from_slice(xyz);}
+            }
+            if let Some(Some(dl)) = wire_displist(&spec, false) {disp.push(dl);}
+        }
+    }
+    let flags = curve.int("flag");
+    let filled = flags & CU_3D == 0 && flags & (CU_FRONT | CU_BACK) != 0;
+    if filled {
+        let fill = FillSettings { cdt: curve.int("fill_solver") == 1, nonzero: curve.int("fill_rule") == 1 };
+        let lists: Vec<(usize, &DispList)> = disp.iter().enumerate().collect();
+        let mut fills = fill_phase(&lists, [0.0, 0.0, -1.0], false, fill);
+        let keys: Vec<_> = fills.iter().map(|f| (0, f.col, f.first)).collect();
+        let mut filled: Vec<DispList> = fill_order(&keys, fill.cdt)
+            .into_iter()
+            .filter_map(|i| fills[i].dl.take())
+            .collect();
+        filled.append(&mut disp);
+        disp = filled;
+    }
+    let mut mesh = mesh_from_lists(disp, filled)?;
+    clamp_materials(curve, &mut mesh);
+    mesh.old = curve.old();
+    mesh.name = curve.id_name().to_owned();
+    Some(mesh)
 }
 
 fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
@@ -528,6 +1039,15 @@ pub fn legacy_spline_knots(points: usize, order: i32, flags: i64) -> Option<Vec<
     Some(knots)
 }
 
+pub(crate) fn font_path(curve:Value<'_>)->Option<(Vec<[f32;3]>,bool)> {
+    let spec=read_nurb(curve.list("nurb").next()?,0)?;
+    let (bevel,cyclic)=make_bev_list(&spec,curve.int("flag")&CU_3D!=0,false,CU_TWIST_MINIMUM,0.)??;
+    if bevel.len()<2{return None;}
+    let mut points=bevel.into_iter().map(|p|p.vec).collect::<Vec<_>>();
+    if cyclic{points.push(points[0]);}
+    Some((points,cyclic))
+}
+
 /// Control polygon or sampled curve length used by Blender's Spline.calc_length.
 pub fn spline_length(nurb: Value<'_>, resolution: i32) -> Option<f32> {
     if nurb.int("pntsu") < 2 || nurb.int("type") == CU_NURBS && nurb.int("pntsv") != 1 {
@@ -536,7 +1056,7 @@ pub fn spline_length(nurb: Value<'_>, resolution: i32) -> Option<f32> {
     let Some(spec) = read_nurb(nurb, i64::from(resolution)) else { return Some(0.0); };
     let sample_count = spec.pntsu.checked_mul(spec.resolution as usize)?;
     if sample_count > 1_000_000 { return None; }
-    let mut segment = wire_displist(&spec)??.verts;
+    let mut segment = wire_displist(&spec, false)??.verts;
     if spec.cyclic && let Some(&first) = segment.first() {
         segment.push(first);
     }
@@ -832,39 +1352,30 @@ impl SurfaceAxis {
         Some(Self { points, order, samples, cyclic, knots })
     }
 
-    fn basis_samples(&self) -> Option<Vec<(usize, Vec<f32>)>> {
-        let start = self.knots[self.order - 1];
-        let end = self.knots[self.knots.len() - if self.cyclic { 1 } else { self.order }];
-        let step = (end - start) / (self.samples - usize::from(!self.cyclic)) as f32;
-        let mut parameter = start;
-        let mut basis = vec![0.; self.knots.len()];
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(self.samples).ok()?;
-        for _ in 0..self.samples {
-            let (first, last) = basis_nurb(
-                parameter,
-                self.order,
-                self.knots.len() - self.order,
-                &self.knots,
-                &mut basis,
-            );
-            samples.push((first, basis.get(first..=last).unwrap_or_default().to_vec()));
-            parameter += step;
-        }
-        Some(samples)
+    fn parameter_step(&self) -> (f32,f32) {
+        let start = self.knots[self.order-1];
+        let end = self.knots[self.points+if self.cyclic {self.order-1} else {0}];
+        let step = (end-start)/(self.samples-usize::from(!self.cyclic)) as f32;
+        (start,step)
+    }
+
+    fn basis<'a>(&self, parameter:f32, work:&'a mut [f32]) -> (usize,&'a [f32]) {
+        let (first,last)=basis_nurb(parameter,self.order,self.knots.len()-self.order,&self.knots,work);
+        (first,work.get(first..=last).unwrap_or_default())
     }
 }
 
-fn nurb_make_surface(n: Value<'_>, render_resolution: [i64; 2]) -> Option<DispList> {
+fn nurb_make_surface(n: Value<'_>, render_resolution: [i64; 2], deformed: Option<&[[f32;3]]>) -> Option<DispList> {
     let u = SurfaceAxis::read(n, false, render_resolution[0])?;
     let v = SurfaceAxis::read(n, true, render_resolution[1])?;
-    let count = u.samples.checked_mul(v.samples)?;
-    i32::try_from(count).ok()?;
     let points_len = u.points.checked_mul(v.points)?;
     let mut points = Vec::new();
     points.try_reserve_exact(points_len).ok()?;
-    for p in n.array("bp").take(points_len) {
-        let point = p.floats::<4>("vec");
+    for (i,p) in n.array("bp").take(points_len).enumerate() {
+        let mut point = p.floats::<4>("vec");
+        if let Some(co) = deformed.and_then(|points|points.get(i)) {
+            point[..3].copy_from_slice(co);
+        }
         if point.iter().any(|x| !x.is_finite()) {
             return None;
         }
@@ -873,6 +1384,12 @@ fn nurb_make_surface(n: Value<'_>, render_resolution: [i64; 2]) -> Option<DispLi
     if points.len() != points_len {
         return None;
     }
+    make_surface_grid(&u, &v, &points, n.int("mat_nr").clamp(0, i16::MAX as i64) as i32, n.int("flag"))
+}
+
+fn make_surface_grid(u: &SurfaceAxis, v: &SurfaceAxis, points: &[[f32; 4]], material: i32, flags: i64) -> Option<DispList> {
+    let count = u.samples.checked_mul(v.samples)?;
+    i32::try_from(count).ok()?;
     let rational = points.iter().any(|p| p[3] != 1.);
     let mut verts = Vec::new();
     verts.try_reserve_exact(count).ok()?;
@@ -880,11 +1397,26 @@ fn nurb_make_surface(n: Value<'_>, render_resolution: [i64; 2]) -> Option<DispLi
     if rational {
         weights.try_reserve_exact(u.order.checked_mul(v.order)?).ok()?;
     }
-    let u_samples = u.basis_samples()?;
-    let v_samples = v.basis_samples()?;
-    let points = points.as_slice();
-    for (first_u, basis_u) in &u_samples {
-        for (first_v, basis_v) in &v_samples {
+    let (mut v_param,v_step)=v.parameter_step();
+    let mut v_work=vec![0.;v.knots.len()];
+    let mut v_weights=Vec::new();
+    v_weights.try_reserve_exact(v.samples.checked_mul(v.order)?).ok()?;
+    let mut v_samples=Vec::new();
+    v_samples.try_reserve_exact(v.samples).ok()?;
+    for _ in 0..v.samples {
+        let (first,basis)=v.basis(v_param,&mut v_work);
+        let start=v_weights.len();
+        v_weights.extend_from_slice(basis);
+        v_samples.push((first,start..v_weights.len()));
+        v_param+=v_step;
+    }
+    let (mut u_param,u_step)=u.parameter_step();
+    let mut u_work=vec![0.;u.knots.len()];
+    for _ in 0..u.samples {
+        let (first_u,basis_u)=u.basis(u_param,&mut u_work);
+        u_param+=u_step;
+        for &(first_v, ref range) in &v_samples {
+            let basis_v=&v_weights[range.clone()];
             let terms = || basis_v.iter().enumerate().flat_map(|(j, &bv)| {
                 let row = ((first_v + j) % v.points) * u.points;
                 basis_u.iter().enumerate().map(move |(i, &bu)| {
@@ -921,8 +1453,8 @@ fn nurb_make_surface(n: Value<'_>, render_resolution: [i64; 2]) -> Option<DispLi
         parts: u.samples,
         nr: v.samples,
         flags: (if v.cyclic { DL_CYCL_U } else { 0 }) | (if u.cyclic { DL_CYCL_V } else { 0 }),
-        col: n.int("mat_nr").clamp(0, i16::MAX as i64) as i32,
-        rt: n.int("flag"),
+        col: material,
+        rt: flags,
         tris: Vec::new(),
     })
 }
@@ -1196,7 +1728,85 @@ fn make_bev_list(
     Some(Some((points, cyclic)))
 }
 
-fn wire_displist(spec: &NurbSpec) -> Option<Option<DispList>> {
+#[cfg(test)]
+#[test]
+fn wire_nurbs_samples_nonzero_knot_spans_and_last_endpoint() {
+    let points = [0., 1., 2., 3.].map(|x| BPointData {
+        vec: [x, 0., 0., if x == 1. { 2. } else { 1. }],
+        tilt: 0.,
+        radius: 1.,
+    });
+    let knots = [0., 0., 0., 1., 2., 2., 2.];
+    let positions = nurbs_wire_positions(&points, 3, &knots, 12, false).unwrap();
+    assert_eq!(positions.len(), 25);
+    assert_eq!(positions[0], [0., 0., 0.]);
+    assert_eq!(positions[12], [4. / 3., 0., 0.]);
+    assert_eq!(positions[24], [3., 0., 0.]);
+}
+
+fn nurbs_wire_positions(
+    points: &[BPointData],
+    order: usize,
+    knots: &[f32],
+    resolution: usize,
+    cyclic: bool,
+) -> Option<Vec<[f32; 3]>> {
+    let degree = order - 1;
+    let wrapped = points.len().checked_add(if cyclic { degree } else { 0 })?;
+    let spans = (degree..wrapped).filter(|&i| knots[i] < knots[i + 1]);
+    let span_count = spans.clone().count();
+    if span_count == 0 {
+        return Some(points.iter().map(|p| p.vec[..3].try_into().unwrap()).collect());
+    }
+    let count = span_count.checked_mul(resolution)?.checked_add(usize::from(!cyclic))?;
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(count).ok()?;
+
+    let mut scratch = vec![0.; 3 * order];
+    let (weights, rest) = scratch.split_at_mut(order);
+    let (left, right) = rest.split_at_mut(order);
+    let mut sample = |span: usize, t: f32| {
+        weights[0] = 1.;
+        for j in 1..order {
+            left[j] = t - knots[span + 1 - j];
+            right[j] = knots[span + j] - t;
+            let mut saved = 0.;
+            for r in 0..j {
+                let weight = weights[r] / (right[r + 1] + left[j - r]);
+                weights[r] = saved + right[r + 1] * weight;
+                saved = left[j - r] * weight;
+            }
+            weights[j] = saved;
+        }
+
+        let mut xyz = [0.; 3];
+        let mut sum = 0.;
+        for (i, &basis) in weights.iter().enumerate() {
+            let point = points[(span - degree + i) % points.len()].vec;
+            let w = basis * point[3];
+            sum += w;
+            for axis in 0..3 {
+                xyz[axis] += point[axis] * w;
+            }
+        }
+        positions.push(if sum > 0. { xyz.map(|x| x / sum) } else { [0.; 3] });
+    };
+
+    let mut last = degree;
+    for span in spans {
+        last = span;
+        let step = (knots[span + 1] - knots[span]) / resolution as f32;
+        for i in 0..resolution {
+            sample(span, knots[span] + i as f32 * step);
+        }
+    }
+    if !cyclic {
+        sample(last, knots[wrapped]);
+    }
+    Some(positions)
+}
+
+fn wire_displist(spec: &NurbSpec, evaluated_curves: bool) -> Option<Option<DispList>> {
     let resolu = spec.resolution as usize;
     let cyclic = spec.cyclic;
     match &spec.kind {
@@ -1288,14 +1898,12 @@ fn wire_displist(spec: &NurbSpec) -> Option<Option<DispList>> {
                 tris: Vec::new(),
             }))
         }
-        NurbKind::Nurbs { .. } => {
-            let segcount = if cyclic { spec.pntsu } else { spec.pntsu - 1 };
-            let len = resolu.checked_mul(segcount)?;
-            if len == 0 || i32::try_from(len).is_err() {
-                return None;
-            }
-            let curve = nurb_make_curve(spec, resolu)?;
-            let verts: Vec<[f32; 3]> = curve.into_iter().map(|p| p.vec).collect();
+        NurbKind::Nurbs { points, order, knots } => {
+            let verts = if evaluated_curves {
+                nurbs_wire_positions(points, *order as usize, knots, resolu, cyclic)?
+            } else {
+                nurb_make_curve(spec, resolu)?.into_iter().map(|p| p.vec).collect()
+            };
             let nr = verts.len();
             Some(Some(DispList {
                 kind: if cyclic { Kind::Poly } else { Kind::Segm },
@@ -1323,13 +1931,19 @@ enum FillType {
     Full,
 }
 
-struct BevelShape {
+pub(crate) struct BevelShape {
     pts: Vec<[f32; 3]>,
     poly: bool,
     flags: u32,
 }
 
-fn make_bevel_shapes(extrude: f32, bevel: f32, bevresol: i32, cu_flag: i64) -> Vec<BevelShape> {
+fn make_bevel_shapes(
+    extrude: f32,
+    bevel: f32,
+    bevresol: i32,
+    cu_flag: i64,
+    profile: Option<&[[f32; 2]]>,
+) -> Vec<BevelShape> {
     let use_extrude = extrude != 0.0;
     let use_bevel = bevel != 0.0;
     let fill = if cu_flag & (CU_FRONT | CU_BACK) == 0 {
@@ -1351,7 +1965,7 @@ fn make_bevel_shapes(extrude: f32, bevel: f32, bevresol: i32, cu_flag: i64) -> V
     if !use_extrude && !use_bevel {
         return Vec::new();
     }
-    if !use_extrude && matches!(fill, FillType::Full) {
+    if !use_extrude && matches!(fill, FillType::Full) && profile.is_none() {
         let nr = 4 + 2 * bevresol as usize;
         let dangle = 2.0 * std::f32::consts::PI / nr as f32;
         let mut angle = -(nr as f32 - 1.0) * dangle;
@@ -1367,15 +1981,20 @@ fn make_bevel_shapes(extrude: f32, bevel: f32, bevresol: i32, cu_flag: i64) -> V
         }];
     }
     let qn = bevresol as usize + 1;
-    let dangle = std::f32::consts::FRAC_PI_2 / qn as f32;
-    let mut qx = Vec::with_capacity(qn);
-    let mut qy = Vec::with_capacity(qn);
-    let mut angle = 0.0f32;
-    for _ in 0..qn {
-        qx.push(angle.cos() * bevel);
-        qy.push(angle.sin() * bevel);
-        angle += dangle;
-    }
+    let (qx, qy): (Vec<f32>, Vec<f32>) = match profile {
+        Some(quarter) if quarter.len() == qn => quarter.iter().map(|&[x, y]| (x, y)).unzip(),
+        _ => {
+            let dangle = std::f32::consts::FRAC_PI_2 / qn as f32;
+            let mut angle = 0.0f32;
+            (0..qn)
+                .map(|_| {
+                    let point = (angle.cos() * bevel, angle.sin() * bevel);
+                    angle += dangle;
+                    point
+                })
+                .unzip()
+        }
+    };
     let nr = match fill {
         FillType::Full => 4 * bevresol as usize + if use_extrude { 6 } else { 4 },
         FillType::Half => 2 * (bevresol as usize + 1) + if use_extrude { 2 } else { 1 },
@@ -2193,22 +2812,38 @@ fn leftmost_info(points: &[BevPoint]) -> (f32, i32) {
     (min, if inp > 0.0 { 1 } else { 0 })
 }
 
-// Half-open ray crossing: count each vertex only once, even when the
-// probe lies on the same horizontal line. No arbitrary ray length.
+/// Is the first point of `hole` inside `outer`, counting crossings on both
+/// sides of it (`bevelinside`).
 fn bevel_inside(outer: &[BevPoint], hole: &[BevPoint]) -> bool {
-    let Some(p) = hole.first() else {
+    let (Some(p), Some(last)) = (hole.first(), outer.last()) else {
         return false;
     };
-    let [x, y, _] = p.vec;
-    let mut inside = false;
-    for (a, b) in outer.iter().zip(outer.iter().cycle().skip(1)) {
-        let [x0, y0, _] = a.vec;
-        let [x1, y1, _] = b.vec;
-        if (y0 > y) != (y1 > y) && x < x0 + (y - y0) * (x1 - x0) / (y1 - y0) {
-            inside = !inside;
+    let (x, y) = (p.vec[0], p.vec[1]);
+    let end = x + 1000.0;
+    let (mut links, mut rights) = (0, 0);
+    let mut prev = last.vec;
+    for b in outer {
+        let v = b.vec;
+        let (min, max) = if v[1] < prev[1] { (v[1], prev[1]) } else { (prev[1], v[1]) };
+        if min != max && min <= y && max >= y {
+            // Line intersection of the edge with the horizontal ray.
+            let deler = (prev[0] - v[0]) * (y - y) - (x - end) * (prev[1] - v[1]);
+            if deler != 0.0 {
+                let mut lambda = (prev[1] - y) * (x - end) - (prev[0] - x) * (y - y);
+                lambda = -(lambda / deler);
+                if lambda != 0.0 {
+                    let at = lambda * (v[0] - prev[0]) + prev[0];
+                    if at < x {
+                        links += 1;
+                    } else {
+                        rights += 1;
+                    }
+                }
+            }
         }
+        prev = v;
     }
-    inside
+    links & 1 != 0 && rights & 1 != 0
 }
 
 fn apply_2d_winding(lists: &mut [(usize, Vec<BevPoint>, bool)], nurbs: &[NurbSpec]) -> Vec<bool> {
@@ -2254,443 +2889,17 @@ fn apply_2d_winding(lists: &mut [(usize, Vec<BevPoint>, bool)], nurbs: &[NurbSpe
     out
 }
 
-// ---------------------------------------------------------------------------
-// Displist conversion and fill
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Segm,
-    Poly,
-    Surf,
-    Index3,
-}
-
-struct DispList {
-    kind: Kind,
-    verts: Vec<[f32; 3]>,
-    parts: usize,
-    nr: usize,
-    flags: u32,
-    col: i32,
-    rt: i64,
-    tris: Vec<[i32; 3]>,
-}
-
-fn ear_clip(verts: &[[f32; 3]]) -> Option<Vec<[i32; 3]>> {
-    let n = verts.len();
-    if n < 3 {
-        return Some(Vec::new());
-    }
-    i32::try_from(n).ok()?;
-    let mut normal = [0.0f32; 3];
-    for i in 0..n {
-        let a = verts[i];
-        let b = verts[(i + 1) % n];
-        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
-        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
-        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
-    }
-    let axis = if normal[0].abs() >= normal[1].abs() && normal[0].abs() >= normal[2].abs() {
-        0
-    } else if normal[1].abs() >= normal[2].abs() {
-        1
-    } else {
-        2
-    };
-    let proj = |p: [f32; 3]| -> [f32; 2] {
-        match axis {
-            0 => [p[1], p[2]],
-            1 => [p[2], p[0]],
-            _ => [p[0], p[1]],
-        }
-    };
-    let pts: Vec<[f32; 2]> = verts.iter().map(|&p| proj(p)).collect();
-    let mut area = 0.0f32;
-    for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
-        area += a[0] * b[1] - b[0] * a[1];
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    if area < 0.0 {
-        order.reverse();
-    }
-    let mut tris = Vec::new();
-    tris.try_reserve_exact(n.saturating_sub(2)).ok()?;
-    while order.len() > 3 {
-        let m = order.len();
-        let mut found = false;
-        for i in 0..m {
-            let ia = order[(i + m - 1) % m];
-            let ib = order[i];
-            let ic = order[(i + 1) % m];
-            let a = pts[ia];
-            let b = pts[ib];
-            let c = pts[ic];
-            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            if cross <= 0.0 {
-                continue;
-            }
-            let mut inside = false;
-            for &ip in &order {
-                if ip == ia || ip == ib || ip == ic {
-                    continue;
-                }
-                let p = pts[ip];
-                let d1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-                let d2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
-                let d3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
-                if d1 >= 0.0 && d2 >= 0.0 && d3 >= 0.0 {
-                    inside = true;
-                    break;
-                }
-            }
-            if !inside {
-                tris.push([ia as i32, ib as i32, ic as i32]);
-                order.remove(i);
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            for i in 1..order.len().saturating_sub(1) {
-                tris.push([order[0] as i32, order[i] as i32, order[i + 1] as i32]);
-            }
-            order.clear();
-            break;
-        }
-    }
-    if order.len() == 3 {
-        tris.push([order[0] as i32, order[1] as i32, order[2] as i32]);
-    }
-    Some(tris)
-}
-
-fn fill_2d_disp(disp: &mut Vec<DispList>, cu_flag: i64) -> Option<()> {
-    let mut front_caps: Vec<DispList> = Vec::new();
-    let mut back_caps: Vec<DispList> = Vec::new();
-    if disp.first().map(|d| d.kind) == Some(Kind::Surf) {
-        for d in disp.iter() {
-            if d.kind != Kind::Surf || d.flags & DL_CYCL_V == 0 || d.flags & DL_CYCL_U != 0 {
-                continue;
-            }
-            if cu_flag & CU_BACK != 0 && d.flags & DL_BACK_CURVE != 0 {
-                let mut verts = Vec::with_capacity(d.parts);
-                for a in 0..d.parts {
-                    if let Some(v) = d.verts.get(a * d.nr) {
-                        verts.push(*v);
-                    }
-                }
-                let t = triangulate_disp_raw(&verts, d.col, d.rt, true)?;
-                back_caps.push(t);
-            }
-            if cu_flag & CU_FRONT != 0 && d.flags & DL_FRONT_CURVE != 0 {
-                let mut verts = Vec::with_capacity(d.parts);
-                for a in 0..d.parts {
-                    if let Some(v) = d.verts.get(a * d.nr + d.nr.saturating_sub(1)) {
-                        verts.push(*v);
-                    }
-                }
-                let t = triangulate_disp_raw(&verts, d.col, d.rt, false)?;
-                front_caps.push(t);
-            }
-        }
-    }
-    let mut filled: Vec<DispList> = Vec::new();
-    for d in disp.iter() {
-        if d.kind != Kind::Poly || d.nr < 3 {
-            continue;
-        }
-        let t = triangulate_disp_raw(&d.verts, d.col, d.rt, false)?;
-        filled.push(t);
-    }
-    disp.retain(|d| d.kind != Kind::Poly || d.nr < 3);
-    front_caps.append(&mut back_caps);
-    front_caps.append(&mut filled);
-    front_caps.append(disp);
-    *disp = front_caps;
-    Some(())
-}
-
-fn triangulate_disp_raw(verts: &[[f32; 3]], col: i32, rt: i64, flip: bool) -> Option<DispList> {
-    let mut tris = ear_clip(verts)?;
-    if flip {
-        for t in &mut tris {
-            t.swap(1, 2);
-        }
-    }
-    Some(DispList {
-        kind: Kind::Index3,
-        verts: verts.to_vec(),
-        parts: tris.len(),
-        nr: verts.len(),
-        flags: 0,
-        col,
-        rt,
-        tris,
-    })
-}
-
-fn disp_to_mesh(disp: Vec<DispList>) -> Option<Mesh> {
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut face_offsets: Vec<i32> = vec![0];
-    let mut corner_verts: Vec<i32> = Vec::new();
-    let mut material_indices: Vec<i32> = Vec::new();
-    let mut sharp_face: Vec<bool> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut raw_edges: Vec<[i32; 2]> = Vec::new();
-
-    let to_i32 = |v: usize| -> Option<i32> { i32::try_from(v).ok() };
-    for dl in &disp {
-        to_i32(positions.len().checked_add(dl.verts.len())?)?;
-        let is_smooth = dl.rt & CU_SMOOTH != 0;
-        match dl.kind {
-            Kind::Segm => {
-                let start = positions.len();
-                positions.extend_from_slice(&dl.verts);
-                for a in 0..dl.parts {
-                    let ofs = a * dl.nr;
-                    for b in 1..dl.nr {
-                        raw_edges.push([to_i32(start + ofs + b - 1)?, to_i32(start + ofs + b)?]);
-                    }
-                }
-            }
-            Kind::Poly => {
-                let start = positions.len();
-                positions.extend_from_slice(&dl.verts);
-                for a in 0..dl.parts {
-                    let ofs = a * dl.nr;
-                    for b in 0..dl.nr {
-                        let v1 = start + ofs + b;
-                        let v2 = if b == dl.nr - 1 {
-                            start + ofs
-                        } else {
-                            start + ofs + b + 1
-                        };
-                        raw_edges.push([to_i32(v1)?, to_i32(v2)?]);
-                    }
-                }
-            }
-            Kind::Index3 => {
-                let start = positions.len();
-                positions.extend_from_slice(&dl.verts);
-                for tri in &dl.tris {
-                    let a = start + tri[0] as usize;
-                    let b = start + tri[1] as usize;
-                    let c = start + tri[2] as usize;
-                    corner_verts.push(to_i32(a)?);
-                    corner_verts.push(to_i32(b)?);
-                    corner_verts.push(to_i32(c)?);
-                    face_offsets.push(to_i32(corner_verts.len())?);
-                    material_indices.push(dl.col);
-                    sharp_face.push(!is_smooth);
-                    let denom = dl.nr.saturating_sub(1).max(1) as f32;
-                    for &v in &[a, b, c] {
-                        let local = (v - start) as f32;
-                        uvs.push([local / denom, 0.0]);
-                    }
-                }
-            }
-            Kind::Surf => {
-                if dl.parts == 0 || dl.nr == 0 {
-                    continue;
-                }
-                let start = positions.len();
-                positions.extend_from_slice(&dl.verts);
-                for tri in &dl.tris {
-                    for &index in tri {
-                        corner_verts.push(to_i32(start + index as usize)?);
-                        let coordinate = (index as usize % dl.nr) as f32 / dl.nr as f32;
-                        uvs.push([coordinate, f32::from(index as usize >= dl.nr)]);
-                    }
-                    face_offsets.push(to_i32(corner_verts.len())?);
-                    material_indices.push(dl.col);
-                    sharp_face.push(true);
-                }
-                let cyc_u = dl.flags & DL_CYCL_U != 0;
-                let cyc_v = dl.flags & DL_CYCL_V != 0;
-                for a in 0..dl.parts {
-                    if !cyc_v && a == dl.parts - 1 {
-                        break;
-                    }
-                    let nr = dl.nr;
-                    let (mut p1, mut p2, mut p3, mut p4, b0) = if cyc_u {
-                        let p1 = start + nr * a;
-                        let p2 = p1 + nr - 1;
-                        (p1, p2, p1 + nr, p2 + nr, 0usize)
-                    } else {
-                        let p2 = start + nr * a;
-                        let p1 = p2 + 1;
-                        let p3 = p1 + nr;
-                        let p4 = p2 + nr;
-                        (p1, p2, p3, p4, 1usize)
-                    };
-                    if cyc_v && a == dl.parts - 1 {
-                        p3 -= dl.parts * nr;
-                        p4 -= dl.parts * nr;
-                    }
-                    let mut b = b0;
-                    while b < nr {
-                        let corners = [p1, p3, p4, p2];
-                        if corners
-                            .iter()
-                            .any(|&c| c < start || c >= start + dl.verts.len())
-                        {
-                            return None;
-                        }
-                        for &c in &corners {
-                            corner_verts.push(to_i32(c)?);
-                        }
-                        face_offsets.push(to_i32(corner_verts.len())?);
-                        material_indices.push(dl.col);
-                        sharp_face.push(!is_smooth);
-                        let mut orco_u = nr.saturating_sub(1);
-                        let mut orco_v = dl.parts.saturating_sub(1);
-                        if cyc_u {
-                            orco_u += 1;
-                            if cyc_v {
-                                orco_v += 1;
-                            }
-                        } else if cyc_v {
-                            orco_v += 1;
-                        }
-                        let denom_u = orco_u.max(1) as f32;
-                        let denom_v = orco_v.max(1) as f32;
-                        for (i, &c) in corners.iter().enumerate() {
-                            let v = c - start;
-                            let mut u = (v / nr) as f32 / denom_v;
-                            let mut vv = (v % nr) as f32 / denom_u;
-                            if (i == 1 || i == 2) && u == 0.0 {
-                                u = 1.0;
-                            }
-                            if (i == 0 || i == 1) && vv == 0.0 {
-                                vv = 1.0;
-                            }
-                            uvs.push([u, vv]);
-                        }
-                        p4 = p3;
-                        p3 += 1;
-                        p2 = p1;
-                        p1 += 1;
-                        b += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    if positions.iter().any(|p| p.iter().any(|x| !x.is_finite()))
-        || uvs.iter().any(|p| p.iter().any(|x| !x.is_finite()))
-    {
-        return None;
-    }
-    if positions.len() > i32::MAX as usize {
-        return None;
-    }
-
-    let mut edges: Vec<[i32; 2]> = Vec::new();
-    let mut edge_map: HashMap<(i32, i32), i32> = HashMap::new();
-    let mut corner_edges: Vec<i32> = vec![0; corner_verts.len()];
-    let face_count = face_offsets.len() - 1;
-    if face_count > 0 {
-        for f in 0..face_count {
-            let s = face_offsets[f] as usize;
-            let e = face_offsets[f + 1] as usize;
-            for c in s..e {
-                let a = corner_verts[c];
-                let b = corner_verts[if c + 1 == e { s } else { c + 1 }];
-                let key = if a < b { (a, b) } else { (b, a) };
-                let idx = if let Some(&idx) = edge_map.get(&key) {
-                    idx
-                } else {
-                    let idx = to_i32(edges.len())?;
-                    edges.push([key.0, key.1]);
-                    edge_map.insert(key, idx);
-                    idx
-                };
-                corner_edges[c] = idx;
-            }
-        }
-    }
-    {
-        for &e in &raw_edges {
-            let key = if e[0] < e[1] {
-                (e[0], e[1])
-            } else {
-                (e[1], e[0])
-            };
-            if let std::collections::hash_map::Entry::Vacant(slot) = edge_map.entry(key) {
-                let idx = to_i32(edges.len())?;
-                edges.push([key.0, key.1]);
-                slot.insert(idx);
-            }
-        }
-    }
-
-    let normals = compute_normals(&positions, &corner_verts, &face_offsets);
-    let uv_arc: Arc<[[f32; 2]]> = if uvs.is_empty() {
-        Arc::from(Vec::<[f32; 2]>::new())
-    } else {
-        Arc::from(uvs)
-    };
-    let uv_maps = if face_count > 0 {
-        vec![Float2Attribute {
-            name: "UVMap".to_string(),
-            domain: MeshDomain::Corner,
-            values: uv_arc.clone(),
-        }]
-    } else {
-        Vec::new()
-    };
-    Some(Mesh {
-        old: 0,
-        name: String::new(),
-        positions,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
-        uvs: uv_arc.clone(),
-        float2_attributes: if face_count > 0 {
-            vec![Float2Attribute {
-                name: "UVMap".to_string(),
-                domain: MeshDomain::Corner,
-                values: uv_arc,
-            }]
-        } else {
-            Vec::new()
-        },
-        uv_maps,
-        material_indices,
-        sharp_face,
-        sharp_edge: Vec::new(),
-        crease_edges: Vec::new(),
-        crease_vertices: Vec::new(),
-        vertex_groups: Vec::new(),
-        weights: Vec::new(),
-        custom_normals: None,
-        normals,
-        colors: Vec::new(),
-    })
-}
-
-fn compute_normals(positions: &[[f32; 3]], corners: &[i32], offsets: &[i32]) -> Vec<[f32; 3]> {
+fn compute_normals<I: Copy + Into<u32>>(positions: &[[f32; 3]], corners: &[I], face_size: usize) -> Vec<[f32; 3]> {
     let mut sums = vec![[0.0f32; 3]; positions.len()];
     let mut used = vec![false; positions.len()];
-    for pair in offsets.windows(2) {
-        let start = pair[0] as usize;
-        let verts = corners.get(start..pair[1] as usize).unwrap_or(&[]);
-        if verts.len() < 3 {
-            continue;
-        }
+    for verts in corners.chunks_exact(face_size.max(3)) {
         let mut n = [0.0f32; 3];
-        let mut a = match positions.get(verts[verts.len() - 1] as usize) {
+        let mut a = match positions.get(verts[verts.len() - 1].into() as usize) {
             Some(&p) => p,
             None => continue,
         };
         for &vi in verts {
-            let Some(&b) = positions.get(vi as usize) else {
+            let Some(&b) = positions.get(vi.into() as usize) else {
                 continue;
             };
             n[0] += (a[1] - b[1]) * (a[2] + b[2]);
@@ -2705,15 +2914,14 @@ fn compute_normals(positions: &[[f32; 3]], corners: &[i32], offsets: &[i32]) -> 
             [0.0, 0.0, 1.0]
         };
         for (i, &vi) in verts.iter().enumerate() {
-            let idx = vi as usize;
+            let idx = vi.into() as usize;
             let Some(&p) = positions.get(idx) else {
                 continue;
             };
-            let Some(&prev) = positions.get(verts[(i + verts.len() - 1) % verts.len()] as usize)
-            else {
+            let Some(&prev) = positions.get(verts[(i + verts.len() - 1) % verts.len()].into() as usize) else {
                 continue;
             };
-            let Some(&next) = positions.get(verts[(i + 1) % verts.len()] as usize) else {
+            let Some(&next) = positions.get(verts[(i + 1) % verts.len()].into() as usize) else {
                 continue;
             };
             let aa = v_norm(v_sub(prev, p));
@@ -2944,60 +3152,20 @@ mod tests {
     }
 
     #[test]
-    fn extruded_front_and_back_faces_point_outward() {
-        let points = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
-        let verts = points
-            .into_iter()
-            .flat_map(|[x, y]| [[x, y, -0.2], [x, y, 0.2]])
-            .collect();
-        let mut list = vec![DispList {
-            kind: Kind::Surf,
-            verts,
-            parts: 4,
-            nr: 2,
-            flags: DL_FRONT_CURVE | DL_BACK_CURVE | DL_CYCL_V,
-            col: 0,
-            rt: 0,
-            tris: vec![],
-        }];
-        fill_2d_disp(&mut list, CU_FRONT | CU_BACK).unwrap();
-        let mesh = disp_to_mesh(list).unwrap();
-        assert_eq!(mesh.face_count(), 8);
-        assert!(mesh.positions[0][2] > 0.);
-        for f in 0..mesh.face_count() {
-            let face = mesh.face_verts(f).unwrap();
-            let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[face[i] as usize]);
-            let n = v_cross(v_sub(b, a), v_sub(c, a));
-            assert!(v_dot(n, v_sub(a, [0.5, 0.5, 0.])) > 0.);
+    fn cyclic_surface_samples_period_without_duplicate_seam() {
+        let u = SurfaceAxis { points: 3, order: 2, samples: 6, cyclic: true, knots: vec![0., 1., 2., 3., 4., 5.] };
+        let v = SurfaceAxis { points: 2, order: 2, samples: 2, cyclic: false, knots: vec![0., 0., 1., 1.] };
+        let points = [[0., 0., 0., 1.], [2., 0., 0., 1.], [2., 0., 2., 1.],
+                      [0., 1., 0., 1.], [2., 1., 0., 1.], [2., 1., 2., 1.]];
+        let grid = make_surface_grid(&u, &v, &points, 0, 0).unwrap();
+        let ring = [[0., 0.], [1., 0.], [2., 0.], [2., 1.], [2., 2.], [1., 1.]];
+        for (vertices, [x,z]) in grid.verts.chunks_exact(2).zip(ring) {
+            assert_eq!(vertices, [[x, 0., z], [x, 1., z]]);
         }
-    }
-
-    #[test]
-    fn closed_profile_reuses_rings_and_preserves_winding() -> crate::Result<()> {
-        let mut file = Blend::parse(include_bytes!("../tests/instances.blend"))?;
-        let curve = file.ids("CU").next().unwrap();
-        let old = curve.old();
-        let flag = curve.field("flag").unwrap();
-        let offset = flag.offset();
-        let size = flag.bytes().len();
-        let bits = curve.int("flag") | CU_FILL_CAPS;
-        file.data_mut(old)?[offset..offset + size].copy_from_slice(&bits.to_le_bytes()[..size]);
-        let mesh = tessellate(&file, old).unwrap();
-        let mut directed = std::collections::HashSet::new();
-        let mut volume = 0.;
-        for i in 0..mesh.face_count() {
-            let face = mesh.face_verts(i).unwrap();
-            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
-                assert!(directed.insert((a, b)));
-            }
-            for j in 1..face.len() - 1 {
-                let [a, b, c] = [0, j, j + 1].map(|k| mesh.positions[face[k] as usize]);
-                volume += v_dot(a, v_cross(b, c)) / 6.;
-            }
-        }
-        assert!(directed.iter().all(|&(a, b)| directed.contains(&(b, a))));
-        assert!((0.3..0.4).contains(&volume));
-        Ok(())
+        let mesh = mesh_from_lists([grid], false).unwrap();
+        assert_eq!(mesh.positions.len(), 12);
+        assert_eq!(mesh.face_count(), 6);
+        assert!((0..6).map(|f|mesh.face_verts(f).unwrap()).any(|f|f.contains(&0) && f.contains(&10)));
     }
 
     #[test]

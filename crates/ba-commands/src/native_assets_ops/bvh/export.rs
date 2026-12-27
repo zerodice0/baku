@@ -269,10 +269,9 @@ pub(super) fn write(
         fps_base / fps
     );
     let mut prev = vec![DVec3::ZERO; bones.len()];
+    let sample = engine.pose_sampler(object).map_err(ShimError::command_error)?;
     options.frames.into_iter().try_for_each(|frame| {
-        let pose = engine
-            .evaluated_bone_matrices_at(object, frame as f32)
-            .map_err(ShimError::command_error)?;
+        let pose = sample(frame as f32).map_err(ShimError::command_error)?;
         let poses: HashMap<_, _> = pose
             .bones
             .iter()

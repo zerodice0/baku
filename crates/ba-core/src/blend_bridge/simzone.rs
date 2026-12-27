@@ -3,8 +3,13 @@
 
 use super::*;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
+    fs,
     hash::Hasher,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[path = "simzone_codec.rs"]
@@ -18,9 +23,61 @@ pub(crate) use codec::Files;
 #[path = "simzone_tests.rs"]
 mod tests;
 
+pub type ExternalReadResolver = Arc<dyn Fn(&Path) -> io::Result<PathBuf> + Send + Sync>;
+
 thread_local! {
     static DISK_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static EXTERNAL_RESOLVER: RefCell<Option<ExternalReadResolver>> = const { RefCell::new(None) };
     static CAPTURE: RefCell<Option<FrameCapture>> = const { RefCell::new(None) };
+}
+
+/// Temporarily permit external evaluation inputs only through `resolve`.
+/// A file script's implicit disk ban can only be lifted inside such a scope.
+pub fn with_external_read_resolver<T>(resolve: ExternalReadResolver, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ExternalReadResolver>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXTERNAL_RESOLVER.replace(self.0.take());
+            DISK_ALLOWED.set(self.1);
+        }
+    }
+    let _restore = Restore(EXTERNAL_RESOLVER.replace(Some(resolve)), DISK_ALLOWED.replace(true));
+    run()
+}
+
+pub(crate) fn external_reads_confined() -> bool {
+    EXTERNAL_RESOLVER.with_borrow(Option::is_some)
+}
+
+pub(crate) fn external_path(path: &Path) -> io::Result<Cow<'_, Path>> {
+    EXTERNAL_RESOLVER.with_borrow(|resolver| match resolver {
+        Some(resolve) => resolve(path).map(Cow::Owned),
+        None => Ok(Cow::Borrowed(path)),
+    })
+}
+
+pub(crate) fn external_open(path: impl AsRef<Path>) -> io::Result<fs::File> {
+    let path = external_path(path.as_ref())?;
+    if matches!(path, Cow::Owned(_)) && !fs::metadata(path.as_ref())?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular external input"));
+    }
+    fs::File::open(path.as_ref())
+}
+
+pub(crate) fn external_read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let path = external_path(path.as_ref())?;
+    if matches!(path, Cow::Owned(_)) && !fs::metadata(path.as_ref())?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular external input"));
+    }
+    fs::read(path.as_ref())
+}
+
+pub(crate) fn external_metadata(path: impl AsRef<Path>) -> io::Result<fs::Metadata> {
+    fs::metadata(external_path(path.as_ref())?.as_ref())
+}
+
+pub(crate) fn external_read_dir(path: impl AsRef<Path>) -> io::Result<fs::ReadDir> {
+    fs::read_dir(external_path(path.as_ref())?.as_ref())
 }
 
 pub fn without_external_reads<T>(run: impl FnOnce() -> T) -> T {
@@ -38,7 +95,7 @@ pub(in crate::blend_bridge) fn external_reads_allowed() -> bool {
     DISK_ALLOWED.get()
 }
 
-pub(super) fn volume_limit(remaining: usize) -> usize {
+pub(in crate::blend_bridge) fn volume_limit(remaining: usize) -> usize {
     remaining.saturating_mul(12).min(codec::MAX_BLOB_BYTES)
 }
 
@@ -138,7 +195,7 @@ fn capture_result(
 }
 
 #[derive(Debug)]
-struct NeedsState;
+pub(super) struct NeedsState;
 impl std::fmt::Display for NeedsState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("stateful Geometry Nodes evaluation needs a frame context")
@@ -177,104 +234,81 @@ struct Checkpoint {
     key: CacheKey,
     frame: i32,
     states: States,
-    cost: usize,
+    output: Option<Rc<Geo>>,
 }
 
 const CACHE_CHECKPOINTS: usize = 16;
-const CACHE_ELEMENTS: usize = 1_000_000;
 const MAX_REPLAY: i64 = 100_000;
 
 thread_local! {
     static CACHE: RefCell<VecDeque<Checkpoint>> = const { RefCell::new(VecDeque::new()) };
+    static CONTENT: RefCell<Option<ContentSnapshot>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn forget_simzone(object: u64) {
     CACHE.with_borrow_mut(|cache| cache.retain(|entry| entry.key.object != object));
 }
 
-fn geometry_cost(geo: &Geo, seen: &mut HashSet<*const Geo>) -> usize {
-    if !seen.insert(geo) {
-        return 0;
-    }
-    let attributes = geo.attrs.iter().map(|a| a.data.len()).sum::<usize>();
-    let size = 1
-        + geo.positions.len()
-        + geo.edges.len()
-        + geo.corner_verts.len()
-        + geo.corner_edges.len()
-        + geo.face_offsets.len()
-        + attributes;
-    let size = size.saturating_add(match &geo.volume {
-        Some(gn_volume::VolumeComponent::Archive { bytes,.. }) => bytes.len().div_ceil(12),
-        Some(gn_volume::VolumeComponent::Grids(grids)) => grids.total_voxels(),
-        None => 0,
-    });
-    let size = size.saturating_add(
-        geo.components
-            .iter()
-            .map(|component| geometry_cost(component, seen))
-            .sum::<usize>(),
-    );
-    geo.instances.as_ref().map_or(size, |instances| {
-        size.saturating_add(instances.handles.len())
-            .saturating_add(instances.attrs.iter().map(|a| a.data.len()).sum::<usize>())
-            .saturating_add(
-                instances
-                    .references
-                    .iter()
-                    .flatten()
-                    .map(|geo| geometry_cost(geo, seen))
-                    .sum::<usize>(),
-            )
-    })
-}
-
-fn value_cost(
-    value: &Value,
-    seen: &mut HashSet<*const Geo>,
-    bundles: &mut HashSet<*const simzone_values::Bundle>,
-    depth: usize,
-) -> usize {
-    match value {
-        Value::Geo(Some(geo)) => geometry_cost(geo, seen),
-        Value::Text(text) => text.len().max(1),
-        Value::Grid(Some(grid)) => grid.len().max(1),
-        Value::Bundle(_) if depth >= 64 => CACHE_ELEMENTS + 1,
-        Value::Bundle(bundle) if bundles.insert(Rc::as_ptr(bundle)) => {
-            bundle.iter().fold(1usize, |cost, (name, ty, value)| {
-                cost.saturating_add(name.len() + ty.len())
-                    .saturating_add(value_cost(value, seen, bundles, depth + 1))
-            })
-        }
-        _ => 1,
-    }
-}
-
-fn checkpoint(key: CacheKey, frame: i32, states: &States) {
-    let mut seen = HashSet::new();
-    let mut bundles = HashSet::new();
-    let mut cost = 0usize;
-    for values in states.values() {
-        for value in values.values() {
-            cost = cost.saturating_add(value_cost(value, &mut seen, &mut bundles, 0));
-        }
-    }
-    if cost > CACHE_ELEMENTS || states.is_empty() {
-        return;
-    }
+fn checkpoint(key: CacheKey, frame: i32, states: &States, output: Option<&Rc<Geo>>) {
+    if states.is_empty() { return; }
     CACHE.with_borrow_mut(|cache| {
-        cache.retain(|c| c.key != key || c.frame != frame);
-        let mut occupied: usize = cache.iter().map(|c| c.cost).sum();
-        while cache.len() >= CACHE_CHECKPOINTS || occupied + cost > CACHE_ELEMENTS {
-            occupied -= cache.pop_front().expect("occupied checkpoints").cost;
-        }
-        cache.push_back(Checkpoint {
-            key,
-            frame,
-            states: states.clone(),
-            cost,
+        cache.retain(|c| {
+            if (c.key.object, c.key.modifier) != (key.object, key.modifier) { return true; }
+            c.key == key && c.frame != frame
         });
+        // One state advances the simulation. Also keep its predecessor for
+        // repeated reads of the same frame (geometry and Viewer, for example).
+        // These handles share their frozen columns with the evaluation result;
+        // the voxel or vertex count must not decide whether a state can advance.
+        let previous = cache.iter().rposition(|c| c.key == key);
+        let mut i = 0;
+        cache.retain(|c| {
+            let keep = c.key != key || previous == Some(i);
+            i += 1;
+            keep
+        });
+        if cache.len() == CACHE_CHECKPOINTS { cache.pop_front(); }
+        let output = output.filter(|geo| states.values().any(|items| items.values().any(|value|
+            matches!(value, Value::Geo(Some(item)) if Rc::ptr_eq(item, geo))))).cloned();
+        cache.push_back(Checkpoint { key, frame, states: states.clone(), output });
     });
+}
+
+struct ContentSnapshot {
+    file: Blend<'static>,
+    scene: u64,
+    fields: [(usize, usize); 2],
+    hash: u64,
+}
+
+impl ContentSnapshot {
+    fn matches(&self, file: &Blend<'_>, scene: u64, fields: [(usize, usize); 2]) -> bool {
+        if (self.scene, self.fields) != (scene, fields) {
+            return false;
+        }
+        let Some((old, new)) = self.file.id_payload(scene).zip(file.id_payload(scene)) else {
+            return false;
+        };
+        let [(a, b), (c, d)] = fields;
+        if old.len() != new.len() || d > new.len()
+            || old[..a] != new[..a] || old[b..c] != new[b..c] || old[d..] != new[d..]
+        {
+            return false;
+        }
+        if old[a..b] == new[a..b] && old[c..d] == new[c..d] {
+            return file.same_bytes(&self.file);
+        }
+        // Rewrite just the two frame fields in a shallow snapshot. The codec
+        // compares touched blocks via its edit journal or shared byte ranges;
+        // other scene fields, DATA and input IDs must still match exactly.
+        let mut scene_payload = new.to_vec();
+        scene_payload[a..b].copy_from_slice(&old[a..b]);
+        scene_payload[c..d].copy_from_slice(&old[c..d]);
+        file.with_delta(ba_blend::BlockDelta {
+            changed_ids: vec![(scene, scene_payload)],
+            ..Default::default()
+        }).is_ok_and(|normalized| normalized.same_bytes(&self.file))
+    }
 }
 
 struct ContentHash {
@@ -311,23 +345,30 @@ fn content_key(
 ) -> Result<CacheKey> {
     let time_field = |name| -> Result<(usize, usize)> {
         let field = scene.field(name).context("missing scene time property")?;
-        let start = field.file_offset();
+        let start = field.offset();
         Ok((start, start + field.bytes().len()))
     };
-    let mut excluded = [time_field("r.cfra")?, time_field("r.subframe")?];
-    excluded.sort_unstable();
-    let mut writer = ContentHash {
-        hasher: std::collections::hash_map::DefaultHasher::new(),
-        included: [(0, excluded[0].0), (excluded[0].1, excluded[1].0), (excluded[1].1, usize::MAX)],
-        offset: 0,
+    let mut fields = [time_field("r.cfra")?, time_field("r.subframe")?];
+    fields.sort_unstable();
+    let hit = CONTENT.with_borrow(|cached| {
+        cached.as_ref().filter(|cached| cached.matches(file, scene.old(), fields)).map(|cached| cached.hash)
+    });
+    let content = if let Some(hash) = hit {
+        hash
+    } else {
+        let [(a, b), (c, d)] = fields;
+        let start = scene.block_start();
+        let mut writer = ContentHash {
+            hasher: std::collections::hash_map::DefaultHasher::new(),
+            included: [(0, start + a), (start + b, start + c), (start + d, usize::MAX)],
+            offset: 0,
+        };
+        file.write(&mut writer, ba_blend::Compression::Raw)?;
+        let hash = writer.hasher.finish();
+        CONTENT.replace(Some(ContentSnapshot { file: file.clone_shared(), scene: scene.old(), fields, hash }));
+        hash
     };
-    file.write(&mut writer, ba_blend::Compression::Raw)?;
-    Ok(CacheKey {
-        content: writer.hasher.finish(),
-        object,
-        modifier,
-        group,
-    })
+    Ok(CacheKey { content, object, modifier, group })
 }
 
 fn scene_range(scene: ba_blend::Value<'_>) -> (i32, i32) {
@@ -438,6 +479,20 @@ fn inventory(
     Ok(zones)
 }
 
+pub(super) enum StepOutput {
+    Geometry(Option<Rc<Geo>>),
+    Viewer(Option<gn_viewer::Capture>),
+}
+
+pub(super) fn evaluate_viewer<'f, 'c>(
+    file: &'f Blend<'_>, group: u64, input: Geo, remaining: &mut usize, context: &NodesContext<'c>,
+    object: u64, inputs: Option<ModifierInputs<'f>>, modifier: u64, viewer: &gn_viewer::Path,
+) -> Result<gn_viewer::Capture> {
+    let (output,_) = evaluate_steps(file,None,group,input,remaining,Some(context),object,inputs,modifier,Some(viewer))?;
+    let StepOutput::Viewer(Some(capture)) = output else { unreachable!("final Viewer step returned no capture"); };
+    Ok(capture)
+}
+
 pub(super) fn evaluate<'f, 'c>(
     file: &'f Blend<'_>,
     synthetic: Option<&'f Synthetic>,
@@ -449,25 +504,34 @@ pub(super) fn evaluate<'f, 'c>(
     inputs: Option<ModifierInputs<'f>>,
     modifier: u64,
 ) -> Result<(Geo, States)> {
+    let (output,states) = evaluate_steps(file,synthetic,group,input,remaining,context,object,inputs,modifier,None)?;
+    let StepOutput::Geometry(result) = output else { unreachable!("geometry step returned Viewer data"); };
+    let mut geo = match result.map(Rc::try_unwrap) {
+        Some(Ok(geo)) => geo,
+        Some(Err(shared)) => {
+            charge(remaining,shared.size())?;
+            (*shared).clone()
+        }
+        None => Geo::default(),
+    };
+    geo.attrs.retain(|attr| !attr.name.starts_with(".anon."));
+    Ok((geo,states))
+}
+
+fn evaluate_steps<'f, 'c>(
+    file: &'f Blend<'_>, synthetic: Option<&'f Synthetic>, group: u64, input: Geo,
+    remaining: &mut usize, context: Option<&NodesContext<'c>>, object: u64,
+    inputs: Option<ModifierInputs<'f>>, modifier: u64, viewer: Option<&gn_viewer::Path>,
+) -> Result<(StepOutput,States)> {
     let input = Rc::new(input);
-    let run = |remaining: &mut usize, step| {
-        evaluate_group_step(
-            file,
-            synthetic,
-            group,
-            input.clone(),
-            remaining,
-            context,
-            object,
-            inputs,
-            step,
-        )
+    let run = |remaining: &mut usize, step, advancing| {
+        run_step(file,synthetic,group,input.clone(),remaining,context,object,inputs,step,viewer,advancing)
     };
     let initial = *remaining;
     let first = if capture_requested(object, modifier) {
         Err(NeedsState.into())
     } else {
-        run(remaining, None)
+        run(remaining, None, false)
     };
     let (result, states) = match first {
         Ok((result, _)) => (result, States::new()),
@@ -506,14 +570,21 @@ pub(super) fn evaluate<'f, 'c>(
                 .map(|spec| spec.end)
                 .max()
                 .unwrap_or(last);
-            let key = synthetic
-                .is_none()
+            let key = (synthetic.is_none() && viewer.is_none())
                 .then(|| content_key(file, scene, object, modifier, group))
                 .transpose()?;
             let mut previous = States::new();
             let mut next = start.min(last);
             let last_sim = end.min(last);
             if let Some(key) = key {
+                if target == last as f32 && !capture_requested(object, modifier)
+                    && let Some((output, states)) = CACHE.with_borrow(|cache| {
+                        let hit = cache.iter().find(|c| c.key == key && c.frame == last)?;
+                        Some((hit.output.clone()?, hit.states.clone()))
+                    })
+                {
+                    return Ok((StepOutput::Geometry(Some(output)), states));
+                }
                 CACHE.with_borrow(|cache| {
                     if let Some(checkpoint) = cache
                         .iter()
@@ -561,16 +632,23 @@ pub(super) fn evaluate<'f, 'c>(
                         remaining,
                         step,
                         DISK_ALLOWED.get(),
+                        viewer,
                     )?
                 } else {
-                    run(remaining, Some(step))?
+                    run(remaining, Some(step), !final_sample)?
                 };
                 let step = step.context("missing simulation step")?;
                 previous = step.previous;
                 previous.extend(step.current);
-                if time == frame as f32 && frame >= start && frame <= last_sim {
+                if time == frame as f32 && frame >= start && frame <= last_sim
+                    && frame >= last_sim.saturating_sub(1)
+                {
                     if let Some(key) = key {
-                        checkpoint(key, frame, &previous);
+                        let output = match &geo {
+                            StepOutput::Geometry(output) if final_sample => output.as_ref(),
+                            _ => None,
+                        };
+                        checkpoint(key, frame, &previous, output);
                     }
                 }
                 if final_sample {
@@ -583,17 +661,23 @@ pub(super) fn evaluate<'f, 'c>(
         }
         Err(error) => return Err(error),
     };
-    drop(input);
-    let mut geo = match result.map(Rc::try_unwrap) {
-        Some(Ok(geo)) => geo,
-        Some(Err(shared)) => {
-            charge(remaining, shared.size())?;
-            (*shared).clone()
-        }
-        None => Geo::default(),
-    };
-    geo.attrs.retain(|attr| !attr.name.starts_with(".anon."));
-    Ok((geo, states))
+    Ok((result,states))
+}
+
+pub(super) fn run_step<'f>(
+    file: &'f Blend<'_>, synthetic: Option<&'f Synthetic>, group: u64, input: Rc<Geo>,
+    remaining: &mut usize, context: Option<&NodesContext<'_>>, object: u64, inputs: Option<ModifierInputs<'f>>,
+    step: Option<Step>, viewer: Option<&gn_viewer::Path>, advancing: bool,
+) -> Result<(StepOutput,Option<Step>)> {
+    if let Some(viewer) = viewer {
+        let mut interp = new_interpreter(file,synthetic,input,remaining,context,object,inputs,step)?;
+        let root = interp.root_frame(group)?;
+        let capture = gn_viewer::capture_frame(&mut interp,&root,viewer,advancing)?;
+        Ok((StepOutput::Viewer(capture),interp.simulation.take()))
+    } else {
+        let (geo,step) = evaluate_group_step(file,synthetic,group,input,remaining,context,object,inputs,step)?;
+        Ok((StepOutput::Geometry(geo),step))
+    }
 }
 
 enum BakeSource<'a> {
@@ -628,7 +712,7 @@ fn bake_source<'a>(
     let disk = target == 2 || (target == 0 && modifier.int("bake_target") == 2);
     if disk && DISK_ALLOWED.get() {
         let root = disk_dir(modifier, row, dir?)?;
-        if root.join("meta").is_dir() {
+        if external_metadata(root.join("meta")).is_ok_and(|meta| meta.is_dir()) {
             return Some((BakeSource::Disk(root), still));
         }
     }

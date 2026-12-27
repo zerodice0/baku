@@ -59,12 +59,12 @@ fn hue_channels(h: f32) -> [f32; 3] {
 fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
     hue_channels(h).map(|c| ((c - 1.) * s + 1.) * v)
 }
-fn hsl_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
+pub(super) fn hsl_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
     let chroma = (1. - (2. * l - 1.).abs()) * s;
     hue_channels(h).map(|c| (c - 0.5) * chroma + l)
 }
 
-fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+pub(super) fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = rgb;
     let cmax = r.max(g).max(b);
     let cmin = r.min(g).min(b);

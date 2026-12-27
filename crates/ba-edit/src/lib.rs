@@ -26,10 +26,12 @@ mod master;
 pub mod meter;
 pub mod mix;
 pub mod model;
+pub mod otio;
 pub mod mp4;
 mod overlay;
 pub use overlay::Overlay;
 pub mod paint;
+pub mod python_draw;
 mod parallel;
 mod picture;
 mod plate;
@@ -48,6 +50,7 @@ pub use takes::{
 pub mod time;
 pub mod vse_audio;
 pub mod vse_text;
+pub mod vse_time;
 mod window;
 
 pub use asset::{Asset, AssetIndex, MediaKind};
@@ -60,6 +63,6 @@ pub use project::{Delta, Op, PROJECT_SCHEMA, Project, Revision, SnapshotDiff, Su
 pub use reel::PinnedFrame;
 pub use request::{ACTIONS, request};
 pub const MIX_HELP: &str = include_str!("mix-help.txt");
-pub use ingest::decode_audio_48k_stereo;
+pub use ingest::{decode_audio_48k_stereo, decode_audio_bytes_48k_stereo, decode_audio_with_channels, decode_playback_audio, decode_source_audio_stereo, decode_source_audio_sum, decode_source_audio_layout};
 pub use sound::{AudioSource, SoundProof};
 pub use window::{Item, Window};

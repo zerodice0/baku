@@ -14,7 +14,11 @@ fn storage(node: Record<'_>) -> Option<Record<'_>> {
 }
 
 // The Cryptomatte interchange format uses MurmurHash3 x86_32 to label names.
-fn name_code(name: &str) -> f32 {
+pub(crate) fn name_code(name: &str) -> f32 {
+    hash_code(name_hash(name))
+}
+
+fn name_hash(name: &str) -> u32 {
     fn mix(k: u32) -> u32 {
         k.wrapping_mul(0xcc9e2d51)
             .rotate_left(15)
@@ -32,7 +36,42 @@ fn name_code(name: &str) -> f32 {
     h ^= name.len() as u32;
     h = (h ^ (h >> 16)).wrapping_mul(0x85ebca6b);
     h = (h ^ (h >> 13)).wrapping_mul(0xc2b2ae35);
-    hash_code(h ^ (h >> 16))
+    h ^ (h >> 16)
+}
+
+impl NativeEngine {
+    /// The EXR header entries Blender records for the Cryptomatte pass
+    /// `name`, such as `ViewLayer.CryptoObject`.
+    pub fn cryptomatte_metadata(&self, name: &str) -> Result<[(String, String); 4]> {
+        let mut manifest = serde_json::Map::new();
+        let mut add = |name: &str| {
+            manifest.entry(name.to_owned()).or_insert_with(|| json!(format!("{:08x}", name_hash(name))));
+        };
+        let (snapshot,sidecar) = self.preview_snapshot_and_sidecar();
+        let material = name.ends_with("CryptoMaterial");
+        let materials: rustc_hash::FxHashMap<_,_> = if material {
+            sidecar.material_ids().into_iter().map(|(name,id)| (id,name)).collect()
+        } else { Default::default() };
+        let objects = (!material).then(|| crate::eevee::cryptomatte::ObjectNames::new(&sidecar));
+        for entity in crate::scene::entities(&snapshot) {
+            if entity.visibility & 1 == 0 || entity.geometry == [0;16] { continue; }
+            if let Some(objects) = &objects {
+                if let Some(name) = objects.resolve(&snapshot,&entity,name.ends_with("CryptoAsset")) { add(name); }
+            } else if let Some(mesh) = snapshot.mesh_view(entity.geometry) {
+                for slot in crate::dom::render::entity_slot_ids(&snapshot,&entity,mesh.slots) {
+                    if let Some(name) = materials.get(&slot) { add(name); }
+                }
+            }
+        }
+        let layer = &format!("{:08x}", name_hash(name))[..7];
+        let entry = |key: &str, value: String| (format!("cryptomatte/{layer}/{key}"), value);
+        Ok([
+            entry("name", name.to_owned()),
+            entry("hash", "MurmurHash3_32".into()),
+            entry("conversion", "uint32_to_float32".into()),
+            entry("manifest", serde_json::Value::Object(manifest).to_string()),
+        ])
+    }
 }
 
 fn hash_code(h: u32) -> f32 {

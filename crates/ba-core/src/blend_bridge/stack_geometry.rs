@@ -16,6 +16,45 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
     reconstruct(mesh.positions.len(), &mesh.corner_verts, &mesh.face_offsets, &mut mesh.edges, &mut mesh.corner_edges)
 }
 
+/// Rebuild the edges of a mesh without loose edges as `mesh_calc_edges` does:
+/// in face corner order, each closing edge first, stored low vertex first.
+/// Meshes of 1000 faces or more use one table per low vertex bit pattern.
+pub(super) fn calc_edges(mesh: &mut Mesh) -> Result<()> {
+    let faces = mesh.face_offsets.len().saturating_sub(1);
+    let tables = if faces < 1000 {
+        1
+    } else {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+        1 << threads.ilog2()
+    };
+    let mut maps: Vec<(FxHashMap<u64, i32>, Vec<[i32; 2]>)> = vec![Default::default(); tables];
+    let mut slots = vec![(0u8, 0i32); mesh.corner_verts.len()];
+    for pair in mesh.face_offsets.windows(2) {
+        let (start, end) = (pair[0] as usize, pair[1] as usize);
+        ensure!(start <= end && end <= mesh.corner_verts.len(), "invalid face offsets");
+        for corner in start..end {
+            // The edge from the previous corner belongs to that corner.
+            let previous = if corner == start { end - 1 } else { corner - 1 };
+            let (a, b) = (mesh.corner_verts[previous], mesh.corner_verts[corner]);
+            let table = a.min(b) as usize & (tables - 1);
+            let (ids, edges) = &mut maps[table];
+            let id = *ids.entry(edge_key(a, b)).or_insert_with(|| {
+                edges.push([a.min(b), a.max(b)]);
+                edges.len() as i32 - 1
+            });
+            slots[previous] = (table as u8, id);
+        }
+    }
+    let mut starts = Vec::with_capacity(tables);
+    mesh.edges.clear();
+    for (_, edges) in &maps {
+        starts.push(mesh.edges.len() as i32);
+        mesh.edges.extend_from_slice(edges);
+    }
+    mesh.corner_edges = slots.into_iter().map(|(table, id)| starts[usize::from(table)] + id).collect();
+    Ok(())
+}
+
 fn edge_key(a: i32, b: i32) -> u64 {
     (u64::from(a.min(b) as u32) << 32) | u64::from(a.max(b) as u32)
 }

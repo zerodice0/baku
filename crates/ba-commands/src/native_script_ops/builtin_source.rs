@@ -21,6 +21,17 @@ const BPY: &str = concat!(
 const MATHUTILS: &str = include_str!("../handlers/mathutils.js");
 const BMESH: &str = include_str!("bmesh.js");
 const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("../handlers/bpy_extras_object_utils.js");
+// Blender's interface classes and the runtime that records their layouts.
+const BL_UI: &str = concat!(
+    include_str!("ui/runtime.js"), "\n",
+    include_str!("ui/bl_ui.js"), "\n",
+    include_str!("ui/storm.js"), "\n",
+    // Draw code Blender has in C++: its layout API, the templates and the translated panels.
+    include_str!("ui/cpp_runtime.js"), "\n",
+    include_str!("ui/cpp_templates.js"), "\n",
+    include_str!("ui/cpp_operators.js"), "\n",
+    include_str!("ui/bl_cpanels.js"),
+);
 
 // "bl_ops" as a program imports it: the run's operator table, bound to bpy.
 const BL_OPS_PROGRAM: &str = r#"import { __table_has as has, __table_call as call, __table_poll as poll } from "bpy";
@@ -29,8 +40,8 @@ function bind() { throw new Error("bl_ops.bind: the operator table is bound to t
 export { bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings };
 "#;
 pub(super) const BL_OPS_PROGRAM_ID: &str = "bl_ops.program";
-pub(super) const BUILTINS: [&str; 6] = [
-    "bpy", "mathutils", "bmesh", "bpy_extras.object_utils", "bl_ops", BL_OPS_PROGRAM_ID,
+pub(super) const BUILTINS: [&str; 7] = [
+    "bpy", "mathutils", "bmesh", "bpy_extras.object_utils", "bl_ops", BL_OPS_PROGRAM_ID, "bl_ui",
 ];
 
 pub(super) fn source(id: &str) -> String {
@@ -41,6 +52,7 @@ pub(super) fn source(id: &str) -> String {
         "bpy_extras.object_utils" => BPY_EXTRAS_OBJECT_UTILS.to_owned(),
         "bl_ops" => ba_bl_ops::js_module_source(),
         BL_OPS_PROGRAM_ID => BL_OPS_PROGRAM.to_owned(),
+        "bl_ui" => BL_UI.to_owned(),
         _ => unreachable!("unknown builtin module"),
     }
 }
@@ -52,7 +64,7 @@ pub(super) const OPERATORS: &str = "bl_ops.boot";
 
 const MATHUTILS_EXPORTS: &str = "Vector, Matrix, Euler, Quaternion, Color";
 const OPS_EXPORTS: &str = "bind, register, has, poll, call, install_specs, object_data_add, add_object_align_init, report_warning, warnings, drain_warnings";
-const BPY_EXPORTS: &str = "data, context, ops, path, types, __table_has, __table_call, __table_poll";
+const BPY_EXPORTS: &str = "data, context, ops, path, app, types, utils, __table_has, __table_call, __table_poll, __ui_pack, __ui_meta, __ui_presets, __ui_region_categories, __track_origins, __wrap";
 
 fn export_aliases(block: &str) -> String {
     block.split(',').filter_map(|item| {
@@ -67,14 +79,13 @@ fn export_aliases(block: &str) -> String {
     }).collect::<Vec<_>>().join(", ")
 }
 
-/// The large modules' bytecode belongs to the shared, copy-on-write VM image.
-/// Only bpy's bind step needs per-run host functions; its factory is compiled
-/// into the image but runs anew so that RNA references cannot leak across runs.
+/// The shared VM image contains bpy's prototypes and functions. Only the
+/// module bindings, host objects and RNA roots are installed for each run.
 #[allow(dead_code)] // Only build.rs calls this: these two factories depend on no install paths.
 pub(super) fn boot_modules() -> Result<Vec<CompiledModule>, String> {
-    let (mathutils, _) = MATHUTILS.split_once("\nexport const Vector =")
+    let (mathutils, _) = MATHUTILS.split_once("\nconst __MU = __initialize_mathutils(__rna);")
         .ok_or("mathutils exports changed")?;
-    let mathutils = format!("return {{__baku_bind_mathutils: function (__rna) {{{mathutils}\nreturn __MU;\n}}}};");
+    let mathutils = format!("{mathutils}\nreturn {{__baku_bind_mathutils: __initialize_mathutils}};");
 
     let (before_bpy, exports) = BPY.split_once("export {")
         .ok_or("bpy exports changed")?;
@@ -82,16 +93,21 @@ pub(super) fn boot_modules() -> Result<Vec<CompiledModule>, String> {
         .ok_or("bpy exports changed")?;
     let (default, tail) = tail.split_once(";\n")
         .ok_or("bpy default export changed")?;
-    let bpy = format!("return {{__baku_bind_bpy: function (__rna, fs, math, operators) {{{}{tail}\nreturn {{{}, default: {default}}};\n}}}};",
-        before_bpy.replace(
-            "import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from \"mathutils\";",
-            "const { Vector: __Vector, Matrix: __Matrix, Euler: __Euler, Quaternion: __Quaternion, Color: __Color } = math;",
-        ).replace(
-            "import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from \"bl_ops\";",
-            "const { bind: __blops_bind, has: __blops_has, poll: __blops_poll, call: __blops_call, warnings: __blops_take_warnings, report_warning: __blops_report_warning } = operators;",
-        ),
-        export_aliases(exports),
+    let body = before_bpy.replace(
+        "import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from \"mathutils\";",
+        "let __Vector, __Matrix, __Euler, __Quaternion, __Color;",
+    ).replace(
+        "import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from \"bl_ops\";",
+        "let __blops_bind, __blops_has, __blops_poll, __blops_call, __blops_take_warnings, __blops_report_warning;",
     );
+    let bpy = format!(r#"{body}{tail}
+return {{__baku_bind_bpy: function (__rna, fs, math, operators) {{
+    if (__host !== undefined) throw new Error("bpy is already bound");
+    ({{ Vector: __Vector, Matrix: __Matrix, Euler: __Euler, Quaternion: __Quaternion, Color: __Color }} = math);
+    ({{ bind: __blops_bind, has: __blops_has, poll: __blops_poll, call: __blops_call, warnings: __blops_take_warnings, report_warning: __blops_report_warning }} = operators);
+    const bpy = {default};
+    return {{{}, default: bpy}};
+}}}};"#, export_aliases(exports));
 
     let runtime = Runtime::make().limits(Limits {
         max_source_bytes: Some(4 << 20),

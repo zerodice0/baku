@@ -58,7 +58,9 @@ fn sample(part: Value<'_>, seed: i64, index: usize, row: Channels) -> Option<Cac
     let rotation = row.rotation.and_then(|[w, x, y, z]| {
         let q = Quat::from_xyzw(x, y, z, w);
         let len_sq = q.length_squared();
-        (len_sq.is_finite() && len_sq > 1e-20).then(|| q.normalize())
+        // A stored unit rotation is the exact simulated state.
+        (len_sq.is_finite() && len_sq > 1e-20)
+            .then(|| if (len_sq - 1.).abs() < 1e-6 { q } else { q.normalize() })
     }).unwrap_or_else(|| {
         if part.int("flag") & (1 << 9) != 0 { track(velocity.unwrap_or(Vec3::ZERO)) }
         else { Quat::IDENTITY }
@@ -86,6 +88,7 @@ fn sample(part: Value<'_>, seed: i64, index: usize, row: Channels) -> Option<Cac
             boid_acceleration, boid_health, boid_mode,
             boid_ground: 0,
             boid_down: -(rotation * Vec3::Z),
+            boid_wander: Vec3::ZERO,
             sph_density: 0.,
             birth, death,
             size: size.unwrap_or_else(|| part.float("size") * (1. - part.float("randsize") * psys_frand(seed, index + 1))),
@@ -113,14 +116,20 @@ impl CachedParticle {
             let t = ((frame - start) / (end - start)).clamp(0.0, 1.0);
             let dt = (end - start) * timestep;
             if self.has_velocity && other.has_velocity {
+                let t2 = t * t;
+                let k = 6. * (t2 - t) / dt;
+                let velocity = (a.position - b.position) * k
+                    + a.velocity * (3. * t2 - 4. * t + 1.)
+                    + b.velocity * (3. * t2 - 2. * t);
                 a.position = hermite(a, &b, t, dt);
-                a.velocity = a.velocity.lerp(b.velocity, t);
+                a.velocity = velocity;
             } else {
                 a.velocity = if dt != 0.0 { (b.position - a.position) / dt } else { Vec3::ZERO };
                 a.position = a.position.lerp(b.position, t);
             }
             a.rotation = a.rotation.slerp(b.rotation, t).normalize();
             a.angular = a.angular.lerp(b.angular, t);
+            a.boid_down = -(a.rotation * Vec3::Z);
             a.size = match (self.has_size, other.has_size) {
                 (true, true) => a.size + (b.size - a.size) * t,
                 (false, true) => b.size,
@@ -165,7 +174,7 @@ impl<'a> Disk<'a> {
             }
             base.push('_');
             let suffix = format!("_{:02}.bphys", cache.int("index").max(0));
-            let mut dirs = std::fs::read_dir(&root)?.filter_map(Result::ok)
+            let mut dirs = crate::blend_bridge::external_read_dir(&root)?.filter_map(Result::ok)
                 .filter_map(|entry| {
                     if !entry.file_name().to_string_lossy().starts_with("blendcache_") { return None; }
                     let dir = entry.path().canonicalize().ok()?;
@@ -174,7 +183,7 @@ impl<'a> Disk<'a> {
             dirs.sort_unstable();
             dirs.dedup();
             for dir in dirs {
-                let frames = std::fs::read_dir(&dir)?.filter_map(Result::ok).filter_map(|entry| {
+                let frames = crate::blend_bridge::external_read_dir(&dir)?.filter_map(Result::ok).filter_map(|entry| {
                     let name = entry.file_name();
                     let frame = name.to_str()?.strip_prefix(&base)?.strip_suffix(&suffix)?.parse().ok()?;
                     let path = entry.path().canonicalize().ok()?;
@@ -191,7 +200,7 @@ impl<'a> Disk<'a> {
 
     fn read(&self, system: Value<'_>, part: Value<'_>, frame: i32) -> Option<Rows> {
         let decode = |path: &Path| {
-            let bytes = cache::read_file_bounded(path)?;
+            let bytes = crate::blend_bridge::eval::cache_geometry::read_external_cache(path)?;
             let data = cache::parse_bphys_particles(&bytes)?;
             if data.totpoint > MAX_PARTICLES { return None; }
             if data.totpoint == 0 { return Some(Vec::new()); }
@@ -207,13 +216,16 @@ impl<'a> Disk<'a> {
                     angular: data.avelocities.as_ref().map(|v| v[i].into()),
                     size: data.sizes.as_ref().map(|v| v[i]),
                     times: data.times.as_ref().map(|v| v[i].into()),
-                    boid: None,
+                    boid: data.boids.as_ref().map(|rows| {
+                        let b = rows[i];
+                        (b.acceleration.into(), b.health, b.mode)
+                    }),
                 };
                 if let Some(sample) = sample(part, seed, index, row) { rows.push((index, sample)); }
             }
             Some(sort_rows(rows))
         };
-        crate::blend_bridge::eval::cache_geometry::candidate_point_cache_paths(self.cache, self.owner, self.dir, frame)
+        crate::blend_bridge::eval::cache_geometry::candidate_point_cache_paths(self.cache, self.owner, self.dir, None, frame)
             .iter().find_map(|path| decode(path))
             .or_else(|| self.discovered.get(&frame).and_then(|path| decode(path)))
     }
@@ -226,7 +238,7 @@ fn bounds(cache: Value<'_>) -> (i32, i32, i32) {
     (start, end, step)
 }
 
-pub(in crate::blend_bridge) fn from_cache_indexed(
+pub(crate) fn from_cache_indexed(
     system: Value<'_>, part: Value<'_>, cache: Value<'_>, frame: f32, source: (&Object, &Path),
 ) -> Result<Option<Vec<(usize, Particle)>>> {
     ensure!(frame.is_finite(), "invalid particle cache frame");
@@ -243,6 +255,7 @@ fn sample_cache(
 ) -> Result<Option<Vec<(usize, Particle)>>> {
     let flags = cache.int("flag");
     let baked = flags & BAKED != 0;
+    let authoritative = cache_is_authoritative(cache);
     let (start, end, step) = bounds(cache);
     let lookup = frame.clamp(start as f32, end as f32);
     let (left, right) = if flags & (DISK | EXTERNAL) != 0 {
@@ -284,11 +297,16 @@ fn sample_cache(
             if t > lookup && right.is_none_or(|(f, _)| f > t) { right = Some((t, entry)); }
             if t == lookup { right = None; break; }
         }
-        if !baked && right.is_none() && left.is_some_and(|(f, _)| lookup - f > 1.0) { left = None; }
-        if !baked && left.is_none() { right = None; }
+        if !authoritative && left.is_none_or(|(t, _)| t < lookup) && right.is_none() {
+            return Ok(None);
+        }
+        if !authoritative && left.is_none() { right = None; }
         let decode = |(t, entry)| embedded_frame(system, part, entry).map(|rows| (t, rows));
         (left.map(decode).transpose()?, right.map(decode).transpose()?)
     };
+    if !authoritative && left.as_ref().is_none_or(|(t, _)| *t < lookup) && right.is_none() {
+        return Ok(None);
+    }
     let rows = match (left, right) {
         (Some((start, left)), Some((end, right))) if start < lookup && lookup < end => {
             let timestep = part.float("timetweak") * 0.04;

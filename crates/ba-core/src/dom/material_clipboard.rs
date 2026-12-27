@@ -127,6 +127,10 @@ fn transplant_tree(edit: &mut Edit<'_>, source: Value<'_>, target: Key, keep_ani
 }
 
 impl NativeEngine {
+    pub fn editor_has_material_clipboard(&self) -> bool {
+        self.editor_clipboard.materials.is_some()
+    }
+
     pub fn editor_copy_material(&mut self, material: Handle) -> Result<bool> {
         let value = self.value(material)?;
         if value.ty() != "Material" { return Err(ShimError::value("expected a Material")); }

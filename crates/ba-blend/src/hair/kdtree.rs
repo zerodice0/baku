@@ -78,12 +78,15 @@ impl KdTree3 {
         (best_idx != NONE).then_some(best_idx)
     }
 
-    /// Find up to 3 nearest points sorted by ascending Euclidean distance.
-    /// Returns `(count, [(dist, index); 3])`.
     #[inline]
     pub fn find_nearest_3(&self, query: V3) -> (usize, [(f32, usize); 3]) {
-        let mut best = [(f32::INFINITY, usize::MAX); 3];
-        if self.root == NONE {
+        self.find_nearest_n(query)
+    }
+
+    /// Find up to `N` nearest points, with Euclidean distance and index as sort keys.
+    pub fn find_nearest_n<const N:usize>(&self, query: V3) -> (usize, [(f32, usize); N]) {
+        let mut best = [(f32::INFINITY, usize::MAX); N];
+        if self.root == NONE || N == 0 {
             return (0, best);
         }
         // Balanced median-split tree has depth <= ceil(log2(N)) + 1 <= 32.
@@ -93,7 +96,7 @@ impl KdTree3 {
         while sp > 0 {
             sp -= 1;
             let (nid, min_d2) = stack[sp];
-            if min_d2 > best[2].0 {
+            if min_d2 > best[N-1].0 {
                 continue;
             }
             let node = &self.nodes[nid as usize];
@@ -102,14 +105,11 @@ impl KdTree3 {
             let dz = node.point[2] - query[2];
             let d2 = dx * dx + dy * dy + dz * dz;
             let idx = node.index as usize;
-            if d2 < best[2].0 || (d2 == best[2].0 && idx < best[2].1) {
-                best[2] = (d2, idx);
-                if best[2].0 < best[1].0 || (best[2].0 == best[1].0 && best[2].1 < best[1].1) {
-                    best.swap(2, 1);
-                }
-                if best[1].0 < best[0].0 || (best[1].0 == best[0].0 && best[1].1 < best[0].1) {
-                    best.swap(1, 0);
-                }
+            let sample=(d2,idx);
+            if sample<best[N-1] {
+                let slot=best.partition_point(|&old|old<sample);
+                best.copy_within(slot..N-1,slot+1);
+                best[slot]=sample;
             }
             let axis = node.axis as usize;
             let diff = query[axis] - node.point[axis];
@@ -119,7 +119,7 @@ impl KdTree3 {
             } else {
                 (node.right, node.left)
             };
-            if far != NONE && diff2 <= best[2].0 && sp < stack.len() {
+            if far != NONE && diff2 <= best[N-1].0 && sp < stack.len() {
                 stack[sp] = (far, diff2);
                 sp += 1;
             }
@@ -138,6 +138,20 @@ impl KdTree3 {
             }
         }
         (count, best)
+    }
+
+    /// Visits points in a radius without allocating a result array.
+    pub fn visit_radius(&self, query: V3, radius: f32, mut visit: impl FnMut(usize)) {
+        fn walk(tree:&KdTree3,node:u32,q:V3,r:f32,r2:f32,f:&mut impl FnMut(usize)) {
+            if node==NONE {return;}
+            let node=tree.nodes[node as usize];
+            let d=std::array::from_fn::<_,3,_>(|i|q[i]-node.point[i]);
+            if d[0]*d[0]+d[1]*d[1]+d[2]*d[2]<=r2 {f(node.index as usize);}
+            let axis=d[node.axis as usize];
+            if axis<=r {walk(tree,node.left,q,r,r2,f);}
+            if axis>=-r {walk(tree,node.right,q,r,r2,f);}
+        }
+        walk(self,self.root,query,radius,radius*radius,&mut visit);
     }
 }
 

@@ -1591,7 +1591,7 @@ __bl_register("pose.selection_set_assign", {
     const sets = __b4_selsets_for_write(arm);
     const set = sets[arm.active_selection_set];
     if (!set) {
-      return ["FINISHED"];
+      throw new Error("bpy_prop_collection[index]: selection set index out of range");
     }
     for (const bone of __b4_selected_pose_bones(C)) {
       if (set.bone_ids.find(bone.name) < 0) {
@@ -1716,11 +1716,10 @@ __bl_register("pose.selection_set_paste", {
     try {
       parsed = JSON.parse(__b4_clipboard_get(C));
     } catch (error) {
-      /* Stock reports an ERROR and still returns FINISHED. */
-      return ["FINISHED"];
+      throw new Error("The clipboard does not contain a Selection Set");
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return ["FINISHED"];
+      throw new Error("The clipboard does not contain a Selection Set");
     }
     const sets = __b4_selsets_for_write(arm);
     for (const name of Object.keys(parsed)) {
@@ -2230,6 +2229,20 @@ function __b4_fix_transformables(C) {
   return __b4_selected_pose_bones(C).map(function (bone) { return __B4TransformableBone(bone); });
 }
 
+function __b4_with_fix_state(C, apply) {
+  const transformables = __b4_fix_transformables(C);
+  const frame = C.scene.frame_current;
+  const restore = transformables.map(t => [t, t.matrix_world()]);
+  try {
+    apply(transformables);
+  } finally {
+    C.scene.frame_set(frame);
+    for (const [transformable, matrix] of restore) {
+      transformable.set_matrix_world(C, matrix);
+    }
+  }
+}
+
 function __b4_camera_matrix(C, camera_object) {
   const camera_eval = camera_object.evaluated_get(C.view_layer.depsgraph);
   return camera_eval.matrix_world.matmul(camera_object.calc_matrix_camera(C.view_layer.depsgraph).inverted());
@@ -2250,14 +2263,8 @@ __bl_register("object.fix_to_camera", {
     return __b4_fix_poll(C);
   },
   exec: function (C, D, p) {
-    const transformables = __b4_fix_transformables(C);
-    const restore_frame = C.scene.frame_current;
-    const restore = [];
-    for (const transformable of transformables) {
-      restore.push([transformable, transformable.matrix_world()]);
-    }
     const scene = C.scene;
-    try {
+    __b4_with_fix_state(C, transformables => {
       scene.frame_set(scene.frame_start, 0.0);
       let last_camera_name = scene.camera.name;
       let camera_matrix = __b4_camera_matrix(C, scene.camera);
@@ -2298,12 +2305,7 @@ __bl_register("object.fix_to_camera", {
           transformable.set_matrix_world_autokey(C, camera_matrix.matmul(matrices.get(transformable)), p);
         }
       }
-    } finally {
-      scene.frame_set(Math.trunc(restore_frame), restore_frame - Math.trunc(restore_frame));
-      for (const entry of restore) {
-        entry[0].set_matrix_world(C, entry[1]);
-      }
-    }
+    });
     return ["FINISHED"];
   },
 });
@@ -2313,33 +2315,27 @@ __bl_register("object.delete_fix_to_camera_keys", {
     return __b4_fix_poll(C);
   },
   exec: function (C) {
-    const transformables = __b4_fix_transformables(C);
     const scene = C.scene;
-    let frame_start;
-    let frame_end;
-    if (scene.use_preview_range) {
-      frame_start = scene.frame_preview_start;
-      frame_end = scene.frame_preview_end;
-    } else {
-      frame_start = scene.frame_start;
-      frame_end = scene.frame_end;
-    }
-    for (const transformable of transformables) {
-      for (const fcurve of transformable.fcurves()) {
-        const points = fcurve.keyframe_points;
-        const remove = [];
-        for (const point of points) {
-          if (point.type === "GENERATED" && point.co[0] >= frame_start && point.co[0] <= frame_end) {
-            remove.push(point);
+    const frame_start = scene.use_preview_range ? scene.frame_preview_start : scene.frame_start;
+    const frame_end = scene.use_preview_range ? scene.frame_preview_end : scene.frame_end;
+    __b4_with_fix_state(C, transformables => {
+      for (const transformable of transformables) {
+        for (const fcurve of transformable.fcurves()) {
+          const points = fcurve.keyframe_points;
+          const remove = [];
+          for (const point of points) {
+            if (point.type === "GENERATED" && point.co[0] >= frame_start && point.co[0] <= frame_end) {
+              remove.push(point);
+            }
           }
+          remove.reverse();
+          for (const point of remove) {
+            points.remove(point, { fast: true });
+          }
+          points.handles_recalc();
         }
-        remove.reverse();
-        for (const point of remove) {
-          points.remove(point, { fast: true });
-        }
-        points.handles_recalc();
       }
-    }
+    });
     return ["FINISHED"];
   },
 });

@@ -166,7 +166,10 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
             texture_exr::layout(&bytes).is_some(),
             "unsupported EXR texture layout"
         );
-        return Ok(bytes);
+        return Ok(match ba_imaging::exr_io::recover_scanline_offsets(&bytes) {
+            Some(repaired) => Cow::Owned(repaired),
+            None => bytes,
+        });
     }
     if bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         let mut reader =
@@ -222,7 +225,7 @@ fn relative(base: &Path, name: &str, bound: Option<&Path>) -> Result<Vec<u8>> {
         "image outside document"
     );
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+    super::external_open(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -473,7 +476,7 @@ pub(super) fn movie_texture(
         let dir = base.canonicalize()?;
         (dir.join(raw), Some(dir))
     };
-    let path = candidate.canonicalize()?;
+    let path = super::external_path(&candidate)?.canonicalize()?;
     let root = image.file().root_bound().or(bound.as_deref());
     ensure!(root.is_none_or(|root| path.starts_with(root)), "movie outside document");
     let metadata = path.metadata()?;
@@ -488,6 +491,111 @@ pub(super) fn movie_texture(
     let pixels = ba_edit::codec::movie_frame_clamped(&path, index)?;
     let bytes = encode_png(pixels.as_raw(), pixels.width(), pixels.height(), ExtendedColorType::Rgb8)?;
     Ok(assets.intern_encoded(vec![Cow::Owned(bytes)])?)
+}
+
+pub(super) fn texture_for_view(blend: &Blend<'_>, base: &Path, old: u64, view: Option<&str>, assets: &mut AssetIndex) -> Result<H> {
+    use crate::dom::media::{decode_image_pixels, split_stereo_image};
+    let Some(record) = blend.get(old).filter(|record| record.int("flag") & (1 << 14) != 0)
+    else { return texture(blend, base, old, assets); };
+    let view = view.unwrap_or("left");
+    let alpha = record.int("alpha_mode");
+    if record.int("views_format") == 1 && let Some(format) = record.follow("stereo3d_format") {
+        let image = blend.images().find(|image| image.old == old).context("missing image ID")?;
+        let bytes = if let Some(packed) = image.packed_bytes(blend) { Cow::Borrowed(packed) }
+            else { Cow::Owned(relative(base, &image.path, blend.root_bound())?) };
+        let is_float = bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) ||
+            bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE");
+        let pixels = split_stereo_image(decode_image_pixels(&bytes)?, format, view, is_float)?;
+        let [width, height] = [pixels.width, pixels.height];
+        let stride = width as usize * 4;
+        let bytes = if is_float {
+            use ba_imaging::{ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrWindow};
+            let linear: Vec<_> = pixels.rgba.chunks_exact(stride).rev()
+                .flat_map(|row| row.as_chunks::<4>().0.iter().copied()).collect();
+            ba_imaging::encode_exr_single(&linear, ExrOptions {
+                channels: ExrChannels::Rgba, codec: ExrCodec::Zip, depth: ExrDepth::Float,
+                window: ExrWindow::full(width, height),
+            }).map_err(anyhow::Error::msg)?
+        } else {
+            let rgba: Vec<u8> = pixels.rgba.chunks_exact(stride).rev().flatten()
+                .flat_map(|c| ((c.clamp(0., 1.) * 65535.).round() as u16).to_ne_bytes()).collect();
+            encode_png(&rgba, width, height, ExtendedColorType::Rgba16)?
+        };
+        let mut parts = vec![Cow::Owned(bytes)];
+        tag_alpha(&mut parts, alpha)?;
+        return Ok(assets.intern_encoded(parts)?);
+    }
+    if let Some((index, selected)) = record.list("views").enumerate().find(|(_, v)| v.string("name") == view) {
+        let packed = record.list("packedfiles").find(|p| p.int("view") == index as i64)
+            .and_then(|p| p.follow("packedfile"))
+            .and_then(|p| p.data("data").and_then(|bytes| bytes.get(..p.int("size") as usize)));
+        let bytes = if let Some(packed) = packed { Cow::Borrowed(packed) }
+            else { Cow::Owned(relative(base, selected.string("filepath"), blend.root_bound())?) };
+        let mut parts = vec![normalized(bytes)?];
+        tag_alpha(&mut parts, alpha)?;
+        return Ok(assets.intern_encoded(parts)?);
+    }
+    texture(blend, base, old, assets)
+}
+
+pub(super) fn geometry_pixels(
+    blend: &Blend<'_>, base: Option<&Path>, old: u64, frame: i32,
+) -> Result<crate::dom::media::ImagePixels> {
+    use crate::dom::media::{ImagePixels, decode_image_pixels};
+    use ba_imaging::view::ColorTransform;
+    let image = blend.images().find(|img| img.old == old).context("missing image ID")?;
+    let record = blend.get(old).context("missing image record")?;
+    let mut pixels = if image.source == 3 {
+        ensure!(super::eval::external_reads_allowed(), "external image access is disabled in file scripts");
+        let base = base.context("missing image directory")?.canonicalize()?;
+        let authored = image.path.replace('\\', "/");
+        let path = Path::new(authored.strip_prefix("//").unwrap_or(&authored));
+        let path = super::external_path(&base.join(path))?.canonicalize()?;
+        ensure!(path.starts_with(blend.root_bound().unwrap_or(&base)), "image outside document");
+        let rgb = ba_edit::codec::movie_frame_clamped(&path, frame.saturating_sub(1).max(0) as u32)?;
+        let (width, height) = rgb.dimensions();
+        let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+        for y in (0..height).rev() {
+            for x in 0..width {
+                let [r, g, b] = rgb.get_pixel(x, y).0;
+                rgba.extend([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0]);
+            }
+        }
+        let mut pixels = ImagePixels::new(width, height, rgba)?;
+        pixels.depth = 24;
+        pixels
+    } else {
+        let bytes = if let Some(packed) = image.packed_bytes(blend) {
+            Cow::Borrowed(packed)
+        } else if image.source == 4 {
+            Cow::Owned(generated(blend, &image)?)
+        } else {
+            ensure!(super::eval::external_reads_allowed(), "external image access is disabled in file scripts");
+            let name = if image.source == 2 {
+                let start = ba_anim::video_frame::sequence_frame_info(&image.path).map_or(1, |(start, _)| start);
+                ba_anim::video_frame::expand_sequence_path(&image.path, start.saturating_add(frame).saturating_sub(1))?
+            } else if image.source == 6 {
+                image.path.replace("<UDIM>", "1001").replace("<UVTILE>", "u1_v1")
+            } else { image.path.clone() };
+            Cow::Owned(relative(base.context("missing image directory")?, &name, blend.root_bound())?)
+        };
+        decode_image_pixels(&normalized(bytes)?)?
+    };
+    let alpha = record.int("alpha_mode");
+    if pixels.depth <= 32 {
+        let name = record.string("colorspace_settings.name");
+        let name = if name.is_empty() { "sRGB" } else { name };
+        let transform = ColorTransform::new(name, "scene_linear");
+        for px in pixels.rgba.as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = *px;
+            let rgb = transform.map_or([r, g, b], |transform| transform.apply([r, g, b]));
+            let rgb = if alpha == 0 { rgb.map(|x| x * a) } else { rgb };
+            *px = [rgb[0], rgb[1], rgb[2], if alpha == 3 { 1.0 } else { a }];
+        }
+    } else if alpha == 3 {
+        for px in pixels.rgba.as_chunks_mut::<4>().0 { px[3] = 1.0; }
+    }
+    Ok(pixels)
 }
 
 /// Resolve a packed or document-relative image into a BSG1 asset.

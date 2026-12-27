@@ -30,7 +30,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "osl_compile.rs"]
+pub(crate) mod compiler;
+
 const SOCK_SHADER: i32 = 3;
+const SOCK_BOOL: i32 = 4;
 const SOCK_INT: i32 = 6;
 const SOCK_STRING: i32 = 7;
 
@@ -80,7 +84,7 @@ impl OslType {
     fn from_socket_type(code: i32) -> Option<Self> {
         match code {
             SOCK_FLOAT => Some(Self::Float),
-            SOCK_INT => Some(Self::Int),
+            SOCK_INT | SOCK_BOOL => Some(Self::Int),
             SOCK_RGBA => Some(Self::Color),
             SOCK_VECTOR => Some(Self::Vector),
             SOCK_STRING => Some(Self::String),
@@ -239,13 +243,17 @@ pub fn load_script_source(
                 }
                 return None;
             }
-            let resolved = resolve_blend_path(raw, base);
+            let resolved = if !raw.contains(['/', '\\']) && Path::new(raw).extension().is_none() {
+                PathBuf::from(raw)
+            } else {
+                resolve_blend_path(raw, base)
+            };
             let path_str = resolved.to_string_lossy().into_owned();
             let is_oso = resolved
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("oso"));
-            if let Ok(bytes) = std::fs::read(&resolved) {
+            if let Ok(bytes) = super::external_read(&resolved) {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 if is_oso {
                     let hash = if bytecode_hash.is_empty() {
@@ -260,12 +268,22 @@ pub fn load_script_source(
                         bytecode: text,
                     })
                 } else {
+                    let compiled = resolved.with_extension("oso");
+                    let compiled_bytecode = if bytecode.is_empty()
+                        && super::external_metadata(&compiled).and_then(|m| m.modified()).ok()
+                            >= super::external_metadata(&resolved).and_then(|m| m.modified()).ok()
+                    {
+                        super::external_read(compiled).ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default()
+                    } else {
+                        bytecode
+                    };
                     Some(ScriptSource::Osl {
                         name,
                         filepath: path_str,
                         source: text,
                         bytecode_hash,
-                        bytecode,
+                        bytecode: compiled_bytecode,
                     })
                 }
             } else if !bytecode.is_empty() {
@@ -449,7 +467,7 @@ fn lower_to_osl_runtime(
             bytecode_hash,
             bytecode,
         } => {
-            if !bytecode.is_empty() && !bytecode_hash.is_empty() && source.trim().is_empty() {
+            if !bytecode.is_empty() {
                 (1, name, filepath, bytecode_hash, bytecode)
             } else {
                 (0, name, filepath, bytecode_hash, source)
@@ -465,7 +483,7 @@ fn lower_to_osl_runtime(
     };
 
     // Collect output descriptors from Blender node sockets (or parsed OSL if empty).
-    let mut out_specs: Vec<(String, String, OslType)> = Vec::new();
+    let mut out_specs: Vec<(&str, &str, OslType)> = Vec::new();
     for s in &node.outputs {
         let ty = parsed
             .and_then(|sh| {
@@ -476,13 +494,14 @@ fn lower_to_osl_runtime(
             })
             .or_else(|| OslType::from_socket_type(s.type_code))
             .unwrap_or(OslType::Float);
-        out_specs.push((s.name.clone(), s.identifier.clone(), ty));
+        let identifier = if s.identifier.is_empty() { &s.name } else { &s.identifier };
+        out_specs.push((identifier, &s.name, ty));
     }
     if out_specs.is_empty()
         && let Some(sh) = parsed
     {
         for p in sh.params.iter().filter(|p| p.is_output) {
-            out_specs.push((p.name.clone(), p.name.clone(), p.ty));
+            out_specs.push((&p.name, &p.name, p.ty));
         }
     }
     if out_specs.is_empty() {
@@ -490,9 +509,9 @@ fn lower_to_osl_runtime(
     }
 
     // Partition linked inputs into numeric vs closure.
-    let mut linked_numeric: Vec<(String, u64)> = Vec::new();
-    let mut linked_closure: Vec<(String, u64)> = Vec::new();
-    let mut unlinked_params: Vec<(String, OslType, &Socket)> = Vec::new();
+    let mut linked_numeric: Vec<(&str, u64)> = Vec::new();
+    let mut linked_closure: Vec<(&str, u64)> = Vec::new();
+    let mut unlinked_params: Vec<(&str, OslType, &Socket)> = Vec::new();
     for s in &node.inputs {
         let ty = parsed
             .and_then(|sh| {
@@ -503,11 +522,7 @@ fn lower_to_osl_runtime(
             })
             .or_else(|| OslType::from_socket_type(s.type_code));
         let Some(ty) = ty else { continue };
-        let pname = if s.name.is_empty() {
-            s.identifier.clone()
-        } else {
-            s.name.clone()
-        };
+        let pname = if s.identifier.is_empty() { s.name.as_str() } else { s.identifier.as_str() };
         if linked_inputs.contains(&s.old) {
             if ty == OslType::Closure {
                 linked_closure.push((pname, s.old));
@@ -639,7 +654,7 @@ fn lower_to_osl_runtime(
     // Create one typed output adapter per output socket.
     let mut outputs = HashMap::new();
     let mut attached_closures = false;
-    for (m, (oname, oident, ty)) in out_specs.iter().enumerate() {
+    for (m, &(identifier, label, ty)) in out_specs.iter().enumerate() {
         let (out_id, out_key): (u32, &'static str) = match ty {
             OslType::Float | OslType::Int => {
                 let aid = alloc(
@@ -717,9 +732,9 @@ fn lower_to_osl_runtime(
                 (aid, "result")
             }
         };
-        outputs.insert(oname.clone(), (out_id, out_key));
-        if oident != oname {
-            outputs.insert(oident.clone(), (out_id, out_key));
+        outputs.insert(identifier.to_owned(), (out_id, out_key));
+        if label != identifier {
+            outputs.entry(label.to_owned()).or_insert((out_id, out_key));
         }
     }
 

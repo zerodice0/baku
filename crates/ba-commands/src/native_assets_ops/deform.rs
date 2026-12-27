@@ -33,7 +33,26 @@ pub(super) struct Deformations {
     pub meshes: BTreeMap<Id, DeformedMesh>,
     pub rigs: Vec<Rig>,
     pub frames: Option<(i32, i32)>,
+    pub armature_extras: HashMap<usize,serde_json::Value>,
+    pub bone_extras: HashMap<usize,HashMap<String,serde_json::Value>>,
     armatures: Vec<Handle>,
+}
+
+impl Deformations {
+    pub(super) fn capture_gltf_extras(&mut self,engine:&NativeEngine)->Result<(),CommandError> {
+        for (index,&object) in self.armatures.iter().enumerate() {
+            if let Some(extras)=super::export::collect_extras(engine,object) {
+                self.armature_extras.insert(index,extras);
+            }
+            let Some(armature)=engine.ptr(object,"data")? else {continue;};
+            for bone in engine.bones(armature)? {
+                if let Some(extras)=super::export::collect_extras(engine,bone) {
+                    self.bone_extras.entry(index).or_default().insert(engine.value(bone)?.string("name").to_owned(),extras);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Modifier {

@@ -3,7 +3,7 @@ use crate::blend_bridge::eval::{charge, nodes_mesh};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    mesh::Mesh,
+    mesh::{AttributeLayer, Mesh, MeshDomain},
     scene::{ModifierSummary, Object},
 };
 
@@ -117,6 +117,10 @@ fn subset(mesh: &Mesh, fraction: f32, random: Option<u32>) -> Result<Mesh> {
         );
     }
     remap.attributes(mesh, &mut out);
+    // The template still owns the layer when Build has emitted no edges.
+    if !mesh.sharp_edge.is_empty() && !out.sharp_edge.contains(&true) && out.layer("sharp_edge").is_none() {
+        out.set_layer(AttributeLayer::from_bools("sharp_edge", MeshDomain::Edge, &out.sharp_edge));
+    }
     Ok(out)
 }
 

@@ -139,6 +139,14 @@ fn srgb_encode(v: f32) -> f32 {
     }
 }
 
+// Rec.1886 -> sRGB uses equal and opposite powers in the nonlinear branch.
+#[inline]
+fn rec1886_to_srgb(v: f32) -> f32 {
+    const LINEAR_END_REC1886: f32 = 0.090_473_84; // 0.0031308^(1/2.4)
+    if v > LINEAR_END_REC1886 { 1.055 * v - 0.055 }
+    else { 12.92 * v.max(0.).powf(2.4) }
+}
+
 fn srgb_decode(v: f32) -> f32 {
     if v <= 0.040_45 {
         v / 12.92
@@ -160,6 +168,10 @@ pub struct ColorTransform {
 enum ColorEncoding { Linear, Srgb, Agx, Filmic, Data }
 
 impl ColorTransform {
+    pub fn is_identity(self) -> bool {
+        self.identity
+    }
+
     pub fn new(source: &str, target: &str) -> Option<Self> {
         use ColorEncoding::*;
         let space = |name: &str| {
@@ -170,10 +182,16 @@ impl ColorTransform {
             ), m);
             Some(match name.as_str() {
                 "" | "linear" | "scene_linear" | "linear rec.709" | "lin_rec709_scene" => (rec709(), Linear),
-                "srgb" | "srgb_texture" | "srgb_rec709_display" => (rec709(), Srgb),
+                "srgb" | "srgb_texture" | "srgb_rec709_display" | "texture_paint" | "color_picking" => (rec709(), Srgb),
                 "linear rec.2020" | "lin_rec2020" | "lin_rec2020_scene" => (inverse(&XYZ_TO_REC2020), Linear),
                 "display p3" | "srgb_p3d65_display" => (inverse(&XYZ_TO_P3D65), Srgb),
-                "linear display p3" | "lin_p3d65" | "lin_p3d65_scene" => (inverse(&XYZ_TO_P3D65), Linear),
+                "linear display p3" | "linear dci-p3 d65" | "lin_p3d65" | "lin_p3d65_scene" => (inverse(&XYZ_TO_P3D65), Linear),
+                "linear adobe rgb" | "lin_adobergb_scene" => ([
+                    [0.57666904, 0.18555824, 0.18822865],
+                    [0.29734498, 0.62736357, 0.07529146],
+                    [0.02703136, 0.07068885, 0.99133754],
+                ], Linear),
+                "linear cie-xyz e" | "blender:lin_ciexyze_scene" => (bradford_adapt(xy_to_xyz(1. / 3., 1. / 3.), xy_to_xyz(D65_XY.0, D65_XY.1)), Linear),
                 "linear filmlight e-gamut" => (inverse(&XYZ_TO_EGAMUT), Linear),
                 "aces2065-1" | "lin_ap0_scene" => (aces(&AP0_TO_XYZ_D60), Linear),
                 "acescg" | "lin_ap1_scene" => (aces(&AP1_TO_XYZ_D60), Linear),
@@ -284,38 +302,31 @@ impl Cube {
 
     /// Tetrahedral interpolation: walk the cell along decreasing fractions.
     fn sample(&self, v: Rgb) -> Rgb {
-        let last = (self.size - 1) as f32;
-        let mut base = [0usize; 3];
-        let mut axes = [(0f32, 0usize); 3];
-        let mut stride = 1;
-        for channel in 0..3 {
-            let position = v[channel] * last;
-            let position = if position.is_nan() {
-                0.
-            } else {
-                position.clamp(0., last)
-            };
-            let cell = position.floor().min(last - 1.);
-            base[channel] = cell as usize * stride;
-            axes[channel] = (position - cell, stride);
-            stride *= self.size;
-        }
-        axes.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let [(a, first), (b, second), (c, third)] = axes;
-        let corner = base[0] + base[1] + base[2];
-        let weights = [
-            (corner, 1. - a),
-            (corner + first, a - b),
-            (corner + first + second, b - c),
-            (corner + first + second + third, c),
+        let last = self.size - 1;
+        let position = |v: f32| {
+            let index = (v * last as f32).max(0.).min(last as f32);
+            let cell = (index as usize).min(last - 1);
+            (cell, index - cell as f32)
+        };
+        let [(r, fr), (g, fg), (b, fb)] = v.map(position);
+        let plane = self.size * self.size;
+        let corner = r + g * self.size + b * plane;
+        let (mut a, mut b, mut c) = ((fr, 1), (fg, self.size), (fb, plane));
+        if a.0 < b.0 { std::mem::swap(&mut a, &mut b); }
+        if b.0 < c.0 { std::mem::swap(&mut b, &mut c); }
+        if a.0 < b.0 { std::mem::swap(&mut a, &mut b); }
+        let [p, q, s, t] = [
+            self.data[corner],
+            self.data[corner + a.1],
+            self.data[corner + a.1 + b.1],
+            self.data[corner + 1 + self.size + plane],
         ];
-        let mut out = [0.; 3];
-        for (index, weight) in weights {
-            for (sum, value) in out.iter_mut().zip(self.data[index]) {
-                *sum += value * weight;
-            }
-        }
-        out
+        std::array::from_fn(|i| {
+            let sum = 0. + p[i] * (1. - a.0);
+            let sum = sum + q[i] * (a.0 - b.0);
+            let sum = sum + s[i] * (b.0 - c.0);
+            sum + t[i] * c.0
+        })
     }
 }
 
@@ -883,7 +894,7 @@ impl ViewCurves {
 /// One side of OpenColorIO's shadow tone curve: two parabolas between the
 /// pivot `x0` and the start `x2`, with slope `m0` below and 1 above.
 #[derive(Clone, Copy)]
-struct ShadowCurve {
+pub(crate) struct ShadowCurve {
     x0: f32,
     x1: f32,
     x2: f32,
@@ -892,7 +903,7 @@ struct ShadowCurve {
 }
 
 impl ShadowCurve {
-    fn new(amount: f32, start: f32, pivot: f32) -> Self {
+    pub(crate) fn new(amount: f32, start: f32, pivot: f32) -> Self {
         let start = start.max(pivot + 0.01);
         let (x0, x2) = (pivot, start);
         let x1 = x0 + (x2 - x0) * 0.5;
@@ -902,7 +913,7 @@ impl ShadowCurve {
         Self { x0, x1, x2, y1, m0 }
     }
 
-    fn apply(&self, t: f32) -> f32 {
+    pub(crate) fn apply(&self, t: f32) -> f32 {
         let Self { x0, x1, x2, y1, m0 } = *self;
         if t < x0 {
             return (t - x0) * m0 + x0;
@@ -917,6 +928,20 @@ impl ShadowCurve {
             let s = (t - x1) / (x2 - x1);
             y1 * (1. - s) * (1. - s) + x2 * (2. - s) * s + (s - 1.) * s * (x2 - x1)
         }
+    }
+
+    pub(crate) fn invert(&self, y: f32) -> f32 {
+        let Self { x0, x1, x2, y1, m0 } = *self;
+        if y < x0 { return x0 + (y - x0) / m0; }
+        if y >= x2 { return y; }
+        let (x, dx, a, b, c) = if y < y1 {
+            let dx = x1 - x0;
+            (x0, dx, y1 - x0 - m0 * dx, m0 * dx, x0 - y)
+        } else {
+            let dx = x2 - x1;
+            (x1, dx, y1 - x2 + dx, 2. * (x2 - y1) - dx, y1 - y)
+        };
+        x + (-2. * c) / ((b * b - 4. * a * c).sqrt() + b) * dx
     }
 }
 
@@ -1109,6 +1134,7 @@ pub struct DisplayView {
     display: Display,
     view: View,
     look: Option<Look>,
+    custom: Option<crate::ocio::Processor>,
     gain: f32,
     power: Option<f32>,
     white_balance: Option<[[f32; 3]; 3]>,
@@ -1214,11 +1240,19 @@ impl DisplayView {
             display: display_kind,
             view: kind,
             look,
+            custom: None,
             gain: exposure.exp2(),
             power: (gamma != 1.).then(|| 1. / gamma.max(f32::EPSILON)),
             white_balance: None,
             curves: None,
         })
+    }
+
+    /// Apply a custom OCIO display processor between exposure and output gamma.
+    pub fn with_ocio(processor: crate::ocio::Processor, exposure: f32, gamma: f32) -> Self {
+        let mut output = Self::new("Raw", "None", exposure, gamma).expect("built-in raw display view");
+        output.custom = Some(processor);
+        output
     }
 
     /// Enable Blender's view white balance (`use_white_balance`) with the given
@@ -1255,17 +1289,21 @@ impl DisplayView {
         if let Some(look) = self.look {
             colour = look.apply(colour);
         }
-        let shown = match self.view {
+        let shown = if let Some(processor) = &self.custom {
+            processor.apply(colour)
+        } else { match self.view {
             View::Raw => colour,
             View::Standard => self.display.encode_rec709_linear(colour),
             View::Agx => {
                 let egamut = transform(&tables().rec709_to_egamut, colour);
                 // The table is encoded for a 2.4 display (Rec.1886); convert to
                 // display-linear Rec.709 and encode for the target display.
-                let linear = agx_base()
-                    .sample(encode_log2(egamut, AGX_STOPS))
-                    .map(|x| x.max(0.).powf(2.4));
-                self.display.encode_rec709_linear(linear)
+                let rec1886 = agx_base().sample(encode_log2(egamut, AGX_STOPS));
+                match self.display {
+                    Display::Srgb => rec1886.map(rec1886_to_srgb),
+                    Display::Rec1886 => rec1886.map(|v| v.max(0.)),
+                    _ => self.display.encode_rec709_linear(rec1886.map(|x| x.max(0.).powf(2.4))),
+                }
             }
             View::Filmic => {
                 let curve = &filmic_curves()[FILMIC_BASE_CURVE];
@@ -1299,7 +1337,7 @@ impl DisplayView {
             }
             View::Aces13 => self.display.encode_xyz_d65(aces13_to_xyz_d65(colour)),
             View::Aces20 => self.display.encode_xyz_d65(aces20_to_xyz_d65(colour)),
-        };
+        }};
         match self.power {
             Some(power) => shown.map(|x| x.max(0.).powf(power)),
             None => shown,

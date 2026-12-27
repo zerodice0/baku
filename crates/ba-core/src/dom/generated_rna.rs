@@ -184,7 +184,8 @@ pub(super) fn init_node_resource(
     tree: &str,
     idname: &str,
 ) -> Result<()> {
-    let Some(resource) = stock_node(tree, idname).and_then(|schema| schema.5.as_ref())
+    let Some(resource) = (if idname == "CompositorNodeSwitchView" { Some(&Resource::Scene) }
+        else { stock_node(tree, idname).and_then(|schema| schema.5.as_ref()) })
     else {
         return Ok(());
     };
@@ -215,12 +216,12 @@ fn node_schema(record: Record<'_>, owner: u64) -> Option<&'static NodeSchema> {
     let tree = if owner.ty() == "bNodeTree" {
         owner
     } else {
-        owner.follow("nodetree")?
+        owner.follow("nodetree").or_else(|| owner.follow("compositing_node_group"))?
     };
     stock_node(tree.string("idname"), record.string("idname"))
 }
 
-fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Binding<'a>> {
+fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str, write: bool) -> Option<Binding<'a>> {
     let mut storage = String::new();
     let mut table_type = owner.ty();
     let mut owned = None;
@@ -240,6 +241,11 @@ fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Bindin
         let (spec, parent, id_prefix) = match node_spec
             .or(subtype)
             .or_else(|| properties(table_type).and_then(|ty| ty.get(name)))
+            .or_else(|| {
+                ((table_type.starts_with("Space") || table_type == "View3D")
+                    && owner.field("spacetype").is_some())
+                    .then(|| properties("SpaceLink")?.get(name)).flatten()
+            })
         {
             Some(spec) if spec.owner == "storage" => {
                 let parent = owner.follow("storage")?;
@@ -338,7 +344,7 @@ fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Bindin
             return None;
         }
         if segments.peek().is_none() {
-            let path = if storage.is_empty() && id_prefix.is_empty() {
+            let path = if !write || (storage.is_empty() && id_prefix.is_empty()) {
                 Cow::Borrowed(spec.f.as_str())
             } else {
                 storage.push_str(id_prefix);
@@ -357,9 +363,11 @@ fn lookup<'a>(mut owner: Record<'a>, owner_id: u64, path: &str) -> Option<Bindin
         if spec.k != 'n' {
             return None;
         }
-        storage.push_str(id_prefix);
-        storage.push_str(&spec.f);
-        storage.push('.');
+        if write {
+            storage.push_str(id_prefix);
+            storage.push_str(&spec.f);
+            storage.push('.');
+        }
         owner = field;
         table_type = owner.ty();
     }
@@ -418,7 +426,8 @@ impl Binding<'_> {
                 } else if let Some((name, _)) = s.e.iter().find(|(_, code)| *code == raw) {
                     json!(name)
                 } else {
-                    return Err(ShimError::value("invalid stored RNA enum value"));
+                    // Blender reads a stored value outside the item list as "".
+                    json!("")
                 }
             }
             _ => return Err(ShimError::missing("not a scalar RNA property")),
@@ -482,8 +491,17 @@ impl Binding<'_> {
     }
 }
 
+pub(super) fn enum_identifier(record: Record<'_>, owner: u64, path: &str) -> Option<&'static str> {
+    let b = lookup(record, owner, path, false)?;
+    if b.spec.k != 'e' || b.spec.a != 0 {
+        return None;
+    }
+    let raw = b.field.int("") & b.spec.m.unwrap_or(-1);
+    b.spec.e.iter().find(|(_, value)| *value == raw).map(|(id, _)| id.as_str())
+}
+
 pub(super) fn get(record: Record<'_>, owner: u64, path: &str) -> Option<Result<Value>> {
-    lookup(record, owner, path)
+    lookup(record, owner, path, false)
         .filter(|b| !matches!(b.spec.k, 'p' | 'n'))
         .map(|b| b.value())
 }
@@ -499,7 +517,7 @@ pub(super) fn write_inline(
     path: &str,
     value: &Value,
 ) -> Result<()> {
-    let b = lookup(record, key.owner, path).ok_or_else(|| ShimError::missing(path))?;
+    let b = lookup(record, key.owner, path, true).ok_or_else(|| ShimError::missing(path))?;
     if b.spec.r != 0 || matches!(b.spec.k, 'n' | 'p') || b.spec.allocated {
         return Err(ShimError::read_only(path));
     }
@@ -556,8 +574,28 @@ pub(super) fn write_inline(
     Ok(())
 }
 
+/// The value limits `rna_Itasc_update` enforces.
+fn clamp_itasc(e: &mut super::Edit<'_>, key: Key) -> Result<()> {
+    let itasc = e.value(key)?;
+    let precision = itasc.float("precision").max(0.0001);
+    let min_step = itasc.float("minstep").max(0.001);
+    let max_step = itasc.float("maxstep").max(min_step);
+    let feedback = itasc.float("feedback").clamp(0.01, 100.0);
+    let max_velocity = itasc.float("maxvel").clamp(0.01, 100.0);
+    for (field, value) in [
+        ("precision", precision),
+        ("minstep", min_step),
+        ("maxstep", max_step),
+        ("feedback", feedback),
+        ("maxvel", max_velocity),
+    ] {
+        e.floats(key, field, &[value])?;
+    }
+    Ok(())
+}
+
 pub(super) fn pointer(record: Record<'_>, owner: u64, path: &str) -> Option<u64> {
-    lookup(record, owner, path)
+    lookup(record, owner, path, false)
         .filter(|b| b.spec.k == 'p')
         .map(|b| {
             if b.spec
@@ -595,17 +633,140 @@ pub(super) fn store(dst: &mut [u8], bits: u64, endian: Endian) {
     }
 }
 
+fn spreadsheet_geometry(record: Record<'_>) -> Result<Record<'_>> {
+    if record.ty()!="SpaceSpreadsheet"{return Err(ShimError::value("expected a Spreadsheet editor"));}
+    record.field("geometry_id").ok_or_else(||ShimError::missing("Spreadsheet table schema"))
+}
+
+fn spreadsheet_table<'a>(file: &ba_blend::Blend<'_>,space: Record<'a>,geometry: Record<'a>,object: u64) -> Option<Record<'a>> {
+    super::animation::value_addr_array(file,space,"tables","num_tables").into_iter().filter_map(|addr|space.local_get(addr)).find(|row| {
+        let Some(id)=row.follow("id") else{return false;};
+        if id.ty()!="SpreadsheetTableIDGeometry"||["base.type","geometry_component_type","attribute_domain","object_eval_state","layer_index"]
+            .iter().any(|field|id.int(field)!=geometry.int(field)){return false;}
+        let mut stored=id.list("viewer_path.path");
+        if geometry.int("object_eval_state")!=2 {
+            return stored.next().is_some_and(|elem|elem.ty()=="IDViewerPathElem"&&elem.ptr("id")==object)&&stored.next().is_none();
+        }
+        let mut active=geometry.list("viewer_path.path");
+        loop {
+            match (stored.next(),active.next()) {
+                (None,None)=>break,
+                (Some(a),Some(b)) if spreadsheet_path_elem_eq(a,b)=>{}
+                _=>return false,
+            }
+        }
+        id.array("instance_ids").map(|v|v.int("reference_index")).eq(geometry.array("instance_ids").map(|v|v.int("reference_index")))
+            &&SPREADSHEET_BUNDLE_FIELDS.iter().all(|field| {
+                id.array(field).map(|r|r.string("identifier")).eq(geometry.array(field).map(|r|r.string("identifier")))
+            })
+    })
+}
+
+fn spreadsheet_path_elem_eq(a: Record<'_>,b: Record<'_>) -> bool {
+    a.ty()==b.ty()&&match a.ty(){
+        "IDViewerPathElem"=>a.ptr("id")==b.ptr("id"),
+        "ModifierViewerPathElem"=>a.int("modifier_uid")==b.int("modifier_uid"),
+        "GroupNodeViewerPathElem"|"ViewerNodeViewerPathElem"=>a.int("node_id")==b.int("node_id"),
+        "SimulationZoneViewerPathElem"=>a.int("sim_output_node_id")==b.int("sim_output_node_id"),
+        "RepeatZoneViewerPathElem"=>a.int("repeat_output_node_id")==b.int("repeat_output_node_id"),
+        "ForeachGeometryElementZoneViewerPathElem"=>a.int("zone_output_node_id")==b.int("zone_output_node_id"),
+        "EvaluateClosureNodeViewerPathElem"=>a.int("evaluate_node_id")==b.int("evaluate_node_id")
+            &&a.int("source_output_node_id")==b.int("source_output_node_id")&&a.ptr("source_node_tree")==b.ptr("source_node_tree"),
+        _=>false,
+    }
+}
+
+const SPREADSHEET_BUNDLE_FIELDS: &[&str;2]=&["viewer_item_bundle_path.bundle_path","geometry_bundle_path.bundle_path"];
+
+struct SpreadsheetGeometry {
+    bytes: Vec<u8>,
+    object: u64,
+    viewer: Option<SpreadsheetViewerIdentity>,
+}
+
+struct SpreadsheetViewerIdentity {
+    path: Vec<(String,Vec<u8>,Option<String>)>,
+    instances: Vec<u8>,
+    bundles: [Vec<String>;2],
+}
+
+impl SpreadsheetGeometry {
+    fn new(geometry: Record<'_>,object: u64) -> Self {
+        let viewer=(geometry.int("object_eval_state")==2).then(||SpreadsheetViewerIdentity {
+            path:geometry.list("viewer_path.path").map(|elem| {
+                (elem.ty().to_owned(),elem.bytes().to_vec(),(elem.ptr("base.ui_name")!=0).then(||elem.string("base.ui_name").to_owned()))
+            }).collect(),
+            instances:geometry.data("instance_ids").unwrap_or_default().to_vec(),
+            bundles:SPREADSHEET_BUNDLE_FIELDS.map(|field|geometry.array(field).map(|elem|elem.string("identifier").to_owned()).collect()),
+        });
+        Self {bytes:geometry.bytes().to_vec(),object,viewer}
+    }
+
+    fn write(self,e: &mut Edit<'_>,owner: u64) -> Result<Key> {
+        let id=e.add(owner,"SpreadsheetTableIDGeometry",1)?;
+        e.bytes_mut(id)?.copy_from_slice(&self.bytes);
+        for path in ["viewer_path.path.first","viewer_path.path.last","instance_ids","viewer_item_bundle_path.bundle_path","geometry_bundle_path.bundle_path"] {e.ptr(id,path,0)?;}
+        let Some(viewer)=self.viewer else{
+            for path in ["viewer_item_identifier","instance_ids_num","viewer_item_bundle_path.bundle_path_num","geometry_bundle_path.bundle_path_num",
+                "viewer_item_bundle_path.closure_input_output","geometry_bundle_path.closure_input_output","geometry_item_type"] {e.int(id,path,0)?;}
+            let elem=e.add(owner,"IDViewerPathElem",1)?;
+            e.ptr(elem,"id",self.object)?;
+            e.push(id,"viewer_path.path",elem)?;
+            return Ok(id);
+        };
+        for (ty,bytes,name) in viewer.path {
+            let new=e.add(owner,&ty,1)?;
+            e.bytes_mut(new)?.copy_from_slice(&bytes);
+            e.ptr(new,"base.next",0)?;
+            e.ptr(new,"base.prev",0)?;
+            let name=if let Some(name)=name{e.c_string(owner,&name)?.old}else{0};
+            e.ptr(new,"base.ui_name",name)?;
+            e.push(id,"viewer_path.path",new)?;
+        }
+        if !viewer.instances.is_empty() {
+            let instances=e.add(owner,"SpreadsheetInstanceID",viewer.instances.len()/4)?;
+            e.bytes_mut(instances)?.copy_from_slice(&viewer.instances);
+            e.ptr(id,"instance_ids",instances.old)?;
+        }
+        let width=e.file.header().pointer_size;
+        let endian=e.file.header().endian;
+        for (field,elems) in SPREADSHEET_BUNDLE_FIELDS.iter().zip(viewer.bundles) {
+            if elems.is_empty(){continue;}
+            let array=e.add(owner,"SpreadsheetBundlePathElem",elems.len())?;
+            for (i,elem) in elems.iter().enumerate(){
+                let text=e.c_string(owner,elem)?.old;
+                let bytes=match endian{Endian::Little=>text.to_le_bytes(),Endian::Big=>text.to_be_bytes()};
+                let bytes=match endian{Endian::Little=>&bytes[..width],Endian::Big=>&bytes[8-width..]};
+                e.bytes_mut(array)?[i*width..(i+1)*width].copy_from_slice(bytes);
+            }
+            e.ptr(id,field,array.old)?;
+        }
+        Ok(id)
+    }
+}
+
 impl NativeEngine {
     /// Add stock socket defaults when no native declaration supplies the node's sockets.
     pub fn populate_stock_node_sockets(&mut self, tree: Handle, node: Handle) -> Result<()> {
         let tree_type = self.value(tree)?.string("idname");
-        let node_type = self.value(node)?.string("idname");
-        let Some(sockets) = stock_node_sockets(tree_type, node_type) else {
+        let node_type = self.value(node)?.string("idname").to_owned();
+        let Some(sockets) = stock_node_sockets(tree_type, &node_type) else {
             return Ok(());
         };
         self.writable(node)?;
         self.edit(|e| {
+            let switch = node_type == "CompositorNodeSwitchView";
+            if switch && let Some(scene) = e.value(node.key)?.follow("id") {
+                for view in scene.list("r.views").filter(|v| v.int("viewflag") & 1 == 0) {
+                    let name = view.string("name");
+                    let mut decl = sockets[0][0].clone();
+                    decl.name = name.to_owned();
+                    decl.identifier = name.to_owned();
+                    geometry::add_socket(e, node.key, true, &decl)?;
+                }
+            }
             for (i, sockets) in sockets.iter().enumerate() {
+                if switch && i == 0 { continue; }
                 for socket in sockets {
                     geometry::add_socket(e, node.key, i == 0, socket)?;
                 }
@@ -615,8 +776,10 @@ impl NativeEngine {
     }
 
     /// Inline RNA records use their owner's handle plus a property prefix.
-    pub fn generated_rna_subrecord(&self, h: Handle, path: &str) -> Result<bool> {
-        Ok(lookup(self.value(h)?, h.owner(), path).is_some_and(|b| b.spec.k == 'n'))
+    pub fn generated_rna_subrecord(&self, h: Handle, path: &str) -> Result<Option<&'static str>> {
+        Ok(lookup(self.value(h)?, h.owner(), path, false)
+            .filter(|b| b.spec.k == 'n')
+            .map(|b| b.spec.t.as_str()))
     }
 
     pub fn take_rna_warnings(&mut self) -> Vec<String> {
@@ -667,6 +830,48 @@ impl NativeEngine {
         }
     }
 
+    /// `rna_Pose_ik_solver_set`: the solver's parameter block follows it.
+    fn set_ik_solver(&mut self, h: Handle, solver: i64) -> Result<()> {
+        let pose = self.value(h)?;
+        if pose.int("iksolver") == solver {
+            return Ok(());
+        }
+        let param = pose.ptr("ikparam");
+        self.edit(|e| {
+            if param != 0 {
+                e.ptr(h.key, "ikparam", 0)?;
+                e.delete(Key::data(h.owner(), param))?;
+            }
+            e.int(h.key, "iksolver", solver)?;
+            if solver == 1 {
+                // `BKE_pose_itasc_init`.
+                let itasc = e.add(h.owner(), "bItasc", 1)?;
+                for (field, value) in [
+                    ("iksolver", 1),
+                    ("numiter", 100),
+                    ("numstep", 4),
+                    ("solver", 0),
+                    ("flag", 1 | 2),
+                ] {
+                    e.int(itasc, field, value)?;
+                }
+                for (field, value) in [
+                    ("precision", 0.005),
+                    ("minstep", 0.01),
+                    ("maxstep", 0.06),
+                    ("feedback", 20.0),
+                    ("maxvel", 50.0),
+                    ("dampmax", 0.5),
+                    ("dampeps", 0.15),
+                ] {
+                    e.floats(itasc, field, &[value])?;
+                }
+                e.ptr(h.key, "ikparam", itasc.old)?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn set_generated_rna(
         &mut self,
         h: Handle,
@@ -675,12 +880,21 @@ impl NativeEngine {
         index: Option<i32>,
     ) -> Result<bool> {
         let record = self.value(h)?;
-        let Some(b) = lookup(record, h.owner(), path) else {
+        let Some(b) = lookup(record, h.owner(), path, true) else {
             return Ok(false);
         };
         let s = b.spec;
         if s.r != 0 || matches!(s.k, 'p' | 'n') {
             return Err(ShimError::read_only(path));
+        }
+        if record.ty() == "bPose" && path == "ik_solver" {
+            let solver = match value.as_str() {
+                Some("LEGACY") => 0,
+                Some("ITASC") => 1,
+                _ => return Err(ShimError::value("unknown enum identifier")),
+            };
+            self.set_ik_solver(h, solver)?;
+            return Ok(true);
         }
         let label = (!s.silent).then(|| format!("{}.{}", record.ty(), path));
         let dna_path = b.path.clone();
@@ -834,6 +1048,12 @@ impl NativeEngine {
                     )?;
                 } else if changed {
                     e.field(key, &dna_path)?.copy_from_slice(&bytes);
+                    if record.ty() == "bItasc" {
+                        clamp_itasc(e, key)?;
+                    }
+                    if record.ty() == "SpaceButs" && path == "context" {
+                        e.field(key, "mainbuser")?.copy_from_slice(&bytes);
+                    }
                     if !s.effects.is_empty() {
                         let storage = e.value(key)?;
                         for effect in &s.effects {
@@ -868,6 +1088,148 @@ impl NativeEngine {
         Ok(true)
     }
 
+    pub fn spreadsheet_row_filters(&self, space: Handle) -> Result<Vec<Handle>> {
+        let record = self.value(space)?;
+        if record.ty() != "SpaceSpreadsheet" {
+            return Err(ShimError::value("expected a Spreadsheet editor"));
+        }
+        record.list("row_filters").map(|r| self.handle(Key::data(space.owner(), r.old()))).collect()
+    }
+
+    pub fn spreadsheet_viewer_path(&self, space: Handle) -> Result<Option<(Handle,Value)>> {
+        let space=self.value(space)?;
+        if space.ty()!="SpaceSpreadsheet"{return Err(ShimError::value("expected a Spreadsheet editor"));}
+        let mut path=space.list("geometry_id.viewer_path.path");
+        let Some(object)=path.next().and_then(|row|row.follow("id")).filter(|ob|ob.ty()=="Object") else{return Ok(None);};
+        let Some(uid)=path.next().filter(|row|row.ty()=="ModifierViewerPathElem").map(|row|row.int("modifier_uid")) else{return Ok(None);};
+        if !object.list("modifiers").any(|m|m.int("modifier.persistent_uid")==uid){return Ok(None);}
+        let mut groups=Vec::new();
+        let mut zones=Vec::new();
+        let mut viewer=None;
+        for row in path {
+            let label=row.string("base.ui_name");
+            match row.ty() {
+                "GroupNodeViewerPathElem"=>{
+                    let id=row.int("node_id");
+                    groups.push(id);
+                    zones.push(json!(["GROUP",id]));
+                }
+                "ViewerNodeViewerPathElem"=>viewer=Some((row.int("node_id"),label)),
+                "SimulationZoneViewerPathElem"=>zones.push(json!(["SIMULATION",row.int("sim_output_node_id")])),
+                "RepeatZoneViewerPathElem"=>zones.push(json!(["REPEAT",row.int("repeat_output_node_id"),row.int("iteration")])),
+                "ForeachGeometryElementZoneViewerPathElem"=>zones.push(json!(["FOREACH",row.int("zone_output_node_id"),row.int("index")])),
+                "EvaluateClosureNodeViewerPathElem"=>zones.push(json!(["CLOSURE",row.int("evaluate_node_id"),row.int("source_output_node_id")])),
+                _=>return Ok(None),
+            }
+        }
+        let Some((node,label))=viewer else{return Ok(None);};
+        let elements=|field|space.array(field).map(|item|item.string("identifier")).collect::<Vec<_>>();
+        Ok(Some((self.handle(Key::id(object.old()))?,json!({
+            "modifier":uid,"groups":groups,"node":node,"label":label,"zones":zones,
+            "item":space.int("geometry_id.viewer_item_identifier"),
+            "bundle":elements("geometry_id.viewer_item_bundle_path.bundle_path"),
+            "geometry_bundle":elements("geometry_id.geometry_bundle_path.bundle_path"),
+            "geometry_is_bundle":space.int("geometry_id.geometry_item_type")==1,
+            "geometry_closure":space.int("geometry_id.geometry_bundle_path.closure_input_output"),
+            "closure":space.int("geometry_id.viewer_item_bundle_path.closure_input_output")
+        }))))
+    }
+
+    pub fn spreadsheet_column_layout(&self,space: Handle,object: Handle) -> Result<Value> {
+        let window=self.value(space)?;
+        let geom=spreadsheet_geometry(window)?;
+        let object=self.value(object)?;
+        let table=spreadsheet_table(self.document(),window,geom,object.old());
+        let columns=table.into_iter().flat_map(|t| {
+            super::animation::value_addr_array(self.document(),t,"columns","num_columns").into_iter().filter_map(move |addr|t.local_get(addr))
+        });
+        Ok(Value::Array(columns.filter_map(|col| {
+            let name=col.follow("id")?.string("name");
+            let width=col.float("width");
+            (!name.is_empty()&&width.is_finite()&&width>0.).then(||json!([name,width]))
+        }).collect()))
+    }
+
+    pub fn set_spreadsheet_column_layout(&mut self,space: Handle,object: Handle,rows: &Value) -> Result<()> {
+        let window=self.value(space)?;
+        let geom=spreadsheet_geometry(window)?;
+        if self.value(object)?.ty()!="Object"{return Err(ShimError::value("Spreadsheet table requires an object"));}
+        let owner=space.owner();
+        let tables=super::animation::value_addr_array(self.document(),window,"tables","num_tables");
+        let table=spreadsheet_table(self.document(),window,geom,object.old());
+        let clock=window.int("table_use_clock").saturating_add(1).min(u32::MAX as i64);
+        let mut existing=BTreeMap::new();
+        let mut addresses=Vec::new();
+        if let Some(table)=table {
+            for addr in super::animation::value_addr_array(self.document(),table,"columns","num_columns") {
+                if let Some(name)=table.local_get(addr).and_then(|column|column.follow("id")).map(|id|id.string("name")) {
+                    existing.insert(name,addr);
+                    addresses.push(addr);
+                }
+            }
+        }
+        if geom.int("object_eval_state")==2 && geom.list("viewer_path.path").next().is_none_or(|id|id.ptr("id")!=object.old()){
+            return Err(ShimError::value("Spreadsheet Viewer no longer belongs to the displayed object"));
+        }
+        let rows=rows.as_array().ok_or_else(||ShimError::value("expected Spreadsheet columns"))?;
+        let mut seen=std::collections::HashSet::new();
+        let mut layout=Vec::with_capacity(rows.len());
+        for row in rows {
+            let name=row[0].as_str().filter(|s|!s.is_empty()&&!s.contains('\0')).ok_or_else(||ShimError::value("invalid Spreadsheet column name"))?;
+            let width=row[1].as_f64().filter(|w|w.is_finite()&&(0.1..=1024.).contains(w)).ok_or_else(||ShimError::value("invalid Spreadsheet column width"))? as f32;
+            if !seen.insert(name){return Err(ShimError::value("duplicate Spreadsheet column"));}
+            layout.push((name,width,existing.get(name).copied()));
+        }
+        let table=table.map(|table|table.old());
+        let new=table.is_none().then(||SpreadsheetGeometry::new(geom,object.old()));
+        self.edit(move |e| {
+            let table=if let Some(table)=table {Key::data(owner,table)}else{
+                let id=new.expect("new table identity").write(e,owner)?;
+                let table=e.add(owner,"SpreadsheetTable",1)?;
+                e.ptr(table,"id",id.old)?;
+                let mut tables=tables;
+                tables.push(table.old);
+                super::animation::write_ptr_array(e,owner,space.key,"tables","num_tables",&tables)?;
+                table
+            };
+            let column_clock=e.value(table)?.int("column_use_clock").saturating_add(layout.len() as i64).min(u32::MAX as i64);
+            let mut order=Vec::with_capacity(layout.len().max(addresses.len()));
+            for (i,(name,width,addr)) in layout.into_iter().enumerate(){
+                let column=if let Some(addr)=addr{Key::data(owner,addr)}else{
+                    let id=e.add(owner,"SpreadsheetColumnID",1)?;
+                    let text=e.c_string(owner,name)?;
+                    e.ptr(id,"name",text.old)?;
+                    let column=e.add(owner,"SpreadsheetColumn",1)?;
+                    e.ptr(column,"id",id.old)?;
+                    column
+                };
+                e.floats(column,"width",&[width])?;
+                e.int(column,"last_used",column_clock.saturating_sub(i as i64))?;
+                order.push(column.old);
+            }
+            let current:std::collections::HashSet<_>=order.iter().copied().collect();
+            order.extend(addresses.into_iter().filter(|addr|!current.contains(addr)));
+            let flags=e.value(table)?.int("flag");
+            e.int(table,"flag",flags|1)?;
+            e.int(table,"last_used",clock)?;
+            e.int(table,"column_use_clock",column_clock)?;
+            e.int(space.key,"table_use_clock",clock)?;
+            super::animation::write_ptr_array(e,owner,table,"columns","num_columns",&order)
+        })
+    }
+
+    pub fn spreadsheet_pinned_object(&self, space: Handle) -> Result<Option<Handle>> {
+        let record = self.value(space)?;
+        if record.ty() != "SpaceSpreadsheet" {
+            return Err(ShimError::value("expected a Spreadsheet editor"));
+        }
+        if record.int("flag") & 1 == 0 { return Ok(None); }
+        let Some(element) = record.follow("geometry_id.viewer_path.path.first").filter(|v| v.ty() == "IDViewerPathElem") else {
+            return Ok(None);
+        };
+        element.follow("id").filter(|v| v.ty() == "Object").map(|ob|self.handle(Key::id(ob.old()))).transpose()
+    }
+
     pub(super) fn set_generated_rna_pointer(
         &mut self,
         h: Handle,
@@ -875,7 +1237,7 @@ impl NativeEngine {
         target: Option<Handle>,
     ) -> Result<bool> {
         let record = self.value(h)?;
-        let Some(b) = lookup(record, h.owner(), path).filter(|b| b.spec.k == 'p') else {
+        let Some(b) = lookup(record, h.owner(), path, true).filter(|b| b.spec.k == 'p') else {
             return Ok(false);
         };
         let s = b.spec;
@@ -918,8 +1280,13 @@ impl NativeEngine {
             return Ok(true);
         }
         let label = (!s.silent).then(|| format!("{}.{}", record.ty(), path));
+        let clear_pin = record.ty() == "SpaceButs" && path == "pin_id" && next == 0;
         self.edit(|e| {
             e.ptr(key, &b.path, next)?;
+            if clear_pin {
+                let flags = e.value(key)?.int("flag");
+                e.int(key, "flag", flags & !2)?;
+            }
             if s.c != 0 {
                 for (address, delta) in [(prev, -1), (next, 1)] {
                     let key = Key::id(address);

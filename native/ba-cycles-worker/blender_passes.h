@@ -87,6 +87,15 @@ class BlenderPasses final : public ccl::OutputDriver {
           {"transmission_indirect", PASS_TRANSMISSION_INDIRECT},
           {"transmission_color", PASS_TRANSMISSION_COLOR}, {"emission", PASS_EMISSION},
           {"environment", PASS_BACKGROUND}, {"ao", PASS_AO}, {"shadow_catcher", PASS_SHADOW_CATCHER},
+          {"volume_direct", PASS_VOLUME_DIRECT}, {"volume_indirect", PASS_VOLUME_INDIRECT},
+          {"volume_scatter", PASS_VOLUME_SCATTER}, {"volume_transmit", PASS_VOLUME_TRANSMIT},
+          {"volume_majorant", PASS_VOLUME_MAJORANT}, {"noisy_image", PASS_COMBINED},
+          {"noisy_shadow", PASS_SHADOW_CATCHER}, {"denoising_albedo", PASS_DENOISING_ALBEDO},
+          {"denoising_specular_albedo", PASS_DENOISING_SPECULAR_ALBEDO},
+          {"denoising_normal", PASS_DENOISING_NORMAL}, {"denoising_roughness", PASS_DENOISING_ROUGHNESS},
+          {"denoising_depth", PASS_DENOISING_DEPTH}, {"denoising_backward_motion", PASS_DENOISING_BACKWARD_MOTION},
+          {"denoising_specular_motion", PASS_DENOISING_SPECULAR_MOTION},
+          {"debug_sample_count", PASS_SAMPLE_COUNT}, {"render_time", PASS_RENDER_TIME},
           {"aov_color", PASS_AOV_COLOR}, {"aov_value", PASS_AOV_VALUE}, {"lightgroup", PASS_COMBINED},
           {"crypto_object", PASS_CRYPTOMATTE}, {"crypto_material", PASS_CRYPTOMATTE},
           {"crypto_asset", PASS_CRYPTOMATTE},
@@ -119,11 +128,15 @@ class BlenderPasses final : public ccl::OutputDriver {
       auto *pass = scene.create_node<Pass>();
       pass->set_type(type);
       pass->set_name(ustring(cy_name));
-      if (kind == "lightgroup") {
+      if (kind.starts_with("denoising_") || kind.starts_with("noisy_") || kind == "lightgroup")
         pass->set_mode(PassMode::NOISY);
+      if (kind == "lightgroup")
         pass->set_lightgroup(ustring(name));
-      }
-      const int components = pass->get_info().num_components;
+      int components = pass->get_info().num_components;
+      // Cycles keeps volume scatter and transmit as one RGBE float and expands it
+      // to RGB when the pass is read.
+      if (components == 1 && (type == PASS_VOLUME_SCATTER || type == PASS_VOLUME_TRANSMIT))
+        components = 3;
       require(components > 0 && size_t(components) == channels.size(), "invalid Blender pass channel count");
       total_components += components;
       require(count <= ((size_t(2) << 30) / sizeof(float)) / total_components,

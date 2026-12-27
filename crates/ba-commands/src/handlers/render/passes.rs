@@ -25,6 +25,11 @@ thread_local! {
 
 pub(super) struct SelectionGuard(Selection);
 impl SelectionGuard {
+    pub(super) fn render_operator(layer: Option<&str>) -> Self {
+        let selection = layer.map_or(Selection::All, |name| Selection::Named(name.to_owned()));
+        Self::install(selection)
+    }
+
     pub(super) fn apply(params: &Value, multilayer: bool) -> Result<Self, CommandError> {
         let name = super::get_str(params, "view_layer")?;
         let all = super::get_bool(params, "all_view_layers")?.unwrap_or(false);
@@ -47,9 +52,13 @@ impl SelectionGuard {
         } else {
             Selection::Active
         };
+        Ok(Self::install(selection))
+    }
+
+    fn install(selection: Selection) -> Self {
         WARNINGS.with(|slot| slot.borrow_mut().clear());
         RENDERED_LAYERS.with(|slot| slot.borrow_mut().clear());
-        Ok(Self(SELECTION.with(|slot| slot.replace(selection))))
+        Self(SELECTION.with(|slot| slot.replace(selection)))
     }
 }
 impl Drop for SelectionGuard {
@@ -176,31 +185,81 @@ struct Layer {
 }
 
 impl Layer {
-    fn load(&mut self, engine: &NativeEngine) -> Result<(), CommandError> {
+    fn load(&mut self, engine: &NativeEngine, backend: &str) -> Result<(), CommandError> {
         let layer = engine.value(self.handle).map_err(render_err)?;
         let name = self.name.as_str();
         let flags = layer.int("passflag");
-        // Order follows Cycles' Blender pass registration, with AO last among the standard light passes.
+        let eevee = matches!(backend, "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT");
+        let workbench = backend == "BLENDER_WORKBENCH";
+        let storm = backend == super::STORM;
         let mut passes = LAYER_PASSES
             .iter()
             .filter(|p| p.flag & flags != 0 || p.kind == "combined")
+            .filter(|p| {
+                if workbench || storm { return matches!(p.kind, "combined" | "depth"); }
+                !eevee || matches!(p.kind, "combined" | "depth" | "mist" | "position" | "normal" | "vector" |
+                    "diffuse_direct" | "diffuse_color" | "glossy_direct" | "glossy_color" | "emission" | "environment" | "ao")
+            })
             .map(Pass::standard)
             .collect::<Vec<_>>();
-        if engine
-            .get_json(self.handle, "cycles.use_pass_shadow_catcher")
-            .ok()
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            passes.push(Pass {
-                name: "Shadow Catcher".into(),
-                kind: "shadow_catcher",
-                channels: "RGB",
-                data: false,
-                configured: true,
-            });
+        if workbench || storm {
+            if storm && let Some(combined) = passes.first_mut() {
+                combined.configured = flags & 1 != 0;
+            }
+            self.passes = passes;
+            return Ok(());
+        }
+        if eevee {
+            let render = layer.int("eevee.render_passes");
+            let denoise = layer.int("eevee.denoising_pass_flags") & 1 != 0;
+            for (enabled, name, kind, channels, data) in [
+                (flags & (1 << 5) != 0, "Shadow", "shadow", "RGB", false),
+                (render & (1 << 9) != 0, "Volume Direct", "volume_direct", "RGB", false),
+                (render & (1 << 20) != 0, "Transparent", "transparent", "RGBA", false),
+                (denoise, "Denoising Depth", "denoising_depth", "X", true),
+                (denoise, "Denoising Normal", "denoising_normal", "XYZ", true),
+                (denoise, "Denoising Roughness", "denoising_roughness", "X", true),
+                (denoise, "Denoising Diffuse Albedo", "denoising_diffuse_albedo", "RGB", false),
+                (denoise, "Denoising Specular Albedo", "denoising_specular_albedo", "RGB", false),
+            ] {
+                if enabled { passes.push(Pass { name: name.into(), kind, channels, data, configured: true }); }
+            }
+        }
+        if !eevee {
+            let scene = engine.active_scene().map_err(render_err)?;
+            let enabled = |handle, key, default| engine.scene_cycles_setting(handle, key).ok().flatten()
+                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))).unwrap_or(default);
+            let catcher = enabled(self.handle, "use_pass_shadow_catcher", false);
+            let denoise = enabled(scene, "use_denoising", true) && enabled(self.handle, "use_denoising", true);
+            let guides = enabled(self.handle, "denoising_store_passes", false);
+            let motion = super::rna_bool(engine, "scene.render.use_motion_blur") == Some(true)
+                && layer.int("layflag") & (1 << 9) != 0;
+            let vectors = guides && !motion && enabled(self.handle, "denoising_store_motion_passes", false);
+            for (show, name, kind, channels, data) in [
+                (enabled(self.handle, "use_pass_volume_direct", false), "Volume Direct", "volume_direct", "RGB", false),
+                (enabled(self.handle, "use_pass_volume_indirect", false), "Volume Indirect", "volume_indirect", "RGB", false),
+                (enabled(self.handle, "use_pass_volume_scatter", false), "Volume Scatter", "volume_scatter", "RGB", false),
+                (enabled(self.handle, "use_pass_volume_transmit", false), "Volume Transmit", "volume_transmit", "RGB", false),
+                (enabled(self.handle, "use_pass_volume_majorant", false), "Volume Majorant", "volume_majorant", "Z", true),
+                (catcher, "Shadow Catcher", "shadow_catcher", "RGB", false),
+                (enabled(self.handle, "pass_debug_sample_count", false), "Debug Sample Count", "debug_sample_count", "X", true),
+                (enabled(self.handle, "pass_render_time", false) && super::rna_str(engine, "scene.cycles.device").as_deref() == Some("CPU"),
+                    "Render Time", "render_time", "X", true),
+                (denoise, "Noisy Image", "noisy_image", "RGBA", false),
+                (denoise && catcher, "Noisy Shadow Catcher", "noisy_shadow", "RGB", false),
+                (guides, "Denoising Albedo", "denoising_albedo", "RGB", false),
+                (guides, "Denoising Specular Albedo", "denoising_specular_albedo", "RGB", false),
+                (guides, "Denoising Normal", "denoising_normal", "XYZ", true),
+                (guides, "Denoising Roughness", "denoising_roughness", "X", true),
+                (guides, "Denoising Depth", "denoising_depth", "Z", true),
+                (vectors, "Denoising Backward Motion", "denoising_backward_motion", "XYZ", true),
+                (vectors, "Denoising Specular Motion", "denoising_specular_motion", "XYZ", true),
+            ] {
+                if show { passes.push(Pass { name: name.into(), kind, channels, data, configured: true }); }
+            }
         }
         for aov in layer.list("aovs") {
+            if eevee && aov.int("flag") & 1 != 0 { continue; }
             let pass = aov.string("name");
             let color = match aov.int("type") {
                 0 => false,
@@ -220,7 +279,7 @@ impl Layer {
                 configured: true,
             });
         }
-        for group in layer.list("lightgroups") {
+        for group in layer.list("lightgroups").filter(|_| !eevee) {
             passes.push(Pass {
                 name: format!("Combined_{}", group.string("name")),
                 kind: "lightgroup",
@@ -268,6 +327,8 @@ pub(super) struct ExportPass {
     pub layer: String,
     pub(super) pass: Pass,
     pub(super) pixel: Vec<[f32; 4]>,
+    /// EXR header entries describing this pass (Cryptomatte manifests).
+    pub(super) metadata: Vec<(String, String)>,
 }
 struct Inputs<'a> {
     layers: &'a [ExportPass],
@@ -309,6 +370,7 @@ impl Products {
                 layer: "Sequencer".into(),
                 pass: Pass::standard(spec),
                 pixel: image.linear.clone(),
+                metadata: Vec::new(),
             }]
         } else {
             Vec::new()
@@ -329,20 +391,70 @@ pub(super) fn renders_active_layer() -> bool {
 pub(super) fn render(
     engine: &mut NativeEngine,
     config: Option<&LiveConfig>,
+    backend: &str,
     size: [u32; 2],
     timeout: Duration,
     export: bool,
     explicit: Option<&[AovSpec]>,
-    mut draw: impl FnMut(&mut NativeEngine) -> Result<RenderOutput, CommandError>,
+    editor: Option<super::NodeEditorRender>,
+    mut draw: impl FnMut(&mut NativeEngine, &[ba_core::dom::render::RealtimePassSpec<'_>]) -> Result<(RenderOutput, ba_core::dom::render::RealtimePasses), CommandError>,
 ) -> Result<Products, CommandError> {
-    let plan = match compositor::plan(engine) {
-        Ok(plan) => plan,
-        Err(err) => {
-            warn(format!("Compositor: {}", err.message));
-            None
-        }
+    let plan = match editor {
+        Some(super::NodeEditorRender::Viewer(tree)) => compositor::plan_viewer_tree(engine, tree)?,
+        Some(super::NodeEditorRender::Layer) => None,
+        None => match compositor::plan(engine) {
+            Ok(plan) => plan,
+            Err(err) => {
+                warn(format!("Compositor: {}", err.message));
+                None
+            }
+        },
     };
     let selection = SELECTION.with(|slot| slot.borrow().clone());
+    // An image-only compositor graph does not need a camera or render-engine buffers.
+    if !export && explicit.is_none() && matches!(selection, Selection::Active)
+        && let Some(plan) = plan.as_ref().filter(|p| p.required_passes().is_empty() && p.has_composite_output())
+    {
+        struct NoPasses;
+        impl compositor::PassSource for NoPasses {
+            fn pass(&self, _: &str, _: &str) -> Option<&[[f32; 4]]> { None }
+        }
+        let started = std::time::Instant::now();
+        let mut profile = matches!(editor, Some(super::NodeEditorRender::Viewer(_)))
+            .then(ba_core::dom::NodeProfile::new);
+        let result = super::timed_render_phase("evaluate_including_decode", || {
+            plan.apply_all(&NoPasses, size[0], size[1], profile.as_mut(), true, || {
+                super::scene_display_view(engine).map(|(view, _)| view).map_err(render_err)
+            })
+        })?;
+        if let Some(composite) = result.composite {
+            if let Some(profile) = profile {
+                engine.editor_set_compositor_profile(profile);
+            }
+            for message in result.warnings {
+                warn(format!("Compositor: {message}"));
+            }
+            let layers = engine.view_layer().ok().and_then(|layer| engine.value(layer).ok())
+                .map(|layer| layer.string("name").to_owned()).into_iter().collect();
+            return Ok(Products {
+                image: RenderOutput {
+                    width: composite.width,
+                    height: composite.height,
+                    rgba: Vec::new(),
+                    depth: Vec::new(),
+                    linear: composite.pixels,
+                    frame: engine.frame(),
+                    revision: engine.published_scene_revision(),
+                    samples: 0,
+                    render_ms: 0.,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
+                    engine: backend.to_owned(),
+                },
+                exr_passes: Vec::new(),
+                layers,
+            });
+        }
+    }
     if !export
         && plan.is_none()
         && matches!(selection, Selection::Active)
@@ -355,7 +467,7 @@ pub(super) fn render(
             .map(|layer| layer.string("name").to_owned())
             .into_iter()
             .collect();
-        let mut image = draw(engine)?;
+        let (mut image, _) = draw(engine, &[])?;
         super::freestyle::apply(
             engine,
             &mut image,
@@ -363,6 +475,7 @@ pub(super) fn render(
             false,
             false,
         )?;
+        engine.editor_cache_render_layer(engine.active_scene().map_err(render_err)?, engine.view_layer().map_err(render_err)?, &image);
         return Ok(Products {
             image,
             exr_passes: Vec::new(),
@@ -423,12 +536,13 @@ pub(super) fn render(
     let motion_blur = super::rna_bool(engine, "scene.render.use_motion_blur") == Some(true);
     for (index, layer) in layers.iter_mut().enumerate() {
         if index != primary
+            && !(matches!(selection, Selection::All) && layer.enabled)
             && !layer.export
             && !requested.iter().any(|(name, _)| *name == layer.name)
         {
             continue;
         }
-        layer.load(engine)?;
+        layer.load(engine, backend)?;
         if let Some(explicit) = explicit.filter(|_| layer.export) {
             for pass in layer.passes.iter_mut().skip(1) {
                 pass.configured = false;
@@ -567,30 +681,22 @@ pub(super) fn render(
                     }
                     image
                 } else {
-                    let image = draw(engine)?;
-                    for pass in selected.iter().skip(1) {
-                        if pass.kind == "depth" && image.depth.len() == image.pixel_count() {
-                            if planes.is_empty() {
-                                planes.push(Vec::new());
-                            }
-                            planes.push(
-                                image
-                                    .depth
-                                    .iter()
-                                    .map(|&z| [if z.is_finite() { z } else { 1.0e10 }, 0., 0., 1.])
-                                    .collect(),
-                            );
+                    let specs: Vec<_> = selected.iter().skip(1).map(|pass| (pass.kind, pass.name.as_str())).collect();
+                    let (image, mut realtime) = draw(engine, &specs)?;
+                    if selected.len() > 1 { planes.push(Vec::new()); }
+                    for (index, pass) in selected.iter().skip(1).enumerate() {
+                        let plane = if pass.kind == "depth" && image.depth.len() == image.pixel_count() {
+                            image.depth.iter()
+                                .map(|&z| [if z.is_finite() { z } else { 1.0e10 }, 0., 0., 1.])
+                                .collect()
+                        } else if let Some((_, plane)) = realtime.iter_mut().find(|(key, _)| *key == index) {
+                            std::mem::take(plane)
                         } else if layer.export && pass.configured {
-                            return Err(pass_error(
-                                &layer.name,
-                                format!("'{}' is not supported by {}", pass.name, image.engine),
-                            ));
+                            return Err(pass_error(&layer.name, format!("'{}' is not supported by {}", pass.name, image.engine)));
                         } else {
-                            if planes.is_empty() {
-                                planes.push(Vec::new());
-                            }
-                            planes.push(Vec::new());
-                        }
+                            Vec::new()
+                        };
+                        planes.push(plane);
                     }
                     image
                 };
@@ -610,7 +716,7 @@ pub(super) fn render(
                         image.rgba.as_chunks::<4>().0.iter()
                             .map(|p| [sample(f32::from(p[3]) / 255.0), 0., 0., 1.]).collect()
                     };
-                    Some(ExportPass { layer: layer.name.clone(), pass: explicit_pass(spec), pixel })
+                    Some(ExportPass { layer: layer.name.clone(), pass: explicit_pass(spec), pixel, metadata: Vec::new() })
                 })
                 .collect::<Vec<_>>();
             if let Some(plane) = super::freestyle::apply(
@@ -648,7 +754,12 @@ pub(super) fn render(
                     })
                     .collect();
             }
+            engine.editor_cache_render_layer(scene, layer.handle, &image);
+            let mut crypto_metadata = std::collections::HashMap::new();
             for (j, pass) in selected.into_iter().enumerate() {
+                if j > 0 && let Some(plane) = planes.get(j).filter(|p| !p.is_empty()) {
+                    engine.editor_cache_render_pass(scene, layer.handle, &pass.name, plane);
+                }
                 let comp = needed(pass) && !(i == primary && j == 0);
                 let export_pass = layer.export && pass.configured;
                 if !export_pass && !comp {
@@ -664,10 +775,22 @@ pub(super) fn render(
                 if pixels.is_empty() {
                     continue;
                 }
+                let metadata = if export_pass && pass.kind.starts_with("crypto_") {
+                    match crypto_metadata.entry(pass.kind) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let name = format!("{}.{}", layer.name, pass.name.trim_end_matches(|c: char| c.is_ascii_digit()));
+                            entry.insert(engine.cryptomatte_metadata(&name).map_err(render_err)?)
+                        }
+                    }.to_vec()
+                } else {
+                    Vec::new()
+                };
                 let product = ExportPass {
                     layer: layer.name.clone(),
                     pass: pass.clone(),
                     pixel: pixels,
+                    metadata,
                 };
                 if export_pass {
                     exr_passes.push(product);
@@ -699,9 +822,15 @@ pub(super) fn render(
             primary: &primary_name,
             combined: &image.linear,
         };
-        let compositor::Products { composite, warnings } = plan.apply_all(
-            &inputs, size[0], size[1], || super::scene_display_view(engine).0,
-        )?;
+        let mut profile = matches!(editor, Some(super::NodeEditorRender::Viewer(_)))
+            .then(ba_core::dom::NodeProfile::new);
+        let products = plan.apply_all(
+            &inputs,size[0],size[1],profile.as_mut(),false,|| super::scene_display_view(engine).map(|(view,_)| view).map_err(render_err),
+        );
+        if let Some(profile) = profile {
+            engine.editor_set_compositor_profile(profile);
+        }
+        let compositor::Products { composite, warnings } = products?;
         for message in warnings {
             warn(format!("Compositor: {message}"));
         }
@@ -721,6 +850,7 @@ pub(super) fn render(
                         layer: "Composite".into(),
                         pass: Pass::standard(&LAYER_PASSES[0]),
                         pixel: image.linear.clone(),
+                        metadata: Vec::new(),
                     });
                 }
         }
@@ -739,6 +869,106 @@ pub(super) fn render(
         exr_passes,
         layers: rendered_layers,
     })
+}
+
+pub(crate) fn load_node_editor_exr(
+    engine: &mut NativeEngine, scene: Handle, bytes: &[u8], heap: u64,
+) -> Result<(), CommandError> {
+    use exr::{meta::MetaData, prelude::{ReadChannels, ReadLayers}};
+    use std::io::Cursor;
+    let error = |message: &str| io_err(format!("Invalid Blender render cache: {message}"), "Recreate the Blender render cache.");
+    let meta = MetaData::read_from_buffered(Cursor::new(bytes), false).map_err(|e| error(&e.to_string()))?;
+    let mut budget = heap.saturating_sub(bytes.len() as u64);
+    for header in &meta.headers {
+        let dims = header.data_window().size;
+        // Space for the EXR's scalar planes and repacking those planes into RGBA.
+        let extent = (dims.x() as u64).checked_mul(dims.y() as u64)
+            .and_then(|n| n.checked_mul(header.channels.list.len() as u64))
+            .and_then(|n| n.checked_mul(20));
+        budget = extent.and_then(|n| budget.checked_sub(n)).ok_or_else(|| error("decoded image exceeds script memory limit"))?;
+    }
+    let image = exr::prelude::read().no_deep_data().largest_resolution_level()
+        .all_channels().all_layers().all_attributes().from_buffered(Cursor::new(bytes))
+        .map_err(|e| error(&e.to_string()))?;
+    let scene_record = engine.value(scene).map_err(render_err)?;
+    let mut views = Vec::new();
+    let mut add_view = |name: String| {
+        if !name.is_empty() && !views.contains(&name) { views.push(name); }
+    };
+    for header in &meta.headers {
+        if let Some(names) = &header.own_attributes.multi_view_names {
+            for name in names { add_view(name.to_string()); }
+        }
+        if let Some(name) = &header.own_attributes.view_name { add_view(name.to_string()); }
+    }
+    if scene_record.int("r.scemode") & (1 << 21) != 0 {
+        for view in scene_record.list("r.views").filter(|v| v.int("viewflag") & 1 == 0) {
+            add_view(view.string("name").to_owned());
+        }
+    }
+    if views.is_empty() { views.push(String::new()); }
+    let layer_count = scene_record.list("view_layers").count();
+    let backend = scene_record.string("r.engine").to_owned();
+    let layers = engine.collection_items(scene, "view_layers").map_err(render_err)?;
+    engine.editor_clear_render_passes(scene);
+    for handle in layers {
+        let name = engine.value(handle).map_err(render_err)?.string("name").to_owned();
+        let mut layer = Layer { handle, name, passes: Vec::new(), enabled: true, export: false };
+        layer.load(engine, &backend)?;
+        for (index, view) in views.iter().enumerate() {
+        let mut planes = std::collections::HashMap::new();
+        let mut frame_size = None;
+        for pass in &layer.passes {
+            let key = format!("{}.{}", layer.name, pass.name);
+            let key_view = (!view.is_empty()).then(|| format!("{key}.{view}"));
+            let part_view = (!view.is_empty()).then(|| format!("{key}-{view}"));
+            let mut pixels = None;
+            for source in &image.layer_data {
+                let [w, h] = [source.size.width(), source.size.height()];
+                let size = [w as u32, h as u32];
+                if frame_size.is_some_and(|s| s != size) { continue; }
+                let part = source.attributes.layer_name.as_ref();
+                let part_eye = source.attributes.view_name.as_ref();
+                if part_eye.is_some_and(|name| !name.eq(view.as_str())) { continue; }
+                let plain = index == 0 || part_eye.is_some();
+                let multipart = part.is_some_and(|p| {
+                    (plain && p.eq(key.as_str())) ||
+                        key_view.as_ref().is_some_and(|v| p.eq(v.as_str())) ||
+                        part_view.as_ref().is_some_and(|v| p.eq(v.as_str()))
+                });
+                let mut channels = [None; 4];
+                for (index, ch) in pass.channels.chars().enumerate() {
+                    let mut letter_buf = [0; 4];
+                    let letter: &str = ch.encode_utf8(&mut letter_buf);
+                    let full = format!("{key}.{ch}");
+                    let full_view = key_view.as_ref().map(|v| format!("{v}.{ch}"));
+                    let short_view = (layer_count == 1 && !view.is_empty()).then(|| format!("{}.{view}.{ch}", pass.name));
+                    let unnamed = (plain && layer_count == 1).then(|| format!("{}.{ch}", pass.name));
+                    channels[index] = source.channel_data.list.iter().find(|c| {
+                        full_view.as_ref().is_some_and(|s| c.name.eq(s.as_str())) ||
+                            short_view.as_ref().is_some_and(|s| c.name.eq(s.as_str()))
+                    }).or_else(|| source.channel_data.list.iter().find(|c| {
+                        (plain && c.name.eq(full.as_str())) || (multipart && c.name.eq(letter)) ||
+                            unnamed.as_ref().is_some_and(|s| c.name.eq(s.as_str()))
+                    }));
+                }
+                if !channels[..pass.channels.len()].iter().all(|c| c.is_some_and(|c| c.sample_data.len() == w * h)) { continue; }
+                let mut decoded = vec![[0., 0., 0., 1.]; w * h];
+                for (i, c) in channels.into_iter().enumerate() {
+                    if let Some(c) = c {
+                        for (pixel, value) in decoded.iter_mut().zip(c.sample_data.values_as_f32()) { pixel[i] = value; }
+                    }
+                }
+                frame_size = Some(size);
+                pixels = Some(decoded);
+                break;
+            }
+            if let Some(pixels) = pixels { planes.insert(pass.name.clone(), pixels); }
+        }
+        if let Some(size) = frame_size { engine.editor_replace_render_passes(scene, handle, view, size, planes); }
+        }
+    }
+    Ok(())
 }
 
 fn decode(
@@ -812,6 +1042,81 @@ pub(super) fn apply_combined_color_mode(planes: &mut [ExportPass], mode: &str) {
     }
 }
 
+fn multilayer_attrs(bounds:exr::prelude::IntegerBounds) -> exr::prelude::ImageAttributes {
+    use exr::prelude::*;
+    let mut attrs=ImageAttributes::new(bounds);
+    attrs.chromaticities=Some(ba_imaging::rec709_chromaticities());
+    attrs.other.insert(Text::from("BlenderMultiChannel"),AttributeValue::Text(Text::from("Blender V2.55.1 and newer")));
+    attrs
+}
+
+type FlatChannels=exr::prelude::AnyChannels<exr::prelude::FlatSamples>;
+
+fn exr_part(
+    size:(usize,usize),origin:[i32;2],name:&str,view:Option<&str>,data:bool,
+    codec:ba_imaging::ExrCodec,channels:FlatChannels,
+) -> exr::prelude::Layer<FlatChannels> {
+    use exr::prelude::*;
+    let mut attrs=LayerAttributes::named(Text::from_slice_unchecked(name.as_bytes()));
+    attrs.layer_position=Vec2(origin[0],origin[1]);
+    attrs.view_name=view.map(|view|Text::from_slice_unchecked(view.as_bytes()));
+    attrs.other.insert(Text::from("colorInteropID"),AttributeValue::Text(Text::from(if data {"data"}else{"lin_rec709_scene"})));
+    let compression=if data&&matches!(codec,ba_imaging::ExrCodec::Dwaa|ba_imaging::ExrCodec::Dwab) {
+        Compression::ZIP16
+    }else{codec.to_exr_compression()};
+    Layer::new(size,attrs,Encoding {compression,..Encoding::SMALL_LOSSLESS},channels)
+}
+
+fn write_multilayer(
+    attrs:exr::prelude::ImageAttributes,layers:exr::prelude::Layers<FlatChannels>,
+) -> Result<Vec<u8>,CommandError> {
+    use exr::prelude::*;
+    if layers.is_empty() {return Err(io_err("Multilayer EXR requires at least one pass",""));}
+    ba_imaging::encode_exr_flat_layers(&Image::from_layers(attrs, layers))
+        .map_err(|e|io_err(format!("Multilayer EXR encode: {e}"),""))
+}
+
+pub(super) fn encode_editor_exr(
+    passes:&[ba_core::dom::media::EditorRenderPass],
+    depth:ba_imaging::ExrDepth,codec:ba_imaging::ExrCodec,only_view:Option<&str>,
+) -> Result<Vec<u8>,CommandError> {
+    use exr::prelude::*;
+    use ba_core::dom::media::{EditorRenderPass,RenderChannel};
+    let Some(first)=passes.first() else {return Err(io_err("No render passes to save",""));};
+    let [width,height]=first.display_size.map(|x|x as usize);
+    let [x,y]=first.display_origin;
+    let attrs=multilayer_attrs(IntegerBounds {position:Vec2(x,y),size:Vec2(width,height)});
+    let mut layers=Layers::new();
+    for EditorRenderPass {layer,pass,view,pixels,channels,data_origin,data,..} in passes {
+        if only_view.is_some_and(|only|!view.is_empty()&&view!=only) {continue;}
+        let size=(pixels.width as usize,pixels.height as usize);
+        let half=depth==ba_imaging::ExrDepth::Half&&!*data;
+        let label=if layer.is_empty(){pass.to_owned()}else{format!("{layer}.{pass}")};
+        let mut names=SmallVec::new();
+        for (component,channel) in channels {
+            let collect=|values:&mut dyn Iterator<Item=f32>|if half {
+                FlatSamples::F16(values.map(f16::from_f32).collect())
+            }else{FlatSamples::F32(values.collect())};
+            let samples=match channel {
+                RenderChannel::Rgba(index)=>collect(&mut pixels.rgba.chunks_exact(size.0*4).rev()
+                    .flat_map(|row|row.chunks_exact(4).map(move|pixel|pixel[*index]))),
+                RenderChannel::Plane(data)=>collect(&mut data.iter().copied()),
+                RenderChannel::Unsigned(data)=>FlatSamples::U32(data.clone()),
+            };
+            let channel=if only_view.is_none()&&!view.is_empty() {
+                format!("{label}.{view}.{component}")
+            }else{format!("{label}.{component}")};
+            let mut channel=AnyChannel::new(Text::from_slice_unchecked(channel.as_bytes()),samples);
+            channel.quantize_linearly=false;
+            names.push(channel);
+        }
+        let part=if only_view.is_none()&&!view.is_empty(){format!("{label}.{view}")}else{label};
+        let view=(only_view.is_none()&&!view.is_empty()).then_some(view.as_str());
+        layers.push(exr_part(size,*data_origin,&part,view,*data,codec,AnyChannels::sort(names)));
+    }
+    write_multilayer(attrs,layers)
+}
+
 pub(super) fn encode_exr(
     passes: Vec<ExportPass>,
     canvas: [u32; 2],
@@ -820,81 +1125,85 @@ pub(super) fn encode_exr(
     depth: ba_imaging::ExrDepth,
     codec: ba_imaging::ExrCodec,
 ) -> Result<Vec<u8>, CommandError> {
+    encode_exr_borrowed(passes.iter().map(|plane| ("", plane)), &[], canvas, crop, data_window, depth, codec, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_exr_borrowed<'a>(
+    passes: impl IntoIterator<Item = (&'a str, &'a ExportPass)>,
+    views: &[String],
+    canvas: [u32; 2],
+    crop: Option<[u32; 4]>,
+    data_window: Option<[u32; 4]>,
+    depth: ba_imaging::ExrDepth,
+    codec: ba_imaging::ExrCodec,
+    simple_color_mode: Option<&str>,
+) -> Result<Vec<u8>, CommandError> {
     use exr::prelude::*;
     let [x, y, w, h] = crop.or(data_window).unwrap_or([0, 0, canvas[0], canvas[1]]);
     let window = if crop.is_some() { [w, h] } else { canvas };
-    let mut attrs = ImageAttributes::new(IntegerBounds::from_dimensions((
-        window[0] as usize,
-        window[1] as usize,
-    )));
-    attrs.chromaticities = Some(ba_imaging::rec709_chromaticities());
-    attrs.other.insert(
-        Text::from("BlenderMultiChannel"),
-        AttributeValue::Text(Text::from("Blender V2.55.1 and newer")),
-    );
-    let mut layers = Layers::new();
-    for plane in passes {
-        let label = format!("{}.{}", plane.layer, plane.pass.name);
+    let bounds = IntegerBounds::from_dimensions((window[0] as usize, window[1] as usize));
+    let simple = simple_color_mode.is_some();
+    let mut attrs = if simple {
+        let mut attrs = ImageAttributes::new(bounds);
+        attrs.chromaticities = Some(ba_imaging::rec709_chromaticities());
+        attrs
+    } else { multilayer_attrs(bounds) };
+    let mut groups = Vec::<(String, bool, SmallVec<[AnyChannel<FlatSamples>; 4]>)>::new();
+    let mut index = std::collections::HashMap::new();
+    let mut seen_views = std::collections::HashSet::new();
+    for (view, plane) in passes {
+        if simple && (plane.pass.kind != "combined" || !seen_views.insert(view)) { continue; }
+        for (key, value) in &plane.metadata {
+            attrs.other.insert(Text::from_slice_unchecked(key.as_bytes()), AttributeValue::Text(Text::from_slice_unchecked(value.as_bytes())));
+        }
+        let label = if simple { String::new() } else { format!("{}.{}", plane.layer, plane.pass.name) };
         let half = depth == ba_imaging::ExrDepth::Half && !plane.pass.data;
-        let mut channels = SmallVec::new();
-        for (channel, name) in plane.pass.channels.chars().enumerate() {
+        let i = *index.entry(label.clone()).or_insert_with(|| {
+            let i = groups.len();
+            groups.push((label.clone(), plane.pass.data, SmallVec::new()));
+            i
+        });
+        let channels = &mut groups[i].2;
+        let channel_names = match simple_color_mode {
+            Some("BW") => "Y",
+            Some("RGB") => "RGB",
+            _ => plane.pass.channels,
+        };
+        for (channel, name) in channel_names.chars().enumerate() {
             let samples = (y..y + h).flat_map(|row| {
                 let start = (row as usize * canvas[0] as usize) + x as usize;
                 plane.pixel[start..start + w as usize]
                     .iter()
-                    .map(move |p| p[channel])
+                    .map(move |p| if simple_color_mode == Some("BW") { 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] } else { p[channel] })
             });
             let samples = if half {
                 FlatSamples::F16(samples.map(f16::from_f32).collect())
             } else {
                 FlatSamples::F32(samples.collect())
             };
-            let name = format!("{label}.{name}");
+            let name = if simple {
+                if views.first().is_some_and(|name| name == view) { name.to_string() } else { format!("{view}.{name}") }
+            } else if view.is_empty() {
+                format!("{label}.{name}")
+            } else {
+                format!("{label}.{view}.{name}")
+            };
             let mut channel = AnyChannel::new(Text::from_slice_unchecked(name.as_bytes()), samples);
             channel.quantize_linearly = false;
             channels.push(channel);
         }
-        let mut layer = LayerAttributes::named(Text::from_slice_unchecked(label.as_bytes()));
-        if crop.is_none() {
-            layer.layer_position = Vec2(x as i32, y as i32);
-        }
-        layer.other.insert(
-            Text::from("colorInteropID"),
-            AttributeValue::Text(Text::from(if plane.pass.data {
-                "data"
-            } else {
-                "lin_rec709_scene"
-            })),
-        );
-        let compression = if plane.pass.data
-            && matches!(
-                codec,
-                ba_imaging::ExrCodec::Dwaa | ba_imaging::ExrCodec::Dwab
-            ) {
-            Compression::ZIP16
-        } else {
-            codec.to_exr_compression()
-        };
-        // Blender stores render pass parts as scanlines even for multipart EXR.
-        layers.push(Layer::new(
-            (w as usize, h as usize),
-            layer,
-            Encoding {
-                compression,
-                ..Encoding::SMALL_LOSSLESS
-            },
-            AnyChannels::sort(channels),
-        ));
     }
-    if layers.is_empty() {
-        return Err(io_err("Multilayer EXR requires at least one pass", ""));
+    let mut layers = Layers::new();
+    let view_names: Option<Vec<Text>> = (!views.is_empty()).then(|| views.iter()
+        .map(|name| Text::from_slice_unchecked(name.as_bytes())).collect());
+    let origin = if crop.is_none() { [x as i32, y as i32] } else { [0, 0] };
+    for (label, data, channels) in groups {
+        let mut part = exr_part((w as usize, h as usize), origin, &label, None, data, codec, AnyChannels::sort(channels));
+        part.attributes.multi_view_names = view_names.clone();
+        layers.push(part);
     }
-    let mut output = std::io::Cursor::new(Vec::new());
-    Image::from_layers(attrs, layers)
-        .write()
-        .to_buffered(&mut output)
-        .map_err(|e| io_err(format!("Multilayer EXR encode: {e}"), ""))?;
-    Ok(output.into_inner())
+    write_multilayer(attrs,layers)
 }
 
 #[cfg(test)]
@@ -921,11 +1230,13 @@ mod tests {
         let products = render(
             &mut engine,
             None,
+            "BLENDER_WORKBENCH",
             [8, 8],
             Duration::from_secs(1),
             false,
             None,
-            |engine| engine.render_workbench(8, 8).map_err(render_err),
+            None,
+            |engine, _| engine.render_workbench(8, 8).map(|image| (image, Vec::new())).map_err(render_err),
         )
         .unwrap();
         assert_eq!(products.layers, ["Secondary"]);
@@ -941,11 +1252,13 @@ mod tests {
                 layer: "Primary".into(),
                 pass: Pass::standard(&LAYER_PASSES[0]),
                 pixel: vec![[0.574026, 0.574026, 0.574026, 1.], [0.; 4]],
+                metadata: Vec::new(),
             },
             ExportPass {
                 layer: "Secondary".into(),
                 pass: Pass::standard(&LAYER_PASSES[1]),
                 pixel: vec![[9.845387, 0., 0., 1.], [1.0e10, 0., 0., 1.]],
+                metadata: Vec::new(),
             },
             ExportPass {
                 layer: "Primary".into(),
@@ -957,6 +1270,7 @@ mod tests {
                     configured: true,
                 },
                 pixel: vec![[0.25, 0.5, 0.75, 1.], [0.; 4]],
+                metadata: Vec::new(),
             },
             ExportPass {
                 layer: "Primary".into(),
@@ -968,6 +1282,7 @@ mod tests {
                     configured: true,
                 },
                 pixel: vec![[0.375, 0., 0., 1.], [0.; 4]],
+                metadata: Vec::new(),
             },
         ];
         let exr = encode_exr(

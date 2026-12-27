@@ -1,12 +1,12 @@
-use super::{Remap, face_normal, group, original_cage, weight, world};
-use crate::blend_bridge::eval::{charge, nodes_mesh::NodesContext, weighted_geometry};
+use super::{Remap, group, original_cage, weight, world};
+use crate::blend_bridge::eval::{charge, data_transfer, nodes_mesh::NodesContext};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    mesh::{CustomNormals, Mesh, MeshDomain},
+    mesh::{AttributeLayer, CustomNormals, Mesh, MeshDomain},
     scene::{ModifierSummary, Object},
 };
-use glam::{Quat, Vec3};
+use glam::Vec3;
 
 pub(super) fn apply(
     file: &Blend<'_>,
@@ -33,9 +33,6 @@ pub(super) fn apply(
             && limit.is_finite(),
         "invalid Normal Edit settings"
     );
-    if factor == 0. {
-        return Ok(mesh.clone());
-    }
     charge(budget, mesh.corner_verts.len() + mesh.positions.len())?;
     let mesh = original_cage(mesh)?;
     let flags = raw.int("flag");
@@ -48,7 +45,9 @@ pub(super) fn apply(
         offset
     };
     ensure!(center.is_finite(), "invalid Normal Edit target");
-    let size = if target != 0 {
+    let size = if mode != 0 {
+        Vec3::ONE
+    } else if target != 0 {
         Vec3::from(
             file.get(target)
                 .context("missing Normal Edit target")?
@@ -67,79 +66,71 @@ pub(super) fn apply(
     } else {
         size.max(Vec3::splat(f32::EPSILON))
     };
-    let radial_scale = (size * size).recip();
-    let group = group(&mesh, raw.string("defgrp_name")).filter(|_| !mesh.weights.is_empty());
-    let use_old = mix != 0 || factor != 1. || limit < std::f32::consts::PI || group.is_some();
-    let vertex_normals = if use_old {
-        Some(
-            weighted_geometry::vertex_normals(&mesh)
-                .context("invalid input normals for Normal Edit")?,
-        )
+    let [a, b, c] = size.to_array();
+    let m2 = b * b / (a * a);
+    let n2 = c * c / (a * a);
+    let direction = |co: Vec3| {
+        let n = match mode {
+            0 => {
+                let [x, y, z] = (co - center).to_array();
+                let [x2, y2, z2] = [x * x, y * y, z * z];
+                Vec3::new(
+                    x / (x2 + y2 / m2 + z2 / n2),
+                    y / (m2 * x2 + y2 + m2 * z2 / n2),
+                    z / (n2 * x2 + n2 * y2 / m2 + z2),
+                )
+            }
+            1 if flags & 2 != 0 => center - offset,
+            1 => center - (co - center),
+            _ => unreachable!(),
+        };
+        n.normalize_or_zero()
+    };
+    let group_name = raw.string("defgrp_name");
+    let group = group(&mesh, group_name).filter(|_| !mesh.weights.is_empty());
+    let use_old = mix != 0 || factor != 1. || limit != std::f32::consts::PI || !group_name.is_empty();
+    let face_normals = super::super::super::geometry::face_normals(&mesh, 1);
+    let old_normals = if use_old {
+        Some(data_transfer::compute_corner_normals(&mesh, &face_normals)
+            .context("invalid input normals for Normal Edit")?)
     } else {
         None
     };
+    let vertex_directions: Vec<_> = mesh.positions.iter().copied().map(|p| direction(p.into())).collect();
     let mut normals = Vec::with_capacity(mesh.corner_verts.len());
     let mut out = mesh.clone().into_owned();
-    let mut map = Remap {
-        point: (0..mesh.positions.len()).collect(),
-        edge: (0..mesh.edges.len()).collect(),
-        face: (0..mesh.face_count()).collect(),
-        corner: (0..mesh.corner_verts.len()).collect(),
-    };
+    let mut corner_map = None;
     for (face, w) in mesh.face_offsets.windows(2).enumerate() {
         let (start, end) = (w[0] as usize, w[1] as usize);
-        let geom = face_normal(&mesh, &mesh.corner_verts[start..end]);
+        let geom = Vec3::from(face_normals[face]);
         let mut sum = Vec3::ZERO;
         for c in start..end {
             let v = mesh.corner_verts[c] as usize;
-            let co = Vec3::from(mesh.positions[v]);
-            let mut n = match mode {
-                0 => (co - center) * radial_scale,
-                1 if flags & 2 != 0 => center - offset,
-                1 => (center - co) * 2.,
-                _ => unreachable!(),
-            }
-            .try_normalize()
-            .unwrap_or(geom);
-            if let Some(vertex_normals) = &vertex_normals {
-                let old = match &mesh.custom_normals {
-                    Some(CustomNormals::Float(MeshDomain::Corner, ns)) => {
-                        ns.get(c).copied().map(Vec3::from)
-                    }
-                    Some(CustomNormals::Float(MeshDomain::Point, ns)) => {
-                        ns.get(v).copied().map(Vec3::from)
-                    }
-                    _ => None,
-                }
-                .filter(|n| *n != Vec3::ZERO)
-                .unwrap_or_else(|| {
-                    if mesh.sharp_face.get(face) == Some(&true) {
-                        geom
-                    } else {
-                        Vec3::from(vertex_normals[v])
-                    }
-                });
+            let mut n = vertex_directions[v];
+            if let Some(old_normals) = &old_normals {
+                let old = Vec3::from(old_normals[c]);
                 n = match mix {
-                    1 => n + old,
-                    2 => n - old,
-                    3 => n * old,
+                    1 => (n + old).normalize_or_zero(),
+                    2 => (n - old).normalize_or_zero(),
+                    3 => (n * old).normalize_or_zero(),
                     _ => n,
-                }
-                .try_normalize()
-                .unwrap_or(old);
+                };
                 let w = group.map_or(1., |g| {
                     let w = weight(&mesh, v, g);
                     if flags & 1 != 0 { 1. - w } else { w }
                 });
-                let angle = old.dot(n).clamp(-1., 1.).acos();
-                let f = if angle > limit && angle > 0. {
-                    (factor * w).min(limit / angle)
-                } else {
-                    factor * w
-                };
-                if old != Vec3::ZERO && n != Vec3::ZERO {
-                    n = Quat::IDENTITY.slerp(Quat::from_rotation_arc(old.normalize(), n), f) * old;
+                let mut f = factor * w;
+                if limit < std::f32::consts::PI {
+                    let a = old.normalize_or_zero();
+                    let b = n.normalize_or_zero();
+                    let angle = if a.dot(b) >= 0.0 {
+                        2.0 * (0.5 * (a - b).length()).min(1.0).asin()
+                    } else {
+                        std::f32::consts::PI - 2.0 * (0.5 * (a + b).length()).min(1.0).asin()
+                    };
+                    f = f.min(limit / angle);
                 }
+                n = data_transfer::slerp_unit_safe(old, n, f);
             }
             sum += n;
             normals.push(n.to_array());
@@ -148,13 +139,25 @@ pub(super) fn apply(
             // Keep Blender's first corner of the flipped polygon.
             out.corner_verts[start + 1..end].reverse();
             out.corner_edges[start..end].reverse();
-            map.corner[start + 1..end].reverse();
+            corner_map.get_or_insert_with(|| (0..mesh.corner_verts.len()).collect::<Vec<_>>())
+                [start + 1..end].reverse();
             normals[start + 1..end].reverse();
         }
     }
-    if map.corner.iter().enumerate().any(|(i, &c)| i != c) {
-        map.attributes(&mesh, &mut out);
+    if let Some(corner) = corner_map {
+        Remap {
+            point: (0..mesh.positions.len()).collect(),
+            edge: (0..mesh.edges.len()).collect(),
+            face: (0..mesh.face_count()).collect(),
+            corner,
+            bmesh: false,
+        }.attributes(&mesh, &mut out);
+        out.normals.clear();
     }
-    out.custom_normals = Some(CustomNormals::Float(MeshDomain::Corner, normals));
+    let (pairs, sharp) = out.encode_evaluated_corner_normals(&normals)?;
+    out.set_layer(AttributeLayer::from_short_pairs("custom_normal", MeshDomain::Corner, &pairs));
+    out.set_layer(AttributeLayer::from_bools("sharp_edge", MeshDomain::Edge, &sharp));
+    out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs));
+    out.sharp_edge = sharp;
     Ok(out)
 }

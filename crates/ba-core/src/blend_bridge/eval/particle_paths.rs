@@ -60,8 +60,13 @@ pub(crate) fn append_children(
     let random = part.float("childrandsize");
     let seed = ps.int("seed");
     rows.reserve(total);
+    let mut stored=ps.array("child").take(ps.int("totchild").max(0) as usize);
     for (i, offset) in simple_child_offsets(ps).take(total).enumerate() {
-        let mut p = rows[i % n];
+        let (parent,offset)=stored.next().filter(|c|c.ty()=="ChildParticle")
+            .map_or((i%n,offset),|c|(c.int("parent") as usize,c.floats::<4>("fuv")));
+        let mut p = rows[parent.min(n-1)];
+        if parent>=n{p.size=f32::NAN;}
+        p.index=(n+i) as u32;
         let age = ((frame - p.birth) / (p.death - p.birth).max(1e-8)).clamp(0., 1.);
         let power = if power < 0. {
             1. + power

@@ -3,11 +3,12 @@ use ba_core::dom::NativeEngine;
 use serde_json::{Map, Value};
 
 macro_rules! fx {
-    ($id:literal, $keys:expr, $run:expr) => { Op { id: concat!("object.shaderfx_", $id), keys: $keys, poll: editable, run: $run } };
+    ($id:literal, $keys:expr, $run:expr) => { Op { id: concat!("object.shaderfx_", $id), keys: $keys, poll: effect_editable, run: $run } };
 }
 macro_rules! segment {
     ($family:literal, $id:literal, $keys:expr, $op:ident) => { Op {
-        id: concat!("object.grease_pencil_", $family, "_modifier_segment_", $id), keys: $keys, poll: editable,
+        id: concat!("object.grease_pencil_", $family, "_modifier_segment_", $id), keys: $keys,
+        poll: |e, t, mode| segment_editable(e, t, mode, $family),
         run: |e, a, t, _| segment(e, a, t, $family, Segment::$op),
     } };
 }
@@ -17,8 +18,11 @@ pub(super) const OPS: &[Op] = &[
         let types = ["FX_BLUR", "FX_COLORIZE", "FX_FLIP", "FX_GLOW", "FX_PIXEL", "FX_RIM", "FX_SHADOW", "FX_SWIRL", "FX_WAVE"];
         let names = ["Blur", "Colorize", "Flip", "Glow", "Pixelate", "Rim", "Shadow", "Swirl", "Wave"];
         let kind = choice(a, "type", "FX_BLUR", &types)?;
+        if t.invoked() { return Ok("INTERFACE"); }
+        let object = require_active(e, t)?;
+        if e.value(object)?.int("type") != 30 { return Ok("CANCELLED"); }
         let name = names[types.iter().position(|ty| *ty == kind).unwrap()];
-        e.gp_add_effect(require_active(e, t)?, name, kind)?;
+        e.gp_add_effect(object, name, kind)?;
         Ok("FINISHED")
     }),
     fx!("copy", &["shaderfx"], |e, a, t, _| change_fx(e, a, t, Effect::Copy)),
@@ -34,13 +38,29 @@ pub(super) const OPS: &[Op] = &[
     segment!("time", "remove", &["modifier", "index"], Remove),
 ];
 
-fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
-    t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v| v.int("type") == 30 && v.ptr("id.lib") == 0))
+fn effect_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v| {
+        v.ptr("id.lib") == 0 && v.ptr("id.override_library") == 0
+            && (ba_blend::scene::object_restrict_bits(v) & 1 == 0 || mode == "EDIT")
+    }))
+}
+
+fn segment_editable(e: &NativeEngine, t: &Targets, mode: &str, family: &str) -> bool {
+    if mode.starts_with("EDIT") || t.member("edit_object").is_some() {return false;}
+    let expected=segment_kind(family);
+    let contextual=t.member("modifier").filter(|&m|e.modifier_kind(m).is_ok_and(|kind|kind==expected));
+    let object=contextual.and_then(|m|e.document().get(m.owner()))
+        .or_else(||t.active(e).and_then(|ob|e.value(ob).ok()));
+    let Some(object)=object.filter(|ob|ob.ptr("id.lib")==0) else{return false;};
+    if object.ptr("id.override_library")==0 {return true;}
+    let modifier=contextual.or_else(||t.active(e).and_then(|ob|e.active_modifier(ob).ok().flatten()));
+    modifier.and_then(|m|e.value(m).ok()).is_some_and(|m|m.int("modifier.flag")&1!=0)
 }
 
 enum Effect { Copy, Remove, Up, Down, Index }
 fn change_fx(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: Effect) -> Rna<&'static str> {
     let object = require_active(e, t)?;
+    if e.value(object)?.int("type") != 30 { return Ok("CANCELLED"); }
     let name = text(a, "shaderfx", "")?;
     if matches!(op, Effect::Remove) { flag(a, "report", false)?; }
     let effects = e.gp_effects(object)?;
@@ -64,13 +84,21 @@ fn change_fx(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, op: Effe
 }
 
 enum Segment { Add, Move, Remove }
+
+fn segment_kind(family: &str) -> &'static str {
+    if family=="dash" {"GREASE_PENCIL_DASH"}else{"GREASE_PENCIL_TIME"}
+}
+
 fn segment(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, family: &str, op: Segment) -> Rna<&'static str> {
-    let object = require_active(e, t)?;
-    let name = text(a, "modifier", "")?;
-    let modifier = if name.is_empty() { e.active_modifier(object)? } else { e.find_modifier(object, name).ok() };
-    let Some(modifier) = modifier else { return Ok("CANCELLED"); };
-    let expected = if family == "dash" { "GREASE_PENCIL_DASH" } else { "GREASE_PENCIL_TIME" };
-    if e.modifier_kind(modifier)? != expected { return Ok("CANCELLED"); }
+    let Some(object)=t.active(e) else{return Ok("CANCELLED");};
+    let name=text(a,"modifier","")?;
+    let modifier=if t.invoked() && !a.contains_key("modifier") {
+        t.member("modifier").filter(|m|m.owner()==object.old())
+    }else{
+        e.find_modifier(object,name).ok()
+    };
+    let Some(modifier)=modifier else{return Ok("CANCELLED");};
+    if e.modifier_kind(modifier)? != segment_kind(family) {return Ok("CANCELLED");}
     let active = e.value(modifier)?.int("segment_active_index") as usize;
     let len = e.value(modifier)?.int("segments_num").max(0) as usize;
     match op {

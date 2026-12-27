@@ -927,6 +927,18 @@ fn empty_file(id: FileId, path: String, parent: Option<FileId>, depth: usize) ->
     }
 }
 
+fn libraries_and_archive_provenance(
+    file: &Blend<'_>, ids: &[LinkedIdInfo],
+) -> (std::vec::IntoIter<Library>, HashSet<u64>) {
+    let libraries: Vec<_> = file.libraries().collect();
+    let mut provenance: HashSet<_> = libraries.iter().filter_map(|library|
+        (library.archive_parent != 0).then_some(library.archive_parent)).collect();
+    if !provenance.is_empty() {
+        for id in ids { provenance.remove(&id.library); }
+    }
+    (libraries.into_iter(), provenance)
+}
+
 impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
     fn resolve_root(mut self, blend: &Blend<'_>) -> Result<LinkedGraph, LinkedError> {
         let root_path = self
@@ -951,15 +963,11 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         };
         // Keep the DFS on the heap: a valid library chain can be deeper
         // than the thread stack. Only active ancestors count as cycles.
-        let mut pending = vec![(
-            0,
-            base.to_owned(),
-            blend.libraries().collect::<Vec<_>>().into_iter(),
-            None::<Blend<'static>>,
-        )];
-        while let Some((id, path, libs, child)) = pending.last_mut() {
+        let (libs, provenance) = libraries_and_archive_provenance(blend, &self.files[0].ids);
+        let mut pending = vec![(0, base.to_owned(), libs, provenance, None::<Blend<'static>>)];
+        while let Some((id, path, libs, provenance, child)) = pending.last_mut() {
             let Some(library) = libs.next() else {
-                let (id, _, _, child) = pending.pop().unwrap();
+                let (id, _, _, _, child) = pending.pop().unwrap();
                 self.active.pop();
                 if let (Some(views), Some(child)) = (self.retain.as_deref_mut(), child) {
                     views.children[id - 1] = Some(child);
@@ -968,13 +976,14 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
             };
             let depth = self.files[*id].depth;
             let source = child.as_ref().unwrap_or(blend);
-            let link = self.resolve_library(source, *id, path, depth, library)?;
+            let provenance_only = provenance.contains(&library.old);
+            let link = self.resolve_library(source, *id, path, depth, library, provenance_only)?;
             self.files[*id].libraries.push(link);
             if let Some(next) = self.next.take() {
                 let id = self.files.len() - 1;
                 self.active.push(id);
-                let libs = next.libraries().collect::<Vec<_>>().into_iter();
-                pending.push((id, self.files[id].path.clone(), libs, Some(next)));
+                let (libs, provenance) = libraries_and_archive_provenance(&next, &self.files[id].ids);
+                pending.push((id, self.files[id].path.clone(), libs, provenance, Some(next)));
             }
         }
 
@@ -995,6 +1004,7 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
         declaring_path: &str,
         depth: usize,
         library: Library,
+        provenance_only: bool,
     ) -> Result<LibraryLink, LinkedError> {
         let raw_path = library.path.clone();
         let resolved_path = if raw_path.is_empty() {
@@ -1021,7 +1031,8 @@ impl<P: LibraryProvider + ?Sized> Builder<'_, P> {
             status: LibraryStatus::EmptyPath,
         };
 
-        let is_virtual = library.flag & (LIBRARY_FLAG_IS_ARCHIVE | LIBRARY_FLAG_IS_EXTERNAL) != 0
+        let is_virtual = provenance_only
+            || library.flag & (LIBRARY_FLAG_IS_ARCHIVE | LIBRARY_FLAG_IS_EXTERNAL) != 0
             || library.archive_parent != 0;
         if is_virtual {
             link.status = LibraryStatus::Virtual;

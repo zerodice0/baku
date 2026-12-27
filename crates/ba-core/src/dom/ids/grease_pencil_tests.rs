@@ -32,10 +32,19 @@ fn parity_gpencil_surface_projection_matches_blender_camera_rays() -> Result<()>
     });
     engine.gp_define_drawing(drawing, &[0, 2], columns.as_object().unwrap(), 1.)?;
     engine.frame_set_subframe(3, 0.25)?;
-    engine.gp_reproject_surface(
+    let camera = glam::Vec3::new(0., 0., 6.);
+    engine.gp_reproject(
         object,
         data,
         json!({"type":"SURFACE","offset":0.03}).as_object().unwrap(),
+        &GpView {
+            view: glam::Mat4::from_translation(-camera),
+            perspective: true,
+            ray: &|p| {
+                let direction = (p - camera).normalize();
+                Some((camera + direction * 0.1, camera + direction * 1000.))
+            },
+        },
     )?;
     assert_eq!((engine.frame(), engine.subframe()), (3, 0.25));
     let out = engine.value(drawing)?;

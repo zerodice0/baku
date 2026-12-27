@@ -40,7 +40,7 @@ inline RaySettings read_ray_settings(Reader &r)
   a.shadows = r.u64();
   a.light_flags = r.u32();
   a.max_bounces = r.u32();
-  require(a.flags < 1024 && a.pass <= 32767 &&
+  require(a.flags < (RaySettings::NO_VELOCITY_MOTION << 1) && a.pass <= 32767 &&
               a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
               a.light_flags < 4 && a.max_bounces <= INT32_MAX,
           "invalid object ray settings");

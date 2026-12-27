@@ -659,6 +659,10 @@ try {
             Stop-Build "no lib/cycles in $NativeDir (set BAKU_NATIVE_DIR to the ci-build-native.ps1 prefix)"
         }
         $nativeBin = [IO.Path]::Combine($nativePrefix, 'bin')
+        $nativeData = [IO.Path]::Combine($nativePrefix, 'share', 'baku')
+        if (-not (Test-Path -LiteralPath "$nativeData\assets\blender_assets.cats.txt" -PathType Leaf)) {
+            Stop-Build "no Essentials in $nativeData (refresh the ci-build-native.ps1 prefix)"
+        }
         if (-not (Test-Path -LiteralPath $nativeBin -PathType Container)) {
             Stop-Build "no bin/ in $nativePrefix (set BAKU_NATIVE_DIR to the ci-build-native.ps1 prefix)"
         }
@@ -712,7 +716,7 @@ try {
 
         $package = [IO.Path]::Combine($stageParent, $name)
         if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
-        foreach ($dir in @('bin', 'lib', 'skills')) {
+        foreach ($dir in @('bin', 'lib', 'skills', 'share')) {
             New-Item -ItemType Directory -Force -Path ([IO.Path]::Combine($package, $dir)) | Out-Null
         }
 
@@ -727,6 +731,7 @@ try {
         if ($env:VCToolsRedistDir -and -not (Test-Path -LiteralPath ([IO.Path]::Combine($package, 'bin', 'vcruntime140.dll')) -PathType Leaf)) {
             Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\vcruntime140*.dll" -Destination ([IO.Path]::Combine($package, 'bin')) -Force
         }
+        Copy-Item -LiteralPath $nativeData -Destination ([IO.Path]::Combine($package, 'share', 'baku')) -Recurse
         # The standalone Cycles worker and its runtime closure.
         $cycles = [IO.Path]::Combine($nativeLib, 'cycles')
         Copy-Item -LiteralPath $cycles -Destination ([IO.Path]::Combine($package, 'lib', 'cycles')) -Recurse -Force

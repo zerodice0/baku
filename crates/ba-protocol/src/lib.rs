@@ -14,6 +14,7 @@ pub mod platform;
 pub mod resident;
 pub mod shm;
 pub mod transport;
+pub mod ui;
 
 mod wire;
 

@@ -4,16 +4,18 @@ use super::{Alive, Particle, coupling::Snapshot};
 use anyhow::{Result, ensure};
 use ba_blend::Value;
 use glam::Vec3;
-use std::collections::HashMap;
+#[path = "particle_sph_tree.rs"]
+mod tree;
+use tree::Tree;
 
 const MAX_NEIGHBORS: usize = 512;
 
-fn kernel_density(grid: &Grid, rows: &[Particle], predicted: &[Vec3], point: Vec3, h: f32) -> f32 {
+fn kernel_density(tree: &Tree, rows: &[Particle], predicted: &[Vec3], point: Vec3, h: f32) -> f32 {
     let radius = h * 2.;
     let mut total = 0.;
-    grid.nearby(point, radius, |i| {
+    tree.nearby(rows, point, radius, |i, _| {
         let distance = predicted[i].distance(point);
-        if rows[i].position.distance_squared(point) <= radius * radius && distance <= radius {
+        if distance <= radius {
             let q = distance / h;
             total += (2. - q).powi(4) * (1. + 2. * q);
         }
@@ -29,44 +31,8 @@ pub(super) struct Fluid<'a> {
     size_mass: bool,
 }
 
-struct Grid {
-    size: f32,
-    cells: HashMap<[i32; 3], Vec<usize>>,
-}
-fn cell(p: Vec3, size: f32) -> [i32; 3] {
-    (p / size).floor().to_array().map(|x| x as i32)
-}
-impl Grid {
-    fn new(particles: &[Particle], size: f32) -> Self {
-        let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
-        for (i, p) in particles.iter().enumerate() {
-            if p.alive == Alive::Alive {
-                cells.entry(cell(p.position, size)).or_default().push(i);
-            }
-        }
-        Self { size, cells }
-    }
-    fn nearby(&self, co: Vec3, radius: f32, mut visit: impl FnMut(usize)) {
-        let [x0, y0, z0] = cell(co - Vec3::splat(radius), self.size);
-        let [x1, y1, z1] = cell(co + Vec3::splat(radius), self.size);
-        // Cell width covers the maximum interaction radius. Clamp ranges at
-        // extrema so overflow in malformed coordinates cannot expand work.
-        for x in x0..=x1.min(x0.saturating_add(3)) {
-            for y in y0..=y1.min(y0.saturating_add(3)) {
-                for z in z0..=z1.min(z0.saturating_add(3)) {
-                    if let Some(entries) = self.cells.get(&[x, y, z]) {
-                        for &i in entries {
-                            visit(i);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 struct Peer<'a> {
-    grid: Grid,
+    bvh: Tree,
     rows: &'a [Particle],
     mass: f32,
     size_mass: bool,
@@ -75,7 +41,7 @@ struct Peer<'a> {
 }
 
 pub(super) struct Step<'a> {
-    grid: Grid,
+    bvh: Tree,
     tree: &'a [Particle],
     peers: Vec<Peer<'a>>,
     density: Vec<f32>,
@@ -88,9 +54,9 @@ impl Step<'_> {
         &self,
         co: Vec3,
         radius: f32,
-        mut search: impl FnMut(usize, usize, Particle, f32, bool, Vec3),
+        mut search: impl FnMut(usize, usize, Particle, f32, bool, Vec3, f32),
     ) {
-        self.grid.nearby(co, radius, |i| {
+        self.bvh.nearby(self.tree, co, radius, |i, distance| {
             search(
                 0,
                 i,
@@ -98,10 +64,11 @@ impl Step<'_> {
                 0.,
                 false,
                 self.state.get(i).copied().unwrap_or(self.tree[i].position),
+                distance,
             )
         });
         for (i, p) in self.peers.iter().enumerate() {
-            p.grid.nearby(co, radius, |j| {
+            p.bvh.nearby(p.rows, co, radius, |j, distance| {
                 search(
                     i + 1,
                     j,
@@ -109,6 +76,7 @@ impl Step<'_> {
                     p.mass,
                     p.size_mass,
                     p.predicted.get(j).copied().unwrap_or(p.rows[j].position),
+                    distance,
                 )
             });
         }
@@ -182,14 +150,13 @@ impl<'a> Fluid<'a> {
         adaptive: bool,
         frame_delta: f32,
     ) -> Step<'b> {
-        let maximum_radius = self.radius(self.base_size).max(1e-8);
-        let grid = Grid::new(tree, maximum_radius);
+        let bvh = Tree::new(tree);
         let peers: Vec<_> = peers
             .filter(|p| !p.rows.is_empty())
             .map(|p| {
                 let dt = p.part.float("timetweak") * 0.04 * frame_delta;
                 Peer {
-                    grid: Grid::new(&p.rows, maximum_radius),
+                    bvh: Tree::new(&p.rows),
                     rows: &p.rows,
                     mass: p.part.float("mass"),
                     size_mass: p.part.int("flag") & (1 << 16) != 0,
@@ -218,10 +185,9 @@ impl<'a> Fluid<'a> {
                 .iter()
                 .map(|p| {
                     let mut density = 0.;
-                    grid.nearby(p.position, radius, |i| {
-                        let orig = tree[i].position.distance_squared(p.position);
+                    bvh.nearby(tree, p.position, radius, |i, _| {
                         let q = predicted[i].position.distance(p.position) / h;
-                        if orig <= radius * radius && q <= 2. {
+                        if q <= 2. {
                             density += factor * (2. - q).powi(4) * (1. + 2. * q);
                         }
                     });
@@ -230,7 +196,7 @@ impl<'a> Fluid<'a> {
                     }
                     for peer in &peers {
                         density +=
-                            kernel_density(&peer.grid, peer.rows, &peer.predicted, p.position, h)
+                            kernel_density(&peer.bvh, peer.rows, &peer.predicted, p.position, h)
                                 * peer.mass
                                 * if peer.size_mass { p.size } else { 1. };
                     }
@@ -241,7 +207,7 @@ impl<'a> Fluid<'a> {
             Vec::new()
         };
         Step {
-            grid,
+            bvh,
             tree,
             peers,
             density,
@@ -283,6 +249,7 @@ impl<'a> Fluid<'a> {
         let mut neighbors = [(0usize, 0usize); MAX_NEIGHBORS];
         let mut n = 0;
         let radius_sq = radius * radius;
+        let inv_mass = mass.recip();
         let mut rho = 0.;
         let mut rho_near = 0.;
         let mut flow = Vec3::ZERO;
@@ -290,13 +257,11 @@ impl<'a> Fluid<'a> {
         step.search(
             co,
             radius,
-            |source, j, other, other_mass, size_mass, predicted| {
+            |source, j, other, other_mass, size_mass, predicted, q| {
                 if n == MAX_NEIGHBORS || source == 0 && j == i {
                     return;
                 }
-                let q = other.position.distance_squared(co);
-                if q > radius_sq
-                    || if self.classical {
+                if if self.classical {
                         predicted.distance_squared(co) > radius_sq
                     } else {
                         q < f32::EPSILON
@@ -312,7 +277,7 @@ impl<'a> Fluid<'a> {
                     } else {
                         (other_mass, size_mass)
                     };
-                    let q = (1. - q.sqrt() / radius) * other_mass / mass
+                    let q = (1. - q.sqrt() / radius) * (other_mass / mass)
                         * if size_mass { other.size } else { 1. };
                     rho += q * q;
                     rho_near += q * q * q;
@@ -373,33 +338,32 @@ impl<'a> Fluid<'a> {
                 if r == 0. {
                     continue;
                 }
-                let direction = delta / r;
+                let direction = delta * r.recip();
                 let w = 1. - r / radius;
-                let q = w * peer.map_or(self.mass, |x| x.mass) / mass
+                let q = w * peer.map_or(self.mass, |x| x.mass) * inv_mass
                     * if peer.map_or(self.size_mass, |x| x.size_mass) {
                         other.size
                     } else {
                         1.
                     };
-                let mut magnitude = -(pressure + pressure_near * q) * q;
-                let u = (other.velocity - velocity).dot(direction);
+                force += direction * (-(pressure + pressure_near * q) * q);
+                let u = direction.dot(other.velocity - velocity);
                 if u < 0. && visc > 0. {
-                    magnitude += 0.5 * q * visc * u;
+                    force += direction * (0.5 * q * visc * u);
                 }
                 if u > 0. && visc2 > 0. {
-                    magnitude += 0.5 * q * visc2 * u;
+                    force += direction * (0.5 * q * visc2 * u);
                 }
                 // Blender 5.3.1 discards the DDR reduction result containing new
                 // viscoelastic springs; freshly evaluated systems only apply Hooke springs.
                 if spring > 0. && (flags & 1 == 0 || source != 0) {
-                    magnitude -= 10. * spring * w * (length - r);
+                    force += direction * (-10. * spring * w * (length - r));
                 }
-                force += direction * magnitude;
             }
         }
         if self.spec.float("buoyancy") > 0. {
             force += gravity * (self.spec.float("buoyancy") * (rho - rest));
         }
-        force / mass
+        force * inv_mass
     }
 }

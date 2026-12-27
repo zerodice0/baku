@@ -1,13 +1,273 @@
 use super::*;
 
 #[test]
+fn rna_geometry_attribute_matrices_write_through_and_byte_strings_are_lossless() {
+    let mut bench = Bench::new();
+    let result = bench.result(r#"
+const mesh=D.meshes.new('Matrix mesh'), cloud=D.pointclouds.new('Matrix points'), hair=D.hair_curves.new('Matrix curves');
+mesh.from_pydata([[0,0,0]], [], []);
+cloud.resize(1);
+if (cloud.points.length !== 1 || Array.from(cloud.points[0].co).join() !== '0,0,0') {
+  throw Error('resizing an empty point cloud must create its position column');
+}
+hair.add_curves([1]);
+const rows=[[1,2,3,4],[5,6,7,8],[9,10,11,12],[13,14,15,16]];
+const out=new Float32Array(16);
+const capture=data=>{
+  data.foreach_get('value',out);
+  return Array.from(out);
+};
+const attrs=[mesh,cloud,hair].map(geometry=>{
+  const data=geometry.attributes.new('Transform','FLOAT4X4','POINT').data;
+  data[0].value=rows;
+  const sequence=capture(data);
+  data[0].value=mathutils.Matrix(rows);
+  const matrix=capture(data);
+  data[0].value.translation=[.5,.25,.125];
+  data[0].value.translation.y=2.0;
+  const translation=capture(data);
+  data.foreach_set('value',Float32Array.from({length:16},(_,i)=>i));
+  const bulk=Array.from(data[0].value.translation);
+  const strings=geometry.attributes.new('Bytes','STRING','POINT').data;
+  strings[0].value=Uint8Array.of(97,255);
+  let error=null;
+  try { strings.foreach_get('value',[]); } catch(e) { error=e.name; }
+  return [sequence,matrix,translation,bulk,Array.from(strings[0].value),error];
+});
+const object=D.objects.new('Matrix object',mesh);
+C.scene.collection.objects.link(object);
+const tree=D.node_groups.new('Stored Transform','GeometryNodeTree');
+for(const in_out of ['INPUT','OUTPUT']) tree.interface.new_socket({name:'Geometry',in_out,socket_type:'NodeSocketGeometry'});
+const input=tree.nodes.new('NodeGroupInput'), output=tree.nodes.new('NodeGroupOutput');
+const store=tree.nodes.new('GeometryNodeStoreNamedAttribute'), combine=tree.nodes.new('FunctionNodeCombineTransform');
+store.domain='POINT';
+store.data_type='FLOAT4X4';
+store.inputs.get('Name').default_value='Evaluated matrix';
+combine.inputs.get('Translation').default_value=[3,5,7];
+tree.links.new(input.outputs.get('Geometry'),store.inputs.get('Geometry'));
+tree.links.new(combine.outputs.get('Transform'),store.inputs.get('Value'));
+tree.links.new(store.outputs.get('Geometry'),output.inputs.get('Geometry'));
+object.modifiers.new('Store transform','NODES').node_group=tree;
+const evaluated=object.evaluated_get(C.evaluated_depsgraph_get()).data.attributes.get('Evaluated matrix').data;
+return [attrs,capture(evaluated),Array.from(evaluated[0].value.translation)];
+"#);
+    let matrix = json!([
+        [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+        [1,5,9,13,2,6,10,14,3,7,11,15,4,8,12,16],
+        [1,5,9,13,2,6,10,14,3,7,11,15,0.5,2,0.125,16],
+        [12,13,14],
+        [97,255],
+        "RuntimeError",
+    ]);
+    assert_eq!(result, json!([
+        [matrix.clone(), matrix.clone(), matrix],
+        [1,0,0,0,0,1,0,0,0,0,1,0,3,5,7,1], [3,5,7],
+    ]));
+}
+
+#[test]
+fn mesh_add_grows_only_the_requested_domain_with_default_rows() {
+    let mut b = Bench::new();
+    assert_eq!(b.result(r#"
+return [["vertices","POINT"], ["edges","EDGE"], ["loops","CORNER"], ["polygons","FACE"]].map(([name,domain])=>{
+  const mesh=D.meshes.new(name);
+  mesh.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+  C.scene.collection.objects.link(D.objects.new(name,mesh));
+  mesh.color_attributes.new("Color","BYTE_COLOR","CORNER");
+  const attr=mesh.attributes.new("sample","FLOAT",domain);
+  for(let i=0;i<attr.data.length;++i)attr.data[i].value=i+2;
+  const rows=mesh[name];
+  const before=rows.length;
+  rows.add({count:1});
+  rows.add(-1);
+  let error;
+  try { rows.add({wrong:2}); } catch(e) { error=e.name; }
+  const row=rows[before];
+  const last=name==="vertices"?[row.co.toArray(),row.select]:
+    name==="edges"?[Array.from(row.vertices),row.select]:
+    name==="loops"?[row.vertex_index,row.edge_index,mesh.polygons[0].loop_total]:
+    [row.loop_start,row.loop_total,row.select];
+  return [[mesh.vertices.length,mesh.edges.length,mesh.loops.length,mesh.polygons.length],
+    Array.from(mesh.attributes.get("sample").data,v=>v.value),last,error];
+});
+"#), json!([
+        [[4,3,3,1],[2,3,4,0],[[0,0,0],true],"TypeError"],
+        [[3,4,3,1],[2,3,4,0],[[0,0],true],"TypeError"],
+        [[3,3,4,1],[2,3,4,0],[0,0,4],"TypeError"],
+        [[3,3,3,2],[2,0],[3,0,true],"TypeError"],
+    ]));
+}
+
+#[test]
+fn evaluated_polygon_normals_follow_each_polygon_winding() {
+    assert_eq!(Bench::new().result(r#"
+const mesh=D.meshes.new("Facing");
+mesh.from_pydata([[0,0,0],[1,0,0],[0,1,0],[0,0,1]],[],[[0,1,2],[0,1,3]]);
+const object=D.objects.new("Facing",mesh);
+C.scene.collection.objects.link(object);
+const copy=object.modifiers.new("Copy","ARRAY");
+copy.count=2;
+const evaluated=object.evaluated_get(C.evaluated_depsgraph_get()).data;
+return Array.from(evaluated.polygons,p=>Array.from(p.normal));
+"#), json!([[0,0,1],[0,-1,0],[0,0,1],[0,-1,0]]));
+}
+
+#[test]
+fn node_tree_interface_clear_removes_panels_and_sockets() {
+    assert_eq!(Bench::new().result(r#"
+const iface=D.node_groups.new("Interface", "GeometryNodeTree").interface;
+const panel=iface.new_panel("Panel");
+iface.new_socket({name:"Nested",parent:panel});
+iface.new_socket("Root");
+let invalid;
+try { iface.clear(1); } catch(e) { invalid=e.name; }
+const before=iface.items_tree.length;
+iface.clear();
+return [invalid,before,iface.items_tree.length,iface.active];
+"#), json!(["TypeError",3,0,null]));
+}
+
+#[test]
+fn no_argument_rna_methods_do_not_mutate_when_given_an_argument() {
+    let mut b = Bench::new();
+    assert_eq!(b.result(r#"
+const text=D.texts.new("Argument check");
+text.from_string("original");
+const errors=[];
+for(const fn of [
+  ()=>text.clear(1),()=>C.view_layer.update(1),()=>C.evaluated_depsgraph_get().update(1),
+  ()=>text.cursor_set("invalid"),()=>C.scene.collection.objects.unlink(123)
+]) {
+  try { fn(); } catch(e) { errors.push(e.name); }
+}
+const kept=text.as_string();
+text.clear();
+return [errors,kept,text.as_string()];
+"#), json!([["TypeError","TypeError","TypeError","TypeError","TypeError"],"original",""]));
+}
+
+#[test]
+fn system_property_groups_are_created_in_their_own_record_only() {
+    let mut b = Bench::new();
+    assert_eq!(b.result(r#"
+const mesh=D.meshes.new("System group");
+const before=mesh.bl_system_properties_get();
+let wrong;
+try { mesh.bl_system_properties_get({do_create:[]}); } catch(e) { wrong=e.name; }
+const afterBad=mesh.bl_system_properties_get();
+const root=mesh.bl_system_properties_get({do_create:true});
+const shading=C.window_manager.xr_session_settings.shading;
+const cycle=shading.cycles;
+cycle.show_active_pixels=true;
+const shadingRoot=shading.bl_system_properties_get({do_create:true});
+const cycleRoot=cycle.bl_system_properties_get({do_create:true});
+return [before,wrong,afterBad,root.bl_rna.identifier,root.keys(),
+  mesh.bl_system_properties_get().bl_rna.identifier,
+  shadingRoot.keys().includes("cycles"),cycleRoot.get("show_active_pixels"),
+  cycle.bl_rna.identifier,cycle.show_active_pixels];
+"#), json!([null,"TypeError",null,"PropertyGroup",[],"PropertyGroup",
+        true,1,"CyclesView3DShadingSettings",true]));
+}
+
+#[test]
+fn image_tile_grid_clamps_both_axes_without_touching_custom_subdivisions() {
+    assert_eq!(Bench::new().result(r#"
+const area=Array.from(D.screens.get("Layout").areas).find(a=>a.type==="VIEW_3D");
+area.type="IMAGE_EDITOR";
+const editor=area.spaces.active.uv_editor;
+editor.custom_grid_subdivisions=[7,19];
+editor.tile_grid_shape=[52,-4];
+const first=Array.from(editor.tile_grid_shape);
+editor.tile_grid_shape=[3,400];
+return [first,Array.from(editor.tile_grid_shape),Array.from(editor.custom_grid_subdivisions)];
+"#), json!([[10,1],[3,100],[7,19]]));
+}
+
+#[test]
+fn grease_view_layer_masks_change_only_the_target_layer() {
+    assert_eq!(Bench::new().result(r#"
+const layers=D.grease_pencils.new("Mask drawing").layers;
+const a=layers.new("A"), b=layers.new("B");
+const before=[a.use_viewlayer_masks,b.use_viewlayer_masks];
+a.use_viewlayer_masks=false;
+return [before,a.use_viewlayer_masks,b.use_viewlayer_masks];
+"#), json!([[true,true],false,true]));
+}
+
+#[test]
+fn scalar_attribute_pages_publish_before_bulk_reads_and_preserve_rollback() {
+    let mut bench = Bench::new();
+    let preload = r#"
+const mesh=D.meshes.get('Float edits');
+const a=mesh.attributes.get('a').data, b=mesh.attributes.get('b').data;
+"#;
+    let setup = bench.result(r#"
+const mesh=D.meshes.new('Float edits');
+mesh.from_pydata([[0,0,0],[1,0,0]], [], []);
+const a=mesh.attributes.new('a','FLOAT','POINT').data;
+const b=mesh.attributes.new('b','FLOAT','POINT').data;
+a[0].value=1;
+b[0].value=2;
+return [a[0].value,b[0].value];
+"#);
+    assert_eq!(setup, json!([1, 2]));
+    let result = bench.result(&format!(r#"{preload}
+const x=a[0], y=a[1], other=b[0], buf=new Float32Array(2);
+x.value=3;
+x.value=4;
+y.value=5;
+const scalar=x.value;
+other.value=6;
+a.foreach_get('value',buf);
+a.foreach_set('value',Float32Array.of(7,8));
+return [scalar,Array.from(buf),x.value,y.value,other.value];
+"#));
+    assert_eq!(result, json!([4, [4, 5], 7, 8, 6]));
+    assert!(bench.run(&format!(r#"{preload}
+const x=a[0];x.value=20;throw Error('rollback');
+"#)).is_err());
+    assert_eq!(bench.result(&format!("{preload}\nreturn a[0].value;")), json!(7));
+    assert_eq!(bench.result(&format!(r#"{preload}
+const co=mesh.vertices[0].co, read=new Float32Array(6);
+co.x=6;
+co.y=7;
+const x=co.x;
+a[0].value=8;
+co.z=9;
+mesh.vertices.foreach_get('co',read);
+const before=co.x;
+mesh.vertices.foreach_set('co',Float32Array.of(11,12,13,1,0,0));
+return [x,Array.from(read),before,co.toArray(),a[0].value];
+"#)), json!([6, [6, 7, 9, 1, 0, 0], 6, [11, 12, 13], 8]));
+}
+
+#[test]
+fn scalar_custom_property_writes_keep_rna_and_custom_names_separate() {
+    let mut b = Bench::new();
+    let init = r#"const ob=D.objects.get('Cube');"#;
+    assert_eq!(b.result(&format!(r#"{init}
+ob.empty_display_size=2;
+ob.empty_display_size=3;
+const size=ob.empty_display_size;
+ob['empty_display_size']=13;
+ob['empty_display_size']=14;
+const value=ob['empty_display_size'];
+ob['empty_display_size']=15;
+const after=ob.get('empty_display_size');
+return [size,value,after,ob.empty_display_size,ob['empty_display_size']];
+"#)), json!([3, 14, 15, 3, 15]));
+    assert!(b.run(&format!("{init}ob['empty_display_size']=16;throw Error('rollback');")).is_err());
+    assert_eq!(b.result(&format!("{init}return ob['empty_display_size'];")), json!(15));
+}
+
+#[test]
 fn evaluated_mesh_attributes_read_the_same_streams_as_mesh_elements() {
     let mut b = Bench::new();
     let result = b.result(r#"
 const eq=(a,b,label)=>{
   if(JSON.stringify(a)!==JSON.stringify(b)) throw Error(label+': '+JSON.stringify([a,b]));
 };
-const check=(mesh,readOnly)=>{
+const check=mesh=>{
   const attrs=mesh.attributes, keys=Array.from(attrs.keys());
   eq(attrs.length,keys.length,'attribute count');
   eq(Array.from(attrs,a=>a.name),keys,'keys order');
@@ -38,16 +298,6 @@ const check=(mesh,readOnly)=>{
   mesh.corner_normals.foreach_get('vector',normals);
   map.data.foreach_get('uv',b);
   eq(Array.from(a),b,'shared UV column after reading normals');
-  if(readOnly) {
-    for(const write of [
-      ()=>{attrs.active_index=1;},()=>{attrs.get('position').data[0].vector=[0,0,0];},
-      ()=>attrs.get('position').data.foreach_set('vector',new Float32Array(mesh.vertices.length*3)),
-      ()=>attrs.new('no','FLOAT','POINT'),
-    ]) {
-      let failed=false; try { write(); } catch(e) { failed=e instanceof TypeError&&e.code==='RNA_READ_ONLY'; }
-      if(!failed) throw Error('evaluated attribute write was not rejected');
-    }
-  }
   return keys;
 };
 bpy.ops.mesh.primitive_cube_add();
@@ -82,7 +332,7 @@ for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
    if(kind==='NONE'||kind==='NODES') m.attributes.active=m.attributes.get('UVMap');
    else m.attributes.active_index=0;
    const e=o.evaluated_get(C.evaluated_depsgraph_get()), d=e.data, temp=e.to_mesh();
-   eq(check(d,true),check(temp,false),kind+' data/to_mesh');
+   eq(check(d),check(temp),kind+' data/to_mesh');
    eq(d.attributes.active.name,['SUBSURF','ARRAY'].includes(kind)?'position':'UVMap',kind+' active attribute');
    if(kind==='NONE') {
       eq(Array.from(d.attributes.keys()),Array.from(m.attributes.keys()),'source order');
@@ -91,6 +341,19 @@ for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
       v.vector=[5,6,7];
       eq(Array.from(temp.vertices[0].co),[5,6,7],'shared position column');
       if(Array.from(d.vertices[0].co).join()==='5,6,7') throw Error('temporary copy changed evaluated mesh');
+      const sourcePosition=Array.from(m.vertices[0].co), sourceActive=m.attributes.active_index;
+      const a=d.attributes;
+      a.active_index=1;
+      eq(d.attributes.active_index,1,'evaluated active index');
+      a.get('position').data[0].vector=[0,0,0];
+      eq(Array.from(d.vertices[0].co),[0,0,0],'evaluated element write');
+      a.get('position').data.foreach_set('vector',new Float32Array(d.vertices.length*3).fill(2));
+      eq(Array.from(d.vertices[0].co),[2,2,2],'evaluated bulk write');
+      a.new('evaluated_only','FLOAT','POINT').data[0].value=9;
+      eq(d.attributes.get('evaluated_only').data[0].value,9,'evaluated attribute creation');
+      eq(Array.from(m.vertices[0].co),sourcePosition,'source position');
+      eq(m.attributes.active_index,sourceActive,'source active index');
+      eq(m.attributes.get('evaluated_only'),null,'source attribute directory');
    }
    if(kind==='NODES') {
       for(const mesh of [d,temp]) {
@@ -365,7 +628,7 @@ return [before,m.vertices.length,m.polygons.length,Array.from(m.polygons[0].vert
 }
 
 #[test]
-fn bulk_observes_the_pending_edit_cage_before_read_and_upload() {
+fn bulk_reads_and_replaces_a_mesh_in_edit_mode() {
     let mut b = Bench::new();
     b.result(r#"
 const m = D.meshes.new("Cage");
@@ -417,7 +680,7 @@ return ["A_0","B_0"].map(name => Array.from(D.objects.get(name).users_collection
 }
 
 #[test]
-fn mesh_edit_cage_matches_reload_across_script_calls_and_authored_changes() {
+fn mesh_edits_match_reload_across_script_calls_and_authored_changes() {
     let mut b = Bench::new();
     b.result(r#"
 const m = D.meshes.new("Cage");
@@ -433,7 +696,6 @@ C.scene.tool_settings.mesh_select_mode = [false,false,true];
 bpy.ops.object.mode_set({mode:"EDIT"});
 return true;
 "#);
-    // The first edit of a script writes columns directly; a repeat uses the cage.
     let extrude = r#"
 const op = () => [...bpy.ops.mesh.extrude_region_move({TRANSFORM_OT_translate:{value:[0,0,0.125]}})];
 op();
@@ -442,12 +704,13 @@ const m = D.meshes.get("Cage");
 return [status, m.vertices.length, m.polygons.length, Array.from(m.vertices[m.vertices.length-1].co)];
 "#;
     assert_eq!(b.result(extrude), json!([["FINISHED"], 14, 10, [1,1,0.25]]));
-    assert!(b.engine.edit_cage_deadline().is_some());
+    let object = b.engine.find(Kind::Object, "Cage").unwrap();
+    assert!(b.engine.mesh_has_live_edit(object));
     let after_one = b.engine.checkpoint();
     let twice = b.result(extrude);
-    assert!(b.engine.edit_cage_deadline().is_some());
+    assert!(b.engine.mesh_has_live_edit(object));
     b.engine.restore(&after_one).unwrap();
-    assert!(b.engine.edit_cage_deadline().is_none());
+    assert!(!b.engine.mesh_has_live_edit(object));
     assert_eq!(b.result(extrude), twice);
 
     b.result(r#"D.meshes.get("Cage").vertices[0].co = [0,0,5]; return true;"#);
@@ -626,6 +889,65 @@ return [cube.vertices.length, results];
     ]) {
         assert_eq!(&row.as_array().unwrap()[..4], json!(counts).as_array().unwrap());
         assert!((row[4].as_f64().unwrap() - corner).abs() < 2e-6, "{row}");
+    }
+}
+
+#[test]
+fn parity_edit_mesh_bevel_inner_square_profile_merges_corner_boundaries() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+const cube = D.objects.Cube;
+C.view_layer.objects.active = cube;
+cube.select_set(true);
+bpy.ops.object.mode_set({mode:"EDIT"});
+bpy.ops.mesh.select_mode({type:"EDGE", action:"ENABLE"});
+bpy.ops.mesh.select_all({action:"SELECT"});
+bpy.ops.mesh.bevel({affect:"EDGES", offset:0.2, segments:2, profile:0});
+bpy.ops.object.mode_set({mode:"OBJECT"});
+const m = cube.data;
+const corner = Array.from(m.vertices).find(v => Math.abs(Math.abs(v.co.x) - Math.abs(v.co.y)) < 1e-6
+  && Math.abs(Math.abs(v.co.y) - Math.abs(v.co.z)) < 1e-6);
+return [m.vertices.length, m.edges.length, m.polygons.length, Math.abs(corner.co.x)];
+"#);
+    assert_eq!(&result.as_array().unwrap()[..3], &[json!(32), json!(60), json!(30)]);
+    assert!((result[3].as_f64().unwrap() - 0.8).abs() < 2e-6);
+}
+
+#[test]
+fn parity_spin_editor_angle_has_the_opposite_sign_of_bmesh() {
+    let mut b = Bench::new();
+    let result = b.result(r#"
+import bmesh from 'bmesh';
+const m = D.meshes.new("Spin");
+m.from_pydata([[1,0,0]], [], []);
+const bm = bmesh.new();
+bm.from_mesh(m);
+const angle = Math.PI / 2;
+const raw = bmesh.ops.spin(bm, {geom: bm.verts, cent:[0,0,0], axis:[0,0,1], angle, steps:1});
+const last = raw.geom_last.length;
+const rawOut = D.meshes.new("Raw spin");
+bm.to_mesh(rawOut);
+bm.free();
+const ob = D.objects.new("Spin", m);
+C.scene.collection.objects.link(ob);
+bpy.ops.object.select_all({action:"DESELECT"});
+ob.select_set(true);
+C.view_layer.objects.active = ob;
+bpy.ops.object.mode_set({mode:"EDIT"});
+bpy.ops.mesh.select_all({action:"SELECT"});
+bpy.ops.mesh.spin({center:[0,0,0],axis:[0,0,1],angle,steps:1});
+bpy.ops.object.mode_set({mode:"OBJECT"});
+return [m.vertices.length, m.edges.length, m.polygons.length,
+        Array.from(m.vertices[1].co), Boolean(m.vertices[1].select),
+        last, Array.from(rawOut.vertices[1].co)];
+"#);
+    assert_eq!(&result.as_array().unwrap()[..3], &[json!(2), json!(1), json!(0)]);
+    assert_eq!(result[4], json!(true));
+    assert_eq!(result[5], json!(1));
+    for (point, y) in [(&result[3], -1.0), (&result[6], 1.0)] {
+        for (axis, expected) in [0.0, y, 0.0].into_iter().enumerate() {
+            assert!((point[axis].as_f64().unwrap() - expected).abs() < 1e-6);
+        }
     }
 }
 

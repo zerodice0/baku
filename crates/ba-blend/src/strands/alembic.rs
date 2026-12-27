@@ -158,7 +158,7 @@ pub(super) fn advanced(
     Ok(sampled_mesh(&curves, proxy, max_work))
 }
 
-fn sampled_mesh(curves: &CurveControls, proxy: bool, limit: usize) -> Option<Mesh> {
+pub(crate) fn sampled_mesh(curves: &CurveControls, proxy: bool, limit: usize) -> Option<Mesh> {
     let spans = curves
         .counts
         .iter()

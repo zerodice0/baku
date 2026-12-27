@@ -238,6 +238,19 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
 }
 
 #[test]
+fn parity_files_obj_faces_without_usemtl_share_first_material_slot() {
+    let model = obj::read(
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3\nusemtl Blue\nf 2 4 3\n",
+        "Panel",
+        &|_| None,
+    ).unwrap();
+    let mesh = &model.meshes[0];
+    assert_eq!(mesh.face_slots, [0, 0]);
+    assert_eq!(mesh.slots, [Some(0)]);
+    assert_eq!(model.materials[0].name, "Blue");
+}
+
+#[test]
 fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     let mut model = quad();
     model.meshes[0].corners = vec![0, 1, 2, 3];
@@ -249,7 +262,7 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     let mtl = written.mtl;
     let text = String::from_utf8(written.obj.clone()).unwrap();
     assert!(
-        text.contains("usemtl Blue paint\nf 1/1/1 2/2/2 3/3/3 4/4/4\n"),
+        text.contains("usemtl Blue_paint\nf 1/1/1 2/2/1 3/3/1 4/1/1\n"),
         "{text}"
     );
     let read = obj::read(&written.obj, "x", &|name| {
@@ -263,7 +276,7 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     assert_eq!(mesh.uvs, model.meshes[0].uvs);
     assert_eq!(mesh.normals, model.meshes[0].normals);
     let slot = mesh.slots[mesh.slot_of(0) as usize].unwrap();
-    assert_eq!(read.materials[slot].name, "Blue paint");
+    assert_eq!(read.materials[slot].name, "Blue_paint");
     assert_eq!(read.materials[slot].roughness, 0.25);
     let red = read.materials.iter().find(|m| m.name == "Red").unwrap();
     assert_eq!(red.base_color, [1., 0., 0., 1.]);
@@ -272,7 +285,8 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     let read = obj::read(loose, "Tri", &|_| None).unwrap();
     assert_eq!(read.meshes[0].name, "Tri");
     assert!(read.meshes[0].normals.is_empty() && read.meshes[0].uvs.is_empty());
-    assert_eq!(read.warnings.len(), 2);
+    assert_eq!(read.meshes[0].edges, [[0, 1]]);
+    assert_eq!(read.warnings.len(), 1);
     assert!(obj::read(b"v 0 0 0\nf 1 2 3\n", "x", &|_| None).is_err());
     assert!(obj::read(b"v 0 0 nan\n", "x", &|_| None).is_err());
     assert!(obj::read(b"v 0 0 0\nv 1 0 0\nf 1 2 1\n", "x", &|_| None).is_err());
@@ -294,7 +308,7 @@ fn obj_keeps_polygons_normals_uvs_and_material_groups() {
     assert_eq!(read.meshes[0].name, "Wall_");
     assert_eq!(read.meshes[0].positions.len(), 4);
     let names: Vec<&str> = read.materials.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(names, ["Paint _2", "None_"]);
+    assert_eq!(names, ["Paint__2", "None_"]);
     assert!(read.meshes[0].slots.iter().all(Option::is_some));
     // A texture name may hold spaces and follow options.
     let mtl = b"newmtl A\nmap_Kd -s 1 1 1 -clamp on my tex.png\n";
@@ -532,7 +546,10 @@ fn gltf_import_decodes_ktx2_and_falls_back_from_basis() {
 fn import_builds_materials_slots_and_shading() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("quad.obj");
-    let written = obj::write(&quad(), "quad.mtl");
+    let mut source = quad();
+    source.meshes[0].sharp_faces = Some(vec![true, false]);
+    source.meshes[0].normals.clear();
+    let written = obj::write(&source, "quad.mtl");
     std::fs::write(&path, written.obj).unwrap();
     std::fs::write(dir.path().join("quad.mtl"), written.mtl).unwrap();
     let mut engine = factory();
@@ -541,7 +558,7 @@ fn import_builds_materials_slots_and_shading() {
     assert_eq!(result["datablocks"]["meshes"], json!(["Quad"]));
     assert_eq!(
         result["datablocks"]["materials"],
-        json!(["Red", "Blue paint"])
+        json!(["Red", "Blue_paint"])
     );
     let object = engine.find(Kind::Object, "Quad").unwrap();
     let slots = engine.material_slots(object).unwrap();
@@ -549,11 +566,11 @@ fn import_builds_materials_slots_and_shading() {
         .iter()
         .map(|slot| engine.value(slot.unwrap()).unwrap().id_name().to_owned())
         .collect();
-    assert_eq!(names, ["Red", "Blue paint"]);
+    assert_eq!(names, ["Red", "Blue_paint"]);
     let geometry = engine.mesh_geometry(object).unwrap();
     assert_eq!(geometry.material_indices, [0, 1]);
     assert_eq!(geometry.uvs.len(), 6);
-    // The second triangle is tilted but carries +Z normals: smooth, not flat.
+    // Without authored normals, the smoothing group controls face sharpness.
     assert_eq!(geometry.sharp_face, [true, false]);
     // A second import does not reuse names, and the export keeps both groups.
     let again = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
@@ -579,7 +596,7 @@ fn import_builds_materials_slots_and_shading() {
                 .as_str()
         })
         .collect();
-    assert_eq!(used, ["Red", "Blue paint"]);
+    assert_eq!(used, ["Red", "Blue_paint"]);
 }
 
 fn library_file(dir: &Path) -> std::path::PathBuf {
@@ -1065,12 +1082,14 @@ fn materials_survive_a_scene_round_trip() {
     // A name no ID can carry is shortened, not refused.
     model.materials.push(Material::named("long ".repeat(40)));
     model.materials.push(Material::named(""));
+    let expected_positions = model.meshes[0].positions.clone();
+    let expected_uvs = model.meshes[0].uvs.clone();
     let mut engine = NativeEngine::new().unwrap();
     let options = scene::BuildOptions {
         merge_vertices: false,
         merge_material_slots: true,
     };
-    scene::build(&mut engine, &model, &options).unwrap();
+    scene::build(&mut engine, &mut model, &options).unwrap();
     let selection = scene::Selection {
         objects: vec!["Quad".into()],
         selected_only: false,
@@ -1083,8 +1102,8 @@ fn materials_survive_a_scene_round_trip() {
     assert_eq!(read.materials[0].emissive, [2.0, 1.0, 0.0]);
     assert_eq!(read.materials[1].roughness, 0.25);
     let mesh = &read.meshes[0];
-    assert_eq!(mesh.positions, model.meshes[0].positions);
-    assert_eq!(mesh.uvs, model.meshes[0].uvs);
+    assert_eq!(mesh.positions, expected_positions);
+    assert_eq!(mesh.uvs, expected_uvs);
     assert_eq!(mesh.face_slots, [0, 1]);
 }
 
@@ -1422,7 +1441,7 @@ fn transforms_names_and_empty_slots_are_kept_honest() {
         merge_vertices: false,
         merge_material_slots: true,
     };
-    let built = scene::build(&mut engine, &model, &options).unwrap();
+    let built = scene::build(&mut engine, &mut model, &options).unwrap();
     let object = engine.find(Kind::Object, "Quad").unwrap();
     assert_eq!(
         engine.get_json(object, "location").unwrap(),
@@ -1593,7 +1612,7 @@ fn second_review_regressions() {
         merge_vertices: false,
         merge_material_slots: true,
     };
-    scene::build(&mut engine, &model, &options).unwrap();
+    scene::build(&mut engine, &mut model, &options).unwrap();
     let object = engine.find(Kind::Object, "Quad").unwrap();
     let scale = engine.get_json(object, "scale").unwrap();
     assert!(
@@ -2091,7 +2110,163 @@ fn textured_grid(engine: &mut NativeEngine, cells: u32, size: (u32, u32)) {
         merge_vertices: false,
         merge_material_slots: true,
     };
-    scene::build(engine, &model, &options).unwrap();
+    scene::build(engine, &mut model, &options).unwrap();
+}
+
+#[test]
+fn parity_files_obj_mixed_shading_and_rational_curve() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("curve.obj");
+    std::fs::write(&path, b"o Faces\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\
+\ns 1\nf 1 2 3\ns off\nf 2 4 3\nl 1 4\
+\ng Weighted\ncstype rat bspline\ndeg 2\nv 0 0 1 2\nv 0 1 1 3\nv 1 1 1 1\
+\ncurv 0 1 -3 -2 -1\nparm u 0 0 0 1 1 1\nend\n").unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();
+    let surface = engine.find(Kind::Mesh, "Faces").unwrap();
+    assert_eq!(engine.mesh_read(surface).unwrap().sharp_face, [false, true]);
+    let data = engine.find(Kind::Curve, "Weighted").unwrap();
+    let spline = engine.value(data).unwrap().follow("nurb.first").unwrap();
+    assert_eq!(spline.int("orderu"), 3);
+    assert_eq!(spline.int("pntsu"), 3);
+    assert_eq!(spline.follow("bp").unwrap().floats::<4>("vec"), [0., 0., 1., 2.]);
+}
+
+#[test]
+fn parity_files_shape_key_reorients_exported_custom_normals() {
+    use ba_blend::mesh::{CustomNormals, MeshDomain};
+
+    let mut engine = factory();
+    let mut source = Mesh::named("Custom Normal Sheet");
+    source.positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    source.push_face(&[0, 1, 2]);
+    let mut model = Model { meshes: vec![source], ..Default::default() };
+    scene::build(&mut engine, &mut model, &scene::BuildOptions {
+        merge_vertices: false,
+        merge_material_slots: false,
+    }).unwrap();
+
+    let object = engine.find(Kind::Object, "Custom Normal Sheet").unwrap();
+    let data = engine.ptr(object, "data").unwrap().unwrap();
+    engine.api_mesh_set_custom_normals(data, &[[0.6, 0., 0.8]; 3], false).unwrap();
+    engine.shape_key_add(object, "Basis", false).unwrap();
+    let key = engine.shape_key_add(object, "Tilt", false).unwrap();
+    engine.key_block_set_points_flat(key, &[0., 0., 0., 1., 0., 0., 0., 0., 1.]).unwrap();
+    engine.set_json(key, "value", json!(1.)).unwrap();
+
+    let evaluated = engine.object_render_polygon_mesh(object, &mut Vec::new(), None).unwrap().unwrap();
+    assert_eq!(evaluated.mesh.positions[2], [0., 0., 1.]);
+    let Some(CustomNormals::Float(MeshDomain::Corner, normals)) = &evaluated.mesh.custom_normals else {
+        panic!("the deformed cage lost its custom corner normals");
+    };
+    for normal in normals {
+        let direction = glam::Vec3::from_array(*normal);
+        assert!(direction.distance(glam::vec3(0.6, -0.8, 0.)) < 0.001, "{normal:?}");
+    }
+}
+
+fn gltf_stock_export(engine: &mut NativeEngine, path: &Path) {
+    let mut files = DirectFiles;
+    let mut ctx = NativeContext { engine, files: &mut files };
+    let args = json!({"filepath": text(path), "export_animations": false, "export_attributes": true});
+    let options = gltf_export::Options::parse(args.as_object().unwrap(), false).unwrap();
+    gltf_export::export(&mut ctx, &options).unwrap();
+}
+
+#[test]
+fn parity_files_gltf_splits_udim_and_localizes_texture_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    textured_grid(&mut engine, 2, (4, 4));
+    let image = engine.find(Kind::Image, "checker").unwrap();
+    engine.apidata_image_make_tiled(image).unwrap();
+    engine.image_editor_add_tiles(image, 1002..=1002, "", Some(([4, 4], 0, [1., 0., 0., 1.], false, true))).unwrap();
+    let mesh = engine.find(Kind::Mesh, "Grid").unwrap();
+    use ba_core::dom::{MeshAttributeDomain as Domain, MeshAttributeType as Type, MeshAttributeValues as Values};
+    let uv = (0..4).flat_map(|face| {
+        let u = (face % 2) as f32;
+        [[u + 0.125, 0.125], [u + 0.875, 0.125], [u + 0.875, 0.875], [u + 0.125, 0.875]]
+    }).collect::<Vec<_>>();
+    engine.mesh_attribute_set(mesh, "UVMap", Domain::Corner, Type::Float2, Values::Floats(uv.as_flattened())).unwrap();
+    let path = dir.path().join("tiles.glb");
+    gltf_stock_export(&mut engine, &path);
+    let bytes = std::fs::read(path).unwrap();
+    let doc = gltf::container(&bytes).unwrap();
+    let meshes = doc.json["meshes"].as_array().unwrap();
+    let grid = meshes.iter().find(|mesh| mesh["name"] == "Grid").unwrap();
+    let prims = grid["primitives"].as_array().unwrap();
+    assert_eq!(prims.len(), 2);
+    assert_ne!(prims[0]["material"], prims[1]["material"]);
+    let model = gltf::read(&bytes, &|_| Err("unexpected external file".into())).unwrap();
+    assert_eq!(model.triangle_count(), 8);
+    assert!(model.meshes[0].uvs.iter().flatten().all(|&f| (0.125..=0.875).contains(&f)));
+    let rgb = |i: usize| ::image::load_from_memory(&model.textures[i].bytes).unwrap().to_rgb8().get_pixel(0, 0).0;
+    assert_ne!(rgb(0), rgb(1));
+}
+
+#[test]
+fn parity_files_gltf_point_cloud_has_radius_custom_attributes_and_empty_slots() {
+    use ba_blend::mesh::{ATTR_FLOAT, ATTR_INT32};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("point-cloud.gltf");
+    let mut bytes = [1.0f32, 2., 3., 0.125].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    bytes.extend([11, 0, 0, 0]);
+    std::fs::write(dir.path().join("points.bin"), bytes).unwrap();
+    std::fs::write(&source, json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"uri": "points.bin", "byteLength": 20}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 12, "byteLength": 4},
+            {"buffer": 0, "byteOffset": 16, "byteLength": 4}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3", "min": [1, 2, 3], "max": [1, 2, 3]},
+            {"bufferView": 1, "componentType": 5126, "count": 1, "type": "SCALAR"},
+            {"bufferView": 2, "componentType": 5121, "count": 1, "type": "SCALAR"}
+        ],
+        "materials": [{"name": "Paint"}],
+        "meshes": [{"name": "Points", "primitives": [
+            {"mode": 0, "attributes": {"POSITION": 0, "_RADIUS": 1, "_TAG": 2}, "material": 0},
+            {"mode": 0, "attributes": {"POSITION": 0, "_RADIUS": 1, "_TAG": 2}}
+        ]}],
+        "nodes": [{"name": "Cloud", "mesh": 0}],
+        "scenes": [{"nodes": [0]}], "scene": 0
+    }).to_string()).unwrap();
+    let import = |path: &Path| {
+        let mut engine = NativeEngine::new().unwrap();
+        gltf_scene::import(&mut engine, &DirectFiles, path, gltf_scene::Options {
+            point_cloud: true,
+            ..Default::default()
+        }).unwrap();
+        engine
+    };
+    let engine = import(&source);
+    let points = engine.find(Kind::PointCloud, "Points").unwrap();
+    let slots = engine.material_slots(points).unwrap();
+    assert_eq!(slots, [Some(engine.find(Kind::Material, "Paint").unwrap()), None]);
+    assert_eq!(engine.pointcloud_point_count(points).unwrap(), 2);
+    let attrs = ba_blend::strands::stored_attributes(engine.document(), points.old()).unwrap();
+    let read = |name: &str, ty| {
+        let attr = attrs.iter().find(|a| a.name == name).unwrap();
+        assert_eq!(attr.data_type, ty);
+        attr.bytes.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(read("radius", ATTR_FLOAT), [0.125f32.to_bits(); 2]);
+    assert_eq!(read("_TAG", ATTR_INT32), [11, 11]);
+    assert_eq!(read("material_index", ATTR_INT32), [0, 1]);
+    assert_eq!(read("glTF_primitive_index", ATTR_INT32), [0, 1]);
+
+    let mut engine = engine;
+    let target = dir.path().join("points.glb");
+    gltf_stock_export(&mut engine, &target);
+    let reopened = import(&target);
+    let points = reopened.find(Kind::PointCloud, "Points").unwrap();
+    assert_eq!(reopened.pointcloud_point_count(points).unwrap(), 2);
+    let attrs = ba_blend::strands::stored_attributes(reopened.document(), points.old()).unwrap();
+    let radius = attrs.iter().find(|a| a.name == "radius").unwrap();
+    assert_eq!(radius.bytes.len(), 8);
+    assert!(radius.bytes.chunks_exact(4).all(|v| v == 0.125f32.to_le_bytes()));
 }
 
 #[test]
@@ -2884,9 +3059,10 @@ fn image_save_honours_depth_mode_and_quality_and_tiff_decodes() {
     ));
     assert_eq!(open(&opaque).to_rgb16(), open(&deep).to_rgb16());
     set_scene(&mut engine, "render.image_settings.color_mode", json!("BW"));
-    let refused = save(&mut engine, "Hdr", "grey.png").unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InvalidState);
-    assert!(refused.message.contains("black and white"));
+    let grey = save(&mut engine, "Hdr", "grey.png").unwrap();
+    let grey_tiff = save(&mut engine, "Hdr", "grey.tif").unwrap();
+    assert!(matches!(open(&grey), ::image::DynamicImage::ImageLuma16(_)));
+    assert_eq!(open(&grey).to_luma16(), open(&grey_tiff).to_luma16());
     set_scene(
         &mut engine,
         "render.image_settings.color_mode",
@@ -3677,7 +3853,7 @@ fn a_mode_without_alpha_writes_opaque_colour_over_black() {
 #[test]
 fn f_c05_ply_srgb_linear_and_no_default_normals() {
     let ascii = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 128 128 128 255\n1 0 0 128 128 128 255\n0 1 0 128 128 128 255\n3 0 1 2\n";
-    let mut model = super::ply::read(ascii, "Tri").unwrap();
+    let mut model = super::ply::read(ascii,"Tri",super::ply::ColorMode::Srgb).unwrap();
     let c0 = model.meshes[0].colors[0].1[0];
     assert!((c0[0] - 0.215_860_56).abs() < 1e-4, "c0={c0:?}");
     assert!((c0[3] - 1.0).abs() < 1e-6);
@@ -3693,14 +3869,19 @@ fn f_c05_ply_srgb_linear_and_no_default_normals() {
 #[test]
 fn f_c06_usd_defaults_y_up_and_centimeters() {
     let usda = b"#usda 1.0\ndef Mesh \"Tri\" {\n  int[] faceVertexCounts = [3]\n  int[] faceVertexIndices = [0, 1, 2]\n  point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]\n}\n";
-    let mut model = super::usd::read(usda.to_vec(), Path::new("fixture.usda"), &|path| Err(format!("unexpected external USD reference {path}")), 24.).unwrap();
-    model.meshes[0].bake();
-    let p = &model.meshes[0].positions;
-    assert!((p[1][0] - 1.0).abs() < 1e-4, "p={p:?}");
-    assert!(
-        p[2][1].abs() < 1e-4 && (p[2][2] - 1.0).abs() < 1e-4,
-        "p={p:?}"
-    );
+    let bytes = ba_core::dom::ResetSpec { factory: true, ..Default::default() }.encode().unwrap();
+    let mut engine = ba_core::dom::NativeEngine::from_bytes(&bytes).unwrap();
+    let options = super::usd::ImportOptions::from_params(&serde_json::json!({})).unwrap();
+    let missing = |path: &str| -> Result<Vec<u8>, String> { Err(format!("unexpected external USD reference {path}")) };
+    super::usd::import_stage(&mut engine, usda.to_vec(), Path::new("fixture.usda"), &missing, &options).unwrap();
+    engine.depsgraph_update().unwrap();
+    let tri = engine.find(ba_core::dom::Kind::Object, "Tri").unwrap();
+    let value = engine.get_json(tri, "matrix_world").unwrap();
+    let world = glam::Mat4::from_cols_array(&serde_json::from_value::<[f32; 16]>(value).unwrap());
+    let mesh = engine.mesh_read_columns(engine.ptr(tri, "data").unwrap().unwrap()).unwrap();
+    let p: Vec<_> = mesh.positions.iter().map(|&p| world.transform_point3(p.into())).collect();
+    assert!(p[1].abs_diff_eq(glam::Vec3::X, 1e-4), "p={p:?}");
+    assert!(p[2].abs_diff_eq(glam::Vec3::Z, 1e-4), "p={p:?}");
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 mod apimesh;
 mod registered;
-pub use registered::{RegisteredFields, RegisteredProperty};
+pub use registered::{ListEntryEdit, RegisteredFields, RegisteredProperty};
 
 const IDP_STRING: u8 = 0;
 const IDP_INT: u8 = 1;
@@ -45,6 +45,90 @@ const UI_SUBTYPES: &[(&str, i64)] = &[
     ("TEMPERATURE", 43 | (12 << 16)), ("WAVELENGTH", 44 | (13 << 16)),
     ("COLOR_TEMPERATURE", 45 | (14 << 16)), ("FREQUENCY", 46 | (15 << 16)),
     ("PIXEL_DIAMETER", 47), ("DISTANCE_DIAMETER", 48 | (1 << 16)), ("MASS", 49 | (4 << 16)),
+];
+
+struct UiEnumItem<'a> {
+    identifier: &'a str,
+    name: &'a str,
+    description: &'a str,
+    icon: i32,
+    value: i32,
+}
+
+fn free_ui_enum_items(e: &mut Edit<'_>, ui: Key) -> Result<()> {
+    let value = e.value(ui)?;
+    let pointer = value.ptr("enum_items");
+    if pointer == 0 { return Ok(()); }
+    let strings: Vec<_> = value.array("enum_items").take(value.int("enum_items_num").max(0) as usize)
+        .flat_map(|item| ["identifier", "name", "description"].map(|field| item.ptr(field)))
+        .filter(|&address| address != 0).collect();
+    for address in strings { delete_block_if_present(e, Key::data(ui.owner, address)); }
+    delete_block_if_present(e, Key::data(ui.owner, pointer));
+    Ok(())
+}
+
+fn write_ui_enum_items(e: &mut Edit<'_>, ui: Key, items: &[Option<UiEnumItem<'_>>]) -> Result<()> {
+    free_ui_enum_items(e, ui)?;
+    if items.is_empty() {
+        e.ptr(ui, "enum_items", 0)?;
+        return e.int(ui, "enum_items_num", 0);
+    }
+    const TY: &str = "IDPropertyUIDataEnumItem";
+    let dna = e.file.dna();
+    let width = dna.find(TY).and_then(|i| dna.structure(i)).ok_or_else(|| ShimError::missing(TY))?.size;
+    let [id, name, description] = ["identifier", "name", "description"].map(|field| field_span(dna, TY, field));
+    let fields = [id?, name?, description?];
+    let (icon, _) = field_span(dna, TY, "icon")?;
+    let (value, _) = field_span(dna, TY, "value")?;
+    let header = e.file.header();
+    let records = e.add(ui.owner, TY, items.len())?;
+    for (i, item) in items.iter().enumerate() {
+        let Some(item) = item else { continue; };
+        let strings = [item.identifier, item.name, item.description];
+        let mut pointers = [0; 3];
+        for (address, text) in pointers.iter_mut().zip(strings) {
+            *address = e.c_string(ui.owner, text)?.old;
+        }
+        let dst = &mut e.bytes_mut(records)?[i * width..][..width];
+        for ((offset, size), address) in fields.into_iter().zip(pointers) {
+            super::authoring::write_uint_slice(header.endian, &mut dst[offset..offset + size], address)?;
+        }
+        dst[icon..icon + 4].copy_from_slice(&endian_i32(item.icon, header.endian));
+        dst[value..value + 4].copy_from_slice(&endian_i32(item.value, header.endian));
+    }
+    e.ptr(ui, "enum_items", records.old)?;
+    e.int(ui, "enum_items_num", items.len() as i64)
+}
+
+fn parse_ui_enum_items(data: &JsonValue) -> Result<Vec<Option<UiEnumItem<'_>>>> {
+    let items = data.as_array().ok_or_else(|| ShimError::value("expected a sequence of tuples for the enum items"))?;
+    items.iter().enumerate().map(|(i, row)| {
+        if row.is_null() { return Ok(None); }
+        let invalid = || ShimError::value("expected an enum item containing identifier, name, description, and optional icon and value");
+        let values = row.as_array().filter(|v| (3..=5).contains(&v.len())).ok_or_else(invalid)?;
+        let text = |index: usize| values[index].as_str().filter(|s| !s.contains('\0')).ok_or_else(invalid);
+        let number = |index: usize| values[index].as_i64().and_then(|v| i32::try_from(v).ok()).ok_or_else(invalid);
+        Ok(Some(UiEnumItem {
+            identifier: text(0)?, name: text(1)?, description: text(2)?,
+            icon: if values.len() == 5 { number(3)? } else { 0 },
+            value: if values.len() >= 4 { number(values.len() - 1)? } else {
+                i32::try_from(i).map_err(|_| ShimError::range("too many enum items"))?
+            },
+        }))
+    }).collect()
+}
+
+const UI_ID_TYPES: &[(&str, [u8; 2])] = &[
+    ("ACTION", *b"AC"), ("ARMATURE", *b"AR"), ("BRUSH", *b"BR"), ("CACHEFILE", *b"CF"),
+    ("CAMERA", *b"CA"), ("COLLECTION", *b"GR"), ("CURVE", *b"CU"), ("CURVES", *b"CV"),
+    ("FONT", *b"VF"), ("GREASEPENCIL", *b"GD"), ("GREASEPENCIL_V3", *b"GP"), ("IMAGE", *b"IM"),
+    ("KEY", *b"KE"), ("LATTICE", *b"LT"), ("LIBRARY", *b"LI"), ("LIGHT", *b"LA"),
+    ("LIGHT_PROBE", *b"LP"), ("LINESTYLE", *b"LS"), ("MASK", *b"MS"), ("MATERIAL", *b"MA"),
+    ("MESH", *b"ME"), ("META", *b"MB"), ("MOVIECLIP", *b"MC"), ("NODETREE", *b"NT"),
+    ("OBJECT", *b"OB"), ("PAINTCURVE", *b"PC"), ("PALETTE", *b"PL"), ("PARTICLE", *b"PA"),
+    ("POINTCLOUD", *b"PT"), ("SCENE", *b"SC"), ("SCREEN", *b"SR"), ("SOUND", *b"SO"),
+    ("SPEAKER", *b"SK"), ("TEXT", *b"TX"), ("TEXTURE", *b"TE"), ("VOLUME", *b"VO"),
+    ("WINDOWMANAGER", *b"WM"), ("WORKSPACE", *b"WS"), ("WORLD", *b"WO"),
 ];
 
 fn ui_number(v: BlendValue<'_>, field: &str) -> f64 {
@@ -431,53 +515,21 @@ fn free_ui_data(e: &mut Edit<'_>, header: ba_blend::Header, owner: u64, ui_old: 
             if ptr != 0 {
                 delete_block_if_present(e, Key::data(owner, ptr));
             }
-            let enum_ptr = read_block_ptr(e, key, &ty, "enum_items", header);
-            if enum_ptr != 0 {
-                let enum_key = Key::data(owner, enum_ptr);
-                let enum_num =
-                    read_block_i32(e, key, &ty, "enum_items_num", header).max(0) as usize;
-                let (item_size, offsets) = {
-                    let dna = e.file.dna();
-                    let size = dna
-                        .find("IDPropertyUIDataEnumItem")
-                        .and_then(|sdna| dna.structure(sdna))
-                        .map_or(0, |structure| structure.size);
-                    let offsets: Vec<usize> = ["identifier", "name", "description"]
-                        .iter()
-                        .filter_map(|path| {
-                            field_span(dna, "IDPropertyUIDataEnumItem", path)
-                                .ok()
-                                .map(|(off, _)| off)
-                        })
-                        .collect();
-                    (size, offsets)
-                };
-                let mut strings = Vec::new();
-                if let Ok(bytes) = e.bytes(enum_key) {
-                    let data = bytes.to_vec();
-                    for index in 0..enum_num {
-                        let base = index.saturating_mul(item_size);
-                        for &off in &offsets {
-                            let at = base.saturating_add(off);
-                            if at + header.pointer_size <= data.len()
-                                && let Ok(ptr) = read_ptr_at(&data, at, header)
-                                && ptr != 0
-                            {
-                                strings.push(ptr);
-                            }
-                        }
-                    }
-                }
-                for ptr in strings {
-                    delete_block_if_present(e, Key::data(owner, ptr));
-                }
-                delete_block_if_present(e, enum_key);
-            }
+            free_ui_enum_items(e, key)?;
         }
         _ => {}
     }
     delete_block_if_present(e, key);
     Ok(())
+}
+
+fn adjust_idprop_users(e:&mut Edit<'_>,old:u64,delta:i64)->Result<()> {
+    let id=Key::id(old);
+    let Ok(value)=e.value(id) else {return Ok(());};
+    let min=i64::from(value.int("id.flag")&512!=0);
+    let endian=e.file.header().endian;
+    let users=super::authoring::read_uint_slice(endian,e.field(id,"id.us")?) as i64;
+    e.int(id,"id.us",(users+delta).max(min))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,14 +556,7 @@ fn free_meta(
         IDP_STRING | IDP_ARRAY if meta.ptr != 0 => {
             delete_block_if_present(e, Key::data(owner, meta.ptr));
         }
-        IDP_ID if meta.ptr != 0 => {
-            let id = Key::id(meta.ptr);
-            if let Ok(value) = e.value(id) {
-                let minimum = value.int("id.flag") & 512;
-                let users = (value.int("id.us") - 1).max(i64::from(minimum != 0));
-                e.int(id, "id.us", users)?;
-            }
-        }
+        IDP_ID if meta.ptr != 0 => adjust_idprop_users(e,meta.ptr,-1)?,
         IDP_IDPARRAY if meta.ptr != 0 => {
             let arr_key = Key::data(owner, meta.ptr);
             let count = if meta.len > 0 { meta.len as usize } else { 0 };
@@ -601,6 +646,50 @@ fn delete_property(
 ) -> Result<()> {
     clear_property(e, layout, header, owner, key)?;
     e.delete(key)
+}
+
+/// Copy the SDNA subtree, preserving property types, UI metadata and external ID references.
+pub(super) fn copy_property_tree(e: &mut Edit<'_>, source: Key, owner: u64) -> Result<Key> {
+    use super::authoring::{read_uint_slice,walk_pointer_offsets};
+    let file=e.file;
+    let header=file.header();
+    let width=header.pointer_size;
+    let mut pending=vec![source.old];
+    let mut copies=std::collections::HashMap::new();
+    let mut refs=Vec::new();
+    while let Some(old)=pending.pop() {
+        if copies.contains_key(&old){continue;}
+        let block=file.local_block_meta(source.owner,old).ok_or_else(||ShimError::missing("owned ID property block"))?;
+        let bytes=file.local_payload(source.owner,old).ok_or_else(||ShimError::missing("owned ID property payload"))?;
+        let copy=if block.sdna==0 {
+            e.raw(owner,bytes)?
+        }else {
+            let structure=file.dna().structure(block.sdna).ok_or_else(||ShimError::invalid("unknown ID property SDNA"))?;
+            let copy=e.add(owner,&structure.name,block.count)?;
+            e.bytes_mut(copy)?.copy_from_slice(bytes);
+            walk_pointer_offsets(file.dna(),block.sdna,block.count,width,|offset,_|{
+                if let Some(value)=bytes.get(offset..offset+width){
+                    let target=read_uint_slice(header.endian,value);
+                    if target==0{return;}
+                    let local=file.local_block_meta(source.owner,target).is_some();
+                    if local {pending.push(target);}
+                    refs.push((copy,offset,target,local));
+                }
+            });
+            copy
+        };
+        copies.insert(old,copy);
+    }
+    for (copy,offset,target,local) in refs {
+        let address=if local {copies[&target].old}else if file.id_block_meta(target).is_some(){
+            let id=Key::id(target);
+            let users=read_uint_slice(header.endian,e.field(id,"id.us")?) as u32 as i32 as i64;
+            e.int(id,"id.us",users+1)?;
+            target
+        }else{0};
+        super::edit::write_uint(header.endian,&mut e.bytes_mut(copy)?[offset..offset+width],address)?;
+    }
+    Ok(copies[&source.old])
 }
 
 /// Free an owned IDProperty with everything under it.
@@ -706,6 +795,7 @@ fn update_compatible(old_ty: u8, old_subtype: u8, value: &JsonValue) -> Result<b
             }
         }
         JsonValue::String(_) => IDP_STRING,
+        JsonValue::Array(values) if !values.is_empty() && values.iter().all(JsonValue::is_string) => IDP_IDPARRAY,
         JsonValue::Array(_) => IDP_ARRAY,
         JsonValue::Object(_) => IDP_GROUP,
     };
@@ -863,7 +953,22 @@ fn populate_property(
     existing: Option<(u8, u8)>,
     depth: usize,
 ) -> Result<()> {
-    validate_key(name)?;
+    populate_property_impl(e, layout, header, owner, key, name, value, existing, depth, false)
+}
+
+fn populate_property_impl(
+    e: &mut Edit<'_>,
+    layout: &Layout,
+    header: ba_blend::Header,
+    owner: u64,
+    key: Key,
+    name: &str,
+    value: &JsonValue,
+    existing: Option<(u8, u8)>,
+    depth: usize,
+    collections: bool,
+) -> Result<()> {
+    if !name.is_empty() || !collections { validate_key(name)?; }
     if depth > MAX_NESTING {
         return Err(depth_error());
     }
@@ -936,6 +1041,57 @@ fn populate_property(
             e.int(key, "subtype", i64::from(IDP_STRING_SUB_UTF8))?;
             e.int(key, "type", i64::from(IDP_STRING))?;
         }
+        JsonValue::Array(values) if !values.is_empty() && values.iter().all(JsonValue::is_string) => {
+            let count = i32::try_from(values.len()).map_err(|_| ShimError::range("ID property array length overflow"))?;
+            let rows = e.add(owner, "IDProperty", values.len())?;
+            let (total_off, _) = field_span(e.file.dna(), "IDProperty", "totallen")?;
+            for (index, value) in values.iter().enumerate() {
+                let bytes = value.as_str().unwrap().as_bytes();
+                if bytes.contains(&0) { return Err(ShimError::value("ID property string contains a NUL byte")); }
+                let len = i32::try_from(bytes.len().saturating_add(1)).map_err(|_| ShimError::range("ID property string length overflow"))?;
+                let mut text = Vec::with_capacity(len as usize);
+                text.extend_from_slice(bytes);
+                text.push(0);
+                let raw = e.raw(owner, &text)?;
+                let offset = index * layout.elem_size;
+                let data = e.bytes_mut(rows)?;
+                let row = &mut data[offset..offset + layout.elem_size];
+                row[layout.name_off..layout.name_off + 4].copy_from_slice(b"name");
+                row[layout.type_off] = IDP_STRING;
+                row[layout.subtype_off] = IDP_STRING_SUB_UTF8;
+                for off in [layout.len_off, total_off] {
+                    row[off..off + 4].copy_from_slice(&endian_i32(len, header.endian));
+                }
+                let off = layout.pointer_off;
+                match (header.pointer_size, header.endian) {
+                    (8, Endian::Little) => row[off..off + 8].copy_from_slice(&raw.old.to_le_bytes()),
+                    (8, Endian::Big) => row[off..off + 8].copy_from_slice(&raw.old.to_be_bytes()),
+                    (4, Endian::Little) => row[off..off + 4].copy_from_slice(&(raw.old as u32).to_le_bytes()),
+                    (4, Endian::Big) => row[off..off + 4].copy_from_slice(&(raw.old as u32).to_be_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            e.ptr(key, "data.pointer", rows.old)?;
+            e.int(key, "type", i64::from(IDP_IDPARRAY))?;
+            e.int(key, "subtype", 0)?;
+            e.int(key, "len", i64::from(count))?;
+            e.int(key, "totallen", i64::from(count))?;
+        }
+        JsonValue::Array(values) if collections && !values.is_empty() && values.iter().all(JsonValue::is_object) => {
+            let len = i32::try_from(values.len()).map_err(|_| ShimError::range("ID property collection length overflow"))?;
+            let rows = e.add(owner, "IDProperty", values.len())?;
+            for (i, value) in values.iter().enumerate() {
+                let row = e.add(owner, "IDProperty", 1)?;
+                populate_property_impl(e, layout, header, owner, row, "", value, None, depth + 1, true)?;
+                let bytes = e.bytes(row)?.to_vec();
+                e.bytes_mut(rows)?[i * layout.elem_size..(i + 1) * layout.elem_size].copy_from_slice(&bytes);
+                e.delete(row)?;
+            }
+            e.ptr(key, "data.pointer", rows.old)?;
+            e.int(key, "len", i64::from(len))?;
+            e.int(key, "totallen", i64::from(len))?;
+            e.int(key, "type", i64::from(IDP_IDPARRAY))?;
+        }
         JsonValue::Array(values) => {
             let existing_subtype =
                 existing.and_then(
@@ -945,6 +1101,16 @@ fn populate_property(
                 );
             write_array_property(e, header, owner, key, values, existing_subtype)?;
         }
+        JsonValue::Object(map) if collections && map.len()==1 && map.contains_key("\0id") => {
+            let old=map["\0id"].as_str().and_then(|s|s.parse::<u64>().ok())
+                .filter(|&old|e.file.id_block_meta(old).is_some())
+                .ok_or_else(||ShimError::value("invalid runtime property ID pointer"))?;
+            e.int(key,"type",i64::from(IDP_ID))?;
+            e.int(key,"subtype",0)?;
+            e.int(key,"len",0)?;
+            e.ptr(key,"data.pointer",old)?;
+            adjust_idprop_users(e,old,1)?;
+        }
         JsonValue::Object(map) => {
             e.int(key, "type", i64::from(IDP_GROUP))?;
             e.int(key, "subtype", 0)?;
@@ -953,17 +1119,7 @@ fn populate_property(
             for (child_name, child_value) in map {
                 validate_key(child_name)?;
                 let child = e.add(owner, "IDProperty", 1)?;
-                populate_property(
-                    e,
-                    layout,
-                    header,
-                    owner,
-                    child,
-                    child_name,
-                    child_value,
-                    None,
-                    depth + 1,
-                )?;
+                populate_property_impl(e, layout, header, owner, child, child_name, child_value, None, depth + 1, collections)?;
                 e.push(key, "data.group", child)?;
                 count += 1;
             }
@@ -980,8 +1136,18 @@ pub(super) fn init_system_group(
     name: &str,
     settings: &JsonValue,
 ) -> Result<()> {
-    let id = Key::id(owner);
-    let existing = e.value(id)?.follow("id.system_properties");
+    init_record_system_group(e, Key::id(owner), "id.system_properties", name, settings)
+}
+
+pub(super) fn init_record_system_group(
+    e: &mut Edit<'_>,
+    id: Key,
+    field: &str,
+    name: &str,
+    settings: &JsonValue,
+) -> Result<()> {
+    let owner = id.owner;
+    let existing = e.value(id)?.follow(field);
     let (root, len) = if let Some(root) = existing {
         if root.int("type") != i64::from(IDP_GROUP)
             || root.list("data.group").any(|group| group.string("name") == name)
@@ -990,20 +1156,87 @@ pub(super) fn init_system_group(
         }
         (Key::data(owner, root.old()), root.int("len"))
     } else {
-        let root = e.add(owner, "IDProperty", 1)?;
-        e.string(root, "name", "system_properties")?;
-        e.int(root, "type", i64::from(IDP_GROUP))?;
-        e.int(root, "flag", 1 << 4)?;
-        e.ptr(id, "id.system_properties", root.old)?;
-        (root, 0)
+        (init_record_system_root(e, id, field)?, 0)
     };
     let layout = Layout::load(e.file.dna())?;
     let header = e.file.header();
     let group = e.add(owner, "IDProperty", 1)?;
-    populate_property(e, &layout, header, owner, group, name, settings, None, 0)?;
+    populate_property_impl(e, &layout, header, owner, group, name, settings, None, 0, true)?;
     e.int(group, "flag", 1 << 4)?;
     e.push(root, "data.group", group)?;
     e.int(root, "len", len + 1)
+}
+
+pub(super) fn init_record_system_root(e: &mut Edit<'_>, record: Key, field: &str) -> Result<Key> {
+    let root = e.add(record.owner, "IDProperty", 1)?;
+    e.string(root, "name", "system_properties")?;
+    e.int(root, "type", i64::from(IDP_GROUP))?;
+    e.int(root, "flag", 1 << 4)?;
+    e.ptr(record, field, root.old)?;
+    Ok(root)
+}
+
+impl NativeEngine {
+    /// A member of the add-on settings group `group` in the `prop` ID properties of the
+    /// struct at `path` inside the record `h`.
+    pub fn embedded_setting(&self, h: Handle, path: &str, group: &str, key: &str) -> Result<Option<JsonValue>> {
+        let Some(group) = self.value(h)?.follow(&format!("{path}.prop"))
+            .and_then(|root| root.list("data.group").find(|p| p.string("name") == group))
+        else { return Ok(None) };
+        Ok(prop_to_json(group, 0)?.get(key).cloned())
+    }
+
+    pub fn set_embedded_setting(&mut self, h: Handle, path: &str, group: &str, key: &str, value: JsonValue) -> Result<()> {
+        self.writable(h)?;
+        let field = format!("{path}.prop");
+        let record = self.value(h)?;
+        let mut settings = Map::new();
+        let existing = match record.follow(&field) {
+            Some(root) => match root.list("data.group").find(|p| p.string("name") == group) {
+                Some(found) => {
+                    if let JsonValue::Object(members) = prop_to_json(found, 0)? { settings = members; }
+                    Some((Key::data(h.owner(), root.old()), Key::data(h.owner(), found.old()), root.int("len")))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        settings.insert(key.to_owned(), value);
+        self.transaction(|engine| engine.edit(|e| {
+            if let Some((root, found, len)) = existing {
+                e.unlink(root, "data.group", found)?;
+                delete_property_tree(e, found)?;
+                e.int(root, "len", len - 1)?;
+            }
+            init_record_system_group(e, h.key, &field, group, &JsonValue::Object(settings))
+        }))
+    }
+}
+
+fn system_property_path(record:BlendValue<'_>)->Option<&'static str> {
+    ["id.system_properties","system_properties","system_idproperties"]
+        .into_iter().find(|field|record.field(field).is_some())
+}
+
+fn system_prop_json(value:BlendValue<'_>,depth:usize)->Result<JsonValue> {
+    if depth>MAX_NESTING {return Err(depth_error());}
+    match prop_type(value)? {
+        IDP_ID=>{
+            let old=value.ptr("data.pointer");
+            if old==0 {Ok(JsonValue::Null)}
+            else {Ok(serde_json::json!({"\0id":old.to_string()}))}
+        }
+        IDP_GROUP=>{
+            let mut children=Map::new();
+            for child in value.list("data.group") {
+                children.insert(child.string("name").to_owned(),system_prop_json(child,depth+1)?);
+            }
+            Ok(JsonValue::Object(children))
+        }
+        IDP_IDPARRAY=>value.array("data.pointer").take(value.int("len").max(0) as usize)
+            .map(|child|system_prop_json(child,depth+1)).collect::<Result<Vec<_>>>().map(JsonValue::Array),
+        _=>prop_to_json(value,depth),
+    }
 }
 
 fn read_only_root<'a>(value: BlendValue<'a>) -> Result<Option<BlendValue<'a>>> {
@@ -1376,6 +1609,19 @@ impl NativeEngine {
         Ok(Some(self.handle(Key::id(child.ptr("data.pointer"))).ok()))
     }
 
+    pub fn idprop_stored_int(&self, h: Handle, key: &str) -> Result<Option<i32>> {
+        let Some(root) = self.read_prop_root(h)? else { return Ok(None) };
+        Ok(read_only_find_child(root, key)?
+            .filter(|prop| prop.int("type") == i64::from(IDP_INT))
+            .map(|prop| prop.int("data.val") as i32))
+    }
+
+    pub fn validate_idprop_int_write(&self, h: Handle, key: &str) -> Result<()> {
+        self.writable(h)?;
+        validate_key(key)?;
+        self.check_driven(h, &data_path(key))
+    }
+
     /// Read one ID property as JSON. Groups become nested objects; integer,
     /// float, double, boolean and string scalars and their flat arrays map to
     /// the corresponding JSON values. A missing key is an error.
@@ -1449,6 +1695,46 @@ impl NativeEngine {
         self.idprop_store(h, key, value, None)
     }
 
+    pub fn script_id_from_address(&self,old:u64)->Option<Handle> {
+        let h=self.handle(Key::id(old)).ok()?;
+        self.value(h).is_ok_and(|id|id.field("id.us").is_some()).then_some(h)
+    }
+
+    pub fn script_system_property(&self,h:Handle,name:&str)->Result<Option<JsonValue>> {
+        let record=self.value(h)?;
+        let Some(path)=system_property_path(record) else {return Ok(None);};
+        let Some(root)=record.follow(path) else {return Ok(None);};
+        read_only_find_child(root,name)?.map(|child|system_prop_json(child,0)).transpose()
+    }
+
+    pub fn script_set_system_property(&mut self,h:Handle,name:&str,value:Option<JsonValue>)->Result<()> {
+        self.writable(h)?;
+        validate_key(name)?;
+        let record=self.value(h)?;
+        let field=system_property_path(record).ok_or_else(||ShimError::invalid("RNA record has no system properties field"))?;
+        let existing=if let Some(root)=record.follow(field) {
+            read_only_find_child(root,name)?.map(|current|(root.old(),root.int("len"),current.old()))
+        } else {None};
+        if let Some((root,len,child))=existing {
+            self.edit(|e|{
+                let layout=Layout::load(e.file.dna())?;
+                let header=e.file.header();
+                let child=Key::data(h.owner(),child);
+                let key=Key::data(h.owner(),root);
+                if let Some(value)=value.as_ref() {
+                    clear_property(e,&layout,header,h.owner(),child)?;
+                    populate_property_impl(e,&layout,header,h.owner(),child,name,value,None,0,true)?;
+                    return e.int(child,"flag",1<<4);
+                }
+                e.unlink(key,"data.group",child)?;
+                e.int(key,"len",len.saturating_sub(1))?;
+                delete_property(e,&layout,header,h.owner(),child)
+            })
+        } else if let Some(value)=value {
+            self.edit(|e|init_record_system_group(e,h.key,field,name,&value))
+        } else {Ok(())}
+    }
+
     /// Store an ID pointer with the same link and lifetime rules as other ID references.
     pub fn idprop_set_pointer(&mut self, h: Handle, key: &str, target: Handle) -> Result<()> {
         let id = self.value(target)?;
@@ -1477,7 +1763,7 @@ impl NativeEngine {
             && (!self.has_deferred_eval() || self.can_defer_graph_render())
             && (if self.doc.plain_mesh_validated
                 || (self.doc.mesh_topology.as_ref().is_some_and(|edits| edits.new_objects.contains(&owner_old))
-                    && self.only_listed_in_scene(h))
+                    && self.objects_only_listed_in_scene(std::slice::from_ref(&h)))
             {
                 self.value(h).is_ok_and(|object| object.ty() == "Object" && object.ptr("id.lib") == 0)
                     && !["MA", "WO", "LA", "SC", "NT"].into_iter().any(|code| self.document().ids(code).any(|id| {
@@ -1717,6 +2003,80 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Synchronize the glTF export add-on's stored collection with the document's Actions.
+    pub fn refresh_gltf_action_filter(&mut self) -> Result<()> {
+        const NAME: &str = "gltf_action_filter";
+        let scene = self.items(Kind::Scene).into_iter().next()
+            .ok_or_else(|| ShimError::missing("scene"))?;
+        self.writable(scene)?;
+        let actions = self.items(Kind::Action);
+        let mut remaining: std::collections::HashSet<_> = actions.iter().map(|h| h.old()).collect();
+        let mut rows = Vec::with_capacity(actions.len());
+        let mut stale = false;
+        if let Some(root) = self.read_prop_root(scene)?
+            && let Some(filter) = read_only_find_child(root, NAME)?
+        {
+            for row in filter.array("data.pointer").take(filter.int("len").max(0) as usize) {
+                let action = read_only_find_child(row, "action")?
+                    .filter(|v| v.int("type") == i64::from(IDP_ID))
+                    .map_or(0, |v| v.ptr("data.pointer"));
+                if remaining.remove(&action) {
+                    let keep = read_only_find_child(row, "keep")?.is_some_and(|v| v.int("data.val") != 0);
+                    rows.push((action, keep));
+                } else {
+                    stale = true;
+                }
+            }
+        }
+        if remaining.is_empty() && !stale { return Ok(()); }
+        rows.extend(actions.iter().filter(|h| remaining.contains(&h.old())).map(|h| (h.old(), true)));
+        self.transaction(|engine| {
+            engine.idprop_set(scene, NAME, JsonValue::Null)?;
+            let owner = scene.old();
+            let root_old = engine.value(scene)?.ptr("id.properties");
+            engine.edit(|e| {
+                let header = e.file.header();
+                let layout = Layout::load(e.file.dna())?;
+                let last_off = field_span(e.file.dna(), "IDProperty", "data.group.last")?.0;
+                let total_off = field_span(e.file.dna(), "IDProperty", "totallen")?.0;
+                let prop = find_child_edit(e, &layout, header, owner, Key::data(owner, root_old), NAME)?
+                    .ok_or_else(|| ShimError::missing(NAME))?;
+                let elements = if rows.is_empty() { None } else { Some(e.add(owner, "IDProperty", rows.len())?) };
+                if let Some(elements) = elements {
+                    for (i, &(action, keep)) in rows.iter().enumerate() {
+                        let id = Key::id(action);
+                        let uses = e.value(id)?.int("id.us");
+                        let pointer = e.add(owner, "IDProperty", 1)?;
+                        let flag = e.add(owner, "IDProperty", 1)?;
+                        e.string(pointer, "name", "action")?;
+                        e.int(pointer, "type", i64::from(IDP_ID))?;
+                        e.ptr(pointer, "data.pointer", action)?;
+                        e.ptr(pointer, "next", flag.old())?;
+                        e.string(flag, "name", "keep")?;
+                        e.int(flag, "type", i64::from(IDP_BOOLEAN))?;
+                        e.int(flag, "data.val", i64::from(keep))?;
+                        e.ptr(flag, "prev", pointer.old())?;
+                        e.int(id, "id.us", uses + 1)?;
+                        let start = i * layout.elem_size;
+                        let row = &mut e.bytes_mut(elements)?[start..start + layout.elem_size];
+                        row[layout.type_off..layout.type_off + 4].copy_from_slice(&endian_i32(i32::from(IDP_GROUP), header.endian));
+                        row[layout.len_off..layout.len_off + 4].copy_from_slice(&endian_i32(2, header.endian));
+                        row[total_off..total_off + 4].copy_from_slice(&endian_i32(2, header.endian));
+                        for (offset, ptr) in [(layout.group_first_off, pointer.old()), (last_off, flag.old())] {
+                            let bytes = match header.endian { Endian::Little => ptr.to_le_bytes(), Endian::Big => ptr.to_be_bytes() };
+                            let bytes = if header.endian == Endian::Little { &bytes[..header.pointer_size] } else { &bytes[8-header.pointer_size..] };
+                            row[offset..offset + header.pointer_size].copy_from_slice(bytes);
+                        }
+                    }
+                }
+                e.int(prop, "type", i64::from(IDP_IDPARRAY))?;
+                e.ptr(prop, "data.pointer", elements.map_or(0, Key::old))?;
+                e.int(prop, "len", rows.len() as i64)?;
+                e.int(prop, "totallen", rows.len() as i64)
+            })
+        })
+    }
+
     /// Adapter for the legacy custom-properties op-string protocol:
     /// "inspect" returns {key: {value, type}}, "apply" applies a JSON object
     /// (null deletes) and returns {created, updated, deleted} key lists.
@@ -1813,6 +2173,18 @@ impl NativeEngine {
         if let Some(description) = ui.and_then(|ui| ui_text(ui, "base.description")) {
             out.insert("description".into(), json!(description));
         }
+        if ty == IDP_ID {
+            let code = match ui.map_or(0, |ui| ui.int("id_type")) {
+                0 => child.file().get(child.ptr("data.pointer"))
+                    .and_then(|target| target.string("id.name").as_bytes().first_chunk::<2>().copied())
+                    .unwrap_or(*b"OB"),
+                raw => (raw as u16).to_le_bytes(),
+            };
+            let identifier = UI_ID_TYPES.iter().find(|(_, id)| *id == code)
+                .map_or("OBJECT", |(name, _)| *name);
+            out.insert("id_type".into(), json!(identifier));
+            return Ok(JsonValue::Object(out));
+        }
         let default = match scalar {
             IDP_FLOAT | IDP_DOUBLE => {
                 let max = f32::MAX as f64;
@@ -1825,6 +2197,14 @@ impl NativeEngine {
             IDP_INT => {
                 for (name, default) in [("min", i32::MIN), ("max", i32::MAX), ("soft_min", i32::MIN), ("soft_max", i32::MAX), ("step", 1)] {
                     out.insert(name.into(), json!(ui.map_or(i64::from(default), |ui| ui.int(name))));
+                }
+                if let Some(ui) = ui.filter(|ui| ui.int("enum_items_num") > 0) {
+                    let items: Vec<_> = ui.array("enum_items").take(ui.int("enum_items_num") as usize)
+                        .map(|item| if item.ptr("identifier") == 0 { JsonValue::Null } else {
+                            json!([ui_text(item, "identifier").unwrap_or_default(), ui_text(item, "name").unwrap_or_default(),
+                                ui_text(item, "description").unwrap_or_default(), item.int("icon"), item.int("value")])
+                        }).collect();
+                    out.insert("items".into(), json!(items));
                 }
                 json!(ui.map_or(0, |ui| ui.int("default_value")))
             }
@@ -1871,10 +2251,52 @@ impl NativeEngine {
         key: &str,
         updates: &Map<String, JsonValue>,
     ) -> Result<()> {
+        let root = self.read_prop_root(h)?.ok_or_else(|| ShimError::missing("no ID properties"))?;
+        self.idprop_ui_update_root(h, root.old(), key, updates)
+    }
+
+    pub(super) fn idprop_group_ui_update(
+        &mut self, h: Handle, group: &str, key: &str, updates: &Map<String, JsonValue>,
+    ) -> Result<()> {
+        let root = self.read_prop_root(h)?.ok_or_else(|| ShimError::missing("no ID properties"))?;
+        let group = read_only_find_child(root, group)?.ok_or_else(|| ShimError::missing("no ID property group"))?;
+        if prop_type(group)? != IDP_GROUP { return Err(ShimError::value("expected an ID property group")); }
+        self.idprop_ui_update_root(h, group.old(), key, updates)
+    }
+
+    pub(super) fn idprop_group_ui_enum(
+        &mut self, h: Handle, group: &str, key: &str, items: &[(String, String)],
+    ) -> Result<()> {
+        if items.is_empty() { return Ok(()); }
+        let root = self.read_prop_root(h)?.ok_or_else(|| ShimError::missing("no ID properties"))?;
+        let group = read_only_find_child(root, group)?.ok_or_else(|| ShimError::missing("no ID property group"))?;
+        let child = read_only_find_child(group, key)?.ok_or_else(|| ShimError::missing("no ID property"))?;
+        let ui = child.follow("ui_data").filter(|ui| ui.ty() == "IDPropertyUIDataInt")
+            .ok_or_else(|| ShimError::invalid("enum items require integer ID property UI data"))?;
+        let ui = Key::data(h.owner(), ui.old());
+        let values = items.iter().enumerate().map(|(index, (identifier, name))| {
+            Some(UiEnumItem { identifier, name, description: "", icon: 0, value: index as i32 })
+        }).collect::<Vec<_>>();
+        self.edit(|e| write_ui_enum_items(e, ui, &values))
+    }
+
+    fn idprop_ui_update_root(
+        &mut self, h: Handle, root_old: u64, key: &str, updates: &Map<String, JsonValue>,
+    ) -> Result<()> {
         self.writable(h)?;
         validate_key(key)?;
+        let root = self.value(self.handle(Key::data(h.owner(), root_old))?)?;
+        let child_val = read_only_find_child(root, key)?
+            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
+        let ty = prop_type(child_val)?;
+        let is_id = ty == IDP_ID;
+        let subtype = child_val.int("subtype") as u8;
+        let is_int = ty == IDP_INT || (ty == IDP_ARRAY && subtype == IDP_INT);
         for k in updates.keys() {
-            if !matches!(
+            let allowed = if is_id {
+                matches!(k.as_str(), "id_type" | "description" | "subtype")
+            } else {
+                matches!(
                 k.as_str(),
                 "min"
                     | "max"
@@ -1885,22 +2307,26 @@ impl NativeEngine {
                     | "default"
                     | "description"
                     | "subtype"
-            ) {
+                ) || (is_int && k == "items")
+            };
+            if !allowed {
                 return Err(ShimError::invalid(format!(
                     "id_properties_ui.update: unknown keyword '{k}'"
                 )));
             }
         }
-        let child_val = self.idprop_ui_child(h, key)?;
-        let ty = prop_type(child_val)?;
-        let subtype = child_val.int("subtype") as u8;
-        let rna_subtype = updates.get("subtype").map(|v| {
+        let id_type = updates.get("id_type").filter(|v| !v.is_null()).map(|v| {
+            UI_ID_TYPES.iter().find(|(name, _)| v.as_str() == Some(*name))
+                .map(|(_, code)| i64::from(u16::from_le_bytes(*code)))
+                .ok_or_else(|| ShimError::value("unknown ID property UI datablock type"))
+        }).transpose()?;
+        let rna_subtype = updates.get("subtype").filter(|v| !v.is_null()).map(|v| {
             UI_SUBTYPES.iter().find(|&&(name, _)| v.as_str() == Some(name)).map(|&(_, code)| code)
                 .ok_or_else(|| ShimError::value("unknown ID property UI subtype"))
         }).transpose()?;
         let is_float =
             ty == IDP_FLOAT || ty == IDP_DOUBLE || (ty == IDP_ARRAY && matches!(subtype, IDP_FLOAT | IDP_DOUBLE));
-        let is_int = ty == IDP_INT || (ty == IDP_ARRAY && subtype == IDP_INT);
+        let enum_items = updates.get("items").filter(|value| !value.is_null()).map(parse_ui_enum_items).transpose()?;
         let is_bool = ty == IDP_BOOLEAN || (ty == IDP_ARRAY && subtype == IDP_BOOLEAN);
         let is_str = ty == IDP_STRING;
         let ui_struct = if is_float {
@@ -1911,6 +2337,8 @@ impl NativeEngine {
             "IDPropertyUIDataBool"
         } else if is_str {
             "IDPropertyUIDataString"
+        } else if is_id {
+            "IDPropertyUIDataID"
         } else {
             return Err(ShimError::unsupported(format!(
                 "ID property '{key}' does not support UI data"
@@ -1934,7 +2362,7 @@ impl NativeEngine {
                 .map(Some)
                 .ok_or_else(|| ShimError::value(format!("'{name}' expects an integer")))
         };
-        let description = match updates.get("description") {
+        let description = match updates.get("description").filter(|value| !value.is_null()) {
             None => None,
             Some(JsonValue::String(s)) if !s.contains('\0') => Some(s.clone()),
             Some(_) => return Err(ShimError::value("'description' expects a string")),
@@ -1965,13 +2393,6 @@ impl NativeEngine {
                 .ok_or_else(|| ShimError::new(super::BA_ERR_INVALID_ARG, super::RNA_TYPE, "'default' expects a string".into()))).transpose()?
         } else { None };
 
-        let root_old = {
-            let info = self.id_value_with_props(h)?;
-            let ty_name = info.ty().to_owned();
-            let path = id_properties_path(info.file().dna(), &ty_name)
-                .ok_or_else(|| ShimError::invalid("ID type has no properties field"))?;
-            info.ptr(path)
-        };
         let owner_old = h.owner();
         let key_owned = key.to_owned();
         self.edit(move |e| {
@@ -2030,6 +2451,7 @@ impl NativeEngine {
                 }
             }
             if let Some(subtype) = rna_subtype { e.int(ui_key, "base.rna_subtype", subtype)?; }
+            if let Some(id_type) = id_type { e.int(ui_key, "id_type", id_type)?; }
             if ty == IDP_ARRAY && defaults.is_some() {
                 let old_array = if fresh { 0 } else { e.value(ui_key)?.ptr("default_array") };
                 let mut bytes = Vec::new();
@@ -2080,6 +2502,7 @@ impl NativeEngine {
             } else if is_int {
                 if let Some(v) = i_step.or(fresh.then_some(1)) { e.int(ui_key, "step", i64::from(v))?; }
                 if let Some(v) = i_def { e.int(ui_key, "default_value", i64::from(v))?; }
+                if let Some(items) = &enum_items { write_ui_enum_items(e, ui_key, items)?; }
             } else if let Some(v) = b_def {
                 e.int(ui_key, "default_value", i64::from(v))?;
             } else if let Some(v) = s_def {
@@ -2176,8 +2599,10 @@ mod tests {
             json!([0.5, 1.5, 2.5])
         );
 
-        assert!(engine.idprop_set(h, "ints", json!(["a"])).is_err());
+        engine.idprop_set(h, "ints", json!(["a"])).unwrap();
+        assert_eq!(engine.idprop_get(h, "ints").unwrap(), json!(["a"]));
         assert!(engine.idprop_set(h, "ints", json!([1, "a"])).is_err());
+        assert_eq!(engine.idprop_get(h, "ints").unwrap(), json!(["a"]));
     }
 
     #[test]

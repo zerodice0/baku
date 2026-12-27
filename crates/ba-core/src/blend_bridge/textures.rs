@@ -295,7 +295,7 @@ pub(super) fn tex_ies(
                 .canonicalize()
                 .ok()
                 .filter(|p| p.starts_with(&root) && p.is_file())
-                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|p| super::external_read(p).ok())
                 .unwrap_or_default()
         }
         _ => return None,

@@ -55,10 +55,12 @@ static GPU_INSTANCE_PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// Adapter probing has not been attempted yet.
 const PROBE_UNKNOWN: u8 = 0;
-/// An adapter matching the solver's requirements was found.
-const PROBE_AVAILABLE: u8 = 1;
+/// A non-software adapter matching the solver's requirements was found.
+const PROBE_HARDWARE: u8 = 1;
 /// No usable adapter was found; remembered so UI polls stay cheap.
 const PROBE_UNAVAILABLE: u8 = 2;
+/// A software adapter can run compute but is not a physical render device.
+const PROBE_SOFTWARE: u8 = 3;
 
 /// Cached outcome of [`gpu_available`].
 static GPU_PROBE: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
@@ -107,26 +109,29 @@ pub fn is_gpu_initialized() -> bool {
 /// [`GpuContext::acquire`] so real failures surface as errors.
 #[must_use]
 pub fn gpu_available() -> bool {
-    if is_gpu_initialized() {
-        return true;
-    }
-    match GPU_PROBE.load(Ordering::Relaxed) {
-        PROBE_AVAILABLE => true,
-        PROBE_UNAVAILABLE => false,
-        _ => {
-            let _turn = driver_turn();
-            let available = pollster::block_on(request_adapter(shared_instance())).is_ok();
-            GPU_PROBE.store(
-                if available {
-                    PROBE_AVAILABLE
-                } else {
-                    PROBE_UNAVAILABLE
-                },
-                Ordering::Relaxed,
-            );
-            available
-        }
-    }
+    is_gpu_initialized() || probe_adapter() != PROBE_UNAVAILABLE
+}
+
+/// Whether the default adapter is usable without software rasterization.
+#[must_use]
+pub fn hardware_gpu_available() -> bool {
+    probe_adapter() == PROBE_HARDWARE
+}
+
+fn adapter_probe_state(device_type: wgpu::DeviceType) -> u8 {
+    if device_type == wgpu::DeviceType::Cpu { PROBE_SOFTWARE } else { PROBE_HARDWARE }
+}
+
+fn probe_adapter() -> u8 {
+    let known = GPU_PROBE.load(Ordering::Relaxed);
+    if known != PROBE_UNKNOWN { return known; }
+    let _turn = driver_turn();
+    let known = GPU_PROBE.load(Ordering::Relaxed);
+    if known != PROBE_UNKNOWN { return known; }
+    let result = pollster::block_on(request_adapter(shared_instance()))
+        .map_or(PROBE_UNAVAILABLE, |adapter| adapter_probe_state(adapter.get_info().device_type));
+    GPU_PROBE.store(result, Ordering::Relaxed);
+    result
 }
 
 /// Number of `wgpu::Instance` objects created by this process so far.
@@ -298,6 +303,8 @@ pub struct GpuContext {
     pub summary: GpuAdapterSummary,
     /// Raw adapter metadata (backend, driver, pipeline cache key).
     pub adapter_info: wgpu::AdapterInfo,
+    /// Operations supported by downlevel backends in addition to device limits.
+    pub downlevel_flags: wgpu::DownlevelFlags,
     /// Reusable `MAP_READ` staging buffer for blocking read-backs, grown as needed.
     readback_staging: Mutex<Option<wgpu::Buffer>>,
     /// Persistent pipeline caches keyed by caller namespace.
@@ -385,7 +392,7 @@ impl GpuContext {
         let info = adapter.get_info();
         let adapter_info = info.clone();
         let adapter_limits = adapter.limits();
-        let required_limits = negotiate_limits(&adapter_limits);
+        let mut required_limits = negotiate_limits(&adapter_limits);
 
         // Timestamps are optional, even when requested. Negotiate both flags
         // before caching the shared device, without raising the solver baseline.
@@ -403,7 +410,18 @@ impl GpuContext {
         required_features |= adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::PASSTHROUGH_SHADERS
-                | wgpu::Features::PIPELINE_CACHE);
+                | wgpu::Features::PIPELINE_CACHE
+                | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+                | wgpu::Features::FLOAT32_FILTERABLE);
+        let indexed_textures = wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+        if adapter.features().contains(indexed_textures) {
+            required_features |= indexed_textures;
+            required_limits.max_binding_array_elements_per_shader_stage =
+                adapter_limits.max_binding_array_elements_per_shader_stage;
+            required_limits.max_sampled_textures_per_shader_stage =
+                adapter_limits.max_sampled_textures_per_shader_stage;
+        }
         let descriptor = wgpu::DeviceDescriptor {
             label: Some(DEVICE_LABEL),
             required_features,
@@ -446,7 +464,7 @@ impl GpuContext {
 
         // Only now, with a live device in hand, does the process count as
         // GPU-initialised.
-        GPU_PROBE.store(PROBE_AVAILABLE, Ordering::Relaxed);
+        GPU_PROBE.store(adapter_probe_state(adapter_info.device_type), Ordering::Relaxed);
         GPU_INITIALIZED.store(true, Ordering::SeqCst);
 
         Ok(Self {
@@ -454,6 +472,7 @@ impl GpuContext {
             queue,
             summary,
             adapter_info,
+            downlevel_flags: adapter.get_downlevel_capabilities().flags,
             readback_staging: Mutex::new(None),
             pipeline_caches: Mutex::new(HashMap::new()),
         })
@@ -856,6 +875,8 @@ async fn request_adapter(instance: &wgpu::Instance) -> FluidResult<wgpu::Adapter
 /// 256 MiB and large storage-buffer bindings for the sparse brick table.
 fn negotiate_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     let mut limits = wgpu::Limits::defaults().or_worse_values_from(adapter_limits);
+    // OCIO uses the adapter's full texture width when packing half-domain LUTs.
+    limits.max_texture_dimension_2d = adapter_limits.max_texture_dimension_2d;
     limits.max_buffer_size = adapter_limits.max_buffer_size;
     limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
     limits.max_storage_buffers_per_shader_stage =

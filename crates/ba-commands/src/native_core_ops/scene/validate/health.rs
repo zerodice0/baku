@@ -429,51 +429,66 @@ fn push_cycles(file: &Blend<'_>, issues: &mut Vec<Value>) {
 /// At or under this an axis is zero.
 const ZERO_SCALE: f32 = 1e-8;
 
-/// The scale axes a live F-curve or driver animates: only those can explain a zero that is
-/// not meant to stay (a spark keyed from 0 to 1).
-fn animated_scale<'a>(paths: &Paths<'a>, object: Record<'a>) -> [bool; 3] {
-    let mut animated = [false; 3];
-    let mut mark = |path: &str, flag: i64, index: i64| {
-        let live = flag & (drivers::FCURVE_MUTED | drivers::FCURVE_DISABLED) == 0;
-        if path == "scale"
-            && live
-            && let Some(axis) = usize::try_from(index).ok().filter(|axis| *axis < 3)
-        {
-            animated[axis] = true;
-        }
-    };
-    let base = drivers::data_path(object);
+fn scale_axis(path: &str, flag: i64, index: i64) -> u8 {
+    if path == "scale"
+        && flag & (drivers::FCURVE_MUTED | drivers::FCURVE_DISABLED) == 0
+        && (0..3).contains(&index)
+    {
+        1 << index
+    } else {
+        0
+    }
+}
+
+#[derive(Default)]
+struct ActionScaleAxes {
+    legacy: u8,
+    slots: HashMap<i32, u8>,
+}
+
+impl ActionScaleAxes {
+    fn read(action: Record<'_>) -> Self {
+        let mut axes = Self::default();
+        ba_blend::rig::visit_keyed_action_channels(action, |slot, path, flags, index| {
+            let mask = scale_axis(path, flags, index);
+            if mask != 0 {
+                if let Some(slot) = slot {
+                    *axes.slots.entry(slot).or_default() |= mask;
+                } else {
+                    axes.legacy |= mask;
+                }
+            }
+        });
+        axes
+    }
+}
+
+/// Only live curves and drivers explain a zero scale intended to change.
+fn animated_scale<'a>(
+    paths: &Paths<'a>,
+    object: Record<'a>,
+    actions: &mut HashMap<u64, ActionScaleAxes>,
+) -> u8 {
+    let mut animated = 0;
+    let mut base = None;
     for (_, curve, driver) in drivers::drivers(object) {
-        if drivers::driver_error(paths, object, base.as_deref(), curve, driver).is_none() {
-            mark(
-                curve.string("rna_path"),
-                curve.int("flag"),
-                curve.int("array_index"),
-            );
+        let axis = scale_axis(curve.string("rna_path"), curve.int("flag"), curve.int("array_index"));
+        if axis != 0 && drivers::driver_error(
+            paths, object, base.get_or_insert_with(|| drivers::data_path(object)).as_deref(), curve, driver,
+        ).is_none() {
+            animated |= axis;
         }
     }
-    let Some(data) = ba_blend::rig::anim_data(object).filter(|data| data.action != 0) else {
-        return animated;
-    };
-    let file = paths.engine.document();
-    let Some(action) = file.get(data.action).and_then(ba_blend::rig::action) else {
-        return animated;
-    };
-    let layered = action
-        .layers
-        .iter()
-        .filter(|layer| layer.influence != 0.0)
-        .flat_map(|layer| &layer.strips)
-        .flat_map(|strip| &strip.channelbags)
-        .filter(|bag| bag.slot_handle == data.slot_handle)
-        .flat_map(|bag| &bag.fcurves);
-    for curve in action.fcurves.iter().chain(layered) {
-        if !curve.keyframes.is_empty() {
-            mark(
-                &curve.rna_path,
-                i64::from(curve.flag),
-                i64::from(curve.array_index),
-            );
+    if let Some(data) = object.follow("adt").filter(|data| data.ty() == "AnimData") {
+        let action = data.ptr("action");
+        if action != 0 {
+            let slot_field = if data.field("slot_handle").is_some() { "slot_handle" } else { "action_slot_handle" };
+            let slot = i32::try_from(data.int(slot_field)).unwrap_or(0);
+            let axes = actions.entry(action).or_insert_with(|| {
+                paths.engine.document().get(action)
+                    .map_or_else(ActionScaleAxes::default, ActionScaleAxes::read)
+            });
+            animated |= axes.legacy | axes.slots.get(&slot).copied().unwrap_or(0);
         }
     }
     animated
@@ -481,14 +496,15 @@ fn animated_scale<'a>(paths: &Paths<'a>, object: Record<'a>) -> [bool; 3] {
 
 fn push_zero_scales<'a>(paths: &Paths<'a>, issues: &mut Vec<Value>) {
     let file = paths.engine.document();
+    let mut actions = HashMap::new();
     for (object, scale) in file.near_zero_scale_objects(ZERO_SCALE) {
         // A scale that is not a number is not a zero.
         let zero = |axis: usize| scale[axis].abs() <= ZERO_SCALE;
-        let animated = animated_scale(paths, object);
+        let animated = animated_scale(paths, object, &mut actions);
         let axes: Vec<&str> = ["X", "Y", "Z"]
             .into_iter()
             .enumerate()
-            .filter(|(axis, _)| zero(*axis) && !animated[*axis])
+            .filter(|(axis, _)| zero(*axis) && animated & (1 << *axis) == 0)
             .map(|(_, axis)| axis)
             .collect();
         if axes.is_empty() {

@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 sys="$(dirname "${BASH_SOURCE[0]}")/../crates/ba-edit/src/codec/sys.rs"
 symbols=()
 while IFS= read -r symbol; do symbols+=("$symbol"); done < <(
-  sed -n '/^api! {/,/^}/s/^  *\(av[a-z_0-9]*\)(.*/\1/p' "$sys"
+  sed -nE '/^api! \{/,/^\}/s/^ +((av|sws_)[a-zA-Z_0-9]+)\(.*/\1/p' "$sys"
 )
 [[ ${#symbols[@]} -gt 0 ]] || { echo "missing codec API" >&2; exit 1; }
 os=$(uname -s)

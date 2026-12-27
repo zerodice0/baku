@@ -231,7 +231,7 @@ mod native {
     }
 
     /// Polygons, corner attributes and material groups, corner by corner.
-    fn same_polygons(source: (&Model, &Mesh), read: (&Model, &Mesh), exact: bool, normals: bool) {
+    fn same_polygons(source: (&Model, &Mesh), read: (&Model, &Mesh), exact: bool, normals: bool, obj: bool) {
         let (a, b) = (source.1, read.1);
         let tolerance = if exact { 0.0 } else { 2e-5 };
         assert_eq!(a.face_offsets, b.face_offsets, "{}", a.name);
@@ -254,7 +254,10 @@ mod native {
             }
         }
         for face in 0..a.face_count() {
-            assert_eq!(material_of(source.0, a, face), material_of(read.0, b, face));
+            // OBJ material names hold no spaces.
+            let name = material_of(source.0, a, face);
+            let name = if obj { name.replace(' ', "_") } else { name.to_owned() };
+            assert_eq!(name, material_of(read.0, b, face));
         }
     }
 
@@ -346,7 +349,7 @@ mod native {
             assert_eq!(read.meshes.len(), world.len());
             for (a, b) in world.iter().zip(&read.meshes) {
                 assert_eq!(a.name, b.name);
-                same_polygons((&source, a), (&read, b), true, true);
+                same_polygons((&source, a), (&read, b), true, true, true);
             }
             assert_eq!(source.materials.len(), read.materials.len());
             for (a, b) in source.materials.iter().zip(&read.materials) {
@@ -392,6 +395,7 @@ mod native {
                     (&read, &baked(by_name(&read, &a.name))),
                     false,
                     true,
+                    false,
                 );
             }
             std::fs::remove_file(&file).unwrap();
@@ -402,7 +406,7 @@ mod native {
                 merge_material_slots: true,
             };
             let mut a = NativeEngine::new().unwrap();
-            let names = scene::build(&mut a, &source, &options).unwrap().objects;
+            let names = scene::build(&mut a, &mut source.clone(), &options).unwrap().objects;
             assert_eq!(
                 names,
                 world
@@ -480,6 +484,7 @@ mod native {
                         (&second, &baked(by_name(&second, &mesh.name))),
                         false,
                         false,
+                        extension == "obj",
                     );
                 }
             }
@@ -494,7 +499,11 @@ mod native {
                     }
                     names
                 };
-                assert_eq!(used(&first), used(&second), "{extension}");
+                let mut kept = used(&first);
+                if extension == "obj" {
+                    kept = kept.into_iter().map(|name| name.replace(' ', "_")).collect();
+                }
+                assert_eq!(kept, used(&second), "{extension}");
             } else if extension != "stl" {
                 // The GLB writer keeps a material's values, not its name: the
                 // colours faces use are the same set on both sides.
@@ -615,19 +624,19 @@ mod native {
                         loaded["not_in_scene"],
                         json!([{"type": "objects", "name": root}])
                     );
+                    // Append reuses the mesh it brought before, never the object.
                     let mut again = params.clone();
                     again["reuse_local"] = json!(true);
-                    let before = c.items(Kind::Object).len();
-                    assert_eq!(
-                        run(&mut c, "asset.load", again)["datablocks"],
-                        json!({"objects": [root]})
-                    );
-                    assert_eq!(c.items(Kind::Object).len(), before);
-                    let copy = run(&mut c, "asset.load", params.clone());
-                    assert_eq!(
-                        copy["datablocks"],
-                        json!({"objects": [format!("{root}.001")]})
-                    );
+                    let count = |c: &NativeEngine| [Kind::Object, Kind::Mesh].map(|kind| c.items(kind).len());
+                    let before = count(&c);
+                    for (request, name, meshes) in [(again, "001", 0), (params.clone(), "002", 1)] {
+                        assert_eq!(
+                            run(&mut c, "asset.load", request)["datablocks"],
+                            json!({"objects": [format!("{root}.{name}")]})
+                        );
+                        let after = count(&c);
+                        assert_eq!([after[0], after[1]], [before[0] + if meshes == 0 { 1 } else { 2 }, before[1] + meshes]);
+                    }
                 }
                 1 => {
                     assert_eq!(local, 0);
@@ -789,7 +798,7 @@ mod native {
                 });
             }
         }
-        let pixels = ImagePixels::new(width, height, rgba).unwrap();
+        let mut pixels = ImagePixels::new(width, height, rgba).unwrap();
         // The image is stored as a 16-bit PNG, or as a float EXR that keeps HDR.
         let packed = if hdr {
             ops::image::encode_exr(&pixels, 32).unwrap()
@@ -817,6 +826,8 @@ mod native {
             .unwrap();
         let handle = engine.create_packed_image("Map", "", &packed).unwrap();
         let stored = engine.image_pixels(handle).unwrap();
+        // Blender loads both RGBA16 PNG and float EXR into four float channels.
+        pixels.depth = 128;
         assert_eq!(stored, pixels, "the stored pixels are the source's");
         let before = engine.exact_save().to_vec();
         let row = |y: u32| {
@@ -920,7 +931,7 @@ mod native {
             ErrorCode::ValidationError
         );
         assert_eq!(engine.exact_save(), before, "a save never edits the image");
-        // A view this writer cannot apply is refused, not skipped.
+        // Every view the scene offers is applied.
         engine
             .set_json(
                 scene,
@@ -928,11 +939,9 @@ mod native {
                 json!("Khronos PBR Neutral"),
             )
             .unwrap();
-        let refused = json!({"image": "Map", "path": text(&dir.join("no.png"))});
-        assert_eq!(
-            call(&mut engine, "image.save", refused).unwrap_err().code,
-            ErrorCode::InvalidState
-        );
+        let neutral = dir.join("neutral.png");
+        call(&mut engine, "image.save", json!({"image": "Map", "path": text(&neutral)})).unwrap();
+        std::fs::remove_file(neutral).unwrap();
 
         // Measurements of the 8-bit file against the same bytes.
         let reds: Vec<u8> = eight.pixels().map(|p| p[0]).collect();

@@ -199,8 +199,9 @@ impl NativeEngine {
         if !paths.is_empty() {
             bake |= HAS_PATHS;
             let frames: BTreeSet<_> = paths.iter().flat_map(|p| p.range[0]..p.range[1]).collect();
+            let pose_at = self.pose_sampler(object)?;
             for frame in frames {
-                let sample = self.evaluated_bone_matrices_at(object, frame as f32)?;
+                let sample = pose_at(frame as f32)?;
                 let bones: HashMap<_, _> = sample.bones.iter().map(|b| (b.name.as_str(), b.matrix)).collect();
                 for path in paths.iter_mut().filter(|p| (p.range[0]..p.range[1]).contains(&frame)) {
                     let bone = bones.get(path.name.as_str()).ok_or_else(|| ShimError::missing("evaluated pose bone"))?;

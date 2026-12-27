@@ -10,11 +10,13 @@ use ba_blend::{
     scene::{Object, ObjectType},
 };
 use ba_geonodes_gpu::{AnimatedRig, Armature, Engine, Mesh as Cage, Topology};
+use ba_scene_graph::MeshArray;
 use glam::{Mat4, Vec3};
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
+    sync::{Arc, OnceLock},
 };
 
 pub(super) struct Pose {
@@ -22,12 +24,70 @@ pub(super) struct Pose {
     pub bones: HashMap<String, (Mat4, f32)>,
     pub rest: HashMap<String, Mat4>,
     pub local: HashMap<String, Mat4>,
-    pub special_bones: HashMap<String, (bool, bool)>,
+    /// Rest deform envelope and `BONE_MULT_VG_ENV` of every bone.
+    pub envelopes: HashMap<String, (ba_anim::rig::Envelope, bool)>,
+    pub bbones: HashMap<String, Segmented>,
+    pub node_channels: HashMap<String, NodeChannel>,
+}
+
+pub(super) struct NodeChannel {
+    pub parent: Option<String>,
+    pub transform: ba_anim::armature::Transform,
+    pub connected: bool,
+    pub envelope: [f32; 3],
+}
+
+/// One posed B-Bone, for targets that follow its curve or segments.
+pub(super) struct Segmented {
+    pub locator: ba_anim::rig::BBone,
+    /// Segment joint matrices in bone space (`bbone_pose_mats`).
+    pub joints: Vec<Mat4>,
+    /// Deform and rest matrices of the joint rings, in armature space.
+    pub deform: Vec<Mat4>,
+    pub rest: Vec<Mat4>,
+}
+
+impl Pose {
+    /// The armature-space matrix a `head_tail` target samples on a bone;
+    /// `bbone` follows the B-Bone curve (`Some(true)`: its full transform).
+    pub fn head_tail(&self, name: &str, local: Mat4, head_tail: f32, bbone: Option<bool>) -> Option<Mat4> {
+        let &(_, length) = self.bones.get(name)?;
+        if let Some(full) = bbone
+            && let Some(segmented) = self.bbones.get(name)
+            && (head_tail >= 1e-6 || full)
+        {
+            return ba_anim::constraints::bbone_shape(&segmented.joints, local, head_tail, full);
+        }
+        Some(if head_tail != 0. {
+            local * Mat4::from_translation(Vec3::new(0., length * head_tail, 0.))
+        } else {
+            local
+        })
+    }
+}
+
+pub(super) struct SkinDelta {
+    previous: SkinOutput,
+    pub current: Arc<OnceLock<ba_scene_graph::H>>,
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl SkinDelta {
+    pub fn previous_hash(&self) -> ba_scene_graph::H {
+        *self.previous.hash.get_or_init(|| {
+            skin_positions_hash(self.previous.unhashed.as_ref().expect("unhashed skin sample"))
+        })
+    }
+
+    pub fn positions_hash(&self, points: &[[f32; 3]]) -> ba_scene_graph::H {
+        *self.current.get_or_init(|| skin_positions_hash(points))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Sample {
-    pub skins: HashMap<u64, Vec<[f32; 3]>>,
+    pub skins: HashMap<u64, MeshArray<[f32; 3]>>,
+    pub skin_deltas: HashMap<u64, SkinDelta>,
     pub poses: HashMap<u64, Pose>,
     pub linked: BTreeMap<u64, Mesh>,
     pub cache_meshes: HashMap<u64, super::eval::cache_geometry::StagedCache>,
@@ -37,12 +97,17 @@ pub(super) struct Sample {
 pub(crate) use super::constraints::child_of_inverse;
 
 pub(crate) fn evaluate_rig(file: &Blend<'_>, rig: &Rig, old: u64, frame: f32) -> Result<ba_anim::rig::Frame> {
+    evaluate_rig_with_path(file, Path::new("."), rig, old, frame)
+}
+
+pub(crate) fn evaluate_rig_with_path(file: &Blend<'_>, dir: &Path, rig: &Rig, old: u64, frame: f32) -> Result<ba_anim::rig::Frame> {
     let world = |old| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m));
-    evaluate_rig_in(file, rig, old, frame, &world, &HashMap::new())
+    evaluate_rig_in(file, dir, rig, old, frame, &world, &HashMap::new())
 }
 
 fn evaluate_rig_in(
     file: &Blend<'_>,
+    dir: &Path,
     rig: &Rig,
     old: u64,
     frame: f32,
@@ -50,36 +115,59 @@ fn evaluate_rig_in(
     poses: &HashMap<u64, Pose>,
 ) -> Result<ba_anim::rig::Frame> {
     let transforms = OnceCell::new();
+    let evaluated_world = |object: u64| -> Result<Mat4> {
+        let id = |old: u64| u128::from(old).to_le_bytes();
+        let (scene, invalid) = transforms.get_or_init(|| {
+            let mut objects: Vec<_> = file.objects().collect();
+            let controls = super::animation::sample(file, &mut objects, frame);
+            let mut scene = ba_scene_graph::Scene {
+                frame: frame.floor() as i32,
+                subframe: frame - frame.floor(),
+                ..Default::default()
+            };
+            for object in objects {
+                let mut entity = ba_scene_graph::Entity::new(id(object.old));
+                entity.transform = super::world_transform(&object);
+                scene.entities.insert(id(object.old), entity);
+            }
+            let invalid = super::constraints::solve(file, dir, &mut scene, poses, &controls,
+                &id, &mut Vec::new());
+            (scene, invalid)
+        });
+        ensure!(!invalid.contains(&object), "unresolved or cyclic constrained rig object");
+        scene.entities.get(&id(object)).map(|entity| super::matrix(entity.transform)).context("missing constrained rig object")
+    };
     rig.evaluate_pose_with_geometry(frame, &[], Some(&|request| {
-        use super::eval::shrinkwrap_geometry as mesh;
+        use super::{motion_tracking, eval::shrinkwrap_geometry as mesh};
         match request {
-            GeometryRequest::ObjectWorld { object } => {
-                let (scene, invalid) = transforms.get_or_init(|| {
-                    let mut objects: Vec<_> = file.objects().collect();
-                    let controls = super::animation::sample(file, &mut objects, frame);
-                    let id = |old: u64| u128::from(old).to_le_bytes();
-                    let mut scene = ba_scene_graph::Scene {
-                        frame: frame.floor() as i32,
-                        subframe: frame - frame.floor(),
-                        ..Default::default()
-                    };
-                    for object in objects {
-                        let mut entity = ba_scene_graph::Entity::new(id(object.old));
-                        entity.transform = super::world_transform(&object);
-                        scene.entities.insert(id(object.old), entity);
+            GeometryRequest::ObjectWorld { object } => evaluated_world(object),
+            GeometryRequest::SceneConstraint { bone, constraint, owner } => {
+                let Some(object) = file.get(old) else { return Ok(owner); };
+                let raw = object.follow("pose")
+                    .and_then(|pose| pose.list("chanbase").find(|raw| raw.string("name") == bone))
+                    .and_then(|channel| channel.list("constraints").find(|raw| raw.string("name") == constraint));
+                let Some(raw) = raw else { return Ok(owner); };
+                if raw.int("type") == i64::from(ba_anim::constraints::rig_constraints::TRANSFORM_CACHE) {
+                    if raw.follow("data").is_none_or(|d| d.ptr("cache_file") == 0) {
+                        return Ok(owner);
                     }
-                    let invalid = super::constraints::solve(file, Path::new("."), &mut scene, poses, &controls,
-                        &id, &mut Vec::new());
-                    (scene, invalid)
-                });
-                ensure!(!invalid.contains(&object), "unresolved or cyclic constrained rig object");
-                scene.entities.get(&u128::from(object).to_le_bytes())
-                    .map(|entity| super::matrix(entity.transform))
-                    .context("missing constrained rig object")
+                    return super::alembic::transform_cache(file, dir, object, raw, f64::from(frame), None);
+                }
+                let camera_world = |old| evaluated_world(old).ok();
+                let depth = |target, from, to| {
+                    let surface = mesh::constraint_mesh(file, target, frame, Some(old), &camera_world, poses).ok()?;
+                    mesh::tracking_depth_hit(&surface, camera_world(target)?, from, to)
+                };
+                Ok(motion_tracking::constraint(super::source_scene(file), raw, frame, owner, camera_world, world, depth).unwrap_or(owner))
             }
             GeometryRequest::Surface { object, settings, owner, world: target } => {
                 let world = |old| if old == object { Some(target) } else { world(old) };
                 mesh::constraint_on_mesh(settings, owner, target, mesh::constraint_mesh(file, object, frame, Some(old), &world, poses)?)
+            }
+            GeometryRequest::Attribute { object, settings, owner, world: target } => {
+                let world = |old| if old == object { Some(target) } else { world(old) };
+                let mesh = mesh::constraint_mesh(file, object, frame, Some(old), &world, poses)?;
+                super::constraints::sample_geometry_attribute(file, settings, &mesh, target, owner)
             }
             GeometryRequest::VertexGroup { object, name, world: target } => {
                 let world = |old| if old == object { Some(target) } else { world(old) };
@@ -90,24 +178,36 @@ fn evaluate_rig_in(
 }
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
-    evaluate_with_programs(file, dir, objects, frame, None)
+    evaluate_with_programs(file, dir, None, objects, frame, None)
 }
 
 /// Reuse prepared rig streams across seeks of the same authored revision.
 /// `revision` must not be reused for a channel-patched input.
 pub(super) fn evaluate_with_programs(
-    file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32,
+    file: &Blend<'_>, dir: &Path, stem: Option<&std::ffi::OsStr>, objects: &[Object], frame: f32,
     programs: Option<(u64, &SkinPrograms)>,
 ) -> Sample {
-    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs, true);
+    evaluate_with_pose_base(file, dir, stem, objects, frame, programs, None)
+}
+
+pub(super) type PoseEdits<'a> = (u64, &'a im::HashMap<u64, im::HashSet<u64>>);
+
+pub(super) fn evaluate_with_pose_base(
+    file: &Blend<'_>, dir: &Path, stem: Option<&std::ffi::OsStr>, objects: &[Object], frame: f32,
+    programs: Option<(u64, &SkinPrograms)>,
+    pose_edits: Option<PoseEdits<'_>>,
+) -> Sample {
+    let mut sample = evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), programs, pose_edits, true, true);
     super::eval::cache_geometry::stage(
         file,
         dir,
+        stem,
         objects,
         frame,
         &mut sample.skins,
         &mut sample.cache_meshes,
         &mut sample.cache_warnings,
+        programs.map(|(rev, programs)| (rev, programs.physics(file.evaluation()))),
     );
     sample
 }
@@ -130,7 +230,7 @@ pub(super) fn evaluate_poses(
     objects: &[Object],
     frame: f32,
 ) -> Sample {
-    evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, false)
+    evaluate_pose_impl(file, dir, objects, frame, std::iter::empty(), None, None, false, true)
 }
 
 pub(super) fn evaluate_pose_with_targets(
@@ -140,43 +240,114 @@ pub(super) fn evaluate_pose_with_targets(
     frame: f32,
     extra_targets: impl Iterator<Item = u64>,
 ) -> Sample {
-    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None, true)
+    evaluate_pose_impl(file, dir, objects, frame, extra_targets, None, None, true, true)
+}
+
+pub(super) fn surface_pose(file: &Blend<'_>, objects: &[Object], frame: f32) -> Sample {
+    evaluate_pose_impl(file, Path::new("."), objects, frame, std::iter::empty(), None, None, true, false)
+}
+
+pub(super) fn node_pose(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32, armature: u64) -> Option<Pose> {
+    evaluate_pose_impl(file, dir, objects, frame, std::iter::once(armature), None, None, false, false)
+        .poses.remove(&armature)
 }
 
 #[derive(Default)]
-pub(super) struct SkinPrograms(std::sync::Mutex<PreparedSkins>);
+pub(super) struct SkinPrograms(
+    std::sync::Mutex<PreparedSkins>,
+    [std::sync::Mutex<super::eval::cache_geometry::LivePhysics>; 2],
+);
+
+impl SkinPrograms {
+    pub(super) fn physics(&self, mode: ba_blend::scene::InstanceMode) -> &std::sync::Mutex<super::eval::cache_geometry::LivePhysics> {
+        &self.1[usize::from(mode == ba_blend::scene::InstanceMode::Render)]
+    }
+}
 
 #[derive(Default)]
 struct PreparedSkins {
-    revision: Option<u64>,
     entries: HashMap<u64, PreparedSkin>,
     units: usize,
 }
 
+#[derive(PartialEq, Eq)]
+struct BindingRevision {
+    armature: (u64, u64),
+    meshes: Vec<(u64, u64, u64, u64)>,
+}
+
+impl BindingRevision {
+    fn read(file: &Blend<'_>, arm: &Object, users: &[&Object]) -> Option<Self> {
+        let armature = (arm.data, file.id_revision(arm.data)?);
+        let meshes = users.iter().map(|ob| {
+            let data = file.get(ob.data).filter(|m| m.ty() == "Mesh" && m.ptr("key") == 0)?;
+            Some((ob.old, file.id_revision(ob.old)?, data.old(), file.id_revision(data.old())?))
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Self { armature, meshes })
+    }
+}
+
+struct SkinOutput {
+    hash: Arc<OnceLock<ba_scene_graph::H>>,
+    // Kept only until a snapshot publishes the BSG1 digest. A sample that
+    // cannot use the row path may still compare against that preceding state.
+    unhashed: Option<MeshArray<[f32; 3]>>,
+}
+
+fn skin_positions_hash(points: &[[f32; 3]]) -> ba_scene_graph::H {
+    if cfg!(target_endian = "little") {
+        ba_scene_graph::wire::slab_hash(13, 7, 12, points.len() as u64, bytemuck::cast_slice(points))
+    } else {
+        super::eval_plan::canonical_positions_hash(points)
+    }
+}
+
 struct PreparedSkin {
+    revision: u64,
+    binding: Option<BindingRevision>,
     users: Vec<u64>,
     units: usize,
     player: AnimatedRig,
+    output: Vec<Option<SkinOutput>>,
 }
 
 impl SkinPrograms {
     fn sample<T>(
-        &self, revision: u64, armature: u64, users: &[&Object], units: usize,
+        &self, file: &Blend<'_>, (revision, pose_edits): (u64, Option<PoseEdits<'_>>), arm: &Object, users: &[&Object], units: usize,
         charge_hit: impl FnOnce(), make: impl FnOnce() -> Result<AnimatedRig>,
-        run: impl FnOnce(&mut AnimatedRig) -> Result<T>,
+        run: impl FnOnce(&mut AnimatedRig, Option<&mut Vec<Option<SkinOutput>>>) -> Result<T>,
     ) -> Result<T> {
         const LIMIT: usize = 2_000_000;
+        let profile = std::env::var_os("BAKU_PROFILE_POSE").is_some().then(std::time::Instant::now);
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.revision != Some(revision) {
-            *cache = PreparedSkins { revision: Some(revision), ..Default::default() };
-        }
-        if let Some(entry) = cache.entries.get_mut(&armature)
+        let mut binding = OnceCell::new();
+        if let Some(entry) = cache.entries.get_mut(&arm.old)
             && entry.users.iter().copied().eq(users.iter().map(|o| o.old))
         {
-            charge_hit();
-            return run(&mut entry.player);
+            let local_pose = pose_edits.is_some_and(|(base, edits)| {
+                base == entry.revision && file.get(arm.old).is_some_and(|owner| {
+                    let channels = edits.get(&arm.old).into_iter().flatten().copied();
+                    entry.player.rig_mut().refresh_local_pose(owner, channels).is_ok_and(|reused| reused)
+                })
+            });
+            let reusable = entry.revision == revision || local_pose || (entry.binding.is_some()
+                && entry.binding == *binding.get_or_init(|| BindingRevision::read(file, arm, users))
+                && {
+                    let names: Vec<_> = users.iter().map(|ob| ob.name.as_str()).collect();
+                    entry.player.rig_mut().refresh_pose_binding(file, &arm.name, &names).is_ok()
+                });
+            if reusable {
+                if let Some(start) = profile {
+                    eprintln!("pose profile: reuse rig binding {:.3} ms", start.elapsed().as_secs_f64()*1000.);
+                }
+                entry.revision = revision;
+                charge_hit();
+                let result = run(&mut entry.player, Some(&mut entry.output));
+                if result.is_err() { entry.output.clear(); }
+                return result;
+            }
         }
-        if let Some(old) = cache.entries.remove(&armature) {
+        if let Some(old) = cache.entries.remove(&arm.old) {
             cache.units -= old.units;
         }
         if cache.units > LIMIT.saturating_sub(units) || cache.entries.len() == 64 {
@@ -184,17 +355,31 @@ impl SkinPrograms {
             cache.entries.clear();
         }
         let mut player = make()?;
-        let result = run(&mut player)?;
-        if units <= LIMIT && player.rig().skins().len() == users.len() {
+        if let Some(start) = profile {
+            eprintln!("pose profile: prepare rig binding {:.3} ms", start.elapsed().as_secs_f64()*1000.);
+        }
+        let mut output = Vec::new();
+        let result = run(&mut player, Some(&mut output))?;
+        if player.rig().skins().len() == users.len() {
             cache.units += units;
-            cache.entries.insert(armature, PreparedSkin {
+            cache.entries.insert(arm.old, PreparedSkin {
+                revision,
+                binding: binding.take().unwrap_or_else(|| BindingRevision::read(file, arm, users)),
                 users: users.iter().map(|o| o.old).collect(),
                 units,
                 player,
+                output,
             });
         }
         Ok(result)
     }
+}
+
+/// Whether a bone of armature object `arm` scales group weights by its envelope.
+fn envelope_multiplies(file: &Blend<'_>, objects: &[Object], arm: u64) -> bool {
+    objects.iter().find(|object| object.old == arm)
+        .and_then(|object| file.armatures().find(|armature| armature.old == object.data))
+        .is_some_and(|armature| armature.bones.iter().any(|b| b.flag & ba_anim::rig::MULT_VG_ENV != 0))
 }
 
 fn evaluate_pose_impl(
@@ -204,10 +389,14 @@ fn evaluate_pose_impl(
     frame: f32,
     extra_targets: impl Iterator<Item = u64>,
     programs: Option<(u64, &SkinPrograms)>,
+    pose_edits: Option<PoseEdits<'_>>,
     skins: bool,
+    collect_geometry: bool,
 ) -> Sample {
     let mut sample = Sample::default();
-    super::eval::nonmesh::collect(file, objects, &mut sample.linked);
+    if collect_geometry {
+        super::eval::nonmesh::collect(file, objects, &mut sample.linked,Some(dir));
+    }
     for mesh in sample.linked.values_mut() {
         if mesh.sharp_edge.contains(&true)
             && file
@@ -271,9 +460,12 @@ fn evaluate_pose_impl(
             continue;
         }
         if let Some(target) = first.target
-            && file
-                .get(first.old)
-                .is_some_and(|m| m.int("deformflag") & 3 == 1)
+            && let Some(flags) = file.get(first.old).map(|m| m.int("deformflag"))
+            && flags & 3 != 0
+            // A bound palette fixes its weights, but envelope factors follow
+            // the shape-keyed points: those meshes deform in the modifier stack.
+            && !(file.get(o.data).is_some_and(|data| data.ty() == "Mesh" && data.ptr("key") != 0)
+                && (flags & 2 != 0 || envelope_multiplies(file, objects, target)))
         {
             groups.entry(target).or_default().push(o);
         }
@@ -332,47 +524,102 @@ fn evaluate_pose_impl(
                 remaining.set(left);
                 Some(rig)
             });
-            AnimatedRig::prepare(&engine, skinned.map_or_else(|| bind(&[]), Ok)?)
+            AnimatedRig::prepare_positions(&engine, skinned.map_or_else(|| bind(&[]), Ok)?)
         };
-        let run = |player: &mut AnimatedRig| {
+        let run = |player: &mut AnimatedRig, mut output: Option<&mut Vec<Option<SkinOutput>>>| {
             if programs.is_some() && linked.is_none() {
                 player.rig_mut().refresh_saved_frame(file);
             }
             let world = |old| by_old.get(&old).map(|o| Mat4::from_cols_array_2d(&o.matrix_world));
-            let pose = evaluate_rig_in(file, player.rig(), arm.old, frame, &world, &sample.poses)?;
-            let (pose, meshes) = player.deform(pose)?;
+            let mut trace = std::env::var_os("BAKU_PROFILE_POSE").is_some().then(std::time::Instant::now);
+            let mut elapsed = |phase: &str| {
+                if let Some(start) = &mut trace {
+                    let end = std::time::Instant::now();
+                    eprintln!("pose profile: {phase} {:.3} ms", (end - *start).as_secs_f64() * 1000.);
+                    *start = end;
+                }
+            };
+            let pose = evaluate_rig_in(file, dir, player.rig(), arm.old, frame, &world, &sample.poses)?;
+            elapsed("bone matrices");
+            if let Some(output) = &mut output {
+                for last in output.iter_mut().flatten() {
+                    if last.hash.get().is_some() {
+                        last.unhashed = None;
+                    }
+                }
+            }
+            let (pose, positions) = player.deform_positions(pose)?;
+            elapsed("linear blend skinning");
             let armature = player.rig().pose().armature();
             let rest = armature.bones.iter().map(|b| (b.name.clone(), Mat4::from_cols_array_2d(&b.rest))).collect();
             let local = armature.bones.iter().enumerate().filter_map(|(i, b)| {
                 player.rig().pose().bone_local(i, &pose.bones, pose.bones[i])
                     .ok().map(|m| (b.name.clone(), m))
             }).collect();
-            let special_bones = armature.bones.iter().filter_map(|b| {
-                let (bendy, envelope) = (b.segments > 1, b.flag & (1 << 11) != 0);
-                (bendy || envelope).then(|| (b.name.clone(), (bendy, envelope)))
+            let envelopes = armature.bones.iter().map(|b| {
+                (b.name.clone(), (ba_anim::rig::Envelope::from(b), b.flag & ba_anim::rig::MULT_VG_ENV != 0))
             }).collect();
+            let mut bbones = HashMap::new();
+            if player.rig().segmented() {
+                let palette = player.rig().deformation_palette(&pose)?;
+                let rings = player.rig().palette_rest();
+                for (i, b) in armature.bones.iter().enumerate() {
+                    let Some(locator) = player.rig().bbone(i) else { continue };
+                    let range = locator.start..=locator.start + locator.segments;
+                    let segmented = Segmented {
+                        joints: player.rig().bbone_joints(&pose, i, false)?,
+                        deform: palette.get(range.clone()).context("B-Bone palette")?.to_vec(),
+                        rest: rings.get(range).context("B-Bone rest rings")?.to_vec(),
+                        locator,
+                    };
+                    bbones.insert(b.name.clone(), segmented);
+                }
+            }
             let bones = armature.bones.iter().zip(pose.bones)
                 .map(|(b, m)| (b.name.clone(), (m, b.length)))
                 .collect();
-            // The program's CPU output is reused on the next call; copy
-            // coordinates while the caller still holds its program lease.
-            let points: Vec<_> = meshes.iter().map(|mesh| {
-                let points = mesh.positions.cpu().ok()?;
-                points.iter().all(|p| p.is_finite()).then(|| {
-                    points.iter().map(|p| p.truncate().to_array()).collect::<Vec<_>>()
-                })
+            let node_channels = if !skins && !collect_geometry {
+                armature.bones.iter().zip(pose.channels).map(|(bone, transform)| {
+                    (bone.name.clone(), NodeChannel {
+                        parent: bone.parent_bone(armature).map(|parent| parent.name.clone()),
+                        transform,
+                        connected: bone.flag & (1 << 4) != 0,
+                        envelope: [bone.envelope_distance, bone.head_radius, bone.tail_radius],
+                    })
+                }).collect()
+            } else { HashMap::new() };
+            if let Some(out) = &mut output { out.resize_with(positions.len(), || None); }
+            let finite = |rows: &[[f32; 3]]| rows.iter().flatten().all(|p| p.is_finite());
+            let points: Vec<_> = positions.into_iter().enumerate().map(|(i, points)| {
+                let Some(out) = output.as_deref_mut().map(|out| &mut out[i]) else {
+                    return finite(&points).then_some((points, None));
+                };
+                let previous = out.take();
+                let ranges = player.changed_positions(i);
+                let delta = if let (Some(previous), Some(ranges)) = (previous, ranges) {
+                    if !ranges.iter().all(|r| finite(&points[r.clone()])) { return None; }
+                    let current = if ranges.is_empty() { previous.hash.clone() } else { Arc::default() };
+                    Some(SkinDelta { previous, current, ranges: ranges.to_vec() })
+                } else {
+                    if !finite(&points) { return None; }
+                    None
+                };
+                let hash = delta.as_ref().map_or_else(Arc::default, |delta| delta.current.clone());
+                *out = Some(SkinOutput { hash, unhashed: Some(points.clone()) });
+                Some((points, delta))
             }).collect();
-            Ok((Pose { world: pose.world, bones, rest, local, special_bones }, pose.warnings, points))
+            elapsed("collect skin position rows");
+            Ok((Pose { world: pose.world, bones, rest, local, envelopes, bbones, node_channels }, pose.warnings, points))
         };
         let result = if let (Some((revision, cache)), None, Some(units)) = (programs, &linked, units) {
             // Reserve the same budget on hits as on freshly prepared skins.
             if let Some(left) = remaining.get().checked_sub(units) {
-                cache.sample(revision, id, &users, units, || remaining.set(left), make, run)
+                cache.sample(file, (revision, pose_edits), arm, &users, units, || remaining.set(left), make, run)
             } else {
-                make().and_then(|mut player| run(&mut player))
+                make().and_then(|mut player| run(&mut player, None))
             }
         } else {
-            make().and_then(|mut player| run(&mut player))
+            make().and_then(|mut player| run(&mut player, None))
         };
         let (pose, warnings, points) = match result {
             Ok(result) => result,
@@ -388,11 +635,12 @@ fn evaluate_pose_impl(
         }));
         sample.poses.insert(id, pose);
         for (user, points) in users.iter().zip(points) {
-            let Some(mut points) = points else { continue };
+            let Some((mut points, mut delta)) = points else { continue };
             // Lattices that follow this rig deform with its evaluated pose.
             // A skin that cannot go through all of them is not published.
             let mut lattices = super::eval::lattice_geometry::following(file, user).peekable();
             if lattices.peek().is_some() {
+                delta = None;
                 let world = |old: u64| {
                     by_old
                         .get(&old)
@@ -401,16 +649,17 @@ fn evaluate_pose_impl(
                 let cage = file.mesh(user.data).ok();
                 let deformed = cage.is_some_and(|cage| {
                     lattices.all(|m| {
-                        super::eval::lattice_geometry::posed(
+                        let Some(deformed) = super::eval::lattice_geometry::posed(
                             file,
                             user,
                             m.old,
                             &cage,
-                            &mut points,
+                            &points,
                             (id, &sample.poses[&id]),
                             world,
-                        )
-                        .is_some()
+                        ) else { return false; };
+                        points = deformed.into();
+                        true
                     })
                 });
                 if !deformed {
@@ -426,6 +675,7 @@ fn evaluate_pose_impl(
                 sample.linked.insert(user.data, cage);
             }
             sample.skins.insert(user.old, points);
+            if let Some(delta) = delta { sample.skin_deltas.insert(user.old, delta); }
         }
     }
     sample
@@ -472,22 +722,10 @@ pub(super) fn skin_generated(
     if raw.int("deformflag") & 3 == 0 {
         return Ok(mesh.positions.clone());
     }
-    ensure!(
-        raw.int("deformflag") & 3 == 1,
-        "unsupported armature binding"
-    );
+    let sources = ba_anim::rig::WeightSources::from_deformflag(raw.int("deformflag"));
     let target = modifier
         .target
         .context("armature modifier without target")?;
-    ensure!(
-        object
-            .modifiers
-            .iter()
-            .filter(|m| super::eval::modifier_visible(file, m) && m.kind == "ARMATURE" && m.target == Some(target))
-            .count()
-            == 1,
-        "several armature modifiers for the same rig"
-    );
     let objects: Vec<Object> = if nodes.objects.is_empty() {
         file.objects().collect()
     } else {
@@ -564,15 +802,20 @@ pub(super) fn skin_generated(
         mesh.positions.as_slice()
     };
     let positions: Vec<Vec3> = input_coords.iter().map(|&p| Vec3::from(p)).collect();
-    let weights = if bind_mesh {
-        rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?
-    } else {
-        ensure!(!rig.segmented(), "segmented bones bind through the stored mesh");
-        rig.bind_point_weights(Mat4::IDENTITY, &mesh.vertex_groups, &mesh.weights, &positions)?
-    };
     let world = |old| nodes.worlds.get(&old).copied()
         .or_else(|| file.object_world(old).map(|m| Mat4::from_cols_array_2d(&m)));
-    let pose = evaluate_rig_in(file, &rig, arm.old, frame, &world, nodes.poses)?;
+    let to_armature = world(arm.old)
+        .zip(world(object.old))
+        .map(|(arm_w, obj_w)| arm_w.inverse() * obj_w)
+        .filter(|m| m.is_finite());
+    let weights = if bind_mesh && to_armature.is_none() {
+        rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions, sources)?
+    } else {
+        ensure!(bind_mesh || !rig.segmented(), "segmented bones bind through the stored mesh");
+        let space = to_armature.context("missing armature bind transform")?;
+        rig.bind_deform_weights(space, &mesh.vertex_groups, &mesh.weights, &positions, sources)?
+    };
+    let pose = evaluate_rig_in(file, nodes.simzone_dir.unwrap_or(Path::new(".")), &rig, arm.old, frame, &world, nodes.poses)?;
     let evaluated_space = if let (Some(&obj_w), Some(&arm_w)) =
         (nodes.worlds.get(&object.old), nodes.worlds.get(&arm.old))
         && obj_w.determinant() != 0.0
@@ -616,10 +859,7 @@ pub(super) fn skin_generated(
     let armature = Armature {
         bones: vec![Mat4::IDENTITY; rig.palette_rest().len()],
         weights,
-        dual_quaternion: match skin {
-            Some(skin) => skin.dual_quaternion,
-            None => raw.int("deformflag") & 4 != 0,
-        },
+        dual_quaternion: raw.int("deformflag") & 4 != 0,
     };
     let mut program = armature.prepare_deform(&engine, &cage, &[])?;
     program.bind_rest(rig.palette_rest().iter().copied());

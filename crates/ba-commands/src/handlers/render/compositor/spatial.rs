@@ -1,23 +1,26 @@
 use ba_blend::Value as Record;
 use ba_protocol::CommandError;
+use glam::DVec2;
 
 use super::pixels::{Data, Pixel, Sampling, Shape, accum, frame_pixels, lerp, sample, scalar};
 use super::{Arg, WHITE, node_error};
+
+pub(super) mod filters;
+mod kuwahara;
+mod vector_blur;
 
 #[derive(Clone, Copy)]
 pub(super) enum Op {
     Blur,
     LegacyBlur { size: [f32; 2], relative: bool, aspect: i64 },
     AntiAliasing,
-    Scale(f32),
-    Translate,
-    Transform,
-    Rotate,
+    Affine(Affine, bool),
     Flip,
     Crop(bool),
     Normalize,
     Filter,
-    Dilate,
+    Despeckle,
+    Dilate(bool),
     Pixelate,
     Blank,
     MapUv,
@@ -32,11 +35,21 @@ pub(super) enum Op {
     DirectionalBlur,
     ToneMap,
     IdMask,
-    Keying(KeyOutput),
+    Keying(KeyOutput, bool),
+    Kuwahara,
+    Convolve,
+    CornerPin(bool),
+    MaskToSdf(bool),
+    DoubleEdge,
+    Inpaint(bool),
+    VectorBlur,
     RelativeToPixel { dimension: i64, vector_in: bool, vector_out: bool },
     Mask(bool),
     Lens,
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum Affine { Scale(f32), Translate, Transform, Rotate }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyOutput { Image, Matte, Edges }
@@ -59,6 +72,7 @@ pub(super) fn operation(
     n: Record<'_>,
     output: &str,
     render_percent: f32,
+    gpu: bool,
 ) -> Result<Option<(Op, Vec<Arg>)>, CommandError> {
     let f = Arg::float;
     let m = Arg::menu;
@@ -68,6 +82,30 @@ pub(super) fn operation(
     let id = n.string("idname");
     let storage = n.follow("storage");
     let (op, mut args) = match id {
+        "CompositorNodeKuwahara" => (Op::Kuwahara, vec![
+            image, f("Size", 6.), m("Type", 1), f("Uniformity", 4.),
+            f("Sharpness", 1.), f("Eccentricity", 1.), f("High Precision", 0.),
+        ]),
+        "CompositorNodeConvolve" => (Op::Convolve, vec![
+            image, m("Kernel Data Type", 0), f("Float Kernel", 0.),
+            c("Color Kernel", [0.; 4]), f("Normalize Kernel", 1.),
+        ]),
+        "CompositorNodeCornerPin" => (Op::CornerPin(output == "Plane"), vec![
+            image, v("Upper Left", 0., 1.), v("Upper Right", 1., 1.),
+            v("Lower Left", 0., 0.), v("Lower Right", 1., 0.),
+            m("Interpolation", 1), m("Extension X", 0), m("Extension Y", 0),
+        ]),
+        "CompositorNodeMaskToSDF" => (Op::MaskToSdf(output == "Nearest Pixel"), vec![
+            Arg::boolean("Mask", false),
+        ]),
+        "CompositorNodeDoubleEdgeMask" => (Op::DoubleEdge, vec![
+            f("Outer Mask", 0.8), f("Inner Mask", 0.8),
+            Arg::boolean("Image Edges", false), Arg::boolean("Only Inside Outer", false),
+        ]),
+        "CompositorNodeInpaint" => (Op::Inpaint(gpu), vec![image, f("Size", 0.)]),
+        "CompositorNodeVecBlur" => (Op::VectorBlur, vec![
+            image, Arg::vector4("Speed", [0.; 4]), f("Z", 0.), f("Samples", 32.), f("Shutter", 0.5),
+        ]),
         "CompositorNodeRelativeToPixel" => {
             let vector_in = n.int("custom1") == 1;
             (Op::RelativeToPixel {
@@ -85,7 +123,7 @@ pub(super) fn operation(
             };
             let old_f = |field, default| storage.and_then(|s| s.field(field)).map_or(default, |v| v.float(""));
             let old_i = |field, default| storage.and_then(|s| s.field(field)).map_or(default, |v| v.int("") as f32);
-            (Op::Keying(output), vec![
+            (Op::Keying(output, gpu), vec![
                 image, Arg::color("Key Color|Screen Color", [1.; 4]),
                 f("Preprocess Blur Size", old_i("blur_pre", 0.)),
                 f("Key Balance", old_f("screen_balance", 0.5)),
@@ -175,7 +213,12 @@ pub(super) fn operation(
         ),
         "CompositorNodeZcombine" => (
             Op::ZCombine(matches!(output, "Z" | "Depth")),
-            vec![image, f("Z|Depth", 1.), c("Image_001", WHITE), f("Z_001|Depth_001", 1.), f("Use Alpha", (n.int("custom1") != 0) as u8 as f32)],
+            vec![
+                c("A|Image", WHITE), f("Depth A|Z|Depth", 1.), c("B|Image_001", WHITE),
+                f("Depth B|Z_001|Depth_001", 1.),
+                Arg::boolean("Use Alpha", n.int("custom1") != 0),
+                Arg::boolean("Anti-Alias", n.int("custom2") == 0),
+            ],
         ),
         "CompositorNodeLevels" => (
             Op::Levels(match output {
@@ -204,7 +247,7 @@ pub(super) fn operation(
             }
         }
         "CompositorNodeScale" => (
-            Op::Scale(render_percent),
+            Op::Affine(Affine::Scale(render_percent), gpu),
             vec![
                 image,
                 f("X", 1.),
@@ -213,8 +256,8 @@ pub(super) fn operation(
                 m("Frame Type", n.int("custom2") as i32),
             ],
         ),
-        "CompositorNodeTranslate" => (Op::Translate, vec![image, f("X", 0.), f("Y", 0.)]),
-        "CompositorNodeRotate" => (Op::Rotate, vec![image, f("Angle|Degr", 0.)]),
+        "CompositorNodeTranslate" => (Op::Affine(Affine::Translate, gpu), vec![image, f("X", 0.), f("Y", 0.)]),
+        "CompositorNodeRotate" => (Op::Affine(Affine::Rotate, gpu), vec![image, f("Angle|Degr", 0.)]),
         "CompositorNodeFlip" => (
             Op::Flip,
             vec![
@@ -241,14 +284,17 @@ pub(super) fn operation(
         }
         "CompositorNodeNormalize" => (Op::Normalize, vec![f("Value", 0.)]),
         "CompositorNodeFilter" => (Op::Filter, vec![image, f("Fac|Factor", 1.), m("Type", n.int("custom1") as i32)]),
+        "CompositorNodeDespeckle" => (Op::Despeckle, vec![
+            image, f("Fac|Factor", 1.), f("Color Threshold", 0.5), f("Neighbor Threshold", 0.5),
+        ]),
         "CompositorNodeDilateErode" => (
-            Op::Dilate,
+            Op::Dilate(gpu),
             vec![f("Mask", 0.), f("Size", n.int("custom2") as f32), m("Type", n.int("custom1") as i32), f("Falloff Size", 0.), m("Falloff", 0)],
         ),
         "CompositorNodePixelate" => (Op::Pixelate, vec![c("Color|Image", WHITE), f("Size", 1.)]),
         "CompositorNodeBlankImage" => (Op::Blank, vec![c("Color", [0., 0., 0., 1.]), v("Size", 1920., 1080.)]),
         "CompositorNodeTransform" => (
-            Op::Transform,
+            Op::Affine(Affine::Transform, gpu),
             vec![
                 image,
                 f("X", 0.),
@@ -281,7 +327,7 @@ pub(super) fn operation(
         ),
         _ => return Ok(None),
     };
-    if matches!(op, Op::Scale(_) | Op::Translate | Op::Transform | Op::Rotate) {
+    if matches!(op, Op::Affine(..)) {
         args.extend([
             m("Interpolation", 1),
             m("Extension X", 0),
@@ -289,10 +335,16 @@ pub(super) fn operation(
         ]);
     }
     let expected = match op {
-        Op::Mask(_) | Op::Dilate => "Mask",
+        Op::Mask(_) | Op::Dilate(_) | Op::DoubleEdge => "Mask",
         Op::Normalize => "Value",
         Op::IdMask => "Alpha",
         Op::Pixelate => "Color",
+        Op::ZCombine(false) if output == "Result" => "Result",
+        Op::CornerPin(true) => "Plane",
+        Op::MaskToSdf(false) => "SDF",
+        Op::MaskToSdf(true) => "Nearest Pixel",
+        Op::Keying(KeyOutput::Matte, _) => "Matte",
+        Op::Keying(KeyOutput::Edges, _) => "Edges",
         _ => "Image",
     };
     if output != expected && !matches!(op, Op::Levels(_) | Op::ZCombine(true) | Op::RelativeToPixel { .. })
@@ -306,6 +358,13 @@ pub(super) fn operation(
 impl Op {
     pub(super) fn apply<'a>(self, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, String> {
         match self {
+            Self::Kuwahara => Ok(kuwahara::apply(a)),
+            Self::Convolve => filters::convolve(a),
+            Self::CornerPin(mask) => filters::corner_pin(a, mask),
+            Self::MaskToSdf(nearest) => Ok(filters::mask_to_sdf(&a[0], nearest)),
+            Self::DoubleEdge => Ok(filters::double_edge(a)),
+            Self::Inpaint(gpu) => Ok(filters::inpaint(a, gpu)),
+            Self::VectorBlur => Ok(vector_blur::apply(a)),
             Self::Blur => blur(a),
             Self::LegacyBlur { mut size, relative, aspect } => {
                 if relative && let Some(s) = a[0].shape() {
@@ -323,12 +382,13 @@ impl Op {
             }
             Self::Mask(ellipse) => mask(a, frame, ellipse),
             Self::Lens => lens(a),
-            Self::Scale(_) | Self::Translate | Self::Transform | Self::Rotate => transform(self, a, frame),
+            Self::Affine(affine, gpu) => transform(affine, gpu, a, frame),
             Self::Flip => flip(a),
             Self::Crop(relative) => crop(a, relative),
             Self::Normalize => Ok(normalize(&a[0])),
             Self::Filter => filter(a),
-            Self::Dilate => dilate(a),
+            Self::Despeckle => despeckle(a),
+            Self::Dilate(gpu) => dilate(a, gpu),
             Self::Pixelate => pixelate(a),
             Self::MapUv => map_uv(a),
             Self::Displace => displace(a),
@@ -358,7 +418,7 @@ impl Op {
                     else { scalar(p[0] * d[0]) }
                 }))
             }
-            Self::Keying(output) => keying(a, output),
+            Self::Keying(output, gpu) => keying(a, output, gpu),
             Self::IdMask => {
                 let index = a[1].scalar("Index")?.max(0.);
                 let mask = a[0].clone().map(|p| scalar(f32::from(p[0].round() == index)));
@@ -424,7 +484,7 @@ fn mask(a: &[Data<'_>], frame: Shape, ellipse: bool) -> Result<Data<'static>, St
     ))
 }
 
-fn transform<'a>(op: Op, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, String> {
+fn transform<'a>(op: Affine, gpu: bool, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, String> {
     let Some(input) = a[0].shape() else {
         return Ok(a[0].clone());
     };
@@ -435,20 +495,20 @@ fn transform<'a>(op: Op, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, Strin
         get(n - 2, "Extension X")? as i32,
         get(n - 1, "Extension Y")? as i32,
     ];
-    if !(0..=2).contains(&interp) || extension.iter().any(|e| !(0..=2).contains(e)) {
+    if !(0..=3).contains(&interp) || extension.iter().any(|e| !(0..=2).contains(e)) {
         return Err("unsupported interpolation or extension option".into());
     }
     let size = [input.w as f32, input.h as f32];
     let mut size_out = input;
     let (mut scale, angle, translation) = match op {
-        Op::Translate => ([1.; 2], 0., [get(1, "X")?, get(2, "Y")?]),
-        Op::Rotate => ([1.; 2], get(1, "Angle")?, [0.; 2]),
-        Op::Transform => (
+        Affine::Translate => ([1.; 2], 0., [get(1, "X")?, get(2, "Y")?]),
+        Affine::Rotate => ([1.; 2], get(1, "Angle")?, [0.; 2]),
+        Affine::Transform => (
             [get(4, "Scale")?; 2],
             get(3, "Angle")?,
             [get(1, "X")?, get(2, "Y")?],
         ),
-        Op::Scale(percent) => {
+        Affine::Scale(percent) => {
             let method = get(3, "Type")? as i32;
             let resize = match method {
                 0 if a[1].shape().is_some() || a[2].shape().is_some() => {
@@ -497,7 +557,6 @@ fn transform<'a>(op: Op, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, Strin
             .map_err(|e| e.to_string())?;
             (resize, 0., [0.; 2])
         }
-        _ => unreachable!(),
     };
     if scale.iter().any(|v| !v.is_finite())
         || !angle.is_finite()
@@ -516,16 +575,18 @@ fn transform<'a>(op: Op, a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, Strin
     let (sin, cos) = angle.sin_cos();
     let [tx, ty] = translation;
     let [sx, sy] = scale;
+    let inverse = [
+        [cos / sx, sin / sx, (-cos * tx - sin * ty) / sx],
+        [-sin / sy, cos / sy, (sin * tx - cos * ty) / sy],
+    ];
     Ok(a[0].transformed(
         size_out,
         Sampling {
             forward: [[cos * sx, -sin * sy, tx], [sin * sx, cos * sy, ty]],
-            inverse: [
-                [cos / sx, sin / sx, (-cos * tx - sin * ty) / sx],
-                [-sin / sy, cos / sy, (sin * tx - cos * ty) / sy],
-            ],
+            inverse,
             interpolation: interp,
             extension,
+            gpu_filter: (gpu && interp == 3).then(|| super::pixels::GpuFootprint::new(inverse)),
         },
     ))
 }
@@ -539,7 +600,7 @@ fn flip<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         a[0].clone()
     } else {
         a[0].transformed(shape, Sampling {
-            forward: matrix, inverse: matrix, interpolation: 0, extension: [0; 2],
+            forward: matrix, inverse: matrix, interpolation: 0, extension: [0; 2], gpu_filter: None,
         })
     })
 }
@@ -567,28 +628,83 @@ fn crop<'a>(a: &[Data<'a>], relative: bool) -> Result<Data<'a>, String> {
     }
 }
 
+fn despeckle<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
+    let Some(shape) = a[0].shape() else { return Ok(a[0].clone()); };
+    let color_threshold = a[2].scalar("Color Threshold")?.max(0.);
+    let neighbor_threshold = a[3].scalar("Neighbor Threshold")?.clamp(0., 1.);
+    let corner = std::f32::consts::FRAC_1_SQRT_2;
+    let weights = [[corner, 1., corner], [1., 0., 1.], [corner, 1., corner]];
+    let total = 4. + 4. * corner;
+    let equal_color = |x: Pixel, y: Pixel| (0..3).all(|i| (x[i] - y[i]).abs() <= color_threshold);
+    let source = a[0].realized();
+    let (_, pixels) = source.plane().expect("realized input");
+    Ok(Data::owned(shape, frame_pixels(shape, |x, y| {
+        let center = pixels[y * shape.w + x];
+        let mut sum = [0.; 4];
+        let mut different = [0.; 4];
+        let mut count = 0.;
+        for (j, row) in weights.iter().enumerate() {
+            let y = (y + j).saturating_sub(1).min(shape.h - 1);
+            for (i, &weight) in row.iter().enumerate() {
+                if weight == 0. { continue; }
+                let x = (x + i).saturating_sub(1).min(shape.w - 1);
+                let c = pixels[y * shape.w + x].map(|v| v * weight);
+                for k in 0..4 { sum[k] += c[k]; }
+                if !equal_color(center, c) {
+                    count += weight;
+                    for k in 0..4 { different[k] += c[k]; }
+                }
+            }
+        }
+        if count == 0. || count / total < neighbor_threshold || equal_color(center, sum.map(|v| v / total)) {
+            center
+        } else {
+            super::pixels::lerp4(center, different.map(|v| v / count), a[1].pixel(shape, x, y)[0])
+        }
+    })))
+}
+
 fn pixelate<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
+    use rayon::prelude::*;
     let Some(shape) = a[0].shape() else { return Ok(a[0].clone()) };
     let size = (a[1].scalar("Size")? as usize).clamp(1, shape.w.max(shape.h));
-    if size == 1 {
-        return Ok(a[0].clone());
+    if size == 1 { return Ok(a[0].clone()); }
+    let source = a[0].realized();
+    let (_, input) = source.plane().expect("realized input");
+    let mut output = vec![[0.; 4]; shape.len()];
+    let w = shape.w;
+    let edge = shape.h % size * w;
+    let process = |src: &[Pixel], dst: &mut [Pixel]| {
+        let rows = src.len() / w;
+        for x in (0..w).step_by(size) {
+            let end = x.saturating_add(size).min(w);
+            let mut sum = [0.; 4];
+            for row in src.chunks_exact(w).rev() {
+                for &p in &row[x..end] { accum(&mut sum, p, 1.); }
+            }
+            let mean = sum.map(|c| c / ((end - x) * rows) as f32);
+            for row in dst.chunks_exact_mut(w) { row[x..end].fill(mean); }
+        }
+    };
+    if edge != 0 { process(&input[..edge], &mut output[..edge]); }
+    let row_block = size.min(shape.h) * w;
+    if shape.len() >= 65_536 {
+        input[edge..].par_chunks(row_block).zip(output[edge..].par_chunks_mut(row_block))
+            .for_each(|(src, dst)| process(src, dst));
+    } else {
+        input[edge..].chunks(row_block).zip(output[edge..].chunks_mut(row_block))
+            .for_each(|(src, dst)| process(src, dst));
     }
-    let center = |coord: usize, bound: usize| (coord / size * size + size / 2).min(bound - 1);
-    Ok(Data::owned(shape, frame_pixels(shape, |x, y| {
-        a[0].pixel(shape, center(x, shape.w), shape.h - 1 - center(shape.h - 1 - y, shape.h))
-    })))
+    Ok(Data::owned(shape, output))
 }
 
 fn normalize<'a>(image: &Data<'a>) -> Data<'a> {
     let image = image.realized();
-    let Some((_, pixels)) = image.plane() else { return Data::Constant([0.; 4]); };
-    let (lo, hi) = pixels.iter().map(|p| p[0]).filter(|v| v.is_finite())
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
-    let span = hi - lo;
-    if span <= 0. || !span.is_finite() {
-        return Data::Constant([0.; 4]);
-    }
-    image.map(|p| scalar(((p[0] - lo) / span).clamp(0., 1.)))
+    let Some((_, pixels)) = image.plane() else { return image; };
+    let (lo, hi) = pixels.iter().map(|p| p[0]).filter(|v| (-10_000. ..=10_000.).contains(v))
+        .fold((10_000f32, -10_000f32), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let scale = if lo == hi { 0. } else { (hi - lo).recip() };
+    image.map(|p| scalar(((p[0] - lo) * scale).clamp(0., 1.)))
 }
 
 fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
@@ -636,15 +752,39 @@ fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
 fn sampling_args(a: &[Data<'_>]) -> Result<(i32, [i32; 2]), String> {
     let interpolation = a[0].scalar("Interpolation")? as i32;
     let extension = [a[1].scalar("Extension X")? as i32, a[2].scalar("Extension Y")? as i32];
-    if !(0..=2).contains(&interpolation) || extension.iter().any(|e| !(0..=2).contains(e)) {
+    if !(0..=3).contains(&interpolation) || extension.iter().any(|e| !(0..=2).contains(e)) {
         return Err("unsupported interpolation or extension".into());
     }
     Ok((interpolation, extension))
 }
 
+fn raster_jacobian(x: usize, y: usize, coordinate: impl Fn(usize, usize) -> DVec2) -> (DVec2, DVec2) {
+    let left = x & !1;
+    let bottom = y & !1;
+    let dx = coordinate(left + 1, y) - coordinate(left, y);
+    let dy = coordinate(x, bottom + 1) - coordinate(x, bottom);
+    (dx, dy)
+}
+
 fn map_uv<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     let (interp, extension) = sampling_args(&a[2..])?;
     let image = a[0].realized();
+    if interp == 3
+        && let (Some(size), Some((source, pixels))) = (a[1].shape(), image.plane())
+    {
+        let uv = |x: usize, y: usize| a[1].pixel(size, x.min(size.w - 1), size.h - 1 - y.min(size.h - 1));
+        let coordinate = |x, y| {
+            let [u, v, ..] = uv(x, y);
+            DVec2::new(u.into(), v.into())
+        };
+        return Ok(Data::owned(size, frame_pixels(size, |x, row| {
+            let y = size.h - 1 - row;
+            let [u, v, alpha, _] = uv(x, y);
+            let (dx, dy) = raster_jacobian(x, y, coordinate);
+            super::tracking::sample_projective_extended(pixels, source, DVec2::new(u.into(), v.into()), dx, dy, [0; 2])
+                .map(|v| v * alpha)
+        })));
+    }
     let sample_uv = |uv: Pixel| {
         let p = match &image {
             Data::Constant(p) => *p,
@@ -670,11 +810,23 @@ fn displace<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         return Ok(a[0].transformed(s, Sampling {
             forward: [[1., 0., x], [0., 1., y]],
             inverse: [[1., 0., -x], [0., 1., -y]],
-            interpolation: interp, extension,
+            interpolation: interp, extension, gpu_filter: None,
         }));
     }
     let image = a[0].realized();
     let (_, pixels) = image.plane().unwrap();
+    if interp == 3 {
+        let dim = DVec2::new(s.w as f64, s.h as f64);
+        let coordinate = |x: usize, y: usize| {
+            let [u, v] = offset(x.min(s.w - 1), s.h - 1 - y.min(s.h - 1));
+            (DVec2::new(x as f64 - f64::from(u), y as f64 - f64::from(v)) + 0.5) / dim
+        };
+        return Ok(Data::owned(s, frame_pixels(s, |x, row| {
+            let y = s.h - 1 - row;
+            let (dx, dy) = raster_jacobian(x, y, coordinate);
+            super::tracking::sample_projective_extended(pixels, s, coordinate(x, y), dx, dy, [0; 2])
+        })));
+    }
     Ok(Data::owned(s, frame_pixels(s, |x, y| {
         let [u, v] = offset(x, y);
         sample(pixels, s, x as f32 - u, y as f32 + v, interp, extension)
@@ -695,23 +847,46 @@ fn split<'a>(a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, String> {
 fn z_combine<'a>(a: &[Data<'a>], depth: bool) -> Result<Data<'a>, String> {
     let alpha = a[4].scalar("Use Alpha")? != 0.;
     let s = a[..4].iter().find_map(Data::shape);
-    let pixel = |get: &dyn Fn(usize) -> Pixel| {
-        let (a, z, b, w) = (get(0), get(1)[0], get(2), get(3)[0]);
-        let (front, near, back, far) = if z <= w { (a, z, b, w) } else { (b, w, a, z) };
-        let t = if alpha { front[3].clamp(0., 1.) } else { 1. };
-        if depth {
-            scalar(if t == 1. { near } else { lerp(far, near, t) })
-        } else if alpha {
-            std::array::from_fn(|i| front[i] + (1. - t) * back[i])
-        } else {
-            front
-        }
+    let mask = |z, w| f32::from(z < w);
+    let mix = |front: Pixel, back: Pixel, alpha_out| {
+        let mut color = if alpha { super::pixels::lerp4(back, front, front[3]) } else { front };
+        if alpha { color[3] = alpha_out; }
+        color
     };
-    Ok(if let Some(s) = s {
-        Data::owned(s, frame_pixels(s, |x, y| pixel(&|i| a[i].pixel(s, x, y))))
-    } else {
-        Data::Constant(pixel(&|i| a[i].constant("input").unwrap()))
-    })
+    let Some(s) = s else {
+        let get = |i: usize| a[i].constant("input").unwrap();
+        let (first, z, second, w) = (get(0), get(1)[0], get(2), get(3)[0]);
+        let t = mask(z, w) * if alpha { first[3] } else { 1. };
+        let result = if depth { scalar(lerp(w, z, t)) } else {
+            let mut color = super::pixels::lerp4(second, first, t);
+            if alpha { color[3] = first[3].max(second[3]); }
+            color
+        };
+        return Ok(Data::Constant(result));
+    };
+    if depth {
+        return Ok(Data::owned(s, frame_pixels(s, |x, y| scalar(
+            a[1].pixel(s, x, y)[0].min(a[3].pixel(s, x, y)[0]),
+        ))));
+    }
+    let edges = if a[5].scalar("Anti-Alias")? != 0. {
+        let mask = Data::owned(s, frame_pixels(s, |x, y| scalar(mask(
+            a[1].pixel(s, x, y)[0], a[3].pixel(s, x, y)[0],
+        ))));
+        Some(super::smaa::apply(mask, [1., 0., 0.], 0.1, 2., 0.25))
+    } else { None };
+    Ok(Data::owned(s, frame_pixels(s, |x, y| {
+        let first = a[0].pixel(s, x, y);
+        let second = a[2].pixel(s, x, y);
+        let t = edges.as_ref().map_or_else(
+            || mask(a[1].pixel(s, x, y)[0], a[3].pixel(s, x, y)[0]),
+            |edges| edges.pixel(s, x, y)[0],
+        );
+        let (front, back) = if t == 0. { (second, first) } else if t == 1. { (first, second) } else {
+            (super::pixels::lerp4(second, first, t), super::pixels::lerp4(first, second, t))
+        };
+        mix(front, back, first[3].max(second[3]))
+    })))
 }
 
 fn levels<'a>(a: &[Data<'a>], statistic: usize) -> Result<Data<'a>, String> {
@@ -838,23 +1013,30 @@ fn directional_blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     let iters = (1usize << (a[1].scalar("Samples")?.clamp(1., 29.) as usize)).min(diag.ceil() as usize);
     let (cx, cy) = (x.clamp(0., 1.) * s.w as f32, y.clamp(0., 1.) * s.h as f32);
     let (ts, tc) = direction.sin_cos();
-    let transforms: Vec<_> = (0..iters).map(|i| {
-        let t = i as f32 / iters as f32;
-        let (sin, cos) = (rotation * t).sin_cos();
-        ((1. + (scale - 1.) * t).recip(), sin, cos, amount * diag * t)
+    let (rs, rc) = (rotation / iters as f32).sin_cos();
+    let step = amount * diag / iters as f32;
+    let (step_x, step_y, step_scale) = (step * tc, -step * ts, (scale - 1.) / iters as f32);
+    let (mut current, mut sin, mut cos, mut tx, mut ty) = (1f32, 0f32, 1f32, 0f32, 0f32);
+    let transforms: Vec<_> = (0..=iters).map(|_| {
+        let transform = (current.recip(), sin, cos, tx, ty);
+        current += step_scale;
+        tx += step_x;
+        ty += step_y;
+        (sin, cos) = (sin * rc + cos * rs, cos * rc - sin * rs);
+        transform
     }).collect();
     let p = frame_pixels(s, |x, y| {
         let [u, v] = [x as f32 + 0.5 - cx, s.h as f32 - y as f32 - 0.5 - cy];
         let mut sum = [0.; 4];
-        for &(scale, sin, cos, dist) in &transforms {
-            let dx = u * scale + tc * dist;
-            let dy = v * scale - ts * dist;
+        for &(scale, sin, cos, tx, ty) in &transforms {
+            let dx = u * scale + tx;
+            let dy = v * scale + ty;
             accum(&mut sum, sample(pixels, s,
                 cx + dx * cos + dy * sin - 0.5,
                 s.h as f32 - (cy - dx * sin + dy * cos) - 0.5,
                 1, [0; 2]), 1.);
         }
-        sum.map(|v| v / iters as f32)
+        sum.map(|v| v / transforms.len() as f32)
     });
     Ok(Data::owned(s, p))
 }
@@ -921,7 +1103,7 @@ fn defocus<'a>(a: &[Data<'a>], p: Defocus) -> Result<Data<'a>, String> {
     });
     let radii = if p.depth && radii.shape().is_some() {
         dilate(&[radii, Data::Constant(scalar(-limit.round())), Data::Constant(scalar(0.)),
-            Data::Constant(scalar(0.)), Data::Constant(scalar(0.))])?
+            Data::Constant(scalar(0.)), Data::Constant(scalar(0.))], false)?
     } else { radii };
     let side = max_radius as u32 * 2 + 1;
     let kernel = bokeh_kernel(
@@ -989,7 +1171,7 @@ fn bokeh_blur<'a>(a: &[Data<'a>], defocus: bool, limit: Option<f32>) -> Result<D
     })))
 }
 
-fn dilate<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
+fn dilate<'a>(a: &[Data<'a>], gpu: bool) -> Result<Data<'a>, String> {
     let Some(shape) = a[0].shape() else { return Ok(a[0].clone()); };
     let signed = a[1].scalar("Size")? as i32;
     let mode = a[2].scalar("Type")? as i32;
@@ -1012,12 +1194,13 @@ fn dilate<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     if !(1..=3).contains(&mode) {
         return Err("unknown Dilate/Erode Type".into());
     }
+    if mode == 3 {
+        let falloff = a[4].scalar("Falloff")? as i32;
+        return Ok(feather_matte(&a[0], shape, signed, falloff));
+    }
     let falloff_size = a[3].scalar("Falloff Size")?.max(0.);
-    let falloff = a[4].scalar("Falloff")? as i32;
-    let inside = (mode == 1 || (mode == 3 && signed >= 0))
-        .then(|| distance_field(shape, |x, y| get(x, y) > 0.5));
-    let outside = (mode == 1 || (mode == 3 && signed < 0))
-        .then(|| distance_field(shape, |x, y| get(x, y) <= 0.5));
+    let inside = (mode == 1).then(|| distance_field(shape, |x, y| get(x, y) > 0.5));
+    let outside = (mode == 1).then(|| distance_field(shape, |x, y| get(x, y) <= 0.5));
     Ok(Data::owned(shape, frame_pixels(shape, |x, y| {
         let value = get(x, y);
         let r = radius as f32;
@@ -1027,6 +1210,23 @@ fn dilate<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
                 let delta = outside.as_ref().unwrap()[ix] - inside.as_ref().unwrap()[ix] + signed as f32;
                 if falloff_size > 0. { (0.5 + delta / (2. * falloff_size)).clamp(0., 1.) }
                 else { f32::from(delta > 0.) }
+            }
+            2 if gpu => {
+                // Blender's GPU distance shader uses the *vertical* upper
+                // bound on both loops, then clamps reads to the texture edge.
+                let r = radius as isize;
+                let end = (y + 1).min(radius + 1) as isize;
+                let mut best = value;
+                for dy in -((shape.h - 1 - y).min(radius) as isize)..end {
+                    let v = y.saturating_add_signed(-dy);
+                    for dx in -(x.min(radius) as isize)..end {
+                        if dx * dx + dy * dy <= r * r {
+                            let u = x.saturating_add_signed(dx).min(shape.w - 1);
+                            best = extrema(best, get(u, v));
+                        }
+                    }
+                }
+                best
             }
             2 => {
                 let mut best = value;
@@ -1039,21 +1239,49 @@ fn dilate<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
                 }
                 best
             }
-            _ => {
-                let dist = inside.as_ref().or(outside.as_ref()).unwrap()[ix];
-                let t = (1. - dist / r.max(1.)).clamp(0., 1.);
-                let f = match falloff {
-                    0 => t * t * (3. - 2. * t),
-                    1 => (t * (2. - t)).sqrt(),
-                    2 => t.sqrt(),
-                    3 => t * (2. - t),
-                    4 => t * t,
-                    _ => t,
-                };
-                extrema(value, if signed >= 0 { f } else { 1. - f })
-            }
+            _ => unreachable!(),
         })
     })))
+}
+
+fn feather_matte<'a>(input: &Data<'a>, shape: Shape, distance: i32, falloff: i32) -> Data<'a> {
+    let r = distance.unsigned_abs() as usize;
+    let mut weights: Vec<_> = (0..=r).map(|i| {
+        let x = i as f32 / r as f32;
+        let t = 1. - x;
+        let falloff = match falloff {
+            0 => t * t * (3. - 2. * t),
+            1 => (t * (2. - t)).sqrt(),
+            2 => t.sqrt(),
+            3 => t * t,
+            7 => t * (2. - t),
+            _ => t,
+        };
+        (filter_weight(5, x), falloff)
+    }).collect();
+    let sum = weights[0].0 + 2. * weights[1..].iter().map(|p| p.0).sum::<f32>();
+    weights.iter_mut().for_each(|v| v.0 /= sum);
+    let invert = |p| if distance < 0 { 1. - p } else { p };
+    let pass = |sample: &dyn Fn(isize) -> f32, signs: [isize; 2]| {
+        let center = invert(sample(0));
+        let mut mean = center * weights[0].0;
+        let mut best = center;
+        let mut mix = 1.;
+        for (i, &(w, f)) in weights.iter().enumerate().skip(1) {
+            for sign in signs {
+                let value = invert(sample(sign * i as isize));
+                mean += value * w;
+                if value * f > best { (best, mix) = (value * f, f); }
+            }
+        }
+        invert(lerp(mean, best, mix))
+    };
+    let mid = super::pixels::raster(shape, |x, y| {
+        pass(&|d| input.pixel(shape, x.saturating_add_signed(d).min(shape.w - 1), y)[0], [-1, 1])
+    });
+    Data::owned(shape, frame_pixels(shape, |x, y| {
+        scalar(pass(&|d| mid[y.saturating_add_signed(d).min(shape.h - 1) * shape.w + x], [1, -1]))
+    }))
 }
 
 fn distance_field(s: Shape, feature: impl Fn(usize, usize) -> bool) -> Vec<f32> {
@@ -1104,7 +1332,7 @@ fn distance_field(s: Shape, feature: impl Fn(usize, usize) -> bool) -> Vec<f32> 
     field
 }
 
-fn keying<'a>(a: &[Data<'a>], output: KeyOutput) -> Result<Data<'a>, String> {
+fn keying<'a>(a: &[Data<'a>], output: KeyOutput, gpu: bool) -> Result<Data<'a>, String> {
     let Some(s) = a[0].shape() else {
         return Ok(if output == KeyOutput::Image { a[0].clone() } else { Data::Constant(scalar(0.)) });
     };
@@ -1115,20 +1343,18 @@ fn keying<'a>(a: &[Data<'a>], output: KeyOutput) -> Result<Data<'a>, String> {
         input, Data::Constant([r, r, 0., 0.]), Data::Constant(scalar(filter)),
         Data::Constant(scalar(0.)), Data::Constant(scalar(1.)),
     ]);
-    let luma = |p: Pixel| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
     let source = if blur_size > 0. {
         let chroma = a[0].clone().map(|p| {
-            let l = luma(p);
-            [(p[2] - l) / 1.8556, (p[0] - l) / 1.5748, 0., 0.]
+            let [_, cb, cr, _] = super::point::separate(p, 3, 1);
+            [cb, cr, 0., 0.]
         });
         let soft = blur_by(chroma, blur_size, 0.)?;
         Data::owned(s, frame_pixels(s, |x, y| {
-            let p = a[0].pixel(s, x, y);
+            let [r, g, b, alpha] = a[0].pixel(s, x, y);
+            let [luma, ..] = super::point::rgb_to_ycc_codes([r, g, b], 1);
             let [cb, cr, ..] = soft.pixel(s, x, y);
-            let l = luma(p);
-            let r = l + cr * 1.5748;
-            let b = l + cb * 1.8556;
-            [r, (l - 0.2126 * r - 0.0722 * b) / 0.7152, b, p[3]]
+            let [r, g, b] = super::point::ycc_codes_to_rgb([luma, cb * 255., cr * 255.], 1);
+            [r, g, b, alpha]
         }))
     } else { a[0].clone() };
     let indices = |p: Pixel| match (p[0] > p[1], p[0] > p[2], p[1] > p[2]) {
@@ -1174,20 +1400,20 @@ fn keying<'a>(a: &[Data<'a>], output: KeyOutput) -> Result<Data<'a>, String> {
     }));
     if output == KeyOutput::Edges { return Ok(mask); }
     let post_blur = number(10, "Postprocess Blur Size")?.max(0.) / 2.;
-    if post_blur > 0. { mask = blur_by(mask, post_blur, 5.)?; }
+    if post_blur > 0. { mask = blur_by(mask, post_blur, 0.)?; }
     let distance = number(11, "Postprocess Dilate Size")?;
     if distance != 0. {
         mask = dilate(&[mask, Data::Constant(scalar(distance)), Data::Constant(scalar(2.)),
-            Data::Constant(scalar(0.)), Data::Constant(scalar(0.))])?;
+            Data::Constant(scalar(0.)), Data::Constant(scalar(0.))], gpu)?;
     }
     let feather = number(12, "Postprocess Feather Size")?;
     if feather != 0. {
         let falloff = number(13, "Feather Falloff")?;
         mask = dilate(&[mask, Data::Constant(scalar(feather)), Data::Constant(scalar(3.)),
-            Data::Constant(scalar(0.)), Data::Constant(scalar(falloff))])?;
+            Data::Constant(scalar(0.)), Data::Constant(scalar(falloff))], gpu)?;
     }
     if output == KeyOutput::Matte { return Ok(mask); }
-    let factor = number(14, "Despill Strength")?.clamp(0., 1.);
+    let factor = number(14, "Despill Strength")?.max(0.);
     let balance = number(15, "Despill Balance")?.clamp(0., 1.);
     Ok(Data::owned(s, frame_pixels(s, |x, y| {
         let mut p = a[0].pixel(s, x, y).map(|c| c * mask.pixel(s, x, y)[0]);
@@ -1263,6 +1489,19 @@ fn blur<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         let xpass = |x: usize, y: usize| blur_axis(&wx, |i| read(x as i64 + i, y as i64 + pad[1]));
         if r[1] == 0. {
             return Ok(Data::owned(out, frame_pixels(out, xpass)));
+        }
+        let rows = (wy.len() * 2).max(48);
+        if out.h >= rows * 2 && out.len() >= 65_536 {
+            return Ok(Data::owned(out, blur_tiles(shape, out, pad[1] as usize, rows, &wy, |scratch, y, span| {
+                if extend {
+                    scratch.extend(span.map(|x| xpass(x, y)));
+                } else {
+                    let input = &p[y * shape.w..(y + 1) * shape.w];
+                    let first = scratch.len();
+                    scratch.extend(input[span.clone()].iter().map(|p| p.map(|v| 0. + v * wx[0])));
+                    blur_scanline(input, &mut scratch[first..], span.start, &wx[1..]);
+                }
+            })));
         }
         let mid = frame_pixels(
             Shape {
@@ -1429,6 +1668,119 @@ fn fast_gaussian<'a>(shape: Shape, pixels: &[Pixel], radius: [f32; 2], extend: b
     Ok(Data::owned(out, frame_pixels(out, |x, y| second[x * out.h + y])))
 }
 
+fn blur_tiles(
+    src: Shape, dst: Shape, padding: usize, rows: usize, weights: &[f32],
+    horizontal: impl Fn(&mut Vec<Pixel>, usize, std::ops::Range<usize>) + Sync,
+) -> Vec<Pixel> {
+    use rayon::prelude::*;
+    let halo = weights.len() - 1;
+    // The horizontal halo is read from the source, and the vertical halo is
+    // computed once per tile. Keep the scratch inside cache even for wide images.
+    let cols = (256 * 1024 / ((rows + halo * 2) * std::mem::size_of::<Pixel>()) / 32).max(1) * 32;
+    let mut result = Vec::<Pixel>::with_capacity(dst.len());
+    result.spare_capacity_mut()[..dst.len()]
+        .par_chunks_mut(rows * dst.w)
+        .enumerate()
+        .for_each_init(Vec::new, |scratch: &mut Vec<Pixel>, (tile, output)| {
+            let first = tile * rows;
+            let top = first.saturating_sub(halo + padding).min(src.h);
+            let bottom = (first + output.len() / dst.w + halo).saturating_sub(padding).min(src.h);
+            for x in (0..dst.w).step_by(cols) {
+                let span = x..(x + cols).min(dst.w);
+                let width = span.len();
+                scratch.clear();
+                for y in top..bottom {
+                    horizontal(scratch, y, span.clone());
+                }
+                for (row, output) in output.chunks_exact_mut(dst.w).enumerate() {
+                    let output = &mut output[span.clone()];
+                    let y = (first + row) as i64;
+                    let row_start = |dy: i64| {
+                        let iy = (y + dy).clamp(0, dst.h as i64 - 1) - padding as i64;
+                        (0..src.h as i64).contains(&iy).then(|| (iy as usize - top) * width)
+                    };
+                    if let Some(at) = row_start(0) {
+                        for (out, &value) in output.iter_mut().zip(&scratch[at..at + width]) {
+                            out.write(value.map(|v| 0. + v * weights[0]));
+                        }
+                    } else {
+                        for out in output.iter_mut() { out.write([0. + 0. * weights[0]; 4]); }
+                    }
+                    // The entire destination span was written above.
+                    let output = unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Pixel>(), width) };
+                    // Keep the original +tap/-tap accumulation order.
+                    for (i, &weight) in weights.iter().enumerate().skip(1) {
+                        let plus = row_start(i as i64);
+                        let minus = row_start(-(i as i64));
+                        match (plus, minus) {
+                            (Some(p), Some(m)) => accum_pair(output, &scratch[p..p + width], &scratch[m..m + width], weight),
+                            _ => for at in [plus, minus] {
+                                if let Some(at) = at {
+                                    accum_row(output, &scratch[at..at + width], weight);
+                                } else if !weight.is_finite() {
+                                    for sample in output.iter_mut() { accum(sample, [0.; 4], weight); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    // All scanlines were written by their corresponding destination tile.
+    unsafe { result.set_len(dst.len()) };
+    result
+}
+
+fn accum_row(output: &mut [Pixel], input: &[Pixel], weight: f32) {
+    for (out, &sample) in output.as_flattened_mut().iter_mut().zip(input.as_flattened()) {
+        *out += sample * weight;
+    }
+}
+
+fn accum_pair(output: &mut [Pixel], plus: &[Pixel], minus: &[Pixel], weight: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // One pixel per SSE2 vector, with a single load/store of the accumulator.
+        unsafe {
+            let weight = _mm_set1_ps(weight);
+            for ((out, p), m) in output.iter_mut().zip(plus).zip(minus) {
+                let sum = _mm_add_ps(_mm_loadu_ps(out.as_ptr()), _mm_mul_ps(_mm_loadu_ps(p.as_ptr()), weight));
+                let sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(m.as_ptr()), weight));
+                _mm_storeu_ps(out.as_mut_ptr(), sum);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        accum_row(output, plus, weight);
+        accum_row(output, minus, weight);
+    }
+}
+
+fn blur_scanline(input: &[Pixel], output: &mut [Pixel], start: usize, weights: &[f32]) {
+    let last = input.len() - 1;
+    let end = start + output.len();
+    for (i, &weight) in weights.iter().enumerate() {
+        let step = (i + 1).min(last);
+        let lo = step.clamp(start, end);
+        let hi = (input.len() - step).clamp(lo, end);
+        let (left, output) = output.split_at_mut(lo - start);
+        let (inside, right) = output.split_at_mut(hi - lo);
+        let edge = |start: usize, pixels: &mut [Pixel]| {
+            for (x, pixel) in (start..).zip(pixels) {
+                accum(pixel, input[(x + step).min(last)], weight);
+                accum(pixel, input[x.saturating_sub(step)], weight);
+            }
+        };
+        edge(start, left);
+        if !inside.is_empty() {
+            accum_pair(inside, &input[lo + step..hi + step], &input[lo - step..hi - step], weight);
+        }
+        edge(hi, right);
+    }
+}
+
 fn blur_axis(weights: &[f32], sample: impl Fn(i64) -> Pixel) -> Pixel {
     let mut sum = [0.; 4];
     accum(&mut sum, sample(0), weights[0]);
@@ -1502,10 +1854,8 @@ fn lens<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     if mode != 0 {
         return Err("unknown lens distortion type".into());
     }
-    if a[4].scalar("Jitter")? != 0. {
-        return Err("radial Lens Distortion jitter is unsupported".into());
-    }
-    if d == 0. && dispersion == 0. {
+    let jitter = a[4].scalar("Jitter")? != 0.;
+    if !jitter && d == 0. && dispersion == 0. {
         return Ok(a[0].clone());
     }
     let dr = [
@@ -1543,10 +1893,16 @@ fn lens<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
             for c in 0..2 {
                 let a = coordinate(dr[c]);
                 let b = coordinate(dr[c + 1]);
-                let n = ((a[0] - b[0]).hypot(a[1] - b[1]) + 1.) as usize;
+                let distance = (a[0] - b[0]).hypot(a[1] - b[1]);
+                let n = if !jitter { (distance + 1.) as usize }
+                    else if distance < 4. { 2 }
+                    else { (distance + 1.).sqrt() as usize };
                 for i in 0..n {
-                    let t = (i as f32 + 0.5) / n as f32;
-                    let [xx, yy] = coordinate(lerp(dr[c], dr[c + 1], t));
+                    let offset = if jitter {
+                        ba_core::compositor::pixel_sample_noise(x as u32, (shape.h - 1 - y) as u32, (c * n + i) as u32)
+                    } else { 0.5 };
+                    let t = (i as f32 + offset) / n as f32;
+                    let [xx, yy] = coordinate(dr[c] + t * (dr[c + 1] - dr[c]));
                     let color = sample(p, shape, xx, yy, 1, [0; 2]);
                     p_out[c] += color[c] * (1. - t);
                     p_out[c + 1] += color[c + 1] * t;
@@ -1566,6 +1922,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distance_dilate_keeps_gpu_mattes_vertical_boundary() {
+        let shape = Shape { w: 4, h: 3 };
+        let mut pixels = [scalar(0.); 12];
+        pixels[2] = scalar(1.);
+        let args = [Data::Borrowed(shape, &pixels), Data::Constant(scalar(1.)),
+            Data::Constant(scalar(2.)), Data::Constant(scalar(0.)), Data::Constant(scalar(0.))];
+        let cpu = dilate(&args, false).unwrap();
+        let gpu = dilate(&args, true).unwrap();
+        assert_eq!(cpu.pixel(shape, 1, 0)[0], 1.);
+        assert_eq!(gpu.pixel(shape, 1, 0)[0], 0.);
+        assert_eq!(gpu.pixel(shape, 2, 1)[0], 1.);
+    }
+
+    #[test]
+    fn gpu_affine_averages_two_texels_only_along_minified_axis() {
+        let shape = Shape { w: 4, h: 3 };
+        let mut pixels = [scalar(0.); 12];
+        pixels[5] = scalar(1.);
+        let map = |inverse| {
+            Data::Borrowed(shape, &pixels).transformed(shape, Sampling {
+                inverse, forward: [[1., 0., 0.], [0., 1., 0.]],
+                interpolation: 3, extension: [0; 2],
+                gpu_filter: Some(super::super::pixels::GpuFootprint::new(inverse)),
+            })
+        };
+        let stretched = map([[1.5, 0., 0.25], [0., 1., 0.]]);
+        assert_eq!(stretched.pixel(shape, 1, 1)[0], 0.75);
+        let uniform = map([[2., 0., 0.5], [0., 2., 0.]]);
+        assert_eq!(uniform.pixel(shape, 1, 1)[0], 1.);
+    }
+
+    #[test]
+    fn gpu_inpaint_truncates_the_radius_at_a_diagonal_boundary() {
+        let shape = Shape { w: 3, h: 2 };
+        let pixels = [[0.5, 0., 0., 0.5], [0.5, 0., 0., 0.5], [0.5, 0., 0., 0.5],
+                      [0., 0., 0., 0.5], [0.5, 0., 0., 0.5], [0.5, 0., 0., 0.5]];
+        let args = [Data::Borrowed(shape, &pixels), Data::Constant(scalar(3.))];
+        let cpu = filters::inpaint(&args, false);
+        let gpu = filters::inpaint(&args, true);
+        assert_eq!(gpu.pixel(shape, 0, 1), [0., 0., 0., 1.]);
+        assert!(cpu.pixel(shape, 0, 1)[0] > 0.);
+    }
+
+    #[test]
+    fn tiled_box_blur_keeps_impulse_across_horizontal_and_vertical_tile_edges() {
+        let shape = Shape { w: 773, h: 102 };
+        let (center_x, center_y) = (287, 47);
+        let mut pixels = vec![[0.; 4]; shape.len()];
+        pixels[center_y * shape.w + center_x] = [1., 0.5, 0.25, 1.];
+        let output = blur(&[Data::Borrowed(shape, &pixels), Data::Constant([3., 3., 0., 0.]),
+            Data::Constant(scalar(0.)), Data::Constant(scalar(0.)), Data::Constant(scalar(1.))]).unwrap();
+        for y in (center_y - 4)..=(center_y + 4) {
+            for x in (center_x - 4)..=(center_x + 4) {
+                let weight = if x.abs_diff(center_x) <= 3 && y.abs_diff(center_y) <= 3 { 1. / 49. } else { 0. };
+                let expected = [weight, weight * 0.5, weight * 0.25, weight];
+                for (actual, expected) in output.pixel(shape, x, y).into_iter().zip(expected) {
+                    assert!((actual - expected).abs() < 1e-7, "{x}, {y}: {actual} != {expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parity_render_translates_without_clipping_intermediate_image() {
         let shape = Shape { w: 2, h: 1 };
         let image = [[0.25, 0.5, 1., 1.], [0.; 4]];
@@ -1580,12 +1999,12 @@ mod tests {
             ]
         };
         let a = transform(
-            Op::Translate,
+            Affine::Translate, false,
             &args(Data::Borrowed(shape, &image), 20.),
             shape,
         )
         .unwrap();
-        let b = transform(Op::Translate, &args(a, -20.), shape).unwrap();
+        let b = transform(Affine::Translate, false, &args(a, -20.), shape).unwrap();
         assert_eq!(b.into_frame(shape), image);
     }
 

@@ -140,6 +140,7 @@ inline bool volume_closure_tree(ccl::ShaderNode *node)
   using namespace ccl;
   if (node->type == AbsorptionVolumeNode::get_node_type() ||
       node->type == ScatterVolumeNode::get_node_type() ||
+      node->type == VolumeCoefficientsNode::get_node_type() ||
       node->type == PrincipledVolumeNode::get_node_type()) {
     return true;
   }

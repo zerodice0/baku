@@ -6,9 +6,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use ba_blend::{
     Blend,
-    mesh::{AttributeValues, Mesh as BlendMesh, MeshDomain},
+    mesh::{
+        ATTR_BOOL, ATTR_BYTE_COLOR, ATTR_FLOAT, ATTR_FLOAT3, ATTR_FLOAT4, ATTR_INT32, ATTR_FLOAT4X4, ATTR_FLOAT_COLOR, ATTR_INT16_2D, ATTR_INT32_2D, ATTR_INT8,
+        ATTR_QUATERNION, ATTR_STRING, AttributeLayer, AttributeValues, Mesh as BlendMesh, MeshDomain,
+    },
 };
 use glam::Mat4;
+use ba_scene_graph::MeshArray;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -83,6 +87,26 @@ pub(super) fn matrix_parts(m: Mat4) -> (glam::Vec3, glam::Quat, glam::Vec3) {
     );
     let q = Quat::from_mat3(&rotation).normalize();
     (scale, q, m.w_axis.truncate())
+}
+
+/// Prefix of the component attributes [`Geo::encode_layers`] adds.
+pub(super) const HIDDEN_LAYER: &str = ".ba_l.";
+
+pub(super) fn hidden_name(name: &str, data_type: i16, component: usize) -> String {
+    format!("{HIDDEN_LAYER}{name}\u{1}{data_type}.{component}")
+}
+
+/// Kind and count of the components that carry a layer type fields do not
+/// hold. Colors travel as their own attributes.
+fn layer_components(data_type: i16) -> Option<(Kind, usize)> {
+    Some(match data_type {
+        ATTR_INT8 => (Kind::Int, 1),
+        ATTR_INT16_2D | ATTR_INT32_2D => (Kind::Int, 2),
+        ATTR_FLOAT4 | ATTR_QUATERNION => (Kind::Float, 4),
+        ATTR_STRING => (Kind::Int, 64),
+        ATTR_FLOAT4X4 => (Kind::Matrix, 1),
+        _ => return None,
+    })
 }
 
 /// How a boolean is combined where Blender special-cases it.
@@ -164,7 +188,7 @@ impl Data {
 
     /// `attribute_math::mix_groups` without weights: `mix_indices` on each
     /// group, which accumulates `value / count`; an empty group is zero.
-    fn mix_indices<'g>(&self, count: usize, group: impl Fn(usize) -> &'g [usize]) -> Self {
+    pub(super) fn mix_indices<'g>(&self, count: usize, group: impl Fn(usize) -> &'g [usize]) -> Self {
         let weight = |g: &[usize]| 1.0 / g.len() as f32;
         match self {
             Data::Bool(v) => {
@@ -443,14 +467,14 @@ pub(super) struct Instances {
     pub attrs: Vec<Attr>,
 }
 
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Default, Debug, PartialEq)]
 pub(super) struct Geo {
     pub positions: Vec<[f32; 3]>,
-    pub edges: Vec<[i32; 2]>,
-    pub corner_verts: Vec<i32>,
-    pub corner_edges: Vec<i32>,
+    pub edges: MeshArray<[i32; 2]>,
+    pub corner_verts: MeshArray<i32>,
+    pub corner_edges: MeshArray<i32>,
     /// One more entry than faces, or empty for a mesh without faces.
-    pub face_offsets: Vec<i32>,
+    pub face_offsets: MeshArray<i32>,
     pub attrs: Vec<Attr>,
     pub groups: Vec<String>,
     /// Per-vertex `(group, weight)` lists; empty when no vertex has weights.
@@ -481,14 +505,79 @@ pub(super) struct Geo {
     pub curves: Option<CurveLayout>,
     pub volume: Option<super::nodes_mesh::gn_volume::VolumeComponent>,
     pub layers: Option<Rc<super::nodes_mesh::Layers>>,
+    pub bundle: super::nodes_mesh::GeometryBundle,
     /// Other real components of the same GeometrySet, each with its own points and attributes.
     pub components: Vec<Rc<Geo>>,
+    /// Original object of an object-reference instance, not of realized geometry.
+    pub instance_origin: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl Clone for Geo {
+    fn clone(&self) -> Self {
+        self.with_positions(self.positions.clone())
+    }
+}
+
+impl Geo {
+    /// Copy the other columns without copying the one the caller replaced.
+    pub(super) fn with_positions(&self, positions: Vec<[f32; 3]>) -> Self {
+        Self {
+            positions,
+            edges: self.edges.clone(),
+            corner_verts: self.corner_verts.clone(),
+            corner_edges: self.corner_edges.clone(),
+            face_offsets: self.face_offsets.clone(),
+            attrs: self.attrs.clone(),
+            groups: self.groups.clone(),
+            weights: self.weights.clone(),
+            materials: self.materials.clone(),
+            complete: self.complete,
+            unmodeled: self.unmodeled.clone(),
+            active_uv: self.active_uv.clone(),
+            source: self.source,
+            custom_normals: self.custom_normals,
+            cloud: self.cloud,
+            instances: self.instances.clone(),
+            instance_proxy: self.instance_proxy,
+            curves: self.curves.clone(),
+            volume: self.volume.clone(),
+            layers: self.layers.clone(),
+            bundle: self.bundle.clone(),
+            components: self.components.clone(),
+            instance_origin: self.instance_origin,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CurveLayout {
     pub ends: Vec<usize>,
     pub cyclic: Vec<bool>,
+    /// Authored knots, indexed by spline; cyclic extension knots are evaluated on demand.
+    pub knots: std::collections::BTreeMap<usize,Rc<[f32]>>,
+}
+
+fn attribute_encoding(name: &str) -> (&str, &str) {
+    for (prefix, family) in [
+        (".ba_col_rgb.", "rgba"), (".ba_col_a.", "rgba"), (".ba_col_byte.", "rgba"),
+        (".ba_f2.", "float2"), (".ba_uv.", "uv"),
+    ] {
+        if let Some(name) = name.strip_prefix(prefix) { return (name, family); }
+    }
+    if let Some((name, suffix)) = name.strip_prefix(HIDDEN_LAYER).and_then(|v| v.split_once('\u{1}'))
+        && let Some((family, _)) = suffix.split_once('.')
+    {
+        return (name, family);
+    }
+    (name, "")
+}
+
+pub(super) fn remove_shadowed_columns(attrs: &mut Vec<Attr>, destination: &str) {
+    let (name, family) = attribute_encoding(destination);
+    attrs.retain(|attr| {
+        let (old_name, old_family) = attribute_encoding(&attr.name);
+        old_name != name || old_family == family
+    });
 }
 
 impl Geo {
@@ -540,6 +629,14 @@ impl Geo {
                 storage,
             });
         }
+    }
+
+    /// An attribute owns one logical name even when represented by a set of
+    /// physical columns. Keep only the destination's encoding.
+    pub(super) fn clear_shadowed_attributes(&mut self, destination: &str) {
+        remove_shadowed_columns(&mut self.attrs, destination);
+        let (name, _) = attribute_encoding(destination);
+        self.unmodeled.retain(|old| old != name);
     }
 
     pub(super) fn check(&self) -> Result<()> {
@@ -658,13 +755,13 @@ impl Geo {
         let custom_normals = mesh.custom_normals.is_some();
         let mut geo = Geo {
             positions: mesh.positions.clone(),
-            edges: mesh.edges.clone(),
-            corner_verts: mesh.corner_verts.clone(),
-            corner_edges: mesh.corner_edges.clone(),
+            edges: mesh.edges.clone().into(),
+            corner_verts: mesh.corner_verts.clone().into(),
+            corner_edges: mesh.corner_edges.clone().into(),
             face_offsets: if mesh.corner_verts.is_empty() {
-                Vec::new()
+                MeshArray::default()
             } else {
-                mesh.face_offsets.clone()
+                mesh.face_offsets.clone().into()
             },
             groups: mesh.vertex_groups.clone(),
             weights: if mesh.weights.iter().all(Vec::is_empty) {
@@ -981,21 +1078,272 @@ impl Geo {
                 storage: Storage::Array,
             });
         }
+        geo.encode_layers(&mesh.layers);
         geo.check()?;
         Ok(geo)
+    }
+
+    /// Carry the layer types fields do not read as hidden component
+    /// attributes, so that every operation that moves attributes moves them.
+    pub(super) fn encode_layers(&mut self, layers: &[AttributeLayer]) {
+        for layer in layers {
+            let domain = match layer.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            let size = self.domain_size(domain);
+            if layer.name == "custom_normal" || layer.len() != size || self.attr(&layer.name).is_some() {
+                continue;
+            }
+            // Fields read these four types; an evaluated input has them only here.
+            let value = match layer.data_type {
+                ATTR_BOOL => Some(Data::Bool(layer.bools())),
+                ATTR_INT32 => Some(Data::Int(layer.ints())),
+                ATTR_FLOAT => Some(Data::Float(layer.floats())),
+                ATTR_FLOAT3 => Some(Data::Vector(
+                    layer
+                        .data
+                        .chunks_exact(12)
+                        .map(|e| std::array::from_fn(|k| f32::from_le_bytes([e[4 * k], e[4 * k + 1], e[4 * k + 2], e[4 * k + 3]])))
+                        .collect(),
+                )),
+                _ => None,
+            };
+            let storage = if layer.single { Storage::Single } else { Storage::Array };
+            if let Some(data) = value {
+                self.attrs.push(Attr { name: layer.name.clone(), domain, data, storage });
+                continue;
+            }
+            let Some((kind, count)) = layer_components(layer.data_type) else { continue };
+            for k in 0..count {
+                let name = hidden_name(&layer.name, layer.data_type, k);
+                if self.attr(&name).is_some() {
+                    continue;
+                }
+                let elements = layer.data.chunks_exact(layer.stride());
+                let word = |e: &[u8], at: usize| [e[4 * at], e[4 * at + 1], e[4 * at + 2], e[4 * at + 3]];
+                let data = match kind {
+                    Kind::Int => Data::Int(
+                        elements
+                            .map(|e| match layer.data_type {
+                                ATTR_INT8 => i32::from(e[0] as i8),
+                                ATTR_INT16_2D => i32::from(i16::from_le_bytes([e[2 * k], e[2 * k + 1]])),
+                                _ => i32::from_le_bytes(word(e, k)),
+                            })
+                            .collect(),
+                    ),
+                    Kind::Matrix => Data::Matrix(
+                        elements
+                            .map(|e| Mat4::from_cols_array(&std::array::from_fn(|i| f32::from_le_bytes(word(e, i)))))
+                            .collect(),
+                    ),
+                    _ => Data::Float(elements.map(|e| f32::from_le_bytes(word(e, k))).collect()),
+                };
+                self.attrs.push(Attr { name, domain, data, storage });
+            }
+        }
+    }
+
+    /// Set the generic layers of `mesh` from the attributes of the geometry.
+    /// `templates` name the source layers and their stored types; `same` keeps
+    /// a layer the geometry does not hold on an unchanged topology.
+    pub(super) fn decode_layers(&self, templates: &[AttributeLayer], mesh: &mut BlendMesh, same: bool) {
+        let domain_of = |domain: Domain| match domain {
+            Domain::Point => MeshDomain::Point,
+            Domain::Edge => MeshDomain::Edge,
+            Domain::Face => MeshDomain::Face,
+            Domain::Corner => MeshDomain::Corner,
+        };
+        for layer in templates {
+            let attr = self.attr(&layer.name).filter(|_| layer.name != "custom_normal");
+            let built = match attr {
+                Some(attr) => {
+                    let domain = domain_of(attr.domain);
+                    match &attr.data {
+                        Data::Vector(rgb)
+                            if matches!(layer.data_type, ATTR_BYTE_COLOR | ATTR_FLOAT_COLOR)
+                                && self.attr(&format!(".ba_col_rgb.{}", layer.name)).is_some() =>
+                        {
+                            let alpha = match self.attr(&format!(".ba_col_a.{}", layer.name)) {
+                                Some(Attr { data: Data::Float(a), domain: d, .. })
+                                    if *d == attr.domain && a.len() == rgb.len() => Some(a),
+                                _ => None,
+                            };
+                            let linear: Vec<[f32; 4]> = rgb
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &[r, g, b])| [r, g, b, alpha.map_or(1.0, |a| a[i])])
+                                .collect();
+                            Some(AttributeLayer::from_colors(&layer.name, domain, layer.data_type, &linear))
+                        }
+                        Data::Bool(values) => Some(AttributeLayer::from_bools(&layer.name, domain, values)),
+                        Data::Int(values) => Some(AttributeLayer::from_ints(&layer.name, domain, values)),
+                        Data::Float(values) => Some(AttributeLayer::from_floats(&layer.name, domain, values)),
+                        Data::Vector(values) => Some(AttributeLayer::from_vectors(&layer.name, domain, values)),
+                        Data::Matrix(values) => Some(AttributeLayer {
+                            name: layer.name.clone(),
+                            domain,
+                            data_type: ATTR_FLOAT4X4,
+                            single: false,
+                            data: values
+                                .iter()
+                                .flat_map(|m| m.to_cols_array())
+                                .flat_map(f32::to_le_bytes)
+                                .collect(),
+                        }),
+                    }.map(|mut layer| {
+                        layer.single = attr.storage == Storage::Single;
+                        layer
+                    })
+                }
+                None if mesh.colors.iter().any(|c| c.name == layer.name)
+                    || mesh.float2_attributes.iter().any(|a| a.name == layer.name) => None,
+                None => self.decode_hidden(&layer.name, layer.data_type).or_else(|| {
+                    if !same || self.attrs.iter().any(|a| a.name.strip_prefix(HIDDEN_LAYER)
+                        .and_then(|n| n.split_once('\u{1}')).is_some_and(|(n, _)| n == layer.name))
+                    {
+                        return None;
+                    }
+                    Some(layer.clone())
+                }),
+            };
+            if let Some(built) = built {
+                mesh.set_layer(built);
+            }
+        }
+        for attr in &self.attrs {
+            if let Data::Matrix(values) = &attr.data
+                && !attr.name.starts_with('.')
+                && mesh.layer(&attr.name).is_none()
+            {
+                mesh.set_layer(AttributeLayer {
+                    name: attr.name.clone(),
+                    domain: domain_of(attr.domain),
+                    data_type: ATTR_FLOAT4X4,
+                    single: attr.storage == Storage::Single,
+                    data: values.iter().flat_map(|m| m.to_cols_array()).flat_map(f32::to_le_bytes).collect(),
+                });
+            }
+        }
+        for color in &mesh.colors {
+            if self.attrs.iter().any(|attr| attr.name.strip_prefix(".ba_col_byte.") == Some(color.name.as_str())
+                && matches!(&attr.data, Data::Bool(values) if values.first() == Some(&true)))
+            {
+                mesh.layers.push(AttributeLayer::from_colors(&color.name, color.domain, ATTR_BYTE_COLOR, &color.values));
+            }
+        }
+
+        // Layers only another input of the operation had.
+        for attr in &self.attrs {
+            let Some((name, rest)) = attr.name.strip_prefix(HIDDEN_LAYER).and_then(|n| n.split_once('\u{1}'))
+            else { continue };
+            let Some((data_type, k)) = rest.split_once('.') else { continue };
+            if k != "0" || mesh.layer(name).is_some() || self.attr(name).is_some() {
+                continue;
+            }
+            let Ok(data_type) = data_type.parse() else { continue };
+            if let Some(built) = self.decode_hidden(name, data_type) {
+                mesh.set_layer(built);
+            }
+        }
+    }
+
+    fn decode_hidden(&self, name: &str, data_type: i16) -> Option<AttributeLayer> {
+        let (_, count) = layer_components(data_type)?;
+        let parts: Vec<&Attr> = (0..count)
+            .map(|k| self.attr(&hidden_name(name, data_type, k)))
+            .collect::<Option<_>>()?;
+        // Final mesh lowering can move the topology out before decoding.
+        // The validated component columns still have the original domain size.
+        let first = parts.first()?;
+        let domain = first.domain;
+        let size = first.data.len();
+        if parts.iter().any(|part| part.domain != domain || part.data.len() != size) {
+            return None;
+        }
+        let mut data = Vec::with_capacity(size * ba_blend::mesh::attribute_stride(data_type)?);
+        for i in 0..size {
+            let start = data.len();
+            for part in &parts {
+                match &part.data {
+                    Data::Int(values) => match data_type {
+                        ATTR_INT8 => data.push(values[i] as i8 as u8),
+                        ATTR_INT16_2D => data.extend((values[i] as i16).to_le_bytes()),
+                        _ => data.extend(values[i].to_le_bytes()),
+                    },
+                    Data::Float(values) => data.extend(values[i].to_le_bytes()),
+                    Data::Matrix(values) => {
+                        data.extend(values[i].to_cols_array().into_iter().flat_map(f32::to_le_bytes));
+                    }
+                    Data::Bool(_) | Data::Vector(_) => return None,
+                }
+            }
+            if data_type == ATTR_QUATERNION {
+                // Component mixing leaves the rotation to renormalize.
+                let q: [f32; 4] = std::array::from_fn(|k| {
+                    f32::from_le_bytes([
+                        data[start + 4 * k], data[start + 4 * k + 1],
+                        data[start + 4 * k + 2], data[start + 4 * k + 3],
+                    ])
+                });
+                let length = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if length > 0.0 && (length - 1.0).abs() > 1e-6 {
+                    data.truncate(start);
+                    data.extend(q.into_iter().flat_map(|v| (v / length).to_le_bytes()));
+                }
+            }
+        }
+        let domain = match domain {
+            Domain::Point => MeshDomain::Point,
+            Domain::Edge => MeshDomain::Edge,
+            Domain::Face => MeshDomain::Face,
+            Domain::Corner => MeshDomain::Corner,
+        };
+        Some(AttributeLayer { name: name.to_owned(), domain, data_type,
+            single: parts.iter().all(|part| part.storage == Storage::Single), data: data.into() })
     }
 
     /// Lower to the modifier-stack mesh. `materials` are the materials the
     /// evaluated slots show and `slots` the object's material slot IDs;
     /// every material used by a face must be bound to one.
     pub(super) fn to_mesh(&self, materials: &[u64], slots: &[u64]) -> Result<BlendMesh> {
-        ensure!(!self.cloud, "point cloud lowered to mesh");
-        ensure!(self.instances.is_none(), "instances lowered to mesh");
-        ensure!(self.curves.is_none(), "curves lowered to mesh without Curve to Mesh");
-        ensure!(self.volume.is_none(),"volume lowered to mesh without conversion");
-        ensure!(self.layers.is_none(),"Grease Pencil lowered to mesh without conversion");
-        self.check()?;
+        let mut mesh = self.mesh_shell(materials, slots, true)?;
+        mesh.weights.resize(self.positions.len(), Vec::new());
         let faces = self.face_count();
+        mesh.positions.clone_from(&self.positions);
+        mesh.edges = self.edges.to_vec();
+        mesh.corner_verts = self.corner_verts.to_vec();
+        mesh.corner_edges = self.corner_edges.to_vec();
+        mesh.face_offsets = if faces == 0 { vec![0] } else { self.face_offsets.to_vec() };
+        Ok(mesh)
+    }
+
+    fn mesh_shell(&self, materials: &[u64], slots: &[u64], copy_weights: bool) -> Result<BlendMesh> {
+        let mut mesh = self.mesh_payload_impl(copy_weights)?;
+        let faces = self.face_count();
+        mesh.material_indices = self.mesh_material_indices(materials, slots, faces)?;
+        mesh.sharp_face.resize(faces, false);
+        mesh.sharp_edge.resize(self.edges.len(), false);
+        Ok(mesh)
+    }
+
+    pub(super) fn take_mesh(&mut self) -> Result<BlendMesh> {
+        let mut mesh = self.mesh_shell(&self.materials, &self.materials, false)?;
+        let has_faces = self.face_count() != 0;
+        mesh.weights = std::mem::take(&mut self.weights);
+        if !mesh.vertex_groups.is_empty() { mesh.weights.resize(self.positions.len(), Vec::new()); }
+        mesh.positions = std::mem::take(&mut self.positions);
+        mesh.edges = std::mem::take(&mut self.edges).into_vec();
+        mesh.corner_verts = std::mem::take(&mut self.corner_verts).into_vec();
+        mesh.corner_edges = std::mem::take(&mut self.corner_edges).into_vec();
+        mesh.face_offsets = if has_faces { std::mem::take(&mut self.face_offsets).into_vec() } else { vec![0] };
+        Ok(mesh)
+    }
+
+    fn mesh_material_indices(&self, materials: &[u64], slots: &[u64], faces: usize) -> Result<Vec<i32>> {
         let slot_index = |id: &u64| {
             if *id == 0 && slots.is_empty() {
                 Some(0)
@@ -1003,16 +1351,17 @@ impl Geo {
                 slots.iter().position(|slot| slot == id)
             }
         };
-        let material_indices = match self.attr("material_index") {
+        match self.attr("material_index") {
             Some(Attr {
                 domain: Domain::Face,
                 data: Data::Int(indices),
                 ..
             }) => {
-                let map: Vec<Option<i32>> = materials
-                    .iter()
-                    .map(|id| slot_index(id).map(|i| i as i32))
-                    .collect();
+                let map: Vec<Option<i32>> = if materials == slots {
+                    (0..slots.len()).map(|i|Some(i as i32)).collect()
+                } else {
+                    materials.iter().map(|id| slot_index(id).map(|i| i as i32)).collect()
+                };
                 let last = materials.len().saturating_sub(1) as i32;
                 indices
                     .iter()
@@ -1023,7 +1372,7 @@ impl Geo {
                         map[index.clamp(0, last) as usize]
                             .context("geometry-nodes material slot is not bound")
                     })
-                    .collect::<Result<Vec<_>>>()?
+                    .collect()
             }
             Some(_) => bail!("unsupported material index attribute"),
             None => {
@@ -1032,20 +1381,31 @@ impl Geo {
                         .context("geometry-nodes material slot is not bound")?,
                     _ => 0,
                 };
-                vec![slot as i32; faces]
+                Ok(vec![slot as i32; faces])
             }
-        };
-        let flags = |name: &str, domain: Domain, count: usize| match self.attr(name) {
+        }
+    }
+
+    pub(super) fn mesh_payload(&self) -> Result<BlendMesh> {
+        self.mesh_payload_impl(true)
+    }
+
+    fn mesh_payload_impl(&self, copy_weights: bool) -> Result<BlendMesh> {
+        ensure!(!self.cloud, "point cloud lowered to mesh");
+        ensure!(self.instances.is_none(), "instances lowered to mesh");
+        ensure!(self.curves.is_none(), "curves lowered to mesh without Curve to Mesh");
+        ensure!(self.volume.is_none(),"volume lowered to mesh without conversion");
+        ensure!(self.layers.is_none(),"Grease Pencil lowered to mesh without conversion");
+        self.check()?;
+        let flags = |name: &str, domain: Domain| match self.attr(name) {
             Some(Attr {
                 domain: d,
                 data: Data::Bool(v),
                 ..
             }) if *d == domain => Ok(v.clone()),
             Some(_) => bail!("unsupported sharpness attribute"),
-            None => Ok(vec![false; count]),
+            None => Ok(Vec::new()),
         };
-        let mut weights = self.weights.clone();
-        weights.resize(self.positions.len(), Vec::new());
         let to_mesh_dom = |d: Domain| match d {
             Domain::Point => MeshDomain::Point,
             Domain::Edge => MeshDomain::Edge,
@@ -1193,25 +1553,29 @@ impl Geo {
             .and_then(|act| uv_maps.iter().find(|u| u.name == act))
             .or_else(|| uv_maps.first())
             .map_or_else(|| Vec::<[f32; 2]>::new().into(), |u| u.values.clone());
-        Ok(BlendMesh {
-            positions: self.positions.clone(),
-            edges: self.edges.clone(),
-            corner_verts: self.corner_verts.clone(),
-            corner_edges: self.corner_edges.clone(),
-            face_offsets: if faces == 0 {
-                vec![0]
+        let layers = self.attrs.iter().filter_map(|attr| {
+            if !matches!(attr.name.as_str(), ".select_vert" | ".select_edge" | ".select_poly"
+                | ".hide_vert" | ".hide_edge" | ".hide_poly" | "uv_seam") {
+                return None;
+            }
+            if let Data::Bool(values) = &attr.data {
+                let mut layer = AttributeLayer::from_bools(&attr.name,to_mesh_dom(attr.domain),values);
+                layer.single = attr.storage==Storage::Single;
+                Some(layer)
             } else {
-                self.face_offsets.clone()
-            },
-            material_indices,
-            sharp_face: flags("sharp_face", Domain::Face, faces)?,
-            sharp_edge: flags("sharp_edge", Domain::Edge, self.edges.len())?,
+                None
+            }
+        }).collect();
+        Ok(BlendMesh {
+            sharp_face: flags("sharp_face", Domain::Face)?,
+            sharp_edge: flags("sharp_edge", Domain::Edge)?,
             vertex_groups: self.groups.clone(),
-            weights,
+            weights: if copy_weights { self.weights.clone() } else { Vec::new() },
             uvs,
             uv_maps,
             float2_attributes,
             colors,
+            layers,
             custom_normals: self.custom_normal_layer(),
             ..BlendMesh::default()
         })
@@ -2265,11 +2629,13 @@ impl Geo {
         super::charge(budget, totals[0].max(totals[1]).max(totals[3]))?;
         let mut columns: Vec<Data> = names.iter().map(|n| Data::zeros(n.2, 0)).collect();
         if parts.iter().all(|g|g.curves.is_some()){
-            out.curves=Some(CurveLayout{ends:Vec::new(),cyclic:Vec::new()});
+            out.curves=Some(CurveLayout{ends:Vec::new(),cyclic:Vec::new(),knots:Default::default()});
         }
         out.cloud=parts.iter().all(|g|g.cloud);
         for part in parts {
             if let (Some(dst),Some(src))=(&mut out.curves,&part.curves) {
+                let offset = dst.ends.len();
+                dst.knots.extend(src.knots.iter().map(|(&spline,knots)| (offset+spline,knots.clone())));
                 dst.ends.extend(src.ends.iter().map(|&end|end+out.positions.len()));
                 dst.cyclic.extend_from_slice(&src.cyclic);
             }
@@ -2427,16 +2793,18 @@ fn box_distance_sq(min: [f32; 3], max: [f32; 3], p: [f32; 3]) -> f32 {
     sum
 }
 
-impl SurfaceTree {
+impl SurfaceView<'_> {
     pub(super) fn raycast(&self, source: [f32; 3], direction: [f32; 3], length: f32) -> Option<ClosestPoint> {
         let origin=glam::Vec3::from_array(source);
         let dir=glam::Vec3::from_array(direction).normalize_or_zero();
         if dir==glam::Vec3::ZERO||!origin.is_finite()||length<0.0||length.is_nan() {return None;}
         let mut best=None;
         let mut bound=length;
-        let mut pending=vec![0u32];
-        while let Some(index)=pending.pop() {
-            let node=&self.nodes[index as usize];
+        let mut pending = [0u32;32];
+        let mut count = 1;
+        while count != 0 {
+            count -= 1;
+            let node = &self.nodes[pending[count] as usize];
             let mut lo=0.0f32;
             let mut hi=bound;
             for axis in 0..3 {
@@ -2450,11 +2818,13 @@ impl SurfaceTree {
             }
             if hi<lo {continue;}
             if node.left!=u32::MAX {
-                pending.extend([node.right,node.left]);
+                pending[count] = node.right;
+                pending[count+1] = node.left;
+                count += 2;
                 continue;
             }
             for &i in &self.order[node.start as usize..node.end as usize] {
-                let [a,b,c]=self.tris[i as usize].map(|p|glam::Vec3::from_array(self.geometry.positions[p as usize]));
+                let [a,b,c]=self.tris[i as usize].map(|p|glam::Vec3::from_array(self.positions[p as usize]));
                 let ab=b-a;
                 let ac=c-a;
                 let p=dir.cross(ac);
@@ -2475,10 +2845,12 @@ impl SurfaceTree {
     }
 
     pub(super) fn triangle_normal(&self, index: usize) -> [f32; 3] {
-        let [a,b,c]=self.tris[index].map(|p|glam::Vec3::from_array(self.geometry.positions[p as usize]));
+        let [a,b,c]=self.tris[index].map(|p|glam::Vec3::from_array(self.positions[p as usize]));
         (b-a).cross(c-a).normalize_or_zero().to_array()
     }
+}
 
+impl SurfaceTree {
     pub(super) fn from_triangles(geometry: Rc<Geo>, tris: Vec<[u32; 3]>) -> Option<Self> {
         let positions = &geometry.positions;
         if tris.is_empty() {
@@ -2553,6 +2925,10 @@ impl SurfaceTree {
         let vertices = self.tris[hit.tri].map(|v| glam::Vec3::from_array(self.geometry.positions[v as usize]));
         let distances = vertices.map(|v| p.distance_squared(v));
         (0..3).min_by(|&a, &b| distances[a].total_cmp(&distances[b])).unwrap_or(0)
+    }
+
+    pub(super) fn triangles(&self) -> &[[u32; 3]] {
+        &self.tris
     }
 
     pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
@@ -2896,10 +3272,10 @@ pub(super) fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Geo {
     let faces = face_offsets.len() - 1;
     let mut geo = Geo {
         positions,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
+        face_offsets: face_offsets.into(),
         complete: true,
         ..Geo::default()
     };

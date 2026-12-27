@@ -334,13 +334,11 @@ fn max_texture_edge_scales_exported_textures_and_leaves_the_scene_images() {
     });
 }
 
-/// The same native writer exporting in place, through bpy.ops.export_scene.gltf in a script (no
-/// staging directory), with each operator format matched by asset.export.
+/// The same writer exporting in place, through ba.asset.export in a script (no staging
+/// directory), in each format.
 const IN_PLACE: &str = r#"
-const options = {use_selection: false, export_apply: true, export_cameras: true,
-                 export_lights: true, export_tangents: true};
-await bpy.ops.export_scene.gltf({...options, filepath: params.dir + '/scene.glb', export_format: 'GLB'});
-await bpy.ops.export_scene.gltf({...options, filepath: params.dir + '/sep/scene.gltf', export_format: 'GLTF_SEPARATE'});
+await ba.asset.export({path: params.dir + '/scene.glb'});
+await ba.asset.export({path: params.dir + '/sep/scene.gltf', format: 'GLTF_SEPARATE'});
 return 0;
 "#;
 

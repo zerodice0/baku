@@ -224,7 +224,7 @@ impl Writer<'_> {
             }
         }
         let mut rig_nodes = Vec::with_capacity(deform.rigs.len());
-        for rig in &deform.rigs {
+        for (rig_index,rig) in deform.rigs.iter().enumerate() {
             let bind = rig
                 .joints
                 .iter()
@@ -236,8 +236,11 @@ impl Writer<'_> {
                 })
                 .collect::<Vec<_>>();
             let ibm = self.accessor(&bind, "MAT4", false);
-            let (armature, written_world) =
+            let (mut armature, written_world) =
                 pose_node(&rig.name, axes * rig.world.as_dmat4(), warnings);
+            if let Some(extras)=deform.armature_extras.get(&rig_index) {
+                armature["extras"]=extras.clone();
+            }
             let index = push(self.json, "nodes", armature);
             rig_nodes.push(index);
             list(&mut self.json["scenes"][0], "nodes").push(json!(index));
@@ -245,11 +248,14 @@ impl Writer<'_> {
             for joint in &rig.joints {
                 let parent = joint.parent.map_or(index, |p| index + 1 + p);
                 let world = joint.parent.map_or(written_world, |p| parents[p]);
-                let (node, local) = pose_node(
+                let (mut node, local) = pose_node(
                     &joint.name,
                     world.inverse() * axes * joint.pose.as_dmat4(),
                     warnings,
                 );
+                if let Some(extras)=deform.bone_extras.get(&rig_index).and_then(|bones|bones.get(&joint.name)) {
+                    node["extras"]=extras.clone();
+                }
                 let child = push(self.json, "nodes", node);
                 list(&mut self.json["nodes"][parent], "children").push(json!(child));
                 parents.push(world * local);

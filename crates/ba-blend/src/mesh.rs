@@ -8,10 +8,18 @@
 //! (`CD_MDEFORMVERT`) are read from `Mesh.vert_data` / `Mesh.vdata`.
 
 pub mod cache;
+mod layers;
 mod split;
 pub mod usd;
 
-use crate::{Blend, Dna, Error, Result, Value};
+pub use layers::{
+    linear_to_srgb,
+    ATTR_BOOL, ATTR_BYTE_COLOR, ATTR_FLOAT, ATTR_FLOAT2, ATTR_FLOAT3, ATTR_FLOAT4, ATTR_FLOAT4X4,
+    ATTR_FLOAT_COLOR, ATTR_INT16_2D, ATTR_INT32, ATTR_INT32_2D, ATTR_INT8, ATTR_QUATERNION,
+    ATTR_STRING, AttributeLayer, AttributeMix, attribute_stride, gather_layers,
+};
+
+use crate::{Blend, Dna, Error, Result, Value, codec::BlockPayload};
 use rayon::prelude::*;
 
 const DT_BOOL: i16 = 0;
@@ -115,6 +123,8 @@ pub struct Mesh {
     pub float2_attributes: Vec<Float2Attribute>,
     /// Effective material slot per face, clamped as in Cycles (0 if none).
     pub material_indices: Vec<i32>,
+    /// Evaluated data-block material slots, in the same index space as the faces.
+    pub evaluated_material_slots: Option<std::sync::Arc<[u64]>>,
     /// Per-face flat-shading flag.
     pub sharp_face: Vec<bool>,
     /// Per-edge sharp flag.
@@ -132,16 +142,25 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     /// All color attributes, byte colors decoded from sRGB to linear.
     pub colors: Vec<ColorAttribute>,
+    /// Generic attributes in stored form, filled by modifier evaluation and
+    /// empty on a mesh read from a file. See [`AttributeLayer`].
+    pub layers: Vec<AttributeLayer>,
 }
 
 impl Mesh {
     /// Replace the entire coordinate domain without first copying the old
     /// coordinate and normal buffers.
-    pub fn with_deformed_positions(
-        self: std::sync::Arc<Self>, positions: Vec<[f32; 3]>,
+    /// Position caches replace coordinates, not the authored normal attribute.
+    pub fn with_replaced_positions(
+        self: std::sync::Arc<Self>, positions: Vec<[f32; 3]>, preserve_normals: bool,
     ) -> Self {
         match std::sync::Arc::try_unwrap(self) {
-            Ok(mesh) => Self { positions, normals: Vec::new(), custom_normals: None, ..mesh },
+            Ok(mut mesh) => {
+                mesh.positions = positions;
+                mesh.normals = Vec::new();
+                if !preserve_normals { mesh.custom_normals = None; }
+                mesh
+            }
             Err(mesh) => Self {
                 old: mesh.old,
                 name: mesh.name.clone(),
@@ -154,6 +173,7 @@ impl Mesh {
                 uv_maps: mesh.uv_maps.clone(),
                 float2_attributes: mesh.float2_attributes.clone(),
                 material_indices: mesh.material_indices.clone(),
+                evaluated_material_slots: mesh.evaluated_material_slots.clone(),
                 sharp_face: mesh.sharp_face.clone(),
                 sharp_edge: mesh.sharp_edge.clone(),
                 crease_edges: mesh.crease_edges.clone(),
@@ -161,8 +181,9 @@ impl Mesh {
                 vertex_groups: mesh.vertex_groups.clone(),
                 weights: mesh.weights.clone(),
                 normals: Vec::new(),
-                custom_normals: None,
+                custom_normals: if preserve_normals { mesh.custom_normals.clone() } else { None },
                 colors: mesh.colors.clone(),
+                layers: mesh.layers.clone(),
             },
         }
     }
@@ -171,9 +192,15 @@ impl Mesh {
         split::resolve(self)
     }
 
+    /// Interpret a stored short-pair layer without copying the mesh or replacing its normals.
+    /// A zero-filled layer uses the automatic normals.
+    pub fn decode_corner_normal_pairs(&self, pairs: &[[i16; 2]]) -> Result<Option<Vec<[f32; 3]>>> {
+        split::decode_pairs(self, pairs)
+    }
+
     pub fn auto_corner_normals(&self) -> Result<Vec<[f32; 3]>> {
         let mut normals = vec![[0.; 3]; self.corner_verts.len()];
-        split::visit_fans(self, |fan, _, n, _, _, _| {
+        split::visit_fans(self, &self.sharp_edge, false, |fan, _, n, _| {
             for &i in fan {
                 normals[i] = n;
             }
@@ -186,7 +213,48 @@ impl Mesh {
         input: &[[f32; 3]],
         from_vertices: bool,
     ) -> Result<(Vec<[i16; 2]>, Vec<bool>)> {
-        split::encode_normals(self, input, from_vertices)
+        split::encode_normals(self, input, from_vertices, false)
+    }
+
+    /// Encode evaluated corner normals without renormalizing their components.
+    pub fn encode_evaluated_corner_normals(
+        &self,
+        input: &[[f32; 3]],
+    ) -> Result<(Vec<[i16; 2]>, Vec<bool>)> {
+        split::encode_normals(self, input, false, true)
+    }
+
+    /// Edit encoded normals without splitting existing smooth fans or rewriting untouched loops.
+    pub fn edit_corner_normal_fans(
+        &self,
+        slots: &mut [[i16; 2]],
+        mut map: impl FnMut(&[usize], [f32; 3]) -> Option<[f32; 3]>,
+    ) -> Result<()> {
+        if slots.len() != self.corner_verts.len() {
+            return Err(Error::Invalid("invalid custom normal count"));
+        }
+        split::visit_fans(self, &self.sharp_edge, false, |fan, _, n, basis| {
+            let (first, last, alpha) = basis();
+            let old=split::decode(n,first,last,alpha,slots[fan[0]]);
+            if let Some(direction) = map(fan, old) {
+                let pair = split::encode(n, first, last, alpha, direction);
+                for &c in fan {
+                    slots[c] = pair;
+                }
+            }
+        })
+    }
+
+    /// Apply the same smooth-fan edits to a vector normal attribute.
+    pub fn edit_corner_normal_vectors(
+        &self,rows:&mut [[f32;3]],mut map:impl FnMut(&[usize],[f32;3])->Option<[f32;3]>,
+    )->Result<()> {
+        if rows.len()!=self.corner_verts.len() {return Err(Error::Invalid("invalid custom normal count"));}
+        split::visit_fans(self, &self.sharp_edge, false, |fan, _, _, _| {
+            if let Some(direction)=map(fan,rows[fan[0]]) {
+                for &c in fan {rows[c]=direction;}
+            }
+        })
     }
 
     /// Coordinates of a named UV/float2 layer.
@@ -226,26 +294,82 @@ impl Blend<'_> {
     /// Extract every mesh ID in file order. A malformed mesh yields one
     /// `Err` item and iteration continues with the next ID.
     pub fn meshes(&self) -> impl Iterator<Item = Result<Mesh>> + '_ {
-        self.ids("ME").map(|id| extract_mesh(self, id, true))
+        self.ids("ME").map(|id| extract_mesh(self, id, NormalPolicy::Derived, true))
     }
 
     /// Read one mesh without materializing unrelated meshes in the same file.
     pub fn mesh(&self, old: u64) -> Result<Mesh> {
-        self.read_mesh(old, true)
+        self.read_mesh(old, NormalPolicy::Derived, true)
+    }
+
+    /// Plain geometry for rendering. A fully flat mesh uses face normals,
+    /// not a duplicate calculated point-normal column.
+    pub fn mesh_for_render(&self, old: u64) -> Result<Mesh> {
+        self.read_mesh(old, NormalPolicy::UnlessFlat, true)
+    }
+
+    /// Pin the packed integer columns of a mapped .blend without decoding them.
+    pub fn mapped_polygon_columns(
+        &self, old: u64, offset_count: usize, corner_count: usize,
+    ) -> Option<[BlockPayload; 2]> {
+        self.mapping()?;
+        let mesh = self.get(old)?;
+        let offset_old = match mesh.ptr("poly_offset_indices") {
+            0 => mesh.ptr("face_offset_indices"),
+            offset_old => offset_old,
+        };
+        let mut corner_old = None;
+        visit_storage_attrs(mesh, |attr| {
+            if attr.name == ".corner_vert" && attr.domain == 3 && attr.data_type == DT_INT32 {
+                if !attr.single && attr.stride == 4 && attr.count == corner_count {
+                    corner_old = Some(attr.old);
+                }
+                return false;
+            }
+            true
+        }).ok()?;
+        Some([
+            self.shared_local_payload(old, offset_old)?.slice(0..offset_count.checked_mul(4)?)?,
+            self.shared_local_payload(old, corner_old?)?.slice(0..corner_count.checked_mul(4)?)?,
+        ])
+    }
+
+    /// Re-read the authored custom normals after a topology-preserving
+    /// deformation. A packed corner normal is relative to the new fan space.
+    pub fn refresh_deformed_custom_normals(&self, mesh: &mut Mesh) -> Result<()> {
+        let id = self.get(mesh.old).ok_or(Error::Invalid("missing mesh ID"))?;
+        let attrs = read_storage_attrs(id)?;
+        mesh.custom_normals = custom_normals(&attrs, [
+            mesh.positions.len(), mesh.edges.len(), mesh.face_count(), mesh.corner_verts.len(),
+        ])?;
+        split::resolve(mesh)
     }
 
     /// Read editable geometry and explicit normal attributes, omitting
     /// derived vertex normals when no custom normal layer is present.
     pub fn mesh_for_edit(&self, old: u64) -> Result<Mesh> {
-        self.read_mesh(old, false)
+        self.read_mesh(old, NormalPolicy::Explicit, true)
     }
 
-    fn read_mesh(&self, old: u64, compute_normals: bool) -> Result<Mesh> {
+    /// Editable geometry without deform-vertex rows, for operations that read those on demand.
+    pub fn mesh_for_weight_paint(&self, old: u64) -> Result<Mesh> {
+        self.read_mesh(old, NormalPolicy::Explicit, false)
+    }
+
+    fn read_mesh(&self, old: u64, normals: NormalPolicy, read_weights: bool) -> Result<Mesh> {
         let id = self
             .get(old)
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
-        extract_mesh(self, id, compute_normals)
+        extract_mesh(self, id, normals, read_weights)
+    }
+
+    /// Borrow the authored float3 position column and its single-value storage flag.
+    /// A document clone sharing this same byte slice has not edited the column.
+    pub fn mesh_position_storage(&self, old: u64) -> Option<(&[u8], bool)> {
+        let mesh = self.get(old).filter(|value| value.ty() == "Mesh")?;
+        let positions = storage_position(mesh).ok()??;
+        Some((&positions.bytes[..positions.count.checked_mul(positions.stride)?], positions.single))
     }
 
     /// Bounds of authored mesh positions, without decoding faces, normals or UVs.
@@ -357,6 +481,40 @@ impl Blend<'_> {
             });
         }
         Ok((out, complete))
+    }
+
+    /// The floats of one element of a `float3`, quaternion or `float4x4`
+    /// attribute (`domain` 0..3 point/edge/face/corner), with the index
+    /// clamped into the domain as sampling constraints do.
+    pub fn attribute_floats(
+        &self, mesh: &Mesh, name: &str, domain: i8, data_type: i16, index: i64,
+    ) -> Result<Option<Vec<f32>>> {
+        let id = self
+            .get(mesh.old)
+            .filter(|v| v.ty() == "Mesh")
+            .ok_or(Error::Invalid("missing mesh ID"))?;
+        let count = match domain {
+            0 => mesh.positions.len(),
+            1 => mesh.edges.len(),
+            2 => mesh.face_count(),
+            3 => mesh.corner_verts.len(),
+            _ => return Ok(None),
+        };
+        let attrs = read_storage_attrs(id)?;
+        let Some(attr) = attrs
+            .iter()
+            .find(|a| a.name == name && a.domain == domain && a.data_type == data_type)
+        else {
+            return Ok(None);
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        let index = index.clamp(0, count as i64 - 1) as usize;
+        attr.len(Some(count))?;
+        let bytes = attr.elem(index)?;
+        let floats = bytes.len() / 4;
+        (0..floats).map(|i| f32_at(bytes, i * 4)).collect::<Result<Vec<_>>>().map(Some)
     }
 
     /// Fetch an edge-domain bevel weight attribute from `AttributeStorage`.
@@ -543,7 +701,13 @@ impl RawAttr<'_> {
     }
 }
 
-fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, compute_normals: bool) -> Result<Mesh> {
+enum NormalPolicy {
+    Derived,
+    UnlessFlat,
+    Explicit,
+}
+
+fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, normals: NormalPolicy, read_weights: bool) -> Result<Mesh> {
     let old = id.old();
     let name = id.id_name().to_string();
     let verts_n = optional_count(id, "verts_num", "totvert")?;
@@ -604,13 +768,28 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, compute_normals: bool) 
         );
     }
 
-    let colors = extract_colors(
+    let mut colors = extract_colors(
         &attrs,
         &positions,
         &edges,
         raw_faces_count,
         raw_corners_count,
     )?;
+    // Use the same typed column as the polygon modifier and Geometry Nodes
+    // bridges, so each topology operation owns its point correspondence.
+    if let Some(velocity) = attrs.iter().find(|a| {
+        a.name == "velocity" && a.domain == 0 && a.data_type == DT_FLOAT3
+    }) {
+        let values = decode_attr(velocity, Some(positions.len()), |bytes| {
+            let [x, y, z] = decode_f32::<3>(bytes)?;
+            Ok([x, y, z, 1.])
+        })?;
+        colors.push(ColorAttribute {
+            name: ".ba_pv.velocity".into(),
+            domain: MeshDomain::Point,
+            values,
+        });
+    }
     let custom_normals = custom_normals(
         &attrs,
         [
@@ -641,12 +820,18 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, compute_normals: bool) 
         .list("vertex_group_names")
         .map(|group| group.string("name").to_string())
         .collect();
-    let weights = extract_weights(blend, id, positions.len(), &vertex_groups)?;
-    let normals = if compute_normals || custom_normals.is_some() {
+    let weights = if read_weights { extract_weights(blend, id, positions.len(), &vertex_groups)? } else { Vec::new() };
+    let derive = match normals {
+        NormalPolicy::Derived => true,
+        NormalPolicy::UnlessFlat => raw_faces_count == 0 || sharp_face.len() != raw_faces_count
+            || sharp_face.contains(&false),
+        NormalPolicy::Explicit => false,
+    };
+    let normals = if derive || custom_normals.is_some() {
         vertex_normals(&positions, &corner_verts, &face_offsets, custom_normals.as_ref())?
     } else {
         // Preserve the range and face-size checks the normal pass would make.
-        if face_offsets.windows(2).any(|w| w[1] - w[0] < 3) {
+        if face_offsets.windows(2).any(|w| w[1] != w[0] && w[1] - w[0] < 3) {
             return Err(Error::Invalid("invalid polygon"));
         }
         if corner_verts.iter().any(|&v| v as usize >= positions.len()) {
@@ -667,6 +852,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, compute_normals: bool) 
         uv_maps,
         float2_attributes,
         material_indices,
+        evaluated_material_slots: None,
         sharp_face,
         sharp_edge,
         crease_edges,
@@ -676,6 +862,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>, compute_normals: bool) 
         normals,
         custom_normals,
         colors,
+        layers: Vec::new(),
     };
     if id.field("totcol").is_some() {
         let last = id
@@ -1022,6 +1209,11 @@ fn custom_data_layer_offsets(dna: &Dna) -> Result<(usize, usize, usize)> {
     Ok((stride, ty.offset, data.offset))
 }
 
+/// A named group can exist without a deform layer; modifiers then ignore its weights.
+pub fn has_deform_weights(blend: &Blend<'_>, mesh: Value<'_>) -> Result<bool> {
+    Ok(find_deform_verts(blend, mesh)?.is_some_and(|data| !data.is_empty()))
+}
+
 /// Vertex group weights of a mesh ID, exactly as [`Blend::mesh`] decodes them.
 pub fn vertex_weights(
     blend: &Blend<'_>,
@@ -1179,11 +1371,33 @@ pub fn vertex_normals(
     }
     let mut sums = filled_vec([0.; 3], positions.len())?;
     let mut used = filled_vec(false, positions.len())?;
+    vertex_normals_into(positions, corners, offsets, custom, &mut sums, &mut used)?;
+    Ok(sums)
+}
+
+pub fn vertex_normals_into(
+    positions: &[[f32; 3]], corners: &[i32], offsets: &[i32], custom: Option<&CustomNormals>,
+    sums: &mut [[f32; 3]], used: &mut [bool],
+) -> Result<()> {
+    if let Some(CustomNormals::Float(MeshDomain::Point, values)) = custom {
+        if values.len() != sums.len() { return Err(Error::Invalid("point normal length mismatch")); }
+        sums.copy_from_slice(values);
+        return Ok(());
+    }
+    if sums.len() != positions.len() || used.len() != positions.len() {
+        return Err(Error::Invalid("vertex normal length mismatch"));
+    }
+    sums.fill([0.; 3]);
+    used.fill(false);
     for (face, pair) in offsets.windows(2).enumerate() {
         let start = pair[0] as usize;
         let verts = corners
             .get(start..pair[1] as usize)
             .ok_or(Error::Invalid("face outside corners"))?;
+        if verts.is_empty() {
+            // An RNA-created face has no normal until its corners are written.
+            continue;
+        }
         if verts.len() < 3 {
             return Err(Error::Invalid("invalid polygon"));
         }
@@ -1209,7 +1423,7 @@ pub fn vertex_normals(
     for (i, sum) in sums.iter_mut().enumerate() {
         *sum = normalize(if used[i] { *sum } else { positions[i] });
     }
-    Ok(sums)
+    Ok(())
 }
 
 /// Recompute one geometric vertex normal from a validated mesh. Incident
@@ -1363,6 +1577,7 @@ fn attr_stride(data_type: i16) -> Option<usize> {
         9 => Some(4),
         10 => Some(16),
         11 => Some(16),
+        12 => Some(256),
         13 => Some(16),
         _ => None,
     }

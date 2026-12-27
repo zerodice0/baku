@@ -2,8 +2,12 @@ use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, Value, uni
 
 #[path = "mask_batch.rs"]
 mod batch;
+#[path = "mask_extra.rs"]
+mod extra;
+pub(in crate::dom) use extra::SplineClipboard;
 
 const VECTOR: i64 = 2;
+const CLIP_PARENT:i64=u16::from_le_bytes(*b"MC") as i64;
 const HANDLES: &[(&str, i64)] = &[
     ("FREE", 0),
     ("AUTO", 1),
@@ -20,27 +24,37 @@ impl NativeEngine {
         self.edit(|e| e.ptr(space.key, "mask_info.mask", mask.old()))
     }
 
-    pub fn vse_mask_start_spline(&mut self, mask: Handle, xy: [f32; 2]) -> Result<()> {
-        let record = self.value(mask)?;
-        let index = record.int("masklay_act").max(0) as usize;
-        let active = record.list("masklayers").nth(index);
-        let layer = if let Some(l) = active {
-            if l.ptr("act_point") != 0 {
-                return Err(ShimError::unsupported(format!("'location'={xy:?} cannot extend or split the active mask spline")));
-            }
-            self.handle(Key::data(mask.owner(), l.old()))?
-        } else {
-            self.vse_mask_child(mask, "MaskLayer")?
-        };
-        let spline = self.vse_mask_child(layer, "")?;
-        self.edit(|e| {
-            let s = e.value(spline.key)?;
-            let p = Key::data(spline.owner(), s.ptr("points"));
-            e.floats(p, "bezt.vec", &[xy[0], xy[1], 0., xy[0], xy[1], 0., xy[0], xy[1], 0.])?;
-            e.floats(p, "bezt.weight", &[0.])?;
-            for name in ["bezt.f1", "bezt.f2", "bezt.f3"] { e.int(p, name, 1)?; }
-            e.ptr(layer.key, "act_spline", spline.old())?;
-            e.ptr(layer.key, "act_point", p.old)
+    fn mask_layer_for_geometry(&mut self,mask:Handle)->Result<(Handle,i64)>{
+        let record=self.value(mask)?;
+        let index=record.int("masklay_act");
+        if let Ok(i)=usize::try_from(index)
+            && let Some(layer)=record.list("masklayers").nth(i).filter(|l|batch::eligible(*l)){
+            return Ok((self.handle(Key::data(mask.owner(),layer.old()))?,index));
+        }
+        let index=record.list("masklayers").count() as i64;
+        Ok((self.vse_mask_child(mask,"MaskLayer")?,index))
+    }
+
+    fn vse_mask_start_spline(&mut self, mask: Handle, xy: [f32; 2]) -> Result<()> {
+        self.transaction(|e|{
+            let (layer,index)=e.mask_layer_for_geometry(mask)?;
+            e.vse_mask_batch(mask,"selection","DESELECT")?;
+            e.edit(|e|{
+                let l=e.value(layer.key)?;
+                let (spline,p)=add_spline(e,layer.key,1,1)?;
+                e.floats(p,"bezt.vec",&[xy[0],xy[1],0.,xy[0],xy[1],0.,xy[0],xy[1],0.])?;
+                for name in ["bezt.h1","bezt.h2"]{e.int(p,name,3)?;}
+                for name in ["bezt.f1","bezt.f2","bezt.f3"]{e.int(p,name,1)?;}
+                e.int(p,"parent.id_type",CLIP_PARENT)?;
+                if l.ptr("splines_shapes.first")!=0{
+                    let n=l.list("splines").map(|s|s.int("tot_point").max(0) as usize).sum::<usize>();
+                    batch::remap_shapes(e,mask.owner(),l,&(0..n).collect::<Vec<_>>(),
+                        &[[xy[0],xy[1],xy[0],xy[1],xy[0],xy[1],0.,0.]])?;
+                }
+                e.int(mask.key,"masklay_act",index)?;
+                e.ptr(layer.key,"act_spline",spline.old)?;
+                e.ptr(layer.key,"act_point",p.old)
+            })
         })
     }
 
@@ -254,6 +268,9 @@ impl NativeEngine {
             "co" => serde_json::json!(&xyz[3..5]),
             "handle_right" => serde_json::json!(&xyz[6..8]),
             "weight" => serde_json::json!(p.float("bezt.weight")),
+            "select" | "select_control_point" => serde_json::json!(p.int("bezt.f2") & 1 != 0),
+            "select_left_handle" => serde_json::json!(p.int("bezt.f1") & 1 != 0),
+            "select_right_handle" => serde_json::json!(p.int("bezt.f3") & 1 != 0),
             "handle_type" | "handle_left_type" | "handle_right_type" => {
                 let h = p.int(if property == "handle_right_type" {
                     "bezt.h2"
@@ -320,6 +337,13 @@ impl NativeEngine {
                     write(dst, at + 4, y);
                 }
                 "weight" => write(dst, layout.weight, number(value)?.clamp(0., 1.)),
+                "select" | "select_control_point" | "select_left_handle" | "select_right_handle" => {
+                    let index = match property { "select_left_handle" => 0, "select_right_handle" => 2, _ => 1 };
+                    let at = layout.selection[index];
+                    let selected = value.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
+                    dst[at] = (dst[at] & !1) | u8::from(selected);
+                    return Ok(());
+                }
                 "handle_type" | "handle_left_type" | "handle_right_type" => {
                     let ty = HANDLES
                         .iter()
@@ -339,6 +363,19 @@ impl NativeEngine {
             Ok(())
         })
     }
+}
+
+fn add_spline(e:&mut Edit<'_>,layer:Key,len:usize,flags:i64)->Result<(Key,Key)>{
+    let owner=layer.owner;
+    let spline=e.add(owner,"MaskSpline",1)?;
+    let points=e.add(owner,"MaskSplinePoint",len)?;
+    e.ptr(spline,"points",points.old)?;
+    e.int(spline,"tot_point",len as i64)?;
+    e.int(spline,"weight_interp",2)?;
+    e.int(spline,"flag",flags)?;
+    e.int(spline,"parent.id_type",CLIP_PARENT)?;
+    e.push(layer,"splines",spline)?;
+    Ok((spline,points))
 }
 
 fn remove_spline(e: &mut Edit<'_>, owner: u64, s: Value<'_>) -> Result<()> {
@@ -393,58 +430,16 @@ impl PointLayout {
         };
         for i in 0..n {
             let offs = i * self.stride;
-            let p = co(data, i);
-            let left = co(
-                data,
-                if i > 0 || cyclic {
-                    (i + n - 1) % n
-                } else {
-                    (i + 1).min(n - 1)
-                },
-            );
-            let right = co(
-                data,
-                if i + 1 < n || cyclic {
-                    (i + 1) % n
-                } else {
-                    i.saturating_sub(1)
-                },
-            );
-            let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
-            let mut a = sub(p, left);
-            let mut b = sub(right, p);
-            if !cyclic && i == 0 {
-                a = b;
-            }
-            if !cyclic && i + 1 == n {
-                b = a;
-            }
-            let [h1, h2] = [data[offs + self.h1] as i64, data[offs + self.h2] as i64];
-            let mut auto = [0.; 2];
-            let mut spans = [0.; 2];
-            if h1 == 1 || h2 == 1 {
-                let nonzero = |x: f32| if x == 0. { 1. } else { x };
-                let la = nonzero(a[0].hypot(a[1]));
-                let lb = nonzero(b[0].hypot(b[1]));
-                auto = [a[0] / la + b[0] / lb, a[1] / la + b[1] / lb];
-                let length = auto[0].hypot(auto[1]) * 2.5614;
-                if length > 0. {
-                    let la = la.min(5. * lb);
-                    let lb = lb.min(5. * la);
-                    spans = [-la / length, lb / length];
-                }
-            }
-            for (ty, off, d, f, af) in [
-                (h1, 0, a, -1. / 3., spans[0]),
-                (h2, 24, b, 1. / 3., spans[1]),
-            ] {
-                let (dir, factor) = match ty {
-                    VECTOR => (d, f),
-                    1 => (auto, af),
-                    _ => continue,
-                };
-                write(data, offs + self.vector + off, p[0] + dir[0] * factor);
-                write(data, offs + self.vector + off + 4, p[1] + dir[1] * factor);
+            let previous = (cyclic || i > 0).then(|| co(data, (i + n - 1) % n));
+            let next = (cyclic || i + 1 < n).then(|| co(data, (i + 1) % n));
+            let types = [data[offs + self.h1] as i64, data[offs + self.h2] as i64];
+            let at = offs + self.vector;
+            let mut handles = [0, 12, 24].map(|off| [read(data, at + off), read(data, at + off + 4)]);
+            crate::blend_bridge::motion_tracking::mask_point_handles(
+                previous, next, types, data[offs + self.selection[0]] & 1 != 0, &mut handles);
+            for (off, [x, y]) in [(0, handles[0]), (24, handles[2])] {
+                write(data, at + off, x);
+                write(data, at + off + 4, y);
             }
         }
     }

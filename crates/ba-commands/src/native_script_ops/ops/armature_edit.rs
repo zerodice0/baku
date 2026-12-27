@@ -11,7 +11,8 @@ const TAIL: i64 = 4;
 const SELECT: i64 = BONE | HEAD | TAIL;
 const CONNECTED: i64 = 1 << 4;
 const HIDDEN: i64 = 1 << 10;
-const LOCKED_SELECTION: i64 = 1 << 15;
+const LOCKED_SELECTION: i64 = 1 << 21;
+const LOCKED_EDIT: i64 = 1 << 19;
 
 pub(super) fn boolean(kw: &Map<String, Value>, key: &str, default: bool) -> Rna<bool> {
     match kw.get(key) {
@@ -170,17 +171,21 @@ fn primitive(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets) -> Rna<
     let deform = boolean(kw, "use_deform", true)?;
     let space = choice(kw, "space", "OBJECT", &["WORLD", "OBJECT"])?;
     let align = choice(kw, "align", "UP", &["UP", "AXES", "3D_CURSOR", "3D_VIEW"])?;
-    if align == "3D_VIEW" { return Err(ShimError::unsupported("'align' = '3D_VIEW' needs a 3D region")) }
     let inverse = inverse_object(e, ob)?;
     let head = cursor(e, ob)?;
     let (direction, z) = if align == "3D_CURSOR" {
         let s = e.active_scene()?;
         let a = e.value(s)?.floats::<3>("cursor.rotation_euler");
-        let q = glam::Quat::from_euler(glam::EulerRot::XYZ, a[0], a[1], a[2]);
+        let q = glam::Quat::from_euler(glam::EulerRot::XYZEx, a[0], a[1], a[2]);
         (q * Vec3::Y, q * Vec3::Z)
+    } else if align == "3D_VIEW" {
+        let view = if t.area_space(e).is_some_and(|(kind,_)| kind == 1) {
+            super::viewport::Viewport::from_context(e,t)?.inverse_view
+        } else { glam::Mat4::IDENTITY };
+        (view.y_axis.truncate(), view.z_axis.truncate())
     } else if align == "AXES" { (Vec3::Y, Vec3::Z) }
     else { (Vec3::Z, -Vec3::Y) };
-    let (direction, z) = if space == "WORLD" {
+    let (direction, z) = if space == "WORLD" || matches!(align, "3D_VIEW" | "3D_CURSOR") {
         (inverse.transform_vector3(direction.as_dvec3()).as_vec3(), inverse.transform_vector3(z.as_dvec3()).as_vec3())
     } else { (direction, z) };
     let tail = head + direction * length;
@@ -230,15 +235,17 @@ fn duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
     for (b, bits) in bones.iter_mut().zip(selection) { b.flag = bits; }
     let active = e.armature_active_bone(arm)?;
     let mut copies = HashMap::new();
+    let mut used: HashSet<_> = bones.iter().map(|b| b.name.clone()).collect();
     for b in bones.iter().filter(|b| b.selected()) {
         let parent = b.parent.map(|p| copies.get(&p).copied().unwrap_or(p));
-        let flipped = flip.then(|| flipped_name(&b.name, false));
+        let flipped = flip.then(|| flipped_name(&b.name, false)).filter(|name| !used.contains(name));
         let name = flipped.as_deref().unwrap_or(&b.name);
         let renamed = (!search.is_empty()).then(|| name.replace(search, replace));
         let copy = copy_bone(e, arm, b, renamed.as_deref().unwrap_or(name), parent, b.head + delta, b.tail + delta, b.roll)?;
         if b.connected() && b.parent.is_some_and(|p| !copies.contains_key(&p)) {
             flag(e, copy, CONNECTED, 0)?;
         }
+        used.insert(e.value(copy)?.string("name").to_owned());
         copies.insert(b.id, copy);
         flag(e, copy, SELECT, SELECT)?;
     }
@@ -246,7 +253,62 @@ fn duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
     if op == "duplicate_move" { transform_joint_radii(e, &bones)?; }
     if let Some(active) = active.and_then(|b| copies.get(&b)) { e.set_armature_bone_focus(arm, Some(*active))? }
     e.sync_armature_poses(arm)?;
+    for b in &bones {
+        if let Some(&copy) = copies.get(&b.id) { copy_pose_settings(e, ob, b.id, copy)?; }
+    }
+    e.remap_duplicated_bone_links(ob,&copies,false)?;
     Ok(FINISHED)
+}
+
+fn copy_pose_settings(e: &mut NativeEngine, object: Handle, source: Handle, destination: Handle) -> Rna<()> {
+    let source = e.find_pose_bone(object, e.value(source)?.string("name"))?;
+    let destination = e.find_pose_bone(object, e.value(destination)?.string("name"))?;
+    e.copy_pose_channel_configuration(source,destination)
+}
+
+fn click_extrude(e:&mut NativeEngine,t:&Targets)->Rna<&'static str> {
+    let (ob,arm)=object_and_data(e,t)?;
+    let snapshot=bones(e,arm)?;
+    let active=e.armature_active_bone(arm)?;
+    let Some((source,from_tail))=snapshot.iter().find(|b|b.visible&&(b.flag&TAIL!=0||Some(b.id)==active))
+        .map(|b|(b,true)).or_else(||snapshot.iter().find(|b|b.visible&&b.flag&HEAD!=0).map(|b|(b,false)))
+    else{return Ok(CANCELLED)};
+    let event=t.member_value("event").filter(|_|t.invoked());
+    let mut target=Vec3::from(e.value(t.scene(e)?)?.floats::<3>("cursor.location"));
+    if t.invoked() {
+        let Some(event)=event else{return Ok("PASS_THROUGH")};
+        let px=|k|event.get(k).and_then(Value::as_f64).map(|x|x as f32);
+        let (Some(x),Some(y))=(px("mouse_region_x"),px("mouse_region_y"))else{return Ok("PASS_THROUGH")};
+        target=super::viewport::Viewport::from_context(e,t)?.world_at(glam::Vec2::new(x,y),target);
+    }
+    let world=super::mesh_edit::object_world_dmat4(e,ob)?;
+    let inverse=world.inverse();
+    let relative=target.as_dvec3()-world.w_axis.truncate();
+    let mirrored=if e.value(arm)?.int("flag")&(1<<8)!=0 {
+        let name=flipped_name(&source.name,false);
+        snapshot.iter().find(|b|b.name==name&&b.id!=source.id)
+    }else{None};
+    clear_selection(e,&snapshot)?;
+    for (b,offset) in std::iter::once((source,relative)).chain(mirrored.map(|b|(b,glam::DVec3::new(-relative.x,relative.y,relative.z)))) {
+        let head=if from_tail{b.tail}else{b.head};
+        let parent=if from_tail{Some(b.id)}else{b.parent};
+        let tail=inverse.transform_vector3(offset).as_vec3();
+        let direction=(b.tail-b.head).normalize_or_zero();
+        let rest=glam::Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(direction.to_array(),b.roll));
+        let child=new_bone(e,arm,&b.name,head,tail,parent,roll_to_z(head,tail,rest.z_axis))?;
+        copy_collections(e,b.id,child)?;
+        flag(e,child,SELECT|CONNECTED,TAIL|if from_tail{CONNECTED}else{0})?;
+        let length=head.distance(tail);
+        let source=e.value(b.id)?;
+        let widths=[source.float("xwidth"),source.float("zwidth")];
+        e.set_armature_bone_radii(child,b.radius[1],length*0.05)?;
+        e.set_f64(child,"envelope_distance",f64::from(length*0.25))?;
+        e.set_f64(child,"bbone_x",f64::from(widths[0]))?;
+        e.set_f64(child,"bbone_z",f64::from(widths[1]))?;
+        e.set_armature_bone_focus(arm,Some(child))?;
+    }
+    e.sync_armature_poses(arm)?;
+    Ok(if event.and_then(|event|event.get("value")).and_then(Value::as_str)==Some("PRESS"){"FINISHED|PASS_THROUGH"}else{FINISHED})
 }
 
 fn extrude(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &str) -> Rna<&'static str> {
@@ -254,44 +316,56 @@ fn extrude(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &str)
     let is_macro = matches!(op, "extrude_move" | "extrude_forked");
     let args = if is_macro { nested(kw, "ARMATURE_OT_extrude")? } else { Map::new() };
     reject_extra(&args, &["forked"])?;
-    let forked = boolean(if is_macro { &args } else { kw }, "forked", op == "extrude_forked")?;
-    if forked && e.value(arm)?.int("flag") & (1 << 1) != 0 {
-        return Err(ShimError::unsupported("'forked' = true with X-Axis Mirror is not supported"));
-    }
+    let mut forked = boolean(if is_macro { &args } else { kw }, "forked", op == "extrude_forked")?;
+    let mirror=e.value(arm)?.int("flag")&(1<<8)!=0;
     let delta = if is_macro { inverse_object(e, ob)?.transform_vector3(translation(kw)?.as_dvec3()).as_vec3() } else { Vec3::ZERO };
-    let click = op == "click_extrude";
-    let world_cursor = if click { Some(cursor(e, ob)?) } else { None };
     let bones = bones(e, arm)?;
-    let active = e.armature_active_bone(arm)?;
     let mut last = None;
-    let mut joined = HashSet::new();
-    for b in &bones {
-        if !b.visible || (click && Some(b.id) != active) { continue }
-        let from_tail = click || b.flag & TAIL != 0;
-        if !from_tail && (b.flag & HEAD == 0 || (b.connected() && b.parent.is_some_and(|p| joined.contains(&p)))) { continue }
-        let (head, parent, radius) = if from_tail { (b.tail, Some(b.id), b.radius[1]) } else { (b.head, b.parent, b.radius[0]) };
-        let tail = world_cursor.unwrap_or(head + delta);
-        let roll = if tail == head { 0.0 } else {
-            let direction = (b.tail - b.head).normalize_or_zero();
-            let source = glam::Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(direction.to_array(), b.roll));
-            let normal = if is_macro && direction != Vec3::ZERO {
-                glam::Quat::from_rotation_arc(direction, (tail - head).normalize()) * source.z_axis
-            } else { source.z_axis };
-            roll_to_z(head, tail, normal)
-        };
-        let child = new_bone(e, arm, &b.name, head, tail, parent, roll)?;
-        copy_collections(e, b.id, child)?;
-        let connected = from_tail || b.connected();
-        flag(e, child, i64::MAX, (b.flag & !(SELECT | CONNECTED)) | TAIL | if connected { CONNECTED } else { 0 })?;
-        let r = if is_macro && tail == head { 0.0 } else if is_macro && from_tail {
-            bones.iter().find(|c| c.connected() && c.parent == Some(b.id)).map_or(radius, |c| c.radius[0])
-        } else { radius };
-        e.set_armature_bone_radii(child, r, if click || (is_macro && tail != head) { head.distance(tail) * if click { 0.05 } else { 0.1 } } else { r })?;
-        if is_macro && from_tail && tail == head { e.set_armature_bone_radii(b.id, b.radius[0], b.radius[0])?; }
-        joined.insert(b.id);
-        last = Some(child);
+    let by_id:HashMap<_,_>=bones.iter().map(|b|(b.id,b)).collect();
+    let by_name:HashMap<_,_>=if mirror{bones.iter().map(|b|(b.name.as_str(),b)).collect()}else{HashMap::new()};
+    let mut handled=HashSet::new();
+    for source in &bones {
+        if !source.visible||handled.contains(&source.id){continue}
+        let from_tail=source.flag&(TAIL|BONE)!=0;
+        if !from_tail&&(source.flag&HEAD==0||source.parent.is_some_and(|p|by_id[&p].flag&TAIL!=0)){continue}
+        let counterpart=if mirror {
+            let name=flipped_name(&source.name,false);
+            by_name.get(name.as_str()).copied().filter(|b|b.id!=source.id)
+        }else{None};
+        if counterpart.is_some(){forked=false;}
+        let second=counterpart.or_else(||(mirror&&forked).then_some(source));
+        for (side,b) in std::iter::once(source).chain(second).enumerate() {
+            let (head,parent) = if from_tail {(b.tail,Some(b.id))} else {(b.head,b.parent)};
+            let offset=if side==0{delta}else{Vec3::new(-delta.x,delta.y,delta.z)};
+            let tail = head + offset;
+            let roll = if tail == head { 0.0 } else {
+                let direction = (b.tail-b.head).normalize_or_zero();
+                let rest = glam::Mat3::from_cols_array(&NativeEngine::bone_rest_matrix(direction.to_array(),b.roll));
+                let normal=if is_macro&&direction!=Vec3::ZERO{
+                    glam::Quat::from_rotation_arc(direction,offset.normalize())*rest.z_axis
+                }else{rest.z_axis};
+                roll_to_z(head,tail,normal)
+            };
+            let fork_name=second.filter(|_|forked).map(|_|format!("{}_{}",b.name,if side==0{"L"}else{"R"}));
+            let child = new_bone(e,arm,fork_name.as_deref().unwrap_or(&b.name),head,tail,parent,roll)?;
+            e.copy_armature_bone_settings(b.id,child,true)?;
+            e.set_i32(child,"bbone_segments",1)?;
+            copy_collections(e,b.id,child)?;
+            let connected=from_tail||(parent.is_some()&&b.connected());
+            let select=if !from_tail||side==0{TAIL}else{0};
+            let relative=if from_tail{b.flag&(1<<23)}else{0};
+            flag(e,child,i64::MAX,select|relative|if connected{CONNECTED}else{0})?;
+            let radius=b.radius[1];
+            let r=if is_macro&&tail==head{0.}else if is_macro&&from_tail{
+                bones.iter().find(|c|c.connected()&&c.parent==Some(b.id)).map_or(radius,|c|c.radius[0])
+            }else{radius};
+            e.set_armature_bone_radii(child,r,if is_macro&&tail!=head{head.distance(tail)*0.1}else{r})?;
+            if is_macro&&from_tail&&tail==head{e.set_armature_bone_radii(b.id,b.radius[0],b.radius[0])?;}
+            handled.insert(b.id);
+            last=Some(child);
+        }
     }
-    if click && last.is_none() { return Ok(CANCELLED) }
+    if last.is_none(){return Ok(CANCELLED);}
     clear_selection(e, &bones)?;
     if is_macro { transform_joint_radii(e, &bones)?; }
     if let Some(last) = last { e.set_armature_bone_focus(arm, Some(last))? }
@@ -314,6 +388,7 @@ fn delete_or_split(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, r
             e.remove_bone(arm, b.id)?;
         }
     }
+    e.reorder_armature_bones(arm, &bones.iter().map(|b| b.id).collect::<Vec<_>>())?;
     e.sync_armature_poses(arm)?;
     Ok(FINISHED)
 }
@@ -322,26 +397,16 @@ fn separate(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
     let (object, armature) = object_and_data(e, t)?;
     let source = bones(e, armature)?;
     if !source.iter().any(Bone::selected) { return Ok(CANCELLED); }
-    if e.value(object)?.ptr("adt")!=0 || e.value(armature)?.ptr("adt")!=0 {
-        return Err(ShimError::unsupported("separating animated armatures would change bone references"));
-    }
-    for pose_bone in e.pose_bones(object)? {
-        if e.value(pose_bone)?.ptr("constraints.first")!=0 {
-            return Err(ShimError::unsupported("separating an armature with pose constraints is not supported"));
-        }
-    }
-    for other in e.items(super::Kind::Object) {
-        if other==object { continue; }
-        let record=e.value(other)?;
-        if record.ptr("data")==armature.old() || (record.ptr("parent")==object.old()&&!record.string("parsubstr").is_empty()) {
-            return Err(ShimError::unsupported("separating an armature with shared data or bone-parented objects is not supported"));
-        }
-    }
+    let action = e.bound_action(object)?;
     let on:HashSet<_>=source.iter().filter(|b|b.selected()).map(|b|b.name.as_str()).collect();
     let copy_object=e.object_copy_linked(object)?;
     let copy_armature=e.copy_id(armature)?;
     e.set_ptr(copy_object,"data",Some(copy_armature))?;
     e.set_i32(copy_object,"mode",0)?;
+    if let Some((action, slot)) = action {
+        let copy_action = e.copy_id(action)?;
+        e.bind_action(copy_object, Some((copy_action, slot)))?;
+    }
     for (id, remove_selected) in [(armature,true),(copy_armature,false)] {
         let snapshot=bones(e,id)?;
         let discard:HashSet<_>=snapshot.iter().filter(|b|on.contains(b.name.as_str())==remove_selected).map(|b|b.id).collect();
@@ -350,18 +415,29 @@ fn separate(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
                 e.set_edit_bone_parent(b.id,None)?;
             }
         }
-        for b in snapshot.into_iter().filter(|b|discard.contains(&b.id)&&b.parent.is_none_or(|p|!discard.contains(&p))){
+        for b in snapshot.iter().filter(|b|discard.contains(&b.id)&&b.parent.is_none_or(|p|!discard.contains(&p))){
             e.remove_bone(id,b.id)?;
+        }
+        e.reorder_armature_bones(id, &snapshot.iter().map(|b| b.id).collect::<Vec<_>>())?;
+        if remove_selected {
+            let selected = e.bones(id)?.into_iter().filter_map(|bone| {
+                let f = e.value(bone).ok()?.int("flag");
+                (f & SELECT != 0).then_some((bone,f & !SELECT))
+            }).collect::<Vec<_>>();
+            e.set_armature_bone_flags(&selected)?;
         }
         e.sync_armature_poses(id)?;
     }
+    e.remove_separated_pose_drivers(object, &on, true)?;
+    e.remove_separated_pose_drivers(copy_object, &on, false)?;
+    e.retarget_separated_bones(object, copy_object, &on)?;
     let mut selected=t.selected(e)?;
     if !selected.contains(&copy_object){selected.push(copy_object);}
     e.select(&selected,Some(object))?;
     Ok(FINISHED)
 }
 
-fn fill(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
+fn fill(e: &mut NativeEngine, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
     let (ob, arm) = object_and_data(e, t)?;
     let bones = bones(e, arm)?;
     let bits = joint_selection(e, &bones)?;
@@ -370,16 +446,20 @@ fn fill(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
         if bits & HEAD != 0 && !b.connected() { ends.push((b.id,b.head,false)); }
         if bits & TAIL != 0 { ends.push((b.id,b.tail,true)); }
     }
-    let cursor = cursor(e, ob)?;
+    let mut cancel = |message: String| {
+        reports.push(format!("ERROR: {message}"));
+        Ok(CANCELLED)
+    };
     let (head, tail, parent) = match ends.as_slice() {
-        [] => return Ok(CANCELLED),
-        &[(_, head, _)] => (head, cursor, None),
+        [] => return cancel("No joints selected".into()),
+        &[(_, head, _)] => (head, cursor(e, ob)?, None),
         &[mut a, mut b] => {
-            if a.0 == b.0 { return Err(ShimError::value("the selected endpoints are on the same bone")); }
+            if a.0 == b.0 { return cancel("Same bone selected...".into()); }
+            let cursor = cursor(e, ob)?;
             if a.1.distance_squared(cursor) < b.1.distance_squared(cursor) { std::mem::swap(&mut a,&mut b); }
             (a.1,b.1,a.2.then_some(a.0))
         }
-        _ => return Err(ShimError::unsupported("armature.fill needs one or two selected joints")),
+        _ => return cancel(format!("Too many points selected: {}", ends.len())),
     };
     let bone = new_bone(e, arm, "Bone", head, tail, parent, 0.0)?;
     for (id, _, _) in ends { copy_collections(e, id, bone)?; }
@@ -456,21 +536,53 @@ fn parent(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, set: bool)
     let (_, arm) = object_and_data(e, t)?;
     let active = e.armature_active_bone(arm)?;
     let bones = bones(e, arm)?;
+    if set && active.is_none() { return Err(ShimError::value("Operation requires an active bone")); }
     if !set { sync_joints(e, &bones)?; }
-    let eligible = if set { bones.iter().map(|b| b.flag).collect() } else { joint_selection(e, &bones)? };
+    let eligible = if set { bones.iter().map(|b| b.flag).collect::<Vec<_>>() } else { joint_selection(e, &bones)? };
+    if set && let Some(active) = active
+        && let Some(b) = bones.iter().find(|b| b.id == active && b.selected())
+        && !bones.iter().any(|b| b.id != active && b.selected() && b.flag & LOCKED_EDIT == 0)
+    {
+        if let Some(parent) = b.parent {
+            e.set_edit_bone_use_connect(active, true)?;
+            let radius = e.value(parent)?.float("rad_tail");
+            e.set_armature_bone_radii(active, radius, b.radius[1])?;
+        }
+        return Ok(FINISHED);
+    }
     for (b, _) in bones.iter().zip(eligible).filter(|(b, bits)| b.visible && bits & BONE != 0) {
-        if b.connected() && (!set || mode == "OFFSET" && Some(b.id) != active) {
+        // Clearing deselects the old parent's tip even when the bones were not connected.
+        if !set || b.connected() && mode == "OFFSET" && Some(b.id) != active {
             if let Some(parent) = b.parent { flag(e, parent, TAIL, 0)?; }
         }
         if set {
-            let Some(active) = active.filter(|&a| a != b.id) else { continue };
+            let Some(active) = active.filter(|&a| a != b.id && b.flag & LOCKED_EDIT == 0) else { continue };
+            let mut current = Some(active);
+            while let Some(child) = current {
+                current = e.ptr(child, "parent")?;
+                if current == Some(b.id) {
+                    e.set_edit_bone_parent(child, None)?;
+                    break;
+                }
+            }
             e.set_edit_bone_use_connect(b.id, false)?;
             e.set_edit_bone_parent(b.id, Some(active))?;
             if mode == "CONNECTED" {
                 let (_, tail, _, _, _, _) = e.edit_bone_info(active)?;
-                let head = Vec3::from(tail);
-                geometry(e, b.id, head, b.tail + head - b.head, b.roll)?;
+                let (old_head, old_tail, roll, _, _, _) = e.edit_bone_info(b.id)?;
+                let offset = Vec3::from(tail) - Vec3::from(old_head);
+                let radius = e.value(active)?.float("rad_tail");
+                let mut descendants = Vec::new();
+                let mut stack = e.bone_children(b.id)?;
+                while let Some(child) = stack.pop() {
+                    let (head, tail, roll, _, _, _) = e.edit_bone_info(child)?;
+                    descendants.push((child, Vec3::from(head) + offset, Vec3::from(tail) + offset, roll));
+                    stack.extend(e.bone_children(child)?);
+                }
+                geometry(e, b.id, tail.into(), Vec3::from(old_tail) + offset, roll)?;
                 e.set_edit_bone_use_connect(b.id, true)?;
+                e.set_armature_bone_radii(b.id, radius, b.radius[1])?;
+                for (child, head, tail, roll) in descendants { geometry(e, child, head, tail, roll)?; }
             }
         } else if mode == "CLEAR" { e.set_edit_bone_parent(b.id, None)?; }
         else { e.set_edit_bone_use_connect(b.id, false)?; }
@@ -479,33 +591,48 @@ fn parent(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, set: bool)
         let after = self::bones(e, arm)?;
         sync_joints(e, &after)?;
     }
+    e.reorder_armature_bones(arm, &bones.iter().map(|b| b.id).collect::<Vec<_>>())?;
+    e.sync_armature_poses(arm)?;
     Ok(FINISHED)
 }
 
 fn switch_direction(e: &mut NativeEngine, t: &Targets) -> Rna<&'static str> {
     let (_, arm) = object_and_data(e, t)?;
     let bones = bones(e, arm)?;
-    let selected: HashMap<_, _> = bones.iter().filter(|b| b.selected()).map(|b| (b.id, b)).collect();
-    let parents: HashMap<_, _> = bones.iter().filter_map(|b| {
-        b.parent.filter(|p| selected.contains_key(p) && b.selected()).map(|p| (p, b))
-    }).collect();
-    if parents.len() < bones.iter().filter(|b| b.selected() && b.parent.is_some_and(|p| selected.contains_key(&p))).count() {
-        return Err(ShimError::unsupported("switching direction of a selected branching chain is not supported"));
+    let selected: HashSet<_> = bones.iter().filter(|b| b.selected() && b.flag & LOCKED_EDIT == 0).map(|b| b.id).collect();
+    let by_id: HashMap<_,_> = bones.iter().map(|b| (b.id, b)).collect();
+    let branched: HashSet<_> = bones.iter().filter_map(|b| b.parent).collect();
+    let mut seen = HashSet::new();
+    let mut parents = Vec::new();
+    for leaf in bones.iter().filter(|b| !branched.contains(&b.id)) {
+        let mut node = Some(leaf.id);
+        let mut child = None;
+        while let Some(id) = node {
+            if !seen.insert(id) { break }
+            let b = by_id[&id];
+            node = b.parent;
+            if selected.contains(&id) {
+                parents.push((b, child));
+                child = Some(id);
+            } else {
+                child = None;
+            }
+        }
     }
     for b in &bones {
-        if b.selected() || (b.connected() && b.parent.is_some_and(|p| selected.contains_key(&p))) {
+        if selected.contains(&b.id) || b.parent.is_some_and(|p| selected.contains(&p)) {
             e.set_edit_bone_parent(b.id, None)?;
         }
     }
-    for b in bones.iter().filter(|b| b.selected()) {
+    for (b, parent) in parents {
         geometry(e, b.id, b.tail, b.head, b.roll)?;
-    }
-    for b in bones.iter().filter(|b| b.selected()) {
-        if let Some(new_parent) = parents.get(&b.id) {
-            e.set_edit_bone_parent(b.id, Some(new_parent.id))?;
-            e.set_edit_bone_use_connect(b.id, new_parent.connected())?;
+        if let Some(parent) = parent {
+            e.set_edit_bone_parent(b.id, Some(parent))?;
+            if b.tail == by_id[&parent].head { e.set_edit_bone_use_connect(b.id, true)?; }
         }
     }
+    e.reorder_armature_bones(arm, &bones.iter().map(|b| b.id).collect::<Vec<_>>())?;
+    e.sync_armature_poses(arm)?;
     Ok(FINISHED)
 }
 
@@ -572,7 +699,7 @@ pub(super) fn rename_selected(e: &mut NativeEngine, arm: Handle, selected: &[Han
 }
 
 fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &str) -> Rna<&'static str> {
-    let (_, arm) = object_and_data(e, t)?;
+    let (object, arm) = object_and_data(e, t)?;
     let bones = bones(e, arm)?;
     let active = e.armature_active_bone(arm)?;
     let by_handle: HashMap<_, _> = bones.iter().map(|b| (b.id, b)).collect();
@@ -590,7 +717,7 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
             let option = boolean(kw, if reveal { "select" } else { "unselected" }, reveal)?;
             batch_flags(e, &bones, |b| {
                 if reveal && b.flag & HIDDEN != 0 { (b.flag & !(HIDDEN | SELECT)) | if option { SELECT } else { 0 } }
-                else if !reveal && b.visible && ((b.flag & (BONE | TAIL | if b.connected() { 0 } else { HEAD }) != 0) != option) { (b.flag & !SELECT) | HIDDEN }
+                else if !reveal && b.visible && ((b.flag & BONE != 0) != option) { (b.flag & !SELECT) | HIDDEN }
                 else { b.flag }
             })?;
             if reveal && option {
@@ -627,12 +754,12 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
             };
             batch_flags(e, &bones, |b| {
                 if !b.selectable() { return b.flag }
-                let other = mirrored(b).filter(|s| s.visible && (!only_active || Some(s.id) == active));
+                let other = mirrored(b).filter(|s| s.visible);
+                if only_active && other.is_some_and(|s| Some(b.id) != active && Some(s.id) != active) { return b.flag }
                 let bits = other.map_or(0, |s| {
                     endpoint_flags(s.flag, s.parent.filter(|_| s.connected()).and_then(|p| by_handle.get(&p)).map(|p|p.flag)) & SELECT
                 });
-                if only_active && Some(b.id) != active && other.is_none() { b.flag }
-                else { (if extend { b.flag } else { b.flag & !SELECT }) | bits }
+                (if extend { b.flag } else { b.flag & !SELECT }) | bits
             })?;
             if let Some(mirror) = visible_active.and_then(mirrored).filter(|b| b.selectable()) {
                 e.set_armature_bone_focus(arm, Some(mirror.id))?;
@@ -659,7 +786,24 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
             let threshold = number(kw, "threshold", 0.1, 0., 1.)?;
             let Some(a) = visible_active else { return Ok(CANCELLED) };
             let acol = if kind == "BONE_COLLECTION" { e.bone_collection_items(a.id,"collections")? } else { Vec::new() };
-            if matches!(kind, "COLOR" | "SHAPE") { return Err(ShimError::unsupported(format!("'type' = '{kind}' is not supported"))) }
+            let color = |e: &NativeEngine, id| -> Rna<(i64, [[u8;4];3])> {
+                let value = e.value(id)?;
+                let palette = value.int("color.palette_index");
+                let mut colors = [[0;4];3];
+                if palette < 0 {
+                    for (out, field) in colors.iter_mut().zip(["solid", "select", "active"]) {
+                        if let Some(color) = value.field(&format!("color.custom.{field}")) {
+                            for (dest, src) in out.iter_mut().zip(color.bytes()) { *dest = *src; }
+                        }
+                    }
+                }
+                Ok((palette, colors))
+            };
+            let shape = |e: &NativeEngine, name| -> Rna<Option<u64>> {
+                e.find_pose_bone(object, name).ok().map(|ch| e.value(ch).map(|v| v.ptr("custom"))).transpose()
+            };
+            let active_color = if kind == "COLOR" { Some(color(e, a.id)?) } else { None };
+            let active_shape = if kind == "SHAPE" { shape(e, a.name.as_str())? } else { None };
             for b in bones.iter().filter(|b| b.selectable()) {
                 let similar = match kind {
                     "LENGTH" => ((b.tail-b.head).length() - (a.tail-a.head).length()).abs() <= threshold * (a.tail-a.head).length(),
@@ -674,6 +818,8 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
                     }
                     "CHILDREN_IMMEDIATE" => b.parent == active,
                     "BONE_COLLECTION" => e.bone_collection_items(b.id, "collections")?.iter().any(|c| acol.contains(c)),
+                    "COLOR" => Some(color(e, b.id)?) == active_color,
+                    "SHAPE" => active_shape.is_some() && active_shape == shape(e, b.name.as_str())?,
                     _ => unreachable!(),
                 };
                 if similar { flag(e, b.id, SELECT, SELECT)?; }
@@ -681,7 +827,7 @@ fn selection(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
         }
         "select_linked" => {
             let all_forks = boolean(kw, "all_forks", false)?;
-            let mut selected: HashSet<_> = bones.iter().filter(|b| b.selected()).map(|b| b.id).collect();
+            let mut selected: HashSet<_> = bones.iter().filter(|b| b.visible && b.flag & SELECT != 0).map(|b| b.id).collect();
             let mut stack: Vec<_> = selected.iter().copied().collect();
             while let Some(id) = stack.pop() {
                 let b = by_handle[&id];
@@ -758,8 +904,9 @@ fn transform_joint_radii(e: &mut NativeEngine, bones: &[Bone]) -> Rna<()> {
 fn symmetrize(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
     let direction = choice(kw, "direction", "NEGATIVE_X", &["NEGATIVE_X", "POSITIVE_X"])?;
     let color = boolean(kw, "copy_bone_colors", false)?;
-    let (_, arm) = object_and_data(e, t)?;
+    let (object, arm) = object_and_data(e, t)?;
     let mut bones = bones(e, arm)?;
+    if !bones.iter().any(Bone::selected) { return Ok(FINISHED); }
     let selected = joint_selection(e, &bones)?;
     for (b, bits) in bones.iter_mut().zip(selected) { b.flag = bits; }
     let index: HashMap<_, _> = bones.iter().map(|b| (b.name.as_str(), b)).collect();
@@ -770,14 +917,16 @@ fn symmetrize(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets) -> Rna
     if bones.iter().any(|b| b.connected() && b.selected()) { transform_joint_radii(e, &bones)?; }
     for b in bones.iter().filter(|b| b.visible && b.flag & (HEAD | TAIL) != 0) {
         if b.head.x.abs() <= 1e-6 && b.tail.x.abs() <= 1e-6 { continue }
-        let name = flipped_name(&b.name, true);
+        let name = flipped_name(&b.name, false);
         if name == b.name { continue }
         let target = index.get(name.as_str()).copied();
+        // A bone with one joint selected still updates its twin, but makes none.
         if target.is_none() && !b.selected() { continue; }
-        if target.is_some_and(Bone::selected) && ((b.head.x + b.tail.x < 0.) != (direction == "NEGATIVE_X")) { continue }
-        let supports_mirrored_child = bones.iter().any(|c| c.connected() && c.parent == Some(b.id) && c.selected());
-        if target.is_some_and(|d| !d.selected()) && !supports_mirrored_child
-            && ((b.head.x + b.tail.x < 0.) == (direction == "NEGATIVE_X")) { continue }
+        if let Some(twin) = target.filter(|twin| twin.selected()) {
+            let mut delta = twin.head.x - b.head.x;
+            if delta == 0. { delta = twin.tail.x - b.tail.x; }
+            if delta == 0. || (delta < 0.) == (direction == "NEGATIVE_X") { continue; }
+        }
         let parent = b.parent.map(|id| {
             copies.get(&id).copied().or_else(|| {
                 let old = bones.iter().find(|b| b.id == id)?;
@@ -806,6 +955,10 @@ fn symmetrize(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets) -> Rna
         e.set_armature_bone_focus(arm, Some(*dest))?;
     }
     e.sync_armature_poses(arm)?;
+    for b in &bones {
+        if let Some(&dest) = copies.get(&b.id) { copy_pose_settings(e, object, b.id, dest)?; }
+    }
+    e.remap_duplicated_bone_links(object,&copies,true)?;
     Ok(FINISHED)
 }
 
@@ -916,7 +1069,11 @@ fn misc(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &str) ->
             let target = match kind {
                 "GLOBAL_POS_X" => Some(Vec3::X), "GLOBAL_POS_Y" => Some(Vec3::Y), "GLOBAL_POS_Z" => Some(Vec3::Z),
                 "GLOBAL_NEG_X" => Some(-Vec3::X), "GLOBAL_NEG_Y" => Some(-Vec3::Y), "GLOBAL_NEG_Z" => Some(-Vec3::Z),
-                "VIEW" => return Err(ShimError::unsupported("'type' = 'VIEW' needs a 3D region")),
+                "VIEW" => {
+                    let view = super::viewport::Viewport::from_context(e,t)?;
+                    let axis = view.inverse_view.z_axis.truncate();
+                    Some(inverse_object(e, ob)?.transform_vector3(axis.as_dvec3()).as_vec3())
+                }
                 "ACTIVE" => active.map(|id| e.api_edit_bone_matrix(id).map(|m| m.z_axis.truncate())).transpose()?,
                 _ => None,
             };
@@ -940,13 +1097,27 @@ fn misc(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &str) ->
         "align" => {
             let Some(active) = e.armature_active_bone(arm)? else { return Ok(CANCELLED) };
             let Some(a) = bones.iter().find(|b| b.id == active) else { return Ok(CANCELLED) };
-            let count = bones.iter().filter(|b| b.selected()).count();
-            for b in bones.iter().filter(|b| b.selected()) {
-                let target = if count == 1 && b.id == active { bones.iter().find(|p| Some(p.id) == b.parent) }
+            let editable = |b: &&Bone| b.selected() && b.flag & LOCKED_EDIT == 0;
+            let count = bones.iter().filter(editable).count();
+            for b in bones.iter().filter(|b| if count<=1 {b.id==active} else {editable(b)}) {
+                let target = if count<=1 { bones.iter().find(|p| Some(p.id) == b.parent) }
                     else { (b.id != active).then_some(a) };
                 if let Some(target) = target {
-                    let tail = b.head + (target.tail-target.head).normalize_or_zero() * b.head.distance(b.tail);
-                    geometry(e,b.id,b.head,tail,target.roll)?;
+                    let (head, tail, _, _, _, _) = e.edit_bone_info(b.id)?;
+                    let head=Vec3::from(head);
+                    let tail = head + (target.tail-target.head).normalize_or_zero() * head.distance(tail.into());
+                    let mut descendants = Vec::new();
+                    let mut queue = e.bone_children(b.id)?;
+                    while let Some(child) = queue.pop() {
+                        let (h,t,roll,_,connected,_) = e.edit_bone_info(child)?;
+                        if connected {
+                            descendants.push((child,Vec3::from(h),Vec3::from(t),roll));
+                            queue.extend(e.bone_children(child)?);
+                        }
+                    }
+                    let offset=tail-Vec3::from(e.edit_bone_info(b.id)?.1);
+                    geometry(e,b.id,head,tail,target.roll)?;
+                    for (child,head,tail,roll) in descendants { geometry(e,child,head+offset,tail+offset,roll)?; }
                 }
             }
         }
@@ -965,7 +1136,7 @@ macro_rules! ops {
 
 ops! {
     "bone_primitive_add" => ["name", "space", "align", "length", "use_deform"] edit_mode |e,k,t,_| primitive(e,k,t);
-    "click_extrude" => [] edit_mode |e,k,t,_| extrude(e,k,t,"click_extrude");
+    "click_extrude" => [] edit_mode |e,_,t,_| click_extrude(e,t);
     "extrude" => ["forked"] edit_mode |e,k,t,_| extrude(e,k,t,"extrude");
     "extrude_move" => ["ARMATURE_OT_extrude", "TRANSFORM_OT_translate"] edit_mode |e,k,t,_| extrude(e,k,t,"extrude_move");
     "extrude_forked" => ["ARMATURE_OT_extrude", "TRANSFORM_OT_translate"] edit_mode |e,k,t,_| extrude(e,k,t,"extrude_forked");
@@ -974,7 +1145,7 @@ ops! {
     "duplicate_rename" => ["do_flip_names", "search", "replace"] edit_mode |e,k,t,_| duplicate(e,k,t,"duplicate_rename");
     "delete" => ["confirm"] edit_mode |e,k,t,_| delete_or_split(e,k,t,true);
     "split" => [] edit_mode |e,k,t,_| delete_or_split(e,k,t,false);
-    "fill" => [] edit_mode |e,_,t,_| fill(e,t);
+    "fill" => [] edit_mode |e,_,t,r| fill(e,t,r);
     "dissolve" => [] edit_mode |e,_,t,_| dissolve(e,t);
     "separate" => [] edit_mode |e,_,t,_| separate(e,t);
     "subdivide" => ["number_cuts"] edit_mode |e,k,t,_| subdivide(e,k,t);

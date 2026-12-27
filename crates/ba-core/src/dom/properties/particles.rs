@@ -47,6 +47,76 @@ const WEIGHTS: &[&str] = &[
     "drag",
     "smokeflow",
 ];
+const EDIT_TOOLS: [(&str,i64);8] = [("NONE",-1),("COMB",0),("CUT",1),("LENGTH",2),("PUFF",3),("ADD",4),("SMOOTH",5),("WEIGHT",6)];
+
+pub(super) fn edit_setting_get(engine:&NativeEngine, h:Handle, path:&str) -> Result<Option<Value>> {
+    let Some(name)=path.strip_prefix("particle_edit.") else {return Ok(None);};
+    let tool=engine.value(h)?;
+    let particle=tool.field("particle").ok_or_else(||ShimError::missing("particle edit settings"))?;
+    let brush=particle.field("brush").and_then(|v|usize::try_from(particle.int("brushtype")).ok().and_then(|i|v.at(i)));
+    let value=match name {
+        "tool" => Some(json!(EDIT_TOOLS.iter().find(|(_,id)|*id==particle.int("brushtype")).map_or("NONE",|row|row.0))),
+        "is_editable" | "is_hair" => {
+            let hair=engine.active_object().and_then(|ob|engine.active_particle_system(ob).ok().flatten())
+                .and_then(|ps|engine.value(ps).ok()).and_then(|ps|ps.follow("part")).is_some_and(|part|part.int("type")==2);
+            Some(json!(hair && (name=="is_hair" || engine.active_object().and_then(|ob|engine.value(ob).ok()).is_some_and(|ob|ob.int("mode")&32!=0))))
+        }
+        "brush.curve" => Some(Value::Null),
+        _ if name.starts_with("brush.") => brush.and_then(|b|super::super::generated_rna::get(b,h.owner(),&name[6..])).transpose()?,
+        _ => super::super::generated_rna::get(particle,h.owner(),name).transpose()?,
+    };
+    Ok(value)
+}
+
+pub(super) fn edit_setting_set(engine:&mut NativeEngine, h:Handle, path:&str, value:&Value) -> Result<bool> {
+    let Some(name)=path.strip_prefix("particle_edit.") else {return Ok(false);};
+    let tool=engine.value(h)?;
+    let particle=tool.field("particle").ok_or_else(||ShimError::missing("particle edit settings"))?;
+    if name=="tool" {
+        let id=EDIT_TOOLS.iter().find(|(label,_)|Some(*label)==value.as_str()).map(|row|row.1)
+            .ok_or_else(||ShimError::value("unknown particle brush tool"))?;
+        engine.edit(|edit|edit.int(h.key,"particle.brushtype",id))?;
+    } else if let Some(name)=name.strip_prefix("brush.") {
+        let index=usize::try_from(particle.int("brushtype")).map_err(|_|ShimError::missing("active particle brush"))?;
+        let brush=particle.field("brush").and_then(|v|v.at(index)).ok_or_else(||ShimError::missing("active particle brush"))?;
+        let (field,n)=match name {
+            "size" | "steps" | "count" => {
+                let max=if name=="count" {1000}else{i64::from(i16::MAX)};
+                let n=value.as_i64().ok_or_else(||ShimError::value("expected integer"))?.clamp(1,max) as u64;
+                (if name=="steps" {"step"}else{name},n)
+            }
+            "strength" => ("strength",u64::from((number(value)?.clamp(0.001,1.) as f32).to_bits())),
+            "length_mode" | "puff_mode" => {
+                let n=match (name,value.as_str()) {
+                    ("length_mode",Some("GROW")) | ("puff_mode",Some("ADD"))=>0,
+                    ("length_mode",Some("SHRINK")) | ("puff_mode",Some("SUB"))=>1,
+                    _=>return Err(ShimError::value("unknown particle brush direction")),
+                };
+                ("invert",n)
+            }
+            "use_puff_volume" => {
+                let on=value.as_bool().ok_or_else(||ShimError::value("expected boolean"))?;
+                ("flag",((brush.int("flag")&!1)|i64::from(on)) as u64)
+            }
+            _=>return Ok(false),
+        };
+        let field=brush.field(field).ok_or_else(||ShimError::missing(field))?;
+        let start=field.offset()-tool.offset();
+        let len=field.bytes().len();
+        engine.edit(|edit| {
+            let endian=edit.file.header().endian;
+            super::super::edit::write_uint(endian,&mut edit.bytes_mut(h.key)?[start..start+len],n)
+        })?;
+    } else {
+        if super::super::generated_rna::get(particle,h.owner(),name).is_none() {return Ok(false);}
+        engine.edit(|edit|{
+            let particle=edit.value(h.key)?.field("particle").ok_or_else(||ShimError::missing("particle edit settings"))?;
+            super::super::generated_rna::write_inline(edit,h.key,"ToolSettings",0,"particle",particle,name,value)
+        })?;
+    }
+    Ok(true)
+}
+
 const MAX: f64 = f32::MAX as f64;
 const SLOT_INFLUENCES: [(&str, &str, &str, i64); 14] = [
     ("use_map_time", "time_factor", "timefac", 0),
@@ -172,6 +242,10 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Tex", "noise_depth") => Int("noisedepth", 0, 30),
         ("Tex", "noise_type") => Enum("noisetype", &[("SOFT_NOISE", 0), ("HARD_NOISE", 1)]),
         ("Tex", "cloud_type") => Enum("stype", &[("GRAYSCALE", 0), ("COLOR", 1)]),
+        ("ParticleSettings", "type") if record.int("type")>=3 => Enum("type", &[
+            ("FLUID",3),("FLIP",4),("SPRAY",5),("BUBBLE",6),("FOAM",7),("TRACER",8),
+            ("SPRAYFOAM",9),("SPRAYBUBBLE",10),("FOAMBUBBLE",11),("SPRAYFOAMBUBBLE",12),
+        ]),
         ("ParticleSettings", "type") => Enum("type", &[("EMITTER", 0), ("HAIR", 2)]),
         ("ParticleSettings", "count") => Int("totpart", 0, 10_000_000),
         ("ParticleSettings", "frame_start") => Number("sta", -1_048_574., 1_048_574.),
@@ -644,6 +718,7 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, path: &str, value: &Valu
             return Ok(true);
         }
         ("ParticleSettings", "type") => {
+            if r.int("type")>=3 {return Ok(false);}
             let ty = match value.as_str() {
                 Some("HAIR") => 2,
                 Some("EMITTER") => 0,

@@ -15,6 +15,8 @@ fn compile_script_builtins() {
         "src/native_script_ops/operator_bindings.js",
         "src/native_script_ops/bpy.js",
         "src/native_script_ops/bpy",
+        "src/native_script_ops/ui/runtime.js",
+        "src/native_script_ops/ui/bl_ui.js",
         "src/native_script_ops/bmesh.js",
         "src/native_script_ops/shape.js",
         "src/native_script_ops/native_compat.js",

@@ -27,7 +27,7 @@ impl NativeEngine {
         let first_modifier = stack.first().copied();
         let evaluation_stop = stack.iter().copied().find(|&modifier| {
             self.modifier_kind(modifier).is_ok_and(|kind| {
-                !matches!(kind, "ARMATURE" | "CAST" | "CURVE" | "DISPLACE" | "HOOK" | "LATTICE" | "SIMPLE_DEFORM" | "SMOOTH" | "WAVE" | "CORRECTIVE_SMOOTH" | "MESH_DEFORM" | "LAPLACIANSMOOTH" | "LAPLACIANDEFORM" | "SHRINKWRAP" | "SURFACE_DEFORM" | "WARP")
+                !matches!(kind, "ARMATURE" | "CAST" | "CURVE" | "DISPLACE" | "HOOK" | "LATTICE" | "SIMPLE_DEFORM" | "SMOOTH" | "WAVE" | "CORRECTIVE_SMOOTH" | "MESH_DEFORM" | "LAPLACIAN_SMOOTH" | "LAPLACIAN_DEFORM" | "SHRINKWRAP" | "SURFACE_DEFORM" | "WARP")
             })
         });
         if (evaluation_stop != first_modifier || mesh.ptr("key") != 0) && roots.iter().any(|&root| root) {

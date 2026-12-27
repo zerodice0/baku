@@ -254,7 +254,7 @@ fn foreach_shape_keys_and_keyframes() {
 }
 
 #[test]
-fn file_functions_and_preferences_are_refused() {
+fn file_functions_are_refused_and_preferences_are_written() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
@@ -263,8 +263,13 @@ fn file_functions_and_preferences_are_refused() {
             const fail = (f) => { try { f(); return "no error"; } catch (e) { return e.message; } };
             return {
               save: fail(() => img.save()),
-              prefs: fail(() => { C.preferences.view.ui_scale = 2; }),
-              prefs_read: C.preferences.view.ui_scale > 0,
+              prefs: (() => {
+                const view = C.preferences.view, scale = view.ui_scale;
+                view.ui_scale = 2;
+                const wrote = view.ui_scale;
+                view.ui_scale = scale;
+                return [wrote, view.ui_scale === scale];
+              })(),
             };
             "#,
         );
@@ -272,11 +277,7 @@ fn file_functions_and_preferences_are_refused() {
             out["save"].as_str().unwrap().contains("touches files"),
             "{out}"
         );
-        assert!(
-            out["prefs"].as_str().unwrap().contains("read-only"),
-            "{out}"
-        );
-        assert_eq!(out["prefs_read"], json!(true));
+        assert_eq!(out["prefs"], json!([2, true]), "{out}");
     });
 }
 
@@ -806,8 +807,13 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
             try { C.evaluated_depsgraph_get().debug_relations_graphviz("/tmp/ba-should-not-write.dot"); } catch (e) { gv_err = e.code; }
 
             // 6. Preferences sub-structs, calls and foreach_set are read-only.
-            let theme_err = null;
-            try { C.preferences.themes[0].view_3d.space.gradients.high_gradient = [0.5, 0.25, 0.1]; } catch (e) { theme_err = e.code; }
+            let theme = null;
+            try {
+              const gradients = C.preferences.themes[0].view_3d.space.gradients, old = Array.from(gradients.high_gradient);
+              gradients.high_gradient = [1, 0, 1];
+              theme = Array.from(gradients.high_gradient);
+              gradients.high_gradient = old;
+            } catch (e) { theme = e.code; }
             let pref_call_err = null;
             try { C.preferences.filepaths.asset_libraries.new({ name: "nope", directory: "/tmp" }); } catch (e) { pref_call_err = e.code; }
             let pref_fe_err = null;
@@ -839,7 +845,7 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
               tmp_verts_len,
               txt_load_err,
               gv_err,
-              theme_err,
+              theme,
               pref_call_err,
               pref_fe_err,
               snap_empty,
@@ -855,7 +861,7 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
         assert_eq!(out["tmp_verts_len"], json!(8), "{out}");
         assert_eq!(out["txt_load_err"], json!("RNA_DENIED"), "{out}");
         assert_eq!(out["gv_err"], json!("RNA_DENIED"), "{out}");
-        assert_eq!(out["theme_err"], json!("RNA_READ_ONLY"), "{out}");
+        assert_eq!(out["theme"], json!([1, 0, 1]), "{out}");
         assert_eq!(out["pref_call_err"], json!("RNA_READ_ONLY"), "{out}");
         assert_eq!(out["pref_fe_err"], json!("RNA_READ_ONLY"), "{out}");
         assert_eq!(out["snap_empty"], json!([]), "{out}");

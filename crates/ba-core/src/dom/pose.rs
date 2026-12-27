@@ -1,11 +1,22 @@
 //! Armature poses as the scene evaluator solves them.
 
 use super::edit::Key;
-use super::{Handle, NativeEngine, Result, ShimError};
+use super::{Handle, Kind, NativeEngine, Result, ShimError};
 use ba_anim::rig::Rig;
 use glam::Mat4;
 
+#[path = "pose_mirror.rs"]
+mod pose_mirror;
+
 const ARM_RESTPOS: i64 = 1;
+const BBONE_OFFSETS: [&str;8]=["curve_in_x","curve_in_z","curve_out_x","curve_out_z","roll1","roll2","ease1","ease2"];
+const BBONE_SCALES: [&str;2]=["scale_in","scale_out"];
+
+#[derive(Clone, Copy)]
+pub struct BendyBoneRestDelta {
+    offsets:[f32;BBONE_OFFSETS.len()],
+    scales:[[f32;3];BBONE_SCALES.len()],
+}
 
 /// One bone of an evaluated armature.
 #[derive(Clone, Debug)]
@@ -34,6 +45,7 @@ pub struct PoseClipboardTransform {
     pub scale: [f32; 3],
     pub rotation: [f32; 4],
     pub rotation_mode: i64,
+    pub bendy: BendyBoneRestDelta,
 }
 
 const IDENTITY4: [f32; 16] = [
@@ -134,7 +146,7 @@ impl NativeEngine {
     /// Ensure an armature Object owns a `bPose` whose `chanbase` matches its `bArmature`'s
     /// bones in depth-first order. Does not touch the document when the pose already matches.
     pub fn ensure_object_pose(&mut self, object: Handle) -> Result<Option<Handle>> {
-        let (armature, up_to_date) = {
+        let (bone_specs, up_to_date) = {
             let obj = self.value(object)?;
             if obj.ty() != "Object" {
                 return Ok(None);
@@ -145,34 +157,28 @@ impl NativeEngine {
             let arm_handle = self.handle(Key::id(data.old()))?;
             let bones = self.bones(arm_handle)?;
             let mut bone_specs = Vec::with_capacity(bones.len());
-            for &b in &bones {
-                let bv = self.value(b)?;
-                let name = bv.string("name").to_owned();
-                let parent_name = bv
-                    .follow("parent")
-                    .filter(|p| p.ty() == "Bone")
-                    .map(|p| p.string("name").to_owned());
-                bone_specs.push((name, parent_name));
+            for bone in bones {
+                let value = self.value(bone)?;
+                bone_specs.push((value.string("name").to_owned(), bone.old(), value.ptr("parent")));
             }
             let matches = if let Some(pose) = obj.follow("pose").filter(|p| p.ty() == "bPose") {
                 let channels: Vec<_> = pose.list("chanbase").collect();
                 if channels.len() == bone_specs.len() {
-                    let mut addr_by_name = std::collections::HashMap::new();
+                    let mut channel_by_bone = std::collections::HashMap::with_capacity(channels.len());
                     let mut ok = true;
-                    for (ch, (bname, parent_name)) in channels.iter().zip(&bone_specs) {
-                        if ch.ty() != "bPoseChannel" || ch.string("name") != bname {
+                    for (ch, (name, bone, parent)) in channels.iter().zip(&bone_specs) {
+                        if ch.ty() != "bPoseChannel" || ch.string("name") != name
+                            || (ch.field("bone").is_some() && ch.ptr("bone") != *bone)
+                        {
                             ok = false;
                             break;
                         }
-                        let wanted_parent = parent_name
-                            .as_ref()
-                            .and_then(|pn| addr_by_name.get(pn.as_str()).copied())
-                            .unwrap_or(0);
+                        let wanted_parent = channel_by_bone.get(parent).copied().unwrap_or(0);
                         if ch.ptr("parent") != wanted_parent {
                             ok = false;
                             break;
                         }
-                        addr_by_name.insert(bname.as_str(), ch.old());
+                        channel_by_bone.insert(*bone, ch.old());
                     }
                     ok
                 } else {
@@ -181,23 +187,12 @@ impl NativeEngine {
             } else {
                 false
             };
-            (arm_handle, matches)
+            (bone_specs, matches)
         };
         if up_to_date {
             return self.ptr(object, "pose");
         }
         self.writable(object)?;
-        let bones = self.bones(armature)?;
-        let mut bone_specs = Vec::with_capacity(bones.len());
-        for b in bones {
-            let bv = self.value(b)?;
-            let name = bv.string("name").to_owned();
-            let parent_name = bv
-                .follow("parent")
-                .filter(|p| p.ty() == "Bone")
-                .map(|p| p.string("name").to_owned());
-            bone_specs.push((name, parent_name));
-        }
         let owner = object.owner();
         let object_key = object.key;
         self.edit(move |e| {
@@ -228,7 +223,7 @@ impl NativeEngine {
                 e.unlink(pose_key, "chanbase", Key::data(owner, ch_old))?;
             }
             let keep_names: std::collections::HashSet<&str> =
-                bone_specs.iter().map(|(n, _)| n.as_str()).collect();
+                bone_specs.iter().map(|(n, _, _)| n.as_str()).collect();
             let mut reusable = std::collections::HashMap::new();
             for (ch_old, name, constraints) in existing {
                 if keep_names.contains(name.as_str()) && !reusable.contains_key(&name) {
@@ -266,8 +261,10 @@ impl NativeEngine {
             } else {
                 "size"
             };
+            let saves_bone_ptr = e.file.dna().find("bPoseChannel")
+                .is_some_and(|s| e.file.dna().field(s, "bone").is_some());
             let mut channel_addrs = std::collections::HashMap::new();
-            for (bname, parent_name) in &bone_specs {
+            for (bname, bone, parent) in &bone_specs {
                 let ch_key = if let Some(existing_key) = reusable.remove(bname) {
                     existing_key
                 } else {
@@ -304,13 +301,11 @@ impl NativeEngine {
                     e.floats(ch, "constinv", &IDENTITY4)?;
                     ch
                 };
-                let parent_old = parent_name
-                    .as_ref()
-                    .and_then(|pn| channel_addrs.get(pn.as_str()).copied())
-                    .unwrap_or(0);
+                let parent_old = channel_addrs.get(parent).copied().unwrap_or(0);
+                if saves_bone_ptr { e.ptr(ch_key, "bone", *bone)?; }
                 e.ptr(ch_key, "parent", parent_old)?;
                 e.push(pose_key, "chanbase", ch_key)?;
-                channel_addrs.insert(bname.as_str(), ch_key.old);
+                channel_addrs.insert(*bone, ch_key.old);
             }
             Ok(())
         })?;
@@ -337,6 +332,10 @@ impl NativeEngine {
                 location:record.floats("loc"),
                 scale:record.floats(if record.field("scale").is_some(){"scale"}else{"size"}),
                 rotation,rotation_mode,
+                bendy: BendyBoneRestDelta {
+                    offsets: BBONE_OFFSETS.map(|field| record.float(field)),
+                    scales: BBONE_SCALES.map(|field| record.floats(field)),
+                },
             });
         }
         self.editor_clipboard.pose=Some(std::sync::Arc::new(values));
@@ -345,6 +344,315 @@ impl NativeEngine {
 
     pub fn pose_clipboard(&self)->Option<&std::collections::HashMap<String,PoseClipboardTransform>> {
         self.editor_clipboard.pose.as_deref()
+    }
+
+    pub fn pose_blend_bendy_clipboard(
+        &mut self, channel: Handle, bendy: BendyBoneRestDelta, factor: f32, flipped: bool,
+    ) -> Result<()> {
+        let pose = self.value(channel)?;
+        let offsets = BBONE_OFFSETS.map(|field| pose.float(field));
+        let scales = BBONE_SCALES.map(|field| pose.floats::<3>(field));
+        let offsets = std::array::from_fn::<_, {BBONE_OFFSETS.len()}, _>(|i| {
+            let target = if flipped && matches!(i, 0 | 2 | 4 | 5) { -bendy.offsets[i] } else { bendy.offsets[i] };
+            factor * target + (1.0 - factor) * offsets[i]
+        });
+        let scales = scales.into_iter().zip(bendy.scales).map(|(from, to)| {
+            std::array::from_fn::<_, 3, _>(|i| factor * to[i] + (1.0 - factor) * from[i])
+        });
+        self.edit(|edit| {
+            for (field, value) in BBONE_OFFSETS.into_iter().zip(offsets) {
+                edit.floats(channel.key, field, &[value])?;
+            }
+            for (field, value) in BBONE_SCALES.into_iter().zip(scales) {
+                edit.floats(channel.key, field, &value)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn restore_pose_channels_from_animation(
+        &mut self, object: Handle, channels: &[Handle],
+    ) -> Result<bool> {
+        let record = self.value(object)?;
+        if record.follow("adt").is_none_or(|adt| adt.ptr("action") == 0) {
+            return Ok(false);
+        }
+        let frame = self.frame() as f32;
+        let Some((mut values, drivers)) = crate::blend_bridge::eval_owner_channels(self.document(), record, frame) else {
+            return Ok(true);
+        };
+        values.extend(drivers);
+        let mut updates = Vec::new();
+        for &channel in channels {
+            let v = self.value(channel)?;
+            let name = serde_json::to_string(v.string("name")).map_err(ShimError::invalid)?;
+            let scale = if v.field("scale").is_some() { "scale" } else { "size" };
+            let mut axis_angle = [0.; 4];
+            axis_angle[0] = v.float("rotAngle");
+            axis_angle[1..].copy_from_slice(&v.floats::<3>("rotAxis"));
+            for (prop, data) in [
+                ("location", &mut v.floats::<3>("loc")[..]),
+                ("scale", &mut v.floats::<3>(scale)[..]),
+                ("rotation_euler", &mut v.floats::<3>("eul")[..]),
+                ("rotation_quaternion", &mut v.floats::<4>("quat")[..]),
+                ("rotation_axis_angle", &mut axis_angle[..]),
+            ] {
+                let path = format!("pose.bones[{name}].{prop}");
+                let mut changed = false;
+                for (i, component) in data.iter_mut().enumerate() {
+                    if let Some(&value) = values.get(&(path.clone(), i as i32))
+                        && value != *component
+                    {
+                        *component = value;
+                        changed = true;
+                    }
+                }
+                if changed { updates.push((channel, prop, data.to_vec())); }
+            }
+        }
+        for (channel, prop, data) in updates {
+            self.set_vec(channel, prop, &data)?;
+        }
+        Ok(true)
+    }
+
+    pub fn evaluated_bendy_bone_rest_delta(&self,bone:Handle,channel:Handle)->Result<Option<BendyBoneRestDelta>> {
+        if self.value(bone)?.int("segments")<=1{return Ok(None);}
+        let pose=self.evaluated_value(channel)?;
+        Ok(Some(BendyBoneRestDelta {
+            offsets:BBONE_OFFSETS.map(|field|pose.float(field)),
+            scales:BBONE_SCALES.map(|field|pose.floats(field)),
+        }))
+    }
+
+    pub fn apply_pose_channel_rest_properties(
+        &mut self,bone:Handle,channel:Handle,delta:Option<&BendyBoneRestDelta>,
+    ) -> Result<()> {
+        self.writable(bone)?;
+        self.writable(channel)?;
+        self.edit(|e| {
+            let bone_record=e.value(bone.key)?;
+            let pose=e.value(channel.key)?;
+            if let Some(delta)=delta {
+                for (key,value) in BBONE_OFFSETS.into_iter().zip(delta.offsets) {
+                    if bone_record.field(key).is_some()&&pose.field(key).is_some() {
+                        e.floats(bone.key,key,&[bone_record.float(key)+value])?;
+                        e.floats(channel.key,key,&[0.])?;
+                    }
+                }
+                for (key,value) in BBONE_SCALES.into_iter().zip(delta.scales) {
+                    if bone_record.field(key).is_some()&&pose.field(key).is_some() {
+                        let scale=glam::Vec3::from(bone_record.floats::<3>(key))*glam::Vec3::from(value);
+                        e.floats(bone.key,key,&scale.to_array())?;
+                        e.floats(channel.key,key,&[1.;3])?;
+                    }
+                }
+            }
+            let scale=if pose.field("scale").is_some(){"scale"}else{"size"};
+            e.floats(channel.key,"loc",&[0.;3])?;
+            e.floats(channel.key,"eul",&[0.;3])?;
+            e.floats(channel.key,"quat",&[1.,0.,0.,0.])?;
+            e.floats(channel.key,"rotAxis",&[0.,1.,0.])?;
+            e.floats(channel.key,"rotAngle",&[0.])?;
+            e.floats(channel.key,scale,&[1.;3])
+        })?;
+        for path in ["location","rotation_euler","rotation_quaternion","rotation_axis_angle","scale"] {
+            self.note_animated_write(channel,path,-1);
+        }
+        Ok(())
+    }
+
+    pub fn copy_pose_channel_configuration(&mut self, source: Handle, destination: Handle) -> Result<()> {
+        self.writable(destination)?;
+        self.edit(|e| {
+            let raw = e.value(source.key)?;
+            for field in ["protectflag", "rotmode", "agrp_index", "ikflag", "drawflag", "color.palette_index", "color.custom.flag"] {
+                let Some(value) = raw.field(field) else { continue };
+                e.int(destination.key, field, value.int(""))?;
+            }
+            for field in [
+                "limitmin", "limitmax", "stiffness", "custom_scale_xyz", "custom_translation", "custom_rotation_euler",
+            ] {
+                if raw.field(field).is_some() { e.floats(destination.key, field, &raw.floats::<3>(field))?; }
+            }
+            for field in ["ikstretch", "ikrotweight", "iklinweight", "custom_shape_wire_width"] {
+                if raw.field(field).is_some() { e.floats(destination.key, field, &[raw.float(field)])?; }
+            }
+            for field in ["color.custom.solid", "color.custom.select", "color.custom.active"] {
+                if let Some(value) = raw.field(field) {
+                    e.field(destination.key,field)?.copy_from_slice(value.bytes());
+                }
+            }
+            for field in ["custom", "bbone_next", "bbone_prev"] {
+                if raw.field(field).is_some() && (field == "custom" || source.owner() == destination.owner()) {
+                    e.ptr(destination.key, field, raw.ptr(field))?;
+                }
+            }
+            Ok(())
+        })?;
+        let keys = self.idprop_keys(source)?;
+        for key in self.idprop_keys(destination)? {
+            if !keys.contains(&key) { self.idprop_remove(destination, &key)?; }
+        }
+        for key in keys {
+            let value = self.idprop_get(source, &key)?;
+            self.idprop_set(destination, &key, value)?;
+        }
+        for constraint in self.constraints(destination)? { self.remove_constraint(destination, constraint)?; }
+        for constraint in self.constraints(source)? { self.duplicate_rig_constraint(constraint, &[destination], false)?; }
+        Ok(())
+    }
+
+    /// Repair internal B-Bone, custom-shape, and constraint references after edit-bone copies.
+    pub fn remap_duplicated_bone_links(
+        &mut self, object: Handle, copies: &std::collections::HashMap<Handle,Handle>, mirrored: bool,
+    ) -> Result<()> {
+        use std::collections::HashMap;
+        if copies.is_empty(){return Ok(());}
+        let arm=self.ptr(object,"data")?.ok_or_else(||ShimError::missing("armature"))?;
+        self.writable(arm)?;
+        self.writable(object)?;
+        let rest=self.bones(arm)?;
+        let world=if mirrored{Mat4::from_cols_array(&self.object_world_matrix(object)?)}else{Mat4::IDENTITY};
+        let armature=mirrored.then(||self.document().armatures().find(|data|data.old==arm.old())).flatten();
+        let rest_frames=armature.iter().flat_map(|arm|&arm.bones).map(|b|(b.name.as_str(),b)).collect::<HashMap<_,_>>();
+        let actions=self.edit(|e|{
+            let mut actions=std::collections::BTreeSet::new();
+            let bones=rest.iter().map(|bone|Ok((e.value(bone.key)?.string("name"),bone.old())))
+                .collect::<Result<HashMap<_,_>>>()?;
+            let channels:HashMap<_,_>=e.value(object.key)?.follow("pose").into_iter()
+                .flat_map(|p|p.list("chanbase")).map(|p|(p.string("name"),p)).collect();
+            let mirror=pose_mirror::ConstraintMirror{world,object:object.old(),bones:&rest_frames,channels:&channels};
+            let renamed=copies.iter().map(|(source,dest)|Ok((
+                e.value(source.key)?.string("name"),e.value(dest.key)?.string("name"),
+            ))).collect::<Result<HashMap<_,_>>>()?;
+            let local_map=|name:&str,by_name:&HashMap<&str,u64>|{
+                renamed.get(name).and_then(|&name|by_name.get(name).copied()).or_else(||
+                    mirrored.then(||super::apimesh::flip_side(name)).and_then(|name|by_name.get(name.as_str()).copied()))
+            };
+            for (source,dest) in copies {
+                let from=e.value(source.key)?;
+                let to=e.value(dest.key)?;
+                for field in ["bbone_prev","bbone_next"] {
+                    if from.field(field).is_none(){continue;}
+                    let address=from.follow(field).map_or(0,|h|
+                        local_map(h.string("name"),&bones).unwrap_or(h.old()));
+                    if to.ptr(field)!=address {e.ptr(dest.key,field,address)?;}
+                }
+                let (Some(from),Some(to))=(channels.get(from.string("name")),channels.get(to.string("name")))else{continue;};
+                let chan_key=Key::data(object.old(),to.old());
+                for field in ["custom_tx","bbone_prev","bbone_next"]{
+                    if from.field(field).is_none(){continue;}
+                    let addr=from.follow(field).map_or(0,|link|{
+                        let name=link.string("name");
+                        if let Some(target)=renamed.get(name).and_then(|&name|channels.get(name)){
+                            target.old()
+                        }else if mirrored {
+                            channels.get(super::apimesh::flip_side(name).as_str()).map_or(link.old(),|target|target.old())
+                        }else{link.old()}
+                    });
+                    if to.ptr(field)!=addr{e.ptr(chan_key,field,addr)?;}
+                }
+                if mirrored {
+                    let mut min=to.floats::<3>("limitmin");
+                    let mut max=to.floats::<3>("limitmax");
+                    (min[2],max[2])=(-max[2],-min[2]);
+                    e.floats(chan_key,"limitmin",&min)?;
+                    e.floats(chan_key,"limitmax",&max)?;
+                }
+                for constraint in to.list("constraints") {
+                    let Some(data)=constraint.follow("data")else{continue;};
+                    let mut mapped_target=std::borrow::Cow::Borrowed(data.string("subtarget"));
+                    for row in std::iter::once(data).chain(data.list("targets")) {
+                        for (link,field) in [("tar","subtarget"),("poletar","polesubtarget"),("target","subtarget")]{
+                            let name=row.string(field);
+                            if name.is_empty(){continue;}
+                            let Some(target)=row.follow(link).filter(|target|target.int("type")==25)else{continue;};
+                            if target.old()==object.old()&&let Some(&name)=renamed.get(name){
+                                e.string(Key::data(object.old(),row.old()),field,name)?;
+                                if row.old()==data.old()&&field=="subtarget"{mapped_target=std::borrow::Cow::Borrowed(name);}
+                            }else if mirrored {
+                                let alternate=super::apimesh::flip_side(name);
+                                if alternate!=name&&target.follow("pose").is_some_and(|p|
+                                    p.list("chanbase").any(|p|p.string("name")==alternate)){
+                                    e.string(Key::data(object.old(),row.old()),field,&alternate)?;
+                                    if row.old()==data.old()&&field=="subtarget"{mapped_target=std::borrow::Cow::Owned(alternate);}
+                                }
+                            }
+                        }
+                    }
+                    if mirrored{
+                        mirror.apply(e,*to,constraint,data,&mapped_target)?;
+                        if data.ty()=="bActionConstraint"&&data.ptr("act")!=0{
+                            actions.insert((data.ptr("act"),data.int("action_slot_handle"),
+                                from.string("name").to_owned(),to.string("name").to_owned()));
+                        }
+                    }
+                }
+            }
+            Ok(actions)
+        })?;
+        for (action,slot,source,destination) in actions{
+            self.edit(|e|{
+                let action=e.value(Key::id(action))?;
+                super::animation::mirror_action_slot(e,action,slot,&source,&destination)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_separated_pose_drivers(&mut self, object: Handle, names: &std::collections::HashSet<&str>, move_names: bool) -> Result<()> {
+        let Some(adt) = self.ptr(object, "animation_data")? else { return Ok(()) };
+        let field = super::animation::fcurve_path_field(self.document())?;
+        let dead = self.value(adt)?.list("drivers").filter_map(|driver| {
+            let path = driver.data(field).and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())?.to_str().ok()?;
+            let (name, _) = super::apimesh::animation::pose_path(path)?;
+            (names.contains(name.as_str()) == move_names).then(|| (path.to_owned(), driver.int("array_index") as i32))
+        }).collect::<Vec<_>>();
+        for (path, index) in dead { self.driver_remove(object, &path, index)?; }
+        Ok(())
+    }
+
+    pub fn retarget_separated_bones(
+        &mut self, source: Handle, destination: Handle, names: &std::collections::HashSet<&str>,
+    ) -> Result<()> {
+        let mut links = Vec::new();
+        for object in self.items(Kind::Object) {
+            let v = self.value(object)?;
+            if v.ptr("id.lib") != 0 { continue }
+            if v.ptr("parent") == source.old() && v.int("partype") & 15 == 7 && names.contains(v.string("parsubstr")) {
+                links.push((object.key, "parent", destination.old()));
+            }
+            let pose = v.follow("pose").into_iter().flat_map(|p| p.list("chanbase")).flat_map(|b| b.list("constraints"));
+            for constraint in v.list("constraints").filter(|_| object != source).chain(pose) {
+                let Some(data) = constraint.follow("data") else { continue };
+                for (target, subtarget) in [("tar", "subtarget"), ("poletar", "polesubtarget"), ("target", "subtarget")] {
+                    let name = data.string(subtarget);
+                    if name.is_empty() { continue }
+                    let old = data.ptr(target);
+                    if old == source.old() && names.contains(name) {
+                        links.push((Key::data(object.old(), data.old()), target, destination.old()));
+                    } else if old == destination.old() && !names.contains(name) {
+                        links.push((Key::data(object.old(), data.old()), target, source.old()));
+                    }
+                }
+                for row in data.list("targets") {
+                    let name = row.string("subtarget");
+                    if name.is_empty() { continue }
+                    let old = row.ptr("tar");
+                    if old == source.old() && names.contains(name) {
+                        links.push((Key::data(object.old(), row.old()), "tar", destination.old()));
+                    } else if old == destination.old() && !names.contains(name) {
+                        links.push((Key::data(object.old(), row.old()), "tar", source.old()));
+                    }
+                }
+            }
+        }
+        if links.is_empty() { return Ok(()) }
+        self.edit(|e| {
+            for (key, field, target) in links { e.ptr(key, field, target)?; }
+            Ok(())
+        })
     }
 
     pub fn pose_bones(&self, object: Handle) -> Result<Vec<Handle>> {
@@ -360,6 +668,55 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::missing(format!("pose bone {name:?}")))
     }
 
+    pub(super) fn sync_edit_pose_selection(&mut self, object: Handle, entering: bool) -> Result<()> {
+        let armature = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("armature"))?;
+        let bones = self.bones(armature)?;
+        let mut channels = std::collections::HashMap::new();
+        for channel in self.pose_bones(object)? {
+            let v = self.value(channel)?;
+            channels.insert(v.string("name").to_owned(), (channel.key, v.int("flag")));
+        }
+        let mut changes = Vec::new();
+        for &bone in &bones {
+            let v = self.value(bone)?;
+            let flags = v.int("flag");
+            let Some(&(channel, pose_flags)) = channels.get(v.string("name")) else { continue };
+            let (key, old, new) = if entering {
+                let selected = (pose_flags >> 6) & 7;
+                let bits = if selected & 1 != 0 { 7 } else if flags & 16 != 0 { selected & !2 } else { selected };
+                (bone.key, flags, (flags & !7) | bits)
+            } else {
+                (channel, pose_flags, (pose_flags & !(7 << 6)) | ((flags & 7) << 6))
+            };
+            if old != new { changes.push((key, new)); }
+        }
+        if entering {
+            let mut tail_selected = std::collections::HashSet::new();
+            for &bone in &bones {
+                let v = self.value(bone)?;
+                if v.int("flag") & 16 != 0
+                    && channels.get(v.string("name")).is_some_and(|(_, flags)| flags & 64 != 0)
+                    && v.ptr("parent") != 0
+                {
+                    tail_selected.insert(v.ptr("parent"));
+                }
+            }
+            for (key, flags) in &mut changes {
+                if tail_selected.remove(&key.old) { *flags |= 4; }
+            }
+            for old in tail_selected {
+                let key = Key::data(armature.old(), old);
+                let flags = self.value(self.handle(key)?)?.int("flag");
+                if flags & 4 == 0 { changes.push((key, flags | 4)); }
+            }
+        }
+        if changes.is_empty() { return Ok(()) }
+        self.edit(|edit| {
+            for (key, flag) in changes { edit.int(key, "flag", flag)?; }
+            Ok(())
+        })
+    }
+
     /// Sync `bPose` on every editable Object referencing `armature`.
     pub fn sync_armature_poses(&mut self, armature: Handle) -> Result<()> {
         let arm_old = armature.old();
@@ -373,6 +730,9 @@ impl NativeEngine {
             .collect();
         for user in users {
             let _ = self.ensure_object_pose(user)?;
+            if self.value(user)?.int("mode") == 1 {
+                self.sync_edit_pose_selection(user, false)?;
+            }
         }
         Ok(())
     }
@@ -384,20 +744,21 @@ impl NativeEngine {
     /// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
     /// or space it does not know, a missing target, or a transform that is no number.
     pub fn evaluated_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
-        self.evaluated_bones(armature, self.frame() as f32 + self.subframe(), false)
+        self.bone_sampler(armature, false)?(self.frame() as f32 + self.subframe())
     }
 
-    /// Sample an armature without changing the scene's current frame.
-    pub fn evaluated_bone_matrices_at(&self, armature: Handle, frame: f32) -> Result<EvaluatedPose> {
-        self.evaluated_bones(armature, frame, false)
+    /// Samples an armature at any frame without changing the scene's current one. The rig and
+    /// its curves are read once.
+    pub fn pose_sampler(&self, armature: Handle) -> Result<impl Fn(f32) -> Result<EvaluatedPose>> {
+        self.bone_sampler(armature, false)
     }
 
     /// The same evaluated armature space, with the bones in their rest pose.
     pub fn evaluated_rest_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
-        self.evaluated_bones(armature, self.frame() as f32 + self.subframe(), true)
+        self.bone_sampler(armature, true)?(self.frame() as f32 + self.subframe())
     }
 
-    fn evaluated_bones(&self, armature: Handle, frame: f32, at_rest: bool) -> Result<EvaluatedPose> {
+    fn bone_sampler(&self, armature: Handle, at_rest: bool) -> Result<impl Fn(f32) -> Result<EvaluatedPose>> {
         let object = self.value(armature)?;
         let data = object
             .follow("data")
@@ -415,30 +776,33 @@ impl NativeEngine {
         }
         let rig =
             Rig::read(file, name, &[]).map_err(|error| unsolved(name, format!("{error:#}")))?;
-        let frame = crate::blend_bridge::rigs::evaluate_rig(file, &rig, object.old(), frame)
-            .map_err(|error| unsolved(name, format!("{error:#}")))?;
+        let dir = self.doc.path.parent().unwrap_or_else(|| std::path::Path::new("."));
         let rest = at_rest || data.int("flag") & ARM_RESTPOS != 0;
-        if !rest && let Some(warning) = frame.warnings.iter().find(|w| w.starts_with("using the saved pose:")) {
-            return Err(unsolved(name, warning));
-        }
-        let bones = &rig.pose().armature().bones;
-        if bones.len() != frame.bones.len() {
-            return Err(unsolved(name, "the evaluator returned another bone count"));
-        }
-        Ok(EvaluatedPose {
-            world: frame.world,
-            bones: bones
-                .iter()
-                .zip(frame.bones)
-                .map(|(bone, matrix)| EvaluatedBone {
-                    name: bone.name.clone(),
-                    matrix: if rest {
-                        Mat4::from_cols_array_2d(&bone.rest)
-                    } else {
-                        matrix
-                    },
-                })
-                .collect(),
+        Ok(move |frame| {
+            let frame = crate::blend_bridge::rigs::evaluate_rig_with_path(file, dir, &rig, object.old(), frame)
+                .map_err(|error| unsolved(name, format!("{error:#}")))?;
+            if !rest && let Some(warning) = frame.warnings.iter().find(|w| w.starts_with("using the saved pose:")) {
+                return Err(unsolved(name, warning));
+            }
+            let bones = &rig.pose().armature().bones;
+            if bones.len() != frame.bones.len() {
+                return Err(unsolved(name, "the evaluator returned another bone count"));
+            }
+            Ok(EvaluatedPose {
+                world: frame.world,
+                bones: bones
+                    .iter()
+                    .zip(frame.bones)
+                    .map(|(bone, matrix)| EvaluatedBone {
+                        name: bone.name.clone(),
+                        matrix: if rest {
+                            Mat4::from_cols_array_2d(&bone.rest)
+                        } else {
+                            matrix
+                        },
+                    })
+                    .collect(),
+            })
         })
     }
 }
@@ -580,6 +944,19 @@ mod tests {
         reloaded.remove_constraint(owner, constraints[0])?;
         assert!(reloaded.value(target).is_err());
         assert_eq!(reloaded.constraint_kind(reloaded.constraints(owner)?[0])?, "LIMIT_SCALE");
+        Ok(())
+    }
+
+    #[test]
+    fn pose_bone_assigns_its_rest_bone_to_a_collection() -> Result<()> {
+        let (mut engine, object) = rig()?;
+        let armature = engine.find(Kind::Armature, "Rig")?;
+        let collection = engine.bone_collection_new(armature, "Deform", None)?;
+        let tip = engine.find_bone(armature, "Tip")?;
+        engine.ensure_object_pose(object)?;
+        let channel = engine.find_pose_bone(object, "Tip")?;
+        assert!(engine.bone_collection_assign(collection, channel, true)?);
+        assert_eq!(engine.bone_collection_items(collection, "bones")?, vec![tip]);
         Ok(())
     }
 

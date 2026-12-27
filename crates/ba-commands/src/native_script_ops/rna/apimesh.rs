@@ -1,7 +1,7 @@
 use super::*;
 use ba_core::dom::{
     api_mesh_normals, api_mesh_normals_domain, api_mesh_smooth_groups, api_mesh_tangents,
-    api_mesh_triangles,
+    api_mesh_triangles, MeshAttributeDomain,
 };
 use glam::{Mat4, Vec3};
 
@@ -289,7 +289,7 @@ fn object(args: Vec<HostValue>) -> Host {
                 let data = object
                     .follow("data")
                     .ok_or_else(|| ShimError::missing("TextCurve data"))?;
-                let curves = ba_blend::font::builtin_text_splines(data).ok_or_else(|| {
+                let curves = ba_blend::font::text_splines(data, std::path::Path::new(&run.engine.file_path()).parent()).ok_or_else(|| {
                     ShimError::unsupported(format!(
                         "Object '{}': to_curve cannot convert this font or its text layout",
                         object.id_name()
@@ -701,6 +701,59 @@ fn comparison_snapshot(raw: &Value) -> Rna<ba_core::bmesh::Mesh> {
     Ok(out)
 }
 
+fn copy_snapshot(run: &mut Run<'_>, raw: &Value, mut mesh: ba_blend::mesh::Mesh) -> Rna<HostValue> {
+    use ba_core::dom::{MeshAttributeDomain as Domain, MeshAttributeType as Type, MeshAttributeValues as Values};
+    let name = raw.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or("Mesh");
+    let materials = raw.get("materials").and_then(Value::as_array).into_iter().flatten()
+        .map(|value| value.as_f64().map(|id| run.refs.record(id)).transpose())
+        .collect::<Rna<Vec<_>>>()?;
+    if let Some(active) = raw.get("activeUV").and_then(Value::as_str)
+        && let Some(index) = mesh.uv_maps.iter().position(|layer| layer.name == active)
+    {
+        mesh.uv_maps.swap(0, index);
+    }
+    if let Some(weights) = raw.get("weights").filter(|value| !value.is_null()) {
+        mesh.weights = serde::Deserialize::deserialize(weights).map_err(ShimError::rna_type)?;
+    }
+    let copied = run.engine.transaction(|engine| {
+        let id = engine.mesh_from_polygon_result(name, &mesh, 0, &materials)?;
+        if let Some(rows) = raw.get("attrs").and_then(Value::as_array) {
+            for row in rows {
+                let row = row.as_array().filter(|row| row.len() == 4)
+                    .ok_or_else(|| ShimError::value("invalid mesh attribute"))?;
+                let name = row[0].as_str().ok_or_else(|| ShimError::value("invalid mesh attribute name"))?;
+                let ty = row[1].as_str().and_then(Type::from_name)
+                    .ok_or_else(|| ShimError::value("unsupported mesh attribute type"))?;
+                let domain = row[2].as_str().and_then(Domain::from_name)
+                    .ok_or_else(|| ShimError::value("unsupported mesh attribute domain"))?;
+                let values = row[3].as_array().ok_or_else(|| ShimError::value("invalid mesh attribute values"))?;
+                if matches!(ty, Type::Int | Type::Bool) {
+                    let values = values.iter().map(|value| {
+                        value.as_bool().map(i32::from).or_else(|| value.as_i64().and_then(|n| i32::try_from(n).ok()))
+                            .ok_or_else(|| ShimError::value("invalid integer mesh attribute value"))
+                    }).collect::<Rna<Vec<_>>>()?;
+                    engine.mesh_attribute_set(id, name, domain, ty, Values::Ints(&values))?;
+                } else {
+                    let mut buffer = Vec::with_capacity(values.len() * ty.width());
+                    for value in values {
+                        let values = if ty.width() == 1 { std::slice::from_ref(value) } else {
+                            value.as_array().filter(|row| row.len() == ty.width())
+                                .ok_or_else(|| ShimError::value("invalid mesh attribute vector"))?
+                        };
+                        for value in values {
+                            buffer.push(value.as_f64().ok_or_else(|| ShimError::value("invalid mesh attribute number"))? as f32);
+                        }
+                    }
+                    engine.mesh_attribute_set(id, name, domain, ty, Values::Floats(&buffer))?;
+                }
+            }
+        }
+        Ok(id)
+    })?;
+    run.touched = true;
+    Ok(wrap_record(run, copied))
+}
+
 fn snapshot(args: Vec<HostValue>) -> Host {
     step("Temporary mesh RNA", |run| {
         use ba_blend::mesh::{CustomNormals, MeshDomain};
@@ -726,6 +779,9 @@ fn snapshot(args: Vec<HostValue>) -> Host {
             return Ok(HostValue::String(result.into()));
         }
         let mut m = read_snapshot(&raw)?;
+        if op == "copy" {
+            return copy_snapshot(run, &raw, m);
+        }
         let out = match op.as_str() {
             "triangles" | "triangle_polygons" | "triangulate" => triangle_rows(&m, &op)?,
             "normals" => json!(api_mesh_normals(&m, &text(&args, 2)?)?),
@@ -784,14 +840,37 @@ fn mesh(args: Vec<HostValue>) -> Host {
         let op = text(&args, 1)?;
         let e = &mut run.engine;
         let result = match op.as_str() {
-            "add_vertices" => {
-                let count = index(&args, 2)?;
-                if count == 0 {
-                    return Ok(HostValue::Undefined);
-                }
-                e.mesh_add_vertices(h, count)?;
-                run.touched = true;
+            "add_rows" => {
+                let domain = MeshAttributeDomain::from_name(text(&args, 2)?.as_str())
+                    .ok_or_else(|| ShimError::value("unknown mesh domain"))?;
+                let count = index(&args, 3)?;
+                e.mesh_add_rows(h, domain, count)?;
+                run.touched |= count != 0;
                 return Ok(HostValue::Undefined);
+            }
+            "update" => {
+                let record = e.value(h)?;
+                let calc_edges = flag(&args, 2) || (record.int("faces_num") != 0 && record.int("edges_num") == 0);
+                if calc_edges {
+                    let expected = record.int("edges_num");
+                    let mesh = e.bmesh_read(h)?;
+                    let mut edges = std::collections::HashSet::with_capacity(mesh.edges.len());
+                    for [a,b] in &mesh.edges { edges.insert(((*a).min(*b),(*a).max(*b))); }
+                    if expected != mesh.edges.len() as i64 || mesh.faces.iter().any(|face| face.pairs().any(|(a,b)| {
+                        !edges.contains(&(a.vertex.min(b.vertex),a.vertex.max(b.vertex)))
+                    })) {
+                        e.bmesh_write(h, &mesh)?;
+                        run.touched = true;
+                    }
+                }
+                e.flush_deferred_eval()?;
+                return Ok(HostValue::Undefined);
+            }
+            "validate" => {
+                // Blender 5.3 retains but does not use clean_customdata.
+                let changed = e.mesh_validate(h,flag(&args,2),!arg(&args,3)||flag(&args,3))?;
+                run.touched |= changed;
+                json!(changed)
             }
             "triangles" | "triangulate" | "triangle_polygons" => {
                 let m = e.mesh_read(h)?;

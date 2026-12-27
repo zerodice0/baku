@@ -123,7 +123,7 @@ impl NativeEngine {
         }
         let loc = image_empty.floats::<3>("loc");
         let rot = image_empty.floats::<3>("rot");
-        let scl = image_empty.floats::<3>("scale");
+        let scl = image_empty.floats::<3>("size");
         self.transaction(|e| {
             e.defer_evaluation(|e| {
                 let (ob, data) = if let Some(target) = selected_target {

@@ -2,7 +2,8 @@
 //! rewriting on an in-memory checkpoint/undo restore.
 
 use super::Blend;
-use crate::Value;
+use crate::{Result, Value};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 const SEPARATOR: u8 = std::path::MAIN_SEPARATOR as u8;
@@ -94,7 +95,7 @@ impl Paths {
 impl Blend<'_> {
     /// Replace path separators in saved file paths without rebuilding the ID
     /// layout or touching string datablocks that merely contain a slash.
-    pub fn clean_file_paths(&mut self) -> bool {
+    pub fn clean_file_paths(&mut self) -> Result<bool> {
         let mut paths = Paths::default();
         for block in self.blocks() {
             if let Some(v) = Value::new(self, block, 0) {
@@ -102,16 +103,22 @@ impl Blend<'_> {
             }
         }
         if paths.0.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let bytes = self.materialize_mut();
+        // Only the blocks holding a rewritten path are copied: the rest of a mapped file stays
+        // shared with it.
+        let mut patches = BTreeMap::new();
+        let blocks = self.blocks();
         for range in paths.0 {
-            for byte in &mut bytes[range] {
+            let block = &blocks[blocks.partition_point(|b| b.start <= range.start) - 1];
+            let data = patches.entry(block.start).or_insert_with(|| self.payload(block).to_vec());
+            for byte in &mut data[range.start - block.start..range.end - block.start] {
                 if *byte == OTHER {
                     *byte = SEPARATOR;
                 }
             }
         }
-        true
+        *self = self.with_block_overrides(patches)?;
+        Ok(true)
     }
 }

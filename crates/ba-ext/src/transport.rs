@@ -76,7 +76,20 @@ fn follow<T>(
     ))
 }
 
-pub(crate) fn download(url: &str) -> ExtResult<Box<dyn std::io::Read>> {
+pub fn download(url: &str) -> ExtResult<Box<dyn std::io::Read>> {
+    download_from_origin(url, None)
+}
+
+pub fn download_authenticated(url: &str, library_url: &str, token: &str) -> ExtResult<Box<dyn std::io::Read>> {
+    AssetSpec::validate_source(Some(library_url))?;
+    let origin = url::Url::parse(library_url).map_err(|_| invalid_redirect())?.origin();
+    let mut header = http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| ExtError::new(ExtErrorCode::IoError, "invalid asset authentication token"))?;
+    header.set_sensitive(true);
+    download_from_origin(url, Some((origin, header)))
+}
+
+fn download_from_origin(url: &str, auth: Option<(url::Origin, http::HeaderValue)>) -> ExtResult<Box<dyn std::io::Read>> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let body = follow(url, |url| {
         // Fresh GET per hop: no inherited headers, cookies, proxy or implicit
@@ -87,10 +100,16 @@ pub(crate) fn download(url: &str) -> ExtResult<Box<dyn std::io::Read>> {
             .max_redirects(0)
             .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
             .build();
-        ureq::Agent::with_parts(config, DefaultConnector::default(), PublicResolver)
-            .get(url)
-            .call()
-            .map_err(|e| ExtError::new(ExtErrorCode::IoError, format!("asset download: {e}")))
+        let mut request = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicResolver).get(url);
+        if let Some((origin, token)) = &auth
+            && url::Url::parse(url).is_ok_and(|parsed| parsed.origin() == *origin)
+        {
+            request = request.header(http::header::AUTHORIZATION, token.clone());
+        }
+        request.call().map_err(|e| {
+            let detail = if auth.is_some() { "authenticated asset download failed".to_owned() } else { format!("asset download: {e}") };
+            ExtError::new(ExtErrorCode::IoError, detail)
+        })
     })?;
     Ok(Box::new(body.into_reader()))
 }

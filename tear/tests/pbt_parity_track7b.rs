@@ -445,7 +445,8 @@ mod cases {
                 *node = bsdf.clone();
                 node.idname = kind.into();
                 node.custom1 = if i % 2 == 0 { 2 } else { 4 };
-                node.custom2 = 3 + (i % 4) as i16;
+                node.custom2 = [3, 5, 6][i % 3]; // Burley, Random Walk Skin, Random Walk
+                let has_subsurface_ior = node.custom2 == 5;
                 for (key, val) in [
                     ("Roughness", rough),
                     ("IOR", ior),
@@ -462,6 +463,14 @@ mod cases {
                         .iter_mut()
                         .find(|s| s.identifier == key)
                         .with_context(|| key.to_owned())?;
+                    if key == "Subsurface IOR" {
+                        const SOCK_UNAVAIL: i32 = 1 << 3;
+                        if has_subsurface_ior {
+                            s.flag &= !SOCK_UNAVAIL;
+                        } else {
+                            s.flag |= SOCK_UNAVAIL;
+                        }
+                    }
                     s.default = SocketValue::Float(val);
                 }
                 node.inputs
@@ -490,7 +499,10 @@ mod cases {
                         Value::F3([radius[0], radius[1], radius[2]])
                     );
                     assert_eq!(p["subsurface_scale"], Value::F32(scale));
-                    assert_eq!(p["subsurface_ior"], Value::F32(ior));
+                    assert_eq!(
+                        p.get("subsurface_ior"),
+                        has_subsurface_ior.then_some(&Value::F32(ior))
+                    );
                     assert_eq!(p["subsurface_anisotropy"], Value::F32(anisotropy));
                 } else {
                     assert_eq!(p["IOR"], Value::F32(ior));

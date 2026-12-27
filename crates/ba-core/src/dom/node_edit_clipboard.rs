@@ -5,6 +5,7 @@ use ba_blend::{Blend, Endian};
 pub(in crate::dom) struct NodeClipboard {
     tree_type: String,
     roots: Vec<CopiedNode>,
+    center: [f32;2],
     blocks: Vec<Block>,
     links: Vec<CopiedLink>,
     dependencies: Option<IdClipboard>,
@@ -82,23 +83,16 @@ impl NativeEngine {
         let picked: HashSet<_> = selected.iter().map(|h| h.old()).collect();
         let mut capture = Capture { file: self.document(), owner: tree.owner(), blocks: Vec::new(), seen: HashSet::new(), ids: HashSet::new() };
         let mut roots = Vec::with_capacity(selected.len());
+        let mut min = [f32::INFINITY;2];
+        let mut max = [f32::NEG_INFINITY;2];
         for node in selected {
             capture.add(node.old(), false)?;
             let raw = self.value(node)?;
-            let mut location = raw.floats::<2>("location");
-            let mut parent = raw.ptr("parent");
-            if parent != 0 && !picked.contains(&parent) {
-                let mut next = self.ptr(node, "parent")?;
-                let mut seen = HashSet::new();
-                while let Some(frame) = next {
-                    if !seen.insert(frame) { return Err(ShimError::invalid("cycle in node parent frames")); }
-                    let at = self.value(frame)?.floats::<2>("location");
-                    location[0] += at[0];
-                    location[1] += at[1];
-                    next = self.ptr(frame, "parent")?;
-                }
-                parent = 0;
-            }
+            // Stored locations are canvas coordinates, also inside frames.
+            let location = raw.floats::<2>("location");
+            let parent = Some(raw.ptr("parent")).filter(|p| picked.contains(p)).unwrap_or(0);
+            min = [min[0].min(location[0]),min[1].min(location[1])];
+            max = [max[0].max(location[0]+raw.float("width")),max[1].max(location[1]-raw.float("height")*0.5)];
             let paired = raw.follow("storage").filter(|s| s.field("output_node_id").is_some())
                 .map(|v| (v.old(), v.int("output_node_id")));
             let sockets = ["inputs", "outputs"].into_iter().flat_map(|field| raw.list(field))
@@ -119,18 +113,20 @@ impl NativeEngine {
         let ids = ids.into_iter().map(|old| self.handle(Key::id(old))).collect::<Result<Vec<_>>>()?;
         let dependencies = (!ids.is_empty()).then(|| IdClipboard::copy(self, &ids)).transpose()?;
         self.editor_clipboard.nodes = Some(std::sync::Arc::new(NodeClipboard {
-            tree_type: record.string("idname").into(), roots, blocks: capture.blocks, links, dependencies,
+            tree_type: record.string("idname").into(), roots,
+            center: [(min[0]+max[0])*0.5,(min[1]+max[1])*0.5], blocks: capture.blocks, links, dependencies,
         }));
         Ok(true)
     }
 
-    pub fn editor_paste_nodes(&mut self, tree: Handle, snap: bool) -> Result<()> {
+    pub fn editor_paste_nodes(&mut self, tree: Handle, snap: bool, at: Option<[f32;2]>) -> Result<()> {
         let clipboard = self.editor_clipboard.nodes.clone().ok_or_else(|| ShimError::value("No data to paste"))?;
         let kind = self.value(tree)?.string("idname");
         if kind != clipboard.tree_type {
             return Err(ShimError::unsupported(format!("pasting {} nodes in {kind}", clipboard.tree_type)));
         }
         self.writable(tree)?;
+        let offset = at.map_or([0.;2],|at| [at[0]-clipboard.center[0],at[1]-clipboard.center[1]]);
         let external = if let Some(ids) = &clipboard.dependencies { ids.paste(self, true)? } else { HashMap::new() };
         let active = self.nodes(tree)?.into_iter().find(|&h| self.value(h).is_ok_and(|v| v.int("flag") & ACTIVE != 0));
         let map = self.edit(|edit| {
@@ -180,7 +176,8 @@ impl NativeEngine {
                 edit.int(key, "identifier", ids[&n.id])?;
                 let flags = (n.flags | SELECTED) & !(if active.is_some() { ACTIVE | ACTIVE_TEXTURE } else { 0 });
                 edit.int(key, "flag", flags)?;
-                let location = if snap { n.location.map(|x| (x/20.).round()*20.) } else { n.location };
+                let location = [n.location[0]+offset[0], n.location[1]+offset[1]];
+                let location = if snap { location.map(|x| (x/20.).round()*20.) } else { location };
                 edit.floats(key, "location", &location)?;
                 edit.ptr(key, "parent", map.get(&n.parent).map_or(0, |k| k.old))?;
                 edit.ptr(key, "next", 0)?;

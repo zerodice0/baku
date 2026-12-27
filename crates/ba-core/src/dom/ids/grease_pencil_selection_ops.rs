@@ -13,8 +13,8 @@ pub enum GpSelectionEdit {
     DissolvePoints,
     DissolveBetween,
     DissolveUnselected,
-    Duplicate([f32; 3]),
-    Extrude([f32; 3]),
+    Duplicate,
+    Extrude,
 }
 
 fn selection(d: Value<'_>) -> Option<gp::Attribute<'_>> { gp::attr(d, gp::GEOMETRY, ".selection") }
@@ -38,10 +38,6 @@ impl StrokeMap {
     fn point(&mut self, index: usize, selected: bool) {
         self.points.push(Some(index));
         self.selected.push(u8::from(selected));
-    }
-    fn translated_point(&mut self, index: usize) {
-        self.points.push(Some(index));
-        self.selected.push(3);
     }
 
     fn finish(&mut self, curve: usize, cyclic: bool) {
@@ -210,28 +206,28 @@ impl NativeEngine {
                     }
                     map.finish(c, cycle);
                 }
-                GpSelectionEdit::Duplicate(_) => {
+                GpSelectionEdit::Duplicate => {
                     changed = true;
                     for p in a..b { map.point(p, false); }
                     map.finish(c, cycle);
                     let split = cycle.then(|| (a..b).find(|&p| !selected(c, p))).flatten();
                     let start = split.map_or(a, |p| p + 1);
                     for p in (start..b).chain(a..start) {
-                        if selected(c, p) { extras.translated_point(p); }
+                        if selected(c, p) { extras.point(p, true); }
                         else { extras.finish(c, false); }
                     }
                     extras.finish(c, cycle && split.is_none());
                 }
-                GpSelectionEdit::Extrude(_) => {
+                GpSelectionEdit::Extrude => {
                     changed = true;
-                    if !cycle && selected(c, a) { map.translated_point(a); }
+                    if !cycle && selected(c, a) { map.point(a, true); }
                     for p in a..b { map.point(p, false); }
-                    if !cycle && b - a > 1 && selected(c, b - 1) { map.translated_point(b - 1); }
+                    if !cycle && b - a > 1 && selected(c, b - 1) { map.point(b - 1, true); }
                     map.finish(c, cycle);
                     let range = if cycle { a..b } else { (a+1).min(b)..b-1 };
                     for p in range.filter(|&p| selected(c, p)) {
                         extras.point(p, false);
-                        extras.translated_point(p);
+                        extras.point(p, true);
                         extras.finish(c, false);
                     }
                 }
@@ -245,26 +241,12 @@ impl NativeEngine {
         map.curves.extend(extras.curves);
         map.cyclic.extend(extras.cyclic);
         map.selected.extend(extras.selected);
-        let delta = match edit { GpSelectionEdit::Duplicate(d) | GpSelectionEdit::Extrude(d) => d, _ => [0.; 3] };
-        let positions = if delta != [0.; 3] {
-            let attr = gp::attr(d, gp::GEOMETRY, "position").ok_or_else(|| ShimError::missing("position"))?;
-            let mut bytes = Vec::with_capacity(map.points.len() * 12);
-            for (&point, &select) in map.points.iter().zip(&map.selected) {
-                let p = attr.float::<3>(point.unwrap()).ok_or_else(|| ShimError::range("drawing position"))?;
-                for i in 0..3 { bytes.extend((p[i] + if select & 2 != 0 { delta[i] } else { 0. }).to_le_bytes()); }
-            }
-            Some(bytes)
-        } else { None };
-        for selected in &mut map.selected { *selected &= 1; }
         self.edit(|e| {
             attrs::remap(e, drawing.key, gp::GEOMETRY, &[(0, &map.points), (4, &map.curves)])?;
             write_offsets(e, drawing.key, &map.offsets)?;
             save_selection(e, drawing.key, 0, &map.selected)?;
             if keep_cyclic || map.cyclic.contains(&1) {
                 attrs::store(e, drawing.key, gp::GEOMETRY, "cyclic", AttrType(0), 4, map.cyclic.len(), &map.cyclic)?;
-            }
-            if let Some(bytes) = positions {
-                attrs::store(e, drawing.key, gp::GEOMETRY, "position", AttrType(7), 0, map.points.len(), &bytes)?;
             }
             Ok(())
         })
@@ -279,15 +261,6 @@ impl NativeEngine {
         }).collect::<Vec<_>>();
         self.writable(drawing)?;
         self.edit(|e| save_selection(e, drawing.key, 4, &flags))
-    }
-
-    pub fn gp_layer_local_delta(&self, layer: Handle, delta: [f32; 3]) -> Result<[f32; 3]> {
-        let v = expected(self, layer, gp::LAYER)?;
-        let mat = crate::dom::render::grease_pencil::record_transform(v, "translation", "rotation", "scale");
-        if mat.determinant() == 0. {
-            return Err(ShimError::unsupported("'TRANSFORM_OT_translate.value' cannot be applied to a singular layer transform"));
-        }
-        Ok(mat.inverse().transform_vector3(glam::Vec3::from_array(delta)).to_array())
     }
 
     pub fn gp_clean_duplicate_frames(&mut self, layer: Handle, selected_only: bool) -> Result<()> {

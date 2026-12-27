@@ -30,6 +30,48 @@ pub(super) fn remap_corners<const N: usize>(
     remap_corners_uv(op, before, after, uv, None)
 }
 
+/// Subdivision interpolates corner normals bilinearly within each ptex patch.
+pub(super) fn subdivide_normals(
+    values: &[[f32; 3]], topology: &Topology, levels: u32,
+) -> Result<Vec<[f32; 3]>> {
+    ensure!(values.len() == topology.indices.len() && levels > 0, "invalid subdivision normal domain");
+    let write_face = |face: &[[f32; 3]], next: &mut Vec<[f32; 3]>, normalize_ptex: bool| {
+        let normalize = |n: [f32; 3]| {
+            if normalize_ptex { Vec3::from(n).normalize_or_zero().to_array() } else { n }
+        };
+        let center = normalize(avg_n(face));
+        for (i, &point) in face.iter().enumerate() {
+            let forward = face[(i + 1) % face.len()];
+            let backward = face[(i + face.len() - 1) % face.len()];
+            next.extend([point, normalize(lerp_n(point, forward, 0.5)), center,
+                normalize(lerp_n(point, backward, 0.5))]);
+        }
+    };
+    let mut current = Vec::with_capacity(values.len() * 4);
+    for w in topology.face_offsets.windows(2) {
+        let face = &values[w[0] as usize..w[1] as usize];
+        write_face(face, &mut current, face.len() != 4);
+    }
+    for _ in 1..levels {
+        let mut next = Vec::with_capacity(current.len() * 4);
+        for quad in current.as_chunks::<4>().0 {
+            write_face(quad, &mut next, false);
+        }
+        current = next;
+    }
+    for normal in &mut current {
+        *normal = Vec3::from(*normal).normalize_or_zero().to_array();
+    }
+    Ok(current)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SubsurfUv<'a> {
+    pub smooth: u8,
+    pub quality: u32,
+    pub point_creases: &'a [f32],
+}
+
 struct UvKey {
     input: [u8; 32],
     topology: Arc<Topology>,
@@ -41,20 +83,26 @@ struct UvKey {
 static UV_VALUES: SharedPlans<UvKey, Option<Arc<[Uv]>>> = SharedPlans::new(8 << 20, 16);
 
 pub(super) fn remap_uv(
-    op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv], settings: Option<(u8, u32)>,
+    op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv], settings: Option<SubsurfUv<'_>>,
 ) -> Result<Arc<[Uv]>> {
     let Modifier::Subsurf(s) = op else {
-        return remap_corners_uv(op, before, after, uv, settings).map(Arc::from);
+        return remap_corner_attributes(op, before, after, uv, settings).map(Arc::from);
     };
     let settings = if s.simple { None } else { settings };
-    let input = *blake3::hash(bytemuck::cast_slice(uv)).as_bytes();
+    let mode = settings.map(|s| (s.smooth, s.quality));
+    let mut hash = blake3::Hasher::new();
+    hash.update(bytemuck::cast_slice(uv));
+    if let Some(s) = settings {
+        hash.update(bytemuck::cast_slice(s.point_creases));
+    }
+    let input = *hash.finalize().as_bytes();
     let corners = after.topology.indices.len();
     if let Some(values) = UV_VALUES.get(
-        |key| key.input == input && key.levels == s.levels && key.settings == settings
+        |key| key.input == input && key.levels == s.levels && key.settings == mode
             && key.corners == corners && key.topology == before.topology,
-        || UvKey { input, topology: Arc::clone(&before.topology), corners, levels: s.levels, settings },
+        || UvKey { input, topology: Arc::clone(&before.topology), corners, levels: s.levels, settings: mode },
         || {
-            let values = remap_corners_uv(op, before, after, uv, settings).ok();
+            let values = remap_corner_attributes(op, before, after, uv, settings).ok();
             let bytes = size_of::<UvKey>() + size_of_val(before.topology.indices.as_slice())
                 + size_of_val(before.topology.face_offsets.as_slice())
                 + values.as_ref().map_or(0, |values| size_of_val(values.as_slice()));
@@ -63,7 +111,7 @@ pub(super) fn remap_uv(
     ) {
         return Ok(values);
     }
-    remap_corners_uv(op, before, after, uv, settings).map(Arc::from)
+    remap_corner_attributes(op, before, after, uv, settings).map(Arc::from)
 }
 
 pub fn remap_corners_uv<const N: usize>(
@@ -72,6 +120,17 @@ pub fn remap_corners_uv<const N: usize>(
     after: &Mesh,
     uv: &[[f32; N]],
     subsurf_uv: Option<(u8, u32)>,
+) -> Result<Vec<[f32; N]>> {
+    remap_corner_attributes(op, before, after, uv,
+        subsurf_uv.map(|(smooth, quality)| SubsurfUv { smooth, quality, point_creases: &[] }))
+}
+
+pub(super) fn remap_corner_attributes<const N: usize>(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    uv: &[[f32; N]],
+    subsurf_uv: Option<SubsurfUv<'_>>,
 ) -> Result<Vec<[f32; N]>> {
     let src = &before.topology;
     let dst = &after.topology;
@@ -95,7 +154,7 @@ pub fn remap_corners_uv<const N: usize>(
             // corner mapping only if a collapsed face actually lost loops.
             if src.indices.len().checked_mul(copies) != Some(dst.indices.len()) {
                 let values = match op {
-                    Modifier::Array(a) => welded_array(a, before, uv)?.0,
+                    Modifier::Array(a) => welded_array(a, before, uv, |value, _| value)?.0,
                     Modifier::Mirror(m) if !m.bisect => welded_mirror(m, before, uv)?.0,
                     _ => bail!("bisected UV domain"),
                 };
@@ -147,12 +206,12 @@ pub fn remap_corners_uv<const N: usize>(
             }
         }
         Modifier::Subsurf(s) => {
-            if let Some((uv_smooth, quality)) = subsurf_uv
+            if let Some(settings) = subsurf_uv
                 && !s.simple
                 && s.levels > 0
-                && (1..=5).contains(&uv_smooth)
+                && (1..=5).contains(&settings.smooth)
             {
-                out = subsurf_fvar(before, s.levels, uv_smooth, quality, uv)?;
+                out = subsurf_fvar(before, s.levels, settings, uv)?;
             } else {
                 let mut values = uv.to_vec();
                 for level in 0..s.levels {
@@ -233,10 +292,11 @@ fn add_n<const N: usize>(a: &mut [f32; N], b: [f32; N], scale: f32) {
 fn subsurf_fvar<const N: usize>(
     before: &Mesh,
     levels: u32,
-    uv_smooth: u8,
-    quality: u32,
+    settings: SubsurfUv<'_>,
     uv: &[[f32; N]],
 ) -> Result<Vec<[f32; N]>> {
+    use super::eval::alembic_subd::{decay_after, sharpness};
+    let SubsurfUv { smooth: uv_smooth, quality, point_creases } = settings;
     let src = &before.topology;
     let n_corners = src.indices.len();
     if n_corners == 0 {
@@ -277,6 +337,9 @@ fn subsurf_fvar<const N: usize>(
         cur_indices.push(fv);
     }
     let orig_fv = cur_vals.len();
+    let corner_sharpness: Vec<_> = if point_creases.is_empty() { Vec::new() } else {
+        fvar_v3d.iter().map(|&v| sharpness(point_creases.get(v as usize).copied().unwrap_or(0.0))).collect()
+    };
     let orig_vals = cur_vals.clone();
     let mut cur_offsets = src.face_offsets.clone();
 
@@ -432,6 +495,10 @@ fn subsurf_fvar<const N: usize>(
         let mut next_vals = Vec::with_capacity(cur_v + e_count + f_count);
         for vi in 0..cur_v {
             let p = cur_vals[vi];
+            let crease = decay_after(corner_sharpness.get(vi).copied().unwrap_or(0.0), level).min(1.0);
+            let blend = |q: [f32; N]| if crease == 0.0 { q } else if crease == 1.0 { p } else {
+                std::array::from_fn(|k| p[k] + (1.0 - crease) * (q[k] - p[k]))
+            };
             if pins.get(vi) == Some(&true) {
                 next_vals.push(p);
                 continue;
@@ -464,7 +531,7 @@ fn subsurf_fvar<const N: usize>(
                     add_n(&mut acc, p, 0.75);
                     add_n(&mut acc, cur_vals[boundary[0] as usize], 0.125);
                     add_n(&mut acc, cur_vals[boundary[1] as usize], 0.125);
-                    next_vals.push(acc);
+                    next_vals.push(blend(acc));
                 }
             } else {
                 let n_e = inc_e.len() as f32;
@@ -481,7 +548,7 @@ fn subsurf_fvar<const N: usize>(
                     let nbr = if ed.a == vi as u32 { ed.b } else { ed.a };
                     add_n(&mut acc, cur_vals[nbr as usize], we);
                 }
-                next_vals.push(acc);
+                next_vals.push(blend(acc));
             }
         }
         next_vals.extend(edge_pts);
@@ -560,11 +627,24 @@ fn subsurf_fvar<const N: usize>(
             && !(uv_smooth != 5 && val == 1)
         {
             let lim: [f32; N] = std::array::from_fn(|k| (4.0 * p[k] + boundary_sum[i][k]) / 6.0);
-            if uv_smooth == 5
-                && val == 1
+            if uv_smooth == 5 && val == 1
                 && let Some(&orig) = orig_vals.get(i)
             {
-                std::array::from_fn(|k| lim[k] + (orig[k] - lim[k]) * corner_iso_weight)
+                if let Some(&authored) = corner_sharpness.get(i).filter(|&&w| w > 0.0) {
+                    // Gregory endcaps at a single-face corner interpolate
+                    // the isolation cage, not the smooth boundary limit.
+                    let mut point = p;
+                    let mut neighbors = boundary_sum[i];
+                    for level in levels..quality {
+                        let smooth = 0.125 * (1.0 - decay_after(authored, level).min(1.0));
+                        let prev = point;
+                        point = std::array::from_fn(|k| prev[k] + smooth * (neighbors[k] - 2.0 * prev[k]));
+                        neighbors = std::array::from_fn(|k| 0.5 * neighbors[k] + prev[k]);
+                    }
+                    point
+                } else {
+                    std::array::from_fn(|k| lim[k] + (orig[k] - lim[k]) * corner_iso_weight)
+                }
             } else {
                 lim
             }
@@ -688,10 +768,51 @@ fn welded_array_roots(a: &Array, before: &Mesh) -> Result<(usize, usize, Vec<u32
     Ok((n, count, remap))
 }
 
+pub(super) fn array_uv(
+    op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv], offset: Uv,
+) -> Result<Vec<Uv>> {
+    let Modifier::Array(array) = op else { unreachable!() };
+    let translate = |[u, v]: Uv, copy: usize| {
+        if copy == 0 { [u, v] } else { [u + offset[0] * copy as f32, v + offset[1] * copy as f32] }
+    };
+    if uv.len().checked_mul(array.count as usize) == Some(after.topology.indices.len()) {
+        let mut values = remap_corners(op, before, after, uv)?;
+        if !uv.is_empty() {
+            for (copy, values) in values.chunks_exact_mut(uv.len()).enumerate().skip(1) {
+                for uv in values { *uv = translate(*uv, copy); }
+            }
+        }
+        Ok(values)
+    } else {
+        let (values, _) = welded_array(array, before, uv, translate)?;
+        ensure!(values.len() == after.topology.indices.len(), "weld changed face domain");
+        Ok(values)
+    }
+}
+
+/// For each output point of a welded Array the source point it copies, and the
+/// output point of every copied point.
+pub(super) fn welded_array_points(a: &Array, before: &Mesh) -> Result<(Vec<usize>, Vec<u32>)> {
+    let (n, _, roots) = welded_array_roots(a, before)?;
+    let mut ids = vec![u32::MAX; roots.len()];
+    let mut sources = Vec::new();
+    let mut output = Vec::with_capacity(roots.len());
+    for (i, &root) in roots.iter().enumerate() {
+        let id = &mut ids[root as usize];
+        if *id == u32::MAX {
+            *id = sources.len() as u32;
+            sources.push(i % n);
+        }
+        output.push(*id);
+    }
+    Ok((sources, output))
+}
+
 fn welded_array<const N: usize>(
     a: &Array,
     before: &Mesh,
     uv: &[[f32; N]],
+    transform: impl Fn([f32; N], usize) -> [f32; N],
 ) -> Result<(Vec<[f32; N]>, Vec<u32>)> {
     let (n, count, remap) = welded_array_roots(a, before)?;
     if n == 0 {
@@ -713,7 +834,7 @@ fn welded_array<const N: usize>(
                 let j = if reversed { len - 1 - k } else { k };
                 let root = remap[(v_off + face[j]) as usize];
                 if seen.insert(root) {
-                    kept.push(values[j]);
+                    kept.push(transform(values[j], copy));
                 }
             }
             if kept.len() >= 3 {
@@ -879,7 +1000,7 @@ fn edge_key(a: u32, b: u32) -> (u32, u32) {
 }
 
 #[allow(clippy::type_complexity)]
-fn subsurf_step_topology(
+pub(super) fn subsurf_step_topology(
     cur_v: usize,
     indices: &[u32],
     face_offsets: &[u32],
@@ -1193,7 +1314,15 @@ pub(super) fn remap_weights(
             let mut cur_v = before.vertex_count();
             let mut cur_indices = before.topology.indices.clone();
             let mut cur_offsets = before.topology.face_offsets.clone();
-            for _ in 0..s.levels {
+            let coarse_groups = cur_offsets.windows(2).map(|pair| {
+                let mut groups = cur_indices[pair[0] as usize..pair[1] as usize].iter()
+                    .flat_map(|&i| weights[i as usize].iter().map(|&(g, _)| g)).collect::<Vec<_>>();
+                groups.sort_unstable();
+                groups.dedup();
+                groups
+            }).collect::<Vec<_>>();
+            let mut parent = (0..coarse_groups.len()).collect::<Vec<_>>();
+            for level in 0..s.levels {
                 let (edges, next_indices, next_offsets, next_v) =
                     subsurf_step_topology(cur_v, &cur_indices, &cur_offsets);
                 let mut next = Vec::with_capacity(next_v);
@@ -1213,6 +1342,27 @@ pub(super) fn remap_weights(
                     }
                     next.push(mix_weight_lists(&scratch));
                 }
+                // Blender evaluates deform weights in the original ptex face.
+                // Its interpolator keeps groups even at zero coefficient. The
+                // first face visiting an edge supplies that edge's membership.
+                let mut visited = vec![false; next_v - cur_v];
+                let mut children = Vec::with_capacity(if level + 1 < s.levels { cur_indices.len() } else { 0 });
+                for (&face, range) in parent.iter().zip(cur_offsets.windows(2)) {
+                    for i in range[0] as usize..range[1] as usize {
+                        if level + 1 < s.levels { children.push(face); }
+                        for &point in &next_indices[i * 4 + 1..i * 4 + 3] {
+                            let point = point as usize;
+                            if std::mem::replace(&mut visited[point - cur_v], true) { continue; }
+                            let row = &mut next[point];
+                            for &group in &coarse_groups[face] {
+                                if !row.iter().any(|&(g, _)| g == group) {
+                                    row.push((group, 0.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                parent = children;
                 values = next;
                 cur_v = next_v;
                 cur_indices = next_indices;
@@ -1245,6 +1395,20 @@ mod tests {
         }
         let uvs = vec![Vec2::ZERO; positions.len()];
         Mesh::new(&engine, positions, topology, &uvs).unwrap()
+    }
+
+    #[test]
+    fn subsurf_smooth_all_inherits_semisharp_vertex_creases() -> Result<()> {
+        let mesh = make_mesh(&[&[0, 1, 2, 3]], &[Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y]);
+        let rows = subsurf_fvar(&mesh, 1, SubsurfUv {
+            smooth: 5, quality: 3, point_creases: &[0.4, 0., 0., 0.],
+        }, &[[1., 0.], [0., 1.], [0., 0.], [0., 0.]])?;
+        // Blender 5.3.1, one isolated quad. Corner, boundary midpoint, center.
+        let expected = [[0.9, 0.05], [25./48., 11./24.], [37./144., 71./288.]];
+        for (actual, reference) in rows.iter().zip(expected) {
+            assert!(actual.iter().zip(reference).all(|(&a, b)| (a - b).abs() < 1e-6), "{actual:?} != {reference:?}");
+        }
+        Ok(())
     }
 
     #[test]

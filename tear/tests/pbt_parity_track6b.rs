@@ -79,7 +79,9 @@ mod cases {
         let mut volume = group.clone();
         volume.old = u64::MAX / 3;
         volume.flag = 0;
+        volume.outputs[0].old = u64::MAX / 6;
         volume.inputs.truncate(1);
+        volume.inputs[0].old = u64::MAX / 7;
         volume.inputs[0].name = "Density".into();
         volume.inputs[0].identifier = "Density".into();
         volume.inputs[0].linked = false;
@@ -88,6 +90,8 @@ mod cases {
         link.from_socket = volume.outputs[0].old;
         link.to_node = output.old;
         link.to_socket = output.input("Volume").context("volume socket")?.old;
+        link.flag = 1 << 1; // NODE_LINK_VALID
+        link.muted = false;
         tree.links.push(link);
         let mut input = volume.inputs[0].clone();
         input.name = "Color".into();
@@ -101,11 +105,14 @@ mod cases {
         rgb.idname = "ShaderNodeRGB".into();
         rgb.flag = 0;
         rgb.outputs[0].type_code = SOCK_RGBA;
+        rgb.outputs[0].old = u64::MAX / 8;
         let mut color_link = tree.links[0].clone();
         color_link.from_node = rgb.old;
         color_link.from_socket = rgb.outputs[0].old;
         color_link.to_node = volume.old;
         color_link.to_socket = input.old;
+        color_link.flag = 1 << 1; // NODE_LINK_VALID
+        color_link.muted = false;
         volume.inputs.push(input);
         tree.links.push(color_link);
         let mut rng = Rng(0x6b27_0001);
@@ -139,14 +146,9 @@ mod cases {
             let (raw, strings) = g.encode()?;
             let decoded = MaterialGraph::decode(&raw, &strings)?;
             assert_eq!(decoded.nodes[&1].params["roughness"], Value::F32(roughness));
-            let root = g.links.iter().find(|l| l.dst == 0).unwrap().src;
-            assert_eq!(g.nodes[&root].ty, "add_closure", "P-PC-27 {i}");
-            let v = g
-                .links
-                .iter()
-                .find(|l| l.dst == root && l.inlet == "closure2")
-                .unwrap()
-                .src;
+            let root = |inlet| g.links.iter().find(|l| l.dst == 0 && l.inlet == inlet).unwrap().src;
+            assert_eq!(g.nodes[&root("surface")].ty, "principled_bsdf", "P-PC-27 {i}");
+            let v = root("volume");
             assert_eq!(g.nodes[&v].params["strength"], Value::F32(density));
             assert!(
                 scene
@@ -168,9 +170,14 @@ mod cases {
                     "P-PC-27 lost folded color {i}"
                 );
             }
-            let edge = g.links.iter_mut().find(|l| l.dst == root).unwrap();
+            let root = g.nodes.keys().max().unwrap() + 1;
+            g.nodes.insert(root, Node { ty: "add_closure", params: Default::default() });
+            let edge = g.links.iter_mut().find(|l| l.dst == 0 && l.inlet == "volume").unwrap();
             edge.src = root;
             edge.out = "closure";
+            let mut cycle = edge.clone();
+            (cycle.dst, cycle.inlet) = (root, "closure1");
+            g.links.push(cycle);
             assert!(g.encode().is_err(), "P-PC-27 cycle {i}");
             let mut hair = volume.clone();
             hair.idname = "ShaderNodeBsdfHairPrincipled".into();
@@ -420,12 +427,12 @@ mod cases {
             let asset = images::with_alpha(Cow::Borrowed(&data), mode)?;
             assert_eq!(asset.starts_with(b"BAALPH01"), mode >= 2);
             let (space, label) = [
-                ("Linear Rec.709", "Linear"),
+                ("Linear Rec.709", "Linear Rec.709"),
                 ("sRGB", "sRGB"),
                 ("Raw", "Non-Color"),
             ][i % 3];
             let def = texture_definition(i % 2 == 0, [1; 32], space, Some(mode), None);
-            assert_eq!(def.node.params["colorspace"], Value::Enum(label.into()));
+            assert_eq!(def.node.params["colorspace"], Value::Str(label.into()));
             assert_eq!(
                 def.node.params["alpha_type"],
                 Value::Enum(["straight", "premul", "auto", "auto"][i % 4].into())

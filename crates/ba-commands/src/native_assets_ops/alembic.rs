@@ -1,8 +1,8 @@
 use super::{NativeContext, elapsed_ms, failed, flag, invalid, scene};
 use ba_alembic::{Archive, Attribute, Geometry, Object, Schema, Scope, Transform, Values};
 use ba_core::dom::{
-    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
-    Result as DomResult, ShimError,
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshPublish, NativeEngine,
+    Result as DomResult, ShimError, WrittenMesh, mesh::MeshGeometry,
 };
 use ba_protocol::CommandError;
 use glam::Mat4;
@@ -50,10 +50,10 @@ impl Plan {
         plan.visit(archive, archive.top(), "", None, false, scale, fps, 0)?;
         Ok(plan)
     }
-    fn visit(
+    fn visit<'a>(
         &mut self,
-        archive: &Archive<'_>,
-        object: Object<'_>,
+        archive: &Archive<'a>,
+        object: Object<'a>,
         path: &str,
         parent: Option<usize>,
         hidden: bool,
@@ -92,7 +92,7 @@ impl Plan {
                 let camera = geometry
                     .as_ref()
                     .is_some_and(|g| matches!(g.geometry, Geometry::Camera(_)));
-                let x = archive.transform(path, 0., camera, parent.is_none(), scale)?;
+                let x = archive.transform(path, 0., camera, scale)?;
                 let i = self.items.len();
                 folded = shape.map(|s| s.name);
                 self.items.push(Item {
@@ -226,9 +226,9 @@ fn camera_fields(c: &[f64; 16]) -> [(&'static str, f64); 9] {
         ("dof.aperture_fstop", c[10]),
     ]
 }
-fn camera_samples(
-    a: &Archive<'_>,
-    o: Object<'_>,
+fn camera_samples<'a>(
+    a: &Archive<'a>,
+    o: Object<'a>,
     fps: f64,
 ) -> ba_alembic::Result<Vec<(f64, [f64; 16])>> {
     let times = a.camera_sample_times(o)?;
@@ -275,6 +275,7 @@ fn scalar(a: &Attribute) -> Option<&[f32]> {
     }
 }
 use ba_core::blend_bridge::alembic::radii as widths;
+use ba_blend::mesh::MeshDomain;
 fn point_data(
     engine: &mut NativeEngine,
     name: &str,
@@ -310,12 +311,36 @@ fn point_data(
     engine.pointcloud_upload(data, &p.positions, velocity, &scalars, None)?;
     Ok(data)
 }
+fn plain_mesh(mesh: &ba_alembic::Mesh) -> bool {
+    mesh.face_sets.is_empty() && mesh.normals.is_none() && mesh.uv.is_none()
+        && mesh.attributes.is_empty() && mesh.subdivision.is_none()
+}
+
 fn mesh_data(
     engine: &mut NativeEngine,
     name: &str,
     m: ba_alembic::Mesh,
     warnings: &mut Vec<String>,
 ) -> DomResult<Handle> {
+    if plain_mesh(&m) {
+        // The typed geometry writer builds the edge columns while installing
+        // this mesh; there's no normal or crease layer that needs them sooner.
+        let mut face_offsets = Vec::with_capacity(m.counts.len() + 1);
+        face_offsets.push(0);
+        let mut end = 0;
+        for count in m.counts {
+            end += count as i32;
+            face_offsets.push(end);
+        }
+        let data = engine.create(Kind::Mesh, name)?;
+        engine.mesh_replace(data, &MeshGeometry {
+            positions: m.positions,
+            corner_verts: m.indices.into_iter().map(|i| i as i32).collect(),
+            face_offsets,
+            ..MeshGeometry::default()
+        })?;
+        return Ok(data);
+    }
     let materials = m
         .face_sets
         .iter()
@@ -323,17 +348,42 @@ fn mesh_data(
             if let Ok(material) = engine.find(Kind::Material, name) {
                 Ok(Some(material))
             } else {
-                engine.create(Kind::Material, name).map(Some)
+                engine.create_bare_material(name).map(Some)
             }
         })
         .collect::<DomResult<Vec<_>>>()?;
+    let columns = ba_core::dom::file_phase("alembic.columns");
     let (mut mesh, attrs, notes) = ba_core::blend_bridge::alembic::mesh_from_sample(m);
     let colors = std::mem::take(&mut mesh.colors);
+    // Blender's reader stores file normals as custom normals, which also marks
+    // the edges they split.
+    let normals = mesh.custom_normals.take().and_then(|normals| match normals {
+        ba_blend::mesh::CustomNormals::Float(MeshDomain::Corner, v) => Some((v, false)),
+        ba_blend::mesh::CustomNormals::Float(MeshDomain::Point, v) => Some((v, true)),
+        ba_blend::mesh::CustomNormals::Float(MeshDomain::Face, v) => Some((
+            mesh.face_offsets
+                .windows(2)
+                .zip(v)
+                .flat_map(|(w, n)| std::iter::repeat_n(n, (w[1] - w[0]) as usize))
+                .collect(),
+            false,
+        )),
+        _ => None,
+    });
     warnings.extend(
         notes
             .into_iter()
             .map(|note| format!("Object '{name}': {note}")),
     );
+    if let Some((values, from_vertices)) = normals {
+        // The cache reader already built the validated cage and its edge
+        // indices. Encode on that cage rather than reading it back from SDNA.
+        let (packed, sharp) = mesh.encode_corner_normals(&values, from_vertices)
+            .map_err(|error| ShimError::invalid(error.to_string()))?;
+        mesh.sharp_edge = sharp;
+        mesh.custom_normals = Some(ba_blend::mesh::CustomNormals::Encoded(MeshDomain::Corner, packed));
+    }
+    drop(columns);
     let data = engine.mesh_from_polygon_result(name, &mesh, mesh.old, &materials)?;
     for layer in colors {
         // Blender's cache reader writes BYTE_COLOR on the corner domain. A
@@ -351,7 +401,7 @@ fn mesh_data(
             MeshAttributeValues::Bytes(&bytes),
         )?;
     }
-    use ba_blend::mesh::{AttributeValues as A, MeshDomain};
+    use ba_blend::mesh::AttributeValues as A;
     for a in attrs {
         let Some(domain) = MeshAttributeDomain::from_name(a.domain.as_str()) else {
             continue;
@@ -375,27 +425,27 @@ fn mesh_data(
             _ => 0,
         };
         let key = &a.name;
-        let float = |v: &[f32], width| -> Vec<f32> {
-            if a.single {
-                v.iter().copied().cycle().take(len * width).collect()
+        fn expand_floats(values: &[f32], count: usize, single: bool) -> std::borrow::Cow<'_, [f32]> {
+            if single {
+                std::borrow::Cow::Owned(values.iter().copied().cycle().take(count).collect())
             } else {
-                v.to_vec()
+                std::borrow::Cow::Borrowed(values)
             }
-        };
+        }
         match a.values {
             A::Float(v) => engine.mesh_attribute_set(
                 data,
                 key,
                 domain,
                 MeshAttributeType::Float,
-                MeshAttributeValues::Floats(&float(&v, 1)),
+                MeshAttributeValues::Floats(&expand_floats(&v, len, a.single)),
             )?,
             A::Vector(v) => engine.mesh_attribute_set(
                 data,
                 key,
                 domain,
                 MeshAttributeType::FloatVector,
-                MeshAttributeValues::Floats(&float(v.as_flattened(), 3)),
+                MeshAttributeValues::Floats(&expand_floats(v.as_flattened(), 3 * len, a.single)),
             )?,
             A::Int(v) => {
                 let out = if a.single { vec![v[0]; len] } else { v };
@@ -439,35 +489,36 @@ fn sequence_range(path: &Path) -> Option<(f64, f64)> {
     let stem = path.file_stem()?.to_str()?;
     let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
     if prefix.len() == stem.len() {
-        return None;
+        return Some((0., 0.));
     }
-    let width = stem.len() - prefix.len();
-    let mut min = i32::MAX;
-    let mut max = i32::MIN;
-    for entry in std::fs::read_dir(path.parent()?)
-        .ok()?
-        .take(1 << 20)
-        .flatten()
-    {
+    let mut frames = Vec::new();
+    for entry in std::fs::read_dir(path.parent()?).ok()?.flatten() {
         let other = entry.path();
         if other.extension() != path.extension() {
             continue;
         }
-        let Some(name) = other
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix(prefix))
-            .filter(|s| s.len() == width)
-        else {
-            continue;
-        };
-        if let Ok(v) = name.parse::<i32>() {
-            min = min.min(v);
-            max = max.max(v);
+        if let Some(name) = other.file_stem().and_then(|s| s.to_str()).filter(|s| s.starts_with(prefix)) {
+            let fixed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            frames.push(name[fixed.len()..].parse::<i32>().unwrap_or(0));
         }
     }
-    (min <= max).then_some((f64::from(min), f64::from(max)))
+    frames.sort_unstable();
+    let start = *frames.first()?;
+    let end = frames.iter().copied().enumerate().take_while(|&(index, frame)| {
+        i64::from(frame) == i64::from(start) + index as i64
+    }).last()?.1;
+    Some((f64::from(start), f64::from(end)))
 }
+#[test]
+fn parity_files_alembic_sequence_stops_at_first_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["water0003.abc", "water0004.abc", "water0006.abc", "other0001.abc", "water0002.usd"] {
+        std::fs::File::create(dir.path().join(name)).unwrap();
+    }
+    assert_eq!(sequence_range(&dir.path().join("water0006.abc")), Some((3., 4.)));
+    assert_eq!(sequence_range(&dir.path().join("water.abc")), Some((0., 0.)));
+}
+
 fn import_path(
     ctx: &mut NativeContext<'_>,
     path: PathBuf,
@@ -482,8 +533,14 @@ fn import_path(
     let _ = flag(params, "validate_meshes", false)?; // Index/length validation is unconditional for memory safety.
     let parse_error =
         |e: ba_alembic::Error| failed(format!("Cannot import '{}': {e}", path.display()));
-    let bytes = ba_alembic::read_file(&path).map_err(parse_error)?;
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > ba_alembic::MAX_FILE_BYTES) {
+        return Err(parse_error(ba_alembic::Error::Invalid("archive exceeds the size limit")));
+    }
+    let io = ba_core::dom::file_phase("alembic.read");
+    let bytes = ctx.files.read_input(&path)?;
+    drop(io);
     let fps = super::animation::fps(ctx.engine)?;
+    let decode = ba_core::dom::file_phase("alembic.decode");
     let archive = Archive::parse(&bytes).map_err(parse_error)?;
     let Plan {
         items,
@@ -491,8 +548,10 @@ fn import_path(
         time_range,
         ..
     } = Plan::read(&archive, scale, fps).map_err(parse_error)?;
+    drop(decode);
+    let _install = ba_core::dom::file_phase("alembic.install");
     let has_range = if sequence {
-        sequence_range(&path)
+        Some(sequence_range(&path).ok_or_else(|| failed("Unable to determine ABC sequence length"))?)
     } else {
         time_range.map(|(a, b)| ((a * fps).round(), (b * fps).round()))
     };
@@ -505,9 +564,22 @@ fn import_path(
     } else {
         path.to_string_lossy().into_owned()
     };
+    let mut items: Vec<_> = items.into_iter().enumerate().collect();
+    // Blender allocates IDs by the case-insensitive full archive path, not traversal order.
+    items.sort_by(|(_, a), (_, b)| {
+        a.path.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.path.bytes().map(|c| c.to_ascii_lowercase()))
+    });
     let mut datablocks = BTreeMap::<&str, Vec<String>>::new();
-    ctx.engine.transaction(|e| {
-        let mut objects = Vec::with_capacity(items.len());
+    let plain = !always && !sequence && !(set_range && has_range.is_some())
+        && items.iter().all(|(_, item)| item.visibility.len() <= 1
+            && item.xform.is_none_or(|x| !x.animated && scene::decompose(x.matrix.as_mat4()).is_some())
+            && item.geometry.as_ref().is_none_or(|sample| !sample.animated
+                && matches!(&sample.geometry, Geometry::Mesh(mesh) if plain_mesh(mesh))));
+    let write = |e: &mut NativeEngine| {
+        let mut written = Vec::new();
+        let mut objects = vec![None; items.len()];
+        let mut selection = Vec::with_capacity(items.len());
+        let mut parents = Vec::new();
         let mut cache = None;
         let mut get_cache = |e: &mut NativeEngine,
                              datablocks: &mut BTreeMap<&str, Vec<String>>|
@@ -531,7 +603,7 @@ fn import_path(
         if !items.is_empty() {
             get_cache(e, &mut datablocks)?;
         }
-        for item in items {
+        for (index, item) in items {
             let name = scene::id_name(e, &item.name, "Alembic Object");
             let data_name = scene::id_name(e, &item.shape_name, "Alembic Shape");
             let mut deform = false;
@@ -568,6 +640,9 @@ fn import_path(
                         )
                     }
                 };
+                if plain {
+                    written.push(WrittenMesh { mesh: id, typed: e.mesh_write_is_typed(id), new: true });
+                }
                 datablocks
                     .entry(group)
                     .or_default()
@@ -575,40 +650,28 @@ fn import_path(
                 data = Some(id);
             }
             let object = e.create_object(&name, data)?;
-            let parent = item
-                .archive_parent
-                .filter(|_| item.xform.is_none_or(|x| x.inherits))
-                .map(|i| objects[i]);
-            if let Some(p) = parent {
-                e.set_ptr(object, "parent", Some(p))?;
+            if let Some(parent) = item.archive_parent.filter(|_| item.xform.is_none_or(|x| x.inherits)) {
+                parents.push((object, parent, item.xform.is_some()));
             }
+            let mut needs_transform_cache = always;
             if let Some(x) = item.xform {
                 if let Some((l, r, s)) = scene::decompose(x.matrix.as_mat4()) {
                     e.set_vec(object, "location", &l)?;
                     e.set_vec(object, "rotation_euler", &r)?;
                     e.set_vec(object, "scale", &s)?;
                 } else {
+                    needs_transform_cache = true;
                     warnings.push(format!(
                         "Object '{name}': static Xform shear is represented by Transform Cache"
                     ));
                 }
-                if parent.is_some_and(|p| e.value(p).is_ok_and(|v| v.int("type") == 11)) {
-                    e.set_vec(
-                        object,
-                        "matrix_parent_inverse",
-                        &Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2).to_cols_array(),
-                    )?;
-                }
-                if x.animated
-                    || always
-                    || sequence
-                    || scene::decompose(x.matrix.as_mat4()).is_none()
-                {
-                    let cache = get_cache(e, &mut datablocks)?;
-                    let c = e.create_constraint(object, "TRANSFORM_CACHE", "Transform Cache")?;
-                    e.set_ptr(c, "cache_file", Some(cache))?;
-                    e.set_json(c, "object_path", json!(item.path))?;
-                }
+                needs_transform_cache |= x.animated;
+            }
+            if needs_transform_cache {
+                let cache = get_cache(e, &mut datablocks)?;
+                let c = e.create_constraint(object, "TRANSFORM_CACHE", "Transform Cache")?;
+                e.set_ptr(c, "cache_file", Some(cache))?;
+                e.set_json(c, "object_path", json!(item.path))?;
             }
             for property in ["hide_render", "hide_viewport"] {
                 if item.hidden {
@@ -667,7 +730,19 @@ fn import_path(
                 .entry("objects")
                 .or_default()
                 .push(e.value(object)?.id_name().into());
-            objects.push(object);
+            objects[index] = Some(object);
+            selection.push(object);
+        }
+        for (object, index, has_xform) in parents {
+            let parent = objects[index].expect("every archive item has an object");
+            e.set_ptr(object, "parent", Some(parent))?;
+            if has_xform && e.value(parent)?.int("type") == 11 {
+                e.set_vec(
+                    object,
+                    "matrix_parent_inverse",
+                    &Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2).to_cols_array(),
+                )?;
+            }
         }
         if set_range && let Some((start, end)) = has_range {
             let scene = e.active_scene()?;
@@ -675,10 +750,13 @@ fn import_path(
             e.set_json(scene, "frame_end", json!(end as i32))?;
             e.frame_set(start as i32)?;
         }
-        if !objects.is_empty() {
-            e.select(&objects, objects.last().copied())?;
+        if !selection.is_empty() {
+            e.select(&selection, selection.last().copied())?;
         }
-        Ok(())
+        Ok(MeshPublish { value: (), meshes: written, objects: selection })
+    };
+    ctx.engine.transaction(|e| {
+        if plain { e.publish_meshes(write) } else { write(e).map(|done| done.value) }
     })?;
     let objects = datablocks.get("objects").cloned().unwrap_or_default();
     let loaded = objects.len();

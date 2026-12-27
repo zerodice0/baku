@@ -147,11 +147,7 @@ pub(super) fn transform_geometry(geo: &Geo, transform: Mat4, budget: &mut usize)
     if let Some(volume) = &mut result.volume
         && transform != Mat4::IDENTITY
     {
-        for (_, grid) in &mut volume.grids_mut()?.grids {
-            charge(budget, grid.len())?;
-            let grid = Rc::make_mut(grid);
-            grid.transform = transform * grid.transform;
-        }
+        volume.transform(transform, budget)?;
     }
     result.source = false;
     for p in &mut result.positions {
@@ -308,63 +304,82 @@ impl Interp<'_, '_> {
         selection: &Rc<Field>,
         position: &Rc<Field>,
         offset: &Rc<Field>,
-    ) -> Result<Geo> {
-        let mut result = self.copy(geo)?;
+    ) -> Result<Rc<Geo>> {
+        if matches!(&**selection,Field::Const(Scalar::Bool(false))) ||
+            matches!(&**position,Field::Position) && matches!(&**offset,Field::Const(Scalar::Vector(v)) if *v == [0.;3])
+        {
+            return Ok(geo.clone());
+        }
+        let mut result = None;
         if !geo.positions.is_empty() {
+            let direct_position = matches!(&**position,Field::Position);
+            let vector_constant = |field: &Field| match field { Field::Const(Scalar::Vector(v)) => Some(*v), _ => None };
+            let p_const = vector_constant(position);
+            let o_const = vector_constant(offset);
             let mut eval = FieldEval::shared(geo, Domain::Point, self.remaining, &mut self.normals);
-            let selected = eval.eval(selection)?;
-            let p = eval.eval(position)?;
-            let o = eval.eval(offset)?;
-            let (selected, p, o) = (bools(&selected)?, vectors(&p)?, vectors(&o)?);
-            for (i, point) in result.positions.iter_mut().enumerate() {
-                if selected[i] {
-                    *point = mesh_nodes::add(p[i], o[i]);
-                }
-            }
-            for attr in &mut result.attrs {
-                if matches!(attr.name.as_str(), "handle_left" | "handle_right")
-                    && let Data::Vector(points) = &mut attr.data
-                {
-                    for (i, p) in points.iter_mut().enumerate() {
-                        *p = (Vec3::from_array(*p) + Vec3::from_array(result.positions[i])
-                            - Vec3::from_array(geo.positions[i]))
-                        .to_array();
+            let selected_data = if matches!(&**selection,Field::Const(Scalar::Bool(true))) { None } else { Some(eval.eval(selection)?) };
+            let selected = selected_data.as_deref().map(bools).transpose()?;
+            if selected.is_none_or(|mask| mask.contains(&true)) {
+                let p_data = if direct_position || p_const.is_some() { None } else { Some(eval.eval(position)?) };
+                let o_data = if o_const.is_some() { None } else { Some(eval.eval(offset)?) };
+                drop(eval);
+                let p = if direct_position { Some(geo.positions.as_slice()) } else { p_data.as_deref().map(vectors).transpose()? };
+                let o = o_data.as_deref().map(vectors).transpose()?;
+                charge(self.remaining, geo.size())?;
+                let source = geo.positions.as_slice();
+                let point = |i: usize| {
+                    if selected.is_none_or(|mask| mask[i]) {
+                        let base = p.map_or_else(|| p_const.unwrap_or_default(), |values| values[i]);
+                        let delta = o.map_or_else(|| o_const.unwrap_or_default(), |values| values[i]);
+                        mesh_nodes::add(base, delta)
+                    } else {
+                        source[i]
+                    }
+                };
+                let valid = |p: &[f32; 3]| p.iter().all(|v| v.is_finite());
+                let (positions, finite) = if source.len() >= 65_536 {
+                    use rayon::prelude::*;
+                    let positions: Vec<_> = (0..source.len()).into_par_iter().with_min_len(4096).map(point).collect();
+                    let finite = positions.par_iter().with_min_len(4096).all(valid);
+                    (positions, finite)
+                } else {
+                    let positions: Vec<_> = (0..source.len()).map(point).collect();
+                    let finite = positions.iter().all(valid);
+                    (positions, finite)
+                };
+                ensure!(finite, "non-finite position");
+                let dst = result.insert(geo.with_positions(positions));
+                for attr in &mut dst.attrs {
+                    if matches!(attr.name.as_str(),"handle_left"|"handle_right")
+                        && let Data::Vector(points) = &mut attr.data
+                    {
+                        for (i,point) in points.iter_mut().enumerate() {
+                            if selected.is_none_or(|mask| mask[i]) {
+                                *point = (Vec3::from_array(*point) + Vec3::from_array(dst.positions[i])
+                                    - Vec3::from_array(geo.positions[i])).to_array();
+                            }
+                        }
                     }
                 }
             }
         }
-        for (input, output) in geo.components.iter().zip(&mut result.components) {
-            *output = Rc::new(self.set_positions(input, selection, position, offset)?);
+        for (i,input) in geo.components.iter().enumerate() {
+            let updated = self.set_positions(input,selection,position,offset)?;
+            if !Rc::ptr_eq(input,&updated) {
+                let dst = match &mut result { Some(dst) => dst, None => result.insert(self.copy(geo)?) };
+                dst.components[i] = updated;
+            }
         }
-        if let Some(instances) = &mut result.instances {
-            let points = Rc::new(Geo {
-                positions: instances
-                    .transforms
-                    .iter()
-                    .map(|m| m.w_axis.truncate().to_array())
-                    .collect(),
-                attrs: instances.attrs.clone(),
-                cloud: true,
-                complete: true,
-                ..Geo::default()
-            });
-            let mut eval =
-                FieldEval::shared(&points, Domain::Point, self.remaining, &mut self.normals);
-            let selected = eval.eval(selection)?;
-            let p = eval.eval(position)?;
-            let o = eval.eval(offset)?;
-            for (i, matrix) in instances.transforms.iter_mut().enumerate() {
-                if bools(&selected)?[i] {
-                    matrix.w_axis =
-                        Vec3::from_array(mesh_nodes::add(vectors(&p)?[i], vectors(&o)?[i]))
-                            .extend(1.0);
+        if let Some(instances) = &geo.instances {
+            let points = Rc::new(simzone_realize::instance_proxy(instances));
+            let updated = self.set_positions(&points,selection,position,offset)?;
+            if !Rc::ptr_eq(&points,&updated) {
+                let dst = match &mut result { Some(dst) => dst, None => result.insert(self.copy(geo)?) };
+                for (matrix,point) in dst.instances.as_mut().expect("source instances").transforms.iter_mut().zip(&updated.positions) {
+                    matrix.w_axis = Vec3::from_array(*point).extend(1.0);
                 }
             }
         }
-        ensure!(
-            result.positions.iter().flatten().all(|v| v.is_finite()),
-            "non-finite position"
-        );
-        Ok(result)
+        Ok(result.map_or_else(|| geo.clone(),Rc::new))
     }
 }

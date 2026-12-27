@@ -121,15 +121,31 @@ fn channel_matches(a: &Channel, b: &Channel, same_index: bool, to_single: bool, 
     }
 }
 
+fn remap_key(key: &mut KeyData, reversed: bool, remap: impl Fn(f32) -> f32) {
+    key.frame = remap(key.frame);
+    key.handle_left[0] = remap(key.handle_left[0]);
+    key.handle_right[0] = remap(key.handle_right[0]);
+    if reversed {
+        std::mem::swap(&mut key.handle_left, &mut key.handle_right);
+        std::mem::swap(&mut key.handle_left_type, &mut key.handle_right_type);
+        std::mem::swap(&mut key.f1, &mut key.f3);
+    }
+}
+
 impl NativeEngine {
-    pub fn editor_copy_keyframes(&mut self, curves: &[Handle], frame: i32) -> Result<bool> {
+    pub fn editor_copy_keyframes(&mut self, curves: &[Handle], frame: i32, times: impl Fn(Handle) -> NlaEditTime) -> Result<bool> {
         let channels = describe(self, curves)?;
         let mut range = [f32::INFINITY, f32::NEG_INFINITY];
         let mut copied = Vec::new();
         for (&curve, channel) in curves.iter().zip(channels) {
             let raw = self.value(curve)?;
             let Some(data) = ba_blend::rig::driver_curve(raw) else { continue; };
-            let keys: Vec<_> = decoded_keys(Some(raw), &data).filter(|k| k.f2 & 1 != 0).collect();
+            let time = times(curve);
+            let mut keys: Vec<_> = decoded_keys(Some(raw), &data).filter(|k| k.f2 & 1 != 0).map(|mut key| {
+                remap_key(&mut key, time.reversed(), |x| time.scene(x));
+                key
+            }).collect();
+            if time.reversed() { keys.reverse(); }
             if let (Some(first), Some(last)) = (keys.first(), keys.last()) {
                 range[0] = range[0].min(first.frame);
                 range[1] = range[1].max(last.frame);
@@ -141,7 +157,7 @@ impl NativeEngine {
         Ok(present)
     }
 
-    pub fn editor_paste_keyframes(&mut self, curves: &[Handle], options: KeyframePaste) -> Result<()> {
+    pub fn editor_paste_keyframes(&mut self, curves: &[Handle], options: KeyframePaste, times: impl Fn(Handle) -> NlaEditTime) -> Result<()> {
         let buffer = self.editor_clipboard.keys.clone().ok_or_else(|| ShimError::value("No data in the internal clipboard to paste"))?;
         if curves.is_empty() { return Err(ShimError::value("No selected F-Curves to paste into")); }
         let first = buffer.range[0];
@@ -162,7 +178,7 @@ impl NativeEngine {
             if self.value(curves[0])?.ptr("bezt") == 0 {
                 return Err(ShimError::value("No selected F-Curves to paste into"));
             }
-            return self.editor_apply_pasted_keys(curves[0], &buffer.channels[0], [first,last], offset, &options, false);
+            return self.editor_apply_pasted_keys(curves[0], &buffer.channels[0], [first,last], offset, &options, false, times(curves[0]));
         }
         let by_name = if options.selected_channels { !target_single && slot_names.len() > 1 }
             else { !slot_selected || slot_names.len() > 1 };
@@ -176,7 +192,7 @@ impl NativeEngine {
                         channel_matches(&src.channel, target, !source_single, target_single, options.flip, pass)
                 });
                 if let Some(src) = src {
-                    self.editor_apply_pasted_keys(curve, src, [first,last], offset, &options, options.flip)?;
+                    self.editor_apply_pasted_keys(curve, src, [first,last], offset, &options, options.flip, times(curve))?;
                     matched = true;
                 }
             }
@@ -185,10 +201,10 @@ impl NativeEngine {
         Ok(())
     }
 
-    fn editor_apply_pasted_keys(&mut self, curve: Handle, copied: &CopiedChannel, range: [f32; 2], dx: f32, options: &KeyframePaste, flip: bool) -> Result<()> {
+    fn editor_apply_pasted_keys(&mut self, curve: Handle, copied: &CopiedChannel, range: [f32; 2], dx: f32, options: &KeyframePaste, flip: bool, time: NlaEditTime) -> Result<()> {
         let raw = self.value(curve)?;
         let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
-        let current = options.frame as f32 + options.subframe;
+        let current = time.action(options.frame as f32 + options.subframe);
         let first = copied.keys[0];
         let last = *copied.keys.last().expect("nonempty clipboard channel");
         let dy = match options.value {
@@ -204,21 +220,22 @@ impl NativeEngine {
                 }
             }
         };
-        let keep = |frame: f32| match options.merge {
-            KeyframeMerge::Mix => true,
-            KeyframeMerge::All => false,
-            KeyframeMerge::ChannelRange => frame <= first.frame+dx || frame >= last.frame+dx,
-            KeyframeMerge::GlobalRange => frame <= range[0]+dx || frame >= range[1]+dx,
+        let keep = |frame: f32| {
+            let frame = time.scene(frame);
+            match options.merge {
+                KeyframeMerge::Mix => true,
+                KeyframeMerge::All => false,
+                KeyframeMerge::ChannelRange => frame <= first.frame+dx || frame >= last.frame+dx,
+                KeyframeMerge::GlobalRange => frame <= range[0]+dx || frame >= range[1]+dx,
+            }
         };
         let mut old = decoded_keys(Some(raw), &data).enumerate().filter(|(_, k)| keep(k.frame)).peekable();
         let mut rows = Vec::with_capacity(data.keyframes.len() + copied.keys.len());
         let mut active = -1;
         let sign = if flip && mirror_value(&copied.channel) { -1. } else { 1. };
-        for &mut_key in &copied.keys {
-            let mut key = mut_key;
-            key.frame += dx;
-            key.handle_left[0] += dx;
-            key.handle_right[0] += dx;
+        for i in 0..copied.keys.len() {
+            let mut key = copied.keys[if time.reversed() { copied.keys.len() - 1 - i } else { i }];
+            remap_key(&mut key, time.reversed(), |x| time.action(x + dx));
             key.value = key.value*sign+dy;
             key.handle_left[1] = key.handle_left[1]*sign+dy;
             key.handle_right[1] = key.handle_right[1]*sign+dy;

@@ -2,15 +2,15 @@
 use crate::constraints::rig_constraints::{self as extra, CurvePath, Data, GeometryQuery, GeometryRequest, IkJoint, IkSettings, SplineIk};
 use crate::{
     armature::{Transform, convert_local, solve_bone},
-    constraints, ik,
+    constraints, ik::{itasc, qsolver},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ba_blend::{
     pose::{Constraint, Pose},
     rig::Armature,
 };
-use glam::{Mat4, Vec4};
-use std::collections::{HashMap, VecDeque};
+use glam::{Mat3, Mat4, Vec4};
+use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex, TryLockError}};
 
 const IK: i32 = 3;
 const DISABLED: i32 = (1 << 2) | (1 << 9);
@@ -38,7 +38,7 @@ fn inverse(m: Mat4) -> Result<Mat4> {
     Ok(m.inverse())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Target {
     Bone(usize),
     Object(u64),
@@ -56,17 +56,112 @@ struct Operation {
     stretch: Option<constraints::stretch_to::StretchTo>,
     extra: Option<constraints::rig_constraints::Data>,
 }
+#[derive(Debug, Clone, Copy)]
+struct IkTargets {
+    main: Target,
+    pole: Option<Target>,
+    custom: Option<Target>,
+    space: i32,
+    head_tail: f32,
+    flags: i32,
+}
+
+impl IkTargets {
+    fn iter(self) -> impl Iterator<Item = Target> {
+        [Some(self.main), self.pole, self.custom].into_iter().flatten()
+    }
+}
+
 struct Chain {
     path: (String, i32),
     bones: Vec<usize>,
-    target: Target,
-    pole: Option<Target>,
+    targets: IkTargets,
     angle: f32,
-    head_tail: f32,
     influence: f32,
     iterations: usize,
     spline: Option<SplineIk>,
     ik: Option<IkSettings>,
+    /// The tree of the iTaSC solver, which replaces the fields above but
+    /// `bones`.
+    tree: Option<Box<ItascTree>>,
+}
+
+struct ItascTree {
+    tree: itasc::Tree,
+    specs: Vec<itasc::TargetSpec>,
+    targets: Vec<ItascTarget>,
+    state: Arc<itasc::State>,
+}
+
+#[derive(Debug, Clone)]
+struct ItascTarget {
+    path: (String, i32),
+    targets: IkTargets,
+    influence: f32,
+    ik: IkSettings,
+}
+
+/// The iTaSC solver of a pose.
+struct Itasc {
+    params: itasc::Params,
+    object: String,
+    /// Seconds per scene frame.
+    frame_time: f32,
+}
+
+impl Chain {
+    /// Every bone or object the chain reads besides its own bones.
+    fn targets(&self) -> impl Iterator<Item = Target> + '_ {
+        self.tree.is_none().then(|| self.targets).into_iter().flat_map(IkTargets::iter)
+            .chain(self.tree.iter().flat_map(|tree| &tree.targets).flat_map(|t| t.targets.iter()))
+    }
+}
+
+impl Itasc {
+    /// The solver settings of an armature object, when it uses iTaSC.
+    fn read(owner: ba_blend::Value<'_>) -> Option<Self> {
+        let pose = owner.follow("pose")?;
+        if pose.int("iksolver") != 1 {
+            return None;
+        }
+        let file = owner.file();
+        let scene = file.ids("GLOB").next()
+            .and_then(|v| v.follow("curscene"))
+            .filter(|v| v.ty() == "Scene")
+            .or_else(|| file.ids("SC").next());
+        let frame_time = scene.map_or(1.0 / 24.0, |scene| {
+            let rate = scene.int("r.frs_sec") as i16;
+            scene.float("r.frs_sec_base") / f32::from(rate.max(1))
+        });
+        Some(Self {
+            params: itasc::Params::read(pose),
+            object: owner.id_name().to_owned(),
+            frame_time,
+        })
+    }
+
+    /// What a converted tree depends on besides the pose it is built from.
+    fn fingerprint(
+        &self,
+        armature: &Armature,
+        tree: &itasc::Tree,
+        specs: &[itasc::TargetSpec],
+        targets: &[ItascTarget],
+        joints: &[IkJoint],
+    ) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let bones: Vec<_> = tree.bones.iter().map(|&i| {
+            let bone = &armature.bones[i];
+            (&bone.name, bone.parent, bone.flag, bone.length, bone.rest, joints.get(i))
+        }).collect();
+        let settings: Vec<_> = targets.iter()
+            .map(|t| (t.targets, t.ik))
+            .collect();
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}", (&self.object, self.params, self.frame_time, tree, specs, bones, settings))
+            .hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// Decoded Action, Floor, Limit Distance and Locked Track constraint data
@@ -77,10 +172,23 @@ pub type Extras = (
 );
 
 /// Input object transforms. Local is relative to the parent, without parent inverse.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct ObjectSpace {
     pub world: Mat4,
     pub local: Mat4,
+}
+
+#[derive(Default)]
+struct PreviousPose {
+    ready: bool,
+    world: Mat4,
+    frame: f32,
+    objects: HashMap<u64, ObjectSpace>,
+    channels: Vec<Transform>,
+    values: crate::action::Values,
+    // Snapshot each writer at its own schedule step, not after later IK writes.
+    matrices: Vec<Mat4>,
+    dirty: Vec<bool>,
 }
 
 /// Validated dependency schedule. IK runs after its chain's channels, before
@@ -92,6 +200,7 @@ pub struct PosePlan {
     ops: Vec<Vec<Operation>>,
     chains: Vec<Chain>,
     schedule: Vec<usize>,
+    previous: Mutex<PreviousPose>,
     /// `bPoseChannel.pose_mat` per bone: what a bone holds until evaluated.
     saved: Vec<Mat4>,
     /// (bone, constraint) reads whose order Blender leaves to its scheduler.
@@ -105,16 +214,79 @@ pub struct PosePlan {
     /// Actions of the Action constraints.
     actions: Vec<ba_blend::rig::Action>,
     paths: HashMap<u64, CurvePath>,
+    /// B-Bone settings, for constraints that sample a segmented bone.
+    segments: Option<Arc<crate::bendy::Segments>>,
     joints: Vec<IkJoint>,
+    /// Set when the pose selects the iTaSC solver.
+    itasc: Option<Itasc>,
     /// The file carries a saved pose matrix for every channel.
     has_saved: bool,
     /// Evaluate by returning the saved pose matrices directly.
     saved_only: bool,
+    has_constraints: bool,
+}
+
+/// Blender's legacy solve of one temporary auto-IK chain (`pose_grab_with_ik`), root first:
+/// every bone turns so the chain's tip reaches `target` in armature space. Each channel is paired
+/// with the rotation-lock bits a transform adds to its `ikflag` while dragging.
+pub fn solve_auto_ik(
+    armature: &Armature, pose: &[Mat4], chain: &[usize], channels: &[(ba_blend::Value<'_>, i64)], target: glam::Vec3, stretch: bool,
+) -> Result<Vec<Mat4>> {
+    const ITERATIONS: usize = 500;
+    let bones = &armature.bones;
+    ensure!(!chain.is_empty() && chain.len() == channels.len(), "IK chain must contain at least one bone");
+    let joints: Vec<_> = channels.iter().map(|&(channel, locks)| {
+        let mut joint = IkJoint::read(channel);
+        joint.flags |= locks;
+        joint
+    }).collect();
+    let lengths: Vec<_> = chain.iter().map(|&j| bones[j].length * pose[j].y_axis.truncate().length()).collect();
+    if !stretch && !joints.iter().any(|joint| joint.active(false)) {
+        let mut mats: Vec<_> = chain.iter().map(|&j| pose[j]).collect();
+        let connected = mats.windows(2).zip(&lengths).all(|(pair, &length)| {
+            let tail = pair[0].w_axis.truncate() + pair[0].y_axis.truncate().normalize_or_zero() * length;
+            tail.distance(pair[1].w_axis.truncate()) <= 1e-5
+        });
+        if connected && crate::planar::solve(&mut mats, &lengths, target, None, ITERATIONS) {
+            return Ok(mats);
+        }
+    }
+    let saved: Vec<_> = chain.iter().zip(joints).map(|(&j, joint)| qsolver::SavedBone {
+        pose: pose[j],
+        length: bones[j].length,
+        rest: Mat3::from_cols_array_2d(&bones[j].bone_mat),
+        joint,
+    }).collect();
+    qsolver::solve(&saved, &qsolver::SavedTask {
+        parent: bones[chain[0]].parent.map(|p| (pose[p], bones[p].length)),
+        target: Mat4::from_translation(target),
+        pole: None,
+        position_weight: 1.,
+        rotation_weight: 0.,
+        stretch,
+        influence: 1.,
+        iterations: ITERATIONS,
+    })
 }
 
 impl PosePlan {
+    pub(crate) fn refresh_local_channels(
+        &mut self, owner: ba_blend::Value<'_>, channels: impl Iterator<Item = u64>,
+    ) -> Result<bool> {
+        if self.saved_only || self.has_constraints {
+            return Ok(false);
+        }
+        for old in channels {
+            let raw = owner.local_get(old).context("missing pose channel")?;
+            let channel = ba_blend::pose::read_channel(raw)?;
+            let i = *self.names.get(&channel.name).context("missing pose bone")?;
+            self.local[i] = Transform::from_channel(&channel);
+        }
+        Ok(true)
+    }
+
     pub fn new(armature: Armature, object: u64, pose: &Pose) -> Result<Self> {
-        Self::new_with_decoded(armature, object, pose, &[], &[], None, None)
+        Self::new_with_decoded(armature, object, pose, &[], &[], None, None, None, None)
     }
 
     /// Build a plan with decoded Transformation constraint data aligned with
@@ -125,7 +297,7 @@ impl PosePlan {
         pose: &Pose,
         transforms: &[Vec<Option<constraints::transform_constraint::TransformConstraint>>],
     ) -> Result<Self> {
-        Self::new_with_decoded(armature, object, pose, transforms, &[], None, None)
+        Self::new_with_decoded(armature, object, pose, transforms, &[], None, None, None, None)
     }
 
     /// Build a plan that may evaluate a cyclic pose where it still is the
@@ -137,11 +309,12 @@ impl PosePlan {
         extras: Extras,
         saved: &crate::pose_order::Saved,
     ) -> Result<Self> {
-        Self::new_with_decoded(armature, object, pose, &[], &[], Some(extras), Some(saved))
+        Self::new_with_decoded(armature, object, pose, &[], &[], Some(extras), Some(saved), None, None)
     }
 
     /// Build a plan with decoded Transformation and Stretch To constraint data.
-    /// `saved` lets a cyclic pose evaluate where it is settled.
+    /// `saved` lets a cyclic pose evaluate where it is settled. `owner` is the
+    /// armature object, whose IK solver and joint settings apply.
     pub(crate) fn new_with_decoded(
         armature: Armature,
         object: u64,
@@ -150,6 +323,8 @@ impl PosePlan {
         stretches: &[Vec<Option<constraints::stretch_to::StretchTo>>],
         extras: Option<Extras>,
         saved: Option<&crate::pose_order::Saved>,
+        segments: Option<Arc<crate::bendy::Segments>>,
+        owner: Option<ba_blend::Value<'_>>,
     ) -> Result<Self> {
         let (extras, actions) = extras.unwrap_or_default();
         ensure!(
@@ -200,6 +375,9 @@ impl PosePlan {
         let mut ops: Vec<Vec<Operation>> = (0..n).map(|_| Vec::new()).collect();
         let mut chains = Vec::new();
         let mut solved_by = vec![None; n];
+        let itasc = owner.and_then(Itasc::read);
+        let mut requests = Vec::new();
+        let mut requested = Vec::new();
         for (channel_index, channel) in pose.channels.iter().enumerate() {
             let Some(&i) = names.get(&channel.name) else {
                 bail!("missing bone {}", channel.name)
@@ -282,12 +460,38 @@ impl PosePlan {
                 let Some(t) = t else { continue };
                 let (spline, ik) = match extra {
                     Some(Data::Spline(spline)) => (Some(spline), None),
-                    Some(Data::Kinematic { flags, position_weight, rotation_weight }) => {
-                        (None, Some(IkSettings { flags, position_weight, rotation_weight }))
+                    Some(Data::Kinematic { flags, position_weight, rotation_weight, kind, mode, distance }) => {
+                        (None, Some(IkSettings { flags, position_weight, rotation_weight, kind, mode, distance }))
                     }
                     _ if c.kind == IK => (None, None),
                     _ => bail!("missing Spline IK data"),
                 };
+                let targets = IkTargets {
+                    main: t,
+                    pole: target(c.pole_target, &c.pole_subtarget)?,
+                    custom: if c.kind == IK && c.target_space == 5 {
+                        target(c.space_object, &c.space_subtarget)?
+                    } else {
+                        None
+                    },
+                    space: c.target_space,
+                    head_tail: c.head_tail,
+                    flags: c.flags,
+                };
+                if itasc.is_some() && spline.is_none() {
+                    // `constraint_valid`: an armature target names a bone.
+                    if matches!(t, Target::Object(id) if id == object) {
+                        continue;
+                    }
+                    let ik = ik.context("missing IK data")?;
+                    requests.push(itasc::Request { bone: i, flags: ik.flags, length: c.chain_length });
+                    requested.push((
+                        c.name.clone(),
+                        c.pole_angle,
+                        ItascTarget { path, targets, influence: c.influence, ik },
+                    ));
+                    continue;
+                }
                 let mut next = if spline.is_some() || c.data_flags & 1 != 0 {
                     Some(i)
                 } else {
@@ -312,14 +516,61 @@ impl PosePlan {
                 chains.push(Chain {
                     path,
                     bones,
-                    target: t,
-                    pole: target(c.pole_target, &c.pole_subtarget)?,
+                    targets,
                     angle: c.pole_angle,
-                    head_tail: c.head_tail,
                     influence: c.influence,
                     iterations: c.iterations,
                     spline,
                     ik,
+                    tree: None,
+                });
+            }
+        }
+        let mut joints = Vec::new();
+        let posed = owner.and_then(|owner| owner.follow("pose"));
+        if let Some(posed) = posed
+            && (!requests.is_empty() || chains.iter().any(|chain| chain.ik.is_some()))
+        {
+            joints.resize(n, IkJoint::default());
+            for channel in posed.list("chanbase") {
+                if let Some(&i) = names.get(channel.string("name")) {
+                    joints[i] = IkJoint::read(channel);
+                }
+            }
+        }
+        if let (Some(itasc), Some(owner)) = (&itasc, owner) {
+            let revision = owner.file().id_revision(owner.ptr("data")).unwrap_or_default();
+            for tree in itasc::trees(&requests, |bone| armature.bones[bone].parent) {
+                for &j in &tree.bones {
+                    ensure!(solved_by[j].replace(n + chains.len()).is_none(), "overlapping IK chains");
+                }
+                let mut specs = Vec::with_capacity(tree.targets.len());
+                let mut targets = Vec::with_capacity(tree.targets.len());
+                for &(tip, source) in &tree.targets {
+                    let (name, angle, target): &(String, f32, ItascTarget) = &requested[source];
+                    specs.push(itasc::TargetSpec {
+                        tip,
+                        name: name.clone(),
+                        flags: target.ik.flags,
+                        kind: target.ik.kind,
+                        pole: target.targets.pole.map(|_| *angle),
+                    });
+                    targets.push(target.clone());
+                }
+                let version = (revision, itasc.fingerprint(&armature, &tree, &specs, &targets, &joints));
+                let root = tree.bones.first().copied().unwrap_or_default();
+                let state = itasc::state(&itasc.object, root, version);
+                let first = targets.first().context("IK tree without a target")?;
+                chains.push(Chain {
+                    path: first.path.clone(),
+                    bones: tree.bones.clone(),
+                    targets: first.targets,
+                    angle: 0.0,
+                    influence: first.influence,
+                    iterations: 0,
+                    spline: None,
+                    ik: None,
+                    tree: Some(Box::new(ItascTree { tree, specs, targets, state })),
                 });
             }
         }
@@ -354,13 +605,29 @@ impl PosePlan {
                         },
                         i,
                     );
+                    // A segmented target also follows its handle bones.
+                    let Some(segments) = &segments else { continue };
+                    if armature.bones[j].segments <= 1 {
+                        continue;
+                    }
+                    for handle in segments.handle_bones(&armature, j) {
+                        let below = std::iter::successors(Some(handle), |&b| armature.bones[b].parent).any(|b| b == i);
+                        if !below && solved_by[i] != solved_by[handle] {
+                            edge(solved_by[handle].unwrap_or(handle), i);
+                        }
+                    }
                 }
             }
         }
         for (i, chain) in chains.iter().enumerate() {
-            edge(*chain.bones.last().context("missing IK tip")?, n + i);
-            for t in [Some(chain.target), chain.pole] {
-                if let Some(Target::Bone(j)) = t {
+            // A branched tree waits for every one of its bones.
+            let waited = if chain.tree.is_some() { chain.bones.len() } else { 1 };
+            ensure!(!chain.bones.is_empty(), "missing IK tip");
+            for &bone in &chain.bones[chain.bones.len() - waited..] {
+                edge(bone, n + i);
+            }
+            for t in chain.targets() {
+                if let Target::Bone(j) = t {
                     edge(solved_by[j].unwrap_or(j), n + i)
                 }
             }
@@ -418,15 +685,19 @@ impl PosePlan {
             ops,
             chains,
             schedule,
+            previous: Mutex::default(),
             saved,
             racy,
             cyclic,
             settled,
             actions,
             paths: HashMap::new(),
-            joints: Vec::new(),
+            segments,
+            joints,
+            itasc,
             has_saved,
             saved_only: false,
+            has_constraints: pose.channels.iter().any(|channel| !channel.constraints.is_empty()),
         })
     }
 
@@ -477,34 +748,35 @@ impl PosePlan {
             ops: (0..n).map(|_| Vec::new()).collect(),
             chains: Vec::new(),
             schedule: Vec::new(),
+            previous: Mutex::default(),
             saved: matrices,
             racy: Vec::new(),
             cyclic: false,
             settled: None,
             actions: Vec::new(),
             paths: HashMap::new(),
+            segments: None,
             joints: Vec::new(),
+            itasc: None,
             has_saved: true,
             saved_only: true,
+            has_constraints: pose.channels.iter().any(|channel| !channel.constraints.is_empty()),
         })
+    }
+
+    /// The caller has checked the armature-data revision. A pose edit can
+    /// retain per-stage matrices when neither plan has a constraint writer.
+    pub(crate) fn retain_plain_evaluation(&mut self, old: &mut Self) {
+        if !self.saved_only && !old.saved_only && !self.cyclic && !old.cyclic
+            && self.schedule == old.schedule && self.chains.is_empty() && old.chains.is_empty()
+            && self.ops.iter().all(Vec::is_empty) && old.ops.iter().all(Vec::is_empty)
+        {
+            std::mem::swap(&mut self.previous, &mut old.previous);
+        }
     }
 
     pub(crate) fn set_paths(&mut self, paths: HashMap<u64, CurvePath>) {
         self.paths = paths;
-    }
-
-    pub(crate) fn set_ik_joints(&mut self, owner: ba_blend::Value<'_>) {
-        if self.chains.iter().all(|chain| chain.ik.is_none()) {
-            return;
-        }
-        self.joints.resize(self.armature.bones.len(), IkJoint::default());
-        if let Some(pose) = owner.follow("pose") {
-            for channel in pose.list("chanbase") {
-                if let Some(&i) = self.names.get(channel.string("name")) {
-                    self.joints[i] = IkJoint::read(channel);
-                }
-            }
-        }
     }
 
     pub(crate) fn saved_only(&self) -> bool {
@@ -592,103 +864,223 @@ impl PosePlan {
         } else {
             &[]
         };
+        let mut retained = if ported {
+            None
+        } else {
+            match self.previous.try_lock() {
+                Ok(state) => Some(state),
+                Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        };
+        let mut previous = retained.as_mut().map(|r| std::mem::take(&mut **r));
+        if let Some(state) = previous.as_mut() {
+            state.dirty.clear();
+            state.dirty.resize(bones.len(), true);
+            if !state.ready {
+                state.matrices.clear();
+                state.matrices.resize(bones.len() + self.chains.iter().map(|c| c.bones.len()).sum::<usize>(), Mat4::IDENTITY);
+            }
+        }
+        let mut offset = 0;
         for &i in &self.schedule {
+            let chain = i.checked_sub(bones.len()).map(|n| &self.chains[n]);
+            let writes = chain.map_or(std::slice::from_ref(&i), |c| c.bones.as_slice());
+            let end = offset + writes.len();
+            if let Some(state) = &mut previous {
+                let bone = |j: usize| state.dirty[j];
+                let object = |id: u64| state.objects.get(&id) != objects.get(&id);
+                let target = |t: Target| match t {
+                    Target::Bone(j) => bone(j),
+                    Target::Object(id) => object(id),
+                };
+                let parameter = |path: &(String, i32)| state.values.get(path) != values.get(path);
+                let world_changed = state.world != world;
+                let dirty = !state.ready || if let Some(chain) = chain {
+                    // iTaSC carries joint values and caches between
+                    // evaluations, so it runs every time.
+                    chain.tree.is_some() || world_changed || parameter(&chain.path)
+                        || chain.bones.iter().copied().any(bone) || chain.targets().any(target)
+                } else {
+                    let target_with_parent = |t| target(t) || match t {
+                        Target::Bone(j) if j != i => bones[j].parent.is_some_and(bone),
+                        _ => false,
+                    };
+                    state.channels[i] != local[i] || bones[i].parent.is_some_and(bone)
+                        || self.ops[i].iter().any(|op| {
+                            world_changed || parameter(&op.path) || op.eval_time.as_ref().is_some_and(parameter)
+                                || op.target.is_some_and(target_with_parent)
+                                || op.custom.is_some_and(target)
+                                || op.deform_targets.iter().any(|&(_, t)| t.is_some_and(target))
+                                || matches!(op.extra.as_ref(), Some(Data::Curve(_))) && state.frame != frame
+                                || matches!(op.extra.as_ref(), Some(Data::Surface { .. } | Data::Attribute { .. }))
+                                // Handle bones shape a segmented target.
+                                || op.target.into_iter().chain(op.deform_targets.iter().filter_map(|&(_, t)| t))
+                                    .any(|t| matches!(t, Target::Bone(j) if bones[j].segments > 1))
+                                || matches!(op.constraint.kind, extra::FOLLOW_TRACK | extra::CAMERA_SOLVER | extra::OBJECT_SOLVER)
+                        })
+                };
+                if !dirty {
+                    for (&j, &m) in writes.iter().zip(&state.matrices[offset..end]) {
+                        pose[j] = m;
+                        state.dirty[j] = false;
+                    }
+                    offset = end;
+                    continue;
+                }
+            }
+
+            (|| -> Result<()> {
             if i >= bones.len() {
                 let chain = &self.chains[i - bones.len()];
+                // Blender's two IK solvers request the constraint target matrix with
+                // an object owner, then interpret it in world axes regardless of space.
+                let matrix = |spec: IkTargets, target: Target| -> Result<Mat4> {
+                    let m = match target {
+                        Target::Object(id) => {
+                            let o = object(&id)?;
+                            if spec.space == 1 { o.local } else { o.world }
+                        }
+                        Target::Bone(j) => {
+                            let mut m = pose[j];
+                            let full = spec.flags & (1 << 12) != 0;
+                            if spec.flags & (1 << 10) != 0 && bones[j].segments > 1
+                                && (spec.head_tail >= 1e-6 || full)
+                            {
+                                let segments = self.segments.as_ref().context("IK target requires B-Bone segments")?;
+                                let joints = segments.joints(&self.armature, &pose, j, Some(values))?;
+                                m = constraints::bbone_shape(&joints, m, spec.head_tail, full)
+                                    .context("missing B-Bone target segments")?;
+                            } else {
+                                m.w_axis += m.y_axis * (bones[j].length * spec.head_tail);
+                            }
+                            match spec.space {
+                                5 => world * m,
+                                6 => {
+                                    let mut axes = Mat4::from_cols_array_2d(&bones[j].rest);
+                                    axes.w_axis = Vec4::W;
+                                    axes * self.to_space(j, 1, m, &pose, world_inv)? * inverse(axes)?
+                                }
+                                space => self.to_space(j, space, m, &pose, world_inv)?,
+                            }
+                        }
+                    };
+                    Ok(match spec.custom {
+                        Some(Target::Bone(j)) => inverse(world * pose[j])? * m,
+                        Some(Target::Object(id)) => inverse(object(&id)?.world)? * m,
+                        None => m,
+                    })
+                };
+                if let Some(tree) = &chain.tree {
+                    let solver = self.itasc.as_ref().context("missing iTaSC settings")?;
+                    let samples = tree.targets.iter().map(|t| Ok(itasc::TargetSample {
+                        world: matrix(t.targets, t.targets.main)?,
+                        influence: values.get(&t.path).copied().unwrap_or(t.influence).clamp(0.0, 1.0),
+                        weight: t.ik.position_weight,
+                        orient_weight: t.ik.rotation_weight,
+                        distance: t.ik.distance,
+                        mode: t.ik.mode,
+                    })).collect::<Result<Vec<_>>>()?;
+                    let pole = tree.targets.first()
+                        .and_then(|t| t.targets.pole.map(|pole| matrix(t.targets, pole)))
+                        .transpose()?;
+                    let described = itasc::Chain {
+                        armature: &self.armature,
+                        tree: &tree.tree,
+                        targets: &tree.specs,
+                        joints: &self.joints,
+                        object: &solver.object,
+                    };
+                    let solved = described.solve(&tree.state, &solver.params, &itasc::Sample {
+                        frame,
+                        frame_time: solver.frame_time,
+                        world,
+                        pose: &pose,
+                        local,
+                        targets: &samples,
+                        pole,
+                    })?;
+                    for (&j, m) in chain.bones.iter().zip(solved.into_iter().flatten()) {
+                        pose[j] = m;
+                    }
+                    return Ok(());
+                }
                 let influence = values
                     .get(&chain.path)
                     .copied()
                     .unwrap_or(chain.influence)
                     .clamp(0.0, 1.0);
                 if influence == 0.0 {
-                    continue;
+                    return Ok(());
                 }
                 if let Some(spline) = &chain.spline {
-                    let Target::Object(target) = chain.target else {
+                    let Target::Object(target) = chain.targets.main else {
                         bail!("Spline IK requires a curve object");
                     };
                     let path = self.paths.get(&target).context("missing Spline IK path")?;
                     spline.evaluate(&chain.bones, bones, &mut pose, &path.path,
                         world_inv, object(&target)?.world, influence)?;
-                    continue;
+                    return Ok(());
                 }
-                let target_matrix = |target: Target, head_tail: f32| -> Result<Mat4> {
-                    let m = match target {
-                        Target::Bone(j) => {
-                            let mut t = pose[j];
-                            t.w_axis += t.y_axis * (bones[j].length * head_tail);
-                            t
-                        }
-                        Target::Object(id) => world_inv * object(&id)?.world,
-                    };
-                    Ok(m)
-                };
-                let point = |target, head_tail| Ok::<_, anyhow::Error>(
-                    target_matrix(target, head_tail)?.w_axis.truncate());
-                let mut mats: Vec<_> = chain.bones.iter().map(|&j| pose[j]).collect();
-                let original = mats.clone();
-                let lengths: Vec<_> = chain
-                    .bones
-                    .iter()
-                    .map(|&j| bones[j].length * pose[j].y_axis.truncate().length())
-                    .collect();
-                // SDLS accounts for the offset from each parent tail
-                // to its child's head. A virtual bone changes both the
-                // reach clamp and the task Jacobian.
-                let disconnected = mats.windows(2).zip(&lengths).any(|(pair, &length)| {
-                    let tail = pair[0].w_axis.truncate()
-                        + pair[0].y_axis.truncate().normalize_or_zero() * length;
-                    tail.distance(pair[1].w_axis.truncate()) > 1e-5
-                });
-                let pole = chain
-                    .pole
-                    .map(|t| point(t, 0.))
-                    .transpose()?
-                    .map(|p| (p, chain.angle));
-                let mut target = point(chain.target, chain.head_tail)?;
-                if pole.is_none() && influence < 1.0 {
-                    let tip = mats.len() - 1;
-                    let end = mats[tip].w_axis.truncate()
-                        + mats[tip].y_axis.truncate().normalize_or_zero() * lengths[tip];
-                    target = end.lerp(target, influence);
-                }
-                if let Some(settings) = chain.ik {
-                    ensure!(settings.flags & 2 == 0 || settings.rotation_weight == 0.,
-                        "unsupported IK target rotation");
-                    if settings.flags & 32 == 0 || settings.position_weight == 0. {
-                        continue;
+                let spec = chain.targets;
+                let target = world_inv * matrix(spec, spec.main)?;
+                // The pole uses the same space and head/tail as the primary target.
+                let pole = spec.pole.map(|t| matrix(spec, t)).transpose()?
+                    .map(|m| ((world_inv * m.w_axis).truncate(), chain.angle));
+                // `CONSTRAINT_IK_*`: TIP 1, ROT 2, AUTO 4, STRETCH 16, POS 32.
+                let (position_weight, rotation_weight, stretch) = chain.ik.map_or((1., 0., false), |s| (
+                    if s.flags & 32 != 0 { s.position_weight } else { 0. },
+                    if s.flags & 2 != 0 && s.flags & 4 == 0 { s.rotation_weight } else { 0. },
+                    s.flags & 16 != 0,
+                ));
+                let constrained = chain.bones.iter()
+                    .any(|&j| self.joints.get(j).is_some_and(|joint| joint.active(stretch)));
+                let mut solved = None;
+                if position_weight == 1. && rotation_weight == 0. && !constrained && influence == 1.0 {
+                    let mut mats: Vec<_> = chain.bones.iter().map(|&j| pose[j]).collect();
+                    let lengths: Vec<_> = chain
+                        .bones
+                        .iter()
+                        .map(|&j| bones[j].length * pose[j].y_axis.truncate().length())
+                        .collect();
+                    let connected = mats.windows(2).zip(&lengths).all(|(pair, &length)| {
+                        let tail = pair[0].w_axis.truncate()
+                            + pair[0].y_axis.truncate().normalize_or_zero() * length;
+                        tail.distance(pair[1].w_axis.truncate()) <= 1e-5
+                    });
+                    if connected
+                        && crate::planar::solve(&mut mats, &lengths, target.w_axis.truncate(), pole, chain.iterations)
+                    {
+                        solved = Some(mats);
                     }
-                    ensure!(settings.position_weight == 1., "unsupported partial IK position weight");
-                    ensure!(!chain.bones.iter().any(|&i| self.joints[i].active(settings.flags & 16 != 0)),
-                        "unsupported IK joint locks, limits, stiffness or stretch");
                 }
-                if disconnected
-                    || !crate::planar::solve(&mut mats, &lengths, target, pole, chain.iterations)
-                {
-                    ik::solve_saved(&mut mats, &lengths, target, pole, chain.iterations)?;
+                let solved = match solved {
+                    Some(mats) => mats,
+                    None => {
+                        let saved: Vec<_> = chain.bones.iter().map(|&j| qsolver::SavedBone {
+                            pose: pose[j],
+                            length: bones[j].length,
+                            rest: Mat3::from_cols_array_2d(&bones[j].bone_mat),
+                            joint: self.joints.get(j).copied().unwrap_or_default(),
+                        }).collect();
+                        qsolver::solve(&saved, &qsolver::SavedTask {
+                            parent: chain.bones.first().and_then(|&j| bones[j].parent)
+                                .map(|p| (pose[p], bones[p].length)),
+                            target,
+                            pole,
+                            position_weight,
+                            rotation_weight,
+                            stretch,
+                            influence,
+                            iterations: chain.iterations.min(10_000),
+                        })?
+                    }
+                };
+                for (&j, m) in chain.bones.iter().zip(solved) {
+                    ensure!(m.is_finite(), "invalid IK result");
+                    pose[j] = m;
                 }
-                for (k, &j) in chain.bones.iter().enumerate() {
-                    pose[j] = if influence == 1.0 || pole.is_none() {
-                        mats[k]
-                    } else {
-                        let (base, solved, parent) = if k == 0 {
-                            (original[k], mats[k], Mat4::IDENTITY)
-                        } else {
-                            (
-                                inverse(original[k - 1])? * original[k],
-                                inverse(mats[k - 1])? * mats[k],
-                                pose[chain.bones[k - 1]],
-                            )
-                        };
-                        let mut delta = inverse(base)? * solved;
-                        delta.w_axis = Vec4::W;
-                        parent
-                            * base
-                            * constraints::interp_m4_m4m4(Mat4::IDENTITY, delta, influence)
-                    };
-                    ensure!(pose[j].is_finite(), "invalid IK result");
-                }
-                continue;
+                return Ok(());
             }
             let b = &bones[i];
             let mut m = solve_bone(&self.armature, i, local[i], b.parent.map(|p| pose[p]))?;
@@ -736,7 +1128,8 @@ impl PosePlan {
                     Some(Target::Object(id)) => object(&id)?.world,
                     Some(Target::Bone(j)) => world * pose[j],
                 };
-                let world_target = matches!(op.extra.as_ref(), Some(Data::Curve(_) | Data::Surface { .. }));
+                let world_target = matches!(op.extra.as_ref(),
+                    Some(Data::Curve(_) | Data::Surface { .. } | Data::Attribute { .. }));
                 let target_space = if world_target || c.target_space == 5 { 0 } else { c.target_space };
                 let target = match op.target {
                     None => None,
@@ -751,10 +1144,20 @@ impl PosePlan {
                         })
                     }
                     Some(Target::Bone(j)) => {
-                        ensure!(bones[j].segments <= 1 || c.flags & (1 << 10) == 0,
-                            "unsupported B-Bone target shape");
-                        let mut t = pose[j];
-                        t.w_axis += t.y_axis * (c.head_tail * bones[j].length);
+                        let full = c.kind == 23 || c.flags & (1 << 12) != 0;
+                        let shaped = c.flags & (1 << 10) != 0 && bones[j].segments > 1
+                            && (c.head_tail >= 1e-6 || full);
+                        let t = if shaped {
+                            let segments = self.segments.as_ref()
+                                .context("B-Bone target requires the armature's segment settings")?;
+                            let joints = segments.joints(&self.armature, &pose, j, Some(values))?;
+                            constraints::bbone_shape(&joints, pose[j], c.head_tail, full)
+                                .context("missing B-Bone segments")?
+                        } else {
+                            let mut t = pose[j];
+                            t.w_axis += t.y_axis * (c.head_tail * bones[j].length);
+                            t
+                        };
                         if target_space == 6 {
                             let mut diff = inverse(Mat4::from_cols_array_2d(&b.rest))?
                                 * Mat4::from_cols_array_2d(&bones[j].rest);
@@ -793,21 +1196,59 @@ impl PosePlan {
                 } else {
                     1
                 };
-                let solution = if c.kind == extra::ARMATURE {
-                    ensure!(!op.deform_targets.iter().any(|&(weight, t)| {
-                        weight > 0. && matches!(t, Some(Target::Bone(j))
-                            if bones[j].segments > 1 || bones[j].flag & (1 << 11) != 0)
-                    }), "unsupported Armature B-Bone deformation or envelope");
-                    let solved = extra::armature(i64::from(c.data_flags), owner, op.deform_targets.iter().map(|&(weight, t)| {
-                        let matrix = match t {
-                            Some(Target::Bone(j)) => inverse(Mat4::from_cols_array_2d(&bones[j].rest))
-                                .ok().map(|rest_inv| world * pose[j] * rest_inv * world_inv),
-                            Some(Target::Object(id)) => objects.get(&id).map(|o| o.world),
+                let solution = if matches!(c.kind, extra::FOLLOW_TRACK | extra::CAMERA_SOLVER | extra::OBJECT_SOLVER | extra::TRANSFORM_CACHE) {
+                    let query = geometry.context("constraint requires scene evaluation")?;
+                    from_space(query(GeometryRequest::SceneConstraint { bone: &b.name, constraint: &c.name, owner })?)?
+                } else if c.kind == extra::ARMATURE {
+                    ensure!(self.segments.is_some() || !op.deform_targets.iter().any(|&(weight, t)| {
+                        weight > 0. && matches!(t, Some(Target::Bone(j)) if bones[j].segments > 1)
+                    }), "B-Bone target requires the armature's segment settings");
+                    // Envelopes bind at the rest head unless the constraint
+                    // uses the current location.
+                    let pivot = if c.data_flags & 4 != 0 {
+                        owner.w_axis.truncate()
+                    } else {
+                        world.transform_point3(glam::Vec3::from_array(b.arm_head))
+                    };
+                    let solved = extra::armature(i64::from(c.data_flags), pivot, owner, op.deform_targets.iter().map(|&(weight, t)| {
+                        let sample = match t {
+                            Some(Target::Bone(j)) => {
+                                let rest = Mat4::from_cols_array_2d(&bones[j].rest);
+                                let factor = if c.data_flags & 2 != 0 || bones[j].flag & crate::rig::MULT_VG_ENV != 0 {
+                                    crate::rig::Envelope::from(&bones[j]).factor(world_inv.transform_point3(pivot))
+                                } else {
+                                    1.
+                                };
+                                match &self.segments {
+                                    Some(segments) if bones[j].segments > 1 => {
+                                        let co = world_inv.transform_point3(pivot);
+                                        segments.rings_at(&self.armature, &pose, j, co, values).ok().map(|rings| {
+                                            let parts = rings.map(|(deform, rest, share)| {
+                                                (world * deform * world_inv, world * rest, share)
+                                            });
+                                            extra::ArmatureSample { factor, parts }
+                                        })
+                                    }
+                                    _ => inverse(rest).ok().map(|rest_inv| extra::ArmatureSample::bone(
+                                        factor, world * pose[j] * rest_inv * world_inv, world * rest)),
+                                }
+                            }
+                            Some(Target::Object(id)) => objects.get(&id)
+                                .map(|o| extra::ArmatureSample::bone(1., o.world, o.world)),
                             None => None,
                         };
-                        (weight, matrix)
+                        (weight, sample)
                     }))?;
                     from_space(solved)?
+                } else if let Some(Data::Attribute { target: old, settings }) = &op.extra {
+                    // Without a mesh target Blender's constraint does nothing.
+                    if let Some(target) = target {
+                        let query = geometry.context("Geometry Attribute requires evaluated target geometry")?;
+                        from_space(query(GeometryRequest::Attribute { object: *old, settings,
+                            owner, world: target })?)?
+                    } else {
+                        m
+                    }
                 } else if let Some(Data::Surface { target: old, settings }) = &op.extra {
                     if let Some(target) = target {
                         let query = geometry.context("Shrinkwrap requires evaluated target geometry")?;
@@ -880,6 +1321,25 @@ impl PosePlan {
             ensure!(m.is_finite(), "invalid pose matrix");
             ensure!(!cyclic || settled(m, self.saved[i]), "{CYCLIC}");
             pose[i] = m;
+            Ok(())
+            })()?;
+            if let Some(state) = &mut previous {
+                for (&j, last) in writes.iter().zip(&mut state.matrices[offset..end]) {
+                    state.dirty[j] = !state.ready || *last != pose[j];
+                    *last = pose[j];
+                }
+                offset = end;
+            }
+        }
+        if let (Some(mut retained), Some(mut previous)) = (retained, previous) {
+            previous.ready = true;
+            previous.world = world;
+            previous.frame = frame;
+            previous.objects.clone_from(objects);
+            previous.channels.clear();
+            previous.channels.extend_from_slice(local);
+            previous.values.clone_from(values);
+            *retained = previous;
         }
         // A cyclic rig is only defined where the saved pose already is the
         // evaluated one: then no order of its constraints changes it.

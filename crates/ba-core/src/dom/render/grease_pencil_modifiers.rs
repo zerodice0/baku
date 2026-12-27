@@ -1,14 +1,7 @@
 use super::*;
 
-pub(super) fn blend_vertex(a: Vec4, b: Vec4) -> Vec4 {
-    // Composite the tint over the vertex color so the material remains visible
-    // through the uncovered fraction, as in BKE_grease_pencil layer tinting.
-    let alpha = b.w + a.w * (1. - b.w);
-    if alpha <= 0. {
-        Vec4::ZERO
-    } else {
-        ((b.truncate() * b.w + a.truncate() * a.w * (1. - b.w)) / alpha).extend(alpha)
-    }
+pub(super) fn blend_vertex(color: Vec4, tint: Vec4) -> Vec4 {
+    color * (1. - tint.w) + tint * tint.w
 }
 
 pub(super) fn limitation(m: Value<'_>) -> Option<&'static str> {
@@ -23,7 +16,8 @@ pub(super) fn limitation(m: Value<'_>) -> Option<&'static str> {
         | "GreasePencilLengthModifierData"
         | "GreasePencilMirrorModifierData"
         | "GreasePencilDashModifierData"
-        | "GreasePencilBuildModifierData" => None,
+        | "GreasePencilBuildModifierData"
+        | "GreasePencilOutlineModifierData" => None,
         "GreasePencilSubdivModifierData" if m.int("level") <= 16 => None,
         "GreasePencilSubdivModifierData" => Some("subdivision level above 16"),
         "GreasePencilArrayModifierData" if m.int("count") <= gp::MAX_RECORDS as i64 => None,
@@ -151,7 +145,6 @@ pub(super) fn changes_control_points(
                 | "GreasePencilBuildModifierData"
                 | "GreasePencilDashModifierData"
                 | "GreasePencilSimplifyModifierData"
-                | "GreasePencilMultiModifierData"
         )
 }
 pub(super) fn allow_layer(m: Value<'_>, layer: Value<'_>, data: Value<'_>, idx: usize) -> bool {
@@ -248,6 +241,152 @@ fn smooth(
     }
 }
 
+fn outline(
+    modifier: Value<'_>,
+    model: Mat4,
+    view: Mat4,
+    target: Option<Vec3>,
+    source: Option<Value<'_>>,
+    strokes: &mut Vec<Stroke>,
+    filter: impl Fn(&Stroke) -> bool,
+    mut assign_material: impl FnMut(&mut Stroke),
+) -> Result<()> {
+    use crate::dom::{ShimError, ids::grease_pencil::outline_perimeter};
+    let inverse = view.inverse();
+    if !inverse.is_finite() {
+        return Ok(());
+    }
+    let directions = |m: Mat4| [m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate()];
+    let [x, y, z] = directions(model);
+    let object_scale = ((x + y + z) * 0.5773502691896258).length();
+    let radius = (modifier.int("thickness") as f32 * object_scale).max(1.) / 2000.;
+    let offset = if modifier.int("flag") & 1 != 0 { -radius } else { 0. };
+    let subdiv = modifier.int("subdiv").clamp(0, 10) as u32;
+    let [x, y, z] = directions(view);
+    let scale = (x.length() + y.length() + z.length()) / 3.;
+    let sample_length = modifier.float("sample_length");
+    let knots_mode = source.and_then(|d| gp::attr(d, gp::GEOMETRY, "knots_mode"));
+    let mut output = Vec::new();
+    let mut total = 0usize;
+    let mut next_fill = 1;
+    let mut fill_ids = HashMap::new();
+    for original in strokes.iter_mut().filter(|s| filter(s)) {
+        let mut converted;
+        let stroke = if matches!(original.spline, Spline::Bezier { .. }) {
+            converted = original.clone();
+            evaluated_polyline(&mut converted);
+            &mut converted
+        } else {
+            original
+        };
+        let points = std::mem::take(&mut stroke.points);
+        let spline = std::mem::replace(&mut stroke.spline, Spline::Poly);
+        let projected: Vec<_> = points.iter().map(|p| view.transform_point3(p.xyz)).collect();
+        let result = outline_perimeter(
+            &projected,
+            |i, miter| if miter { points[i].miter } else { points[i].radius },
+            stroke.cyclic,
+            stroke.cap.map(|round| !round),
+            scale,
+            offset,
+            subdiv,
+            |mut perimeter| {
+                if perimeter.is_empty() {
+                    return Ok(());
+                }
+                if output.len() == gp::MAX_RECORDS || total + perimeter.len() > gp::MAX_POINTS {
+                    return Err(ShimError::range("Grease Pencil outline exceeds the drawing budget"));
+                }
+                for (_, xyz) in &mut perimeter {
+                    *xyz = inverse.transform_point3(*xyz);
+                }
+                if let Some(target) = target {
+                    let distance = |p: Vec3| p.distance_squared(target);
+                    let start = perimeter.iter().enumerate().min_by(|(_, a), (_, b)|
+                        distance(a.1).total_cmp(&distance(b.1))).unwrap().0;
+                    perimeter.rotate_left(start);
+                }
+                let mut boundary = stroke.clone();
+                boundary.spline = match &spline {
+                    Spline::Nurbs { order, resolution, weights, .. } => {
+                        let mode = knots_mode.and_then(|a| a.int(stroke.source_curve)).unwrap_or(0);
+                        Spline::Nurbs {
+                            order: *order,
+                            resolution: *resolution,
+                            knots: crate::dom::grease_pencil_splines::knots(
+                                perimeter.len(), *order, if mode == 4 { 0 } else { mode }, true,
+                            ),
+                            weights: if weights.is_empty() { Vec::new() } else {
+                                perimeter.iter().map(|&(i, _)| weights[i]).collect()
+                            },
+                        }
+                    }
+                    Spline::Catmull(resolution) => Spline::Catmull(*resolution),
+                    _ => Spline::Poly,
+                };
+                boundary.points = perimeter.into_iter().map(|(i, xyz)| {
+                    let mut point = points[i].clone();
+                    point.xyz = xyz;
+                    point.radius = radius;
+                    point
+                }).collect();
+                boundary.cyclic = true;
+                boundary.fill_id = if stroke.fill_id == 0 {
+                    let id = next_fill;
+                    next_fill += 1;
+                    id
+                } else {
+                    *fill_ids.entry(stroke.fill_id).or_insert_with(|| {
+                        let id = next_fill;
+                        next_fill += 1;
+                        id
+                    })
+                };
+                assign_material(&mut boundary);
+                if sample_length > 0. {
+                    resample_outline(&mut boundary, sample_length, gp::MAX_POINTS - total)?;
+                }
+                total += boundary.points.len();
+                output.push(boundary);
+                Ok(())
+            },
+        );
+        stroke.points = points;
+        stroke.spline = spline;
+        result?;
+    }
+    *strokes = output;
+    Ok(())
+}
+
+fn resample_outline(stroke: &mut Stroke, step: f32, budget: usize) -> Result<()> {
+    evaluated_polyline(stroke);
+    let points = &stroke.points;
+    let n = points.len();
+    let mut length = 0.;
+    let lengths: Vec<_> = (0..n).map(|i| {
+        length += points[i].xyz.distance(points[(i + 1) % n].xyz);
+        length
+    }).collect();
+    let count = (length / step) as usize;
+    if count >= budget {
+        return Err(crate::dom::ShimError::range("Grease Pencil outline resampling exceeds the drawing budget"));
+    }
+    let count = count + 1;
+    let mut segment = 0;
+    stroke.points = (0..count).map(|i| {
+        let distance = length * (i as f32 / count as f32);
+        while segment + 1 < n && lengths[segment] < distance {
+            segment += 1;
+        }
+        let start = if segment == 0 { 0. } else { lengths[segment - 1] };
+        let span = lengths[segment] - start;
+        let weight = if span > 0. { (distance - start) / span } else { 0. };
+        points[segment].mix(&points[(segment + 1) % n], weight)
+    }).collect();
+    Ok(())
+}
+
 pub(super) fn evaluate(
     modifiers: &[Value<'_>],
     layer: Value<'_>,
@@ -257,6 +396,7 @@ pub(super) fn evaluate(
     timeline: &time::Timeline,
     object: Value<'_>,
     model: Mat4,
+    outline_view: Option<Mat4>,
     driver: impl Fn(u64) -> Option<Mat4>,
     poses: &mut deform::PoseCache<'_>,
     groups: &[&str],
@@ -266,6 +406,7 @@ pub(super) fn evaluate(
     textures: &[[Option<Arc<material::Texture>>; 2]],
     line_art: &mut HashMap<u64, Vec<Stroke>>,
     strokes: &mut Vec<Stroke>,
+    mut armature_hint:impl FnMut(&[Stroke],bool),
     mut warn: impl FnMut(Value<'_>, &str),
 ) {
     let layer_count = gp::nodes(data.follow("root_group_ptr").unwrap_or(layer))
@@ -306,6 +447,8 @@ pub(super) fn evaluate(
             }
             continue;
         }
+        let armature=m.ty()=="GreasePencilArmatureModifierData";
+        if armature {armature_hint(strokes,false);}
         if limitation(m).is_some() || !allow_layer(m, layer, data, layer_index) {
             continue;
         }
@@ -345,11 +488,35 @@ pub(super) fn evaluate(
             influence & 16 == 0 || (mat_pass == pass) != (influence & 32 != 0)
         };
         match m.ty() {
+            "GreasePencilOutlineModifierData" => {
+                if let Some(view) = outline_view {
+                    let material = m.ptr("outline_material");
+                    let slot = (material != 0)
+                        .then(|| material_ids.iter().position(|&id| id == material)).flatten();
+                    let target = m.follow("object").map(|o| Vec3::from_array(o.floats("loc")));
+                    let source = time.key.and_then(|key| gp::drawing_at(data, key.index));
+                    if let Err(error) = outline(m, model, view, target, source, strokes, filtered, |s| {
+                        if let Some(slot) = slot {
+                            s.set_material(slot as i32, materials, textures);
+                        }
+                    }) {
+                        warn(m, &error.to_string());
+                    }
+                }
+                continue;
+            }
             "GreasePencilLatticeModifierData" => {
                 let target = m.ptr("object");
                 if target != 0
                     && driver(target)
                         .and_then(|world| {
+                            if m.follow("object").is_some_and(|object| object.int("type") == 22) {
+                                for stroke in strokes.iter_mut() {
+                                    if matches!(stroke.spline, Spline::Bezier { .. }) {
+                                        evaluated_polyline(stroke);
+                                    }
+                                }
+                            }
                             deform::lattice(
                                 strokes, m, model, world, &driver, poses, filtered, weight,
                             )
@@ -378,6 +545,7 @@ pub(super) fn evaluate(
                         "armature pose, weights or transform could not be evaluated",
                     );
                 }
+                armature_hint(strokes,true);
                 continue;
             }
             "GreasePencilBuildModifierData" => {

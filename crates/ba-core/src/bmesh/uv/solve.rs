@@ -1,13 +1,31 @@
 use super::{Chart, Topology, Union};
 use glam::{DVec2, DVec3};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use wide::{f64x2, f64x4};
+
+mod cholesky;
+mod slim;
+mod stretch;
+pub use stretch::minimize_stretch;
 
 #[derive(Clone, Copy)]
 pub enum UnwrapMethod {
     Conformal,
     AngleBased,
+    MinimumStretch,
+}
+
+pub struct UnwrapOptions<'a> {
+    pub fill_holes:bool,
+    pub original_bounds:bool,
+    pub preserve_pins:bool,
+    pub selected:&'a [bool],
+    pub iterations:usize,
+    pub no_flip:bool,
+    pub weights:&'a [f32],
+    pub weight_factor:f64,
 }
 
 struct ChartMesh {
@@ -17,39 +35,120 @@ struct ChartMesh {
     nodes: Vec<usize>,
     boundary: Vec<bool>,
     tris: Vec<[usize; 3]>,
+    parametric_order: Vec<u32>,
+}
+
+fn index_chart(t: &Topology<'_>, chart: &[usize], slots: &mut [u32]) {
+    let mut count = 0;
+    for &f in chart {
+        slots[f] = count as u32;
+        count += t.face(f).len();
+    }
+}
+
+// ParamHandle inserts faces into a shared bucket-linked list, then prepends
+// each triangle's edges to its chart. SLIM starts its circular embedding at
+// the first boundary edge in that order, so the list order affects authored UVs.
+struct ParamFaceOrder {
+    offsets: Vec<u32>,
+    ranks: Vec<u32>,
+}
+
+impl ParamFaceOrder {
+    fn new(t: &Topology<'_>) -> Self {
+        const SIZES: &[usize] = &[1, 3, 5, 11, 17, 37, 67, 131, 257, 521, 1031, 2053, 4099,
+            8209, 16411, 32771, 65537, 131101, 262147, 524309, 1048583, 2097169, 4194319,
+            8388617, 16777259, 33554467, 67108879, 134217757, 268435459];
+        const NONE: u32 = u32::MAX;
+        let mut offsets = vec![0; t.selected.len()];
+        let total = t.selected_faces().map(|f| t.face(f).len().saturating_sub(2)).sum::<usize>();
+        let mut keys = Vec::with_capacity(total);
+        let mut next = Vec::with_capacity(total);
+        let mut size = 0;
+        let mut buckets = vec![NONE; SIZES[size]];
+        let mut head = NONE;
+        let insert = |i: u32, key: u32, next: &mut [u32], buckets: &mut [u32], head: &mut u32| {
+            let len = buckets.len();
+            let bucket = &mut buckets[key as usize % len];
+            if *bucket == NONE {
+                *bucket = i;
+                next[i as usize] = *head;
+                *head = i;
+            } else {
+                next[i as usize] = next[*bucket as usize];
+                next[*bucket as usize] = i;
+            }
+        };
+        for f in t.selected_faces() {
+            offsets[f] = keys.len() as u32;
+            for _ in 0..t.face(f).len().saturating_sub(2) {
+                let i = keys.len() as u32;
+                keys.push(f as u32);
+                next.push(NONE);
+                insert(i, f as u32, &mut next, &mut buckets, &mut head);
+                if next.len() > 3 * buckets.len() && size + 1 < SIZES.len() {
+                    size += 1;
+                    buckets.clear();
+                    buckets.resize(SIZES[size], NONE);
+                    let mut current = std::mem::replace(&mut head, NONE);
+                    while current != NONE {
+                        let following = next[current as usize];
+                        insert(current, keys[current as usize], &mut next, &mut buckets, &mut head);
+                        current = following;
+                    }
+                }
+            }
+        }
+        let mut index = 0;
+        while head != NONE {
+            let following = next[head as usize];
+            next[head as usize] = index;
+            index += 1;
+            head = following;
+        }
+        Self { offsets, ranks: next }
+    }
+
+    fn rank(&self, face: usize, triangle: usize) -> u32 {
+        self.ranks[self.offsets[face] as usize + triangle]
+    }
 }
 
 impl ChartMesh {
     fn new(
         t: &Topology<'_>,
         chart: &[usize],
-        slots: &mut [usize],
+        slots: &[u32],
         uv: &[DVec2],
         pin: &[bool],
         from_uv: bool,
         fill_holes: bool,
+        face_order: Option<&ParamFaceOrder>,
     ) -> Option<Self> {
-        let corners: Vec<_> = t.corners(chart).collect();
-        for (idx, &l) in corners.iter().enumerate() {
-            slots[l] = idx;
-        }
-        let mut union = Union::new(corners.len());
-        let mut cut = vec![false; corners.len()];
-        for (idx, &l) in corners.iter().enumerate() {
-            if !t.joined(l, from_uv.then_some(uv), Some((uv, pin)), None) {
+        let &last = chart.last()?;
+        let count = slots[last] as usize + t.face(last).len();
+        let corners = || t.corners(chart).enumerate();
+        let slot = |l| {
+            let f = t.corner_face(l);
+            slots[f] as usize + (l - t.face(f).start)
+        };
+        let mut union = Union::new(count);
+        let mut cut = vec![false; count];
+        for (idx, l) in corners() {
+            if !t.joined(l, from_uv.then_some(uv), Some((uv, pin))) {
                 cut[idx] = true;
                 continue;
             }
             for (a, b) in t.pair(l).unwrap() {
-                union.join(slots[a], slots[b]);
+                union.join(slot(a), slot(b));
             }
         }
-        let mut root_node = vec![usize::MAX; corners.len()];
+        let mut root_node = vec![usize::MAX; count];
         let mut points = Vec::new();
         let mut coords = Vec::new();
         let mut pinned = Vec::new();
-        let mut nodes = Vec::with_capacity(corners.len());
-        for (idx, &l) in corners.iter().enumerate() {
+        let mut nodes = Vec::with_capacity(count);
+        for (idx, l) in corners() {
             let root = union.root(idx);
             let n = root_node[root];
             if n == usize::MAX {
@@ -71,26 +170,57 @@ impl ChartMesh {
         }
         let mut boundary = vec![false; points.len()];
         let mut boundary_edges = Vec::new();
-        for (idx, &l) in corners.iter().enumerate() {
+        for (idx, l) in corners() {
             if cut[idx] {
-                let (a, b) = (nodes[idx], nodes[slots[t.loops[l].next]]);
+                let (a, b) = (nodes[idx], nodes[slot(t.next(l))]);
                 boundary[a] = true;
                 boundary[b] = true;
-                boundary_edges.push((a, b));
+                if fill_holes {
+                    boundary_edges.push((a, b));
+                }
             }
         }
         let mut tris = Vec::new();
+        let mut parametric_order = Vec::new();
         let mut polygon = Vec::new();
         let mut used = vec![false; points.len()];
         for &f in chart {
-            t.triangles(f, &mut polygon);
-            for &tri in &polygon {
-                let ids = tri.map(|l| nodes[slots[l]]);
-                if metric(ids.map(|i| points[i])).is_some() {
+            let r = t.face(f);
+            if r.len() == 4 {
+                let quad = [0, 1, 2, 3].map(|i| t.position(r.start + i).as_vec3());
+                // The projected perimeter is a tie-breaker for almost square
+                // quads. Use the same Newell summation and sign as polyfill.
+                let mut normal = glam::Vec3::ZERO;
+                for i in 0..4 {
+                    let a = quad[(i + 3) % 4];
+                    let b = quad[i];
+                    let (d, s) = (a - b, a + b);
+                    normal += glam::Vec3::new(d.y*s.z, d.z*s.x, d.x*s.y);
+                }
+                let (x, y) = super::project::basis(-normal.try_normalize().unwrap_or(glam::Vec3::Z));
+                let [a, b, c, d] = quad.map(|p| glam::Vec2::new(x.dot(p), y.dot(p)));
+                // Ear clipping starts at corner zero, creating the 1–3 diagonal.
+                // The beautifier scores the shared edge from the second ear.
+                // Rotating the score arguments changes f32 area rounding.
+                let triangles = if super::pack::blenlib::rotate_cost(c, d, a, b).0 < 0. {
+                    [[3, 0, 2], [0, 1, 2]]
+                } else {
+                    [[3, 0, 1], [1, 2, 3]]
+                };
+                polygon.clear();
+                polygon.extend(triangles.map(|tri| tri.map(|i| r.start + i)));
+            } else {
+                t.triangles(f, &mut polygon);
+            }
+            let base = slots[f] as usize;
+            for (triangle, &tri) in polygon.iter().enumerate() {
+                let ids = tri.map(|l| nodes[base + (l - r.start)]);
+                if nondegenerate(ids.map(|i| points[i])) {
                     for i in ids {
                         used[i] = true;
                     }
                     tris.push(ids);
+                    if let Some(order) = face_order { parametric_order.push(order.rank(f, triangle)); }
                 }
             }
         }
@@ -109,15 +239,18 @@ impl ChartMesh {
             nodes,
             boundary,
             tris,
+            parametric_order,
         })
     }
 
-    fn write(&self, t: &Topology<'_>, chart: &[usize], uv: &mut [DVec2], pin: &[bool]) {
-        for (l, &i) in t.corners(chart).zip(&self.nodes) {
-            if !pin[l] {
-                uv[l] = self.coords[i];
+    fn vertex_order(&self) -> Vec<u64> {
+        let mut keys = vec![u64::MAX; self.points.len()];
+        for (&rank, tri) in self.parametric_order.iter().zip(&self.tris) {
+            for (j, &v) in tri.iter().enumerate() {
+                keys[v] = keys[v].min(3 * u64::from(rank) + j as u64);
             }
         }
+        keys
     }
 }
 
@@ -180,7 +313,7 @@ fn cap_holes(
         }
         for t in &cap {
             let tri = t.map(|j| ring[j]);
-            if metric(tri.map(|j| points[j])).is_some() {
+            if nondegenerate(tri.map(|j| points[j])) {
                 tris.push(tri);
             }
         }
@@ -190,15 +323,22 @@ fn cap_holes(
     }
 }
 
+fn nondegenerate([a, b, c]: [DVec3; 3]) -> bool {
+    let (ab, ac) = (b - a, c - a);
+    let ab2 = ab.length_squared();
+    ab.cross(ac).length_squared() > (ab2 * ab2.max(ac.length_squared())) * 1e-24
+}
+
 // Local triangle coordinates: (0,0), (length,0), (x,y).
 fn metric([a, b, c]: [DVec3; 3]) -> Option<[f64; 3]> {
     let (ab, ac) = (b - a, c - a);
-    let len = ab.length();
-    if len == 0. {
+    let ab2 = ab.length_squared();
+    let area2 = ab.cross(ac).length_squared();
+    if area2 <= (ab2 * ab2.max(ac.length_squared())) * 1e-24 {
         return None;
     }
-    let (x, y) = (ab.dot(ac) / len, ab.cross(ac).length() / len);
-    (y > 1e-12 * len.max(ac.length())).then_some([len, x, y])
+    let len = ab2.sqrt();
+    Some([len, ab.dot(ac) / len, area2.sqrt() / len])
 }
 
 fn angles([a, b, c]: [DVec3; 3]) -> [f64; 3] {
@@ -315,68 +455,87 @@ fn flatten_angles(mesh: &ChartMesh) -> Option<Vec<f64>> {
     }
     let weights: Vec<_> = target.iter().map(|a| a * a).collect();
     let mut a = target.clone();
-    let n = mesh.tris.len();
-    let mut rows = vec![Vec::new(); n + 2 * rings.len()];
-    for (i, row) in rows[..n].iter_mut().enumerate() {
-        row.extend((0..3).map(|k| (3 * i + k, 1.)));
+    let count = 2 * rings.len();
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut terms = Vec::with_capacity(3 * rings.iter().map(|r| r.len()).sum::<usize>());
+    offsets.push(0);
+    for ring in &rings {
+        terms.extend(ring.iter().map(|&i| (i, 1.)));
+        offsets.push(terms.len());
+        for &i in *ring {
+            let t = i / 3 * 3;
+            terms.push((t + (i + 1) % 3, 0.));
+            terms.push((t + (i + 2) % 3, 0.));
+        }
+        offsets.push(terms.len());
     }
-    for (j, ring) in rings.iter().enumerate() {
-        rows[n + 2 * j].extend(ring.iter().map(|&i| (i, 1.)));
-    }
-    let mut rhs = vec![0.; rows.len()];
+    const EPS: f64 = 1e-12;
+    let triangle_weights = weights.as_chunks::<3>().0;
+    let inverse: Vec<_> = triangle_weights.iter().map(|w| (w[0] + w[1] + w[2] + EPS).recip()).collect();
+    let face_step: Vec<_> = target.as_chunks::<3>().0.iter().zip(&inverse)
+        .map(|(t, &d)| (PI - t[0] - t[1] - t[2]) * d).collect();
+    let mut rhs = vec![0.; count];
     let mut diag = rhs.clone();
     let mut delta = vec![0.; a.len()];
+    let mut trig = vec![[0.; 2]; a.len()];
     let mut multipliers = rhs.clone();
+    // Each angle occurs in exactly one triangle row. Eliminating those
+    // independent rows leaves the Schur complement on the vertex wheels.
+    let project = |v: &mut [f64]| {
+        for ((v, w), &d) in v.as_chunks_mut::<3>().0.iter_mut().zip(triangle_weights).zip(&inverse) {
+            let m = (v[0] + v[1] + v[2]) * d;
+            for j in 0..3 { v[j] -= w[j] * m; }
+        }
+    };
     for _ in 0..18 {
-        for (i, t) in a.chunks_exact(3).enumerate() {
-            rhs[i] = PI - t.iter().sum::<f64>();
+        for (out, &angle) in trig.iter_mut().zip(&a) {
+            let (sin, cos) = angle.sin_cos();
+            *out = [sin.ln(), cos / sin];
         }
         for (j, ring) in rings.iter().enumerate() {
-            let k = n + 2 * j;
+            let k = 2 * j;
             rhs[k] = TAU - ring.iter().map(|&i| a[i]).sum::<f64>();
-            let wheel = &mut rows[k + 1];
-            wheel.clear();
+            let wheel = &mut terms[offsets[k + 1]..offsets[k + 2]];
             let mut sum = 0.;
-            for &i in *ring {
-                let t = i / 3 * 3;
-                let (b, c) = (t + (i + 1) % 3, t + (i + 2) % 3);
-                sum += a[b].sin().ln() - a[c].sin().ln();
-                wheel.push((b, 1. / a[b].tan()));
-                wheel.push((c, -1. / a[c].tan()));
+            for pair in wheel.chunks_exact_mut(2) {
+                let (b, c) = (pair[0].0, pair[1].0);
+                sum += trig[b][0] - trig[c][0];
+                pair[0].1 = trig[b][1];
+                pair[1].1 = -trig[c][1];
             }
             rhs[k + 1] = -sum;
         }
-        if rhs.iter().all(|r| r.abs() < 2e-7) {
+        if rhs.iter().all(|r| r.abs() < 2e-7)
+            && a.as_chunks::<3>().0.iter().all(|t| (PI - t[0] - t[1] - t[2]).abs() < 2e-7) {
             return Some(a);
         }
-        for (i, row) in rows.iter().enumerate() {
-            rhs[i] -= row
-                .iter()
-                .map(|&(j, d)| d * (target[j] - a[j]))
-                .sum::<f64>();
-            diag[i] = row.iter().map(|&(j, d)| d * d * weights[j]).sum::<f64>() + 1e-12;
+        let rows = || offsets.windows(2).map(|span| &terms[span[0]..span[1]]);
+        for (i, row) in rows().enumerate() {
+            rhs[i] -= row.iter().map(|&(j, d)| d * (target[j] - a[j] + weights[j] * face_step[j / 3])).sum::<f64>();
+            diag[i] = EPS;
+            for terms in row.chunk_by(|a, b| a.0 / 3 == b.0 / 3) {
+                let sum = terms.iter().map(|&(j, d)| weights[j] * d).sum::<f64>();
+                diag[i] += terms.iter().map(|&(j, d)| weights[j] * d * d).sum::<f64>()
+                    - sum * sum * inverse[terms[0].0 / 3];
+            }
         }
+        let accumulate = |multipliers: &[f64], delta: &mut [f64]| {
+            delta.fill(0.);
+            for (row, &m) in rows().zip(multipliers) {
+                for &(i, d) in row { delta[i] += d * m * weights[i]; }
+            }
+            project(delta);
+        };
         multipliers.fill(0.);
         if !pcg(&rhs, &diag, &mut multipliers, |x, q| {
-            delta.fill(0.);
-            for (row, &x) in rows.iter().zip(x) {
-                for &(i, d) in row {
-                    delta[i] += d * x * weights[i];
-                }
+            accumulate(x, &mut delta);
+            for (j, row) in rows().enumerate() {
+                q[j] = EPS * x[j] + row.iter().map(|&(i, d)| d * delta[i]).sum::<f64>();
             }
-            for (j, row) in rows.iter().enumerate() {
-                q[j] = 1e-12 * x[j] + row.iter().map(|&(i, d)| d * delta[i]).sum::<f64>();
-            }
-        }) {
-            return None;
-        }
+        }) { return None; }
+        accumulate(&multipliers, &mut delta);
         for i in 0..delta.len() {
-            delta[i] = target[i] - a[i];
-        }
-        for (row, m) in rows.iter().zip(&multipliers) {
-            for &(i, d) in row {
-                delta[i] += d * m * weights[i];
-            }
+            delta[i] += target[i] - a[i] + weights[i] * face_step[i / 3];
         }
         let mut step: f64 = 1.;
         for (&a, &d) in a.iter().zip(&delta) {
@@ -395,8 +554,7 @@ fn flatten_angles(mesh: &ChartMesh) -> Option<Vec<f64>> {
 }
 
 /// A pair of rows of the rectangular factor, in block CSR with an implicit
-/// three-block stride. Never form the normal matrix: expanding it and summing
-/// duplicate coefficients would change the order of the products and sums.
+/// three-block stride. Each gradient represents one complex coefficient.
 struct ConformalTriangle {
     points: [u32; 3],
     gradients: [DVec2; 3],
@@ -557,123 +715,314 @@ fn pcg_simd_keeps_residual_reduction_order_and_scalar_tail() {
     assert_eq!(next.map(f64::to_bits), std::array::from_fn(|i| (ez[i] + b * p[i]).to_bits()));
 }
 
-fn conformal(mesh: &mut ChartMesh, flat: Option<&[f64]>) -> bool {
-    // Keep all user pins. Only add gauge constraints if the user did not fix rotation/scale.
-    let mut fixed = mesh.pinned.clone();
-    let boundary: Vec<_> = mesh
-        .boundary
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| b.then_some(i))
-        .collect();
-    if boundary.len() < 2 || mesh.tris.is_empty() {
+/// Normalize the triangle by its longest side. Scaling equations by a
+/// triangle-dependent area weight changes the least-squares solution.
+fn conformal_gradients(
+    mut ids: [usize; 3],
+    points: &[DVec3],
+    flat: Option<&[f64]>,
+    flip: bool,
+) -> ([usize; 3], [DVec2; 3]) {
+    if flip {
+        ids.swap(1, 2);
+    }
+    let (cosine, sine) = if let Some(flat) = flat {
+        let mut angle = [flat[0], flat[1], flat[2]];
+        if flip {
+            angle.swap(1, 2);
+        }
+        let mut sin = angle.map(f64::sin);
+        let max = sin[0].max(sin[1]).max(sin[2]);
+        if sin[2] != max {
+            let shift = if sin[1] == max { 2 } else { 1 };
+            ids.rotate_left(shift);
+            angle.rotate_left(shift);
+            sin.rotate_left(shift);
+        }
+        let ratio = if sin[2] == 0. { 1. } else { sin[1] / sin[2] };
+        (angle[0].cos() * ratio, sin[0] * ratio)
+    } else {
+        let [a, b, c] = ids.map(|i| points[i]);
+        let [ab, bc, ca] = [b - a, c - b, a - c];
+        let [ab2, bc2, ca2] = [ab.length_squared(), bc.length_squared(), ca.length_squared()];
+        if ab2 >= bc2 && ab2 >= ca2 {
+            (ab.dot(-ca) / ab2, ab.cross(ca).length() / ab2)
+        } else if ca2 >= bc2 {
+            ids.rotate_left(2);
+            (ca.dot(-bc) / ca2, ca.cross(bc).length() / ca2)
+        } else {
+            ids.rotate_left(1);
+            (bc.dot(-ab) / bc2, bc.cross(ab).length() / bc2)
+        }
+    };
+    (ids, [DVec2::new(cosine - 1., sine), DVec2::new(-cosine, -sine), DVec2::X])
+}
+
+fn complex_mul(a: DVec2, b: DVec2) -> DVec2 {
+    DVec2::new(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x)
+}
+
+fn conformal(
+    mesh: &mut ChartMesh,
+    flat: Option<&[f64]>,
+    cache: Option<&mut Option<(bool, cholesky::Factor)>>,
+) -> bool {
+    if mesh.boundary.iter().filter(|&&b| b).take(2).count() < 2 || mesh.tris.is_empty() {
         return false;
     }
-    let mut used = vec![false; mesh.points.len()];
-    for tri in &mesh.tris {
-        for &i in tri {
+    let mut fixed = mesh.pinned.clone();
+    let (mut n_real, mut first_pin) = (0, 0);
+    if fixed.iter().any(|&p| p) {
+        let mut used = vec![false; mesh.points.len()];
+        for &i in mesh.tris.iter().flatten() {
             used[i] = true;
         }
-    }
-    let real: Vec<_> = fixed
-        .iter()
-        .zip(used)
-        .enumerate()
-        .filter_map(|(i, (&p, used))| (p && used).then_some(i))
-        .collect();
-    let farthest = |i: usize| {
-        boundary
-            .iter()
-            .copied()
-            .filter(|&j| !fixed[j])
-            .max_by(|&a, &b| {
-                mesh.points[i]
-                    .distance_squared(mesh.points[a])
-                    .total_cmp(&mesh.points[i].distance_squared(mesh.points[b]))
-            })
-    };
-    if real.len() < 2 {
-        let a = real.first().copied().or_else(|| farthest(boundary[0]));
-        let Some(a) = a else {
-            return false;
-        };
-        let Some(b) = farthest(a).filter(|&b| b != a) else {
-            return false;
-        };
-        let length = mesh.points[a].distance(mesh.points[b]);
-        if length == 0. {
-            return false;
+        for (i, (&p, used)) in fixed.iter().zip(used).enumerate() {
+            if p && used {
+                first_pin = i;
+                n_real += 1;
+            }
         }
-        if real.is_empty() {
-            mesh.coords[a] = DVec2::ZERO;
-        }
-        mesh.coords[b] = mesh.coords[a] + DVec2::X * length;
-        fixed[a] = true;
-        fixed[b] = true;
     }
+    let chart_area = |coords: &[DVec2]| mesh.tris.iter().map(|&tri| {
+        let [a, b, c] = tri.map(|i| coords[i]);
+        (b - a).perp_dot(c - a).abs()
+    }).sum::<f64>();
+    let single = (n_real == 1).then(|| (mesh.coords[first_pin], chart_area(&mesh.coords)));
+    if n_real < 2 {
+        // With at most one user pin, solve at the chart's geometric extrema;
+        // a single user pin is restored by a similarity transform afterward.
+        let (mut lo, mut hi) = ([0; 3], [0; 3]);
+        let order = mesh.vertex_order();
+        let later = |i: usize, j: usize| order[i] != u64::MAX && (order[j] == u64::MAX || order[i] > order[j]);
+        for (i, p) in mesh.points.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (mesh.points[lo[k]][k], mesh.points[hi[k]][k]);
+                if p[k] < a || p[k] == a && later(i, lo[k]) { lo[k] = i; }
+                if p[k] > b || p[k] == b && later(i, hi[k]) { hi[k] = i; }
+            }
+        }
+        let extent: [f64; 3] = std::array::from_fn(|k| mesh.points[hi[k]][k] - mesh.points[lo[k]][k]);
+        let mut axis = 0;
+        for k in 1..3 {
+            if extent[k] > extent[axis] { axis = k; }
+        }
+        let (a, b) = (lo[axis], hi[axis]);
+        if n_real == 1 {
+            fixed[first_pin] = false;
+        }
+        if a == b {
+            let [a, b, _] = mesh.tris[0];
+            fixed[a] = true;
+            fixed[b] = true;
+            mesh.coords[a] = DVec2::new(0., 0.5);
+            mesh.coords[b] = DVec2::new(1., 0.5);
+        } else {
+            let d = (mesh.points[b] - mesh.points[a]).abs();
+            let (x, y) = if d.x > d.y && d.x > d.z {
+                (0, if d.y > d.z { 1 } else { 2 })
+            } else if d.y > d.x && d.y > d.z {
+                (1, if d.x > d.z { 0 } else { 2 })
+            } else {
+                (if d.x > d.y { 0 } else { 1 }, 2)
+            };
+            for i in [a, b] {
+                mesh.coords[i] = DVec2::new(mesh.points[i][x], mesh.points[i][y]);
+                fixed[i] = true;
+            }
+        }
+    }
+    // The winding of fully pinned faces determines the orientation of the solve.
+    let flip = n_real >= 3 && mesh.tris.iter().filter(|tri| tri.iter().all(|&i| fixed[i]))
+        .map(|&tri| {
+            let [a, b, c] = tri.map(|i| mesh.coords[i]);
+            (b - a).perp_dot(c - a)
+        })
+        .sum::<f64>() < 0.;
     let mut eqs = Vec::with_capacity(mesh.tris.len());
-    let mut pins = Vec::new();
-    let mut x = vec![0.; mesh.points.len() * 2];
-    let mut diag = x.clone();
-    let mut rhs = x.clone();
+    let n = mesh.points.len();
+    let mut rhs = vec![DVec2::ZERO; n];
     for (k, &ids) in mesh.tris.iter().enumerate() {
-        let [mut len, mut xx, mut y] = metric(ids.map(|i| mesh.points[i])).unwrap();
-        if let Some(flat) = flat {
-            let [a, _, c] = [flat[k * 3], flat[k * 3 + 1], flat[k * 3 + 2]];
-            let other = (PI - a - c).sin() / c.sin();
-            len = 1.;
-            xx = a.cos() * other;
-            y = a.sin() * other;
-        }
-        // Barycentric gradients multiplied by sqrt(2 * area).
-        let w = (len * y).sqrt().recip();
-        let gx = [-y * w, y * w, 0.];
-        let gy = [(xx - len) * w, -xx * w, len * w];
-        let eq = ConformalTriangle {
-            points: ids.map(|i| if fixed[i] { ConformalTriangle::FIXED } else { i as u32 }),
-            gradients: std::array::from_fn(|j| DVec2::new(gx[j], gy[j])),
-        };
-        let mut b = [0.; 2];
-        for (j, i) in ids.into_iter().enumerate() {
-            for (k, (ax, ay)) in [(gx[j], gy[j]), (-gy[j], gx[j])].into_iter().enumerate() {
+        let (ids, gradients) = conformal_gradients(
+            ids, &mesh.points, flat.map(|angles| &angles[k * 3..k * 3 + 3]), flip,
+        );
+        let points = ids.map(|i| if fixed[i] { ConformalTriangle::FIXED } else { i as u32 });
+        if points.contains(&ConformalTriangle::FIXED) {
+            let mut b = DVec2::ZERO;
+            for (j, &i) in ids.iter().enumerate() {
                 if fixed[i] {
-                    b[0] -= ax * mesh.coords[i][k];
-                    b[1] -= ay * mesh.coords[i][k];
-                } else {
-                    diag[2 * i + k] += ax * ax + ay * ay;
+                    b -= complex_mul(gradients[j], mesh.coords[i]);
+                }
+            }
+            for (j, &i) in ids.iter().enumerate() {
+                if !fixed[i] {
+                    let a = gradients[j];
+                    rhs[i] += complex_mul(DVec2::new(a.x, -a.y), b);
                 }
             }
         }
-        for (j, &index) in eq.points.iter().enumerate() {
-            let (u, v) = if index == ConformalTriangle::FIXED {
-                (0, 0)
-            } else {
-                let i = index as usize * 2;
-                (i, i + 1)
-            };
-            let (a0, a1) = eq.columns(j);
-            rhs[u] += b[0] * a0.x + b[1] * a0.y;
-            rhs[v] += b[0] * a1.x + b[1] * a1.y;
+        eqs.push(ConformalTriangle { points, gradients });
+    }
+    let mut solution = vec![DVec2::ZERO; n];
+    let direct = if let Some(cache) = cache {
+        if cache.as_ref().is_none_or(|(winding, _)| *winding != flip) {
+            *cache = cholesky::factorize(&mesh.points, &eqs).map(|factor| (flip, factor));
         }
-        if eq.points.contains(&ConformalTriangle::FIXED) {
-            pins.push(eqs.len());
+        cache.as_ref().is_some_and(|(_, factor)| factor.solve(&rhs, &mut solution))
+    } else {
+        cholesky::factorize(&mesh.points, &eqs)
+            .is_some_and(|factor| factor.solve(&rhs, &mut solution))
+    };
+    if !direct {
+        let mut diag = vec![1e-24f64; n * 2];
+        let mut pins = Vec::new();
+        for (k, eq) in eqs.iter().enumerate() {
+            if eq.points.contains(&ConformalTriangle::FIXED) {
+                pins.push(k);
+            }
+            for (i, &p) in eq.points.iter().enumerate() {
+                if p != ConformalTriangle::FIXED {
+                    let p = p as usize * 2;
+                    let d = eq.gradients[i].length_squared();
+                    diag[p] += d;
+                    diag[p + 1] += d;
+                }
+            }
         }
-        eqs.push(eq);
+        let rhs: Vec<_> = rhs.into_iter().flat_map(|v| v.to_array()).collect();
+        let mut x = vec![0.; n * 2];
+        if !pcg(&rhs, &diag, &mut x, |x, q| conformal_product(&eqs, &pins, x, q))
+            || !x.iter().all(|x| x.is_finite())
+        {
+            return false;
+        }
+        for (out, &xy) in solution.iter_mut().zip(x.as_chunks::<2>().0) {
+            *out = DVec2::from_array(xy);
+        }
     }
-    for d in &mut diag {
-        *d = d.max(1e-24);
-    }
-    if !pcg(&rhs, &diag, &mut x, |x, q| conformal_product(&eqs, &pins, x, q))
-        || !x.iter().all(|x| x.is_finite())
-    {
-        return false;
-    }
-    for (i, xy) in x.chunks_exact(2).enumerate() {
+    for (i, coords) in solution.into_iter().enumerate() {
         if !fixed[i] {
-            mesh.coords[i] = DVec2::new(xy[0], xy[1]);
+            mesh.coords[i] = coords;
+        }
+    }
+    if n_real <= 1 {
+        let mut transform = if single.is_some() {
+            let points: Vec<_> = mesh.coords.iter().map(|p| p.as_vec2()).collect();
+            let [sin, cos] = super::pack::blenlib::aabb_fit_sincos(&points).to_array().map(f64::from);
+            glam::DMat2::from_cols(DVec2::new(cos, sin), DVec2::new(-sin, cos))
+        } else {
+            for p in &mut mesh.coords { *p = p.as_vec2().as_dvec2(); }
+            let angle = minimum_area_rotation(boundary_coords(&mesh));
+            glam::DMat2::from_angle(angle)
+        };
+        let offset = if let Some((anchor, old_area)) = single {
+            let new_area = chart_area(&mesh.coords);
+            if old_area > 0. && new_area > 0. {
+                transform *= (old_area / new_area).sqrt();
+            }
+            anchor - transform * mesh.coords[first_pin]
+        } else {
+            DVec2::ZERO
+        };
+        for p in &mut mesh.coords {
+            *p = transform * *p + offset;
+        }
+        if let Some((anchor, _)) = single {
+            mesh.coords[first_pin] = anchor;
         }
     }
     true
+}
+
+fn boundary_coords(mesh: &ChartMesh) -> impl Iterator<Item = DVec2> + '_ {
+    mesh.coords.iter().zip(&mesh.boundary).filter_map(|(&p, &b)| b.then_some(p))
+}
+
+/// Blender's unwrap orientation uses clockwise, single-precision rotating
+/// calipers. The first visited rectangle wins when the areas are equal.
+fn minimum_area_rotation(points: impl Iterator<Item = DVec2>) -> f64 {
+    use glam::Vec2;
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    let mut points: Vec<_> = points.map(|p| p.as_vec2()).collect();
+    points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    points.dedup();
+    if points.len() < 2 {
+        return 0.;
+    }
+    let mut hull = Vec::<Vec2>::with_capacity(points.len());
+    let mut half = |reverse| {
+        let begin = hull.len();
+        for i in 0..points.len() {
+            let p = points[if reverse { points.len() - 1 - i } else { i }];
+            while hull.len() >= begin + 2 {
+                let n = hull.len();
+                if (hull[n - 1] - hull[n - 2]).perp_dot(p - hull[n - 2]) < 0. {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+        hull.len()
+    };
+    let right = half(false);
+    half(true);
+    let n = hull.len();
+    let next = |i| (i + 1) % n;
+    let angle = |u: Vec2, v: Vec2| {
+        let (u, v) = (u.normalize_or_zero(), v.normalize_or_zero());
+        if u.dot(v) >= 0. {
+            2. * (u.distance(v) * 0.5).min(1.).asin()
+        } else {
+            PI - 2. * (u.distance(-v) * 0.5).min(1.).asin()
+        }
+    };
+    let mut top = 0;
+    let mut bottom = 0;
+    let turns: Vec<_> = (0..n).map(|i| {
+        if hull[i].y > hull[top].y { top = i; }
+        if hull[i].y < hull[bottom].y { bottom = i; }
+        PI - angle(hull[(i + n - 1) % n] - hull[i], hull[next(i)] - hull[i])
+    }).collect();
+    let mut support = [0, top, right, bottom];
+    let axes = [Vec2::Y, Vec2::X, Vec2::NEG_Y, Vec2::NEG_X];
+    let mut advance = std::array::from_fn::<_, 4, _>(|j| {
+        let i = support[j];
+        let p = hull[i];
+        angle(hull[next(i)] - p, (p + axes[j]) - p)
+    });
+    let (mut rotated, mut best_area, mut best_angle) = (0., 1e10, 0.);
+    for _ in 0..4 * n {
+        if rotated > FRAC_PI_2 { break; }
+        let mut i = 0;
+        for j in 1..4 {
+            if advance[j] < advance[i] { i = j; }
+        }
+        let step = advance[i];
+        rotated += step;
+        let end = next(support[i]);
+        for a in &mut advance { *a -= step; }
+        advance[i] = turns[end];
+        let [p, q, r, s] = std::array::from_fn(|j| hull[support[(i + j) % 4]]);
+        let edge = hull[end] - p;
+        let len = edge.length();
+        if len > 0. {
+            let dir = edge * len.recip();
+            let ortho = -dir.perp();
+            let div = ortho.perp_dot(dir);
+            let corner = |a: Vec2, b: Vec2| a + ortho * ((b - a).perp_dot(dir) / div);
+            let mid = corner(p, s);
+            let area = corner(p, q).distance(mid) * mid.distance(corner(r, s));
+            if area < best_area {
+                best_area = area;
+                best_angle = rotated;
+            }
+        }
+        support[i] = end;
+    }
+    f64::from(if best_angle > FRAC_PI_4 { best_angle - FRAC_PI_2 } else { best_angle })
 }
 
 /// Unwrap selected faces. Failed/closed charts are not modified. Unpinned charts
@@ -685,163 +1034,270 @@ pub fn unwrap(
     method: UnwrapMethod,
     fill_holes: bool,
 ) -> (Vec<Chart>, usize, usize) {
-    let charts = t.groups(None, Some((uv, pin)), None);
-    let mut slots = vec![0; uv.len()];
-    let mut pack = Vec::new();
-    let (mut failed, mut angle_fallback) = (0, 0);
-    for chart in charts {
-        let Some(mut mesh) = ChartMesh::new(t, &chart, &mut slots, uv, pin, false, fill_holes)
-        else {
-            failed += 1;
-            continue;
-        };
-        let flat = match method {
-            UnwrapMethod::Conformal => None,
-            UnwrapMethod::AngleBased => {
-                let flat = flatten_angles(&mesh);
-                angle_fallback += usize::from(flat.is_none());
-                flat
+    unwrap_with_options(t,uv,pin,method,UnwrapOptions {
+        fill_holes,original_bounds:false,preserve_pins:false,selected:&[],iterations:10,no_flip:false,weights:&[],weight_factor:0.,
+    })
+}
+
+struct LiveChart {
+    mesh: ChartMesh,
+    controls: Vec<(usize,usize)>,
+    output: Vec<(usize,usize)>,
+    flat: Option<Vec<f64>>,
+    weights: Vec<f32>,
+    factor: Option<(bool, cholesky::Factor)>,
+    solved: bool,
+}
+
+pub struct LiveUnwrap {
+    charts: Vec<LiveChart>,
+    slim: bool,
+    influence: f64,
+}
+
+impl LiveUnwrap {
+    pub fn new(t:&Topology<'_>,uv:&[DVec2],pin:&[bool],method:UnwrapMethod,options:UnwrapOptions<'_>)->Self {
+        let slim=matches!(method,UnwrapMethod::MinimumStretch);
+        let mut selected_vertices = vec![false; t.positions.len()];
+        for (l, &selected) in options.selected.iter().enumerate() {
+            if selected {
+                selected_vertices[t.vert(l)] = true;
             }
-        };
-        if !conformal(&mut mesh, flat.as_deref()) {
-            failed += 1;
-            continue;
         }
-        mesh.write(t, &chart, uv, pin);
-        if !t.corners(&chart).any(|l| pin[l]) {
-            let (a, b) = t.areas(&chart, uv);
-            if a > 0. && b > 0. {
-                let scale = (a / b).sqrt();
-                for l in t.corners(&chart) {
-                    uv[l] *= scale;
+        let seeds: Vec<_> = pin.iter().enumerate().filter_map(|(l, &pinned)| {
+            (pinned && selected_vertices[t.vert(l)]).then_some(l)
+        }).collect();
+        let face_order = (slim && !seeds.is_empty()).then(|| ParamFaceOrder::new(t));
+        let mut slots=vec![0;t.selected.len()];
+        let charts=t.unwrap_charts_near(&[], &seeds, uv, pin).into_iter().filter_map(|chart|{
+            index_chart(t, &chart, &mut slots);
+            let mesh=ChartMesh::new(t,&chart,&slots,uv,pin,false,options.fill_holes,face_order.as_ref())?;
+            let mut selected=vec![false;mesh.coords.len()];
+            for (l,&node) in t.corners(&chart).zip(&mesh.nodes) {selected[node]|=options.selected[l];}
+            let corners=||t.corners(&chart).zip(mesh.nodes.iter().copied());
+            if selected.iter().all(|&s|s)
+                || !corners().any(|(l, node)| pin[l] && selected[node])
+            {
+                return None;
+            }
+            let mut controls: Vec<_> = corners().filter(|&(l,_)|pin[l]).collect();
+            controls.sort_unstable_by_key(|&(l, node)| (node, l));
+            let output = corners().collect();
+            let flat=matches!(method,UnwrapMethod::AngleBased).then(||flatten_angles(&mesh)).flatten();
+            let mut weights=Vec::new();
+            if slim && !options.weights.is_empty() && options.weight_factor>0. {
+                weights.resize(mesh.coords.len(),0.);
+                for (l,node) in corners() {weights[node]=options.weights[t.vert(l)];}
+            }
+            Some(LiveChart{mesh,controls,output,flat,weights,factor:None,solved:false})
+        }).collect();
+        Self{charts,slim,influence:options.weight_factor}
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.charts.is_empty()
+    }
+
+    pub fn solve(&mut self,uv:&mut [DVec2]) {
+        let slim = self.slim;
+        let influence = self.influence;
+        let solve = |chart: &mut LiveChart| {
+            for controls in chart.controls.chunk_by(|a, b| a.1 == b.1) {
+                let sum = controls.iter().map(|&(l, _)| uv[l]).sum::<DVec2>();
+                chart.mesh.coords[controls[0].1] = sum / controls.len() as f64;
+            }
+            chart.solved = if slim {
+                // Blender runs one iteration on the current UVs and disables no-flip in live mode.
+                slim::solve(&mut chart.mesh,1,false,&chart.weights,influence,true).is_some()
+            } else {
+                conformal(&mut chart.mesh,chart.flat.as_deref(),Some(&mut chart.factor))
+            };
+        };
+        if self.charts.len() > 4 {
+            self.charts.par_iter_mut().for_each(solve);
+        } else {
+            self.charts.iter_mut().for_each(solve);
+        }
+        for chart in &self.charts {
+            if chart.solved {
+                for &(l, node) in &chart.output { uv[l] = chart.mesh.coords[node]; }
+            }
+        }
+    }
+}
+
+pub fn unwrap_with_options(
+    t:&Topology<'_>,uv:&mut [DVec2],pin:&[bool],method:UnwrapMethod,options:UnwrapOptions<'_>,
+) -> (Vec<Chart>,usize,usize) {
+    let charts = t.groups(None, Some((uv, pin)));
+    unwrap_charts_with_options(t, uv, pin, method, options, charts)
+}
+
+struct SolvedChart {
+    coords: Vec<DVec2>,
+    nodes: Vec<usize>,
+    replace_pins: bool,
+    average: Option<ChartAverage>,
+}
+
+struct ChartAverage {
+    // Blender accumulates each chart in its reversed face list and accumulates
+    // chart totals in the order in which the face hash discovered the charts.
+    first: u32,
+    area: f32,
+    uv: f32,
+    min: glam::Vec2,
+    max: glam::Vec2,
+}
+
+impl ChartAverage {
+    fn from_mesh(mesh: &ChartMesh) -> Option<Self> {
+        let mut order: Vec<_> = (0..mesh.tris.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse((mesh.parametric_order.get(i).copied().unwrap_or(u32::MAX), i)));
+        let (mut area, mut uv) = (0., 0.);
+        for i in order {
+            let tri = mesh.tris[i];
+            let [a, b, c] = tri.map(|i| mesh.points[i].as_vec3());
+            let [p, q, r] = tri.map(|i| mesh.coords[i].as_vec2());
+            // Blender's f32 cross_tri_v3 uses edges meeting at b.
+            area += (a-b).cross(b-c).length()*0.5;
+            uv += ((q-p).perp_dot(r-p)*0.5).abs();
+        }
+        if area == 0. || uv == 0. { return None; }
+        let mut min = glam::Vec2::splat(f32::INFINITY);
+        let mut max = glam::Vec2::splat(f32::NEG_INFINITY);
+        for &p in &mesh.coords {
+            let p = p.as_vec2();
+            min = min.min(p);
+            max = max.max(p);
+        }
+        Some(Self { first: mesh.parametric_order.iter().copied().min().unwrap_or(0), area, uv, min, max })
+    }
+
+    fn apply(&self, factor: f32, uv: &mut [DVec2], corners: impl Iterator<Item = usize>) {
+        let scale = ((self.area / self.uv) / factor).sqrt();
+        if scale == 1. { return; }
+        let translate = (self.min + self.max)*0.5 - (self.min*scale + self.max*scale)*0.5;
+        for i in corners {
+            uv[i]=(uv[i].as_vec2()*scale + translate).as_dvec2();
+        }
+    }
+}
+
+fn solve_chart(
+    t: &Topology<'_>, chart: &[usize], slots: &[u32], uv: &[DVec2], pin: &[bool],
+    method: UnwrapMethod, options: &UnwrapOptions<'_>, face_order: Option<&ParamFaceOrder>,
+) -> (Option<SolvedChart>, bool) {
+    let Some(mut mesh) = ChartMesh::new(t, chart, slots, uv, pin, false, options.fill_holes, face_order) else {
+        return (None, false);
+    };
+    let anchored = t.corners(chart).any(|l| pin[l]);
+    let original = (options.original_bounds && !(options.preserve_pins && anchored)).then(|| {
+        let angle = minimum_area_rotation(boundary_coords(&mesh));
+        super::Box2::of(mesh.coords.iter().copied()).map(|bounds| (bounds, angle))
+    }).flatten();
+    let mut fallback = false;
+    let solved = if matches!(method, UnwrapMethod::MinimumStretch) {
+        let mut weights = Vec::new();
+        if !options.weights.is_empty() && options.weight_factor > 0. {
+            weights.resize(mesh.coords.len(), 0.);
+            for (l, &node) in t.corners(chart).zip(&mesh.nodes) {
+                weights[node] = options.weights[t.vert(l)];
+            }
+        }
+        slim::solve(&mut mesh, options.iterations, options.no_flip, &weights, options.weight_factor, false).is_some()
+    } else {
+        let flat = if matches!(method, UnwrapMethod::AngleBased) {
+            let flat = flatten_angles(&mesh);
+            fallback = flat.is_none();
+            flat
+        } else { None };
+        conformal(&mut mesh, flat.as_deref(), None)
+    };
+    if !solved { return (None, fallback); }
+    let mut replace_pins = false;
+    if let Some((old, angle)) = original {
+        replace_pins = if options.selected.is_empty() { true } else {
+            let mut selected = vec![false; mesh.coords.len()];
+            for (l, &i) in t.corners(chart).zip(&mesh.nodes) { selected[i] |= options.selected[l]; }
+            selected.into_iter().all(|b| b)
+        };
+        if replace_pins {
+            let new_angle = minimum_area_rotation(boundary_coords(&mesh));
+            let rotation = glam::DMat2::from_angle(angle - new_angle);
+            for p in &mut mesh.coords { *p = rotation * *p; }
+            if let Some(new) = super::Box2::of(mesh.coords.iter().copied()) {
+                let target = (old.min + old.max) * 0.5;
+                let center = (new.min + new.max) * 0.5;
+                let size = new.size().max_element();
+                if size > 0. {
+                    let scale = old.size().max_element() / size;
+                    for p in &mut mesh.coords { *p = target + (*p - center) * scale; }
                 }
-                pack.push(chart);
             }
         }
+    }
+    let average = if original.is_none() && !anchored {
+        // LSCM aligns the minimum-area rectangle before handing the charts to
+        // the packer. Skipping this changes equivalent cardinal pack choices.
+        if !matches!(method, UnwrapMethod::MinimumStretch) {
+            let angle = minimum_area_rotation(boundary_coords(&mesh)) as f32;
+            let (sine, cosine) = angle.sin_cos();
+            for p in &mut mesh.coords {
+                let p32 = p.as_vec2();
+                *p = glam::Vec2::new(cosine*p32.x - sine*p32.y, sine*p32.x + cosine*p32.y).as_dvec2();
+            }
+        }
+        if matches!(method, UnwrapMethod::MinimumStretch) {
+            for uv in &mut mesh.coords { *uv = uv.as_vec2().as_dvec2(); }
+        }
+        ChartAverage::from_mesh(&mesh)
+    } else { None };
+    (Some(SolvedChart { coords: mesh.coords, nodes: mesh.nodes, replace_pins, average }), fallback)
+}
+
+pub fn unwrap_charts_with_options(
+    t: &Topology<'_>, uv: &mut [DVec2], pin: &[bool], method: UnwrapMethod,
+    options: UnwrapOptions<'_>, charts: Vec<Chart>,
+) -> (Vec<Chart>, usize, usize) {
+    let mut slots = vec![0; t.selected.len()];
+    for chart in &charts {
+        index_chart(t, chart, &mut slots);
+    }
+    let face_order = ParamFaceOrder::new(t);
+    let mut pack = Vec::new();
+    let mut averages = Vec::new();
+    let (mut failed, mut angle_fallback) = (0, 0);
+    let mut charts = charts.into_iter();
+    while charts.len() != 0 {
+        let batch: Vec<_> = charts.by_ref().take(32).collect();
+        let solve = |chart: &Chart| solve_chart(t, chart, &slots, uv, pin, method, &options, Some(&face_order));
+        // Only this batch retains results; disjoint charts read the same input
+        // and are always written back in chart order.
+        let results: Vec<_> = if batch.len() > 1 && batch.iter().map(Vec::len).sum::<usize>() >= 2048 {
+            batch.par_iter().map(solve).collect()
+        } else {
+            batch.iter().map(solve).collect()
+        };
+        for (chart, (solution, fallback)) in batch.into_iter().zip(results) {
+            angle_fallback += usize::from(fallback);
+            let Some(solution) = solution else { failed += 1; continue; };
+            for (l, i) in t.corners(&chart).zip(solution.nodes) {
+                if !pin[l] || solution.replace_pins { uv[l] = solution.coords[i]; }
+            }
+            if let Some(average) = solution.average {
+                pack.push(chart);
+                averages.push(average);
+            }
+        }
+    }
+    if averages.len() > 1 {
+        let mut order: Vec<_> = (0..averages.len()).collect();
+        order.sort_unstable_by_key(|&i| averages[i].first);
+        let (area, mapped) = order.into_iter().fold((0.,0.), |(a,b), i| (a+averages[i].area,b+averages[i].uv));
+        let factor = area / mapped;
+        for (chart, average) in pack.iter().zip(&averages) { average.apply(factor, uv, t.corners(chart)); }
     }
     (pack, failed, angle_fallback)
 }
 
-struct StretchTriangle {
-    ids: [usize; 3],
-    gx: [f64; 3],
-    gy: [f64; 3],
-    area: f64,
-    sign: f64,
-}
-
-fn energy(tris: &[StretchTriangle], uv: &[DVec2], mut grad: Option<&mut [DVec2]>) -> f64 {
-    let mut e = 0.;
-    for t in tris {
-        let [a, b, c] = t.ids.map(|i| uv[i]);
-        let x = (b - a) * t.gx[1] + (c - a) * t.gx[2];
-        let y = (b - a) * t.gy[1] + (c - a) * t.gy[2];
-        let det = x.perp_dot(y);
-        if det * t.sign <= 1e-12 {
-            return f64::INFINITY;
-        }
-        let d = det.recip();
-        let n = x.length_squared() + y.length_squared();
-        // Scale-normalized symmetric Dirichlet discourages compression as well as extension.
-        e += t.area * n * (1. + d * d);
-        if let Some(g) = grad.as_deref_mut() {
-            let f = 2. * (1. + d * d);
-            let k = 2. * n * d * d * d;
-            let dx = f * x + k * y.perp();
-            let dy = f * y - k * x.perp();
-            for j in 0..3 {
-                g[t.ids[j]] += t.area * (t.gx[j] * dx + t.gy[j] * dy);
-            }
-        }
-    }
-    e
-}
-
-/// Relax UV interior vertices, preserving island boundaries and all pins. Returns
-/// the number of charts with conflicting pins or a degenerate initial map.
-pub fn minimize_stretch(
-    t: &Topology<'_>,
-    uv: &mut [DVec2],
-    pin: &[bool],
-    iterations: usize,
-    blend: f64,
-    fill_holes: bool,
-) -> usize {
-    let mut failed = 0;
-    let mut slots = vec![0; uv.len()];
-    for chart in t.charts(uv) {
-        let Some(mut mesh) = ChartMesh::new(t, &chart, &mut slots, uv, pin, true, fill_holes)
-        else {
-            failed += 1;
-            continue;
-        };
-        let (a, b) = t.areas(&chart, uv);
-        if a == 0. || b == 0. {
-            failed += 1;
-            continue;
-        }
-        if (0..mesh.coords.len()).all(|i| mesh.boundary[i] || mesh.pinned[i]) {
-            continue;
-        }
-        let scale = (a / b).sqrt();
-        let origin = mesh.coords[0];
-        let mut x: Vec<_> = mesh.coords.iter().map(|p| (p - origin) * scale).collect();
-        let mut adj = vec![0.; x.len()];
-        let mut tris = Vec::new();
-        for &ids in &mesh.tris {
-            let [l, u, v] = metric(ids.map(|i| mesh.points[i])).unwrap();
-            let gx = [-1. / l, 1. / l, 0.];
-            let gy = [(u / l - 1.) / v, -u / (l * v), 1. / v];
-            let [a, b, c] = ids.map(|i| x[i]);
-            let sign = (b - a).perp_dot(c - a).signum();
-            let area = l * v * 0.5;
-            for j in 0..3 {
-                adj[ids[j]] += area * (gx[j] * gx[j] + gy[j] * gy[j]);
-            }
-            tris.push(StretchTriangle {
-                ids,
-                gx,
-                gy,
-                area,
-                sign,
-            });
-        }
-        let mut g = vec![DVec2::ZERO; x.len()];
-        let mut candidate = x.clone();
-        for i in 0..iterations {
-            g.fill(DVec2::ZERO);
-            let e = energy(&tris, &x, Some(&mut g));
-            if !e.is_finite() {
-                failed += usize::from(i == 0);
-                break;
-            }
-            let mut step = 0.5;
-            let mut improved = false;
-            for _ in 0..24 {
-                for j in 0..x.len() {
-                    candidate[j] = if mesh.boundary[j] || mesh.pinned[j] || adj[j] == 0. {
-                        x[j]
-                    } else {
-                        x[j] - g[j] * (step / adj[j])
-                    };
-                }
-                if energy(&tris, &candidate, None) < e * (1. - 1e-12) {
-                    improved = true;
-                    std::mem::swap(&mut x, &mut candidate);
-                    break;
-                }
-                step *= 0.5;
-            }
-            if !improved {
-                break;
-            }
-        }
-        for (i, p) in x.into_iter().enumerate() {
-            if !mesh.boundary[i] && !mesh.pinned[i] {
-                mesh.coords[i] = (p / scale + origin).lerp(mesh.coords[i], blend);
-            }
-        }
-        mesh.write(t, &chart, uv, pin);
-    }
-    failed
-}

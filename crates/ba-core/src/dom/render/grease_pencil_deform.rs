@@ -1,16 +1,19 @@
 use super::*;
 use ba_anim::rig::{Frame, Rig};
 use ba_geonodes_gpu::{Armature, Engine, Mesh, Topology};
+use std::path::Path;
 
 pub(super) struct PoseCache<'a> {
     file: &'a Blend<'a>,
+    dir: &'a Path,
     frame: f32,
     poses: HashMap<u64, Option<(Rig, Frame)>>,
 }
 impl<'a> PoseCache<'a> {
-    pub(super) fn new(file: &'a Blend<'a>, frame: f32) -> Self {
+    pub(super) fn new(file: &'a Blend<'a>, dir: &'a Path, frame: f32) -> Self {
         Self {
             file,
+            dir,
             frame,
             poses: HashMap::new(),
         }
@@ -23,7 +26,7 @@ impl<'a> PoseCache<'a> {
                 let obj = self.file.get(target).filter(|v| v.int("type") == 25)?;
                 let rig = Rig::read(self.file, obj.id_name(), &[]).ok()?;
                 let pose =
-                    crate::blend_bridge::rigs::evaluate_rig(self.file, &rig, target, self.frame)
+                    crate::blend_bridge::rigs::evaluate_rig_with_path(self.file, self.dir, &rig, target, self.frame)
                         .ok()?;
                 Some((rig, pose))
             })

@@ -377,14 +377,21 @@ impl NativeEngine {
                         }
                         "MERGE" if b - a >= 3 => {
                             let distance = float("distance", 0.01);
+                            // Arc length from the first point, accumulated like Blender's lengths.
+                            let lengths = std::iter::once(0.)
+                                .chain((a + 1..b).scan(0_f32, |sum, n| {
+                                    *sum += coords[n - 1].distance(coords[n]);
+                                    Some(*sum)
+                                }))
+                                .collect::<Vec<_>>();
                             let mut p = a + 1;
                             append(&mut map, (a, a, 0.))?;
                             while p < b - 1 {
                                 let mut q = p + 1;
-                                let mut dist = 0.;
                                 while q < b - 1 {
-                                    dist += coords[q - 1].distance(coords[q]);
-                                    if dist > distance {
+                                    let gap = lengths[q - a] - lengths[p - a];
+                                    // Blender's kd-tree prunes a point at `from + distance` itself.
+                                    if gap * gap > distance * distance || lengths[p - a] + distance <= lengths[q - a] {
                                         break;
                                     }
                                     q += 1;

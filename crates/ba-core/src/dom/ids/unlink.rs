@@ -86,8 +86,19 @@ pub(super) fn rewrite_pointers(
     replacement: u64,
     include: impl Fn(u64, u64, &str) -> bool,
 ) -> Result<usize> {
+    let file = e.file;
+    rewrite_pointers_from(e, target, replacement, file.pointer_blocks(target), include)
+}
+
+pub(super) fn rewrite_pointers_from(
+    e: &mut Edit<'_>,
+    target: u64,
+    replacement: u64,
+    refs: impl Iterator<Item = ba_blend::codec::PointerBlock>,
+    include: impl Fn(u64, u64, &str) -> bool,
+) -> Result<usize> {
     let header = e.file.header();
-    let found = pointer_uses(e,target,include);
+    let found = pointer_uses_from(e, target, refs, include);
     let mut rewritten = 0;
     for (key, offsets) in found {
         let bytes = e.bytes_mut(key)?;
@@ -106,11 +117,20 @@ pub(super) fn pointer_uses(
     target: u64,
     include: impl Fn(u64,u64,&str) -> bool,
 ) -> Vec<(Key,Vec<usize>)> {
+    pointer_uses_from(e, target, e.file.pointer_blocks(target), include)
+}
+
+fn pointer_uses_from(
+    e: &Edit<'_>,
+    target: u64,
+    refs: impl Iterator<Item = ba_blend::codec::PointerBlock>,
+    include: impl Fn(u64, u64, &str) -> bool,
+) -> Vec<(Key, Vec<usize>)> {
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
     let mut found = Vec::new();
-    for reference in file.pointer_blocks(target) {
+    for reference in refs {
         let block = reference.meta;
         let owner = reference.owner;
         let key = if block.code == *b"DATA" {

@@ -1,5 +1,92 @@
 /* Grease Pencil v3's actual RNA types and Python's stroke/point convenience views. */
-function __gp(op, self, ...args) { return __host.gpencil(op, self.__h, ...args.map(__unwrap)); }
+function __gp(op, self, ...args) {
+  return Object.hasOwn(self,"__gpRead") ? self.__gpRead(op, ...args) : __host.gpencil(op, self.__h, ...args.map(__unwrap));
+}
+function __gpEvaluatedData(object, original, check) {
+  const raw = __gp("evaluated", object, original);
+  const evaluated = Object.create(original);
+  __member(evaluated, "original", () => original);
+  __member(evaluated, "is_evaluated", () => true);
+  if (raw === null) return evaluated;
+  const [order3d, rawLayers] = raw;
+  if (order3d !== null) __member(evaluated, "stroke_depth_order", () => { check(); return order3d ? "3D" : "2D"; });
+  const shapes = {
+    BOOLEAN:[Uint8Array,1], INT8:[Int8Array,1], INT:[Int32Array,1],
+    INT16_2D:[Int16Array,2], INT32_2D:[Int32Array,2], FLOAT:[Float32Array,1],
+    FLOAT2:[Float32Array,2], FLOAT_VECTOR:[Float32Array,3], FLOAT4:[Float32Array,4],
+    FLOAT4X4:[Float32Array,16], QUATERNION:[Float32Array,4], BYTE_COLOR:[Uint8Array,4],
+    FLOAT_COLOR:[Float32Array,4],
+  };
+  const defaults = {
+    position:[0,0,0], radius:0.01, opacity:1, rotation:0, delta_time:0, vertex_color:[0,0,0,0],
+    cyclic:false, hide_stroke:false, material_index:0, fill_id:0, curve_type:0, start_cap:0, end_cap:0,
+    softness:0, time_start:0, aspect_ratio:1, fill_opacity:1, fill_color:[0,0,0,0], select:true,
+  };
+  function drawing(rawOffsets, rawColumns) {
+    const offsets = new Uint32Array(rawOffsets.buffer, rawOffsets.byteOffset, rawOffsets.byteLength / 4);
+    const columns = new Map(rawColumns.map(([name, type, domain, bytes]) => {
+      const [ArrayType, width] = shapes[type] ?? [null,1];
+      const values = ArrayType === null ? bytes :
+        new ArrayType(bytes.buffer, bytes.byteOffset, bytes.byteLength / ArrayType.BYTES_PER_ELEMENT);
+      return [name, {name, domain:domain === 0 ? "POINT" : "CURVE", data_type:type, length:values.length / width, values, width}];
+    }));
+    const value = (col, i) => {
+      const start = i * col.width;
+      if (col.width === 1) return col.data_type === "BOOLEAN" ? !!col.values[start] : col.values[start];
+      const row = Array.from(col.values.subarray(start,start+col.width));
+      if (col.data_type === "BYTE_COLOR") return row.map(x => x / 255);
+      return row;
+    };
+    const p = {};
+    __gpMembers(p,"GreasePencilDrawing");
+    __hidden(p, "__gpRead", (op, domain, property, index) => {
+      check();
+      if (op === "offsets") return offsets;
+      if (op === "attributes") return Array.from(columns.values(), ({values,width,...info}) => info);
+      if (op !== "element") throw new TypeError("Evaluated Grease Pencil drawings are read-only");
+      const col = columns.get(property === "select" ? ".selection" : property === "time_start" ? "init_time" : property);
+      if (!col) return defaults[property];
+      if (domain < 0 || col.domain === (domain === 0 ? "POINT" : "CURVE")) return value(col,index);
+      if (property === "select" && domain === 4) {
+        for (let i = offsets[index]; i < offsets[index+1]; i++) if (value(col,i)) return true;
+        return false;
+      }
+      if (property === "select") {
+        let lo = 0, hi = offsets.length-1;
+        while (lo+1 < hi) {
+          const mid = (lo+hi) >>> 1;
+          if (offsets[mid] <= index) lo = mid; else hi = mid;
+        }
+        return value(col,lo);
+      }
+      return defaults[property];
+    });
+    return p;
+  }
+  const layers = rawLayers.map(([name, handle, keys, offsets, columns]) => {
+    const originalLayer = handle === null ? null : __wrap(handle);
+    const layer = Object.create(originalLayer);
+    const current = columns === null ? null : drawing(offsets,columns);
+    let active;
+    const frames = keys.map(([frame_number, keyframe_type, select, source, isCurrent]) => {
+      const f = {frame_number, keyframe_type, select,
+        drawing:isCurrent && current !== null ? current : (source === null ? null : __wrap(source))};
+      if (isCurrent) active = f;
+      return Object.freeze(f);
+    });
+    __member(layer,"name",() => name);
+    __member(layer,"frames",() => __gpView(() => { check(); return frames; }, f => f, f => f.frame_number));
+    __method(layer,"current_frame",() => { check(); return active ?? null; });
+    __method(layer,"get_frame_at",n => {
+      check();
+      for (let i=frames.length-1;i>=0;i--) if (frames[i].frame_number<=n) return frames[i];
+      return null;
+    });
+    return layer;
+  });
+  __member(evaluated,"layers",() => __gpView(() => { check(); return layers; }, l => l, l => l.name));
+  return evaluated;
+}
 function __gpArgs(args, names) {
   const first = args[0];
   if (args.length === 1 && first && typeof first === "object" && first.__h === undefined && !Array.isArray(first) && !ArrayBuffer.isView(first)) {
@@ -189,7 +276,7 @@ function __gpMembers(p,type) {
     __gpFields(p,["name","hide","lock","select","use_masks","use_onion_skinning",["channel_color",3]]);
     __gpPtr(p,"parent_group",false);
     if(type==="GreasePencilLayer") {
-      __gpFields(p,["opacity","blend_mode","use_lights",["tint_color",3],"tint_factor","radius_offset","pass_index","viewlayer_render","parent_bone",["translation",3],["rotation",3],["scale",3]]);
+      __gpFields(p,["opacity","blend_mode","use_lights",["tint_color",3],"tint_factor","radius_offset","pass_index","viewlayer_render","use_viewlayer_masks","parent_bone",["translation",3],["rotation",3],["scale",3]]);
       __gpPtr(p,"parent",true);
       __member(p,"frames",function(){return __gpFrames(this);});
       __method(p,"get_frame_at",function(n){return __gpFrame(this,__gp("frame_at",this,n));});
@@ -198,7 +285,8 @@ function __gpMembers(p,type) {
         const layer=this, p=__gpView(()=>__gp("masks",layer),__wrap);
         __member(p,"active_mask_index",()=>__gp("get",layer,"active_mask_index"),i=>__gp("set",layer,"active_mask_index",i));
         __method(p,"add",(...args)=>{const [target]=__gpArgs(args,["layer"]); return __wrap(__gp("mask_new",layer,target));});
-        __method(p,"remove",mask=>__gp("mask_remove",layer,mask)); return p;
+        __method(p,"remove",mask=>__gp("mask_remove",layer,mask));
+        __identify(p,()=>layer,"mask_layers","GreasePencilLayerMasks"); return p;
       });
     } else {
       __gpFields(p,["is_expanded","color_tag"]);
@@ -206,7 +294,7 @@ function __gpMembers(p,type) {
     }
   } else if(type==="GreasePencilLayerMask") { __gpFields(p,["name"],true); __gpFields(p,["invert","hide"]); }
   else if(type==="GreasePencilDrawing") {
-    __member(p,"curve_offsets",function(){return __gp("offsets",this).map(value=>({value}));});
+    __member(p,"curve_offsets",function(){return Array.from(__gp("offsets",this), value=>({value}));});
     __member(p,"strokes",function(){return __gpStrokes(this);});
     __member(p,"attributes",function(){return __gpAttributes(this);});
     __method(p,"add_strokes",function(...args){const [sizes]=__gpArgs(args,["sizes"]); __gp("strokes",this,"add",sizes);});

@@ -13,6 +13,7 @@ macro_rules! op {
 
 pub(super) const OPS: &[Op] = &[
     Op { id: "wm.context_collection_boolean_set", keys: &["data_path_iter", "data_path_item", "type"], poll: available, run: collection_boolean },
+    op!("cycle_array", cycle_array, "reverse"),
     op!("cycle_enum", cycle_enum, "reverse", "wrap"),
     op!("cycle_int", numeric::<4>, "reverse", "wrap"),
     op!("scale_float", numeric::<2>, "value"),
@@ -30,7 +31,7 @@ pub(super) const OPS: &[Op] = &[
 
 fn available(_: &NativeEngine, _: &Targets, _: &str) -> bool { true }
 
-fn target<'a>(e: &NativeEngine, t: &Targets, path: &'a str) -> Rna<Option<(Handle, &'a str)>> {
+pub(super) fn target<'a>(e: &NativeEngine, t: &Targets, path: &'a str) -> Rna<Option<(Handle, &'a str)>> {
     if path.is_empty() { return Ok(None); }
     let root_end = path.find(['.', '[']).unwrap_or(path.len());
     let root = &path[..root_end];
@@ -56,7 +57,7 @@ fn target<'a>(e: &NativeEngine, t: &Targets, path: &'a str) -> Rna<Option<(Handl
     Ok(handle.map(|h| (h, rest)))
 }
 
-fn property<'a>(e: &NativeEngine, t: &Targets, kw: &'a Map<String, Value>) -> Rna<Option<(Handle, &'a str)>> {
+pub(super) fn property<'a>(e: &NativeEngine, t: &Targets, kw: &'a Map<String, Value>) -> Rna<Option<(Handle, &'a str)>> {
     target(e, t, operator_string(kw, "data_path", "")?)
 }
 
@@ -76,6 +77,11 @@ fn kind(e: &NativeEngine, h: Handle, path: &str) -> Rna<&'static str> {
 
 fn assign<const KIND: u8>(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let Some((h, path)) = property(e, t, k)? else { return Ok(PASS); };
+    if KIND == 1 && matches!(path, "type" | "ui_type") && e.value(h)?.ty() == "ScrArea" {
+        let scene = t.scene(e)?;
+        let name = operator_string(k, "value", "")?;
+        return Ok(if e.screen_set_space(h, scene, name, path == "ui_type", false)? { FINISHED } else { CANCELLED });
+    }
     let value = match KIND {
         0 => json!(operator_bool(k, "value", true)?),
         1 | 2 => json!(operator_string(k, "value", "")?),
@@ -139,6 +145,16 @@ fn numeric<const MODE: u8>(e: &mut NativeEngine, k: &Map<String, Value>, t: &Tar
     };
     if !next.is_finite() { return Err(ShimError::range(format!("'{path}' numeric result is not finite"))); }
     write(e, h, path, if int { json!(next as i64) } else { json!(next) })
+}
+
+fn cycle_array(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let Some((h, path)) = property(e, t, k)? else { return Ok(PASS); };
+    let Value::Array(mut array) = e.operator_path_get(h, path)? else {
+        return Err(ShimError::value(format!("'{path}' is not an array")));
+    };
+    if array.is_empty() { return Err(ShimError::value(format!("'{path}' is empty"))); }
+    if operator_bool(k, "reverse", false)? { array.rotate_right(1); } else { array.rotate_left(1); }
+    write(e, h, path, Value::Array(array))
 }
 
 fn cycle_enum(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {

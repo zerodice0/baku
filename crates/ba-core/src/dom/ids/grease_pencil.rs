@@ -8,10 +8,14 @@ use ba_blend::{
     grease_pencil::{self as gp, AttrType, Frame},
 };
 use serde_json::{Value as Json, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[path = "grease_pencil_attributes.rs"]
 mod attrs;
+#[path = "../grease_edit.rs"]
+mod edit_strokes;
+pub(in crate::dom) use edit_strokes::annotation::remove_frame as remove_annotation_frame;
+pub use edit_strokes::{GpBakeSource,GpEvaluatedLayer,GpVectorAttribute,GpVectorGeometry};
 #[path = "grease_pencil_clipboard.rs"]
 mod clipboard;
 pub(in crate::dom) use clipboard::GpClipboard;
@@ -40,6 +44,8 @@ mod selection_ops;
 pub use selection_ops::GpSelectionEdit;
 #[path = "grease_pencil_projection.rs"]
 mod projection;
+pub use projection::GpView;
+pub(in crate::dom) use projection::outline_perimeter;
 #[path = "grease_pencil_properties.rs"]
 mod properties;
 #[cfg(test)]
@@ -709,6 +715,74 @@ fn write_frames(e: &mut Edit<'_>, layer: Key, frames: &[Frame]) -> Result<()> {
     }
     Ok(())
 }
+fn erase_frame(frames: &mut BTreeMap<i32, Frame>, number: i32) {
+    if frames.remove(&number).is_none() { return; }
+    while let Some((&next, _)) = frames.range((std::ops::Bound::Excluded(number), std::ops::Bound::Unbounded))
+        .next().filter(|(_, f)| f.index < 0)
+    {
+        frames.remove(&next);
+    }
+}
+
+fn write_drawing_table(e: &mut Edit<'_>, id: Key, table: &[u64]) -> Result<()> {
+    let old = e.value(id)?.ptr("drawing_array");
+    let ptr = if table.is_empty() { 0 } else { address_array(e, id.owner, table)? };
+    e.ptr(id, "drawing_array", ptr)?;
+    e.int(id, "drawing_array_size", table.len() as i64)?;
+    if old != 0 { e.delete(Key::data(id.owner, old))?; }
+    Ok(())
+}
+
+fn prune_drawings(e: &mut Edit<'_>, id: Key, target: Key, frames: &mut [Frame], expanded: Option<Vec<u64>>) -> Result<()> {
+    let raw = e.value(id)?;
+    let grow = expanded.is_some();
+    let table = expanded.unwrap_or_else(|| raw.pointers("drawing_array")
+        .take(raw.int("drawing_array_size").clamp(0, gp::MAX_RECORDS as i64) as usize).collect());
+    let Some(root) = raw.follow("root_group_ptr") else { return Ok(()); };
+    let nodes = gp::nodes(root);
+    let mut used = vec![false; table.len()];
+    for frame in frames.iter() {
+        if let Some(bit) = used.get_mut(frame.index as usize) { *bit = true; }
+    }
+    let layers = || nodes.iter().copied().filter(|v| v.ty() == gp::LAYER && v.old() != target.old);
+    for layer in layers() {
+        for frame in gp::frames(layer) {
+            if let Some(bit) = used.get_mut(frame.index as usize) { *bit = true; }
+        }
+    }
+    let mut retained = Vec::new();
+    let mut remapped = Vec::with_capacity(table.len());
+    let mut removed = Vec::new();
+    for (old, used) in table.into_iter().zip(used) {
+        if !used && raw.get(old).is_none_or(|v| v.ty() == gp::DRAWING) {
+            removed.push(old);
+            remapped.push(-1);
+        } else {
+            remapped.push(retained.len() as i32);
+            retained.push(old);
+        }
+    }
+    if removed.is_empty() {
+        return if grow { write_drawing_table(e, id, &retained) } else { Ok(()) };
+    }
+    for frame in frames {
+        if let Some(&new) = remapped.get(frame.index as usize) { frame.index = new; }
+    }
+    for layer in layers() {
+        let key = Key::data(id.owner, layer.ptr("frames_storage.values"));
+        for (i, frame) in gp::frames(layer).enumerate() {
+            if let Some(&new) = remapped.get(frame.index as usize) && new != frame.index {
+                field(e, key, "GreasePencilFrame", i, "drawing_index", new as u32 as u64)?;
+            }
+        }
+    }
+    write_drawing_table(e, id, &retained)?;
+    for old in removed {
+        e.delete(Key::data(id.owner, old))?;
+    }
+    Ok(())
+}
+
 fn new_drawing(e: &mut Edit<'_>, owner: u64, source: Option<Value<'_>>) -> Result<Key> {
     let key = e.add(owner, gp::DRAWING, 1)?;
     e.int(key, "geometry.attributes_active_index", -1)?;
@@ -722,6 +796,19 @@ fn new_drawing(e: &mut Edit<'_>, owner: u64, source: Option<Value<'_>>) -> Resul
             .ok_or_else(|| ShimError::range("invalid Grease Pencil drawing offsets"))?;
         write_offsets(e, key, &offsets)?;
         attrs::copy(e, source, key, gp::GEOMETRY)?;
+        let groups = grease_pencil_weights::names(source, false);
+        if !groups.is_empty() {
+            let weights = grease_pencil_weights::read(source, false, *offsets.last().unwrap(), groups.len());
+            grease_pencil_weights::store(e, key, false, &groups, &weights)?;
+        }
+        let knots = source.int("geometry.custom_knot_num").max(0) as usize;
+        if knots > 0 {
+            let bytes = source.data("geometry.custom_knots").and_then(|data| data.get(..knots * 4))
+                .ok_or_else(|| ShimError::range("truncated custom NURBS knot vector"))?;
+            let raw = e.raw(owner, bytes)?;
+            e.ptr(key, "geometry.custom_knots", raw.old)?;
+            e.int(key, "geometry.custom_knot_num", knots as i64)?;
+        }
     }
     Ok(key)
 }
@@ -746,12 +833,106 @@ fn write_offsets(e: &mut Edit<'_>, drawing: Key, offsets: &[usize]) -> Result<()
 }
 
 impl NativeEngine {
+    pub(in crate::dom) fn editor_gp_retime(&mut self, layer: Handle, map: impl Fn(i32) -> Option<i32>) -> Result<bool> {
+        let raw = expected(self, layer, gp::LAYER)?;
+        let mut frames: BTreeMap<_, _> = gp::frames(raw).map(|frame| (frame.number, frame)).collect();
+        let moved: Vec<_> = frames.values().filter(|f| f.index >= 0 && f.flag & 1 != 0)
+            .filter_map(|&f| {
+                let dest = map(f.number);
+                (dest != Some(f.number)).then_some((f, dest))
+            }).collect();
+        if moved.is_empty() { return Ok(false); }
+        for &(frame, _) in &moved { erase_frame(&mut frames, frame.number); }
+        for (mut frame, dest) in moved {
+            if let Some(dest) = dest {
+                frame.number = dest;
+                erase_frame(&mut frames, dest);
+                frames.insert(dest, frame);
+            }
+        }
+        self.writable(layer)?;
+        let id = self.gp_id(layer)?;
+        self.edit(|e| {
+            let mut frames: Vec<_> = frames.into_values().collect();
+            prune_drawings(e, id.key, layer.key, &mut frames, None)?;
+            write_frames(e, layer.key, &frames)
+        })?;
+        Ok(true)
+    }
+
+    pub(in crate::dom) fn editor_gp_duplicate_move(&mut self, layer: Handle, shift: i32) -> Result<bool> {
+        let mut frames: BTreeMap<_, _> = gp::frames(expected(self, layer, gp::LAYER)?)
+            .map(|frame| (frame.number, frame)).collect();
+        if !frames.values().any(|f| f.index >= 0 && f.flag & 1 != 0) { return Ok(false); }
+        let id = self.gp_id(layer)?;
+        self.writable(layer)?;
+        self.edit(|e| {
+            let raw = e.value(id.key)?;
+            let mut table: Vec<_> = raw.pointers("drawing_array")
+                .take(raw.int("drawing_array_size").clamp(0, gp::MAX_RECORDS as i64) as usize)
+                .collect();
+            let mut copies = Vec::new();
+            for frame in frames.values_mut().filter(|f| f.index >= 0 && f.flag & 1 != 0) {
+                let Some(draw) = gp::drawing_at(raw, frame.index).filter(|v| v.ty() == gp::DRAWING) else { continue; };
+                if table.len() >= gp::MAX_RECORDS { return Err(ShimError::range("too many Grease Pencil drawings")); }
+                let copy = new_drawing(e, id.old(), Some(draw))?;
+                copies.push(Frame { number: frame.number.saturating_add(shift), index: table.len() as i32, ..*frame });
+                table.push(copy.old);
+                frame.flag &= !1;
+            }
+            if copies.is_empty() { return Ok(false); }
+            for frame in copies {
+                erase_frame(&mut frames, frame.number);
+                frames.insert(frame.number, frame);
+            }
+            let mut frames: Vec<_> = frames.into_values().collect();
+            prune_drawings(e, id.key, layer.key, &mut frames, Some(table))?;
+            write_frames(e, layer.key, &frames)?;
+            Ok(true)
+        })
+    }
+
     pub fn gp_frames(&self, layer: Handle) -> Result<Vec<i32>> {
         Ok(gp::frames(expected(self, layer, gp::LAYER)?)
             .filter(|f| f.index >= 0)
             .map(|f| f.number)
             .collect())
     }
+    /// Replace this frame's drawing with an empty one only when another frame also uses it.
+    pub(in crate::dom) fn gp_detach_shared_frame(&mut self, layer: Handle, frame: i32) -> Result<Option<Handle>> {
+        let source = expected(self, layer, gp::LAYER)?;
+        let mut keys = gp::frames(source).collect::<Vec<_>>();
+        let row = keys.binary_search_by_key(&frame, |f| f.number)
+            .map_err(|_| ShimError::removed("Grease Pencil frame"))?;
+        let drawing_index = keys[row].index;
+        let id = self.gp_id(layer)?;
+        let data = self.value(id)?;
+        let Some(root) = data.follow("root_group_ptr") else { return Ok(None); };
+        let shared = gp::nodes(root).into_iter().filter(|l| l.ty() == gp::LAYER).any(|l|
+            gp::frames(l).any(|f| f.index == drawing_index && (l.old() != layer.old() || f.number != frame)));
+        if !shared { return Ok(None); }
+        self.writable(layer)?;
+        let drawing = self.edit(|e| {
+            let raw = e.value(id.key)?;
+            let mut table = raw.pointers("drawing_array")
+                .take(raw.int("drawing_array_size").clamp(0, gp::MAX_RECORDS as i64) as usize)
+                .collect::<Vec<_>>();
+            if table.len() >= gp::MAX_RECORDS { return Err(ShimError::range("too many Grease Pencil drawings")); }
+            let drawing = new_drawing(e, id.old(), None)?;
+            keys[row].index = table.len() as i32;
+            table.push(drawing.old);
+            let array = address_array(e, id.old(), &table)?;
+            e.ptr(id.key, "drawing_array", array)?;
+            e.int(id.key, "drawing_array_size", table.len() as i64)?;
+            write_frames(e, layer.key, &keys)?;
+            if raw.ptr("drawing_array") != 0 {
+                e.delete(data_key(id, raw.ptr("drawing_array")))?;
+            }
+            Ok(drawing)
+        })?;
+        self.handle(drawing).map(Some)
+    }
+
     pub fn gp_frame_at(&self, layer: Handle, number: i32) -> Result<Option<i32>> {
         Ok(gp::frame_at(expected(self, layer, gp::LAYER)?, number).map(|f| f.number))
     }
@@ -865,7 +1046,7 @@ impl NativeEngine {
                 Frame {
                     number,
                     index: drawing_index,
-                    flag: source.map_or(2, |f| f.flag),
+                    flag: if op == "move" { source.unwrap().flag } else { 2 },
                     kind: source.map_or(0, |f| f.kind),
                 },
             );

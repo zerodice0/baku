@@ -1,4 +1,5 @@
 use super::*;
+use crate::bmesh::{Mesh, attrs::{AttrElem, CornerDomainAttr, ROW_TRACE}};
 
 pub(super) fn remove_span(payload: BlockPayload, width: usize, span: std::ops::Range<usize>) -> ColumnBytes {
     let left = payload.slice(0..span.start * width).unwrap();
@@ -20,16 +21,10 @@ pub(super) fn remove_rows(payload: BlockPayload, width: usize, removed: &[i32]) 
     out.into()
 }
 
-fn unselected_boundary(source: &DenseColumns<'_>, domain: i8, name: &str, boundary: &[i32]) -> Option<Vec<bool>> {
-    let mut keep = vec![true; boundary.len()];
-    if let Some(flags) = source.optional_attr(name, domain, 1)? {
-        for (i, &flag) in flags.chunks().flatten().enumerate() {
-            if flag != 0 {
-                keep[boundary.binary_search(&(i as i32)).ok()?] = false;
-            }
-        }
-    }
-    Some(keep)
+fn selection_is_boundary(source: &DenseColumns<'_>, domain: i8, name: &str, boundary: &[i32]) -> Option<bool> {
+    Some(source.optional_attr(name, domain, 1)?.is_some_and(|flags| {
+        flags.nonzero_bytes().map(|i| i as i32).eq(boundary.iter().copied())
+    }))
 }
 
 /// Columns of the mesh left after removing one face and its dropped boundary.
@@ -45,7 +40,7 @@ struct Retained {
 impl Retained {
     fn read(
         source: &DenseColumns<'_>, input: &FaceInput, layers: &Layers, face: usize,
-        drop_verts: &[i32], drop_edges: &[i32],
+        drop_verts: &[i32], drop_edges: &[i32], preserve_equivalent_active: bool,
     ) -> Option<Self> {
         let [nv, ne, nf, nc] = source.counts;
         let start = usize::try_from(i32::from_le_bytes(row(&input.offsets, face)?)).ok()?;
@@ -59,9 +54,11 @@ impl Retained {
         // was the removed one.
         let mut active_face = usize::try_from(source.mesh.int("act_face")).ok().filter(|&i| i < nf);
         if active_face == Some(face) {
-            let mut signature = Vec::with_capacity(n);
-            input.signature(face, &mut signature)?;
-            active_face = input.find_signature_face(nf, &signature, |i| i == face)?;
+            active_face = if preserve_equivalent_active {
+                let mut signature = Vec::with_capacity(n);
+                input.signature(face, &mut signature)?;
+                input.find_signature_face(nf, &signature, |i| i == face)?
+            } else { None };
         }
         let active_face = active_face.map(|i| i - usize::from(i > face));
         let split_edges = if drop_verts.is_empty() {
@@ -106,10 +103,15 @@ impl Retained {
             attribute(".corner_edge", DT_INT32, DOMAIN_CORNER, new_loops, new_corner_edges),
         ];
         if nf > 1 {
-            if let Some(p) = &input.material { attrs.push(attribute("material_index", DT_INT32, DOMAIN_FACE, nf - 1, remove_rows(p.clone(), 4, &[face as i32]))); }
             if let Some(p) = &input.sharp { attrs.push(attribute("sharp_face", DT_BOOL, DOMAIN_FACE, nf - 1, remove_rows(p.clone(), 1, &[face as i32]))); }
         }
-        let (uv, extra) = layers.retained(drop_verts, drop_edges, face as i32, start..end);
+        let (uv, mut extra) = layers.retained(drop_verts, drop_edges, face as i32, start..end);
+        if nf > 1 && let Some(p) = &input.material
+            && p.nonzero_bytes().any(|byte| byte / 4 != face)
+        {
+            extra.push(attribute("material_index", DT_INT32, DOMAIN_FACE, nf - 1,
+                remove_rows(p.clone(), 4, &[face as i32])));
+        }
         Some(Self {
             attrs, uv, extra, counts: [new_verts, new_edges, nf - 1, new_loops], offsets,
             state: EditSelection { active_face, ..Default::default() },
@@ -128,6 +130,7 @@ struct Split {
     selected_layers: Vec<OutAttr>,
     selected_verts: Vec<i32>,
     dropped_verts: Vec<i32>,
+    dropped_edges: Vec<i32>,
     retained: Retained,
 }
 
@@ -150,28 +153,41 @@ impl Split {
             if pair(a, b) != pair(ring[i], ring[(i + 1) % n]) { return None; }
         }
         edges.sort_unstable();
-        let mut shared_verts = unselected_boundary(source, DOMAIN_POINT, ".select_vert", &verts)?;
-        let mut shared_edges = unselected_boundary(source, DOMAIN_EDGE, ".select_edge", &edges)?;
-        // The original keeps selected edges that also border unselected faces.
-        if shared_edges.contains(&false) {
-            let mut cursor = 0;
-            for chunk in input.corner_edges.chunks() {
-                for (i, [e]) in number_rows::<1>(chunk).enumerate() {
-                    if !(start..end).contains(&(cursor + i)) && let Ok(j) = edges.binary_search(&e) {
-                        shared_edges[j] = true;
+        if !selection_is_boundary(source, DOMAIN_POINT, ".select_vert", &verts)?
+            || !selection_is_boundary(source, DOMAIN_EDGE, ".select_edge", &edges)?
+        {
+            return None;
+        }
+        // DEL_FACES tags the whole boundary, then protects edges in other faces.
+        let mut shared_edges = vec![false; edges.len()];
+        let mut remaining = edges.len();
+        let mut cursor = 0;
+        'corners: for chunk in input.corner_edges.chunks() {
+            for (i, [e]) in number_rows::<1>(chunk).enumerate() {
+                if !(start..end).contains(&(cursor + i)) && let Ok(j) = edges.binary_search(&e) {
+                    if !std::mem::replace(&mut shared_edges[j], true) {
+                        remaining -= 1;
+                        if remaining == 0 { break 'corners; }
                     }
                 }
-                cursor += chunk.len() / 4;
             }
+            cursor += chunk.len() / 4;
         }
         let drop_edges: Vec<_> = edges.iter().zip(shared_edges).filter_map(|(&e, keep)| (!keep).then_some(e)).collect();
-        if shared_verts.contains(&false) {
+        let mut shared_verts = vec![drop_edges.is_empty(); verts.len()];
+        if !drop_edges.is_empty() {
+            let mut remaining = verts.len();
             let mut cursor = 0;
-            for chunk in input.edges.chunks() {
+            'endpoints: for chunk in input.edges.chunks() {
                 for (i, endpoints) in number_rows::<2>(chunk).enumerate() {
                     if drop_edges.binary_search(&((cursor + i) as i32)).is_err() {
                         for v in endpoints {
-                            if let Ok(j) = verts.binary_search(&v) { shared_verts[j] = true; }
+                            if let Ok(j) = verts.binary_search(&v)
+                                && !std::mem::replace(&mut shared_verts[j], true)
+                            {
+                                remaining -= 1;
+                                if remaining == 0 { break 'endpoints; }
+                            }
                         }
                     }
                 }
@@ -186,12 +202,16 @@ impl Split {
             edges: edges.iter().map(|&e| ints::<2, 8>(&input.edges, e as usize).map(|ids| ids.map(|v| verts.binary_search(&v).unwrap() as i32))).collect::<Option<_>>()?,
             face_offsets: vec![0, n as i32],
             corner_verts: ring.iter().map(|v| verts.binary_search(v).unwrap() as i32).collect(),
-            material_indices: input.material.as_ref().map(|p| row(p, face).map(|r| vec![i32::from_le_bytes(r)])).unwrap_or(Some(Vec::new()))?,
+            material_indices: input.material.as_ref().map(|p| row(p, face).map(|r| {
+                let material = i32::from_le_bytes(r);
+                if material == 0 { Vec::new() } else { vec![material] }
+            })).unwrap_or(Some(Vec::new()))?,
             sharp_face: input.sharp.as_ref().map(|p| row::<1>(p, face).map(|r| vec![r[0] != 0])).unwrap_or(Some(Vec::new()))?,
             ..Default::default()
         };
-        let retained = Retained::read(source, &input, layers, face, &drop_verts, &drop_edges)?;
-        Some(Self { selected, selected_layers, selected_verts: verts, dropped_verts: drop_verts, retained })
+        let retained = Retained::read(source, &input, layers, face, &drop_verts, &drop_edges, false)?;
+        Some(Self { selected, selected_layers, selected_verts: verts, dropped_verts: drop_verts,
+            dropped_edges: drop_edges, retained })
     }
 }
 
@@ -231,30 +251,26 @@ mod tests {
             e.mesh_write_edit_selection(object, &state)?;
             let selected = e.checkpoint();
 
-            assert!(e.mesh_separate_face_flat(object)?);
+            assert!(e.mesh_separate_selected(object)?);
             let part = e.find(Kind::Object, "Split.001")?;
             let fast_pair = [object, part].map(|h| column_bytes(&e, h).unwrap());
             let fast_states = [object, part].map(|h| e.mesh_edit_selection(h).unwrap());
             let fast_meshes = [object, part].map(|h| e.bmesh_read(h).unwrap());
             e.restore(&selected)?;
 
-            let [v, ed, f] = [0, 1, 2].map(|d| state.domain_ids(d).collect::<Vec<_>>());
-            let history = state.capture_history(&cage, true);
-            let new_object = e.object_copy_linked(object)?;
+            let (part, retained, state) = split_selected(cage, &state).unwrap();
+            // DEL_FACES removes the selected face's unshared boundary even if
+            // only the face flag is set. Neither output keeps the selection.
+            assert_eq!(retained.positions.len(), 6);
+            assert_eq!(retained.edges.len(), 5);
+            assert_eq!(part.positions.len(), 4);
+            assert_eq!(part.edges.len(), 4);
+            assert_eq!(state.active_face, None);
             let mesh_id = e.mesh_target_read(object)?;
-            let data = e.copy_id(mesh_id)?;
-            e.set_i32(new_object, "mode", 0)?;
-            e.set_ptr(new_object, "data", Some(data))?;
-            let part = cage.extract_geometry(&v, &ed, &f);
-            let mut new_state = EditSelection::from_mesh(&part);
-            new_state.flags.iter_mut().for_each(|flags| flags.fill(1));
-            e.mesh_write_edit_geometry(new_object, part, &new_state, false)?;
-            let [v, ed, f] = [0, 1, 2].map(|d| state.flags[d].iter().enumerate()
-                .filter_map(|(i, &selected)| (selected == 0).then_some(i)).collect::<Vec<_>>());
-            let retained = cage.clone().retain_geometry(&v, &ed, &f);
-            let mut state = EditSelection::from_mesh(&retained);
-            state.remap_captured_history(&retained, history);
+            let new_object = e.write_selected_part(object, mesh_id, part)?;
             e.mesh_write_edit_geometry(object, retained, &state, false)?;
+            e.mesh_prune_separate_material(object)?;
+            e.mesh_prune_separate_material(new_object)?;
             for (i, h) in [object, new_object].into_iter().enumerate() {
                 assert_eq!(fast_pair[i], column_bytes(&e, h)?);
                 assert_eq!(fast_states[i], e.mesh_edit_selection(h)?);
@@ -263,22 +279,194 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn separate_keeps_live_shared_boundary_when_tail_face_moves() -> Result<()> {
+        let mut e = NativeEngine::new()?;
+        e.mesh_upload("Split", &[0.,0.,0., 1.,0.,0., 0.,1.,0., 1.,1.,0.], &[0,1,2, 1,3,2], &[3,3], false)?;
+        let object = e.find(Kind::Object, "Split")?;
+        e.set_i32(object, "mode", 1)?;
+        e.mesh_set_select_mode(4)?;
+        let mesh = e.bmesh_read(object)?;
+        let shared = mesh.edges.iter().position(|edge| edge.contains(&1) && edge.contains(&2)).unwrap();
+        let mut selection = e.mesh_edit_selection(object)?;
+        selection.flags.iter_mut().for_each(|rows| rows.fill(0));
+        selection.select_element(&mesh, 2, 1, true)?;
+        e.mesh_write_edit_selection(object, &selection)?;
+        assert_eq!(e.mesh_ring_faces(object, shared)?, Some(vec![0, 1]));
+        assert!(e.mesh_separate_selected(object)?);
+        assert!(e.mesh_has_live_edit(object));
+        let part = e.find(Kind::Object, "Split.001")?;
+        assert_eq!(e.bmesh_read(part)?.faces[0].corners.len(), 3);
+        assert_eq!(e.bmesh_read(object)?.positions.len(), 3);
+        assert_eq!(e.mesh_ring_faces(object, shared)?, Some(vec![0]));
+        assert_eq!(e.mesh_edit_selection(object)?.active_face, None);
+        Ok(())
+    }
+}
+
+/// Duplicate tagged elements and delete their originals with DEL_FACES.
+fn split_selected(mut mesh: Mesh, selection: &EditSelection) -> Option<(Mesh, Mesh, EditSelection)> {
+    let [mut v, mut e, f] = selection.flags.each_ref()
+        .map(|flags| flags.iter().enumerate().filter_map(|(i, &on)| (on != 0).then_some(i)).collect::<Vec<_>>());
+    if v.is_empty() && e.is_empty() && f.is_empty() { return None; }
+    let edge_key = |a: usize,b: usize| [a.min(b),a.max(b)];
+    const COPIED: u8 = 1;
+    const TAGGED: u8 = 2;
+    let mut verts: Vec<u8> = selection.flags[0].iter().map(|&on| if on != 0 { COPIED|TAGGED } else { 0 }).collect();
+    let mut edge_keys: rustc_hash::FxHashSet<_> = e.iter().map(|&i| {
+        let [a,b] = mesh.edges[i];
+        edge_key(a,b)
+    }).collect();
+    for &i in &e {
+        for vertex in mesh.edges[i] {
+            if verts[vertex] & COPIED == 0 { v.push(vertex); }
+            verts[vertex] |= COPIED;
+        }
+    }
+    let mut lookup = None;
+    for &i in &f {
+        for corner in &mesh.faces[i].corners {
+            if verts[corner.vertex] & COPIED == 0 { v.push(corner.vertex); }
+            verts[corner.vertex] |= COPIED|TAGGED;
+        }
+        for (a,b) in mesh.faces[i].pairs() {
+            let key = edge_key(a.vertex,b.vertex);
+            if edge_keys.insert(key) {
+                let rows = lookup.get_or_insert_with(|| mesh.edges.iter().enumerate()
+                    .map(|(i, &[a,b])| (edge_key(a,b),i)).collect::<rustc_hash::FxHashMap<_,_>>());
+                if let Some(&row) = rows.get(&key) { e.push(row); }
+            }
+        }
+    }
+    let mut part = mesh.extract_geometry_ordered(&v, &e, &f);
+    part.attrs.point_attrs.retain(|a| a.name != ROW_TRACE);
+    part.attrs.edge_attrs.retain(|a| a.name != ROW_TRACE);
+    part.attrs.face_attrs.retain(|a| a.name != ROW_TRACE);
+    let keep_verts: Vec<_> = verts.iter().enumerate().filter_map(|(i, &mark)| (mark & TAGGED == 0).then_some(i)).collect();
+    let keep_edges: Vec<_> = mesh.edges.iter().enumerate()
+        .filter_map(|(i, &[a,b])| (!edge_keys.contains(&edge_key(a,b))).then_some(i))
+        .collect();
+    let keep_faces: Vec<_> = selection.flags[2].iter().enumerate()
+        .filter_map(|(i, &on)| (on == 0).then_some(i)).collect();
+    selection.attach_domains(&mut mesh, 0);
+    let retained = mesh.retain_geometry(&keep_verts, &keep_edges, &keep_faces);
+    let mut state = EditSelection::from_mesh(&retained);
+    state.active_face = selection.active_face.and_then(|i| keep_faces.binary_search(&i).ok());
+    Some((part, retained, state))
 }
 
 impl NativeEngine {
-    /// Separate a uniquely selected face and its selected boundary into a new object.
-    pub fn mesh_separate_face_flat(&mut self, object: Handle) -> Result<bool> {
+    /// Separate the current edit selection, using the live neighborhood when available.
+    pub fn mesh_separate_selected(&mut self, object: Handle) -> Result<bool> {
+        let data = self.mesh_target_write(object)?;
+        let record = self.value(data)?;
+        let attributes = require_modern_mesh(self.document(), record).ok()
+            .map(|schema| inspect_attrs(record, &schema)).transpose()?;
+        if attributes.as_ref().is_some_and(|attrs| !attrs.attrs.iter().any(|a|
+            matches!(a.name.as_str(), ".select_vert" | ".select_edge" | ".select_poly")
+                && a.data_type == DT_BOOL))
+        {
+            return Ok(false);
+        }
+        let packed_normals = attributes.is_some_and(|attrs| attrs.attrs.iter().any(|a|
+            a.name == "custom_normal" && a.data_type == DT_INT16_2D));
+        if !packed_normals {
+            let warm = self.mesh_has_live_edit(object);
+            if !warm && self.mesh_separate_face_flat(object)? {
+                return Ok(true);
+            }
+            if let Some(mut patch) = self.mesh_patch(object, [&[], &[], &[]])? {
+                let (mesh, selection) = patch.take_input();
+                if let Some((part, retained, state)) = split_selected(mesh, &selection) {
+                    let done = self.transaction(|e| {
+                        if !e.mesh_patch_apply(patch, retained, state)? { return Ok(false); }
+                        let revision = e.mesh_revision(data.old());
+                        let copy = e.write_selected_part(object, data, part)?;
+                        e.carry_live_mesh(data.old(), revision, true);
+                        e.mesh_prune_separate_material(data)?;
+                        e.mesh_prune_separate_material(copy)?;
+                        Ok(true)
+                    })?;
+                    if done { return Ok(true); }
+                } else {
+                    self.mesh_patch_release(patch);
+                    return Ok(false);
+                }
+            }
+            if warm && self.mesh_separate_face_flat(object)? {
+                return Ok(true);
+            }
+        }
+        let mut mesh = self.bmesh_read(object)?;
+        Self::mesh_separate_normals_to_vectors(&mut mesh)?;
+        let selection = self.mesh_edit_selection(object)?;
+        let Some((mut part, mut retained, state)) = split_selected(mesh, &selection) else { return Ok(false) };
+        Self::mesh_separate_normals_from_vectors(&mut part)?;
+        Self::mesh_separate_normals_from_vectors(&mut retained)?;
+        self.transaction(|e| {
+            let copy = e.write_selected_part(object, data, part)?;
+            e.mesh_write_edit_geometry(object, retained, &state, false)?;
+            e.mesh_prune_separate_material(data)?;
+            e.mesh_prune_separate_material(copy)?;
+            Ok(true)
+        })
+    }
+
+    fn write_selected_part(&mut self, source: Handle, data: Handle, part: Mesh) -> Result<Handle> {
+        let state = EditSelection::from_mesh(&part);
+        self.mesh_write_separated_part(source, data, part, &state)
+    }
+
+    pub fn mesh_separate_normals_to_vectors(mesh: &mut Mesh) -> Result<Option<CornerDomainAttr>> {
+        mesh.normals_to_vectors().map_err(ShimError::invalid)
+    }
+
+    pub fn mesh_loose_keep_packed_normals(mesh:&mut Mesh, packed:Option<CornerDomainAttr>) {
+        mesh.normals_restore_packed(packed);
+    }
+
+    pub fn mesh_separate_normals_from_vectors(mesh: &mut Mesh) -> Result<()> {
+        mesh.normals_from_vectors(false).map_err(ShimError::invalid)
+    }
+
+    /// BMesh does not write a face material layer for meshes using only slot zero.
+    pub fn mesh_prune_separate_material(&mut self, object: Handle) -> Result<()> {
+        let target = self.mesh_target_write(object)?;
+        let record = self.value(target)?;
+        let Ok(schema) = require_modern_mesh(self.document(), record) else { return Ok(()) };
+        let inspect = inspect_attrs(record, &schema)?;
+        let Some(a) = inspect.attrs.iter().find(|a| a.name == "material_index" && a.data_type == DT_INT32
+            && a.domain == DOMAIN_FACE) else { return Ok(()) };
+        let Some(payload) = self.document().shared_local_payload(target.old(), a.values_ptr) else { return Ok(()) };
+        if payload.nonzero_bytes().next().is_none() {
+            let revision = self.mesh_revision(target.old());
+            let basis = self.topology_rewrite_basis();
+            self.mesh_attribute_remove(target, "material_index")?;
+            self.finish_topology_rewrite(basis, target, crate::dom::MeshTopologyProof::Local);
+            self.carry_live_mesh(target.old(), revision, true);
+        }
+        Ok(())
+    }
+
+    /// Separate a uniquely selected face and its boundary into a new object.
+    fn mesh_separate_face_flat(&mut self, object: Handle) -> Result<bool> {
         let target = self.mesh_target_write(object)?;
         let Some(source) = DenseColumns::open(self, target)? else { return Ok(false); };
         let Some(face) = source.single_face() else { return Ok(false); };
         let Some(input) = FaceInput::load(&source) else { return Ok(false); };
         let Some(layers) = Layers::load(&source) else { return Ok(false); };
         let Some(split) = Split::read(&source, input, &layers, face) else { return Ok(false); };
-        let Split { selected, selected_layers: mut extra, selected_verts, dropped_verts, retained } = split;
+        let Split { mut selected, selected_layers: mut extra, selected_verts, dropped_verts, dropped_edges, retained } = split;
+        if let Some(material) = selected.material_indices.pop() {
+            extra.push(attribute("material_index", DT_INT32, DOMAIN_FACE, 1, material.to_le_bytes().to_vec().into()));
+        }
         let weights = source.has_weights().then(|| self.mesh_weight_rows(target, &selected_verts)).transpose()?;
         // The copy gets only its own weights, so leave the source's blocks behind.
         let weight_blocks = self.mesh_weight_blocks(target)?;
         let preserve = !source.plain();
+        let counts = source.counts;
+        let revision = self.mesh_revision(target.old());
         let (plan, state) = retained.plan(self, source)?;
         self.transaction(move |e| {
             let basis = e.topology_rewrite_basis();
@@ -287,21 +475,20 @@ impl NativeEngine {
             let data = e.copy_id_without(target, &weight_blocks)?;
             e.set_i32(copy, "mode", 0)?;
             e.set_ptr(copy, "data", Some(data))?;
-            let flags = [selected.positions.len(), selected.edges.len(), 1];
-            extra.extend([".select_vert", ".select_edge", ".select_poly"].into_iter().zip(flags).enumerate()
-                .map(|(domain, (name, count))| selected_column(name, domain as i8, count, 0..count)));
-            extra.sort_by_key(|a| a.domain);
             let copy_plan = e.build_replace_plan(data, &selected, false, extra, preserve, GeometrySharing::None, EdgeOrder::FaceLoops)?;
             let proof = copy_plan.topology_proof.unwrap();
             e.apply_plan(copy_plan)?;
             if let Some(weights) = &weights { e.set_copied_mesh_weights(data, weights)?; }
             e.mesh_write_history(data, &EditSelection::default())?;
+            e.mesh_finish_edit_uv_selection(copy)?;
+            e.set_object_selected(copy, true)?;
             e.finish_topology_rewrite(basis, data, proof);
             let basis = e.topology_rewrite_basis();
             e.apply_plan(plan)?;
-            if !dropped_verts.is_empty() { e.splice_mesh_weights(target, &dropped_verts, &[])?; }
+            if !dropped_verts.is_empty() { e.splice_mesh_weights(target, &dropped_verts, &[], &[])?; }
             e.mesh_write_history(target, &state)?;
             if let Some(proof) = source_proof { e.finish_topology_rewrite(basis, target, proof); }
+            e.mesh_live_remove_rows(target, revision, counts, [&dropped_verts, &dropped_edges, &[face as i32]]);
             Ok(true)
         })
     }
@@ -313,7 +500,7 @@ impl NativeEngine {
         let Some(face) = source.single_face() else { return Ok(false); };
         let Some(input) = FaceInput::load(&source) else { return Ok(false); };
         let Some(layers) = Layers::load(&source) else { return Ok(false); };
-        let Some(retained) = Retained::read(&source, &input, &layers, face, &[], &[]) else { return Ok(false); };
+        let Some(retained) = Retained::read(&source, &input, &layers, face, &[], &[], true) else { return Ok(false); };
         let (plan, state) = retained.plan(self, source)?;
         self.transaction(|e| {
             e.apply_plan(plan)?;

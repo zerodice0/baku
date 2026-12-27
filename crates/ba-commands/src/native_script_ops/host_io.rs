@@ -36,15 +36,6 @@ pub(super) struct Binding {
     pub(super) meanwhile: &'static str,
 }
 
-const fn unbound(op: &'static str, entry: &'static str, meanwhile: &'static str) -> Binding {
-    Binding {
-        op,
-        entry,
-        bound: None,
-        meanwhile,
-    }
-}
-
 const fn bound(
     op: &'static str,
     entry: &'static str,
@@ -246,21 +237,22 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
     bound("object.simulation_nodes_cache_delete", "simulation cache", "Use ba.bake.clear with GEONODES.", crate::native_physics_bake_ops::simzone::bpy_delete),
     bound("object.geometry_node_bake_single", "simulation cache", "Bake a single Geometry Nodes state.", crate::native_physics_bake_ops::simzone::bpy_bake_single),
     bound("object.geometry_node_bake_delete_single", "simulation cache", "Free a single Geometry Nodes state.", crate::native_physics_bake_ops::simzone::bpy_delete_single),
-    unbound(
-        "cycles.denoise_animation",
-        "the render commands",
-        "Denoise with ba.render.frame or ba.render.sequence.",
-    ),
-    unbound(
-        "cycles.merge_images",
-        "the render commands",
-        "Render the passes in one ba.render.frame call.",
-    ),
 ];
 
 /// The binding of a host-dispatched operator, by its canonical id.
 pub(super) fn binding(op: &str) -> Option<&'static Binding> {
     HOST_IO_BINDINGS.iter().find(|binding| binding.op == op)
+}
+
+pub(super) fn import_spz(
+    engine: &mut NativeEngine,
+    path: &std::path::Path,
+    collection: ba_core::dom::Handle,
+    max_heap_bytes: u64,
+) -> ba_core::dom::Result<()> {
+    let file = std::fs::File::open(path).map_err(|e| ba_core::dom::ShimError::value(e.to_string()))?;
+    let name = path.file_stem().and_then(|name| name.to_str()).unwrap_or("PointCloud");
+    ba_core::spz::import(engine, file, name, collection, max_heap_bytes)
 }
 
 impl Binding {

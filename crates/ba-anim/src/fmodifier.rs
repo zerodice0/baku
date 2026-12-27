@@ -40,7 +40,9 @@ pub(crate) fn warnings(modifiers: &[CurveModifier], source: &str, out: &mut Vec<
         }
         let reason = match &m.data {
             ModifierData::Unsupported(reason) => reason.as_str(),
-            ModifierData::Cycles(_) if index != 0 => "Cycles must be first in the stack",
+            ModifierData::Cycles(_) | ModifierData::Smooth { .. } if index != 0 => {
+                "requiring original data outside the first stack position"
+            }
             _ => continue,
         };
         let warning = format!("{source}: skipped modifier {reason}");
@@ -186,7 +188,7 @@ pub(crate) fn evaluate_value(
                 if flag & 8 != 0 && v > y[1] { v = y[1]; }
                 v
             }
-            ModifierData::Smooth { sigma, width } => {
+            ModifierData::Smooth { sigma, width } if index == 0 => {
                 let sample = |center: f32| {
                     let mut total = 0.0;
                     let mut weights = 0.0;

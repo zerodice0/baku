@@ -85,7 +85,7 @@ impl Mesh {
     }
 }
 mod contour;
-pub use contour::{ContourMesh, ContourMode, contour_mesh};
+pub use contour::{ContourMesh, ContourMode, adaptive_voxel_mesh, contour_mesh, volume_surface, voxel_offset_mesh};
 mod qem;
 pub use qem::{CollapseResult, decimate, decimate_best_effort, modifier_collapse};
 mod topology;

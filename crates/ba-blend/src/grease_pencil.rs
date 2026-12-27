@@ -1,5 +1,6 @@
 //! Grease Pencil v3 uses a layer tree, a timeline per layer, and CurvesGeometry drawings.
 use crate::Value;
+use std::collections::HashSet;
 
 pub const MAX_POINTS: usize = 4_000_000;
 pub const MAX_RECORDS: usize = 65_536;
@@ -9,6 +10,47 @@ pub const DRAWING: &str = "GreasePencilDrawing";
 pub const MASK: &str = "GreasePencilLayerMask";
 pub const GEOMETRY: &str = "geometry.attribute_storage";
 pub const LAYER_ATTRIBUTES: &str = "attribute_storage";
+
+pub fn animated_visibility(data:Value<'_>)->HashSet<String> {
+    let mut paths=HashSet::new();
+    let Some(adt)=data.follow("adt") else {return paths;};
+    let is_hide=|path:&str|(path.starts_with("layers[")||path.starts_with("layer_groups["))&&path.ends_with("].hide");
+    let mut add=|action:Value<'_>,slot:i32| {
+        let Some(a)=crate::rig::action(action) else {return;};
+        let f:Box<dyn Iterator<Item=&crate::rig::FCurve>+'_>=if a.layers.is_empty() {
+            Box::new(a.fcurves.iter())
+        }else{Box::new(a.slot_fcurves(slot))};
+        paths.extend(f.filter(|f|f.array_index==0&&is_hide(&f.rna_path)).map(|f|f.rna_path.clone()));
+    };
+    if let Some(action)=adt.follow("action") {add(action,adt.int("slot_handle") as i32);}
+    if let Some(action)=adt.follow("tmpact") {add(action,adt.int("tmp_slot_handle") as i32);}
+    let mut strips:Vec<_>=adt.list("nla_tracks").flat_map(|t|t.list("strips")).collect();
+    let mut seen=HashSet::new();
+    while let Some(strip)=strips.pop() {
+        if !seen.insert(strip.old()) {continue;}
+        if let Some(action)=strip.follow("act") {add(action,strip.int("action_slot_handle") as i32);}
+        strips.extend(strip.list("strips"));
+    }
+    for driver in adt.list("drivers") {
+        let path=driver.string("rna_path");
+        if driver.int("array_index")==0 && is_hide(path) {paths.insert(path.into());}
+    }
+    paths
+}
+
+pub fn retain_layer(mut layer:Value<'_>,animated:&HashSet<String>)->bool {
+    let mut visible=true;
+    for _ in 0..MAX_RECORDS {
+        visible&=layer.int("base.flag")&1==0;
+        if !animated.is_empty() {
+            let coll=if layer.ty()==LAYER {"layers"}else{"layer_groups"};
+            if animated.contains(&format!("{coll}[{}].hide",serde_json::json!(layer.string("base.name")))) {return true;}
+        }
+        let Some(parent)=layer.follow("base.parent") else {return visible;};
+        layer=parent;
+    }
+    false
+}
 
 pub fn nodes(root: Value<'_>) -> Vec<Value<'_>> {
     // Malformed files may point a group back to an ancestor or repeat a child.
@@ -60,6 +102,14 @@ pub fn frames(layer: Value<'_>) -> impl Iterator<Item = Frame> {
             flag: f.int("flag") as u32,
             kind: f.int("type") as u8,
         })
+}
+
+/// Extend an authored cyclic NURBS knot vector by the wrapped knot spans.
+pub fn extend_cyclic_knots(knots:&mut Vec<f32>,order:usize) {
+    let last=*knots.last().unwrap();
+    let base=knots[order-1];
+    knots.reserve(order-1);
+    for i in 1..order {knots.push(last+knots[order-1+i]-base);}
 }
 
 pub fn frame_at(layer: Value<'_>, number: i32) -> Option<Frame> {
@@ -118,7 +168,7 @@ const TYPES: &[(&str, usize, usize)] = &[
     ("BYTE_COLOR", 1, 4),
     ("FLOAT_COLOR", 4, 4),
     ("QUATERNION", 4, 4),
-    ("STRING", 0, 1),
+    ("STRING", 256, 1),
     ("FLOAT4", 4, 4),
 ];
 impl AttrType {

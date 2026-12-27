@@ -94,6 +94,26 @@ fn create_two_bone_rig(
     Ok((rig_obj, arm_data))
 }
 
+/// The groups `object.datalayout_transfer` lays out: like Blender's, the modifier fills layers
+/// the destination already has and adds none.
+fn layout_groups(engine: &mut NativeEngine, object: Handle, names: &[&str]) -> Result<()> {
+    for name in names {
+        engine.vertex_group_new(object, name)?;
+    }
+    Ok(())
+}
+
+/// The UV map `object.datalayout_transfer` lays out, zeroed.
+fn layout_uv(engine: &mut NativeEngine, object: Handle, name: &str) -> Result<()> {
+    engine.mesh_attribute_set(
+        object,
+        name,
+        MeshAttributeDomain::Corner,
+        MeshAttributeType::Float2,
+        MeshAttributeValues::Floats(&[0.0; 8]),
+    )
+}
+
 fn attach_armature_modifier(
     engine: &mut NativeEngine,
     mesh_obj: Handle,
@@ -144,8 +164,9 @@ fn vgroup_weights_topology_and_nearest_drive_live_armature_garment() -> Result<(
     )?;
     attach_armature_modifier(&mut engine, body, rig_obj)?;
 
-    // Garment A: identical topology, ZERO authored vertex groups, [DATA_TRANSFER(TOPOLOGY), ARMATURE].
+    // Garment A: identical topology, empty vertex groups, [DATA_TRANSFER(TOPOLOGY), ARMATURE].
     let garment_topo = upload_geometry(&mut engine, "GarmentTopo", &body_geom)?;
+    layout_groups(&mut engine, garment_topo, &["Lower", "Upper"])?;
     let dt_topo = engine.create_modifier(garment_topo, "DATA_TRANSFER", "Transfer")?;
     engine.set_data_transfer_object(dt_topo, Some(body))?;
     engine.set_json(dt_topo, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -216,6 +237,7 @@ fn vgroup_weights_topology_and_nearest_drive_live_armature_garment() -> Result<(
     };
     let _ = &mut reversed_geom;
     let garment_near = upload_geometry(&mut engine, "GarmentNearest", &reversed_geom)?;
+    layout_groups(&mut engine, garment_near, &["Lower", "Upper"])?;
     let dt_near = engine.create_modifier(garment_near, "DATA_TRANSFER", "Transfer")?;
     engine.set_str(dt_near, "object", "Body")?;
     engine.set_json(dt_near, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -286,6 +308,7 @@ fn vgroup_weights_polyinterp_nearest_and_projected_face_interpolated() -> Result
     // 1) POLYINTERP_NEAREST: interpolates barycentrically at z=0.5 (Lower=0.75, Upper=0.25)
     //    and z=1.5 (Lower=0.25, Upper=0.75), AND clamps x=[3,4] to closest edge x=1!
     let g_nearest = upload_geometry(&mut engine, "GarmentPolyInterp", &dst_geom)?;
+    layout_groups(&mut engine, g_nearest, &["Lower", "Upper"])?;
     let dt1 = engine.create_modifier(g_nearest, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt1, Some(src))?;
     engine.set_json(dt1, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -307,6 +330,7 @@ fn vgroup_weights_polyinterp_nearest_and_projected_face_interpolated() -> Result
     //    Quad 0 at y = +0.1 has normal +Y; bidirectional raycast (-Y direction!) hits Donor at y = 0!
     //    Quad 1 at x in [3, 4] has normal +Y; rays along +-Y MISS Donor completely, leaving Quad 1 untouched!
     let g_proj = upload_geometry(&mut engine, "GarmentProj", &dst_geom)?;
+    layout_groups(&mut engine, g_proj, &["Lower", "Upper"])?;
     let dt2 = engine.create_modifier(g_proj, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt2, Some(src))?;
     engine.set_json(dt2, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -361,6 +385,7 @@ fn vgroup_layer_selection_bone_deform_bone_select_and_index_dst() -> Result<()> 
     engine.set_bool(upper_bone, "select", true)?;
 
     let dst_sel = upload_geometry(&mut engine, "DstBoneSelect", &geom)?;
+    layout_groups(&mut engine, dst_sel, &["Lower", "Upper"])?;
     let dt_sel = engine.create_modifier(dst_sel, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt_sel, Some(donor))?;
     engine.set_json(dt_sel, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -377,6 +402,7 @@ fn vgroup_layer_selection_bone_deform_bone_select_and_index_dst() -> Result<()> 
 
     // Test BONE_DEFORM + INDEX destination mapping:
     let dst_def = upload_geometry(&mut engine, "DstBoneDeform", &geom)?;
+    layout_groups(&mut engine, dst_def, &["Helper", "Lower", "Upper"])?;
     let dt_def = engine.create_modifier(dst_def, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt_def, Some(donor))?;
     engine.set_json(dt_def, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -391,6 +417,7 @@ fn vgroup_layer_selection_bone_deform_bone_select_and_index_dst() -> Result<()> 
 
     // Test single vertex group selection by dynamic group name -> mapped into pre-existing group by INDEX!
     let dst_single = upload_geometry(&mut engine, "DstSingleGroup", &geom)?;
+    layout_groups(&mut engine, dst_single, &["Lower", "Upper"])?;
     let dt_single = engine.create_modifier(dst_single, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt_single, Some(donor))?;
     engine.set_json(dt_single, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -434,10 +461,11 @@ fn uv_transfer_across_topology_nearest_polyinterp_and_projected() -> Result<()> 
         MeshAttributeValues::Floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0]),
     )?;
 
-    // 1) TOPOLOGY onto a UV-less quad (creates missing UV layers automatically!).
+    // 1) TOPOLOGY onto a quad whose `DetailUV` is laid out but empty.
     let mut bare_quad = src_geom.clone();
     bare_quad.uvs.clear();
     let dst_topo = upload_geometry(&mut engine, "UvTopo", &bare_quad)?;
+    layout_uv(&mut engine, dst_topo, "DetailUV")?;
     let dt_topo = engine.create_modifier(dst_topo, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt_topo, Some(src))?;
     engine.set_json(dt_topo, "data_types_loops", json!(["UV"]))?;
@@ -475,6 +503,7 @@ fn uv_transfer_across_topology_nearest_polyinterp_and_projected() -> Result<()> 
         sharp_edge: Vec::new(),
     };
     let dst_near = upload_geometry(&mut engine, "UvNearest", &shifted_quad)?;
+    layout_uv(&mut engine, dst_near, "UVMap")?;
     let dt_near = engine.create_modifier(dst_near, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt_near, Some(src))?;
     engine.set_json(dt_near, "data_types_loops", json!(["UV"]))?;
@@ -508,6 +537,7 @@ fn uv_transfer_across_topology_nearest_polyinterp_and_projected() -> Result<()> 
         sharp_edge: Vec::new(),
     };
     let dst_interp = upload_geometry(&mut engine, "UvPolyInterp", &inner_quad)?;
+    layout_uv(&mut engine, dst_interp, "UVMap")?;
     let dt_interp = engine.create_modifier(dst_interp, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt_interp, Some(src))?;
     engine.set_json(dt_interp, "data_types_loops", json!(["UV"]))?;
@@ -949,6 +979,7 @@ fn source_with_modifier_stack_and_cyclic_dependency_guard() -> Result<()> {
     let mut dst_geom = src_geom.clone();
     dst_geom.uvs.clear();
     let dst = upload_geometry(&mut engine, "SubdivDst", &dst_geom)?;
+    layout_uv(&mut engine, dst, "UVMap")?;
     let dt = engine.create_modifier(dst, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt, Some(src))?;
     engine.set_json(dt, "data_types_loops", json!(["UV"]))?;
@@ -1119,6 +1150,7 @@ fn edge_interp_and_poly_mask_and_mix_modes() -> Result<()> {
         &[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
     )?;
 
+    layout_groups(&mut engine, dst, &["Lower", "Upper"])?;
     let dt = engine.create_modifier(dst, "DATA_TRANSFER", "DT")?;
     engine.set_data_transfer_object(dt, Some(src))?;
     engine.set_json(dt, "data_types_verts", json!(["VGROUP_WEIGHTS"]))?;
@@ -1132,10 +1164,10 @@ fn edge_interp_and_poly_mask_and_mix_modes() -> Result<()> {
 
     assert_eq!(engine.mesh_stack_decline(dst)?, None);
     let eval = engine.evaluated_mesh_named("EdgeDst")?;
-    // Face 0 (PolyMask = 1): material ADD (1 + 2 = 3), sharp_face ADD (false || true = true -> flag = 0)!
-    // Face 1 (PolyMask = 0): untouched -> material = 1, sharp_face = false (flag = 1)!
+    // Face 0 (PolyMask = 1): material ADD (1 + 2 = 3), while face 1 (PolyMask = 0) keeps 1.
+    // Shading has no mix mode and no mask in Blender: both faces take the donor's sharp face.
     assert_eq!(eval.tri_material, vec![3, 3, 1, 1]);
-    assert_eq!(eval.tri_flags, vec![0, 0, 1, 1]);
+    assert_eq!(eval.tri_flags, vec![0; 4]);
     // Vertex 0 at (-0.05, 0.0, 0.5) projected onto edge (0,0,0)->(0,0,2) at t = 0.25 -> Lower=0.75, Upper=0.25!
     // Rx(+90) around (0,0,1) maps (-0.05, 0.0, 0.5) -> (-0.05, 0.5, 1.0);
     // 0.75 * (-0.05, 0.0, 0.5) + 0.25 * (-0.05, 0.5, 1.0) = (-0.05, 0.125, 0.625)!

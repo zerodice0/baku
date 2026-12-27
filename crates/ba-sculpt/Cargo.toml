@@ -1,0 +1,11 @@
+[package]
+name = "ba-sculpt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Brush stroke, dyntopo and mask kernels on flat mesh arrays"
+
+[dependencies]
+rayon = "1"
+glam = "0.30"

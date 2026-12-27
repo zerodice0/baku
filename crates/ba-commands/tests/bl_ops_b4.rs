@@ -957,8 +957,11 @@ used.assign(arm.bones['Bone'])
 for collection in arm.collections_all:
     collection.is_visible = False
 used.is_solo = True
+assert arm.collections.is_solo_active
 bpy.ops.armature.collection_show_all()
+assert bpy.ops.armature.collection_unsolo_all.poll()
 bpy.ops.armature.collection_unsolo_all()
+assert not arm.collections.is_solo_active and not used.is_solo
 bpy.ops.armature.collection_remove_unused()
 "#,
         );
@@ -971,8 +974,11 @@ const used = rig_arm.collections.new('Used');
 used.assign(rig_arm.bones['Bone']);
 for (const collection of rig_arm.collections_all) { collection.is_visible = false; }
 used.is_solo = true;
+if (!rig_arm.collections.is_solo_active) throw Error('Missing active solo collection');
 bpy.ops.armature.collection_show_all({});
+if (!bpy.ops.armature.collection_unsolo_all.poll()) throw Error('Active solo collection should be clearable');
 bpy.ops.armature.collection_unsolo_all({});
+if (rig_arm.collections.is_solo_active || used.is_solo) throw Error('Collection remained solo after unsolo all');
 bpy.ops.armature.collection_remove_unused({});
 "#,
         );

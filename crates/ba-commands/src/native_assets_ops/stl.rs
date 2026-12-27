@@ -1,213 +1,91 @@
 //! STL, binary and ASCII. Triangles in the file's own Z-up frame; a facet's
 //! stored normal becomes the normal of its three corners.
 use super::model::{Mesh, Model};
-use glam::{DMat3, Vec3};
-use std::{borrow::Cow, collections::HashMap, io::{self, Write}};
+use glam::Vec3;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-#[derive(Default)]
-struct Triangulation {
-    points: Vec<(f64, f64)>,
-    indices: Vec<usize>,
-    output: Vec<[u32; 3]>,
-}
-
-/// Ear-clipping triangulation for a polygon ring in 3D (handles concave n-gons
-/// without producing inverted/overlapping fan triangles).
-fn triangulate_ring<'a>(
-    ring: &[u32],
-    positions: &[[f32; 3]],
-    scratch: &'a mut Triangulation,
-) -> &'a [[u32; 3]] {
-    let Triangulation { points: pts, indices: idx, output: out } = scratch;
-    out.clear();
-    let n = ring.len();
-    if n < 3 {
-        return out;
-    }
-    if n == 3 {
-        out.push([ring[0], ring[1], ring[2]]);
-        return out;
-    }
-    // Newell normal for projection plane.
-    let mut normal = Vec3::ZERO;
-    for i in 0..n {
-        let a = Vec3::from_array(positions[ring[i] as usize]);
-        let b = Vec3::from_array(positions[ring[(i + 1) % n] as usize]);
-        normal.x += (a.y - b.y) * (a.z + b.z);
-        normal.y += (a.z - b.z) * (a.x + b.x);
-        normal.z += (a.x - b.x) * (a.y + b.y);
-    }
-    let abs = normal.abs();
-    let project = |p: [f32; 3]| -> (f64, f64) {
-        if abs.x >= abs.y && abs.x >= abs.z {
-            if normal.x >= 0.0 {
-                (f64::from(p[1]), f64::from(p[2]))
-            } else {
-                (f64::from(p[2]), f64::from(p[1]))
-            }
-        } else if abs.y >= abs.z {
-            if normal.y >= 0.0 {
-                (f64::from(p[2]), f64::from(p[0]))
-            } else {
-                (f64::from(p[0]), f64::from(p[2]))
-            }
-        } else if normal.z >= 0.0 {
-            (f64::from(p[0]), f64::from(p[1]))
-        } else {
-            (f64::from(p[1]), f64::from(p[0]))
-        }
-    };
-    pts.clear();
-    pts.extend(ring.iter().map(|&v| project(positions[v as usize])));
-    let cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
-        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
-    };
-    let in_tri = |p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
-        let c1 = cross(a, b, p);
-        let c2 = cross(b, c, p);
-        let c3 = cross(c, a, p);
-        c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
-    };
-    idx.clear();
-    idx.extend(0..n);
-    let mut guard = 0usize;
-    while idx.len() > 3 && guard < idx.len() * idx.len() + 4 {
-        guard += 1;
-        let m = idx.len();
-        let mut clipped = false;
-        for i in 0..m {
-            let ia = idx[(i + m - 1) % m];
-            let ib = idx[i];
-            let ic = idx[(i + 1) % m];
-            if cross(pts[ia], pts[ib], pts[ic]) <= 1e-12 {
-                continue;
-            }
-            let any_inside = idx
-                .iter()
-                .copied()
-                .any(|k| k != ia && k != ib && k != ic && in_tri(pts[k], pts[ia], pts[ib], pts[ic]));
-            if !any_inside {
-                out.push([ring[ia], ring[ib], ring[ic]]);
-                idx.remove(i);
-                clipped = true;
-                break;
-            }
-        }
-        if !clipped {
-            // Degenerate fallback: fan remaining vertices.
-            for i in 1..idx.len() - 1 {
-                out.push([ring[idx[0]], ring[idx[i]], ring[idx[i + 1]]]);
-            }
-            return out;
-        }
-    }
-    if idx.len() == 3 {
-        out.push([ring[idx[0]], ring[idx[1]], ring[idx[2]]]);
-    }
-    out
-}
-
-/// STL uses only positions and face winding. Transform the position array
-/// once when necessary, without touching any other mesh attribute.
-fn facets(model: &Model, mut emit: impl FnMut([Vec3; 4]) -> io::Result<()>) -> io::Result<()> {
-    let mut scratch = Triangulation::default();
-    let mut reversed = Vec::new();
-    for mesh in &model.meshes {
-        let transform = mesh.matrix();
-        let mirrored = DMat3::from_mat4(transform.as_dmat4()).determinant() < 0.;
-        let positions: Cow<'_, [[f32; 3]]> = if mesh.transform == ba_scene_graph::IDENTITY {
-            Cow::Borrowed(&mesh.positions)
-        } else {
-            Cow::Owned(mesh.positions.iter().map(|&p| transform.transform_point3(p.into()).to_array()).collect())
-        };
-        for face in mesh.faces() {
-            let mut ring = &mesh.corners[face];
-            if mirrored && ring.len() > 1 {
-                reversed.clear();
-                reversed.push(ring[0]);
-                reversed.extend(ring[1..].iter().rev().copied());
-                ring = &reversed;
-            }
-            for tri in triangulate_ring(ring, &positions, &mut scratch) {
-                let [a, b, c] = tri.map(|v| Vec3::from_array(positions[v as usize]));
-                let normal = (b - a).cross(c - a).normalize_or_zero();
-                emit([normal, a, b, c])?;
-            }
-        }
-    }
-    Ok(())
-}
-
+/// A reader's model as binary STL in world space.
 pub fn write(model: &Model) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    write_binary_to(model, &mut out).map_err(|e| e.to_string())?;
+    super::mesh_export::model_stl(model, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
-}
-
-/// Binary STL of every mesh in world space. Polygons are triangulated.
-pub fn write_binary_to(model: &Model, mut out: impl Write) -> io::Result<()> {
-    let count = u32::try_from(model.triangle_count()).map_err(|_| io::Error::new(
-        io::ErrorKind::InvalidInput, "an STL file holds at most 4294967295 triangles",
-    ))?;
-    let mut header = [0u8; 84];
-    header[..15].copy_from_slice(b"Baku binary STL");
-    header[80..].copy_from_slice(&count.to_le_bytes());
-    out.write_all(&header)?;
-    facets(model, |vertices| {
-        let mut wire = [0; 50];
-        for (slot, value) in wire[..48].as_chunks_mut::<4>().0.iter_mut()
-            .zip(vertices.iter().flat_map(Vec3::to_array))
-        {
-            *slot = value.to_le_bytes();
-        }
-        out.write_all(&wire)
-    })
-}
-
-/// ASCII STL of every mesh in world space.
-pub fn write_ascii_to(model: &Model, solid_name: &str, mut out: impl Write) -> io::Result<()> {
-    let clean = solid_name.chars().map(|c| if c.is_control() { '_' } else { c }).collect::<String>();
-    let name = if clean.trim().is_empty() { "Baku" } else { clean.trim() };
-    writeln!(out, "solid {name}")?;
-    facets(model, |[n, a, b, c]| {
-        writeln!(out, "  facet normal {:e} {:e} {:e}\n    outer loop", n.x, n.y, n.z)?;
-        for v in [a, b, c] {
-            writeln!(out, "      vertex {:e} {:e} {:e}", v.x, v.y, v.z)?;
-        }
-        out.write_all(b"    endloop\n  endfacet\n")
-    })?;
-    writeln!(out, "endsolid {name}")
 }
 
 struct Soup {
     mesh: Mesh,
-    seen: HashMap<[u32; 3], u32>,
+    seen: FxHashMap<[u32; 3], u32>,
+    face_heads: Vec<u32>,
+    face_next: Vec<u32>,
+    overflow_faces: FxHashSet<[u32; 3]>,
+    previous: [([u32; 3], u32); 3],
+    facet_normals: bool,
 }
 
 impl Soup {
-    fn new(name: &str) -> Self {
+    fn new(name:&str,facet_normals:bool)->Self {
         Self {
             mesh: Mesh::named(name),
-            seen: HashMap::new(),
+            seen: FxHashMap::default(),
+            face_heads: Vec::new(),
+            face_next: Vec::new(),
+            overflow_faces: FxHashSet::default(),
+            previous: [([0; 3], u32::MAX); 3],
+            facet_normals,
         }
     }
 
-    fn triangle(&mut self, _normal: [f32; 3], corners: [[f32; 3]; 3]) {
-        let ring = corners.map(|p| {
+    fn triangle(&mut self, normal: [f32; 3], corners: [[f32; 3]; 3]) {
+        // Consecutive facets usually share vertices, so try last facet's
+        // indices before looking them up in the full vertex table.
+        self.previous = corners.map(|p| {
             let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
-            let next = self.mesh.positions.len() as u32;
-            *self.seen.entry(key).or_insert_with(|| {
-                self.mesh.positions.push(p);
-                next
-            })
+            let cached = self.previous.iter().find(|&&(point, index)| point == key && index != u32::MAX);
+            let index = cached.map_or_else(|| {
+                let next = self.mesh.positions.len() as u32;
+                *self.seen.entry(key).or_insert_with(|| {
+                    self.mesh.positions.push(p);
+                    self.face_heads.push(u32::MAX);
+                    next
+                })
+            }, |&(_, index)| index);
+            (key, index)
         });
-        // Match Blender 5.3 wm.stl_import default (use_facet_normal = false):
-        // do not attach stored facet normals as custom split normals.
+        let ring = self.previous.map(|(_, index)| index);
+        let [a, b, c] = ring;
+        if a == b || a == c || b == c {
+            return;
+        }
+        // A vertex normally starts only a handful of triangles. Keep those
+        // in the already ordered corner column instead of a mesh-wide hash.
+        let head = &mut self.face_heads[a as usize];
+        let mut next = *head;
+        let mut scanned = 0;
+        while next != u32::MAX && scanned < 8 {
+            let index = next as usize;
+            if self.mesh.corners[3 * index + 1..3 * index + 3] == [b, c] {
+                return;
+            }
+            next = self.face_next[index];
+            scanned += 1;
+        }
+        if scanned < 8 {
+            let index = self.face_next.len() as u32;
+            self.face_next.push(*head);
+            *head = index;
+        } else if self.overflow_faces.insert(ring) {
+            self.face_next.push(u32::MAX);
+        } else {
+            return;
+        }
         self.mesh.push_face(&ring);
+        if self.facet_normals {
+            self.mesh.sharp_faces.get_or_insert_with(Vec::new).push(true);
+            self.mesh.normals.extend([Vec3::from_array(normal).normalize_or_zero().to_array(); 3]);
+        }
     }
 }
 
-fn binary(bytes: &[u8], name: &str) -> Result<Model, String> {
+fn binary(bytes:&[u8],name:&str,facet_normals:bool)->Result<Model,String> {
     let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
     let body = &bytes[84..];
     if body.len() / 50 < count {
@@ -216,14 +94,20 @@ fn binary(bytes: &[u8], name: &str) -> Result<Model, String> {
             body.len() / 50
         ));
     }
-    let mut soup = Soup::new(name);
-    for record in body.as_chunks::<50>().0.iter().take(count) {
-        let mut values = [0f32; 12];
-        for (value, chunk) in values.iter_mut().zip(record.as_chunks::<4>().0) {
-            *value = f32::from_le_bytes(*chunk);
+    let mut soup = Soup::new(name, facet_normals);
+    if let Some(corners) = count.checked_mul(3) {
+        soup.mesh.corners.reserve(corners);
+        if facet_normals {
+            soup.mesh.normals.reserve(corners);
         }
-        let v = |i: usize| [values[i], values[i + 1], values[i + 2]];
-        soup.triangle(v(0), [v(3), v(6), v(9)]);
+    }
+    soup.mesh.face_offsets.reserve(count.saturating_add(1));
+    soup.face_next.reserve(count);
+    for record in &body.as_chunks::<50>().0[..count] {
+        let words = record.as_chunks::<4>().0;
+        let xyz = |i: usize| [words[i], words[i + 1], words[i + 2]].map(f32::from_le_bytes);
+        let normal = if facet_normals { xyz(0) } else { [0.; 3] };
+        soup.triangle(normal, [xyz(3), xyz(6), xyz(9)]);
     }
     Ok(Model {
         meshes: vec![soup.mesh],
@@ -231,9 +115,9 @@ fn binary(bytes: &[u8], name: &str) -> Result<Model, String> {
     })
 }
 
-fn ascii(text: &str, name: &str) -> Result<Model, String> {
+fn ascii(text:&str,name:&str,facet_normals:bool)->Result<Model,String> {
     let mut model = Model::default();
-    let mut soup = Soup::new(name);
+    let mut soup=Soup::new(name,facet_normals);
     let mut normal = [0.0; 3];
     let mut ring: Vec<[f32; 3]> = Vec::new();
     let triple = |fields: &[&str], line: usize| -> Result<[f32; 3], String> {
@@ -259,7 +143,7 @@ fn ascii(text: &str, name: &str) -> Result<Model, String> {
                 if soup.mesh.face_count() > 0 {
                     model
                         .meshes
-                        .push(std::mem::replace(&mut soup, Soup::new(name)).mesh);
+                        .push(std::mem::replace(&mut soup,Soup::new(name,facet_normals)).mesh);
                 }
                 soup.mesh.name = if rest.is_empty() {
                     name.to_owned()
@@ -285,8 +169,31 @@ fn ascii(text: &str, name: &str) -> Result<Model, String> {
     Ok(model)
 }
 
+#[test]
+fn parity_files_stl_deduplicates_dense_vertex_fans_in_file_order() {
+    let facet = |a: usize, b: usize| {
+        format!("facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex {a} 1 0\nvertex {b} 0 0\nendloop\nendfacet\n")
+    };
+    let mut source = "solid Fan\n".to_owned();
+    for n in 1..=12 {
+        source.push_str(&facet(n, n));
+    }
+    source.push_str(&facet(12, 12));
+    source.push_str(&facet(1, 1));
+    let model = read_with_facets(source.as_bytes(), "Fan", true).unwrap();
+    let mesh = &model.meshes[0];
+    assert_eq!(mesh.face_count(), 12);
+    assert_eq!(mesh.corners[..3], [0, 1, 2]);
+    assert_eq!(mesh.corners[33..], [0, 23, 24]);
+    assert_eq!(mesh.normals[35], [0., 0., 1.]);
+}
+
 /// Read a binary or ASCII STL; one mesh per solid, vertices welded by position.
-pub fn read(bytes: &[u8], name: &str) -> Result<Model, String> {
+pub fn read(bytes:&[u8],name:&str)->Result<Model,String> {
+    read_with_facets(bytes,name,false)
+}
+
+pub(super) fn read_with_facets(bytes:&[u8],name:&str,facet_normals:bool)->Result<Model,String> {
     // A binary file may begin with "solid" too: its length decides.
     let binary_len = (bytes.len() >= 84)
         .then(|| 84 + u64::from(u32::from_le_bytes(bytes[80..84].try_into().unwrap())) * 50);
@@ -299,9 +206,9 @@ pub fn read(bytes: &[u8], name: &str) -> Result<Model, String> {
         if bytes.len() < 84 {
             return Err("the STL file is shorter than its 84-byte header".into());
         }
-        binary(bytes, name)?
+        binary(bytes,name,facet_normals)?
     } else {
-        ascii(&String::from_utf8_lossy(bytes), name)?
+        ascii(&String::from_utf8_lossy(bytes),name,facet_normals)?
     };
     if model.meshes.iter().all(|mesh| mesh.face_count() == 0) {
         return Err("the STL file has no triangles".into());

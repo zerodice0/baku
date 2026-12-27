@@ -87,6 +87,27 @@ mod node_types;
 #[cfg(feature = "script")]
 mod ops;
 #[cfg(feature = "script")]
+mod ui;
+/// Studio's interface records, drawn by the session's warm interface VM.
+#[cfg(feature = "script")]
+pub(crate) fn ui_records(
+    session: &mut Session<'_>,
+    requests: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, ba_protocol::CommandError> {
+    ui::serve::serve(session, requests)
+}
+#[cfg(feature = "script")]
+pub use ops::clip_mask::clip_preview_frame;
+#[cfg(feature = "script")]
+pub use ops::transform::interactive::{InteractiveTransform, TransformContext, TransformInput, TransformPreview, TransformRay};
+#[cfg(feature = "script")]
+pub use ops::sculpt_paint::stroke::{InteractiveStroke, StrokeBegin, StrokeContext, StrokePreview, StrokeSample, StrokeViewport};
+#[cfg(feature = "script")]
+#[path = "ops/python_host/runtime.rs"]
+mod python_runtime;
+#[cfg(feature = "script")]
+pub use scope::PythonSession;
+#[cfg(feature = "script")]
 mod post;
 #[cfg(feature = "script")]
 mod post_files;
@@ -146,8 +167,9 @@ pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// program runs on, in the order the program calls, and may change or replace the document.
 pub trait CommandHost {
     /// Every command the session serves, by name. `script.run`, `job.*` and what the program's
-    /// origin may not run are left out of its `ba` namespace here.
-    fn commands(&self) -> Vec<String>;
+    /// origin may not run are left out of its `ba` namespace here. A borrowed catalog is
+    /// already sorted and unique; an owned catalog will be normalized by the runner.
+    fn commands(&self) -> std::borrow::Cow<'static, [String]>;
 
     /// Whether the call may change the document (the command's `scene_write` for these
     /// parameters). A run of calls that cannot reports no change.
@@ -174,12 +196,26 @@ pub trait CommandHost {
     /// A successful probe reverted an authored edit; invalidate observations of the probe.
     fn rolled_back_write(&mut self) {}
 
+    /// Observations and external inputs from the previous file do not carry into startup.
+    fn factory_startup_opened(&mut self) {}
+
     /// The session's file journal. The program's `fs.write` goes through it, and so do the
     /// tracked writes of the commands it calls.
     fn files(&mut self) -> &mut dyn FileTracking;
 
     fn private_tempdir(&self) -> Option<&Path> { None }
     fn clipboard(&mut self) -> Option<&mut String> { None }
+    #[cfg(feature = "script")]
+    fn python_session(&mut self) -> Option<&mut PythonSession> { None }
+
+    /// Desktop hosts opt in so session-only copies do not need to encode PNG.
+    fn has_image_clipboard(&self) -> bool { false }
+
+    /// PNG from the desktop clipboard. Session-only hosts return `None`.
+    fn image_clipboard_png(&mut self) -> Result<Option<Vec<u8>>, CommandError> { Ok(None) }
+
+    /// Publish a display-ready PNG; hosts without a desktop retain the in-engine clipboard.
+    fn set_image_clipboard_png(&mut self, _png: &[u8]) -> Result<(), CommandError> { Ok(()) }
 
     /// `post.save`: a `session.save` of a copy, after the run committed. `params.path` is a
     /// private name beside `published`, and `publish` checks the file the save wrote, links it
@@ -244,8 +280,8 @@ impl CommandHost for NoCommands {
         &mut self.files
     }
 
-    fn commands(&self) -> Vec<String> {
-        Vec::new()
+    fn commands(&self) -> std::borrow::Cow<'static, [String]> {
+        std::borrow::Cow::Borrowed(&[])
     }
 
     fn dispatch(
@@ -411,6 +447,20 @@ pub fn run_text_scripts(
     session: &mut Session<'_>,
     request: &Value,
 ) -> Result<Vec<String>, CommandError> {
+    if in_script() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "session.open: run_scripts cannot start inside a running program",
+        ));
+    }
+    run_open_text_scripts(session, request)
+}
+
+#[cfg(feature = "script")]
+pub(crate) fn run_open_text_scripts(
+    session: &mut Session<'_>,
+    request: &Value,
+) -> Result<Vec<String>, CommandError> {
     use serde_json::json;
     use std::time::{Duration, Instant};
 
@@ -438,12 +488,7 @@ pub fn run_text_scripts(
             }))
     }
 
-    if in_script() {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "session.open: run_scripts cannot start inside a running program",
-        ));
-    }
+    let enclosing = budget::enclosing_budget();
     // The clock starts before the blocks are read: that work is the file's too.
     let started = Instant::now();
     let blocks = texts::registered(
@@ -462,7 +507,9 @@ pub fn run_text_scripts(
         )
     })?;
     let (frozen_ms, frozen_from) = budget(&json!({}), session.config);
-    let total = Duration::from_millis(MAX_AUTORUN_MS);
+    let total = Duration::from_millis(MAX_AUTORUN_MS).min(
+        enclosing.as_ref().map_or(Duration::MAX, |clock| clock.remaining().unwrap_or_default()),
+    );
     let generation = session.engine.file_generation();
     let replaced = || {
         CommandError::new(
@@ -537,6 +584,9 @@ pub fn run_text_scripts(
     }
     Ok(ran)
 }
+
+#[cfg(not(feature = "script"))]
+pub(crate) use run_text_scripts as run_open_text_scripts;
 
 /// Without the VM there is nothing to run a file's scripts with.
 #[cfg(not(feature = "script"))]

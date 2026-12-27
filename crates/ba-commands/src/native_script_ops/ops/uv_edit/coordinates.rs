@@ -5,13 +5,22 @@ pub(super) fn move_axis(e: &mut NativeEngine, k: &Kw, t: &Targets) -> Rna<&'stat
     let ty=choice(k,"type","UDIM",&["UDIM","PIXEL","DYNAMIC"])?;
     let axis=usize::from(choice(k,"axis","X",&["X","Y"])?=="Y");
     let distance=k.get("distance").map_or(Ok(1),|v|v.as_i64().and_then(|n|i32::try_from(n).ok()).ok_or_else(||ShimError::value(format!("'distance={v}' expects an integer"))))?;
-    if ty!="UDIM" {return Err(ShimError::unsupported(format!("'type={ty}' needs the UV editor image size or grid spacing")));}
+    let divisor=match ty {
+        "PIXEL"=>super::super::uv_image::image_size(e,t)[axis],
+        "DYNAMIC"=> {
+            let space=super::super::uv_image::space(e,t).ok_or_else(||ShimError::missing("no UV editor"))?;
+            let size=e.value(space)?.field("custom_grid_subdiv").and_then(|a|a.at(axis)).map_or(1,|v|v.int(""));
+            size.max(1) as f32
+        }
+        _=>1.,
+    };
     if distance==0 {return OK;}
+    let delta=f64::from(distance as f32/divisor);
     let s=Settings::read(e)?;
     for mut m in load(e,t,s)? {
         let loops:Vec<_>=m.selected_loops(s).collect();
         if loops.is_empty() {continue;}
-        for l in loops {m.coords[l][axis]+=f64::from(distance);}
+        for l in loops {m.coords[l][axis]+=delta;}
         m.save_uv(e)?;
     }
     OK
@@ -24,9 +33,53 @@ fn cell(p: DVec2, threshold: f64) -> Cell {
 fn neighbors([x,y]:Cell)->impl Iterator<Item=Cell> {
     (-1i64..=1).flat_map(move|i| (-1i64..=1).map(move|j|[x.saturating_add(i),y.saturating_add(j)]))
 }
-fn root(parent:&mut [usize],mut i:usize)->usize {
-    while parent[i]!=i {parent[i]=parent[parent[i]];i=parent[i];}
-    i
+fn uv_kd_balance(ids:&mut [usize],points:&[(usize,usize,DVec2)],axis:usize) {
+    if ids.len()<2 {return;}
+    let median=ids.len()/2;
+    let (mut left,mut right)=(0,ids.len()-1);
+    let axis_value=|id:usize|points[id].2[axis] as f32;
+    while left<right {
+        let pivot=axis_value(ids[right]);
+        let mut i=left;
+        let mut j=right-1;
+        loop {
+            while axis_value(ids[i])<pivot {i+=1;}
+            while axis_value(ids[j])>pivot&&j>left {j-=1;}
+            if i>=j {break;}
+            ids.swap(i,j);
+            i+=1;
+            j-=1;
+        }
+        ids.swap(i,right);
+        if i>=median {right=i-1;}
+        if i<=median {left=i+1;}
+    }
+    let (lo,hi)=ids.split_at_mut(median);
+    uv_kd_balance(lo,points,1-axis);
+    uv_kd_balance(&mut hi[1..],points,1-axis);
+}
+
+fn uv_kd_mark(ids:&[usize],points:&[(usize,usize,DVec2)],root:usize,range:f32,axis:usize,owners:&mut [usize]) -> bool {
+    if ids.is_empty() {return false;}
+    let median=ids.len()/2;
+    let i=ids[median];
+    let axis=if ids.len()==1 {0}else{axis};
+    let p=points[root].2.as_vec2();
+    let q=points[i].2.as_vec2();
+    let mut found=false;
+    if p[axis]+range<=q[axis] {
+        return uv_kd_mark(&ids[..median],points,root,range,1-axis,owners);
+    }
+    if p[axis]-range>=q[axis] {
+        return uv_kd_mark(&ids[median+1..],points,root,range,1-axis,owners);
+    }
+    if i!=root&&owners[i]==usize::MAX&&p.distance_squared(q)<=range*range {
+        owners[i]=root;
+        found=true;
+    }
+    found|=uv_kd_mark(&ids[..median],points,root,range,1-axis,owners);
+    found|=uv_kd_mark(&ids[median+1..],points,root,range,1-axis,owners);
+    found
 }
 
 pub(super) fn merge(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str> {
@@ -51,9 +104,7 @@ pub(super) fn merge(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str> {
             for l in m.range(f) {
                 let p=m.coords[l];
                 if m.selected(f,l,s) {
-                    let i=chosen.len();
                     chosen.push((o,l,p));
-                    if !to_unselected {targets.entry(cell(p,threshold)).or_default().push((i,p));}
                 } else if to_unselected {
                     targets.entry(cell(p,threshold)).or_default().push((0,p));
                 }
@@ -64,37 +115,33 @@ pub(super) fn merge(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str> {
     if to_unselected {
         for (i,&(_,_,p)) in chosen.iter().enumerate() {
             let mut best=limit;
-            let mut tie=false;
             for (_,q) in neighbors(cell(p,threshold)).filter_map(|id|targets.get(&id)).flatten() {
                 let dist=p.distance_squared(*q);
-                if dist<best {best=dist;new[i]=Some(*q);tie=false;}
-                else if dist==best && new[i].is_some_and(|a|a!=*q) {tie=true;}
+                if dist<best {best=dist;new[i]=Some(*q);}
             }
-            if tie {return Err(ShimError::unsupported(format!("'threshold={threshold}' finds equally near distinct unselected UVs")));}
         }
     } else {
-        let mut parent:Vec<_>=(0..chosen.len()).collect();
-        for (i,&(_,_,p)) in chosen.iter().enumerate() {
-            for &(j,q) in neighbors(cell(p,threshold)).filter_map(|id|targets.get(&id)).flatten() {
-                if j<i && p.distance_squared(q)<=limit {
-                    let a=root(&mut parent,i);
-                    let b=root(&mut parent,j);
-                    if a!=b {parent[a.max(b)]=a.min(b);}
-                }
+        let mut ids:Vec<_>=(0..chosen.len()).collect();
+        let mut owners=vec![usize::MAX;ids.len()];
+        uv_kd_balance(&mut ids,&chosen,0);
+        for &i in &ids {
+            if owners[i]==usize::MAX&&uv_kd_mark(&ids,&chosen,i,threshold as f32,0,&mut owners) {
+                owners[i]=i;
             }
         }
-        let mut groups=HashMap::<usize,Vec<usize>>::new();
-        for i in 0..parent.len() {groups.entry(root(&mut parent,i)).or_default().push(i);}
-        for group in groups.values().filter(|g|g.len()>1) {
-            let mut hi=DVec2::splat(f64::NEG_INFINITY);
-            let mut lo=DVec2::splat(f64::INFINITY);
-            let mut sum=DVec2::ZERO;
-            for &i in group {let p=chosen[i].2;hi=hi.max(p);lo=lo.min(p);sum+=p;}
-            if hi.distance_squared(lo)>limit && group.iter().enumerate().any(|(i,&a)|group[..i].iter().any(|&b|chosen[a].2.distance_squared(chosen[b].2)>limit)) {
-                return Err(ShimError::unsupported(format!("'threshold={threshold}' yields overlapping distance clusters without a unique merge")));
+        let mut sums=vec![(glam::Vec2::ZERO,0u32);ids.len()];
+        for (i,&root) in owners.iter().enumerate() {
+            if root!=usize::MAX {
+                let entry=&mut sums[root];
+                entry.0+=chosen[i].2.as_vec2();
+                entry.1+=1;
             }
-            let mean=sum/(group.len() as f64);
-            for &i in group {new[i]=Some(mean);}
+        }
+        for (i,root) in owners.into_iter().enumerate() {
+            if root!=usize::MAX {
+                let (sum,n)=sums[root];
+                new[i]=Some((sum/n as f32).as_dvec2());
+            }
         }
     }
     let mut dirty=vec![false;meshes.len()];

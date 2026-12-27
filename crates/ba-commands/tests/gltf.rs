@@ -1577,7 +1577,7 @@ return [base.strips.length, ad.nla_tracks.length];
             "the multi-strip track was not evaluated across both strips: {nla}"
         );
 
-        // An option the native exporter cannot honour fails by name instead of changing meaning.
+        // The Khronos meshopt extension is written when asked for.
         let error = {
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
             script_json(
@@ -1588,11 +1588,13 @@ return [base.strips.length, ad.nla_tracks.length];
                 ),
             )
         };
+        assert!(error.is_null(), "KHR_meshopt_compression failed: {error}");
+        let written = gltf_json(&dir.join("bad.glb"));
         assert!(
-            error
-                .as_str()
-                .is_some_and(|message| message.contains("KHR_meshopt_compression")),
-            "an unsupported meshopt extension was accepted: {error}"
+            written["extensionsUsed"]
+                .as_array()
+                .is_some_and(|used| used.contains(&json!("KHR_meshopt_compression"))),
+            "{written}"
         );
         let rejected = handlers.dispatch(
             "asset.export",
@@ -1609,5 +1611,196 @@ return [base.strips.length, ad.nla_tracks.length];
         if std::env::var_os("BA_GLTF_TEST_DIR").is_none() {
             let _ = std::fs::remove_dir_all(&dir);
         }
+    });
+}
+
+/// The float rows of one accessor of a GLB.
+fn glb_rows(path: &Path, accessor: &Value) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap();
+    let doc = gltf_json(path);
+    let json_length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let bin = &bytes[20 + json_length + 8..];
+    let accessor = &doc["accessors"][accessor.as_u64().unwrap() as usize];
+    let view = &doc["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+    let width = match accessor["type"].as_str().unwrap() {
+        "SCALAR" => 1,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        other => panic!("unexpected accessor type {other}"),
+    };
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let count = accessor["count"].as_u64().unwrap() as usize * width;
+    bin[start..start + count * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn animation_channels_modes_and_pointers_export_and_reimport() {
+    shared_engine(|engine| {
+        let specs = SpecRegistry::load_all();
+        let names = HandlerRegistry::new().names();
+        let mut state = SessionState::new("test-gltf-animation");
+        let mut cfg = BaConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        engine.file_reset(64, 64, 4, 24).unwrap();
+        script_json(
+            &mut make_ctx(engine, &mut state, &mut cfg, &specs, &names),
+            r#"
+for (const o of [...D.objects]) D.objects.remove(o);
+C.scene.frame_start = 1;
+C.scene.frame_end = 5;
+const me = D.meshes.new('Quad');
+me.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
+const ob = D.objects.new('Mover', me);
+C.scene.collection.objects.link(ob);
+ob.location = [0, 0, 0]; ob.keyframe_insert('location', {frame: 1});
+ob.location = [2, 0, 0]; ob.keyframe_insert('location', {frame: 5});
+ob.shape_key_add({name: 'Basis', from_mix: false});
+const up = ob.shape_key_add({name: 'Up', from_mix: false});
+up.data.foreach_set('co', new Float32Array([0,0,1, 1,0,1, 0,1,1]));
+up.value = 0; up.keyframe_insert('value', {frame: 1});
+up.value = 1; up.keyframe_insert('value', {frame: 5});
+const mat = D.materials.new('Glow');
+mat.use_nodes = true;
+const bsdf = [...mat.node_tree.nodes].find((n) => n.bl_idname === 'ShaderNodeBsdfPrincipled');
+const roughness = bsdf.inputs['Roughness'];
+roughness.default_value = 0.2; roughness.keyframe_insert('default_value', {frame: 1});
+roughness.default_value = 0.8; roughness.keyframe_insert('default_value', {frame: 5});
+me.materials.append(mat);
+const cam = D.cameras.new('Eye');
+cam.lens = 50; cam.keyframe_insert('lens', {frame: 1});
+cam.lens = 80; cam.keyframe_insert('lens', {frame: 5});
+C.scene.collection.objects.link(D.objects.new('Eye', cam));
+const arm = D.armatures.new('Rig');
+const rig = D.objects.new('Rig', arm);
+C.scene.collection.objects.link(rig);
+C.view_layer.objects.active = rig;
+bpy.ops.object.mode_set({mode: 'EDIT'});
+const bone = arm.edit_bones.new('Root');
+bone.head = [0, 0, 0]; bone.tail = [0, 0, 1];
+bpy.ops.object.mode_set({mode: 'OBJECT'});
+const pose = rig.pose.bones['Root'];
+pose.location = [0, 0, 0]; pose.keyframe_insert('location', {frame: 1});
+pose.location = [0, 1, 0]; pose.keyframe_insert('location', {frame: 5});
+return true;
+"#,
+        );
+
+        let mut export = |engine: &mut NativeEngine, file: &str, extra: &str| -> PathBuf {
+            let path = dir.path().join(file);
+            let status = script_json(
+                &mut make_ctx(engine, &mut state, &mut cfg, &specs, &names),
+                &format!(
+                    "return bpy.ops.export_scene.gltf({{filepath: {:?}, export_cameras: true, export_pointer_animation: true{extra}}});",
+                    path.to_string_lossy()
+                ),
+            );
+            assert_eq!(status, json!(["FINISHED"]), "{file}");
+            path
+        };
+        // Every channel of every animation: (target, samples, interpolation).
+        let channels = |path: &Path| -> Vec<(String, Vec<f32>, String)> {
+            let doc = gltf_json(path);
+            let mut out = Vec::new();
+            for animation in doc["animations"].as_array().unwrap_or_else(|| panic!("{doc}")) {
+                for channel in animation["channels"].as_array().unwrap() {
+                    let target = &channel["target"];
+                    let name = match target["node"].as_u64() {
+                        Some(node) => format!(
+                            "{}.{}",
+                            doc["nodes"][node as usize]["name"].as_str().unwrap(),
+                            target["path"].as_str().unwrap()
+                        ),
+                        None => target["extensions"]["KHR_animation_pointer"]["pointer"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    };
+                    let sampler = &animation["samplers"][channel["sampler"].as_u64().unwrap() as usize];
+                    out.push((
+                        name,
+                        glb_rows(path, &sampler["output"]),
+                        sampler["interpolation"].as_str().unwrap().to_owned(),
+                    ));
+                }
+            }
+            out
+        };
+        let find = |list: &[(String, Vec<f32>, String)], name: &str| -> (Vec<f32>, String) {
+            list.iter()
+                .find(|c| c.0 == name)
+                .map(|c| (c.1.clone(), c.2.clone()))
+                .unwrap_or_else(|| panic!("no channel {name} in {:?}", list.iter().map(|c| &c.0).collect::<Vec<_>>()))
+        };
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} != {b}");
+
+        let actions = export(engine, "actions.glb", "");
+        let list = channels(&actions);
+        let (moved, _) = find(&list, "Mover.translation");
+        assert_eq!(moved.len(), 15, "five sampled frames");
+        close(moved[12], 2.0);
+        let (weights, _) = find(&list, "Mover.weights");
+        close(weights[0], 0.0);
+        close(weights[weights.len() - 1], 1.0);
+        let (bone, _) = find(&list, "Root.translation");
+        close(bone[1], 0.0);
+        close(bone[bone.len() - 2], 1.0);
+        let (rough, _) = find(&list, "/materials/0/pbrMetallicRoughness/roughnessFactor");
+        close(rough[0], 0.2);
+        close(rough[rough.len() - 1], 0.8);
+        let (yfov, _) = find(&list, "/cameras/0/perspective/yfov");
+        assert!(yfov[0] > yfov[yfov.len() - 1], "a longer lens narrows the view: {yfov:?}");
+
+        for (file, extra, object) in [
+            ("active.glb", ", export_animation_mode: 'ACTIVE_ACTIONS'", "Mover.translation"),
+            ("broadcast.glb", ", export_animation_mode: 'BROADCAST'", "Mover.translation"),
+            ("scene.glb", ", export_animation_mode: 'SCENE'", "Mover.translation"),
+        ] {
+            let path = export(engine, file, extra);
+            let (moved, _) = find(&channels(&path), object);
+            close(moved[moved.len() - 3], 2.0);
+        }
+        export(engine, "tracks.glb", ", export_animation_mode: 'NLA_TRACKS'");
+
+        let keys = export(engine, "keys.glb", ", export_force_sampling: false");
+        let (curve, interpolation) = find(&channels(&keys), "Mover.translation");
+        assert_eq!(interpolation, "CUBICSPLINE");
+        // In tangent, value and out tangent for each of the two keys.
+        assert_eq!(curve.len(), 18);
+        close(curve[12], 2.0);
+
+        let converted = export(engine, "converted.glb", ", export_convert_animation_pointer: true");
+        assert!(
+            channels(&converted).iter().all(|c| c.0.starts_with('/')),
+            "every channel is a pointer"
+        );
+
+        engine.file_reset(64, 64, 4, 24).unwrap();
+        let imported = script_json(
+            &mut make_ctx(engine, &mut state, &mut cfg, &specs, &names),
+            &format!(
+                r#"
+bpy.ops.import_scene.gltf({{filepath: {:?}}});
+const paths = (id) => [...id.animation_data.nla_tracks].flatMap((track) =>
+    [...track.strips[0].action.layers[0].strips[0].channelbags].flatMap((bag) =>
+        [...bag.fcurves].map((curve) => curve.data_path)));
+return {{
+    material: paths(D.materials['Glow'].node_tree),
+    camera: paths(D.cameras['Eye']),
+    mover: paths(D.objects['Mover']),
+}};"#,
+                converted.to_string_lossy()
+            ),
+        );
+        let has = |key: &str, wanted: &str| {
+            imported[key]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|p| p.as_str().is_some_and(|p| p.contains(wanted))))
+        };
+        assert!(has("material", "inputs["), "{imported}");
+        assert!(has("camera", "lens"), "{imported}");
+        assert!(has("mover", "location"), "{imported}");
     });
 }

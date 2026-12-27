@@ -5,7 +5,7 @@
 //! outward-oriented quad meshes. OpenVDB's adaptive topology is distinct.
 
 use super::mesh_nodes::{Attr, Data, Domain, Geo, Storage, SurfaceTree};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -25,6 +25,27 @@ pub(in crate::blend_bridge::eval) struct FloatGrid {
     pub is_sdf: bool,
     pub values: Vec<f32>,
     pub active: Vec<bool>,
+    /// Active OpenVDB tiles. The dense leaves still carry their samples so
+    /// stencil operators can do random access without tree traversal.
+    pub tiles: Vec<VoxelTile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::blend_bridge::eval) struct VoxelTile {
+    pub origin: [i32; 3],
+    pub extent: i32,
+}
+
+impl VoxelTile {
+    pub(super) fn end(self) -> [i32; 3] {
+        self.origin.map(|i| i.saturating_add(self.extent - 1))
+    }
+
+    pub(super) fn coords(self) -> impl Iterator<Item = [i32; 3]> {
+        let [x, y, z] = self.origin;
+        let [xx, yy, zz] = self.end();
+        (x..=xx).flat_map(move |x| (y..=yy).flat_map(move |y| (z..=zz).map(move |z| [x, y, z])))
+    }
 }
 
 impl FloatGrid {
@@ -42,6 +63,7 @@ impl FloatGrid {
             is_sdf,
             values: Vec::new(),
             active: Vec::new(),
+            tiles: Vec::new(),
         }
     }
 
@@ -52,7 +74,7 @@ impl FloatGrid {
 
     #[inline]
     pub(in crate::blend_bridge::eval) fn len(&self) -> usize {
-        self.values.len()
+        self.active.len()
     }
 
     #[inline]
@@ -220,6 +242,8 @@ impl FloatGrid {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(in crate::blend_bridge::eval) struct VolumeGeo {
     pub grids: Vec<(String, Rc<FloatGrid>)>,
+    pub render_clipping: f32,
+    pub render_velocity_scale: Option<f32>,
 }
 
 /// Keep an external or baked archive opaque until a grid operation can decode it.
@@ -230,31 +254,87 @@ pub(in crate::blend_bridge::eval) enum VolumeComponent {
 }
 
 impl VolumeComponent {
-    pub(in crate::blend_bridge::eval) fn grids(&self) -> Result<&VolumeGeo> {
+    pub(in crate::blend_bridge::eval) fn grids(&self, budget: &mut usize) -> Result<std::borrow::Cow<'_, VolumeGeo>> {
         match self {
-            Self::Grids(grids) => Ok(grids),
-            Self::Archive { source, .. } => bail!(
-                "geometry nodes cannot read OpenVDB grids from '{}'",
-                source.as_deref().unwrap_or("baked volume")
-            ),
+            Self::Grids(grids) => Ok(std::borrow::Cow::Borrowed(grids)),
+            Self::Archive { bytes, source } => read_archive(bytes, None, budget)
+                .map(std::borrow::Cow::Owned)
+                .with_context(|| format!("reading OpenVDB grids from '{}'", source.as_deref().unwrap_or("baked volume"))),
         }
     }
 
-    pub(in crate::blend_bridge::eval) fn grids_mut(&mut self) -> Result<&mut VolumeGeo> {
-        match self {
-            Self::Grids(grids) => Ok(grids),
-            Self::Archive { source, .. } => bail!(
-                "geometry nodes cannot edit OpenVDB grids from '{}'",
-                source.as_deref().unwrap_or("baked volume")
-            ),
-        }
+    pub(in crate::blend_bridge::eval) fn grid_names(&self) -> Result<Vec<&str>> {
+        Ok(match self {
+            Self::Grids(grids) => grids.grids.iter().map(|(name, _)| name.as_str()).collect(),
+            Self::Archive { bytes, source } => {
+                let mut grids = ba_manta::cache::vdb::grid_names(bytes)?;
+                if source.is_some() { grids.sort(); }
+                grids
+            }
+        })
     }
+
+    pub(in crate::blend_bridge::eval) fn grid_info(&self) -> Result<Vec<[&str; 2]>> {
+        Ok(match self {
+            Self::Grids(grids) => grids.grids.iter().map(|(name, _)| [name.as_str(), "FLOAT"]).collect(),
+            Self::Archive { bytes, source } => {
+                let mut grids = ba_manta::cache::vdb::grid_info(bytes)?;
+                if source.is_some() { grids.sort_by_key(|&[name, _]| name); }
+                grids
+            }
+        })
+    }
+
+    pub(in crate::blend_bridge::eval) fn transform(&mut self, transform: Mat4, budget: &mut usize) -> Result<()> {
+        match self {
+            Self::Grids(volume) => {
+                for (_, grid) in &mut volume.grids {
+                    super::charge(budget, grid.len())?;
+                    let grid = Rc::make_mut(grid);
+                    grid.transform = transform * grid.transform;
+                }
+            }
+            Self::Archive { bytes, source } => {
+                let transform = glam::DMat4::from_cols_array(&transform.to_cols_array().map(f64::from));
+                let edited = ba_manta::cache::vdb::transform_archive(
+                    bytes, super::simzone::volume_limit(*budget), source.is_some(),
+                    |mat| (transform * glam::DMat4::from_cols_array(&mat)).to_cols_array(),
+                )?;
+                super::charge(budget, edited.len().div_ceil(12))?;
+                *bytes = edited.into();
+                *source = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::blend_bridge::eval) fn read_archive(
+    bytes: &[u8], name: Option<&str>, budget: &mut usize,
+) -> Result<VolumeGeo> {
+    let mut volume = VolumeGeo::default();
+    for (name, grid) in ba_manta::cache::vdb::float_grids(bytes, name, *budget)? {
+        super::charge(budget, grid.values.len())?;
+        let transform = Mat4::from_cols_array(&grid.transform.map(|v| v as f32));
+        let origin = grid.origin;
+        ensure!(transform.is_finite() && transform.determinant() != 0.0 &&
+            grid.dims.iter().zip(origin).all(|(&n, i)| i > i32::MIN &&
+                i64::from(i) + n as i64 + 8 < i64::from(i32::MAX)),
+            "invalid OpenVDB grid transform or coordinates");
+        volume.grids.push((name.to_owned(), Rc::new(FloatGrid {
+            dims: grid.dims, origin_ijk: origin, transform, background: grid.background,
+            is_sdf: grid.level_set, values: grid.values, active: grid.active,
+            tiles: grid.active_tiles.into_iter().map(|(origin, extent)| VoxelTile { origin, extent }).collect(),
+        })));
+    }
+    Ok(volume)
 }
 
 impl VolumeGeo {
     pub(in crate::blend_bridge::eval) fn single(name: &str, grid: FloatGrid) -> Self {
         Self {
             grids: vec![(name.to_owned(), Rc::new(grid))],
+            ..Self::default()
         }
     }
 
@@ -462,6 +542,7 @@ pub(in crate::blend_bridge::eval) fn mesh_to_sdf_grid(
         is_sdf: true,
         values,
         active,
+        tiles: Vec::new(),
     })
 }
 
@@ -608,6 +689,7 @@ pub(in crate::blend_bridge::eval) fn points_to_sdf_grid(
         is_sdf: true,
         values,
         active,
+        tiles: Vec::new(),
     })
 }
 
@@ -790,6 +872,7 @@ pub(in crate::blend_bridge::eval) fn sdf_grid_boolean(
         is_sdf: true,
         values,
         active,
+        tiles: Vec::new(),
     })
 }
 
@@ -943,6 +1026,7 @@ fn resample_grid(grid: &FloatGrid, scale: f32, budget: &mut usize) -> Result<Flo
         is_sdf: grid.is_sdf,
         values,
         active,
+        tiles: Vec::new(),
     })
 }
 
@@ -978,7 +1062,6 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         return Ok(Geo::default());
     }
     let [nx, ny, nz] = grid.dims;
-    let [ox, oy, oz] = grid.origin_ijk;
     // Pad by 1 background voxel on every side: cells span -1..nx (count nx+1).
     let cx_n = nx + 1;
     let cy_n = ny + 1;
@@ -1010,37 +1093,48 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         }
     };
 
-    // Pass 1: find active cells and their dual vertices.
-    let slice_verts = |cz: usize| -> Vec<(usize, [f32; 3])> {
-            let gz = cz as i32 - 1;
-            let mut local = Vec::new();
-            for cy in 0..cy_n {
+    // Both point offsets and polygon pools follow OpenVDB's root, internal
+    // node, leaf and voxel order. Each worker owns a leaf and never changes
+    // its order, even when scheduling changes.
+    let origin = grid.origin_ijk;
+    let lo = origin.map(|i| i.saturating_sub(1));
+    let hi = std::array::from_fn(|i| origin[i].saturating_add(grid.dims[i] as i32 - 1));
+    let mut leaves: Vec<_> = super::gn_grid_ops::boxes(lo, hi, 8).collect();
+    leaves.sort_unstable_by_key(|&p| super::gn_grid_ops::openvdb_key(p));
+    let verts_for_leaf = |leaf: [i32; 3]| -> Vec<(usize, [f32; 3], u8)> {
+        let index = |i, p| (p - origin[i] + 1) as usize;
+        let [xmin, ymin, zmin] = std::array::from_fn(|i| index(i, lo[i].max(leaf[i])));
+        let [xmax, ymax, zmax] = std::array::from_fn(|i| index(i, hi[i].min(leaf[i] + 7)));
+        let mut local = Vec::new();
+        for cx in xmin..=xmax {
+            let gx = cx as i32 - 1;
+            for cy in ymin..=ymax {
                 let gy = cy as i32 - 1;
-                for cx in 0..cx_n {
-                    let gx = cx as i32 - 1;
-                    let mut vals = [0.0f32; 8];
-                    let mut mask = 0u8;
-                    for (i, c) in CUBE_CORNERS.iter().enumerate() {
-                        let v = sample(gx + c[0], gy + c[1], gz + c[2]);
-                        vals[i] = v;
-                        if is_inside(v) {
-                            mask |= 1 << i;
-                        }
-                    }
+                for cz in zmin..=zmax {
+                    let gz = cz as i32 - 1;
+                    let vals = if cx > 0 && cy > 0 && cz > 0 && cx < nx && cy < ny && cz < nz {
+                        let a = grid.idx(cx - 1, cy - 1, cz - 1);
+                        let b = a + nx;
+                        let c = a + nx * ny;
+                        let d = b + nx * ny;
+                        let v = &grid.values;
+                        [v[a], v[a + 1], v[b], v[b + 1], v[c], v[c + 1], v[d], v[d + 1]]
+                    } else {
+                        CUBE_CORNERS.map(|[x, y, z]| sample(gx + x, gy + y, gz + z))
+                    };
+                    let mask = vals.into_iter().enumerate().fold(0u8, |mask, (i, value)|
+                        mask | (u8::from(is_inside(value)) << i));
                     if mask == 0 || mask == 255 {
                         continue;
                     }
                     let mut sum = Vec3::ZERO;
                     let mut hits = 0u32;
                     for &[a, b] in &CUBE_EDGES {
-                        let ia = (mask & (1 << a)) != 0;
-                        let ib = (mask & (1 << b)) != 0;
-                        if ia == ib {
+                        if (mask >> a ^ mask >> b) & 1 == 0 {
                             continue;
                         }
                         let va = vals[a];
-                        let vb = vals[b];
-                        let denom = vb - va;
+                        let denom = vals[b] - va;
                         let t = if denom.abs() > 1e-12 {
                             ((threshold - va) / denom).clamp(0.0, 1.0)
                         } else {
@@ -1053,30 +1147,27 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
                         sum.z += ca[2] as f32 + (cb[2] - ca[2]) as f32 * t;
                         hits += 1;
                     }
-                    let avg = if hits > 0 {
-                        sum / hits as f32
-                    } else {
-                        Vec3::splat(0.5)
-                    };
+                    let avg = sum / hits as f32;
                     let idx_pos = Vec3::new(
-                        (ox + gx) as f32 + avg.x,
-                        (oy + gy) as f32 + avg.y,
-                        (oz + gz) as f32 + avg.z,
+                        (origin[0] + gx) as f32 + avg.x,
+                        (origin[1] + gy) as f32 + avg.y,
+                        (origin[2] + gz) as f32 + avg.z,
                     );
                     let wp = grid.index_to_world(idx_pos).to_array();
-                    local.push(((cz * cy_n + cy) * cx_n + cx, wp));
+                    local.push(((cz * cy_n + cy) * cx_n + cx, wp, mask));
                 }
             }
-            local
+        }
+        local
     };
-    let work = cx_n.saturating_mul(cy_n).saturating_mul(cz_n).saturating_mul(8);
-    let slice_verts: Vec<_> = if cz_n > 1 && work >= PARALLEL_GRID_WORK {
-        (0..cz_n).into_par_iter().map(slice_verts).collect()
+    let work = cell_count.saturating_mul(8);
+    let leaf_verts: Vec<_> = if leaves.len() > 1 && work >= PARALLEL_GRID_WORK {
+        leaves.into_par_iter().map(verts_for_leaf).collect()
     } else {
-        (0..cz_n).map(slice_verts).collect()
+        leaves.into_iter().map(verts_for_leaf).collect()
     };
 
-    let total_verts: usize = slice_verts.iter().map(Vec::len).sum();
+    let total_verts: usize = leaf_verts.iter().map(Vec::len).sum();
     if total_verts == 0 {
         return Ok(Geo::default());
     }
@@ -1088,25 +1179,20 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
         super::charge(budget, total_verts)?;
         coords.reserve_exact(total_verts);
     }
-    for sv in slice_verts {
-        for (ci, pos) in sv {
-            cell_vert[ci] = positions.len() as i32;
-            positions.push(pos);
-            if adaptivity > 0.0 {
-                coords.push([
-                    (ci % cx_n) as i32 - 1 + grid.origin_ijk[0],
-                    ((ci / cx_n) % cy_n) as i32 - 1 + grid.origin_ijk[1],
-                    (ci / (cx_n * cy_n)) as i32 - 1 + grid.origin_ijk[2],
-                ]);
-            }
+    for &(ci, pos, _) in leaf_verts.iter().flatten() {
+        cell_vert[ci] = positions.len() as i32;
+        positions.push(pos);
+        if adaptivity > 0.0 {
+            coords.push([
+                (ci % cx_n) as i32 - 1 + origin[0],
+                ((ci / cx_n) % cy_n) as i32 - 1 + origin[1],
+                (ci / (cx_n * cy_n)) as i32 - 1 + origin[2],
+            ]);
         }
     }
 
-    let cidx = |cx: usize, cy: usize, cz: usize| -> i32 {
-        cell_vert[(cz * cy_n + cy) * cx_n + cx]
-    };
-
-    // Pass 2: emit quads for each sign-changing grid edge shared by 4 cells.
+    // Only intersected cells own polygons. The saved case masks replace a
+    // second scan of the full dense buffer and keep leaf/voxel/axis order.
     let flip_det = grid.transform.determinant() < 0.0;
     let mut corner_verts = Vec::with_capacity(total_verts * 4);
     let mut face_offsets = Vec::with_capacity(total_verts + 1);
@@ -1116,62 +1202,31 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
             return;
         }
         if flip ^ flip_det {
-            q.swap(1, 3);
+            q.reverse();
         }
         corner_verts.extend_from_slice(&q);
         face_offsets.push(corner_verts.len() as i32);
     };
 
-    for cz in 0..cz_n {
-        let gz = cz as i32 - 1;
-        for cy in 0..cy_n {
-            let gy = cy as i32 - 1;
-            for cx in 0..cx_n {
-                let gx = cx as i32 - 1;
-                let s0 = is_inside(sample(gx, gy, gz));
-                // Edge along +X: (gx,gy,gz) -> (gx+1,gy,gz), shared by (cx, cy-1..=cy, cz-1..=cz)
-                if cy > 0 && cz > 0 {
-                    let sx = is_inside(sample(gx + 1, gy, gz));
-                    if s0 != sx {
-                        let q = [
-                            cidx(cx, cy - 1, cz - 1),
-                            cidx(cx, cy, cz - 1),
-                            cidx(cx, cy, cz),
-                            cidx(cx, cy - 1, cz),
-                        ];
-                        // Normal of q points +X when s0 is inside (sx outside).
-                        push_quad(q, !s0);
-                    }
-                }
-                // Edge along +Y: (gx,gy,gz) -> (gx,gy+1,gz), shared by (cx-1..=cx, cy, cz-1..=cz)
-                if cx > 0 && cz > 0 {
-                    let sy = is_inside(sample(gx, gy + 1, gz));
-                    if s0 != sy {
-                        let q = [
-                            cidx(cx - 1, cy, cz - 1),
-                            cidx(cx - 1, cy, cz),
-                            cidx(cx, cy, cz),
-                            cidx(cx, cy, cz - 1),
-                        ];
-                        // Normal of q points +Y when s0 is inside.
-                        push_quad(q, !s0);
-                    }
-                }
-                // Edge along +Z: (gx,gy,gz) -> (gx,gy,gz+1), shared by (cx-1..=cx, cy-1..=cy, cz)
-                if cx > 0 && cy > 0 {
-                    let sz = is_inside(sample(gx, gy, gz + 1));
-                    if s0 != sz {
-                        let q = [
-                            cidx(cx - 1, cy - 1, cz),
-                            cidx(cx, cy - 1, cz),
-                            cidx(cx, cy, cz),
-                            cidx(cx - 1, cy, cz),
-                        ];
-                        // Normal of q points +Z when s0 is inside.
-                        push_quad(q, !s0);
-                    }
-                }
-            }
+    let slice_stride = cx_n * cy_n;
+    for &(index, _, mask) in leaf_verts.iter().flatten() {
+        let cx = index % cx_n;
+        let cy = (index / cx_n) % cy_n;
+        let cz = index / slice_stride;
+        let inside = mask & 1 != 0;
+        let start = cell_vert[index];
+        if cy > 0 && cz > 0 && inside != (mask & 2 != 0) {
+            let y = index - cx_n;
+            let z = index - slice_stride;
+            push_quad([start, cell_vert[y], cell_vert[z - cx_n], cell_vert[z]], !inside);
+        }
+        if cx > 0 && cz > 0 && inside != (mask & 4 != 0) {
+            let z = index - slice_stride;
+            push_quad([start, cell_vert[z], cell_vert[z - 1], cell_vert[index - 1]], !inside);
+        }
+        if cx > 0 && cy > 0 && inside != (mask & 16 != 0) {
+            let y = index - cx_n;
+            push_quad([start, cell_vert[y], cell_vert[y - 1], cell_vert[index - 1]], inside);
         }
     }
 
@@ -1181,13 +1236,14 @@ pub(in crate::blend_bridge::eval) fn grid_to_mesh(
     let (positions,corner_verts,face_offsets) = adapt_surface(
         positions,corner_verts,face_offsets,&coords,grid,&is_inside,adaptivity,budget,
     )?;
-    let (edges, corner_edges) = build_edges_from_faces(&corner_verts, &face_offsets);
+    let mut mesh = ba_blend::mesh::Mesh { corner_verts, face_offsets, ..Default::default() };
+    super::super::stack_geometry::calc_edges(&mut mesh)?;
     let mut geo = Geo {
         positions,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
+        edges: mesh.edges.into(),
+        corner_verts: mesh.corner_verts.into(),
+        corner_edges: mesh.corner_edges.into(),
+        face_offsets: mesh.face_offsets.into(),
         materials: vec![0],
         complete: true,
         ..Geo::default()
@@ -1435,89 +1491,3 @@ pub(in crate::blend_bridge::eval) fn volume_to_mesh(
     Geo::join(&refs, budget)
 }
 
-/// `GeometryNodeGridToPoints`: converts active voxels to a point cloud with
-/// anonymous attributes for `Value`, `X`, `Y`, `Z`, `Is Tile`, `Extent`.
-pub(in crate::blend_bridge::eval) fn grid_to_points(
-    grid: &FloatGrid,
-    anon_prefix: &str,
-    budget: &mut usize,
-) -> Result<Geo> {
-    if grid.is_empty() {
-        return Ok(Geo::default());
-    }
-    let [nx, ny, nz] = grid.dims;
-    let [ox, oy, oz] = grid.origin_ijk;
-    let mut positions = Vec::new();
-    let mut vals = Vec::new();
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    let mut zs = Vec::new();
-    for x in 0..nx {
-        for y in 0..ny {
-            for z in 0..nz {
-                let i = grid.idx(x, y, z);
-                if !grid.active[i] {
-                    continue;
-                }
-                let ix = ox + x as i32;
-                let iy = oy + y as i32;
-                let iz = oz + z as i32;
-                positions.push(
-                    grid.index_to_world(Vec3::new(ix as f32, iy as f32, iz as f32))
-                        .to_array(),
-                );
-                vals.push(grid.values[i]);
-                xs.push(ix);
-                ys.push(iy);
-                zs.push(iz);
-            }
-        }
-    }
-    let n = positions.len();
-    super::charge(budget, n)?;
-    let attrs = vec![
-        Attr {
-            name: format!("{anon_prefix}Value"),
-            domain: Domain::Point,
-            data: Data::Float(vals),
-            storage: Storage::Array,
-        },
-        Attr {
-            name: format!("{anon_prefix}X"),
-            domain: Domain::Point,
-            data: Data::Int(xs),
-            storage: Storage::Array,
-        },
-        Attr {
-            name: format!("{anon_prefix}Y"),
-            domain: Domain::Point,
-            data: Data::Int(ys),
-            storage: Storage::Array,
-        },
-        Attr {
-            name: format!("{anon_prefix}Z"),
-            domain: Domain::Point,
-            data: Data::Int(zs),
-            storage: Storage::Array,
-        },
-        Attr {
-            name: format!("{anon_prefix}Is Tile"),
-            domain: Domain::Point,
-            data: Data::Bool(vec![false; n]),
-            storage: Storage::Single,
-        },
-        Attr {
-            name: format!("{anon_prefix}Extent"),
-            domain: Domain::Point,
-            data: Data::Int(vec![1; n]),
-            storage: Storage::Single,
-        },
-    ];
-    Ok(Geo {
-        positions,
-        cloud: true,
-        attrs,
-        complete: true,
-        ..Geo::default()
-    })
-}

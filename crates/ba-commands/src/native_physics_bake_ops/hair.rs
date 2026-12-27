@@ -250,12 +250,12 @@ mod tests {
         assert!(expected[SEGMENTS][2] < 0.);
         session.engine.save(&path).unwrap();
         let mut reopened = super::super::NativeEngine::open(path).unwrap();
+        let guides = scene::object(&reopened, "Guides").unwrap();
         for (frame, points) in [(2, rest), (5, expected)] {
             reopened.frame_set(frame).unwrap();
-            assert_eq!(
-                reopened.evaluated_mesh_named("Guides").unwrap().positions,
-                points
-            );
+            // Guide carriers have vertices but no triangles in the render graph.
+            let cage = reopened.object_polygon_mesh(guides, true, &mut Vec::new()).unwrap().unwrap();
+            assert_eq!(cage.positions, points);
         }
     }
 }

@@ -1,5 +1,6 @@
 use super::super::compositor::Curve;
 use super::{Pixel, Raster, Record, Space};
+use rayon::prelude::*;
 
 pub(super) fn byte(v: f32) -> u8 {
     (v.clamp(0., 1.) * 255.).round() as u8
@@ -20,7 +21,9 @@ pub(super) fn encode(v: f32) -> f32 {
 }
 pub(super) fn straight(p: Pixel) -> ([f32; 3], f32) {
     let [r, g, b, a] = p;
-    if a > 0. {
+    if a == 1. {
+        ([r, g, b], a)
+    } else if a > 0. {
         ([r / a, g / a, b / a], a)
     } else {
         ([r, g, b], 0.)
@@ -60,24 +63,8 @@ fn rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
         _ => [v, p, q],
     }
 }
-fn dodge(a: f32, b: f32) -> f32 {
-    if b >= 1. { 1. } else { (a / (1. - b)).min(1.) }
-}
-fn burn(a: f32, b: f32) -> f32 {
-    if b <= 0. {
-        0.
-    } else {
-        (1. - (1. - a) / b).max(0.)
-    }
-}
-fn overlay(a: f32, b: f32) -> f32 {
-    if a < 0.5 {
-        2. * a * b
-    } else {
-        1. - 2. * (1. - a) * (1. - b)
-    }
-}
-
+/// The strip blend modes and the effects sharing their kernels: `a` is the image below, `b`
+/// the strip (for an effect strip, its first and second input).
 pub(super) fn blend(a: Raster, b: Raster, mode: i64, factor: f32) -> Raster {
     if matches!(mode, 8 | 13) && factor == 0. {
         return a;
@@ -85,112 +72,340 @@ pub(super) fn blend(a: Raster, b: Raster, mode: i64, factor: f32) -> Raster {
     if matches!(mode, 8 | 13) && factor == 1. {
         return b;
     }
+    if mode == 0 {
+        return b;
+    }
     let mut a = a;
     a.float |= b.float;
     let float = a.float;
-    for (a, b) in a.pixels_mut().iter_mut().zip(b.pixels.iter().copied()) {
-        *a = mix(*a, b, mode, factor, float);
+    match mode {
+        8 => map_pair(a, b, |p, q| cross(p, q, mode, factor, float)),
+        13 => map_pair(a, b, |p, q| gamma_cross(p, q, mode, factor, float)),
+        9 | 10 | 14 => map_pair(a, b, |p, q| add_sub_mul(p, q, mode, factor, float)),
+        11 | 15 => map_pair(a, b, |p, q| alpha_over(p, q, mode, factor, float)),
+        12 => map_pair(a, b, |p, q| alpha_under(p, q, mode, factor, float)),
+        _ => map_pair(a, b, |p, q| mix(p, q, mode, factor, float)),
+    }
+}
+
+fn map_pair(mut a: Raster, b: Raster, f: impl Fn(Pixel, Pixel) -> Pixel + Sync + Send) -> Raster {
+    if let Some(q) = b.solid {
+        return a.map(|p| *p = f(*p, q));
+    }
+    let pixels = a.pixels_mut();
+    if pixels.len() >= 256 * 256 {
+        pixels.par_iter_mut().with_min_len(8192).zip(b.pixels().par_iter())
+            .for_each(|(p, &q)| *p = f(*p, q));
+    } else {
+        for (p, &q) in pixels.iter_mut().zip(b.pixels().iter()) {
+            *p = f(*p, q);
+        }
     }
     a
+}
+/// The color mix effect, which takes every mode from the color math.
+pub(super) fn color_mix(a: Raster, b: Raster, mode: i64, factor: f32) -> Raster {
+    let mut a = a;
+    a.float |= b.float;
+    let float = a.float;
+    map_pair(a, b, |p, q| mix(p, q, mode, factor, float))
+}
+/// The strip's saturation, then its float conversion, then its multiply (`IMB_saturation`
+/// and `multiply_ibuf`).
+pub(super) fn strip_color(mut raster: Raster, sat: f32, gain: f32, alpha: bool, make_float: bool) -> Raster {
+    if sat != 1. {
+        let float = raster.float;
+        let apply = |c: [f32; 3]| {
+            let [h, s, v] = blend_hsv(c);
+            blend_rgb([h, s * sat, v])
+        };
+        raster = raster.map(|p| {
+            if float {
+                let [r, g, b] = apply([p[0], p[1], p[2]]);
+                *p = [r, g, b, p[3]];
+            } else {
+                let [r, g, b, a] = bytes(*p);
+                let [r, g, b] = apply([r, g, b].map(|v| f32::from(v) / 255.)).map(byte);
+                *p = from_bytes([r, g, b, a]);
+            }
+        });
+    }
+    raster.float |= make_float;
+    if gain != 1. {
+        let float = raster.float;
+        let imul = (256. * gain) as i32;
+        let channels = if alpha { 4 } else { 3 };
+        raster = raster.map(|p| {
+            if float {
+                p[..channels].iter_mut().for_each(|v| *v *= gain);
+            } else {
+                let mut b = bytes(*p);
+                for v in &mut b[..channels] {
+                    *v = ((imul * i32::from(*v)) >> 8).clamp(0, 255) as u8;
+                }
+                *p = from_bytes(b);
+            }
+        });
+    }
+    raster
 }
 pub(super) fn over(background: Pixel, foreground: Pixel, f: f32) -> Pixel {
     let t = 1. - foreground[3] * f;
     std::array::from_fn(|i| background[i] * t + foreground[i] * f)
 }
-fn mix(a: Pixel, b: Pixel, mode: i64, fac: f32, float: bool) -> Pixel {
-    if mode == 8 {
-        if float {
-            return std::array::from_fn(|i| lerp(a[i], b[i], fac));
+/// The straight bytes of a byte image's pixel.
+pub(super) fn bytes(p: Pixel) -> [u8; 4] {
+    let (c, a) = straight(p);
+    [byte(c[0]), byte(c[1]), byte(c[2]), byte(a)]
+}
+pub(super) fn from_bytes(p: [u8; 4]) -> Pixel {
+    let [r, g, b, a] = p.map(|v| f32::from(v) / 255.);
+    let scale = if p[3] > 0 { a } else { 1. };
+    [r * scale, g * scale, b * scale, a]
+}
+fn cross(a: Pixel, b: Pixel, _: i64, fac: f32, float: bool) -> Pixel {
+    if float {
+        return std::array::from_fn(|i| lerp(a[i], b[i], fac));
+    }
+    // The byte CROSS kernel floors its 8.8 fixed-point factor and result.
+    let (a, b) = (bytes(a), bytes(b));
+    let f = (fac * 256.) as u32;
+    from_bytes(std::array::from_fn(|i| {
+        ((u32::from(a[i]) * (256 - f) + u32::from(b[i]) * f) >> 8) as u8
+    }))
+}
+fn gamma_cross(a: Pixel, b: Pixel, _: i64, fac: f32, _: bool) -> Pixel {
+    std::array::from_fn(|i| {
+        let g = |v: f32| v.abs().sqrt().copysign(v);
+        let v = lerp(g(a[i]), g(b[i]), fac);
+        (v * v).copysign(v)
+    })
+}
+fn alpha_over(below: Pixel, strip: Pixel, _: i64, fac: f32, float: bool) -> Pixel {
+    if fac <= 0. || !float && byte(strip[3]) == 0 {
+        return below;
+    }
+    if fac == 1. && strip[3] >= 1. {
+        return strip;
+    }
+    let out = over(below, strip, fac);
+    if float { out } else { quantize(out) }
+}
+fn alpha_under(below: Pixel, strip: Pixel, _: i64, fac: f32, float: bool) -> Pixel {
+    if fac <= 0. {
+        return below;
+    }
+    if below[3] <= 0. && fac >= 1. {
+        return strip;
+    }
+    if below[3] >= 1. {
+        return below;
+    }
+    let out = over(strip.map(|v| v * fac), below, 1.);
+    if float { out } else { quantize(out) }
+}
+fn add_sub_mul(a: Pixel, b: Pixel, mode: i64, fac: f32, float: bool) -> Pixel {
+    if fac == 0. {
+        return a;
+    }
+    if float {
+        if mode == 14 {
+            return std::array::from_fn(|i| a[i] + fac * a[i] * (b[i] - 1.));
         }
-        // The byte CROSS kernel floors its 8.8 fixed-point factor and result.
-        let (a, aa) = straight(a);
-        let (b, ba) = straight(b);
-        let f = (fac * 256.) as u32;
-        let m = |a: f32, b: f32| {
-            ((u32::from(byte(a)) * (256 - f) + u32::from(byte(b)) * f) >> 8) as f32 / 255.
+        let f = (1. - a[3] * (1. - fac)) * b[3];
+        return std::array::from_fn(|i| match mode {
+            _ if i == 3 => a[3],
+            9 => a[i] + f * b[i],
+            _ => (a[i] - f * b[i]).max(0.),
+        });
+    }
+    let (a, b) = (bytes(a).map(i32::from), bytes(b).map(i32::from));
+    let ifac = (256. * fac) as i32;
+    from_bytes(std::array::from_fn(|i| {
+        let value = match mode {
+            14 => a[i] + ((ifac * a[i] * (b[i] - 255)) >> 16),
+            _ if i == 3 => a[3],
+            9 => a[i] + ((ifac * b[3] * b[i]) >> 16),
+            _ => a[i] - ((ifac * b[3] * b[i]) >> 16),
         };
-        let alpha = m(aa, ba);
-        return [
-            m(a[0], b[0]) * alpha,
-            m(a[1], b[1]) * alpha,
-            m(a[2], b[2]) * alpha,
-            alpha,
-        ];
-    }
-    if mode == 13 {
-        return std::array::from_fn(|i| {
-            let g = |v: f32| v.abs().sqrt().copysign(v);
-            let v = lerp(g(a[i]), g(b[i]), fac);
-            (v * v).copysign(v)
-        });
-    }
-    if matches!(mode, 11 | 15) {
-        return over(a, b, fac);
-    }
-    if mode == 12 {
-        return over(std::array::from_fn(|i| b[i] * fac), a, 1.);
-    }
-    if mode == 0 {
-        return b;
-    }
-    let (bg, aa) = straight(a);
-    let (fg, ba) = straight(b);
-    let f = fac * ba;
-    let mut output = a;
-    if (55..=58).contains(&mode) {
-        let [ah, as_, av] = hsv(bg);
-        let [bh, bs, bv] = hsv(fg);
-        let c = rgb(match mode {
-            55 if bs > 0. => [bh, as_, av],
-            56 if as_ > 0. => [ah, bs, av],
-            57 => [ah, as_, bv],
-            58 if bs > 0. => [bh, bs, av],
-            _ => [ah, as_, av],
-        });
-        for i in 0..3 {
-            output[i] = lerp(bg[i], c[i], f) * aa;
-        }
+        value.clamp(0, 255) as u8
+    }))
+}
+fn mix(a: Pixel, b: Pixel, mode: i64, fac: f32, float: bool) -> Pixel {
+    if float {
+        mix_float(a, b, mode, b[3] * fac)
     } else {
-        for i in 0..3 {
-            let a = bg[i];
-            let b = fg[i];
-            let c = match mode {
-                9 => a + b,
-                10 => a - b,
-                14 => a * b,
-                43 => 1. - (1. - a) * (1. - b),
-                44 => a.max(b),
-                45 => dodge(a, b),
-                46 => a.min(b),
-                47 => burn(a, b),
-                48 => (a + b - 1.).max(0.),
-                49 => overlay(a, b),
-                50 => overlay(b, a),
-                51 => (1. - b) * a * a + b * (1. - (1. - a) * (1. - a)),
-                52 => {
-                    if b < 0.5 {
-                        a.min(2. * b)
-                    } else {
-                        a.max(2. * (b - 0.5))
-                    }
-                }
-                53 => (a + 2. * b - 1.).clamp(0., 1.),
-                54 => {
-                    if b < 0.5 {
-                        burn(a, 2. * b)
-                    } else {
-                        dodge(a, 2. * b - 1.)
-                    }
-                }
-                59 => (a - b).abs(),
-                60 => a + b - 2. * a * b,
-                _ => b,
-            };
-            let p = lerp(a, c, f);
-            output[i] = (if float { p } else { p.clamp(0., 1.) }) * aa;
+        let mut strip = bytes(b);
+        strip[3] = (f32::from(strip[3]) * fac) as u8;
+        if strip[3] == 0 {
+            return a;
         }
+        from_bytes(mix_bytes(bytes(a), strip, mode))
     }
-    output
+}
+/// `rgb_to_hsv`.
+fn blend_hsv([mut r, mut g, mut b]: [f32; 3]) -> [f32; 3] {
+    let mut k = 0.;
+    if g < b {
+        std::mem::swap(&mut g, &mut b);
+        k = -1.;
+    }
+    let mut min = b;
+    if r < g {
+        std::mem::swap(&mut r, &mut g);
+        k = -2. / 6. - k;
+        min = g.min(b);
+    }
+    let chroma = r - min;
+    [(k + (g - b) / (6. * chroma + 1e-20)).abs(), chroma / (r + 1e-20), r]
+}
+/// `hsv_to_rgb`.
+fn blend_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
+    [(h * 6. - 3.).abs() - 1., 2. - (h * 6. - 2.).abs(), 2. - (h * 6. - 4.).abs()]
+        .map(|n| ((n.clamp(0., 1.) - 1.) * s + 1.) * v)
+}
+/// Hue, saturation, value and color: which of the strip's components replace the image's.
+fn mix_hsv(a: [f32; 3], b: [f32; 3], mode: i64) -> [f32; 3] {
+    let ([ah, as_, av], [bh, bs, bv]) = (blend_hsv(a), blend_hsv(b));
+    blend_rgb(match mode {
+        55 => [bh, as_, av],
+        56 => [ah, if as_ > 0.0005 { bs } else { as_ }, av],
+        57 => [ah, as_, bv],
+        _ => [bh, bs, av],
+    })
+}
+/// The `blend_color_*_byte` functions; the result keeps the image's alpha.
+fn mix_bytes(a: [u8; 4], b: [u8; 4], mode: i64) -> [u8; 4] {
+    let (s1, s2) = (a.map(i32::from), b.map(i32::from));
+    let fac = s2[3];
+    let mfac = 255 - fac;
+    let mut out = a;
+    if (55..=58).contains(&mode) {
+        let c = mix_hsv(
+            std::array::from_fn(|i| s1[i] as f32 / 255.),
+            std::array::from_fn(|i| s2[i] as f32 / 255.),
+            mode,
+        );
+        for i in 0..3 {
+            out[i] = (((c[i] * 255.) as i32 * fac + s1[i] * mfac) / 255) as u8;
+        }
+        return out;
+    }
+    let round = |n: i32, d: i32| (2 * n + d) / (2 * d);
+    for i in 0..3 {
+        let (x, y) = (s1[i], s2[i]);
+        let weighted = |t: i32| (t * fac + x * mfac) / 255;
+        let value = match mode {
+            9 => round(x * 255 + y * fac, 255),
+            10 => round(x * 255 - y * fac, 255),
+            14 => round(mfac * x * 255 + fac * x * y, 255 * 255),
+            44 => round(mfac * x + fac * x.max(y), 255),
+            46 => round(mfac * x + fac * x.min(y), 255),
+            43 => weighted((255 - ((255 - x) * (255 - y)) / 255).max(0)),
+            45 => weighted(if y == 255 { 255 } else { ((x * 255) / (255 - y)).min(255) }),
+            47 => weighted(if y == 0 { 0 } else { (255 - ((255 - x) * 255) / y).max(0) }),
+            48 => weighted((x + y - 255).max(0)),
+            49 => weighted(if x > 127 {
+                255 - ((255 - 2 * (x - 127)) * (255 - y) / 255)
+            } else {
+                (2 * x * y) >> 8
+            }),
+            50 => weighted(if y > 127 {
+                255 - ((255 - 2 * (y - 127)) * (255 - x) / 255)
+            } else {
+                (2 * y * x) >> 8
+            }),
+            51 => {
+                let (fac, x, y) = (fac as f32 / 255., x as f32 / 255., y as f32 / 255.);
+                let screen = 1. - (1. - x) * (1. - y);
+                let soft = ((1. - x) * y + screen) * x;
+                ((x * (1. - fac) + soft * fac) * 255.).round() as i32
+            }
+            52 => weighted(if y > 127 { (2 * (y - 127)).max(x) } else { (2 * y).min(x) }.min(255)),
+            53 => weighted(if y > 127 {
+                (x + 2 * (y - 127)).min(255)
+            } else {
+                (x + 2 * y - 255).max(0)
+            }),
+            54 => weighted(match y {
+                255 => if x == 0 { 127 } else { 255 },
+                0 => if x == 255 { 127 } else { 0 },
+                128.. => ((x * 255) / (2 * (255 - y))).min(255),
+                _ => (255 - ((255 - x) * 255 / (2 * y))).max(0),
+            }),
+            59 => weighted((x - y).abs()),
+            60 => weighted(127 - ((2 * (x - 127) * (y - 127)) / 255).min(127)),
+            _ => weighted(y),
+        };
+        out[i] = value.clamp(0, 255) as u8;
+    }
+    out
+}
+/// The `blend_color_*_float` functions on premultiplied pixels, `fac` being the strip's
+/// scaled alpha. The result keeps the image's alpha.
+fn mix_float(a: Pixel, b: Pixel, mode: i64, fac: f32) -> Pixel {
+    if fac == 0. {
+        return a;
+    }
+    let mfac = 1. - fac;
+    let mut out = a;
+    if (55..=58).contains(&mode) {
+        let c = mix_hsv([a[0], a[1], a[2]], [b[0], b[1], b[2]], mode);
+        for i in 0..3 {
+            out[i] = c[i] * fac + a[i] * mfac;
+        }
+        return out;
+    }
+    for i in 0..3 {
+        let (x, y) = (a[i], b[i]);
+        let weighted = |t: f32| t * fac + x * mfac;
+        out[i] = match mode {
+            9 => x + y * a[3],
+            10 => (x - y * a[3]).max(0.),
+            14 => mfac * x + x * y * a[3],
+            44 => mfac * x + fac * x.max(y * (a[3] / fac)),
+            46 => mfac * x + fac * x.min(y * (a[3] / fac)),
+            43 => weighted((1. - (1. - x) * (1. - y)).max(0.)),
+            45 => weighted(if y >= 1. { 1. } else { (x / (1. - y)).min(1.) }),
+            47 => weighted(if y == 0. { 0. } else { (1. - (1. - x) / y).max(0.) }),
+            48 => weighted((x + y - 1.).max(0.)),
+            49 => weighted(if x > 0.5 {
+                1. - (1. - 2. * (x - 0.5)) * (1. - y)
+            } else {
+                2. * x * y
+            })
+            .min(1.),
+            50 => weighted(if y > 0.5 {
+                1. - (1. - 2. * (y - 0.5)) * (1. - x)
+            } else {
+                2. * y * x
+            })
+            .min(1.),
+            51 => {
+                let screen = 1. - (1. - x) * (1. - y);
+                x * mfac + ((1. - x) * y + screen) * x * fac
+            }
+            52 => weighted(if y > 0.5 { (2. * (y - 0.5)).max(x) } else { (2. * y).min(x) }),
+            53 => weighted(if y > 0.5 {
+                (x + 2. * (y - 0.5)).min(1.)
+            } else {
+                (x + 2. * y - 1.).max(0.)
+            }),
+            54 => weighted(if y == 1. {
+                if x == 0. { 0.5 } else { 1. }
+            } else if y == 0. {
+                if x == 1. { 0.5 } else { 0. }
+            } else if y > 0.5 {
+                (x / (2. * (1. - y))).min(1.)
+            } else {
+                (1. - (1. - x) / (2. * y)).max(0.)
+            }),
+            59 => weighted((x - y).abs()),
+            60 => weighted(0.5 - 2. * (x - 0.5) * (y - 0.5)),
+            _ => weighted(y),
+        };
+    }
+    out
 }
 pub(super) fn wipe(mut a: Raster, b: Raster, f: f32, data: Option<Record<'_>>) -> Raster {
     if f <= 0. {
@@ -229,7 +444,7 @@ pub(super) fn wipe(mut a: Raster, b: Raster, f: f32, data: Option<Record<'_>>) -
     let low = (angle - angular_width * pos).max(0.);
     let high = (angle + angular_width * (1. - pos)).min(std::f32::consts::TAU);
     let float = a.float;
-    for (j, (a, b)) in a.pixels_mut().iter_mut().zip(b.pixels.iter()).enumerate() {
+    for (j, (a, b)) in a.pixels_mut().iter_mut().zip(b.pixels().iter()).enumerate() {
         let x = (j % w) as f32;
         let y = (h - 1 - j / w) as f32;
         let dx = x - width * 0.5;
@@ -363,7 +578,7 @@ pub(super) fn glow(img: Raster, d: Record<'_>, factor: f32, render_scale: f32) -
         output = convolve(&output, &kernel, half, 0, false, false);
         output = convolve(&output, &kernel, half, 1, false, false);
         if d.int("bNoComp") == 0 {
-            for (p, input) in output.pixels_mut().iter_mut().zip(img.pixels.iter()) {
+            for (p, input) in output.pixels_mut().iter_mut().zip(img.pixels().iter()) {
                 for i in 0..4 {
                     p[i] = (p[i] + input[i]).min(1.);
                 }
@@ -509,7 +724,7 @@ pub(super) fn modifier(
         }
         5 => {
             if let Some(mask) = mask {
-                for (p, m) in raster.pixels_mut().iter_mut().zip(mask.pixels.iter()) {
+                for (p, m) in raster.pixels_mut().iter_mut().zip(mask.pixels().iter()) {
                     let a = m[0].min(m[1]).min(m[2]).clamp(0., 1.);
                     for v in p {
                         *v *= a;
@@ -537,7 +752,7 @@ pub(super) fn modifier(
     };
     for (i, p) in raster.pixels_mut().iter_mut().enumerate() {
         let out = transform(*p);
-        let m = mask.map(|m| m.pixels[i]);
+        let m = mask.map(|m| m.pixel(i));
         for c in 0..3 {
             p[c] = if let Some(m) = m {
                 lerp(p[c], out[c], m[c])
@@ -551,17 +766,20 @@ pub(super) fn modifier(
 }
 
 fn tonemap(raster: &mut Raster, md: Record<'_>, mask: Option<&Raster>, space: Space) {
-    let to = space.processor(Space::LINEAR);
-    let from = Space::LINEAR.processor(space);
+    // This modifier transforms the associated RGB components directly, unlike a strip color conversion.
+    let to = space.rgb_processor(Space::LINEAR);
+    let from = Space::LINEAR.rgb_processor(space);
     let luma = |p: Pixel| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-    let n = raster.pixels.len().max(1) as f64;
+    let n = (raster.w * raster.h).max(1) as f64;
     let byte = !raster.float;
     let mut sum = [0_f64; 3];
     let mut log_sum = 0_f64;
     let mut bounds = [f32::INFINITY, f32::NEG_INFINITY];
     let pixels = raster.pixels_mut();
     for p in pixels.iter_mut() {
-        *p = to(*p);
+        let [r, g, b, a] = *p;
+        let [r, g, b] = to([r, g, b]);
+        *p = [r, g, b, a];
         let l = luma(*p);
         bounds = [bounds[0].min(l), bounds[1].max(l)];
         log_sum += f64::from((l.max(0.) + 1e-5).ln());
@@ -594,7 +812,7 @@ fn tonemap(raster: &mut Raster, md: Record<'_>, mask: Option<&Raster>, space: Sp
     let simple = md.int("type") == 0;
     for (j, p) in pixels.iter_mut().enumerate() {
         let l = luma(*p);
-        let m = mask.map_or([1.; 4], |m| m.pixels[j]);
+        let m = mask.map_or([1.; 4], |m| m.pixel(j));
         for i in 0..3 {
             let x = p[i];
             let val = if simple {
@@ -609,7 +827,9 @@ fn tonemap(raster: &mut Raster, md: Record<'_>, mask: Option<&Raster>, space: Sp
             };
             p[i] = lerp(x, val, m[i]);
         }
-        *p = from(*p);
+        let [r, g, b, a] = *p;
+        let [r, g, b] = from([r, g, b]);
+        *p = [r, g, b, a];
         if byte {
             *p = quantize(*p);
         }

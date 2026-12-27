@@ -11,7 +11,7 @@ use super::{
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
 use base64::Engine;
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -145,7 +145,7 @@ fn resource(uri: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result
 
 /// The attribute accessors this reader decodes must have the types glTF gives
 /// them: the accessor iterators assume it.
-fn check_primitives(json: &Value) -> Result<(), String> {
+pub(super) fn check_primitives(json: &Value) -> Result<(), String> {
     let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
     let shape = |index: &Value, kinds: &[&str], components: &[u64], what: &str| {
         let Some(index) = index.as_u64() else {
@@ -188,7 +188,7 @@ fn check_primitives(json: &Value) -> Result<(), String> {
 
 /// Every accessor must lie inside its view, and every view inside its buffer:
 /// the document validator checks indices, not byte ranges.
-fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
+pub(super) fn check_ranges(json: &Value, buffers: &[&[u8]]) -> Result<(), String> {
     let list = |key: &str| json[key].as_array().cloned().unwrap_or_default();
     let number = |value: &Value| value.as_u64().unwrap_or(0);
     let views = list("bufferViews");
@@ -429,8 +429,12 @@ fn decode(
         });
         images.push(match decoded {
             Ok(bytes) => {
+                let slot = model.textures.len();
+                if let Some(extras) = image["extras"].as_object() {
+                    model.gltf.image_extras.insert(slot, extras.clone());
+                }
                 model.textures.push(Texture { name, bytes });
-                Some(model.textures.len() - 1)
+                Some(slot)
             }
             Err(reason) => {
                 model
@@ -768,6 +772,9 @@ fn decode(
             out.dispersion = Some(d as f32);
         }
 
+        if let Some(extras) = mat_json["extras"].as_object() {
+            model.gltf.material_extras.insert(model.materials.len(), extras.clone());
+        }
         model.materials.push(out);
     }
 
@@ -909,6 +916,16 @@ fn decode(
                             }));
                         }
                         let model_skin_idx = model.skins.len();
+                        if let Some(extras) = associations.armature
+                            .and_then(|node| json["nodes"][node]["extras"].as_object())
+                        {
+                            model.gltf.armature_extras.insert(model_skin_idx, extras.clone());
+                        }
+                        for (joint, &node) in associations.bones.iter().enumerate() {
+                            if let Some(extras) = json["nodes"][node]["extras"].as_object() {
+                                model.gltf.bone_extras.entry(model_skin_idx).or_default().insert(joint, extras.clone());
+                            }
+                        }
                         skin_nodes.push(associations);
                         model.skins.push(read);
                         skins_read.push((skin.index(), model_skin_idx, bound));
@@ -1712,6 +1729,12 @@ struct SkinNodes {
     bones: Vec<usize>,
 }
 
+/// The change of basis a joint's parent-relative pose takes: only a root
+/// joint turns Y up into Z up.
+fn joint_basis(parent: Option<usize>, up: Mat4) -> Mat4 {
+    parent.map_or(up, |_| Mat4::IDENTITY)
+}
+
 /// Blender's default bind pose: rigid joint locals, recovered from inverse
 /// binds when the parent bind is also known. Pose locals retain source scale.
 fn read_skin(
@@ -1830,10 +1853,9 @@ fn read_skin(
         let parent = bone_parents[slot];
         let name = nodes[node].name().filter(|name| !name.is_empty())
             .map(str::to_owned).unwrap_or_else(|| format!("Bone_{node}"));
-        // The Blender bone's local Y is the glTF joint's local Y. Only a
-        // root bone has to convert to the armature's Blender axes.
-        let pose_local = if parent.is_some() { local[node] } else { up * local[node] };
-        let mut joint = Joint::from_rest(name, parent, up * bind[slot], lengths[slot], pose_local);
+        let pose_local = joint_basis(parent, up) * local[node];
+        let rest = up * bind[slot];
+        let mut joint=Joint::from_rest(name,parent,rest,lengths[slot],pose_local);
         // Use the source joint's bind axes in armature space for script poses.
         joint.axes = Some(joint.rest_rotation.normalize().to_array());
         joint
@@ -1843,7 +1865,7 @@ fn read_skin(
     }).collect();
     let name = skin.name().filter(|name| !name.is_empty()).map(str::to_owned)
         .unwrap_or_else(|| format!("Armature_{}", skin.index()));
-    Ok((Skin { name, joints, transform, parent: None, motions: Vec::new() }, bound, SkinNodes { armature, bones }))
+    Ok((Skin { name, joints, transform, parent: None, motions: Vec::new() },bound,SkinNodes { armature, bones }))
 }
 /// One animated property of a node.
 struct Curve {
@@ -2273,7 +2295,7 @@ fn bake(
             if let Some(curve) = curves.iter().find(|curve| {
                 curve.node == node && curve.property == Property::Translation && curve.interpolation == CubicSpline
             }) {
-                let axes = if model.skins[skin].joints[joint].parent.is_some() { Mat4::IDENTITY } else { up };
+                let axes = joint_basis(model.skins[skin].joints[joint].parent, up);
                 let vector = |v: [f32; 4]| {
                     axes.transform_vector3(glam::Vec3::new(v[0], v[1], v[2]))
                 };
@@ -2359,8 +2381,7 @@ fn bake(
                 motion.transforms.push(rows(up * sampled[*node] * up.transpose()));
             }
             for (motion, &(node, skin, joint)) in bone_motions.iter_mut().zip(&moving_joints) {
-                let local = sampled[node];
-                let local = if model.skins[skin].joints[joint].parent.is_some() { local } else { up * local };
+                let local = joint_basis(model.skins[skin].joints[joint].parent, up) * sampled[node];
                 if !local.is_finite() {
                     return Err(format!("{label}: joint node {node} has a non-finite transform"));
                 }
@@ -2532,11 +2553,11 @@ mod import_tests {
     #[test]
     fn parity_library_gltf_rolled_skin_with_fractional_keys_and_morph() {
         let bytes = include_bytes!("gltf_import_skin.glb");
-        let model = read(bytes, &|uri| Err(format!("unexpected resource '{uri}'"))).unwrap();
+        let mut model = read(bytes, &|uri| Err(format!("unexpected resource '{uri}'"))).unwrap();
         let mut scene = NativeEngine::new().unwrap();
         scene::build(
             &mut scene,
-            &model,
+            &mut model,
             &scene::BuildOptions { merge_vertices: false, merge_material_slots: false },
         ).unwrap();
 

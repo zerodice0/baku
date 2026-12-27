@@ -241,21 +241,17 @@ fn bake_solver(params: &Value) -> Result<String> {
         Some(Value::String(raw)) => {
             let solver = raw.trim().to_ascii_uppercase();
             match solver.as_str() {
-                "AUTO" | "BLENDER" | "GPU" => Ok(solver),
-                "MANTAFLOW" => Err(CommandError::new(
-                    ErrorCode::InvalidState,
-                    "MANTAFLOW is no longer available",
-                ).with_hint("Use kind: \"FLUID\" with solver: \"GPU\" and gpu_fluid settings.")),
+                "AUTO" | "BLENDER" | "GPU" | "MANTAFLOW" => Ok(solver),
                 other => Err(invalid(
                     format!("Unknown bake solver '{other}'"),
-                    "Use AUTO, BLENDER for cloth and soft body, or GPU for cloth, soft body, fluid and rigid bodies.",
+                    "Use AUTO, BLENDER, GPU, or MANTAFLOW (FLUID only).",
                 )
-                .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "BLENDER", "GPU"]}}))),
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "BLENDER", "GPU", "MANTAFLOW"]}}))),
             }
         }
         Some(other) => Err(invalid(
             format!("'solver' must be a string, got {other}"),
-            "Use AUTO, BLENDER or GPU.",
+            "Use AUTO, BLENDER, GPU or MANTAFLOW.",
         )),
     }
 }
@@ -263,7 +259,6 @@ fn bake_solver(params: &Value) -> Result<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RigidSolver {
     Cpu,
-    Bullet,
     Gpu,
 }
 
@@ -277,20 +272,19 @@ fn parse_rigid_solver(params: &Value) -> Result<RigidSolver> {
                 "Use solver: \"AUTO\" or \"CPU\" for the authored world, or \"GPU\" for supported keyframe bakes.",
             )
             .with_details(json!({
-                "fix": {"param": "solver", "accepted": ["AUTO", "CPU", "GPU"]}
+                "fix": {"param": "solver", "accepted": ["AUTO", "CPU", "BULLET", "GPU"]}
             })));
         }
     };
     match raw.as_str() {
-        "AUTO" | "CPU" => Ok(RigidSolver::Cpu),
-        "BULLET" => Ok(RigidSolver::Bullet),
+        "AUTO" | "CPU" | "BULLET" => Ok(RigidSolver::Cpu),
         "GPU" => Ok(RigidSolver::Gpu),
         other => Err(invalid(
             format!("Unknown rigid-body solver '{other}'"),
             "Use solver: \"AUTO\" or \"CPU\" for the authored world, or \"GPU\" for supported keyframe bakes.",
         )
         .with_details(json!({
-            "fix": {"param": "solver", "accepted": ["AUTO", "CPU", "GPU"]}
+            "fix": {"param": "solver", "accepted": ["AUTO", "CPU", "BULLET", "GPU"]}
         }))),
     }
 }
@@ -540,14 +534,7 @@ fn gpu_ready(ctx: &NativeContext<'_>) -> bool {
     ctx.host.gpu_enabled() && ba_fluid_gpu::gpu_context::gpu_available()
 }
 
-fn no_cpu_solver(family: &str) -> CommandError {
-    super::state(
-        format!("solver BLENDER is not available: this build has no CPU {family} solver"),
-        "Use solver: \"GPU\" or \"AUTO\".",
-    )
-}
-
-/// Bake one cloth or soft-body family on the GPU, or say why the GPU solver cannot.
+/// Bake one cloth or soft-body family with the requested backend.
 fn bake_deformable(
     ctx: &mut NativeContext<'_>,
     request: &PhysicsRequest,
@@ -559,8 +546,16 @@ fn bake_deformable(
     } else {
         ("GPU soft body", "soft-body", "gpu_softbody")
     };
-    if bake_solver(params)? == "BLENDER" {
-        return Err(no_cpu_solver(family));
+    let solver = bake_solver(params)?;
+    let native_family = if cloth_family { cloth::sim::CLOTH } else { cloth::sim::SOFT_BODY };
+    if solver == "BLENDER" {
+        if params.get(options_key).is_some() {
+            return Err(invalid(
+                format!("{options_key} is not used by solver: BLENDER"),
+                "Set simulation options on the Blender modifier.",
+            ));
+        }
+        return cloth::sim::cpu::bake_cpu(ctx, native_family, request);
     }
     let reason = if request.frame_step != 1 {
         Some(format!("{label} requires frame_step: 1"))
@@ -572,8 +567,11 @@ fn bake_deformable(
         softbody::unsupported(ctx, &request.objects)?
     };
     if let Some(reason) = reason {
+        if solver == "AUTO" && params.get(options_key).is_none() {
+            return cloth::sim::cpu::bake_cpu(ctx, native_family, request);
+        }
         return Err(CommandError::new(ErrorCode::InvalidState, reason).with_hint(format!(
-            "The native engine bakes {family} on the GPU only; change the scene or the request so the GPU solver supports it."
+            "Use solver: BLENDER for native {family}, or change the scene so the GPU solver supports it."
         )));
     }
     let options = params.get(options_key).cloned().unwrap_or(Value::Null);
@@ -592,13 +590,6 @@ fn bake_rigid(
 ) -> Result<Value> {
     let preset = rigid::parse_preset(params)?;
     let solver = parse_rigid_solver(params)?;
-    if solver == RigidSolver::Bullet {
-        return Err(super::state(
-            "solver BULLET is not available: this build has no Bullet rigid-body engine",
-            "Use solver: \"AUTO\" or \"CPU\" for the authored world, or \"GPU\" for supported keyframe bakes.",
-        )
-        .with_details(json!({"fix": {"param": "solver", "accepted": ["AUTO", "CPU", "GPU"]}})));
-    }
     if !to_keyframes && solver == RigidSolver::Gpu {
         return Err(super::state(
             "The GPU rigid-body bake requires to_keyframes: true",
@@ -687,32 +678,24 @@ fn bake_selected(
             ));
         }
         let checkpoint = ctx.engine.checkpoint();
-        let outcome = if request.frame_step != 1 {
-            Err(format!("GPU {kind} bakes require frame_step: 1"))
-        } else if !gpu_ready(ctx) {
-            Err("this session has no usable GPU".to_string())
+        let is_cloth = family == "cloth";
+        let native_family = if is_cloth { cloth::sim::CLOTH } else { cloth::sim::SOFT_BODY };
+        let use_gpu = request.frame_step == 1 && gpu_ready(ctx) && if is_cloth {
+            cloth::unsupported(ctx, &objects)?.is_none()
         } else {
-            let reason = if family == "cloth" {
-                cloth::unsupported(ctx, &objects)?
-            } else {
-                softbody::unsupported(ctx, &objects)?
-            };
-            match reason {
-                Some(reason) => Err(reason),
-                None => {
-                    let solved = if family == "cloth" {
-                        cloth::bake_staged(ctx, &scoped, &Value::Null, batch)
-                    } else {
-                        softbody::bake_staged(ctx, &scoped, &Value::Null, batch)
-                    };
-                    match solved {
-                        Ok(result) => Ok(result),
-                        // A cancelled job ends here; it is not one family's failure.
-                        Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),
-                        Err(error) => Err(error.message),
-                    }
-                }
-            }
+            softbody::unsupported(ctx, &objects)?.is_none()
+        };
+        let solved = if !use_gpu {
+            cloth::sim::cpu::bake_staged(ctx, native_family, &scoped, batch)
+        } else if is_cloth {
+            cloth::bake_staged(ctx, &scoped, &Value::Null, batch)
+        } else {
+            softbody::bake_staged(ctx, &scoped, &Value::Null, batch)
+        };
+        let outcome = match solved {
+            Ok(result) => Ok(result),
+            Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),
+            Err(error) => Err(error.message),
         };
         match outcome {
             Ok(mut result) => {
@@ -874,6 +857,12 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
         bake_rigid(ctx, &request, params, to_keyframes)?
     } else {
         let solver = bake_solver(params)?;
+        if solver == "MANTAFLOW" && (types != ["fluid"] || params.get("gpu_fluid").is_some()) {
+            return Err(invalid(
+                "MANTAFLOW uses the scene's FLUID modifiers, not GPU settings",
+                "Pass kind: \"FLUID\" and configure a fluid domain in the scene.",
+            ));
+        }
         if solver == "BLENDER" && !cloth_only && !softbody_only {
             return Err(invalid(
                 "BLENDER selects native cloth or soft body",
@@ -882,6 +871,8 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
         }
         if cloth_only || softbody_only {
             bake_deformable(ctx, &request, params, cloth_only)?
+        } else if types == ["fluid"] && solver == "MANTAFLOW" {
+            fluid::manta::bake(ctx, &request)?
         } else if types == ["fluid"] {
             let gpu_fluid = params
                 .get("gpu_fluid")
@@ -1384,10 +1375,8 @@ mod tests {
         assert_eq!(pt_types(&["cloth", "rigidbody"]), [2, 6]);
         assert_eq!(bake_solver(&json!({})).unwrap(), "AUTO");
         assert_eq!(
-            bake_solver(&json!({"solver": "MANTAFLOW"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::InvalidState
+            bake_solver(&json!({"solver": "MANTAFLOW"})).unwrap(),
+            "MANTAFLOW"
         );
         assert_eq!(
             string_list(&json!({"objects": ["A", " "]}), "objects")
@@ -1443,17 +1432,22 @@ mod tests {
             (
                 json!({"kind": "CLOTH", "solver": "BLENDER"}),
                 ErrorCode::InvalidState,
-                "no CPU cloth",
+                "Select distinct mesh objects with CLOTH modifiers",
             ),
             (
                 json!({"kind": "SOFT_BODY", "solver": "BLENDER"}),
                 ErrorCode::InvalidState,
-                "no CPU soft-body",
+                "Select distinct mesh objects with SOFT_BODY modifiers",
             ),
             (
                 json!({"solver": "MANTAFLOW"}),
-                ErrorCode::InvalidState,
-                "MANTAFLOW",
+                ErrorCode::ValidationError,
+                "MANTAFLOW uses the scene's FLUID modifiers",
+            ),
+            (
+                json!({"kind": "FLUID", "solver": "MANTAFLOW", "gpu_fluid": {}}),
+                ErrorCode::ValidationError,
+                "MANTAFLOW uses the scene's FLUID modifiers",
             ),
             (
                 json!({"frame_step": 0}),
@@ -1640,9 +1634,9 @@ mod tests {
         if !testing::gpu() {
             return;
         }
-        for (fixture, owner, kind, pt_type, diagnostics) in [
-            ("cloth", "Sheet", "CLOTH", 2, "gpu_cloth"),
-            ("soft", "Blob", "SOFT_BODY", 0, "gpu_softbody"),
+        for (fixture, owner, kind, pt_type, diagnostics, live_frame4_z) in [
+            ("cloth", "Sheet", "CLOTH", 2, "gpu_cloth", -0.04535854),
+            ("soft", "Blob", "SOFT_BODY", 0, "gpu_softbody", -0.54538584),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut session =
@@ -1713,14 +1707,18 @@ mod tests {
                 0
             );
             assert_eq!((cache.string("name"), cache.string("path")), ("", ""));
-            session.engine.frame_set(4).unwrap();
+            session.engine.frame_set(1).unwrap();
             assert_eq!(
-                scene::evaluated_mesh(&session.engine, owner)
-                    .unwrap()
-                    .positions,
+                scene::evaluated_mesh(&session.engine, owner).unwrap().positions,
                 rest,
-                "without a cache the object evaluates to its rest shape"
+                "clearing the bake returns the object to rest at the start"
             );
+            session.engine.frame_set(4).unwrap();
+            let live = scene::evaluated_mesh(&session.engine, owner).unwrap().positions;
+            assert_eq!(live.len(), rest.len());
+            let z = live[0][2];
+            // Blender still evaluates the unbaked point cache on later frames.
+            assert!((z - live_frame4_z).abs() <= 1e-6, "{fixture}: expected {live_frame4_z}, got {z}");
         }
     }
 

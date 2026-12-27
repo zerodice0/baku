@@ -8,7 +8,7 @@ const KNOWN_TYPES: &[&str] = &["FLOAT", "INT", "BOOLEAN", "FLOAT_VECTOR", "FLOAT
 
 pub(super) const OPS: &[Op] = &[
     Op { id: "geometry.attribute_add", keys: &["name", "domain", "data_type"], poll: mesh, run: |e, a, t, _| add(e, a, t, false) },
-    Op { id: "geometry.attribute_convert", keys: &["mode", "domain", "data_type"], poll: has_attribute, run: |e, a, t, _| convert_attribute(e, a, t) },
+    Op { id: "geometry.attribute_convert", keys: &["mode", "domain", "data_type"], poll: convertible, run: |e, a, t, _| convert_attribute(e, a, t) },
     Op { id: "geometry.attribute_remove", keys: &[], poll: has_attribute, run: |e, _, t, _| {
         let mesh = data(e, t)?;
         let Some(attr) = active_attribute(e, mesh)? else { return Ok("CANCELLED"); };
@@ -56,6 +56,12 @@ fn has_attribute(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
         && data(e, t).and_then(|h| active_attribute(e, h)).is_ok_and(|attr| attr.is_some())
 }
 
+/// `geometry_attribute_convert_poll`: an active attribute on a mesh outside edit mode.
+fn convertible(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    mode != "EDIT" && mesh(e, t, mode)
+        && data(e, t).and_then(|h| active_attribute(e, h)).is_ok_and(|attr| attr.is_some())
+}
+
 fn has_color(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mesh(e, t, mode) && data(e, t).and_then(|h| active_color(e, h)).is_ok_and(|v| v.is_some())
 }
@@ -83,23 +89,32 @@ fn unique(name: &str, attrs: &[MeshAttributeInfo]) -> Rna<String> {
     unreachable!("finitely many attributes")
 }
 
-fn types(a: &Map<String, Value>, color: bool) -> Rna<(Domain, Type)> {
+fn domain_and_type<'a>(a: &'a Map<String, Value>, color: bool) -> Rna<(Domain, &'a str)> {
     let domains = if color { COLOR_DOMAINS } else { &["POINT", "EDGE", "FACE", "CORNER", "CURVE", "INSTANCE", "LAYER"] };
     let domain = choice(a, "domain", "POINT", domains)?;
     let data_type = choice(a, "data_type", if color { "FLOAT_COLOR" } else { "FLOAT" }, if color { COLOR_TYPES } else { KNOWN_TYPES })?;
-    Ok((Domain::from_name(domain).ok_or_else(|| ShimError::unsupported(format!("domain={domain}: unavailable on a mesh")))?,
-        Type::from_name(data_type).ok_or_else(|| ShimError::unsupported(format!("data_type={data_type}: unavailable on a mesh")))?))
+    Ok((Domain::from_name(domain).ok_or_else(|| ShimError::unsupported(format!("domain={domain}: unavailable on a mesh")))?, data_type))
+}
+
+fn types(a: &Map<String, Value>, color: bool) -> Rna<(Domain, Type)> {
+    let (domain, data_type) = domain_and_type(a, color)?;
+    Ok((domain, Type::from_name(data_type).ok_or_else(|| ShimError::unsupported(format!("data_type={data_type}: unavailable on a mesh")))?))
 }
 
 fn add(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, color: bool) -> Rna<&'static str> {
     let mesh = data(e, t)?;
-    let (domain, kind) = types(a, color)?;
+    let (domain, data_type) = domain_and_type(a, color)?;
     let requested = text(a, "name", "Attribute")?;
     let attributes = e.mesh_attributes(mesh)?;
     let name = unique(if requested.is_empty() { "Attribute" } else { requested }, &attributes)?;
+    let Some(kind) = Type::from_name(data_type) else {
+        e.mesh_attribute_add_raw(mesh, &name, domain, data_type)?;
+        e.set_mesh_active_attribute(mesh, &name)?;
+        return Ok("FINISHED");
+    };
     let count = e.mesh_attribute_domain_count(mesh, domain)?;
-    if matches!(kind, Type::Int | Type::Bool) {
-        e.mesh_attribute_set(mesh, &name, domain, kind, Values::Ints(&vec![0; count]))?;
+    if matches!(kind, Type::Int | Type::Bool | Type::Int8 | Type::Int16_2D | Type::Int32_2D) {
+        e.mesh_attribute_set(mesh, &name, domain, kind, Values::Ints(&vec![0; count * kind.width()]))?;
     } else if matches!(kind, Type::FloatColor | Type::ByteColor) {
         let rgba = if color {
             if let Some(value) = a.get("color") {

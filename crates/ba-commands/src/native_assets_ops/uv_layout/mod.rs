@@ -72,8 +72,7 @@ impl Params {
         let filepath = kwargs
             .get("filepath")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("uv.export_layout requires 'filepath'")?
+            .unwrap_or_default()
             .to_owned();
         let export_all = kwargs
             .get("export_all")
@@ -365,10 +364,17 @@ fn export_objects(
 /// Host I/O binding for `bpy.ops.uv.export_layout`.
 #[cfg(feature = "script")]
 pub fn export(call: &mut HostIoCall<'_>) -> std::result::Result<Value, CommandError> {
+    if call.overrides["operator_context"].as_str().is_some_and(|s|s.starts_with("INVOKE")) {
+        return Ok(json!({"status":"INTERFACE"}));
+    }
     let mut params = Params::parse(call.kwargs).map_err(|msg| {
         CommandError::new(ErrorCode::ValidationError, format!("Operator 'uv.export_layout': {msg}"))
     })?;
-    let expanded = crate::expand_path(&params.filepath, &call.engine.file_path())?;
+    let expanded=if params.filepath.is_empty() {
+        format!(".{}",params.mode.extension())
+    } else {
+        crate::expand_path(&params.filepath,&call.engine.file_path())?
+    };
     let mut files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
     let dest = files.destination(Path::new(&expanded))?;
     // Stage into a temp dir and publish through SessionFiles so jail & file journal stay authoritative.

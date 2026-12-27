@@ -1,14 +1,16 @@
 //! Native, CPU-only codecs. One reset/flush per closed picture GOP and one
 //! uninterrupted AAC encoder per mix. All cache payloads are owned Rust bytes.
 mod movie;
+mod mixdown;
+pub use mixdown::{MixdownFormat, encode_mixdown};
 pub mod sequence;
 pub mod sys;
 use self::sys::*;
 use crate::{color, time::Rate};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
-pub use movie::{decode, mux};
-pub use movie::{MovieInfo, movie_frame, movie_frame_clamped, movie_info};
+pub use movie::{decode, encode_render_movie, movie_metadata, mux};
+pub use movie::{MovieInfo, MovieReader, MovieTrackingFrame, encode_movie_proxy, movie_frame, movie_frame_clamped, movie_frame_stream, movie_info, movie_info_stream, visit_movie_frame_range, visit_movie_frames, visit_movie_frames_stream, write_movie_proxies};
 pub use sequence::{AudioTrack, EncodePreset, SequenceEncodeOptions, encode_frame_paths};
 pub(crate) use movie::{decode_black, decode_selected, import_movie, probe_movie};
 use serde::{Deserialize, Serialize};

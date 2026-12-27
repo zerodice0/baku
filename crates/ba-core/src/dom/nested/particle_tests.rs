@@ -622,6 +622,21 @@ fn parity_particles_alembic_displacement_uses_last_substep() -> anyhow::Result<(
 }
 
 #[test]
+fn parity_particles_unbaked_cache_advances_after_last_sample() -> Result<()> {
+    let mut engine = NativeEngine::new()?;
+    let emitter = plane(&mut engine, "Emitter", 1., 1.)?;
+    let (ps, part) = system(&mut engine, emitter, 1)?;
+    engine.set_f64(part, "frame_end", 1.)?;
+    engine.calculate_particle_system(ps, || false)?;
+    let (at_start, _) = engine.particle_frame_data(ps, Some(1.))?;
+    let (later, _) = engine.particle_frame_data(ps, Some(2.))?;
+    let start_velocity = point(&at_start["particles"][0]["velocity"]);
+    let later_velocity = point(&later["particles"][0]["velocity"]);
+    assert!((start_velocity.z - later_velocity.z - 0.3924).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
 fn parity_particles_embedded_cache_bake_reload_and_free() -> Result<()> {
     let mut engine = NativeEngine::new()?;
     let emitter = plane(&mut engine, "Emitter", 1., 1.)?;

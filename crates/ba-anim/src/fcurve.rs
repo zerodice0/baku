@@ -48,6 +48,19 @@ pub fn evaluate(curve: &FCurve, frame: f32) -> Result<f32> {
 
 pub(crate) fn evaluate_seeded(curve: &FCurve, frame: f32, seed: f32) -> Result<f32> {
     validate(curve, frame)?;
+    evaluate_validated(curve,frame,seed)
+}
+
+/// Reuse a validated key array when sampling an entire curve.
+pub fn prepare(curve:&FCurve)->Result<impl Fn(f32)->Result<f32>+'_> {
+    validate(curve,0.)?;
+    Ok(move |frame: f32| {
+        ensure!(frame.is_finite(),"non-finite f-curve frame");
+        evaluate_validated(curve,frame,0.)
+    })
+}
+
+fn evaluate_validated(curve:&FCurve,frame:f32,seed:f32)->Result<f32> {
     let mut value = if curve.flag & FCURVE_MOD_OFF != 0 {
         unmodified(curve, frame, seed)
     } else if curve.modifiers.is_empty() && let Some(cycles) = &curve.cycles {

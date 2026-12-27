@@ -308,9 +308,6 @@ pub(in crate::blend_bridge) fn stage_attributes(
                 wanted.insert(name.to_owned());
             }
         }
-        if !uses_uv && wanted.is_empty() {
-            continue;
-        }
         let owned;
         let (points,strands,attributes) = if let Some(hair) = evaluated {
             (hair.points,hair.strands,hair.attributes.as_slice())
@@ -350,7 +347,10 @@ pub(in crate::blend_bridge) fn stage_attributes(
         let kept: Vec<_> = attributes
             .iter()
             .enumerate()
-            .filter(|(index, a)| uv == Some(*index) || wanted.contains(&a.name))
+            .filter(|(index, a)| {
+                uv == Some(*index) || wanted.contains(&a.name)
+                    || (a.name == "velocity" && !a.per_strand && a.width == 3)
+            })
             .collect();
         if kept.is_empty() {
             continue;

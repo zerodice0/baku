@@ -2,32 +2,39 @@ use super::*;
 use std::collections::{BTreeMap,BTreeSet};
 
 pub(super) fn tris_to_quads(m:&mut Mesh,s:&EditSelection,k:&Kw)->Rna<bool> {
-    let limits=triangle_limits(k)?;
-    m.join_edit_triangles(s,limits).map_err(|err|ShimError::unsupported(format!("'uvs={}', 'vcols={}': {err}",limits.uv,limits.color)))?;
+    let mut limits=triangle_limits(k)?;
+    if s.domain_ids(2).next().is_none() {return Ok(false);}
+    // Joining exactly two faces has no angle limit unless one is asked for.
+    if s.domain_ids(2).count()==2 {
+        if !k.contains_key("face_threshold") {limits.face_angle=std::f32::consts::PI;}
+        if !k.contains_key("shape_threshold") {limits.shape_angle=std::f32::consts::PI;}
+    }
+    m.join_edit_triangles(s,limits).map_err(invalid)?;
     Ok(true)
 }
 
 fn triangle_limits(k:&Kw)->Rna<ba_core::bmesh::JoinTriangleLimits> {
-    unsupported(k,"topology_influence",json!(0))?;
     let angle=|key|number(k,key,std::f64::consts::TAU/9.,0.,f64::from(std::f32::consts::PI));
     Ok(ba_core::bmesh::JoinTriangleLimits {
         face_angle:angle("face_threshold")?,shape_angle:angle("shape_threshold")?,
         uv:flag(k,"uvs",false)?,color:flag(k,"vcols",false)?,seam:flag(k,"seam",false)?,sharp:flag(k,"sharp",false)?,
         material:flag(k,"materials",false)?,deselect:flag(k,"deselect_joined",false)?,
+        topology:number(k,"topology_influence",0.,0.,2.)?,
     })
 }
 
 pub(super) fn convex_hull(m:&mut Mesh,s:&EditSelection,k:&Kw)->Rna<bool> {
     let delete=flag(k,"delete_unused",true)?;
     let reuse=flag(k,"use_existing_faces",true)?;
-    let quads=flag(k,"join_triangles",true)?;
-    unsupported(k,"make_holes",json!(false))?;
-    if quads && k.keys().any(|n|!matches!(n.as_str(),"delete_unused"|"use_existing_faces"|"make_holes"|"join_triangles")) {
-        let _=triangle_limits(k)?;
-        for key in ["uvs","vcols","seam","sharp","materials","deselect_joined"] {unsupported(k,key,json!(false))?;}
-        for key in ["face_threshold","shape_threshold"] {unsupported(k,key,json!(0.6981316804885864))?;}
-    }
-    m.hull_edit_points(s,delete,reuse,quads).map_err(|err|ShimError::unsupported(err.to_string()))
+    let holes=flag(k,"make_holes",false)?;
+    let quads=if flag(k,"join_triangles",true)? {
+        let angle=|key|number(k,key,std::f64::consts::TAU/9.,0.,std::f64::consts::PI);
+        // The Hull operator forwards only these two properties to Join Triangles.
+        Some(ba_core::bmesh::JoinTriangleLimits {face_angle:angle("face_threshold")?,shape_angle:angle("shape_threshold")?,
+            uv:false,color:false,seam:false,sharp:false,material:false,deselect:false,topology:0.})
+    }else{None};
+    m.hull_edit_points(s,delete,reuse,holes,quads).map_err(invalid)?;
+    Ok(true)
 }
 
 pub(super) fn screw(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rna<&'static str> {
@@ -40,7 +47,7 @@ pub(super) fn screw(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rn
         let s=e.mesh_edit_selection(o)?;
         s.attach(&mut m);
         let matrix=object_world_dmat4(e,o)?.as_mat4();
-        if m.screw_edit_profile(&s,steps,turns,axis,center,matrix).map_err(|err|ShimError::unsupported(err.to_string()))? {
+        if m.screw_edit_profile(&s,steps,turns,axis,center,matrix).map_err(|err|ShimError::invalid(err.to_string()))? {
             let next=EditSelection::from_mesh(&m);
             e.mesh_write_edit_geometry(o,m,&next,false)?;
         }
@@ -50,13 +57,13 @@ pub(super) fn screw(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rn
 
 pub(super) fn wireframe(m:&mut Mesh,s:&EditSelection,k:&Kw)->Rna<bool> {
     m.wire_edit_faces(s,ba_core::bmesh::WireframeOptions{
-        thickness:number(k,"thickness",0.01,-10000.,10000.)?,
-        offset:number(k,"offset",0.01,-1.,1.)?,
+        thickness:number(k,"thickness",0.01,0.,10000.)?,
+        offset:number(k,"offset",0.01,0.,10000.)?,
         boundary:flag(k,"use_boundary",true)?,
         even:flag(k,"use_even_offset",true)?,
         relative:flag(k,"use_relative_offset",false)?,
         replace:flag(k,"use_replace",true)?,
-        crease:flag(k,"use_crease",false)?.then_some(number(k,"crease_weight",0.01,0.,1.)?),
+        crease:flag(k,"use_crease",false)?.then_some(number(k,"crease_weight",0.01,0.,1000.)?),
     }).map_err(|err|ShimError::unsupported(err.to_string()))?;
     Ok(true)
 }
@@ -67,8 +74,8 @@ pub(super) fn fill_holes(m:&mut Mesh,s:&EditSelection,k:&Kw)->Rna<bool> {
 }
 
 pub(super) fn reduce(e:&mut NativeEngine,k:&Kw,t:&Targets,collapse:bool)->Rna<&'static str> {
-    let ratio=if collapse{Some(number(k,"ratio",1.,0.,1.)?)}else{None};
-    if ratio==Some(1.) {return DONE;}
+    let ratio=if collapse{number(k,"ratio",1.,0.,1.)?}else{1.};
+    if collapse && ratio==1. {return DONE;}
     let iterations=if collapse {0}else{count(k,"iterations",2,1,1000)?};
     let factor=if collapse {
         for key in ["use_vertex_group","use_symmetry"] {unsupported(k,key,json!(false))?;}
@@ -77,16 +84,45 @@ pub(super) fn reduce(e:&mut NativeEngine,k:&Kw,t:&Targets,collapse:bool)->Rna<&'
     }else{1.};
     let mode=e.mesh_select_mode()?;
     for o in edit_objects(e,t)? {
+        if collapse {
+            if e.mesh_selected_rows(o, "edges", true)?.is_empty() { continue; }
+            if e.mesh_attributes(o)?.iter().any(|a|a.domain=="CORNER"&&a.data_type=="FLOAT2") {
+                return Err(ShimError::unsupported(format!("'ratio={ratio}' cannot reproduce UV interpolation for collapse")));
+            }
+            if let Some(mut patch) = e.mesh_patch(o, [&[], &[], &[]])? {
+                if let Some(totals) = patch.decimate_totals() {
+                    let (mut mesh, selection) = patch.take_input();
+                    let history = selection.capture_history(&mesh, true);
+                    selection.attach(&mut mesh);
+                    if !mesh.reduce_edit_geometry(&selection, ratio, factor, mode, Some(totals))
+                        .map_err(|err| ShimError::unsupported(err.to_string()))? {
+                        e.mesh_patch_release(patch);
+                        continue;
+                    }
+                    let mut after = EditSelection::from_mesh(&mesh);
+                    after.remap_captured_history(&mesh, history);
+                    if e.mesh_patch_apply(patch, mesh, after)? { continue; }
+                } else {
+                    e.mesh_patch_release(patch);
+                }
+            }
+        }
         let mut mesh=e.bmesh_read(o)?;
         let selection=e.mesh_edit_selection(o)?;
-        if let Some(ratio)=ratio && selection.domain_ids(1).next().is_some()
-            && e.mesh_attributes(o)?.iter().any(|a|a.domain=="CORNER"&&a.data_type=="FLOAT2") {
-            return Err(ShimError::unsupported(format!("'ratio={ratio}' cannot reproduce UV interpolation for collapse")));
-        }
         selection.attach(&mut mesh);
-        if !mesh.reduce_edit_geometry(&selection,ratio,iterations,factor,mode)
-            .map_err(|err|ShimError::unsupported(err.to_string()))? {continue;}
-        let mut after=EditSelection::from_mesh(&mesh);
+        let mut after=if collapse {
+            if !mesh.reduce_edit_geometry(&selection,ratio,factor,mode,None)
+                .map_err(|err|ShimError::unsupported(err.to_string()))? {continue;}
+            EditSelection::from_mesh(&mesh)
+        } else {
+            let verts:Vec<_>=selection.domain_ids(0).collect();
+            if verts.is_empty() {continue;}
+            mesh.unsubdivide_edit(&verts,iterations).map_err(|err|ShimError::invalid(err.to_string()))?;
+            // Blender flushes from the surviving verts whatever the select mode.
+            let mut after=EditSelection::from_mesh(&mesh);
+            after.reconcile_rebuilt_vertices(&mesh);
+            after
+        };
         if !selection.history.is_empty()||selection.active_face.is_some(){
             after.remap_history(&e.bmesh_read(o)?,&mesh,&selection);
         }
@@ -95,20 +131,26 @@ pub(super) fn reduce(e:&mut NativeEngine,k:&Kw,t:&Targets,collapse:bool)->Rna<&'
     DONE
 }
 
-pub(super) fn edge_ring(m:&mut Mesh,s:&EditSelection,k:&Kw)->Rna<bool> {
+pub(super) fn edge_ring(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rna<&'static str> {
     let cuts=count(k,"number_cuts",10,0,1000)?;
     let mode=choice(k,"interpolation","PATH",&["LINEAR","PATH","SURFACE"])?;
-    unsupported(k,"profile_shape_factor",json!(0))?;
+    let amount=number(k,"profile_shape_factor",0.,-1000.,1000.)?;
     let smooth=number(k,"smoothness",1.,0.,1000.)?;
-    choice(k,"profile_shape","SMOOTH",&["SMOOTH","SPHERE","ROOT","INVERSE_SQUARE","SHARP","LINEAR"])?;
-    m.subdivide_edit_edge_ring(s,cuts,mode,smooth).map_err(|err|ShimError::unsupported(err.to_string()))?;
-    Ok(true)
+    let shape=choice(k,"profile_shape","SMOOTH",&["SMOOTH","SPHERE","ROOT","INVERSE_SQUARE","SHARP","LINEAR"])?;
+    topology(e,k,t,|m,s,_|m.subdivide_edit_edge_ring(s,cuts,mode,smooth,shape,amount)
+        .map_err(|err|ShimError::invalid(err.to_string())))?;
+    DONE
 }
 
 
 fn edit_coordinates(e:&mut NativeEngine,t:&Targets,edit:impl Fn(&mut Mesh,&EditSelection)->Rna<bool>)->Rna<&'static str> {
+    let objects=edit_objects(e,t)?;
+    edit_coordinates_of(e,&objects,edit)
+}
+
+fn edit_coordinates_of(e:&mut NativeEngine,objects:&[Handle],edit:impl Fn(&mut Mesh,&EditSelection)->Rna<bool>)->Rna<&'static str> {
     let mut any=false;
-    for o in edit_objects(e,t)? {
+    for &o in objects {
         let Some(h)=e.ptr(o,"data")? else {continue;};
         let mut mesh=e.bmesh_read(o)?;
         let s=e.mesh_edit_selection(o)?;
@@ -201,54 +243,72 @@ fn cloud_normal(m:&Mesh,ids:&[usize],center:Vec3)->Vec3 {
 pub(super) fn flatten(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rna<&'static str> {
     let factor=number(k,"factor",1.,0.,1.)?;
     let method=choice(k,"method","BEST_FIT",&["BEST_FIT","NORMAL","VIEW"])?;
-    if method=="VIEW" {return Err(ShimError::unsupported("'method=VIEW' requires an editor view normal"));}
     let mut lock=[false;3];
     if let Some(value)=k.get("lock") {
         let err=||ShimError::value(format!("'lock={value}' expects three booleans"));
         let row=value.as_array().filter(|a|a.len()==3).ok_or_else(err)?;
         for (v,dst) in row.iter().zip(&mut lock) {*dst=v.as_bool().ok_or_else(err)?;}
     }
-    edit_coordinates(e,t,|m,s| {
-        let usage=m.edit_edge_uses();
-        let mut selected=vec![false;m.faces.len()];
-        for f in s.domain_ids(2) {selected[f]=true;}
-        let mut used=BTreeSet::new();
-        for i in 0..selected.len() {
-            if !selected[i] {continue;}
-            let mut stack=vec![i];selected[i]=false;
-            let mut verts=BTreeSet::new();
-            let mut normal=Vec3::ZERO;
-            while let Some(i)=stack.pop() {
-                let f=&m.faces[i];
-                let origin=m.positions[f.corners[0].vertex];
-                for (a,b) in f.pairs() {
-                    normal+=(m.positions[a.vertex]-origin).cross(m.positions[b.vertex]-origin);
-                    verts.insert(a.vertex);
-                    let e=edge(a.vertex,b.vertex);
-                    used.insert(e);
-                    for &(j,_) in &usage[&e] {if selected[j] {selected[j]=false;stack.push(j);}}
-                }
+    if method!="VIEW" {
+        let by_normal=method=="NORMAL";
+        return edit_coordinates(e,t,|m,s|flatten_mesh(m,s,by_normal,None,factor,lock));
+    }
+    // Perpendicular to the view of the context region, world Z without one.
+    let view_z=super::super::mesh_topology::view::region_data(e,t).map(|r| {
+        let m=r.floats::<16>("viewinv");
+        Vec3::new(m[8],m[9],m[10])
+    });
+    let mut result="CANCELLED";
+    for o in edit_objects(e,t)? {
+        let normal=match view_z {
+            Some(z)=>object_world_dmat4(e,o)?.inverse().transform_vector3(z.as_dvec3()).as_vec3().normalize_or_zero(),
+            None=>Vec3::Z,
+        };
+        if edit_coordinates_of(e,&[o],|m,s|flatten_mesh(m,s,false,Some(normal),factor,lock))?=="FINISHED" {result="FINISHED";}
+    }
+    Ok(result)
+}
+
+fn flatten_mesh(m:&mut Mesh,s:&EditSelection,by_normal:bool,view:Option<Vec3>,factor:f32,lock:[bool;3])->Rna<bool> {
+    let usage=m.edit_edge_uses();
+    let mut selected=vec![false;m.faces.len()];
+    for f in s.domain_ids(2) {selected[f]=true;}
+    let mut used=BTreeSet::new();
+    for i in 0..selected.len() {
+        if !selected[i] {continue;}
+        let mut stack=vec![i];selected[i]=false;
+        let mut verts=BTreeSet::new();
+        let mut normal=Vec3::ZERO;
+        while let Some(i)=stack.pop() {
+            let f=&m.faces[i];
+            let origin=m.positions[f.corners[0].vertex];
+            for (a,b) in f.pairs() {
+                normal+=(m.positions[a.vertex]-origin).cross(m.positions[b.vertex]-origin);
+                verts.insert(a.vertex);
+                let e=edge(a.vertex,b.vertex);
+                used.insert(e);
+                for &(j,_) in &usage[&e] {if selected[j] {selected[j]=false;stack.push(j);}}
             }
-            project(m,&verts.into_iter().collect::<Vec<_>>(),(method=="NORMAL").then_some(normal),factor,lock);
         }
-        let mut wires=BTreeMap::<usize,Vec<usize>>::new();
-        for i in s.domain_ids(1) {
-            let [a,b]=m.edges[i];
-            if used.contains(&edge(a,b)) {continue;}
-            wires.entry(a).or_default().push(b);wires.entry(b).or_default().push(a);
-        }
-        while let Some((seed,neighbors))=wires.pop_first() {
-            let mut stack=neighbors;
-            let mut verts=vec![seed];
-            while let Some(i)=stack.pop() {if let Some(links)=wires.remove(&i) {stack.extend(links);verts.push(i);}}
-            project(m,&verts,None,factor,lock);
-        }
-        Ok(true)
-    })
+        project(m,&verts.into_iter().collect::<Vec<_>>(),view.or(by_normal.then_some(normal)),factor,lock);
+    }
+    let mut wires=BTreeMap::<usize,Vec<usize>>::new();
+    for i in s.domain_ids(1) {
+        let [a,b]=m.edges[i];
+        if used.contains(&edge(a,b)) {continue;}
+        wires.entry(a).or_default().push(b);wires.entry(b).or_default().push(a);
+    }
+    while let Some((seed,neighbors))=wires.pop_first() {
+        let mut stack=neighbors;
+        let mut verts=vec![seed];
+        while let Some(i)=stack.pop() {if let Some(links)=wires.remove(&i) {stack.extend(links);verts.push(i);}}
+        project(m,&verts,view,factor,lock);
+    }
+    Ok(true)
 }
 
 fn project(m:&mut Mesh,ids:&[usize],normal:Option<Vec3>,factor:f32,lock:[bool;3]) {
-    if ids.len()<3 {return;}
+    if ids.len()<3 && normal.is_none() || ids.is_empty() {return;}
     let center=ids.iter().map(|&i|m.positions[i]).sum::<Vec3>()/(ids.len() as f32);
     let n=normal.map(|n|n.try_normalize().unwrap_or(Vec3::Z)).unwrap_or_else(||cloud_normal(m,ids,center));
     for &i in ids {
@@ -277,36 +337,97 @@ pub(super) fn shape(e:&mut NativeEngine,k:&Kw,t:&Targets,propagate:bool)->Rna<&'
     })
 }
 
-pub(super) fn symmetry(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rna<&'static str> {
+pub(super) fn symmetry(e:&mut NativeEngine,k:&Kw,t:&Targets,warnings:&mut Vec<String>)->Rna<&'static str> {
     let direction=choice(k,"direction","NEGATIVE_X",&["NEGATIVE_X","POSITIVE_X","NEGATIVE_Y","POSITIVE_Y","NEGATIVE_Z","POSITIVE_Z"])?;
     let positive=direction.starts_with("POSITIVE");
     let axis=match direction.as_bytes()[9] {b'X'=>0,b'Y'=>1,_=>2};
-    let threshold=number(k,"threshold",0.05,0.,100.)?;
+    let threshold=number(k,"threshold",0.05,0.,10.)?;
     let factor=number(k,"factor",0.5,0.,1.)?;
     let center=flag(k,"use_center",true)?;
-    unsupported(k,"use_topology",json!(false))?;
-    edit_coordinates(e,t,|m,s| {
-        let mut seen=vec![false;m.positions.len()];
+    let topology=flag(k,"use_topology",false)?;
+    let mut done=false;
+    for o in edit_objects(e,t)? {
+        let s=e.mesh_edit_selection(o)?;
+        if s.domain_ids(0).next().is_none() {continue;}
+        let Some(h)=e.ptr(o,"data")? else{continue;};
+        let key=e.ptr(h,"shape_keys")?;
+        let blocks=key.map(|key|e.collection_items(key,"key_blocks")).transpose()?.unwrap_or_default();
+        let active=usize::try_from(e.value(o)?.int("shapenr")-1).ok().filter(|&i|i<blocks.len());
+        let block=active.map(|i|blocks[i]);
+        if let Some(block)=block && e.value(block)?.int("flag")&(1<<3)!=0 {
+            warnings.push(format!("The active shape key of {} is locked",e.value(o)?.id_name()));
+            continue;
+        }
+        let positions=if let Some(block)=block {
+            e.key_block_points(block)?.into_iter().map(Vec3::from_array).collect::<Vec<_>>()
+        }else {
+            e.foreach_get_floats(o,"vertices","co",3)?.as_chunks::<3>().0.iter().copied().map(Vec3::from_array).collect()
+        };
+        let edges=if topology {
+            e.foreach_get_ints(o,"edges","vertices",2)?.as_chunks::<2>().0.iter().map(|v|v.map(|i|i as usize)).collect()
+        }else{Vec::new()};
+        let m=Mesh {positions,edges,..Default::default()};
+        let pairs=m.edit_mirror_map(&s,axis,topology,threshold,vec![-1;m.positions.len()]);
+        let mut seen=BTreeSet::new();
+        let mut updates=BTreeMap::new();
         let mirror=|mut p:Vec3|{p[axis]=-p[axis];p};
         for i in s.domain_ids(0) {
-            if seen[i] {continue;}
-            let q=mirror(m.positions[i]);
-            let mut best=None;
-            let mut dist=threshold*threshold;
-            for (j,&p) in m.positions.iter().enumerate() {
-                if s.hidden[0][j]!=0 {continue;}
-                let d=q.distance_squared(p);
-                if d<dist || (d==dist && best.is_none()) {dist=d;best=Some(j);}
+            if !seen.insert(i) {continue;}
+            let Ok(j)=usize::try_from(pairs[i]) else {continue;};
+            if i==j {
+                let mut p=m.positions[i];
+                if center&&p[axis]!=0. {p[axis]=0.;updates.insert(i,p);}
+                continue;
             }
-            let Some(j)=best else {continue;};
-            if i==j {if center {m.positions[i][axis]=0.;}seen[i]=true;continue;}
-            if seen[j] {continue;}
+            seen.insert(j);
             let (a,b)=if (m.positions[i][axis]>m.positions[j][axis])==positive {(j,i)}else{(i,j)};
             let p=m.positions[a].lerp(mirror(m.positions[b]),factor);
-            m.positions[a]=p;
-            m.positions[b]=mirror(p);
-            seen[i]=true;seen[j]=true;
+            if p!=m.positions[a] {updates.insert(a,p);}
+            if mirror(p)!=m.positions[b] {updates.insert(b,mirror(p));}
         }
-        Ok(true)
-    })
+        done=true;
+        if updates.is_empty() {continue;}
+        e.transaction(|e| {
+            if let (Some(key),Some(active))=(key,active) {
+                let raw=e.value(key)?;
+                let relative=raw.int("type")==1;
+                let base=raw.ptr("refkey")==blocks[active].old();
+                let mut dependent=vec![false;blocks.len()];
+                dependent[active]=true;
+                if relative {
+                    let reference=blocks.iter().map(|&b|Ok(usize::try_from(e.value(b)?.int("relative")).ok()))
+                        .collect::<Rna<Vec<_>>>()?;
+                    let mut changed=true;
+                    while changed {
+                        changed=false;
+                        for (i,parent) in reference.iter().enumerate() {
+                            if !dependent[i]&&parent.and_then(|j|dependent.get(j)).copied().unwrap_or(false) {
+                                dependent[i]=true;
+                                changed=true;
+                            }
+                        }
+                    }
+                }
+                for (i,&b) in blocks.iter().enumerate().filter(|(i,_)|dependent[*i]) {
+                    let mut coords=e.key_block_points(b)?;
+                    for (&v,&p) in &updates {
+                        coords[v]=if i==active {p.to_array()}
+                            else{(Vec3::from_array(coords[v])+p-m.positions[v]).to_array()};
+                    }
+                    e.key_block_set_points_flat(b,coords.as_flattened())?;
+                }
+                if !base {return Ok(());}
+            }
+            if updates.len().saturating_mul(64)<=m.positions.len() {
+                for (&v,p) in &updates {
+                    e.mesh_set_float_row(o,"vertices","co",v,&p.to_array())?;
+                }
+                Ok(())
+            }else{
+                let coords=m.positions.iter().enumerate().flat_map(|(i,p)|updates.get(&i).unwrap_or(p).to_array()).collect::<Vec<_>>();
+                e.foreach_set_floats(o,"vertices","co",&coords)
+            }
+        })?;
+    }
+    if done {DONE}else{CANCEL}
 }

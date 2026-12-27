@@ -195,15 +195,17 @@ impl Drop for Daemons<'_> {
 }
 
 #[test]
-fn implicit_session_and_explicit_daemon_keep_their_render_defaults() {
+fn implicit_and_explicit_routes_keep_their_render_defaults() {
     if !Path::new(BA).with_file_name("ba-daemon").exists() {
+        eprintln!("skipping: ba-daemon binary not built beside ba");
         return;
     }
     let rt = Runtime::new();
     let _daemons = Daemons(&rt);
     for (name, flags, engine) in [
-        ("implicit", &[][..], "CYCLES"),
-        ("explicit", &["--daemon"][..], "BLENDER_EEVEE"),
+        ("implicit", &[][..], "BLENDER_EEVEE"),
+        ("daemon", &["--daemon"][..], "BLENDER_EEVEE"),
+        ("native", &["--native"][..], "CYCLES"),
     ] {
         let run = |args: &[&str]| {
             let mut cmd = rt.environment(Path::new(BA));
@@ -236,7 +238,10 @@ fn disconnect_cancels_a_daemon_script_and_the_next_command_works() {
     blocked.kill().unwrap();
     blocked.wait().unwrap();
     wait_until(|| running().is_null());
-    assert_eq!(run("return Array.from(D.objects, o => o.name)")["result"], serde_json::json!(["Kept"]));
+    assert_eq!(
+        run("return Array.from(D.objects, o => o.name)")["result"],
+        serde_json::json!(["Camera", "Cube", "Kept", "Light"])
+    );
 }
 
 #[test]

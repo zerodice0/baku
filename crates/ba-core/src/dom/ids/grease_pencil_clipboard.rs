@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 pub(in crate::dom) struct GpClipboard {
     layers: Vec<(String, Vec<Drawing>)>,
     world: Mat4,
-    materials: Option<crate::dom::editor_clipboard::IdClipboard>,
-    material_ids: Vec<Option<u64>>,
+    /// Material slots of the source and, for each used one, the material's session id.
+    slots: usize,
+    materials: Vec<(usize, Option<u64>)>,
 }
 
 struct Column {
@@ -20,6 +21,7 @@ struct Drawing {
     columns: BTreeMap<String, Column>,
     groups: Vec<String>,
     weights: Vec<Vec<(usize, f32)>>,
+    knots: Vec<u8>,
 }
 
 fn matrix(engine: &NativeEngine, object: Handle) -> Result<Mat4> {
@@ -77,12 +79,31 @@ impl Drawing {
             }
             columns.insert(a.name.to_owned(), Column {kind:a.kind,domain:a.domain,bytes});
         }
+        let types=gp::attr(v,gp::GEOMETRY,"curve_type");
+        let modes=gp::attr(v,gp::GEOMETRY,"knots_mode");
+        let orders=gp::attr(v,gp::GEOMETRY,"nurbs_order");
+        let knot_data=v.data("geometry.custom_knots").unwrap_or_default();
+        let mut by_curve=Vec::with_capacity(old.len()-1);
+        let mut start=0;
+        for (i,w) in old.windows(2).enumerate(){
+            let count=if types.and_then(|a|a.int(i))==Some(3) && modes.and_then(|a|a.int(i))==Some(4){
+                (w[1]-w[0]+orders.and_then(|a|a.int(i)).unwrap_or(4).max(0) as usize)*4
+            }else{0};
+            by_curve.push(start..start+count);
+            start+=count;
+        }
+        let mut knots=Vec::new();
+        for (&i,&full) in curves.iter().zip(&whole){
+            if by_curve[i].is_empty(){continue;}
+            if !full{return Err(ShimError::unsupported("copying part of a custom-knot NURBS")); }
+            knots.extend_from_slice(knot_data.get(by_curve[i].clone()).ok_or_else(||ShimError::range("truncated custom NURBS knot vector"))?);
+        }
         let groups = grease_pencil_weights::names(v,false);
         let weights = if groups.is_empty() { Vec::new() } else {
             let source = grease_pencil_weights::read(v,false,n,groups.len());
             points.into_iter().map(|i| source[i].clone()).collect()
         };
-        Ok(Self {offsets,columns,groups:groups.into_iter().map(str::to_owned).collect(),weights})
+        Ok(Self {offsets,columns,groups:groups.into_iter().map(str::to_owned).collect(),weights,knots})
     }
 
     fn count(&self, domain: u8) -> usize {
@@ -90,32 +111,32 @@ impl Drawing {
     }
 }
 
-fn write_drawings(e: &mut Edit<'_>, key: Key, chunks: &[(&Drawing, bool)], transform: Mat4, materials: &[i32], domain: u8) -> Result<()> {
+fn write_drawings(e: &mut Edit<'_>, key: Key, chunks: &[(&Drawing, bool)], transform: Mat4, materials: &[i32], selection: Option<u8>) -> Result<()> {
     let mut offsets = vec![0usize];
     let mut columns = BTreeMap::new();
     for &(drawing, _) in chunks {
         let start = *offsets.last().unwrap();
         offsets.extend(drawing.offsets.iter().skip(1).map(|offset| start + offset));
         for (name,column) in &drawing.columns {
-            if name == ".selection" { continue; }
+            if name == ".selection" && selection.is_some() { continue; }
             if let Some(before) = columns.insert(name.as_str(), (column.kind,column.domain)) && before != (column.kind,column.domain) {
                 return Err(ShimError::value(format!("conflicting Grease Pencil attribute {name}")));
             }
         }
     }
     if offsets.len() > gp::MAX_RECORDS + 1 || offsets.last().copied().unwrap() > gp::MAX_POINTS { return Err(ShimError::range("Grease Pencil clip paste geometry budget")); }
-    columns.insert(".selection",(AttrType(0),domain));
+    if let Some(domain)=selection{columns.insert(".selection",(AttrType(0),domain));}
     if !materials.is_empty() { columns.entry("material_index").or_insert((AttrType(3),4)); }
     write_offsets(e,key,&offsets)?;
     let mut output = Vec::with_capacity(columns.len());
     for (name,(kind,d)) in columns {
         let width = kind.size().filter(|&n| n > 0).ok_or_else(|| ShimError::unsupported(format!("paste Grease Pencil attribute {name}")))?;
         let total = if d == 4 { offsets.len()-1 } else { *offsets.last().unwrap() };
-        let default = attrs::encode(kind,&match name {"radius"=>json!(0.01),"opacity"=>json!(1.),_=>attrs::zero(kind)})?;
+        let default = attrs::encode(kind,&match name {"radius"=>json!(0.01),"opacity"=>json!(1.),".selection"=>json!(true),_=>attrs::zero(kind)})?;
         let mut bytes = Vec::with_capacity(total*width);
         for &(drawing,pasted) in chunks {
             let count = drawing.count(d);
-            if name == ".selection" { bytes.resize(bytes.len()+count,u8::from(pasted)); continue; }
+            if name == ".selection" && selection.is_some() { bytes.resize(bytes.len()+count,u8::from(pasted)); continue; }
             for i in 0..count {
                 let source = drawing.columns.get(name).and_then(|c| c.bytes.get(i*width..(i+1)*width)).unwrap_or(&default);
                 if pasted && name == "material_index" && width == 4 {
@@ -128,6 +149,12 @@ fn write_drawings(e: &mut Edit<'_>, key: Key, chunks: &[(&Drawing, bool)], trans
         output.push((name,kind,d,total,bytes));
     }
     attrs::store_columns(e,key,gp::GEOMETRY,&output)?;
+    let knots=chunks.iter().flat_map(|(d,_)|d.knots.iter().copied()).collect::<Vec<_>>();
+    if !knots.is_empty(){
+        let values=e.raw(key.owner,&knots)?;
+        e.ptr(key,"geometry.custom_knots",values.old)?;
+        e.int(key,"geometry.custom_knot_num",(knots.len()/4) as i64)?;
+    }
     if chunks.iter().any(|(d,_)| !d.groups.is_empty()) {
         let mut names = Vec::new();
         let mut rows = Vec::new();
@@ -170,14 +197,61 @@ impl NativeEngine {
             if !copies.is_empty() { layers.push((name.to_owned(),copies)); }
         }
         if layers.is_empty() { self.editor_clipboard.grease = None; return Ok(false); }
-        let mut roots = Vec::new();
-        let mut unique = HashSet::new();
-        let material_ids = self.gp_materials(data)?.into_iter().enumerate().map(|(i,h)| {
-            h.filter(|_| used.contains(&(i as i32))).map(|h| { if unique.insert(h) { roots.push(h); } h.old() })
-        }).collect();
-        let materials = (!roots.is_empty()).then(|| crate::dom::editor_clipboard::IdClipboard::copy(self,&roots)).transpose()?;
-        self.editor_clipboard.grease = Some(std::sync::Arc::new(GpClipboard {layers,world:matrix(self,object)?,materials,material_ids}));
+        let source = self.gp_materials(data)?;
+        let slots = source.len();
+        let materials = source.into_iter().enumerate().filter(|(i,_)| used.contains(&(*i as i32)))
+            .map(|(i,h)| Ok((i,h.map(|h| self.id_session_uid(h)).transpose()?))).collect::<Result<_>>()?;
+        self.editor_clipboard.grease = Some(std::sync::Arc::new(GpClipboard {layers,world:matrix(self,object)?,slots,materials}));
         Ok(true)
+    }
+
+    pub fn gp_clone_stroke_clipboard(
+        &mut self,object:Handle,data:Handle,layer:Handle,drawings:&[Handle],translation:impl Fn(Vec3)->Option<Vec3>,
+    )->Result<()> {
+        let Some(clip)=self.editor_clipboard.grease.clone() else{return Ok(());};
+        if drawings.is_empty(){return Ok(());}
+        let to_layer=layer_matrix(self.value(layer)?).inverse();
+        let (lo,hi)=clip.layers.iter().flat_map(|(_,d)|d).filter_map(|d|d.columns.get("position"))
+            .flat_map(|c|c.bytes.chunks_exact(12)).map(|b|to_layer.transform_point3(Vec3::from_array(
+                std::array::from_fn(|i|f32::from_le_bytes(b[i*4..i*4+4].try_into().unwrap())))))
+            .fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)),|(lo,hi),p|(lo.min(p),hi.max(p)));
+        let center=(lo+hi)*0.5;
+        if !center.is_finite(){return Ok(());}
+        let Some(delta)=translation(center) else{return Ok(());};
+        let transform=Mat4::from_translation(delta)*to_layer;
+        let source=clip.layers.iter().flat_map(|(_,d)|d).collect::<Vec<_>>();
+        for &drawing in drawings{
+            let materials=self.gp_clip_material_indices(object,data,&clip)?;
+            let original=Drawing::capture(self.value(drawing)?,false,false,Mat4::IDENTITY)?;
+            let mut chunks=Vec::with_capacity(source.len()+1);
+            chunks.push((&original,false));
+            chunks.extend(source.iter().map(|&d|(d,true)));
+            self.edit(|e|write_drawings(e,drawing.key,&chunks,transform,&materials,None))?;
+        }
+        Ok(())
+    }
+
+    /// The object slot for each source slot of the clipboard. Blender runs this for every
+    /// drawing it pastes into, and replaces a material that is gone (another file session
+    /// or deleted) with a new one.
+    fn gp_clip_material_indices(&mut self,object:Handle,data:Handle,clip:&GpClipboard)->Result<Vec<i32>> {
+        let mut existing = self.gp_materials(data)?;
+        let mut materials = vec![0; clip.slots];
+        for &(source,uid) in &clip.materials {
+            let found = uid.and_then(|uid| self.id_from_session_uid(Kind::Material,uid));
+            let at = match found.and_then(|m| existing.iter().position(|&item| item == Some(m))) {
+                Some(index) => index,
+                None => {
+                    let material = match found { Some(m) => m, None => self.create_gp_material("Material")? };
+                    self.gp_edit_material(data,"append",Some(material),0)?;
+                    existing.push(Some(material));
+                    self.gp_object_material_slot(object,existing.len()-1)?;
+                    existing.len()-1
+                }
+            };
+            materials[source] = at as i32;
+        }
+        Ok(materials)
     }
 
     pub fn gp_paste_clipboard(&mut self, object: Handle, data: Handle, scene: Handle, by_layer: bool, back: bool, keep_world: bool) -> Result<()> {
@@ -200,18 +274,6 @@ impl NativeEngine {
             else { jobs.push((layer,drawings.iter().collect())); }
         }
         let world = if keep_world { let to = matrix(self,object)?; if to.determinant().abs() <= 1e-20 { return Err(ShimError::value("singular target object matrix")); } to.inverse() * clip.world } else { Mat4::IDENTITY };
-        let imported = clip.materials.as_ref().map(|c| c.paste(self,true)).transpose()?.unwrap_or_default();
-        let mut existing = self.gp_materials(data)?;
-        let mut materials = Vec::new();
-        for old in &clip.material_ids {
-            let Some(material) = old.and_then(|old| imported.get(&old)).copied() else { materials.push(0); continue };
-            let at = if let Some(index) = existing.iter().position(|&item| item == Some(material)) { index } else {
-                let l = existing.len();
-                self.gp_edit_material(data,"append",Some(material),0)?;
-                existing.push(Some(material)); l
-            };
-            materials.push(at as i32);
-        }
         for layer in layers {
             let job = jobs.iter().find(|(h,_)| *h == layer).map(|(_,copy)| copy.as_slice());
             if job.is_some() && (self.gp_frame_at(layer,frame)?.is_none() || autokey && !self.gp_frames(layer)?.contains(&frame)) { self.gp_edit_frame(layer,"new",frame,0,false)?; }
@@ -219,10 +281,11 @@ impl NativeEngine {
             if job.is_some() && transform.determinant().abs() <= 1e-20 { return Err(ShimError::value("singular target layer matrix")); }
             for (_,_,drawing) in self.gp_editable_layer_frames(layer,frame)? {
                 if let Some(copy) = job {
+                    let materials = self.gp_clip_material_indices(object,data,&clip)?;
                     let original = Drawing::capture(self.value(drawing)?,false,domain==4,Mat4::IDENTITY)?;
                     let chunks: Vec<_> = if back { copy.iter().map(|&d| (d,true)).chain(std::iter::once((&original,false))).collect() }
                         else { std::iter::once((&original,false)).chain(copy.iter().map(|&d| (d,true))).collect() };
-                    self.edit(|e| write_drawings(e,drawing.key,&chunks,transform.inverse()*world,&materials,domain))?;
+                    self.edit(|e| write_drawings(e,drawing.key,&chunks,transform.inverse()*world,&materials,Some(domain)))?;
                 } else {
                     let raw = self.value(drawing)?;
                     let (points, curves) = gp::counts(raw).ok_or_else(|| ShimError::range("invalid Grease Pencil drawing sizes"))?;

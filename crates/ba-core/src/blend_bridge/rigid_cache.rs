@@ -1,5 +1,5 @@
 //! Blender rigid-body point cache playback, including document-relative `.bphys` files.
-use super::{FRAME_LIMIT, MAX_STEPS, Pose, input_worlds};
+use super::{FRAME_LIMIT, Pose, input_worlds};
 use ba_blend::{Blend, Value, scene::Object};
 use glam::{Mat4, Quat, Vec3};
 use std::{
@@ -11,7 +11,6 @@ use std::{
 pub(super) const CACHE_BAKED: i64 = 1;
 pub(super) const CACHE_DISK: i64 = (1 << 6) | (1 << 9);
 const EXTERNAL: i64 = 1 << 9;
-const DISK_FRAME_LIMIT: u64 = 256 * 1024;
 const CHANNELS: i64 = (1 << 1) | (1 << 3);
 
 #[derive(Clone, Copy)]
@@ -122,18 +121,22 @@ fn disk_frame(cache: Value<'_>, folder: &Path, frame: i32, bodies: usize) -> Opt
     } else {
         format!("{name}_{frame:06}_{:02}.bphys", index.max(0))
     };
-    let path = folder.join(filename);
+    let candidate = folder.join(filename);
+    super::super::eval::cache_geometry::note_external_cache(&candidate);
+    let path = crate::blend_bridge::external_path(&candidate).ok()?;
     let metadata = path.symlink_metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > DISK_FRAME_LIMIT {
+    // Blender emits two channels, each sized by ZSTD_compressBound.
+    let bound = |width: usize| {
+        let bytes = bodies.checked_mul(width)?;
+        bytes.checked_add(bytes >> 8)?.checked_add((131_072usize.saturating_sub(bytes)) >> 11)
+    };
+    let limit = 30usize.checked_add(bound(12)?)?.checked_add(bound(16)?)? as u64;
+    if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
     let mut data = Vec::with_capacity(metadata.len() as usize);
-    std::fs::File::open(path)
-        .ok()?
-        .take(DISK_FRAME_LIMIT + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.len() as u64 > DISK_FRAME_LIMIT {
+    std::fs::File::open(path.as_ref()).ok()?.take(limit + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > limit {
         return None;
     }
     ba_blend::mesh::cache::parse_rigid_bphys(&data, bodies)
@@ -187,10 +190,6 @@ pub(super) fn sample(
     let mut frames = Vec::new();
     if !disk {
         for memory in cache.list("mem_cache") {
-            if frames.len() == MAX_STEPS {
-                warn(warnings, "exceeds the playback limit");
-                return;
-            }
             let Some(frame) = Frame::new(memory, body_order.len()) else {
                 warn(warnings, "has malformed position or rotation channels");
                 return;

@@ -1,7 +1,7 @@
 use super::data_blocks::{operator_bool, operator_int};
 use super::grease_pencil::{LAYER, active, active_layer};
 use super::*;
-use ba_core::dom::GpSelectionEdit as Edit;
+use ba_core::dom::{BA_ERR_INVALID_ARG, GpSelectionEdit as Edit, RNA_CALL};
 
 const FINISHED: &str = "FINISHED";
 const CANCELLED: &str = "CANCELLED";
@@ -17,7 +17,6 @@ pub(super) const OPS: &[Op] = &[
     op!("delete_frame", gp_editable, delete_frame::<true>, "type"),
     op!("frame_clean_duplicate", gp_editable, clean_duplicate_frames, "selected"),
     op!("frame_duplicate", gp_editable, duplicate_frame, "all"),
-    op!("interpolate_sequence", gp_editable, interpolate, "step", "layers", "exclude_breakdowns", "use_selection", "flip", "smooth_steps", "smooth_factor", "type", "easing", "back", "amplitude", "period"),
     op!("join_fills", gp_editable, join_fills),
     op!("move_to_layer", gp_editable, move_to_layer, "target_layer_name", "target_group_name", "add_new_layer"),
     op!("reorder", gp_editable, reorder, "direction"),
@@ -29,19 +28,19 @@ pub(super) const OPS: &[Op] = &[
     op!("select_similar", gp_editable, similar_selection, "mode", "threshold"),
     op!("set_selection_mode", gp_editable, selection_mode, "mode"),
     op!("set_uniform_opacity", gp_editable, opacity, "opacity_stroke", "opacity_fill"),
-    op!("snap_cursor_to_selected", gp_editable, snap_cursor),
+    op!("snap_cursor_to_selected", gp_snap, snap_cursor),
     op!("stroke_split", gp_editable, split_stroke),
     op!("stroke_switch_direction", gp_editable, reverse_stroke),
     op!("delete", gp_editable, delete, "mode"),
-    op!("dissolve", gp_editable, dissolve, "type"),
+    op!("dissolve", gp_point_editable, dissolve, "type"),
     op!("duplicate", gp_editable, duplicate::<false>),
     op!("duplicate_move", gp_editable, duplicate::<true>, "GREASE_PENCIL_OT_duplicate", "TRANSFORM_OT_translate"),
-    op!("extrude", gp_editable, extrude::<false>),
-    op!("extrude_move", gp_editable, extrude::<true>, "GREASE_PENCIL_OT_extrude", "TRANSFORM_OT_translate"),
+    op!("extrude", gp_point_editable, extrude::<false>),
+    op!("extrude_move", gp_point_editable, extrude::<true>, "GREASE_PENCIL_OT_extrude", "TRANSFORM_OT_translate"),
     op!("select_all", gp_editable, select_all, "action"),
     op!("select_random", gp_editable, select_random, "ratio", "seed", "action"),
-    op!("select_alternate", gp_editable, alternate, "deselect_ends"),
-    op!("select_ends", gp_editable, ends, "amount_start", "amount_end"),
+    op!("select_alternate", gp_point_editable, alternate, "deselect_ends"),
+    op!("select_ends", gp_point_editable, ends, "amount_start", "amount_end"),
     op!("set_uniform_thickness", gp_editable, thickness, "thickness"),
     op!("stroke_subdivide_smooth", gp_editable, subdivide_smooth, "GREASE_PENCIL_OT_stroke_subdivide", "GREASE_PENCIL_OT_stroke_smooth"),
     op!("paintmode_toggle", gp_object, toggle::<256>, "back"),
@@ -54,8 +53,13 @@ fn gp_object(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     active(e, t).is_ok_and(|(ob, _)| e.value(ob).is_ok_and(|v| v.ptr("id.lib") == 0))
 }
 
-fn gp_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
-    matches!(mode, "EDIT" | "PAINT_GREASE_PENCIL" | "SCULPT_GREASE_PENCIL") && gp_object(e, t, mode)
+fn gp_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool { super::grease_pencil::editable(e, t, mode) }
+
+/// `grease_pencil_snap_poll`: editable, from a 3D viewport's main region.
+fn gp_snap(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    t.area_space(e).is_none_or(|(kind, _)| kind == 1
+        && t.region.is_none_or(|region| e.value(region).is_ok_and(|v| v.int("regiontype") == 0)))
+        && gp_editable(e, t, mode)
 }
 
 fn select_random(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
@@ -105,30 +109,6 @@ fn apply(e: &mut NativeEngine, t: &Targets, operation: Edit) -> Rna<&'static str
     Ok(FINISHED)
 }
 
-fn interpolate(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
-    let current=frame(e,t)?;
-    let step=operator_int(k,"step",1)?.clamp(1,100) as usize;
-    let all=choice(k,"layers","ACTIVE",&["ACTIVE","ALL"])?=="ALL";
-    let exclude=operator_bool(k,"exclude_breakdowns",false)?;
-    let flip=choice(k,"flip","AUTO",&["AUTO","NONE","FLIP"])?;
-    let method=choice(k,"type","LINEAR",&["LINEAR","CUSTOM","SINE","QUAD","CUBIC","QUART","QUINT","EXPO","CIRC","BACK","BOUNCE","ELASTIC"])?;
-    if method!="LINEAR"{return Err(ShimError::unsupported(format!("'type'={method:?} is not supported for Grease Pencil interpolation")));}
-    let smooth=number(k,"smooth_factor",0.,0.,1.)?;
-    if smooth!=0.{return Err(ShimError::unsupported(format!("'smooth_factor'={smooth} is not supported")));}
-    if operator_bool(k,"use_selection",false)?{return Err(ShimError::unsupported("'use_selection'=true is not supported"));}
-    let targets=if all{layers(e,t)?.1}else{active_layer(e,t).into_iter().collect()};
-    for layer in targets {
-        if !e.gp_layer_editable(layer)?{continue;}
-        let mut prior=None;let mut before=None;let mut after=None;
-        for key in e.gp_frames(layer)? {
-            if exclude && e.gp_frame_property(layer,key,"keyframe_type")?=="BREAKDOWN"{continue;}
-            if key<=current{prior=before;before=Some(key);}else{after=Some(key);break;}
-        }
-        if let Some((a,b))=before.zip(after).or_else(||prior.zip(before)){e.gp_interpolate_between(layer,a,b,step,flip)?;}
-    }
-    Ok(FINISHED)
-}
-
 fn join_fills(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
     let target=active_layer(e,t)?;
     let (_,source)=drawings(e,t)?;
@@ -137,31 +117,84 @@ fn join_fills(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mut Ve
 }
 
 fn move_to_layer(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
-    let (data,source)=drawings(e,t)?;
+    let (data, source_layers) = layers(e, t)?;
+    let current = frame(e, t)?;
+    // Collect before inserting a key: a source layer that is also the target
+    // must still contribute the drawing visible before the insertion.
+    let mut source = Vec::new();
+    for layer in source_layers {
+        source.extend(e.gp_editable_layer_frames(layer, current)?.into_iter()
+            .map(|(_, frame, drawing)| (layer, frame, drawing)));
+    }
     let name=super::data_blocks::operator_string(k,"target_layer_name","")?;
     let group=super::data_blocks::operator_string(k,"target_group_name","")?;
     let find=|e: &NativeEngine,kind,needle: &str| -> Rna<Option<Handle>> {
         Ok(e.gp_nodes(data,None,kind)?.into_iter().find(|&h|e.gp_get(h,"name").is_ok_and(|v|v==needle)))
     };
     let target=if operator_bool(k,"add_new_layer",false)? {
-        let parent=if group.is_empty(){None}else{Some(find(e,"GreasePencilLayerTreeGroup",group)?.ok_or_else(||ShimError::missing(format!("'target_group_name'={group:?}")))? )};
+        let parent = if group.is_empty() { None } else { find(e,"GreasePencilLayerTreeGroup",group)? };
         e.gp_add_node(data,if name.is_empty(){"Layer"}else{name},false,parent,false)?
-    } else {find(e,LAYER,name)?.ok_or_else(||ShimError::missing(format!("'target_layer_name'={name:?}")))?};
-    if !e.gp_layer_editable(target)? {return Err(ShimError::unsupported(format!("'target_layer_name'={name:?} is locked or hidden")));}
-    e.gp_move_selected_curves(&source,target,frame(e,t)?,false)?;
+    } else {find(e,LAYER,name)?.ok_or_else(||ShimError::new(BA_ERR_INVALID_ARG, RNA_CALL,
+        format!("Error: There is no layer '{name}'")))?};
+    let mut node = Some(e.value(target)?);
+    while let Some(value) = node {
+        if value.int("base.flag") & 2 != 0 {
+            return Err(ShimError::new(BA_ERR_INVALID_ARG, RNA_CALL, format!("Error: '{name}' Layer is locked")));
+        }
+        node = value.follow("base.parent");
+    }
+    let scene = e.value(t.scene(e)?)?;
+    let tools = scene.follow("toolsettings");
+    let auto_key = tools.is_some_and(|tool| tool.int("autokey_mode") & 1 != 0);
+    let retain = tools.is_some_and(|tool| tool.int("gpencil_flags") & 2 != 0);
+    let mut empty = ba_blend::grease_pencil::frames(e.value(target)?).next().is_none();
+    let mut active = e.gp_frame_at(target, current)?;
+    for (layer, frame, drawing) in source {
+        if !e.gp_has_selected_curves(drawing)? { continue; }
+        let destination = if empty || auto_key && active != Some(current) {
+            // When this operation inserts a key, Blender moves the first selection
+            // into the new drawing at the scene frame, not its original frame.
+            // The moved strokes replace the new drawing's geometry even if Auto Key
+            // duplicates the previous frame, so only the prior key's type is kept.
+            let key_type = active.filter(|_| retain)
+                .map(|key| e.gp_frame_property(target, key, "keyframe_type"))
+                .transpose()?;
+            if ba_blend::grease_pencil::frames(e.value(target)?).any(|f| f.number == current && f.index < 0) {
+                e.gp_edit_frame(target, "remove", current, 0, false)?;
+            }
+            e.gp_edit_frame(target, "new", current, 0, false)?;
+            if let Some(key_type) = key_type {
+                e.gp_set_frame(target, current, "keyframe_type", &key_type)?;
+            }
+            empty = false;
+            active = Some(current);
+            current
+        } else {
+            frame
+        };
+        if e.gp_frame_at(target, destination)?.is_some() {
+            e.gp_move_selected_curves(&[(layer, drawing)], target, destination, false)?;
+        }
+    }
     Ok(FINISHED)
 }
 
 fn duplicate_frame(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let current = frame(e,t)?;
-    let targets = if operator_bool(k,"all",false)? { layers(e,t)?.1 } else { active_layer(e,t).into_iter().collect() };
+    let targets = if operator_bool(k,"all",false)? {
+        e.gp_nodes(active(e,t)?.1, None, LAYER)?
+    } else {
+        active_layer(e,t).into_iter().collect()
+    };
+    let mut changed = false;
     for layer in targets {
         let Some(key)=e.gp_frame_at(layer,current)? else {continue;};
-        if key==current || !e.gp_layer_editable(layer)? {continue;}
+        if key==current || e.value(layer)?.int("base.flag") & 2 != 0
+            || e.gp_frame_drawing(layer,key)?.is_none() {continue;}
         e.gp_edit_frame(layer,"copy",key,current,false)?;
-        e.gp_set_frame(layer,current,"select",&json!(false))?;
+        changed = true;
     }
-    Ok(FINISHED)
+    Ok(if changed {FINISHED} else {CANCELLED})
 }
 
 fn gp_point_editable(e: &NativeEngine,t: &Targets,mode: &str)->bool {
@@ -198,7 +231,6 @@ fn more_selection(e: &mut NativeEngine,_: &Map<String, Value>,t: &Targets,_: &mu
 
 fn similar_selection(e: &mut NativeEngine,k: &Map<String, Value>,t: &Targets,_: &mut Vec<String>) -> Rna<&'static str> {
     let mode=choice(k,"mode","LAYER",&["LAYER","MATERIAL","VERTEX_COLOR","RADIUS","OPACITY"])?;
-    if mode=="VERTEX_COLOR" {return Err(ShimError::unsupported("'mode'=VERTEX_COLOR requires color similarity"));}
     batch_selection(e,t,"similar",mode,false,number(k,"threshold",0.1,0.,1.)? as f32)
 }
 
@@ -331,62 +363,45 @@ fn thickness(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut 
     apply(e, t, Edit::Thickness(radius))
 }
 
-fn translate(e: &NativeEngine, t: &Targets, k: &Map<String, Value>, op: &str) -> Rna<[f32; 3]> {
-    if let Some(nested) = k.get(op) && !nested.as_object().is_some_and(Map::is_empty) {
-        return Err(ShimError::unsupported(format!("'{op}'={nested} has unsupported arguments")));
+fn macro_args<'a>(k: &'a Map<String, Value>, member: &str, keys: &[&str]) -> Rna<Option<&'a Map<String, Value>>> {
+    let Some(value) = k.get(member) else { return Ok(None); };
+    let named = value.as_object().ok_or_else(|| ShimError::rna_type(format!("'{member}' expects a dict of operator arguments")))?;
+    if let Some(key) = named.keys().find(|key| !keys.contains(&key.as_str())) {
+        return Err(ShimError::rna_type(format!("Converting py args to operator properties:: keyword \"{key}\" unrecognized")));
     }
-    let Some(nested) = k.get("TRANSFORM_OT_translate") else { return Ok([0.; 3]); };
-    let args = nested.as_object().ok_or_else(|| ShimError::value("'TRANSFORM_OT_translate' expects named arguments"))?;
-    if let Some((key, value)) = args.iter().find(|(key, _)| *key != "value") {
-        return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.{key}'={value} is not supported")));
-    }
-    let Some(value) = args.get("value") else { return Ok([0.; 3]); };
-    let items = value.as_array().filter(|p| p.len() == 3).ok_or_else(|| ShimError::value("'TRANSFORM_OT_translate.value' expects three numbers"))?;
-    let mut delta = [0.; 3];
-    for (out, input) in delta.iter_mut().zip(items) {
-        *out = input.as_f64().map(|n| n as f32).filter(|v| v.is_finite()).ok_or_else(|| ShimError::value("'TRANSFORM_OT_translate.value' expects finite numbers"))?;
-    }
-    if delta == [0.; 3] { return Ok(delta); }
-    let (ob, _) = active(e, t)?;
-    let world = super::mesh_edit::object_world_dmat4(e, ob)?;
-    if world.determinant() == 0. {
-        return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.value'={value} cannot be applied to a singular object transform")));
-    }
-    Ok(world.inverse().transform_vector3(glam::Vec3::from_array(delta).as_dvec3()).as_vec3().to_array())
+    Ok(Some(named))
 }
 
-fn apply_move(e: &mut NativeEngine, t: &Targets, delta: [f32; 3], edit: fn([f32; 3]) -> Edit) -> Rna<&'static str> {
-    let (data, drawings) = drawings(e, t)?;
-    for (layer, drawing) in drawings {
-        let local = if delta == [0.; 3] { delta } else { e.gp_layer_local_delta(layer, delta)? };
-        e.gp_selection_edit(data, drawing, edit(local))?;
-    }
-    Ok(FINISHED)
+fn apply_move(e: &mut NativeEngine, t: &Targets, k: &Map<String, Value>, reports: &mut Vec<String>,
+              member: &str, edit: Edit) -> Rna<&'static str> {
+    let translate = super::transform::OPS.iter().find(|op| op.id == "transform.translate").unwrap();
+    macro_args(k, member, &[])?;
+    let mut args = macro_args(k, "TRANSFORM_OT_translate", translate.keys)?.cloned().unwrap_or_default();
+    args.entry("use_proportional_edit").or_insert(json!(false));
+    args.entry("mirror").or_insert(json!(false));
+    apply(e, t, edit)?;
+    (translate.run)(e, &args, t, reports)
 }
 
-fn duplicate<const MOVE: bool>(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let delta = if MOVE { translate(e, t, k, "GREASE_PENCIL_OT_duplicate")? } else { [0.; 3] };
-    apply_move(e, t, delta, Edit::Duplicate)
+fn duplicate<const MOVE: bool>(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
+    if MOVE { apply_move(e, t, k, reports, "GREASE_PENCIL_OT_duplicate", Edit::Duplicate) }
+    else { apply(e, t, Edit::Duplicate) }
 }
 
-fn extrude<const MOVE: bool>(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let delta = if MOVE { translate(e, t, k, "GREASE_PENCIL_OT_extrude")? } else { [0.; 3] };
-    apply_move(e, t, delta, Edit::Extrude)
+fn extrude<const MOVE: bool>(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
+    if MOVE { apply_move(e, t, k, reports, "GREASE_PENCIL_OT_extrude", Edit::Extrude) }
+    else { apply(e, t, Edit::Extrude) }
 }
 
 fn subdivide_smooth(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let mut subdivide = Map::new();
     let mut smooth = Map::new();
-    for (member, args, supported) in [
+    for (member, args, keys) in [
         ("GREASE_PENCIL_OT_stroke_subdivide", &mut subdivide, &["number_cuts", "only_selected"][..]),
         ("GREASE_PENCIL_OT_stroke_smooth", &mut smooth, &["iterations", "factor", "smooth_ends", "keep_shape", "smooth_position", "smooth_radius", "smooth_opacity"][..]),
     ] {
-        if let Some(value) = k.get(member) {
-            let named = value.as_object().ok_or_else(|| ShimError::value(format!("'{member}' expects named arguments")))?;
-            for (key, value) in named {
-                if !supported.contains(&key.as_str()) { return Err(ShimError::unsupported(format!("'{member}.{key}'={value} is not supported"))); }
-                args.insert(key.clone(), value.clone());
-            }
+        if let Some(named) = macro_args(k, member, keys)? {
+            args.clone_from(named);
         }
     }
     operator_int(&subdivide, "number_cuts", 1)?;

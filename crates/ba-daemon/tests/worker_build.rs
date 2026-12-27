@@ -4,10 +4,11 @@
 fn worker_registers_build_before_reading_its_reservation() {
     use std::process::{Command, Stdio};
     if std::env::var_os("BA_TEST_EMPTY_RENDER_PIPE").is_none() {
+        let test = std::thread::current();
         let status = Command::new(std::env::current_exe().unwrap())
             .env("BA_TEST_EMPTY_RENDER_PIPE", "1")
             .stdin(Stdio::null())
-            .arg("--nocapture")
+            .args(["--exact", test.name().expect("test harness name"), "--nocapture"])
             .status()
             .unwrap();
         assert!(status.success());

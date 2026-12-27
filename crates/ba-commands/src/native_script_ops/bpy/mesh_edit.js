@@ -47,6 +47,8 @@ function __meshEditCollection(p, info) {
 }
 
 function __mesh_members(p) {
+  // The last entry of the edit mesh's selection history when it is a vertex, else -1.
+  __member(p, "_studio_active_vertex", function () { return __ad("active_vertex", this); });
   for (const name of ["vertices", "edges", "polygons", "loops"]) {
     __member(p, name, function () {
       const h = this.__h, collection = __elements(this, name);
@@ -66,11 +68,16 @@ function __mesh_members(p) {
     const layers = __array_collection(names.map(function (name) {
       const coll = "uv_layers." + name;
       const p = {};
-      __member(p, "length", function () { return __host.mlen(mesh.__h, "loops"); });
-      __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, false); });
-      __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, true); });
-      const o = __indexed_view(p, () => __host.mlen(mesh.__h, "loops"), (i) => {
-        const el = {};
+      const count = () => mesh.is_editmode ? 0 : __host.mlen(mesh.__h, "loops");
+      const foreach = (attr, arr, write) => {
+        if (!mesh.is_editmode) return __mesh_foreach(mesh, coll, attr, arr, write);
+        if (arr.length !== 0) throw __err(TypeError, "UV loop data is empty in Edit Mode", "RNA_TYPE");
+      };
+      __member(p, "length", count);
+      __method(p, "foreach_get", function (attr, arr) { foreach(attr, arr, false); });
+      __method(p, "foreach_set", function (attr, arr) { foreach(attr, arr, true); });
+      const elements = (type, view) => __indexed_view(view, count, (i) => {
+        const el = __typedValue({}, type);
         const vec = () => __custom_vec(2, "v", () => __host.mget(mesh.__h, coll, "uv", i), (a) => __host.mset(mesh.__h, coll, "uv", i, a));
         __member(el, "uv", vec, function (v) { __host.mset(mesh.__h, coll, "uv", i, __unwrap(v)); });
         __member(el, "vector", vec, function (v) { __host.mset(mesh.__h, coll, "uv", i, __unwrap(v)); });
@@ -79,16 +86,28 @@ function __mesh_members(p) {
         }
         return el;
       });
-      const layer = { name, uv: o, data: o };
+      const layer = { name, data: elements("MeshUVLoop", p) };
+      __identify(layer, () => mesh, "uv_layers[" + JSON.stringify(name) + "]", "MeshUVLoopLayer");
+      const values = {};
+      __member(values, "length", count);
+      __method(values, "foreach_get", function (attr, arr) { foreach(attr, arr, false); });
+      __method(values, "foreach_set", function (attr, arr) { foreach(attr, arr, true); });
+      layer.uv = elements("Float2AttributeValue", values);
       const flags = {};
-      const count = () => __host.mlen(mesh.__h, "loops");
-      __member(flags, "length", count);
-      __member(layer, "pin", () => __indexed_view(Object.create(flags), count, (i) => {
+      // Empty until a UV is pinned.
+      __member(flags, "length", () => __host.attrs(mesh.__h).some(row => row[0] === ".pn." + name) ? count() : 0);
+      __member(layer, "pin", () => __indexed_view(Object.create(flags), () => flags.length, (i) => {
         const p = {};
         __member(p, "value", () => __host.uvflag(mesh.__h, ".pn."+name, i), v => __host.uvflag(mesh.__h, ".pn."+name, i, !!v));
         return p;
       }));
       __member(layer, "active", function () { const cur = __host.get(mesh.__h, "active_uv_map_attribute"); return (cur ? cur : names[0]) === name; }, function (on) { if (on) __host.set(mesh.__h, "active_uv_map_attribute", name); });
+      __member(layer, "active_clone", () => __host.get(mesh.__h, "clone_uv_map_attribute") === name,
+        on => { if (on) __host.set(mesh.__h, "clone_uv_map_attribute", name); });
+      __method(layer, "pin_ensure", function () {
+        if (!__host.attrs(mesh.__h).some(row => row[0] === ".pn." + name)) __host.attrnew(mesh.__h, ".pn." + name, "BOOLEAN", "CORNER", false);
+        return this.pin;
+      });
       __member(layer, "active_render", function () { const cur = __host.get(mesh.__h, "default_uv_map_attribute"); return (cur ? cur : names[0]) === name; }, function (on) { if (on) __host.set(mesh.__h, "default_uv_map_attribute", name); });
       return layer;
     }));
@@ -96,6 +115,7 @@ function __mesh_members(p) {
     __member(layers, "active", function () { const i = active_idx(); return i < 0 ? null : layers[i]; }, function (l) { __host.set(mesh.__h, "active_uv_map_attribute", l === null ? "" : String(l.name)); });
     __member(layers, "active_index", active_idx, function (i) { const n = +i; if (Number.isInteger(n) && n >= 0 && n < names.length) __host.set(mesh.__h, "active_uv_map_attribute", names[n]); });
     for (const l of layers) { if (!(l.name in layers)) { __hidden(layers, l.name, l); } }
+    __identify(layers, () => mesh, "uv_layers", "UVLoopLayers");
     __method(layers, "new", function (...args) {
       const [name, do_init] = __attr_args("uv_layers", args, ["name", "do_init"]);
       const made = __host.attrnew(mesh.__h, __attr_name("uv_layers", name, "UVMap"), "FLOAT2", "CORNER", do_init === undefined || do_init === null ? true : !!do_init);
@@ -135,20 +155,23 @@ function __mesh_members(p) {
     const mesh = this;
     const list = __attribute_list(mesh, "attributes", () => true, function (...args) {
       const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
-      return __host.attrnew(mesh.__h, __attr_name("attributes", name, undefined), __attr_choice("attributes", "type", type, ["FLOAT", "INT", "FLOAT_VECTOR", "FLOAT_COLOR", "BYTE_COLOR", "BOOLEAN", "FLOAT2", "QUATERNION"]), __attr_choice("attributes", "domain", domain, ["POINT", "EDGE", "FACE", "CORNER"]), false);
+      return __host.attrnew(mesh.__h, __attr_name("attributes", name, undefined), __attr_choice("attributes", "type", type, __attributeTypes), __attr_choice("attributes", "domain", domain, ["POINT", "EDGE", "FACE", "CORNER"]), false);
     });
     __member(list, "active_index", () => __host.get(mesh.__h, "attributes_active_index"),
       index => __host.set(mesh.__h, "attributes_active_index", index));
     __member(list, "active", () => list.get(list.active_index) ?? null,
       a => { list.active_index = a == null ? -1 : list.findIndex(v => v.name === a.name); });
+    __identify(list, () => mesh, "attributes", "AttributeGroupMesh");
     return list;
   });
   __member(p, "color_attributes", function () {
     const mesh = this;
-    return __color_list(mesh, "color_attributes", __is_color, function (...args) {
+    const list = __color_list(mesh, "color_attributes", __is_color, function (...args) {
       const [name, type, domain] = __attr_args("color_attributes", args, ["name", "type", "domain"]);
       return __host.attrnew(mesh.__h, __attr_name("color_attributes", name, undefined), __attr_choice("color_attributes", "type", type, __COLOR_TYPES), __attr_choice("color_attributes", "domain", domain, __COLOR_DOMAINS), false);
     });
+    __identify(list, () => mesh, "color_attributes", "AttributeGroupMesh");
+    return list;
   });
   /* The byte colours on face corners, by their old name. */
   __member(p, "vertex_colors", function () {
@@ -258,22 +281,52 @@ function __evaluatedObject(h, graph) {
   __hidden(eo, "__eval", true);
   __member(eo, "original", () => base);
   __member(eo, "is_evaluated", () => true);
-  let evaluated, evaluatedFrame, evaluatedGraph;
-  __member(eo, "data", function () {
-    if (base.type !== "MESH") return base.data;
+  let evaluated, evaluatedGrease, evaluatedFrame, evaluatedGraph;
+  const readData = () => {
     const frame = __meshEvaluationState().frame, lease = __meshGraphLease(graph);
-    if (evaluatedFrame !== frame || evaluatedGraph !== lease) {
+    if (evaluatedFrame === frame && evaluatedGraph === lease) {
+      return evaluatedGrease ?? evaluated?.mesh ?? null;
+    }
+    return __adInGraph(graph, () => {
+      const type = base.type;
+      if (type !== "MESH" && type !== "GREASEPENCIL") return base.data;
+      if (type === "GREASEPENCIL") {
+        const check = () => {
+          if (frame.removed || lease.removed) throw new ReferenceError("Evaluated Grease Pencil data has been removed");
+        };
+        evaluated?.release();
+        evaluated = undefined;
+        evaluatedGrease = __gpEvaluatedData(base, __adInGraph(undefined, () => base.data), check);
+        evaluatedFrame = frame;
+        evaluatedGraph = lease;
+        return evaluatedGrease;
+      }
       evaluated?.release();
+      evaluatedGrease = undefined;
       const raw = __host.objectmeshsnapshot(h, true);
       evaluated = raw === null ? null : __meshSnapshot(raw, frame, lease);
+      if (evaluated) {
+        __member(evaluated.mesh, "original", () => __adInGraph(undefined, () => base.data));
+        __member(evaluated.mesh, "is_evaluated", () => true);
+        __member(evaluated.mesh, "is_runtime_data", () => true);
+        __member(evaluated.mesh, "session_uid", () => 0);
+        __member(evaluated.mesh, "shape_keys", () => __adInGraph(undefined, () => base.data.shape_keys));
+      }
       evaluatedFrame = frame;
       evaluatedGraph = lease;
-    }
-    return evaluated?.mesh ?? null;
+      return evaluated?.mesh ?? null;
+    });
+  };
+  __member(eo, "data", readData, function (data) {
+    base.data=data;
+    evaluated?.release();
+    evaluated=undefined;
+    evaluatedGrease=undefined;
+    evaluatedGraph=undefined;
   });
-  __member(eo, "dimensions", function () { return __custom_vec(3, "v", () => __host.obdim(h, true)); });
-  __member(eo, "bound_box", function () { return __host.obbb(h, true); });
-  return __host.hi(eo, __RG, __RS, __RD);
+  __member(eo, "dimensions", function () { return __dimensions_view(this); },
+    function (value) { __set_dimensions(this, __unwrap(value), true); });
+  return [__host.hi(eo, __RG, __RS, __RD), readData];
 }
 
 function __meshTemporaryObjects() {
@@ -305,7 +358,8 @@ function __meshSnapshot(raw, frame, graph) {
       const at = i * width;
       return width === 2 ? [column[at],column[at+1]]
         : width === 3 ? [column[at],column[at+1],column[at+2]]
-        : [column[at],column[at+1],column[at+2],column[at+3]];
+        : width === 4 ? [column[at],column[at+1],column[at+2],column[at+3]]
+        : Array.from(column.subarray(at,at+width));
     });
   };
   const expanded = {};
@@ -396,8 +450,8 @@ function __meshSnapshot(raw, frame, graph) {
     };
     return [() => __custom_vec(width, "v", get, set), set];
   };
-  let pointNormals,epoch=0;
-  const invalidateNormals=()=>{pointNormals=undefined;epoch++;};
+  let pointNormals, faceNormals, epoch=0;
+  const invalidateNormals=()=>{pointNormals=faceNormals=undefined;epoch++;};
   const list = (count, entry, bulk, width=1) => {
     const p = {};
     const length = () => { check(); return count(data); };
@@ -442,10 +496,11 @@ function __meshSnapshot(raw, frame, graph) {
   };
   const mesh = {};
   __hidden(mesh, "__temporary_mesh", true);
+  __adRna(mesh, "Mesh");
   let attrs, attrStorage, activeAttributeIndex;
   const domainCount={POINT:d=>count(d,"positions"),EDGE:d=>count(d,"edges"),FACE:d=>Math.max(0,count(d,"offsets")-1),CORNER:d=>count(d,"corners")};
   function attr(name,type,domain,backing,values) {
-    const width=__meshAttributeWidths[type]??1, bool=type==="BOOLEAN";
+    const width=__meshAttributeWidths[type]??1, bool=type==="BOOLEAN", matrix=type==="FLOAT4X4";
     const field=type.endsWith("_COLOR")?"color":
       type==="FLOAT_VECTOR"||type==="FLOAT2"||type==="FLOAT4"?"vector":"value";
     const key="attribute:"+name;
@@ -478,6 +533,7 @@ function __meshSnapshot(raw, frame, graph) {
     const set=(i,v)=>{
       check();
       v=__unwrap(v);
+      if (matrix && Array.isArray(v[0])) v=Array.from({length:16},(_,j)=>v[j%4][j>>2]);
       const raw=buffer();
       if (raw===undefined) writeBuffer()[i]=bool?!!v:v;
       else if (width>1) raw.set(v,i*width);
@@ -488,8 +544,10 @@ function __meshSnapshot(raw, frame, graph) {
     const attributeData=()=>{
       if (view) return view;
       view=list(d=>domainCount[domain](d),i=>{
-        const item=elem({[field]:width>1?()=>__custom_vec(width,"v",()=>get(i),v=>set(i,v)):()=>get(i)},
-          {[field]:v=>set(i,v)});
+        const matrix=type==="FLOAT4X4";
+        const item=elem({[field]:matrix?()=>__Matrix.__owned(()=>get(i),a=>set(i,Array.from(a)),4)
+          :width>1?()=>__custom_vec(width,"v",()=>get(i),v=>set(i,v)):()=>get(i)},
+          {[field]:v=>set(i,matrix?__matrix_column(v):v)});
         return __typedValue(item,__rnaAttributeValue[type]);
       },(property,out)=>{
         if (property!==field) return;
@@ -504,8 +562,9 @@ function __meshSnapshot(raw, frame, graph) {
       __method(view,"foreach_set",(property,input)=>__collection_column(view,property,input,true));
       return view;
     };
-    const layer=elem({name:()=>name,data_type:()=>type,domain:()=>domain,data:attributeData});
-    attrStorage.set(layer,{backing,writeBuffer});
+    const layer=__typedValue(elem({name:()=>name,data_type:()=>type,domain:()=>domain,data:attributeData,storage_type:()=>"ARRAY",
+      is_internal:()=>name.startsWith("."),is_required:()=>__requiredAttributes.has(name)}),__rnaAttribute[type]);
+    attrStorage.set(layer,{backing,writeBuffer,get});
     return layer;
   }
   function attributeDirectory() {
@@ -532,9 +591,23 @@ function __meshSnapshot(raw, frame, graph) {
       return layer?[[name,attrStorage.get(layer).writeBuffer()]]:[];
     });
   }
+  const selectionNames = [".select_vert", ".select_edge", ".select_poly"];
+  const hiddenNames = [".hide_vert", ".hide_edge", ".hide_poly"];
+  const flagAt = (name,i) => {
+    const attr = attributeDirectory().get(name);
+    return !!attrStorage.get(attr)?.get(i);
+  };
   function geometry(op,...args) {
     const d=live();
-    if (op==="selection") return [0,0,0];
+    if (op==="selection") return selectionNames.map(name=>{
+      const layer=attributeDirectory().get(name);
+      if (!layer) return 0;
+      const get=attrStorage.get(layer).get;
+      const len=domainCount[layer.domain](d);
+      let n=0;
+      for (let i=0;i<len;i++) n+=get(i)?1:0;
+      return n;
+    });
     if (op==="snapshot") {
       loadLayers(d);
       return {...dense(),attrs:customLayers()
@@ -621,6 +694,10 @@ function __meshSnapshot(raw, frame, graph) {
   }
   __hidden(mesh,"__h",geometry);
   __apiAuthoredMeshMembers(mesh);
+  __method(mesh,"copy",()=>{
+    const snapshot=geometry("snapshot");
+    return __adInGraph(undefined,()=>__wrap(__host.apimeshSnapshot(snapshot,"copy")));
+  });
   __member(mesh,"attributes",()=>{
     const items=__array_collection(Array.from(attributeDirectory().values()));
     for (const layer of items) if (!(layer.name in items)) __hidden(items,layer.name,layer);
@@ -652,14 +729,16 @@ function __meshSnapshot(raw, frame, graph) {
         } else target.set(values,at);
       });
       const pt=elem({ index:()=>i, co:get,
-        normal:()=>__Vector((pointNormals ??= geometry("normals","POINT"))[i] || [0,0,0]),select:()=>false }, {co:set}, "MeshVertex");
+        normal:()=>__Vector((pointNormals ??= geometry("normals","POINT"))[i] || [0,0,0]),
+        select:()=>flagAt(selectionNames[0],i),hide:()=>flagAt(hiddenNames[0],i) }, {co:set}, "MeshVertex");
       __apiMeshElement(pt,"vertices",geometry,i);return pt;
     }, (attr,out)=>attr==="co"?packed("positions",out):undefined),
     edges: () => list(d => count(d,"edges"), i => {
       const edge=elem({ index:()=>i, vertices:()=>{
         const d=live();
         return __meshIndexArray(expanded.edges?d.edges[i].slice():Array.from(span("edges",2*i,2)));
-      },use_edge_sharp:()=>!!scalarAt(live(),"sharpEdges",i),select:()=>false }, {}, "MeshEdge");
+      },use_edge_sharp:()=>!!scalarAt(live(),"sharpEdges",i),use_seam:()=>flagAt("uv_seam",i),
+        select:()=>flagAt(selectionNames[1],i),hide:()=>flagAt(hiddenNames[1],i) }, {}, "MeshEdge");
       __apiMeshElement(edge,"edges",(...args)=>{live("MeshEdge");return geometry(...args);},i);return edge;
     }, (attr,out)=>attr==="vertices"?packed("edges",out):undefined),
     polygons: () => list(d => Math.max(count(d,"offsets") - 1,0), i => {
@@ -670,9 +749,21 @@ function __meshSnapshot(raw, frame, graph) {
         return __meshIndexArray(Array.from(values));
       },
         loop_start:()=>offsets(live())[0],loop_total:()=>{const [s,e]=offsets(live());return e-s;},
-        material_index:()=>scalarAt(live(),"materialIndices",i) || 0,use_smooth:()=>!scalarAt(live(),"sharpFaces",i),select:()=>false}, {}, "MeshPolygon");
+        normal:()=>{live("MeshPolygon");return __Vector((faceNormals ??= geometry("normals","FACE"))[i]);},
+        material_index:()=>scalarAt(live(),"materialIndices",i) || 0,use_smooth:()=>!scalarAt(live(),"sharpFaces",i),
+        select:()=>flagAt(selectionNames[2],i),hide:()=>flagAt(hiddenNames[2],i)}, {}, "MeshPolygon");
       __apiMeshElement(face,"polygons",(...args)=>{live("MeshPolygon");return geometry(...args);},i);return face;
-    }, (attr,out)=>attr==="vertices"?packed("corners",out):undefined),
+    }, (attr,out)=>{
+      if (attr==="vertices") return packed("corners",out);
+      if (attr!=="loop_start" && attr!=="loop_total") return undefined;
+      const offsets=flat("offsets") ?? live().offsets;
+      if (attr==="loop_start") {
+        return ArrayBuffer.isView(offsets) ? offsets.subarray(0,-1) : offsets.slice(0,-1);
+      }
+      if (out.length!==Math.max(offsets.length-1,0)) throw new RangeError("mesh column buffer length does not match");
+      for (let i=0;i<out.length;i++) out[i]=offsets[i+1]-offsets[i];
+      return out;
+    }),
     loops: () => list(d => count(d,"corners"), i => {
       const loop=elem({index:()=>i,vertex_index:()=>scalarAt(live(),"corners",i),edge_index:()=>scalarAt(live(),"cornerEdges",i)}, {}, "MeshLoop");
       __apiMeshElement(loop,"loops",(...args)=>{live("MeshLoop");return geometry(...args);},i);return loop;
@@ -707,6 +798,23 @@ function __meshIndexArray(values) {
   return values;
 }
 
+let __VERTEX_COORDINATE;
+function __vertexCoordinate(row) {
+  if (__VERTEX_COORDINATE === undefined) {
+    const p = Object.create(__vec_proto(3, "v"));
+    __hidden(p, "toArray", function () { return __host.vco(this.__o, this.__k); });
+    __hidden(p, "__set", function (values) { __host.mset(this.__o, "vertices", "co", this.__k, values); });
+    for (const [key, index] of [[0, 0], [1, 1], [2, 2], ["x", 0], ["y", 1], ["z", 2], ["r", 0], ["g", 1], ["b", 2]]) {
+      Object.defineProperty(p, key, {
+        get() { return __host.vco(this.__o, this.__k, index); },
+        set(value) { __host.vco(this.__o, this.__k, index, value); },
+      });
+    }
+    __VERTEX_COORDINATE = p;
+  }
+  return __live_vector(row.h, row.i, __VERTEX_COORDINATE);
+}
+
 function __meshEditElement(e, name) {
   const read = (row, key) => __host.mget(row.h, name, key, row.i);
   const write = (row, key, v) => __host.mset(row.h, name, key, row.i, v);
@@ -721,11 +829,13 @@ function __meshEditElement(e, name) {
     };
     __member(e, key, function () {
       const row = __mesh_ref.get(this);
-      return __custom_vec(3, "v", () => key === "co" ? __host.vco(row.h, row.i) : read(row, key), v => set(row, v));
+      return __custom_vec(3, "v", () => read(row, key), v => set(row, v));
     }, writable ? function (v) { set(__mesh_ref.get(this), __unwrap(v)); } : undefined);
   };
   if (name === "vertices") {
-    vector("co", true);
+    __member(e, "co", function () {
+      return __vertexCoordinate(__mesh_ref.get(this));
+    }, function (v) { write(__mesh_ref.get(this), "co", __unwrap(v)); });
     vector("normal", true);
   } else if (name === "polygons" || name === "edges") {
     __member(e, "vertices", function () { return __meshIndexArray(read(__mesh_ref.get(this), "vertices")); });

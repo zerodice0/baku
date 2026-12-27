@@ -1,9 +1,9 @@
 use super::{Remap, face_normal, group, original_cage, weight};
-use crate::blend_bridge::eval::{charge, nodes_mesh::NodesContext};
+use crate::blend_bridge::eval::{charge, layer_maps, nodes_mesh::NodesContext};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    mesh::{Mesh, MeshDomain},
+    mesh::{AttributeLayer, Mesh, MeshDomain},
     scene::{ModifierSummary, Object},
 };
 use glam::Vec3;
@@ -41,7 +41,7 @@ pub(super) fn apply(
     );
     let mesh = original_cage(mesh)?;
     let flags = raw.int("flag");
-    match mode {
+    let mut out = match mode {
         0 => {
             ensure!(flags & 8 == 0, "symmetric Decimate collapse is unsupported");
             let factor = raw.float("defgrp_factor");
@@ -57,7 +57,7 @@ pub(super) fn apply(
                 });
             collapse(&mesh, ratio, flags & 2 != 0, weights, factor, None)
         }
-        1 => unsubdivide(&mesh, iters, None),
+        1 => unsubdivide(&mesh, iters),
         2 => {
             charge(
                 budget,
@@ -94,24 +94,17 @@ pub(super) fn apply(
             )
         }
         _ => anyhow::bail!("invalid Decimate mode"),
-    }
+    }?;
+    layer_maps::bmesh_round_trip(&mut out, true);
+    Ok(out)
 }
 
 type MappedStep<'a> = &'a mut dyn FnMut(&Mesh, Remap, &[(usize, usize, f32)]);
 
 pub(crate) fn edit_reduction(
-    mesh: &Mesh,
-    ratio: Option<f32>,
-    iterations: usize,
-    weight_factor: f32,
-    apply: MappedStep<'_>,
+    mesh: &Mesh, ratio: f32, weights: Vec<f32>, weight_factor: f32, apply: MappedStep<'_>,
 ) -> Result<()> {
-    if let Some(ratio) = ratio {
-        let weights = vec![1.; mesh.positions.len()];
-        collapse(mesh, ratio, false, Some(weights), weight_factor, Some(apply))?;
-    } else {
-        unsubdivide(mesh, iterations, Some(apply))?;
-    }
+    collapse(mesh, ratio, false, Some(weights), weight_factor, Some(apply))?;
     Ok(())
 }
 
@@ -147,7 +140,7 @@ fn compact_mapped(
     faces: &[Polygon],
     loose: impl IntoIterator<Item = [i32; 2]>,
 ) -> Result<(Mesh,Remap)> {
-    let mut map = Remap::default();
+    let mut map = Remap { bmesh: true, ..Default::default() };
     let mut out = Mesh {
         face_offsets: vec![0],
         ..Default::default()
@@ -300,6 +293,16 @@ fn collapse(
         return Ok(out);
     }
     let mut source = mesh.clone();
+    // Faces the collapse had to triangulate come back unselected.
+    if let Some(selected) = source.layers.iter_mut().find(|layer| layer.name == ".select_poly") {
+        let values: Vec<bool> = selected.bools().iter().zip(mesh.face_offsets.windows(2))
+            .map(|(&on, range)| on && range[1] - range[0] == 3)
+            .collect();
+        *selected = AttributeLayer::from_bools(&selected.name, selected.domain, &values);
+    }
+    for layer in source.layers.iter_mut().filter(|layer| layer.domain == MeshDomain::Point) {
+        *layer = layer.collapse(&result.steps);
+    }
     for (u, v, t) in result.steps {
         for layer in source
             .colors
@@ -411,7 +414,7 @@ mod tests {
 
     #[test]
     fn parity_modifiers_decimate_unsubdivide_cube() {
-        let cage = unsubdivide(&cube(), 1, None).unwrap();
+        let cage = unsubdivide(&cube(), 1).unwrap();
         assert_eq!(
             (cage.positions.len(), cage.face_count(), cage.edges.len()),
             (4, 4, 6)
@@ -656,7 +659,7 @@ impl FaceKey {
     }
 }
 
-fn unsubdivide(input: &Mesh, iterations: usize, mut edit: Option<MappedStep<'_>>) -> Result<Mesh> {
+fn unsubdivide(input: &Mesh, iterations: usize) -> Result<Mesh> {
     let mut mesh = std::borrow::Cow::Borrowed(input);
     for _ in 0..iterations {
         let mut faces = polygons(&mesh).into_iter().map(Some).collect::<Vec<_>>();
@@ -828,13 +831,7 @@ fn unsubdivide(input: &Mesh, iterations: usize, mut edit: Option<MappedStep<'_>>
         }
         let faces: Vec<_> = faces.into_iter().flatten().chain(spawned).collect();
         let wire = wire.into_iter().filter(|e| e[0] >= 0);
-        mesh = std::borrow::Cow::Owned(if let Some(edit) = edit.as_deref_mut() {
-            let (out, map) = compact_mapped(&mesh, &mesh.positions, &keep, &faces, wire)?;
-            edit(&out, map, &[]);
-            out
-        } else {
-            compact(&mesh, &mesh.positions, &keep, &faces, wire)?
-        });
+        mesh = std::borrow::Cow::Owned(compact(&mesh, &mesh.positions, &keep, &faces, wire)?);
     }
     Ok(mesh.into_owned())
 }

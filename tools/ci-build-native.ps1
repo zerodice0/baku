@@ -45,7 +45,7 @@ function Test-Native([string]$Bundle) {
 }
 
 if ($VerifyGates) { Test-Native $Prefix; return }
-if ((Test-Path -LiteralPath "$Prefix\lib") -or (Test-Path -LiteralPath "$Prefix\bin")) {
+if ((Test-Path -LiteralPath "$Prefix\lib") -or (Test-Path -LiteralPath "$Prefix\bin") -or (Test-Path -LiteralPath "$Prefix\share")) {
     throw "Expected a fresh native prefix: $Prefix"
 }
 $root = $env:BLENDER_SRC_ROOT
@@ -79,9 +79,12 @@ try {
     Copy-Item -LiteralPath "$libs\aom\bin\aom.dll" -Destination "$stage\bin"
     Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\vcruntime140*.dll" -Destination "$stage\bin"
     New-EditCodecs $stage
+    & cmake.exe "-DBLENDER_ASSETS=$src\assets" "-DDESTINATION=$stage\share\baku\assets" -P "$PSScriptRoot\stage-blender-assets.cmake"
+    if ($LASTEXITCODE) { throw 'Could not stage Blender Essentials' }
     Test-Native $stage
     Move-Item -LiteralPath "$stage\bin" -Destination "$Prefix\bin"
     Move-Item -LiteralPath "$stage\lib" -Destination "$Prefix\lib"
+    Move-Item -LiteralPath "$stage\share" -Destination "$Prefix\share"
 } finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 }

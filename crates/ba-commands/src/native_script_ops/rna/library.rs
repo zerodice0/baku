@@ -6,12 +6,15 @@ use super::{
     with_run, wrap_record,
 };
 use crate::handlers::assets::{Journal, SessionFiles};
+use crate::native_script_ops::fs::Jail;
 use crate::native_assets_ops::{
-    files::{FileHost, Output},
-    library::read_library_file,
+    files::{DirectFiles, FileHost, Output},
+    library::{project_library, read_library_file},
 };
 use ba_blend::linker::Mode;
 use std::path::Path;
+
+const POSE_CLIPBOARD: &str = "poselib_copy_session.blend";
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("lib", library),
@@ -28,7 +31,7 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
 
 /// `D.libraries.load`: list a library or import from it, through the engine's linker. A load
 /// that cannot find every name it was given imports nothing.
-fn library(args: Vec<HostValue>) -> Host {
+pub(super) fn library(args: Vec<HostValue>) -> Host {
     let outcome = with_run(|run| {
         if run.cancelled() {
             return Err(HostValue::Interrupt);
@@ -40,21 +43,41 @@ fn library(args: Vec<HostValue>) -> Host {
         }
         let mut payload: Value = serde_json::from_str(&payload).map_err(|e| thrown(&e.into()))?;
         let jail = std::sync::Arc::clone(&run.jail);
+        let clipboard = if !run.policy.confined() {
+            run.commands.private_tempdir().map(|dir| (
+                dir.join(POSE_CLIPBOARD), Jail::new(Some(dir.to_path_buf()),Vec::new(),jail.max_bytes),
+            ))
+        } else { None };
         let files = SessionFiles::new(Journal::Run(run.commands.files()), Some(&jail));
         if let Some(raw) = payload["path"].as_str() {
             if !raw.starts_with("//") && !raw.is_empty() {
                 let expanded = crate::expand_path(raw, &run.engine.file_path())
                     .map_err(|e| command_thrown("D.libraries", &e))?;
-                let path = files
-                    .source(Path::new(&expanded))
-                    .map_err(|e| command_thrown("D.libraries", &e))?;
-                payload["path"] = Value::from(path.to_string_lossy().into_owned());
+                if !clipboard.as_ref().is_some_and(|(expected,_)|Path::new(&expanded)==expected.as_path()) {
+                    let path = files.source(Path::new(&expanded))
+                        .map_err(|e| command_thrown("D.libraries", &e))?;
+                    payload["path"] = Value::from(path.to_string_lossy().into_owned());
+                }
             }
         }
         let loaded = run
             .engine
-            .library_json_with_reader(&op, &payload.to_string(), |path| {
+            .library_json_with_projection(&op, &payload.to_string(), |path| {
+                if let Some((expected,private))=&clipboard
+                    && Path::new(path)==expected.as_path()
+                {
+                    let resolved=private.resolve("command",path,false).map_err(ShimError::invalid)?;
+                    if resolved.as_path()!=expected.as_path() {
+                        return Err(ShimError::invalid("The pose asset clipboard file cannot be redirected"));
+                    }
+                    return DirectFiles.read(&resolved).map_err(|error|ShimError::invalid(error.message));
+                }
                 read_library_file(&files, path)
+            }, |path, selected| {
+                if clipboard.as_ref().is_some_and(|(expected, _)| Path::new(path) == expected.as_path()) {
+                    return Ok(None);
+                }
+                project_library(&files, path, selected)
             })
             .map(|answer| {
                 if op != "list" {
@@ -206,7 +229,7 @@ fn asset_local_catalog(args: Vec<HostValue>) -> Host {
     })
 }
 
-fn library_id(args: Vec<HostValue>) -> Host {
+pub(super) fn library_id(args: Vec<HostValue>) -> Host {
     with_run(|run| {
         let old = text(&args, 0).map_err(|e| thrown(&e))?;
         let id = run.engine.library_id(&old).map_err(|e| thrown(&e))?;
@@ -224,6 +247,8 @@ fn library_record(args: Vec<HostValue>) -> Host {
         let id = record_of(run, args.get(1)).map_err(|e| thrown(&e))?;
         let owner = match op.as_str() {
             "make_local"
+            | "override_create"
+            | "override_hierarchy_create"
             | "is_property_overridable_library"
             | "property_overridable_library_set" => "ID",
             _ => "Library",
@@ -254,6 +279,52 @@ fn library_record(args: Vec<HostValue>) -> Host {
         let bool_arg = |i| matches!(args.get(i), Some(HostValue::Bool(true)));
         let jail = std::sync::Arc::clone(&run.jail);
         let mut files = SessionFiles::new(Journal::Run(run.commands.files()), Some(&jail));
+        if matches!(op.as_str(), "version" | "is_editable" | "is_archive" | "needs_liboverride_resync" | "archive_libraries") {
+            let library = run.engine.value(id).map_err(|e| thrown(&e))?;
+            if library.ty() != "Library" {
+                return Err(thrown(&ShimError::value("expected a Library")));
+            }
+            return match op.as_str() {
+                "is_editable" => Ok(HostValue::Bool(library.int("undo_runtime_tag") & 2 != 0)),
+                "is_archive" => Ok(HostValue::Bool(library.int("flag") & 1 != 0)),
+                "needs_liboverride_resync" => Ok(HostValue::Bool(library.int("undo_runtime_tag") & 1 != 0)),
+                "archive_libraries" => {
+                    let children = run.engine.items(Kind::Library).into_iter()
+                        .filter(|&child| run.engine.value(child)
+                            .is_ok_and(|value| value.ptr("archive_parent_library") == id.old()))
+                        .collect::<Vec<_>>();
+                    Ok(HostValue::array(children.into_iter().map(|child| wrap_record(run, child))))
+                }
+                _ => {
+                    let external;
+                    let bytes = if let Some(bytes) = library.follow("packedfile").and_then(|packed| packed.data("data")) {
+                        bytes
+                    } else if run.policy.confined() {
+                        return Err(thrown(&ShimError::unsupported("external library reads are blocked in a file-carried script")));
+                    } else {
+                        let path = run.engine.library_path(id).map_err(|e| thrown(&e))?;
+                        external = read_library_file(&files, &path).map_err(|e| thrown(&e))?;
+                        &external
+                    };
+                    let file = ba_blend::Blend::parse(bytes).map_err(|e| thrown(&ShimError::from(e)))?;
+                    let version = u32::from(file.header().version);
+                    let sub = file.ids("GLOB").next().map_or(0, |global| global.int("subversion"));
+                    Ok(HostValue::array(vec![HostValue::from(f64::from(version / 100)), HostValue::from(f64::from(version % 100)), HostValue::from(sub as f64)]))
+                }
+            };
+        }
+        if matches!(op.as_str(), "override_create" | "override_hierarchy_create") {
+            let value = run.engine.value(id).map_err(|e| thrown(&e))?;
+            let record = if value.ty() == "ID" { value } else {
+                value.field("id").ok_or_else(|| thrown(&ShimError::value("expected an ID data-block")))?
+            };
+            if record.ptr("lib") == 0 || record.int("tag") & 8 != 0
+                || record.int("flag") & (1 << 10) != 0 || value.ty() == "Scene"
+                || run.engine.library_id_is_indirect(id)
+            {
+                return Ok(HostValue::Null);
+            }
+        }
         let result: Rna<Option<Handle>> = match op.as_str() {
             "operations_update" => run.engine.record_override_operations(false).map(|n| {
                 run.touched |= n != 0;
@@ -288,6 +359,9 @@ fn library_record(args: Vec<HostValue>) -> Host {
                                 .ok_or_else(|| ShimError::value("expected an ID data-block"))?
                         };
                         let linked = id_record.ptr("lib") != 0;
+                        if linked && engine.library_id_is_indirect(id) {
+                            return Ok(Some(id));
+                        }
                         (
                             linked && bool_arg(3),
                             bool_arg(4) || !linked && id_record.ptr("override_library") != 0,
@@ -374,7 +448,9 @@ fn library_write_action(args: Vec<HostValue>) -> Host {
         let Some(dir) = run.commands.private_tempdir() else {
             return Err(not_serving("pose asset clipboard"));
         };
-        let expected = dir.join("poselib_copy_session.blend");
+        let expected = dir.join(POSE_CLIPBOARD);
+        let private = Jail::new(Some(dir.to_path_buf()), Vec::new(), run.jail.max_bytes);
+        // This owned file is separate from the script's production root.
         if Path::new(&path) != expected {
             return Err(thrown(&ShimError::invalid(
                 "The pose asset clipboard writes only to its private session file",
@@ -385,30 +461,30 @@ fn library_write_action(args: Vec<HostValue>) -> Host {
             .find(Kind::Action, &name)
             .map_err(|e| thrown(&e))?;
         let jail = std::sync::Arc::clone(&run.jail);
-        let mut files = SessionFiles::new(Journal::Run(run.commands.files()), Some(&jail));
-        let destination = files
-            .destination(&expected)
-            .map_err(|e| command_thrown("pose asset clipboard", &e))?;
-        if destination != expected {
-            return Err(thrown(&ShimError::invalid(
-                "The pose asset clipboard file cannot be redirected",
-            )));
-        }
+        let files = SessionFiles::new(Journal::Run(run.commands.files()), Some(&jail));
         let bytes = run
             .engine
             .library_encode(&[action], &path, "NONE", true, true, |p| {
                 read_library_file(&files, p)
             })
             .map_err(|e| thrown(&e))?;
-        files
-            .publish(vec![Output::bytes(destination, bytes)])
+        drop(files);
+        let mut files = SessionFiles::new(Journal::Run(run.commands.files()), Some(&private));
+        let destination = files.destination(&expected)
+            .map_err(|e| command_thrown("pose asset clipboard", &e))?;
+        if destination != expected {
+            return Err(thrown(&ShimError::invalid(
+                "The pose asset clipboard file cannot be redirected",
+            )));
+        }
+        files.publish(vec![Output::bytes(destination, bytes)])
             .map_err(|e| command_thrown("pose asset clipboard", &e))?;
         Ok(HostValue::Bool(true))
     })
     .unwrap_or_else(|| Err(not_serving("pose asset clipboard")))
 }
 
-fn library_write(args: Vec<HostValue>) -> Host {
+pub(super) fn library_write(args: Vec<HostValue>) -> Host {
     with_run(|run| {
         if run.cancelled() {
             return Err(HostValue::Interrupt);

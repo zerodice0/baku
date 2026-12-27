@@ -1,14 +1,10 @@
-//! Saved Blender Boolean modifiers evaluated with the manifold library.
-//! Only closed, consistently wound solid inputs on the exact/manifold solvers
-//! are accepted; everything else rejects the modifier stack before allocating
-//! the CSG work buffers. UVs are interpolated from the source face recorded in
-//! manifold's face provenance, and materials follow Blender's index-based
-//! slot remap.
+//! Saved Blender Boolean modifier evaluation. The exact solver shares its
+//! rational arrangement with edit mode; the Manifold solver has its own path.
 use anyhow::{Context, Result, bail, ensure};
 use ba_blend::{
     Blend,
     mesh::Mesh as BlendMesh,
-    scene::{MaterialSlot, ModifierSummary, Object, ObjectType},
+    scene::{LinkedFiles, MaterialSlot, ModifierSummary, Object, ObjectType},
 };
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Topology};
 use glam::{DVec3, Mat4, Vec2, Vec3, Vec4};
@@ -21,6 +17,88 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "cutters.rs"]
 mod cutters;
+#[path = "boolean/exact.rs"]
+pub(super) mod exact;
+#[path = "boolean/float.rs"]
+mod float;
+#[path = "boolean/manifold.rs"]
+pub(super) mod manifold;
+
+/// Boolean results have dense vertex IDs. Short endpoint lists avoid a
+/// global hash table while keeping Blender's per-partition encounter order.
+struct OutputEdges<T> {
+    first: Vec<u32>,
+    groups: [Vec<OutputEdge<T>>;8],
+    overflow: rustc_hash::FxHashMap<[i32;2],u32>,
+    mask: usize,
+}
+
+struct OutputEdge<T> {
+    vertices: [i32;2],
+    next: u32,
+    data: T,
+}
+
+impl<T: Default> OutputEdges<T> {
+    fn new(points: usize, groups: usize) -> Self {
+        Self {
+            first:vec![u32::MAX;points],
+            groups:std::array::from_fn(|_| Vec::new()),
+            overflow:Default::default(),
+            mask:groups-1,
+        }
+    }
+
+    fn edge(&mut self,a: i32,b: i32) -> (i32,&mut T) {
+        let vertices = [a.min(b),a.max(b)];
+        let lo = vertices[0] as usize;
+        let group = &mut self.groups[lo&self.mask];
+        let head = &mut self.first[lo];
+        let mut i = *head;
+        let mut walked = 0;
+        while i!=u32::MAX && walked<12 {
+            let e = &group[i as usize];
+            if e.vertices[1]==vertices[1] {
+                return (i as i32,&mut group[i as usize].data);
+            }
+            i=e.next;
+            walked += 1;
+        }
+        let index = group.len() as u32;
+        let next = if walked<12 {
+            std::mem::replace(head,index)
+        } else {
+            // High-valence vertices use a hash table for excess edges only.
+            let existing = *self.overflow.entry(vertices).or_insert(index);
+            if existing!=index {
+                return (existing as i32,&mut group[existing as usize].data);
+            }
+            u32::MAX
+        };
+        group.push(OutputEdge {vertices,next,data:T::default()});
+        (index as i32,&mut group.last_mut().unwrap().data)
+    }
+
+    fn finish(self, edges: &mut Vec<[i32;2]>, mut emit: impl FnMut(T)) -> [i32;8] {
+        let mut starts = [0;8];
+        edges.reserve(self.groups.iter().map(Vec::len).sum());
+        for (group,rows) in self.groups.into_iter().enumerate() {
+            starts[group]=edges.len() as i32;
+            for row in rows {
+                edges.push(row.vertices);
+                emit(row.data);
+            }
+        }
+        starts
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Solver {
+    Exact(exact::Options),
+    Float(f32),
+    Manifold,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
@@ -32,24 +110,52 @@ pub(super) enum Operation {
 pub(super) struct Operand {
     operation: Operation,
     meshes: Vec<OperandMesh>,
+    solver: Solver,
+    noop: bool,
+}
+
+impl Operand {
+    pub(super) fn noop(&self) -> bool { self.noop }
 }
 
 struct OperandMesh {
-    mesh: BlendMesh,
-    matrix: Mat4,
+    data: OperandData,
     reflected: bool,
     material_remap: Vec<u32>,
+}
+
+enum OperandData {
+    Geometry(super::mesh_nodes::Geo),
+    FloatGeometry { geo: super::mesh_nodes::Geo, matrix: Mat4, collection: bool },
+    Legacy { mesh: BlendMesh, matrix: Mat4 },
+}
+
+impl OperandMesh {
+    fn legacy(&self) -> (&BlendMesh, Mat4) {
+        let OperandData::Legacy { mesh, matrix } = &self.data else {
+            unreachable!("only sculpt trim and local cage tests use the legacy solver")
+        };
+        (mesh,*matrix)
+    }
+
+    fn geometry(&self) -> &super::mesh_nodes::Geo {
+        match &self.data {
+            OperandData::Geometry(geo) | OperandData::FloatGeometry { geo,.. } => geo,
+            OperandData::Legacy { .. } => unreachable!("Boolean modifiers have decoded operands"),
+        }
+    }
 }
 
 pub(super) fn local_operand(operation: Operation, meshes: Vec<BlendMesh>, slots: usize) -> Operand {
     Operand {
         operation,
         meshes: meshes.into_iter().map(|mesh| OperandMesh {
-            mesh,
-            matrix: Mat4::IDENTITY,
+            data: OperandData::Legacy { mesh, matrix: Mat4::IDENTITY },
             reflected: false,
             material_remap: (0..slots as u32).collect(),
         }).collect(),
+        solver: Solver::Manifold,
+        noop: false,
     }
 }
 
@@ -248,6 +354,235 @@ fn material_remap(target: &[MaterialSlot], source: &[MaterialSlot], same_file: b
     remap
 }
 
+fn doc_slot_count(file: &Blend<'_>, object: &Object) -> usize {
+    file.get(object.old).and_then(|v| usize::try_from(v.int("totcol")).ok())
+        .unwrap_or(object.material_slots.len()).min(object.material_slots.len())
+}
+
+type MaterialAliases = HashMap<(usize,u64),u64>;
+
+fn linked_material_aliases(file: &Blend<'_>, linked: &LinkedFiles<'_>) -> MaterialAliases {
+    file.ids("ID").filter(|id| id.string("name").starts_with("MA"))
+        .filter_map(|id| linked.resolve(0,id.old()).map(|key| (key,id.old())))
+        .collect()
+}
+
+fn root_material(linked: Option<&LinkedFiles<'_>>, aliases: &MaterialAliases, doc: usize, old: u64) -> u64 {
+    if doc==0 || old==0 { return old; }
+    let Some(key) = linked.and_then(|l| l.resolve(doc,old)) else {return 0;};
+    if key.0==0 {key.1} else {aliases.get(&key).copied().unwrap_or(0)}
+}
+
+pub(in crate::blend_bridge) fn bind_linked_materials(file: &Blend<'_>, dir: &std::path::Path, objects: &mut [Object]) {
+    if file.libraries().next().is_none() || !objects.iter().any(|o| o.modifiers.iter().any(|m| {
+        m.kind=="BOOLEAN" && super::modifier_visible(file,m) && file.get(m.old).is_some_and(|v| v.int("solver")==1)
+    })) { return; }
+    let linked = file.open_linked_files(dir);
+    let aliases = linked_material_aliases(file,&linked);
+    for owner in objects {
+        let mut required = Vec::new();
+        for m in owner.modifiers.iter().filter(|m| m.kind=="BOOLEAN" && super::modifier_visible(file,m)) {
+            let Some(v) = file.get(m.old).filter(|v| v.int("solver")==1) else {continue;};
+            let cutters = if v.int("flag")&2!=0 {
+                linked.resolve(0,v.ptr("object")).and_then(|(idx,old)| {
+                    if idx==0 { return None; }
+                    let object = linked.blend(idx)?.object(old)?;
+                    (object.ty==ObjectType::Mesh).then_some(cutters::ResolvedCutter { file_idx:idx, object, instance_xform:None })
+                }).into_iter().collect()
+            } else if v.int("flag")&4!=0 && v.ptr("collection")!=0 {
+                cutters::collection_resolved(file,Some(&linked),v.ptr("collection"),owner.old,false,&|_,o| {
+                    Mat4::from_cols_array_2d(&o.matrix_world)
+                }).unwrap_or_default()
+            } else {Vec::new()};
+            for cutter in cutters {
+                for mut slot in cutter.object.material_slots {
+                    slot.material = root_material(Some(&linked),&aliases,cutter.file_idx,slot.material);
+                    if slot.material!=0 {required.push(slot);}
+                }
+            }
+        }
+        append_materials(owner,required);
+    }
+}
+
+pub(in crate::blend_bridge) fn bind_materials(file: &Blend<'_>, objects: &mut [Object]) {
+    for owner in objects {
+        let mut required = Vec::new();
+        for m in owner.modifiers.iter().filter(|m| m.kind == "BOOLEAN" && super::modifier_visible(file,m)) {
+            let Some(v) = file.get(m.old).filter(|v| {
+                let solver = v.int("solver");
+                solver == 1 || (solver != 0 && v.int("material_mode") == 1)
+            }) else { continue; };
+            let cutters = if v.int("flag") & 2 != 0 {
+                file.object(v.ptr("object")).into_iter().filter(|o| o.old != owner.old).collect()
+            } else if v.int("flag") & 4 != 0 && v.ptr("collection") != 0 {
+                cutters::collection(file,v.ptr("collection"),owner.old).unwrap_or_default()
+            } else { Vec::new() };
+            for cutter in cutters {
+                required.extend(cutter.material_slots.into_iter().filter(|s| s.material != 0));
+            }
+        }
+        append_materials(owner,required);
+    }
+}
+
+fn append_materials(owner: &mut Object, required: Vec<MaterialSlot>) {
+    if required.is_empty() { return; }
+    if owner.material_slots.is_empty() {
+        owner.material_slots.push(MaterialSlot {index:0,material:0,name:String::new(),linked_to_object:false});
+    }
+    for mut slot in required {
+        if owner.material_slots.iter().any(|s| s.material == slot.material) { continue; }
+        slot.index = owner.material_slots.len();
+        slot.linked_to_object = false;
+        owner.material_slots.push(slot);
+    }
+}
+
+fn exact_geo(file: &Blend<'_>, mesh: &BlendMesh, authored: bool) -> Result<super::mesh_nodes::Geo> {
+    use ba_blend::mesh::{CustomNormals, MeshDomain};
+    use super::mesh_nodes::{Data,Domain,Geo,Storage};
+    let mut geo = Geo::from_mesh(file,mesh,&[],authored && mesh.old != 0)?;
+    if authored && mesh.old != 0 && mesh.layers.is_empty() {
+        geo.encode_layers(&file.attribute_layers(mesh)?);
+    }
+    if matches!(geo.attr("custom_normal").map(|a| &a.data),Some(Data::Int(_))) {
+        let unpacked;
+        let normals = if matches!(mesh.custom_normals,Some(CustomNormals::Float(..))) {
+            mesh.custom_normals.as_ref()
+        } else {
+            let mut copy = mesh.clone();
+            copy.decode_corner_normals()?;
+            unpacked = copy.custom_normals;
+            unpacked.as_ref()
+        };
+        if let Some(CustomNormals::Float(MeshDomain::Corner,values)) = normals {
+            geo.set_attr("custom_normal",Domain::Corner,Data::Vector(values.clone()),Storage::Array);
+        }
+    }
+    for (name, domain, values) in [
+        ("crease_vert", Domain::Point, &mesh.crease_vertices),
+        ("crease_edge", Domain::Edge, &mesh.crease_edges),
+    ] {
+        if !values.is_empty() && geo.attr(name).is_none() {
+            geo.set_attr(name,domain,Data::Float(values.clone()),Storage::Array);
+        }
+    }
+    Ok(geo)
+}
+
+pub(super) fn apply_geometry(
+    file: &Blend<'_>,
+    base: &BlendMesh,
+    authored: bool,
+    operand: &Operand,
+    budget: &mut usize,
+    cache: Option<&super::evaluated_geometry_cache::GeometryCache>,
+) -> Result<BlendMesh> {
+    use super::mesh_nodes::Data;
+    let prepared;
+    let base = if base.corner_edges.len() != base.corner_verts.len() {
+        let mut copy = base.clone();
+        super::stack_geometry::edges(&mut copy)?;
+        prepared = copy;
+        &prepared
+    } else { base };
+    let mut perf = crate::blend_bridge::exact_geometry::BooleanTrace::start();
+    let manifold = matches!(operand.solver,Solver::Manifold);
+    let mut base_geo = exact_geo(file,base,authored)?;
+    if manifold {
+        base_geo.materials = mesh_materials(file,base)?;
+    }
+    let parts: Vec<_> = std::iter::once(&base_geo)
+        .chain(operand.meshes.iter().map(OperandMesh::geometry)).collect();
+    perf.phase("modifier inputs");
+    let result = if let Solver::Float(eps) = operand.solver {
+        let mut collection = false;
+        let transformed: Vec<_> = std::iter::once((&base_geo,Mat4::IDENTITY)).chain(operand.meshes.iter().map(|m| {
+            let OperandData::FloatGeometry { geo,matrix,collection: is_collection } = &m.data else {
+                unreachable!("Float modifier has decoded operands");
+            };
+            collection = *is_collection;
+            (geo,*matrix)
+        })).collect();
+        float::apply(&transformed,operand.operation,eps,Some(collection),budget)?
+    } else if let Solver::Exact(options) = operand.solver {
+        exact::apply(&parts, operand.operation, options, budget, cache.map(|c| &c.exact_overlap))?
+    } else {
+        manifold::apply(&parts, operand.operation, false, budget, cache.map(|c| &c.manifold_input))?
+    };
+    perf.phase("modifier solve");
+    let mut geo = result.geo;
+    let mut end = base_geo.face_count();
+    let materials: Vec<_> = operand.meshes.iter().map(|op| {
+        let p = op.geometry();
+        let source = p.attr("material_index").and_then(|a| match &a.data {
+            Data::Int(values) => Some(values.as_slice()), _ => None,
+        }).unwrap_or_default();
+        let start = end;
+        end += p.face_count();
+        (start,end,source,&op.material_remap)
+    }).collect();
+    let float = matches!(operand.solver, Solver::Float(_));
+    geo.attrs.retain(|a| a.name!="material_index");
+    let mut mesh = geo.mesh_payload()?;
+    let authored_layers;
+    let layers = if authored && base.old != 0 && base.layers.is_empty() {
+        authored_layers = file.attribute_layers(base)?;
+        &authored_layers
+    } else {
+        &base.layers
+    };
+    geo.decode_layers(layers, &mut mesh, false);
+    mesh.material_indices = result.face_source.iter().map(|&f| {
+        if f<base_geo.face_count() { return base.material_indices.get(f).copied().unwrap_or(0); }
+        let (start,_,source,map) = materials[materials.partition_point(|&(_,end,_,_)| end<=f)];
+        let material = source.get(f-start).copied().unwrap_or(0);
+        map.get(material as usize)
+            .map_or(if float {0} else {material}, |&mapped| mapped as i32)
+    }).collect();
+    for (name, values) in [("crease_vert", &mut mesh.crease_vertices),("crease_edge",&mut mesh.crease_edges)] {
+        if let Some(Data::Float(data)) = geo.attr(name).map(|a| &a.data) { values.clone_from(data); }
+    }
+    mesh.positions = geo.positions;
+    mesh.edges = geo.edges.into_vec();
+    mesh.corner_verts = geo.corner_verts.into_vec();
+    mesh.corner_edges = geo.corner_edges.into_vec();
+    mesh.face_offsets = geo.face_offsets.into_vec();
+    if mesh.face_offsets.is_empty() { mesh.face_offsets.push(0); }
+    if manifold {
+        mesh.evaluated_material_slots = Some(geo.materials.into());
+    }
+    perf.phase("modifier output");
+    Ok(mesh)
+}
+
+pub(super) fn apply_geos(
+    parts: &[&super::mesh_nodes::Geo],
+    operation: Operation,
+    solver: Solver,
+    modifier: bool,
+    budget: &mut usize,
+) -> Result<exact::Output> {
+    match solver {
+        Solver::Exact(options) => exact::apply(parts, operation, options, budget, None),
+        Solver::Float(epsilon) => {
+            let parts: Vec<_> = parts.iter().map(|&geo| (geo,Mat4::IDENTITY)).collect();
+            float::apply(&parts,operation,epsilon,modifier.then_some(false),budget)
+        }
+        Solver::Manifold => manifold::apply(parts, operation, !modifier, budget, None),
+    }
+}
+
+pub(super) fn apply_float_nodes(
+    parts: &[(&super::mesh_nodes::Geo,Mat4)],
+    operation: Operation,
+    epsilon: f32,
+    budget: &mut usize,
+) -> Result<super::mesh_nodes::Geo> {
+    Ok(float::apply(parts,operation,epsilon,None,budget)?.geo)
+}
+
 fn validate_operand_mesh(mesh: &BlendMesh) -> Result<()> {
     ensure!(
         mesh.positions.len() <= u32::MAX as usize && mesh.corner_verts.len() <= u32::MAX as usize,
@@ -288,6 +623,16 @@ fn linked_base_dir(
         .map_or_else(|| root_dir.to_path_buf(), std::path::Path::to_path_buf)
 }
 
+fn mesh_materials(file: &Blend<'_>, mesh: &BlendMesh) -> Result<Vec<u64>> {
+    if let Some(slots) = &mesh.evaluated_material_slots {
+        Ok(slots.to_vec())
+    } else if mesh.old == 0 {
+        Ok(Vec::new())
+    } else {
+        super::nodes_mesh::mesh_materials(file,mesh.old)
+    }
+}
+
 fn decode_operand_resolved(
     file: &Blend<'_>,
     linked: Option<&ba_blend::scene::LinkedFiles<'_>>,
@@ -295,7 +640,13 @@ fn decode_operand_resolved(
     cutter: &cutters::ResolvedCutter,
     remaining: &mut usize,
     nodes: Option<&super::nodes_mesh::NodesContext<'_>>,
+    solver: Solver,
+    transfer: Option<&mut Vec<u64>>,
+    aliases: &MaterialAliases,
+    collection: bool,
 ) -> Result<OperandMesh> {
+    let exact = matches!(solver,Solver::Exact(_));
+    let manifold = matches!(solver,Solver::Manifold);
     let operand = &cutter.object;
     ensure!(
         operand.ty == ObjectType::Mesh,
@@ -341,7 +692,7 @@ fn decode_operand_resolved(
         .any(|m| super::modifier_visible(file, m) && !super::skip_in_stack(&m.kind));
     let has_keys = data.ptr("key") != 0;
 
-    let mesh = if same_file
+    let mut mesh = if same_file
         && (has_mods || has_keys)
         && let Some(nodes) = nodes
     {
@@ -491,14 +842,48 @@ fn decode_operand_resolved(
     }
     let (matrix, reflected) = relative_transform(&target_world, &operand_world.to_cols_array_2d())?;
 
-    let material_remap =
-        material_remap(&target.material_slots, &operand.material_slots, same_file);
-    Ok(OperandMesh {
-        mesh,
-        matrix,
-        reflected,
-        material_remap,
-    })
+    let mut mapped_slots;
+    let cutter_slots = if (exact || manifold) && !same_file {
+        mapped_slots = operand.material_slots.clone();
+        for slot in &mut mapped_slots {
+            slot.material = root_material(linked,aliases,cutter.file_idx,slot.material);
+        }
+        &mapped_slots
+    } else { &operand.material_slots };
+    let material_remap = if let Some(materials) = transfer {
+        cutter_slots.iter().map(|slot| {
+            let id = slot.material;
+            if id == 0 { return u32::MAX; }
+            if let Some(i) = materials.iter().position(|&m| m == id) { i as u32 }
+            else {
+                let i = materials.len() as u32;
+                materials.push(id);
+                i
+            }
+        }).collect()
+    } else {
+        let authored = doc_slot_count(file,target);
+        material_remap(&target.material_slots[..authored],cutter_slots,same_file||exact||manifold)
+    };
+    super::stack_geometry::edges(&mut mesh)?;
+    let mut geo = exact_geo(mesh_doc, &mesh, !has_mods && !has_keys)?;
+    if manifold {
+        geo.materials = mesh_materials(mesh_doc,&mesh)?;
+        if !same_file {
+            for material in &mut geo.materials {
+                *material = root_material(linked,aliases,cutter.file_idx,*material);
+            }
+        }
+    }
+    let data = if matches!(solver,Solver::Float(_)) {
+        OperandData::FloatGeometry { geo,matrix,collection }
+    } else {
+        let geometry_matrix = if exact { exact::clean_transform(matrix) } else { matrix };
+        // Manifold receives the directly transformed mesh, including its winding.
+        exact::transformed(&mut geo, geometry_matrix, reflected && !manifold)?;
+        OperandData::Geometry(geo)
+    };
+    Ok(OperandMesh { data, reflected, material_remap })
 }
 
 /// Convert Blender's row-vector object matrices to the operand-to-target
@@ -568,8 +953,6 @@ pub(super) fn decode_with_nodes(
     } else {
         1
     };
-    // FLOAT (0), EXACT (1), and MANIFOLD (2) all evaluate cleanly on closed
-    // manifold solids through manifold-rust.
     ensure!(matches!(solver, 0..=2), "invalid boolean solver");
     let material_mode = if value.field("material_mode").is_some() {
         value.int("material_mode")
@@ -584,6 +967,12 @@ pub(super) fn decode_with_nodes(
     };
     // Bits: 1 = use_self, 2 = OBJECT, 4 = COLLECTION, 8 = use_hole_tolerant.
     ensure!(flag & !(1 | 2 | 4 | 8) == 0, "invalid boolean flag");
+    let exact = solver == 1;
+    let solver = match solver {
+        0 => Solver::Float(value.field("double_threshold").map_or(1e-6, |_| value.float("double_threshold"))),
+        1 => Solver::Exact(exact::Options { use_self: flag & 1 != 0, hole_tolerant: flag & 8 != 0 }),
+        _ => Solver::Manifold,
+    };
 
     let has_libraries = file.libraries().next().is_some();
     let linked_files = if has_libraries {
@@ -598,11 +987,9 @@ pub(super) fn decode_with_nodes(
     let mut operands = Vec::new();
     if flag & 2 != 0 {
         let ptr = value.ptr("object");
-        ensure!(ptr != 0, "boolean modifier has no object operand");
-        ensure!(
-            ptr != object.old,
-            "boolean operand references target object"
-        );
+        if ptr == 0 || ptr == object.old {
+            return Ok(Operand { operation, meshes: Vec::new(), solver, noop: true });
+        }
         let raw = file.get(ptr).context("missing boolean operand object")?;
         if raw.ptr("id.lib") != 0 || raw.ty() == "ID" {
             let l = linked.context("linked boolean operand requires a library base directory")?;
@@ -632,6 +1019,9 @@ pub(super) fn decode_with_nodes(
             });
         }
     } else if flag & 4 != 0 {
+        if operation == Operation::Intersect && matches!(solver, Solver::Float(_)) {
+            return Ok(Operand { operation, meshes: Vec::new(), solver, noop: true });
+        }
         let ptr = value.ptr("collection");
         let world_of = |file_idx: usize, obj: &Object| -> Mat4 {
             if file_idx == 0
@@ -647,24 +1037,44 @@ pub(super) fn decode_with_nodes(
             }
             Mat4::from_cols_array_2d(&obj.matrix_world)
         };
-        operands = cutters::collection_resolved(file, linked, ptr, object.old, &world_of)?;
+        if ptr != 0 {
+            let float = matches!(solver,Solver::Float(_));
+            match cutters::collection_resolved(file,linked,ptr,object.old,!exact && !float,&world_of) {
+                Ok(cutters) => operands = cutters,
+                Err(err) if float && err.to_string().starts_with("non-mesh boolean cutter") => {
+                    return Ok(Operand { operation, meshes: Vec::new(), solver, noop: true });
+                }
+                Err(err) => return Err(err),
+            }
+        }
     } else {
         bail!("invalid boolean operand type");
     }
+    if (flag & 2 != 0 && operands.first().is_some_and(|c| c.object.ty != ObjectType::Mesh))
+        || (!exact && operands.is_empty())
+    {
+        return Ok(Operand { operation, meshes: Vec::new(), solver, noop: true });
+    }
+    let mut transfer = (material_mode == 1 && !matches!(solver, Solver::Float(_))).then(|| {
+        if object.material_slots.is_empty() { vec![0] }
+        else { object.material_slots.iter().map(|slot| slot.material).collect() }
+    });
+    let aliases = linked.filter(|_| !matches!(solver,Solver::Float(_)) && operands.iter().any(|o| o.file_idx!=0))
+        .map_or_else(MaterialAliases::new, |l| linked_material_aliases(file,l));
     let mut meshes = Vec::with_capacity(operands.len());
     for operand in &operands {
         meshes.push(decode_operand_resolved(
-            file, linked, object, operand, remaining, nodes,
+            file, linked, object, operand, remaining, nodes, solver, transfer.as_mut(), &aliases, flag & 4 != 0,
         )?);
     }
-    Ok(Operand { operation, meshes })
+    Ok(Operand { operation, meshes, solver, noop: false })
 }
 
 /// The exact solver's input triangulation (`polyfill_triangulate_poly`):
 /// quads by the first-third flip test, larger faces by polyfill on the
 /// projection along the negated face normal. A face whose ear clipping
 /// runs out of work keeps the bounded triangulator.
-pub(super) fn solver_triangles(points: &[[f32; 3]], output: &mut Vec<[usize; 3]>) -> Result<()> {
+pub(crate) fn solver_triangles(points: &[[f32; 3]], output: &mut Vec<[usize; 3]>) -> Result<()> {
     use super::super::geometry::corner_tris;
     output.clear();
     let at = |i: usize| DVec3::from_array(points[i].map(f64::from));
@@ -855,14 +1265,14 @@ fn prepare_target(cage: &Cage, uv: &[[f32; 2]]) -> Result<PreparedMesh> {
 }
 
 fn prepare_operand(operand: &OperandMesh) -> Result<PreparedMesh> {
-    let mesh = &operand.mesh;
+    let (mesh, matrix) = operand.legacy();
     ensure!(
         mesh.positions.len() <= u32::MAX as usize && mesh.corner_verts.len() <= u32::MAX as usize,
         "boolean operand too large"
     );
     let mut positions = Vec::with_capacity(mesh.positions.len());
     for p in &mesh.positions {
-        let transformed = operand.matrix.transform_point3(Vec3::from_array(*p));
+        let transformed = matrix.transform_point3(Vec3::from_array(*p));
         let position = transformed.to_array();
         ensure!(
             position.iter().all(|value| value.is_finite()),
@@ -957,11 +1367,7 @@ fn build_solid(mesh: &PreparedMesh, face_base: u32, run_id: u32) -> Result<Optio
     }
     let gl = mesh.to_mesh_gl(face_base, run_id)?;
     let solid = Manifold::from_mesh_gl(&gl);
-    ensure!(
-        solid.status() == Error::NoError,
-        "boolean requires closed manifold geometry: {}",
-        solid.status()
-    );
+    ensure!(solid.status() == Error::NoError, "boolean requires closed manifold geometry: {}", solid.status());
     ensure!(!solid.is_empty(), "boolean input has no solid volume");
     let volume = solid.as_impl().get_property(Property::Volume);
     ensure!(
@@ -989,8 +1395,7 @@ fn solver_pool() -> Option<&'static rayon::ThreadPool> {
         let limit = std::env::var("RAYON_NUM_THREADS").ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|&value| value != 0)
-            .unwrap_or(4)
-            .min(4);
+            .unwrap_or(4);
         let threads = std::thread::available_parallelism().map_or(1, usize::from).min(limit);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -1253,6 +1658,17 @@ pub(super) fn apply(
     operand: &Operand,
     remaining: &mut usize,
 ) -> Result<Cage> {
+    apply_with_faces(engine,cage,uv,operand,remaining,None)
+}
+
+fn apply_with_faces(
+    engine: &Engine,
+    cage: &Cage,
+    uv: &mut Vec<[f32; 2]>,
+    operand: &Operand,
+    remaining: &mut usize,
+    source_faces: Option<&mut Vec<usize>>,
+) -> Result<Cage> {
     cage.validate()?;
     ensure!(
         uv.is_empty() || uv.len() == cage.topology.indices.len(),
@@ -1263,8 +1679,9 @@ pub(super) fn apply(
     let mut operand_vertices = 0usize;
     let mut operand_corners = 0usize;
     for mesh in &operand.meshes {
-        operand_vertices = operand_vertices.saturating_add(mesh.mesh.positions.len());
-        operand_corners = operand_corners.saturating_add(mesh.mesh.corner_verts.len());
+        let (mesh, _) = mesh.legacy();
+        operand_vertices = operand_vertices.saturating_add(mesh.positions.len());
+        operand_corners = operand_corners.saturating_add(mesh.corner_verts.len());
     }
     let input_work = base_vertices
         .saturating_add(base_corners)
@@ -1291,15 +1708,18 @@ pub(super) fn apply(
         next_face = end;
     }
 
-    let run = || solve(&base, &prepared_ops, &op_bases, operand.operation);
+    // The pool closure must not capture the operand: its source geometry is not `Sync`.
+    let operation = operand.operation;
+    let run = || solve(&base, &prepared_ops, &op_bases, operation);
     let triangles = prepared_ops.iter().fold(base.triangles.len(), |sum, m| {
         sum.saturating_add(m.triangles.len())
     });
     let output = if triangles >= 1024 && let Some(pool) = solver_pool() {
-        pool.install(run)?
+        pool.install(run)
     } else {
-        run()?
+        run()
     };
+    let output = output?;
     ensure!(
         output.num_prop == 3
             && output.vert_properties.len().is_multiple_of(3)
@@ -1559,6 +1979,9 @@ pub(super) fn apply(
     } else {
         Vec::new()
     };
+    if let Some(sources)=source_faces {
+        sources.extend(polygons.iter().map(|(_,id)| *id as usize));
+    }
     let mut topology = Topology::default();
     let mut materials = Vec::with_capacity(polygons.len());
     let mut smooth = Vec::with_capacity(polygons.len());
@@ -1591,6 +2014,23 @@ pub(super) fn apply(
     result.validate()?;
     *uv = out_uv;
     Ok(result)
+}
+
+pub(crate) fn sculpt_trim_mesh(base:&BlendMesh,cut:BlendMesh,union:bool)
+    ->Result<(BlendMesh,Vec<Option<usize>>)> {
+    let slots=base.material_indices.iter().copied().max().unwrap_or(0).max(0) as usize+1;
+    let engine=Engine::cpu();
+    let cage=super::nodes_geometry::build_input(&engine,base,slots)?;
+    let op=local_operand(if union {Operation::Union}else{Operation::Difference},vec![cut],slots);
+    let mut uv=base.uvs.to_vec();
+    let mut faces=Vec::new();
+    let mut work=usize::MAX;
+    let output=apply_with_faces(&engine,&cage,&mut uv,&op,&mut work,Some(&mut faces))?;
+    let faces = faces.into_iter().map(|f| (f < base.face_offsets.len().saturating_sub(1)).then_some(f)).collect();
+    let mut output=super::nodes_geometry::lower_output(&engine,&output)?;
+    output.uvs=uv.into();
+    super::stack_geometry::edges(&mut output)?;
+    Ok((output,faces))
 }
 
 #[cfg(test)]
@@ -1666,9 +2106,13 @@ pub(super) fn test_box_boolean(
     };
     let operand = Operand {
         operation,
+        solver: Solver::Manifold,
+        noop: false,
         meshes: vec![OperandMesh {
-            mesh: make_mesh(cutter_half),
-            matrix: Mat4::from_translation(Vec3::from_array(cutter_center)),
+            data: OperandData::Legacy {
+                mesh: make_mesh(cutter_half),
+                matrix: Mat4::from_translation(Vec3::from_array(cutter_center)),
+            },
             reflected: false,
             material_remap: vec![0],
         }],
@@ -1755,17 +2199,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn evaluated_boolean_preserves_single_selection_without_selecting_new_points() -> Result<()> {
+        use super::super::mesh_nodes::{Data, Domain, Storage};
+        let file = Blend::parse(include_bytes!("../../tests/fixtures/eval/track4.blend"))?;
+        let make = |half| -> Result<super::super::mesh_nodes::Geo> {
+            let mut mesh = cube_blend_mesh(half, None, 0);
+            super::super::stack_geometry::edges(&mut mesh)?;
+            let mut geo = exact_geo(&file,&mesh,false)?;
+            geo.set_attr(".select_edge",Domain::Edge,Data::Bool(vec![true;geo.edges.len()]),Storage::Single);
+            geo.set_attr(".select_vert",Domain::Point,Data::Bool(vec![true;geo.positions.len()]),Storage::Array);
+            Ok(geo)
+        };
+        let target = make(1.0)?;
+        let mut cutter = make(0.7)?;
+        exact::transformed(&mut cutter,Mat4::from_translation(Vec3::new(0.5,0.12,0.17)),false)?;
+
+        for solver in [Solver::Exact(exact::Options::default()),Solver::Manifold] {
+            let result = apply_geos(&[&target,&cutter],Operation::Difference,solver,false,&mut 100_000)?;
+            let positions = &result.geo.positions;
+            let mut volume = 0.0;
+            for face in 0..result.geo.face_count() {
+                let v = &result.geo.corner_verts[result.geo.face(face)];
+                let p = |i: usize| DVec3::from_array(positions[v[i] as usize].map(f64::from));
+                for i in 1..v.len()-1 { volume += p(0).dot(p(i).cross(p(i+1)))/6.0; }
+            }
+            assert!((volume-5.648).abs()<1e-5, "difference volume: {volume}");
+            let Some(Data::Bool(edges)) = result.geo.attr(".select_edge").map(|a| &a.data) else { panic!("missing edge selection"); };
+            let Some(Data::Bool(points)) = result.geo.attr(".select_vert").map(|a| &a.data) else { panic!("missing point selection"); };
+            assert!(edges.iter().all(|&selected| selected));
+            assert!(points.contains(&true) && points.contains(&false));
+        }
+        Ok(())
+    }
+
     fn operand_mesh(mesh: BlendMesh, matrix: Mat4) -> OperandMesh {
         OperandMesh {
-            mesh,
-            matrix,
+            data: OperandData::Legacy { mesh, matrix },
             reflected: matrix.determinant() < 0.0,
             material_remap: vec![1],
         }
     }
 
     fn operand(operation: Operation, meshes: Vec<OperandMesh>) -> Operand {
-        Operand { operation, meshes }
+        Operand { operation, meshes, solver: Solver::Manifold, noop: false }
     }
 
     fn volume(cage: &Cage) -> f64 {
@@ -2003,32 +2480,20 @@ mod tests {
         assert!(remaining < 1_000_000);
         assert!(!operand.meshes[0].reflected);
 
-        let engine = Engine::cpu();
+        // The file asks for the exact solver.
         let source = file.mesh(hollow.data)?;
-        let positions: Vec<Vec4> = source
-            .positions
-            .iter()
-            .map(|p| Vec3::from_array(*p).extend(1.0))
-            .collect();
-        let mut topology = Topology::default();
-        for face in 0..source.face_count() {
-            let verts = source.face_verts(face).context("boolean source face")?;
-            let face: Vec<u32> = verts.iter().map(|&v| v as u32).collect();
-            topology.push(&face);
-        }
-        let cage = Cage::from_parts(
-            &engine,
-            engine.upload(&positions)?,
-            engine.upload(&[])?,
-            topology,
-            engine.upload(&vec![0u32; source.face_count()])?,
-            engine.upload(&vec![1u32; source.face_count()])?,
-        )?;
-        let mut uv = source.uvs.to_vec();
         let mut budget = 2_000_000;
-        let result = apply(&engine, &cage, &mut uv, &operand, &mut budget)?;
-        assert!((volume(&result) - 7.875).abs() < 1e-4);
-        assert_eq!(uv.len(), result.topology.indices.len());
+        let result = apply_geometry(&file, &source, true, &operand, &mut budget, None)?;
+        let mut cut = 0.0;
+        for face in 0..result.face_count() {
+            let verts = result.face_verts(face).context("boolean result face")?;
+            let point = |i: usize| DVec3::from_array(result.positions[verts[i] as usize].map(f64::from));
+            for i in 1..verts.len() - 1 {
+                cut += point(0).dot(point(i).cross(point(i + 1))) / 6.0;
+            }
+        }
+        assert!((cut - 7.875).abs() < 1e-4);
+        assert_eq!(result.uvs.len(), result.corner_verts.len());
         Ok(())
     }
 

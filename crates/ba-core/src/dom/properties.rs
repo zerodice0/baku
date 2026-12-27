@@ -4,17 +4,23 @@ use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value as Record};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
 
 pub(super) mod apidata;
 pub(super) mod render;
 mod authoring;
+pub(super) mod colorspace;
+mod curve_profile;
+pub(super) use curve_profile::CurveProfileSamples;
 #[cfg(test)]
 mod authoring_tests;
 mod cryptomatte;
+pub(crate) use cryptomatte::name_code as cryptomatte_code;
 mod vse;
 mod freestyle;
 mod modifiers;
 mod geometry;
+pub(super) use geometry::SocketMenuGraphs;
 mod mesh_edit;
 mod animation;
 mod apimesh;
@@ -240,6 +246,7 @@ enum Field {
     Number(&'static str, f64, f64),
     Int(&'static str, i64, i64),
     IntVector(&'static [&'static str]),
+    FloatVector(&'static [&'static str]),
     Vector(&'static str, usize),
     BoolBits(&'static str, &'static [i64]),
     InvBit(&'static str, i64),
@@ -280,6 +287,13 @@ pub(super) fn operator_enum(record: Record<'_>, name: &str) -> Option<&'static [
     }
 }
 
+pub(super) fn operator_float_bounds(record:Record<'_>,name:&str)->Option<(f64,f64)> {
+    match mapping(record,name)? {
+        Field::Number(_,min,max)=>Some((f64::from(min),f64::from(max))),
+        _=>None,
+    }
+}
+
 pub(super) fn operator_int_bounds(record: Record<'_>, name: &str) -> Option<(i64, i64)> {
     match mapping(record, name)? {
         Field::Int(_, min, max) => Some((min, max)),
@@ -305,6 +319,20 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
     use Field::*;
     const MAX: f64 = f32::MAX as f64;
     const RGB: &[&str] = &["r", "g", "b"];
+    const SNAP: &[(&str, i64)] = &[
+        ("INCREMENT", 1 << 8),
+        ("GRID", 1 << 7),
+        ("ORIGIN", 1 << 12),
+        ("VERTEX", (1 << 0) | (1 << 2)),
+        ("EDGE", 1 << 4),
+        ("FACE", 1 << 5),
+        ("VOLUME", 1 << 6),
+        ("EDGE_MIDPOINT", 1 << 1),
+        ("EDGE_PERPENDICULAR", 1 << 3),
+        ("FACE_MIDPOINT", 1 << 11),
+        ("FACE_PROJECT", 1 << 10),
+        ("FACE_NEAREST", 1 << 9),
+    ];
     let flag = if record.field("visibility_flag").is_some() {
         "visibility_flag"
     } else {
@@ -316,7 +344,14 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "frame_end") => Int("r.efra", 0, 1048574),
         ("Scene", "frame_step") => Int("r.frame_step", 1, 1048574),
         ("Scene", "frame_subframe") => Number("r.subframe", 0., 1.),
-        ("SpaceIpo", "mode") => Enum("mode", &[("FCURVES", 0), ("DRIVERS", 1)]),
+        ("SpaceIpo" | "SpaceGraph", "mode") => Enum("mode", &[("FCURVES", 0), ("DRIVERS", 1)]),
+        ("SpaceIpo" | "SpaceGraph", "show_seconds") => Bit("flag", 1 << 4),
+        ("SpaceIpo" | "SpaceGraph", "show_markers") => Bit("flag", 1 << 16),
+        ("SpaceIpo" | "SpaceGraph", "show_handles") => InvBit("flag", 1 << 2),
+        ("SpaceIpo" | "SpaceGraph", "use_only_selected_keyframe_handles") => Bit("flag", 1 << 9),
+        ("SpaceIpo" | "SpaceGraph", "show_extrapolation") => InvBit("flag", 1 << 17),
+        ("SpaceIpo" | "SpaceGraph", "use_normalization") => Bit("flag", 1 << 14),
+        ("SpaceIpo" | "SpaceGraph", "use_auto_normalization") => InvBit("flag", 1 << 15),
         ("SpaceIpo", "cursor_position_x") => Number("cursorTime", -MAX, MAX),
         ("SpaceIpo", "cursor_position_y") => Number("cursorVal", -MAX, MAX),
         ("Scene", "eevee.taa_render_samples") => Int("eevee.taa_render_samples", 1, 16777216),
@@ -343,6 +378,8 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             Number("r.im_format.view_settings.exposure", -32., 32.),
         ("Scene", "render.image_settings.view_settings.gamma") =>
             Number("r.im_format.view_settings.gamma", 0., 5.),
+        ("Scene", "render.image_settings.view_settings.use_curve_mapping") =>
+            Bit("r.im_format.view_settings.flag", 1),
         ("Scene", "render.image_settings.view_settings.use_white_balance") =>
             Bit("r.im_format.view_settings.flag", 1 << 2),
         ("Scene", "render.image_settings.view_settings.white_balance_temperature") =>
@@ -357,39 +394,17 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             &[("NONE", 0), ("METRIC", 1), ("IMPERIAL", 2)],
         ),
         ("Scene", "unit_settings.use_separate") => Bit("unit.flag", 1),
-        ("Scene", "unit_settings.length_unit") => Enum(
-            "unit.length_unit",
-            &[
-                ("ADAPTIVE", -1),
-                ("ADAPTIVE", 255),
-                ("KILOMETERS", 0),
-                ("METERS", 3),
-                ("CENTIMETERS", 5),
-                ("MILLIMETERS", 6),
-                ("MICROMETERS", 7),
-                ("MILES", 0),
-                ("FEET", 4),
-                ("INCHES", 5),
-                ("THOU", 6),
-                ("DEFAULT", 0),
-            ],
-        ),
-        ("ToolSettings", "snap_elements" | "snap_elements_base") => FlagSet(
-            "snap_mode",
-            &[
-                ("INCREMENT", 1 << 8),
-                ("GRID", 1 << 7),
-                ("ORIGIN", 1 << 10),
-                ("VERTEX", 1 << 0),
-                ("EDGE", 1 << 1),
-                ("FACE", 1 << 2),
-                ("VOLUME", 1 << 3),
-                ("EDGE_MIDPOINT", 1 << 4),
-                ("EDGE_PERPENDICULAR", 1 << 5),
-                ("FACE_MIDPOINT", 1 << 11),
-                ("FACE_PROJECT", 1 << 9),
-                ("FACE_NEAREST", 1 << 6),
-            ],
+        ("Scene", name) if name.starts_with("unit_settings.") => {
+            let system = record.int("unit.system");
+            let (field, items) = unit_enum(system, name)?;
+            MaskedEnum(field, 0xff, items)
+        }
+        ("ToolSettings", "snap_elements") => FlagSet("snap_mode", SNAP),
+        ("ToolSettings", "snap_elements_base") => FlagSet("snap_mode", &SNAP[..10]),
+        ("ToolSettings", "snap_elements_individual") => FlagSet("snap_mode", &SNAP[10..]),
+        ("ToolSettings", "snap_uv_element") => FlagSet(
+            "snap_uv_mode",
+            const { &[SNAP[0], SNAP[1], SNAP[3]] },
         ),
         ("ToolSettings", "snap_playhead_element")
             if record.field("snap_playhead_mode").is_some() =>
@@ -497,6 +512,10 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             ],
         ),
         ("Object", "parent_bone") => Text("parsubstr"),
+        ("Object", "parent_bone_head_tail_factor") => Number("parent_bone_head_tail_factor", 0.0, 1.0),
+        ("Object", "lock_rotations_4d") => Bit("protectflag", 1 << 10),
+        ("Object", "use_simulation_cache") => Bit("flag", 1 << 11),
+        ("Object", "shadow_terminator_geometry_offset") => Number("shadow_terminator_geometry_offset", 0.0, f32::MAX as f64),
         ("Object", "parent_vertices") => IntVector(&["par1", "par2", "par3"]),
         ("Object", "show_only_shape_key") if record.field("shapeflag").is_some() => {
             Bit("shapeflag", 1)
@@ -518,6 +537,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             ],
         ),
         ("Object", "empty_display_size") => Number("empty_drawsize", 0.0001, 1000.),
+        ("bArmature", "relation_line_position") => MaskedEnum("flag", 1 << 5, &[("TAIL", 0), ("HEAD", 1 << 5)]),
         ("Object", "empty_display_type") => Enum(
             "empty_drawtype",
             &[
@@ -534,6 +554,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Object", "empty_image_offset") if record.field("ima_ofs").is_some() => {
             Vector("ima_ofs", 2)
         }
+        ("Camera", "display_size") => Number("drawsize", 0.01, 1000.),
         ("Camera", "lens") => Number("lens", 1., MAX),
         ("Camera", "clip_start") => Number("clipsta", 1e-6, MAX),
         ("Camera", "clip_end") => Number("clipend", 1e-6, MAX),
@@ -668,7 +689,15 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             &[("CLIP", 0), ("EXTEND", 1), ("REPEAT", 2), ("PING_PONG", 3)],
         ),
         ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
+        ("Image", "use_multiview") => Bit("flag", 1 << 14),
+        ("Image", "views_format") => Enum("views_format", &[("INDIVIDUAL", 0), ("STEREO_3D", 1)]),
         ("Image", "generated_color") => Vector("gen_color", 4),
+        ("Stereo3dFormat", "display_mode") => Enum("display_mode", &[("ANAGLYPH", 0), ("INTERLACE", 1), ("PAGEFLIP", 2), ("SIDEBYSIDE", 3), ("TOPBOTTOM", 4)]),
+        ("Stereo3dFormat", "anaglyph_type") => Enum("anaglyph_type", &[("RED_CYAN", 0), ("GREEN_MAGENTA", 1), ("YELLOW_BLUE", 2)]),
+        ("Stereo3dFormat", "interlace_type") => Enum("interlace_type", &[("ROW_INTERLEAVED", 0), ("COLUMN_INTERLEAVED", 1), ("CHECKERBOARD_INTERLEAVED", 2)]),
+        ("Stereo3dFormat", "use_interlace_swap") => Bit("flag", 1),
+        ("Stereo3dFormat", "use_sidebyside_crosseyed") => Bit("flag", 2),
+        ("Stereo3dFormat", "use_squeezed_frame") => Bit("flag", 4),
         ("Image", "source") => Enum(
             "source",
             &[
@@ -732,6 +761,9 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("SoftBody", "step_max") => Int("maxloops", 0, 30000),
         ("SoftBody", "choke") => Int("choke", 0, 100),
         ("CacheFile", "filepath") => Text("filepath"),
+        ("CacheFileLayer", "filepath") => Text("filepath"),
+        ("CacheFileLayer", "hide_layer") => Bit("flag", 1),
+        ("CacheObjectPath", "path") => Text("path"),
         ("CacheFile", "is_sequence") => Bit("is_sequence", 1),
         ("CacheFile", "override_frame") => Bit("override_frame", 1),
         ("CacheFile", "frame") => Number("frame", -MAX, MAX),
@@ -770,7 +802,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("ArmatureModifierData", "use_vertex_groups") => Bit("deformflag", 1 << 0),
         ("ArmatureModifierData", "use_bone_envelopes") => Bit("deformflag", 1 << 1),
         ("ArmatureModifierData", "use_deform_preserve_volume") => Bit("deformflag", 1 << 2),
-        ("ArmatureModifierData", "use_multi_modifier") => Bit("deformflag", 1 << 3),
+        ("ArmatureModifierData", "use_multi_modifier") => Bit("multi", 1),
         ("ArmatureModifierData", "invert_vertex_group") => Bit("deformflag", 1 << 4),
         ("OceanModifierData", "geometry_mode") => {
             Enum("geometry_mode", &[("GENERATE", 0), ("DISPLACE", 1)])
@@ -876,6 +908,38 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         _ => return None,
     })
 }
+fn unit_enum(system: i64, name: &str) -> Option<(&'static str, &'static [(&'static str, i64)])> {
+    const ADAPTIVE: (&str, i64) = ("ADAPTIVE", 255);
+    const NONE: &[(&str, i64)] = &[ADAPTIVE];
+    Some(match (name, system) {
+        ("unit_settings.length_unit", 1) => (
+            "unit.length_unit",
+            &[ADAPTIVE, ("KILOMETERS", 0), ("METERS", 3), ("CENTIMETERS", 5),
+              ("MILLIMETERS", 6), ("MICROMETERS", 7), ("NANOMETERS", 8), ("PICOMETERS", 9)],
+        ),
+        ("unit_settings.length_unit", 2) => (
+            "unit.length_unit", &[ADAPTIVE, ("MILES", 0), ("FEET", 4), ("INCHES", 5), ("THOU", 6)],
+        ),
+        ("unit_settings.length_unit", _) => ("unit.length_unit", NONE),
+        ("unit_settings.mass_unit", 1) => (
+            "unit.mass_unit", &[ADAPTIVE, ("TONNES", 0), ("KILOGRAMS", 2), ("GRAMS", 5), ("MILLIGRAMS", 6)],
+        ),
+        ("unit_settings.mass_unit", 2) => (
+            "unit.mass_unit", &[ADAPTIVE, ("TONNES", 0), ("CENTUM_WEIGHTS", 1),
+                               ("STONES", 2), ("POUNDS", 3), ("OUNCES", 4)],
+        ),
+        ("unit_settings.mass_unit", _) => ("unit.mass_unit", NONE),
+        ("unit_settings.time_unit", _) => (
+            "unit.time_unit", &[ADAPTIVE, ("DAYS", 0), ("HOURS", 1), ("MINUTES", 2),
+                               ("SECONDS", 3), ("MILLISECONDS", 4), ("MICROSECONDS", 5)],
+        ),
+        ("unit_settings.temperature_unit", 1) => ("unit.temperature_unit", &[ADAPTIVE, ("KELVIN", 0), ("CELSIUS", 1)]),
+        ("unit_settings.temperature_unit", 2) => ("unit.temperature_unit", &[ADAPTIVE, ("KELVIN", 0), ("FAHRENHEIT", 1)]),
+        ("unit_settings.temperature_unit", _) => ("unit.temperature_unit", NONE),
+        _ => return None,
+    })
+}
+
 fn number(v: &Value) -> Result<f64> {
     v.as_f64()
         .filter(|v| v.is_finite())
@@ -940,7 +1004,18 @@ fn object_parent_matrix(
 ) -> Result<Mat4> {
     if object.int("partype") & 7 == 0 {
         let parent = engine.handle(Key::id(object.ptr("parent")))?;
-        return parse_flat_matrix(&engine.get_json(parent, "matrix_world")?);
+        let world = Mat4::from_cols_array(&engine.object_world_matrix(parent)?);
+        let record = engine.value(parent)?;
+        if record.int("type") == 2
+            && let Some(curve) = record.follow("data").filter(|c| c.int("flag") & 8 != 0)
+            && let Ok(path) = ba_anim::constraints::rig_constraints::CurvePath::read(record)
+        {
+            let local = path.parent_transform(engine.frame() as f32 + engine.subframe(),
+                curve.int("flag"), object.int("trackflag"), object.int("upflag"))
+                .map_err(ShimError::invalid)?;
+            return Ok(world * local);
+        }
+        return Ok(world);
     }
     if object.list("constraints").next().is_some() {
         return Err(ShimError::unsupported(
@@ -1087,7 +1162,7 @@ fn object_basis_matrix(v: Record<'_>) -> Mat4 {
     Mat4::from_mat3_translation(scaled, Vec3::from_array(loc))
 }
 
-fn decompose_object_matrix(
+pub(super) fn decompose_object_matrix(
     object: Record<'_>,
     local: &Mat4,
     mode: i32,
@@ -1137,6 +1212,25 @@ fn decompose_object_matrix(
         ([0.0, 1.0, 0.0], 0.0)
     };
     Ok((loc, scale, euler, out_quat, (axis, angle)))
+}
+
+pub(super) fn write_object_transform(
+    edit: &mut super::Edit<'_>, key: super::Key, mode: i32,
+    (location, scale, euler, quat, (axis, angle)): DecomposedTransform,
+) -> Result<()> {
+    let object = edit.value(key)?;
+    let has_rot_axis = object.field("rotAxis").is_some() && object.field("rotAngle").is_some();
+    let scale_key = if object.field("scale").is_some() { "scale" } else { "size" };
+    edit.floats(key, "loc", &location)?;
+    edit.floats(key, scale_key, &scale)?;
+    match mode {
+        0 => edit.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z]),
+        -1 if has_rot_axis => {
+            edit.floats(key, "rotAxis", &axis)?;
+            edit.floats(key, "rotAngle", &[angle])
+        }
+        _ => edit.floats(key, "rot", &euler),
+    }
 }
 
 pub(super) fn decompose_matrix(matrix: &Mat4, mode: i32) -> Result<DecomposedTransform> {
@@ -1937,18 +2031,71 @@ impl NativeEngine {
         self.world_matrix_columns(object)
     }
 
+    /// World-space object origin. The graph stores it even for singular axes.
+    pub fn object_world_origin(&self, object: Handle) -> Result<[f32; 3]> {
+        let matrix = self.graph_world_columns(object)?;
+        Ok([matrix[12], matrix[13], matrix[14]])
+    }
+
+    pub fn transform_original_matrix(&self, object: Handle) -> Option<[f32; 16]> {
+        self.doc.transform_original_matrices.as_ref()?.get(&object).copied()
+    }
+
+    /// Object transform conversion copies its temporary matrix to the original data-block.
+    pub fn record_transform_original_matrices(&mut self, matrices: HashMap<Handle, [f32; 16]>) {
+        if matrices.is_empty() { return; }
+        match &mut self.doc.transform_original_matrices {
+            Some(saved) => Arc::make_mut(saved).extend(matrices),
+            slot => *slot = Some(Arc::new(matrices)),
+        }
+    }
+
+    /// Write an object move as one journal entry rather than invalidating the scene per object.
+    pub fn write_object_move_locations(&mut self, locations: &[(Handle, [f32; 3])]) -> Result<()> {
+        match locations {
+            [] => return Ok(()),
+            &[(object, position)] => return self.set_vec(object, "location", &position),
+            _ => (),
+        }
+        let prepare = super::modal_phase("object-location-writable");
+        let mut animated = Vec::new();
+        for &(object, _) in locations {
+            self.writable(object)?;
+            if self.value(object)?.ptr("adt") != 0 {
+                self.check_driven_indexed(object, "location", None)?;
+                animated.push(object);
+            }
+        }
+        drop(prepare);
+        let _phase = super::modal_phase("object-location-journal");
+        self.edit(|edit| {
+            for &(object, position) in locations {
+                edit.floats(object.key, "loc", &position)?;
+            }
+            Ok(())
+        })?;
+        for object in animated { self.note_animated_write(object, "location", -1); }
+        Ok(())
+    }
+
+    /// Convert a displacement in evaluated world space to an object's authored location axes.
+    pub fn object_local_translation(&self, object: Handle, world: Mat4, delta: Vec3) -> Result<Vec3> {
+        let record = self.value(object)?;
+        if record.ptr("parent")==0 { return Ok(delta); }
+        let parent = object_parent_matrix(self,record,world)? * parent_inverse(record);
+        let basis = Mat3::from_mat4(parent);
+        let det = basis.determinant();
+        if !det.is_finite() || det.abs() <= 1e-30 {
+            return Err(ShimError::value("object parent transform is not invertible"));
+        }
+        Ok(basis.inverse()*delta)
+    }
+
     /// `matrix_world` of an object that depends on nothing while edits are
     /// still unevaluated, without evaluating them. `None` when the value needs
     /// evaluation or is already evaluated.
     pub fn standalone_world_matrix(&self, object: Handle) -> Result<Option<[f32; 16]>> {
-        if !self.doc.dirty
-            || self.doc.lazy.flushed.get().is_some()
-            || !self.doc.stacks.is_empty()
-            || self.doc.pending_frame.is_some()
-            || self.doc.pending_bind.is_some()
-            || !self.doc.pending_studio_props.is_empty()
-            || !self.doc.pending_writes.is_empty()
-        {
+        if !self.has_unevaluated_edits_only() {
             return Ok(None);
         }
         let scene = self.active_scene()?;
@@ -1961,7 +2108,59 @@ impl NativeEngine {
         }))
     }
 
+    /// Edited objects are in the view layer. A standalone edit or active
+    /// sculpt object needs no geometry evaluation to obtain its transform.
+    pub fn edit_object_world_matrix(&self, object: Handle) -> Result<[f32; 16]> {
+        if self.has_unevaluated_edits_only() {
+            let mode = self.value(object)?.int("mode");
+            if mode & 3 != 0 && let Some(matrix) = crate::blend_bridge::standalone_world_matrix(
+                self.document(), object.old(), || mode & 1 != 0 || self.active_object() == Some(object),
+            ) {
+                return Ok(matrix);
+            }
+        }
+        self.object_world_matrix(object)
+    }
+
+    fn has_unevaluated_edits_only(&self) -> bool {
+        self.doc.dirty
+            && self.doc.lazy.flushed.get().is_none()
+            && self.doc.stacks.is_empty()
+            && self.doc.pending_frame.is_none()
+            && self.doc.pending_bind.is_none()
+            && self.doc.pending_studio_props.is_empty()
+            && self.doc.pending_writes.is_empty()
+    }
+
     pub(super) fn world_matrix_columns(&self, object: Handle) -> Result<[f32; 16]> {
+        let columns = self.graph_world_columns(object)?;
+        self.singular_world_columns(object, columns)
+    }
+
+    /// The render graph keeps a zero-scale object as a hidden placeholder with identity
+    /// axes; RNA reports its real matrix.
+    fn singular_world_columns(&self, object: Handle, mut columns: [f32; 16]) -> Result<[f32; 16]> {
+        let identity_axes = [0, 1, 2, 4, 5, 6, 8, 9, 10]
+            .into_iter()
+            .all(|i| columns[i] == f32::from(u8::from(i % 5 == 0)));
+        if !identity_axes {
+            return Ok(columns);
+        }
+        let record = self.value(object)?;
+        let mut axes = Mat3::from_mat4(Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(record)));
+        if record.ptr("parent") != 0 && record.int("partype") & 15 == 0 && let Some(parent) = self.ptr(object, "parent")? {
+            let parent_world = Mat4::from_cols_array(&self.world_matrix_columns(parent)?);
+            axes = Mat3::from_mat4(parent_world) * Mat3::from_mat4(parent_inverse(record)) * axes;
+        }
+        if axes.determinant() == 0. {
+            for (i, axis) in [axes.x_axis, axes.y_axis, axes.z_axis].into_iter().enumerate() {
+                columns[i * 4..i * 4 + 3].copy_from_slice(&axis.to_array());
+            }
+        }
+        Ok(columns)
+    }
+
+    fn graph_world_columns(&self, object: Handle) -> Result<[f32; 16]> {
         if self.doc.dirty
             && self.doc.lazy.flushed.get().is_none()
             && self.doc.stacks.is_empty()
@@ -1992,9 +2191,60 @@ impl NativeEngine {
         Ok(Mat4::IDENTITY.to_cols_array())
     }
 
+    /// Direct SDNA floats with no computed accessor or property-specific setter.
+    pub fn bind_plain_float(&self, h: Handle, path: &str) -> Result<Option<(f32, f64, f64)>> {
+        let record = self.value(h)?;
+        if !matches!((record.ty(), path), ("Object", "empty_display_size")) {
+            return Ok(None);
+        }
+        let Some(Field::Number(name, min, max)) = mapping(record, path) else { return Ok(None) };
+        Ok(record.field(name).filter(|field| field.ty() == "float")
+            .map(|field| (field.float(""), min, max)))
+    }
+
+    pub fn validate_plain_float_write(&self, h: Handle, path: &str) -> Result<()> {
+        self.writable(h)?;
+        self.check_driven(h, path)
+    }
+
     pub fn get_json(&self, h: Handle, path: &str) -> Result<Value> {
         use Field::*;
         let v = self.value(h)?;
+        use super::render::storm::{ENGINE, Scalar, Setting};
+        if v.ty() == "Scene" {
+            if path == "render.engine" && v.string("r.engine") == ENGINE && !self.storm_enabled()? {
+                return Ok(json!("BLENDER_EEVEE"));
+            }
+            if let Some((viewport, setting)) = path.strip_prefix("hydra_storm.")
+                .and_then(|p| p.split_once('.'))
+                .and_then(|(mode, name)| match mode {
+                    "final" | "viewport" => Some((mode == "viewport", Setting::from_name(name)?)),
+                    _ => None,
+                })
+                .filter(|_| self.storm_enabled().unwrap_or(false))
+            {
+                return Ok(match setting.read(v, viewport) {
+                    Scalar::Int(x) => json!(x),
+                    Scalar::Bool(x) => json!(x),
+                    Scalar::Float(x) => json!(x),
+                });
+            }
+        }
+        if let Some(value) = super::screen_rna::get(self, h, v, path)? {
+            return Ok(value);
+        }
+        if let Some(value) = super::tracking_rna::get(self, h, v, path)? { return Ok(value); }
+        if v.ty() == "CacheFile" && path == "active_index" {
+            return Ok(json!(v.int("active_layer") - 1));
+        }
+        if v.ty() == "Camera" && path == "custom_bytecode" {
+            let bytes = v.data("custom_bytecode").unwrap_or_default();
+            let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+            return Ok(json!(String::from_utf8_lossy(bytes)));
+        }
+        if v.ty() == "bNodePanelState" && path == "is_collapsed" {
+            return Ok(json!(v.int("flag") & 1 != 0));
+        }
         if let Some(value) = authoring::get(self, h, v, path) {
             return Ok(value);
         }
@@ -2047,6 +2297,18 @@ impl NativeEngine {
             (_, "users") => return Ok(json!(self.doc.id_users(h.old()))),
             (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
             (Kind::Object, "active_material_index") => return Ok(json!((v.int("actcol") - 1).max(0))),
+            (Kind::Object, "parent_type") => {
+                let parent_type = v.follow("parent").map_or(0, |parent| parent.int("type"));
+                return Ok(json!(match (v.int("partype") & 15, parent_type) {
+                    (0, _) => "OBJECT",
+                    (4, 22) => "LATTICE",
+                    (4, 25) => "ARMATURE",
+                    (5, 1 | 2 | 3 | 22) => "VERTEX",
+                    (6, 1 | 2 | 3 | 22) => "VERTEX_3",
+                    (7, 25) => "BONE",
+                    _ => "",
+                }));
+            }
             (Kind::Object, "type") => {
                 return Ok(json!(
                     ba_blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
@@ -2071,7 +2333,13 @@ impl NativeEngine {
             (Kind::Object, "instance_faces_scale") => {
                 return Ok(json!(v.float("dupfacesca")));
             }
-            (Kind::Object, "matrix_world") => return Ok(json!(self.world_matrix_columns(h)?)),
+            (Kind::Object, "matrix_world") => {
+                return Ok(json!(if let Some(matrix) = self.transform_original_matrix(h) {
+                    matrix
+                } else {
+                    self.world_matrix_columns(h)?
+                }));
+            }
             (Kind::Object, "matrix_basis") => {
                 let m = object_basis_matrix(v);
                 return Ok(json!(m.to_cols_array()));
@@ -2112,6 +2380,7 @@ impl NativeEngine {
                 let use_nodes = v.field("use_nodes").is_none() || v.int("use_nodes") != 0;
                 return Ok(json!(use_nodes && v.ptr("nodetree") != 0));
             }
+            (Kind::LineStyle, "use_nodes") => return Ok(json!(v.int("use_nodes") != 0)),
             (Kind::Light, "use_nodes") => return Ok(json!(true)),
             (Kind::ShaderNodeTree, "bl_idname") => return Ok(json!(v.string("idname"))),
             (Kind::ShaderNodeTree, "type") => return Ok(json!(match v.int("type") {
@@ -2160,6 +2429,7 @@ impl NativeEngine {
                 return Ok(json!(name));
             }
             (Kind::Mesh, "attributes_active_index") => return Ok(json!(v.int(path))),
+            (Kind::PointCloud | Kind::Curves, "attributes.active_index") => return Ok(json!(v.int("attributes_active_index"))),
             (Kind::Scene, "render.bake.uv_layer") => {
                 let name = system_group(v, "bake")
                     .and_then(|group| group_member(group, "uv_layer"))
@@ -2262,10 +2532,17 @@ impl NativeEngine {
                 geometry::get(self, h, path)?
             }
             ty if ty.ends_with("ModifierData") => modifiers::get(self, h, path)?,
+            "FluidDomainSettings" => {
+                if super::eval::fluid_cache::is_grid(path) {
+                    return self.fluid_rna_grid(h,path).map(|grid|json!(grid));
+                }
+                super::eval::fluid_cache::get_setting(v, path)
+            }
             "Scene" if path.starts_with("cursor") => mesh_edit::get(self, h, path)?,
             "Scene" | "ViewLayer" | "LayerCollection" | "Base" | "ViewLayerAOV"
             | "ViewLayerLightgroup" => render::get(self, h, path)?,
             "Object" | "World" if path == "lightgroup" => render::get(self, h, path)?,
+            "ToolSettings" if path.starts_with("particle_edit.") => particles::edit_setting_get(self,h,path)?,
             "Object" | "Mesh" | "ToolSettings" | "CustomDataLayer" => mesh_edit::get(self, h, path)?,
             "bConstraint" | "bConstraintTarget" | "FCurve" | "FModifier" | "NlaTrack" | "NlaStrip" | "AnimData"
             | "bAction" | "Bone" | "BoneCollection" | "bPoseChannel" => animation::get(self, h, path)?,
@@ -2306,6 +2583,15 @@ impl NativeEngine {
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_get(h, &serde_json::from_str::<[String; 1]>(path)?[0]);
         }
+        match (v.ty(), path) {
+            ("DynamicPaintCanvasSettings", "canvas_surfaces.active_index") => return Ok(json!(v.int("active_sur"))),
+            ("DynamicPaintSurface", "surface_type") => {
+                return Ok(json!(["PAINT", "DISPLACE", "WEIGHT", "WAVE"]
+                    .get(v.int("type") as usize).unwrap_or(&"PAINT")));
+            }
+            ("DynamicPaintSurface", "is_cache_user") => return Ok(json!(v.int("format") != 2)),
+            _ => {}
+        }
         let Some(field) = mapping(v, path) else {
             return super::generated_rna::get(v, h.owner(), path)
                 .or_else(|| {
@@ -2331,6 +2617,7 @@ impl NativeEngine {
             Number(k, ..) => json!(v.float(k)),
             Int(k, ..) => json!(v.int(k)),
             IntVector(keys) => json!(keys.iter().map(|k| v.int(k)).collect::<Vec<_>>()),
+            FloatVector(keys) => json!(keys.iter().map(|k| v.float(k)).collect::<Vec<_>>()),
             Bit(k, mask) => json!(v.int(k) & mask != 0),
             InvBit(k, mask) => json!(v.int(k) & mask == 0),
             BoolBits(k, masks) => {
@@ -2389,48 +2676,196 @@ impl NativeEngine {
             ),
         })
     }
-    /// Move selected basis components from a mesh object into its geometry and shape keys.
-    /// Child object transforms are preserved by adjusting their stored parent inverse.
-    pub fn apply_mesh_object_transform(
-        &mut self, object: Handle, location: bool, rotation: bool, scale: bool,
+    /// Apply mesh transforms as a selection: when every selected object uses
+    /// the active mesh, Blender transforms that mesh once in the active basis.
+    pub fn apply_mesh_object_transforms(
+        &mut self, objects: &[Handle], active: Option<Handle>, components: [bool; 3],
         flip_normals: bool, isolate_users: bool,
-    ) -> Result<()> {
-        self.writable(object)?;
-        let original = self.value(object)?;
-        if original.ty() != "Object" || original.int("type") != 1 {
-            return Err(ShimError::value("transform_apply requires a mesh object"));
-        }
-        let before = Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(original));
-        let mut mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh object data"))?;
-        self.writable(mesh)?;
-        let data = self.value(mesh)?;
-        let users = self.doc.id_users(mesh.old()) - i64::from(data.int("id.flag") & (1 << 9) != 0);
-        let mut keys = self.ptr(mesh, "shape_keys")?;
-        let mesh_scale = if original.field("scale").is_some() { "scale" } else { "size" };
-        // A sole mesh without shape keys only replaces its position column.
-        let rewrite = (users <= 1 && keys.is_none()).then(|| self.begin_mesh_rewrite());
-        let mut mirrored = false;
-        let children: Vec<_> = self.collection_items(object, "children")?.into_iter()
-            .filter_map(|h| self.value(h).ok().filter(|v| v.int("partype") & 7 == 0)
-                .map(|v| (h, parent_inverse(v))))
-            .collect();
-        self.transaction(|e| {
-            if users > 1 {
-                if !isolate_users {
-                    return Err(ShimError::value("cannot apply transforms to shared mesh data without an isolated copy"));
-                }
-                mesh = e.copy_id(mesh)?;
-                if let Some(source) = keys {
-                    let key = e.copy_id(source)?;
-                    e.edit(|edit| {
-                        edit.ptr(mesh.key, "key", key.old())?;
-                        edit.ptr(key.key, "from", mesh.old())?;
-                        edit.int(key.key, "id.us", 1)
-                    })?;
-                    keys = Some(key);
-                }
-                e.set_ptr(object, "data", Some(mesh))?;
+    ) -> Result<bool> {
+        use std::collections::{HashMap, HashSet};
+        let mut meshes = Vec::with_capacity(objects.len());
+        let mut real_users = HashMap::new();
+        for &object in objects {
+            match self.value(object)?.int("type") {
+                0 => continue,
+                1 => (),
+                _ => return Err(ShimError::unsupported("transform_apply is implemented for mesh objects")),
             }
+            self.writable(object)?;
+            let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh object data"))?;
+            self.writable(mesh)?;
+            let data = self.value(mesh)?;
+            real_users.entry(mesh).or_insert_with(|| {
+                self.doc.id_users(mesh.old()) - i64::from(data.int("id.flag") & (1 << 9) != 0)
+            });
+            meshes.push((object, mesh));
+        }
+        let Some(&(_, first)) = meshes.first() else { return Ok(false); };
+        let shared = active.filter(|&active| {
+            real_users[&first] > 1
+                && meshes.len() == objects.len()
+                && objects.contains(&active)
+                && meshes.iter().all(|&(_, mesh)| mesh == first)
+        });
+        if shared.is_none() && real_users.values().any(|&users| users > 1)
+            || shared.is_some() && real_users[&first] > meshes.len() as i64 && !isolate_users
+        {
+            return Err(ShimError::value("cannot apply transforms to shared mesh data without isolating the selected users"));
+        }
+
+        let ids: HashSet<_> = meshes.iter().map(|&(object, _)| object.old()).collect();
+        let mut children = HashMap::<_, Vec<Handle>>::new();
+        for raw in self.document().ids("OB") {
+            let parent = raw.ptr("parent");
+            if ids.contains(&parent) && raw.int("partype") & 7 == 0 {
+                children.entry(parent).or_default().push(self.handle(Key::id(raw.old()))?);
+            }
+        }
+        let children = |object: Handle| children.get(&object.old()).map_or(&[][..], Vec::as_slice);
+
+        self.transaction(|e| {
+            if let Some(active) = shared {
+                let layer = e.view_layer()?;
+                let view = super::view_data(Some(&e.doc.cache), layer.key, e.value(layer)?);
+                let world = |engine: &NativeEngine, object: Handle| -> Result<Mat4> {
+                    let standalone = crate::blend_bridge::standalone_world_matrix(
+                        engine.document(), object.old(), || view.contains_object(object.old()),
+                    );
+                    let columns = match standalone {
+                        Some(columns) => columns,
+                        None => engine.world_matrix_columns(object)?,
+                    };
+                    Ok(Mat4::from_cols_array(&columns))
+                };
+                let effective_parent = |engine: &NativeEngine, object: Handle, world: Mat4| -> Result<Mat4> {
+                    let raw = engine.value(object)?;
+                    if raw.ptr("parent") == 0 { return Ok(Mat4::IDENTITY); }
+                    Ok(object_parent_matrix(engine, raw, world)? * parent_inverse(raw))
+                };
+                let active_world = world(e, active)?;
+                let relative = active_world.inverse() * effective_parent(e, active, active_world)?;
+                if !relative.is_finite() {
+                    return Err(ShimError::value("cannot apply a non-invertible active transform"));
+                }
+
+                let mut rest = Vec::with_capacity(meshes.len() - 1);
+                for &(object, _) in &meshes {
+                    if object == active { continue; }
+                    let old_world = world(e, object)?;
+                    rest.push((object, old_world * relative));
+                }
+                let mesh = if real_users[&first] > meshes.len() as i64 {
+                    let copy = e.copy_id(first)?;
+                    for &(object, _) in &meshes {
+                        e.set_ptr(object, "data", Some(copy))?;
+                    }
+                    copy
+                } else {
+                    first
+                };
+                e.apply_mesh_basis(active, mesh, components, flip_normals, false, children(active))?;
+
+                let [location, rotation, scale] = components;
+                for (object, target) in rest {
+                    let raw = e.value(object)?;
+                    let before = Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(raw));
+                    let mode = raw.int("rotmode") as i32;
+                    let scale_field = if raw.field("scale").is_some() { "scale" } else { "size" };
+                    let parent = if raw.ptr("parent") == 0 { Mat4::IDENTITY } else {
+                        let world = Mat4::from_cols_array(&e.world_matrix_columns(object)?);
+                        effective_parent(e, object, world)?
+                    };
+                    let local = parent.inverse() * target;
+                    let (loc, size, angles, quat, (axis, angle)) = decompose_object_matrix(raw, &local, mode)?;
+                    e.edit(|edit| {
+                        if location { edit.floats(object.key, "loc", &loc)?; }
+                        if scale { edit.floats(object.key, scale_field, &size)?; }
+                        if rotation {
+                            match mode {
+                                0 => edit.floats(object.key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
+                                -1 => {
+                                    edit.floats(object.key, "rotAxis", &axis)?;
+                                    edit.floats(object.key, "rotAngle", &[angle])?;
+                                }
+                                _ => edit.floats(object.key, "rot", &angles)?,
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let after = Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(e.value(object)?));
+                    e.preserve_mesh_basis_children(children(object), after.inverse() * before)?;
+                }
+            } else {
+                for (object, mesh) in meshes {
+                    e.apply_mesh_basis(object, mesh, components, flip_normals, true, children(object))?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// Move selected origins while leaving ordinary object children in place.
+    pub fn relocate_object_origins(&mut self, origins: &[(Handle, Vec3, Vec3)]) -> Result<()> {
+        if origins.is_empty() { return Ok(()); }
+        let mut shifts = std::collections::HashMap::with_capacity(origins.len());
+        for &(object, location, offset) in origins {
+            self.writable(object)?;
+            self.check_driven(object, "location")?;
+            if !location.is_finite() {
+                return Err(ShimError::value("non-finite vector"));
+            }
+            let raw = self.value(object)?;
+            let basis = Mat3::from_mat4(Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(raw)));
+            let local = basis.inverse() * offset;
+            if local.is_finite() {
+                shifts.insert(object.old(), Mat4::from_translation(-local));
+            }
+        }
+        let mut children = Vec::new();
+        for child in self.document().ids("OB") {
+            if child.int("partype") & 15 == 0 && let Some(&shift) = shifts.get(&child.ptr("parent")) {
+                let child = self.handle(Key::id(child.old()))?;
+                self.writable(child)?;
+                children.push((child, shift));
+            }
+        }
+        self.edit(|edit| {
+            for &(object, location, _) in origins {
+                edit.floats(object.key, "loc", &location.to_array())?;
+            }
+            for (child, shift) in children {
+                let inverse = parent_inverse(edit.value(child.key)?);
+                edit.floats(child.key, "parentinv", &(shift * inverse).to_cols_array())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn preserve_mesh_basis_children(&mut self, children: &[Handle], transform: Mat4) -> Result<()> {
+        if children.is_empty() || transform == Mat4::IDENTITY { return Ok(()); }
+        for &child in children { self.writable(child)?; }
+        self.edit(|edit| {
+            for &child in children {
+                let inverse = parent_inverse(edit.value(child.key)?);
+                edit.floats(child.key, "parentinv", &(transform * inverse).to_cols_array())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Move the chosen components from the object's basis into its geometry.
+    fn apply_mesh_basis(
+        &mut self, object: Handle, mesh: Handle, [location, rotation, scale]: [bool; 3],
+        flip_normals: bool, unique: bool, children: &[Handle],
+    ) -> Result<()> {
+        let original = self.value(object)?;
+        let before = Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(original));
+        let keys = self.ptr(mesh, "shape_keys")?;
+        let mesh_scale = if original.field("scale").is_some() { "scale" } else { "size" };
+        let rewrite = (unique && keys.is_none()).then(|| self.begin_mesh_rewrite());
+        let mut mirrored = false;
+        let mut transformed_positions = false;
+        self.transaction(|e| {
             e.edit(|edit| {
                 let key = object.key;
                 if location {
@@ -2454,9 +2889,13 @@ impl NativeEngine {
             let after = Mat4::from_cols_array_2d(&ba_blend::scene::local_matrix(e.value(object)?));
             let transform = after.inverse() * before;
             if !transform.is_finite() { return Err(ShimError::value("cannot apply a non-invertible remaining transform")); }
+            if transform == Mat4::IDENTITY { return Ok(()); }
             let mut xyz = e.foreach_get_floats(mesh, "vertices", "co", 3)?;
             for p in xyz.as_chunks_mut::<3>().0 { *p = transform.transform_point3(Vec3::from_array(*p)).to_array(); }
-            if !xyz.is_empty() { e.foreach_set_floats(mesh, "vertices", "co", &xyz)?; }
+            if !xyz.is_empty() {
+                e.foreach_set_floats(mesh, "vertices", "co", &xyz)?;
+                transformed_positions = true;
+            }
             if let Some(keys) = keys {
                 for block in e.collection_items(keys, "key_blocks")? {
                     let mut points = e.key_block_points(block)?;
@@ -2471,18 +2910,9 @@ impl NativeEngine {
                     e.bmesh_apply(mesh, &[json!({"op":"flip_normals","selection":{"faces":(0..faces).collect::<Vec<_>>()}})])?;
                 }
             }
-            for (child, _) in &children { e.writable(*child)?; }
-            if !children.is_empty() {
-                e.edit(|edit| {
-                    for (child, inverse) in children {
-                        edit.floats(child.key, "parentinv", &(transform * inverse).to_cols_array())?;
-                    }
-                    Ok(())
-                })?;
-            }
-            Ok(())
+            e.preserve_mesh_basis_children(children, transform)
         })?;
-        if let Some(mut rewrite) = rewrite.filter(|_| !(flip_normals && mirrored)) {
+        if let Some(mut rewrite) = rewrite.filter(|_| transformed_positions && !(flip_normals && mirrored)) {
             let count = self.mesh_collection_len(mesh, "vertices")?;
             if super::bulk::validated_position_rows(self.value(mesh)?, 0..count) {
                 self.note_rewritten_flags(&mut rewrite, mesh);
@@ -2513,10 +2943,37 @@ impl NativeEngine {
         use Field::*;
         self.writable(h)?;
         self.check_driven_indexed(h, path, index)?;
+        use super::render::storm::{ENGINE, Scalar, Setting};
+        if path == "render.engine" && value.as_str() == Some(ENGINE) && !self.storm_enabled()? {
+            return Err(ShimError::value(path));
+        }
+        if index.is_none()
+            && let Some((mode, name)) = path.strip_prefix("hydra_storm.").and_then(|p| p.split_once('.'))
+            && let Some(setting) = Setting::from_name(name)
+            && matches!(mode, "final" | "viewport")
+            && self.kind(h)? == Kind::Scene && self.storm_enabled()?
+        {
+            let scalar = match setting.default() {
+                Scalar::Int(_) => value.as_i64().map(|x| Scalar::Int(x.clamp(0, 16) as i32)),
+                Scalar::Bool(_) => value.as_bool().map(Scalar::Bool),
+                Scalar::Float(_) => value.as_f64().map(|x| Scalar::Float(x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)),
+            }.ok_or_else(|| ShimError::value(path))?;
+            self.set_storm_setting(h, mode == "viewport", setting, scalar)?;
+            self.note_animated_write(h, path, -1);
+            return Ok(());
+        }
+        if super::tracking_rna::set(self, h, path, &value)? { return Ok(()); }
+        if self.value(h)?.ty() == "CacheFile" && path == "active_index" {
+            let max = self.value(h)?.list("layers").count().saturating_sub(1) as i64;
+            let index = value.as_i64().ok_or_else(|| ShimError::value("active_index expects an integer"))?.clamp(0, max);
+            return self.edit(|edit| edit.int(h.key, "active_layer", index + 1));
+        }
         if let Some(row) = h.row {
             return authoring::set_packed(self, h, row, path, &value, index);
         }
-        if index.is_none() && authoring::set(self, h, path, &value)? {
+        if index.is_none() && (super::screen_rna::set(self, h, path, &value)?
+            || authoring::set(self, h, path, &value)?)
+        {
             self.note_animated_write(h, path, -1);
             return Ok(());
         }
@@ -2525,6 +2982,27 @@ impl NativeEngine {
             return Ok(());
         }
         let v = self.value(h)?;
+        if v.ty() == "Brush" && matches!(path, "size" | "unprojected_size") {
+            let old_size = v.int("size") as i32;
+            let old_unprojected = v.float("unprojected_size");
+            let (size, unprojected) = if path == "size" {
+                let size = value.as_i64().ok_or_else(|| ShimError::value("Brush.size expects an integer"))?
+                    .clamp(1, 10000) as i32;
+                let mut scale = size as f32;
+                if old_size != 0 { scale /= old_size as f32; }
+                (size, old_unprojected * scale)
+            } else {
+                let unprojected = (number(&value)? as f32).clamp(0.001, f32::MAX);
+                // Blender scales its pixel diameter by one unless the
+                // previous world diameter was zero.
+                let size = if old_unprojected == 0.0 { (old_size as f32 * unprojected) as i32 } else { old_size };
+                (size, unprojected)
+            };
+            return self.edit(|e| {
+                e.int(h.key, "size", i64::from(size))?;
+                e.floats(h.key, "unprojected_size", &[unprojected])
+            });
+        }
         if v.ty() == "SoftBody" && let Some(bit) = super::nested::physics_modifiers::soft_flag(path) {
             let enable = value.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
             let object = Key::id(h.owner());
@@ -2532,6 +3010,18 @@ impl NativeEngine {
             return self.edit(|e| e.int(object, "softflag", if enable { old | bit } else { old & !bit }));
         }
         let kind = Kind::from_type(v.ty());
+        if kind == Kind::Object && v.int("type") == 25 && path == "mode"
+            && let Some(next) = value.as_i64()
+            && let before = v.int("mode")
+            && next != before && (next == 1 || before == 1)
+        {
+            self.sync_edit_pose_selection(h, next == 1)?;
+            return if next == 1 {
+                self.armature_enter_edit_mode(h)
+            } else {
+                self.edit(|e| e.int(h.key, "mode", next))
+            };
+        }
         if kind == Kind::Object && path == "active_material_index" {
             let requested = value.as_i64().ok_or_else(|| ShimError::value("active_material_index expects an integer"))?;
             let max = (v.int("totcol") - 1).max(0);
@@ -2563,6 +3053,9 @@ impl NativeEngine {
                 self.set_fluid_settings_type(h, path, arg)?;
                 true
             }
+            "FluidDomainSettings" => super::eval::fluid_cache::set_setting(self, h, path, &value)?,
+            "DynamicPaintSurface" => self.set_dynamic_paint_surface(h, path, &value)?,
+            "DynamicPaintCanvasSettings" => self.set_dynamic_paint_canvas(h, path, &value)?,
             "Sequence" | "Strip" | "StripElem" | "TextVars" | "MaskSpline" | "MaskLayer"
             | "SeqTimelineChannel" => vse::set(self, h, path, &value)?,
             "PointCache" if matches!(path, "is_baked" | "is_outdated") => return Err(ShimError::read_only(path)),
@@ -2591,6 +3084,7 @@ impl NativeEngine {
                 let flag = v.int("editflag") & !((1 << 3) | (1 << 5));
                 return self.edit(|e| e.int(h.key, "editflag", flag));
             }
+            "ToolSettings" if path.starts_with("particle_edit.") => particles::edit_setting_set(self,h,path,&value)?,
             "Object" | "Mesh" | "ToolSettings" | "CustomDataLayer" => mesh_edit::set(self, h, path, &value)?,
             "bConstraint" | "bConstraintTarget" | "FCurve" | "FModifier" | "NlaTrack" | "NlaStrip" | "AnimData"
             | "bAction" | "Bone" | "BoneCollection" | "bPoseChannel" => animation::set(self, h, path, &value)?,
@@ -2656,12 +3150,24 @@ impl NativeEngine {
                 Ok(())
             });
         }
+        if kind == Kind::Scene && path == "unit_settings.system" {
+            let (system, length, mass) = match string()? {
+                "NONE" => (0, 255, 255),
+                "METRIC" => (1, 3, 2),
+                "IMPERIAL" => (2, 4, 3),
+                _ => return Err(ShimError::value("unknown unit system")),
+            };
+            return self.edit(|e| {
+                e.int(key, "unit.system", system)?;
+                e.int(key, "unit.length_unit", length)?;
+                e.int(key, "unit.mass_unit", mass)
+            });
+        }
         if kind == Kind::Camera && path == "dof.aperture_blades" {
             let blades = value
                 .as_i64()
-                .filter(|&n| i32::try_from(n).is_ok())
                 .ok_or_else(|| ShimError::value("expected an integer aperture blade count"))?;
-            let blades = match blades {
+            let blades = match blades.clamp(0, 16) {
                 1 | 2 if v.int("dof.aperture_blades") == 0 => 3,
                 1 | 2 => 0,
                 n => n,
@@ -2705,13 +3211,6 @@ impl NativeEngine {
                 } else {
                     1
                 };
-                let has_rot_axis =
-                    object.field("rotAxis").is_some() && object.field("rotAngle").is_some();
-                let scale_key = if object.field("scale").is_some() {
-                    "scale"
-                } else {
-                    "size"
-                };
                 let mut inverse = Mat4::IDENTITY;
                 if path != "matrix_basis" && object.ptr("parent") != 0 {
                     inverse = parent_inverse(object);
@@ -2725,22 +3224,8 @@ impl NativeEngine {
                     return Err(ShimError::value("object parent transform is not invertible"));
                 }
                 let local = inverse.inverse() * target;
-                let (location, scale, euler, quat, (axis, angle)) =
-                    decompose_object_matrix(object, &local, rotation_mode)?;
-                let key = h.key;
-                return self.edit(move |e| {
-                    e.floats(key, "loc", &location)?;
-                    e.floats(key, scale_key, &scale)?;
-                    match rotation_mode {
-                        0 => e.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
-                        -1 if has_rot_axis => {
-                            e.floats(key, "rotAxis", &axis)?;
-                            e.floats(key, "rotAngle", &[angle])?;
-                        }
-                        _ => e.floats(key, "rot", &euler)?,
-                    }
-                    Ok(())
-                });
+                let transform = decompose_object_matrix(object, &local, rotation_mode)?;
+                return self.edit(move |e| write_object_transform(e, h.key, rotation_mode, transform));
             }
             (Kind::Object, "rotation_mode") => {
                 let Some(Enum(_, modes)) = mapping(v, path) else { unreachable!() };
@@ -2916,8 +3401,11 @@ impl NativeEngine {
             (Kind::ShaderNodeTree, "type" | "bl_idname") => {
                 return Err(ShimError::read_only(path));
             }
-            (Kind::Material | Kind::World, "use_nodes") => {
+            (Kind::Material | Kind::World | Kind::LineStyle, "use_nodes") => {
                 let enabled = boolean()?;
+                if enabled && kind == Kind::LineStyle {
+                    return self.enable_linestyle_nodes(h);
+                }
                 if enabled && kind == Kind::Material {
                     return self.enable_nodes(h);
                 }
@@ -2934,7 +3422,7 @@ impl NativeEngine {
                 let b = boolean()?;
                 return self.edit(move |e| e.int(key, "type", i64::from(b)));
             }
-            (Kind::Mesh, "attributes_active_index") => {
+            (Kind::Mesh, "attributes_active_index") | (Kind::PointCloud | Kind::Curves, "attributes.active_index") => {
                 let n = value.as_i64().filter(|&n| n >= -1 && n <= i64::from(i32::MAX))
                     .ok_or_else(|| ShimError::value("expected an active attribute index"))?;
                 return self.edit(move |e| e.int(key, "attributes_active_index", n));
@@ -3160,6 +3648,12 @@ impl NativeEngine {
                     .for_each(|(dst, c)| *dst = (c.clamp(0.0, 1.0) * 255.0).round() as u8);
                 Ok(())
             }
+            FloatVector(keys) => {
+                for (&field, component) in keys.iter().zip(vector(&value, keys.len())?) {
+                    e.floats(key, field, &[component])?;
+                }
+                Ok(())
+            }
             IntVector(keys) => {
                 let arr = value
                     .as_array()
@@ -3219,12 +3713,15 @@ impl NativeEngine {
                         .1;
                     mask |= bit;
                 }
+                if mask == 0 && matches!(k, "snap_mode" | "snap_uv_mode") {
+                    return Ok(());
+                }
                 e.int(key, k, mask)
             }
             Text(k) => {
                 let text = string()?;
                 if k == "r.engine"
-                    && !matches!(text, "BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH")
+                    && !matches!(text, "BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH" | ENGINE)
                 {
                     return Err(ShimError::value(path));
                 }
@@ -3240,15 +3737,12 @@ impl NativeEngine {
             }
             Enum(k, items) => {
                 let s = string()?;
-                e.int(
-                    key,
-                    k,
-                    items
-                        .iter()
-                        .find(|(label, _)| *label == s)
-                        .ok_or_else(|| ShimError::rna_type(format!("enum {s:?} not found")))?
-                        .1,
-                )
+                let next = items.iter().find(|(label, _)| *label == s)
+                    .ok_or_else(|| ShimError::rna_type(format!("enum {s:?} not found")))?.1;
+                if matches!(k, "ownspace" | "tarspace") {
+                    super::rig_constraints::update_curve_constraint_flag(e, key, k, next as u64)?;
+                }
+                e.int(key, k, next)
             }
             MaskedEnum(k, mask, items) => {
                 let s = string()?;
@@ -3362,6 +3856,11 @@ impl NativeEngine {
             Ok(())
         })
     }
+}
+
+/// A numeric `scene.cycles` IDProperty.
+pub(super) fn scene_cycles_member_number(scene: Record<'_>, key: &str) -> Option<f64> {
+    scene_cycles_member(scene, key).and_then(member_json)?.as_f64()
 }
 
 pub(super) fn scene_cycles_member<'a>(scene: Record<'a>, key: &str) -> Option<Record<'a>> {
@@ -3513,7 +4012,7 @@ impl NativeEngine {
             "name" => {
                 let text = value
                     .as_str()
-                    .filter(|text| !text.contains(' '))
+                    .filter(|text| !text.contains('\0'))
                     .ok_or_else(|| ShimError::value("cycles.name expects string"))?;
                 json!(text)
             }
@@ -3762,6 +4261,11 @@ impl NativeEngine {
             return Err(ShimError::value("non-finite number"));
         }
         self.set_json(h, key, json!(value))
+    }
+    /// `ToolSettings.select_thresh`, which Blender stores without an RNA property.
+    pub fn set_select_threshold(&mut self, tools: Handle, value: f32) -> Result<()> {
+        self.writable(tools)?;
+        self.edit(|edit| edit.floats(tools.key, "select_thresh", &[value]))
     }
     pub fn set_i32(&mut self, h: Handle, key: &str, value: i32) -> Result<()> {
         self.set_json(h, key, json!(value))
@@ -4323,14 +4827,14 @@ impl NativeEngine {
             } else {
                 "Reflection"
             }))),
-            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" | "ShaderNodeOutputLineStyle", "target") => {
                 Ok(Some(json!(match v.int("custom1") {
                     1 => "EEVEE",
                     2 => "CYCLES",
                     _ => "ALL",
                 })))
             }
-            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "NodeGroupOutput", "is_active_output") => {
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" | "ShaderNodeOutputLineStyle" | "NodeGroupOutput", "is_active_output") => {
                 Ok(Some(json!(v.int("flag") & (1 << 6) != 0)))
             }
             _ => Ok(None),
@@ -5374,7 +5878,7 @@ impl NativeEngine {
                 self.edit(move |e| e.int(node_key, "custom1", code))?;
                 Ok(true)
             }
-            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" | "ShaderNodeOutputLineStyle", "target") => {
                 let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
                     "ALL" => 0,
                     "EEVEE" => 1,
@@ -5384,7 +5888,7 @@ impl NativeEngine {
                 self.edit(move |e| e.int(node_key, "custom1", code))?;
                 Ok(true)
             }
-            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "NodeGroupOutput", "is_active_output") => {
+            ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" | "ShaderNodeOutputLineStyle" | "NodeGroupOutput", "is_active_output") => {
                 let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
                 // A tree has one active output of each type and target.
                 let mut others = Vec::new();
@@ -5393,7 +5897,7 @@ impl NativeEngine {
                         let mut at = v.follow(step);
                         while let Some(node) = at {
                             if node.string("idname") == v.string("idname")
-                                && node.int("custom1") == v.int("custom1")
+                                && (idname == "ShaderNodeOutputLineStyle" || node.int("custom1") == v.int("custom1"))
                                 && node.int("flag") & (1 << 6) != 0
                             {
                                 others.push(Key::data(node_key.owner, node.old()));
@@ -5489,6 +5993,10 @@ mod tests {
         engine.set_json(scene, "cycles.use_denoising", json!(false))?;
         engine.set_json(scene, "cycles.device", json!("GPU"))?;
         engine.set_json(scene, "cycles.sampling_pattern", json!(2))?;
+        let before_seed = crate::scene::rebuild(&engine.snapshot())?.render.seed;
+        assert_eq!(before_seed,0);
+        let seed = 2_147_483_646_u32;
+        engine.set_json(scene, "cycles.seed", json!(seed))?;
         for engine in [&engine, &NativeEngine::from_bytes(engine.exact_save())?] {
             let scene = engine.active_scene()?;
             let profile = render_profile(engine);
@@ -5505,8 +6013,9 @@ mod tests {
                 engine.get_json(scene, "cycles.sampling_pattern")?,
                 json!("BLUE_NOISE")
             );
+            assert_eq!(crate::scene::rebuild(&engine.snapshot())?.render.seed, seed);
             assert_eq!(
-                engine.scene_cycles_setting(scene, "seed")?,
+                engine.scene_cycles_setting(scene, "use_animated_seed")?,
                 None,
                 "a setting never stored"
             );
@@ -5525,7 +6034,8 @@ mod tests {
                 ("film_exposure", IDP_FLOAT),
                 ("samples", 1),
                 ("use_denoising", 1),
-                ("device", 1)
+                ("device", 1),
+                ("seed", 1)
             ]
         );
         engine.set_json(scene, "cycles.film_exposure", json!(4))?;
@@ -5731,6 +6241,33 @@ mod tests {
             assert_eq!(engine.get_json(child, "location")?, json!([3.0, 0.0, 0.0]), "{path}");
             assert_eq!(engine.get_json(child, "delta_location")?, json!([2.0, 0.0, 0.0]), "{path}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn applying_shared_geometry_keeps_selected_links_and_isolates_unselected_users() -> Result<()> {
+        let mut engine = factory()?;
+        let active = engine.find(Kind::Object, "Cube")?;
+        let source = engine.ptr(active, "data")?.unwrap();
+        let master = engine.ptr(engine.active_scene()?, "master_collection")?.unwrap();
+        let peer = engine.create_unlinked_object("Selected", Some(source))?;
+        let outside = engine.create_unlinked_object("Unselected", Some(source))?;
+        engine.link_object(master, peer)?;
+        engine.link_object(master, outside)?;
+        engine.set_vec(active, "location", &[2., 0., 0.])?;
+        engine.set_vec(peer, "location", &[7., 0., 0.])?;
+        let positions = engine.mesh_read(source)?.positions;
+
+        engine.apply_mesh_object_transforms(&[peer, active], Some(active), [true; 3], true, true)?;
+        let transformed = engine.ptr(active, "data")?.unwrap();
+        assert_ne!(transformed, source);
+        assert_eq!(engine.ptr(peer, "data")?, Some(transformed));
+        assert_eq!(engine.ptr(outside, "data")?, Some(source));
+        assert_eq!(engine.get_json(active, "location")?, json!([0., 0., 0.]));
+        assert_eq!(engine.get_json(peer, "location")?, json!([5., 0., 0.]));
+        assert_eq!(engine.mesh_read(source)?.positions, positions);
+        assert_eq!(engine.mesh_read(transformed)?.positions,
+            positions.iter().map(|&[x, y, z]| [x + 2., y, z]).collect::<Vec<_>>());
         Ok(())
     }
 

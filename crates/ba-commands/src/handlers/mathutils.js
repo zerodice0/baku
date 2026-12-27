@@ -17,10 +17,7 @@ function __matrixRow(m, n, r) {
   return out;
 }
 function __toArray(f) { const a = []; for (let i = 0; i < f.length; i++) a.push(f[i]); return a; }
-function __callable(C) {
-  const make = function (...a) { return new C(...a); };
-  const F = C === __Vector ? __rna.Vector : make;
-  if (C === __Vector) Object.defineProperty(__rna, "makeVector", { value: __makeVector });
+function __callable(C, F = function make(...a) { return new C(...a); }) {
   F.prototype = C.prototype;
   for (const k of Object.getOwnPropertyNames(C)) if (k !== "length" && k !== "name" && k !== "prototype") Object.defineProperty(F, k, Object.getOwnPropertyDescriptor(C, k));
   return F;
@@ -142,10 +139,40 @@ class __Vector {
   [Symbol.iterator]() { return this.v[Symbol.iterator](); }
 }
 
+/* An indexed row still has Vector methods, but a component need not copy the whole row. */
+class __MatrixRow extends __Vector {
+  get v() { return __matrixRow(this.__matrix.m, this.__matrix.n, this.__row); }
+  __wb(values) { this.__matrix[this.__row] = values; }
+}
+function __matrixRowView(matrix, row) {
+  const view = Object.create(__MatrixRow.prototype);
+  Object.defineProperty(view, "__matrix", { value: matrix });
+  Object.defineProperty(view, "__row", { value: row });
+  return view;
+}
+for (const [i, axis] of [[0, "x"], [1, "y"], [2, "z"], [3, "w"]]) {
+  const component = {
+    configurable: true,
+    get() {
+      const matrix = this.__matrix, n = matrix.n;
+      return i < n ? matrix.m[n * i + this.__row] : undefined;
+    },
+    set(value) {
+      const matrix = this.__matrix, n = matrix.n;
+      if (i >= n) return;
+      const storage = matrix.m;
+      storage[n * i + this.__row] = value;
+      if (matrix.__wb !== undefined) matrix.__wb(storage);
+    },
+  };
+  Object.defineProperty(__MatrixRow.prototype, i, component);
+  Object.defineProperty(__MatrixRow.prototype, axis, component);
+}
+
 class __Matrix {
   constructor(a) {
     if (a === undefined || a === null) { this.n = 4; this.m = __Matrix.identity(4).m; return; }
-    if (a instanceof __Matrix) { this.n = a.n; this.m = __copyOf(a.m); return; }
+    if (a.__mu === "Matrix") { this.n = a.n; this.m = __copyOf(a.m); return; }
     if (typeof a === "number") { this.n = a | 0; this.m = __Matrix.identity(this.n).m; return; }
     if (typeof a.length === "number" && typeof a[0] === "number") {
       const k = a.length, n = k === 16 ? 4 : Math.round(Math.sqrt(k));
@@ -202,11 +229,12 @@ class __Matrix {
   }
   /* bpy's m @ (Matrix_matmul): a Matrix, or a Vector of the column count (a 3D one for a 4x4, as a point). */
   matmul(o) {
-    if (!(o instanceof __Matrix)) {
+    if (o?.__mu !== "Matrix") {
       const d = __vecv(o); if (d === null) throw new TypeError("Matrix multiplication: not supported between 'Matrix' and '" + __tname(o) + "' types");
       return __mulv(this, d);
     }
     const n = this.n, a = this.m, b = o.m, r = __arr(n * n);
+    if (o.n !== n) throw new TypeError("Matrix multiplication: matrix dimensions do not align");
     for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) { let s = 0; for (let k = 0; k < n; k++) s += a[n * k + row] * b[n * c + k]; r[n * c + row] = s; }
     return __Matrix.of(r, n);
   }
@@ -405,7 +433,14 @@ function __normalize_m3(m) {
   const r = __arr(9); for (let c = 0; c < 3; c++) { const x = m[3 * c], y = m[3 * c + 1], z = m[3 * c + 2], l = Math.sqrt(x * x + y * y + z * z); r[3 * c] = l === 0 ? x : x / l; r[3 * c + 1] = l === 0 ? y : y / l; r[3 * c + 2] = l === 0 ? z : z / l; } return r;
 }
 
-const __MU = { Vector: __callable(__Vector), Matrix: __callable(__Matrix), Euler: __callable(__Euler), Quaternion: __callable(__Quaternion), Color: __callable(__Color) };
+const __MU_STATIC = { Matrix: __callable(__Matrix), Euler: __callable(__Euler), Quaternion: __callable(__Quaternion), Color: __callable(__Color) };
+let __mathutilsBound = false;
+function __initialize_mathutils(rna) {
+  if (__mathutilsBound) throw new Error("mathutils is already bound");
+  Object.defineProperty(rna, "makeVector", { value: __makeVector });
+  __mathutilsBound = true;
+  return { Vector: __callable(__Vector, rna.Vector), ...__MU_STATIC };
+}
 for (let i = 0; i < 4; i++) {
   Object.defineProperty(__Vector.prototype, i, { configurable: true, get() { return this.v[i]; }, set(n) { __set(this, "v", i, n); } });
   Object.defineProperty(__Quaternion.prototype, i, { configurable: true, get() { return this.q[i]; }, set(n) { this.q[i] = n; } });
@@ -413,8 +448,9 @@ for (let i = 0; i < 4; i++) {
   Object.defineProperty(__Color.prototype, i, { configurable: true, get() { return this.c[i]; }, set(n) { this.c[i] = n; } });
 }
 /* m[r] is the matrix's row r as a Vector that writes through to the matrix, as bpy's. */
-for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { if (i >= this.n) return undefined; const self = this; return __own(Object.create(__Vector.prototype), "v", () => __matrixRow(self.m, self.n, i), (a) => { self[i] = a; }); }, set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); } });
+for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { return i < this.n ? __matrixRowView(this, i) : undefined; }, set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); } });
 [[__Vector, "Vector"], [__Matrix, "Matrix"], [__Euler, "Euler"], [__Quaternion, "Quaternion"], [__Color, "Color"]].forEach(([C, name]) => { Object.defineProperty(C.prototype, "__mu", { value: name }); Object.defineProperty(C.prototype, Symbol.toPrimitive, { value: __prim }); });
+const __MU = __initialize_mathutils(__rna);
 export const Vector = __MU.Vector;
 export const Matrix = __MU.Matrix;
 export const Euler = __MU.Euler;

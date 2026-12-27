@@ -13,11 +13,13 @@ fn parity_freestyle_separate_pass_feeds_workbench_compositor() {
         passes::render(
             engine,
             None,
+            "BLENDER_WORKBENCH",
             [320, 240],
             Duration::from_secs(5),
             export,
             None,
-            |engine| {
+            None,
+            |engine, _| {
                 engine
                     .render_preview_output(Settings {
                         width: 320,
@@ -26,6 +28,7 @@ fn parity_freestyle_separate_pass_feeds_workbench_compositor() {
                         background: [0, 0, 0, 0],
                         ..Default::default()
                     })
+                    .map(|image| (image, Vec::new()))
                     .map_err(render_err)
             },
         )

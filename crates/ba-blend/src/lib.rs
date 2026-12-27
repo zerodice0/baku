@@ -6,6 +6,7 @@
 pub mod block;
 pub mod buffers;
 pub mod codec;
+pub mod curve_profile;
 mod clean_paths;
 mod compression;
 pub mod curves;
@@ -24,6 +25,7 @@ pub mod metaballs;
 pub mod multires;
 pub mod noise;
 pub mod pose;
+pub mod preferences;
 pub mod rig;
 pub mod scene;
 pub mod shape;
@@ -35,7 +37,7 @@ mod write_shader;
 pub mod writer;
 
 pub use block::Block;
-pub use codec::{AddedBlockSpec, Blend, BlockDelta, BlockMeta};
+pub use codec::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Mapped};
 pub use compression::Compression;
 pub use dna::Dna;
 pub use header::{Endian, Header};

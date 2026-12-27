@@ -6,7 +6,12 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-type Blocks<'a> = HashMap<H, (Entry, &'a [u8], Option<&'a Slab>)>;
+type Block<'a> = (Entry, Option<&'a [u8]>, Option<&'a Slab>);
+type Blocks<'a> = HashMap<H, Block<'a>>;
+
+fn block_bytes(block: Block<'_>) -> &[u8] {
+    block.1.unwrap_or_else(|| block.2.expect("in-process slab backing").bytes())
+}
 
 /// Borrowed view: no payload allocation and no self-referential pointers.
 pub struct Validated<'a> {
@@ -33,7 +38,7 @@ impl<'a> Validated<'a> {
             } else if wire::slab_hash(e.kind, e.format, e.stride, e.count, b) != e.hash {
                 return Err(Error::Digest);
             }
-            blocks.insert(e.hash, (e, b, None));
+            blocks.insert(e.hash, (e, Some(b), None));
         }
         require(iter.next().is_none(), "extra payload")?;
         let count = large.len();
@@ -58,7 +63,7 @@ impl<'a> Validated<'a> {
         self.revision
     }
     pub fn bytes(&self, hash: H) -> Option<&'a [u8]> {
-        self.blocks.get(&hash).map(|x| x.1)
+        self.blocks.get(&hash).copied().map(block_bytes)
     }
 }
 
@@ -113,7 +118,7 @@ pub(crate) fn reachable_incremental<'a>(
 
 fn slab_blocks<'a>(slabs: impl Iterator<Item = &'a Slab>) -> Blocks<'a> {
     slabs
-        .map(|s| (s.entry.hash, (s.entry, s.bytes(), Some(s))))
+        .map(|s| (s.entry.hash, (s.entry, None, Some(s))))
         .collect()
 }
 
@@ -139,8 +144,9 @@ struct Walk<'b, 'a> {
 }
 
 impl<'a> Walk<'_, 'a> {
-    fn block(&mut self, h: H, kind: u16) -> Result<&'a [u8], Error> {
-        let &(e, b, _) = self.blocks.get(&h).ok_or(Error::Reference)?;
+    fn checked(&mut self, h: H, kind: u16) -> Result<Block<'a>, Error> {
+        let block = *self.blocks.get(&h).ok_or(Error::Reference)?;
+        let e = block.0;
         if e.kind != kind {
             return Err(Error::Reference);
         }
@@ -162,28 +168,34 @@ impl<'a> Walk<'_, 'a> {
                         });
                         require(invalid == 0, "noncanonical float")?;
                     }
-                    14 => shader::validate_strings(b)?,
+                    14 => shader::validate_strings(block_bytes(block))?,
                     _ => {}
                 }
             }
         }
-        Ok(b)
+        Ok(block)
+    }
+    fn block(&mut self, h: H, kind: u16) -> Result<&'a [u8], Error> {
+        self.checked(h, kind).map(block_bytes)
     }
     fn summary(&self, h: H, measure: impl FnOnce(&[u8]) -> u32) -> u32 {
-        let (_, bytes, slab) = self.blocks[&h];
-        match slab {
+        let block = self.blocks[&h];
+        match block.2 {
             Some(slab) => slab.summary(measure),
-            None => measure(bytes),
+            None => measure(block_bytes(block)),
         }
     }
-    fn raw(&mut self, h: H, format: u16, count: Option<u64>) -> Result<&'a [u8], Error> {
-        let b = self.block(h, 13)?;
-        let e = self.blocks[&h].0;
+    fn raw_meta(&mut self, h: H, format: u16, count: Option<u64>) -> Result<Block<'a>, Error> {
+        let block = self.checked(h, 13)?;
+        let e = block.0;
         require(
             e.format == format && count.is_none_or(|n| n == e.count),
             "stream format/count",
         )?;
-        Ok(b)
+        Ok(block)
+    }
+    fn raw(&mut self, h: H, format: u16, count: Option<u64>) -> Result<&'a [u8], Error> {
+        self.raw_meta(h, format, count).map(block_bytes)
     }
     fn directory(&mut self, h: H) -> Result<Directory, Error> {
         let b = self.block(h, 2)?;
@@ -307,14 +319,31 @@ impl<'a> Walk<'_, 'a> {
             .trusted_meshes
             .is_some_and(|trusted| trusted.contains(&h));
         require(
-            m.subtype == 1 && m.flags <= 1 && m.author_topology == NULL,
+            m.subtype == 1 && m.flags <= 1,
             "mesh subtype/features",
         )?;
+        if m.author_topology != NULL {
+            let data = self.raw(m.author_topology, 1, None)?;
+            let mut cage = data.strip_prefix(b"BASUB001").ok_or(Error::Invalid("subdivision version"))?;
+            let [scheme, uv, boundary, space] = <[u8; 4]>::read(&mut cage)?;
+            let size = f32::read(&mut cage)?;
+            let [points, faces, corners, edge_creases, vertex_creases, attrs] =
+                <[u32; 6]>::read(&mut cage)?.map(u64::from);
+            let min_bytes = 24 * points + 9 * faces + 4 * corners + 12 * edge_creases
+                + 8 * vertex_creases + 5 * attrs;
+            require(
+                matches!(scheme, 1 | 2) && uv <= 5 && boundary <= 1 && space <= 1 && size >= 0.
+                    && points > 0 && faces > 0 && faces <= corners / 3
+                    && points <= i32::MAX as u64 && corners <= i32::MAX as u64
+                    && vertex_creases <= points && cage.len() as u64 >= min_bytes,
+                "subdivision cage",
+            )?;
+        }
         let (v, t) = (u64::from(m.vertices), u64::from(m.triangles));
         if 3 * t > i32::MAX as u64 || v > i32::MAX as u64 {
             return Err(Error::Size);
         }
-        self.raw(m.positions, 7, Some(v))?;
+        self.raw_meta(m.positions, 7, Some(v))?;
         let indices = self.raw(m.indices, 9, Some(t))?;
         let indices_trusted = trusted
             || self.trusted_topo.is_some_and(|tt| {
@@ -329,7 +358,7 @@ impl<'a> Walk<'_, 'a> {
             )?;
         }
         if m.normals != NULL {
-            self.raw(m.normals, 7, Some(if m.flags == 1 { 3 * t } else { v }))?;
+            self.raw_meta(m.normals, 7, Some(if m.flags == 1 { 3 * t } else { v }))?;
         } else {
             require(m.flags == 0, "missing corner normals")?;
         }
@@ -509,10 +538,16 @@ impl<'a> Walk<'_, 'a> {
                 && s.shutter[0] <= s.shutter[1]
                 && s.samples > 0
                 && s.samples <= i32::MAX as u32
-                && (s.camera == [0; 16] || cameras.contains_key(&s.camera))
-                && s.options == NULL,
+                && (s.camera == [0; 16] || cameras.contains_key(&s.camera)),
             "render",
         )?;
+        if s.options != NULL {
+            let dicing = crate::DicingSettings::read(self.raw(s.options, 1, Some(41))?)?;
+            require(dicing.camera == [0; 16] || cameras.contains_key(&dicing.camera), "dicing camera")?;
+            if dicing.camera != [0; 16] && let Some(edges) = &mut self.entity_edges {
+                edges.fixed_entities.insert(dicing.camera);
+            }
+        }
         let c = ColorConfig::decode(self.block(root.color, 16)?)?;
         for h in [c.linear_space, c.display, c.view] {
             self.name(h)?;

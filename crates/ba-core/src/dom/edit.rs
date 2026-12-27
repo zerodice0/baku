@@ -70,10 +70,11 @@ pub(super) struct EditFinish {
     pub ops: Vec<CacheOp>,
     pub next_addr: u64,
     pub object_transforms_only: bool,
+    pub pose_transforms_only: bool,
     pub object_names_only: bool,
     pub local_modifier_only: bool,
     pub plain_objects: Option<(Vec<u64>, Vec<u64>)>,
-    pub mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
+    pub mesh_rows: super::MeshRows,
     pub mesh_topology: Option<(u64, super::MeshTopologyProof)>,
     pub topology_neutral: bool,
     pub metadata_only: bool,
@@ -86,7 +87,7 @@ pub(super) struct Edit<'a> {
     changed: HashMap<Key, Vec<u8>>,
     shared: HashMap<Key, BlockPayload>,
     mesh_copies: Vec<(u64, u64)>,
-    mesh_row: Option<(u64, super::MeshEditKind, std::ops::Range<usize>)>,
+    mesh_rows: super::MeshRows,
     mesh_topology: Option<(u64, super::MeshTopologyProof)>,
     topology_neutral: bool,
     metadata_only: bool,
@@ -123,7 +124,7 @@ impl<'a> Edit<'a> {
             changed: HashMap::default(),
             shared: HashMap::default(),
             mesh_copies: Vec::new(),
-            mesh_row: None,
+            mesh_rows: Default::default(),
             mesh_topology: None,
             topology_neutral: false,
             metadata_only: false,
@@ -199,6 +200,36 @@ impl<'a> Edit<'a> {
         );
         self.added.push(key);
         Ok(key)
+    }
+
+    /// Retain private evaluated edits when the authored owner was not reevaluated.
+    pub(super) fn replay_graph_owner(&mut self, owner: u64, base: &Blend<'_>, edited: &Blend<'_>) -> Result<()> {
+        let id = Key::id(owner);
+        let Some(payload) = edited.id_payload(owner) else { return Ok(()); };
+        if base.id_payload(owner).is_some_and(|before| before != payload) {
+            self.bytes_mut(id)?.copy_from_slice(payload);
+        }
+        for (meta, payload) in edited.owned_data(owner) {
+            if meta.old == 0 { continue; }
+            let key = Key::data(owner, meta.old);
+            if let Some(previous) = base.local_block_meta(owner, meta.old) {
+                if previous == meta && base.local_payload(owner, meta.old).is_some_and(|before| before != payload) {
+                    self.bytes_mut(key)?.copy_from_slice(payload);
+                }
+            } else {
+                self.next = self.next.max(meta.old.checked_add(8)
+                    .ok_or_else(|| ShimError::range("address space exhausted"))?);
+                self.added_blocks.insert(key, meta);
+                self.added.push(key);
+                self.changed.insert(key, payload.to_vec());
+            }
+        }
+        for (meta, _) in base.owned_data(owner) {
+            if meta.old != 0 && edited.local_block_meta(owner, meta.old).is_none() {
+                self.delete(Key::data(owner, meta.old))?;
+            }
+        }
+        Ok(())
     }
 
     /// Insert an existing ID block payload with the next allocated address.
@@ -361,7 +392,7 @@ impl<'a> Edit<'a> {
     }
 
     pub(super) fn note_mesh_row(&mut self, old: u64, kind: super::MeshEditKind, rows: std::ops::Range<usize>) {
-        self.mesh_row = Some((old, kind, rows));
+        self.mesh_rows.entry((old, kind)).or_default().insert(rows);
     }
 
     /// Consume addresses of DATA blocks replaced before a buffered edit was published.
@@ -471,8 +502,16 @@ impl<'a> Edit<'a> {
 
     pub(super) fn set_shared_data(&mut self, key: Key, payload: BlockPayload) -> Result<()> {
         let block = self.block(key)?;
-        if !key.is_data() || block.len != payload.len() {
-            return Err(ShimError::range("edited DATA block length mismatch"));
+        // A file pads its blocks to the alignment, so a byte column may end inside the last word.
+        let padding = block.len.checked_sub(payload.len()).filter(|&n| key.is_data() && n < 8)
+            .ok_or_else(|| ShimError::range("edited DATA block length mismatch"))?;
+        if padding != 0 {
+            let mut offset = 0;
+            for chunk in payload.chunks() {
+                self.patch_data(key, offset, chunk)?;
+                offset += chunk.len();
+            }
+            return Ok(());
         }
         self.changed.remove(&key);
         self.shared.insert(key, payload);
@@ -494,6 +533,52 @@ impl<'a> Edit<'a> {
             self.shared.insert(key, current);
         }
         Ok(())
+    }
+
+    pub(super) fn note_position_column(&mut self, key: Key, count: usize) {
+        let Some(after) = self.shared.get(&key) else {
+            if self.changed.contains_key(&key) {
+                self.note_mesh_row(key.owner, super::MeshEditKind::Positions, 0..count);
+            }
+            return;
+        };
+        let Some(before) = self.file.shared_local_payload(key.owner, key.old) else {
+            self.note_mesh_row(key.owner, super::MeshEditKind::Positions, 0..count);
+            return;
+        };
+        let mut dirty = super::MeshRowRanges::default();
+        let mut changed_rows = 0;
+        let max_sparse_rows = (count / 4).max(256);
+        // The immutable payload's page tree already knows which pages to
+        // compare. Clip to complete float3 rows, including page straddlers.
+        let complete = after.visit_dirty_pages(&before, |page| {
+            let start = page.start / 12;
+            let end = page.end.div_ceil(12).min(count);
+            const MAX: usize = 4096 + 24;
+            let mut old = [0; MAX];
+            let mut new = [0; MAX];
+            let len = (end - start) * 12;
+            if len > MAX || before.read_at(start * 12, &mut old[..len]).is_none()
+                || after.read_at(start * 12, &mut new[..len]).is_none()
+            {
+                return false;
+            }
+            for (i, (a, b)) in old[..len].chunks_exact(12).zip(new[..len].chunks_exact(12)).enumerate() {
+                if a != b {
+                    changed_rows += 1;
+                    if changed_rows > max_sparse_rows { return false; }
+                    dirty.insert(start + i..start + i + 1);
+                }
+            }
+            true
+        });
+        if complete == Some(true) {
+            for span in dirty.spans() {
+                self.note_mesh_row(key.owner, super::MeshEditKind::Positions, span);
+            }
+        } else {
+            self.note_mesh_row(key.owner, super::MeshEditKind::Positions, 0..count);
+        }
     }
 
     fn range(&self, key: Key, path: &str) -> Result<std::ops::Range<usize>> {
@@ -760,9 +845,6 @@ impl<'a> Edit<'a> {
         let value = self.value(key)?;
         Ok(super::view_data(self.cache.as_deref(), key, value))
     }
-    pub(super) fn object_collections(&self, old: u64) -> Option<Arc<Vec<u64>>> {
-        self.cache.as_ref()?.object_collections(old)
-    }
 
     pub fn finish(self) -> Result<Vec<u8>> {
         let file = self.file;
@@ -874,7 +956,8 @@ impl<'a> Edit<'a> {
             && delta.shared_data_runs.is_empty();
         let modifier = |ty: &str| matches!(ty, "SubsurfModifierData" | "BevelModifierData" | "SolidifyModifierData"
             | "EdgeSplitModifierData" | "SmoothModifierData" | "DecimateModifierData" | "TriangulateModifierData"
-            | "WeightedNormalModifierData" | "WeldModifierData");
+            | "WeightedNormalModifierData" | "WeldModifierData" | "DisplaceModifierData"
+            | "MirrorModifierData" | "ArrayModifierData" | "SimpleDeformModifierData");
         // Only records of stack-local modifiers and the owner list may change.
         let local_modifier_only = deleted.is_empty() && delta.shared_data.is_empty()
             && delta.shared_data_runs.is_empty() && (!added.is_empty() || !delta.changed_data.is_empty())
@@ -893,36 +976,41 @@ impl<'a> Edit<'a> {
                     matches!(value.ty(), "Object" | "Mesh") && single_field(value, bytes, "id.name")
                 })
             });
+        let mut transform_fields = None;
         let object_transforms_only = only_ids && !object_names_only
             && delta.changed_ids.iter().all(|(old, bytes)| {
                 let Some(value) = self.file.get(*old).filter(|value| value.ty() == "Object") else {
                     return false;
                 };
                 let old = value.bytes();
-                let mut fields = ["loc", "dloc", "rot", "drot", "quat", "dquat",
-                    "rotAxis", "drotAxis", "rotAngle", "drotAngle", "size", "dsize", "rotmode",
-                    "visibility_flag", "restrictflag"]
-                    .map(|name| value.field(name).map(|field| {
+                let names = ["loc", "dloc", "rot", "drot", "quat", "dquat",
+                    "rotAxis", "drotAxis", "rotAngle", "drotAngle", "scale", "dscale", "size", "dsize", "rotmode",
+                    "visibility_flag", "restrictflag"];
+                // All Object records in a file use the same DNA layout.
+                let fields = transform_fields.get_or_insert_with(|| {
+                    let mut fields = names.map(|name| {
+                        let field = value.field(name)?;
                         let start = field.offset() - value.offset();
                         let end = start + field.bytes().len();
-                        if matches!(name, "visibility_flag" | "restrictflag") {
+                        let visibility = matches!(name, "visibility_flag" | "restrictflag");
+                        let range = if visibility {
                             let low = match self.file.header().endian {
                                 Endian::Little => start,
                                 Endian::Big => end - 1,
                             };
-                            // A render-only toggle on a viewport-enabled object
-                            // cannot transition its stack into the disabled cage.
-                            if old[low] & 1 != 0 || (old[low] ^ bytes[low]) & !4 != 0 {
-                                return 0..0;
-                            }
-                            return low..low + 1;
-                        }
-                        start..end
-                    }).unwrap_or_default());
-                fields.sort_unstable_by_key(|r| r.start);
+                            low..low + 1
+                        } else { start..end };
+                        Some((range, visibility))
+                    });
+                    fields.sort_unstable_by_key(|field| field.as_ref().map_or(usize::MAX, |(range, _)| range.start));
+                    fields
+                });
                 let mut cursor = 0;
-                for range in fields {
-                    if range.start < cursor {
+                for (range, visibility) in fields.iter().flatten() {
+                    // Only a render flag on a viewport-enabled object may change.
+                    if range.start < cursor || *visibility
+                        && (old[range.start] & 1 != 0 || (old[range.start] ^ bytes[range.start]) & !4 != 0)
+                    {
                         continue;
                     }
                     if old[cursor..range.start] != bytes[cursor..range.start] {
@@ -932,7 +1020,16 @@ impl<'a> Edit<'a> {
                 }
                 old[cursor..] == bytes[cursor..]
             });
-        let plain_objects = if object_transforms_only || object_names_only || local_modifier_only {
+        let pose_transforms_only = deleted.is_empty() && added.is_empty()
+            && delta.changed_ids.is_empty() && delta.shared_data.is_empty() && delta.shared_data_runs.is_empty()
+            && !delta.changed_data.is_empty()
+            && delta.changed_data.iter().all(|(owner, old, bytes)| {
+                Key::data(*owner, *old).value(self.file).is_ok_and(|value| {
+                    value.ty() == "bPoseChannel" && only(value, bytes,
+                        ["loc", "eul", "quat", "rotAxis", "rotAngle", "size", "rotmode"])
+                })
+            });
+        let plain_objects = if object_transforms_only || pose_transforms_only || object_names_only || local_modifier_only {
             None
         } else {
             plain_object_changes(self.file, &delta, &self.ops)
@@ -960,10 +1057,11 @@ impl<'a> Edit<'a> {
             ops: self.ops,
             next_addr: self.next,
             object_transforms_only,
+            pose_transforms_only,
             object_names_only,
             local_modifier_only,
             plain_objects,
-            mesh_row: self.mesh_row,
+            mesh_rows: self.mesh_rows,
             mesh_topology: self.mesh_topology,
             topology_neutral,
             metadata_only: self.metadata_only,
@@ -971,28 +1069,29 @@ impl<'a> Edit<'a> {
     }
 }
 
+fn only<const N: usize>(value: Value<'_>, bytes: &[u8], names: [&str; N]) -> bool {
+    let mut ranges = names.map(|name| value.field(name).map(|field| {
+        let start = field.offset() - value.offset();
+        start..start + field.bytes().len()
+    }).unwrap_or_default());
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut cursor = 0;
+    let old = value.bytes();
+    for range in ranges {
+        if range.start < cursor {
+            continue;
+        }
+        if old[cursor..range.start] != bytes[cursor..range.start] {
+            return false;
+        }
+        cursor = range.end;
+    }
+    old[cursor..] == bytes[cursor..]
+}
+
 // Structural object edits may also bump ID users and maintain the collection
 // and view-layer linked lists. Other side effects require the general lower.
 fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -> Option<(Vec<u64>, Vec<u64>)> {
-    fn only<const N: usize>(value: Value<'_>, bytes: &[u8], names: [&str; N]) -> bool {
-        let mut ranges = names.map(|name| value.field(name).map(|field| {
-            let start = field.offset() - value.offset();
-            start..start + field.bytes().len()
-        }).unwrap_or_default());
-        ranges.sort_unstable_by_key(|range| range.start);
-        let mut cursor = 0;
-        let old = value.bytes();
-        for range in ranges {
-            if range.start < cursor {
-                continue;
-            }
-            if old[cursor..range.start] != bytes[cursor..range.start] {
-                return false;
-            }
-            cursor = range.end;
-        }
-        old[cursor..] == bytes[cursor..]
-    }
 
     if !delta.default_materials.is_empty() {
         return None;
@@ -1004,9 +1103,10 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         let start = field.offset() - id.offset();
         field.bytes() != &bytes[start..start + field.bytes().len()]
     });
-    let rewired = |id: Value<'_>| delta.changed_ids.iter().any(|(old, bytes)| {
-        *old == id.old() && rewires(id, bytes)
-    });
+    let changed_ids = std::cell::LazyCell::new(|| delta.changed_ids.iter()
+        .map(|(old, bytes)| (*old, bytes.as_slice())).collect::<HashMap<_, _>>());
+    let deleted_ids = std::cell::LazyCell::new(|| delta.deleted_ids.iter().copied().collect::<HashSet<_>>());
+    let rewired = |id: Value<'_>| changed_ids.get(&id.old()).is_some_and(|bytes| rewires(id, bytes));
     for owner in delta.shared_data.iter().map(|(owner, _, _)| *owner)
         .chain(delta.shared_data_runs.iter().map(|run| run.owner))
     {
@@ -1015,27 +1115,27 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         }
         meshes.push(owner);
     }
-    let mut collections = Vec::new();
-    let mut views = Vec::new();
-    let mut child_links = Vec::new();
+    let mut collections = HashSet::default();
+    let mut views = HashSet::default();
+    let mut child_links = HashSet::default();
     for op in ops {
         match *op {
             CacheOp::ObjectCreated { old } | CacheOp::ObjectDeleted { old } => objects.push(old),
             CacheOp::CollectionLinkAdded { collection, object, .. }
             | CacheOp::CollectionLinkRemoved { collection, object, .. } => {
-                collections.push(collection);
+                collections.insert(collection);
                 objects.push(object);
             }
-            CacheOp::CollectionChildAdded { collection, .. } => child_links.push(collection),
+            CacheOp::CollectionChildAdded { collection, .. } => { child_links.insert(collection); }
             CacheOp::ViewBaseAdded { view_layer, object, .. }
             | CacheOp::ViewBaseRemoved { view_layer, object, .. } => {
-                views.push(view_layer);
+                views.insert(view_layer);
                 objects.push(object);
             }
             _ => return None,
         }
     }
-    let mut created = Vec::new();
+    let mut created = HashSet::default();
     for block in &delta.added {
         if block.owner.is_none() {
             match &block.code {
@@ -1044,7 +1144,7 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
                 b"CA\0\0" | b"LA\0\0" | b"GR\0\0" => {},
                 _ => return None,
             }
-            created.push(block.old);
+            created.insert(block.old);
         }
     }
     for block in &delta.added {
@@ -1059,7 +1159,7 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
                 || !child_links.is_empty() && matches!(ty.name.as_str(), "CollectionChild" | "LayerCollection")
         }) {
             let raw = file.get(owner).filter(|raw| raw.ty() == "Object" && mesh(raw.ptr("data")))?;
-            let bytes = &delta.changed_ids.iter().find(|(old, _)| *old == owner)?.1;
+            let bytes = *changed_ids.get(&owner)?;
             let pointer = |name| {
                 let value = raw.field(name)?;
                 let from = value.offset() - raw.offset();
@@ -1092,7 +1192,8 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         }
         match id.ty() {
             "Object" if only(id, bytes, ["parent", "parentinv", "parsubstr", "partype", "id.us",
-                "visibility_flag", "restrictflag"]) || rewires(id, bytes)
+                "visibility_flag", "restrictflag", "loc", "rot", "quat", "rotAxis", "rotAngle",
+                "scale", "size", "dloc", "drot", "dquat", "drotAxis", "drotAngle", "dscale", "dsize"]) || rewires(id, bytes)
                     && only(id, bytes, ["data", "mat", "matbits", "totcol", "actcol"]) => {
                 if id.ptr("modifiers.first") != 0
                     && let Some(visibility) = id.field("visibility_flag").or_else(|| id.field("restrictflag"))
@@ -1147,7 +1248,7 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         }
     }
     for &(owner, old) in &delta.deleted_data {
-        if delta.deleted_ids.contains(&owner) {
+        if deleted_ids.contains(&owner) {
             continue;
         }
         if mesh(owner) {

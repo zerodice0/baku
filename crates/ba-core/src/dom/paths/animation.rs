@@ -127,13 +127,13 @@ pub(super) fn set_apimesh_pointer(
     Ok(false)
 }
 
-pub(super) fn constraint_target_field(v: Value<'_>, key: &str) -> Option<&'static str> {
+pub(in crate::dom) fn constraint_target_field(v: Value<'_>, key: &str) -> Option<&'static str> {
     if v.ty() != "bConstraint" {
         return None;
     }
     let data = v.follow("data")?;
     let field = match key {
-        "target" if data.ty() == "bShrinkwrapConstraint" => "target",
+        "target" if matches!(data.ty(), "bShrinkwrapConstraint" | "bGeometryAttributeConstraint") => "target",
         "target" => "tar",
         "pole_target" => "poletar",
         "action" if data.ty() == "bActionConstraint" => "act",

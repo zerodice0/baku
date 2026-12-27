@@ -23,10 +23,32 @@ fn hair(e:&NativeEngine,t:&Targets)->bool{
         && e.value(h).is_ok_and(|v|v.ty()=="Curves"&&v.ptr("id.lib")==0))
 }
 fn edit_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool{mode=="EDIT"&&hair(e,t)}
+pub(super) fn selection_poll(e:&NativeEngine,t:&Targets,_:&str)->bool{
+    t.active(e).is_some_and(|ob|e.value(ob).is_ok_and(|v|v.int("type")==27))
+}
+fn point_selection_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool{
+    selection_poll(e,t,mode) && target(e,t).is_ok_and(|(_,h)|e.value(h).is_ok_and(|v|v.int("selection_domain")==0))
+}
+fn editable_curves(e:&NativeEngine,t:&Targets)->Rna<Vec<(Handle,Handle)>>{
+    let mut seen=std::collections::HashSet::new();
+    let mut out=Vec::new();
+    for ob in t.active(e).into_iter().chain(t.selected(e)?) {
+        let v=e.value(ob)?;
+        if v.int("type")==27 && v.int("mode")&(1|(1<<12))!=0
+            && let Some(h)=e.ptr(ob,"data")?
+            && e.value(h)?.ptr("id.lib")==0 && seen.insert(h.old())
+        {out.push((ob,h));}
+    }
+    Ok(out)
+}
 fn sculpt_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool{matches!(mode,"OBJECT"|"EDIT"|"SCULPT_CURVES")&&hair(e,t)}
 fn primitive_poll(e:&NativeEngine,t:&Targets,mode:&str)->bool{mode=="EDIT"&&hair(e,t)}
+fn selection_storage_type(e:&NativeEngine,h:Handle,name:&str)->Rna<Option<i64>>{
+    Ok(e.value(h)?.array("geometry.attribute_storage.dna_attributes")
+        .find(|a|a.string("name")==name).map(|a|a.int("data_type")))
+}
 fn has_attr(e:&NativeEngine,h:Handle,name:&str)->Rna<bool>{
-    Ok(e.value(h)?.array("geometry.attribute_storage.dna_attributes").any(|a|a.string("name")==name))
+    Ok(selection_storage_type(e,h,name)?.is_some())
 }
 fn get_positions(e:&NativeEngine,h:Handle,name:&str,n:usize)->Rna<Vec<Vec3>>{
     if n==0 {return Ok(Vec::new())}
@@ -52,32 +74,56 @@ impl Selection{
         let per_curve=e.value(h)?.int("selection_domain")==4;
         let domain=if per_curve{"CURVE"}else{"POINT"};
         let main=e.curves_int_attribute(h,SELECTION,domain,1)?;
-        let handle=|name|if !per_curve&&has_attr(e,h,name)?{e.curves_int_attribute(h,name,domain,1).map(Some)}else{Ok(None)};
+        let handle=|name|if has_attr(e,h,name)?{e.curves_int_attribute(h,name,domain,1).map(Some)}else{Ok(None)};
         Ok(Self{offsets,per_curve,main,handles:[handle(LEFT)?,handle(RIGHT)?]})
     }
     fn points(&self,i:usize)->std::ops::Range<usize>{self.offsets[i]..self.offsets[i+1]}
     fn point(&self,c:usize,p:usize)->bool {
-        if self.per_curve {self.main[c]!=0} else {self.main[p]!=0||self.handles.iter().flatten().any(|v|v[p]!=0)}
+        let i=if self.per_curve{c}else{p};
+        self.main[i]!=0||self.handles.iter().flatten().any(|v|v[i]!=0)
     }
     fn curve(&self,i:usize)->bool{self.points(i).any(|p|self.point(i,p))}
     fn write(&self,e:&mut NativeEngine,h:Handle,values:Vec<u8>)->Rna<()> {
-        for (j,name) in [LEFT,RIGHT].into_iter().enumerate(){if self.handles[j].is_some(){e.curves_bool_attribute_set(h,name,false,values.clone())?;}}
+        for (j,name) in [LEFT,RIGHT].into_iter().enumerate(){if self.handles[j].is_some(){e.curves_bool_attribute_set(h,name,self.per_curve,values.clone())?;}}
         e.curves_bool_attribute_set(h,SELECTION,self.per_curve,values)
     }
 }
 fn select(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'static str>{
-    let (_,h)=target(e,t)?;
-    let sel=Selection::read(e,h)?;
+    let objects=editable_curves(e,t)?;
+    let action=if op=="select_all" {choice(k,"action","TOGGLE",&["TOGGLE","SELECT","DESELECT","INVERT"])?}else{""};
+    let mut work=Vec::with_capacity(objects.len());
+    let mut any=false;
+    for (_,h) in objects {
+        let sel=Selection::read(e,h)?;
+        any|=sel.main.iter().chain(sel.handles.iter().flatten().flatten()).any(|&v|v!=0);
+        work.push((h,sel));
+    }
+    let action=if action=="TOGGLE" {if any{"DESELECT"}else{"SELECT"}}else{action};
+    for (h,sel) in work {select_one(e,k,h,sel,op,action)?;}
+    Ok(FINISHED)
+}
+
+fn select_one(e:&mut NativeEngine,k:&Map<String,Value>,h:Handle,sel:Selection,op:&str,action:&str)->Rna<&'static str>{
     if op=="set_selection_domain" {
         let as_curves=choice(k,"domain","POINT",&["POINT","CURVE"])?=="CURVE";
         if as_curves==sel.per_curve{return Ok(FINISHED)}
-        if sel.handles.iter().any(Option::is_some) {
-            return Err(ShimError::unsupported(format!("'domain' = 'CURVE' with separate Bézier handle selection attributes")));
+        let values=|input:&[u8]|if as_curves {(0..sel.offsets.len()-1).map(|i|u8::from(sel.points(i).all(|p|input[p]!=0))).collect()}
+            else {(0..sel.offsets.len()-1).flat_map(|i|std::iter::repeat_n(input[i],sel.points(i).len())).collect()};
+        for (name,column) in [(SELECTION,Some(&sel.main)),(LEFT,sel.handles[0].as_ref()),(RIGHT,sel.handles[1].as_ref())] {
+            let Some(column)=column else{continue;};
+            let ty=selection_storage_type(e,h,name)?;
+            if ty==Some(5) {
+                let mut input=e.curves_attribute_get_floats(h,name,1)?;
+                if input.len()==1 {input.resize(column.len(),input[0]);}
+                let out=if as_curves {(0..sel.offsets.len()-1).map(|i|{
+                    let r=sel.points(i);input[r.clone()].iter().sum::<f32>()/r.len().max(1) as f32
+                }).collect::<Vec<_>>()}else{
+                    (0..sel.offsets.len()-1).flat_map(|i|std::iter::repeat_n(input[i],sel.points(i).len())).collect()
+                };
+                e.curves_attribute_set_floats(h,name,if as_curves{"CURVE"}else{"POINT"},1,&out)?;
+            }else if ty.is_some() {e.curves_bool_attribute_set(h,name,as_curves,values(column))?;}
         }
-        let values:Vec<_>=if as_curves {(0..sel.offsets.len()-1).map(|i|u8::from(sel.points(i).all(|p|sel.main[p]!=0))).collect()}
-            else {(0..sel.offsets.len()-1).flat_map(|i| std::iter::repeat_n(sel.main[i],sel.points(i).len())).collect()};
         e.set_str(h,"selection_domain",if as_curves{"CURVE"}else{"POINT"})?;
-        if has_attr(e,h,SELECTION)? { e.curves_bool_attribute_set(h,SELECTION,as_curves,values)?; }
         return Ok(FINISHED);
     }
     if op=="select_random" {
@@ -87,21 +133,36 @@ fn select(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
         for value in &mut sample{*value=u8::from(rng.probability()<probability);}
         for (name,chosen) in [LEFT,RIGHT].into_iter().zip(&sel.handles){
             if let Some(chosen)=chosen {
-                e.curves_bool_attribute_set(h,name,false,chosen.iter().zip(&sample).map(|(a,b)|a&b).collect())?;
+                e.curves_bool_attribute_set(h,name,sel.per_curve,chosen.iter().zip(&sample).map(|(a,b)|a&b).collect())?;
             }
         }
         e.curves_bool_attribute_set(h,SELECTION,sel.per_curve,sel.main.iter().zip(sample).map(|(a,b)|a&b).collect())?;
         return Ok(FINISHED);
     }
     if sel.per_curve&&op!="select_all" {return Err(ShimError::unsupported("this selection operator needs POINT selection domain"));}
-    let action=if op=="select_all" {choice(k,"action","TOGGLE",&["TOGGLE","SELECT","DESELECT","INVERT"])?}else{""};
-    let toggle=!sel.main.iter().any(|&i|i!=0)&&!sel.handles.iter().flatten().flatten().any(|&i|i!=0);
+    if op=="select_all" {
+        let bezier=e.curves_int_attribute(h,"curve_type","CURVE",0)?.contains(&2);
+        for (name,column) in [(SELECTION,&sel.main),(LEFT,sel.handles[0].as_ref().unwrap_or(&sel.main)),
+            (RIGHT,sel.handles[1].as_ref().unwrap_or(&sel.main))].into_iter().take(if bezier{3}else{1}) {
+            if action=="SELECT" {
+                if has_attr(e,h,name)? {e.curves_remove_attribute(h,name,false)?;}
+            }else if selection_storage_type(e,h,name)?==Some(5) {
+                let mut values=e.curves_attribute_get_floats(h,name,1)?;
+                if values.len()==1 {values.resize(column.len(),values[0]);}
+                if action=="INVERT" {for value in &mut values {*value=1.-*value;}}
+                else {values.fill(0.);}
+                e.curves_attribute_set_floats(h,name,if sel.per_curve{"CURVE"}else{"POINT"},1,&values)?;
+            }else{
+                let values=column.iter().map(|&v|u8::from(action=="INVERT"&&v==0)).collect();
+                e.curves_bool_attribute_set(h,name,sel.per_curve,values)?;
+            }
+        }
+        return Ok(FINISHED);
+    }
     let start=count(k,"amount_start",0,0,i32::MAX as u32)?;
     let end=count(k,"amount_end",1,0,i32::MAX as u32)?;
     let cycles=e.curves_int_attribute(h,"cyclic","CURVE",0)?;
-    let values:Vec<_>=if sel.per_curve {
-        sel.main.iter().map(|&x|u8::from(match action{"SELECT"=>true,"DESELECT"=>false,"INVERT"=>x==0,_=>toggle})).collect()
-    } else {
+    let values:Vec<_>={
         let mut values=Vec::with_capacity(sel.main.len());
         for (i,&cyclic) in cycles.iter().enumerate() {
             let r=sel.points(i);let linked=sel.curve(i);
@@ -110,7 +171,6 @@ fn select(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
                 let left=if p>r.start{sel.point(i,p-1)}else{cyclic!=0&&sel.point(i,r.end-1)};
                 let right=if p+1<r.end{sel.point(i,p+1)}else{cyclic!=0&&sel.point(i,r.start)};
                 let on=match op{
-                    "select_all"=>match action{"SELECT"=>true,"DESELECT"=>false,"INVERT"=>!selected,_=>toggle},
                     "select_linked"=>linked,
                     "select_less"=>selected&&left&&right,
                     "select_more"=>selected||left||right,
@@ -129,8 +189,17 @@ fn get_sample(i:usize)->Sample{(i,i,0.)}
 fn catmull(a:Vec3,b:Vec3,c:Vec3,d:Vec3,t:f32)->Vec3 {
     b+0.5*t*(c-a+t*(2.*a-5.*b+4.*c-d+t*(3.*(b-c)+d-a)))
 }
+fn split_curves(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str>{
+    for (ob,h) in editable_curves(e,t)? {
+        if e.value(h)?.int("selection_domain")==0 {topology_one(e,k,ob,h,"split")?;}
+    }
+    Ok(FINISHED)
+}
 fn topology(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'static str> {
     let (ob,h)=target(e,t)?;
+    topology_one(e,k,ob,h,op)
+}
+fn topology_one(e:&mut NativeEngine,k:&Map<String,Value>,ob:Handle,h:Handle,op:&str)->Rna<&'static str> {
     let sel=Selection::read(e,h)?;
     let picked=(0..sel.offsets.len()-1).any(|i|sel.curve(i));
     if op=="separate"&&!picked{return Ok(CANCELLED)}
@@ -220,6 +289,10 @@ fn topology(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'
         e.set_ptr(copy,"data",Some(data))?;
         e.set_i32(copy,"mode",0)?;
         e.curves_copy_point_map(data,&second)?;
+        // Blender's point copy always writes `cyclic` on the new curves.
+        let kept=second.iter().map(|(i,points,_)|u8::from(cyclic[*i]!=0&&points.len()==sel.points(*i).len())).collect();
+        e.curves_bool_attribute_set(data,"cyclic",true,kept)?;
+        if e.object_selected(ob)? {e.set_object_selected(copy,true)?;}
     }
     let transform=matches!(op,"duplicate_move"|"extrude_move");
     let delta=if transform {
@@ -264,7 +337,249 @@ fn topology(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'
     }
     Ok(FINISHED)
 }
-fn change(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'static str>{
+fn catmull_handles(points:&[Vec3],i:usize,cyclic:bool)->[Vec3;2]{
+    let p=points[i];
+    let n=points.len();
+    let prior=if i>0||cyclic {points[(i+n-1)%n]}else{p};
+    let next=if i+1<n||cyclic {points[(i+1)%n]}else{p};
+    let tangent=(next-prior)/6.;
+    [p-tangent,p+tangent]
+}
+
+fn nurbs_bezier(points:&[Vec3],mode:u8,cyclic:bool)->Vec<(usize,Vec3,[Vec3;2])> {
+    let one_to_one=mode<=1;
+    let n=if one_to_one {if cyclic {points.len()}else{points.len().saturating_sub(2).max(1)}}
+        else{(points.len()+1)/3};
+    if n<=1 {return points.first().map(|&p|vec![(0,p,[p;2])]).unwrap_or_default();}
+    let mut hull=points.to_vec();
+    if cyclic&&one_to_one {hull.extend_from_slice(&points[..2]);}
+    let mut flat=Vec::with_capacity(2*n);
+    let periodic=mode==0 || cyclic&&one_to_one;
+    if one_to_one {
+        if periodic {flat.push(hull[1]+(hull[0]-hull[1])/3.);}
+        else {flat.extend([2.*hull[0]-hull[1],hull[1]]);}
+        let segments=hull.len()-1;
+        for i in 1..segments-1 {
+            let mid=(segments-1) as f32*0.5;
+            let divisor=if periodic {3}else{(mid+1.-(i as f32-mid).abs()).min(3.) as usize};
+            let displacement=(hull[i+1]-hull[i])/divisor as f32;
+            flat.push(hull[i]+displacement);
+            if divisor==3 {flat.push(hull[i]+2.*displacement);}
+        }
+        let [before,last]=[hull[segments-1],hull[segments]];
+        if periodic {flat.push(before+(last-before)/3.);}
+        else {flat.extend([before,2.*last-before]);}
+    }else{
+        flat.extend(hull.iter().enumerate().filter_map(|(i,&p)|(i%3!=1).then_some(p)));
+        if hull.len()%3==2 {flat.push(2.*hull[hull.len()-1]-hull[hull.len()-2]);}
+    }
+    flat.chunks_exact(2).take(n).enumerate().map(|(i,handles)|{
+        let source=match mode {
+            0=>(i+1)%points.len(),
+            1 if i==0=>0,
+            1 if i+1==n=>points.len()-1,
+            1=>(i+1).min(points.len()-1),
+            _=>3*i+1,
+        };
+        let p=if one_to_one {handles[0].lerp(handles[1],0.5)}else{points[source]};
+        (source,p,[handles[0],handles[1]])
+    }).collect()
+}
+
+fn convert_curve_types(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str>{
+    let ty=match choice(k,"type","POLY",&["CATMULL_ROM","POLY","BEZIER","NURBS"])?{
+        "POLY"=>1,"BEZIER"=>2,"NURBS"=>3,_=>0,
+    };
+    let handles=boolean(k,"use_handles",false)?;
+    for (_,h) in editable_curves(e,t)? {
+        let sel=Selection::read(e,h)?;
+        let count=sel.offsets.len()-1;
+        let points=sel.offsets[count];
+        let mut kinds=e.curves_int_attribute(h,"curve_type","CURVE",0)?;
+        let picked=(0..count).filter(|&i|kinds[i]!=ty as u8 && sel.curve(i)).collect::<Vec<_>>();
+        if picked.is_empty(){continue;}
+        let complex=ty>=2 || handles && picked.iter().any(|&i|kinds[i]==2);
+        if complex {
+            let cyclic=e.curves_int_attribute(h,"cyclic","CURVE",0)?;
+            let modes=e.curves_int_attribute(h,"knots_mode","CURVE",0)?;
+            let mut order=e.curves_int_attribute(h,"nurbs_order","CURVE",4)?;
+            let pos=get_positions(e,h,"position",points)?;
+            let left=get_positions(e,h,"handle_left",points)?;
+            let right=get_positions(e,h,"handle_right",points)?;
+            let handle_types=[e.curves_int_attribute(h,"handle_type_left","POINT",0)?,
+                e.curves_int_attribute(h,"handle_type_right","POINT",0)?];
+            let weights=if e.value(h)?.array("geometry.attribute_storage.dna_attributes").any(|a|a.string("name")=="nurbs_weight") {
+                let mut values=e.curves_attribute_get_floats(h,"nurbs_weight",1)?;
+                if values.len()==1 {values.resize(points,values[0]);}
+                values
+            }else{Vec::new()};
+            let mut knots=modes.clone();
+            let mut maps=Vec::with_capacity(count);
+            let mut out=Vec::with_capacity(points);
+            let mut out_l=Vec::new();
+            let mut out_r=Vec::new();
+            let mut types=[Vec::new(),Vec::new()];
+            let mut out_weights=Vec::with_capacity(weights.len());
+            let bezier=ty==2||(0..count).any(|i|kinds[i]==2&&picked.binary_search(&i).is_err());
+            for i in 0..count {
+                let range=sel.points(i);
+                let selected=picked.binary_search(&i).is_ok();
+                let mut map=Vec::new();
+                let mut append=|source,p,handles:[Vec3;2],kind:[u8;2],weight:f32|{
+                    map.push(get_sample(source));out.push(p);
+                    if bezier {
+                        out_l.push(handles[0]);out_r.push(handles[1]);
+                        types[0].push(kind[0]);types[1].push(kind[1]);
+                    }
+                    if !weights.is_empty(){out_weights.push(weight);}
+                };
+                if selected && ty==2 {
+                    if kinds[i]==3 {
+                        for (j,p,handle) in nurbs_bezier(&pos[range.clone()],modes[i],cyclic[i]!=0) {
+                            append(range.start+j,p,handle,[3;2],1.);
+                        }
+                    }else{
+                        for (j,p) in range.clone().enumerate() {
+                            let coords=&pos[range.clone()];
+                            let c=pos[p];
+                            let (handle,kind)=if kinds[i]==0 {
+                                (catmull_handles(coords,j,cyclic[i]!=0),3)
+                            }else{
+                                let before=if p>range.start{pos[p-1]}else if cyclic[i]!=0{pos[range.end-1]}else{c};
+                                let after=if p+1<range.end{pos[p+1]}else if cyclic[i]!=0{pos[range.start]}else{c};
+                                ([c.lerp(before,1./3.),c.lerp(after,1./3.)],2)
+                            };
+                            append(p,c,handle,[kind;2],1.);
+                        }
+                    }
+                }else{
+                    let triple=selected && handles && (kinds[i]==2 || ty==3&&kinds[i]==0);
+                    if selected && ty==3 {
+                        order[i]=4;
+                        knots[i]=if triple{2}else{u8::from(cyclic[i]==0)};
+                    }
+                    for (j,p) in range.clone().enumerate() {
+                        if triple {
+                            let [l,r]=if kinds[i]==2 {[left[p],right[p]]}
+                                else{catmull_handles(&pos[range.clone()],j,cyclic[i]!=0)};
+                            for c in [l,pos[p],r] {append(p,c,[Vec3::ZERO;2],[0;2],1.);}
+                        }else{
+                            let weight=if selected {1.}else{weights.get(p).copied().unwrap_or(1.)};
+                            append(p,pos[p],[left[p],right[p]],[handle_types[0][p],handle_types[1][p]],weight);
+                        }
+                    }
+                }
+                maps.push((i,map,false));
+            }
+            if maps.iter().zip(sel.offsets.windows(2)).any(|((_,map,_),offsets)|{
+                map.len()!=offsets[1]-offsets[0]||map.iter().enumerate().any(|(i,&(j,_,_))|j!=offsets[0]+i)
+            }) {e.curves_copy_point_map(h,&maps)?;}
+            put_positions(e,h,"position",&out)?;
+            if bezier {
+                put_positions(e,h,"handle_left",&out_l)?;
+                put_positions(e,h,"handle_right",&out_r)?;
+                for (name,values) in ["handle_type_left","handle_type_right"].into_iter().zip(types) {
+                    e.curves_attribute_set_i8(h,name,false,values)?;
+                }
+            }
+            if ty==3 {
+                e.curves_attribute_set_i8(h,"knots_mode",true,knots)?;
+                e.curves_attribute_set_i8(h,"nurbs_order",true,order)?;
+            }
+            if !out_weights.is_empty(){e.curves_attribute_set_floats(h,"nurbs_weight","POINT",1,&out_weights)?;}
+        }
+        e.api_curves_set_types(h,ty,Some(&picked))?;
+        for i in picked {kinds[i]=ty as u8;}
+        if !kinds.contains(&2) {
+            for name in ["handle_left","handle_right","handle_type_left","handle_type_right",LEFT,RIGHT] {
+                if has_attr(e,h,name)?{e.curves_remove_attribute(h,name,false)?;}
+            }
+        }
+        if !kinds.contains(&3) {
+            for name in ["nurbs_order","knots_mode","nurbs_weight"] {
+                if has_attr(e,h,name)?{e.curves_remove_attribute(h,name,false)?;}
+            }
+        }
+    }
+    Ok(FINISHED)
+}
+
+fn align_handles(point:Vec3,handles:[Vec3;2])->[Vec3;2]{
+    let [a,b]=handles.map(|h|h-point);
+    let [la,lb]=[a.length(),b.length()];
+    match (la==0.,lb==0.) {
+        (true,true)=>handles,
+        (true,false)=>[point-b,handles[1]],
+        (false,true)=>[handles[0],point-a],
+        (false,false)=>{
+            let dir=a/la+b/lb;
+            let len=dir.length();
+            if len<=0.0001*(la+lb){return handles;}
+            let dir=dir/len;
+            [point+(a-dir*a.dot(dir)).normalize_or_zero()*la,
+                point+(b-dir*b.dot(dir)).normalize_or_zero()*lb]
+        }
+    }
+}
+
+fn set_handles(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets)->Rna<&'static str>{
+    if t.invoked(){return Ok("INTERFACE");}
+    let destination=choice(k,"type","AUTO",&["AUTO","VECTOR","ALIGN","FREE_ALIGN","TOGGLE_FREE_ALIGN"])?;
+    for (_,h) in editable_curves(e,t)? {
+        let sel=Selection::read(e,h)?;
+        let fields=["handle_type_left","handle_type_right"];
+        let mut types=[e.curves_int_attribute(h,fields[0],"POINT",0)?,e.curves_int_attribute(h,fields[1],"POINT",0)?];
+        for i in 0..sel.offsets.len()-1 {
+            for p in sel.points(i) {
+                let k=if sel.per_curve{i}else{p};
+                for (side,values) in types.iter_mut().enumerate(){
+                    if sel.main[k]!=0 || sel.handles[side].as_ref().is_none_or(|s|s[k]!=0) {
+                        values[p]=match destination{
+                            "AUTO"=>1,"VECTOR"=>2,"ALIGN"=>3,
+                            "TOGGLE_FREE_ALIGN" if values[p]==0=>3,_=>0,
+                        };
+                    }
+                }
+            }
+        }
+        let kinds=e.curves_int_attribute(h,"curve_type","CURVE",0)?;
+        if kinds.contains(&2) && has_attr(e,h,"handle_left")? && has_attr(e,h,"handle_right")? {
+            let n=*sel.offsets.last().unwrap();
+            let positions=get_positions(e,h,"position",n)?;
+            let (mut left,mut right)=(get_positions(e,h,"handle_left",n)?,get_positions(e,h,"handle_right",n)?);
+            let cyclic=e.curves_int_attribute(h,"cyclic","CURVE",0)?;
+            let mut changed=[false;2];
+            for (i,_) in kinds.into_iter().enumerate().filter(|&(_,kind)|kind==2) {
+                let range=sel.points(i);
+                let begin=range.start;
+                let end=range.end;
+                let wraps=cyclic[i]!=0;
+                for p in range {
+                    let position=positions[p];
+                    let ty=[types[0][p],types[1][p]];
+                    let before=[left[p],right[p]];
+                    let mut handles=before;
+                    if end-begin>1 {
+                        let prev=if p>begin{positions[p-1]}else if wraps{positions[end-1]}else{2.*position-positions[p+1]};
+                        let next=if p+1<end{positions[p+1]}else if wraps{positions[begin]}else{2.*position-positions[p-1]};
+                        super::curve_points::curve::auto_handles(position,prev,next,ty,&mut handles);
+                    }
+                    if ty==[3,3] {handles=align_handles(position,handles);}
+                    changed[0]|=before[0]!=handles[0];changed[1]|=before[1]!=handles[1];
+                    [left[p],right[p]]=handles;
+                }
+            }
+            if changed[0]{put_positions(e,h,"handle_left",&left)?;}
+            if changed[1]{put_positions(e,h,"handle_right",&right)?;}
+        }
+        for (field,values) in fields.into_iter().zip(types){
+            e.curves_attribute_set_i8(h,field,false,values)?;
+        }
+    }
+    Ok(FINISHED)
+}
+
+fn change(e:&mut NativeEngine,t:&Targets,op:&str)->Rna<&'static str>{
     let (ob,h)=target(e,t)?;
     if op=="sculptmode_toggle" {
         let prev=e.value(ob)?.int("mode");
@@ -278,30 +593,6 @@ fn change(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
             let mut cycle=e.curves_int_attribute(h,"cyclic","CURVE",0)?;
             for i in picked {cycle[i]^=1;}
             e.curves_bool_attribute_set(h,"cyclic",true,cycle)?;
-        }
-        "curve_type_set"=>{
-            let ty=match choice(k,"type","POLY",&["CATMULL_ROM","POLY","BEZIER","NURBS"])?{"POLY"=>1,"BEZIER"=>2,"NURBS"=>3,_=>0};
-            let current=e.curves_int_attribute(h,"curve_type","CURVE",0)?;
-            let handles=boolean(k,"use_handles",false)?;
-            if picked.iter().any(|&i|current[i]==2&&handles&&ty!=2 || current[i]!=2&&ty==2 || current[i]!=3&&ty==3) {
-                return Err(ShimError::unsupported("converting Curves with generated control handles or NURBS knots is not supported"));
-            }
-            e.api_curves_set_types(h,ty,Some(&picked))?;
-        }
-        "handle_type_set"=>{
-            let ty=choice(k,"type","AUTO",&["AUTO","VECTOR","ALIGN","FREE_ALIGN","TOGGLE_FREE_ALIGN"])?;
-            let kinds=e.curves_int_attribute(h,"curve_type","CURVE",0)?;
-            if picked.iter().any(|&i|kinds[i]==2){return Err(ShimError::unsupported(format!("'type' = '{ty}' would recompute Bezier handles")))}
-            for field in ["handle_type_left","handle_type_right"]{
-                let default=match ty{"AUTO"=>1,"VECTOR"=>2,"ALIGN"|"TOGGLE_FREE_ALIGN"=>3,_=>0};
-                let mut vals=e.curves_int_attribute(h,field,"POINT",if ty=="TOGGLE_FREE_ALIGN"{0}else{default})?;
-                for &i in &picked {
-                    for point in sel.points(i) {
-                        vals[point]=if ty=="TOGGLE_FREE_ALIGN"&&vals[point]==3 {0}else{default};
-                    }
-                }
-                e.curves_attribute_set_i8(h,field,false,vals)?;
-            }
         }
         "tilt_clear"=>{
             let n=*sel.offsets.last().unwrap();
@@ -324,16 +615,17 @@ fn change(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,op:&str)->Rna<&'st
 fn primitive(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,circle:bool)->Rna<&'static str>{
     let (ob,h)=target(e,t)?;
     let size=number(k,"radius",1.,0.,f32::MAX.into())?;
-    let place=super::Placement::of(k)?;
+    let place=super::curve_primitives::placement(e,k,t)?;
     let parse=|value:Option<Value>,def:Vec3|->Rna<Vec3>{value.map(|x|serde_json::from_value::<[f32;3]>(x).map(Vec3::from).map_err(|e|ShimError::value(e.to_string()))).transpose().map(|v|v.unwrap_or(def))};
     let rotation=parse(place.rotation,Vec3::ZERO)?;
     let scale=parse(place.scale,Vec3::ONE)?;
     let cursor=Vec3::from(e.value(e.active_scene()?)?.floats::<3>("cursor.location"));
     let location=parse(place.location,cursor)?;
-    let q=Quat::from_euler(EulerRot::XYZ,rotation.x,rotation.y,rotation.z);
+    let q=Quat::from_euler(EulerRot::XYZEx,rotation.x,rotation.y,rotation.z);
     let world=super::mesh_edit::object_world_dmat4(e,ob)?;
     if world.determinant()==0.{return Err(ShimError::value("Curves object transform is singular"));}
-    let to_local=|v:Vec3| world.inverse().transform_point3((q*(v*size*scale)+location).as_dvec3()).as_vec3();
+    let inverse=world.inverse();
+    let to_local=|v:Vec3| inverse.transform_point3((q*(v*size*scale)+location).as_dvec3()).as_vec3();
     let points=if circle{
         let sides=[-Vec3::X,Vec3::Y,Vec3::X,-Vec3::Y];
         sides.into_iter().map(|p|{let tangent=Vec3::new(p.y,-p.x,0.)*0.5521252;[p-tangent,p,p+tangent]}).collect::<Vec<_>>()
@@ -560,30 +852,30 @@ ops!{
     "draw"=>["stroke","error_threshold","corner_angle","fit_method","use_cyclic","wait_for_input","is_curve_2d","bezier_as_nurbs"] edit_poll |e,k,t,_|super::curve_draw::draw(e,k,t,true);
     "add_bezier"=>["radius","enter_editmode","align","location","rotation","scale"] primitive_poll |e,k,t,_|primitive(e,k,t,false);
     "add_circle"=>["radius","enter_editmode","align","location","rotation","scale"] primitive_poll |e,k,t,_|primitive(e,k,t,true);
-    "cyclic_toggle"=>[] edit_poll |e,k,t,_|change(e,k,t,"cyclic_toggle");
-    "curve_type_set"=>["type","use_handles"] edit_poll |e,k,t,_|change(e,k,t,"curve_type_set");
-    "handle_type_set"=>["type"] edit_poll |e,k,t,_|change(e,k,t,"handle_type_set");
-    "tilt_clear"=>[] edit_poll |e,k,t,_|change(e,k,t,"tilt_clear");
-    "sculptmode_toggle"=>[] sculpt_poll |e,k,t,_|change(e,k,t,"sculptmode_toggle");
+    "cyclic_toggle"=>[] edit_poll |e,_,t,_|change(e,t,"cyclic_toggle");
+    "curve_type_set"=>["type","use_handles"] edit_poll |e,k,t,_|convert_curve_types(e,k,t);
+    "handle_type_set"=>["type"] edit_poll |e,k,t,_|set_handles(e,k,t);
+    "tilt_clear"=>[] edit_poll |e,_,t,_|change(e,t,"tilt_clear");
+    "sculptmode_toggle"=>[] sculpt_poll |e,_,t,_|change(e,t,"sculptmode_toggle");
     "delete"=>[] edit_poll |e,k,t,_|topology(e,k,t,"delete");
     "duplicate"=>[] edit_poll |e,k,t,_|topology(e,k,t,"duplicate");
     "duplicate_move"=>["CURVES_OT_duplicate","TRANSFORM_OT_translate"] edit_poll |e,k,t,_|topology(e,k,t,"duplicate_move");
     "extrude"=>[] edit_poll |e,k,t,_|topology(e,k,t,"extrude");
     "extrude_move"=>["CURVES_OT_extrude","TRANSFORM_OT_translate"] edit_poll |e,k,t,_|topology(e,k,t,"extrude_move");
     "separate"=>[] edit_poll |e,k,t,_|topology(e,k,t,"separate");
-    "split"=>[] edit_poll |e,k,t,_|topology(e,k,t,"split");
+    "split"=>[] point_selection_poll |e,k,t,_|split_curves(e,k,t);
     "subdivide"=>["number_cuts"] edit_poll |e,k,t,_|topology(e,k,t,"subdivide");
     "switch_direction"=>[] edit_poll |e,k,t,_|topology(e,k,t,"switch_direction");
-    "select_all"=>["action"] edit_poll |e,k,t,_|select(e,k,t,"select_all");
-    "select_ends"=>["amount_start","amount_end"] edit_poll |e,k,t,_|select(e,k,t,"select_ends");
-    "select_less"=>[] edit_poll |e,k,t,_|select(e,k,t,"select_less");
-    "select_more"=>[] edit_poll |e,k,t,_|select(e,k,t,"select_more");
-    "select_random"=>["probability","seed"] edit_poll |e,k,t,_|select(e,k,t,"select_random");
+    "select_all"=>["action"] selection_poll |e,k,t,_|select(e,k,t,"select_all");
+    "select_ends"=>["amount_start","amount_end"] point_selection_poll |e,k,t,_|select(e,k,t,"select_ends");
+    "select_less"=>[] point_selection_poll |e,k,t,_|select(e,k,t,"select_less");
+    "select_more"=>[] point_selection_poll |e,k,t,_|select(e,k,t,"select_more");
+    "select_random"=>["probability","seed"] selection_poll |e,k,t,_|select(e,k,t,"select_random");
     "snap_curves_to_surface"=>["attach_mode"] snap_poll |e,k,t,_|snap(e,k,t);
     "surface_set"=>[] surface_set_poll |e,_,t,_|surface_set(e,t);
     "attribute_set"=>["value_float","value_float_vector_2d","value_float_vector_3d","value_float_vector_4d","value_int","value_int_vector_2d","value_color","value_bool"] attribute_poll |e,k,t,_|attribute_set(e,k,t);
     "convert_from_particle_system"=>[] particle_poll |e,_,t,_|convert_particle(e,t);
     "convert_to_particle_system"=>[] to_particle_poll |e,_,t,_|to_particle(e,t);
-    "select_linked"=>[] edit_poll |e,k,t,_|select(e,k,t,"select_linked");
-    "set_selection_domain"=>["domain"] edit_poll |e,k,t,_|select(e,k,t,"set_selection_domain");
+    "select_linked"=>[] point_selection_poll |e,k,t,_|select(e,k,t,"select_linked");
+    "set_selection_domain"=>["domain"] selection_poll |e,k,t,_|select(e,k,t,"set_selection_domain");
 }

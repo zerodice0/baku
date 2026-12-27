@@ -365,18 +365,21 @@ pub(super) fn describe(
     file: &Blend<'_>,
     n: &Node,
     worlds: Option<&HashMap<u64, Mat4>>,
+    eevee: bool,
 ) -> Option<Definition> {
     match n.idname.as_str() {
         "ShaderNodeAttribute" => {
             let storage = file.get(n.old)?.follow("storage")?;
             let name = storage.string("name");
-            if name.is_empty() {
-                return None;
-            }
             match storage.int("type") {
-                0 => Some(
+                // Cycles uses the unqualified geometry attribute for Light.
+                0 | 4 => Some(
                     Definition::new("attribute")
-                        .param("attribute", Value::Str(name.to_owned()))
+                        .param("attribute", Value::Str(if name.is_empty() {
+                            ".cycles.attr.".into()
+                        } else {
+                            name.to_owned()
+                        }))
                         .out("Color", "color")
                         .out("Alpha", "alpha")
                         .out("Vector", "vector")
@@ -661,10 +664,17 @@ pub(super) fn describe(
                 0 => Some("world"),
                 1 => Some("object"),
                 2 => Some("camera"),
+                3 if eevee => Some("light"),
                 _ => None,
             };
-            let convert_from = space(storage.map_or(0, |s| s.int("convert_from")))?;
-            let convert_to = space(storage.map_or(1, |s| s.int("convert_to")))?;
+            let from = storage.map_or(0, |s| s.int("convert_from"));
+            let to = storage.map_or(1, |s| s.int("convert_to"));
+            // Cycles' SVM leaves the input untouched if either space is Light.
+            let (convert_from, convert_to) = if !eevee && (from == 3 || to == 3) {
+                ("world", "world")
+            } else {
+                (space(from)?, space(to)?)
+            };
             Some(
                 Definition::new("vector_transform")
                     .input("Vector", "vector")

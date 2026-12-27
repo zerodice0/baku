@@ -67,7 +67,7 @@ pub(super) fn apply(
                 return Ok(mesh.into_owned());
             }
             with_normals(&mesh, |mesh| {
-                gn_merge::weld_mesh_pairs(file, mesh, &data, &slots, authored, &pairs)
+                gn_merge::weld_mesh_pairs(file, mesh, &data, &slots, authored, &pairs, true)
             })
         }
         _ => anyhow::bail!("invalid Weld mode"),

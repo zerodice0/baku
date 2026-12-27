@@ -42,6 +42,7 @@ fn property(ty: &str, name: &str) -> Option<Property> {
             "rotation" => Vec("rotation", 3),
             "scale" => Vec("scale", 3),
             "viewlayer_render" => Text("viewlayername"),
+            "use_viewlayer_masks" => Bit("base.flag", 256, true),
             "parent_bone" => Text("parsubstr"),
             "active_mask_index" => Int("active_mask_index"),
             _ => return None,
@@ -663,8 +664,7 @@ impl NativeEngine {
         index: usize,
     ) -> Result<()> {
         self.writable(id)?;
-        let old = self.gp_materials(id)?;
-        let mut materials = old.clone();
+        let mut materials = self.gp_materials(id)?;
         match action {
             "append" => {
                 expected(
@@ -680,9 +680,15 @@ impl NativeEngine {
             "clear" => materials.clear(),
             _ => return Err(ShimError::value("invalid Grease Pencil material edit")),
         }
+        self.gp_write_materials(id, &materials)
+    }
+
+    /// Install a data-block material table and keep user counts and data-linked slot counts.
+    pub(super) fn gp_write_materials(&mut self, id: Handle, materials: &[Option<Handle>]) -> Result<()> {
         if materials.len() > i16::MAX as usize {
             return Err(ShimError::range("too many material slots"));
         }
+        let old = self.gp_materials(id)?;
         let addresses: Vec<_> = materials.iter().map(|v| v.map_or(0, Handle::old)).collect();
         self.edit(|e| {
             let new = address_array(e, id.old(), &addresses)?;

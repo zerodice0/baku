@@ -218,6 +218,12 @@ impl Bevel {
         let seg_2 = seg.next_power_of_two().max(4);
         self.spacing.seg_2 = seg_2;
         if let Some(custom) = &self.extra.custom_profile {
+            if seg_2 != seg {
+                (self.spacing_miter.xvals_2, self.spacing_miter.yvals_2) =
+                    find_even_superellipse_chords(seg_2, self.pro_super_r);
+            }
+            (self.spacing_miter.xvals, self.spacing_miter.yvals) =
+                find_even_superellipse_chords(seg, self.pro_super_r);
             self.spacing.xvals.clone_from(&custom.xvals);
             self.spacing.yvals.clone_from(&custom.yvals);
             if seg_2 != seg {
@@ -235,7 +241,12 @@ impl Bevel {
         const CIRCLE_FULLNESS: [f32; 11] = [
             0.0, 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647,
         ];
-        self.spacing.fullness = if self.pro_super_r == PRO_LINE_R {
+        self.spacing.fullness = if self.extra.custom_profile.is_some() {
+            // The average height of the sampled points, ends excluded.
+            self.spacing.xvals.iter().zip(&self.spacing.yvals).take(seg)
+                .map(|(&x, &y)| (x + y) as f32 / (2. * seg as f32))
+                .sum()
+        } else if self.pro_super_r == PRO_LINE_R {
             0.
         } else if self.pro_super_r == PRO_CIRCLE_R && seg <= 11 {
             CIRCLE_FULLNESS[seg - 1]
@@ -440,19 +451,26 @@ impl Bevel {
             return;
         }
         let custom = self.extra.custom_profile.is_some();
-        let reversed = custom && self.bnd[bndv].ebev != NONE && self.eh[self.bnd[bndv].ebev].is_rev;
+        let miter = custom && (self.bnd[bndv].is_arc_start || self.bnd[bndv].is_patch_start);
+        let reversed = custom && !miter && !self.bnd[bndv].is_profile_start;
+        let spacing = if miter { &self.spacing_miter } else { &self.spacing };
         let map = if !custom && pro.super_r == PRO_LINE_R {
             None
         } else {
             make_unit_square_map(pro.start, pro.middle, pro.end)
         };
+        if self.extra.cutoff
+            && let Some(map) = &map
+        {
+            pro.height = dist(mul_m4_v3(map, [0.; 3]), mul_m4_v3(map, [1., 1., 0.]));
+        }
         pro.prof_co = Self::calculate_profile_segments(
             pro,
             map.as_ref(),
             reversed,
             self.p.seg,
-            &self.spacing.xvals,
-            &self.spacing.yvals,
+            &spacing.xvals,
+            &spacing.yvals,
         );
         pro.prof_co_2 = if self.p.seg != self.spacing.seg_2 {
             Self::calculate_profile_segments(
@@ -460,8 +478,8 @@ impl Bevel {
                 map.as_ref(),
                 reversed,
                 self.spacing.seg_2,
-                &self.spacing.xvals_2,
-                &self.spacing.yvals_2,
+                &spacing.xvals_2,
+                &spacing.yvals_2,
             )
         } else {
             pro.prof_co.clone()

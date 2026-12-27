@@ -10,18 +10,22 @@
 #include "strand_keys.h"
 #include "imported_bindings.h"
 #include "volume.h"
+#include "scene/camera.h"
 #include "scene/mesh.h"
 #include "scene/pointcloud.h"
 #include "scene/integrator.h"
 #include "util/hash.h"
+#include "util/progress.h"
 
 #include <OpenImageIO/imageio.h>
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -31,6 +35,92 @@
 namespace ba
 {
 namespace fs = std::filesystem;
+using TimingClock = std::chrono::steady_clock;
+
+static bool phases_enabled()
+{
+  static const bool enabled = std::getenv("BA_CYCLES_TRACE_PHASES") != nullptr;
+  return enabled;
+}
+
+static double phase_ms(TimingClock::time_point t)
+{
+  return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
+}
+
+static void trace_progress(ccl::Progress &progress)
+{
+  if (!phases_enabled())
+    return;
+  progress.set_update_callback([&progress, last = std::string()]() mutable {
+    ccl::string status, detail;
+    progress.get_status(status, detail);
+    if (detail.starts_with("Building BVH"))
+      detail = "Building BVH";
+    auto next = status + " | " + detail;
+    if (last != next) {
+      last = std::move(next);
+      std::fprintf(stderr, "cycles-phase %.3f %s\n", phase_ms(TimingClock::now()), last.c_str());
+    }
+  });
+}
+
+struct Dicing {
+  Id camera{};
+  float rate = 1.0f;
+  float offscreen = 4.0f;
+  int max_level = 12;
+  bool enabled = false;
+};
+
+static Dicing read_dicing(Store &store, Hash hash)
+{
+  if (hash == Hash{})
+    return {};
+  auto r = store.get(hash, 13);
+  const auto magic = r.take(8);
+  require(std::equal(magic.begin(), magic.end(), "BADIC001"), "dicing settings version");
+  const auto camera = r.id();
+  const auto rate = r.f32(), preview = r.f32(), offscreen = r.f32();
+  const auto max_level = r.u32();
+  const auto viewport = r.u8();
+  r.end();
+  require(rate >= 0.1f && rate <= 1000.0f && preview >= 0.1f && preview <= 1000.0f &&
+              offscreen >= 1.0f && max_level <= 16 && viewport <= 1,
+          "invalid dicing settings");
+  return {camera, viewport ? preview : rate, offscreen, int(max_level), true};
+}
+
+static Camera read_camera(Reader camera)
+{
+  Camera c{camera.u32(), camera.u32(), camera.f32(), camera.f32(), camera.f32(),
+           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.f32(),
+           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.u32()};
+  require((c.projection == 1 || c.projection == 2) && c.fit <= 2 && c.lens > 0 && c.sensor_x > 0 &&
+              c.sensor_y > 0 && c.ortho > 0 && c.near_clip > 0 && c.far_clip > c.near_clip &&
+              c.focus >= 0 && c.fstop >= 0 && c.aperture_ratio > 0 &&
+              std::isfinite(1.0f / c.aperture_ratio) &&
+              (c.fstop == 0 || c.blades == 0 || (c.blades >= 3 && c.blades <= 16)),
+          "invalid camera");
+  require(camera.hash() == Hash{}, "unsupported camera options");
+  camera.end();
+  return c;
+}
+
+static Matrix import_camera_matrix(Matrix matrix, bool blender)
+{
+  if (blender) {
+    // BKE_camera_multiview_model_matrix normalizes each basis vector
+    // before Cycles applies its own transform_clear_scale.
+    for (size_t i = 0; i < 3; ++i) {
+      const float x = matrix[i], y = matrix[i + 4], z = matrix[i + 8];
+      const float inv = 1.0f / std::sqrt(x * x + y * y + z * z);
+      for (size_t j = i; j < 12; j += 4)
+        matrix[j] *= inv;
+    }
+  }
+  return matrix;
+}
 
 struct Settings {
   int width, height, samples, seed;
@@ -51,7 +141,7 @@ struct ParticlePointCloudAsset {
   Hash hash{};
   uint8_t vis_override = 0, flags = 0;
   uint32_t points = 0;
-  Bytes body;
+  Bytes body, velocity;
 };
 using Directory = std::map<Id, Hash>;
 static Directory directory(Store &store, Hash h, bool assets = false)
@@ -355,10 +445,10 @@ struct Sync {
     std::vector<Hash> attributes;
     std::vector<Id> bindings;
     bool use_face_normals = false;
-    bool normals_empty = false;
-    Hash imported_motion{};
+    bool normals_empty = false, velocity_motion = false, adaptive = false;
+    Hash imported_motion{}, velocity_hash{};
     Id motion_owner{};
-    Hash indices_hash{}, normals_hash{}, uv_hash{}, material_hash{}, flags_hash{}, slots_hash{};
+    Hash indices_hash{}, normals_hash{}, uv_hash{}, material_hash{}, flags_hash{}, slots_hash{}, islands_hash{};
     std::map<std::string, std::pair<bool, Hash>> color_hashes;
   };
   struct Actor {
@@ -387,7 +477,7 @@ struct Sync {
     ccl::PointCloud *node = nullptr;
     ccl::Object *object = nullptr;
     Instance pose{};
-    bool has_object = false, active = false;
+    bool has_object = false, active = false, velocity_motion = false;
   };
   std::map<Id, ParticlePointCloud> particle_pointclouds;
   // Cycles doesn't support shader deletion. Reuse vacated slots.
@@ -413,6 +503,9 @@ struct Sync {
   Hash camera{};
   Matrix matrix{};
   int width = 0, height = 0;
+  Hash dicing_camera{};
+  Matrix dicing_matrix{};
+  float offscreen_dicing = 0;
   struct Changes {
     unsigned meshes = 0, shaders = 0, objects = 0, camera = 0;
     bool structural = false;
@@ -497,9 +590,9 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                      Sync::Changes &changes, const ExtraAttributes &attributes,
                      const ExtraAttributesById &attributes_by_id,
                      const std::map<Id, Instance> &instances, const StrandKeys *keys,
-                     const StrandAttributes *strand_attributes, bool retime,
+                     const StrandAttributes *strand_attributes, bool retime, bool vector_pass,
                      const MotionAssetRecord *sample, Hash motion_hash,
-                     const ImportedBindings &imported, const Directory &graphs)
+                     const ImportedBindings &imported, const Directory &graphs, const Dicing &dicing)
 {
   const bool parallel = !std::getenv("BA_CYCLES_SERIAL");
   const auto flags = r.u32(), v = r.u32(), t = r.u32();
@@ -513,13 +606,15 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     return out_hash == Hash{} ? Bytes{} : store.stream(out_hash, format, n).bytes;
   };
   const auto positions = r.hash(), indices_hash = r.hash();
-  Hash normals_hash{}, uv_hash{}, material_hash{}, flags_hash{};
+  Hash normals_hash{}, uv_hash{}, material_hash{}, flags_hash{}, islands_hash{};
   m.p = store.stream(positions, 7, v).bytes;
   m.i = store.stream(indices_hash, 9, t).bytes;
   m.n = optional_with_hash(7, flags ? size_t(t) * 3 : v, normals_hash);
   m.uv = optional_with_hash(6, size_t(t) * 3, uv_hash);
   m.material = optional_with_hash(3, t, material_hash);
   m.flags = optional_with_hash(1, t, flags_hash);
+  Bytes velocity, polygon_fans, encoded_normals;
+  Hash velocity_hash{};
   if (const auto attr_table_hash = r.hash(); attr_table_hash != Hash{}) {
     auto table = store.get(attr_table_hash, 5, 1, 80);
     require(store.extended_registry, "unsupported mesh attributes");
@@ -527,19 +622,46 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     while (!table.bytes.empty()) {
       const auto name = table.hash();
       const auto domain = table.u16();
-      const size_t count = domain == 4 ? 3 * size_t(t) : v;
-      require(name > previous && (domain == 1 || domain == 4) && table.u16() == 8 &&
-                  !table.u16() && !table.u16() && table.u64() == count,
-              "invalid color attribute");
+      const auto format = table.u16();
+      const size_t count = domain == 4 ? 3 * size_t(t) : (domain == 5 ? t : v);
+      require(name > previous && !table.u16() && !table.u16() && table.u64() == count,
+              "invalid mesh attribute");
       previous = name;
       auto strings = store.get(name, 14);
       require(strings.u32() == 1, "invalid color name table");
       auto label = strings.text();
       strings.end();
       const auto color_data_hash = table.hash();
-      auto colors = store.stream(color_data_hash, 8, count);
+      if (label == ".cycles.random_per_island") {
+        require(domain == 5 && format == 5, "invalid island attribute");
+        islands_hash = color_data_hash;
+        m.islands = store.stream(islands_hash, format, count).bytes;
+        if (slot.islands_hash != islands_hash)
+          validate_floats_parallel(m.islands, parallel);
+        continue;
+      }
+      require((domain == 1 || domain == 4) && format == 8, "invalid color attribute");
+      auto colors = store.stream(color_data_hash, format, count);
       const std::string full_name = "ba:" + label;
       const bool corners = (domain == 4);
+      if (label == ".ba_pn.velocity") {
+        require(corners, "polygon motion topology must address triangle corners");
+        polygon_fans = colors.bytes;
+        continue;
+      }
+      if (label == ".ba_pn.encoded") {
+        require(corners, "encoded motion normals must address triangle corners");
+        encoded_normals = colors.bytes;
+        continue;
+      }
+      if (label == ".ba_pv.velocity") {
+        require(!corners, "velocity must be a point attribute");
+        velocity = colors.bytes;
+        velocity_hash = color_data_hash;
+        if (slot.velocity_hash != velocity_hash)
+          validate_floats_parallel(velocity, parallel);
+        continue;
+      }
       require(!label.empty() &&
                   m.colors.emplace(full_name, MeshColor{corners, colors.bytes, color_data_hash}).second,
               "invalid color name");
@@ -551,6 +673,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
         validate_floats_parallel(colors.bytes, parallel);
     }
   }
+  if (keys)
+    velocity = strand_attributes ? strand_attributes->velocity : Bytes{};
   std::vector<Hash> attribute_hashes;
   std::vector<const ExtraAttribute *> matched_extra;
   if (!attributes.empty() || !attributes_by_id.empty()) {
@@ -609,6 +733,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
         const auto other = imported.slots.find(item.second.name);
         return other != imported.slots.end() && other->second == owner->second;
       });
+  bool default_uv_tangent = false;
   while (!slots.bytes.empty()) {
     bool linked = false;
     auto id = slots.id();
@@ -624,6 +749,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     auto mat = materials.at(id);
     m.shaders.push_back(mat.shader);
     m.generated |= mat.generated;
+    default_uv_tangent |= mat.default_uv_tangent;
     displaced |= mat.displaced;
     if (linked && mat.uv && m.uv.empty()) {
       auto it = imported.uv.find(owner->first);
@@ -639,6 +765,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                 (keys && strand_attributes && strand_attributes->has_active_uv),
             "texture requires UVs");
   }
+  m.generated |= default_uv_tangent && m.uv.empty();
   const bool use_face_normals = imported.blender && m.corner_normals &&
       std::none_of(instances.begin(), instances.end(), [&](const auto &user) {
         return imported.split_normals.contains(user.second.name);
@@ -649,12 +776,71 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     slot.hash = {};
     slot.layout = {};
   }
-  absent(r, 1);
+  if (const auto cage = r.hash(); cage != Hash{}) {
+    const auto slab = store.get(cage, 13).bytes;
+    if (dicing.enabled && !keys)
+      m.subdivision = slab;
+  }
   const auto deform = r.hash();
   r.end();
+  const bool allows_velocity = shutter.open < shutter.close &&
+      (vector_pass || std::any_of(instances.begin(), instances.end(), [](const auto &actor) {
+        return !(actor.second.rays.flags & RaySettings::NO_VELOCITY_MOTION);
+      }));
+  const auto cage_velocity = !m.subdivision.empty() && allows_velocity && deform == Hash{} ?
+                                 subd_velocity(m.subdivision) : Bytes{};
+  if (deform != Hash{} || (sample && !sample->subdivision_cage && cage_velocity.empty()) ||
+      (!velocity.empty() && allows_velocity && cage_velocity.empty()))
+    m.subdivision = {};
+  if (!m.subdivision.empty()) {
+    auto *mesh = static_cast<ccl::Mesh *>(slot.node);
+    const Id owner = instances.begin()->first;
+    const bool moving_by_velocity = !cage_velocity.empty();
+    if (moving_by_velocity)
+      sample = nullptr;
+    const bool motion_changed = slot.imported_motion != (sample ? motion_hash : Hash{}) ||
+                                (sample && slot.motion_owner != owner) ||
+                                slot.velocity_motion != moving_by_velocity ||
+                                (moving_by_velocity && retime);
+    const bool reupload = !slot.adaptive || slot.hash != hash || slot.generated != m.generated ||
+                          displaced || slot.displaced || motion_changed;
+    if (reupload) {
+      mesh = sync_mesh(scene, m, mesh, {});
+      slot.imported_motion = {};
+      if (moving_by_velocity) {
+        sync_velocity_deform(scene, mesh, cage_velocity, cage_velocity.size() / 16, 16, shutter);
+      } else if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter)) {
+        slot.imported_motion = motion_hash;
+        slot.motion_owner = owner;
+      }
+      slot.velocity_motion = moving_by_velocity;
+    }
+    const bool redice = sync_subd_sampling(*mesh, m.subdivision, dicing.rate, dicing.max_level,
+                                          instances.begin()->second.transform);
+    if (redice && !reupload)
+      mesh->tag_update(&scene, false);
+    slot.node = mesh;
+    slot.hash = hash;
+    slot.generated = m.generated;
+    slot.displaced = displaced;
+    slot.adaptive = true;
+    slot.bindings = std::move(bindings);
+    slot.attributes = std::move(attribute_hashes);
+    changes.meshes += reupload || redice;
+    return;
+  }
+  if (slot.adaptive) {
+    slot.hash = {};
+    slot.layout = {};
+  }
   require(!flags || !m.n.empty(), "missing corner normals");
   require(!t || (!m.material.empty() && !m.flags.empty()), "missing triangle material or flags");
-  if (deform != Hash{})
+  const bool velocity_motion = deform == Hash{} && !velocity.empty() && allows_velocity;
+  if (slot.velocity_motion != velocity_motion) {
+    slot.hash = {};
+    slot.layout = {};
+  }
+  if (deform != Hash{} || velocity_motion)
     sample = nullptr;
   // Rehydrate the original center and normals when a source sample
   // becomes stale, is removed, or is superseded by explicit BSG1 motion.
@@ -674,7 +860,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   }
   auto *existing = keys ? nullptr : static_cast<ccl::Mesh *>(slot.node);
   if (!keys && slot.hash == hash && slot.generated == m.generated) {
-    if (slot.imported_motion == Hash{}) {
+    if (slot.imported_motion == Hash{} && !velocity_motion) {
       sync_deform(scene, existing, store, deform, v, shutter, false);
       if (sample && MotionBinding::apply_deform(scene, existing, sample, shutter)) {
         slot.imported_motion = motion_hash;
@@ -718,7 +904,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     const bool same_layout = slot.node && !changes.shaders && slot.uv_hash == table &&
                              slot.slots_hash == slots_hash && slot.bindings == bindings;
     const bool changed = !same_layout || slot.hash != hash || slot.layout != keys->hash ||
-                         slot.imported_motion != moving ||
+                         slot.imported_motion != moving || (retime && !velocity.empty()) ||
                          static_cast<ccl::Hair *>(slot.node)->curve_shape != shape;
     slot.node = sync_strands(scene, {keys->keys}, slot.node, m.shaders[0], changed, shape, poly,
                              strand_attributes,
@@ -726,12 +912,15 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     if (changed) {
       if (deform != Hash{})
         sync_strand_deform(scene, static_cast<ccl::Hair *>(slot.node), store, deform, v, shutter);
+      else if (velocity_motion)
+        sync_velocity_deform(scene, slot.node, velocity, strand_attributes->keys, 12, shutter);
       else if (sample)
         MotionBinding::apply_deform(scene, slot.node, sample, shutter);
     }
     slot.uv_hash = table;
     slot.slots_hash = slots_hash;
     slot.imported_motion = moving;
+    slot.velocity_motion = velocity_motion;
     scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
     scene.params.hair_subdivisions = imported.subdivisions;
     slot.use_face_normals = use_face_normals;
@@ -743,7 +932,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     changes.meshes += changed;
     return;
   }
-  if (use_face_normals && geometric_faces(m)) {
+  if (use_face_normals && !velocity_motion && geometric_faces(m)) {
     m.n = {};
     m.corner_normals = false;
   }
@@ -751,10 +940,11 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   const auto refs = store.entries.at(hash).payload.subspan(16 + 32);
   auto layout = digest({reinterpret_cast<const char *>(refs.data()), refs.size()});
   MeshUpdateMask update{};
-  const bool can_in_place = topo_trusted && slot.uv_hash == uv_hash &&
+  const bool can_in_place = topo_trusted && slot.uv_hash == uv_hash && slot.islands_hash == islands_hash &&
                             slot.generated == m.generated &&
                             slot.corner_normals == m.corner_normals &&
-                            deform == Hash{} && !sample && slot.imported_motion == Hash{} &&
+                            deform == Hash{} && !sample && !velocity_motion && slot.imported_motion == Hash{} &&
+                            !existing->get_use_motion_blur() &&
                             m.colors.size() == slot.color_hashes.size();
   if (can_in_place) {
     bool schema_match = true;
@@ -794,11 +984,16 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   slot.indices_hash = indices_hash;
   slot.normals_hash = normals_hash;
   slot.uv_hash = uv_hash;
+  slot.islands_hash = islands_hash;
   slot.material_hash = material_hash;
   slot.flags_hash = flags_hash;
   slot.slots_hash = slots_hash;
   slot.color_hashes = std::move(next_colors);
-  if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter)) {
+  slot.velocity_hash = velocity_hash;
+  slot.velocity_motion = velocity_motion;
+  if (velocity_motion)
+    sync_velocity_deform(scene, mesh, velocity, v, 16, shutter, polygon_fans, encoded_normals);
+  else if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter)) {
     slot.imported_motion = motion_hash;
     slot.motion_owner = instances.begin()->first;
   }
@@ -806,8 +1001,10 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
 }
 
 static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratch, Sync &sync,
-                         int target_width = 0, int target_height = 0, bool allow_static = false)
+                         int target_width = 0, int target_height = 0, bool allow_static = false,
+                         bool allow_adaptive = true)
 {
+  const auto start = phases_enabled() ? TimingClock::now() : TimingClock::time_point{};
   sync.changes = {};
   auto &changes = sync.changes;
   auto root = store.get(store.root, 1);
@@ -817,6 +1014,9 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   const auto fps_num = root.u32(), fps_den = root.u32();
   require(fraction >= 0 && fraction < 1 && fps_num && fps_den && root.u64() == store.required,
           "invalid scene timing or features");
+  const float scene_frame = float(static_cast<int32_t>(frame)) + fraction;
+  scene.scene_attribute->set_frame(scene_frame);
+  scene.scene_attribute->set_time(scene_frame / (float(fps_num) / float(fps_den)));
   auto objects = entities(store, root.hash());
   auto shapes = directory(store, root.hash());
   auto graphs = directory(store, root.hash());
@@ -828,6 +1028,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   auto images = directory(store, root.hash(), true);
   auto provenance = store.get(root.hash(), 15);
   const auto source = provenance.text();
+  const bool vector_pass = source.find("\nba-motion-vector-pass") != std::string::npos;
   auto profile = CyclesProfile::read(source);
   provenance.end();
   root.end();
@@ -842,7 +1043,9 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   const auto spp = render.u32(), seed = render.u32();
   auto camera_id = render.id();
   require(camera_id == Id{} || cameras.contains(camera_id), "missing active camera");
-  absent(render, 1);
+  auto dicing = read_dicing(store, render.hash());
+  dicing.enabled &= allow_adaptive;
+  require(dicing.camera == Id{} || cameras.contains(dicing.camera), "missing dicing camera");
   check_frame_shape(width, height);
   require(spp && spp <= ccl::Integrator::MAX_SAMPLES && seed <= INT32_MAX,
           "unsupported render settings");
@@ -957,11 +1160,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       const auto vis_override = pc.u8(), flags = pc.u8();
       pc.take(2);
       const auto points = pc.u32();
-      require(points && points <= INT32_MAX && pc.bytes.size() == uint64_t(points) * 16,
+      require(points && points <= INT32_MAX && !(flags & ~3) &&
+                  pc.bytes.size() == uint64_t(points) * (flags & 2 ? 28 : 16),
               "invalid particle pointcloud asset");
+      const auto body = pc.take(size_t(points) * 16);
       require(particle_pointcloud_assets.emplace(
                   id, ParticlePointCloudAsset{entity, material, h, vis_override, flags, points,
-                                              pc.bytes}).second,
+                                              body, pc.bytes}).second,
               "duplicate particle pointcloud asset");
       continue;
     }
@@ -1203,8 +1408,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         shape.layout = {};
       }
       geometry(scene, store, h, r, shutter, materials, shape, changes, attributes,
-               attributes_by_id, objects.meshes.at(id), keys, table, retime,
-               motions.deformation(objects.meshes.at(id)), motion_hash, imported, graphs);
+               attributes_by_id, objects.meshes.at(id), keys, table, retime, vector_pass,
+               motions.deformation(objects.meshes.at(id)), motion_hash, imported, graphs, dicing);
     } else {
       const bool changed = shape.hash != h;
       if (subtype == 2) {
@@ -1330,36 +1535,49 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
 
   for (auto &entry : sync.particle_pointclouds)
     entry.second.active = false;
+  std::set<Id> point_owners;
   for (auto &[asset_id, asset] : particle_pointcloud_assets) {
     auto &slot = sync.particle_pointclouds[asset_id];
     slot.active = true;
-    const bool rebuild = !slot.node || slot.hash != asset.hash || slot.entity != asset.entity ||
-                         slot.material != asset.material;
-    const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
-    if (rebuild || shader_changed) {
-      auto mat = materials.find(asset.material);
-      require(mat != materials.end(), "missing particle pointcloud material");
-      Reader r{asset.body};
-      sync_particle_pointcloud(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
-                               asset.points);
-      slot.hash = asset.hash;
-      slot.entity = asset.entity;
-      slot.material = asset.material;
-      ++changes.meshes;
+    const Instance *owner = nullptr;
+    if (auto it = objects.standalone.find(asset.entity); it != objects.standalone.end()) {
+      owner = &it->second;
+      point_owners.insert(asset.entity);
     }
-    bool found = false;
-    for (auto &[geometry_id, actors] : objects.meshes) {
-      auto it = actors.find(asset.entity);
-      if (it == actors.end())
-        continue;
-      found = true;
-      Instance pc_pose = it->second;
+    for (const auto &[geometry_id, actors] : objects.meshes) {
+      if (owner)
+        break;
+      if (auto it = actors.find(asset.entity); it != actors.end())
+        owner = &it->second;
+    }
+    if (owner) {
+      const bool velocity_motion = !asset.velocity.empty() && shutter.open < shutter.close &&
+          (vector_pass || !(owner->rays.flags & RaySettings::NO_VELOCITY_MOTION));
+      const bool rebuild = !slot.node || slot.hash != asset.hash || slot.entity != asset.entity ||
+                           slot.material != asset.material || slot.velocity_motion != velocity_motion ||
+                           (velocity_motion && retime);
+      const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
+      if (rebuild || shader_changed) {
+        auto mat = materials.find(asset.material);
+        require(mat != materials.end(), "missing particle pointcloud material");
+        Reader r{asset.body};
+        sync_particle_pointcloud(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
+                                 asset.points);
+        if (velocity_motion && rebuild)
+          sync_velocity_deform(scene, slot.node, asset.velocity, asset.points, 12, shutter);
+        slot.hash = asset.hash;
+        slot.entity = asset.entity;
+        slot.material = asset.material;
+        slot.velocity_motion = velocity_motion;
+        ++changes.meshes;
+      }
+      Instance pc_pose = *owner;
       if (asset.flags & 1) {
         pc_pose.transform = Matrix{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
         pc_pose.motion = Hash{};
       }
       if (asset.vis_override & 0x80)
-        pc_pose.visibility = uint32_t(asset.vis_override & 0x3f) & ~(it->second.rays.flags >> 4);
+        pc_pose.visibility = uint32_t(asset.vis_override & 0x3f) & ~(owner->rays.flags >> 4);
       if (!slot.has_object || !slot.object || slot.pose != pc_pose) {
         changes.structural |= !slot.has_object || slot.pose.visibility != pc_pose.visibility ||
                               slot.pose.rays != pc_pose.rays;
@@ -1370,9 +1588,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         slot.has_object = true;
         ++changes.objects;
       }
-      break;
-    }
-    if (!found && slot.has_object) {
+      if (!(asset.flags & 1)) {
+        if (const auto *sample = motions.match(*owner); sample && sample->transform)
+          sync_asset_motion(scene, slot.object, sample->times, sample->transforms, shutter);
+        else
+          sync_motion(scene, slot.object, store, pc_pose.motion, shutter);
+      }
+    } else if (slot.has_object) {
       remove_object(scene, slot.object);
       slot.object = nullptr;
       slot.has_object = false;
@@ -1380,6 +1602,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       ++changes.objects;
     }
   }
+  for (const auto &id : point_owners)
+    objects.standalone.erase(id);
   std::erase_if(sync.particle_pointclouds, [&](const auto &item) {
     if (item.second.active)
       return false;
@@ -1401,26 +1625,27 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   const Id active_cam_id = camera_id != Id{} ? camera_id : cameras.begin()->first;
   auto camera = store.get(cameras.at(active_cam_id), 7);
   auto pose = actor(camera.id());
+  Camera c = read_camera(camera);
+  Camera dice_camera{};
+  Hash dice_hash{};
+  Matrix dice_pose{};
   for (const auto &[other_id, h] : cameras) {
     if (other_id == active_cam_id)
       continue;
     auto other = store.get(h, 7);
-    require(!objects.standalone.extract(other.id()).empty(), "missing camera entity");
+    auto instance = actor(other.id());
+    if (dicing.enabled && other_id == dicing.camera) {
+      dice_camera = read_camera(other);
+      dice_hash = h;
+      dice_pose = instance.transform;
+    }
   }
-  Camera c{camera.u32(), camera.u32(), camera.f32(), camera.f32(), camera.f32(),
-           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.f32(),
-           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.u32()};
-  require((c.projection == 1 || c.projection == 2) && c.fit <= 2 && c.lens > 0 && c.sensor_x > 0 &&
-              c.sensor_y > 0 && c.ortho > 0 && c.near_clip > 0 && c.far_clip > c.near_clip &&
-              c.focus >= 0 && c.fstop >= 0 && c.aperture_ratio > 0 &&
-              std::isfinite(1.0f / c.aperture_ratio) &&
-              (c.fstop == 0 || c.blades == 0 || (c.blades >= 3 && c.blades <= 16)),
-          "invalid camera");
-  absent(camera, 1);
-  camera.end();
   if (!camera_owner.empty() && camera_owner == pose.name && authored == pose.transform &&
       pose.motion == Hash{} && !motions.match(pose))
     pose.transform = evaluated;
+  const bool dimensions_changed = sync.width != settings.width || sync.height != settings.height ||
+                                  sync.profile.pixel_aspect_x != profile.pixel_aspect_x ||
+                                  sync.profile.pixel_aspect_y != profile.pixel_aspect_y;
   if (sync.camera != cameras.at(active_cam_id) || sync.matrix != pose.transform ||
       sync.width != settings.width || sync.height != settings.height ||
       sync.profile.pixel_aspect_x != profile.pixel_aspect_x ||
@@ -1428,27 +1653,44 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       sync.profile.cam_is_pano != profile.cam_is_pano ||
       sync.profile.pano_type != profile.pano_type ||
       sync.profile.fisheye_fov != profile.fisheye_fov ||
-      sync.profile.fisheye_lens != profile.fisheye_lens) {
+      sync.profile.fisheye_lens != profile.fisheye_lens ||
+      sync.profile.stereo != profile.stereo) {
     sync.camera = cameras.at(active_cam_id);
     sync.matrix = pose.transform;
     sync.width = settings.width;
     sync.height = settings.height;
-    Matrix camera_matrix = sync.matrix;
-    if (imported.blender) {
-      // BKE_camera_multiview_model_matrix normalizes each basis vector
-      // before Cycles applies its own transform_clear_scale. These round
-      // differently: BLI multiplies by the reciprocal of the length.
-      for (size_t i = 0; i < 3; ++i) {
-        const float x = camera_matrix[i], y = camera_matrix[i + 4], z = camera_matrix[i + 8];
-        const float inv = 1.0f / std::sqrt(x * x + y * y + z * z);
-        for (size_t j = i; j < 12; j += 4)
-          camera_matrix[j] *= inv;
-      }
-    }
+    const auto camera_matrix = import_camera_matrix(sync.matrix, imported.blender);
     add_camera(scene, c, camera_matrix, sync.width, sync.height, profile.pixel_aspect_x,
                profile.pixel_aspect_y, profile.cam_is_pano, profile.pano_type,
-               profile.fisheye_fov, profile.fisheye_lens);
+               profile.fisheye_fov, profile.fisheye_lens, profile.stereo);
     ++changes.camera;
+  }
+
+  if (dicing.enabled && (dimensions_changed || dice_hash != sync.dicing_camera ||
+      dice_pose != sync.dicing_matrix || sync.offscreen_dicing != dicing.offscreen ||
+      (dice_hash == Hash{} && changes.camera))) {
+    sync.dicing_camera = dice_hash;
+    sync.dicing_matrix = dice_pose;
+    sync.offscreen_dicing = dicing.offscreen;
+    if (dice_hash == Hash{}) {
+      *scene.dicing_camera = *scene.camera;
+    } else {
+      add_camera(scene, dice_camera, import_camera_matrix(dice_pose, imported.blender),
+                 sync.width, sync.height, profile.pixel_aspect_x, profile.pixel_aspect_y,
+                 false, 2, 3.14159265f, 10.5f, {}, true);
+    }
+    scene.dicing_camera->set_offscreen_dicing_scale(dicing.offscreen);
+    for (auto &[_, shape] : sync.shapes) {
+      if (!shape.adaptive)
+        continue;
+      auto *mesh = static_cast<ccl::Mesh *>(shape.node);
+      if (mesh->get_subd_adaptive_space() == ccl::Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL) {
+        mesh->tag_subd_dicing_rate_modified();
+        mesh->tag_update(&scene, false);
+      }
+    }
+  } else if (!dicing.enabled) {
+    sync.offscreen_dicing = 0;
   }
 
   if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
@@ -1608,6 +1850,11 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     }
   }
   store.finish();
+  if (phases_enabled()) {
+    const auto done = TimingClock::now();
+    std::fprintf(stderr, "cycles-sync %.3f %.3f\n", phase_ms(done),
+                 phase_ms(done) - phase_ms(start));
+  }
   for (const auto &[hash, asset] : sync.images) {
     if (!assets.contains(hash) && !asset.path.empty() && asset.pixels.empty()) {
       if (asset.tiles.empty())

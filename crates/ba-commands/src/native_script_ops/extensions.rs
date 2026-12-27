@@ -316,14 +316,8 @@ pub(super) fn native_ext_object(project: Option<PathBuf>) -> HostValue {
                 &CommandError::new(ErrorCode::ValidationError, "ba.ext.load requires a path"),
             ));
         }
-        let reg = ba_ffi::ext::native_ext_registry();
-        let host_api = ba_ffi::ba_host_api().cast();
-        let info = unsafe { reg.load_path(Path::new(&path), host_api) }.map_err(|e| {
-            command_thrown(
-                "ba.ext.load",
-                &CommandError::new(ErrorCode::InvalidState, e.to_string()),
-            )
-        })?;
+        let info = crate::handlers::ext_v2::load_local(Path::new(&path))
+            .map_err(|e| command_thrown("ba.ext.load", &e))?;
         Ok(HostValue::from(info.ext_id))
     });
 

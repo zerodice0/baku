@@ -497,16 +497,19 @@ mod tests {
         assert!(closed(&h, "Cube"));
         check(&h, "Cube", &out);
 
-        // Smoothing and fractal displacement move the new vertices only.
+        // Smoothing moves the new vertices only.
         let mut h = Harness::factory();
         let corners = positions(&h, "Cube");
-        let out = run(
-            &mut h,
-            "Cube",
-            json!([{"op": "subdivide", "cuts": 2, "smoothness": 1.0, "fractal": 0.3, "seed": 7}]),
-        );
+        let out = run(&mut h, "Cube", json!([{"op": "subdivide", "cuts": 2, "smoothness": 1.0}]));
         assert_eq!(counts(&out), (56, 108, 54));
         assert_eq!(positions(&h, "Cube")[..8], corners[..]);
+        check(&h, "Cube", &out);
+
+        // Blender's fractal displacement moves the ends of the cut edges too.
+        let mut h = Harness::factory();
+        let out = run(&mut h, "Cube", json!([{"op": "subdivide", "cuts": 2, "fractal": 0.3, "seed": 7}]));
+        assert_eq!(counts(&out), (56, 108, 54));
+        assert!(positions(&h, "Cube")[..8].iter().zip(&corners).all(|(a, b)| a != b));
         check(&h, "Cube", &out);
 
         // A fan instead of a grid adds one centre per face.

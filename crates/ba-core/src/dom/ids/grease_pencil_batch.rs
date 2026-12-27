@@ -1,5 +1,5 @@
 use super::*;
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::collections::BTreeSet;
 
 fn attr<'a>(d: Value<'a>, name: &str) -> Option<gp::Attribute<'a>> { gp::attr(d, gp::GEOMETRY, name) }
@@ -11,6 +11,13 @@ fn curve_value(d: Value<'_>, name: &str, w: &[usize]) -> f32 {
     let default=if name=="radius" {0.01}else{1.};
     let value=attr(d,name);
     (w[0]..w[1]).map(|p|value.and_then(|a|a.float::<1>(p)).map_or(default,|x|x[0])).sum::<f32>() /(w[1]-w[0]) as f32
+}
+fn vertex_color(a: Option<gp::Attribute<'_>>, stroke: bool, c: usize, w: &[usize], p: usize) -> Vec4 {
+    let Some(a)=a else {return Vec4::ZERO;};
+    let color=|i|a.color(i).map_or(Vec4::ZERO,Vec4::from_array);
+    if a.domain==4 {return color(c);}
+    if !stroke {return color(p);}
+    (w[0]..w[1]).map(color).sum::<Vec4>()/(w[1]-w[0]) as f32
 }
 fn selected(d: Value<'_>, c: usize, p: usize) -> bool { gp_point_selection(attr(d,".selection"),c,p) }
 fn curve_selected(d: Value<'_>, c: usize, w: &[usize]) -> bool { (w[0]..w[1]).any(|p| selected(d,c,p)) }
@@ -39,6 +46,57 @@ impl NativeEngine {
 
     pub fn gp_batch_select(&mut self, data: Handle, drawings: &[(Handle,Handle)], action: &str, option: &str, flag: bool, threshold: f32) -> Result<()> {
         let styles=self.gp_batch_styles(data)?;
+        if action=="linked" {
+            for &(_,drawing) in drawings {
+                let d=self.value(drawing)?;
+                let offsets=self.gp_offsets(drawing)?;
+                let bezier=(0..offsets.len()-1).any(|c|index(d,"curve_type",c)==2);
+                let names=&[".selection",".selection_handle_left",".selection_handle_right"][..if bezier {3}else{1}];
+                let attributes=names.iter().map(|name|attr(d,name)).collect::<Vec<_>>();
+                let mut output=names.iter().map(|_|Vec::with_capacity(*offsets.last().unwrap_or(&0))).collect::<Vec<_>>();
+                for (c,w) in offsets.windows(2).enumerate() {
+                    let range=w[0]..w[1];
+                    let editable=style(&styles,d,c)&6==0;
+                    let first=if editable {
+                        attributes.iter().take(if index(d,"curve_type",c)==2 {3}else{1})
+                            .position(|&a|range.clone().any(|p|gp_point_selection(a,c,p)))
+                    }else{None};
+                    for (i,(&a,out)) in attributes.iter().zip(output.iter_mut()).enumerate() {
+                        if Some(i)==first && flag==range.clone().all(|p|gp_point_selection(a,c,p)) {
+                            out.extend(std::iter::repeat_n(u8::from(!flag),range.len()));
+                        }else{
+                            out.extend(range.clone().map(|p|u8::from(gp_point_selection(a,c,p))));
+                        }
+                    }
+                }
+                self.edit(|e|{
+                    for (name,out) in names.iter().zip(&output) {
+                        attrs::store_on_domain(e,drawing.key,gp::GEOMETRY,name,AttrType(0),0,out)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
+        let color=action=="similar" && option=="VERTEX_COLOR";
+        let mut colors=Vec::new();
+        if color {
+            let mut unique=BTreeSet::new();
+            for &(_,drawing) in drawings {
+                let d=self.value(drawing)?;
+                let a=attr(d,"vertex_color");
+                let stroke=attr(d,".selection").is_some_and(|a|a.domain==4);
+                for (c,w) in self.gp_offsets(drawing)?.windows(2).enumerate() {
+                    if style(&styles,d,c)&6!=0 {continue;}
+                    for p in w[0]..if stroke {w[0]+1}else{w[1]} {
+                        if selected(d,c,p) {
+                            let v=vertex_color(a,stroke,c,w,p);
+                            if unique.insert(v.to_array().map(f32::to_bits)) {colors.push(v);}
+                        }
+                    }
+                }
+            }
+        }
         let mut materials=BTreeSet::new();
         let mut ranges=Vec::new();
         let similarity=matches!(option,"RADIUS"|"OPACITY");
@@ -57,7 +115,9 @@ impl NativeEngine {
             let d=self.value(drawing)?;
             let offsets=self.gp_offsets(drawing)?;
             let stroke=attr(d,".selection").is_some_and(|a|a.domain==4);
-            if stroke && matches!(action,"less"|"more"|"linked") { continue; }
+            if stroke && matches!(action,"less"|"more") { continue; }
+            let vertex=if color {attr(d,"vertex_color")}else{None};
+            let hide_stroke=if action=="type" {attr(d,"hide_stroke")}else{None};
             let mut fill=BTreeSet::new();
             if action=="fill" {
                 for (c,w) in offsets.windows(2).enumerate() {
@@ -71,10 +131,10 @@ impl NativeEngine {
             for (c,w) in offsets.windows(2).enumerate() {
                 let a=w[0];let b=w[1];let power=style(&styles,d,c);let any=curve_selected(d,c,w);
                 let matched=match action {
-                    "linked" if flag => (a..b).all(|p|selected(d,c,p)),
-                    "linked" => any,
                     "fill" => any || fill.contains(&index(d,"fill_id",c)),
-                    "type" => power & if option=="FILL" {512}else{256} !=0,
+                    "type" if option=="FILL" => index(d,"fill_id",c)!=0,
+                    "type" => hide_stroke.and_then(|attr|attr.int(c)).unwrap_or(0)==0,
+                    "similar" if color => false,
                     "similar" if similarity => {
                         let v=curve_value(d,name,w);
                         let i=ranges.partition_point(|&k|k < v-threshold);
@@ -87,7 +147,13 @@ impl NativeEngine {
                 let cyclic=index(d,"cyclic",c)!=0;
                 for p in a..if stroke {a+1}else{b} {
                     let old=selected(d,c,p);
-                    let v=if power&6!=0 {old} else if matches!(action,"less"|"more") {
+                    let v=if power&6!=0 && !(action=="type" && option=="STROKE" && hide_stroke.is_none()) {old}
+                    else if color {
+                        old || {
+                            let v=vertex_color(vertex,stroke,c,w,p);
+                            colors.iter().any(|&reference|v.distance_squared(reference)<=threshold*threshold)
+                        }
+                    } else if matches!(action,"less"|"more") {
                         let prev=if p>a {selected(d,c,p-1)}else{cyclic && selected(d,c,b-1)};
                         let next=if p+1<b {selected(d,c,p+1)}else{cyclic && selected(d,c,a)};
                         if action=="less" {old&&prev&&next}else{old||prev||next}
@@ -184,55 +250,6 @@ impl NativeEngine {
             attrs::store(e,drawing.key,gp::GEOMETRY,"opacity",AttrType(5),0,stroke_data.len()/4,&stroke_data)?;
             attrs::store(e,drawing.key,gp::GEOMETRY,"fill_opacity",AttrType(5),4,fill_data.len()/4,&fill_data)
         })
-    }
-
-    pub fn gp_interpolate_between(&mut self, layer: Handle, low: i32, high: i32, step: usize, flip: &str) -> Result<()> {
-        let from=self.gp_frame_drawing(layer,low)?.ok_or_else(||ShimError::missing("start drawing"))?;
-        let to=self.gp_frame_drawing(layer,high)?.ok_or_else(||ShimError::missing("end drawing"))?;
-        let offsets=self.gp_offsets(from)?;
-        if offsets!=self.gp_offsets(to)? {
-            return Err(ShimError::unsupported("'interpolate_sequence' requires equal stroke topology"));
-        }
-        let start=self.value(from)?;let end=self.value(to)?;
-        let positions=|d|attr(d,"position");
-        let mut mapping=Vec::with_capacity(*offsets.last().unwrap_or(&0));
-        for w in offsets.windows(2) {
-            let p=|d,i| positions(d).and_then(|a|a.float::<3>(i)).map(Vec3::from_array).unwrap_or(Vec3::ZERO);
-            let left=p(start,w[0]);let right=p(start,w[1]-1);
-            let a=p(end,w[0]);let b=p(end,w[1]-1);
-            let reverse=flip=="FLIP" || flip=="AUTO" && left.distance_squared(a)+right.distance_squared(b)>left.distance_squared(b)+right.distance_squared(a);
-            if reverse{mapping.extend((w[0]..w[1]).rev());}else{mapping.extend(w[0]..w[1]);}
-        }
-        let cols=[("position",AttrType(7),3,0.),("radius",AttrType(5),1,0.01),("opacity",AttrType(5),1,1.)];
-        let data=cols.into_iter().filter_map(|(name,kind,n,default)| {
-            let a=attr(start,name);let b=attr(end,name);
-            if a.is_none()&&b.is_none(){return None;}
-            let values=|v:Option<gp::Attribute<'_>>,i| match n {
-                3=>v.and_then(|a|a.float::<3>(i)).unwrap_or([default;3]),
-                _=>[v.and_then(|a|a.float::<1>(i)).map_or(default, |x|x[0]),0.,0.],
-            };
-            Some((name,kind,n,mapping.iter().copied().enumerate().map(|(i,j)|(values(a,i),values(b,j))).collect::<Vec<_>>()))
-        }).collect::<Vec<_>>();
-        let existing=self.gp_frames(layer)?.into_iter().collect::<BTreeSet<_>>();
-        for at in (low.saturating_add(step as i32)..high).step_by(step) {
-            if existing.contains(&at){continue;}
-            self.gp_edit_frame(layer,"copy",low,at,false)?;
-            self.gp_set_frame(layer,at,"select",&json!(false))?;
-            self.gp_set_frame(layer,at,"keyframe_type",&json!("BREAKDOWN"))?;
-            let d=self.gp_frame_drawing(layer,at)?.ok_or_else(||ShimError::missing("interpolated drawing"))?;
-            let t=((i64::from(at)-i64::from(low)) as f32)/((i64::from(high)-i64::from(low)) as f32);
-            self.edit(|e|{
-                for (name,kind,n,values) in &data {
-                    let mut bytes=Vec::with_capacity(values.len()*n*4);
-                    for (a,b) in values {
-                        for j in 0..*n {bytes.extend((a[j]+(b[j]-a[j])*t).to_le_bytes());}
-                    }
-                    attrs::store(e,d.key,gp::GEOMETRY,name,*kind,0,values.len(),&bytes)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
     }
 
     pub fn gp_selected_position_sum(&self, data: Handle, layer: Handle, drawing: Handle) -> Result<(DVec3,u64)> {

@@ -92,6 +92,125 @@ fn decode(bytes: &[u8]) -> Result<ImagePixels, CommandError> {
     Ok(decode_image_pixels(bytes)?)
 }
 
+#[derive(Clone,Copy,Default)]
+pub(crate) struct Stereo { mode:i64,flags:i64,anaglyph:i64,interlace:i64 }
+
+impl Stereo {
+    pub(crate) fn from_image(image:ba_blend::Value<'_>) -> Option<Self> {
+        if image.int("flag")&(1<<14)==0 || image.int("views_format")!=1 {return None;}
+        image.follow("stereo3d_format").map(Self::from_format)
+    }
+
+    pub(crate) fn from_format(format:ba_blend::Value<'_>) -> Self {
+        Self {mode:format.int("display_mode"),flags:format.int("flag"),anaglyph:format.int("anaglyph_type"),interlace:format.int("interlace_type")}
+    }
+
+    pub(crate) fn fields(self) -> [i64;4] { [self.mode,self.flags,self.anaglyph,self.interlace] }
+
+    pub(crate) fn channel_eyes(self) -> [usize;3] {
+        match self.anaglyph {1=>[1,0,1],2=>[0,0,1],_=>[0,1,1]}
+    }
+
+    pub(crate) fn interlace_eye(self,x:usize,y:usize) -> usize {
+        ((match self.interlace {1=>x,2=>x+y,_=>y})&1) ^ (self.flags as usize&1)
+    }
+
+    fn stacked(self) -> Option<usize> {
+        match self.mode {3=>Some(0),4=>Some(1),_=>None}
+    }
+
+    pub(crate) fn slot(self,axis:usize,eye:usize) -> usize {
+        eye ^ usize::from(axis==1 || self.flags&2!=0)
+    }
+
+    fn dimensions(image:&ImagePixels) -> [usize;2] { [image.width as usize,image.height as usize] }
+
+    fn resized(image:ImagePixels,size:[usize;2]) -> Result<ImagePixels,String> {
+        let input=image::Rgba32FImage::from_raw(image.width,image.height,image.rgba).ok_or("invalid stereo buffer")?;
+        let length=size[0].checked_mul(size[1]).and_then(|n|n.checked_mul(16)).ok_or("stereo image is too large")?;
+        if image::Limits::default().max_alloc.is_some_and(|budget|length as u64>budget) {return Err("stereo image exceeds the allocation limit".into());}
+        let buf=image::imageops::resize(&input,size[0] as u32,size[1] as u32,image::imageops::FilterType::Triangle);
+        let mut out=ImagePixels::new(buf.width(),buf.height(),buf.into_raw()).map_err(|e|e.message)?;
+        out.depth=image.depth;
+        out.scalar=image.scalar;
+        out.resolution=image.resolution;
+        Ok(out)
+    }
+
+    pub(crate) fn split(self,mut image:ImagePixels,eye:usize) -> Result<ImagePixels,String> {
+        let eye=eye.min(1);
+        if let Some(axis)=self.stacked() {
+            let mut size=Self::dimensions(&image);
+            if self.flags&4!=0 {
+                size[axis]*=2;
+                image=Self::resized(image,size)?;
+            }
+            let [width,height]=Self::dimensions(&image);
+            size[axis]/=2;
+            let [w,h]=size;
+            let slot=self.slot(axis,eye);
+            if axis==0 {
+                for y in 0..height {
+                    let start=y*width*4+slot*w*4;
+                    image.rgba.copy_within(start..start+w*4,y*w*4);
+                }
+            } else if slot!=0 {
+                image.rgba.copy_within(h*width*4..h*width*8,0);
+            }
+            image.rgba.truncate(w*h*4);
+            image.width=w as u32;
+            image.height=h as u32;
+            if w==0 || h==0 {return Err("stereo image has an empty eye".into());}
+        } else if self.mode==0 {
+            let eyes=self.channel_eyes();
+            for rgba in image.rgba.as_chunks_mut::<4>().0 {
+                for i in 0..3 { if eyes[i]!=eye {rgba[i]=0.;} }
+            }
+        } else if self.mode==1 {
+            let width=image.width as usize;
+            for (i,pixel) in image.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if self.interlace_eye(i%width,i/width)!=eye {*pixel=[0.;4];}
+            }
+        } else { return Err("display-only stereo mode cannot be loaded from a file".into()); }
+        Ok(image)
+    }
+
+    pub(crate) fn combine(self,left:&ImagePixels,right:&ImagePixels) -> Result<ImagePixels,String> {
+        let [w,h]=Self::dimensions(left);
+        if Self::dimensions(right)!=[w,h] {return Err("stereo images have different dimensions".into());}
+        let mut size=[w,h];
+        let axis=self.stacked();
+        if let Some(axis)=axis {size[axis]*=2;}
+        let n=size[0].checked_mul(size[1]).and_then(|n|n.checked_mul(4)).ok_or("stereo image is too large")?;
+        if image::Limits::default().max_alloc.is_some_and(|budget|n as u64>budget/4) {return Err("stereo image exceeds the allocation limit".into());}
+        let mut rgba=Vec::with_capacity(n);
+        let pixels=[&left.rgba,&right.rgba];
+        match axis {
+            Some(0)=>for y in 0..h {
+                for i in 0..2 {let src=pixels[self.slot(0,i)];rgba.extend_from_slice(&src[y*w*4..(y+1)*w*4]);}
+            },
+            Some(1)=>for i in 0..2 {rgba.extend_from_slice(pixels[self.slot(1,i)]);},
+            _ if self.mode==0=>{
+                let eyes=self.channel_eyes();
+                for i in (0..n).step_by(4) {
+                    for c in 0..3 {rgba.push(pixels[eyes[c]][i+c]);}
+                    rgba.push(left.rgba[i+3].max(right.rgba[i+3]));
+                }
+            }
+            _ if self.mode==1=>for i in (0..n).step_by(4) {
+                let p=i/4;
+                rgba.extend_from_slice(&pixels[self.interlace_eye(p%w,p/w)][i..i+4]);
+            },
+            _=>return Err("display-only stereo mode cannot be saved to a file".into()),
+        }
+        let mut out=ImagePixels::new(size[0] as u32,size[1] as u32,rgba).map_err(|e|e.message)?;
+        out.depth=left.depth.max(right.depth);
+        out.scalar=left.scalar&&right.scalar;
+        out.resolution=left.resolution;
+        if axis.is_some() && self.flags&4!=0 {Self::resized(out,[w,h])} else {Ok(out)}
+    }
+}
+
 /// Stored pixels as a PNG, clamped and rounded to nearest. PNG keeps 16-bit
 /// samples in network order; rows are written top first.
 pub fn encode_png(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
@@ -100,37 +219,73 @@ pub fn encode_png(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
 
 /// [`encode_png`], with or without the alpha channel.
 pub fn encode_png_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, pixels.width, pixels.height);
-    encoder.set_color(if alpha {
-        png::ColorType::Rgba
-    } else {
-        png::ColorType::Rgb
-    });
-    encoder.set_depth(if depth == 8 {
-        png::BitDepth::Eight
-    } else {
-        png::BitDepth::Sixteen
-    });
-    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-    let samples = pixels
-        .rgba
-        .chunks_exact(pixels.width as usize * 4)
-        .rev()
-        .flatten()
-        .enumerate()
-        .filter(|(index, _)| alpha || index % 4 != 3)
-        .map(|(_, x)| f64::from(x.clamp(0., 1.)));
-    let bytes: Vec<u8> = if depth == 8 {
-        samples.map(|v| (v * 255.).round() as u8).collect()
-    } else {
-        samples
-            .flat_map(|v| ((v * 65535.).round() as u16).to_be_bytes())
-            .collect()
+    encode_png_pixels(pixels,depth,Channels::from_alpha(alpha),false,1)
+}
+
+pub(crate) fn encode_png_image_metadata(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<Vec<u8>, String> {
+    encode_png_image_compression(pixels, depth, alpha, 15)
+}
+
+pub(crate) fn encode_png_image_compression(
+    pixels: &ImagePixels, depth: u32, alpha: bool, compress: i64,
+) -> Result<Vec<u8>, String> {
+    encode_png_pixels(pixels, depth, Channels::from_alpha(alpha), true, png_level(compress))
+}
+
+fn png_level(compress: i64) -> u32 {
+    ((compress as f32 / 11.1111) as i32).clamp(0, 9) as u32
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Channels { Gray=1, Rgb=3, Rgba=4 }
+impl Channels {
+    fn from_alpha(alpha:bool) -> Self {if alpha {Self::Rgba} else {Self::Rgb}}
+    fn samples(self, pixels: &ImagePixels) -> impl Iterator<Item = f32> + '_ {
+        pixels.rgba.chunks_exact(pixels.width as usize * 4).rev().flat_map(move |row| self.row_samples(row))
+    }
+
+    fn row_samples(self, row:&[f32]) -> impl Iterator<Item=f32> + '_ {
+        row.as_chunks::<4>().0.iter().flat_map(move|p|{
+            let mut sample=*p;
+            if self==Self::Gray {sample[0]=p[0]*0.2126+p[1]*0.7152+p[2]*0.0722;}
+            sample.into_iter().take(self as usize)
+        })
+    }
+}
+
+fn encode_png_pixels(pixels:&ImagePixels,depth:u32,channels:Channels,resolution:bool,level:u32) -> Result<Vec<u8>,String> {
+    use ba_imaging::png_rows::{self, Options};
+    let width = pixels.width as usize * 4;
+    let read_row = |y, row: &mut [u8]| {
+        let start = (pixels.height as usize - 1 - y) * width;
+        let src = &pixels.rgba[start..start+width];
+        let quantize = |x: f32, top: f64| f64::from(x.clamp(0., 1.)) * top + 0.5;
+        if depth == 8 {
+            if channels == Channels::Rgba {
+                for (d, &s) in row.iter_mut().zip(src) { *d = quantize(s, 255.) as u8; }
+            } else {
+                for (d, s) in row.iter_mut().zip(channels.row_samples(src)) { *d = quantize(s, 255.) as u8; }
+            }
+        } else {
+            for (d, s) in row.as_chunks_mut::<2>().0.iter_mut().zip(channels.row_samples(src)) {
+                *d = (quantize(s, 65535.) as u16).to_be_bytes();
+            }
+        }
     };
-    writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
-    writer.finish().map_err(|e| e.to_string())?;
-    Ok(out)
+    png_rows::encode(Options {
+        size: [pixels.width, pixels.height],
+        color: match channels {
+            Channels::Gray => png::ColorType::Grayscale, Channels::Rgb => png::ColorType::Rgb,
+            Channels::Rgba => png::ColorType::Rgba,
+        },
+        depth: if depth == 8 { png::BitDepth::Eight } else { png::BitDepth::Sixteen },
+        resolution: resolution.then(|| png::PixelDimensions {
+            xppu: pixels.resolution[0].round() as u32,
+            yppu: pixels.resolution[1].round() as u32,
+            unit: png::Unit::Meter,
+        }),
+        level,
+    }, read_row)
 }
 
 /// Stored pixels as a half (16) or float (32) RGBA EXR; HDR values are kept.
@@ -143,6 +298,8 @@ pub fn encode_exr(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
         (p[i], p[i + 1], p[i + 2], p[i + 3])
     };
     let mut out = std::io::Cursor::new(Vec::new());
+    let [x,y]=pixels.resolution;
+    let [aspect,density]=if x.is_finite() && y.is_finite() && x>0. && y>0. {[y/x,x*0.0254]} else {[1.,72.]};
     if depth == 16 {
         let channels = SpecificChannels::rgba(|at| {
             let (r, g, b, a) = rgba(at);
@@ -153,13 +310,15 @@ pub fn encode_exr(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> {
                 f16::from_f32(a),
             )
         });
-        Image::from_channels(size, channels)
-            .write()
-            .to_buffered(&mut out)
+        let mut image=Image::from_channels(size,channels);
+        image.attributes.pixel_aspect=aspect;
+        image.layer_data.attributes.horizontal_density=Some(density);
+        image.write().to_buffered(&mut out)
     } else {
-        Image::from_channels(size, SpecificChannels::rgba(rgba))
-            .write()
-            .to_buffered(&mut out)
+        let mut image=Image::from_channels(size,SpecificChannels::rgba(rgba));
+        image.attributes.pixel_aspect=aspect;
+        image.layer_data.attributes.horizontal_density=Some(density);
+        image.write().to_buffered(&mut out)
     }
     .map_err(|e| e.to_string())?;
     Ok(out.into_inner())
@@ -171,10 +330,15 @@ pub fn encode_tiff(pixels: &ImagePixels, depth: u32) -> Result<Vec<u8>, String> 
 }
 
 /// [`encode_tiff`], with or without the alpha channel.
-pub fn encode_tiff_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<Vec<u8>, String> {
+pub fn encode_tiff_as(pixels:&ImagePixels,depth:u32,alpha:bool) -> Result<Vec<u8>,String> {
+    encode_tiff_pixels(pixels,depth,Channels::from_alpha(alpha))
+}
+
+fn encode_tiff_pixels(pixels:&ImagePixels,depth:u32,mode:Channels) -> Result<Vec<u8>,String> {
+    let alpha=mode==Channels::Rgba;
     // The alpha channel is an extra sample, named by one more entry.
-    let entries: u32 = if alpha { 11 } else { 10 };
-    let channels: u32 = if alpha { 4 } else { 3 };
+    let entries:u32=if alpha {14} else {13};
+    let channels=mode as u32;
     let sample = depth as usize / 8;
     let data_len = (pixels.rgba.len() / 4)
         .checked_mul(channels as usize * sample)
@@ -182,7 +346,8 @@ pub fn encode_tiff_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<V
         .ok_or("the image is too large for a TIFF file")?;
     // Header, the directory with its end mark, then the sample sizes.
     let bits_at = 8 + 2 + entries * 12 + 4;
-    let data_at = bits_at + channels * 2;
+    let resolution_at=bits_at+if channels==1 {0} else {channels*2};
+    let data_at = resolution_at + 16;
     data_at
         .checked_add(data_len)
         .ok_or("the image is too large for a TIFF file")?;
@@ -200,35 +365,29 @@ pub fn encode_tiff_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<V
     const LONG: u16 = 4;
     entry(256, LONG, 1, pixels.width);
     entry(257, LONG, 1, pixels.height);
-    entry(258, SHORT, channels, bits_at);
-    entry(259, SHORT, 1, 1);
-    entry(262, SHORT, 1, 2);
+    entry(258,SHORT,channels,if channels==1 {depth} else {bits_at});
+    entry(259,SHORT,1,1);
+    entry(262,SHORT,1,if channels==1 {1} else {2});
     entry(273, LONG, 1, data_at);
     entry(277, SHORT, 1, channels);
     entry(278, LONG, 1, pixels.height);
     entry(279, LONG, 1, data_len);
+    entry(282, 5, 1, resolution_at);
+    entry(283, 5, 1, resolution_at + 8);
     entry(284, SHORT, 1, 1);
+    entry(296, SHORT, 1, 3);
     if alpha {
         entry(338, SHORT, 1, 2);
     }
     out.extend(0u32.to_le_bytes());
-    for _ in 0..channels {
-        out.extend((depth as u16).to_le_bytes());
+    if channels!=1 {
+        for _ in 0..channels {out.extend((depth as u16).to_le_bytes());}
     }
-    let samples = pixels
-        .rgba
-        .chunks_exact(pixels.width as usize * 4)
-        .rev()
-        .flatten()
-        .enumerate()
-        .filter(|(index, _)| alpha || index % 4 != 3)
-        .map(|(_, x)| {
-            if x.is_nan() {
-                0.
-            } else {
-                f64::from(x.clamp(0., 1.))
-            }
-        });
+    for ppm in pixels.resolution {
+        out.extend(((ppm * 100.).round().max(1.) as u32).to_le_bytes());
+        out.extend(10000u32.to_le_bytes());
+    }
+    let samples=mode.samples(pixels).map(|x|if x.is_nan() {0.} else {f64::from(x.clamp(0.,1.))});
     if depth == 8 {
         out.extend(samples.map(|v| (v * 255.).round() as u8));
     } else {
@@ -239,20 +398,18 @@ pub fn encode_tiff_as(pixels: &ImagePixels, depth: u32, alpha: bool) -> Result<V
 
 /// A JPEG of the pixels' colour at a quality from 1 to 100.
 pub fn encode_jpeg(pixels: &ImagePixels, quality: u8) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = pixels
-        .rgba8_top_down()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-        .collect();
+    encode_jpeg_pixels(pixels,quality,Channels::Rgb)
+}
+
+fn encode_jpeg_pixels(pixels:&ImagePixels,quality:u8,channels:Channels) -> Result<Vec<u8>,String> {
+    let samples:Vec<u8>=channels.samples(pixels).map(|x|(x.clamp(0.,1.)*255.).round() as u8).collect();
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-        .encode(
-            &rgb,
-            pixels.width,
-            pixels.height,
-            image::ExtendedColorType::Rgb8,
+    use image::codecs::jpeg::{JpegEncoder,PixelDensity,PixelDensityUnit};
+    let [x,y]=pixels.resolution.map(|ppm|(ppm*0.0254).round().clamp(1.,f32::from(u16::MAX)) as u16);
+    let mut encoder=JpegEncoder::new_with_quality(&mut out,quality);
+    encoder.set_pixel_density(PixelDensity {density:(x,y),unit:PixelDensityUnit::Inches});
+    encoder.encode(
+            &samples,pixels.width,pixels.height,if channels==Channels::Gray {image::ExtendedColorType::L8} else {image::ExtendedColorType::Rgb8},
         )
         .map_err(|e| e.to_string())?;
     Ok(out)
@@ -262,12 +419,12 @@ pub fn encode_jpeg(pixels: &ImagePixels, quality: u8) -> Result<Vec<u8>, String>
 struct Output8 {
     /// 8 or 16 bits a channel, where the format has both.
     depth: u32,
-    alpha: bool,
+    channels: Channels,
     /// JPEG quality.
     quality: u8,
 }
 
-fn output_settings(scene:ba_blend::Value<'_>, name: &str) -> Result<Output8, CommandError> {
+fn output_settings(scene:ba_blend::Value<'_>) -> Output8 {
     // R_IMF_CHAN_DEPTH_16 and R_IMF_PLANES_*; a document that sets neither
     // writes 8-bit RGBA.
     let depth = if scene.int("r.im_format.depth") == 16 {
@@ -275,30 +432,13 @@ fn output_settings(scene:ba_blend::Value<'_>, name: &str) -> Result<Output8, Com
     } else {
         8
     };
-    let alpha = match scene.int("r.im_format.planes") {
-        8 => {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "Cannot save '{name}' in black and white: the native writer writes RGB or RGBA"
-                ),
-            )
-            .with_hint(
-                "Set the scene's image_settings.color_mode to RGB or RGBA, or pass raw: true.",
-            ));
-        }
-        24 => false,
-        _ => true,
-    };
+    let planes=scene.field("r.im_format.color_mode").map_or_else(||scene.int("r.im_format.planes"),|f|f.int(""));
+    let channels=match planes {8=>Channels::Gray,24=>Channels::Rgb,_=>Channels::Rgba};
     let quality = match scene.int("r.im_format.quality") {
         quality @ 1..=100 => quality as u8,
         _ => 90,
     };
-    Ok(Output8 {
-        depth,
-        alpha,
-        quality,
-    })
+    Output8 {depth,channels,quality}
 }
 
 fn srgb_decode(v: f32) -> f32 {
@@ -365,7 +505,7 @@ pub(crate) fn display_view(
 /// The image's pixels as the destination's colour space wants them.
 /// `associated` colour is divided by its alpha before the view, as Blender
 /// treats a float buffer.
-fn colour_managed(
+pub(crate) fn colour_managed(
     scene: ba_blend::Value<'_>,
     name: &str,
     mut pixels: ImagePixels,
@@ -413,8 +553,8 @@ pub(crate) fn encode_as_render(
 )->Result<Vec<u8>,CommandError>{
     let fail=|e:String|failed(format!("Cannot save image '{name}': {e}"));
     let mut pixels=colour_managed(scene,name,pixels,linear,associated,data,format)?;
-    let settings=output_settings(scene,name)?;
-    if format!="OPEN_EXR"&&(format=="JPEG"||!settings.alpha){
+    let settings=output_settings(scene);
+    if format!="OPEN_EXR"&&(format=="JPEG"||settings.channels!=Channels::Rgba){
         for pixel in pixels.rgba.as_chunks_mut::<4>().0{
             let alpha=pixel[3].clamp(0.,1.);
             if !data{for channel in &mut pixel[..3]{*channel*=alpha;}}
@@ -422,10 +562,11 @@ pub(crate) fn encode_as_render(
         }
     }
     match format{
-        "OPEN_EXR"=>encode_exr(&pixels,32).map_err(fail),
-        "TIFF"=>encode_tiff_as(&pixels,settings.depth,settings.alpha).map_err(fail),
-        "PNG"=>encode_png_as(&pixels,settings.depth,settings.alpha).map_err(fail),
-        "JPEG"=>encode_jpeg(&pixels,quality.unwrap_or(settings.quality)).map_err(fail),
+        "OPEN_EXR"=>encode_exr(&pixels,if scene.int("r.im_format.depth")==16 {16} else {32}).map_err(fail),
+        "TIFF"=>encode_tiff_pixels(&pixels,settings.depth,settings.channels).map_err(fail),
+        "PNG"=>encode_png_pixels(&pixels,settings.depth,settings.channels,true,png_level(scene.int("r.im_format.compress"))).map_err(fail),
+        "JPEG"=>encode_jpeg_pixels(&pixels,quality.unwrap_or(settings.quality),
+            if settings.channels==Channels::Gray {Channels::Gray}else{Channels::Rgb}).map_err(fail),
         _=>pixels.encoded(format).map_err(|e|fail(e.message)),
     }
 }

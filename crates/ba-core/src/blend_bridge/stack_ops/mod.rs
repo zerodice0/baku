@@ -1,13 +1,16 @@
 //! Mesh kernels which consume the evaluated result of the preceding stage.
+pub(super) mod array_merge;
 mod build;
 pub(in crate::blend_bridge) mod decimate;
 mod hook;
+pub(super) mod mirror_bisect;
 mod normal;
 mod remesh;
 pub(super) mod repeat;
 mod screw;
 pub(super) mod triangulate;
 mod uv;
+pub(super) mod volume_to_mesh;
 mod weights;
 mod weld;
 pub(in crate::blend_bridge) mod wireframe;
@@ -46,19 +49,21 @@ pub(super) fn lookup(kind: &str) -> Option<Kernel> {
         "WIREFRAME" => wireframe::apply,
         "DECIMATE" => decimate::apply,
         "REMESH" => remesh::apply,
+        "VOLUME_TO_MESH" => volume_to_mesh::apply,
         _ => return None,
     })
 }
 
 pub(super) const ORIGINAL_POINT: &str = ".ba_modifier_original_point";
+pub(super) const ORIGINAL_FACE: &str = ".ba_pi..projection_face";
 
 pub(super) fn original_point(i: usize) -> [f32; 4] {
     let tag = i + 1;
-    let [a, b, c] = [0, 8, 16].map(|shift| ((tag >> shift) & 255) as f32);
+    let [a, b, c] = [0, 11, 22].map(|shift| ((tag >> shift) & 2047) as f32);
     [a, b, c, a * a + b * b + c * c]
 }
 
-fn original_index(tag: [f32; 4]) -> Result<Option<u32>> {
+pub(super) fn original_index(tag: [f32; 4]) -> Result<Option<u32>> {
     let [a, b, c, checksum] = tag;
     if tag == [0.; 4] {
         return Ok(None);
@@ -66,11 +71,11 @@ fn original_index(tag: [f32; 4]) -> Result<Option<u32>> {
     anyhow::ensure!(
         [a, b, c]
             .into_iter()
-            .all(|v| (0. ..=255.).contains(&v) && v.fract() == 0.)
-            && checksum == a * a + b * b + c * c,
+            .all(|v| (0. ..=2047.).contains(&v) && v.fract() == 0.)
+            && c <= 1023. && checksum == a * a + b * b + c * c,
         "indexed Hook cannot use interpolated original vertex indices"
     );
-    Ok((a as u32 | (b as u32) << 8 | (c as u32) << 16).checked_sub(1))
+    Ok((a as u32 | (b as u32) << 11 | (c as u32) << 22).checked_sub(1))
 }
 const NEW: usize = usize::MAX;
 
@@ -130,7 +135,7 @@ fn face_normal(mesh: &Mesh, face: &[i32]) -> Vec3 {
     n.normalize_or_zero()
 }
 
-fn original_cage(mesh: &Mesh) -> Result<std::borrow::Cow<'_, Mesh>> {
+pub(super) fn original_cage(mesh: &Mesh) -> Result<std::borrow::Cow<'_, Mesh>> {
     if mesh.corner_edges.len() == mesh.corner_verts.len()
         && (!mesh.edges.is_empty() || mesh.corner_verts.is_empty())
     {
@@ -148,6 +153,8 @@ pub(crate) struct Remap {
     pub(crate) edge: Vec<usize>,
     pub(crate) face: Vec<usize>,
     pub(crate) corner: Vec<usize>,
+    /// A BMesh tool: elements without a source get `CustomData` defaults.
+    pub(crate) bmesh: bool,
 }
 
 fn gather<T: Clone + Default>(src: &[T], map: &[usize]) -> Vec<T> {
@@ -170,7 +177,7 @@ impl Remap {
         }
     }
 
-    fn attributes(&self, src: &Mesh, out: &mut Mesh) {
+    pub(super) fn attributes(&self, src: &Mesh, out: &mut Mesh) {
         out.name.clone_from(&src.name);
         out.old = src.old;
         out.vertex_groups.clone_from(&src.vertex_groups);
@@ -178,6 +185,26 @@ impl Remap {
         out.material_indices = gather(&src.material_indices, &self.face);
         out.sharp_edge = gather(&src.sharp_edge, &self.edge);
         out.sharp_face = gather(&src.sharp_face, &self.face);
+        out.crease_vertices = gather(&src.crease_vertices, &self.point);
+        out.crease_edges = gather(&src.crease_edges, &self.edge);
+        if !src.layers.is_empty() {
+            // Tools that do not track edges keep those their end points name.
+            let edge = if self.edge.len() == out.edges.len() {
+                std::borrow::Cow::Borrowed(self.edge.as_slice())
+            } else {
+                std::borrow::Cow::Owned(super::layer_maps::edges_by_points(&src.edges, &out.edges, &self.point))
+            };
+            out.layers = src.layers.iter().map(|layer| {
+                let map = match layer.domain {
+                    MeshDomain::Point => &self.point[..],
+                    MeshDomain::Edge => &edge[..],
+                    MeshDomain::Face => &self.face[..],
+                    MeshDomain::Corner => &self.corner[..],
+                    MeshDomain::Other => return layer.clone(),
+                };
+                layer.gather_with(map, self.bmesh)
+            }).collect();
+        }
         let remap_float2 = |f: &ba_blend::mesh::Float2Attribute| ba_blend::mesh::Float2Attribute {
             name: f.name.clone(),
             domain: f.domain,

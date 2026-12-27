@@ -216,6 +216,18 @@ fn coefficients_with_actions(
     warnings: &mut Vec<String>,
     cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
 ) -> Result<Vec<f32>> {
+    let (weights, time) = values_at_frame(blend, key, keys, frame, warnings, cached_actions)?;
+    shape::coefficients(keys, &weights, time)
+}
+
+pub(crate) fn values_at_frame(
+    blend: &Blend<'_>,
+    key: ba_blend::Value<'_>,
+    keys: &ba_blend::shape::ShapeKeys,
+    frame: f32,
+    warnings: &mut Vec<String>,
+    cached_actions: Option<(&[ba_blend::rig::Action], &ba_anim::fmodifier::Stacks)>,
+) -> Result<(Vec<f32>, f32)> {
     let mut weights: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
     let mut time = keys.time;
     if let Some(data) = action::anim_data(key) {
@@ -241,5 +253,5 @@ fn coefficients_with_actions(
         }
         binding::apply_shapes(&values, keys, &mut weights, &mut time)?;
     }
-    shape::coefficients(keys, &weights, time)
+    Ok((weights, time))
 }

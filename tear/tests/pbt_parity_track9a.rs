@@ -438,17 +438,13 @@ mod cases {
             mesh.uvs = (0..4 * w * h)
                 .map(|_| [unit(&mut next), unit(&mut next)])
                 .collect();
-            let op = Solidify {
-                thickness: 0.05 + 0.2 * unit(&mut next),
-                offset: 2. * unit(&mut next) - 1.,
-                rim: true,
+            let settings = solidify_extrude::Settings {
+                flag: solidify_extrude::RIM_FLAG,
+                offset: 0.05 + 0.2 * unit(&mut next),
+                offset_fac: 2. * unit(&mut next) - 1.,
+                ..Default::default()
             };
-            let mut shell = evaluate(
-                &mesh,
-                &[Step::Geometry(Modifier::Solidify(op), None)],
-                &mut (1 << 20),
-            )?;
-            shell_order::restore(&mesh, &mut shell).context("shell edge domain")?;
+            let shell = solidify_extrude::build(&settings, 2, &mesh, false, &mut (1 << 20))?;
             let n = mesh.positions.len() as i32;
             let (edges, faces) = (mesh.edges.len(), w * h);
             let border = 2 * (w + h);

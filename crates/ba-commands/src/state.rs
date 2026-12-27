@@ -95,6 +95,8 @@ pub struct SessionState {
     pub started_at: Instant,
     pub scratch_dir: PathBuf,
     pub(crate) clipboard: String,
+    #[cfg(feature = "script")]
+    pub(crate) python: crate::native_script_ops::PythonSession,
     /// Staged post renders share a single review slot despite their fresh
     /// output names. Ordinary renders keep their own per-output slots.
     pub(crate) post_preview: Option<PathBuf>,
@@ -179,6 +181,13 @@ impl SessionState {
         self.producer_generation
     }
 
+    /// Record a committed engine edit made by a native session actor outside command dispatch.
+    pub fn record_external_edit(&mut self) {
+        self.dirty = true;
+        self.producer_generation = self.producer_generation.wrapping_add(1);
+        self.script_touch_epoch = self.script_touch_epoch.wrapping_add(1);
+    }
+
     /// A session whose snapshot dir is [`session_dir`] in this process's scratch folder
     /// (`ba_protocol::platform::scratch_dir`).
     pub fn new(session_id: impl Into<String>) -> Self {
@@ -204,6 +213,8 @@ impl SessionState {
             started_at: Instant::now(),
             scratch_dir,
             clipboard: String::new(),
+            #[cfg(feature = "script")]
+            python: Default::default(),
             post_preview: None,
             scratch_owner,
             producer_generation: std::hash::BuildHasher::hash_one(

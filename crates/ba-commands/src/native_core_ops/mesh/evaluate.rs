@@ -219,6 +219,50 @@ pub(super) fn layers(mesh: ba_blend::Value<'_>) -> Vec<(usize, ba_blend::Value<'
     out
 }
 
+/// Build a 5.x mesh record with a CustomData allocation larger than its live layer count.
+#[cfg(test)]
+pub(super) fn fixture_layers(
+    domain: &str,
+    layers: &[(&str, i32)],
+    count: i32,
+) -> ba_blend::Blend<'static> {
+    let file = ba_blend::Blend::parse(NativeEngine::factory_startup_bytes()).unwrap();
+    let mesh = file.ids("ME").next().unwrap();
+    let start = mesh.file_offset();
+    let old = mesh.old();
+    let mut mesh_bytes = mesh.bytes().to_vec();
+    let sdna = file.dna().find("CustomDataLayer").unwrap();
+    let size = file.dna().structure(sdna).unwrap().size;
+    let name = file.dna().field(sdna, "name").unwrap().offset;
+    let ty = file.dna().field(sdna, "type").unwrap().offset;
+    let mut payload = vec![0; size * layers.len()];
+    for (row, &(label, kind)) in payload.chunks_exact_mut(size).zip(layers) {
+        row[name..name + label.len()].copy_from_slice(label.as_bytes());
+        row[ty..ty + 4].copy_from_slice(&kind.to_le_bytes());
+    }
+    let address = 0x1_0000_0000_0000u64;
+    for (field, value) in [
+        ("layers", address.to_le_bytes().to_vec()),
+        ("totlayer", count.to_le_bytes().to_vec()),
+    ] {
+        let at = mesh.field(&format!("{domain}.{field}")).unwrap().file_offset() - start;
+        mesh_bytes[at..at + value.len()].copy_from_slice(&value);
+    }
+    let delta = ba_blend::BlockDelta {
+        added: vec![ba_blend::AddedBlockSpec {
+            owner: Some(old),
+            code: *b"DATA",
+            old: address,
+            sdna,
+            count: layers.len(),
+            payload: payload.into(),
+        }],
+        changed_ids: vec![(old, mesh_bytes)],
+        ..Default::default()
+    };
+    file.with_delta(delta).unwrap()
+}
+
 /// Whether a mesh of an older file format has creases, which its vertices and edges keep in
 /// a crease layer, in a layer of the crease attributes' names, or in the edge records.
 fn layered_creases(mesh: ba_blend::Value<'_>) -> bool {
@@ -483,11 +527,17 @@ fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
         .as_ref()
         .filter(|_| stack.keeps_faces)
         .and_then(|base| triangle_faces(&surface, base));
-    let positions: Vec<[f32; 3]> = surface.local_positions.iter().map(|&p| narrow(p)).collect();
+    let mut positions: Vec<[f32; 3]> = surface.local_positions.iter().map(|&p| narrow(p)).collect();
     let mut warnings = Vec::new();
     let faces: Vec<Vec<u32>> = match (&base, &tri_face) {
         (Some(base), Some(_)) => polygons(base),
         _ => match engine.evaluated_polygon_mesh(object, &mut warnings) {
+            // Curve outputs are drawn through a ribbon surface; the evaluated
+            // mesh itself is empty.
+            Ok(Some(poly_mesh)) if poly_mesh.positions.is_empty() => {
+                positions.clear();
+                Vec::new()
+            }
             Ok(Some(poly_mesh))
                 if poly_mesh.positions.len() == positions.len()
                     && poly_mesh.face_offsets.len() > 1 =>
@@ -497,7 +547,7 @@ fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
             _ => surface.triangles.iter().map(|t| t.to_vec()).collect(),
         },
     };
-    let mut normals = if !surface.corner_normals && surface.normals.len() == positions.len() {
+    let mut normals = if !surface.corner_normals && surface.normals.len() == positions.len() && !positions.is_empty() {
         surface.normals.iter().map(|&n| narrow(n)).collect()
     } else {
         vertex_normals(&positions, &faces)
@@ -2549,49 +2599,18 @@ mod tests {
     }
 
     #[test]
-    fn creases_of_an_older_file_are_found_where_it_keeps_them() {
-        fn first_layer<'a>(mesh: ba_blend::Value<'a>, set: &str) -> ba_blend::Value<'a> {
-            mesh.field(set).unwrap().array("layers").next().unwrap()
-        }
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../ba-blend/tests/cube293.blend"
-        );
-        let read = std::fs::read(path).unwrap();
-        let bytes = ba_blend::Blend::parse(&read).unwrap().as_bytes().to_vec();
-        let file = ba_blend::Blend::parse(&bytes).unwrap();
-        let mesh = file.ids("ME").next().unwrap();
-        let creased = |edits: &[(usize, &[u8])]| {
-            let mut edited = bytes.clone();
-            for &(at, value) in edits {
-                edited[at..at + value.len()].copy_from_slice(value);
-            }
-            let file = ba_blend::Blend::parse(&edited).unwrap();
+    fn creases_in_live_edge_and_vertex_layers_are_found() {
+        let creased = |domain, name, ty, count| {
+            let file = fixture_layers(domain, &[(name, ty)], count);
             layered_creases(file.ids("ME").next().unwrap())
         };
-        // As saved, the cube has none.
-        assert!(!creased(&[]));
-        // A crease in an edge record.
-        let edge = mesh.array("medge").nth(3).unwrap();
-        assert!(creased(&[(
-            edge.field("crease").unwrap().file_offset(),
-            &[128]
-        )]));
-        // A crease layer on the edges or the vertices, by type or by name.
-        let crease = 31i32.to_le_bytes();
-        let kind = |set: &str| first_layer(mesh, set).field("type").unwrap().file_offset();
-        assert!(creased(&[(kind("edata"), &crease)]));
-        assert!(creased(&[(kind("vdata"), &crease)]));
-        let name = first_layer(mesh, "edata").field("name").unwrap().file_offset();
-        assert!(creased(&[(name, b"crease_edge\0")]));
-        assert!(creased(&[(name, b"crease_vert\0")]));
-        // Not one on the faces, and not one past the set's count.
-        assert!(!creased(&[(kind("pdata"), &crease)]));
-        let count = mesh.field("edata.totlayer").unwrap().file_offset();
-        assert!(!creased(&[
-            (kind("edata"), &crease),
-            (count, &0i32.to_le_bytes())
-        ]));
+        assert!(!creased("edge_data", "Other", 0, 1));
+        assert!(creased("edge_data", "", LAYER_CREASE as i32, 1));
+        assert!(creased("vert_data", "", LAYER_CREASE as i32, 1));
+        assert!(creased("edge_data", "crease_edge", 0, 1));
+        assert!(creased("vert_data", "crease_vert", 0, 1));
+        assert!(!creased("face_data", "", LAYER_CREASE as i32, 1));
+        assert!(!creased("edge_data", "crease_edge", 0, 0));
     }
     #[test]
     fn smoothing_runs_on_the_gpu_when_there_is_one() {
@@ -2991,7 +3010,14 @@ mod tests {
         h.engine
             .create_modifier(cube, "SUBSURF", "Subdivision")
             .unwrap();
-        h.engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint").unwrap();
+        let paint = h.engine.create_modifier(cube, "DYNAMIC_PAINT", "Paint").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        assert!(h.engine.dynamic_paint_type_toggle(cube, "CANVAS").unwrap());
+        let canvas = h.engine.dynamic_paint_canvas(cube).unwrap().unwrap();
+        let surface = h.engine.dynamic_paint_active_surface(canvas).unwrap().unwrap();
+        let cache = h.engine.ptr(surface, "pointcache").unwrap().unwrap();
+        h.engine.set_json(cache, "filepath", json!(directory.path())).unwrap();
+        h.engine.set_json(cache, "use_external", json!(true)).unwrap();
         let before = h.engine.exact_save().to_vec();
         let objects = capture::objects(&h.engine).unwrap().len();
         // A partially evaluated scene mesh must not be returned or applied as an exact result.
@@ -3032,7 +3058,6 @@ mod tests {
         assert_eq!(h.engine.frame(), 1);
 
         // Hidden from viewports, the modifier is not part of the mesh that is asked for.
-        let paint = h.engine.find_modifier(cube, "Paint").unwrap();
         h.engine
             .set_json(paint, "show_viewport", json!(false))
             .unwrap();

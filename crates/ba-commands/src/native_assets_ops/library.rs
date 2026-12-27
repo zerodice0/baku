@@ -64,13 +64,26 @@ pub(crate) fn read_library_file(files: &dyn FileHost, path: &str) -> Result<Vec<
     files.read(&source).map_err(|error| ba_core::dom::ShimError::invalid(error.message))
 }
 
+pub(crate) fn project_library(files: &dyn FileHost, path: &str, selection: linker::Projection<'_>)
+    -> ba_blend::Result<Option<Blend<'static>>>
+{
+    let source = files.source(Path::new(path)).map_err(|e| std::io::Error::other(e.message))?;
+    if !std::fs::metadata(&source)?.is_file() {
+        return Err(ba_blend::Error::Invalid("library must be a regular file"));
+    }
+    let file = std::fs::File::open(source)?;
+    if !file.metadata()?.is_file() { return Err(ba_blend::Error::Invalid("library must be a regular file")); }
+    linker::read_selected(file, selection)
+}
+
 pub(crate) fn library_json(
     engine: &mut NativeEngine,
     files: &dyn FileHost,
     op: &str,
     payload: &Value,
 ) -> Result<Value, CommandError> {
-    let raw = engine.library_json_with_reader(op, &payload.to_string(), |path| read_library_file(files, path))?;
+    let raw = engine.library_json_with_projection(op, &payload.to_string(),
+        |path| read_library_file(files, path), |path, selected| project_library(files, path, selected))?;
     serde_json::from_str(&raw).map_err(|e| {
         CommandError::new(
             ErrorCode::InternalError,
@@ -218,7 +231,7 @@ pub fn load(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
         .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
     {
         if params.get("datablocks").is_some()
-            || ["link", "override", "assets_only", "reuse_local", "relative"]
+            || ["link", "pack", "override", "assets_only", "reuse_local", "relative"]
                 .iter()
                 .any(|key| params[key] == true)
         {
@@ -269,6 +282,7 @@ pub fn load(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comman
     let payload = json!({
         "path": path,
         "link": link,
+        "pack": flag(params, "pack", false)?,
         "override": make_override,
         "relative": flag(params, "relative", false)?,
         "assets_only": assets_only,

@@ -74,7 +74,7 @@ struct SlotUse {
     identifier_field: Option<&'static str>,
 }
 
-fn slot_users(file: &Blend<'_>, action: u64) -> Result<Vec<SlotUse>> {
+fn slot_users(file: &Blend<'_>, action: u64, editing: bool) -> Result<Vec<SlotUse>> {
     let mut uses = Vec::new();
     for block in file.blocks().iter().filter(|b| b.old != 0 && b.code[2..] == [0,0]) {
         let owner = block.old;
@@ -85,7 +85,7 @@ fn slot_users(file: &Blend<'_>, action: u64) -> Result<Vec<SlotUse>> {
             let Some(raw) = id.get(meta.old) else { continue; };
             let (action_field,slot_field) = animation_binding_fields(raw)?;
             if raw.ptr(action_field) == action {
-                if id.ptr("id.lib") != 0 { return Err(ShimError::unsupported(format!("moving a slot used by linked ID {:?}", id.id_name()))); }
+                if editing && id.ptr("id.lib") != 0 { return Err(ShimError::unsupported(format!("moving a slot used by linked ID {:?}", id.id_name()))); }
                 uses.push(SlotUse {binding: Key::data(owner, meta.old), slot: raw.int(slot_field), action_field, slot_field, identifier_field: slot_identifier_field(raw) });
             }
             if ty == "AnimData" && raw.ptr("tmpact") == action && raw.field("tmp_slot_handle").is_some() {
@@ -98,6 +98,26 @@ fn slot_users(file: &Blend<'_>, action: u64) -> Result<Vec<SlotUse>> {
 }
 
 impl NativeEngine {
+    pub fn editor_action_slot_users(&self, action: Handle) -> Result<HashMap<i64, Vec<Handle>>> {
+        let mut users = HashMap::<i64, Vec<Handle>>::new();
+        let mut seen = HashSet::new();
+        for usage in slot_users(self.document(), action.old(), false)? {
+            let owner = usage.binding.owner;
+            let id = self.handle(Key::id(owner))?;
+            let raw = self.value(id)?;
+            let user = if raw.ty() != "bNodeTree" && let Some(tree) = raw.follow("nodetree")
+                && let Some(ad) = tree.follow("adt")
+                && (ad.old() == usage.binding.old || ad.list("nla_tracks").any(|track| {
+                    track.list("strips").any(|strip| strip.old() == usage.binding.old)
+                }))
+            {
+                self.handle(Key::data(owner, tree.old()))?
+            } else { id };
+            if seen.insert((usage.slot, user)) { users.entry(usage.slot).or_default().push(user); }
+        }
+        Ok(users)
+    }
+
     pub fn merge_action_slot(&mut self, source: Handle, old_slot: Handle, target: Handle) -> Result<()> {
         self.writable(source)?;
         self.writable(target)?;
@@ -115,7 +135,7 @@ impl NativeEngine {
         let (code, name) = identifier.split_at_checked(2).ok_or_else(|| ShimError::invalid("invalid action slot identifier"))?;
         let kind = SLOT_TYPES.iter().find(|(_, key)| *key == code).map(|(kind, _)| *kind)
             .ok_or_else(|| ShimError::unsupported(format!("target type {code:?} for slot {identifier:?}")))?;
-        let uses = slot_users(self.document(), source.old())?;
+        let uses = slot_users(self.document(), source.old(), true)?;
         let owners: HashSet<_> = uses.iter().filter(|u| u.slot == handle).map(|u| u.binding.owner).collect();
         let from = self.collection_items(source, "channelbags")?.into_iter()
             .find(|&bag| self.value(bag).is_ok_and(|b| b.int("slot_handle") == handle));
@@ -165,7 +185,7 @@ impl NativeEngine {
         if layers > 1 || keyframes > 1 { return Err(ShimError::unsupported("separating slots in a multi-layer action")); }
         let mut slots = self.collection_items(source, "slots")?;
         if slots.is_empty() { return Ok(()); }
-        let uses = slot_users(self.document(), source.old())?;
+        let uses = slot_users(self.document(), source.old(), true)?;
         let mut moved = HashSet::new();
         let flag_field = if has_field(a.file(), "ActionSlot", "slot_flags") { "slot_flags" } else { "flag" };
         for old_slot in slots.drain(..).rev() {

@@ -1,9 +1,7 @@
 use super::super::{
-    boolean, charge,
-    mesh_nodes::{Data, Domain, Geo, Storage},
-    nodes_geometry, stack_geometry,
+    Step, alembic_subd, boolean, charge, evaluate_ordered,
+    mesh_nodes::{Data, Domain, Geo, Storage, HIDDEN_LAYER},
     stack_ops::triangulate::{beautify, split_quad},
-    subdivision,
 };
 use super::gn_primitives::{face, flat, polygon};
 use anyhow::{Context, Result, ensure};
@@ -336,110 +334,206 @@ pub(super) fn dual(src: &Geo, keep_boundary: bool, budget: &mut usize) -> Result
 }
 
 pub(super) fn boolean_mesh(
-    file: &Blend<'_>,
-    first: Option<&Geo>,
-    others: &[&Geo],
+    base: Option<&Geo>,
+    operands: &[&Geo],
     op: boolean::Operation,
+    solver: boolean::Solver,
+    edge_attr: &str,
     budget: &mut usize,
-) -> Result<Geo> {
-    let mut materials = Vec::new();
-    for geo in first.into_iter().chain(others.iter().copied()) {
-        ensure!(
-            geo.weights.is_empty()
-                && geo.attrs.iter().all(|a| matches!(
-                    a.name.as_str(),
-                    "material_index" | "sharp_face"
-                ) || a.name.starts_with(".ba_uv.")
-                    || geo.active_uv.as_deref() == Some(a.name.as_str())),
-            "unsupported Boolean attribute propagation"
-        );
-        for &id in &geo.materials {
-            if !materials.contains(&id) {
-                materials.push(id);
+) -> Result<Option<Geo>> {
+    use std::borrow::Cow;
+    use glam::Mat4;
+    fn direct_mesh(g: &Geo) -> Option<&Geo> {
+        std::iter::once(g).chain(g.components.iter().map(|c| c.as_ref())).find(|g| {
+            !g.cloud && g.curves.is_none() && g.volume.is_none() && g.layers.is_none()
+                && ((g.instances.is_none() && g.components.is_empty()) || !g.positions.is_empty())
+        })
+    }
+    let mut parts = Vec::new();
+    if let Some(base) = base.and_then(direct_mesh) { parts.push((base,Mat4::IDENTITY)); }
+    for &part in operands {
+        if let Some(mesh) = direct_mesh(part) { parts.push((mesh,Mat4::IDENTITY)); }
+        if let Some(instances) = &part.instances {
+            for (&handle, &transform) in instances.handles.iter().zip(&instances.transforms) {
+                if let Some(mesh) = instances.references.get(handle as usize)
+                    .and_then(Option::as_deref).and_then(direct_mesh)
+                {
+                    let matrix = if matches!(solver, boolean::Solver::Exact(_)) {
+                        boolean::exact::clean_transform(transform)
+                    } else { transform };
+                    parts.push((mesh,matrix));
+                }
             }
         }
     }
-    if materials.is_empty() {
-        materials.push(0);
+    let Some((_, first)) = parts.first() else { return Ok(None); };
+    if let boolean::Solver::Float(epsilon) = solver {
+        return Ok(Some(boolean::apply_float_nodes(&parts,op,epsilon,budget)?));
     }
-    let to_mesh = |g: &Geo| g.to_mesh(&g.materials, &materials);
-    let base = first.map(to_mesh).transpose()?.unwrap_or_default();
-    let others = others
-        .iter()
-        .map(|g| to_mesh(g))
-        .collect::<Result<Vec<_>>>()?;
-    let engine = ba_geonodes_gpu::Engine::cpu();
-    let cage = nodes_geometry::build_input(&engine, &base, materials.len())?;
-    let operand = boolean::local_operand(op, others, materials.len());
-    let mut uv = base.uvs.to_vec();
-    let cage = boolean::apply(&engine, &cage, &mut uv, &operand, budget)?;
-    let mut output = nodes_geometry::lower_output(&engine, &cage)?;
-    output.uvs = uv.into();
-    stack_geometry::edges(&mut output)?;
-    Geo::from_mesh(file, &output, &materials, false)
+    let first_reflected = first.determinant() < 0.0;
+    let preserve_winding = !matches!(solver, boolean::Solver::Manifold);
+    let mut inputs = Vec::with_capacity(parts.len());
+    for (part,matrix) in parts {
+        let reflected = preserve_winding && (matrix.determinant()<0.0) != first_reflected;
+        if !reflected && matrix==Mat4::IDENTITY && part.instances.is_none() && part.components.is_empty() {
+            inputs.push(Cow::Borrowed(part));
+        } else {
+            charge(budget,part.positions.len().max(part.corner_verts.len()))?;
+            let mut mesh = part.clone();
+            mesh.instances = None;
+            mesh.components.clear();
+            boolean::exact::transformed(&mut mesh,matrix,reflected)?;
+            inputs.push(Cow::Owned(mesh));
+        }
+    }
+    let parts: Vec<_> = inputs.iter().map(Cow::as_ref).collect();
+    let mut output = boolean::apply_geos(&parts, op, solver, false, budget)?;
+    if !output.geo.edges.is_empty() {
+        output.geo.set_attr(edge_attr, Domain::Edge, Data::Bool(output.intersecting), Storage::Array);
+    }
+    Ok(Some(output.geo))
+}
+
+pub(super) struct SubsurfOptions {
+    pub levels: u32,
+    pub quality: u32,
+    pub limit: bool,
+    pub uv_smooth: u8,
+    pub preserve_corners: bool,
+    pub creases: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+fn topology_mesh(source: &Geo) -> Result<ba_blend::mesh::Mesh> {
+    use ba_blend::mesh::{ATTR_BYTE_COLOR, ATTR_FLOAT4X4, ATTR_FLOAT_COLOR, AttributeLayer, MeshDomain};
+    let mut mesh = source.to_mesh(&source.materials, &source.materials)?;
+    // The shared topology kernels consume typed columns, not the domain
+    // aliases used by the field evaluator and shader bindings.
+    let mut colors = std::mem::take(&mut mesh.colors);
+    colors.retain(|color| source.attr(&format!(".ba_col_rgb.{}", color.name)).is_some());
+    for color in colors {
+        let kind = if source.attr(&format!(".ba_col_byte.{}", color.name)).is_some_and(
+            |attr| matches!(&attr.data, Data::Bool(values) if values.first() == Some(&true)),
+        ) {
+            ATTR_BYTE_COLOR
+        } else {
+            ATTR_FLOAT_COLOR
+        };
+        mesh.set_layer(AttributeLayer::from_colors(&color.name, color.domain, kind, &color.values));
+    }
+    source.decode_layers(&[], &mut mesh, false);
+    for attr in &source.attrs {
+        if attr.name.starts_with(HIDDEN_LAYER)
+            || attr.name.starts_with(".ba_uv.")
+            || attr.name.starts_with(".ba_f2.")
+            || attr.name.starts_with(".ba_col_")
+            || matches!(attr.name.as_str(), "position" | "custom_normal")
+            || mesh.uv_maps.iter().chain(&mesh.float2_attributes).any(|uv| uv.name == attr.name)
+            || mesh.layer(&attr.name).is_some()
+        {
+            continue;
+        }
+        let domain = match attr.domain {
+            Domain::Point => MeshDomain::Point,
+            Domain::Edge => MeshDomain::Edge,
+            Domain::Face => MeshDomain::Face,
+            Domain::Corner => MeshDomain::Corner,
+        };
+        let mut layer = match &attr.data {
+            Data::Bool(values) => AttributeLayer::from_bools(&attr.name, domain, values),
+            Data::Int(values) => AttributeLayer::from_ints(&attr.name, domain, values),
+            Data::Float(values) => AttributeLayer::from_floats(&attr.name, domain, values),
+            Data::Vector(values) => AttributeLayer::from_vectors(&attr.name, domain, values),
+            Data::Matrix(values) => AttributeLayer {
+                name: attr.name.clone(),
+                domain,
+                data_type: ATTR_FLOAT4X4,
+                single: false,
+                data: values.iter().flat_map(|value| value.to_cols_array()).flat_map(f32::to_le_bytes).collect(),
+            },
+        };
+        layer.single = attr.storage == Storage::Single;
+        mesh.set_layer(layer);
+    }
+    Ok(mesh)
+}
+
+pub(super) fn bevel(
+    file: &Blend<'_>, source: &Geo, fields: super::super::bm_bevel::GeometryBevel,
+    vertices: bool, segments: usize, shape: f32, profile: &[[f32; 3]], budget: &mut usize,
+) -> Result<Option<Geo>> {
+    let mesh = topology_mesh(source)?;
+    let Some(mesh) = super::super::bm_bevel::geometry_bevel(&mesh, fields, vertices, segments, shape, profile, budget)
+    else { return Ok(None); };
+    from_topology_mesh(file, source, mesh).map(Some)
 }
 
 pub(super) fn subsurf(
     file: &Blend<'_>,
     source: &Geo,
-    levels: u32,
-    quality: u32,
-    limit: bool,
-    uv_smooth: u8,
+    options: SubsurfOptions,
     budget: &mut usize,
 ) -> Result<Geo> {
-    ensure!(
-        !source.custom_normals,
-        "unsupported subdivision custom normals"
-    );
-    if !source.edges.is_empty() {
-        let mut used = vec![false; source.edges.len()];
-        for &e in &source.corner_edges {
-            used[e as usize] = true;
+    let SubsurfOptions { levels, quality, limit, uv_smooth, preserve_corners, creases } = options;
+    if source.edges.is_empty() && source.face_offsets.len() < 2 {
+        return Ok(source.clone());
+    }
+    let mut mesh = topology_mesh(source)?;
+    let mut flags = uv_smooth;
+    if let Some((vertices, edges)) = creases {
+        flags |= alembic_subd::USE_CREASES;
+        mesh.crease_vertices = vertices;
+        mesh.crease_edges = edges;
+        // The authored layers are overwritten with the socket inputs in
+        // Blender and then removed again once subdivision has finished.
+        mesh.layers.retain(|layer| !matches!(layer.name.as_str(), "crease_vert" | "crease_edge"));
+    }
+    if preserve_corners {
+        flags |= alembic_subd::PRESERVE_BOUNDARY_CORNERS;
+    }
+    if !limit {
+        flags |= alembic_subd::RECURSIVE;
+    }
+    let op = ba_geonodes_gpu::Modifier::Subsurf(ba_geonodes_gpu::Subsurf { levels, simple: false });
+    let out = evaluate_ordered(&mesh, &[Step::SubdivisionUv(op, quality, flags)], budget, None)?;
+    from_topology_mesh(file, source, out)
+}
+
+fn from_topology_mesh(file: &Blend<'_>, source: &Geo, mut out: ba_blend::mesh::Mesh) -> Result<Geo> {
+    use ba_blend::mesh::{ATTR_BYTE_COLOR, ATTR_FLOAT4X4, ATTR_FLOAT_COLOR, MeshDomain};
+    for layer in &out.layers {
+        if matches!(layer.data_type, ATTR_BYTE_COLOR | ATTR_FLOAT_COLOR)
+            && let Some(values) = layer.float_components()
+        {
+            out.colors.push(ba_blend::mesh::ColorAttribute {
+                name: layer.name.clone(),
+                domain: layer.domain,
+                values: values.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect(),
+            });
         }
-        ensure!(
-            !used.contains(&false),
-            "unsupported subdivision of loose edges"
+    }
+    let mut result = Geo::from_mesh(file, &out, &source.materials, false)?;
+    for layer in out.layers.iter().filter(|layer| layer.data_type == ATTR_BYTE_COLOR) {
+        let domain = match layer.domain {
+            MeshDomain::Point => Domain::Point,
+            MeshDomain::Edge => Domain::Edge,
+            MeshDomain::Face => Domain::Face,
+            MeshDomain::Corner => Domain::Corner,
+            MeshDomain::Other => continue,
+        };
+        result.set_attr(
+            &format!(".ba_col_byte.{}", layer.name),
+            domain,
+            Data::Bool(vec![true; layer.len()]),
+            Storage::Single,
         );
     }
-    ensure!(
-        source.weights.is_empty()
-            && source.attrs.iter().all(|a| matches!(
-                a.name.as_str(),
-                "material_index" | "sharp_face"
-            ) || a.name.starts_with(".ba_uv.")
-                || source.active_uv.as_deref() == Some(a.name.as_str())),
-        "unsupported subdivision attribute propagation"
-    );
-    charge(
-        budget,
-        source
-            .size()
-            .checked_mul(4usize.pow(levels))
-            .context("subdivision size overflow")?,
-    )?;
-    let engine = ba_geonodes_gpu::Engine::cpu();
-    let mesh = source.to_mesh(&source.materials, &source.materials)?;
-    let cage = nodes_geometry::build_input(&engine, &mesh, source.materials.len())?;
-    let subdiv = ba_geonodes_gpu::Subsurf { levels, simple: false };
-    let (mut refined, source_has_two_faces_per_edge) = subdiv.apply_with_source_domain(&engine, &cage)?;
-    if limit {
-        subdivision::project(&engine, &mut refined, Some((&cage, levels, quality)), source_has_two_faces_per_edge)?;
+    for attr in source.attrs.iter().filter(|attr| matches!(&attr.data, Data::Matrix(_))) {
+        let column = super::mesh_nodes::hidden_name(&attr.name, ATTR_FLOAT4X4, 0);
+        if let Some(refined) = result.attrs.iter_mut().find(|candidate| candidate.name == column) {
+            refined.name.clone_from(&attr.name);
+        }
     }
-    let op = ba_geonodes_gpu::Modifier::Subsurf(subdiv);
-    let mut out = nodes_geometry::lower_output(&engine, &refined)?;
-    if !mesh.uvs.is_empty() {
-        out.uvs = super::super::super::corner_uv::remap_corners_uv(
-            &op,
-            &cage,
-            &refined,
-            &mesh.uvs,
-            Some((uv_smooth, quality)),
-        )?
-        .into();
-    }
-    stack_geometry::edges(&mut out)?;
-    Geo::from_mesh(file, &out, &source.materials, false)
+    Ok(result)
 }
 
 fn planar_hull(points: &[DVec3]) -> Option<Geo> {
@@ -592,19 +686,6 @@ pub(super) fn hull(src: &Geo, budget: &mut usize) -> Result<Geo> {
     Ok(out)
 }
 
-/// Return hull polygons indexed into the original point set for destructive edits.
-pub(crate) fn edit_hull(positions: Vec<[f32;3]>) -> Result<Vec<Vec<usize>>> {
-    let key=|p:[f32;3]|p.map(|v|if v==0. {0}else{v.to_bits()});
-    let indices:HashMap<_,_>=positions.iter().copied().enumerate().map(|(i,p)|(key(p),i)).collect();
-    ensure!(positions.len()==indices.len(), "coincident input points need Blender's hull attribute ownership");
-    let input=Geo{positions, ..Geo::default()};
-    let mut budget=usize::MAX;
-    let result=hull(&input, &mut budget)?;
-    let verts=result.positions.iter().map(|&p|indices.get(&key(p)).copied().context("convex hull added a non-input point")).collect::<Result<Vec<_>>>()?;
-    Ok(result.face_offsets.windows(2).map(|span|result.corner_verts[span[0] as usize..span[1] as usize]
-        .iter().map(|&i|verts[i as usize]).collect()).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::super::gn_instances::{InstanceInput, instance_on_points, realize_instances};
@@ -716,8 +797,8 @@ mod tests {
         )
         .unwrap();
         let hits = [
-            tree.raycast([0.25, 0.25, 1.0], [0.0, 0.0, -4.0], 2.0),
-            tree.raycast([0.25, 0.25, 1.0], [0.0, 0.0, -4.0], 0.5),
+            tree.view().raycast([0.25, 0.25, 1.0], [0.0, 0.0, -4.0], 2.0),
+            tree.view().raycast([0.25, 0.25, 1.0], [0.0, 0.0, -4.0], 0.5),
         ];
         let hit = hits[0].as_ref().unwrap();
         assert_eq!(hit.position, [0.25, 0.25, 0.0]);

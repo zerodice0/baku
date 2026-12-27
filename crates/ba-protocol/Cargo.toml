@@ -8,6 +8,7 @@ license.workspace = true
 farm = []
 
 [dependencies]
+postcard = { version = "1", features = ["alloc"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

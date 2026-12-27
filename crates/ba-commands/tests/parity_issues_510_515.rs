@@ -575,7 +575,8 @@ fn issue_514_skinned_multi_clip_gltf_import_is_fast_and_enforces_timeout() {
         .expect("skinned 24-clip GLB import should succeed");
     let elapsed = t0.elapsed().as_secs_f64();
     let r = &res["result"];
-    assert_eq!(r["objs"], 4);
+    // Three meshes, the armature and its bones' custom shape icosphere.
+    assert_eq!(r["objs"], 5);
     assert_eq!(r["arms"], 1);
     assert_eq!(r["bones"], num_bones);
     assert_eq!(r["actions"], num_clips);

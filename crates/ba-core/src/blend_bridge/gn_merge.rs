@@ -1,6 +1,7 @@
 //! Merge by Distance (all vertices): the KD-tree duplicate pass and the
 //! welding topology and attribute mixing of `mesh_merge_verts.cc`.
 
+use super::layer_maps::{MergeMaps, NEW};
 use super::mesh_nodes::{Attr, Data, Domain, Geo, Kind, Storage};
 use anyhow::{Result, ensure};
 use ba_blend::{Blend, mesh::Mesh as BlendMesh};
@@ -354,10 +355,26 @@ pub(in crate::blend_bridge::eval) fn weld_mesh(
     distance: f32,
 ) -> Result<BlendMesh> {
     let geo = Geo::from_mesh(file, mesh, materials, authored)?;
-    match merge_by_distance_all(&geo, selection, distance)? {
-        Some(welded) => welded.to_mesh(materials, slots),
-        None => Ok(mesh.clone()),
+    let Some(targets) = distance_targets(&geo.positions, selection, distance)? else {
+        return Ok(mesh.clone());
+    };
+    welded_mesh(&geo, mesh, targets, true, materials, slots)
+}
+
+/// Weld `geo` (read from `mesh`) and carry the generic layers of `mesh`.
+fn welded_mesh(
+    geo: &Geo, mesh: &BlendMesh, targets: Vec<i32>, mix: bool, materials: &[u64], slots: &[u64],
+) -> Result<BlendMesh> {
+    let mut maps = None;
+    let want = (!mesh.layers.is_empty()).then_some(&mut maps);
+    let Some(welded) = weld_targets(geo, targets, mix, want)? else {
+        return Ok(mesh.clone());
+    };
+    let mut out = welded.to_mesh(materials, slots)?;
+    if let Some(maps) = maps {
+        out.layers = maps.apply(&mesh.layers);
     }
+    Ok(out)
 }
 
 pub(super) fn merge_by_distance_connected(
@@ -390,10 +407,11 @@ pub(super) fn merge_by_distance_connected(
         parents[b]=a;
     }
     let targets=(0..parents.len()).map(|i|root(&mut parents,i) as i32).collect();
-    weld_targets(geo,targets)
+    weld_targets(geo, targets, true, None)
 }
 
 /// Weld each source into its target. Targets may themselves map to another vertex.
+/// `mix` averages the data of merged elements; otherwise the target's is kept.
 pub(in crate::blend_bridge::eval) fn weld_mesh_pairs(
     file: &Blend<'_>,
     mesh: &BlendMesh,
@@ -401,13 +419,24 @@ pub(in crate::blend_bridge::eval) fn weld_mesh_pairs(
     slots: &[u64],
     authored: bool,
     pairs: &[(usize, usize)],
+    mix: bool,
 ) -> Result<BlendMesh> {
     let geo = Geo::from_mesh(file, mesh, materials, authored)?;
     let targets = pair_targets(geo.positions.len(), pairs)?;
-    match weld_targets(&geo, targets)? {
-        Some(welded) => welded.to_mesh(materials, slots),
-        None => Ok(mesh.clone()),
+    welded_mesh(&geo, mesh, targets, mix, materials, slots)
+}
+
+pub(in crate::blend_bridge::eval) fn weld_array_targets(
+    file: &Blend<'_>,
+    mesh: &BlendMesh,
+    materials: &[u64],
+    targets: Vec<i32>,
+) -> Result<Option<BlendMesh>> {
+    let geo = Geo::from_mesh(file, mesh, materials, false)?;
+    if targets.iter().enumerate().all(|(v, &target)| target == v as i32) {
+        return Ok(None);
     }
+    welded_mesh(&geo, mesh, targets, false, materials, materials).map(Some)
 }
 
 fn pair_targets(n: usize, pairs: &[(usize, usize)]) -> Result<Vec<i32>> {
@@ -448,7 +477,7 @@ pub(super) fn merge_by_distance_all(
     let Some(targets) = distance_targets(&geo.positions, selection, distance)? else {
         return Ok(None);
     };
-    weld_targets(geo, targets)
+    weld_targets(geo, targets, true, None)
 }
 
 fn distance_targets(
@@ -565,7 +594,9 @@ fn distance_targets(
     Ok(Some(vert_target))
 }
 
-fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
+fn weld_targets(
+    geo: &Geo, vert_target: Vec<i32>, mix_vertex_edge_data: bool, maps: Option<&mut Option<MergeMaps>>,
+) -> Result<Option<Geo>> {
     let nverts = geo.positions.len();
     let removed_verts = vert_target
         .iter()
@@ -760,7 +791,11 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
             };
         }
     }
-    let (_, vert_mixed) = groups_map(&vert_target, &vert_survivors, &vert_src_to_dst);
+    let vert_mixed = if mix_vertex_edge_data {
+        groups_map(&vert_target, &vert_survivors, &vert_src_to_dst).1
+    } else {
+        Vec::new()
+    };
 
     // Edge propagation.
     let edge_survivors: Vec<usize> = (0..edges.len())
@@ -784,7 +819,11 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
             };
         }
     }
-    let (_, edge_mixed) = groups_map(&edge_target, &edge_survivors, &edge_src_to_dst);
+    let edge_mixed = if mix_vertex_edge_data {
+        groups_map(&edge_target, &edge_survivors, &edge_src_to_dst).1
+    } else {
+        Vec::new()
+    };
 
     // Attributes: Point.
     let mut out_attrs: Vec<Attr> = Vec::new();
@@ -1057,13 +1096,13 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
     };
     let result = Geo {
         positions,
-        edges: dst_edges,
-        corner_verts: dst_corner_verts,
-        corner_edges: dst_corner_edges,
+        edges: dst_edges.into(),
+        corner_verts: dst_corner_verts.into(),
+        corner_edges: dst_corner_edges.into(),
         face_offsets: if dst_faces_num == 0 {
-            Vec::new()
+            Default::default()
         } else {
-            face_offsets
+            face_offsets.into()
         },
         attrs: out_attrs,
         groups: geo.groups.clone(),
@@ -1079,5 +1118,15 @@ fn weld_targets(geo: &Geo, vert_target: Vec<i32>) -> Result<Option<Geo>> {
         ..Geo::default()
     };
     result.check()?;
+    if let Some(maps) = maps {
+        let mut face = kept_src_faces.clone();
+        face.resize(dst_faces_num, NEW);
+        *maps = Some(MergeMaps {
+            point: MergeMaps::groups(&vert_survivors, &vert_mixed),
+            edge: MergeMaps::groups(&edge_survivors, &edge_mixed),
+            face,
+            corner: MergeMaps::groups(&corner_dst_to_src, &corner_mixed),
+        });
+    }
     Ok(Some(result))
 }

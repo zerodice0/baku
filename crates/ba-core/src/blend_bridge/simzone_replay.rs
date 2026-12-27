@@ -73,7 +73,8 @@ pub(super) fn evaluate(
     remaining: &mut usize,
     step: super::Step,
     allow_disk: bool,
-) -> Result<(Option<Rc<Geo>>, Option<super::Step>)> {
+    viewer: Option<&gn_viewer::Path>,
+) -> Result<(super::StepOutput, Option<super::Step>)> {
     let frame = step.frame;
     let file = frame_copy(file, frame)?;
     let mut objects: Vec<_> = file.objects().collect();
@@ -143,15 +144,5 @@ pub(super) fn evaluate(
         input.clone()
     };
     let overrides = file.get(modifier).and_then(ModifierInputs::read);
-    evaluate_group_step(
-        &file,
-        None,
-        group,
-        input,
-        remaining,
-        Some(&ctx),
-        object,
-        overrides,
-        Some(step),
-    )
+    super::run_step(&file,None,group,input,remaining,Some(&ctx),object,overrides,Some(step),viewer,true)
 }

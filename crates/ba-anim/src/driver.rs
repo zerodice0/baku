@@ -7,12 +7,12 @@
 //! same zero fallback as other unresolved variables.
 
 use crate::action::Values;
-use crate::driver_vm::{MAX_VALUE_LEN, Val};
+use crate::driver_vm::{MAX_VALUE_LEN, NumKind, Val};
 pub use crate::driver_vm::{CompileError, CompiledExpr, EvalError, MAX_EXPRESSION_BYTES};
 use anyhow::{Context, bail};
 use ba_blend::{Endian, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const CONSTRAINT_OFF: i64 = 1 << 9;
 const KEYBLOCK_MUTE: i64 = 1 << 0;
@@ -49,6 +49,13 @@ pub struct Drivers {
     /// value read. Blender only writes an animated value that differs from
     /// the stored one, so an equal value leaves the variable as read.
     guards: Vec<((String, i32), f32)>,
+    cached: Mutex<Vec<Option<DriverSample>>>,
+}
+
+struct DriverSample {
+    frame: Option<f32>,
+    variables: Vec<f64>,
+    value: f32,
 }
 
 struct DriverFailure {
@@ -107,6 +114,8 @@ struct Driver {
     remap: ba_blend::rig::FCurve,
     kind: DriverKind,
     vars: Vec<f64>,
+    /// Python types of `vars`.
+    kinds: Vec<NumKind>,
     expr: Option<CompiledExpr>,
     self_vals: Vec<Val>,
     diagnostic: Option<String>,
@@ -176,9 +185,37 @@ impl Drivers {
                 failed: Vec::new(),
                 twists: Vec::new(),
                 guards: Vec::new(),
+                cached: Mutex::default(),
             });
         };
-        let curves = list_values(adt, "drivers")?;
+        Self::read_curves(owner, frame, visited, list_values(adt, "drivers")?)
+    }
+
+    /// Evaluate one ChannelDriver's input before its curve remaps it.
+    pub fn remap_input_at(owner: Value<'_>, curve: Value<'_>, frame: f32) -> anyhow::Result<f32> {
+        let mut visited = Dependencies::default();
+        visited.visiting.insert(file_key(owner));
+        let mut data = Self::read_curves(owner, Some(frame), &mut visited, [curve])?;
+        if let Some(failure) = data.failed.pop() {
+            anyhow::bail!("{}", failure.warning);
+        }
+        let driver = data.drivers.pop().ok_or_else(|| anyhow::anyhow!("inactive driver curve"))?;
+        if driver.syntax_error.is_some() {
+            return Ok(0.0);
+        }
+        match driver.evaluate(frame, &driver.vars) {
+            Ok(value) if value.is_finite() => Ok(value),
+            Err(EvalError::Limit) => anyhow::bail!("driver expression exceeds evaluator limits"),
+            _ => Ok(0.0),
+        }
+    }
+
+    fn read_curves<'a>(
+        owner: Value<'a>,
+        frame: Option<f32>,
+        visited: &mut Dependencies<'_>,
+        curves: impl IntoIterator<Item = Value<'a>>,
+    ) -> anyhow::Result<Self> {
         let mut drivers = Vec::new();
         let mut failed = Vec::new();
         let mut twists = Vec::new();
@@ -223,6 +260,7 @@ impl Drivers {
             let mut names = Vec::with_capacity(variables.len() + 1);
             names.push("frame".to_owned());
             let mut vars = Vec::with_capacity(variables.len());
+            let mut kinds = Vec::with_capacity(variables.len());
             for variable in variables {
                 names.push(variable.string("name").to_owned());
                 // TRANSFORMS variable, same armature, local or raw
@@ -268,6 +306,7 @@ impl Drivers {
                     guards.push(((gpath, gidx), value as f32));
                 }
                 vars.push(value);
+                kinds.push(variable_kind(variable, &mut budget));
             }
             let kind = match i32::try_from(driver.int("type")).unwrap_or(-1) {
                 0 => DriverKind::Average,
@@ -281,7 +320,7 @@ impl Drivers {
             let mut self_vals = Vec::new();
             let expression = if matches!(kind, DriverKind::Python) && !text.is_empty() {
                 let use_self = driver.int("flag") & DRIVER_FLAG_USE_SELF != 0;
-                match CompiledExpr::compile_with_self(text, &names, use_self) {
+                match CompiledExpr::compile_blender(text, &names, use_self) {
                     Ok(expr) => {
                         let prefix = self_owner_prefix(&path);
                         let resolved: Option<Vec<_>> = expr.self_paths().iter().map(|relative| {
@@ -330,6 +369,7 @@ impl Drivers {
                 index,
                 kind,
                 vars,
+                kinds,
                 expr: expression,
                 self_vals,
                 diagnostic,
@@ -350,7 +390,7 @@ impl Drivers {
             })
             .collect();
         twists.retain(|t| !driven.contains(&t.bone));
-        Ok(Self { drivers, failed, twists, guards })
+        Ok(Self { drivers, failed, twists, guards, cached: Mutex::default() })
     }
 
     /// Evaluate all driver channels for `frame` and write them into `values`.
@@ -367,7 +407,7 @@ impl Drivers {
         previous: Option<&Values>,
     ) -> DriverSamples {
         let mut sampled = DriverSamples::default();
-        self.sample(frame, action, None, |path, index, value, warning, fault| {
+        self.sample(frame, action, None, None, |path, index, value, warning, fault| {
             let key = (path.to_owned(), index);
             if let Some(warning) = warning {
                 sampled.warnings.push(warning.to_owned());
@@ -401,7 +441,10 @@ impl Drivers {
         pose: Option<(&crate::pose::PosePlan, &[crate::armature::Transform])>,
     ) -> anyhow::Result<()> {
         let mut sampled = Vec::new();
-        self.sample(frame, values, pose, |path, index, value, warning, _| {
+        let mut cached = self.cached.try_lock().ok();
+        if let Some(rows) = &mut cached { rows.resize_with(self.drivers.len(), || None); }
+        let rows = cached.as_mut().map(|rows| rows.as_mut_slice());
+        self.sample(frame, values, pose, rows, |path, index, value, warning, _| {
             if let Some(value) = value {
                 sampled.push(((path.to_owned(), index), value));
             }
@@ -418,6 +461,7 @@ impl Drivers {
         frame: f32,
         action: &Values,
         pose: Option<(&crate::pose::PosePlan, &[crate::armature::Transform])>,
+        mut cached: Option<&mut [Option<DriverSample>]>,
         mut report: impl FnMut(&str, i32, Option<f32>, Option<&str>, Option<(u64, DriverFault)>),
     ) {
         for failure in &self.failed {
@@ -455,6 +499,16 @@ impl Drivers {
                 fail(&format!("variable reads the animated pose bone property {}", key.0));
                 continue;
             }
+            let cache = cached.as_deref_mut().map(|rows| &mut rows[index]);
+            let frame_key = driver.expr.as_ref().is_some_and(CompiledExpr::reads_frame).then_some(frame);
+            if let Some(Some(last)) = cache.as_deref()
+                && last.frame.map(f32::to_bits) == frame_key.map(f32::to_bits)
+                && last.variables.len() == vars.len()
+                && last.variables.iter().zip(vars.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                report(&driver.path, driver.index, Some(last.value), None, None);
+                continue;
+            }
             let (input, reason) = match (driver.syntax_error.as_deref(), driver.evaluate(frame, &vars)) {
                 (Some(reason), _) => (0.0, Some(reason)),
                 (None, Ok(value)) if value.is_finite() => (value, None),
@@ -470,6 +524,15 @@ impl Drivers {
             }) { 0.0 } else { input };
             match crate::fcurve::evaluate_seeded(&driver.remap, input, seed) {
                 Ok(value) if value.is_finite() => {
+                    if reason.is_none() && let Some(cache) = cache {
+                        let result = cache.get_or_insert_with(|| DriverSample {
+                            frame: frame_key, variables: Vec::new(), value,
+                        });
+                        result.frame = frame_key;
+                        result.variables.clear();
+                        result.variables.extend_from_slice(&vars);
+                        result.value = value;
+                    }
                     let warning = reason.and_then(|reason| driver.diagnostic.as_ref().map(|label| format!("{label}: {reason}")));
                     let fault = driver.source.zip(warning.as_ref()).map(|((id, signature), warning)| {
                         (id, DriverFault { signature, value, warning: warning.clone() })
@@ -488,7 +551,9 @@ impl Driver {
     fn evaluate(&self, frame: f32, vars: &[f64]) -> Result<f32, EvalError> {
         let value = match self.kind {
             DriverKind::Python => match &self.expr {
-                Some(expr) => expr.eval_with_typed_self(f64::from(frame), vars, &self.self_vals)? as f32,
+                Some(expr) => {
+                    expr.eval_typed(f64::from(frame), vars, &self.kinds, &self.self_vals)? as f32
+                }
                 None => 0.0,
             },
             DriverKind::Average => mode_sum(vars, true),
@@ -567,9 +632,9 @@ fn resolve_self_prop(
             let matrix = object_world_matrix_at(owner, frame, visited, &mut HashSet::new())?;
             let translation = matrix.w_axis.truncate().to_array();
             return match component {
-                Some(index) => translation.get(index as usize).map(|&v| Val::Num(f64::from(v))),
+                Some(index) => translation.get(index as usize).map(|&v| Val::float(f64::from(v))),
                 None => Some(Val::Seq(
-                    translation.into_iter().map(|v| Val::Num(f64::from(v))).collect(),
+                    translation.into_iter().map(|v| Val::float(f64::from(v))).collect(),
                     false,
                 )),
             };
@@ -595,7 +660,8 @@ fn resolve_self_prop(
                 if count > MAX_VALUE_LEN {
                     return None;
                 }
-                let items = (0..count).map(|i| scalar_array_element(prop, i).ok()?.map(Val::Num))
+                let kind = idp_kind(i32::try_from(prop.int("subtype")).unwrap_or(-1));
+                let items = (0..count).map(|i| scalar_array_element(prop, i).ok()?.map(|v| Val::Num(v, kind)))
                     .collect::<Option<Vec<_>>>()?;
                 return Some(Val::Seq(items, false));
             }
@@ -610,7 +676,82 @@ fn resolve_self_prop(
         resolve_builtin_rna(owner, full_path).map(|(value, _)| value)
             .or_else(|| resolve_static_rna(owner, full_path))
     };
-    number.map(Val::Num)
+    let number = number?;
+    Some(Val::Num(number, property_kind(owner, full_path, budget)))
+}
+
+fn idp_kind(idp_type: i32) -> NumKind {
+    match idp_type {
+        IDP_INT => NumKind::Int,
+        IDP_BOOLEAN => NumKind::Bool,
+        _ => NumKind::Float,
+    }
+}
+
+/// `int` and `bool` properties stay integers and booleans in Python;
+/// anything unrecognised is a `float`.
+fn property_kind(id: Value<'_>, path: &str, budget: &mut Budget) -> NumKind {
+    if id.ty() == "Object"
+        && let Some(data) = id.follow("data")
+        && let Some(rest) = path
+            .strip_prefix("data.")
+            .or_else(|| path.strip_prefix("data").filter(|rest| rest.starts_with('[')))
+    {
+        return property_kind(data, rest, budget);
+    }
+    if id.ty() == "ViewLayer"
+        && let Some(segments) = parse_rna_path(path)
+        && let [PathSegment::Key(key)] = segments.as_slice()
+    {
+        return id.follow("id_properties")
+            .and_then(|group| find_group_child(group, key))
+            .map_or(NumKind::Float, |prop| idp_kind(prop_type(prop)));
+    }
+    match resolve_custom_property_raw(id, path, budget) {
+        Ok(CustomProperty::Record(prop)) => idp_kind(prop_type(prop)),
+        Ok(CustomProperty::Fixed(_)) => {
+            // An array item has the array's element type.
+            let (base, _) = split_trailing_component(path);
+            match resolve_custom_property_raw(id, base, budget) {
+                Ok(CustomProperty::Record(array)) => {
+                    idp_kind(i32::try_from(array.int("subtype")).unwrap_or(-1))
+                }
+                _ => NumKind::Float,
+            }
+        }
+        Err(()) => match path.rsplit('.').next().unwrap_or(path) {
+            "pass_index" | "levels" | "render_levels" | "segments" | "samples" | "frame_start" | "frame_end"
+            | "frame_current" | "frame_step" | "fps" | "resolution_x" | "resolution_y" | "resolution_percentage"
+            | "chain_count" | "iterations" => NumKind::Int,
+            "mute" | "enabled" | "use" => NumKind::Bool,
+            name if name.starts_with("use_") || name.starts_with("show_") || name.starts_with("hide_") => {
+                NumKind::Bool
+            }
+            _ => NumKind::Float,
+        },
+    }
+}
+
+/// The Python type a single-property or context variable has in a driver.
+fn variable_kind(variable: Value<'_>, budget: &mut Budget) -> NumKind {
+    let Some(target) = variable.field("targets").and_then(|targets| targets.at(0)) else {
+        return NumKind::Float;
+    };
+    let id = match variable.int("type") {
+        0 => target.follow("id"),
+        4 => {
+            let file = variable.file();
+            active_scene_of(file).and_then(|scene| match target.int("context_property") {
+                0 => Some(scene),
+                1 => active_view_layer_of(file, scene),
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    id.map_or(NumKind::Float, |id| {
+        property_kind(id, &field_string(target, &["rna_path", "rna_path_ptr"]), budget)
+    })
 }
 fn read_sdna_scalar(owner: Value<'_>, field_name: &str, idx: usize) -> Option<f64> {
     let field = owner.field(field_name).and_then(|f| f.at(idx))?;
@@ -1145,10 +1286,8 @@ impl Budget {
                 .extend(written(&path).map(|(property, _)| property));
         }
         let data = ba_blend::rig::anim_data(adt).context("invalid animation data")?;
-        let strips = data.tracks.iter().flat_map(|track| &track.strips);
-        let actions = [data.action, adt.ptr("tmpact")]
-            .into_iter()
-            .chain(strips.map(|strip| strip.action));
+        let actions = [data.action, data.temporary_action].into_iter()
+            .chain(data.strips().map(|strip| strip.action));
         let mut seen = HashSet::new();
         for old in actions.filter(|&old| old != 0) {
             let source = id
@@ -1997,12 +2136,32 @@ fn target_matrix_and_trs_at(
         return Some((ob_world * bm, bt, false));
     }
     let (trs, local) = object_local_transform_at(id, frame, visited)?;
-    if local_space {
-        Some((local, trs, transform_space))
-    } else {
-        let world = object_world_matrix_at(id, frame, visited, &mut HashSet::new())?;
-        Some((world, trs, false))
+    if transform_space {
+        return Some((local, trs, true));
     }
+    let world = object_world_matrix_at(id, frame, visited, &mut HashSet::new())?;
+    if !local_space {
+        return Some((world, trs, false));
+    }
+    // `BKE_constraint_mat_convertspace` world to local: undo the parent, or
+    // for a parentless object its own rotation.
+    let base = match id.follow("parent").filter(|p| p.ty() == "Object") {
+        Some(parent) => {
+            let parent_world = object_world_matrix_at(parent, frame, visited, &mut HashSet::new())?;
+            let inverse = id.floats::<16>("parentinv");
+            if inverse == [0.0; 16] {
+                parent_world
+            } else {
+                parent_world * glam::Mat4::from_cols_array(&inverse)
+            }
+        }
+        None => {
+            let axis = |v: glam::Vec4| v.truncate().normalize_or_zero().extend(0.0);
+            glam::Mat4::from_cols(axis(local.x_axis), axis(local.y_axis), axis(local.z_axis), glam::Vec4::W)
+        }
+    };
+    let inverse = crate::rig::matrix::invert_m4_m4(base).unwrap_or(glam::Mat4::IDENTITY);
+    Some((inverse * world, trs, false))
 }
 
 fn compatible_euler(angles: &mut [f32; 3], previous: [f32; 3]) {
@@ -2411,7 +2570,7 @@ fn mode_min_max(vars: &[f64], maximum: bool) -> f32 {
 }
 
 pub fn supports_expression(expression: &str, names: &[String], self_owner: Option<Value<'_>>) -> bool {
-    expression.is_empty() || CompiledExpr::compile_with_self(expression, names, self_owner.is_some()).is_ok()
+    expression.is_empty() || CompiledExpr::compile_blender(expression, names, self_owner.is_some()).is_ok()
 }
 
 #[cfg(test)]
@@ -2531,6 +2690,83 @@ mod tests {
         assert!((eval_with("atan2(1, 1)", 0.0, &[]) - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
     }
 
+    /// Blender 5.3.1 answers for the driver variables `a` = 1.5 and `b` = 2.5
+    /// (floats), `n` = 7 (int) and `f` = True; `None` is a driver error.
+    #[test]
+    fn python_expression_features_match_blender() {
+        use NumKind::{Bool, Float, Int};
+        let names = names(&["a", "b", "n", "f"]);
+        let cases: &[(&str, Option<f64>)] = &[
+            ("(lambda v: v + a)(1)", None),
+            ("sum(x * a for x in (1, 2))", None),
+            ("sum([x * a for x in (1,2)])", Some(4.5)),
+            ("sum(x for x in (a,b))", Some(4.0)),
+            ("(lambda v, k=a: v+k)(1)", Some(2.5)),
+            ("sum(f() for f in [lambda: i for i in range(3)])", Some(6.0)),
+            ("(lambda x: (lambda y: x * y)(3))(5)", Some(15.0)),
+            ("[[lambda: i for i in (k,)][0] for k in range(3)][0]()", Some(0.0)),
+            ("(lambda x, y=2, *r, z=3, **kw: x+y+len(r)+z+len(kw))(1, 5, 6, 7, z=1, q=2)", Some(10.0)),
+            ("(lambda x: x)(1, x=3)", None),
+            ("(lambda *, k: k)(2)", None),
+            ("(lambda: zz) and 1", Some(1.0)),
+            ("(lambda f: f(f))(lambda f: f(f))", None),
+            ("len(list(map(lambda u, v: u+v, [1,2,3], [4,5])))", Some(2.0)),
+            ("sum(filter(lambda v: v > 1, [1,2,3]))", Some(5.0)),
+            ("type(a) == float and type(n) == int and type(f) is bool", Some(1.0)),
+            ("str(type(a)) == \"<class 'float'>\"", Some(1.0)),
+            ("isinstance(f, int) and not isinstance(n, bool)", Some(1.0)),
+            ("isinstance(a, (int, (str, float)))", Some(1.0)),
+            ("isinstance(1,5)", None),
+            ("isinstance(abs, type(abs)) and isinstance(None, type(None))", Some(1.0)),
+            ("isinstance(n ** 2, int) and isinstance(n ** -1, float) and isinstance(pow(n, 2), float)", Some(1.0)),
+            ("a & 1", None),
+            ("~n", Some(-8.0)),
+            ("type(f & f) == bool and type(f | n) == int", Some(1.0)),
+            ("max([1,-3,2], key=abs)", Some(-3.0)),
+            ("min((), default=a)", Some(1.5)),
+            ("max(1,2,default=3)", None),
+            ("max([], key=abs)", None),
+            ("max([], default=2, key=abs)", Some(2.0)),
+            ("max(1,2,key=None)", Some(2.0)),
+            ("sorted([(1,2),(0,3),(1,0)], key=lambda t: t[0], reverse=True)[0][1]", Some(2.0)),
+            ("type(max(2, 2.0, key=lambda v: 0)) == int", Some(1.0)),
+            ("a.real + n.numerator + f.real + a.imag", Some(9.5)),
+            ("a.numerator", None),
+            ("a.is_integer() + (2.0).is_integer() + n.is_integer()", Some(2.0)),
+            ("a.is_integer", None),
+            ("'{0} {1} {0}'.format(1, 2) == '1 2 1' and '{x:>4}|'.format(x=n) == '   7|'", Some(1.0)),
+            ("'{:{}.{}f}'.format(a, 6, 2) == '  1.50' and '{:010,}'.format(1234) == '00,001,234'", Some(1.0)),
+            ("'{:.3}'.format(100.0) == '1e+02' and '{:.5}'.format(100.0) == '100.0'", Some(1.0)),
+            ("'{:z.1f}'.format(-0.01) == '0.0' and '{:_x}'.format(65535*16) == 'f_fff0'", Some(1.0)),
+            ("len('{2}'.format(a))", None),
+            ("len('{:d}'.format(a))", None),
+            ("format(a, '.3f') == '1.500' and format(n, '03') == '007' and format(f) == 'True'", Some(1.0)),
+            ("'%s %s' % (a, n) == '1.5 7' and '%(x)s-%(x)d' % {'x': n} == '7-7'", Some(1.0)),
+            ("'%05d' % -n == '-0007' and '%*d' % (4, n) == '   7' and '%#o' % n == '0o7'", Some(1.0)),
+            ("len('%s %s' % 1)", None),
+            ("len('abc' % 1)", None),
+            ("len('%x' % a)", None),
+            ("float(f'{a:.2f}')", Some(1.5)),
+            ("f'{a=}' == 'a=1.5' and f'{n = }' == 'n = 7' and f'{n=:03}' == 'n=007'", Some(1.0)),
+            ("f'{a!r:>6}' == '   1.5' and f'{a:{n}.{2}f}' == '   1.50'", Some(1.0)),
+            ("f'{a}{b}' 'c' == '1.52.5c' and f'x{{y}}' == 'x{y}'", Some(1.0)),
+            ("f'{(lambda: n)()}' == '7'", None),
+            ("str([n, a, f, None]) == '[7, 1.5, True, None]' and str(n / 1) == '7.0'", Some(1.0)),
+        ];
+        for &(expression, expected) in cases {
+            let got = CompiledExpr::compile_with_options(expression, &names, false, false)
+                .unwrap_or_else(|e| panic!("compile {expression:?}: {e}"))
+                .eval_typed(1.0, &[1.5, 2.5, 7.0, 1.0], &[Float, Float, Int, Bool], &[]);
+            match expected {
+                Some(value) => assert_eq!(got, Ok(value), "{expression:?}"),
+                None => assert!(got.is_err(), "{expression:?}: {got:?}"),
+            }
+        }
+        for invalid in ["f'{}'", "f'{a!x}'", "sorted([1],2)", "max(1,2,foo=1)"] {
+            assert!(CompiledExpr::compile(invalid, &names).is_err(), "{invalid:?}");
+        }
+    }
+
     #[test]
     fn duplicate_parameters_resolve_to_last() {
         let all = names(&["x", "y", "x"]);
@@ -2574,7 +2810,6 @@ mod tests {
             "x**",
             "location",
             "1 if 2 else 3 else 4",
-            "{1}",
             "clamp(-0.5, 0.2)",
         ] {
             assert!(
@@ -2582,6 +2817,9 @@ mod tests {
                 "{expression:?} should fail"
             );
         }
+        // A set is a Python value but not a driver result.
+        let expr = CompiledExpr::compile("{1}", &names(&[])).unwrap();
+        assert_eq!(expr.eval(1.0, &[]), Err(EvalError::Type));
         // Stock's full driver marks min(1,) invalid and writes zero: the
         // trailing comma leaves the simple path, and Python requires an iterable.
         let expr = CompiledExpr::compile("min(1,)", &names(&[])).unwrap();
@@ -2614,10 +2852,21 @@ mod tests {
             let expr = CompiledExpr::compile(expression, &names).unwrap();
             assert_eq!(expr.eval(2.0, &[]).unwrap(), expected, "{expression}");
         }
-        for expression in ["__import__('os')", "open('x')", "self.__dict__", "[x for x in (1,)]", "('a').upper()", "sum([1], start=3, start=4)", "noise.noise((1,2,3), 4)"] {
+        for expression in ["__import__('os')", "open('x')", "self.__dict__", "('a').upper()", "sum([1], start=3, start=4)", "noise.noise((1,2,3), 4)"] {
             assert!(CompiledExpr::compile(expression, &names).is_err(), "{expression}");
         }
-        for expression in ["2**1000000", "factorial(1000000)"] {
+        for (expression, expected) in [
+            ("str(-2.0) == '-2.0' and str(len('ab')) == '2' and str(1 > 0) == 'True'", 1.0),
+            ("divmod(5, 2)[1] + sorted([3, 1, 2])[0] + reversed([4, 5]).__next__()", 7.0),
+            ("sum(x * x for x in (1, 2, 3)) + max([v for v in (-1, 2) if v > 0])", 16.0),
+            ("{'k': 3}['k'] + {k: v for k, v in zip('ab', (1, 2))}['b']", 5.0),
+            ("any([0, frame]) + all(v for v in (1, 1)) + (None is None) + (frame is not None)", 4.0),
+            ("list(map(abs, [-2]))[0] + next(filter(None, [0, 7])) + sum(i for i in range(4) for j in range(i))", 23.0),
+        ] {
+            let expr = CompiledExpr::compile(expression, &names).unwrap();
+            assert_eq!(expr.eval(2.0, &[]).unwrap(), expected, "{expression}");
+        }
+        for expression in ["[x for x in (1,)]", "2**1000000", "factorial(1000000)"] {
             let expr = CompiledExpr::compile(expression, &names).unwrap();
             assert!(expr.eval(1.0, &[]).is_err(), "{expression}");
         }
@@ -2715,6 +2964,7 @@ mod tests {
     fn driver_modes_and_channels_write_values() {
         let expr = compile("x*3");
         let drivers = Drivers {
+            cached: Mutex::default(),
             failed: Vec::new(),
             twists: Vec::new(),
             guards: Vec::new(),
@@ -2726,6 +2976,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: vec![2.0],
                     expr: Some(expr),
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2739,6 +2990,7 @@ mod tests {
                     kind: DriverKind::Sum,
                     vars: vec![1.0, 2.0, 3.0],
                     expr: None,
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2752,6 +3004,7 @@ mod tests {
                     kind: DriverKind::Average,
                     vars: vec![2.0, 4.0],
                     expr: None,
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2765,6 +3018,7 @@ mod tests {
                     kind: DriverKind::Min,
                     vars: vec![3.0, 1.0, 2.0],
                     expr: None,
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2778,6 +3032,7 @@ mod tests {
                     kind: DriverKind::Max,
                     vars: vec![3.0, 1.0, 2.0],
                     expr: None,
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2791,6 +3046,7 @@ mod tests {
                     kind: DriverKind::Stored(0.25),
                     vars: Vec::new(),
                     expr: None,
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2804,6 +3060,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("frame*2")),
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2817,6 +3074,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("1/0")),
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2830,6 +3088,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: Some(compile("1e999")),
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,
@@ -2843,6 +3102,7 @@ mod tests {
                     kind: DriverKind::Python,
                     vars: Vec::new(),
                     expr: None,
+                    kinds: Vec::new(),
                     self_vals: Vec::new(),
                     diagnostic: None,
                     source: None,

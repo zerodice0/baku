@@ -1,11 +1,11 @@
 use super::{Attribute, Geometry, Scope, Values, number};
 use crate::native_assets_ops::{
     NativeContext, elapsed_ms, failed,
-    files::Output,
+    files::{Output, Payload, stage_beside},
     flag, invalid,
     scene::{self, Selection},
 };
-use ba_alembic::{Curves, ExportNode, Mesh, Points, Sampling};
+use ba_alembic::{Curves, Encoder, ExportNode, Mesh, Points, Sampling, UserProperty, UserValue};
 use ba_blend::mesh::{self, AttributeValues, CustomNormals, MeshDomain};
 use ba_core::dom::{Handle, Kind, NativeEngine, Result as DomResult, ShimError};
 use ba_protocol::CommandError;
@@ -13,6 +13,7 @@ use glam::{DMat4, DVec3, Mat4, Vec3};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    io::{Seek, Write},
     path::PathBuf,
     time::Instant,
 };
@@ -38,6 +39,12 @@ struct Options {
     triangulate: bool,
     hair: bool,
     particles: bool,
+    collection: Option<String>,
+    orcos: bool,
+    instancing: bool,
+    custom_properties: bool,
+    quad_method: &'static str,
+    ngon_method: &'static str,
 }
 impl Options {
     fn read(engine: &NativeEngine, p: &Value) -> Result<Self, CommandError> {
@@ -142,6 +149,16 @@ impl Options {
             triangulate: flag(p, "triangulate", false)?,
             hair: flag(p, "export_hair", true)?,
             particles: flag(p, "export_particles", true)?,
+            collection: p
+                .get("collection")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+            orcos: flag(p, "orcos", true)?,
+            instancing: flag(p, "use_instancing", true)?,
+            custom_properties: flag(p, "export_custom_properties", true)?,
+            quad_method: choice(p, "quad_method", &["SHORTEST_DIAGONAL", "BEAUTY", "FIXED", "FIXED_ALTERNATE", "LONGEST_DIAGONAL"])?,
+            ngon_method: choice(p, "ngon_method", &["BEAUTY", "CLIP"])?,
         })
     }
     fn eval_frames(&self) -> (BTreeMap<Time, (bool, bool)>, Vec<f64>, Vec<f64>) {
@@ -163,6 +180,17 @@ impl Options {
         }
         (out, x, g)
     }
+}
+/// The first of `options` when the parameter is absent.
+fn choice(p: &Value, key: &str, options: &[&'static str]) -> Result<&'static str, CommandError> {
+    let Some(value) = p.get(key) else {
+        return Ok(options[0]);
+    };
+    options
+        .iter()
+        .find(|&&option| value.as_str() == Some(option))
+        .copied()
+        .ok_or_else(|| invalid(format!("Invalid Alembic {key}"), format!("Use one of {options:?}.")))
 }
 #[derive(Clone, Copy)]
 struct Time(f64);
@@ -194,10 +222,22 @@ pub(in super::super) fn export(
     let fps = crate::native_assets_ops::animation::fps(ctx.engine)?;
     let wanted = scene::wanted(ctx.engine, selection)?;
     let (frames, x_times, g_times) = options.eval_frames();
+    let write_failed = |e: &dyn std::fmt::Display| failed(format!("Could not write Alembic '{}': {e}", path.display()));
+    // Geometry goes to the staged file frame by frame.
+    let staged = stage_beside(&path)?;
+    let file = std::fs::File::create(&staged).map_err(|e| write_failed(&e))?;
+    let out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut encoder = Encoder::new(out, options.pack).map_err(|e| write_failed(&e))?;
+    let extract = ba_core::dom::file_phase("alembic.extract_with_samples");
     let checkpoint = ctx.engine.checkpoint();
-    let staged = collect(ctx.engine, &options, &frames, wanted.as_ref());
-    let restored = ctx.engine.restore(&checkpoint);
-    let (nodes, warnings) = staged?;
+    let collected = collect(ctx.engine, &options, &frames, wanted.as_ref(), &mut encoder);
+    drop(extract);
+    let restored = if ctx.engine.changed_since(&checkpoint) {
+        ctx.engine.restore(&checkpoint)
+    } else {
+        Ok(())
+    };
+    let (nodes, warnings) = collected?;
     restored?;
     let objects: Vec<_> = nodes.iter().map(|n| n.name.clone()).collect();
     let sampling = |offsets: Vec<f64>| Sampling {
@@ -207,32 +247,179 @@ pub(in super::super) fn export(
             .map(|o| (f64::from(options.span.0) + o) / fps)
             .collect(),
     };
-    let bytes = ba_alembic::encode(nodes, sampling(x_times), sampling(g_times), options.pack)
-        .map_err(|e| failed(format!("Could not write Alembic '{}': {e}", path.display())))?;
-    let len = bytes.len();
+    let encode = ba_core::dom::file_phase("alembic.encode_finish");
+    let (_, len) = encoder
+        .finish(nodes, sampling(x_times), sampling(g_times))
+        .map_err(|e| write_failed(&e))?;
+    drop(encode);
+    let _publish = ba_core::dom::file_phase("alembic.publish");
     ctx.files
-        .publish(vec![Output::bytes(path.clone(), bytes)])?;
+        .publish(vec![Output { path: path.clone(), data: Payload::Staged(staged) }])?;
     Ok(
         json!({"path":path,"format":"ALEMBIC","bytes":len,"objects":objects,"warnings":warnings,"apply_modifiers":true,"elapsed_ms":elapsed_ms(started)}),
     )
 }
-fn collect(
+/// One object to write: the object itself, or a member of a collection instance.
+struct Entry {
+    object: Handle,
+    parent: Option<usize>,
+    /// Instancer index and object to instancer space, even when its parent isn't exported.
+    dupli: Option<(usize, DMat4)>,
+    moves: bool,
+}
+
+/// Blender's `get_valid_abc_name`.
+fn valid(name: &str) -> String {
+    name.replace([' ', '.', ':', '/'], "_")
+}
+
+fn matrix_world(engine: &NativeEngine, object: Handle) -> DomResult<DMat4> {
+    let cols = match engine.standalone_world_matrix(object)? {
+        Some(world) => world,
+        None => engine.object_world_matrix(object)?,
+    };
+    Ok(Mat4::from_cols_array(&cols).as_dmat4())
+}
+
+/// Blender's `BKE_object_moves_in_time`.
+fn moves(engine: &NativeEngine, object: Handle, parents: bool) -> DomResult<bool> {
+    let value = engine.value(object)?;
+    let animated = value.follow("adt").is_some_and(|adt| {
+        adt.ptr("action") != 0
+            || adt.list("nla_tracks").next().is_some()
+            || adt.list("drivers").next().is_some()
+    });
+    if animated || value.list("constraints").next().is_some() || value.ptr("rigidbody_object") != 0 {
+        return Ok(true);
+    }
+    match engine.ptr(object, "parent")? {
+        Some(parent) if parents => moves(engine, parent, parents),
+        _ => Ok(false),
+    }
+}
+
+/// Members of a collection instance in Blender's dupli order, with each one's
+/// offset into the instancer's space.
+fn duplis(engine: &NativeEngine, instancer: Handle) -> DomResult<Vec<(Handle, DMat4)>> {
+    let value = engine.value(instancer)?;
+    if value.int("transflag") & (1 << 8) == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(collection) = value.follow("instance_collection") else {
+        return Ok(Vec::new());
+    };
+    let offset = Vec3::from_array(collection.floats::<3>("instance_offset")).as_dvec3();
+    let mut members = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![collection];
+    let mut visited = HashSet::new();
+    while let Some(collection) = pending.pop() {
+        if !visited.insert(collection.old()) {
+            continue;
+        }
+        for entry in collection.list("gobject") {
+            let old = entry.ptr("ob");
+            if old != 0 && seen.insert(old) {
+                members.push(old);
+            }
+        }
+        let children: Vec<_> = collection
+            .list("children")
+            .filter_map(|child| child.follow("collection"))
+            .collect();
+        pending.extend(children.into_iter().rev());
+    }
+    let mut out = Vec::with_capacity(members.len());
+    let by_address: HashMap<u64, Handle> = engine
+        .items(Kind::Object)
+        .into_iter()
+        .map(|h| (h.old(), h))
+        .collect();
+    for old in members {
+        if let Some(&member) = by_address.get(&old) {
+            let world = matrix_world(engine, member)?;
+            out.push((member, DMat4::from_translation(-offset) * world));
+        }
+    }
+    Ok(out)
+}
+
+fn user_properties(engine: &NativeEngine, id: Handle) -> DomResult<Vec<UserProperty>> {
+    let mut out = Vec::new();
+    for key in engine.idprop_keys(id)? {
+        if key == "alembic_subd_holes" || key == "cycles" {
+            continue;
+        }
+        let value = engine.idprop_get(id, &key)?;
+        let items = match &value {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let int = |v: &&Value| v.as_i64().and_then(|v| i32::try_from(v).ok());
+        let value = if items.iter().all(|v| v.is_boolean()) {
+            UserValue::Bools(items.iter().filter_map(|v| v.as_bool()).collect())
+        } else if items.iter().all(|v| int(v).is_some()) {
+            UserValue::Ints(items.iter().filter_map(int).collect())
+        } else if items.iter().all(|v| v.is_number()) {
+            UserValue::Doubles(items.iter().filter_map(|v| v.as_f64()).collect())
+        } else if items.iter().all(|v| v.is_string()) {
+            UserValue::Strings(items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        } else {
+            continue;
+        };
+        if !items.is_empty() {
+            out.push(UserProperty { name: key, value, scalar: false });
+        }
+    }
+    Ok(out)
+}
+
+/// The tags Blender's reader uses to restore the active color layer.
+fn color_tags(engine: &NativeEngine, data: Handle) -> DomResult<Vec<UserProperty>> {
+    let value = engine.value(data)?;
+    if value.ty() != "Mesh" {
+        return Ok(Vec::new());
+    }
+    let active = value.string("active_color_attribute");
+    let default = value.string("default_color_attribute");
+    if active.is_empty() || default.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok([("blender:active_color_attribute", active), ("blender:default_color_attribute", default)]
+        .into_iter()
+        .map(|(name, value)| UserProperty {
+            name: name.into(),
+            value: UserValue::Strings(vec![valid(value)]),
+            scalar: true,
+        })
+        .collect())
+}
+
+fn collect<W: Write + Seek>(
     engine: &mut NativeEngine,
     opt: &Options,
     frames: &BTreeMap<Time, (bool, bool)>,
     wanted: Option<&HashSet<String>>,
+    encoder: &mut Encoder<W>,
 ) -> DomResult<(Vec<ExportNode>, Vec<String>)> {
-    let available: HashSet<_> = scene::object_names(engine).into_iter().collect();
-    let mut order = Vec::new();
+    let scene = engine.active_scene()?;
+    let collection = match &opt.collection {
+        Some(name) => engine.find(Kind::Collection, name).map_err(|_| {
+            ShimError::invalid(format!("Alembic Export: Unable to find collection '{name}'"))
+        })?,
+        None => engine
+            .ptr(scene, "collection")?
+            .ok_or_else(|| ShimError::missing("scene collection"))?,
+    };
+    let members = ba_core::dom::deformable::collection_objects(engine.value(collection)?);
+    let mut entries = Vec::<Entry>::new();
     let mut indices = HashMap::new();
-    let mut nodes = Vec::new();
     let mut warnings = Vec::new();
     for object in engine.items(Kind::Object) {
         let value = engine.value(object)?;
-        let name = value.id_name();
-        if !available.contains(name)
-            || wanted.is_some_and(|s| !s.contains(name))
-            || opt.visible && hidden(engine, object, opt.render)
+        if !members.contains(&object.old())
+            || wanted.is_some_and(|s| !s.contains(value.id_name()))
+            || hidden(engine, object, opt.render)
         {
             continue;
         }
@@ -255,7 +442,6 @@ fn collect(
             };
         }
         while let Some(h) = chain.pop() {
-            let value = engine.value(h)?;
             let parent = if opt.flatten {
                 None
             } else {
@@ -263,32 +449,38 @@ fn collect(
                     .ptr(h, "parent")?
                     .and_then(|p| indices.get(&p).copied())
             };
-            let name = value.id_name().to_owned();
-            let shape_name = value
-                .follow("data")
-                .map(|d| d.id_name().to_owned())
-                .unwrap_or_default();
-            indices.insert(h, nodes.len());
-            order.push(h);
-            nodes.push(ExportNode {
-                name,
-                shape_name,
+            indices.insert(h, entries.len());
+            entries.push(Entry {
+                object: h,
                 parent,
-                transforms: Vec::new(),
-                hidden: Vec::new(),
-                shapes: Vec::new(),
-                extra_shapes: Vec::new(),
+                dupli: None,
+                moves: moves(engine, h, opt.flatten)?,
             });
         }
     }
+    let mut suffixes = Vec::new();
+    for index in 0..entries.len() {
+        let instancer = entries[index].object;
+        for (suffix, (member, local)) in duplis(engine, instancer)?.into_iter().enumerate() {
+            suffixes.push((entries.len(), suffix));
+            entries.push(Entry {
+                object: member,
+                parent: (!opt.flatten).then_some(index),
+                dupli: Some((index, local)),
+                moves: true,
+            });
+        }
+    }
+    let suffixes: HashMap<usize, usize> = suffixes.into_iter().collect();
     let mut subdivision = HashMap::new();
-    if !opt.apply_subdiv {
-        let flag = if opt.render {
-            "show_render"
-        } else {
-            "show_viewport"
-        };
-        for &object in &order {
+    for entry in &entries {
+        let object = entry.object;
+        if !opt.apply_subdiv {
+            let flag = if opt.render {
+                "show_render"
+            } else {
+                "show_viewport"
+            };
             if let Some(last) = engine.modifiers(object)?.last().copied()
                 && matches!(engine.modifier_kind(last)?, "SUBSURF" | "MULTIRES")
                 && engine.get_json(last, flag)?.as_bool() == Some(true)
@@ -300,18 +492,84 @@ fn collect(
             }
         }
     }
-    let mut worlds = Vec::<DMat4>::with_capacity(order.len());
+    let mut nodes = Vec::<ExportNode>::with_capacity(entries.len());
+    let mut shape_paths = Vec::<String>::with_capacity(entries.len());
+    let mut originals = HashMap::<Handle, usize>::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let value = engine.value(entry.object)?;
+        let data = engine.ptr(entry.object, "data")?;
+        let mut name = value.id_name().to_owned();
+        if let Some(suffix) = suffixes.get(&index) {
+            name = format!("{name}-{suffix}");
+        }
+        let name = valid(&name);
+        let shape_name = value
+            .follow("data")
+            .map(|d| valid(d.id_name()))
+            .unwrap_or_default();
+        let parent_path = entry.parent.map_or("", |p| {
+            shape_paths[p].rsplit_once('/').map_or("", |(path, _)| path)
+        });
+        shape_paths.push(format!("{parent_path}/{name}/{shape_name}"));
+        let mut node = ExportNode {
+            name,
+            shape_name,
+            parent: entry.parent,
+            ..Default::default()
+        };
+        if opt.custom_properties {
+            node.properties = user_properties(engine, entry.object)?;
+            if let Some(data) = data {
+                node.shape_properties = user_properties(engine, data)?;
+            }
+        }
+        if let Some(data) = data {
+            node.shape_properties.extend(color_tags(engine, data)?);
+        }
+        if opt.instancing {
+            // A dupli of an object that is written anyway, or written before, is an instance.
+            match originals.get(&entry.object) {
+                Some(&original) if entry.dupli.is_some() => {
+                    let ty = data.map(|d| engine.value(d).map(|v| v.ty())).transpose()?;
+                    let schema = match ty {
+                        Some("Mesh") => Some("AbcGeom_PolyMesh_v1"),
+                        Some("Curve" | "Curves") => Some("AbcGeom_Curve_v2"),
+                        Some("PointCloud") => Some("AbcGeom_Points_v1"),
+                        _ => None,
+                    };
+                    node.instance = schema.map(|schema| (shape_paths[original].clone(), schema));
+                }
+                _ => {
+                    originals.entry(entry.object).or_insert(index);
+                }
+            }
+        }
+        nodes.push(node);
+    }
+    let mut worlds = Vec::<DMat4>::with_capacity(entries.len());
+    // An unchanged frame needs a fresh graph only for evaluated inputs:
+    // modifiers may read external caches even when the frame does not move.
+    let refresh = entries.iter().try_fold(false, |refresh, entry| {
+        DomResult::Ok(refresh || entry.moves || engine.value(entry.object)?.ptr("modifiers.first") != 0)
+    })?;
     for (&Time(time), &(x, g)) in frames {
         let floor = time.floor();
-        engine.frame_set_subframe(floor as i32, (time - floor) as f32)?;
-        engine.depsgraph_update()?;
+        let subframe = (time - floor) as f32;
+        let seek = engine.frame() != floor as i32 || engine.subframe() != subframe;
+        if seek {
+            engine.frame_set_subframe(floor as i32, subframe)?;
+        }
+        if seek || refresh {
+            engine.depsgraph_update()?;
+        }
         worlds.clear();
-        for (&object, node) in order.iter().zip(nodes.iter_mut()) {
+        for (entry, node) in entries.iter().zip(nodes.iter_mut()) {
+            let object = entry.object;
             if x {
-                let cols: [f32; 16] =
-                    serde_json::from_value(engine.get_json(object, "matrix_world")?)
-                        .map_err(|_| ShimError::invalid("invalid object matrix_world"))?;
-                let world = Mat4::from_cols_array(&cols).as_dmat4();
+                let world = match entry.dupli {
+                    Some((instancer, local)) => worlds[instancer] * local,
+                    None => matrix_world(engine, object)?,
+                };
                 let local = if let Some(parent) = node.parent {
                     let parent = worlds[parent];
                     if parent.determinant().abs() < 1e-20 {
@@ -328,23 +586,39 @@ fn collect(
                 node.transforms.push(local);
                 node.hidden.push(hidden(engine, object, opt.render));
             }
-            if g {
-                let visible = !opt.visible || !hidden(engine, object, opt.render);
-                let selected = wanted.is_none_or(|s| s.contains(&node.name));
-                if selected {
-                    if let Some(geometry) = sample(
-                        engine,
-                        object,
-                        opt,
-                        subdivision.get(&object).copied(),
-                        visible,
-                        &mut warnings,
-                        &mut node.extra_shapes,
-                    )? {
-                        node.shapes.push(geometry);
+            if g && node.instance.is_none() {
+                let encode_failed = |e: ba_alembic::Error| ShimError::invalid(e.to_string());
+                let mut extra = Vec::new();
+                if let Some(geometry) = sample(
+                    engine,
+                    object,
+                    opt,
+                    subdivision.get(&object).copied(),
+                    true,
+                    &mut warnings,
+                    &mut extra,
+                )? {
+                    let _encode = ba_core::dom::file_phase("alembic.encode_sample");
+                    encoder.push(&mut node.stream, &geometry).map_err(encode_failed)?;
+                }
+                for (name, shapes) in extra {
+                    let i = node.extra_streams.iter().position(|(n, _)| *n == name).unwrap_or_else(|| {
+                        node.extra_streams.push((name, Default::default()));
+                        node.extra_streams.len() - 1
+                    });
+                    for shape in &shapes {
+                        let _encode = ba_core::dom::file_phase("alembic.encode_sample");
+                        encoder.push(&mut node.extra_streams[i].1, shape).map_err(encode_failed)?;
                     }
                 }
             }
+        }
+    }
+    // Blender writes one transform sample for an object that does not move.
+    for (entry, node) in entries.iter().zip(&mut nodes) {
+        if !entry.moves {
+            node.transforms.truncate(1);
+            node.hidden.truncate(1);
         }
     }
     Ok((nodes, warnings))
@@ -409,9 +683,9 @@ fn sample(
         "Mesh" => {
             let mut local = Vec::new();
             let mesh = if opt.render {
-                engine.evaluated_polygon_mesh(object, &mut local)?
+                engine.object_render_polygon_mesh(object, &mut local, None)?
             } else {
-                engine.object_polygon_mesh(object, true, &mut local)?
+                engine.object_polygon_mesh_in(object, true, &mut local, None)?
             };
             scene::append_warnings(warnings, local);
             let Some(mesh) = mesh else {
@@ -420,10 +694,10 @@ fn sample(
                 )));
             };
             if opt.hair || opt.particles {
-                sample_particle_shapes(engine, object, &mesh, opt, extra_shapes, warnings)?;
+                sample_particle_shapes(engine, object, &mesh.mesh, opt, extra_shapes, warnings)?;
             }
             Geometry::Mesh(mesh_geometry(
-                engine, object, mesh, opt, subd, visible, warnings,
+                engine, object, mesh.mesh, mesh.authored, opt, subd, visible, warnings,
             )?)
         }
         "Curves" if !opt.curves_as_mesh => {
@@ -443,14 +717,19 @@ fn sample(
                 Geometry::Curves(c)
             } else {
                 warn(warnings, name, "legacy curve spline schema is not exported");
-                return Ok(None);
+                Geometry::Curves(Curves::default())
             }
         }
         "Curve" | "Curves" => {
             let mesh = if v.ty() == "Curves" {
-                ba_blend::strands::tessellate(engine.document(), data.old())
+                ba_blend::strands::tessellate(engine.document(), data.old()).map(std::sync::Arc::new)
+            } else if o.ptr("modifiers.first") == 0 {
+                ba_blend::curves::legacy_display_mesh(engine.evaluated_value(data)?, opt.render)
+                    .map(std::sync::Arc::new)
+            } else if opt.render {
+                engine.object_render_polygon_mesh(object, warnings, None)?.map(|read| read.mesh)
             } else {
-                engine.object_polygon_mesh(object, true, warnings)?
+                engine.object_polygon_mesh_in(object, true, warnings, None)?.map(|read| read.mesh)
             };
             let Some(mesh) = mesh else {
                 warn(
@@ -461,7 +740,7 @@ fn sample(
                 return Ok(None);
             };
             Geometry::Mesh(mesh_geometry(
-                engine, object, mesh, opt, subd, visible, warnings,
+                engine, object, mesh, false, opt, subd, visible, warnings,
             )?)
         }
         "PointCloud" => {
@@ -471,11 +750,15 @@ fn sample(
                 warn(warnings, name, "point cloud has unsupported data");
                 return Ok(None);
             };
+            let attributes = ba_blend::strands::point_cloud_velocity(engine.document(), data.old())
+                .map(|v| velocity_attribute(v.into_flattened()))
+                .into_iter()
+                .collect();
             Geometry::Points(Points {
                 ids: (0..positions.len() as u64).collect(),
                 positions,
                 widths: export_widths(radius),
-                attributes: Vec::new(),
+                attributes,
             })
         }
         "Camera" => {
@@ -668,6 +951,16 @@ fn warn(warnings: &mut Vec<String>, object: &str, warning: &str) {
         warnings.push(warning);
     }
 }
+/// Z-up velocities, three floats per point; the writer converts the axes.
+pub(super) fn velocity_attribute(values: Vec<f32>) -> Attribute {
+    Attribute {
+        name: "velocity".into(),
+        interpretation: "vector".into(),
+        extent: 3,
+        scope: Scope::Vertex,
+        values: Values::Floats(values),
+    }
+}
 fn export_widths(radii: Vec<f32>) -> Option<Attribute> {
     (!radii.is_empty()).then(|| Attribute {
         name: "width".into(),
@@ -737,10 +1030,196 @@ fn scope(domain: MeshDomain) -> Option<Scope> {
         _ => None,
     }
 }
+/// Blender's `mesh.corner_normals()`, or `None` on the point domain, where
+/// its Alembic writer stores no normals.
+fn corner_normals(mesh: &mesh::Mesh) -> DomResult<Option<std::borrow::Cow<'_, [[f32; 3]]>>> {
+    use std::borrow::Cow;
+    let failed = |e: ba_blend::Error| ShimError::invalid(e.to_string());
+    if mesh.custom_normals.is_none() && !mesh.sharp_face.contains(&true) && !mesh.sharp_edge.contains(&true) {
+        return Ok(None);
+    }
+    if let Some(CustomNormals::Encoded(MeshDomain::Corner, pairs)) = &mesh.custom_normals
+        && let Some(normals) = mesh.decode_corner_normal_pairs(pairs).map_err(failed)?
+    {
+        return Ok(Some(Cow::Owned(normals)));
+    }
+    let all_sharp = |flags: &[bool]| !flags.is_empty() && flags.iter().all(|&value| value);
+    let normals = match &mesh.custom_normals {
+        Some(CustomNormals::Float(MeshDomain::Corner, values)) => Some(Cow::Borrowed(values.as_slice())),
+        Some(CustomNormals::Float(MeshDomain::Face, values)) => Some(Cow::Owned(
+            mesh.face_offsets
+                .windows(2)
+                .zip(values)
+                .flat_map(|(w, &n)| std::iter::repeat_n(n, (w[1] - w[0]) as usize))
+                .collect(),
+        )),
+        Some(CustomNormals::Float(MeshDomain::Point, _)) => None,
+        _ if all_sharp(&mesh.sharp_face) || all_sharp(&mesh.sharp_edge) => {
+            let mut normals = Vec::with_capacity(mesh.corner_verts.len());
+            for face in mesh.face_offsets.windows(2) {
+                let corners = &mesh.corner_verts[face[0] as usize..face[1] as usize];
+                let normal = mesh::face_normal(&mesh.positions, corners).map_err(failed)?;
+                normals.extend(std::iter::repeat_n(normal, corners.len()));
+            }
+            Some(Cow::Owned(normals))
+        }
+        _ => Some(Cow::Owned(mesh.auto_corner_normals().map_err(failed)?)),
+    };
+    Ok(normals.filter(|n| n.len() == mesh.corner_verts.len()))
+}
+fn triangulated_corner_normals(
+    file: &ba_blend::Blend<'_>, mesh: &mesh::Mesh, counts: &[u32], corners: &[usize], faces: &[usize],
+) -> DomResult<Option<Vec<[f32; 3]>>> {
+    let packed = super::super::mesh_export::source_corner_normal_pairs(file, mesh)?;
+    let Some(pairs) = super::super::mesh_export::raw_corner_normal_pairs(mesh, packed.as_deref()) else {
+        return Ok(corner_normals(mesh)?.map(|normals| rows(&normals, Some(corners)).collect()));
+    };
+    let mut out = mesh::Mesh {
+        positions: mesh.positions.clone(),
+        edges: mesh.edges.clone(),
+        corner_verts: rows(&mesh.corner_verts, Some(corners)).collect(),
+        corner_edges: Vec::with_capacity(corners.len()),
+        face_offsets: Vec::with_capacity(counts.len() + 1),
+        sharp_face: rows(&mesh.sharp_face, Some(faces)).collect(),
+        sharp_edge: mesh.sharp_edge.clone(),
+        ..mesh::Mesh::default()
+    };
+    let key = |a: i32, b: i32| (a.min(b), a.max(b));
+    let mut ids: rustc_hash::FxHashMap<_, _> = out.edges.iter()
+        .enumerate().map(|(i, &[a, b])| (key(a, b), i as i32)).collect();
+    out.face_offsets.push(0);
+    let mut start = 0;
+    for &count in counts {
+        let end = start + count as usize;
+        let ring = &out.corner_verts[start..end];
+        for (&a, &b) in ring.iter().zip(ring[1..].iter().chain(&ring[..1])) {
+            let index = *ids.entry(key(a, b)).or_insert_with(|| {
+                let index = out.edges.len() as i32;
+                out.edges.push([a, b]);
+                index
+            });
+            out.corner_edges.push(index);
+        }
+        out.face_offsets.push(end as i32);
+        start = end;
+    }
+    if !out.sharp_edge.is_empty() {
+        out.sharp_edge.resize(out.edges.len(), false);
+    }
+    out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, corners.iter().map(|&c| pairs(c)).collect()));
+    Ok(corner_normals(&out)?.map(std::borrow::Cow::into_owned))
+}
+
+/// Blender's triangle order: the last triangle of a face keeps the face's
+/// place and the others follow the last polygon.
+fn triangulated(mesh: &mesh::Mesh, opt: &Options) -> DomResult<(Vec<u32>, Vec<usize>, Vec<usize>)> {
+    if !opt.triangulate {
+        let counts = mesh.face_offsets.windows(2).map(|w| (w[1] - w[0]) as u32).collect();
+        return Ok((counts, Vec::new(), Vec::new()));
+    }
+    let faces = mesh.face_offsets.windows(2).map(|w| (w[0] as usize, w[1] as usize));
+    let mut head = Vec::with_capacity(mesh.face_count());
+    let mut tail = Vec::new();
+    let mut tris = Vec::new();
+    for (face, (a, b)) in faces.enumerate() {
+        let n = b - a;
+        if n <= 3 {
+            head.push((face, (a..b).collect::<Vec<_>>()));
+            continue;
+        }
+        let p = |i: usize| Vec3::from_array(mesh.positions[mesh.corner_verts[a + i] as usize]);
+        tris.clear();
+        if n == 4 {
+            let first = quad_split([p(0), p(1), p(2), p(3)], opt.quad_method);
+            let s = usize::from(!first);
+            tris.extend([[s, s + 1, s + 2], [s, s + 2, (s + 3) % 4]]);
+        } else {
+            ba_blend::triangulate::triangles(n, |i| p(i).to_array(), &mut tris).map_err(|_| {
+                ShimError::invalid(format!("cannot triangulate polygon {face}"))
+            })?;
+            if opt.ngon_method == "BEAUTY" {
+                let normal = (0..n).map(|i| p(i).cross(p((i + 1) % n))).sum::<Vec3>().normalize_or_zero();
+                ba_core::bmesh::beautify_triangles(&mut tris, p, normal);
+            }
+        }
+        let last = tris.pop().ok_or_else(|| ShimError::invalid("empty triangulation"))?;
+        head.push((face, last.map(|i| a + i).to_vec()));
+        tail.extend(tris.iter().map(|t| (face, t.map(|i| a + i).to_vec())));
+    }
+    head.append(&mut tail);
+    let mut counts = Vec::with_capacity(head.len());
+    let mut corners = Vec::new();
+    let mut source = Vec::with_capacity(head.len());
+    for (face, ring) in head {
+        counts.push(ring.len() as u32);
+        corners.extend(ring);
+        source.push(face);
+    }
+    Ok((counts, corners, source))
+}
+/// Whether a quad is split along its first diagonal, as Blender's
+/// `BM_mesh_triangulate` chooses.
+fn quad_split([a, b, c, d]: [Vec3; 4], method: &str) -> bool {
+    let primary = a.distance_squared(c);
+    let alternate = b.distance_squared(d);
+    match method {
+        "FIXED" => true,
+        "FIXED_ALTERNATE" => false,
+        "LONGEST_DIAGONAL" => primary > alternate,
+        "SHORTEST_DIAGONAL" => primary < alternate,
+        _ => {
+            let on_primary = (b - a).cross(c - a).dot((c - a).cross(d - a));
+            let on_alternate = (c - b).cross(d - b).dot((d - b).cross(a - b));
+            if on_alternate < 0. {
+                return true;
+            }
+            if on_primary < 0. {
+                return false;
+            }
+            let n = ((b - a).cross(c - a) + (c - a).cross(d - a)).normalize_or_zero();
+            let project = |v: Vec3| v - n * v.dot(n);
+            let [b, c, d] = [project(b - a), project(c - a), project(d - a)];
+            let [ab, bc, cd, da] = [b.length(), c.distance(b), d.distance(c), d.length()];
+            let ac = c.length();
+            let bd = b.distance(d);
+            let score = |x: Vec3, y: Vec3, perimeter: f32| x.cross(y).length() / perimeter;
+            score(b, c, ab + bc + ac) + score(c, d, ac + cd + da)
+                > score(c - b, d - b, bc + cd + bd) + score(d - b, -b, bd + da + ab)
+        }
+    }
+}
+/// Blender's `Pref`: the rest positions, carried through its texture space the
+/// way its Alembic writer does it.
+fn original_coordinates(positions: &[[f32; 3]]) -> Vec<f32> {
+    let mut low = Vec3::INFINITY;
+    let mut high = Vec3::NEG_INFINITY;
+    for &p in positions {
+        low = low.min(Vec3::from_array(p));
+        high = high.max(Vec3::from_array(p));
+    }
+    let centre = (low + high) * 0.5;
+    let size = Vec3::from_array(((high - low) * 0.5).to_array().map(|s| {
+        if s == 0. {
+            1.
+        } else if s.abs() < 0.00001 {
+            0.00001_f32.copysign(s)
+        } else {
+            s
+        }
+    }));
+    positions
+        .iter()
+        .flat_map(|&p| {
+            let n = (Vec3::from_array(p) - centre) / size;
+            (Vec3::new(n.x, n.z, -n.y) * size + centre).to_array()
+        })
+        .collect()
+}
 fn mesh_geometry(
     engine: &NativeEngine,
     object: Handle,
-    mesh: mesh::Mesh,
+    mesh: std::sync::Arc<mesh::Mesh>,
+    authored_unchanged: bool,
     opt: &Options,
     subd: Option<Handle>,
     visible: bool,
@@ -792,51 +1271,24 @@ fn mesh_geometry(
         return Ok(out);
     }
     let name = engine.value(object)?.id_name();
-    let walls = mesh
-        .face_offsets
-        .windows(2)
-        .map(|w| (w[0] as usize, w[1] as usize));
-    let mut corners = Vec::new();
-    let mut faces = Vec::new();
-    for (i, (a, b)) in walls.enumerate() {
-        let n = b - a;
-        if opt.triangulate && n > 3 {
-            let pts: Vec<_> = mesh.corner_verts[a..b]
-                .iter()
-                .map(|&v| Vec3::from_array(mesh.positions[v as usize]))
-                .collect();
-            let tris = triangles(&pts).ok_or_else(|| {
-                ShimError::invalid(format!("Object '{name}': cannot triangulate polygon {i}"))
-            })?;
-            for tri in tris {
-                out.counts.push(3);
-                corners.extend(tri.map(|c| a + c));
-                faces.push(i);
-            }
-        } else {
-            out.counts.push(n as u32);
-            corners.extend(a..b);
-            faces.push(i);
-        }
-    }
-    out.indices = corners
-        .iter()
-        .map(|&i| mesh.corner_verts[i] as u32)
-        .collect();
+    let (counts, corners, faces) = triangulated(&mesh, opt)?;
+    out.counts = counts;
+    let corner_map = opt.triangulate.then_some(corners.as_slice());
+    let face_map = opt.triangulate.then_some(faces.as_slice());
+    out.indices = rows(&mesh.corner_verts, corner_map).map(|v| v as u32).collect();
     let map = |s: Scope| match s {
-        Scope::FaceVarying => Some(corners.as_slice()),
-        Scope::Uniform => Some(faces.as_slice()),
+        Scope::FaceVarying => corner_map,
+        Scope::Uniform => face_map,
         _ => None,
     };
     if opt.uv {
         for (i, uv) in mesh.uv_maps.iter().enumerate() {
-            let data = remap(&uv.values, Some(&corners));
             let attribute = Attribute {
-                name: uv.name.clone(),
+                name: if i == 0 { uv.name.clone() } else { valid(&uv.name) },
                 scope: Scope::FaceVarying,
                 interpretation: "vector".into(),
                 extent: 2,
-                values: Values::Floats(data.into_iter().flatten().collect()),
+                values: Values::Floats(rows(&uv.values, corner_map).flatten().collect()),
             };
             if i == 0 {
                 out.uv = Some(attribute);
@@ -845,101 +1297,117 @@ fn mesh_geometry(
             }
         }
     }
-    if opt.normals && !out.subd {
-        let (scope, normals) = match &mesh.custom_normals {
-            Some(CustomNormals::Float(d, values)) if scope(*d).is_some() => {
-                let s = scope(*d).unwrap();
-                (s, remap(values, map(s)))
-            }
-            _ => {
-                let normals = faces
-                    .iter()
-                    .zip(out.counts.iter())
-                    .flat_map(|(&f, &n)| {
-                        let verts = mesh.face_verts(f).unwrap_or(&[]);
-                        let normal = polygon_normal(
-                            verts
-                                .iter()
-                                .map(|&i| Vec3::from(mesh.positions[i as usize])),
-                        );
-                        std::iter::repeat_n(normal.to_array(), n as usize)
-                    })
-                    .collect::<Vec<_>>();
-                (Scope::FaceVarying, normals)
-            }
-        };
-        if !normals.is_empty() {
-            out.normals = Some(Attribute {
-                name: "N".into(),
-                scope,
-                interpretation: "normal".into(),
+    let normals = if !opt.normals || out.subd {
+        None
+    } else if opt.triangulate && faces.len() != mesh.face_count() {
+        triangulated_corner_normals(engine.document(), &mesh, &out.counts, &corners, &faces)?
+            .map(|values| values.into_flattened())
+    } else {
+        corner_normals(&mesh)?.map(|values| values.into_owned().into_flattened())
+    };
+    if let Some(normals) = normals {
+        out.normals = Some(Attribute {
+            name: "N".into(),
+            scope: Scope::FaceVarying,
+            interpretation: "normal".into(),
+            extent: 3,
+            values: Values::Floats(normals),
+        });
+    }
+    let data = engine.ptr(object, "data")?;
+    if opt.orcos
+        && let Some(data) = data
+        && engine.value(data)?.ptr("key") != 0
+    {
+        let rest = engine.mesh_read(object)?;
+        if rest.positions.len() == mesh.positions.len() {
+            out.attributes.push(Attribute {
+                name: "Pref".into(),
+                scope: Scope::Vertex,
+                interpretation: "vector".into(),
                 extent: 3,
-                values: Values::Floats(normals.into_iter().flatten().collect()),
+                values: Values::Floats(original_coordinates(&rest.positions)),
             });
         }
     }
-    if opt.colors {
-        let authored = engine.value(object)?.follow("data");
-        for color in &mesh.colors {
-            let Some(s) = scope(color.domain) else {
-                warn(
-                    warnings,
-                    name,
-                    &format!("color attribute '{}' has an unsupported domain", color.name),
-                );
-                continue;
-            };
-            let byte = authored.is_some_and(|m| {
-                m.array("attribute_storage.dna_attributes")
-                    .take(m.int("attribute_storage.dna_attributes_num").max(0) as usize)
-                    .any(|a| a.string("name") == color.name && a.int("data_type") == 9)
-            });
-            let colors = remap(&color.values, map(s))
-                .into_iter()
-                .flat_map(|rgba| {
-                    if byte {
-                        ba_core::blend_bridge::alembic::mesh_color_bytes(rgba)
-                            .map(|x| f32::from(x) / 255.)
-                    } else {
-                        rgba
-                    }
-                })
-                .collect();
-            out.attributes.push(Attribute {
-                name: color.name.clone(),
-                scope: s,
-                interpretation: "rgba".into(),
-                extent: 4,
-                values: Values::Floats(colors),
-            });
+    // The evaluated mesh carries its point velocity as a `.ba_pv.` column.
+    if let Some(velocity) = mesh
+        .colors
+        .iter()
+        .find(|a| a.name == ".ba_pv.velocity" && a.domain == MeshDomain::Point)
+    {
+        out.attributes.push(velocity_attribute(
+            velocity.values.iter().flat_map(|&[x, y, z, _]| [x, y, z]).collect(),
+        ));
+    }
+    let authored = engine.value(object)?.follow("data");
+    for color in &mesh.colors {
+        if color.name.starts_with('.') || color.domain == MeshDomain::Corner && !opt.colors {
+            continue;
         }
+        let Some(s) = scope(color.domain) else {
+            warn(
+                warnings,
+                name,
+                &format!("color attribute '{}' has an unsupported domain", color.name),
+            );
+            continue;
+        };
+        let byte = authored.is_some_and(|m| {
+            m.array("attribute_storage.dna_attributes")
+                .take(m.int("attribute_storage.dna_attributes_num").max(0) as usize)
+                .any(|a| a.string("name") == color.name && a.int("data_type") == 9)
+        });
+        let colors = rows(&color.values, map(s))
+            .flat_map(|rgba| {
+                if byte {
+                    ba_core::blend_bridge::alembic::mesh_color_bytes(rgba)
+                        .map(|x| f32::from(x) / 255.)
+                } else {
+                    rgba
+                }
+            })
+            .collect();
+        out.attributes.push(Attribute {
+            name: valid(&color.name),
+            scope: s,
+            interpretation: "rgba".into(),
+            extent: 4,
+            values: Values::Floats(colors),
+        });
     }
     if opt.face_sets {
-        let mats = engine.material_slots(object)?;
-        for (i, mat) in mats.into_iter().enumerate() {
-            if let Some(m) = mat {
-                let set = faces
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
-                        mesh.material_indices.get(**f).copied().unwrap_or(0) == i as i32
-                    })
-                    .map(|(i, _)| i as u32)
-                    .collect();
-                out.face_sets
-                    .push((engine.value(m)?.id_name().to_owned(), set));
+        let slots = engine.material_slots(object)?;
+        let mut sets = BTreeMap::<String, Vec<u32>>::new();
+        for i in 0..out.counts.len() {
+            let face = face_map.map_or(i, |faces| faces[i]);
+            let slot = mesh.material_indices.get(face).copied().unwrap_or(0).max(0) as usize;
+            let slot = slot.min(slots.len().saturating_sub(1));
+            if let Some(Some(material)) = slots.get(slot) {
+                sets.entry(valid(engine.value(*material)?.id_name()))
+                    .or_default()
+                    .push(i as u32);
             }
         }
+        if sets.is_empty() {
+            let label = match slots.first() {
+                Some(Some(material)) => valid(engine.value(*material)?.id_name()),
+                _ => "default".into(),
+            };
+            sets.insert(label, (0..out.counts.len() as u32).collect());
+        }
+        out.face_sets.extend(sets);
     }
-    let authored = engine.mesh_read(object).ok();
+    let authored = (!authored_unchanged).then(|| engine.mesh_read(object).ok()).flatten();
+    let authored = if authored_unchanged { Some(mesh.as_ref()) } else { authored.as_ref() };
     if let Some(authored) = authored
-        && authored.positions.len() == mesh.positions.len()
-        && authored.corner_verts == mesh.corner_verts
-        && authored.face_offsets == mesh.face_offsets
+        && (authored_unchanged || (authored.positions.len() == mesh.positions.len()
+            && authored.corner_verts == mesh.corner_verts
+            && authored.face_offsets == mesh.face_offsets))
     {
         let (attrs, _) = engine
             .document()
-            .generic_attributes(&authored)
+            .generic_attributes(authored)
             .map_err(|e| ShimError::invalid(e.to_string()))?;
         for a in attrs {
             if let Some(subd) = out.subdivision.as_mut()
@@ -977,7 +1445,7 @@ fn mesh_geometry(
             if a.name.starts_with('.')
                 || matches!(
                     a.name.as_str(),
-                    "position" | "material_index" | "sharp_face" | "sharp_edge" | "custom_normal"
+                    "position" | "material_index" | "velocity" | "crease_vert" | "sharp_face" | "sharp_edge" | "custom_normal"
                 )
             {
                 continue;
@@ -998,11 +1466,12 @@ fn mesh_geometry(
                 AttributeValues::Vector(v) => (
                     3,
                     "vector",
-                    Values::Floats(remap(&v, map(domain)).into_iter().flatten().collect()),
+                    // Blender converts vector attributes to Y up.
+                    Values::Floats(remap(&v, map(domain)).into_iter().flat_map(|[x, y, z]| [x, z, -y]).collect()),
                 ),
             };
             out.attributes.push(Attribute {
-                name: a.name,
+                name: valid(&a.name),
                 scope: domain,
                 interpretation: interpretation.into(),
                 extent,
@@ -1010,91 +1479,13 @@ fn mesh_geometry(
             });
         }
     }
-    out.positions = mesh.positions;
+    out.positions = std::sync::Arc::try_unwrap(mesh).map_or_else(|mesh| mesh.positions.clone(), |mesh| mesh.positions);
     Ok(out)
 }
+fn rows<'a, T: Copy>(v: &'a [T], map: Option<&'a [usize]>) -> impl Iterator<Item = T> + 'a {
+    (0..map.map_or(v.len(), <[usize]>::len))
+        .filter_map(move |i| v.get(map.map_or(i, |indices| indices[i])).copied())
+}
 fn remap<T: Copy>(v: &[T], map: Option<&[usize]>) -> Vec<T> {
-    map.map_or_else(
-        || v.to_vec(),
-        |map| map.iter().filter_map(|&i| v.get(i).copied()).collect(),
-    )
-}
-fn polygon_normal(mut v: impl Iterator<Item = Vec3>) -> Vec3 {
-    let Some(first) = v.next() else {
-        return Vec3::Z;
-    };
-    let mut prev = first;
-    let mut norm = Vec3::ZERO;
-    for vertex in v {
-        norm += prev.cross(vertex);
-        prev = vertex;
-    }
-    (norm + prev.cross(first))
-        .try_normalize()
-        .unwrap_or(Vec3::Z)
-}
-fn triangles(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
-    if p.len() == 4 {
-        let convex = (0..4)
-            .map(|i| (p[(i + 1) % 4] - p[i]).cross(p[(i + 2) % 4] - p[(i + 1) % 4]))
-            .collect::<Vec<_>>();
-        if convex.iter().all(|n| n.dot(convex[0]) > 0.) {
-            return Some(
-                if p[0].distance_squared(p[2]) <= p[1].distance_squared(p[3]) {
-                    vec![[0, 1, 2], [0, 2, 3]]
-                } else {
-                    vec![[0, 1, 3], [1, 2, 3]]
-                },
-            );
-        }
-    }
-    let normal = polygon_normal(p.iter().copied());
-    let axis = normal.abs().max_element();
-    let projection = |v: Vec3| {
-        if normal.x.abs() == axis {
-            (v.y, v.z)
-        } else if normal.y.abs() == axis {
-            (v.z, v.x)
-        } else {
-            (v.x, v.y)
-        }
-    };
-    let p: Vec<_> = p.iter().copied().map(projection).collect();
-    let orientation = if normal.x.abs() == axis {
-        normal.x.signum()
-    } else if normal.y.abs() == axis {
-        normal.y.signum()
-    } else {
-        normal.z.signum()
-    };
-    let orient = |a: usize, b: usize, c: usize| {
-        ((p[b].0 - p[a].0) * (p[c].1 - p[a].1) - (p[b].1 - p[a].1) * (p[c].0 - p[a].0))
-            * orientation
-    };
-    let mut ids: Vec<_> = (0..p.len()).collect();
-    let mut tris = Vec::with_capacity(p.len() - 2);
-    while ids.len() > 3 {
-        let len = ids.len();
-        let (i, tri) = (0..len).find_map(|i| {
-            let [a, b, c] = [ids[(i + len - 1) % len], ids[i], ids[(i + 1) % len]];
-            if orient(a, b, c) <= 0.
-                || ids.iter().copied().any(|j| {
-                    j != a
-                        && j != b
-                        && j != c
-                        && orient(a, b, j) >= 0.
-                        && orient(b, c, j) >= 0.
-                        && orient(c, a, j) >= 0.
-                })
-            {
-                None
-            } else {
-                Some((i, [a, b, c]))
-            }
-        })?;
-        ids.remove(i);
-        tris.push(tri);
-    }
-    tris.push(ids.try_into().ok()?);
-    Some(tris)
+    map.map_or_else(|| v.to_vec(), |map| rows(v, Some(map)).collect())
 }

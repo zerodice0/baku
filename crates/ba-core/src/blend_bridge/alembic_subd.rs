@@ -8,15 +8,20 @@ use std::collections::HashMap;
 const INFINITE: f32 = 10.;
 pub(super) const USE_CREASES: u8 = 1 << 3;
 pub(super) const PRESERVE_BOUNDARY_CORNERS: u8 = 1 << 4;
+pub(super) const RECURSIVE: u8 = 1 << 5;
+pub(super) const CUSTOM_NORMALS: u8 = 1 << 6;
 type EdgeKey = (u32, u32);
 fn key(a: u32, b: u32) -> EdgeKey {
     (a.min(b), a.max(b))
 }
-fn sharpness(w: f32) -> f32 {
+pub(in crate::blend_bridge) fn sharpness(w: f32) -> f32 {
     (10. * w * w).clamp(0., INFINITE)
 }
 fn decay(w: f32) -> f32 {
-    if w >= INFINITE { w } else { (w - 1.).max(0.) }
+    decay_after(w, 1)
+}
+pub(in crate::blend_bridge) fn decay_after(w: f32, n: u32) -> f32 {
+    if w >= INFINITE { w } else { (w - n as f32).max(0.) }
 }
 
 struct Edge {
@@ -306,8 +311,12 @@ fn limit(l: &Level, c: &Connectivity, v: usize, extra: usize) -> Vec3 {
         });
     }
     let mut centers = vec![Vec3::ZERO; sectors.len()];
+    // OpenSubdiv's end cap at a single-face corner interpolates the vertex of
+    // the isolation level instead of taking the smooth boundary limit.
+    let held = faces.len() == 1;
     for _ in 0..extra {
-        if !(0. < corner && corner < INFINITE)
+        if !held
+            && !(0. < corner && corner < INFINITE)
             && !spokes
                 .iter()
                 .any(|e| 0. < e.sharpness && e.sharpness < INFINITE)
@@ -333,6 +342,9 @@ fn limit(l: &Level, c: &Connectivity, v: usize, extra: usize) -> Vec3 {
         }
         p = next;
         corner = decay(corner);
+    }
+    if held {
+        return p;
     }
     // OpenSubdiv's Gregory endcaps smooth any finite sharpness that
     // remains at the modifier's isolation depth. Infinite tags keep
@@ -360,6 +372,34 @@ fn limit(l: &Level, c: &Connectivity, v: usize, extra: usize) -> Vec3 {
                 / (n * (n + 5.))
         }
     }
+}
+
+pub(crate) fn coarse_limit_positions(mesh: &Mesh) -> Result<Vec<[f32; 3]>> {
+    coarse_limit_coordinates(mesh,mesh.positions.iter().copied().map(Vec3::from_array),true)
+}
+
+pub(crate) fn coarse_limit_coordinates(mesh:&Mesh,positions:impl ExactSizeIterator<Item=Vec3>,use_creases:bool)->Result<Vec<[f32;3]>> {
+    let n = positions.len();
+    let mut level = Level {
+        positions: positions.collect(),
+        topology: Topology {
+            indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
+            face_offsets: mesh.face_offsets.iter().map(|&i| i as u32).collect(),
+        },
+        edges: if use_creases {mesh.edges.iter().zip(&mesh.crease_edges)
+            .filter(|(_, w)| w.is_finite() && **w > 0.)
+            .map(|(&[a, b], &w)| (key(a as u32, b as u32), sharpness(w))).collect()}else{HashMap::new()},
+        vertices: if use_creases{mesh.crease_vertices.iter().map(|&w| if w.is_finite() { sharpness(w) } else { 0. }).collect()}
+            else{Vec::new()},
+    };
+    level.vertices.resize(n, 0.);
+    let Ok(connectivity) = Connectivity::new(&level.topology, n, &level.edges) else {
+        // An invalid OpenSubdiv topology leaves the authored positions in the output.
+        return Ok(level.positions.into_iter().map(|p|p.to_array()).collect());
+    };
+    let level = level.refine(&connectivity);
+    let connectivity = Connectivity::new(&level.topology, level.positions.len(), &level.edges)?;
+    Ok((0..n).map(|v| limit(&level, &connectivity, v, 0).to_array()).collect())
 }
 
 pub(super) fn project(
@@ -427,8 +467,17 @@ pub(super) fn project(
             }
         }
     }
+    let mut isolated = Vec::new();
     for depth in 0..levels {
-        if depth == quality {
+        if flags & RECURSIVE == 0 && depth == quality {
+            isolated.extend(
+                connectivity
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, faces)| faces.len() == 1)
+                    .map(|(v, _)| (v, level.positions[v])),
+            );
             level
                 .vertices
                 .iter_mut()
@@ -448,17 +497,19 @@ pub(super) fn project(
             && level.positions.len() == output.vertex_count(),
         "subdivision crease topology mismatch"
     );
-    let positions = (0..level.positions.len())
-        .map(|v| {
-            limit(
-                &level,
-                &connectivity,
-                v,
-                quality.saturating_sub(levels) as usize,
-            )
-            .extend(1.)
-        })
-        .collect::<Vec<_>>();
+    let positions = if flags & RECURSIVE != 0 {
+        level.positions.into_iter().map(|p| p.extend(1.)).collect::<Vec<_>>()
+    } else {
+        let mut positions = (0..level.positions.len())
+            .map(|v| {
+                limit(&level, &connectivity, v, quality.saturating_sub(levels) as usize).extend(1.)
+            })
+            .collect::<Vec<_>>();
+        for (v, p) in isolated {
+            positions[v] = p.extend(1.);
+        }
+        positions
+    };
     ensure!(
         positions.iter().all(|p| p.is_finite()),
         "non-finite subdivision crease limit"

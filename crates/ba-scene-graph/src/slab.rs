@@ -12,6 +12,7 @@ pub struct Slab {
     pub entry: Entry,
     bytes: Payload,
     summary: OnceLock<u32>,
+    tree: OnceLock<Arc<paged::HashTree>>,
 }
 
 // Keep the original allocation (including its alignment and destructor) when
@@ -19,49 +20,57 @@ pub struct Slab {
 #[derive(Debug)]
 enum Payload {
     Bytes(Vec<u8>),
-    Floats(Vec<f32>),
     MeshBytes(MeshArray<u8>),
     MeshWords(MeshArray<u32>),
     Indices(MeshArray<[u32; 3]>),
     Float2(MeshArray<[f32; 2]>),
     Float3(MeshArray<[f32; 3]>),
+    FloatPages(paged::FloatPages),
 }
 impl Payload {
     fn bytes(&self) -> &[u8] {
         let (ptr, len) = match self {
             Self::Bytes(b) => return b,
-            Self::Floats(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
             Self::MeshBytes(v) => return v,
             Self::MeshWords(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
             Self::Indices(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
             Self::Float2(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
             Self::Float3(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Self::FloatPages(v) => return v.bytes(),
         };
         // SAFETY: These numeric elements and arrays contain no padding. The
         // initialized range is borrowed for the lifetime of its owner.
         unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 
-    fn canonicalize(&mut self) {
-        fn floats(values: &mut [f32]) {
+    fn canonicalize(&mut self) -> Option<u32> {
+        fn floats(values: &mut [f32]) -> u32 {
+            let mut invalid = false;
             for f in values {
-                // BSG1 has one encoding for zero. The graph walk validates finite values.
+                invalid |= !f.is_finite();
+                // BSG1 has only one encoding for zero.
                 let bits = if *f == 0. { 0 } else { f.to_bits() };
                 *f = f32::from_bits(bits.to_le());
             }
+            u32::from(invalid)
         }
-        fn mesh_floats<const N: usize>(values: &mut MeshArray<[f32; N]>) {
-            if cfg!(target_endian = "big")
-                || values.as_flattened().iter().any(|v| v.to_bits() == (-0.0f32).to_bits())
-            {
-                floats(values.as_flattened_mut());
+        fn mesh_floats<const N: usize>(values: &mut MeshArray<[f32; N]>) -> u32 {
+            if cfg!(target_endian = "little") {
+                let (negative_zero, nonfinite) = values.as_flattened().iter().fold(
+                    (false, false), |(negative_zero, nonfinite), &v| {
+                        (negative_zero | (v.to_bits() == 0x8000_0000), nonfinite | !v.is_finite())
+                    },
+                );
+                if !negative_zero {
+                    return u32::from(nonfinite);
+                }
             }
+            floats(values.as_flattened_mut())
         }
 
         match self {
-            Self::Floats(v) => floats(v),
-            Self::Float2(v) => mesh_floats(v),
-            Self::Float3(v) => mesh_floats(v),
+            Self::Float2(v) => return Some(mesh_floats(v)),
+            Self::Float3(v) => return Some(mesh_floats(v)),
             Self::MeshWords(v) if cfg!(target_endian = "big") => {
                 for n in v { *n = n.to_le(); }
             }
@@ -70,11 +79,51 @@ impl Payload {
             }
             _ => {}
         }
+        None
     }
 }
 impl Slab {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.bytes()
+    }
+
+    fn prepare(&mut self, prehashed: Option<H>) {
+        if let Some(summary) = self.bytes.canonicalize() {
+            // Identical to the validator's float summary after zero canonicalization.
+            self.summary = OnceLock::from(summary);
+        }
+        self.entry.hash = prehashed.unwrap_or_else(|| {
+            let e = self.entry;
+            if matches!(self.bytes, Payload::Float3(_)) && e.byte_len >= paged::HASH_TREE_MIN as u64 {
+                self.tree.get_or_init(|| paged::HashTree::dense(e, self.bytes())).root()
+            } else {
+                wire::slab_hash(e.kind, e.format, e.stride, e.count, self.bytes())
+            }
+        });
+    }
+
+    /// Read a slab range without materializing any other sparse page.
+    pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(out.len()).filter(|&end| end as u64 <= self.entry.byte_len)?;
+        if let Payload::FloatPages(pages) = &self.bytes {
+            pages.read_at(offset, out);
+        } else {
+            out.copy_from_slice(&self.bytes()[offset..end]);
+        }
+        Some(())
+    }
+
+    /// Supply complete 4 KiB pages that differ from a shared immutable base.
+    /// `None` requires a full-column fetch. A false visitor stops iteration.
+    pub fn visit_column_pages(&self, old: &Slab, mut visit: impl FnMut(usize, &[u8]) -> bool) -> Option<bool> {
+        if self.entry.hash == old.entry.hash { return Some(true); }
+        match (&self.bytes, &old.bytes) {
+            (Payload::FloatPages(pages), _) => pages.visit_changes(old, visit),
+            (_, Payload::FloatPages(pages)) => pages.visit_changes(self, |offset, bytes| {
+                visit(offset, &self.bytes()[offset..offset + bytes.len()])
+            }),
+            _ => None,
+        }
     }
 
     pub(crate) fn summary(&self, measure: impl FnOnce(&[u8]) -> u32) -> u32 {
@@ -186,6 +235,7 @@ impl Resources {
             entry,
             bytes: Payload::Bytes(bytes),
             summary: OnceLock::new(),
+            tree: OnceLock::new(),
         })
     }
 
@@ -201,6 +251,25 @@ impl Resources {
                 .unwrap_or_else(|| Arc::new(slab))
         });
         Ok(hash)
+    }
+
+    fn replace_float_rows(&mut self, base: H, rows: &[(usize, [f32; 3])]) -> Result<H, Error> {
+        if rows.is_empty() { return Ok(base); }
+        let previous = self.slabs.get(&base).ok_or(Error::Reference)?;
+        let entry = previous.entry;
+        require(entry.kind == 13 && entry.format == 7 && entry.stride == 12, "float patch stream")?;
+        if entry.byte_len >= paged::HASH_TREE_MIN as u64 {
+            return self.intern(paged::FloatPages::patch(previous, rows)?);
+        }
+        let mut bytes = previous.bytes().to_vec();
+        for &(row, values) in rows {
+            let dst = bytes.as_chunks_mut::<12>().0.get_mut(row).ok_or(Error::Size)?;
+            require(values.iter().all(|v| v.is_finite()), "float patch row")?;
+            for (word, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                *word = if value == 0. { 0f32 } else { value }.to_le_bytes();
+            }
+        }
+        self.add(13, 7, 12, bytes)
     }
 
     /// Share an immutable validated stream with a rebuilt scene.
@@ -327,6 +396,7 @@ impl Resources {
                 },
                 bytes,
                 summary: OnceLock::new(),
+                tree: OnceLock::new(),
             }
         });
         let large = streams
@@ -342,16 +412,7 @@ impl Resources {
             None,
             None,
         ];
-        let work = |(index, slab): (usize, &mut Slab)| {
-            slab.bytes.canonicalize();
-            if let Some(hash) = fixed[index] {
-                slab.entry.hash = hash;
-            } else {
-                let e = slab.entry;
-                slab.entry.hash =
-                    wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
-            }
-        };
+        let work = |(index, slab): (usize, &mut Slab)| slab.prepare(fixed[index]);
         if large >= 2 {
             use rayon::prelude::*;
             streams.par_iter_mut().enumerate().for_each(work);
@@ -415,13 +476,20 @@ fn pack<T: Codec>(values: &[T]) -> Vec<u8> {
 /// canonicalizing, or re-hashing unchanged topology streams.
 pub struct MeshDeformPatch {
     pub id: Id,
-    pub positions: Vec<[f32; 3]>,
+    pub positions: MeshArray<[f32; 3]>,
     /// Optional pre-canonicalized BLAKE3 slab hash of `positions` (avoids hashing
     /// the position buffer twice when callers already needed it for `BAATTR02`).
     pub positions_hash: Option<H>,
     pub normals: Vec<[f32; 3]>,
     pub corner_normals: bool,
     pub attrs: Option<Vec<Attribute>>,
+}
+
+/// Canonical float3 replacements in an existing mesh. Topology and bindings stay unchanged.
+pub struct MeshRowsPatch {
+    pub id: Id,
+    pub positions: Vec<(usize, [f32; 3])>,
+    pub normals: Vec<(usize, [f32; 3])>,
 }
 
 /// Incremental delta applied to an already-validated [`Snapshot`].
@@ -439,6 +507,7 @@ pub struct SnapshotPatch {
     pub entities_remove: Vec<Id>,
     pub meshes_put: Vec<(Id, Mesh)>,
     pub meshes_deform_put: Vec<MeshDeformPatch>,
+    pub mesh_rows: Vec<MeshRowsPatch>,
     pub meshes_remove: Vec<Id>,
     pub materials_put: Vec<(Id, MaterialGraph)>,
     pub materials_remove: Vec<Id>,
@@ -638,6 +707,7 @@ impl Snapshot {
                     entry,
                     bytes: Payload::Bytes(bytes),
                     summary: OnceLock::new(),
+                    tree: OnceLock::new(),
                 }),
             );
         }
@@ -664,8 +734,17 @@ impl Snapshot {
     pub fn slabs(&self) -> impl ExactSizeIterator<Item = &Slab> {
         self.slabs.slabs.values().map(Arc::as_ref)
     }
+    /// Pin just this immutable slab for transport, without retaining the graph.
+    pub fn shared_slab(&self, hash: H) -> Option<Arc<Slab>> {
+        self.slabs.slabs.get(&hash).cloned()
+    }
+
     pub fn slab(&self, hash: H) -> Option<&Slab> {
         self.slabs.slabs.get(&hash).map(Arc::as_ref)
+    }
+    pub fn dicing_settings(&self) -> Option<DicingSettings> {
+        self.bytes(self.render_settings().options)
+            .and_then(|bytes| DicingSettings::read(bytes).ok())
     }
     pub fn bytes(&self, hash: H) -> Option<&[u8]> {
         self.slab(hash).map(Slab::bytes)
@@ -854,6 +933,7 @@ impl Snapshot {
             && patch.provenance.is_none()
             && patch.meshes_put.is_empty()
             && patch.meshes_deform_put.is_empty()
+            && patch.mesh_rows.is_empty()
             && patch.meshes_remove.is_empty()
             && patch.materials_put.is_empty()
             && patch.materials_remove.is_empty()
@@ -945,6 +1025,7 @@ impl Snapshot {
         }
         if !patch.meshes_put.is_empty()
             || !patch.meshes_deform_put.is_empty()
+            || !patch.mesh_rows.is_empty()
             || !patch.meshes_remove.is_empty()
         {
             let mut geometry = decode_directory(self.slabs.get(root.geometry))?;
@@ -962,99 +1043,30 @@ impl Snapshot {
                 if vertices != prev_rec.vertices {
                     return Err(Error::Invalid("mesh deform vertex count mismatch"));
                 }
-                let mut pos_payload = Payload::Floats(deform.positions.into_flattened());
-                let pos_len = pos_payload.bytes().len() as u64;
-                let nrm_payload = Payload::Floats(deform.normals.into_flattened());
-                let nrm_len = nrm_payload.bytes().len() as u64;
-                let (positions, normals) = if let Some(pre_h) = deform.positions_hash {
-                    // Canonicalize positions (negative zero -> +0) and hash normals in parallel.
-                    let mut nrm_slab = Slab {
+                // Keep the typed allocations so mesh_owned can borrow the
+                // patched streams instead of decoding every float again.
+                let mut streams = [
+                    (Payload::Float3(deform.positions), deform.positions_hash),
+                    (Payload::Float3(deform.normals.into()), None),
+                ].map(|(bytes, prehashed)| {
+                    let byte_len = bytes.bytes().len() as u64;
+                    (Slab {
                         entry: Entry {
                             hash: NULL,
                             kind: 13,
                             format: 7,
                             stride: 12,
-                            count: nrm_len / 12,
-                            byte_len: nrm_len,
+                            count: byte_len / 12,
+                            byte_len,
                         },
-                        bytes: nrm_payload,
+                        bytes,
                         summary: OnceLock::new(),
-                    };
-                    if pos_len as usize >= crate::PARALLEL_BYTES
-                        && nrm_len as usize >= crate::PARALLEL_BYTES
-                    {
-                        std::thread::scope(|scope| {
-                            let h = scope.spawn(|| {
-                                pos_payload.canonicalize();
-                            });
-                            nrm_slab.bytes.canonicalize();
-                            let e = nrm_slab.entry;
-                            nrm_slab.entry.hash = wire::slab_hash(
-                                e.kind,
-                                e.format,
-                                e.stride,
-                                e.count,
-                                nrm_slab.bytes(),
-                            );
-                            let _ = h.join();
-                        });
-                    } else {
-                        pos_payload.canonicalize();
-                        nrm_slab.bytes.canonicalize();
-                        let e = nrm_slab.entry;
-                        nrm_slab.entry.hash = wire::slab_hash(
-                            e.kind,
-                            e.format,
-                            e.stride,
-                            e.count,
-                            nrm_slab.bytes(),
-                        );
-                    }
-                    let pos_slab = Slab {
-                        entry: Entry {
-                            hash: pre_h,
-                            kind: 13,
-                            format: 7,
-                            stride: 12,
-                            count: pos_len / 12,
-                            byte_len: pos_len,
-                        },
-                        bytes: pos_payload,
-                        summary: OnceLock::new(),
-                    };
-                    (pos_slab, nrm_slab)
-                } else {
-                    let mut streams = [(7u16, pos_payload), (7u16, nrm_payload)].map(
-                        |(format, bytes)| {
-                            let stride = wire::RAW_STRIDES[usize::from(format) - 1];
-                            let byte_len = bytes.bytes().len() as u64;
-                            Slab {
-                                entry: Entry {
-                                    hash: NULL,
-                                    kind: 13,
-                                    format,
-                                    stride,
-                                    count: byte_len / u64::from(stride),
-                                    byte_len,
-                                },
-                                bytes,
-                                summary: OnceLock::new(),
-                            }
-                        },
-                    );
-                    let large = streams
-                        .iter()
-                        .filter(|s| s.bytes().len() >= crate::PARALLEL_BYTES)
-                        .count();
-                    crate::parallel(&mut streams, large, |slab| {
-                        slab.bytes.canonicalize();
-                        let e = slab.entry;
-                        slab.entry.hash =
-                            wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
-                    });
-                    let [p, n] = streams;
-                    (p, n)
-                };
+                        tree: OnceLock::new(),
+                    }, prehashed)
+                });
+                let large = streams.iter().filter(|(slab, _)| slab.bytes().len() >= crate::PARALLEL_BYTES).count();
+                crate::parallel(&mut streams, large, |(slab, prehashed)| slab.prepare(*prehashed));
+                let [(positions, _), (normals, _)] = streams;
                 let attrs = match deform.attrs {
                     Some(mut attrs) if !attrs.is_empty() => r.attributes(&mut attrs)?,
                     Some(_) => NULL,
@@ -1081,6 +1093,13 @@ impl Snapshot {
                     deform: prev_rec.deform,
                 };
                 geometry.insert(deform.id, r.record(4, &record)?);
+            }
+            for rows in patch.mesh_rows {
+                let previous = *geometry.get(&rows.id).ok_or(Error::Reference)?;
+                let mut record = MeshRecord::decode(r.get(previous))?;
+                record.positions = r.replace_float_rows(record.positions, &rows.positions)?;
+                record.normals = r.replace_float_rows(record.normals, &rows.normals)?;
+                geometry.insert(rows.id, r.record(4, &record)?);
             }
             for (id, mesh) in patch.meshes_put {
                 geometry.insert(id, r.mesh_with_hashes(mesh, crate::PARALLEL_BYTES, None)?);
@@ -1153,6 +1172,7 @@ impl Snapshot {
                     },
                     bytes: Payload::Bytes(bytes),
                     summary: OnceLock::new(),
+                    tree: OnceLock::new(),
                 };
                 asset_dir.insert(id, r.intern(slab)?);
             }
@@ -1175,6 +1195,7 @@ impl Snapshot {
                                 },
                                 bytes: Payload::Bytes(bytes),
                                 summary: OnceLock::new(),
+                                tree: OnceLock::new(),
                             },
                         )
                     })
@@ -1549,7 +1570,9 @@ pub(crate) fn lookup(bytes: &[u8], id: Id) -> Option<H> {
 }
 
 mod fields;
+mod paged;
 pub use fields::FieldEdit;
+pub use paged::PAGE as COLUMN_PAGE_BYTES;
 
 #[cfg(test)]
 mod incremental_tests {
@@ -1576,6 +1599,48 @@ mod incremental_tests {
     }
 
     #[test]
+    fn adaptive_subdivision_cage_round_trips_alongside_legacy_meshes() {
+        let mut scene = Scene::default();
+        let material = [1; 16];
+        scene.materials.insert(material, MaterialGraph::principled([0.2, 0.3, 0.4]));
+        let regular = [2; 16];
+        let adaptive = [3; 16];
+        let triangle = sample_mesh(0., material);
+        scene.meshes.insert(regular, triangle.clone());
+        let legacy = scene.clone().build().unwrap();
+        assert_eq!(legacy.mesh(regular).unwrap().author_topology, NULL);
+
+        let mut cage = b"BASUB001".to_vec();
+        [2u8, 4, 0, 0].put(&mut cage);
+        0.75f32.put(&mut cage);
+        [3u32, 1, 3, 1, 0, 0].put(&mut cage);
+        for p in triangle.positions.iter().chain(triangle.normals.iter()) {
+            p.put(&mut cage);
+        }
+        [3u32, 0].put(&mut cage);
+        1u8.put(&mut cage);
+        [0u32, 1, 2].put(&mut cage);
+        [0u32, 1].put(&mut cage);
+        0.5f32.put(&mut cage);
+        let hash = scene.resources.raw(1, cage.clone()).unwrap();
+        let mut triangle = triangle;
+        triangle.author_topology = hash;
+        scene.meshes.insert(adaptive, triangle);
+        let settings = DicingSettings {
+            camera: [0; 16], render_rate: 1.25, viewport_rate: 8.0, offscreen_scale: 4.,
+            max_level: 5, viewport: false,
+        };
+        scene.render.options = settings.stage(&mut scene.resources).unwrap();
+        let options = scene.render.options;
+        let snapshot = scene.build().unwrap();
+        let verified = crate::Validated::new(&snapshot.descriptor(), snapshot.slabs().map(Slab::bytes)).unwrap();
+        assert_eq!(verified.mesh(regular), legacy.mesh(regular));
+        assert_eq!(verified.mesh(adaptive).unwrap().author_topology, hash);
+        assert_eq!(verified.bytes(hash), Some(cage.as_slice()));
+        assert_eq!(DicingSettings::read(verified.bytes(options).unwrap()).unwrap(), settings);
+    }
+
+    #[test]
     fn shared_streams_keep_canonical_wire_values_after_a_mesh_edit() {
         let mut source = sample_mesh(0.0, [1; 16]);
         source.positions[0][2] = -0.0;
@@ -1590,6 +1655,27 @@ mod incremental_tests {
         assert_eq!(a.indices, b.indices);
         assert_eq!(source.positions[0][2].to_bits(), 0x8000_0000);
         assert_eq!(&resources.get(a.positions)[8..12], &[0; 4]);
+    }
+
+    #[test]
+    fn mesh_deform_rejects_nonfinite_stream_after_zero_canonicalization() {
+        let mat = [1; 16];
+        let mesh = [2; 16];
+        let mut scene = Scene::default();
+        scene.materials.insert(mat, MaterialGraph::principled([0.5; 3]));
+        let original = sample_mesh(0.0, mat);
+        scene.meshes.insert(mesh, original.clone());
+        let base = scene.build().unwrap();
+        let mut positions = original.positions.to_vec();
+        positions[0][1] = f32::INFINITY;
+        positions[0][2] = -0.0;
+        assert!(matches!(base.patch_incremental(SnapshotPatch {
+            meshes_deform_put: vec![MeshDeformPatch {
+                id: mesh, positions: positions.into(), positions_hash: None, normals: original.normals.to_vec(),
+                corner_normals: original.corner_normals, attrs: None,
+            }],
+            ..SnapshotPatch::default()
+        }), Err(Error::Invalid("noncanonical float"))));
     }
 
     #[test]
@@ -1851,7 +1937,7 @@ mod incremental_tests {
             frame: Some(3),
             meshes_deform_put: vec![MeshDeformPatch {
                 id: mesh_dyn,
-                positions: deform_mesh.positions.into_vec(),
+                positions: deform_mesh.positions,
                 positions_hash: Some(pos_h),
                 normals: deform_mesh.normals.into_vec(),
                 corner_normals: false,

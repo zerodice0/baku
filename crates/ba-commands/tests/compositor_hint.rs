@@ -100,12 +100,12 @@ fn scene_uses_the_blender_53_compositing_node_group() {
     let result = handlers
         .dispatch(
             "script.run",
-            &json!({"code": "C.scene.use_nodes=true; return [C.scene.node_tree === undefined, C.scene.compositing_node_group.nodes.length > 0];"}),
+            &json!({"code": "C.scene.use_nodes=false; const on=C.scene.use_nodes; C.scene.use_nodes=true; return [C.scene.node_tree === undefined, on, C.scene.compositing_node_group];"}),
             &mut eng,
             &mut state,
             &mut config,
             &specs,
         )
         .unwrap();
-    assert_eq!(result["result"], json!([true, true]));
+    assert_eq!(result["result"], json!([true, true, null]));
 }

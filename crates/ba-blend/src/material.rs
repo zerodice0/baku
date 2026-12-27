@@ -273,6 +273,11 @@ pub struct ColorRamp {
 }
 
 impl ColorRamp {
+    /// Decode a standalone ColorBand, such as a brush gradient.
+    pub fn from_storage(storage:Value<'_>)->Self {
+        read_color_ramp_storage(storage,storage.old(),"")
+    }
+
     /// Human-readable interpolation mode name.
     pub fn interpolation_name(&self) -> &'static str {
         match self.interpolation {
@@ -1248,6 +1253,10 @@ fn read_color_ramp(value: Value<'_>, name: &str) -> ColorRamp {
             stops: Vec::new(),
         };
     };
+    read_color_ramp_storage(storage,value.old(),name)
+}
+
+fn read_color_ramp_storage(storage:Value<'_>,old:u64,name:&str)->ColorRamp {
     let total = storage.int("tot").clamp(0, 32) as usize;
     let active = storage.int("cur").clamp(0, 31) as usize;
     let mut stops = Vec::with_capacity(total);
@@ -1270,7 +1279,7 @@ fn read_color_ramp(value: Value<'_>, name: &str) -> ColorRamp {
         }
     }
     ColorRamp {
-        old: value.old(),
+        old,
         name: name.to_string(),
         storage_old: storage.old(),
         interpolation: storage.int("ipotype").clamp(0, 255) as u8,

@@ -1629,6 +1629,23 @@ fn interp_m3_m3m3(a: Mat3, b: Mat3, t: f32) -> Mat3 {
     u * p
 }
 
+/// The constraint target on a B-Bone curve at `head_tail`, from the segment
+/// `joints` in bone space; `full` follows the segment rotation and scale too.
+pub fn bbone_shape(joints: &[Mat4], pose: Mat4, head_tail: f32, full: bool) -> Option<Mat4> {
+    let n = joints.len().checked_sub(1).filter(|&n| n > 0)?;
+    let position = head_tail.clamp(0., 1.) * n as f32;
+    let i = (position.floor() as usize).min(n - 1);
+    let blend = (position - i as f32).clamp(0., 1.);
+    let (a, b) = (joints[i], joints[i + 1]);
+    Some(if full {
+        pose * interp_m4_m4m4(a, b, blend)
+    } else {
+        let mut out = pose;
+        out.w_axis = pose.transform_point3(a.w_axis.truncate().lerp(b.w_axis.truncate(), blend)).extend(1.);
+        out
+    })
+}
+
 pub fn interp_m4_m4m4(a: Mat4, b: Mat4, t: f32) -> Mat4 {
     let loc_a = a.w_axis.truncate();
     let loc_b = b.w_axis.truncate();

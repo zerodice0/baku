@@ -44,6 +44,48 @@ records! {
     ColorConfig {ocio_digest:H,linear_space:H,display:H,view:H,look:H,exposure:f32,gamma:f32}
 }
 
+/// Optional Cycles dicing settings in RenderSettings::options. The mesh
+/// record's author_topology may reference a separately versioned cage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DicingSettings {
+    pub camera: Id,
+    pub render_rate: f32,
+    pub viewport_rate: f32,
+    pub offscreen_scale: f32,
+    pub max_level: u32,
+    pub viewport: bool,
+}
+
+impl DicingSettings {
+    pub fn stage(self, resources: &mut crate::Resources) -> Result<H, Error> {
+        let mut bytes = Vec::with_capacity(41);
+        bytes.extend_from_slice(b"BADIC001");
+        self.camera.put(&mut bytes);
+        self.render_rate.put(&mut bytes);
+        self.viewport_rate.put(&mut bytes);
+        self.offscreen_scale.put(&mut bytes);
+        self.max_level.put(&mut bytes);
+        u8::from(self.viewport).put(&mut bytes);
+        resources.raw(1, bytes)
+    }
+
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let mut bytes = bytes.strip_prefix(b"BADIC001").ok_or(Error::Invalid("dicing version"))?;
+        let camera = Id::read(&mut bytes)?;
+        let render_rate = f32::read(&mut bytes)?;
+        let viewport_rate = f32::read(&mut bytes)?;
+        let offscreen_scale = f32::read(&mut bytes)?;
+        let max_level = u32::read(&mut bytes)?;
+        let viewport = u8::decode(bytes)?;
+        crate::require(
+            (0.1..=1000.).contains(&render_rate) && (0.1..=1000.).contains(&viewport_rate)
+                && offscreen_scale >= 1. && max_level <= 16 && viewport <= 1,
+            "dicing settings",
+        )?;
+        Ok(Self { camera, render_rate, viewport_rate, offscreen_scale, max_level, viewport: viewport != 0 })
+    }
+}
+
 impl Root {
     pub(crate) fn pages_from_bytes(bytes: &[u8]) -> Option<H> {
         const OFFSET: usize = 2 * size_of::<Id>() + 4 * size_of::<u32>() + size_of::<u64>();

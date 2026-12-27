@@ -17,6 +17,7 @@ use psychoscript::{
 };
 use psychoscript_std::modules::ModuleError;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -48,7 +49,7 @@ struct Shape {
     roots: Roots,
     discard_result: bool,
     origin: ScriptOrigin,
-    commands: Vec<String>,
+    commands: Cow<'static, [String]>,
 }
 
 fn invalid(message: impl Into<String>) -> CommandError {
@@ -266,6 +267,7 @@ fn prepare_error(error: ModuleError, shape: &Shape) -> CommandError {
             specifier,
             message,
         } => {
+            let ext_code = extension_code(&message).map(str::to_owned);
             let message = if message.contains(&format!("'{specifier}'")) {
                 message
             } else {
@@ -278,12 +280,22 @@ fn prepare_error(error: ModuleError, shape: &Shape) -> CommandError {
                 ),
                 None => (String::new(), program_param),
             };
+            let mut details = json!({"import": specifier, "param": param});
+            if let Some(code) = ext_code {
+                details["ext_code"] = json!(code);
+            }
             invalid(format!("script.run: {message}{by}"))
-            .with_details(json!({"import": specifier, "param": param}))
+            .with_details(details)
             .with_hint("Imports load \"bpy\", \"mathutils\", \"bpy_extras.object_utils\" and files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
         }
         other => CommandError::new(ErrorCode::InternalError, format!("script.run: {other}")),
     }
+}
+
+fn extension_code(message: &str) -> Option<&str> {
+    let (code, _) = message.split_once(':')?;
+    (code.starts_with("EXT_") && code.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        .then_some(code)
 }
 
 /// Match the VM's or the binding's diagnostic, not a word somewhere in the program.
@@ -454,7 +466,7 @@ pub(super) fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Va
         run.touched = true;
         run.wrote = true;
     }
-    let is_copy_save = cmd == "session.save" && params.get("copy") == Some(&Value::Bool(true));
+    let is_copy_save = cmd == "session.save" && (params["copy"] == true || params["recovery"] == true);
     let result = run.commands.dispatch(run.engine, cmd, params);
     if let Ok(value) = &result {
         // A command that saves or replaces the open file changes what the session holds, the
@@ -486,7 +498,9 @@ pub(super) fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Va
                 }
             }
             "session.open" => {
-                run.clean = run.engine.checkpoint();
+                if value["dirty"] != true {
+                    run.clean = run.engine.checkpoint();
+                }
                 run.replaced = Some(json!({"command": cmd, "path": value["path"]}));
             }
             "snapshot.restore" => {
@@ -613,9 +627,7 @@ fn namespace(prefix_len: usize, mut commands: &[String]) -> HostValue {
     HostValue::Object(entries)
 }
 
-struct HostBindings {
-    commands: Vec<String>,
-    file_carried: bool,
+pub(super) struct HostBindings {
     ba: HostValue,
     bulk: HostValue,
     rna: HostValue,
@@ -626,7 +638,7 @@ struct HostBindings {
 }
 
 impl HostBindings {
-    fn new(commands: Vec<String>, file_carried: bool) -> Self {
+    pub(super) fn new(commands: Vec<String>, file_carried: bool) -> Self {
         let bulk = super::bulk::object();
         let mut ba = namespace(0, &commands);
         if let HostValue::Object(entries) = &mut ba {
@@ -639,7 +651,7 @@ impl HostBindings {
             super::shape::native_aliases(&commands)
         };
         Self {
-            commands, file_carried, ba, bulk, rna: super::rna::functions(), fs: fs_object(),
+            ba, bulk, rna: super::rna::functions(), fs: fs_object(),
             operator_loader: super::modules::load_operators(),
             known_js_operator: super::modules::knows_js_operator(),
             aliases,
@@ -647,22 +659,29 @@ impl HostBindings {
     }
 }
 
+type CachedBindings = (Cow<'static, [String]>, ScriptOrigin, Arc<HostBindings>);
+
 thread_local! {
     // Only Rust function descriptors are shared. Each run receives new JS objects,
     // and each callback looks up its own Run instead of closing over session state.
-    static HOST_BINDINGS: std::cell::RefCell<Option<Arc<HostBindings>>> = const { std::cell::RefCell::new(None) };
+    static HOST_BINDINGS: std::cell::RefCell<Option<CachedBindings>> = const { std::cell::RefCell::new(None) };
 }
 
-fn host_bindings(commands: Vec<String>, file_carried: bool) -> Arc<HostBindings> {
+fn host_bindings(commands: &Cow<'static, [String]>, origin: ScriptOrigin) -> Arc<HostBindings> {
     HOST_BINDINGS.with_borrow_mut(|slot| {
-        if let Some(bindings) = slot
-            && bindings.file_carried == file_carried
-            && bindings.commands == commands
+        if let Some((names, cached_origin, bindings)) = slot
+            && *cached_origin == origin
+            && (std::ptr::eq(names.as_ref(), commands.as_ref()) || names.as_ref() == commands.as_ref())
         {
             return Arc::clone(bindings);
         }
-        let bindings = Arc::new(HostBindings::new(commands, file_carried));
-        *slot = Some(Arc::clone(&bindings));
+        // Omit commands that recurse, need a socket, or are not allowed for this origin.
+        let names = commands.iter().filter(|name| {
+            *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
+                && origin.permits_command(name)
+        }).cloned().collect();
+        let bindings = Arc::new(HostBindings::new(names, origin.is_file_carried()));
+        *slot = Some((commands.clone(), origin, Arc::clone(&bindings)));
         bindings
     })
 }
@@ -714,7 +733,7 @@ fn fs_path(op: &str, args: &[HostValue], default: Option<&str>) -> Result<String
 }
 
 /// fs.write and fs.write_bytes: confined to the root, journaled for the run's rollback.
-fn fs_write(
+pub(super) fn fs_write(
     run: &mut Run<'_>,
     op: &str,
     path: &str,
@@ -880,17 +899,21 @@ type CompileKey = (
 
 thread_local! {
     static WATCH_WORKER: std::cell::RefCell<Option<WatchWorker>> = const { std::cell::RefCell::new(None) };
+    static OPEN_TEXT_WATCH_WORKER: std::cell::RefCell<Option<WatchWorker>> =
+        const { std::cell::RefCell::new(None) };
     static COMPILED_CACHE: std::cell::RefCell<Vec<(CompileKey, std::rc::Rc<psychoscript::Compiled>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn reclaim_idle_caches() {
-    WATCH_WORKER.with(|slot| {
-        if let Some(WatchWorker { tx, join }) = slot.take() {
-            drop(tx);
-            let _ = join.join();
-        }
-    });
+    for worker in [&WATCH_WORKER, &OPEN_TEXT_WATCH_WORKER] {
+        worker.with(|slot| {
+            if let Some(WatchWorker { tx, join }) = slot.take() {
+                drop(tx);
+                let _ = join.join();
+            }
+        });
+    }
     COMPILED_CACHE.with(|slot| drop(slot.take()));
     HOST_BINDINGS.with(|slot| drop(slot.take()));
 }
@@ -955,7 +978,9 @@ impl Watch {
         suspender: Suspender,
     ) -> Result<Self, CommandError> {
         let state = Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
-        WATCH_WORKER.with(|slot| -> Result<(), CommandError> {
+        // The outer watchdog may still be waiting for its VM to return from this host call.
+        let worker = if super::scope::nested_script() { &OPEN_TEXT_WATCH_WORKER } else { &WATCH_WORKER };
+        worker.with(|slot| -> Result<(), CommandError> {
             let mut opt = slot.borrow_mut();
             if opt.is_none() {
                 *opt = Some(WatchWorker::spawn_new()?);
@@ -1016,51 +1041,62 @@ fn presentation_program(modules: &psychoscript_std::modules::Modules)
     }).as_ref().map_err(Clone::clone)
 }
 
+/// The globals a program of this host starts with.
+pub(super) fn with_globals(
+    runtime: Runtime,
+    modules: psychoscript_std::modules::Modules,
+    bindings: Arc<HostBindings>,
+    data: Value,
+    ext: HostValue,
+    ext_project: Option<PathBuf>,
+    file_carried: bool,
+) -> Runtime {
+    runtime.globals(move |run| {
+        let mut ba = bindings.ba.clone();
+        if !file_carried && let HostValue::Object(entries) = &mut ba {
+            entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
+            entries.push(("describe".into(), super::describe::describe()));
+            entries.push(("search".into(), super::describe::search()));
+        }
+        let mut globals = psychoscript::Extension::globals(&modules, run);
+        globals.extend([
+            ("ba", ba),
+            ("bulk", bindings.bulk.clone()),
+            ("params", HostValue::from_json(&data)),
+            ("__rna", bindings.rna.clone()),
+            ("fs", bindings.fs.clone()),
+            ("__ext", ext.clone()),
+            ("__baku_load_operators", bindings.operator_loader.clone()),
+            ("__baku_js_operator", bindings.known_js_operator.clone()),
+            ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
+            ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
+            ("__baku_native_compat", if file_carried { HostValue::Undefined } else { super::shape::compat() }),
+            ("__baku_native_aliases", bindings.aliases.clone()),
+            ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
+        ].map(|(name, value)| (name.to_owned(), value)));
+        globals
+    })
+}
+
 fn execute(
     compiled: &psychoscript::Compiled,
     modules: &psychoscript_std::modules::Modules,
     data: Value,
     limits: Limits,
-    commands: Vec<String>,
+    (commands, origin): (&Cow<'static, [String]>, ScriptOrigin),
     extensions: Option<(ba_ext::Registry, Option<PathBuf>)>,
     (cancel, budget): (Option<CancelCheck>, Arc<Budget>),
 ) -> Result<Option<Outcome>, CommandError> {
     // A program the .blend carries has neither ba.extensions nor the spec lookups.
-    let file_carried = extensions.is_none();
+    let file_carried = origin.is_file_carried();
     let ext_project = extensions.as_ref().and_then(|(r, _)| r.project.clone());
     let ext = match extensions {
         Some((registry, unbound)) => super::extensions::object(registry, unbound),
         None => HostValue::Undefined,
     };
     let runtime = super::modules::runtime(modules).map_err(invalid)?;
-    let runtime_modules = modules.clone();
-    let bindings = host_bindings(commands, file_carried);
-    let runtime = runtime
-        .globals(move |run| {
-            let mut ba = bindings.ba.clone();
-            if !file_carried && let HostValue::Object(entries) = &mut ba {
-                entries.push(("ext".into(), super::extensions::native_ext_object(ext_project.clone())));
-                entries.push(("describe".into(), super::describe::describe()));
-                entries.push(("search".into(), super::describe::search()));
-            }
-            let mut globals = psychoscript::Extension::globals(&runtime_modules, run);
-            globals.extend([
-                ("ba", ba),
-                ("bulk", bindings.bulk.clone()),
-                ("params", HostValue::from_json(&data)),
-                ("__rna", bindings.rna.clone()),
-                ("fs", bindings.fs.clone()),
-                ("__ext", ext.clone()),
-                ("__baku_load_operators", bindings.operator_loader.clone()),
-                ("__baku_js_operator", bindings.known_js_operator.clone()),
-                ("__baku_shape_host", if file_carried { HostValue::Undefined } else { super::shape::function() }),
-                ("__baku_shape_factory", if file_carried { HostValue::Undefined } else { super::shape::factory() }),
-                ("__baku_native_compat", if file_carried { HostValue::Undefined } else { super::shape::compat() }),
-                ("__baku_native_aliases", bindings.aliases.clone()),
-                ("__baku_native_operator", if file_carried { HostValue::Undefined } else { super::shape::native_operator() }),
-            ].map(|(name, value)| (name.to_owned(), value)));
-            globals
-        })
+    let bindings = host_bindings(commands, origin);
+    let runtime = with_globals(runtime, modules.clone(), bindings, data, ext, ext_project, file_carried)
         .limits(limits);
     let run_once = |compiled: &psychoscript::Compiled| -> Result<Option<Outcome>, CommandError> {
         let program = runtime.clone()
@@ -1342,12 +1378,8 @@ fn finish(outcome: Outcome, done: Finished<'_>, shape: &Shape) -> Result<Value, 
                     }
                 }
             }
-            if details.get("ext_code").is_none()
-                && let Some((prefix, _)) = raw.split_once(':')
-                && prefix.starts_with("EXT_")
-                && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
-            {
-                details["ext_code"] = json!(prefix);
+            if details.get("ext_code").is_none() && let Some(code) = extension_code(raw) {
+                details["ext_code"] = json!(code);
             }
             if let Some((file, line, column)) = &site {
                 details["file"] = json!(file);
@@ -1395,14 +1427,15 @@ pub(super) fn run(
     params: &Value,
     origin: ScriptOrigin,
 ) -> Result<Value, CommandError> {
-    // One program at a time on a thread: a second VM would take the first one's place.
-    if super::in_script() {
+    // Only the file opener may enter a second VM, while its exclusive host borrow is suspended.
+    if super::in_script() && !(origin == ScriptOrigin::BlendAutoRun && super::scope::can_run_open_text()) {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
             "script.run cannot start inside a running program",
         )
         .with_hint("Call the commands the inner program would call from this one."));
     }
+    session.engine.set_animation_property_default_provider(super::rna::apidata::nla_property_default);
     let started = Instant::now();
     let config = session.config;
     let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1560,8 +1593,7 @@ pub(super) fn run(
         super::extensions::unbound_lockfile(ext_project.as_deref(), root.as_deref());
     let extensions = ba_ext::Registry::new(ext_project.clone(), params)
         .map_err(|error| super::extensions::command_error(&error))?;
-    let source = format!("{STUB} {} \n{code}", super::shape::BIND);
-    let stub_bytes = source.len() - code.len();
+    let stub_bytes = STUB.len() + super::shape::BIND.len() + "  \n".len();
     let (module_system, imports) = modules::system(
         &roots,
         entry.as_deref(),
@@ -1573,19 +1605,11 @@ pub(super) fn run(
         unbound_lockfile.as_deref(),
         origin,
     );
-    // Every command the session serves, except those that would recurse or need the socket, and
-    // except what this origin may not run.
     let mut all_commands = session.commands.commands();
-    all_commands.sort();
-    all_commands.dedup();
-    let commands: Vec<String> = all_commands
-        .iter()
-        .filter(|name| {
-            *name != "script.run" && *name != "program.run" && !name.starts_with("job.")
-        })
-        .filter(|name| origin.permits_command(name))
-        .cloned()
-        .collect();
+    if let Cow::Owned(commands) = &mut all_commands {
+        commands.sort_unstable();
+        commands.dedup();
+    }
     let shape = Shape {
         inline_result: params["inline_result"] == true,
         detail: params
@@ -1613,7 +1637,7 @@ pub(super) fn run(
     let can_cache = !typescript && !code.contains("import") && !code.contains("export");
     let cache_key: Option<CompileKey> = can_cache.then(|| {
         let mut h = blake3::Hasher::new();
-        h.update(source.as_bytes());
+        h.update(code.as_bytes());
         (
             *h.finalize().as_bytes(),
             origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
@@ -1643,7 +1667,7 @@ pub(super) fn run(
                     super::max_result_mb(params).saturating_mul(1 << 20) as usize
                 ),
                 max_value_depth: Some(MAX_VALUE_DEPTH),
-                max_source_bytes: Some(max_source.max(source.len())),
+                max_source_bytes: Some(max_source.max(stub_bytes + code.len())),
                 max_steps: origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
                 names: LimitNames {
                     max_objects: Some("max_objects"),
@@ -1655,6 +1679,7 @@ pub(super) fn run(
             };
             (limits, compiled)
         } else {
+            let source = format!("{STUB} {} \n{code}", super::shape::BIND);
             let prepared = module_system
                 .prepare_entry(&source, "<program>", typescript)
                 .map_err(|error| prepare_error(error, &shape))?;
@@ -1718,10 +1743,21 @@ pub(super) fn run(
     );
     // An atomic run is a restore point: the document as it is now, and the journal's position
     // for the files it writes.
+    let job_reports = if rollback {
+        Vec::new()
+    } else {
+        session.engine.session_jobs_poll().err().map(|error|error.message).into_iter().collect()
+    };
+    let jobs_before = session.engine.session_jobs().map(|job|job.id).max().unwrap_or(0);
     let checkpoint = session.engine.checkpoint();
     session.commands.files().begin(atomic);
+    let remember_editor_repeat = !origin.is_file_carried() && !rollback;
+    let redo_operator = if remember_editor_repeat {
+        session.engine.editor_repeat_operator::<super::ops::RedoOperator>().filter(|step| step.current(session.engine))
+    } else { None };
     let mut run = Run {
         config,
+        background: true,
         engine: &mut *session.engine,
         commands: &mut *session.commands,
         cancel: session.cancel.clone(),
@@ -1735,15 +1771,15 @@ pub(super) fn run(
         refs: Refs::default(),
         apidata_mains: Default::default(),
         apidata_graphs: Default::default(),
+        mesh_float_column: None,
+        scalar_property: None,
         bmeshes: Vec::new(),
-        edit_cage: None,
-        flat_face_edited: false,
         shapes: Default::default(),
         shape_pending_pose: Default::default(),
         shape_pending_presentation: None,
         shape_bounds: Default::default(),
         stats: Stats::default(),
-        warnings: Vec::new(),
+        warnings: job_reports,
         save_problems: None,
         files: Vec::new(),
         previews: Vec::new(),
@@ -1751,6 +1787,8 @@ pub(super) fn run(
         wrote: false,
         saved: Vec::new(),
         operators: Vec::new(),
+        redo_operator,
+        script_repeat: None,
         replaced: None,
         max_array_length: limits.max_array_length.unwrap_or(usize::MAX) as u64,
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
@@ -1774,7 +1812,7 @@ pub(super) fn run(
                         &module_system,
                         data,
                         limits,
-                        commands,
+                        (&shape.commands, origin),
                         // A program the .blend carries has no ba.extensions.
                         (!origin.is_file_carried()).then_some((extensions, unbound_lockfile)),
                         (cancel, Arc::clone(&budget)),
@@ -1783,6 +1821,13 @@ pub(super) fn run(
             })
         }))
     });
+    let publish_columns = !atomic || matches!(&outcome, Ok(Ok(Some(o))) if o.result.is_ok())
+        && !budget.spent() && !run.cancelled();
+    let columns = if publish_columns { run.flush_rna_scalars() } else { Ok(()) };
+    let repeat_recovered = if run.script_repeat.is_some() {
+        run.operators.clear();
+        super::ops::finish_script_repeat(&mut run, false)
+    } else { Ok(()) };
     run.warnings.extend(run.engine.take_rna_warnings());
     run.apidata_mains.restore(run.engine, &mut run.clean);
     let animated = run.engine.take_animated_writes();
@@ -1798,12 +1843,13 @@ pub(super) fn run(
     let timed_out = || budget.timed_out(&shape.program, calls, errors);
     let publish_keys = !atomic || matches!(&outcome, Ok(Ok(Some(o))) if o.result.is_ok())
         && !budget.spent() && !is_cancelled;
-    let keyframes = if publish_keys {
-        run.flush_keyframes()
-    } else {
-        run.engine.discard_pending_keyframes();
-        Ok(())
-    };
+    let keyframes = columns.and(repeat_recovered).and_then(|()| {
+        if publish_keys { run.flush_keyframes() }
+        else {
+            run.engine.discard_pending_keyframes();
+            Ok(())
+        }
+    });
     let mut evaluation_failed = keyframes.is_err();
     let result = keyframes.map_err(crate::deferred_edit_error).and_then(|()| match outcome {
         Ok(Ok(Some(outcome))) if outcome.result.is_err() && budget.spent() => Err(timed_out()),
@@ -1815,7 +1861,7 @@ pub(super) fn run(
         Ok(Ok(Some(_))) if is_cancelled => Err(cancelled()),
         Ok(Ok(Some(outcome))) => {
             let validation = if outcome.result.is_ok() || !atomic {
-                run.flush_edit_cage().and_then(|()| run.engine.validate_command_edits(&checkpoint))
+                run.engine.validate_command_edits(&checkpoint)
             } else {
                 Ok(())
             };
@@ -1850,7 +1896,16 @@ pub(super) fn run(
             "the script VM panicked; the session is unaffected",
         )),
     });
-    let result = after_run(&mut run, &checkpoint, result, atomic || evaluation_failed, rollback);
+    let restore = atomic || evaluation_failed;
+    if rollback || result.is_err() && restore {
+        let jobs = run.engine.session_jobs().filter_map(|job|(job.id>jobs_before).then_some(job.id)).collect::<Vec<_>>();
+        for id in jobs { run.engine.session_job_cancel(id); }
+    }
+    let result = after_run(&mut run, &checkpoint, result, restore, rollback);
+    if remember_editor_repeat && (result.is_ok() || !restore) {
+        let repeat = run.redo_operator.take().filter(|step| step.current(run.engine));
+        run.engine.set_editor_repeat_operator(repeat);
+    }
     run.commands.files().end();
     result
 }

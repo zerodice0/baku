@@ -95,13 +95,18 @@ pub(super) fn zero_null_elements(value: &mut Value) {
     }
 }
 
-/// Every setting of a camera's or light's data is a number or a name: one the engine could
-/// not report as a number is zero, at any depth.
+/// Invalid numeric data is reported as zero. A missing focus target is not a number.
 fn zero_nulls(value: &mut Value) {
     match value {
         Value::Null => *value = json!(0.0),
         Value::Array(items) => items.iter_mut().for_each(zero_nulls),
-        Value::Object(map) => map.values_mut().for_each(zero_nulls),
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key != "focus_object" {
+                    zero_nulls(value);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1535,6 +1540,7 @@ mod tests {
             let dof = &out["objects"][0]["data"]["dof"];
             assert_eq!(dof["focus_distance"], f64::from(f32::MAX));
             assert_eq!(dof["aperture_fstop"], 2.8);
+            assert_eq!(dof.as_object().unwrap().get("focus_object"), Some(&Value::Null));
         }
         // Whatever a setting holds, what is not a number in it reads as zero at any depth.
         let mut data =

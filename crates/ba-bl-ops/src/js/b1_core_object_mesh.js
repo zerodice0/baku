@@ -613,28 +613,28 @@ __bl_register("object.make_dupli_face", {
         continue;
       }
       if (!linked.has(key)) {
-        linked.set(key, { kind: kind, data: data, objects: [] });
+        linked.set(key, { kind: kind, data: data, objects: [], vertices: [], faces: [] });
         order.push(key);
       }
-      linked.get(key).objects.push(obj);
+      // Matrix proxies follow the current document. Bake each quad before
+      // unlinking an object can change another object's constraints.
+      const group = linked.get(key);
+      const { vertices, faces } = group;
+      group.objects.push(obj);
+      const matrix = obj.matrix_world;
+      const start = vertices.length;
+      const trans = matrix.to_translation(), rot = matrix.to_3x3();
+      for (const corner of base_quad) {
+        const v = rot.matmul(corner).add(trans);
+        vertices.push([v[0], v[1], v[2]]);
+      }
+      faces.push([start, start + 1, start + 2, start + 3]);
     }
     for (const key of order) {
       const group = linked.get(key);
       const data = group.data;
-      const objects = group.objects;
-      const vertices = [], faces = [];
-      for (const obj of objects) {
-        const start = vertices.length;
-        const matrix = obj.matrix_world;
-        const trans = matrix.to_translation(), rot = matrix.to_3x3();
-        for (const corner of base_quad) {
-          const v = rot.matmul(corner).add(trans);
-          vertices.push([v[0], v[1], v[2]]);
-        }
-        faces.push([start, start + 1, start + 2, start + 3]);
-      }
       const mesh = D.meshes.new(data.name + "_dupli");
-      mesh.from_pydata(vertices, [], faces, false);
+      mesh.from_pydata(group.vertices, [], group.faces, false);
       const ob_new = D.objects.new(mesh.name, mesh);
       C.collection.objects.link(ob_new);
       let ob_inst;
@@ -652,7 +652,7 @@ __bl_register("object.make_dupli_face", {
       ob_new.instance_faces_scale = 1.0 / SCALE_FAC;
       ob_inst.select_set(true);
       ob_new.select_set(true);
-      for (const obj of objects) {
+      for (const obj of group.objects) {
         for (const collection of obj.users_collection) {
           collection.objects.unlink(obj);
         }
@@ -1195,12 +1195,18 @@ function __bl_align_objects(C, align_x, align_y, align_z, align_mode, relative_t
   let flag_first = true;
   const objects = [];
   for (const obj of __bl_selected(C)) {
-    const matrix_world = obj.matrix_world;
-    const bb_world = [];
-    for (const v of obj.bound_box) {
-      bb_world.push(matrix_world.matmul(Vector(v)));
+    let bounds;
+    if (bb_quality && obj.type === "MESH") {
+      bounds = __bl_worldspace_bounds_from_object_data(depsgraph, obj);
+    } else {
+      const matrix_world = obj.matrix_world;
+      const bb_world = [];
+      for (const v of obj.bound_box) {
+        bb_world.push(matrix_world.matmul(Vector(v)));
+      }
+      bounds = __bl_worldspace_bounds_from_object_bounds(bb_world);
     }
-    objects.push([obj, bb_world]);
+    objects.push([obj, bounds]);
   }
   if (objects.length === 0) {
     return false;
@@ -1211,14 +1217,7 @@ function __bl_align_objects(C, align_x, align_y, align_z, align_mode, relative_t
   let size_active_x = 0.0;
   let size_active_y = 0.0;
   let size_active_z = 0.0;
-  for (const entry of objects) {
-    const obj = entry[0];
-    const bb_world = entry[1];
-    const GBB = bb_quality && obj.type === "MESH"
-      ? __bl_worldspace_bounds_from_object_data(depsgraph, obj)
-      : __bl_worldspace_bounds_from_object_bounds(bb_world);
-    const Left_Front_Up = GBB[0];
-    const Right_Back_Down = GBB[1];
+  for (const [obj, [Left_Front_Up, Right_Back_Down]] of objects) {
     if (__bl_same(obj, C.active_object)) {
       center_active_x = (Left_Front_Up[0] + Right_Back_Down[0]) / 2.0;
       center_active_y = (Left_Front_Up[1] + Right_Back_Down[1]) / 2.0;
@@ -1247,18 +1246,7 @@ function __bl_align_objects(C, align_x, align_y, align_z, align_mode, relative_t
   const center_sel_x = (Left_Front_Up_SEL[0] + Right_Back_Down_SEL[0]) / 2.0;
   const center_sel_y = (Left_Front_Up_SEL[1] + Right_Back_Down_SEL[1]) / 2.0;
   const center_sel_z = (Left_Front_Up_SEL[2] + Right_Back_Down_SEL[2]) / 2.0;
-  for (const entry of objects) {
-    const obj = entry[0];
-    const matrix_world = obj.matrix_world;
-    const bb_world = [];
-    for (const v of obj.bound_box) {
-      bb_world.push(matrix_world.matmul(Vector(v)));
-    }
-    const GBB = bb_quality && obj.type === "MESH"
-      ? __bl_worldspace_bounds_from_object_data(depsgraph, obj)
-      : __bl_worldspace_bounds_from_object_bounds(bb_world);
-    const Left_Front_Up = GBB[0];
-    const Right_Back_Down = GBB[1];
+  for (const [obj, [Left_Front_Up, Right_Back_Down]] of objects) {
     const center_x = (Left_Front_Up[0] + Right_Back_Down[0]) / 2.0;
     const center_y = (Left_Front_Up[1] + Right_Back_Down[1]) / 2.0;
     const center_z = (Left_Front_Up[2] + Right_Back_Down[2]) / 2.0;

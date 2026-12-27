@@ -126,19 +126,15 @@ mod pc22 {
             }
             let segments = 2 + (trial as u32 & 1);
             let width = rng.range(0.01, 0.08) * scale;
-            let ops = [
-                Step::Shell {
-                    op: Solidify {
-                        thickness: 0.5 * scale,
-                        offset: 0.,
-                        rim: true,
-                    },
-                    even: true,
-                    flip: false,
-                },
-                Step::Geometry(Modifier::Bevel(Bevel::edges(width, segments)), Some(0.5)),
-            ];
-            let solid = finish(&prism, &ops, &[[1; 16]], &mut 100_000)?;
+            let settings = solidify_extrude::Settings {
+                flag: solidify_extrude::RIM_FLAG | solidify_extrude::EVEN_FLAG,
+                offset: 0.5 * scale,
+                ..Default::default()
+            };
+            let bevel = Step::Geometry(Modifier::Bevel(Bevel::edges(width, segments)), Some(0.5));
+            let mut budget = 100_000;
+            let shell = solidify_extrude::build(&settings, 0, &prism, false, &mut budget)?;
+            let solid = finish(&shell, &[bevel], &[[1; 16]], &mut budget)?;
             let vertices = if segments == 2 { 84 } else { 144 };
             assert_eq!(solid.positions.len(), vertices);
             assert_eq!(solid.indices.len(), 2 * vertices - 4);
@@ -238,29 +234,32 @@ mod pc22 {
                     let thickness = rng.range(0.05, 0.65);
                     let offset = rng.range(-1., 1.);
                     let flip = trial % 2 == 0;
-                    let stack = [Step::Shell {
-                        op: Solidify {
-                            thickness,
-                            offset,
-                            rim: true,
-                        },
-                        even: true,
-                        flip,
-                    }];
-                    let mesh = finish(&sheet, &stack, &[[1; 16]], &mut 1_000_000)?;
+                    let settings = solidify_extrude::Settings {
+                        flag: solidify_extrude::RIM_FLAG
+                            | solidify_extrude::EVEN_FLAG
+                            | if flip { solidify_extrude::FLIP_FLAG } else { 0 },
+                        offset: thickness,
+                        offset_fac: offset,
+                        ..Default::default()
+                    };
+                    let solidified = |budget: &mut usize| {
+                        let shell = solidify_extrude::build(&settings, 0, &sheet, false, budget)?;
+                        finish(&shell, &[], &[[1; 16]], budget)
+                    };
+                    let mesh = solidified(&mut 1_000_000)?;
                     let sign = if flip { -1. } else { 1. };
                     let vol = volume(&mesh);
                     assert!(
                         (vol - sign * f64::from(thickness)).abs() < 1e-5,
                         "trial {trial}: shell {vol}"
                     );
-                    let again = finish(&sheet, &stack, &[[1; 16]], &mut 1_000_000)?;
+                    let again = solidified(&mut 1_000_000)?;
                     assert_eq!(mesh.positions, again.positions);
                     assert_eq!(mesh.indices, again.indices);
                     assert!(mesh.positions.iter().all(|p| p[0].abs() <= 1.5
                         && p[1].abs() <= 1.5
                         && p[2].abs() <= 2. * thickness + 1e-4));
-                    assert!(finish(&sheet, &stack, &[[1; 16]], &mut 4).is_err());
+                    assert!(solidified(&mut 4).is_err());
                 }
                 _ => {
                     let width = rng.range(0.02, 0.14);
@@ -833,7 +832,7 @@ mod pc25 {
             let extrude = 0.04 + unit() * 0.15;
             file.patch_f32(text, text_size, &[size])?;
             file.patch_f32(text, text_depth, &[extrude])?;
-            let (a, b) = bounds(&ba_blend::font::tessellate(&file, text).context("text")?);
+            let (a, b) = bounds(&ba_blend::font::tessellate(&file, text, None, None).context("text")?);
             assert!(
                 (b.z - a.z - 2. * extrude).abs() < 1e-5
                     && (b.y - a.y) > 0.4 * size

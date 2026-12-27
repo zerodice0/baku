@@ -117,46 +117,35 @@ fn client_scenario(socket: &Path, root: &Path) {
     let out = root.join("out.png").to_string_lossy().into_owned();
     let seq = root.join("seq").to_string_lossy().into_owned();
 
-    // Workbench / EEVEE need Vulkan: refused, never lazily initialised.
-    for mode in ["workbench", "eevee_fast", "eevee_full"] {
-        let hint = expect_gpu_free_error(
+    for (preset, engine) in [
+        ("workbench", "BLENDER_WORKBENCH"),
+        ("eevee_fast", "BLENDER_EEVEE"),
+        ("eevee_full", "BLENDER_EEVEE"),
+    ] {
+        let path = root.join(format!("{preset}.png"));
+        let frame = ok(
             &mut stream,
             "render.frame",
-            json!({"preset": mode, "width": 32, "height": 18}),
+            json!({"preset": preset, "path": path, "width": 32, "height": 18}),
         );
-        assert!(
-            hint.starts_with("Retry this call with {\"engine\": \"CYCLES\"}"),
-            "the per-call alternative comes before the restart: {hint}"
-        );
+        assert_eq!(frame["engine"], engine);
+        assert_eq!(frame["device"], "CPU");
+        assert!(fs::read(path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
     }
-    expect_gpu_free_error(
-        &mut stream,
-        "render.frame",
-        json!({"engine": "BLENDER_WORKBENCH", "path": out, "width": 32, "height": 18}),
-    );
     ok(
         &mut stream,
         "script.run",
         json!({"code": "C.scene.render.engine = 'BLENDER_EEVEE';\nreturn C.scene.render.engine;"}),
     );
-    // Inherited EEVEE can fall back to the CPU; an explicit request cannot.
-    let fallback = ok(
-        &mut stream,
-        "render.frame",
-        json!({"path": out, "width": 32, "height": 18}),
-    );
-    assert_eq!(fallback["fallback_engine"], "CYCLES");
-    assert_eq!(fallback["device"], "CPU");
-    let hint = expect_gpu_free_error(
-        &mut stream,
-        "render.frame",
-        json!({"path": out, "width": 32, "height": 18, "engine":"BLENDER_EEVEE"}),
-    );
-    assert!(
-        hint.starts_with("Retry this call with {\"engine\": \"CYCLES\"}"),
-        "render.frame leads with its own GPU-free retry: {hint}"
-    );
-    // The retry the hint names renders here and leaves the scene's engine alone.
+    for engine in [None, Some("BLENDER_EEVEE"), Some("BLENDER_WORKBENCH")] {
+        let mut request = json!({"path": out, "width": 32, "height": 18, "samples": 1});
+        if let Some(engine) = engine { request["engine"] = json!(engine); }
+        let frame = ok(&mut stream, "render.frame", request);
+        assert_eq!(frame["engine"], engine.unwrap_or("BLENDER_EEVEE"));
+        assert_eq!(frame["device"], "CPU");
+        assert!(frame.get("fallback_engine").is_none(), "{frame}");
+    }
+    // A per-call engine override must not rewrite the scene's engine.
     ok(
         &mut stream,
         "render.frame",
@@ -171,15 +160,10 @@ fn client_scenario(socket: &Path, root: &Path) {
     let rendered_sheet = ok(
         &mut stream,
         "render.contact_sheet",
-        json!({"frames": [1, 2], "path": out, "tile_width": 32, "tile_height": 18, "samples": 1}),
+        json!({"frames": [1, 2], "path": out, "tile_width": 32, "tile_height": 18, "samples": 1, "detail": true}),
     );
+    assert_eq!(rendered_sheet["engine"], "BLENDER_EEVEE");
     assert_eq!(rendered_sheet["device"], "CPU");
-    assert!(
-        rendered_sheet["device_fallback_reason"]
-            .as_str()
-            .unwrap()
-            .contains("disabled")
-    );
     // Tiling frames already on disk renders nothing, so it works here and takes no GPU slot.
     let sheet_path = root.join("sheet.png");
     let sheet = ok(
@@ -193,15 +177,10 @@ fn client_scenario(socket: &Path, root: &Path) {
     let rendered_seq = ok(
         &mut stream,
         "render.sequence",
-        json!({"frame_start": 1, "frame_end": 2, "out_dir": seq, "samples": 1}),
+        json!({"frame_start": 1, "frame_end": 2, "out_dir": seq, "samples": 1, "detail": true}),
     );
+    assert_eq!(rendered_seq["engine"], "BLENDER_EEVEE");
     assert_eq!(rendered_seq["device"], "CPU");
-    assert!(
-        rendered_seq["device_fallback_reason"]
-            .as_str()
-            .unwrap()
-            .contains("disabled")
-    );
     expect_gpu_free_error(&mut stream, "session.ping", json!({"init_gpu": true}));
 
     // scene.cycles.device is the one spelling, and setting the engine or samples keeps it as
@@ -391,11 +370,16 @@ fn camera_free_views(stream: &mut ba_protocol::transport::Stream, root: &Path) {
     assert_eq!(result["result"], "view");
     assert!(result.get("changed").is_none(), "{result}");
     assert_eq!(before, state(stream));
-    expect_gpu_free_error(
+    let sheet_path = root.join("workbench-view.png");
+    let sheet = ok(
         stream,
         "render.contact_sheet",
-        json!({"views":[view],"preset":"workbench"}),
+        json!({"path":sheet_path,"views":[view],"preset":"workbench","detail":true,
+            "tile_width":32,"tile_height":32}),
     );
+    assert_eq!(sheet["engine"], "BLENDER_WORKBENCH");
+    assert_eq!(sheet["frames"], json!([1]));
+    assert!(fs::read(sheet_path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(before, state(stream));
     for bad in [
         json!({"location":[1,2,3],"target":[1,2,3]}),

@@ -164,10 +164,12 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
                 .push((e.stage, e.frame, e.frames_done, e.total_frames));
         },
     ));
+    // Realtime engines render in the author. Request the Cycles GPU lane to
+    // exercise the production private protocol with the test peer.
     let mut run = |state: &mut SessionState, cfg: &mut BaConfig| {
         handlers.dispatch(
             "render.frame",
-            &json!({"engine":"BLENDER_EEVEE"}),
+            &json!({"engine":"CYCLES","device":"GPU","view":{"location":[0,-5,2],"target":[0,0,0]}}),
             &mut eng,
             state,
             cfg,

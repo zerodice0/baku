@@ -113,7 +113,7 @@ mat.use_nodes = true;
 const nt = mat.node_tree;
 const bsdf = nt.nodes.get('Principled BSDF');
 __MATERIAL__
-for (const m of me.materials.values()) me.materials.unlink(m);
+me.materials.clear();
 me.materials.append(mat);
 
 sc.render.engine = 'CYCLES';

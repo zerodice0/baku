@@ -1,7 +1,7 @@
 //! Native animation and rig-authoring operators.
 
 use super::{
-    Map, NativeEngine, Op, Placement, Rna, SIZE_MAX, ShimError, Targets, Value, add_object, number,
+    Handle, Map, NativeEngine, Op, Rna, SIZE_MAX, ShimError, Targets, Value, add_object, number,
 };
 use ba_core::dom::Kind;
 
@@ -29,14 +29,15 @@ pub(super) const OPS: &[Op] = &[
             "enter_editmode",
             "calc_uvs",
         ],
-        poll: |_, _, _| true,
+        poll: |e, t, mode| mode == "OBJECT" && t.scene(e).is_ok_and(|s| e.value(s).is_ok_and(|v| v.ptr("id.lib") == 0)),
         run: armature_add,
     },
     Op {
         id: "anim.keyframe_insert",
         keys: &["type"],
+        // `modify_key_op_poll` needs an editor and a scene; without one, an object to key.
         poll: |engine, targets, mode| {
-            matches!(mode, "OBJECT" | "POSE") && targets.active(engine).is_some()
+            targets.area.is_some() || matches!(mode, "OBJECT" | "POSE") && targets.active(engine).is_some()
         },
         run: keyframe_insert,
     },
@@ -61,13 +62,13 @@ pub(super) const OPS: &[Op] = &[
     Op {
         id: "nla.tweakmode_enter",
         keys: &["isolate_action", "use_upper_stack_evaluation"],
-        poll: |engine, targets, _| targets.active(engine).is_some(),
+        poll: tweak_poll::<false>,
         run: tweak_enter,
     },
     Op {
         id: "nla.tweakmode_exit",
         keys: &["isolate_action"],
-        poll: |engine, targets, _| targets.active(engine).is_some(),
+        poll: tweak_poll::<true>,
         run: tweak_exit,
     },
 ];
@@ -257,6 +258,14 @@ fn keyframe_insert(
         v.as_str()
             .ok_or_else(|| ShimError::value("expected a keying set name"))
     })?;
+    super::animation_editor::deselect_editor_keys(engine, targets)?;
+    if targets.area_space(engine).is_some_and(|(ty, _)| ty == SPACE_SEQUENCE) {
+        let scene = targets.scene(engine)?;
+        let raw = engine.value(scene)?;
+        if kind == "DEFAULT" && raw.int("active_keyingset") == 0 {
+            return insert_strip_keys(engine, scene);
+        }
+    }
     let pose = if let Some(active) = targets.active(engine) {
         engine.value(active)?.int("mode") & (1 << 6) != 0
     } else {
@@ -274,27 +283,58 @@ fn keyframe_insert(
     })
 }
 
+const SPACE_SEQUENCE: i64 = 8;
+
+/// In the Sequencer the selected strips are keyed, on their transform channels.
+fn insert_strip_keys(engine: &mut NativeEngine, scene: Handle) -> Rna<&'static str> {
+    let Some(editor) = engine.ptr(scene, "sequence_editor")? else { return Ok("CANCELLED"); };
+    let mut strips = engine.collection_items(editor, "strips")?;
+    strips.retain(|&strip| engine.value(strip).is_ok_and(|v| v.int("flag") & 1 != 0));
+    if strips.is_empty() { return Ok("CANCELLED"); }
+    let raw = engine.value(scene)?;
+    let frame = f64::from(raw.int("r.cfra") as f32 + raw.float("r.subframe"));
+    for strip in strips {
+        for path in ["transform.offset_x", "transform.offset_y", "transform.rotation", "transform.scale_x", "transform.scale_y"] {
+            engine.keyframe_insert(strip, path, -1, Some(frame))?;
+        }
+    }
+    Ok("FINISHED")
+}
+
+fn tweak_poll<const ON: bool>(engine: &NativeEngine, targets: &Targets, mode: &str) -> bool {
+    super::animation_editor::nla_area(engine, targets, mode)
+        && targets.scene(engine).and_then(|scene| engine.value(scene)).is_ok_and(|scene| (scene.int("flag") & 4 != 0) == ON)
+}
+
 fn tweak_enter(
     engine: &mut NativeEngine,
     kwargs: &Map<String, Value>,
     targets: &Targets,
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    if bool_arg(kwargs, "isolate_action", false)? {
-        return Err(ShimError::unsupported("isolated NLA tweak mode"));
-    }
-    let Some(object) = targets.active(engine) else {
-        return Ok("CANCELLED");
-    };
-    let Some(adt) = engine.ptr(object, "animation_data")? else {
-        return Ok("CANCELLED");
-    };
-    engine.nla_tweak(
-        adt,
-        true,
-        bool_arg(kwargs, "use_upper_stack_evaluation", false)?,
-    )?;
-    Ok("FINISHED")
+    let isolate = bool_arg(kwargs, "isolate_action", false)?;
+    let upper = bool_arg(kwargs, "use_upper_stack_evaluation", false)?;
+    let scene = targets.scene(engine)?;
+    let data = super::animation_editor::nla_data(engine, targets)?;
+    if data.is_empty() { return Err(ShimError::value("No AnimData blocks to enter tweak mode for")); }
+    engine.transaction(|e| {
+        let mut entered = false;
+        for (_, adt) in data {
+            let raw = e.value(adt)?;
+            let track = raw.list("nla_tracks").find(|t| t.int("flag") & 1 != 0).or_else(|| {
+                raw.list("nla_tracks").filter(|t| t.int("flag") & 2 != 0).last()
+            });
+            if track.is_none_or(|t| !t.list("strips").any(|s| s.ptr("act") != 0 && s.int("type") == 0 && s.int("flag") & 3 != 0)) {
+                continue;
+            }
+            e.nla_tweak(adt, true, upper)?;
+            if isolate { e.editor_nla_tweak_solo(adt, true)?; }
+            entered = true;
+        }
+        if !entered { return Err(ShimError::value("No active strip(s) to enter tweak mode on")); }
+        e.editor_animation_set_bits(scene, "flag", 4, true)?;
+        Ok("FINISHED")
+    })
 }
 
 fn tweak_exit(
@@ -303,30 +343,39 @@ fn tweak_exit(
     targets: &Targets,
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    if bool_arg(kwargs, "isolate_action", false)? {
-        return Err(ShimError::unsupported("isolated NLA tweak mode"));
-    }
-    let Some(object) = targets.active(engine) else {
-        return Ok("CANCELLED");
-    };
-    let Some(adt) = engine.ptr(object, "animation_data")? else {
-        return Ok("CANCELLED");
-    };
-    engine.nla_tweak(adt, false, false)?;
-    Ok("FINISHED")
+    let isolate = bool_arg(kwargs, "isolate_action", false)?;
+    let scene = targets.scene(engine)?;
+    let data = super::animation_editor::nla_data(engine, targets)?;
+    if data.is_empty() { return Err(ShimError::value("No AnimData blocks in tweak mode to exit from")); }
+    engine.transaction(|e| {
+        for (_, adt) in data {
+            if e.value(adt)?.int("flag") & 4 == 0 { continue; }
+            if isolate { e.editor_nla_tweak_solo(adt, false)?; }
+            e.nla_tweak(adt, false, false)?;
+        }
+        e.editor_animation_set_bits(scene, "flag", 4, false)?;
+        Ok("FINISHED")
+    })
 }
 
 fn armature_add(
     engine: &mut NativeEngine,
     kwargs: &Map<String, Value>,
-    _targets: &Targets,
+    targets: &Targets,
     _warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let placement = Placement::of(kwargs)?;
-    let _radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
+    let mut placement = super::object_author::placement(engine, kwargs, targets)?;
+    placement.scale = None;
+    let radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
     let arm = engine.create(Kind::Armature, "Armature")?;
-    engine.create_bone(arm, "Bone", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)?;
+    let collection = engine.bone_collection_new(arm, "Bones", None)?;
+    engine.set_active_bone_collection(arm, Some(collection))?;
+    let bone = engine.create_bone(arm, "Bone", [0.; 3], [0., 0., radius], None)?;
+    engine.bone_collection_assign(collection, bone, true)?;
+    engine.set_armature_bone_focus(arm, Some(bone))?;
     let ob = add_object(engine, "Armature", Some(arm), &placement)?;
+    engine.set_bool(ob, "use_simulation_cache", true)?;
+    engine.set_f64(ob, "shadow_terminator_geometry_offset", 0.1)?;
     let _ = engine.ensure_object_pose(ob)?;
     Ok("FINISHED")
 }

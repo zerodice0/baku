@@ -310,7 +310,7 @@ mod cases {
             assert_eq!((scene.color.exposure, scene.color.gamma), (exposure, gamma));
             let (space, expected) = [
                 ("Raw", "Non-Color"),
-                ("Linear Rec.709", "Linear"),
+                ("Linear Rec.709", "Linear Rec.709"),
                 ("sRGB", "sRGB"),
                 ("Non-Colour", "Non-Color"),
             ][(i / 4) % 4];
@@ -339,8 +339,8 @@ mod cases {
                     blend: rng.sample(),
                 }),
             );
+            assert_eq!(def.node.params["colorspace"], Value::Str(expected.into()));
             for (key, value) in [
-                ("colorspace", expected),
                 ("alpha_type", ["straight", "premul"][alpha]),
                 ("extension", ["periodic", "clamp", "black", "mirror"][wrap]),
                 (

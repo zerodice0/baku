@@ -3,6 +3,13 @@ use ba_blend::{Value, hair::particle_birth::particle_turbulence};
 use glam::Vec3;
 use std::{borrow::Cow, io::Read, path::Path};
 
+#[path = "particle_texture_graph.rs"]
+mod graph;
+
+pub(super) fn preview_graph(tree: Value<'_>, dir: Option<&Path>, node: Option<u64>, size: usize) -> Option<Vec<f32>> {
+    graph::Graph::compile(tree,dir,&mut Vec::new())?.preview(node,size)
+}
+
 const IMAGE_LIMIT: usize = 64 * 1024 * 1024;
 
 fn image_bytes<'a>(image: Value<'a>, dir: Option<&Path>) -> Option<Cow<'a, [u8]>> {
@@ -23,7 +30,7 @@ fn image_bytes<'a>(image: Value<'a>, dir: Option<&Path>) -> Option<Cow<'a, [u8]>
     if relative.is_some() && path.is_absolute() { return None; }
     let file = base.as_ref().map_or_else(|| path.to_path_buf(), |base| base.join(path)).canonicalize().ok()?;
     if image.file().root_bound().or(base.as_deref()).is_some_and(|root| !file.starts_with(root)) { return None; }
-    let file = std::fs::File::open(file).ok()?;
+    let file = crate::blend_bridge::external_open(file).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > IMAGE_LIMIT as u64 { return None; }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -31,7 +38,41 @@ fn image_bytes<'a>(image: Value<'a>, dir: Option<&Path>) -> Option<Cow<'a, [u8]>
     (bytes.len() <= IMAGE_LIMIT).then_some(Cow::Owned(bytes))
 }
 
-pub(super) struct Texture {
+fn image_pixels(image: Value<'_>, dir: Option<&Path>) -> Option<image::RgbaImage> {
+    let cursor = std::io::Cursor::new(image_bytes(image, dir)?);
+    let mut reader = image::ImageReader::new(cursor).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(IMAGE_LIMIT as u64);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.to_rgba8())
+}
+
+fn legacy_blend(p: Vec3, shape: i64, flip: bool) -> f32 {
+    let (x, y) = if flip { (p.y, p.x) } else { (p.x, p.y) };
+    let a = (1.0 + x) * 0.5;
+    match shape {
+        0 => a,
+        1 => a.max(0.0).powi(2),
+        2 => { let a = a.clamp(0.0, 1.0); a * a * (3.0 - 2.0 * a) }
+        3 => (2.0 + x + y) * 0.25,
+        4 => (1.0 - p.length()).max(0.0),
+        5 => (1.0 - p.length()).max(0.0).powi(2),
+        6 => y.atan2(x) / std::f32::consts::TAU + 0.5,
+        _ => (1.0 - p.length()).max(0.0),
+    }
+}
+
+fn legacy_noise(p: Vec3, size: f32, depth: i32, basis: i32, hard: bool) -> f32 {
+    if basis == 1 {
+        super::super::clouds::turbulence(p.to_array(), if size == 0.0 { 1.0 } else { size.recip() }, depth as u32, hard)
+    } else {
+        particle_turbulence(size, p.x, p.y, p.z, depth, basis, hard)
+    }
+}
+
+pub(in crate::blend_bridge) struct Texture {
     kind: Kind,
     bright: f32,
     contrast: f32,
@@ -39,6 +80,7 @@ pub(super) struct Texture {
 }
 
 enum Kind {
+    Graph(Box<graph::Graph>),
     Blend {
         shape: i64,
         flip: bool,
@@ -59,12 +101,12 @@ enum Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ValueAt {
+pub(in crate::blend_bridge) enum ValueAt {
     Scalar(f32),
     Rgb(Vec3),
 }
 impl ValueAt {
-    pub(super) fn scalar(self) -> f32 {
+    pub(in crate::blend_bridge) fn scalar(self) -> f32 {
         match self {
             Self::Scalar(x) => x,
             Self::Rgb(v) => (v.x + v.y + v.z) / 3.,
@@ -73,12 +115,16 @@ impl ValueAt {
 }
 
 impl Texture {
-    pub(super) fn from_tex(tex: Value<'_>, dir: Option<&Path>) -> Option<Self> {
+    pub(in crate::blend_bridge) fn from_tex(tex: Value<'_>, dir: Option<&Path>) -> Option<Self> {
+        Self::from_tex_inner(tex, dir, &mut Vec::new())
+    }
+
+    fn from_tex_inner(tex: Value<'_>, dir: Option<&Path>, active: &mut Vec<u64>) -> Option<Self> {
         let flags = tex.int("flag");
-        if tex.ty() != "Tex" || flags & 1 != 0 || tex.int("use_nodes") != 0 {
-            return None;
-        }
-        let kind = match tex.int("type") {
+        if tex.ty() != "Tex" || flags & 1 != 0 { return None; }
+        let kind = if tex.int("use_nodes") != 0 {
+            Kind::Graph(Box::new(graph::Graph::compile(tex.follow("nodetree")?, dir, active)?))
+        } else { match tex.int("type") {
             5 => Kind::Blend {
                 shape: tex.int("stype"),
                 flip: flags & 2 != 0,
@@ -91,15 +137,8 @@ impl Texture {
                 basis: tex.int("noisebasis") as i32,
             },
             8 if matches!(tex.int("extend"), 1..=4) && flags & ((1 << 7) | (1 << 8)) == 0 => {
-                let cursor = std::io::Cursor::new(image_bytes(tex.follow("ima")?, dir)?);
-                let mut r = image::ImageReader::new(cursor).with_guessed_format().ok()?;
-                let mut limits = image::Limits::default();
-                limits.max_alloc = Some(IMAGE_LIMIT as u64);
-                limits.max_image_width = Some(8192);
-                limits.max_image_height = Some(8192);
-                r.limits(limits);
                 Kind::Image {
-                    pixels: r.decode().ok()?.to_rgba8(),
+                    pixels: image_pixels(tex.follow("ima")?, dir)?,
                     extend: tex.int("extend"),
                     repeat: [
                         tex.int("xrepeat").max(1) as f32,
@@ -114,7 +153,7 @@ impl Texture {
                 }
             }
             _ => return None,
-        };
+        }};
         Some(Self {
             kind,
             bright: tex.float("bright"),
@@ -123,30 +162,35 @@ impl Texture {
         })
     }
 
-    pub(super) fn at(&self, p: Vec3) -> ValueAt {
+    pub(in crate::blend_bridge) fn at(&self, p: Vec3) -> ValueAt {
+        self.at_output(p, 0)
+    }
+
+    pub(in crate::blend_bridge) fn evaluate(&self, p: Vec3) -> Option<[f32; 4]> {
+        if let Kind::Graph(graph) = &self.kind {
+            let color = graph.sample(p, 0)?;
+            Some([color[0], color[1], color[2], (color[0]+color[1]+color[2])/3.0])
+        } else {
+            let value = self.at(p);
+            let rgb = match value {
+                ValueAt::Scalar(_) => Vec3::ZERO,
+                ValueAt::Rgb(rgb) => rgb,
+            };
+            Some(rgb.extend(value.scalar()).to_array())
+        }
+    }
+
+    fn at_output(&self, p: Vec3, output: i64) -> ValueAt {
         let adjust = |x: f32| {
             let x = (x - 0.5) * self.contrast + self.bright - 0.5;
             if self.clamp { x.clamp(0., 1.) } else { x }
         };
         match &self.kind {
-            Kind::Blend { shape, flip } => {
-                let (x, y) = if *flip { (p.y, p.x) } else { (p.x, p.y) };
-                let a = (1. + x) * 0.5;
-                let v = match shape {
-                    0 => a,
-                    1 => a.max(0.).powi(2),
-                    2 => {
-                        let a = a.clamp(0., 1.);
-                        a * a * (3. - 2. * a)
-                    }
-                    3 => (2. + x + y) * 0.25,
-                    4 => (1. - p.length()).max(0.),
-                    5 => (1. - p.length()).max(0.).powi(2),
-                    6 => y.atan2(x) / std::f32::consts::TAU + 0.5,
-                    _ => a,
-                };
-                ValueAt::Scalar(adjust(v))
+            Kind::Graph(graph) => {
+                let [r,g,b,_] = graph.sample(p, output).unwrap_or([0.0;4]);
+                ValueAt::Rgb(Vec3::new(r,g,b))
             }
+            Kind::Blend { shape, flip } => ValueAt::Scalar(adjust(legacy_blend(p, *shape, *flip))),
             Kind::Clouds {
                 size,
                 depth,
@@ -154,17 +198,7 @@ impl Texture {
                 hard,
                 basis,
             } => {
-                let noise = |x, y, z| {
-                    if *basis == 1 {
-                        return super::super::clouds::turbulence(
-                            [x, y, z],
-                            if *size == 0. { 1. } else { size.recip() },
-                            *depth as u32,
-                            *hard,
-                        );
-                    }
-                    particle_turbulence(*size, x, y, z, *depth, *basis, *hard)
-                };
+                let noise = |x, y, z| legacy_noise(Vec3::new(x,y,z), *size, *depth, *basis, *hard);
                 let a = adjust(noise(p.x, p.y, p.z));
                 if *color {
                     ValueAt::Rgb(Vec3::new(

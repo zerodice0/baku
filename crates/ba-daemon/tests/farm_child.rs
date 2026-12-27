@@ -199,7 +199,8 @@ fn desktop_process_even_with_a_valid_probe_is_refused_before_blender_init() {
     let message = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{message}");
     assert!(
-        message.contains("not bubblewrap's init")
+        message.contains("requires a private PID namespace")
+            || message.contains("not bubblewrap's init")
             || message.contains("missing syscall filter")
             || message.contains("missing Seatbelt")
             || message.contains("not in an AppContainer"),
@@ -805,7 +806,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
             frame,
             resolution: [8; 3],
             domain_min: [0.; 3],
-            voxel_size: 0.1,
+            voxel_size: 0.1 * frame as f32,
             active_bricks: vec![],
             total_density: 0.,
             max_temp_k: 300.,
@@ -865,11 +866,32 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         C.scene.render.use_persistent_data=true;
     "#,
     );
-    // External VDB volumes are refused with CACHE on native farm exports.
-    assert_eq!(
-        Bundle::capture(engine, &root, &[1, 2], true).err(),
-        Some(render_export::CACHE)
-    );
+    // A safe sibling VDB sequence is sealed and restored alongside liquid.
+    let sibling = Bundle::capture(engine, &root, &[1, 2], true)
+        .unwrap()
+        .unwrap();
+    for frame in [2, 1] {
+        let bound = sibling.bind(engine, frame, &root).unwrap();
+        let active = script(
+            engine,
+            "const v=D.volumes['Mist']; return [v.filepath, v.is_sequence];",
+        );
+        let sample = active[0].as_str().unwrap();
+        assert_eq!(active[1], false);
+        assert_eq!(
+            fs::read(sample).unwrap(),
+            fs::read(root.join(format!("caches/smoke_{frame:04}.vdb"))).unwrap()
+        );
+        bound.finish(engine).unwrap();
+        assert!(!Path::new(sample).exists());
+        assert_eq!(
+            script(
+                engine,
+                "const v=D.volumes['Mist']; return [v.filepath, v.is_sequence];",
+            ),
+            json!(["//../../caches/smoke_0001.vdb", true])
+        );
+    }
     script(
         engine,
         r#"
@@ -877,14 +899,6 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         D.volumes.remove(D.volumes['Mist']);
     "#,
     );
-    let sibling = Bundle::capture(engine, &root, &[1, 2], true)
-        .unwrap()
-        .unwrap();
-    sibling
-        .bind(engine, 2, &root)
-        .unwrap()
-        .finish(engine)
-        .unwrap();
     assert_eq!(
         script(engine, "return C.scene.render.use_persistent_data;"),
         true

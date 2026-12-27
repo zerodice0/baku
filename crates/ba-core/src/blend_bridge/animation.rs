@@ -103,6 +103,13 @@ pub(super) fn local_matrix(
     Some((out, changed))
 }
 
+/// A sampled object-local transform, including the parent inverse if present.
+pub fn vse_audio_local_matrix(raw: Value<'_>, values: Option<&action::Values>) -> Option<Mat4> {
+    let object = raw.file().object(raw.old())?;
+    let (matrix, _) = local_matrix(raw, &object, values)?;
+    matrix.is_finite().then_some(matrix)
+}
+
 fn local(raw: Value<'_>, o: &Object, values: &action::Values) -> Option<Mat4> {
     let (m, changed) = local_matrix(raw, o, Some(values))?;
     changed.then_some(m)
@@ -130,8 +137,7 @@ pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Opti
     (m.is_finite() && m.determinant().abs() > 1e-20).then_some(m)
 }
 
-#[allow(dead_code)]
-pub(super) fn eval_owner_channels(
+pub(crate) fn eval_owner_channels(
     file: &Blend<'_>,
     owner: Value<'_>,
     frame: f32,
@@ -354,11 +360,11 @@ pub(crate) fn rna_world_with_holds(
     dir: &Path,
     namespace: Id,
     object: u64,
+    frame: f32,
     held: &HeldChannel<'_>,
 ) -> Option<Mat4> {
     let key = |old| super::key(namespace, b"OB", old);
-    let (frame, subframe) = super::scene_frame(blend);
-    let (scene, _, _, _) = posed_scene(blend, dir, frame as f32 + subframe, key, Some(held));
+    let (scene, _, _, _) = posed_scene(blend, dir, frame, key, Some(held));
     scene.entities.get(&key(object)).map(|entity| super::matrix(entity.transform))
 }
 
@@ -379,7 +385,7 @@ pub(super) fn viewport_stack(object: &mut Object) {
     }
 }
 
-fn sample_actions(
+pub(super) fn sample_actions(
     file: &Blend<'_>,
     objects: &mut [Object],
     frame: f32,
@@ -442,6 +448,18 @@ fn sample_actions(
         {
             animated.insert(o.old, m);
         }
+    }
+    let mut path_parents = HashMap::new();
+    for o in objects.iter().filter(|ob| ob.parent.is_some()) {
+        let Some(raw) = file.get(o.old).filter(|r| r.int("partype") & 15 == 0) else { continue };
+        let Some(parent) = raw.follow("parent").filter(|p| p.int("type") == 2) else { continue };
+        let Some(curve) = parent.follow("data").filter(|c| c.int("flag") & 8 != 0) else { continue };
+        let path = path_parents.entry(parent.old())
+            .or_insert_with(|| ba_anim::constraints::rig_constraints::CurvePath::read(parent).ok());
+        let Some(path) = path else { continue };
+        let Ok(bind) = path.parent_transform(frame, curve.int("flag"), raw.int("trackflag"), raw.int("upflag")) else { continue };
+        let local = animated.get(&o.old).copied().or_else(|| parent_local(file, raw, frame));
+        if let Some(local) = local { animated.insert(o.old, bind * local); }
     }
     if animated.is_empty() {
         return influences;

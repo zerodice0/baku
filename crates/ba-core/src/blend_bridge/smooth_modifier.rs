@@ -26,7 +26,7 @@ pub(super) fn apply(
         return None;
     }
     let mut output = mesh.clone();
-    if fac == 0. || flag & (X | Y | Z) == 0 {
+    if repeat == 0 || fac == 0. || flag & (X | Y | Z) == 0 {
         return Some(output);
     }
     stack_geometry::edges(&mut output).ok()?;
@@ -59,16 +59,19 @@ pub(super) fn apply(
             .map_or(0., |w| w.1);
         if invert { 1. - w } else { w }
     };
-    let edges: Vec<[i32; 2]> = output.edges.clone();
     let mut accum = vec![[0.0f32; 3]; n];
     let mut counts = vec![0u32; n];
-    for _ in 0..repeat as usize {
+    for &[a, b] in &output.edges {
+        if a < 0 || b < 0 || a as usize >= n || b as usize >= n { return None; }
+        counts[a as usize] += 1;
+        counts[b as usize] += 1;
+    }
+    let frequencies: Vec<_> = counts.into_iter().map(|count| {
+        if count > 0 { 1.0 / count as f32 } else { 0.0 }
+    }).collect();
+    for _ in 0..repeat {
         accum.fill([0.0; 3]);
-        counts.fill(0);
-        for &[a, b] in &edges {
-            if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
-                return None;
-            }
+        for &[a, b] in &output.edges {
             let a = a as usize;
             let b = b as usize;
             let pa = output.positions[a];
@@ -82,16 +85,9 @@ pub(super) fn apply(
                 accum[a][i] += mid[i];
                 accum[b][i] += mid[i];
             }
-            counts[a] += 1;
-            counts[b] += 1;
         }
         for v in 0..n {
-            let avg = if counts[v] > 0 {
-                let inv = 1.0 / counts[v] as f32;
-                [accum[v][0] * inv, accum[v][1] * inv, accum[v][2] * inv]
-            } else {
-                [0.0; 3]
-            };
+            let avg = accum[v].map(|sum| sum * frequencies[v]);
             let f_vgroup = weight(v);
             if f_vgroup <= 0. {
                 continue;
@@ -111,6 +107,5 @@ pub(super) fn apply(
         }
     }
     output.normals.clear();
-    output.custom_normals = None;
     Some(output)
 }

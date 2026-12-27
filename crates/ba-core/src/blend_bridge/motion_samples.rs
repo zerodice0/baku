@@ -9,7 +9,7 @@ use ba_blend::{
     mesh::Mesh,
     scene::{Object, ObjectType},
 };
-use ba_scene_graph::{Entity, Id, Scene, wire};
+use ba_scene_graph::{Entity, Id, MeshArray, Scene, wire};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -25,6 +25,7 @@ struct Record {
     center: [f32; 12],
     transform: Option<Vec<[f32; 12]>>,
     deform: Option<(u32, Vec<f32>)>,
+    subdivision_cage: bool,
     normals: Vec<f32>,
     // Triangle corners per step, or zero for one normal per vertex.
     corners: u32,
@@ -34,6 +35,7 @@ struct Record {
 struct Frame {
     transforms: HashMap<u64, [f32; 12]>,
     deform: HashMap<u64, Vec<[f32; 3]>>,
+    cages: HashMap<u64, Mesh>,
 }
 
 fn temp_id(old: u64) -> Id {
@@ -65,9 +67,10 @@ pub(super) fn certifies(a: &[f32; 12], b: &[f32; 12]) -> bool {
 
 fn deform_positions(
     file: &Blend<'_>,
+    dir: &Path,
     object: &Object,
     frame: f32,
-    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    skins: &HashMap<u64, MeshArray<[f32; 3]>>,
     computed: &DeformSample,
 ) -> Option<Vec<[f32; 3]>> {
     if object.ty != ObjectType::Mesh {
@@ -99,10 +102,23 @@ fn deform_positions(
         .ok()?;
         return Some(lowered.positions.into_vec());
     }
-    let mut active = object.modifiers.iter().filter(|m| m.show_render);
+    let mut active = object.modifiers.iter().filter(|m| m.show_render
+        && !crate::blend_bridge::eval::skip_in_stack(&m.kind));
     let first = active.next();
-    if first.is_some_and(|m| m.kind == "ARMATURE") && active.next().is_none() {
-        return skins.get(&object.old).cloned();
+    if active.next().is_none() && let Some(modifier) = first {
+        match modifier.kind.as_str() {
+            "ARMATURE" => return skins.get(&object.old).map(|points| points.to_vec()),
+            "MESH_CACHE" => {
+                use crate::blend_bridge::eval::{cache_geometry, external_reads_allowed};
+                if !external_reads_allowed() { return None; }
+                let mesh = file.mesh(object.data).ok()?;
+                return cache_geometry::mesh_cache_positions(
+                    file.get(modifier.old)?, &mesh, &mesh, dir, f64::from(frame),
+                    cache_geometry::saved_fps(file),
+                );
+            }
+            _ => {}
+        }
     }
     if first.is_some() {
         return None;
@@ -160,6 +176,9 @@ fn sample_frame(
     constraints::apply(file, dir, &mut scene, &poses, &influences, temp_id);
     let mut transforms = HashMap::new();
     let mut deform = HashMap::new();
+    let mut cages = HashMap::new();
+    let worlds = HashMap::new();
+    let nodes = crate::blend_bridge::eval::NodesContext::new(&objects, &skins, &worlds, &poses);
     for object in &objects {
         if membership.is_some_and(|set| !set.contains(&object.old)) {
             continue;
@@ -167,11 +186,43 @@ fn sample_frame(
         if let Some(entity) = scene.entities.get(&temp_id(object.old)) {
             transforms.insert(object.old, entity.transform);
         }
-        if let Some(positions) = deform_positions(file, object, frame, &skins, &computed) {
+        if object.ty == ObjectType::Mesh
+            && crate::blend_bridge::eval::adaptive_subdivision_modifier(file, object).is_some()
+        {
+            let known = computed.get(&object.old);
+            let skin = skins.get(&object.old);
+            let has_keys = file.get(object.data).is_some_and(|id| id.ptr("key") != 0);
+            if (known.is_some() || skin.is_some() || has_keys)
+                && let Ok(mut mesh) = file.mesh(object.data)
+            {
+                let positions = if let Some(points) = known {
+                    if points.len() != mesh.positions.len() { continue; }
+                    Some(points.as_ref().clone())
+                } else if has_keys {
+                    shapes::positions_for_object(file, object.old, &mesh, frame).ok()
+                } else {
+                    None
+                };
+                if let Some(positions) = positions {
+                    mesh.positions = positions;
+                    mesh.normals.clear();
+                    mesh.custom_normals = None;
+                }
+                let slots = vec![GEOMETRY; object.material_slots.len().max(1)];
+                let mut budget = usize::MAX;
+                if let Some((cage, _)) = crate::blend_bridge::eval::adaptive_subdivision_cage(
+                    file, &mut mesh, object, &slots, skin.map(|points| points.to_vec()), &mut budget, &nodes,
+                )? {
+                    cages.insert(object.old, cage);
+                    continue;
+                }
+            }
+        }
+        if let Some(positions) = deform_positions(file, dir, object, frame, &skins, &computed) {
             deform.insert(object.old, positions);
         }
     }
-    Ok(Frame { transforms, deform })
+    Ok(Frame { transforms, deform, cages })
 }
 
 fn put_f32(out: &mut Vec<u8>, value: f32) {
@@ -211,8 +262,18 @@ pub(in crate::blend_bridge) fn normals(
     center: usize,
     limit: usize,
 ) -> Option<(u32, Vec<f32>)> {
-    let mesh = file.mesh(object.data).ok()?;
-    normals_for_mesh(mesh, positions, center, limit, false)
+    let mut mesh = file.mesh(object.data).ok()?;
+    let position_cache = object.modifiers.iter()
+        .find(|m| m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind))
+        .is_some_and(|m| matches!(m.kind.as_str(), "MESH_CACHE" | "MESH_SEQUENCE_CACHE"));
+    if position_cache {
+        if let Some(encoded) = crate::blend_bridge::eval::cache_geometry::authored_cache_normal_pairs(file, &mesh) {
+            mesh.custom_normals = Some(encoded);
+        }
+    } else {
+        mesh.custom_normals = None;
+    }
+    normals_for_mesh(mesh, positions, center, limit)
 }
 
 fn normals_for_mesh(
@@ -220,7 +281,6 @@ fn normals_for_mesh(
     positions: &[&Vec<[f32; 3]>],
     center: usize,
     limit: usize,
-    preserve_custom: bool,
 ) -> Option<(u32, Vec<f32>)> {
     if mesh.positions.len() != positions.first()?.len()
         || mesh
@@ -232,34 +292,7 @@ fn normals_for_mesh(
     {
         return None;
     }
-    if preserve_custom && mesh.custom_normals.is_some() {
-        let reference = crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()?;
-        let expected = if reference.corner_normals {
-            reference.indices.len().checked_mul(3)?
-        } else {
-            positions[center].len()
-        };
-        if reference.normals.len() != expected
-            || expected.checked_mul(positions.len())?.checked_mul(12)? > limit
-        {
-            return None;
-        }
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(expected.checked_mul(positions.len())?.checked_mul(3)?)
-            .ok()?;
-        for _ in 0..positions.len() {
-            values.extend(reference.normals.iter().flatten().copied());
-        }
-        let corners = if reference.corner_normals {
-            u32::try_from(expected).ok()?
-        } else {
-            0
-        };
-        return Some((corners, values));
-    }
     mesh.normals.clear();
-    mesh.custom_normals = None;
     let offsets = mesh.face_offsets.clone();
     let corner_verts = mesh.corner_verts.clone();
     let mut lower = |points: &Vec<[f32; 3]>| {
@@ -360,7 +393,7 @@ fn normals_for_mesh(
     };
     Some((corners, values))
 }
-fn is_solo_seq_cache(object: &Object) -> bool {
+fn has_solo_render_modifier(object: &Object, kind: &str) -> bool {
     if object.ty != ObjectType::Mesh {
         return false;
     }
@@ -370,43 +403,12 @@ fn is_solo_seq_cache(object: &Object) -> bool {
         .filter(|m| m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind));
     active
         .next()
-        .is_some_and(|m| m.kind == "MESH_SEQUENCE_CACHE")
+        .is_some_and(|m| m.kind == kind)
         && active.next().is_none()
 }
 
-fn integrate_velocity_steps(
-    center: &[[f32; 3]],
-    velocities: &[[f32; 3]],
-    step_times_sec: &[f32],
-) -> Option<Vec<Vec<[f32; 3]>>> {
-    if center.is_empty() || velocities.len() != center.len() {
-        return None;
-    }
-    if !velocities
-        .iter()
-        .flatten()
-        .any(|&v| v.is_finite() && v != 0.0)
-    {
-        return None;
-    }
-    let mut out = Vec::with_capacity(step_times_sec.len());
-    for &dt in step_times_sec {
-        if dt == 0.0 {
-            out.push(center.to_vec());
-            continue;
-        }
-        let mut pts = Vec::new();
-        pts.try_reserve_exact(center.len()).ok()?;
-        for (p, v) in center.iter().zip(velocities) {
-            let q = [p[0] + v[0] * dt, p[1] + v[1] * dt, p[2] + v[2] * dt];
-            if !q.iter().all(|&c| finite(c)) {
-                return None;
-            }
-            pts.push(q);
-        }
-        out.push(pts);
-    }
-    Some(out)
+fn is_solo_seq_cache(object: &Object) -> bool {
+    has_solo_render_modifier(object, "MESH_SEQUENCE_CACHE")
 }
 
 struct PackedDeform {
@@ -416,22 +418,7 @@ struct PackedDeform {
     normals: Vec<f32>,
 }
 
-fn seq_cache_deform(
-    file: &Blend<'_>,
-    dir: &Path,
-    object: &Object,
-    base_frame: f32,
-    step_rel_frames: &[f32],
-    step_times_sec: &[f32],
-    center_idx: usize,
-) -> Result<Option<PackedDeform>> {
-    use crate::blend_bridge::eval::cache_geometry::{SeqCacheOutcome, stage_sequence_cache_for_object};
-    let Some(center_out) =
-        stage_sequence_cache_for_object(file, dir, object, f64::from(base_frame))
-    else {
-        return Ok(None);
-    };
-    let pack = |steps: &[Vec<[f32; 3]>], corners: u32, shading: Vec<f32>| -> Result<PackedDeform> {
+fn pack(steps: &[Vec<[f32; 3]>], corners: u32, shading: Vec<f32>) -> Result<PackedDeform> {
         let vertices = steps[0].len();
         let mut flat = Vec::new();
         flat.try_reserve_exact(
@@ -452,15 +439,33 @@ fn seq_cache_deform(
             corners,
             normals: shading,
         })
-    };
+}
 
+fn seq_cache_deform(
+    file: &Blend<'_>,
+    dir: &Path,
+    object: &Object,
+    base_frame: f32,
+    step_rel_frames: &[f32],
+    center_idx: usize,
+) -> Result<Option<PackedDeform>> {
+    use crate::blend_bridge::eval::cache_geometry::{SeqCacheOutcome, stage_sequence_cache_for_object};
+    let Some(center_out) =
+        stage_sequence_cache_for_object(file, dir, object, f64::from(base_frame))
+    else {
+        return Ok(None);
+    };
     match center_out {
         SeqCacheOutcome::FullMesh(staged) => {
             if staged.mesh.positions.is_empty() {
                 return Ok(None);
             }
             let mut sampled: Option<Vec<Vec<[f32; 3]>>> = None;
-            let mut used_velocity = false;
+            // Final evaluated velocity is consumed by the worker, even for a
+            // zero-valued field. Only caches without it need frame sampling.
+            if staged.motion_velocities().is_some() {
+                return Ok(None);
+            }
             if !staged.topology_varying {
                 let mut steps = Vec::with_capacity(step_rel_frames.len());
                 let mut all_same_topo = true;
@@ -495,14 +500,6 @@ fn seq_cache_deform(
                     sampled = Some(steps);
                 }
             }
-            if sampled.is_none()
-                && let Some(vels) = staged.motion_velocities()
-                && let Some(steps) =
-                    integrate_velocity_steps(&staged.mesh.positions, vels, step_times_sec)
-            {
-                sampled = Some(steps);
-                used_velocity = true;
-            }
             let Some(steps) = sampled else {
                 return Ok(None);
             };
@@ -512,7 +509,6 @@ fn seq_cache_deform(
                 &refs,
                 center_idx,
                 usize::MAX,
-                used_velocity,
             )
             .unwrap_or_default();
             Ok(Some(pack(&steps, corners, shading)?))
@@ -556,7 +552,12 @@ fn seq_cache_deform(
     }
 }
 
-pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
+pub(super) fn import(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    dir: &Path,
+    caches: Option<&HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>>,
+) -> Result<()> {
     let [open, close] = scene.render.shutter;
     if !(open.is_finite() && close.is_finite())
         || open == close
@@ -567,7 +568,9 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
     }
     if file.actions().next().is_none()
         && !frame_data::has_bindings(file)
-        && !file.objects().any(|o| is_solo_seq_cache(&o))
+        && !file.objects().any(|o| has_solo_render_modifier(&o, "MESH_CACHE")
+            || (is_solo_seq_cache(&o) && caches.and_then(|caches| caches.get(&o.old))
+                .and_then(|cache| cache.motion_velocities()).is_none()))
     {
         return Ok(());
     }
@@ -701,7 +704,37 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         let mut deform = None;
         let mut shading = Vec::new();
         let mut corners = 0;
-        if deform_enabled
+        let mut subdivision_cage = false;
+        if deform_enabled && let Some(center_cage) = frames[zero].cages.get(&object.old) {
+            // A mismatched step uses the center cage, not a regular mesh sample.
+            let cages = samples.clone().map(|frame| {
+                frame.cages.get(&object.old).filter(|cage| {
+                    cage.positions.len() == center_cage.positions.len()
+                        && cage.positions.iter().flatten().all(|&value| finite(value))
+                }).unwrap_or(center_cage)
+            }).collect::<Vec<_>>();
+            if cages.iter().any(|cage| cage.positions != center_cage.positions) {
+                let values = cages.len().checked_mul(center_cage.positions.len())
+                    .and_then(|n| n.checked_mul(3))
+                    .ok_or_else(|| anyhow::anyhow!("motion vertex count overflow"))?;
+                let mut flat = Vec::new();
+                flat.try_reserve_exact(values)?;
+                shading.try_reserve_exact(values)?;
+                for cage in cages {
+                    flat.extend(cage.positions.iter().flatten().copied());
+                    if cage.normals.len() == cage.positions.len() {
+                        shading.extend(cage.normals.iter().flatten().copied());
+                    } else {
+                        shading.extend(ba_blend::mesh::vertex_normals(
+                            &cage.positions, &cage.corner_verts, &cage.face_offsets,
+                            cage.custom_normals.as_ref(),
+                        )?.into_iter().flatten());
+                    }
+                }
+                deform = Some((u32::try_from(center_cage.positions.len())?, flat));
+                subdivision_cage = true;
+            }
+        } else if deform_enabled
             && let Some(center_positions) = frames[zero].deform.get(&object.old)
             && !center_positions.is_empty()
         {
@@ -742,16 +775,17 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
                 }
                 deform = Some((u32::try_from(vertices)?, flat));
             }
-        } else if deform_enabled && is_solo_seq_cache(object) {
+        } else if deform_enabled && is_solo_seq_cache(object)
+            && caches.and_then(|caches| caches.get(&object.old))
+                .and_then(|cache| cache.motion_velocities()).is_none()
+        {
             let step_rel: Vec<f32> = relative.iter().copied().step_by(stride).collect();
-            let step_times: Vec<f32> = times.iter().copied().step_by(stride).collect();
             if let Some(packed) = seq_cache_deform(
                 file,
                 dir,
                 object,
                 base_frame,
                 &step_rel,
-                &step_times,
                 zero / stride,
             )? {
                 deform = Some((packed.vertices, packed.positions));
@@ -765,6 +799,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         records.push(Record {
             name: object.name.clone(),
             normals: shading,
+            subdivision_cage,
             corners,
             stride: stride as u8,
             center,
@@ -791,7 +826,8 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         payload.push(
             flags
                 | (u8::from(!record.normals.is_empty()) << 2)
-                | (u8::from(record.corners != 0) << 3),
+                | (u8::from(record.corners != 0) << 3)
+                | (u8::from(record.subdivision_cage) << 4),
         );
         payload.push(record.stride);
         put_affine(&mut payload, &record.center);

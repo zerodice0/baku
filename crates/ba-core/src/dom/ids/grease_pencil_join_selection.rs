@@ -236,23 +236,22 @@ impl NativeEngine {
         })
     }
 
+    pub fn gp_has_selected_curves(&self, drawing: Handle) -> Result<bool> {
+        let value = self.value(drawing)?;
+        let offsets = self.gp_offsets(drawing)?;
+        Ok(offsets.windows(2).enumerate().any(|(curve, span)| {
+            (span[0]..span[1]).any(|point| point_selected(value, curve, point))
+        }))
+    }
+
     pub fn gp_move_selected_curves(&mut self, source: &[(Handle,Handle)], target: Handle, frame: i32, join_fill: bool) -> Result<()> {
         let mut receiver = self.gp_frame_at(target,frame)?.map(|key| self.gp_frame_drawing(target,key)).transpose()?.flatten();
         let mut moved = Vec::new();
         let mut keep = HashMap::new();
         let mut chosen = Vec::new();
-        for &(layer,drawing) in source {
-            if !join_fill && layer==target && receiver!=Some(drawing) { continue; }
+        for &(_, drawing) in source {
             let value=self.value(drawing)?;
             let offsets=self.gp_offsets(drawing)?;
-            if layer!=target {
-                let a=self.value(layer)?;
-                let b=self.value(target)?;
-                let af=|v: Value<'_>| (v.floats::<3>("translation"),v.floats::<3>("rotation"),v.floats::<3>("scale"),v.ptr("base.parent"));
-                if af(a)!=af(b) {
-                    return Err(ShimError::unsupported("moving Grease Pencil strokes across different layer transforms"));
-                }
-            }
             let mut remainder=Vec::new();
             for (c,w) in offsets.windows(2).enumerate() {
                 let range=w[0]..w[1];
@@ -267,7 +266,9 @@ impl NativeEngine {
             }
             keep.insert(drawing,remainder);
         }
-        if moved.is_empty() && (!join_fill || chosen.len()<2) {return Ok(());}
+        if moved.is_empty() && if join_fill { chosen.len() < 2 } else { chosen.is_empty() } {
+            return Ok(());
+        }
         if receiver.is_none() {
             self.gp_edit_frame(target,"new",frame,0,false)?;
             receiver=self.gp_frame_drawing(target,frame)?;
@@ -281,10 +282,13 @@ impl NativeEngine {
                 Curve{source:dest,index:c,segments:vec![Segment{drawing:dest,curve:c,range,reversed:false}],cyclic:gp::attr(d,gp::GEOMETRY,"cyclic").and_then(|a|a.int(c)).unwrap_or(0)!=0,select}
             }).collect()
         };
-        if !join_fill {
-            let mut selected=Vec::new();
-            original.retain(|c|if c.select{selected.push(c.clone());false}else{true});
-            moved.extend(selected);
+        if !join_fill && !chosen.is_empty() {
+            let mut unselected = Vec::with_capacity(original.len() - chosen.len());
+            for curve in original {
+                if curve.select { moved.push(curve); }
+                else { unselected.push(curve); }
+            }
+            original = unselected;
         }
         chosen.extend(original.len()..original.len()+moved.len());
         let curves=original.into_iter().chain(moved).collect::<Vec<_>>();

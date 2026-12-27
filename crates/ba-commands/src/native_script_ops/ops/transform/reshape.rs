@@ -4,88 +4,78 @@ use super::*;
 pub(super) enum ShapeChange { PushPull, Sphere, Shrink }
 
 pub(super) fn reshape(e: &mut NativeEngine, k: &Kw, t: &Targets, kind: ShapeChange) -> Rna<&'static str> {
-    for key in ["mirror", "use_proportional_edit", "snap"] {
-        unsupported(k,key,json!(false))?;
+    let step = match kind { ShapeChange::Sphere => 0.1, _ => 1. };
+    let value = snapping::increment(e, t, k, Motion::Other, scalar(k,"value",0.)?, step)?;
+    if !matches!(kind,ShapeChange::Shrink) {
+        let mut args = k.clone();
+        args.remove("value");
+        let options = Options::parse(Kind::Translate, &args)?;
+        let mode = match kind {
+            ShapeChange::PushPull => Mode::PushPull { distance: value, axes: constraint(k)? },
+            ShapeChange::Sphere => Mode::ToSphere { factor: value, radius: 0. },
+            ShapeChange::Shrink => unreachable!(),
+        };
+        return dispatch(e, t, &options, mode);
     }
-    let value=scalar(k,"value",0.)?;
-    let work=prepare_edit(e,t)?;
-    if work.is_empty(){return CANCELLED;}
-    if value==0.{return FINISHED;}
-    let center=k.get("center_override").map(|v| numbers(v,"center_override").map(DVec3::from_array)).transpose()?;
-    if work.len()>1 && matches!(kind,ShapeChange::Sphere) {
-        return Err(ShimError::unsupported(format!("'value={value}' for To Sphere across multiple edit meshes")));
-    }
-    let mut bounds=Bounds::default();
-    if center.is_none() && !matches!(kind,ShapeChange::Shrink) {
-        for m in &work {
-            for (i,p) in m.coords.chunks_exact(3).enumerate() {
-                if m.selected[i]!=0 && m.hidden[i]==0 {bounds.add(m.world.transform_point3(coords(p)));}
-            }
-        }
-    }
-    let Some(pivot)=center.or_else(||bounds.center()).or_else(||matches!(kind,ShapeChange::Shrink).then_some(DVec3::ZERO)) else {
+    if !t.active(e).is_some_and(|object| e.value(object).is_ok_and(|o| o.int("type") == 1 && o.int("mode") == 1)) {
         return CANCELLED;
-    };
-    for m in work {
-        if let Some(key)=e.ptr(m.handle,"key")? {
-            if e.value(m.object)?.int("shapenr")>1 || e.value(key)?.int("type")!=1 {
-                return Err(ShimError::unsupported("reshape of a non-basis or absolute shape key"));
-            }
-        }
-        let world=m.world;
-        let local=inverse(world)?;
-        let pivot=local.transform_point3(pivot);
-        let radius=if matches!(kind,ShapeChange::Sphere) {
-            let (sum,n)=m.coords.chunks_exact(3).enumerate()
-                .filter(|(i,_)|m.selected[*i]!=0 && m.hidden[*i]==0)
-                .fold((0.,0),|(radius,n),(_,p)|(radius+pivot.distance(coords(p)),n+1));
-            sum/n as f64
-        }else{0.};
-        let local_normals=if matches!(kind,ShapeChange::Shrink) {
-            shrink_normals(e,&m,flag(k,"use_even_offset")?,value)?
-        }else{Vec::new()};
-        apply_vertices(e,m,|vert,world_pos,selected| {
-            if !selected{return Ok(None);}
-            let p=local.transform_point3(world_pos);
-            let d=p-pivot;
-            let point=match kind {
-                ShapeChange::Shrink=>p+local_normals[vert]*value,
-                ShapeChange::PushPull=>p-d.normalize_or_zero()*value,
-                ShapeChange::Sphere=>p.lerp(pivot+d.normalize_or_zero()*radius,value.clamp(0.,1.)),
-            };
-            Ok(Some(point))
-        })?;
     }
-    FINISHED
+    // The UV editor converts UVs, which have no normals to move along.
+    if t.area_space(e).is_some_and(|(space, _)| space == 6) { return idle(e, t, k.clone()); }
+    let mut args = k.clone();
+    args.remove("value");
+    let options = Options::parse(Kind::Translate, &args)?;
+    edit(e, t, &options, Mode::Affine(Change::Move(DVec3::ZERO)), Some((value, flag(k, "use_even_offset")?)))
 }
 
-fn shrink_normals(e:&NativeEngine,m:&EditWork,even:bool,value:f64)->Rna<Vec<DVec3>>{
-    let source=e.mesh_read(m.handle)?;
-    let sel=e.mesh_edit_selection(m.object)?;
-    let mut out=vec![DVec3::ZERO;source.positions.len()];
-    let mut refs=vec![None;source.positions.len()];
-    let face_normals=ba_core::dom::api_mesh_normals(&source,"FACE")?;
-    for f in sel.domain_ids(2){
-        let normal=DVec3::from_array(face_normals[f].map(f64::from));
-        let loops=source.face_offsets[f] as usize..source.face_offsets[f+1] as usize;
-        for l in loops.clone(){
-            let prev=if l==loops.start{loops.end-1}else{l-1};
-            let next=if l+1==loops.end{loops.start}else{l+1};
-            let at=|l:usize| DVec3::from_array(source.positions[source.corner_verts[l] as usize].map(f64::from));
-            let p=at(l);
-            let a=(at(prev)-p).normalize_or_zero();
-            let b=(at(next)-p).normalize_or_zero();
-            let v=source.corner_verts[l] as usize;
-            if even && refs[v].is_some_and(|n:DVec3|n.dot(normal)<1.-1e-6){
-                return Err(ShimError::unsupported("'use_even_offset=true' at noncoplanar selected faces"));
+pub(super) fn shrink_normals(e: &NativeEngine, m: &EditWork, source: &ba_blend::mesh::Mesh, even: bool) -> Rna<Vec<DVec3>> {
+    let state = e.mesh_edit_selection(m.object)?;
+    let face_mode = e.mesh_select_mode()? & 4 != 0;
+    let positions = m.coords.as_chunks::<3>().0;
+    let mut normals = ba_blend::mesh::vertex_normals(positions, &source.corner_verts, &source.face_offsets, None)?
+        .into_iter().map(|p| coords(&p)).collect::<Vec<_>>();
+    if !face_mode && !even { return Ok(normals); }
+    let faces = source.face_offsets.windows(2).map(|range| &source.corner_verts[range[0] as usize..range[1] as usize]);
+    let face_normals = faces.clone().map(|v| ba_blend::mesh::face_normal(positions, v)).collect::<Result<Vec<_>, _>>()?;
+    let visit = |apply: &mut dyn FnMut(usize, bool, DVec3, f64)| {
+        for (f, (vertices, &n)) in faces.clone().zip(&face_normals).enumerate() {
+            if vertices.len() < 3 { continue; }
+            let selected = state.flags[2][f] != 0;
+            let normal = coords(&n);
+            for (i, &vertex) in vertices.iter().enumerate() {
+                let at = |i: usize| coords(&positions[vertices[i] as usize]);
+                let p = at(i);
+                let a = (at((i + vertices.len() - 1) % vertices.len()) - p).normalize_or_zero();
+                let b = (at((i + 1) % vertices.len()) - p).normalize_or_zero();
+                apply(vertex as usize, selected, normal, a.dot(b).clamp(-1., 1.).acos());
             }
-            refs[v]=Some(normal);
-            out[v]+=normal*a.dot(b).clamp(-1.,1.).acos();
+        }
+    };
+    if face_mode {
+        let mut selected = vec![None; positions.len()];
+        visit(&mut |v, face_selected, n, angle| {
+            if face_selected && m.selected[v] != 0 { *selected[v].get_or_insert(DVec3::ZERO) += n * angle; }
+        });
+        for (n, selected) in normals.iter_mut().zip(selected) {
+            if let Some(selected) = selected { *n = selected.normalize_or_zero(); }
         }
     }
-    for i in sel.domain_ids(0){
-        if refs[i].is_none(){return Err(ShimError::unsupported(format!("'value={value}' needs a selected face at each transformed vertex")));}
-        out[i]=out[i].normalize_or_zero();
+    if even {
+        let mut shell = vec![[[0.; 2]; 2]; positions.len()];
+        visit(&mut |v, selected, n, angle| {
+            let d = normals[v].dot(n).abs();
+            let scale = if d < 1e-8 { 1. } else { 1. / d };
+            shell[v][0][0] += angle * scale;
+            shell[v][0][1] += angle;
+            if selected {
+                shell[v][1][0] += angle * scale;
+                shell[v][1][1] += angle;
+            }
+        });
+        for (n, [all, selected]) in normals.iter_mut().zip(shell) {
+            let [weighted, angles] = if selected[1] != 0. { selected } else { all };
+            if angles != 0. { *n *= weighted / angles; }
+        }
     }
-    Ok(out)
+    Ok(normals)
 }

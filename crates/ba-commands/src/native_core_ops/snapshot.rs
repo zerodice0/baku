@@ -661,59 +661,6 @@ pub fn register(reg: &mut NativeRegistry) {
     reg.register("snapshot.diff", handle_diff);
 }
 
-/// A minimal .blend in a format older Blenders wrote: a schema of one struct and no
-/// datablock, with 32-bit pointers or big-endian numbers.
-#[cfg(test)]
-pub(crate) fn old_format_blend(pointer_size: usize, big_endian: bool) -> Vec<u8> {
-    let u16b = |v: u16| {
-        if big_endian {
-            v.to_be_bytes()
-        } else {
-            v.to_le_bytes()
-        }
-    };
-    let u32b = |v: u32| {
-        if big_endian {
-            v.to_be_bytes()
-        } else {
-            v.to_le_bytes()
-        }
-    };
-    let pad = |bytes: &mut Vec<u8>| bytes.resize(bytes.len().next_multiple_of(4), 0);
-    let mut dna = b"SDNANAME".to_vec();
-    dna.extend_from_slice(&u32b(1));
-    dna.extend_from_slice(b"value\0");
-    pad(&mut dna);
-    dna.extend_from_slice(b"TYPE");
-    dna.extend_from_slice(&u32b(2));
-    dna.extend_from_slice(b"int\0Thing\0");
-    pad(&mut dna);
-    dna.extend_from_slice(b"TLEN");
-    dna.extend_from_slice(&u16b(4));
-    dna.extend_from_slice(&u16b(4));
-    pad(&mut dna);
-    dna.extend_from_slice(b"STRC");
-    dna.extend_from_slice(&u32b(1));
-    for value in [1u16, 1, 0, 0] {
-        dna.extend_from_slice(&u16b(value));
-    }
-    let block = |code: &[u8; 4], payload: &[u8]| {
-        let mut out = code.to_vec();
-        out.extend_from_slice(&u32b(payload.len() as u32));
-        out.resize(out.len() + pointer_size, 0);
-        out.extend_from_slice(&u32b(0));
-        out.extend_from_slice(&u32b(1));
-        out.extend_from_slice(payload);
-        out
-    };
-    let mut file = b"BLENDER".to_vec();
-    file.push(if pointer_size == 4 { b'_' } else { b'-' });
-    file.push(if big_endian { b'V' } else { b'v' });
-    file.extend_from_slice(b"300");
-    file.extend(block(b"DNA1", &dna));
-    file.extend(block(b"ENDB", &[]));
-    file
-}
 #[cfg(test)]
 mod tests {
     use super::super::testkit::Harness;
@@ -1128,19 +1075,20 @@ mod tests {
         );
         let path = std::path::PathBuf::from(base["path"].as_str().unwrap());
         let saved = std::fs::read(&path).unwrap();
-        let scene = std::mem::replace(
-            &mut h.engine,
-            NativeEngine::from_bytes(&old_format_blend(4, false)).unwrap(),
+        let scratch = std::mem::replace(
+            &mut h.state.scratch_dir,
+            h.dir.path().join("missing"),
         );
+        move_cube(&mut h, 5.0);
 
-        // The open document cannot be digested: the checkpoint under that name stays whole.
+        // The replacement cannot be written: the checkpoint under that name stays whole.
         let refused = h.err("snapshot.save", json!({"name": "base"}));
         assert_eq!(
             std::fs::read(&path).unwrap(),
             saved,
             "the file on disk is the snapshot's"
         );
-        assert_eq!(refused.code, ErrorCode::InvalidState);
+        assert!(refused.fix_hint.unwrap().contains("free space"));
         let meta = &h.state.snapshots["base"];
         assert_eq!((meta.objects, meta.bytes), (3, saved.len() as u64));
         assert_eq!(meta.note, "the scene");
@@ -1149,10 +1097,10 @@ mod tests {
         h.err("snapshot.save", json!({}));
         assert_eq!(h.state.snapshot_seq, before);
         assert_eq!(h.state.snapshot_order, ["base"]);
-        assert!(!h.state.scratch_dir.join("snap-0001.blend").exists());
+        assert!(!scratch.join("snap-0001.blend").exists());
 
         // The snapshot restores the scene it was taken of.
-        h.engine = scene;
+        h.state.scratch_dir = scratch;
         let restored = h.ok("snapshot.restore", json!({"name": "base"}));
         assert_eq!(restored["object_count"], 3);
         assert_eq!(h.engine.document().as_bytes(), saved);
@@ -1181,30 +1129,18 @@ mod tests {
     }
 
     #[test]
-    fn a_document_the_digest_cannot_read_is_refused_by_its_format() {
-        for (pointer_size, big_endian, format) in [
-            (4, false, "32-bit little-endian"),
-            (8, true, "64-bit big-endian"),
-            (4, true, "32-bit big-endian"),
-        ] {
-            let mut h = Harness::factory();
-            h.ok("snapshot.save", json!({"name": "base"}));
-            h.engine =
-                NativeEngine::from_bytes(&old_format_blend(pointer_size, big_endian)).unwrap();
-            for (cmd, params) in [
-                ("snapshot.save", json!({})),
-                ("snapshot.save", json!({"name": "base"})),
-                ("snapshot.diff", json!({})),
-            ] {
-                let refused = h.err(cmd, params);
-                assert_eq!(refused.code, ErrorCode::InvalidState, "{cmd} {format}");
-                assert!(
-                    refused.message.contains(format),
-                    "{cmd}: {}",
-                    refused.message
-                );
-                assert!(refused.fix_hint.is_some(), "{cmd}");
-            }
+    fn an_unsupported_snapshot_is_refused_without_changing_the_scene() {
+        let mut h = Harness::factory();
+        h.ok("snapshot.save", json!({"name": "base"}));
+        move_cube(&mut h, 5.0);
+        let live = h.engine.document().as_bytes().to_vec();
+        let path = h.state.snapshots["base"].path.clone();
+        for legacy_header in [b"BLENDER_v300", b"BLENDER-V300", b"BLENDER_V300"] {
+            std::fs::write(&path, legacy_header).unwrap();
+            let refused = h.err("snapshot.restore", json!({"name": "base"}));
+            assert!(refused.message.contains("re-save in Blender 5.0+"), "{refused:?}");
+            assert!(refused.fix_hint.unwrap().contains("snapshot"));
+            assert_eq!(h.engine.document().as_bytes(), live);
             assert_eq!(h.state.snapshot_order, ["base"]);
         }
     }

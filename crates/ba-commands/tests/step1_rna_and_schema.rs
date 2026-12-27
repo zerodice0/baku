@@ -689,7 +689,7 @@ fn bpy_struct_members_beyond_properties() {
 }
 
 /// bpy.ops context overrides: a handle object serializes as its name under both bpy's names for
-/// it, and an unsupported key is refused rather than silently ignored.
+/// it, and a member the operator does not read changes nothing.
 #[test]
 fn bpy_ops_context_overrides_take_object_names() {
     shared_engine(|eng| {
@@ -719,27 +719,14 @@ fn bpy_ops_context_overrides_take_object_names() {
             "#,
         );
         assert_eq!(out["a"], json!(1), "object override: {out}");
-        assert_eq!(out["b"], json!(1), "active_object override: {out}");
+        assert_eq!(out["b"], json!(3), "active_object, unknown and mode overrides: {out}");
         assert_eq!(
             out["before"], out["after"],
             "the override leaves the view layer's active object and selection as they were: {out}"
         );
-        // The override's schema names its three keys; anything else is refused before the
-        // operator runs (context_override.mode was dropped, not silently ignored).
-        assert_eq!(out["bogus"][0], json!("VALIDATION_ERROR"), "{out}");
-        assert!(
-            out["bogus"][1]
-                .as_str()
-                .is_some_and(|message| message.contains("context_override.bogus")),
-            "unknown override key: {out}"
-        );
-        assert_eq!(out["mode"][0], json!("VALIDATION_ERROR"), "{out}");
-        assert!(
-            out["mode"][1]
-                .as_str()
-                .is_some_and(|message| message.contains("context_override.mode")),
-            "unimplemented mode override: {out}"
-        );
+        // As `Context.temp_override`, any member name is accepted and `mode` leaves the mode alone.
+        assert_eq!(out["bogus"], json!(["no error", ""]), "{out}");
+        assert_eq!(out["mode"], json!(["no error", ""]), "{out}");
     });
 }
 
@@ -884,7 +871,9 @@ fn the_gallium_review_fixes_stay_fixed() {
             const bump = C.scene.name;
             modifier.name = "Bev2";
             const view = C.preferences.path_resolve("view", false);
+            const scale = view.ui_scale;
             const prefs_write = code(() => { view.ui_scale = 2.0; });
+            view.ui_scale = scale;
 
             const arm = D.armatures.new("gal_arm");
             const rig = D.objects.new("gal_rig", arm);
@@ -905,7 +894,7 @@ fn the_gallium_review_fixes_stay_fixed() {
             "#,
         );
         assert_eq!(out["modifier"], json!("Bev2"), "{out}");
-        assert_eq!(out["prefs_write"], json!("RNA_READ_ONLY"), "{out}");
+        assert_eq!(out["prefs_write"], json!("no error"), "{out}");
         assert_eq!(
             out["paths"],
             json!(["pose.bones[\"Bone\"][\"ctrl\"]"]),

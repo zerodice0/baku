@@ -1,4 +1,4 @@
-use super::{Placement, Rna, Targets, add_object, number};
+use super::{Placement,Rna,Targets,choice,number,vector3};
 use ba_core::dom::{LegacyBezierPoint, LegacySplineGeometry, NativeEngine, ShimError};
 use glam::{DMat4, DQuat, DVec3, EulerRot};
 use serde_json::{Map, Value, json};
@@ -68,12 +68,11 @@ impl Nurbs {
             "SurfSphere" | "SurfTorus" => {
                 let torus = name == "SurfTorus";
                 let n = if torus { 8 } else { 5 };
-                let points = RING.into_iter().enumerate().flat_map(|(j, [x, y])| {
-                    (0..n).map(move |i| {
-                        let [r, z] = RING[i];
-                        let (r, z) = if torus { (0.75 - r * 0.25, z * 0.25) } else { (-r, z) };
-                        [r * y, r * x, z, ring_weight(i) * ring_weight(j)]
-                    })
+                // Spin the placed meridian in world space, not the unplaced profile.
+                let points = (0..n).map(|i| {
+                    let [r, z] = RING[i];
+                    let (x, z) = if torus { (-0.75 + r * 0.25, z * 0.25) } else { (r, z) };
+                    [x, 0., z, ring_weight(i)]
                 }).collect();
                 (points, [n as u16, 8], [3, 3], [if torus { CIRCLE } else { ENDPOINT | BEZIER }, CIRCLE], f32::from(torus))
             }
@@ -83,6 +82,39 @@ impl Nurbs {
     }
 }
 
+pub(super) fn placement(engine:&NativeEngine,kwargs:&Map<String,Value>,targets:&Targets)->Rna<Placement>{
+    let scene=targets.scene(engine)?;
+    let cursor=engine.value(scene)?;
+    let align=choice(kwargs,"align","WORLD",&["WORLD","VIEW","CURSOR"])?;
+    let mut rotation=vector3(kwargs,"rotation")?;
+    if rotation.is_none() {
+        let orientation=match align {
+            "VIEW"=>super::viewport::region_data(engine,targets).and_then(|rv|{
+                let [w,x,y,z]=rv.floats::<4>("viewquat").map(f64::from);
+                let q=DQuat::from_xyzw(x,y,z,-w);
+                (q.is_finite() && q.length_squared()>0.).then(||q.normalize())
+            }),
+            "CURSOR"=>{
+                let matrix: [f64;16]=serde_json::from_value(engine.get_json(scene,"cursor.matrix")?)
+                    .map_err(|e|ShimError::invalid(e.to_string()))?;
+                Some(DMat4::from_cols_array(&matrix).to_scale_rotation_translation().1)
+            }
+            _=>None,
+        };
+        if let Some(q)=orientation {
+            let (x,y,z)=q.to_euler(EulerRot::XYZEx);
+            rotation=Some(json!([x,y,z]));
+        }
+    }
+    Ok(Placement {
+        location:vector3(kwargs,"location")?.or_else(||Some(json!(cursor.floats::<3>("cursor.location")))),
+        rotation,
+        scale:vector3(kwargs,"scale")?,
+        matrix:None,
+        enter_editmode:super::armature_edit::boolean(kwargs,"enter_editmode",false)?,
+    })
+}
+
 pub(super) fn add(
     op: &str,
     engine: &mut NativeEngine,
@@ -90,11 +122,8 @@ pub(super) fn add(
     targets: &Targets,
 ) -> Rna<&'static str> {
     // Blender does not consume the generic scale argument for legacy curves.
-    let mut placement = Placement::of(kwargs)?;
+    let mut placement = placement(engine,kwargs,targets)?;
     placement.scale = None;
-    if placement.location.is_none() {
-        placement.location = Some(json!(engine.value(engine.active_scene()?)?.floats::<3>("cursor.location")));
-    }
     let radius = f64::from(number(kwargs, "radius", 1., 0., f64::from(f32::MAX))?);
     let curve_type = if op.starts_with("surface.") { 3 } else { 2 };
     let name = match op {
@@ -114,24 +143,33 @@ pub(super) fn add(
     let editing = targets.active(engine).filter(|&object| {
         engine.value(object).is_ok_and(|v| v.int("type") == curve_type && v.int("mode") == 1)
     });
-    let (curve, transform) = if let Some(object) = editing {
-        let vec = |v: &Option<Value>, default: DVec3| {
-            v.as_ref().map_or(default, |v| DVec3::from_array(std::array::from_fn(|i| v[i].as_f64().unwrap())))
-        };
-        let angles = vec(&placement.rotation, DVec3::ZERO);
-        let matrix = DMat4::from_scale_rotation_translation(
-            DVec3::splat(radius),
-            DQuat::from_euler(EulerRot::XYZEx, angles.x, angles.y, angles.z),
-            vec(&placement.location, DVec3::ZERO),
-        );
+    let vec = |v: &Option<Value>| {
+        v.as_ref().map_or(DVec3::ZERO, |v| DVec3::from_array(std::array::from_fn(|i| v[i].as_f64().unwrap())))
+    };
+    let angles = vec(&placement.rotation);
+    let rotation = DQuat::from_euler(EulerRot::XYZEx, angles.x, angles.y, angles.z);
+    let (curve, transform, world, index) = if let Some(object) = editing {
+        let matrix = DMat4::from_scale_rotation_translation(DVec3::splat(radius), rotation, vec(&placement.location));
         let world = super::mesh_edit::object_world_dmat4(engine, object)?;
         let transform = world.inverse() * matrix;
         if !transform.is_finite() {
             return Err(ShimError::value("cannot place a spline in a singular object transform"));
         }
         let curve = engine.ptr(object, "data")?.ok_or_else(|| ShimError::missing("curve data"))?;
-        (curve, transform)
+        let existing=engine.collection_items(curve,"splines")?;
+        let index=existing.len();
+        for spline in existing {
+            let mut s=engine.legacy_edit_spline(spline)?;
+            if s.points.iter().any(|p|p.selection.into_iter().any(|v|v)) {
+                for p in &mut s.points {p.select(false);}
+                engine.legacy_write_edit_spline(curve,Some(spline),&s,false)?;
+            }
+        }
+        (curve, transform, world, index)
     } else {
+        for object in targets.active(engine).into_iter().chain(targets.selected(engine)?) {
+            if engine.value(object)?.int("mode")!=0 {engine.set_i32(object,"mode",0)?;}
+        }
         let curve = engine.legacy_curve_new(name, if curve_type == 3 { "SURFACE" } else { "CURVE" })?;
         engine.set_json(curve, "dimensions", json!("3D"))?;
         if curve_type == 3 {
@@ -141,7 +179,7 @@ pub(super) fn add(
         if name == "NurbsPath" {
             engine.set_json(curve, "use_path", json!(true))?;
         }
-        (curve, DMat4::from_scale(DVec3::splat(radius)))
+        (curve, DMat4::from_scale(DVec3::splat(radius)), DMat4::from_quat(rotation), 0)
     };
     let transform_point = |p: [f32; 3]| -> [f32; 3] {
         transform.transform_point3(DVec3::from_array(p.map(f64::from))).to_array().map(|v| v as f32)
@@ -168,15 +206,40 @@ pub(super) fn add(
             let [x, y, z] = transform_point([x, y, z]);
             *point = [x, y, z, weight];
         }
+        if matches!(name, "SurfSphere" | "SurfTorus") {
+            let inverse = world.inverse();
+            let center = transform.w_axis.truncate();
+            let mut spun = Vec::with_capacity(points.len() * RING.len());
+            for j in 0..RING.len() {
+                let rotation = DQuat::from_rotation_z(j as f64 * std::f64::consts::FRAC_PI_4);
+                let w = ring_weight(j);
+                for &[x, y, z, weight] in &points {
+                    let p = rotation * world.transform_vector3(DVec3::new(x as f64, y as f64, z as f64) - center);
+                    let p = DVec3::new(p.x / f64::from(w), p.y / f64::from(w), p.z);
+                    let [x, y, z] = (center + inverse.transform_vector3(p)).as_vec3().to_array();
+                    spun.push([x, y, z, weight * w]);
+                }
+            }
+            points = spun;
+        }
         engine.legacy_spline_append(curve, LegacySplineGeometry::Nurbs {
             points: &points, dimensions, orders, flags, radius_and_softbody_weight,
         }, true)?;
     }
+    engine.legacy_curve_set_active_point(curve,index as i64,-1)?;
     if editing.is_none() {
-        let object = add_object(engine, name, Some(curve), &placement)?;
-        if placement.enter_editmode {
-            engine.set_i32(object, "mode", 1)?;
-        }
+        let view_layer=targets.member("view_layer").map_or_else(||engine.view_layer(),Ok)?;
+        let active=engine.ptr(view_layer,"active_layer_collection")?
+            .map(|h|engine.ptr(h,"collection")).transpose()?.flatten();
+        let scene=targets.scene(engine)?;
+        let collection=active.or(engine.ptr(scene,"master_collection")?)
+            .ok_or_else(||ShimError::missing("active scene collection"))?;
+        let object=engine.create_unlinked_object(name,Some(curve))?;
+        engine.link_object(collection,object)?;
+        if let Some(value)=placement.location {engine.set_json(object,"location",value)?;}
+        if let Some(value)=placement.rotation {engine.set_json(object,"rotation_euler",value)?;}
+        engine.select(&[object],Some(object))?;
+        if placement.enter_editmode {engine.set_i32(object,"mode",1)?;}
     }
     Ok("FINISHED")
 }

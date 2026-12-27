@@ -10,12 +10,47 @@ use glam::{Mat4, Vec3};
 
 const CONNECTED: i32 = 1 << 4;
 
+#[derive(Default)]
+struct Palette {
+    bones: Vec<Mat4>,
+    values: Option<crate::action::Values>,
+    matrices: Vec<Mat4>,
+}
+
 pub(super) struct Segments {
     ranges: Vec<(usize, usize)>,
     settings: Vec<apimesh::Settings>,
     mapping: std::collections::HashMap<usize, handles::Mapping>,
     rest: Vec<Mat4>,
     inverse: Vec<Mat4>,
+    cached: std::sync::Mutex<Palette>,
+}
+
+/// One segmented bone's slice of the deform palette and its rest-space
+/// segment lookup, for consumers that blend segments themselves.
+pub struct BBone {
+    /// First ring in the palette; `segments + 1` rings follow.
+    pub start: usize,
+    pub segments: usize,
+    inverse: Mat4,
+    length: f32,
+    mapping: Option<handles::Mapping>,
+}
+
+impl BBone {
+    /// The lower segment ring around the armature-space point and the blend
+    /// towards the next one.
+    pub fn index(&self, co: Vec3) -> (usize, f32) {
+        let n = self.segments;
+        let position = if let Some(mapping) = &self.mapping {
+            mapping.index(co)
+        } else {
+            let y = self.inverse.transform_point3(co).y;
+            (y / self.length).clamp(0., 1.) * n as f32
+        };
+        let lower = (position as usize).min(n - 1);
+        (lower, position - lower as f32)
+    }
 }
 
 fn endpoint(first: Vec3, second: Vec3) -> Vec3 {
@@ -89,6 +124,7 @@ impl Segments {
             mapping,
             rest,
             inverse,
+            cached: std::sync::Mutex::default(),
         })
     }
 
@@ -110,6 +146,16 @@ impl Segments {
         let lower = (position as usize).min(n - 1);
         Ok((lower, position - lower as f32))
     }
+    pub fn bbone(&self, arm: &Armature, i: usize) -> Option<BBone> {
+        let &(start, segments) = self.ranges.get(i)?;
+        (segments > 0).then(|| BBone {
+            start,
+            segments,
+            inverse: self.inverse[i],
+            length: arm.bones[i].length,
+            mapping: self.mapping.get(&i).cloned(),
+        })
+    }
     pub fn joints(&self, arm: &Armature, pose: &[Mat4], i: usize, values: Option<&crate::action::Values>) -> Result<Vec<Mat4>> {
         let (start, n) = self.ranges[i];
         ensure!(n > 0, "bone '{}' is not a B-Bone", arm.bones[i].name);
@@ -117,6 +163,24 @@ impl Segments {
             return Ok(self.rest[start..=start+n].iter().map(|&m| self.inverse[i] * m).collect());
         }
         Ok(apimesh::parameters(&self.settings, arm, pose, i, values)?.joints(n))
+    }
+    /// Bones whose pose shapes B-Bone `i`: its handles, and their parents
+    /// when a handle reads the local scale or ease.
+    pub fn handle_bones<'a>(&'a self, arm: &'a Armature, i: usize) -> impl Iterator<Item = usize> + 'a {
+        self.settings.get(i).into_iter().flat_map(move |settings| settings.handle_bones(arm))
+    }
+    /// `(deform, rest, share)` of the two segment rings of B-Bone `i` around
+    /// the armature-space point, at `pose`.
+    pub fn rings_at(
+        &self, arm: &Armature, pose: &[Mat4], i: usize, co: Vec3, values: &crate::action::Values,
+    ) -> Result<[(Mat4, Mat4, f32); 2]> {
+        let (lower, blend) = self.index(arm, i, co)?;
+        let joints = self.joints(arm, pose, i, Some(values))?;
+        let (start, _) = self.ranges[i];
+        let ring = |k: usize, share: f32| {
+            (mul_m4_m4m4(mul_m4_m4m4(pose[i], joints[k]), self.inverse[start + k]), self.rest[start + k], share)
+        };
+        Ok([ring(lower, 1. - blend), ring(lower + 1, blend)])
     }
     pub fn handle_vectors(&self, arm: &Armature, pose: &[Mat4], i: usize, values: Option<&crate::action::Values>, ease: bool, offsets: bool) -> Result<[(Vec3, f32);2]> {
         ensure!(!self.settings.is_empty(), "bone '{}' has no B-Bone parameters", arm.bones[i].name);
@@ -153,23 +217,41 @@ impl Segments {
         bones: &[Mat4],
         values: Option<&crate::action::Values>,
     ) -> Result<Vec<Mat4>> {
-        let mut palette = Vec::with_capacity(self.rest.len());
-        palette.extend(
-            bones
-                .iter()
-                .zip(&self.inverse)
-                .map(|(&bone, &inv)| mul_m4_m4m4(bone, inv)),
-        );
+        let mut retained = self.cached.try_lock().ok();
+        let mut previous = retained.as_mut().map_or_else(Palette::default, |r| std::mem::take(&mut **r));
+        let reuse = previous.bones.len() == bones.len() && previous.matrices.len() == self.rest.len();
+        previous.matrices.resize(self.rest.len(), Mat4::IDENTITY);
+        for (i, (&bone, &inv)) in bones.iter().zip(&self.inverse).enumerate() {
+            if !reuse || previous.bones[i] != bone {
+                previous.matrices[i] = mul_m4_m4m4(bone, inv);
+            }
+        }
         if self.enabled() {
             for (i, &(start, n)) in self.ranges.iter().enumerate() {
-                if n == 0 {
+                if n == 0 || reuse && bones[i] == previous.bones[i]
+                    && self.settings[i].unchanged(&self.settings, arm, bones, &previous.bones, values, previous.values.as_ref())
+                {
                     continue;
                 }
                 let segments = self.joints(arm, bones, i, values)?;
-                palette.extend(segments.into_iter().zip(&self.inverse[start..]).map(|(m, &inv)| bones[i] * m * inv));
+                for (j, m) in segments.into_iter().enumerate() {
+                    previous.matrices[start+j] = bones[i] * m * self.inverse[start+j];
+                }
             }
         }
-        Ok(palette)
+        if let Some(mut retained) = retained {
+            previous.bones.clear();
+            previous.bones.extend_from_slice(bones);
+            match (values, &mut previous.values) {
+                (Some(values), Some(last)) => last.clone_from(values),
+                _ => previous.values = values.cloned(),
+            }
+            let result = previous.matrices.clone();
+            *retained = previous;
+            Ok(result)
+        } else {
+            Ok(previous.matrices)
+        }
     }
 }
 

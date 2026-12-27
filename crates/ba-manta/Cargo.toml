@@ -1,0 +1,15 @@
+[package]
+name = "ba-manta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CPU liquid and gas solver with Blender fluid cache formats"
+
+[dependencies]
+bytemuck = "1"
+flate2.workspace = true
+half = "2.7"
+lz4_flex = "0.14"
+rayon = "1"
+glam = "0.30"

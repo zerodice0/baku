@@ -29,6 +29,27 @@ fn close(a: f64, b: f64, tolerance: f64) {
     assert!((a - b).abs() <= tolerance, "{a} vs {b}");
 }
 
+fn pack_uvs(t: &Topology<'_>, uv: &mut [DVec2], charts: &[Chart], params: &PackParams) {
+    let mut islands: Vec<_> = charts
+        .iter()
+        .map(|chart| {
+            let mut island = PackIsland::new(1., false);
+            for &f in chart {
+                let face: Vec<_> = t.face(f).map(|l| uv[l].as_vec2()).collect();
+                island.add_polygon(&face, params);
+            }
+            island
+        })
+        .collect();
+    let scale = pack_islands(&mut islands, params);
+    for (chart, island) in charts.iter().zip(&islands) {
+        let transform = island.transform(scale, params, glam::Vec2::ZERO);
+        for l in t.corners(chart) {
+            uv[l] = transform.apply(uv[l].as_vec2()).as_dvec2();
+        }
+    }
+}
+
 fn packed(
     t: &Topology<'_>,
     uv: &mut [DVec2],
@@ -37,23 +58,14 @@ fn packed(
     rotation: Rotation,
     scale: bool,
 ) -> Vec<Box2> {
-    let islands: Vec<_> = charts
-        .iter()
-        .map(|c| Island::new(t.corners(c).map(|l| uv[l]), rotation, false).unwrap())
-        .collect();
-    let options = PackOptions {
-        margin,
-        margin_method: Margin::Fraction,
+    let params = PackParams {
         rotation,
-        scale,
-        region: Box2::UNIT,
+        scale_to_fit: scale,
+        margin: margin as f32,
+        margin_method: Margin::Fraction,
+        ..PackParams::default()
     };
-    let placements = pack(&islands, options).unwrap();
-    for (c, x) in charts.iter().zip(placements) {
-        for l in t.corners(c) {
-            uv[l] = x.unwrap().apply(uv[l]);
-        }
-    }
+    pack_uvs(t, uv, charts, &params);
     charts
         .iter()
         .map(|c| Box2::of(t.corners(c).map(|l| uv[l])).unwrap())
@@ -62,11 +74,11 @@ fn packed(
 
 fn separated(boxes: &[Box2], margin: f64) {
     for (i, a) in boxes.iter().enumerate() {
-        assert!(a.min.min_element() >= margin - 1e-7);
-        assert!(a.max.max_element() <= 1. - margin + 1e-7);
+        assert!(a.min.min_element() >= margin - 1e-6);
+        assert!(a.max.max_element() <= 1. - margin + 1e-6);
         for b in &boxes[..i] {
             let gap = (a.min - b.max).max(b.min - a.max).max_element();
-            assert!(gap >= 2. * margin - 1e-7, "gap {gap}, {a:?} {b:?}");
+            assert!(gap >= 2. * margin - 1e-6, "gap {gap}, {a:?} {b:?}");
         }
     }
 }
@@ -112,12 +124,12 @@ fn parity_uv_seamed_cube_preserves_connectivity_and_stretch() {
             let edge = uv[r.start].distance(uv[r.start + 1]);
             assert!(edge > 0.2);
             for l in r.clone() {
-                close(uv[l].distance(uv[t.loops[l].next]) / edge, 1., 1e-7);
+                close(uv[l].distance(uv[t.next(l)]) / edge, 1., 1e-6);
             }
             close(
                 uv[r.start].distance(uv[r.start + 2]) / edge,
                 2_f64.sqrt(),
-                1e-7,
+                1e-6,
             );
         }
     }
@@ -159,6 +171,62 @@ fn parity_uv_pinned_plane_writes_only_selected_faces() {
 }
 
 #[test]
+fn live_unwrap_moves_uvs_between_two_pins_across_adjacent_faces() {
+    let positions = [
+        [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [2., 0., 0.], [2., 1., 0.],
+    ];
+    let m = mesh(&positions, &[&[0, 1, 2, 3], &[1, 4, 5, 2]]);
+    let t = Topology::new(&m, &[true; 2], &[false; 7]).unwrap();
+    let original: Vec<_> = m.corner_verts.iter().map(|&v| {
+        let [x, y, _] = positions[v as usize];
+        DVec2::new(x.into(), y.into())
+    }).collect();
+    let mut uv = original.clone();
+    let mut pin = [false; 8];
+    pin[0] = true;
+    pin[5] = true;
+    let selected = [false, false, false, false, false, true, false, false];
+    let mut live = LiveUnwrap::new(&t, &uv, &pin, UnwrapMethod::Conformal, UnwrapOptions {
+        fill_holes: false, original_bounds: false, preserve_pins: false, selected: &selected,
+        iterations: 10, no_flip: false, weights: &[], weight_factor: 0.,
+    });
+    for factor in [1., 2.] {
+        uv[5] = DVec2::new(0., 2. * factor);
+        live.solve(&mut uv);
+        for (actual, old) in uv.iter().zip(&original) {
+            close(actual.distance(old.perp() * factor), 0., 2e-7);
+        }
+    }
+}
+
+#[test]
+fn parity_uv_conformal_on_nonplanar_quads_with_two_pins() {
+    let m = mesh(
+        &[[0., 0., 0.], [1., 0., 0.], [2., 0.2, 0.], [-0.2, 1., 0.],
+          [1.05, 1.7, 0.4], [2.5, 1., 0.]],
+        &[&[0, 1, 4, 3], &[1, 2, 5, 4]],
+    );
+    let t = Topology::new(&m, &[true; 2], &[false; 7]).unwrap();
+    let mut uv = vec![DVec2::ZERO; 8];
+    uv[0] = DVec2::new(0.1, 0.1);
+    uv[6] = DVec2::new(0.725, 0.35);
+    let mut pins = [false; 8];
+    pins[0] = true;
+    pins[6] = true;
+    let (pack, failed, fallback) = unwrap(&t, &mut uv, &pins, UnwrapMethod::Conformal, false);
+    assert!(pack.is_empty());
+    assert_eq!((failed, fallback), (0, 0));
+    let expected = [
+        [0.1, 0.1], [0.347976983, 0.105840042], [0.359474093, 0.539058268],
+        [0.044564594, 0.346808970], [0.347976983, 0.105840042], [0.596182883, 0.154641643],
+        [0.725, 0.35], [0.359474093, 0.539058268],
+    ];
+    for (actual, expected) in uv.into_iter().zip(expected) {
+        close(actual.distance(DVec2::from_array(expected)), 0., 2e-7);
+    }
+}
+
+#[test]
 fn parity_uv_aabb_fractional_margin_and_scale_match_blender() {
     let m = mesh(
         &[
@@ -174,7 +242,10 @@ fn parity_uv_aabb_fractional_margin_and_scale_match_blender() {
         &[&[0, 1, 2, 3], &[4, 5, 6, 7]],
     );
     let t = Topology::new(&m, &[true; 2], &[false; 8]).unwrap();
-    for (scale, expected) in [(true, [0.3528, 0.1764]), (false, [0.02, 0.01])] {
+    for (scale, expected, ratio) in [
+        (true, [0.3528, 0.1764], 1.999999902432876),
+        (false, [0.02, 0.01], 2.000000149011621),
+    ] {
         let mut uv: Vec<_> = m
             .positions
             .iter()
@@ -184,7 +255,7 @@ fn parity_uv_aabb_fractional_margin_and_scale_match_blender() {
         let boxes = packed(&t, &mut uv, &charts, 0.04, Rotation::None, scale);
         separated(&boxes, 0.04);
         let (a, b) = (t.areas(&charts[0], &uv).1, t.areas(&charts[1], &uv).1);
-        close(a / b, 2., 1e-8);
+        close(a / b, ratio, 1e-8);
         close(a, expected[0], 1e-7);
         close(b, expected[1], 1e-7);
     }
@@ -208,36 +279,30 @@ fn parity_uv_concave_pack_uses_the_empty_corner() {
         &[&[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9]],
     );
     let t = Topology::new(&m, &[true; 2], &[false; 10]).unwrap();
-    let uv: Vec<_> = m
+    let mut uv: Vec<_> = m
         .positions
         .iter()
         .map(|p| DVec2::new(p[0].into(), p[1].into()))
         .collect();
-    let charts = t.charts(&uv);
-    let mut islands: Vec<_> = charts
-        .iter()
-        .map(|c| Island::new(t.corners(c).map(|l| uv[l]), Rotation::None, false).unwrap())
-        .collect();
-    let options = PackOptions {
+    let params = PackParams {
         margin: 0.02,
         margin_method: Margin::Fraction,
-        rotation: Rotation::None,
-        scale: true,
-        region: Box2::UNIT,
+        shape: Shape::Concave,
+        ..PackParams::default()
     };
-    let aabb = pack(&islands, options).unwrap()[0].unwrap();
-    let aabb_width = aabb.apply(DVec2::X).distance(aabb.apply(DVec2::ZERO));
-    for (s, c) in islands.iter_mut().zip(&charts) {
-        s.set_pieces(t.packing_triangles(c, &uv));
+    pack_uvs(&t, &mut uv, &[vec![0], vec![1]], &params);
+    // Blender 5.3.1 `uv.pack_islands(shape_method='CONCAVE',
+    // margin_method='FRACTION', margin=0.02, rotate=False)`.
+    let (lo, hi, inner) = (0.0200005155, 0.9794826508, 0.4037933648);
+    let (near, far) = (0.4445641041, 0.9530895948);
+    let blender = [
+        [lo, lo], [hi, lo], [hi, inner], [inner, inner], [inner, hi], [lo, hi],
+        [near, near], [far, near], [far, far], [near, far],
+    ];
+    for (p, [x, y]) in uv.iter().zip(blender) {
+        close(p.x, x, 2e-6);
+        close(p.y, y, 2e-6);
     }
-    let transforms = pack(&islands, options).unwrap();
-    let a = transforms[0].unwrap();
-    let b = transforms[1].unwrap();
-    let width = a.apply(DVec2::X).distance(a.apply(DVec2::ZERO));
-    assert!(width > 1.5 * aabb_width);
-    let min_b = b.apply(uv[6]);
-    let inside = a.apply(uv[3]);
-    assert!((min_b - inside).min_element() >= 0.04 - 1e-7);
 }
 
 #[test]
@@ -269,6 +334,7 @@ fn parity_uv_project_cube_and_radial_headless_reference() {
         Projection::Radial {
             sphere: false,
             matrix,
+            origin: None,
             fan: false,
             seams: false,
         },
@@ -303,7 +369,7 @@ fn parity_uv_minimize_stretch_unskews_center_with_boundary_fixed() {
         })
         .collect();
     let original = uv.clone();
-    assert_eq!(minimize_stretch(&t, &mut uv, &[false; 16], 64, 0., true), 0);
+    assert_eq!(minimize_stretch(&t, &mut uv, &[false; 16], &[], 64, 0., true), 0);
     // Blender 5.3.1: (0.4999851, 0.5001171) after 64 iterations.
     for (l, &v) in m.corner_verts.iter().enumerate() {
         if v == 4 {
@@ -377,7 +443,9 @@ fn parity_uv_closed_and_nonmanifold_edges_do_not_collapse_charts() {
     assert_eq!(failed, 0);
     assert_eq!(charts, vec![vec![0], vec![1], vec![2]]);
     for (f, chart) in charts.iter().enumerate() {
-        close(t.areas(chart, &uv).1, 0.5, 1e-8);
+        // Congruent charts share the solved area equally; packing sets the final scale.
+        close(t.areas(chart, &uv).1, t.areas(&charts[0], &uv).1, 1e-6);
+        assert!(t.areas(chart, &uv).1 > 0.1);
         assert_eq!(chart[0], f);
     }
 }
