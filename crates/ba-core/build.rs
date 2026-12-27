@@ -81,6 +81,36 @@ fn main() {
     }
     fitter.compile("ba_grease_pencil_curve_fit");
 
+    const BULLET: &str = "vendor/bullet2";
+    println!("cargo:rerun-if-changed={BULLET}");
+    let mut bullet = cc::Build::new();
+    bullet
+        .cpp(true)
+        // The sky below, linked after this, brings the C++ runtime for both.
+        .cpp_link_stdlib(None)
+        .std("c++17")
+        .warnings(false)
+        .define("BT_USE_DOUBLE_PRECISION", None)
+        .define("NDEBUG", None)
+        .flag_if_supported("-ffp-contract=off")
+        .include(format!("{BULLET}/src"))
+        .file(format!("{BULLET}/baku_rigid.cpp"));
+    for name in include_str!("vendor/bullet2/sources.txt").lines() {
+        bullet.file(format!("{BULLET}/{name}"));
+    }
+    bullet.compile("ba_bullet");
+
+    const SKY: &str = "vendor/sky";
+    println!("cargo:rerun-if-changed={SKY}");
+    // Linux releases carry the C++ runtime instead of asking the system for libstdc++.
+    let static_runtime = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+    let mut sky = cc::Build::new();
+    sky.cpp(true).cpp_link_stdlib_static(static_runtime).std("c++17").flag_if_supported("-ffp-contract=off").include(SKY);
+    for file in ["baku_sky.cpp","sky_single_scattering.cpp","sky_multiple_scattering.cpp"] {
+        sky.file(format!("{SKY}/{file}"));
+    }
+    sky.compile("ba_sky");
+
     write_rna_index();
 }
 
