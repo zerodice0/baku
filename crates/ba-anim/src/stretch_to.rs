@@ -227,6 +227,15 @@ fn interpf(a: f32, b: f32, t: f32) -> f32 {
 
 /// Evaluate Stretch To in the constraint's owner/target spaces.
 pub fn evaluate_raw(owner: Mat4, target: Option<Mat4>, data: &StretchTo) -> Result<Mat4> {
+    Ok(evaluate_raw_with_length(owner, target, data)?.0)
+}
+
+/// Also returns the length Blender records into `orglength` on first evaluation.
+pub fn evaluate_raw_with_length(
+    owner: Mat4,
+    target: Option<Mat4>,
+    data: &StretchTo,
+) -> Result<(Mat4, Option<f32>)> {
     let target = target.context("missing Stretch To target")?;
     ensure!(owner.is_finite(), "non-finite Stretch To owner");
     ensure!(target.is_finite(), "non-finite Stretch To target");
@@ -258,13 +267,15 @@ pub fn evaluate_raw(owner: Mat4, target: Option<Mat4>, data: &StretchTo) -> Resu
         "degenerate Stretch To owner scale"
     );
     let dist = distance / size.y;
-    // The saved-frame evaluator is order independent. Never initialize
-    // a shared rest length from whichever seek happens to run first.
-    let orglength = data.orglength;
+    let saved = data.orglength;
     ensure!(
-        orglength.is_finite() && orglength > 0. && dist > 0. && dist.is_finite(),
+        saved.is_finite() && saved >= 0. && dist > 0. && dist.is_finite(),
         "unbound or degenerate Stretch To length"
     );
+    // A zero rest length means first evaluation: Blender uses this distance
+    // as the rest length before computing stretch and bulge.
+    let first_evaluation = saved == 0.0;
+    let orglength = if first_evaluation { dist } else { saved };
     let mut scale = Vec3::new(1.0, dist / orglength, 1.0);
     let mut bulge = (orglength / dist).powf(data.bulge);
     if bulge > 1.0 && data.flag & STRETCHTOCON_USE_BULGE_MAX != 0 {
@@ -349,7 +360,7 @@ pub fn evaluate_raw(owner: Mat4, target: Option<Mat4>, data: &StretchTo) -> Resu
         owner.is_finite(),
         "Stretch To produced a non-finite transform"
     );
-    Ok(owner)
+    Ok((owner, first_evaluation.then_some(dist)))
 }
 
 #[cfg(test)]
