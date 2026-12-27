@@ -106,6 +106,90 @@ class Color(Vector):
     b = property(lambda self: self[2], lambda self, x: self.__setitem__(2, x))
 
 
+def _mat3_from(m):
+    return [[float(m[i][j]) for j in range(3)] for i in range(3)]
+
+def _mat3_mul(a, b):
+    return [[sum(a[i][k]*b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+def _mat3_transpose(a):
+    return [[a[j][i] for j in range(3)] for i in range(3)]
+
+def _mat3_det(a):
+    return (a[0][0]*(a[1][1]*a[2][2]-a[1][2]*a[2][1])
+            - a[0][1]*(a[1][0]*a[2][2]-a[1][2]*a[2][0])
+            + a[0][2]*(a[1][0]*a[2][1]-a[1][1]*a[2][0]))
+
+def _mat3_polar(a):
+    m = _mat3_from(a)
+    mt = _mat3_transpose(m)
+    s = _mat3_mul(mt, m)
+    v = [[float(i == j) for j in range(3)] for i in range(3)]
+    for _ in range(16):
+        changed = False
+        for p, q in ((0, 1), (0, 2), (1, 2)):
+            if abs(s[p][q]) <= 1e-30:
+                continue
+            tau = (s[q][q] - s[p][p]) / (2.0 * s[p][q])
+            t = (1.0 if tau >= 0 else -1.0) / (abs(tau) + math.sqrt(1.0 + tau * tau))
+            c = 1.0 / math.sqrt(1.0 + t * t)
+            sn = t * c
+            if abs(t) > 1e-15:
+                changed = True
+            for k in range(3):
+                skp, skq = s[k][p], s[k][q]
+                s[k][p] = c * skp - sn * skq
+                s[k][q] = sn * skp + c * skq
+            for k in range(3):
+                spk, sqk = s[p][k], s[q][k]
+                s[p][k] = c * spk - sn * sqk
+                s[q][k] = sn * spk + c * sqk
+            for k in range(3):
+                vkp, vkq = v[k][p], v[k][q]
+                v[k][p] = c * vkp - sn * vkq
+                v[k][q] = sn * vkp + c * vkq
+        if not changed:
+            break
+    ev = [max(0.0, s[i][i]) for i in range(3)]
+    sv = [math.sqrt(x) for x in ev]
+    mv = _mat3_mul(m, v)
+    u = [[0.0] * 3 for _ in range(3)]
+    for i in range(3):
+        for j in range(3):
+            if sv[j] > 1e-15:
+                u[i][j] = mv[i][j] / sv[j]
+    # Orthonormalize any rank-deficient columns (Blender's SVD picks an orthogonal completion).
+    cols = [[u[i][j] for i in range(3)] for j in range(3)]
+    for j in range(3):
+        if sv[j] <= 1e-15:
+            cols[j] = [0.0, 0.0, 0.0]
+        for k in range(j):
+            d = sum(cols[j][i] * cols[k][i] for i in range(3))
+            cols[j] = [cols[j][i] - d * cols[k][i] for i in range(3)]
+        length = math.sqrt(sum(x * x for x in cols[j]))
+        if length <= 1e-15:
+            for axis in range(3):
+                cand = [float(i == axis) for i in range(3)]
+                for k in range(j):
+                    d = sum(cand[i] * cols[k][i] for i in range(3))
+                    cand = [cand[i] - d * cols[k][i] for i in range(3)]
+                length = math.sqrt(sum(x * x for x in cand))
+                if length > 1e-12:
+                    cols[j] = cand
+                    break
+        cols[j] = [x / length for x in cols[j]] if length > 0 else [float(i == j) for i in range(3)]
+    u = [[cols[j][i] for j in range(3)] for i in range(3)]
+    u = _mat3_mul(u, _mat3_transpose(v))
+    p = [[0.0] * 3 for _ in range(3)]
+    for i in range(3):
+        for j in range(3):
+            p[i][j] = sum(v[i][k] * sv[k] * v[j][k] for k in range(3))
+    if _mat3_det(u) < 0.0:
+        u = [[-x for x in row] for row in u]
+        p = [[-x for x in row] for row in p]
+    return u, p
+
+
 class Matrix:
     def __init__(self, rows=None):
         self._rows = [Vector(row) for row in (rows if rows is not None else ((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1)))]
@@ -187,6 +271,37 @@ class Matrix:
     def to_scale(self):
         sign = -1 if self.is_negative else 1
         return Vector(Vector(col[:3]).length*sign for col in self.col[:3])
+    def lerp(self, other, factor):
+        if not isinstance(other, Matrix) or len(self) != len(other) or len(self[0]) != len(other[0]):
+            raise ValueError('Matrix.lerp(): expects both matrix objects of the same dimensions')
+        if len(self) not in (3, 4) or len(self[0]) not in (3, 4) or len(self) != len(self[0]):
+            raise ValueError('Matrix.lerp(): only 3x3 and 4x4 matrices supported')
+        t = float(factor)
+        ua, pa = _mat3_polar(self)
+        ub, pb = _mat3_polar(other)
+        qa, qb = Matrix(ua).to_quaternion(), Matrix(ub).to_quaternion()
+        cosom = sum(a*b for a, b in zip(qa, qb))
+        if cosom < 0.0:
+            cosom = -cosom
+            qa = Quaternion(-x for x in qa)
+        if abs(cosom) < 1.0 - 1e-4:
+            omega = math.acos(max(-1.0, min(1.0, cosom)))
+            sinom = math.sin(omega)
+            w0, w1 = math.sin((1.0-t)*omega)/sinom, math.sin(t*omega)/sinom
+        else:
+            w0, w1 = 1.0-t, t
+        q = Quaternion(w0*qa[i] + w1*qb[i] for i in range(4))
+        rot = q.to_matrix()
+        pm = Matrix([[pa[i][j]*(1.0-t) + pb[i][j]*t for j in range(3)] for i in range(3)])
+        r3 = rot @ pm
+        if len(self) == 3:
+            return r3
+        result = Matrix.Identity(4)
+        for i in range(3):
+            for j in range(3):
+                result[i][j] = r3[i][j]
+            result[i][3] = self[i][3]*(1.0-t) + other[i][3]*t
+        return result
     def normalized(self): return Matrix(col.normalized() for col in self.col).transposed()
     def normalize(self): self._replace(self.normalized())
     def decompose(self): return self.to_translation(), self.to_quaternion(), self.to_scale()
@@ -196,13 +311,13 @@ class Matrix:
         trace = sum(r[i][i] for i in range(3))
         if trace > 0:
             s = math.sqrt(1+trace)*2
-            return Quaternion((s/4, (r[2][1]-r[1][2])/s, (r[0][2]-r[2][0])/s, (r[1][0]-r[0][1])/s))
+            return Quaternion((s/4, (r[2][1]-r[1][2])/s, (r[0][2]-r[2][0])/s, (r[1][0]-r[0][1])/s)).normalized()
         i = max(range(3), key=lambda k: r[k][k]); j, k = (i+1)%3, (i+2)%3
         s = math.sqrt(max(0, 1+r[i][i]-r[j][j]-r[k][k]))*2
         q = [0.0]*4
         q[0], q[i+1] = (r[k][j]-r[j][k])/s, s/4
         q[j+1], q[k+1] = (r[j][i]+r[i][j])/s, (r[k][i]+r[i][k])/s
-        return Quaternion(q)
+        return Quaternion(q).normalized()
     def to_euler(self, order='XYZ', euler_compat=None):
         i, j, k = ('XYZ'.index(c) for c in order)
         sign = 1 if (j-i) % 3 == 1 else -1
@@ -308,6 +423,18 @@ class Quaternion(Vector):
                        (2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)),
                        (2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y))))
     def to_euler(self, order='XYZ', euler_compat=None): return self.to_matrix().to_euler(order,euler_compat)
+    def to_swing_twist(self, axis):
+        if axis not in ('X', 'Y', 'Z'):
+            raise ValueError("Quaternion.to_swing_twist(): the axis argument must be a string in 'X', 'Y', 'Z'")
+        index = 'XYZ'.index(axis)
+        q = Quaternion(-x for x in self) if self[0] < 0.0 else Quaternion(self)
+        t = math.atan2(q[index + 1], q[0])
+        sin_t, cos_t = math.sin(t), math.cos(t)
+        twist_inv = [0.0, 0.0, 0.0, 0.0]
+        twist_inv[0] = cos_t
+        twist_inv[index + 1] = -sin_t
+        swing = q @ Quaternion(twist_inv)
+        return swing, 2.0 * t
     def rotation_difference(self, other): return self.inverted() @ other
     @property
     def angle(self): return 2*math.acos(max(-1,min(1,self.normalized().w)))

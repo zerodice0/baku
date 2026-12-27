@@ -18,6 +18,7 @@ _overrides = [{}]
 _reports = []
 _classes = {}
 _operators = {}
+_retired_addon_operators = set()
 _addons = {}
 _handlers = {}
 _timers = {}
@@ -75,6 +76,11 @@ def _invalidate():
     _cache.clear()
 
 
+def _frame_set(frame,subframe):
+    _rna('frame',frame,subframe)
+    _invalidate()
+
+
 def _proxy(identifier, coll=False, path=None):
     if identifier is None or identifier < 0: return None
     key=(int(identifier), bool(coll))
@@ -107,7 +113,7 @@ def _rna_path(value):
     return text
 
 
-_VECTOR_KEYS = frozenset('location scale co head tail head_local tail_local normal vector offset color dimensions rotation_euler rotation_quaternion rotation_axis_angle x_axis y_axis z_axis center bound_box'.split())
+_VECTOR_KEYS = frozenset('location scale co head tail head_local tail_local normal vector offset color dimensions rotation_euler rotation_quaternion rotation_axis_angle x_axis y_axis z_axis center bound_box custom_shape_scale_xyz custom_shape_translation custom_shape_rotation_euler'.split())
 _EDIT_KEYS = frozenset('head tail roll parent use_connect use_deform length'.split())
 _BONE_TYPES = frozenset(('Bone','EditBone','PoseBone'))
 _BONE_HELPERS = frozenset(('x_axis','y_axis','z_axis','basename','center','vector','children',
@@ -115,6 +121,14 @@ _BONE_HELPERS = frozenset(('x_axis','y_axis','z_axis','basename','center','vecto
 _BBONE_POSE_KEYS = frozenset('bbone_curveinx bbone_curveinz bbone_curveoutx bbone_curveoutz bbone_rollin bbone_rollout bbone_easein bbone_easeout bbone_scalein bbone_scaleout'.split())
 _BBONE_REST_KEYS = _BBONE_POSE_KEYS | frozenset('bbone_segments bbone_x bbone_z head_radius tail_radius envelope_distance envelope_weight bbone_mapping_mode bbone_handle_type_start bbone_handle_type_end use_endroll_as_inroll use_scale_easing bbone_handle_use_scale_start bbone_handle_use_scale_end bbone_handle_use_ease_start bbone_handle_use_ease_end'.split())
 _BBONE_HANDLES = {'bbone_custom_handle_start':True,'bbone_custom_handle_end':False}
+_TEXT_POSITIONS = ('current_line_index','current_character','select_end_line_index','select_end_character')
+_TEXT_KEYS = frozenset((*_TEXT_POSITIONS,'as_module','from_string','write','region_as_string','region_from_string',
+                        'cursor_set','select_set','is_modified'))
+_ID_RECORD_METHODS = frozenset(('make_local','override_create','override_library_create','make_override_library',
+                                'override_hierarchy_create','is_property_overridable_library',
+                                'property_overridable_library_set'))
+_LIBRARY_KEYS = frozenset(('version','is_editable','is_archive','needs_liboverride_resync','archive_libraries','reload','unpack'))
+_RECORD_KEYS = _TEXT_KEYS | _ID_RECORD_METHODS | _LIBRARY_KEYS | {'operations_update'}
 _MESH_KEYS = frozenset(('vertices','edges','loops','polygons','loop_triangles'))
 
 
@@ -136,6 +150,54 @@ def _wrapped_value(raw, key, path, write=None):
     return _unpack(raw,path)
 
 
+class _BoneColorCustom:
+    def __init__(self, owner):
+        object.__setattr__(self, '_owner', owner)
+    def _full(self, key):
+        if key not in ('normal', 'select', 'active'):
+            raise AttributeError(key)
+        return 'color.custom.' + key
+    def __getattr__(self, key):
+        full = self._full(key)
+        raw = _rna('get', self._owner._id, full)
+        value = Color(raw)
+        value._write = lambda v, full=full: (_rna('set', self._owner._id, full, list(v)), _invalidate())
+        return value
+    def __setattr__(self, key, value):
+        _rna('set', self._owner._id, self._full(key), list(value) if not isinstance(value, (int, float)) else [value, value, value])
+        _invalidate()
+
+class _BoneColor:
+    def __init__(self, owner):
+        object.__setattr__(self, '_owner', owner)
+    @property
+    def palette(self):
+        return _rna('get', self._owner._id, 'color.palette')
+    @palette.setter
+    def palette(self, value):
+        _rna('set', self._owner._id, 'color.palette', value)
+        _invalidate()
+    @property
+    def custom(self):
+        return _BoneColorCustom(self._owner)
+
+class _FModifierCoefficients:
+    def __init__(self, modifier):
+        object.__setattr__(self, '_modifier', modifier)
+    def _values(self):
+        return list(_rna('get', self._modifier._id, 'coefficients'))
+    def __len__(self): return len(self._values())
+    def __iter__(self): return iter(self._values())
+    def __getitem__(self, key): return self._values()[key]
+    def __setitem__(self, key, value):
+        values = self._values()
+        if isinstance(key, slice):
+            values[key] = [float(v) for v in value]
+        else:
+            values[key] = float(value)
+        _rna('set', self._modifier._id, 'coefficients', values)
+        _invalidate()
+
 class _Proxy:
     def __init__(self, identifier, path):
         object.__setattr__(self,'_id',identifier)
@@ -153,7 +215,18 @@ class _Proxy:
         if k not in _cache: _cache[k] = _rna('info',self._id)
         return _cache[k]
     @property
-    def _type(self): return 'EditBone' if self._edit else self._info['t']
+    def _type(self):
+        if self._edit: return 'EditBone'
+        typ=self._info['t']
+        if typ=='FModifier':
+            slot=(self._id,'\0fmodifier_type')
+            if slot not in _cache: _cache[slot]=_rna('get',self._id,'type')
+            typ={
+                'GENERATOR':'FModifierGenerator', 'FNGENERATOR':'FModifierFunctionGenerator',
+                'ENVELOPE':'FModifierEnvelope', 'CYCLES':'FModifierCycles', 'NOISE':'FModifierNoise',
+                'LIMITS':'FModifierLimits', 'STEPPED':'FModifierStepped', 'SMOOTH':'FModifierSmooth',
+            }.get(_cache[slot],typ)
+        return typ
     @property
     def bl_rna(self): return _rna_type(self._type)
     @property
@@ -230,7 +303,9 @@ class _Proxy:
             bone=_proxy(_rna('apimeshRig',self._id,'custom_handle',_BBONE_HANDLES[key]))
             if self._edit and bone is not None: object.__setattr__(bone,'_edit',True)
             return bone
-        if key=='as_module' and self._type=='Text': return lambda:_text_as_module(self)
+        if key in _RECORD_KEYS:
+            member=_record_member(self,key)
+            if member is not _missing: return member
         if self._edit:
             if key=='matrix': return Matrix(_rna('apimeshRig',self._id,'edit_matrix'))
             if key=='align_roll': return lambda vector: _edit_bone_call(self,'edit_align',vector)
@@ -265,6 +340,10 @@ class _Proxy:
             if self._type=='Bone' and key in ('matrix','matrix_local','head','tail','head_local','tail_local','vector'):
                 value=_rna('apimeshRig',self._id,'bone',key)
                 return Matrix(value) if key.startswith('matrix') else Vector(value)
+            if self._type in ('Bone','EditBone','PoseBone') and key=='color':
+                return _BoneColor(self)
+            if self._type.startswith('FModifier') and key=='coefficients':
+                return _FModifierCoefficients(self)
             if self._type=='FCurve':
                 if key=='driver': return None if _rna('drvexpr',self._id) is None else _Driver(self)
                 if key=='keyframe_points': return _KeyframePoints(self)
@@ -304,6 +383,10 @@ class _Proxy:
             object.__setattr__(self,key,value); return
         if key=='active_selection_set' and self._type=='Object':
             _rna('apimeshObject',self._id,key,value)
+            _invalidate()
+            return
+        if key in _TEXT_POSITIONS and self._type=='Text':
+            _rna('apidata','text_pos',self._id,_TEXT_POSITIONS.index(key),value)
             _invalidate()
             return
         if key=='mirror_xr_session' and self._type=='SpaceView3D':
@@ -369,9 +452,13 @@ class _Proxy:
         _publish_property(self,key)
     def id_properties_ui(self,key): return _IdPropertyUi(self,key)
     @property
-    def id_data(self): return _proxy(_rna('iddata',self._id))
+    def id_data(self):
+        if self._id == 0 or self._type == 'BlendData': return None
+        return _proxy(_rna('iddata',self._id))
     @property
-    def session_uid(self): return _rna('uid',self._id)
+    def session_uid(self):
+        if self._id == 0 or self._type == 'BlendData': return 0
+        return _rna('uid',self._id)
     def as_pointer(self): return self._id
     def path_from_id(self, property=''):
         quote=lambda name:'["'+name.replace('\\','\\\\').replace('"','\\"')+'"]'
@@ -530,6 +617,11 @@ class bpy_prop_collection(_Proxy):
             return _rna('bonecollactive',self._id,True)
         if key=='append' and self._info.get('of')=='materials':
             return self._append_material
+        if key=='move' and self._info.get('of')=='constraints':
+            def move(from_index, to_index):
+                _rna('constraintmove', self._id, from_index, to_index)
+                _invalidate()
+            return move
         return super().__getattr__(key)
 
     def _append_material(self,material):
@@ -1064,6 +1156,70 @@ def _text_as_module(text):
     return module
 
 
+def _record_call(owner,op,*args):
+    value=_rna('librecord',op,owner,*args)
+    _invalidate()
+    return _proxy(value) if value is not None else None
+
+
+def _record_member(owner,key):
+    if key in _ID_RECORD_METHODS:
+        if key=='make_local':
+            return lambda *,clear_liboverride=False,clear_asset_data=True: _record_call(
+                owner,'make_local',True,bool(clear_asset_data),bool(clear_liboverride))
+        if key=='override_hierarchy_create':
+            def override_hierarchy(scene,view_layer,*,reference=None,do_fully_editable=False):
+                if scene!=context.scene or view_layer!=context.view_layer or reference is not None:
+                    raise TypeError('override_hierarchy_create: expected the current scene/view layer without a reference hint')
+                return _record_call(owner,key,False,bool(do_fully_editable))
+            return override_hierarchy
+        if key=='is_property_overridable_library':
+            return lambda property: _rna('librecord',key,owner,property)
+        if key=='property_overridable_library_set':
+            def overridable(property,value):
+                result=_rna('librecord',key,owner,property,bool(value))
+                _invalidate()
+                return result
+            return overridable
+        return lambda *,remap_local_usages=False: _record_call(owner,'override_create',bool(remap_local_usages))
+    kind=owner._type
+    if kind=='Library' and key in _LIBRARY_KEYS:
+        if key=='reload': return lambda: _record_call(owner,key) and None
+        if key=='unpack': return lambda *,method='USE_ORIGINAL': _record_call(owner,key,method) and None
+        value=_rna('librecord',key,owner)
+        if key=='version': return tuple(int(part) for part in value)
+        if key=='archive_libraries': return [_proxy(child) for child in value]
+        return value
+    if kind=='IDOverrideLibrary' and key=='operations_update':
+        return lambda: _record_call(owner,key) and None
+    if kind!='Text' or key not in _TEXT_KEYS: return _missing
+    def call(op,*args):
+        value=_rna('apidata',op,owner._id,*args)
+        _invalidate()
+        return value
+    if key in _TEXT_POSITIONS:
+        index=_TEXT_POSITIONS.index(key)
+        return call('text_pos')[index>>1][index&1]
+    if key=='is_modified': return call('text_modified')
+    if key=='as_module': return lambda: _text_as_module(owner)
+    if key=='from_string':
+        def from_string(string):
+            _rna('settext',owner._id,string)
+            lines=string.split('\n')
+            call('text_select',len(lines)-1,len(lines[-1]),len(lines)-1,len(lines[-1]))
+        return from_string
+    if key=='write': return lambda text: call('text_write',text) and None
+    if key=='region_as_string': return lambda *,range=None: call('text_region',range)
+    if key=='region_from_string': return lambda body,*,range=None: call('text_region',range,body) and None
+    if key=='select_set':
+        return lambda line_start,char_start,line_end,char_end: call(
+            'text_select',line_start,char_start,line_end,char_end) and None
+    def cursor_set(line,*,character=0,select=False):
+        start=call('text_pos')[0] if select else (line,character)
+        call('text_select',*start,line,character)
+    return cursor_set
+
+
 def _context_pose_bones(ctx,key):
     active=ctx.active_object
     if active is None: return None
@@ -1236,11 +1392,11 @@ _methods={
     'hide_set':_object_hide_set,
     'hide_get':lambda self,*,view_layer=None:_rna('basevis',self._id,'hide_get',view_layer),
     'visible_get':lambda self,*,view_layer=None,viewport=None:_rna('basevis',self._id,'visible_get',view_layer,viewport),
-    'from_string':_call_method('settext'), 'as_string':_call_method('text',mutates=False),
+    'as_string':_call_method('text',mutates=False),
     'copy':_call_method('copyid',True), 'animation_data_create':_call_method('adtmake',True),
     'animation_data_clear':_call_method('adtclear'), 'driver_add':_driver_add, 'driver_remove':_driver_remove,
     'shape_key_add':_call_method('skadd',True), 'shape_key_remove':_call_method('skrem'),
-    'shape_key_clear':_call_method('skclear'), 'frame_set':_call_method('frame'),
+    'shape_key_clear':_call_method('skclear'), 'frame_set':lambda self,frame,subframe=0.0:_frame_set(frame,subframe),
     'asset_mark':_call_method('assetmark'), 'asset_clear':_call_method('assetclear'),
     'asset_generate_preview':lambda self: _rna('apidata','asset_generate_preview',self._id),
     'user_clear':lambda self: _id_user_clear(self),
@@ -1919,8 +2075,11 @@ _ID_TYPES=frozenset('Action Armature Brush Camera Collection Curve Curves Font I
 def _lookup_type(name):
     if name.startswith('__'): raise AttributeError(name)
     if name in _classes: return _classes[name]
+    if '_OT_' in name: raise AttributeError(name)
     if name.startswith(('ShaderNode','GeometryNode','CompositorNode','FunctionNode')): base=NodeTree if name.endswith('Tree') else Node
     elif name.startswith('NodeSocket'): base=NodeSocket
+    elif name=='FModifier': base=bpy_struct
+    elif name.startswith('FModifier'): base=types.FModifier
     elif name.endswith('Modifier') and name!='Modifier': base=types.Modifier
     elif name.endswith('Constraint') and name!='Constraint': base=types.Constraint
     elif name in _ID_TYPES: base=ID
@@ -2016,7 +2175,8 @@ def _hydra_engine_registration(cls, registered):
 
 def register_class(cls):
     if not issubclass(cls,bpy_struct): raise TypeError('expected a Blender RNA class')
-    if cls.__name__ in _classes: raise ValueError(f'{cls.__name__} is already registered')
+    if _classes.get(cls.__name__) is cls or getattr(cls,'is_registered',False):
+        raise ValueError(f'{cls.__name__} is already registered')
     for base in reversed(cls.__mro__):
         if sys.version_info >= (3,14):
             import annotationlib
@@ -2038,6 +2198,7 @@ def register_class(cls):
         idname=cls.__dict__.get('bl_idname')
         if not isinstance(idname,str) or idname.count('.')!=1: raise ValueError('operator needs a category.name bl_idname')
         _operators[idname]=cls
+        _retired_addon_operators.discard(idname)
     if issubclass(cls,AddonPreferences):
         addon=_preferences.addons.get(cls.bl_idname)
         if addon is not None: addon.preferences=cls()
@@ -2046,13 +2207,18 @@ def register_class(cls):
 
 
 def unregister_class(cls):
-    if _classes.get(cls.__name__) is not cls: raise RuntimeError(f'{cls.__name__} is not registered')
+    if _classes.get(cls.__name__) is not cls and not getattr(cls,'is_registered',False):
+        raise RuntimeError(f'{cls.__name__} is not registered')
     if (hook:=getattr(cls,'unregister',None)) is not None: hook()
     _hydra_engine_registration(cls,False)
-    del _classes[cls.__name__]
-    delattr(types,cls.__name__)
+    if _classes.get(cls.__name__) is cls:
+        del _classes[cls.__name__]
+        if getattr(types,cls.__name__,None) is cls:
+            delattr(types,cls.__name__)
     cls.is_registered=False
-    if _operators.get(getattr(cls,'bl_idname',None)) is cls: del _operators[cls.bl_idname]
+    if _operators.get(getattr(cls,'bl_idname',None)) is cls:
+        del _operators[cls.bl_idname]
+        _retired_addon_operators.add(cls.bl_idname)
 
 
 _LAYOUT_DEFAULTS={'active':True,'enabled':True,'alert':False,'scale_x':1.0,'scale_y':1.0,'ui_units_x':0.0,
@@ -2319,7 +2485,7 @@ class _OperatorCall:
     def get_rna_type(self):
         cls=_operators.get(self.idname)
         if cls is not None: return _rna_type(cls.__name__)
-        if _rna('operator_available',self.idname):
+        if self.idname not in _retired_addon_operators and _rna('operator_available',self.idname):
             group,name=self.idname.split('.',1)
             identifier=f'{group.upper()}_OT_{name}'
             return _stock_rna_type(identifier)
