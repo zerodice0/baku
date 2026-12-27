@@ -1,9 +1,9 @@
-use super::{Op, Rna, Targets, choice, count, object_author::{active, current_collection, flag, place, placement, reject_view_drop, require_active, session_id, text}, object_edit::editable_selection};
+use super::{Op, Rna, Targets, choice, count, object_author::{active, active_editable, current_collection, drop_location, flag, place, placement, require_active, session_id, text}, object_edit::editable_selection, object_transform::matrix};
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use serde_json::{Map, Value};
 
 pub(super) const OPS: &[Op] = &[
-    Op { id: "collection.create", keys: &["name"], poll: scene, run: |e, a, t, _| create_group(e, text(a, "name", "")?, &t.selected(e)?) },
+    Op { id: "collection.create", keys: &["name"], poll: object_mode, run: |e, a, t, _| create_group(e, text(a, "name", "")?, &t.selected(e)?) },
     Op { id: "collection.exporter_add", keys: &["name"], poll: editable_collection, run: |e, a, t, _| {
         e.apidata_exporter_new(io_collection(e, t)?, text(a, "name", "")?, None)?;
         Ok("FINISHED")
@@ -57,25 +57,29 @@ pub(super) const OPS: &[Op] = &[
     } },
     Op { id: "collection.objects_remove", keys: &["collection"], poll: active, run: |e, a, t, _| remove(e, a, t, "SELECTED") },
     Op { id: "collection.objects_remove_active", keys: &["collection"], poll: active, run: |e, a, t, _| remove(e, a, t, "ACTIVE") },
-    Op { id: "collection.objects_remove_all", keys: &[], poll: scene, run: |e, a, t, _| remove(e, a, t, "ALL") },
+    Op { id: "collection.objects_remove_all", keys: &[], poll: object_mode, run: |e, a, t, _| remove(e, a, t, "ALL") },
     Op { id: "object.collection_add", keys: &[], poll: active, run: |e, _, t, _| create_group(e, "", &[require_active(e, t)?]) },
     Op { id: "object.collection_link", keys: &["collection"], poll: active, run: |e, a, t, _| collection_link(e, a, t) },
     Op { id: "object.collection_unlink", keys: &[], poll: can_unlink, run: |e, _, _, _| {
         e.remove(current_collection(e)?)?;
         Ok("FINISHED")
     } },
-    Op { id: "object.make_links_scene", keys: &["scene"], poll: active, run: |e, a, t, _| link_scene(e, a, t) },
-    Op { id: "object.light_linking_blockers_select", keys: &[], poll: active, run: |e, _, t, _| light_link_select(e, t, "blocker_collection") },
-    Op { id: "object.light_linking_receivers_select", keys: &[], poll: active, run: |e, _, t, _| light_link_select(e, t, "receiver_collection") },
-    Op { id: "object.collection_instance_add", keys: &["name", "collection", "align", "location", "rotation", "scale", "session_uid", "drop_x", "drop_y"], poll: scene, run: |e, a, _, _| instance(e, a, false) },
-    Op { id: "object.collection_external_asset_drop", keys: &["session_uid", "align", "location", "rotation", "scale", "use_instance", "drop_x", "drop_y", "collection"], poll: scene, run: |e, a, _, _| instance(e, a, true) },
-    Op { id: "object.light_linking_blocker_collection_new", keys: &[], poll: active, run: |e, _, t, _| light_link(e, t, None, false) },
-    Op { id: "object.light_linking_receiver_collection_new", keys: &[], poll: active, run: |e, _, t, _| light_link(e, t, None, true) },
-    Op { id: "object.light_linking_blockers_link", keys: &["link_state"], poll: active, run: |e, a, t, _| light_link(e, t, Some(choice(a, "link_state", "INCLUDE", &["INCLUDE", "EXCLUDE"])?), false) },
-    Op { id: "object.light_linking_receivers_link", keys: &["link_state"], poll: active, run: |e, a, t, _| light_link(e, t, Some(choice(a, "link_state", "INCLUDE", &["INCLUDE", "EXCLUDE"])?), true) },
+    Op { id: "object.make_links_scene", keys: &["scene"], poll: |_, _, _| true, run: |e, a, t, _| link_scene(e, a, t) },
+    Op { id: "object.light_linking_blockers_select", keys: &[], poll: active_editable, run: |e, _, t, _| light_link_select(e, t, "blocker_collection") },
+    Op { id: "object.light_linking_receivers_select", keys: &[], poll: active_editable, run: |e, _, t, _| light_link_select(e, t, "receiver_collection") },
+    Op { id: "object.collection_instance_add", keys: &["name", "collection", "align", "location", "rotation", "scale", "session_uid", "drop_x", "drop_y"], poll: object_mode, run: |e, a, t, _| instance(e, a, t, false) },
+    Op { id: "object.collection_external_asset_drop", keys: &["session_uid", "align", "location", "rotation", "scale", "use_instance", "drop_x", "drop_y", "collection"], poll: scene, run: |e, a, t, _| instance(e, a, t, true) },
+    Op { id: "object.light_linking_blocker_collection_new", keys: &[], poll: active_editable, run: |e, _, t, _| light_link(e, t, None, false) },
+    Op { id: "object.light_linking_receiver_collection_new", keys: &[], poll: active_editable, run: |e, _, t, _| light_link(e, t, None, true) },
+    Op { id: "object.light_linking_blockers_link", keys: &["link_state"], poll: active_editable, run: |e, a, t, _| light_link(e, t, Some(choice(a, "link_state", "INCLUDE", &["INCLUDE", "EXCLUDE"])?), false) },
+    Op { id: "object.light_linking_receivers_link", keys: &["link_state"], poll: active_editable, run: |e, a, t, _| light_link(e, t, Some(choice(a, "link_state", "INCLUDE", &["INCLUDE", "EXCLUDE"])?), true) },
 ];
 
 fn scene(e: &NativeEngine, _: &Targets, _: &str) -> bool { e.active_scene().is_ok() }
+/// `ED_operator_objectmode`: an editable scene with no object in a mode.
+fn object_mode(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    mode == "OBJECT" && t.scene(e).is_ok_and(|s| e.value(s).is_ok_and(|v| v.ptr("id.lib") == 0))
+}
 
 pub(super) fn io_collection(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     t.collection.map_or_else(|| current_collection(e), Ok)
@@ -167,32 +171,121 @@ fn collection_link(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) ->
     Ok("FINISHED")
 }
 
-fn instance(e: &mut NativeEngine, a: &Map<String, Value>, external: bool) -> Rna<&'static str> {
-    reject_view_drop(a)?;
-    let _ = text(a, "name", "Collection")?;
-    let name = text(a, "collection", "")?;
+fn instance(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, external: bool) -> Rna<&'static str> {
+    // The add operator looks the collection up by `name`, the drop operator by its
+    // `session_uid`; both fall back to the `collection` enum.
+    let name = text(a, "name", "")?;
+    let item = text(a, "collection", "")?;
     let as_instance = flag(a, "use_instance", true)?;
     let collection = match session_id(e, a, Kind::Collection)? {
         Some(collection) => collection,
-        None => find_instance_collection(e, name)?,
+        None => match (!name.is_empty()).then(|| e.find(Kind::Collection, name).ok()).flatten() {
+            Some(collection) => collection,
+            None => find_instance_collection(e, item)?,
+        },
     };
+    let mut p = placement(e, a, t)?;
+    if !a.contains_key("location") && let Some(location) = drop_location(e, a, t)? {
+        p.location = Some(serde_json::json!(location));
+    }
+    let editable = current_collection(e)?;
+    activate_acyclic_layer(e, collection)?;
     if external && !as_instance {
-        let parent = current_collection(e)?;
-        if parent != collection && !e.collection_items(parent, "children")?.contains(&collection) {
-            e.link_child(parent, collection)?;
+        return drop_objects(e, t, collection, &p);
+    }
+    if external {
+        if e.collection_items(editable, "children")?.contains(&collection) {
+            e.unlink_child(editable, collection)?;
         }
-    } else {
-        let p = placement(e, a)?;
-        if external {
-            let parent = current_collection(e)?;
-            if e.collection_items(parent, "children")?.contains(&collection) {
-                e.unlink_child(parent, collection)?;
-            }
+        p.scale = None;
+    }
+    let label = e.value(collection)?.id_name().to_owned();
+    let ob = place(e, &label, None, &p)?;
+    e.set_ptr(ob, "instance_collection", Some(collection))?;
+    e.set_str(ob, "instance_type", "COLLECTION")?;
+    Ok("FINISHED")
+}
+
+/// `BKE_collection_cycle_find`'s instancing half: does `tree` hold an object
+/// instancing `ancestor`, or the collection that contains it?
+fn instances(e: &NativeEngine, tree: Handle, ancestor: Handle) -> Rna<bool> {
+    for ob in e.collection_items(tree, "objects")? {
+        if let Some(instanced) = e.ptr(ob, "instance_collection")? && (instanced == ancestor || instanced == tree) {
+            return Ok(true);
         }
-        let label = e.value(collection)?.id_name().to_owned();
-        let ob = place(e, &label, None, &p)?;
-        e.set_ptr(ob, "instance_collection", Some(collection))?;
-        e.set_str(ob, "instance_type", "COLLECTION")?;
+    }
+    for child in e.collection_items(tree, "children")? {
+        if instances(e, child, ancestor)? { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// Move the active layer collection up until linking an instance of `collection`
+/// into it cannot create a dependency cycle (`collection_add_info_get_from_op`).
+fn activate_acyclic_layer(e: &mut NativeEngine, collection: Handle) -> Rna<()> {
+    fn path_to(e: &NativeEngine, path: &mut Vec<Handle>, target: Handle) -> Rna<bool> {
+        let Some(&node) = path.last() else { return Ok(false); };
+        if node == target { return Ok(true); }
+        for child in e.collection_items(node, "children")? {
+            path.push(child);
+            if path_to(e, path, target)? { return Ok(true); }
+            path.pop();
+        }
+        Ok(false)
+    }
+    let view_layer = e.view_layer()?;
+    let Some(root) = e.ptr(view_layer, "layer_collection")? else { return Ok(()); };
+    let Some(active) = e.apidata_layer_collection(view_layer)? else { return Ok(()); };
+    let mut path = vec![root];
+    if !path_to(e, &mut path, active)? { return Ok(()); }
+    let mut depth = path.len();
+    'climb: while depth > 1 {
+        let Some(here) = e.ptr(path[depth - 1], "collection")? else { break; };
+        let mut cycle = instances(e, collection, here)?;
+        for &node in &path[..depth] {
+            cycle |= e.ptr(node, "collection")? == Some(collection);
+        }
+        if !cycle { break; }
+        // Excluded or hidden parents are skipped.
+        loop {
+            depth -= 1;
+            if depth <= 1 { break 'climb; }
+            let layer = e.value(path[depth - 1])?;
+            if layer.int("flag") & ((1 << 4) | (1 << 7)) == 0 { break; }
+        }
+    }
+    if depth != path.len() {
+        e.set_ptr(view_layer, "active_layer_collection", Some(path[depth - 1]))?;
+    }
+    Ok(())
+}
+
+/// The non-instancing drop: move the selected objects by the drop transform.
+fn drop_objects(e: &mut NativeEngine, t: &Targets, collection: Handle, p: &super::Placement) -> Rna<&'static str> {
+    use glam::{EulerRot, Mat4, Quat, Vec3};
+    if e.value(collection)?.ptr("id.lib") != 0 { return Ok("FINISHED"); }
+    let vector = |value: &Option<Value>| value.as_ref().and_then(Value::as_array).map_or(Vec3::ZERO, |v| {
+        Vec3::from_array(std::array::from_fn(|i| v.get(i).and_then(Value::as_f64).unwrap_or_default() as f32))
+    });
+    let rotation = vector(&p.rotation);
+    let offset = Vec3::from_array(e.value(collection)?.floats::<3>("instance_offset"));
+    let delta = Mat4::from_rotation_translation(Quat::from_euler(EulerRot::ZYX, rotation.z, rotation.y, rotation.x), vector(&p.location))
+        * Mat4::from_translation(-offset);
+    let selected = t.selected(e)?;
+    let members: std::collections::HashSet<u64> = selected.iter().map(|ob| ob.old()).collect();
+    for ob in selected {
+        let mut parent = e.ptr(ob, "parent")?;
+        while let Some(above) = parent && !members.contains(&above.old()) {
+            parent = e.ptr(above, "parent")?;
+        }
+        if parent.is_some() { continue; }
+        if rotation == Vec3::ZERO {
+            let location = Vec3::from_array(e.value(ob)?.floats::<3>("loc")) + delta.w_axis.truncate();
+            e.set_vec(ob, "location", &location.to_array())?;
+        } else {
+            let world = delta * matrix(e, ob, "matrix_basis")?;
+            e.set_vec(ob, "matrix_world", &world.to_cols_array())?;
+        }
     }
     Ok("FINISHED")
 }
@@ -220,40 +313,56 @@ fn link_scene(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<
 }
 
 fn light_link_select(e: &mut NativeEngine, t: &Targets, field: &str) -> Rna<&'static str> {
-    let ob = require_active(e, t)?;
-    let Some(collection) = e.ptr(ob, field)? else { return Ok("CANCELLED"); };
+    let emitter = require_active(e, t)?;
+    let Some(collection) = e.ptr(emitter, field)? else { return Ok("FINISHED"); };
     let layer = e.view_layer()?;
-    let mut selected = e.selected_objects()?;
-    for ob in e.collection_items(collection, "all_objects")? {
-        if e.api_object_visibility(ob, Some(layer), "selectable", None)? && !selected.contains(&ob) {
-            selected.push(ob);
-        }
+    let based: std::collections::HashSet<u64> = e.value(layer)?.list("object_bases").map(|b| b.ptr("object")).collect();
+    let mut selected = Vec::new();
+    if e.selected_objects()?.contains(&emitter) { selected.push(emitter); }
+    for member in e.collection_items(collection, "objects")? {
+        if member != emitter && based.contains(&member.old()) { selected.push(member); }
     }
     e.select(&selected, e.active_object())?;
     Ok("FINISHED")
 }
 
+/// Light linking only takes receivers and blockers that evaluate to geometry.
+fn has_geometry(e: &NativeEngine, object: Handle) -> Rna<bool> {
+    const GEOMETRY: [i64; 10] = [1, 2, 3, 4, 5, 22, 27, 28, 29, 30];
+    if GEOMETRY.contains(&e.value(object)?.int("type")) { return Ok(true); }
+    let Some(instanced) = e.ptr(object, "instance_collection")? else { return Ok(false); };
+    for member in e.collection_items(instanced, "all_objects")? {
+        if GEOMETRY.contains(&e.value(member)?.int("type")) { return Ok(true); }
+    }
+    Ok(false)
+}
+
 fn light_link(e: &mut NativeEngine, t: &Targets, state: Option<&str>, receivers: bool) -> Rna<&'static str> {
     let ob = require_active(e, t)?;
     let (prefix, path) = if receivers { ("Light", "receiver_collection") } else { ("Shadow", "blocker_collection") };
-    let collection = match state.map(|_| e.ptr(ob, path)).transpose()?.flatten() {
-        Some(existing) => existing,
-        None => {
-            let name = format!("{prefix} Linking for {}", e.value(ob)?.id_name());
-            let created = e.create(Kind::Collection, &name)?;
-            e.set_ptr(ob, path, Some(created))?;
-            created
-        }
+    let name = format!("{prefix} Linking for {}", e.value(ob)?.id_name());
+    let Some(state) = state else {
+        let created = e.create(Kind::Collection, &name)?;
+        e.set_ptr(ob, path, Some(created))?;
+        return Ok("FINISHED");
     };
-    if let Some(state) = state {
-        for target in t.selected(e)? {
-            if ob == target { continue; }
-            if !member(e, collection, target)? { e.link_object(collection, target)?; }
-            let entry = e.collection_items(collection, "collection_objects")?.into_iter()
-                .find(|&entry| e.value(entry).is_ok_and(|v| v.ptr("ob") == target.old()))
-                .ok_or_else(|| ShimError::missing("light linking collection membership"))?;
-            e.apidata_collection_link_state_set(entry, state)?;
-        }
+    let mut collection = e.ptr(ob, path)?;
+    for target in t.selected(e)? {
+        if ob == target || !has_geometry(e, target)? { continue; }
+        let linked = match collection {
+            Some(existing) => existing,
+            None => {
+                let created = e.create(Kind::Collection, &name)?;
+                e.set_ptr(ob, path, Some(created))?;
+                collection = Some(created);
+                created
+            }
+        };
+        if !member(e, linked, target)? { e.link_object(linked, target)?; }
+        let entry = e.collection_items(linked, "collection_objects")?.into_iter()
+            .find(|&entry| e.value(entry).is_ok_and(|v| v.ptr("ob") == target.old()))
+            .ok_or_else(|| ShimError::missing("light linking collection membership"))?;
+        e.apidata_collection_link_state_set(entry, state)?;
     }
     Ok("FINISHED")
 }

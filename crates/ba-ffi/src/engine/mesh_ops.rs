@@ -1490,8 +1490,9 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
             };
             let collection = format!("attributes.{name}");
             let data = match ty {
-                MeshAttributeType::Int | MeshAttributeType::Bool => JoinAttributeData::Ints(dom(
-                    ctx.engine.foreach_get_ints(obj_h, &collection, "value", 1),
+                MeshAttributeType::Int | MeshAttributeType::Bool | MeshAttributeType::Int8
+                | MeshAttributeType::Int16_2D | MeshAttributeType::Int32_2D => JoinAttributeData::Ints(dom(
+                    ctx.engine.foreach_get_ints(obj_h, &collection, "value", ty.width()),
                 )?),
                 MeshAttributeType::Float => JoinAttributeData::Floats(dom(ctx
                     .engine
@@ -1502,9 +1503,9 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                 MeshAttributeType::FloatVector => JoinAttributeData::Floats(dom(ctx
                     .engine
                     .foreach_get_floats(obj_h, &collection, "vector", 3))?),
-                MeshAttributeType::Quaternion => JoinAttributeData::Floats(dom(ctx
+                MeshAttributeType::Quaternion | MeshAttributeType::Float4x4 => JoinAttributeData::Floats(dom(ctx
                     .engine
-                    .foreach_get_floats(obj_h, &collection, "value", 4))?),
+                    .foreach_get_floats(obj_h, &collection, "value", ty.width()))?),
                 MeshAttributeType::FloatColor | MeshAttributeType::ByteColor => {
                     JoinAttributeData::Floats(dom(ctx.engine.foreach_get_floats(
                         obj_h,
@@ -1767,10 +1768,11 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         };
         let width = ty.width();
         match ty {
-            MeshAttributeType::Int | MeshAttributeType::Bool => {
+            MeshAttributeType::Int | MeshAttributeType::Bool | MeshAttributeType::Int8
+            | MeshAttributeType::Int16_2D | MeshAttributeType::Int32_2D => {
                 let mut merged = Vec::new();
                 for snapshot in &snapshots {
-                    let count = count_of(snapshot);
+                    let count = count_of(snapshot) * width;
                     if let Some(source) = snapshot
                         .attributes
                         .iter()
@@ -1783,9 +1785,9 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                                 {
                                     for window in snapshot.mesh.face_offsets.windows(2) {
                                         let s = window[0].max(0) as usize;
-                                        let e = (window[1].max(0) as usize).min(count);
+                                        let e = (window[1].max(0) as usize).min(count / width);
                                         for c in (s..e).rev() {
-                                            merged.push(values[c]);
+                                            merged.extend_from_slice(&values[c * width..(c + 1) * width]);
                                         }
                                     }
                                 } else {
@@ -1798,9 +1800,9 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                                 {
                                     for window in snapshot.mesh.face_offsets.windows(2) {
                                         let s = window[0].max(0) as usize;
-                                        let e = (window[1].max(0) as usize).min(count);
+                                        let e = (window[1].max(0) as usize).min(count / width);
                                         for c in (s..e).rev() {
-                                            merged.push(values[c] as i32);
+                                            merged.extend(values[c * width..(c + 1) * width].iter().map(|&v| v as i32));
                                         }
                                     }
                                 } else {

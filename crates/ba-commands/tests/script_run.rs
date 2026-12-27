@@ -107,16 +107,16 @@ fn script_run_calls_commands_reports_calls_and_errors() {
 }
 
 #[test]
-fn legacy_fluid_operators_are_unavailable() {
+fn fluid_bake_and_free_report_an_active_mesh_without_a_fluid_modifier() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
+        s.script("bpy.ops.mesh.primitive_cube_add({});").unwrap();
         for op in ["bake_all", "free_all"] {
             let code = format!("return bpy.ops.fluid.{op}.poll();");
-            assert_eq!(s.script(&code).unwrap()["result"], false);
-            let code = format!("await bpy.ops.fluid.{op}({{}});");
+            assert_eq!(s.script(&code).unwrap()["result"], true);
+            let code = format!("bpy.ops.fluid.{op}({{}});");
             let err = s.script(&code).unwrap_err();
-            assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
-            assert!(err.message.contains("does not support Blender's Mantaflow solver"), "{err:?}");
+            assert!(err.message.contains("No Fluid modifier found"), "{err:?}");
         }
     });
 }
@@ -579,16 +579,15 @@ fn python_operators_are_refused_however_spelled() {
             assert!(err.message.contains(expected), "{module}.{name}: {err:?}");
         }
 
-        // A Blender-known operator with no implementation remains uncallable and
-        // explains which runtime the operator would need.
+        // An explicit Python preset is also disabled by default.
         let err = s
             .call(
                 "script.run",
                 json!({"code": format!("return bpy.ops['SCRIPT']['execute_preset']({{filepath: {:?}}});", py.to_string_lossy())}),
             )
             .unwrap_err();
-        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
-        assert!(err.message.contains("requires Blender's Python runtime, which Baku does not load"), "{err:?}");
+        assert_eq!(err.code.as_str(), "SCRIPT_ERROR", "{err:?}");
+        assert!(err.message.contains("python_interpreter"), "{err:?}");
 
         assert!(!marker.exists(), "Python script executed");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1050,13 +1049,9 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
             json!({"width":8,"height":8,"attach":"none"}),
         );
         assert_eq!(implicit["samples"], 2);
-        assert_eq!(result["fallback_engine"], "CYCLES");
+        assert_eq!(result["engine"], "BLENDER_EEVEE");
         assert_eq!(result["device"], "CPU");
-        assert!(result["warnings"].as_array().unwrap().iter().any(|warning| {
-            warning.as_str().is_some_and(|message| {
-                message.contains("BLENDER_EEVEE") && message.contains("CYCLES")
-            })
-        }), "{result}");
+        assert!(result.get("fallback_engine").is_none());
         s.script(r#"C.scene.timeline_markers.new("shot",{frame:1}).camera=D.objects["Zulu"]; C.scene.camera=null;"#).unwrap();
         let shot = s.ok("render.frame", frame.clone());
         assert_eq!(shot["camera"], "Zulu");
@@ -1067,12 +1062,9 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
             params["engine"] = json!(explicit);
             params["device"] = json!("CPU");
             let result = s.ok("render.frame", params);
-            assert_eq!(result["fallback_engine"], "CYCLES");
-            assert!(result["warnings"].as_array().unwrap().iter().any(|warning| {
-                warning.as_str().is_some_and(|message| {
-                    message.contains("BLENDER_EEVEE") && message.contains("CYCLES")
-                })
-            }), "{result}");
+            assert_eq!(result["engine"], "BLENDER_EEVEE");
+            assert_eq!(result["device"], "CPU");
+            assert!(result.get("fallback_engine").is_none());
         }
         let blocked = tempfile::NamedTempFile::new().unwrap();
         let mut params = frame;

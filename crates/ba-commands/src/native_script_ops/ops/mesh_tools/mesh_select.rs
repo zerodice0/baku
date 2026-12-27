@@ -1,6 +1,5 @@
 use super::*;
-use std::{cmp::Ordering,collections::{BTreeMap, BTreeSet, VecDeque}};
-use ba_core::bmesh::attrs::AttrElem;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type W = Vec<String>;
 
@@ -34,23 +33,30 @@ fn flush(s:&mut EditSelection,m:&Mesh,d:usize) {
 
 pub(super) fn axes(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
     let orient=choice(k,"orientation","LOCAL",&["GLOBAL","LOCAL","NORMAL","GIMBAL","VIEW","CURSOR","PARENT"])?;
-    if !matches!(orient,"GLOBAL"|"LOCAL"|"VIEW") {return Err(ShimError::unsupported(format!("'orientation={orient}' is not supported for select_axis")));}
     let axis=match choice(k,"axis","X",&["X","Y","Z"])? {"X"=>0,"Y"=>1,_=>2};
     let sign=choice(k,"sign","POS",&["POS","NEG","ALIGN"])?;
-    let tol=number(k,"threshold",0.0001,0.,f32::MAX.into())?;
+    let tol=f64::from(number(k,"threshold",0.0001,0.,f32::MAX.into())?);
+    let Some(object)=t.active(e) else {return CANCEL};
+    let Some(&[0,active])=e.mesh_edit_selection(object)?.history.last() else {return CANCEL};
+    let normal=super::super::transform::active_element_frame(e,t,object,orient)?.col(axis);
+    let project=|xf:glam::DMat4,p:Vec3|normal.dot(xf.transform_point3(p.as_dvec3()));
+    let at=project(object_world_dmat4(e,object)?,e.bmesh_read(object)?.positions[active]);
+    let value=match sign {"NEG"=>at+tol,"POS"=>at-tol,_=>at};
     update(e,t,|e,o,m,s,_| {
-        let Some(&[0,active])=s.history.last()else{return Ok(false)};
-        let xf=if orient=="LOCAL"{glam::DMat4::IDENTITY}else{object_world_dmat4(e,o)?};
-        let projected=|p:Vec3|xf.transform_vector3(p.as_dvec3())[axis];
-        let at=projected(m.positions[active]);
+        let xf=object_world_dmat4(e,o)?;
+        let mut changed=false;
         for (i,&p) in m.positions.iter().enumerate() {
-            let d=projected(p)-at;
-            let hit=match sign {"NEG"=>d<=f64::from(tol),"ALIGN"=>d.abs()<=f64::from(tol),_=>d>=-f64::from(tol)};
-            if hit && s.hidden[0][i]==0 {s.flags[0][i]=1;}
+            if s.hidden[0][i]!=0 || s.flags[0][i]!=0 {continue;}
+            let v=project(xf,p);
+            if match sign {"NEG"=>v<value,"POS"=>v>value,_=>(v-value).abs()<tol} {
+                s.flags[0][i]=1;
+                changed=true;
+            }
         }
-        s.reconcile(m,1);
-        Ok(true)
-    })
+        if changed {s.reconcile(m,1);}
+        Ok(changed)
+    })?;
+    DONE
 }
 
 pub(super) fn ungrouped(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
@@ -103,39 +109,54 @@ pub(super) fn mirror(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'stati
     }
     if !axes.into_iter().any(|v|v){return DONE}
     let extend=flag(k,"extend",false)?;
-    update(e,t,|e,o,m,s,mode| {
-        let h=e.ptr(o,"data")?.ok_or_else(||ShimError::missing("mesh"))?;
-        if e.get_json(h,"use_mirror_topology").ok().and_then(|v|v.as_bool())==Some(true) {
-            return Err(ShimError::unsupported("'use_mirror_topology=true' is not supported by mesh.select_mirror"));
+    let mode=e.mesh_select_mode()?;
+    let d=domain(mode);
+    fn face_key(mut ids:Vec<usize>)->Vec<usize> {
+        if let Some((i,_))=ids.iter().enumerate().min_by_key(|(_,i)|*i) {
+            ids.rotate_left(i);
+            if ids[1]>ids[ids.len()-1] {ids[1..].reverse();}
         }
-        let d=domain(mode);
+        ids
+    }
+    for o in edit_objects(e,t)? {
+        let mut s=e.mesh_edit_selection(o)?;
+        if s.domain_ids(0).next().is_none() {continue;}
+        let m=e.bmesh_read(o)?;
+        let h=e.ptr(o,"data")?.ok_or_else(||ShimError::missing("mesh"))?;
+        let topology=e.value(h)?.int("editflag")&(1<<4)!=0;
+        // Blender leaves its vertex mirror cache behind as a point attribute.
+        let mut cache:Vec<i32>=m.attrs.point_attrs.iter().find(|a|a.name=="__mirror_index")
+            .map_or_else(Vec::new,|layer|layer.values.iter().map(|&v|match v {ba_core::bmesh::attrs::AttrElem::Int(x)=>x,_=>0}).collect());
         let edge_ids=(d==1).then(||m.edges.iter().enumerate().map(|(i,&[a,b])|(edge(a,b),i)).collect::<BTreeMap<_,_>>());
-        let face_ids=(d==2).then(||m.faces.iter().enumerate().map(|(i,f)| {
-            let mut verts:Vec<_>=f.corners.iter().map(|c|c.vertex).collect();verts.sort_unstable();(verts,i)
-        }).collect::<BTreeMap<_,_>>());
-        let mut order:Vec<_>=(0..m.positions.len()).collect();
-        order.sort_by(|&a,&b|m.positions[a].x.total_cmp(&m.positions[b].x));
+        let face_ids=(d==2).then(||m.faces.iter().enumerate().map(|(i,f)|
+            (face_key(f.corners.iter().map(|c|c.vertex).collect()),i)).collect::<BTreeMap<_,_>>());
         for (axis,on) in axes.into_iter().enumerate() {
-            if !on{continue}
-            let other=|id:usize| {
-                let mut expected=m.positions[id]; expected[axis]*=-1.;
-                let lo=order.partition_point(|&j|m.positions[j].x<expected.x-2e-5);
-                order[lo..].iter().copied().take_while(|&j|m.positions[j].x<=expected.x+2e-5)
-                    .filter(|&j|s.hidden[0][j]==0 && expected.distance_squared(m.positions[j])<=4e-10)
-                    .min_by(|&a,&b|expected.distance_squared(m.positions[a]).total_cmp(&expected.distance_squared(m.positions[b])))
-            };
+            if !on {continue;}
+            cache=m.edit_mirror_map(&s,axis,topology,2e-5,cache);
+            let cache=&cache;
+            let other=|i|usize::try_from(cache[i]).ok();
             let ids:Vec<_>=s.domain_ids(d).filter_map(|i| match d {
                 0=>other(i),
                 1=>{let [a,b]=m.edges[i];edge_ids.as_ref()?.get(&edge(other(a)?,other(b)?)).copied()},
-                _=>{let mut corners=m.faces[i].corners.iter().map(|c|other(c.vertex)).collect::<Option<Vec<_>>>()?;
-                    corners.sort_unstable(); face_ids.as_ref()?.get(&corners).copied()}
+                _=> {
+                    let corners=m.faces[i].corners.iter().map(|c|other(c.vertex)).collect::<Option<Vec<_>>>()?;
+                    face_ids.as_ref()?.get(&face_key(corners)).copied()
+                }
             }).collect();
-            if !extend{s.flags[d].fill(0);}
+            if !extend {
+                s.flags.iter_mut().for_each(|r|r.fill(0));
+                s.history.clear();
+            }
             for i in ids {if s.hidden[d][i]==0 {s.flags[d][i]=1;}}
+            s.reconcile(&m,mode);
         }
-        flush(s,m,d);
-        Ok(true)
-    })
+        e.transaction(|e| {
+            e.mesh_attribute_set(h,"__mirror_index",ba_core::dom::MeshAttributeDomain::Point,
+                ba_core::dom::MeshAttributeType::Int,ba_core::dom::MeshAttributeValues::Ints(&cache))?;
+            e.mesh_write_edit_selection(o,&s)
+        })?;
+    }
+    DONE
 }
 
 fn adjacency(m:&Mesh,d:usize)->Vec<Vec<usize>> {
@@ -187,9 +208,23 @@ pub(super) fn sharp(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static
         let n=normals(m);let usage=m.edit_edge_uses();
         for (i,&[a,b]) in m.edges.iter().enumerate() {
             let Some(&[(f,_),(g,_)])=usage.get(&edge(a,b)).map(Vec::as_slice)else{continue};
-            if s.hidden[1][i]==0 && n[f].normalize_or_zero().dot(n[g].normalize_or_zero())<limit {s.flags[1][i]=1;}
+            if s.hidden[1][i]==0 && n[f].normalize_or_zero().dot(n[g].normalize_or_zero())<limit {
+                s.flags[1][i]=1;
+                s.flags[0][a]=1;
+                s.flags[0][b]=1;
+            }
         }
-        s.reconcile(m,mode|2);
+        // Faces alone cannot hold an edge: every face touching a selected edge is taken.
+        if mode&3==0 {
+            let selected:std::collections::HashSet<_>=m.edges.iter().zip(&s.flags[1])
+                .filter(|&(_,&on)|on!=0).map(|(&[a,b],_)|edge(a,b)).collect();
+            for (i,face) in m.faces.iter().enumerate() {
+                if s.hidden[2][i]==0 && face.pairs().any(|(a,b)|selected.contains(&edge(a.vertex,b.vertex))) {
+                    s.flags[2][i]=1;
+                }
+            }
+        }
+        s.reconcile(m,mode);
         Ok(true)
     })
 }
@@ -253,248 +288,105 @@ pub(super) fn flat(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static 
 
 pub(super) fn boundary(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
     let extend=flag(k,"extend",true)?;
-    unsupported(k,"delimit_edge_loop",json!([]))?;
-    update(e,t,|_,_,m,s,_| {
+    use super::super::mesh_edit::{EDGE_LOOP,loop_delimit};
+    let delimit=loop_delimit(k,"delimit_edge_loop",&[],EDGE_LOOP)?;
+    let mode=e.mesh_select_mode()?;
+    let mut work=Vec::new();
+    let mut has_boundary=false;
+    for o in edit_objects(e,t)? {
+        let m=e.bmesh_read(o)?;
+        let mut s=e.mesh_edit_selection(o)?;
         let usage=m.edit_edge_uses();
-        let mut by_vertex=vec![Vec::new();m.positions.len()];
-        let mut boundary=vec![false;m.edges.len()];
-        for (i,&[a,b]) in m.edges.iter().enumerate() {
-            if s.hidden[1][i]==0 && usage.get(&edge(a,b)).is_some_and(|u|u.len()==1) {
-                boundary[i]=true;
-                by_vertex[a].push(i);by_vertex[b].push(i);
+        let seeds:Vec<_>=s.domain_ids(1).filter(|&i| {
+            let [a,b]=m.edges[i];
+            usage.get(&edge(a,b)).is_some_and(|u|u.len()==1)
+        }).collect();
+        has_boundary|=!seeds.is_empty();
+        let members=s.loop_members(&m,&seeds,false,false,&delimit);
+        if !extend {s.flags.iter_mut().for_each(|v|v.fill(0));}
+        let changed=members.iter().any(|&i|s.flags[1][i]==0);
+        if changed {
+            for i in members {
+                s.flags[1][i]=1;
+                for v in m.edges[i] {s.flags[0][v]=1;}
             }
+            s.reconcile(&m,mode|2);
         }
-        let mut queue:VecDeque<_>=s.domain_ids(1).filter(|&i|boundary[i]).collect();
-        if queue.is_empty(){return Err(ShimError::value("At least one boundary edge is needed to make a boundary loop selection"));}
-        if !extend{s.flags.iter_mut().for_each(|v|v.fill(0));}
-        let mut seen=vec![false;m.edges.len()];
-        while let Some(i)=queue.pop_front() {
-            if std::mem::replace(&mut seen[i],true){continue}
-            s.flags[1][i]=1;
-            for v in m.edges[i]{s.flags[0][v]=1; if by_vertex[v].len()==2 {queue.extend(by_vertex[v].iter().copied());}}
-        }
-        Ok(true)
+        if changed || !extend {s.validate_history();work.push((o,s));}
+    }
+    if !has_boundary {return Err(ShimError::value("At least one boundary edge is needed to make a boundary loop selection"));}
+    e.transaction(|e| {
+        for (o,s) in work {e.mesh_write_edit_selection(o,&s)?;}
+        DONE
     })
 }
 
 pub(super) fn loop_region(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
     let big=flag(k,"select_bigger",false)?;
     update(e,t,|_,_,m,s,mode| {
+        if s.domain_ids(1).next().is_none() {return Ok(false);}
         let usage=m.edit_edge_uses();
-        let mut barriers=BTreeSet::new();
-        let mut seeds=BTreeSet::new();
-        let mut degree=vec![0;m.positions.len()];
-        for i in s.domain_ids(1) {
-            let [a,b]=m.edges[i];let key=edge(a,b);
-            let Some(&[(f,_),(g,_)])=usage.get(&key).map(Vec::as_slice)else{
-                if usage.get(&key).is_some_and(|u|u.len()==1) {continue;} else {return Err(ShimError::unsupported(format!("'select_bigger={big}' on a non-manifold loop")));}
-            };
-            degree[a]+=1;degree[b]+=1;seeds.extend([f,g]);barriers.insert(key);
-        }
-        if barriers.is_empty(){return Ok(true)}
-        let mut graph=vec![Vec::new();m.faces.len()];
-        for (edge,use_) in usage {
-            if barriers.contains(&edge){continue}
-            if let [(f,_),(g,_)]=use_.as_slice(){graph[*f].push(*g);graph[*g].push(*f);}
-        }
-        let mut groups=Vec::new();
-        while let Some(i)=seeds.pop_first(){
-            let mut seen=BTreeSet::from([i]);let mut queue=VecDeque::from([i]);
-            while let Some(j)=queue.pop_front(){for &x in &graph[j]{if s.hidden[2][x]==0 && seen.insert(x){seeds.remove(&x);queue.push_back(x);}}}
-            groups.push(seen);
-        }
-        if groups.len()!=2 {return Err(ShimError::unsupported(format!("'select_bigger={big}' cannot resolve a loop that does not divide two regions")));}
-        let order=groups[0].len().cmp(&groups[1].len());
-        let chosen=if order==Ordering::Equal{1}else if (order==Ordering::Greater)==big{0}else{1};
+        // Radial order: the last face first, then the others as built.
+        let faces_of=|[a,b]:[usize;2]| {
+            let mut faces:Vec<usize>=usage.get(&edge(a,b)).map_or_else(Vec::new,|u|u.iter().map(|&(f,_)|f).collect());
+            if !faces.is_empty() {faces.rotate_right(1);}
+            faces
+        };
+        let mut selected:Vec<usize>=s.domain_ids(1).collect();
+        selected.sort_by_key(|&i|usage.get(&edge(m.edges[i][0],m.edges[i][1])).map_or(0,Vec::len));
+        let edge_row:BTreeMap<_,_>=m.edges.iter().enumerate().map(|(i,&[a,b])|(edge(a,b),i)).collect();
+        let face_edges=|f:usize|m.faces[f].pairs().map(|(a,b)|edge_row[&edge(a.vertex,b.vertex)]).collect::<Vec<_>>();
+        let regions=|bigger:bool,tagged:&mut Vec<bool>| {
+            let mut open=vec![false;m.edges.len()];
+            for &i in &selected {open[i]=true;}
+            let mut visited=BTreeSet::new();
+            let mut count=0;
+            for &e in &selected {
+                if !open[e] {continue;}
+                let mut best:Option<Vec<usize>>=None;
+                for seed in faces_of(m.edges[e]) {
+                    if !visited.insert(seed) {continue;}
+                    let mut stack=vec![seed];
+                    let mut region=Vec::new();
+                    while let Some(f)=stack.pop() {
+                        region.push(f);
+                        for i in face_edges(f) {
+                            if s.flags[1][i]!=0 {continue;}
+                            for other in faces_of(m.edges[i]) {
+                                if !tagged[other] && visited.insert(other) {stack.push(other);}
+                            }
+                        }
+                    }
+                    let size=best.as_ref().map_or(0,Vec::len);
+                    if best.is_none() || if bigger {region.len()>=size} else {region.len()<size} {best=Some(region);}
+                }
+                if let Some(region)=best {
+                    for &f in &region {
+                        tagged[f]=true;
+                        for i in face_edges(f) {open[i]=false;}
+                    }
+                    count+=region.len();
+                }
+            }
+            count
+        };
+        let mut tagged=vec![false;m.faces.len()];
+        let first=regions(big,&mut tagged);
+        let second=regions(!big,&mut tagged);
+        tagged.fill(false);
+        regions(if (first<=second)!=big {big} else {!big},&mut tagged);
         s.flags.iter_mut().for_each(|v|v.fill(0));
-        for &i in &groups[chosen]{s.flags[2][i]=1;}
-        s.reconcile(m,mode|4);
+        for (f,&on) in tagged.iter().enumerate() {
+            if !on || s.hidden[2][f]!=0 {continue;}
+            s.flags[2][f]=1;
+            for (a,b) in m.faces[f].pairs() {
+                s.flags[0][a.vertex]=1;
+                s.flags[1][edge_row[&edge(a.vertex,b.vertex)]]=1;
+            }
+        }
+        s.reconcile(m,mode);
         Ok(true)
     })
+    .map(|_|"FINISHED")
 }
 
-fn element_center(m:&Mesh,d:usize,i:usize)->Vec3 {
-    match d {
-        0=>m.positions[i],
-        1=>{let [a,b]=m.edges[i];(m.positions[a]+m.positions[b])*0.5},
-        _=>m.faces[i].corners.iter().map(|c|m.positions[c.vertex]).sum::<Vec3>()/m.faces[i].corners.len() as f32,
-    }
-}
-
-#[derive(Clone,Copy)]
-struct Distance(f32,usize);
-
-// Blender's minimum heap leaves equal priorities in place during sift-up
-// and sift-down, so some equal-length paths depend on insertion order.
-struct PathQueue(Vec<Distance>);
-impl PathQueue {
-    fn push(&mut self,value:Distance) {
-        let mut i=self.0.len();
-        self.0.push(value);
-        while i>0 {
-            let parent=(i-1)/2;
-            if value.0>=self.0[parent].0 {break;}
-            self.0[i]=self.0[parent];i=parent;
-        }
-        self.0[i]=value;
-    }
-    fn pop(&mut self)->Option<Distance> {
-        if self.0.is_empty(){return None;}
-        let result=self.0.swap_remove(0);
-        if !self.0.is_empty(){
-            let value=self.0[0];
-            let mut i=0;
-            while i*2+1<self.0.len(){
-                let left=i*2+1;
-                let mut next=left;
-                if let Some(right)=self.0.get(left+1) && right.0<self.0[left].0 {next=left+1;}
-                if value.0<=self.0[next].0 {break;}
-                self.0[i]=self.0[next];i=next;
-            }
-            self.0[i]=value;
-        }
-        Some(result)
-    }
-}
-
-pub(super) fn shortest_path(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
-    shortest_path_edit(e,k,t,false)
-}
-
-pub(super) fn shortest_path_edit(e:&mut NativeEngine,k:&Kw,t:&Targets,pick:bool)->Rna<&'static str> {
-    let goal = if pick {
-        let index = k.get("index").map_or(Ok(-1), |v| v.as_i64().ok_or_else(|| ShimError::value(format!("'index={v}' expects an integer"))))?;
-        if index < 0 { return CANCEL; }
-        Some(index as usize)
-    } else {None};
-    let active = t.active(e);
-    let edge_mode=choice(k,"edge_mode","SELECT",&["SELECT","SEAM","SHARP","CREASE","BEVEL","FREESTYLE"])?;
-    unsupported(k,"use_fill",json!(false))?;
-    let face_step=flag(k,"use_face_step",false)?;
-    let topology=flag(k,"use_topology_distance",false)?;
-    let (skip,nth,offset)=interval(k,0)?;
-    update(e,t,|_,o,m,s,mode| {
-        let d=domain(mode);
-        if d!=0 && face_step {return Err(ShimError::unsupported("'use_face_step=true' for edge/face shortest path"));}
-        if edge_mode!="SELECT" {return Err(ShimError::unsupported(format!("'edge_mode={edge_mode}' is not supported by shortest path")));}
-        let history = || s.history.iter().rev().filter(|[p,_]| *p == d).map(|p|p[1]);
-        let (goal,start) = if let Some(i)=goal {
-            if Some(o)!=active || s.hidden[d].get(i)!=Some(&0) { return Ok(false); }
-            let Some(a)=history().next().or(if d==2 {s.active_face} else {None}) else {
-                s.select_element(m,d,i,true).map_err(invalid)?;
-                return Ok(true);
-            };
-            if i==a { return Ok(false); }
-            (i,a)
-        } else {
-            let pair=history().take(2).collect::<Vec<_>>();
-            let pair=if pair.len()==2 {pair}else{s.domain_ids(d).take(3).collect()};
-            let &[goal,start]=pair.as_slice() else {return Ok(false)};
-            (goal,start)
-        };
-        let mut graph=adjacency(m,d);
-        if face_step {
-            for face in &m.faces {
-                for c in &face.corners { graph[c.vertex].extend(face.corners.iter().filter(|p|p.vertex!=c.vertex).map(|p|p.vertex)); }
-            }
-        }
-        let mut prev=vec![usize::MAX;graph.len()];
-        let mut distance=vec![f32::INFINITY;graph.len()];
-        let mut queue=PathQueue(vec![Distance(0.,start)]);
-        distance[start]=0.;
-        while let Some(Distance(cost,i))=queue.pop(){
-            if i==goal {break}
-            if cost>distance[i]{continue}
-            for &next in &graph[i] {
-                if s.hidden[d][next]!=0{continue}
-                let step=if topology{1.}else{element_center(m,d,i).distance(element_center(m,d,next))};
-                let cost=cost+step;
-                if cost<distance[next]{prev[next]=i;distance[next]=cost;queue.push(Distance(cost,next));}
-            }
-        }
-        if prev[goal]==usize::MAX{return Ok(false)}
-        let mut current=goal;let mut path=vec![goal];
-        while current!=start{current=prev[current];path.push(current);}
-        let on=i32::from(!path.iter().all(|&i|s.flags[d][i]!=0));
-        for (length,i) in path.into_iter().rev().enumerate(){if (length as i64+offset).rem_euclid((skip+nth) as i64)>=skip as i64{s.flags[d][i]=on;}}
-        if pick && s.flags[d][goal]!=0 {
-            s.history.retain(|&p| p != [d,goal]);
-            s.history.push([d,goal]);
-            if d==2 { s.active_face=Some(goal); }
-        }
-        flush(s,m,d);
-        Ok(true)
-    })
-}
-
-pub(super) fn similar(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut W)->Rna<&'static str> {
-    let compare=choice(k,"compare","EQUAL",&["EQUAL","GREATER","LESS"])?;
-    let threshold=number(k,"threshold",0.,0.,f32::MAX.into())?;
-    let kind=choice(k,"type","VERT_NORMAL",&["VERT_NORMAL","VERT_FACES","VERT_GROUPS","VERT_EDGES","VERT_CREASE","EDGE_LENGTH","EDGE_DIR","EDGE_FACES","EDGE_FACE_ANGLE","EDGE_CREASE","EDGE_BEVEL","EDGE_SEAM","EDGE_SHARP","EDGE_FREESTYLE","FACE_MATERIAL","FACE_AREA","FACE_SIDES","FACE_PERIMETER","FACE_NORMAL","FACE_COPLANAR","FACE_SMOOTH","FACE_FREESTYLE"])?;
-    update(e,t,|_,_,m,s,mode| {
-        let d=if kind.starts_with("VERT_"){0}else if kind.starts_with("EDGE_"){1}else{2};
-        let source:Vec<_>=s.domain_ids(d).collect();
-        if source.is_empty(){return Ok(true)}
-        let normals=normals(m);
-        let uses=m.edit_edge_uses();
-        let point_attr=|i,name|m.attrs.point_attrs.iter().find(|a|a.name==name).and_then(|a|a.values.get(i)).copied();
-        let edge_attr=|i:usize,name|{let [a,b]=m.edges[i];m.attrs.edge_attrs.iter().find(|layer|layer.name==name).and_then(|layer|layer.values.get(&edge(a,b))).copied()};
-        let attr_num=|a:Option<AttrElem>|match a {Some(AttrElem::Float(x))=>x,Some(AttrElem::Bool(on))=>f32::from(u8::from(on)),_=>0.};
-        let scalar=|i:usize|match kind {
-            "VERT_FACES"=>m.faces.iter().filter(|f|f.corners.iter().any(|c|c.vertex==i)).count() as f32,
-            "VERT_EDGES"=>m.edges.iter().filter(|edge|edge.contains(&i)).count() as f32,
-            "VERT_CREASE"=>attr_num(point_attr(i,"crease_vert")),
-            "EDGE_LENGTH"=>{let [a,b]=m.edges[i];m.positions[a].distance(m.positions[b])},
-            "EDGE_FACES"=>{let [a,b]=m.edges[i];uses.get(&edge(a,b)).map_or(0,Vec::len) as f32},
-            "EDGE_FACE_ANGLE"=>{let [a,b]=m.edges[i];match uses.get(&edge(a,b)).map(Vec::as_slice){Some(&[(f,_),(g,_)])=>normals[f].normalize_or_zero().angle_between(normals[g].normalize_or_zero()),_=>0.}},
-            "EDGE_CREASE"=>attr_num(edge_attr(i,"crease_edge")),
-            "EDGE_BEVEL"=>attr_num(edge_attr(i,"bevel_weight_edge")),
-            "EDGE_SEAM"=>attr_num(edge_attr(i,"uv_seam").or_else(||edge_attr(i,".uv_seam"))),
-            "EDGE_SHARP"=>attr_num(edge_attr(i,"sharp_edge")),
-            "EDGE_FREESTYLE"=>attr_num(edge_attr(i,"freestyle_edge")),
-            "FACE_MATERIAL"=>m.faces[i].material as f32,
-            "FACE_AREA"=>normals[i].length()*0.5,
-            "FACE_SIDES"=>m.faces[i].corners.len() as f32,
-            "FACE_PERIMETER"=>m.faces[i].pairs().map(|(a,b)|m.positions[a.vertex].distance(m.positions[b.vertex])).sum(),
-            "FACE_SMOOTH"=>f32::from(u8::from(m.faces[i].smooth)),
-            "FACE_FREESTYLE"=>attr_num(m.attrs.face_attrs.iter().find(|a|a.name=="freestyle_face").map(|a|a.values[i])),
-            _=>0.,
-        };
-        let matches=|x:f32,y:f32|match compare{"GREATER"=>x-y>threshold,"LESS"=>y-x>threshold,_=>(x-y).abs()<=threshold};
-        let angular=|x:Vec3,y:Vec3,unsigned| {
-            let dot=x.normalize_or_zero().dot(y.normalize_or_zero());
-            let angle=(if unsigned {dot.abs()}else{dot}).clamp(-1.,1.).acos();
-            matches(angle,0.)
-        };
-        let mut vert_normals=Vec::new();
-        if kind=="VERT_NORMAL" {
-            vert_normals.resize(m.positions.len(),Vec3::ZERO);
-            for (i,f) in m.faces.iter().enumerate() {
-                for c in &f.corners {vert_normals[c.vertex]+=normals[i].normalize_or_zero();}
-            }
-        }
-        let dir=|i|{let [a,b]=m.edges[i];m.positions[b]-m.positions[a]};
-        let groups=|i|m.attrs.vertex_weights.get(i).map_or(&[][..],Vec::as_slice);
-        for i in 0..s.flags[d].len() {
-            if s.flags[d][i]!=0 || s.hidden[d][i]!=0 {continue}
-            if source.iter().any(|&j|match kind {
-                "VERT_NORMAL"=>angular(vert_normals[i],vert_normals[j],false),
-                "EDGE_DIR"=>angular(dir(i),dir(j),true),
-                "FACE_NORMAL"=>angular(normals[i],normals[j],false),
-                "FACE_COPLANAR"=>angular(normals[i],normals[j],false) && matches(normals[j].normalize_or_zero().dot(element_center(m,2,i)-element_center(m,2,j)),0.),
-                "VERT_GROUPS"=>groups(i).iter().any(|(g,_)|groups(j).iter().any(|(h,_)|g==h)),
-                _=>matches(scalar(i),scalar(j)),
-            }) {s.flags[d][i]=1;}
-        }
-        if d==domain(mode) {
-            s.reconcile(m,mode);
-        } else {
-            flush(s,m,d);
-        }
-        Ok(true)
-    })
-}
-
-pub(super) fn similar_region(_: &mut NativeEngine,_:&Kw,_:&Targets,_:&mut W)->Rna<&'static str> {
-    Err(ShimError::unsupported("select_similar_region requires Blender's face-region topology matching"))
-}

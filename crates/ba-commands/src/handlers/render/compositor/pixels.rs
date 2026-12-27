@@ -17,7 +17,7 @@ pub(super) struct Shape {
 impl Shape {
     pub fn new(w: u32, h: u32) -> Result<Self, CommandError> {
         let (w, h) = (w as usize, h as usize);
-        if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > 67_108_864) {
+        if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > isize::MAX as usize / size_of::<Pixel>()) {
             return Err(invalid(format!(
                 "invalid compositor image dimensions {w}x{h}"
             )));
@@ -38,6 +38,40 @@ pub(super) struct Sampling {
     pub inverse: [[f32; 3]; 2],
     pub interpolation: i32,
     pub extension: [i32; 2],
+    pub gpu_filter: Option<GpuFootprint>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GpuFootprint {
+    count: usize,
+    spacing: [f32; 2],
+}
+
+impl GpuFootprint {
+    pub fn new([[xx, xy, _], [yx, yy, _]]: [[f32; 3]; 2]) -> Self {
+        let (a, b, c) = (xx * xx + xy * xy, xx * yx + xy * yy, yx * yx + yy * yy);
+        let major = ((a + c + (a - c).hypot(2. * b)) * 0.5).sqrt();
+        let minor = ((xx * yy - xy * yx).abs() / major).max(1.);
+        let ratio = major / minor;
+        // An isotropic footprint samples only the base level's bilinear texel.
+        // Otherwise distribute bilinear taps along the principal texture axis.
+        let count = if ratio < 1.0001 { 1 } else { (ratio.ceil() as usize).min(16) };
+        let angle = (2. * b).atan2(a - c) * 0.5;
+        let (sin, cos) = angle.sin_cos();
+        Self { count, spacing: [cos * minor * 0.5, -sin * minor * 0.5] }
+    }
+
+    fn sample(self, plane: &[Pixel], shape: Shape, u: f32, v: f32, extension: [i32; 2]) -> Pixel {
+        if self.count == 1 { return sample(plane, shape, u, v, 1, extension); }
+        let mut color = [0.; 4];
+        for i in 0..self.count {
+            let t = (i as f32 + 0.5) - self.count as f32 * 0.5;
+            let [x, y] = self.spacing;
+            let tap = sample(plane, shape, u + t * x, v + t * y, 1, extension);
+            for j in 0..4 { color[j] += tap[j]; }
+        }
+        color.map(|x| x / self.count as f32)
+    }
 }
 
 impl Sampling {
@@ -51,6 +85,7 @@ impl Sampling {
         }
         next.forward = compose(next.forward, self.forward);
         next.inverse = compose(self.inverse, next.inverse);
+        if next.gpu_filter.is_some() { next.gpu_filter = Some(GpuFootprint::new(next.inverse)); }
         next
     }
 }
@@ -110,8 +145,25 @@ impl<'a> Data<'a> {
                 let x = x as f32 - (domain.w as f32 - 1.) * 0.5;
                 let y = (domain.h as f32 - 1.) * 0.5 - y as f32;
                 let [[xx, xy, dx], [yx, yy, dy]] = sampling.inverse;
-                let u = xx * x + xy * y + dx + (shape.w as f32 - 1.) * 0.5;
-                let v = (shape.h as f32 - 1.) * 0.5 - (yx * x + yy * y + dy);
+                let (cx, cy) = if sampling.interpolation == 0 {
+                    let bias = f32::EPSILON * 10_000.;
+                    (-bias, bias)
+                } else {
+                    ((((shape.w ^ domain.w) & 1) as f32) * 0.5,
+                     -(((shape.h ^ domain.h) & 1) as f32) * 0.5)
+                };
+                let u = xx * x + xy * y + dx + (shape.w as f32 - 1.) * 0.5 + cx;
+                let v = (shape.h as f32 - 1.) * 0.5 - (yx * x + yy * y + dy) + cy;
+                if let Some(gpu) = sampling.gpu_filter {
+                    return gpu.sample(pixels, shape, u, v, sampling.extension);
+                }
+                if sampling.interpolation == 3 && (xx.hypot(xy) >= 1.1 || yx.hypot(yy) >= 1.1) {
+                    let dim = glam::DVec2::new(shape.w as f64, shape.h as f64);
+                    let uv = glam::DVec2::new(f64::from(u) + 0.5, dim.y - f64::from(v) - 0.5) / dim;
+                    let du = glam::DVec2::new(xx.into(), yx.into()) / dim;
+                    let dv = glam::DVec2::new(xy.into(), yy.into()) / dim;
+                    return super::tracking::sample_projective_extended(pixels, shape, uv, du, dv, sampling.extension);
+                }
                 sample(
                     pixels,
                     shape,
@@ -128,9 +180,11 @@ impl<'a> Data<'a> {
         if shape == domain {
             return pixels[y * shape.w + x];
         }
-        let x = x as f32 + (shape.w as f32 - domain.w as f32) * 0.5;
-        let y = y as f32 + (shape.h as f32 - domain.h as f32) * 0.5;
-        sample(pixels, shape, x, y, 1, [0, 0])
+        // Blender aligns pixel centers rather than filtering across a difference in parity.
+        let x = x as i64 + (shape.w as i64 - domain.w as i64 + 1).div_euclid(2);
+        let y = y as i64 + (shape.h as i64 - domain.h as i64).div_euclid(2);
+        extended_index(x, shape.w, 0).zip(extended_index(y, shape.h, 0))
+            .map_or([0.; 4], |(x, y)| pixels[y * shape.w + x])
     }
 
     pub fn plane(&self) -> Option<(Shape, &[Pixel])> {
@@ -243,7 +297,7 @@ impl<'a> Data<'a> {
         match self {
             Self::Constant(p) => Self::Constant(f(p)),
             Self::Borrowed(shape, pixels) => {
-                Self::owned(shape, pixels.iter().copied().map(f).collect())
+                Self::owned(shape, frame_pixels(shape, |x, y| f(pixels[y * shape.w + x])))
             }
             Self::Transformed(shape, ..) => Self::owned(
                 shape,
@@ -251,10 +305,10 @@ impl<'a> Data<'a> {
             ),
             Self::Owned(shape, mut pixels) => {
                 if let Some(data) = Arc::get_mut(&mut pixels) {
-                    data.iter_mut().for_each(|p| *p = f(*p));
+                    for_rows(shape, data, |_, _, p| *p = f(*p));
                     Self::Owned(shape, pixels)
                 } else {
-                    Self::owned(shape, pixels.iter().copied().map(f).collect())
+                    Self::owned(shape, frame_pixels(shape, |x, y| f(pixels[y * shape.w + x])))
                 }
             }
         }
@@ -270,20 +324,62 @@ impl<'a> Data<'a> {
     }
 }
 
-pub(super) fn frame_pixels(shape: Shape, f: impl Fn(usize, usize) -> Pixel + Sync) -> Vec<Pixel> {
-    if shape.len() >= 65_536 {
-        return (0..shape.len())
-            .into_par_iter()
-            .map(|i| f(i % shape.w, i / shape.w))
-            .collect();
-    }
-    let mut out = Vec::with_capacity(shape.len());
-    for y in 0..shape.h {
-        for x in 0..shape.w {
-            out.push(f(x, y));
+pub(super) fn flip_rows<T: Send>(shape: Shape, pixels: &mut [T]) {
+    let pairs = shape.h / 2;
+    let (first, rest) = pixels.split_at_mut(pairs * shape.w);
+    let last = &mut rest[(shape.h % 2) * shape.w..];
+    if pixels_for_parallel(shape) {
+        first.par_chunks_mut(shape.w).zip(last.par_chunks_mut(shape.w).rev())
+            .for_each(|(a, b)| a.swap_with_slice(b));
+    } else {
+        for (a, b) in first.chunks_mut(shape.w).zip(last.chunks_mut(shape.w).rev()) {
+            a.swap_with_slice(b);
         }
     }
+}
+
+fn pixels_for_parallel(shape: Shape) -> bool {
+    shape.len() >= 65_536
+}
+
+pub(super) fn frame_pixels(shape: Shape, f: impl Fn(usize, usize) -> Pixel + Sync) -> Vec<Pixel> {
+    raster(shape, f)
+}
+
+pub(super) fn raster<T: Copy + Send>(shape: Shape, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
+    let mut out = Vec::with_capacity(shape.len());
+    for_rows(shape, &mut out.spare_capacity_mut()[..shape.len()], |x, y, dst| {
+        dst.write(f(x, y));
+    });
+    // Every element was initialized by its row; T has no destructor if a worker panics.
+    unsafe { out.set_len(shape.len()) };
     out
+}
+
+pub(super) fn write_raster<T: Send>(shape: Shape, out: &mut [T], f: impl Fn(usize, usize) -> T + Sync) {
+    for_rows(shape, out, |x, y, dst| *dst = f(x, y));
+}
+
+pub(super) fn for_rows<T: Send>(shape: Shape, out: &mut [T], f: impl Fn(usize, usize, &mut T) + Sync) {
+    let row = |(y, row): (usize, &mut [T])| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            f(x, y, dst);
+        }
+    };
+    if pixels_for_parallel(shape) {
+        out.par_chunks_mut(shape.w).enumerate().for_each(row);
+    } else {
+        out.chunks_mut(shape.w).enumerate().for_each(row);
+    }
+}
+
+pub(super) fn extended_index(v: i64, n: usize, mode: i32) -> Option<usize> {
+    let n = n as i64;
+    match mode {
+        1 => Some(v.clamp(0, n - 1) as usize),
+        2 => Some(v.rem_euclid(n) as usize),
+        _ => (0..n).contains(&v).then_some(v as usize),
+    }
 }
 
 pub(super) fn sample(
@@ -294,17 +390,9 @@ pub(super) fn sample(
     interp: i32,
     extend: [i32; 2],
 ) -> Pixel {
-    let idx = |v: i64, n: usize, mode| -> Option<usize> {
-        let n = n as i64;
-        match mode {
-            1 => Some(v.clamp(0, n - 1) as usize),
-            2 => Some(v.rem_euclid(n) as usize),
-            _ => (0..n).contains(&v).then_some(v as usize),
-        }
-    };
     let get = |x: i64, y: i64| {
-        idx(x, size.w, extend[0])
-            .zip(idx(y, size.h, extend[1]))
+        extended_index(x, size.w, extend[0])
+            .zip(extended_index(y, size.h, extend[1]))
             .map_or([0.; 4], |(x, y)| p[y * size.w + x])
     };
     if interp == 0 {
@@ -368,11 +456,14 @@ pub(super) fn scalar(v: f32) -> Pixel {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::handlers::render) enum ValueType {
     Float,
+    Bool,
     Color,
     Vector2,
     Vector,
     Vector4,
     Menu,
+    Context,
+    Bundle,
 }
 
 impl ValueType {
@@ -384,7 +475,10 @@ impl ValueType {
                 _ => Self::Vector,
             },
             2 => Self::Color,
+            4 => Self::Bool,
+            7 | 8 | 14 | 16 | 19 => Self::Context,
             15 => Self::Menu,
+            17 => Self::Bundle,
             24 => match s.follow("default_value").map(|v| v.int("dimensions")) {
                 Some(2) => Self::Vector2,
                 _ => Self::Vector,
@@ -398,9 +492,11 @@ impl ValueType {
             return [0.; 4];
         };
         match self {
-            Self::Float if matches!(socket.int("type"), 4 | 6) => scalar(d.int("value") as f32),
+            Self::Bool => scalar(f32::from(d.int("value") != 0)),
+            Self::Float if socket.int("type") == 6 => scalar(d.int("value") as f32),
             Self::Float => scalar(d.float("value")),
             Self::Menu => scalar(d.int("value") as f32),
+            Self::Context | Self::Bundle => [0.; 4],
             Self::Color | Self::Vector4 => d.floats::<4>("value"),
             Self::Vector2 | Self::Vector if socket.int("type") == 24 => {
                 let v = d.field("value");
@@ -419,6 +515,37 @@ impl ValueType {
         }
     }
 
+    pub fn effect_input(self, socket: Record<'_>, property: Record<'_>) -> Option<Pixel> {
+        let tag=property.int("type");
+        match self {
+            Self::Bool if matches!(tag,1|10) => Some(scalar(f32::from(property.int("data.val") != 0))),
+            Self::Float if socket.int("type") == 6 && matches!(tag,1|10) =>
+                Some(scalar(property.int("data.val") as f32)),
+            Self::Menu if tag==1 => Some(scalar(property.int("data.val") as f32)),
+            Self::Float if tag==2 => Some(scalar(property.float("data.val"))),
+            Self::Float if tag==8 => {
+                let lo=property.int("data.val") as u32 as u64;
+                let hi=property.int("data.val2") as u32 as u64;
+                Some(scalar(f64::from_bits(lo|hi<<32) as f32))
+            }
+            Self::Color|Self::Vector2|Self::Vector|Self::Vector4 if tag==5 => {
+                let len=usize::try_from(property.int("len")).ok()?.min(4);
+                let data=property.data("data.pointer")?;
+                let mut pixel=[0.;4];
+                for (i,slot) in pixel.iter_mut().take(len).enumerate(){
+                    *slot=match property.int("subtype"){
+                        1=>i32::from_le_bytes(data.get(i*4..i*4+4)?.try_into().ok()?) as f32,
+                        2=>f32::from_le_bytes(data.get(i*4..i*4+4)?.try_into().ok()?),
+                        8=>f64::from_le_bytes(data.get(i*8..i*8+8)?.try_into().ok()?) as f32,
+                        _=>return None,
+                    };
+                }
+                Some(pixel)
+            }
+            _=>None,
+        }
+    }
+
     pub fn convert(self, to: Self, p: Pixel) -> Pixel {
         if self == to {
             return p;
@@ -431,11 +558,17 @@ impl ValueType {
             _ => p[0],
         };
         match (self, to) {
+            (Self::Context | Self::Bundle, _) | (_, Self::Context | Self::Bundle) | (Self::Menu, Self::Color) => [0.; 4],
             (_, Self::Float | Self::Menu) => scalar(f()),
+            (Self::Vector2, Self::Bool) => scalar(f32::from(p[..2].iter().any(|&v| v != 0.))),
+            (Self::Vector, Self::Bool) => scalar(f32::from(p[..3].iter().any(|&v| v != 0.))),
+            (Self::Vector4, Self::Bool) => scalar(f32::from(p.iter().any(|&v| v != 0.))),
+            (_, Self::Bool) => scalar(f32::from(f() > 0.)),
             (Self::Vector2 | Self::Vector, Self::Color) => [p[0], p[1], p[2], 1.],
             (Self::Vector4, Self::Color) | (Self::Color, Self::Vector4) => p,
-            (Self::Float | Self::Menu, Self::Color) => [p[0], p[0], p[0], 1.],
-            (Self::Float | Self::Menu, _) => [p[0], p[0], p[0], 0.],
+            (Self::Float | Self::Bool | Self::Menu, Self::Color) => [p[0], p[0], p[0], 1.],
+            (Self::Float | Self::Bool | Self::Menu, Self::Vector2) => [p[0], p[0], 0., 0.],
+            (Self::Float | Self::Bool | Self::Menu, _) => [p[0], p[0], p[0], 0.],
             (_, Self::Vector2) => [p[0], p[1], 0., 0.],
             _ => [p[0], p[1], p[2], 0.],
         }

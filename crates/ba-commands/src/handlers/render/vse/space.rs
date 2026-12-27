@@ -1,5 +1,6 @@
 //! Blender's SDR working spaces, with linear Rec.709 as the renderer interchange.
 use super::{Pixel, Raster, Record, color};
+use rayon::prelude::*;
 
 type Matrix = [[f32; 3]; 3];
 const XYZ_TO_709: Matrix = [
@@ -76,23 +77,55 @@ impl Space {
             return raster;
         }
         let processor = self.processor(target);
-        raster = raster.map(|p| *p = processor(*p));
+        if raster.solid.is_some() {
+            raster = raster.map(|p| *p = processor(*p));
+        } else {
+            // Constant sections in an otherwise transformed image share an
+            // exact color transform, including its transfer function.
+            let apply = |row: &mut [Pixel]| {
+                let mut last = None;
+                for p in row {
+                    let (source, target) = match last {
+                        Some((source, target)) if source == *p => (source, target),
+                        _ => (*p, processor(*p)),
+                    };
+                    *p = target;
+                    last = Some((source, target));
+                }
+            };
+            let pixels = raster.pixels_mut();
+            if pixels.len() >= 256 * 256 {
+                pixels.par_chunks_mut(8192).for_each(apply);
+            } else {
+                apply(pixels);
+            }
+        }
         raster.float = true;
         raster
     }
 
     pub(super) fn processor(self, target: Self) -> impl Fn(Pixel) -> Pixel {
-        let matrix = (self.xyz_to_rgb != target.xyz_to_rgb)
-            .then(|| multiply(target.xyz_to_rgb, inverse(self.xyz_to_rgb)));
+        let rgb = self.rgb_processor(target);
         move |p| {
             if self == target {
                 return p;
             }
-            let (rgb, a) = color::straight(p);
+            let (color, a) = color::straight(p);
+            let [r, g, b] = rgb(color).map(|v| v * if a > 0. { a } else { 1. });
+            [r, g, b, a]
+        }
+    }
+
+    pub(super) fn rgb_processor(self, target: Self) -> impl Fn([f32; 3]) -> [f32; 3] {
+        let matrix = (self.xyz_to_rgb != target.xyz_to_rgb)
+            .then(|| multiply(target.xyz_to_rgb, inverse(self.xyz_to_rgb)));
+        move |rgb| {
+            if self == target {
+                return rgb;
+            }
             let rgb = rgb.map(|x| self.transfer.decode(x));
             let rgb = matrix.map_or(rgb, |m| m.map(|row| dot(row, rgb)));
-            let [r, g, b] = rgb.map(|v| target.transfer.encode(v) * if a > 0. { a } else { 1. });
-            [r, g, b, a]
+            rgb.map(|v| target.transfer.encode(v))
         }
     }
 }

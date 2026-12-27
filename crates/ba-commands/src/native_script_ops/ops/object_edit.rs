@@ -27,7 +27,7 @@ pub(super) const OPS: &[Op] = &[
         id: "object.modifiers_clear",
         keys: &[],
         poll: |e, t, _| t.active(e).is_some_and(|o| e.value(o).is_ok_and(|ob| {
-            ob.ptr("id.lib") == 0 && matches!(ob.int("type"), 1..=5 | 22 | 27..=30)
+            ob.ptr("id.lib") == 0 && matches!(ob.int("type"), 1..=4 | 22 | 27..=30)
         })),
         run: |e, _, t, _| {
             for object in editable_selection(e, t)? {
@@ -46,21 +46,26 @@ fn boolean(args: &Map<String, Value>, name: &str) -> Rna<bool> {
     })
 }
 
-pub(super) fn editable_selection(e: &mut NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
+pub(super) fn editable_selection(e: &NativeEngine, t: &Targets) -> Rna<Vec<Handle>> {
     let mut selected = t.selected(e)?;
+    retain_editable_selection(e, t, &mut selected)?;
+    Ok(selected)
+}
+
+pub(super) fn retain_editable_selection(e: &NativeEngine, t: &Targets, selected: &mut Vec<Handle>) -> Rna<()> {
     let layer = e.view_layer()?;
     let mut keep = 0;
     for i in 0..selected.len() {
         let object = selected[i];
         if e.value(object)?.ptr("id.lib") == 0
-            && (t.explicit_selected || e.api_object_visibility(object, Some(layer), "visible", None)?)
+            && (t.explicit_selected || e.api_object_visibility_get(object, Some(layer), "visible")?)
         {
             selected[keep] = object;
             keep += 1;
         }
     }
     selected.truncate(keep);
-    Ok(selected)
+    Ok(())
 }
 
 fn clear(e: &mut NativeEngine, args: &Map<String, Value>, t: &Targets, component: &str) -> Rna<&'static str> {
@@ -75,9 +80,7 @@ fn clear(e: &mut NativeEngine, args: &Map<String, Value>, t: &Targets, component
             return Err(ShimError::unsupported("clearing transforms with origin-only, skip-children or auto-key is not supported"));
         }
     }
-    for object in selected {
-        e.clear_object_transform(object, component, delta)?;
-    }
+    e.clear_object_transforms(&selected, component, delta)?;
     Ok("FINISHED")
 }
 
@@ -89,17 +92,6 @@ fn select_type(e: &mut NativeEngine, args: &Map<String, Value>) -> Rna<&'static 
         [KINDS.iter().position(|&name| name == kind).unwrap()];
     let extend = boolean(args, "extend")?;
     let layer = e.view_layer()?;
-    let selected: std::collections::HashSet<_> = e.selected_objects()?.into_iter().collect();
-    let mut next = Vec::new();
-    for object in e.collection_items(layer, "objects")? {
-        let was_selected = selected.contains(&object);
-        if (was_selected && (extend || !e.api_object_visibility(object, Some(layer), "visible", None)?))
-            || (e.value(object)?.int("type") == code
-                && e.api_object_visibility(object, Some(layer), "selectable", None)?)
-        {
-            next.push(object);
-        }
-    }
-    e.select(&next, e.active_object())?;
+    e.select_objects_by_type(layer, code, extend)?;
     Ok("FINISHED")
 }

@@ -5,8 +5,6 @@ use std::path::PathBuf;
 const FINISHED: &str = "FINISHED";
 const CANCELLED: &str = "CANCELLED";
 const IMAGE_EDITOR: i64 = 6;
-const OUTLINER: i64 = 3;
-const CLIP_EDITOR: i64 = 20;
 
 macro_rules! op {
     ($id:literal, $poll:expr, $run:expr $(, $key:literal)*) => {
@@ -21,13 +19,10 @@ pub(super) const OPS: &[Op] = &[
     op!("image.change_frame", area::<IMAGE_EDITOR>, image_change_frame, "frame"),
     op!("image.pack", has_image, image_pack),
     op!("image.unpack", has_image, image_unpack, "method", "id"),
-    op!("mask.new", mask_editor, mask_new, "name"),
-    op!("mask.add_vertex", mask_editor, mask_add_vertex, "location"),
     op!("palette.color_add", has_palette, palette_add),
     op!("palette.color_delete", has_palette, palette_remove),
     op!("palette.sort", has_palette, palette_sort, "type"),
     op!("palette.color_move", has_palette, palette_move, "type"),
-    op!("outliner.collection_new", area::<OUTLINER>, collection_new, "nested"),
     op!("texture.new", |_, _, _| true, texture_new),
     op!("paint.texture_paint_toggle", mesh_mode, toggle_mesh_mode::<16>),
     op!("paint.vertex_paint_toggle", mesh_mode, toggle_mesh_mode::<4>),
@@ -166,40 +161,6 @@ fn image_unpack(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &m
     Ok(FINISHED)
 }
 
-fn mask_editor(e: &NativeEngine, t: &Targets, _: &str) -> bool {
-    t.area_space(e).is_some_and(|(ty, space)| {
-        matches!(ty, IMAGE_EDITOR | CLIP_EDITOR) && e.value(space).is_ok_and(|v| v.field("mask_info.mask").is_some())
-    })
-}
-
-fn mask_new(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let editor = t.area_space(e).ok_or_else(|| ShimError::missing("no mask editor"))?.1;
-    let mask = e.vse_mask_new(operator_string(k, "name", "")?)?;
-    e.vse_mask_editor_assign(editor, mask)?;
-    Ok(FINISHED)
-}
-
-fn mask_add_vertex(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let mut position = [0.; 2];
-    if let Some(value) = k.get("location") {
-        let p = value.as_array().filter(|a| a.len() == 2).ok_or_else(|| ShimError::value("'location' expects two coordinates"))?;
-        for (dst, n) in position.iter_mut().zip(p) {
-            *dst = n.as_f64().map(|n| n as f32).filter(|n| n.is_finite()).ok_or_else(|| ShimError::value("'location' expects finite coordinates"))?;
-        }
-    }
-    let editor = t.area_space(e).ok_or_else(|| ShimError::missing("no mask editor"))?.1;
-    let mask = match t.mask.or(e.ptr(editor, "mask")?) {
-        Some(mask) => mask,
-        None => {
-            let mask = e.vse_mask_new("")?;
-            e.vse_mask_editor_assign(editor, mask)?;
-            mask
-        }
-    };
-    e.vse_mask_start_spline(mask, position)?;
-    Ok(FINISHED)
-}
-
 fn context_palette(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     let settings = e.ptr(t.scene(e)?, "tool_settings")?.ok_or_else(|| ShimError::missing("no tool settings"))?;
     e.apidata_paint_pointer(settings, "image_paint.palette")?.flatten().ok_or_else(|| ShimError::missing("no active paint palette"))
@@ -264,17 +225,6 @@ fn palette_sort(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &m
     Ok(FINISHED)
 }
 
-fn collection_new(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let scene = t.scene(e)?;
-    let root = e.ptr(scene, "collection")?.ok_or_else(|| ShimError::missing("scene collection"))?;
-    let parent = if operator_bool(k, "nested", false)? {
-        t.collection.or(t.id).filter(|&id| e.kind(id).is_ok_and(|kind| kind == Kind::Collection)).unwrap_or(root)
-    } else { root };
-    let count = e.collection_items(parent, "children")?.len();
-    let child = e.create(Kind::Collection, &format!("Collection {}", count + 1))?;
-    e.link_child(parent, child)?;
-    Ok(FINISHED)
-}
 
 fn texture_new(e: &mut NativeEngine, _: &Map<String, Value>, _: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let texture = e.create(Kind::Texture, "Texture")?;

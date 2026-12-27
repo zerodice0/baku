@@ -6,9 +6,10 @@ pub(super) const OPS: &[Op] = &[
         let display = choice(a, "display_type", "RANGE", &["RANGE", "CURRENT_FRAME"])?;
         let range = choice(a, "range", "SCENE", &["SCENE", "MANUAL", "KEYS_ALL", "KEYS_SELECTED"])?;
         let range = match range {
-            "SCENE" => 0,
+            "KEYS_SELECTED" => 1,
+            "KEYS_ALL" => 2,
             "MANUAL" => 3,
-            _ => return Err(ShimError::unsupported(format!("range={range}: keyframe-based motion path ranges are not supported"))),
+            _ => 0,
         };
         let objects = editable_selection(e, t)?;
         calculate(e, objects, Some((i32::from(display == "CURRENT_FRAME"), range)), false)
@@ -56,8 +57,8 @@ fn visible(e: &mut NativeEngine) -> Rna<Vec<Handle>> {
 
 fn calculate(e: &mut NativeEngine, objects: Vec<Handle>, settings: Option<(i32, i32)>, existing: bool) -> Rna<&'static str> {
     let scene = e.value(e.active_scene()?)?;
-    let scene_start = scene.int("r.sfra") as i32;
-    let scene_end = scene.int("r.efra") as i32;
+    let preview = scene.int("r.flag") & 1 != 0;
+    let playback = [scene.int(if preview { "r.psfra" } else { "r.sfra" }) as i32, scene.int(if preview { "r.pefra" } else { "r.efra" }) as i32];
     let mut plans = Vec::with_capacity(objects.len());
     for object in objects {
         let ob = e.value(object)?;
@@ -69,30 +70,53 @@ fn calculate(e: &mut NativeEngine, objects: Vec<Handle>, settings: Option<(i32, 
             let Some(path) = e.ptr(object, "motion_path")? else { continue; };
             let path = e.value(path)?;
             (path.int("start_frame") as i32, path.int("end_frame") as i32)
-        } else if range == 0 {
-            (scene_start, scene_end + 1)
-        } else if range == 3 {
-            ((ob.int("avs.path_sf") as i32).max(1), (ob.int("avs.path_ef") as i32).max(1) + 1)
         } else {
-            return Err(ShimError::unsupported(format!("range={}: keyframe-based motion path ranges are not supported", if range == 1 { "KEYS_SELECTED" } else { "KEYS_ALL" })));
+            let [first, last] = match range {
+                0 => playback,
+                1 | 2 => key_range(e, object, range == 1)?.unwrap_or(playback),
+                3 => [ob.int("avs.path_sf") as i32, ob.int("avs.path_ef") as i32],
+                _ => return Err(ShimError::unsupported(format!("range={range}: unrecognized motion path range"))),
+            };
+            e.set_object_motion_path_settings(object, display, range, first, last)?;
+            // The frame range is inclusive and a path needs two frames.
+            if first >= last { continue; }
+            (first, last + 1)
         };
         if start >= end { continue; }
-        plans.push((object, display, range, start, end, Vec::with_capacity((end - start) as usize)));
+        plans.push((object, start, end, Vec::with_capacity((end - start) as usize)));
     }
-    let (Some(start), Some(end)) = (plans.iter().map(|p| p.3).min(), plans.iter().map(|p| p.4).max()) else { return Ok("FINISHED"); };
+    let (Some(start), Some(end)) = (plans.iter().map(|p| p.1).min(), plans.iter().map(|p| p.2).max()) else { return Ok("FINISHED"); };
     let saved_frame = e.frame(); let saved_subframe = e.subframe();
     for frame in start..end {
-        if !plans.iter().any(|p| (p.3..p.4).contains(&frame)) { continue; }
+        if !plans.iter().any(|p| (p.1..p.2).contains(&frame)) { continue; }
         e.frame_set(frame)?;
-        for (object, _, _, start, end, points) in &mut plans {
+        for (object, start, end, points) in &mut plans {
             if (*start..*end).contains(&frame) {
                 points.push(matrix(e, *object, "matrix_world")?.w_axis.truncate().to_array());
             }
         }
     }
     e.frame_set_subframe(saved_frame, saved_subframe)?;
-    for (object, display, range, start, _, data) in plans {
-        e.store_object_motion_path(object, start, &data, (!existing).then_some((display, range)))?;
+    for (object, start, _, data) in plans {
+        e.store_object_motion_path(object, start, &data)?;
     }
     Ok("FINISHED")
+}
+
+/// First and last key of the assigned action. Selected keys count only when two or more frames are selected.
+fn key_range(e: &NativeEngine, object: Handle, selected: bool) -> Rna<Option<[i32; 2]>> {
+    let mut all: Option<[f32; 2]> = None;
+    let mut chosen: Option<[f32; 2]> = None;
+    for curve in e.pose_action_curves(object)? {
+        for point in e.value(curve)?.array("bezt") {
+            let frame = point.floats::<9>("vec")[3];
+            let grow = |range: &mut Option<[f32; 2]>| {
+                let [low, high] = range.get_or_insert([frame, frame]);
+                (*low, *high) = (low.min(frame), high.max(frame));
+            };
+            grow(&mut all);
+            if ["f1", "f2", "f3"].iter().any(|f| point.int(f) & 1 != 0) { grow(&mut chosen); }
+        }
+    }
+    Ok(chosen.filter(|&[low, high]| selected && low < high).or(all).map(|range| range.map(|v| v as i32)))
 }

@@ -25,9 +25,85 @@ impl Default for UvTransform {
     }
 }
 
+/// The values of one MTL material as Blender's OBJ importer reads them;
+/// negative numbers were not written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mtl {
+    pub color: [f32; 3],
+    pub ambient: [f32; 3],
+    pub specular: [f32; 3],
+    pub emission: [f32; 3],
+    pub transmission: [f32; 3],
+    pub spec_exponent: f32,
+    pub ior: f32,
+    pub alpha: f32,
+    pub illum: i32,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub sheen: f32,
+    pub coat: f32,
+    pub coat_roughness: f32,
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
+    pub bump: f32,
+    /// Image maps in Blender's texture order.
+    pub maps: Vec<MtlMap>,
+    /// `mtl_name_collision_mode='REFERENCE_EXISTING'`.
+    pub reuse_existing: bool,
+}
+
+impl Default for Mtl {
+    fn default() -> Self {
+        Self {
+            color: [-1.; 3], ambient: [-1.; 3], specular: [-1.; 3], emission: [-1.; 3], transmission: [-1.; 3],
+            spec_exponent: -1., ior: -1., alpha: -1., illum: -1, roughness: -1., metallic: -1., sheen: -1.,
+            coat: -1., coat_roughness: -1., anisotropy: -1., anisotropy_rotation: -1., bump: -1., maps: Vec::new(),
+            reuse_existing: false,
+        }
+    }
+}
+
+/// One `map_*` statement: the socket it feeds and the image it names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MtlMap {
+    pub order: usize,
+    pub socket: &'static str,
+    pub path: String,
+    pub offset: [f32; 3],
+    pub scale: [f32; 3],
+    pub sphere: bool,
+    /// Pixel size of the resolved image; zero when the file is missing.
+    pub size: [u32; 2],
+}
+
+/// Per-mesh OBJ data the polygon model has no place for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjData {
+    /// Vertex group names and their vertices.
+    pub groups: Vec<Vec<(String, Vec<u32>)>>,
+    /// Colours per vertex, when every vertex of the mesh has one.
+    pub point_colors: Vec<Option<Vec<[f32; 4]>>>,
+    /// File normals on vertices, converted to packed Blender corner normals when installed.
+    pub point_normals: Vec<Option<Vec<[f32; 3]>>>,
+    /// Point attributes per mesh: name, components and the flattened values.
+    pub attributes: Vec<Vec<(String, usize, Vec<f32>)>>,
+    pub curves: Vec<ObjCurve>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjCurve {
+    pub name: String,
+    pub points: Vec<[f32; 4]>,
+    pub order: u16,
+    pub flags: u8,
+    pub knots: Vec<f32>,
+    pub transform: Mat4,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub name: String,
+    pub mtl: Option<Box<Mtl>>,
     pub base_color: [f32; 4],
     /// The colour attribute of the meshes that is multiplied into the base colour.
     pub vertex_color: Option<String>,
@@ -99,6 +175,7 @@ impl Material {
     pub fn named(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            mtl: None,
             base_color: [0.8, 0.8, 0.8, 1.0],
             vertex_color: None,
             metallic: 0.0,
@@ -210,6 +287,8 @@ pub struct Mesh {
     pub corners: Vec<u32>,
     /// Per corner, or empty.
     pub normals: Vec<[f32; 3]>,
+    /// Face shading as authored by a format with an explicit policy.
+    pub sharp_faces: Option<Vec<bool>>,
     /// Per corner, or empty.
     pub uvs: Vec<[f32; 2]>,
     /// Additional UV sets (TEXCOORD_1+) per corner: (name, values).
@@ -257,6 +336,7 @@ impl Mesh {
             face_offsets: Vec::new(),
             corners: Vec::new(),
             normals: Vec::new(),
+            sharp_faces: None,
             uvs: Vec::new(),
             extra_uvs: Vec::new(),
             colors: Vec::new(),
@@ -427,12 +507,16 @@ impl Mesh {
                 self.slots.len()
             ));
         }
-        for n in &mut self.normals {
-            *n = Vec3::from_array(*n)
-                .as_dvec3()
-                .normalize_or_zero()
-                .as_vec3()
-                .to_array();
+        // OBJ installs its file normals with Blender's single f32 normalization.
+        // The other readers use the normalized model rows directly.
+        if self.sharp_faces.is_none() {
+            for n in &mut self.normals {
+                *n = Vec3::from_array(*n)
+                    .as_dvec3()
+                    .normalize_or_zero()
+                    .as_vec3()
+                    .to_array();
+            }
         }
         if self.face_offsets.is_empty() && !self.corners.is_empty() {
             return Err(format!("mesh '{}' has corners without faces", self.name));
@@ -474,50 +558,47 @@ impl Mesh {
         if self.uvs.iter().flatten().any(|v| !v.is_finite()) {
             return Err(format!("mesh '{}' has a non-finite UV", self.name));
         }
-        let mut kept = Mesh::named(std::mem::take(&mut self.name));
-        let mut dropped = 0;
-        for (index, face) in self.faces().enumerate() {
-            let ring = &self.corners[face.clone()];
-            // A long ring is checked through a set, not against itself.
-            let distinct = ring.len() >= 3
-                && if ring.len() > 32 {
-                    let mut seen = std::collections::HashSet::with_capacity(ring.len());
+        let count = self.face_count();
+        let (mut kept, mut next) = (0, 0);
+        let mut seen = rustc_hash::FxHashSet::default();
+        for index in 0..count {
+            let from = self.face_offsets[index] as usize..self.face_offsets[index + 1] as usize;
+            let ring = &self.corners[from.clone()];
+            let distinct = match ring {
+                [] | [_] | [_, _] => false,
+                [a, b, c] => a != b && b != c && c != a,
+                _ if ring.len() > 32 => {
+                    seen.clear();
                     ring.iter().all(|v| seen.insert(*v))
-                } else {
-                    ring.iter().enumerate().all(|(i, v)| !ring[..i].contains(v))
-                };
-            if !distinct {
-                dropped += 1;
-                continue;
+                }
+                _ => ring.iter().enumerate().all(|(i, v)| !ring[..i].contains(v)),
+            };
+            if !distinct { continue; }
+            let len = from.len();
+            if kept != index {
+                self.corners.copy_within(from.clone(), next);
+                if !self.normals.is_empty() { self.normals.copy_within(from.clone(), next); }
+                if !self.uvs.is_empty() { self.uvs.copy_within(from, next); }
+                if !self.face_slots.is_empty() { self.face_slots[kept] = self.face_slots[index]; }
+                if let Some(sharp) = self.sharp_faces.as_mut() { sharp[kept] = sharp[index]; }
+                self.face_offsets[kept] = next as u32;
             }
-            kept.push_face(ring);
-            if !self.normals.is_empty() {
-                kept.normals.extend_from_slice(&self.normals[face.clone()]);
-            }
-            if !self.uvs.is_empty() {
-                kept.uvs.extend_from_slice(&self.uvs[face]);
-            }
-            if !self.face_slots.is_empty() {
-                kept.face_slots.push(self.face_slots[index]);
-            }
+            kept += 1;
+            next += len;
         }
-        kept.transform = self.transform;
-        kept.positions = std::mem::take(&mut self.positions);
-        kept.edges = std::mem::take(&mut self.edges);
-        kept.slots = std::mem::take(&mut self.slots);
-        kept.skin = self.skin;
-        kept.weights = std::mem::take(&mut self.weights);
-        kept.rig = self.rig;
-        kept.morphs = std::mem::take(&mut self.morphs);
-        kept.morph_targets = std::mem::take(&mut self.morph_targets);
-        kept.variant_materials = std::mem::take(&mut self.variant_materials);
-        if dropped == 0 {
-            kept.extra_uvs = std::mem::take(&mut self.extra_uvs);
-            kept.colors = std::mem::take(&mut self.colors);
-            kept.custom_attrs = std::mem::take(&mut self.custom_attrs);
+        if kept != count {
+            self.face_offsets[kept] = next as u32;
+            self.face_offsets.truncate(kept + 1);
+            self.corners.truncate(next);
+            self.normals.truncate(next);
+            self.uvs.truncate(next);
+            self.face_slots.truncate(kept);
+            if let Some(sharp) = &mut self.sharp_faces { sharp.truncate(kept); }
+            self.extra_uvs.clear();
+            self.colors.clear();
+            self.custom_attrs.clear();
         }
-        *self = kept;
-        Ok(dropped)
+        Ok(count - kept)
     }
 }
 
@@ -721,6 +802,35 @@ pub fn rows(m: Mat4) -> [f32; 12] {
     ]
 }
 
+/// Additional basis/scale requested by a mesh exchange operator. Each codec
+/// keeps its own default basis; the adjustment is relative to that basis.
+pub(super) fn exchange_transform(
+    engine:&ba_core::dom::NativeEngine, params:&serde_json::Value, obj:bool, export:bool,
+) -> Result<Mat4,ba_protocol::CommandError> {
+    let error=|message:String|super::invalid(message,"Use different forward and up axes and a positive scale.");
+    let axis=|key:&str,default:&str| {
+        let value=params.get(key).map_or(Ok(default),|v|v.as_str().ok_or_else(||error(format!("{key} must be an axis"))))?;
+        Ok::<_,ba_protocol::CommandError>(match value {"NEGATIVE_X"=>"-X","NEGATIVE_Y"=>"-Y","NEGATIVE_Z"=>"-Z",s=>s}.to_owned())
+    };
+    let (forward,up)=if obj {("-Z","Y")} else {("Y","Z")};
+    let mut scale=match params.get("global_scale") {
+        None=>1.0,
+        Some(value)=>value.as_f64().filter(|x|x.is_finite() && *x>0.0 && *x<=1e6)
+            .ok_or_else(||error("global_scale must be positive and finite".into()))?,
+    };
+    if super::flag(params,"use_scene_unit",false)? {
+        let scene=engine.value(engine.active_scene()?)?;
+        if scene.int("unit.system")!=0 {
+            let units=f64::from(scene.float("unit.scale_length"));
+            if units>0.0 && units.is_finite() {scale *= if export {units} else {units.recip()};}
+        }
+    }
+    let axes=super::bvh::axis_conversion(&axis("forward_axis",forward)?,&axis("up_axis",up)?).map_err(error)?.as_mat4();
+    let default=if obj {y_up_to_z_up()} else {Mat4::IDENTITY};
+    let basis=if export {default*axes.inverse()} else {axes*default.inverse()};
+    Ok(basis*Mat4::from_scale(Vec3::splat(scale as f32)))
+}
+
 /// The column-major matrix of three rows of four.
 pub fn matrix(t: &[f32; 12]) -> Mat4 {
     Mat4::from_cols_array(&[
@@ -734,12 +844,17 @@ pub(super) struct GltfData {
     pub bone_channels: std::collections::HashMap<(usize, usize, usize), [bool; 3]>,
     pub node_extras: std::collections::HashMap<Target, serde_json::Map<String, serde_json::Value>>,
     pub mesh_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
+    pub material_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
+    pub image_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
+    pub armature_extras: std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>,
+    pub bone_extras: std::collections::HashMap<usize, std::collections::HashMap<usize, serde_json::Map<String, serde_json::Value>>>,
     pub optic_parents: std::collections::HashMap<Target, usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub(super) gltf: GltfData,
+    pub obj: ObjData,
     pub meshes: Vec<Mesh>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
@@ -771,7 +886,6 @@ pub struct Model {
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,
-    pub(super) usd: super::usd::SceneData,
     /// Material index by name, for [`Model::material`].
     pub(super) by_name: std::collections::HashMap<String, usize>,
 }

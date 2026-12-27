@@ -155,19 +155,15 @@ fn rna_persistence_unknown_operator_poll_raises() {
     let actual = js(r#"
 let reason=null;
 try { bpy.ops.object.no_such_rna_operator.poll(); } catch(e) { reason=e.message; }
-function unsupported(op) {
-    try { op(); } catch (e) { return [op.poll(), e.message, e.fix_hint ?? null]; }
-    return null;
-}
-return [reason,bpy.ops.object.mode_set.poll(),unsupported(bpy.ops.wm.save_mainfile),unsupported(bpy.ops.fluid.bake_all)];
+return [reason,bpy.ops.object.mode_set.poll(),bpy.ops.wm.save_mainfile.poll(),bpy.ops.fluid.bake_all.poll()];
 "#);
     assert_eq!(
         actual,
         json!([
             "Polling operator \"bpy.ops.object.no_such_rna_operator\" error, could not be found",
             true,
-            [false,"bpy.ops.wm.save_mainfile is not available: Baku does not support this Blender operator","Use ba.session.save({path: ...})."],
-            [false,"bpy.ops.fluid.bake_all is not available: Baku does not support Blender's Mantaflow solver",null]
+            true,
+            true
         ]),
     );
 }
@@ -527,12 +523,36 @@ fn getting_the_same_deferred_graph_keeps_evaluated_mesh_handles_live() {
 const object = D.objects.get("Cube");
 C.evaluated_depsgraph_get();
 object.data.vertices[0].co.z = 0.125;
-const mesh = object.evaluated_get(C.evaluated_depsgraph_get()).data;
+const graph = C.evaluated_depsgraph_get();
+const mesh = object.evaluated_get(graph).data;
 const vertex = mesh.vertices[0];
-C.evaluated_depsgraph_get();
-return [mesh.vertices.length, vertex.co.z];
+const same = object.evaluated_get(C.evaluated_depsgraph_get()).data === mesh;
+const originalZ = vertex.co.z;
+object.data.vertices[0].co.z = 0.25;
+C.view_layer.update();
+const next = object.evaluated_get(graph).data;
+return [same, next !== mesh, next.vertices.length, originalZ, next.vertices[0].co.z];
 "#);
-    assert_eq!(actual, json!([8, 0.125]));
+    assert_eq!(actual, json!([true, true, 8, 0.125, 0.25]));
+}
+
+#[test]
+fn explicit_graph_update_reads_latest_positions_without_changing_a_temporary_mesh() {
+    let actual = js(r#"
+const object = D.objects.get("Cube");
+const graph = C.evaluated_depsgraph_get();
+const before = object.evaluated_get(graph).to_mesh();
+const z = before.vertices[0].co.z;
+const edited = [];
+for (const delta of [0.25, 0.5]) {
+    object.data.vertices[0].co.z = z + delta;
+    graph.update();
+    const current = object.evaluated_get(graph).data;
+    edited.push(current.vertices[0].co.z - z, current.vertices[1].co.z === before.vertices[1].co.z);
+}
+return [edited, before.vertices[0].co.z === z];
+"#);
+    assert_eq!(actual, json!([[0.25, true, 0.5, true], true]));
 }
 
 #[test]
@@ -643,6 +663,69 @@ return {normals,resized,offsets:Array.from(hair.curve_offset_data,x=>x.value)};
 }
 
 #[test]
+fn edit_bone_connect_before_parent_snaps_to_parent_tail() {
+    let actual = js(r#"
+const arm=D.armatures.new('Rig'), rig=D.objects.new('Rig',arm);
+C.scene.collection.objects.link(rig); C.view_layer.objects.active=rig;
+bpy.ops.object.mode_set({mode:'EDIT'});
+const root=arm.edit_bones.new('Root'); root.head=[0,0,0]; root.tail=[1,2,0];
+const child=arm.edit_bones.new('Child'); child.head=[0,1,0]; child.tail=[1,3,0];
+child.use_connect=true;
+child.parent=root;
+bpy.ops.object.mode_set({mode:'OBJECT'});
+const bone=arm.bones.get('Child');
+return [bone.use_connect,bone.parent.name,bone.head_local.toArray(),bone.tail_local.toArray()];
+"#);
+    compare(&actual, &json!([true, "Root", [1, 2, 0], [1, 3, 0]]), "connected child");
+}
+
+#[test]
+fn pose_bone_rename_updates_shared_rigs_and_constraint_targets() {
+    let actual = js(r#"
+const arm=D.armatures.new('Armature'), rig=D.objects.new('Rig',arm);
+const scene=C.scene.collection;
+scene.objects.link(rig); C.view_layer.objects.active=rig;
+bpy.ops.object.mode_set({mode:'EDIT'});
+const a=arm.edit_bones.new('Original'); a.head=[0,0,0]; a.tail=[0,1,0];
+const b=arm.edit_bones.new('Occupied'); b.head=[0,1,0]; b.tail=[0,2,0]; b.parent=a;
+bpy.ops.object.mode_set({mode:'OBJECT'});
+const duplicate=D.objects.new('Other rig',arm); scene.objects.link(duplicate);
+const con=D.objects.get('Cube').constraints.new('COPY_LOCATION');
+con.target=duplicate; con.subtarget='Original';
+const original=rig.pose.bones.get('Original');
+original.name='Occupied';
+const shared=[original.name,arm.bones.get('Occupied.001')?.name,rig.pose.bones.get('Original')===null,
+  duplicate.pose.bones.get('Occupied').parent.name,con.subtarget];
+for (const object of C.view_layer.objects) object.select_set(object===rig);
+bpy.ops.object.duplicate();
+const copy=C.view_layer.objects.active;
+const copied=copy.pose.bones.get('Occupied.001');
+copied.name='Renamed copy';
+return {shared,copied:[copy.data.bones.get('Renamed copy').name,copied.bone.name,original.name]};
+"#);
+    compare(&actual, &json!({
+        "shared":["Occupied.001", "Occupied.001", true, "Occupied.001", "Occupied.001"],
+        "copied":["Renamed copy", "Renamed copy", "Occupied.001"],
+    }), "renamed bone");
+}
+
+#[test]
+fn node_links_new_replaces_single_input_and_keeps_its_socket_owner() {
+    let actual = js(r#"
+const tree=D.node_groups.new('Graph','ShaderNodeTree');
+const a=tree.nodes.new('ShaderNodeValue'); a.name='A';
+const b=tree.nodes.new('ShaderNodeValue'); b.name='B';
+const m=tree.nodes.new('ShaderNodeMath');
+tree.links.new(a.outputs[0],m.inputs[0]);
+tree.links.new(b.outputs[0],m.inputs[0]);
+return [a.outputs[0].node.name,b.outputs[0].node.name,
+  Array.from(tree.links,l=>[l.from_node.name,l.to_node.name]),
+  a.outputs[0].is_linked,b.outputs[0].is_linked];
+"#);
+    compare(&actual, &json!(["A", "B", [["B", "Math"]], false, true]), "verified shader link");
+}
+
+#[test]
 fn parity_apimesh_bbone_segment() {
     let actual = js(r#"
 const arm=D.armatures.new('Rig'), rig=D.objects.new('Rig',arm);
@@ -692,29 +775,26 @@ return {empty,points,curve,sample,manual:action.frame_range.toArray(),auto:actio
 }
 
 #[test]
-fn rna_persistence_evaluated_view_layer_and_read_only_records() {
+fn rna_persistence_evaluated_writes_stay_in_the_graph() {
     let actual = js(r#"
 const original=C.view_layer;
 const other=C.scene.view_layers.new("Other");
 const graph=C.evaluated_depsgraph_get();
 const ev=graph.objects.get("Cube"), originalName=ev.original.name;
-const refusals=[];
-for(const write of [
-  ()=>{ev.name="Mutated";},
-  ()=>{ev["custom"]=7;},
-  ()=>{graph.scene_eval.render.resolution_x=3;},
-  ()=>{graph.view_layer_eval.name="Mutated Layer";},
-]){
-  try{write();refusals.push(null);}catch(e){refusals.push(e.code);}
-}
+let renameError=null;
+try { ev.name="Mutated"; } catch(e) { renameError=e.code; }
+ev["custom"]=7;
+graph.scene_eval.render.resolution_x=64;
+graph.view_layer_eval.name="Mutated Layer";
 return [other.depsgraph===null,graph.view_layer===original,
-        graph.view_layer_eval!==original,graph.view_layer_eval.name,
+        graph.view_layer_eval!==original,graph.view_layer_eval.name,original.name,
         graph.scene_eval.camera===graph.objects.get("Camera"),
-        ev.is_evaluated,ev.original===D.objects["Cube"],
-        ev.original.name===originalName,refusals];
+        ev.is_evaluated,ev.original===D.objects["Cube"],ev.name===originalName,
+        renameError,ev.get("custom"),ev.original.get("custom"),
+        graph.scene_eval.render.resolution_x,C.scene.render.resolution_x];
 "#);
-    assert_eq!(actual,json!([true,true,true,"ViewLayer",true,true,true,true,
-        ["RNA_READ_ONLY","RNA_READ_ONLY","RNA_READ_ONLY","RNA_READ_ONLY"]]));
+    assert_eq!(actual,json!([true,true,true,"Mutated Layer","ViewLayer",true,true,true,true,
+        "RNA_READ_ONLY",7,null,64,1920]));
 }
 
 #[test]
@@ -722,11 +802,15 @@ fn rna_persistence_evaluated_id_dependencies_precede_object_data() {
     let actual = js(r#"
 const data=D.meshes.new("Child Data");
 const child=D.objects.new("Child",data);
-const parent=D.objects.new("Dependency",null);
-C.scene.collection.objects.link(child);
-child.parent=parent;
-const graph=C.evaluated_depsgraph_get();
-return graph.ids.map(id=>id.name).filter(name=>["Child","Child Data","Dependency"].includes(name));
+ const parent=D.objects.new("Dependency",null);
+ const unlinked=D.objects.new("Unlinked",null);
+ C.scene.collection.objects.link(child);
+ child.parent=parent;
+ const graph=C.evaluated_depsgraph_get();
+ const direct=child.evaluated_get(graph).original===child;
+ const indirect=parent.evaluated_get(graph).original===parent;
+ const outside=unlinked.evaluated_get(graph)===unlinked;
+ return [direct,indirect,outside,graph.ids.map(id=>id.name).filter(name=>["Child","Child Data","Dependency"].includes(name))];
 "#);
-    assert_eq!(actual,json!(["Child","Dependency","Child Data"]));
+    assert_eq!(actual,json!([true,true,true,["Child","Dependency","Child Data"]]));
 }

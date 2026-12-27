@@ -74,7 +74,10 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
     sim::check_range(CLOTH, &request)?;
     parse_options(&options)?;
     if let Some(reason) = unsupported(ctx, &request.objects)? {
-        return Err(failed(reason).with_hint("Use solver: BLENDER for native cloth."));
+        if options.as_object().is_some_and(|o| o.is_empty()) {
+            return sim::cpu::bake_cpu(ctx, CLOTH, &request);
+        }
+        return Err(failed(reason).with_hint("Use bake.physics with kind: CLOTH and solver: BLENDER for native cloth."));
     }
     bake(ctx, &request, &options)
 }
@@ -191,6 +194,7 @@ pub(crate) fn bake_staged(
             CLOTH,
             request,
             batch,
+            "GPU",
             |ctx, selection| garment::solve(ctx, selection, &options, start, end),
             garment::metrics,
         );
@@ -200,6 +204,7 @@ pub(crate) fn bake_staged(
         CLOTH,
         request,
         batch,
+        "GPU",
         |ctx, selection| solve(ctx, selection, &options, start, end),
         |layer| {
             let mut row = layer.metrics();
@@ -354,6 +359,7 @@ fn solve(
     end: i32,
 ) -> sim::Result<Outcome<Garment>> {
     sim::expose_inputs(ctx.engine, CLOTH, &selection.subjects)?;
+    sim::require_gpu_inputs(ctx.engine, CLOTH, &selection.subjects)?;
     sim::seek(ctx.engine, start)?;
     let engine: &NativeEngine = ctx.engine;
     let contacts = selection
@@ -852,14 +858,14 @@ mod tests {
                 Some(format!("{SHEET}: {property} requires Blender cloth"))
             );
             let error = session
-                .run("cloth.solve", json!({"frames": 2}))
+                .run("cloth.solve", json!({"frames": 2, "preset": "wool_coat"}))
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidState);
             assert_eq!(error.message, reason.unwrap());
-            assert_eq!(
-                error.fix_hint.as_deref(),
-                Some("Use solver: BLENDER for native cloth.")
-            );
+            let hint = error.fix_hint.expect("native cloth fallback");
+            for required in ["bake.physics", "kind: CLOTH", "solver: BLENDER"] {
+                assert!(hint.contains(required), "{hint}");
+            }
             // An object the request leaves out is not looked at.
             let other = check::with_session(&mut session, |ctx| unsupported(ctx, &["Body".into()]))
                 .unwrap();

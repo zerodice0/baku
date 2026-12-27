@@ -1,9 +1,9 @@
 //! Blender's data clipboards, independent of the system text clipboard.
 
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
-use super::animation_editor::{action_area, clipboard_curves, graph_editable};
+use super::animation_editor::{action_area, clipboard_curves, curve_times, graph_editable};
 use super::data_blocks::{operator_bool, operator_int};
-use super::node_edit::{editable as node_editable, tree as node_tree};
+use super::node_edit::{editable as node_editable, finite_vec2, tree as node_tree};
 use ba_core::dom::{KeyframeMerge, KeyframeOffset, KeyframePaste, KeyframeValueOffset};
 
 const FINISHED: &str = "FINISHED";
@@ -16,8 +16,8 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.clipboard_copy", keys: &[], poll: node_editable, run: copy_nodes::<false> },
     Op { id: "node.clipboard_paste", keys: &["offset"], poll: node_editable, run: paste_nodes },
     Op { id: "node.delete_copy_reconnect", keys: &[], poll: node_editable, run: copy_nodes::<true> },
-    Op { id: "view3d.copybuffer", keys: &[], poll: object_mode, run: copy_objects },
-    Op { id: "view3d.pastebuffer", keys: &["autoselect", "active_collection"], poll: object_mode, run: paste_objects },
+    Op { id: "view3d.copybuffer", keys: &[], poll: copy_objects_poll, run: copy_objects },
+    Op { id: "view3d.pastebuffer", keys: &["autoselect", "active_collection"], poll: paste_objects_poll, run: paste_objects },
     Op { id: "anim.world_space_copy", keys: &["range_mode", "start", "end"], poll: world_mode, run: copy_world },
     Op { id: "anim.world_space_paste", keys: &["offset"], poll: world_mode, run: paste_world },
     Op { id: "sequencer.copy", keys: &[], poll: sequencer_copyable, run: copy_strips },
@@ -27,9 +27,10 @@ pub(super) const OPS: &[Op] = &[
 fn copy_keys<const GRAPH: bool>(
     e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let (_, curves, _) = clipboard_curves::<GRAPH>(e, t, false)?;
+    let (space, curves, _) = clipboard_curves::<GRAPH>(e, t, false)?;
+    let times = curve_times(e, t, space)?;
     let frame = e.value(t.scene(e)?)?.int("r.cfra") as i32;
-    if e.editor_copy_keyframes(&curves, frame)? { Ok(FINISHED) }
+    if e.editor_copy_keyframes(&curves, frame, |curve| times.get(curve))? { Ok(FINISHED) }
     else { Err(ShimError::value("No keyframes copied to the internal clipboard")) }
 }
 
@@ -64,7 +65,8 @@ fn paste_keys<const GRAPH: bool>(
     let scene = e.value(t.scene(e)?)?;
     let options = KeyframePaste { time, value, merge, flip, selected_channels, respect_slots: !GRAPH,
         frame: scene.int("r.cfra") as i32, subframe: scene.float("r.subframe") };
-    e.editor_paste_keyframes(&curves, options)?;
+    let times = curve_times(e, t, space)?;
+    e.editor_paste_keyframes(&curves, options, |curve| times.get(curve))?;
     Ok(FINISHED)
 }
 
@@ -80,32 +82,46 @@ fn copy_nodes<const CUT: bool>(
 fn paste_nodes(
     e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    if let Some(offset) = kw.get("offset") {
-        return Err(ShimError::unsupported(format!("offset={offset}: background Blender has no UI scale for screen-coordinate placement")));
-    }
+    let offset = kw.get("offset").map(|v| finite_vec2(v,"offset")).transpose()?;
     let tree = node_tree(e, t)?;
     let snap = e.value(t.scene(e)?)?.follow("toolsettings").is_some_and(|v| v.int("snap_flag_node") & 1 != 0);
-    e.editor_paste_nodes(tree, snap)?;
+    e.transaction(|e| e.editor_paste_nodes(tree,snap,offset))?;
     Ok(FINISHED)
+}
+
+pub(super) fn object_clipboard_path() -> std::path::PathBuf {
+    ba_protocol::platform::state_dir().join("object-clipboard")
 }
 
 fn object_mode(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     t.scene(e).is_ok() && t.active(e).is_none_or(|h| e.value(h).is_ok_and(|v| v.int("mode") == 0))
 }
 
+fn copy_objects_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {t.scene(e).is_ok()}
+fn paste_objects_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
+    t.scene(e).and_then(|h|e.value(h)).is_ok_and(|v|v.ptr("id.lib")==0)
+}
+
 fn copy_objects(
-    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+    e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    if !e.editor_copy_objects(&t.selected(e)?)? { return Err(ShimError::value("No selected objects to copy")); }
+    let selected=t.selected(e)?.into_iter().filter(|&h|e.value(h).is_ok_and(|v|v.ptr("id.lib")==0)).collect::<Vec<_>>();
+    if !e.editor_copy_ids(&selected, &object_clipboard_path())? {
+        reports.push("No valid selected objects to copy".into());
+        return Ok("CANCELLED");
+    }
     Ok(FINISHED)
 }
 
 fn paste_objects(
-    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
+    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>,
 ) -> Rna<&'static str> {
     let autoselect = operator_bool(kw, "autoselect", true)?;
     let collection = operator_bool(kw, "active_collection", true)?;
-    e.editor_paste_objects(t.scene(e)?, collection, autoselect)?;
+    if !e.editor_paste_objects(t.scene(e)?, collection, autoselect, &object_clipboard_path())? {
+        reports.push("No objects to paste".into());
+        return Ok("CANCELLED");
+    }
     Ok(FINISHED)
 }
 
@@ -153,11 +169,12 @@ fn sequencer_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
 }
 
 fn sequencer_copyable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
-    sequencer_area(e,t,mode) && t.scene(e).is_ok_and(|scene| e.ptr(scene,"sequence_editor").is_ok_and(|p| p.is_some()))
+    sequencer_area(e,t,mode) && t.sequencer_scene.map_or_else(|| t.scene(e), Ok)
+        .is_ok_and(|scene| e.ptr(scene,"sequence_editor").is_ok_and(|p| p.is_some()))
 }
 
 fn copy_strips(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let scene = t.scene(e)?;
+    let scene = t.sequencer_scene.map_or_else(|| t.scene(e), Ok)?;
     let editor = e.ptr(scene,"sequence_editor")?.ok_or_else(|| ShimError::missing("sequence editor"))?;
     Ok(if e.vse_copy_clipboard(scene,editor)? { FINISHED } else { "CANCELLED" })
 }
@@ -166,23 +183,15 @@ fn paste_strips(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &
     let keep = operator_bool(kw,"keep_offset",false)?;
     let x = operator_int(kw,"x",0)?;
     let y = operator_int(kw,"y",0)?;
-    let region = t.region.map(|h| e.value(h)).transpose()?;
-    let preview = if let Some(region) = region.filter(|r| r.int("regiontype") == 7) {
-        if keep { Some(None) } else {
-            let to_view = |value: i32, a: &str, b: &str, c: &str, d: &str| -> Rna<f32> {
-                let l = region.int(a);
-                let r = region.int(b);
-                if l == r {
-                    return Err(ShimError::unsupported(format!("x={x}, y={y}: sequencer preview has no View2D mapping")));
-                }
-                Ok(region.float(c) + (value as f32 - l as f32)/(r - l) as f32*(region.float(d)-region.float(c)))
-            };
-            Some(Some([to_view(x,"v2d.mask.xmin","v2d.mask.xmax","v2d.cur.xmin","v2d.cur.xmax")?,
-                       to_view(y,"v2d.mask.ymin","v2d.mask.ymax","v2d.cur.ymin","v2d.cur.ymax")?]))
+    let preview = match t.region {
+        Some(region) if e.value(region)?.int("regiontype") == 7 => {
+            Some(if keep { None } else { Some(e.screen_view2d_region_to_view(region, [x as f32, y as f32])?) })
         }
-    } else { None };
-    let scene = t.scene(e)?;
+        _ => None,
+    };
+    let scene = t.sequencer_scene.map_or_else(|| t.scene(e), Ok)?;
     let editor = e.vse_editor_create(scene)?;
-    e.vse_paste_clipboard(scene,editor,keep,preview)?;
+    let pasted = e.vse_paste_clipboard(scene,editor,keep,preview)?;
+    super::sequencer_media::place_timeline_group(e, t, &pasted, true)?;
     Ok(FINISHED)
 }

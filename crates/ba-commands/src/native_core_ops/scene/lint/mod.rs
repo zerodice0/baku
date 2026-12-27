@@ -901,12 +901,9 @@ fn handle(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, C
                     .is_none_or(|kind| policy.keep(kind))
         })
         .partition(|row| row["severity"] == "info");
-    let listed = params["objects"].as_array();
     for message in ctx.engine.warnings() {
         let object = warning_object(message);
-        if let (Some(listed), Some(name)) = (listed, object)
-            && !listed.iter().any(|value| value.as_str() == Some(name))
-        {
+        if object.is_some_and(|name| !selected.iter().any(|entry| entry.info.name == name)) {
             continue;
         }
         let kind = warning_kind(message);

@@ -632,7 +632,7 @@ fn p0_audit11_and_13_gltf_extensions_webp_ktx2_bump_orm_mask_and_modifiers() {
     let mut mir_eng = NativeEngine::new().unwrap();
     let built = super::scene::build(
         &mut mir_eng,
-        &mirrored,
+        &mut mirrored,
         &super::scene::BuildOptions {
             merge_vertices: false,
             merge_material_slots: true,

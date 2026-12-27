@@ -42,8 +42,7 @@ function __bl_b3_same(a, b) {
 /* obj_bb_minmax (object_quick_effects.py): the world-space bounds of an object's bound box. */
 function __bl_b3_bb_minmax(obj, min_co, max_co) {
   const matrix = obj.matrix_world;
-  for (let i = 0; i < 8; i++) {
-    const corner = obj.bound_box[i];
+  for (const corner of obj.bound_box) {
     const bb = matrix.matmul(Vector([corner[0], corner[1], corner[2]]));
     for (let axis = 0; axis < 3; axis++) {
       if (bb[axis] < min_co[axis]) {
@@ -280,10 +279,12 @@ __bl_register("object.quick_liquid", {
     const node_out = nodes.new({ type: "ShaderNodeOutputMaterial" });
     node_out.location = __bl_b3_grid_location(6, 1);
     const node_glass = nodes.new({ type: "ShaderNodeBsdfGlass" });
+    node_glass.name = "Glass BSDF";
     node_glass.location = __bl_b3_grid_location(4, 1);
     links.new(node_glass.outputs["BSDF"], node_out.inputs["Surface"]);
     node_glass.inputs["IOR"].default_value = 1.33;
     const node_absorption = nodes.new({ type: "ShaderNodeVolumeAbsorption" });
+    node_absorption.name = "Volume Absorption";
     node_absorption.location = __bl_b3_grid_location(4, 2);
     links.new(node_absorption.outputs["Volume"], node_out.inputs["Volume"]);
     node_absorption.inputs["Color"].default_value = [0.8, 0.9, 1.0, 1.0];

@@ -11,6 +11,8 @@ use psychoscript::{Args, HostCtx, HostError, HostValue, Val};
 use serde_json::{Value, json};
 
 pub(super) mod apidata;
+mod preferences;
+mod project;
 mod animation;
 mod apimesh;
 mod geometry;
@@ -18,10 +20,12 @@ mod grease_pencil;
 mod library;
 pub(super) mod mesh_edit;
 mod modifiers;
-mod render;
+pub(super) mod render;
+pub(super) mod file_exr;
 pub(super) mod vse;
 mod freestyle;
 mod particles;
+mod xr;
 
 type Host = Result<HostValue, HostValue>;
 type Rna<T> = Result<T, ShimError>;
@@ -133,7 +137,7 @@ fn step_vm<'a>(
 
 fn vm_number(args: &Args<'_>, index: usize) -> Rna<f64> {
     args.get(index).as_f64()
-        .ok_or_else(|| ShimError::invalid(format!("expected a number as argument {index}")))
+        .ok_or_else(|| ShimError::rna_type(format!("expected a number as argument {}", index + 1)))
 }
 
 fn object_name<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
@@ -198,8 +202,13 @@ fn object_location<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, 
 fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     step_vm(cx, |cx, run| {
         let handle = run.refs.record(vm_number(&args, 0)?)?;
-        let columns = run.engine.object_world_matrix(handle)
-            .map_err(|e| at(run, &RnaRef::Record(handle), "matrix_world", e))?;
+        let original = args.get(2).as_bool() != Some(true);
+        let columns = if original && let Some(matrix) = run.engine.transform_original_matrix(handle) {
+            matrix
+        } else {
+            evaluated_world(run, handle)
+                .map_err(|e| at(run, &RnaRef::Record(handle), "matrix_world", e))?
+        };
         if args.get(1).as_bool() == Some(true) {
             return Ok(if columns[0].is_finite() {
                 Val::undefined()
@@ -220,10 +229,28 @@ fn object_matrix_world<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'
     })
 }
 
+/// An Action edited without a new evaluation still poses its objects as it was before.
+fn evaluated_world(run: &Run<'_>, object: ba_core::dom::Handle) -> Rna<[f32; 16]> {
+    let mut owner = (!run.pending_actions.is_empty()).then_some(object);
+    while let Some(handle) = owner {
+        if let Some(ad) = run.engine.ptr(handle, "adt")?
+            && let Some(action) = run.engine.ptr(ad, "action")?
+            && let Some((previous, _)) = run.pending_actions.get(&action.owner())
+        {
+            if let Some(columns) = run.engine.object_world_matrix_before(previous, object)? {
+                return Ok(columns);
+            }
+            break;
+        }
+        owner = run.engine.ptr(handle, "parent")?;
+    }
+    run.engine.object_world_matrix(object)
+}
+
 pub(super) fn number(args: &[HostValue], index: usize) -> Rna<f64> {
     match args.get(index) {
         Some(HostValue::Number(n)) => Ok(*n),
-        _ => Err(ShimError::invalid(format!(
+        _ => Err(ShimError::rna_type(format!(
             "expected a number as argument {}",
             index + 1
         ))),
@@ -237,7 +264,7 @@ fn text(args: &[HostValue], index: usize) -> Rna<String> {
 fn text_ref(args: &[HostValue], index: usize) -> Rna<std::borrow::Cow<'_, str>> {
     match args.get(index) {
         Some(HostValue::String(s)) => Ok(s.to_string_lossy()),
-        _ => Err(ShimError::invalid(format!(
+        _ => Err(ShimError::rna_type(format!(
             "expected a string as argument {}",
             index + 1
         ))),
@@ -257,7 +284,7 @@ fn reference_of(run: &Run<'_>, value: Option<&HostValue>) -> Rna<Option<RnaRef>>
         None | Some(HostValue::Undefined | HostValue::Null) => Ok(None),
         Some(value) => match value.get("__r") {
             Some(HostValue::Number(id)) => run.refs.get(*id).map(Some),
-            _ => Err(ShimError::value("expected a data-block")),
+            _ => Err(ShimError::rna_type("expected a data-block")),
         },
     }
 }
@@ -265,7 +292,7 @@ fn reference_of(run: &Run<'_>, value: Option<&HostValue>) -> Rna<Option<RnaRef>>
 fn record_of(run: &Run<'_>, value: Option<&HostValue>) -> Rna<Handle> {
     match reference_of(run, value)? {
         Some(RnaRef::Record(handle)) => Ok(handle),
-        _ => Err(ShimError::value("expected a data-block")),
+        _ => Err(ShimError::rna_type("expected a data-block")),
     }
 }
 
@@ -356,7 +383,7 @@ fn float_value(value: f32) -> HostValue {
 }
 
 /// The name bpy gives a record's type.
-fn type_name(sdna: &str) -> String {
+pub(super) fn type_name(sdna: &str) -> String {
     match sdna {
         "Lamp" => "Light".into(),
         "VFont" => "VectorFont".into(),
@@ -371,8 +398,12 @@ fn type_name(sdna: &str) -> String {
         "bNodePanelState" => "NodePanelState".into(),
         "bConstraint" => "Constraint".into(),
         "bPose" => "Pose".into(),
+        "bDopeSheet" => "DopeSheet".into(),
         "bPoseChannel" => "PoseBone".into(),
+        "ChannelDriver" => "Driver".into(),
         "DriverVar" => "DriverVariable".into(),
+        "ClothSimSettings" => "ClothSettings".into(),
+        "ClothCollSettings" => "ClothCollisionSettings".into(),
         "bDeformGroup" => "VertexGroup".into(),
         "TimeMarker" => "TimelineMarker".into(),
         "Tex" => "Texture".into(),
@@ -380,6 +411,8 @@ fn type_name(sdna: &str) -> String {
         "CameraBGImage" => "CameraBackgroundImage".into(),
         "VPaint" => "VertexPaint".into(),
         "ImagePaintSettings" => "ImagePaint".into(),
+        "GP_Interpolate_Settings" => "GPencilInterpolateSettings".into(),
+        "GP_Sculpt_Guide" => "GPencilSculptGuide".into(),
         "bMotionPath" => "MotionPath".into(),
         "CharInfo" => "TextCharacterFormat".into(),
         "KS_Path" => "KeyingSetPath".into(),
@@ -390,9 +423,23 @@ fn type_name(sdna: &str) -> String {
         "bScreen" => "Screen".into(),
         "ScrArea" => "Area".into(),
         "ARegion" => "Region".into(),
+        "ViewLayerAOV" => "AOV".into(),
+        "ViewLayerLightgroup" => "Lightgroup".into(),
         "View3D" => "SpaceView3D".into(),
         "SpaceFile" => "SpaceFileBrowser".into(),
         "SpaceImage" => "SpaceImageEditor".into(),
+        "SpaceNode" => "SpaceNodeEditor".into(),
+        "SpaceText" => "SpaceTextEditor".into(),
+        "SpaceSeq" => "SpaceSequenceEditor".into(),
+        "SpaceClip" => "SpaceClipEditor".into(),
+        "SpaceGraph" | "SpaceIpo" => "SpaceGraphEditor".into(),
+        "SpaceAction" => "SpaceDopeSheetEditor".into(),
+        "SpaceNla" => "SpaceNLA".into(),
+        "SpaceOops" => "SpaceOutliner".into(),
+        "SpaceButs" => "SpaceProperties".into(),
+        "SpaceUserPref" => "SpacePreferences".into(),
+        "SpaceLink" => "Space".into(),
+        "bNodeTreePath" => "NodeTreePath".into(),
         "wmWindow" => "Window".into(),
         "wmWindowManager" => "WindowManager".into(),
         "KeyBlock" => "ShapeKey".into(),
@@ -432,6 +479,23 @@ fn context_mode(run: &Run<'_>) -> String {
     }
 }
 
+fn constraint_type_name(sdna: &str) -> &str {
+    match sdna {
+        "bRotLimitConstraint" => "LimitRotationConstraint",
+        "bLocLimitConstraint" => "LimitLocationConstraint",
+        "bSizeLimitConstraint" => "LimitScaleConstraint",
+        "bRotateLikeConstraint" => "CopyRotationConstraint",
+        "bLocateLikeConstraint" => "CopyLocationConstraint",
+        "bSizeLikeConstraint" => "CopyScaleConstraint",
+        "bLockTrackConstraint" => "LockedTrackConstraint",
+        "bDistLimitConstraint" => "LimitDistanceConstraint",
+        "bMinMaxConstraint" => "FloorConstraint",
+        "bTransLikeConstraint" => "CopyTransformsConstraint",
+        "bSameVolumeConstraint" => "MaintainVolumeConstraint",
+        _ => sdna.strip_prefix('b').unwrap_or(sdna),
+    }
+}
+
 fn typed_name(run: &Run<'_>, reference: &RnaRef) -> String {
     match reference {
         RnaRef::Data => "BlendData".into(),
@@ -448,6 +512,9 @@ fn typed_name(run: &Run<'_>, reference: &RnaRef) -> String {
                 if value.ty()=="bNodeTree" {
                     let idname=value.string("idname");
                     if matches!(idname,"ShaderNodeTree"|"GeometryNodeTree"|"CompositorNodeTree"|"TextureNodeTree") {return idname.to_owned();}
+                }
+                if value.ty() == "bConstraint" && let Some(data) = value.follow("data") {
+                    return constraint_type_name(data.ty()).to_owned();
                 }
                 type_name(value.ty())
             }),
@@ -515,8 +582,20 @@ fn info(args: Vec<HostValue>) -> Host {
             _ => None,
         };
         let parent = match &reference {
-            RnaRef::Children(h, key) if matches!(key.as_str(), "freestyle_settings.linesets" | "materials" | "modifiers") =>
+            RnaRef::Children(h, key) if matches!(key.as_str(), "freestyle_settings.linesets" | "materials" | "modifiers"
+                | "tracks" | "plane_tracks" | "markers" | "reconstruction.cameras") || key.starts_with("tracking.")
+                || key == "points" && owner.as_deref() == Some("CurveProfile")
+                || key == "layers" && owner.as_deref() == Some("Mask")
+                || key == "splines" && owner.as_deref() == Some("MaskLayer")
+                || key == "path" && owner.as_deref() == Some("SpaceNodeEditor") =>
                 Some(("parent", HostValue::Number(run.refs.intern(RnaRef::Record(*h))))),
+            _ => None,
+        };
+        // The record a collection belongs to, so interface code can name it as `owner.key`.
+        let holder = match &reference {
+            RnaRef::Children(h, _) => {
+                Some(("p", HostValue::Number(run.refs.intern(RnaRef::Record(*h)))))
+            }
             _ => None,
         };
         let ty = typed_name(run, &reference);
@@ -537,8 +616,74 @@ fn info(args: Vec<HostValue>) -> Host {
             .into_iter()
             .chain(owner.map(|owner| ("owner", HostValue::from(owner))))
             .chain(parent)
+            .chain(holder)
             .chain(label),
         ))
+    })
+}
+
+fn outliner_row_value(run: &mut Run<'_>,tree: &ba_core::dom::outliner_tree::OutlinerTree,index: usize,visible: bool) -> HostValue {
+    let row=&tree.rows[index];
+    let strip_type=|run: &Run<'_>,row: &ba_core::dom::outliner_tree::OutlinerRow|
+        (row.kind()==26).then(||row.target.and_then(|id|run.engine.value(id).ok()).map(|strip|strip.int("type"))).flatten()
+            .map_or(HostValue::Null,|kind|HostValue::Number(kind as f64));
+    let strip=strip_type(run,row);
+    let children=if row.closed() {
+        let icons=tree.closed_icons(run.engine,index);
+        HostValue::array(icons.into_iter().map(|(child,count)|HostValue::object([
+            ("kind",HostValue::Number(f64::from(child.kind()))),
+            ("strip_type",strip_type(run,child)),
+            ("target",child.target.map_or(HostValue::Null,|id|wrap_record(run,id))),
+            ("label",HostValue::from(child.label.as_str())),
+            ("count",HostValue::Number(count as f64)),
+        ])))
+    }else{HostValue::Null};
+    let mut handle=|value: Option<Handle>| value.map_or(HostValue::Null,|id|wrap_record(run,id));
+    HostValue::object([
+        ("closed_children",children),
+        ("index",HostValue::Number(index as f64)),
+        ("parent",row.parent().map_or(HostValue::Null,|p|HostValue::Number(p as f64))),
+        ("depth",HostValue::Number(row.depth() as f64)),
+        ("kind",HostValue::Number(f64::from(row.kind()))),
+        ("strip_type",strip),
+        ("label",HostValue::from(row.label.as_str())),
+        ("target",handle(row.target)),
+        ("collection",handle(row.collection)),
+        ("layer",handle(row.layer_collection)),
+        ("owner",handle(row.owner)),
+        ("property",row.rna.as_ref().map_or(HostValue::Null,|p|HostValue::from(p.path.as_str()))),
+        ("value_field",row.value_field.as_ref().map_or(HostValue::Null,|field|HostValue::object([
+            ("identifier",HostValue::from(field.identifier.as_str())),
+            ("element",field.element.map_or(HostValue::Null,|index|HostValue::Number(index as f64))),
+            ("pointer",HostValue::Bool(field.pointer)),
+        ]))),
+        ("visible",HostValue::Bool(visible)),
+        ("closed",HostValue::Bool(row.closed())),
+        ("has_children",HostValue::Bool(row.lazy_children||tree.rows.get(index+1).is_some_and(|next|next.parent()==Some(index)))),
+        ("selected",HostValue::Bool(row.selected())),
+        ("active",HostValue::Bool(row.active())),
+        ("renaming",HostValue::Bool(row.renaming())),
+    ])
+}
+
+pub(super) fn ui_region_categories(args: Vec<HostValue>) -> Host {
+    step("uicategories", |run| {
+        let RnaRef::Record(region) = run.refs.get(number(&args, 0)?)? else {
+            return Err(ShimError::rna_type("expected a Region"));
+        };
+        let history = HostValue::array(run.engine.screen_panel_category_history(region)?.map(HostValue::from));
+        match args.get(1) {
+            Some(HostValue::Array(values)) => {
+                let categories = values.iter().map(|value| match value {
+                    Some(HostValue::String(name)) => Ok(name.to_string()),
+                    _ => Err(ShimError::rna_type("expected a panel category string")),
+                }).collect::<Rna<Vec<_>>>()?;
+                run.engine.screen_set_panel_categories(region, categories);
+            }
+            None | Some(HostValue::Undefined) => {}
+            _ => return Err(ShimError::rna_type("expected a list of panel categories")),
+        }
+        Ok(history)
     })
 }
 
@@ -555,12 +700,40 @@ fn get(args: Vec<HostValue>) -> Host {
                 if key == "name" {
                     return Ok(HostValue::from(value.id_name()));
                 }
+                if let Some(columns) = run.engine.transform_original_matrix(handle) {
+                    return Ok(HostValue::array(columns.map(float_value)));
+                }
                 if value.ptr("adt") == 0 {
                     let columns = run.engine.object_world_matrix(handle)
                         .map_err(|e| at(run, &reference, &key, e))?;
                     return Ok(HostValue::array(columns.map(float_value)));
                 }
             }
+        }
+        if key.ends_with("_grid") && let RnaRef::Record(handle) = &reference
+            && let Some(values) = run.engine.fluid_rna_grid(*handle,&key).map_err(|e|at(run,&reference,&key,e))?
+        {
+            return Ok(HostValue::TypedArray(psychoscript::TypedArray::from_f32(&values)));
+        }
+        if key == "sample_overlay" && let RnaRef::Record(space)=&reference
+            && run.engine.value(*space)?.ty()=="SpaceImage"
+        {
+            return Ok(run.engine.image_editor_sample_overlay(*space).map_or(HostValue::Null,|s|{
+                HostValue::from_json(&json!({"pixel":s.pixel,"tile":s.tile,"region_position":s.region_position,
+                    "size":s.sample_size,"rgba":s.rgba,"linear_rgb":s.linear_rgb}))
+            }));
+        }
+        if key == "outliner_rows" && let RnaRef::Record(handle) = &reference
+            && matches!(run.engine.value(*handle)?.ty(), "SpaceOutliner" | "SpaceOops")
+        {
+            let scene = run.engine.active_scene()?;
+            let tree = run.engine.outliner_tree(*handle, scene, apidata::outliner_properties)?;
+            let mut visible = tree.visible().into_iter().peekable();
+            return Ok(HostValue::array((0..tree.rows.len()).map(|index| {
+                let is_visible = visible.peek() == Some(&index);
+                if is_visible { visible.next(); }
+                outliner_row_value(run,&tree,index,is_visible)
+            })));
         }
         if key == "bakes" && let RnaRef::Record(handle) = &reference
             && run.engine.value(*handle)?.ty() == "NodesModifierData"
@@ -570,6 +743,70 @@ fn get(args: Vec<HostValue>) -> Host {
         }
         if matches!(reference, RnaRef::Data) && key == "is_dirty" {
             return Ok(HostValue::Bool(run.is_dirty()));
+        }
+        if matches!(reference, RnaRef::Data) {
+            if key == "remote_asset_listing" {
+                return Ok(HostValue::from_json(&super::ops::remote_asset_listing(run)?));
+            }
+            if key == "remote_asset_jobs" && !run.policy.confined() {
+                return Ok(HostValue::from_json(&run.engine.asset_jobs_json()));
+            }
+        }
+        if matches!(&key[..], "is_animation_playing" | "show_fullscreen" | "show_statusbar")
+            && let RnaRef::Record(handle) = &reference
+            && let screen = run.engine.value(*handle)?
+            && screen.ty() == "bScreen"
+        {
+            let visible = match &key[..] {
+                "is_animation_playing" => run.engine.screen_playback(*handle).is_some(),
+                "show_fullscreen" => matches!(screen.int("state"), 1 | 2),
+                _ => screen.int("flag") & 2 == 0,
+            };
+            return Ok(HostValue::Bool(visible));
+        }
+        if key=="search_filter"
+            && let RnaRef::Record(handle)=&reference
+            && run.engine.value(*handle)?.ty()=="ARegion"
+        {
+            return Ok(HostValue::from(run.engine.screen_region_search(*handle)));
+        }
+        if matches!(&key[..], "_studio_screen_state" | "_studio_region_layout" | "_studio_playback" | "_studio_view_states")
+            && let RnaRef::Record(handle) = &reference
+        {
+            let record = run.engine.value(*handle)?;
+            match (record.ty(), &key[..]) {
+                ("bScreen", "_studio_screen_state") => return Ok(HostValue::Number(record.int("state") as f64)),
+                ("bScreen", "_studio_playback") => {
+                    return Ok(HostValue::from_json(&run.engine.screen_playback(*handle).map_or(Value::Null, |timer| {
+                        json!({"reverse":timer.reverse,"sync":timer.sync})
+                    })));
+                }
+                ("ARegion", "_studio_view_states") => {
+                    let states=record.list("view_states").filter_map(|view| {
+                        let name=view.string("idname");
+                        let handle=run.engine.screen_view_state(*handle,name).ok()??;
+                        let items=run.engine.screen_view_items(handle);
+                        Some(json!({"id":name,"record":handle.token(),"filter_visible":view.int("state.flag")&1!=0,
+                            "search":view.string("state.search_string"),"scroll":view.int("state.scroll_offset"),
+                            "active":items.and_then(|s|s.active.as_deref()),"selected":items.map(|s|&s.selected),
+                            "renaming":items.and_then(|s|s.renaming.as_deref()),"collapsed":items.map(|s|&s.collapsed)}))
+                    }).collect::<Vec<_>>();
+                    return Ok(HostValue::from_json(&json!(states)));
+                }
+                ("ARegion", "_studio_region_layout") => {
+                    return Ok(HostValue::from_json(&json!({
+                        "alignment": record.int("alignment") & 15,
+                        "sizex": record.int("sizex"),
+                        "hidden": record.int("flag") & 1 != 0,
+                        "filter_visible": record.int("flag") & (1<<13) != 0,
+                        "filter_focus": run.engine.screen_focused_widget(*handle).map(|(target,field)|
+                            json!({"record":target.token(),"property":field})),
+                        "bounds": [record.int("winrct.xmin"),record.int("winrct.ymin"),
+                                   record.int("winrct.xmax"),record.int("winrct.ymax")]
+                    })));
+                }
+                _ => {}
+            }
         }
         if let Some(value) = apidata::get(run, &reference, &key)
             .map_err(|error| at(run, &reference, &key, error))?
@@ -682,13 +919,16 @@ fn get(args: Vec<HostValue>) -> Host {
                 _ => value,
             })),
             Err(error) if error.code == BA_ERR_NOT_FOUND => Ok(match &reference {
-                RnaRef::Record(handle) if run.engine.generated_rna_subrecord(*handle, &key)? => {
-                    HostValue::from_json(&json!({"__rna_subrecord": true}))
+                RnaRef::Record(handle) => {
+                    if let Some(ty) = run.engine.generated_rna_subrecord(*handle, &key)? {
+                        HostValue::from_json(&json!({"__rna_subrecord": ty}))
+                    } else {
+                        match described(run.engine, *handle, &key)? {
+                            Some(value) => HostValue::from_json(&value),
+                            None => HostValue::Undefined,
+                        }
+                    }
                 }
-                RnaRef::Record(handle) => match described(run.engine, *handle, &key)? {
-                    Some(value) => HostValue::from_json(&value),
-                    None => HostValue::Undefined,
-                },
                 _ => HostValue::Undefined,
             }),
             Err(error) => Err(at(run, &reference, &key, error)),
@@ -696,34 +936,42 @@ fn get(args: Vec<HostValue>) -> Host {
     })
 }
 
-/// Whether animation may reach the record: its data-block has animation data, or it is part
-/// of a node tree, which holds its own.
-fn may_be_animated(run: &Run<'_>, handle: Handle) -> bool {
+/// Node animation belongs to the tree, including trees embedded in another ID.
+fn may_be_animated(run: &Run<'_>, handle: Handle, reading: bool) -> bool {
     let Ok(value) = run.engine.value(handle) else {
         return false;
     };
-    if matches!(value.ty(), "bNode" | "bNodeSocket" | "bNodeTree") {
-        return true;
+    if matches!(value.ty(), "bNode" | "bNodeSocket") {
+        // A write is held even if this script gives the tree animation later.
+        if !reading {
+            return true;
+        }
+        let Some(owner) = value.file().get(handle.owner()) else { return false; };
+        let tree = if owner.ty() == "bNodeTree" { Some(owner) } else { owner.follow("nodetree") };
+        // Do not build a socket's action path (which searches the tree) for an unanimated tree.
+        return tree.is_some_and(|tree| tree.ptr("adt") != 0);
     }
-    let owner = if value.field("id.name").is_some() {
-        Some(value)
-    } else {
-        value.get(handle.owner())
-    };
-    owner.is_some_and(|owner| owner.field("adt").is_some() && owner.ptr("adt") != 0)
+    if value.ty() == "bNodeTree" {
+        return !reading || value.ptr("adt") != 0;
+    }
+    let owner = if value.field("id.name").is_some() { Some(value) } else { value.get(handle.owner()) };
+    owner.is_some_and(|owner| owner.ptr("adt") != 0)
 }
 
 /// A property as the scene's frame has it: where an F-curve or a driver animates an element,
 /// its value at the current frame, as Blender's last evaluation left it in the data-block.
 /// What the program wrote since the frame last changed is still what it wrote.
 fn animated(run: &Run<'_>, handle: Handle, key: &str, authored: Value) -> Value {
+    if run.apidata_graphs.is_active() {
+        return authored;
+    }
     let scalar = |value: &Value| matches!(value, Value::Number(_) | Value::Bool(_));
     let len = match &authored {
         Value::Array(items) if !items.is_empty() && items.iter().all(scalar) => items.len(),
         value if scalar(value) => 1,
         _ => return authored,
     };
-    if !may_be_animated(run, handle) || run.held.contains(&(handle, key.to_owned(), -1)) {
+    if !may_be_animated(run, handle, true) || run.held.contains(&(handle, key.to_owned(), -1)) {
         return authored;
     }
     let Ok(Some(sampled)) = run.engine.animated_values_with_actions(handle, key, len, |action| {
@@ -758,7 +1006,7 @@ fn animated(run: &Run<'_>, handle: Handle, key: &str, authored: Value) -> Value 
 
 /// The program wrote the property: it reads back what it wrote until the frame changes.
 fn hold(run: &mut Run<'_>, handle: Handle, key: &str, index: i32) {
-    if may_be_animated(run, handle) {
+    if !run.apidata_graphs.is_active() && may_be_animated(run, handle, false) {
         run.held.insert((handle, key.to_owned(), index));
         if index < 0 {
             run.clobbered
@@ -790,7 +1038,7 @@ fn hold(run: &mut Run<'_>, handle: Handle, key: &str, index: i32) {
 
 /// Before keying, materialize the frame sample without reporting it as a script write.
 fn settle(run: &mut Run<'_>, handle: Handle, path: &str) -> Rna<()> {
-    if !may_be_animated(run, handle) {
+    if !may_be_animated(run, handle, true) {
         return Ok(());
     }
     let Ok(authored) = run.engine.get_json(handle, path) else {
@@ -850,6 +1098,16 @@ fn has(args: Vec<HostValue>) -> Host {
             return Ok(HostValue::Bool(true));
         }
         if let RnaRef::Record(handle) = &reference
+            && let Ok(record) = run.engine.value(*handle)
+            && match (record.ty(), key.as_str()) {
+                ("ScrArea", "type" | "ui_type") | ("bScreen", "show_statusbar") => true,
+                ("bScreen", "_studio_history") => run.engine.screen_editor_attached(),
+                _ => false,
+            }
+        {
+            return Ok(HostValue::Bool(true));
+        }
+        if let RnaRef::Record(handle) = &reference
             && run.engine.kind(*handle).ok() == Some(Kind::FCurve)
             && key == "data_path"
         {
@@ -887,6 +1145,44 @@ fn set(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let reference = run.refs.get(number(&args, 0)?)?;
         let key = text(&args, 1)?;
+        if key == "_studio_history" && run.engine.screen_editor_attached()
+            && let RnaRef::Record(handle) = &reference
+            && run.engine.value(*handle)?.ty() == "bScreen"
+        {
+            match args.get(2) {
+                Some(HostValue::Bool(false)) => run.engine.editor_undo_ensure_baseline()?,
+                Some(HostValue::Bool(true)) => run.engine.editor_undo_push()?,
+                _ => return Err(ShimError::value("_studio_history expects a boolean")),
+            }
+            return Ok(HostValue::Undefined);
+        }
+        if key=="search_filter"
+            && let RnaRef::Record(handle)=&reference
+            && run.engine.value(*handle)?.ty()=="ARegion"
+        {
+            let Some(HostValue::String(value))=args.get(2) else {
+                return Err(ShimError::value("search_filter expects a string"));
+            };
+            run.engine.screen_set_region_search(*handle,value.to_string_lossy().into_owned());
+            return Ok(HostValue::Undefined);
+        }
+        if key == "show_statusbar"
+            && let RnaRef::Record(handle) = &reference
+            && let screen = run.engine.value(*handle)?
+            && screen.ty() == "bScreen"
+        {
+            use ba_core::dom::screen_fields::ScreenField;
+            let Some(HostValue::Bool(visible)) = args.get(2) else {
+                return Err(ShimError::value("show_statusbar expects a boolean"));
+            };
+            let flag = screen.int("flag");
+            let next = if *visible { flag & !2 } else { flag | 2 };
+            if next != flag {
+                run.engine.screen_fields(&[(*handle, &[ScreenField::Int("flag", next)])])?;
+                run.touched = true;
+            }
+            return Ok(HostValue::Undefined);
+        }
         if key == "data_path"
             && let RnaRef::Record(handle) = &reference
             && run.engine.kind(*handle).ok() == Some(Kind::FCurve)
@@ -925,6 +1221,31 @@ fn set(args: Vec<HostValue>) -> Host {
                 RnaValue::Value(to_json(value).map_err(|error| at(run, &reference, &key, error))?)
             }
         };
+        if matches!(key.as_str(),"type"|"ui_type")
+            && let RnaRef::Record(area)=&reference
+            && run.engine.value(*area).is_ok_and(|v|v.ty()=="ScrArea")
+        {
+            let RnaValue::Value(Value::String(name))=value else {
+                return Err(at(run,&reference,&key,ShimError::value("area editor type must be an enum identifier")));
+            };
+            let scene=run.engine.active_scene()?;
+            let changed=run.engine.screen_set_space(*area,scene,&name,key=="ui_type",false)
+                .map_err(|error|at(run,&reference,&key,error))?;
+            run.touched|=changed;
+            return Ok(HostValue::Undefined);
+        }
+        if key == "name"
+            && run.apidata_graphs.is_active()
+            && let RnaRef::Record(handle) = &reference
+            && run.engine.value(*handle)?.ty() == "ViewLayer"
+        {
+            let RnaValue::Value(Value::String(name)) = value else {
+                return Err(at(run, &reference, &key, ShimError::value("expected a string")));
+            };
+            run.engine.tracking_view_layer_rename(*handle, &name)
+                .map_err(|error| at(run, &reference, &key, error))?;
+            return Ok(HostValue::Undefined);
+        }
         reference
             .set(run.engine, &key, value)
             .map_err(|error| at(run, &reference, &key, error))?;
@@ -961,32 +1282,52 @@ fn item_at(args: Vec<HostValue>) -> Host {
     })
 }
 
+fn named_handle(run: &Run<'_>, reference: &RnaRef, name: &str) -> Rna<Option<Handle>> {
+    if let RnaRef::Children(owner, key) = reference {
+        match (run.engine.value(*owner)?.ty(), key.as_str()) {
+            ("Object", "modifiers") => return modifiers::item_named(run, *owner, name),
+            ("FCurve" | "NlaStrip", "modifiers") => return animation::item_named(run, *owner, key, name),
+            ("LayerCollection", "children") => return render::item_named(run, *owner, key, name),
+            ("bNode", "inputs" | "outputs") => {
+                if let Some(socket) = reference.named(run.engine, name)? { return Ok(Some(socket)) }
+                return Ok(reference.items(run.engine)?.into_iter().find(|&socket| {
+                    run.engine.value(socket).is_ok_and(|v| {
+                        v.string("name") == name || v.string("identifier") == name
+                    })
+                }));
+            }
+            _ => (),
+        }
+    }
+    reference.named(run.engine, name)
+}
+
 /// The item of a name, or -1.
-fn item_named(args: Vec<HostValue>) -> Host {
-    step("D", |run| {
-        let reference = run.refs.get(number(&args, 0)?)?;
-        let name = text(&args, 1)?;
-        let found = match &reference {
-            RnaRef::Children(owner, key) => match (run.engine.value(*owner)?.ty(), key.as_str()) {
-                ("Object", "modifiers") => modifiers::item_named(run, *owner, &name)?,
-                ("FCurve" | "NlaStrip", "modifiers") => animation::item_named(run, *owner, key, &name)?,
-                ("LayerCollection", "children") => render::item_named(run, *owner, key, &name)?,
-                ("bNode", "inputs" | "outputs") => match reference.named(run.engine, &name)? {
-                    Some(socket) => Some(socket),
-                    None => reference.items(run.engine)?.into_iter().find(|&socket| {
-                        run.engine.value(socket).is_ok_and(|v| {
-                            v.string("name") == name || v.string("identifier") == name
-                        })
-                    }),
-                },
-                _ => reference.named(run.engine, &name)?,
-            },
-            _ => reference.named(run.engine, &name)?,
+fn item_named<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let reference = run.refs.get_ref(vm_number(&args, 0)?)?;
+        let name = cx.text(args.get(1)).ok_or_else(|| ShimError::value("expected a name"))?;
+        let Some(handle) = named_handle(run, reference, &name)? else { return Ok(Val::num(-1.)) };
+        let document = run.engine.document();
+        let typed = |label| document.id_block_meta(handle.old()).is_some_and(|block| {
+            document.dna().structure(block.sdna).is_some_and(|record| record.name == label && block.len >= record.size)
+        });
+        let (label, tag) = match reference {
+            RnaRef::Ids(Kind::Object) if typed("Object") => ("Object", REF_TAG),
+            RnaRef::Ids(Kind::Mesh) if typed("Mesh") => ("Mesh", 2. * REF_TAG),
+            _ => ("", 0.),
         };
-        Ok(match found {
-            Some(handle) => wrap_record(run, handle),
-            None => HostValue::Number(-1.),
-        })
+        let id = run.refs.intern_known(RnaRef::Record(handle), label);
+        Ok(Val::num(id + tag))
+    })
+}
+
+fn python_item_named(args: Vec<HostValue>) -> Host {
+    step("D", |run| {
+        let reference = run.refs.get_ref(number(&args, 0)?)?;
+        let name = text_ref(&args, 1)?;
+        let found = named_handle(run, reference, &name)?;
+        Ok(found.map_or(HostValue::Number(-1.), |handle| wrap_record(run, handle)))
     })
 }
 
@@ -1350,7 +1691,12 @@ fn create(args: Vec<HostValue>) -> Host {
                             ));
                         }
                     };
-                    run.engine.create_link(*owner, from.0, from.1, to.0, to.1)?
+                    let flag = |index, default| match args.get(index) {
+                        Some(HostValue::Bool(value)) => Ok(*value),
+                        None | Some(HostValue::Undefined) => Ok(default),
+                        _ => Err(ShimError::value("expected a boolean node link option")),
+                    };
+                    run.engine.create_rna_link(*owner, from, to, flag(3, true)?, flag(4, false)?)?
                 }
                 other => {
                     if matches!(other, "timeline_markers" | "markers") {
@@ -1577,6 +1923,118 @@ fn unlink(args: Vec<HostValue>) -> Host {
     })
 }
 
+enum ScalarProperty {
+    CustomInt,
+    PlainFloat { min: f64, max: f64 },
+}
+
+pub(super) struct BoundScalarProperty {
+    reference: f64,
+    handle: Handle,
+    key: String,
+    storage: ScalarProperty,
+    value: f64,
+    original: f64,
+    writable: bool,
+}
+
+impl ScalarProperty {
+    fn is_custom(&self) -> bool { matches!(self, Self::CustomInt) }
+
+    fn encode(&self, input: f64) -> Option<f64> {
+        match *self {
+            Self::CustomInt if f64::from(input as i32) == input => Some(input),
+            Self::PlainFloat { min, max } if (min..=max).contains(&input) => Some(f64::from(input as f32)),
+            _ => None,
+        }
+    }
+}
+
+impl Run<'_> {
+    pub(super) fn flush_scalar_property(&mut self) -> Rna<()> {
+        if let Some(property) = self.scalar_property.take()
+            && property.value.to_bits() != property.original.to_bits()
+        {
+            match property.storage {
+                ScalarProperty::CustomInt => {
+                    self.engine.idprop_set(property.handle, &property.key, json!(property.value as i32))?;
+                }
+                ScalarProperty::PlainFloat { min, max } => {
+                    // The RNA hard bounds may not have exact float32 representations.
+                    let input = property.value.clamp(min, max);
+                    self.engine.set_json(property.handle, &property.key, json!(input))?;
+                }
+            }
+            self.touched = true;
+        }
+        Ok(())
+    }
+}
+
+fn int_property<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    scalar_property(cx, args, true)
+}
+
+fn plain_float_property<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    scalar_property(cx, args, false)
+}
+
+/// Existing unanimated scalars keep their storage and bypass per-access
+/// property resolution. Conversions and computed properties remain on RNA.
+fn scalar_property<'a>(cx: &mut HostCtx<'a>, args: Args<'a>, custom: bool) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let id = vm_number(&args, 0)?;
+        let Some(key) = cx.text(args.get(1)) else { return Ok(Val::undefined()) };
+        let input = if args.len() > 2 {
+            if !run.background {
+                return Ok(Val::undefined());
+            }
+            Some(vm_number(&args, 2)?)
+        } else {
+            None
+        };
+        if !run.scalar_property.as_ref().is_some_and(|p| {
+            p.reference == id && p.storage.is_custom() == custom && p.key == key.as_ref()
+        }) {
+            run.flush_rna_scalars()?;
+            run.flush_keyframes()?;
+            let handle = run.refs.record(id)?;
+            if may_be_animated(run, handle, true) {
+                return Ok(Val::undefined());
+            }
+            let (value, storage) = if custom {
+                let Some(value) = (match run.engine.idprop_stored_int(handle, &key) {
+                    Ok(value) => value,
+                    Err(error) if error.kind == ba_core::dom::RNA_INVALID => None,
+                    Err(error) => return Err(error),
+                }) else { return Ok(Val::undefined()) };
+                (f64::from(value), ScalarProperty::CustomInt)
+            } else {
+                let Some((value, min, max)) = run.engine.bind_plain_float(handle, &key)?
+                    else { return Ok(Val::undefined()) };
+                (f64::from(value), ScalarProperty::PlainFloat { min, max })
+            };
+            run.scalar_property = Some(BoundScalarProperty {
+                reference: id, handle, key: key.into_owned(), storage, value, original: value, writable: false,
+            });
+        }
+        let property = run.scalar_property.as_mut().unwrap();
+        if let Some(number) = input {
+            let Some(value) = property.storage.encode(number) else { return Ok(Val::undefined()) };
+            if !property.writable {
+                if custom {
+                    run.engine.validate_idprop_int_write(property.handle, &property.key)?;
+                } else {
+                    run.engine.validate_plain_float_write(property.handle, &property.key)?;
+                }
+                property.writable = true;
+            }
+            property.value = value;
+        }
+        Ok(if property.value.is_finite() { Val::num(property.value) } else { Val::null() })
+    })
+}
+
 /// `ob['key']`: the custom property, or undefined when there is none.
 fn idprop_get(args: Vec<HostValue>) -> Host {
     step("D", |run| {
@@ -1594,7 +2052,7 @@ fn idprop_get(args: Vec<HostValue>) -> Host {
         }
         match run.engine.idprop_get(handle, &key) {
             Ok(value) => {
-                let value = if may_be_animated(run, handle) {
+                let value = if may_be_animated(run, handle, true) {
                     let path = format!("[{}]", json!(key));
                     animated(run, handle, &path, value)
                 } else {
@@ -1638,46 +2096,19 @@ fn idprop_set(args: Vec<HostValue>) -> Host {
 fn id_data(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        let owner = handle.owner();
-        if run.engine.value(handle)?.field("id.name").is_some() {
-            return Ok(wrap_record(run, handle));
-        }
-        let found = [
-            Kind::Object,
-            Kind::Mesh,
-            Kind::Material,
-            Kind::Scene,
-            Kind::Collection,
-            Kind::Camera,
-            Kind::Light,
-            Kind::Armature,
-            Kind::Action,
-            Kind::World,
-            Kind::Image,
-            Kind::ShaderNodeTree,
-            Kind::Text,
-            Kind::Font,
-            Kind::Volume,
-            Kind::Curves,
-            Kind::ShapeKey,
-            Kind::Library,
-        ]
-        .into_iter()
-        .flat_map(|kind| run.engine.items(kind))
-        .find(|id| id.old() == owner);
-        Ok(match found {
-            Some(id) => wrap_record(run, id),
-            None => HostValue::Null,
-        })
+        let owner = run.engine.rna_id_data(handle)?;
+        Ok(wrap_record(run, owner))
     })
 }
 
-/// `id.session_uid`: a number that names the data-block for as long as the file is open.
+/// `id.session_uid`: a number that names the data-block, or an owned record, for as long as the file is open.
 fn session_uid(args: Vec<HostValue>) -> Host {
     step("D", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        run.engine.value(handle)?;
-        Ok(HostValue::Number(handle.session_uid() as f64))
+        let uid = if run.engine.value(handle)?.field("id.name").is_some() {
+            run.engine.id_session_uid(handle)?
+        } else { handle.token() };
+        Ok(HostValue::Number(uid as f64))
     })
 }
 
@@ -1743,7 +2174,11 @@ fn select_set(args: Vec<HostValue>) -> Host {
     step("select_set", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
         let on = matches!(args.get(1), Some(HostValue::Bool(true)));
-        run.engine.set_object_selected(handle, on)?;
+        if let Some(layer) = optional_record_arg(run, args.get(2))? {
+            run.engine.set_object_selected_in_layer(handle, layer, on)?;
+        } else {
+            run.engine.set_object_selected(handle, on)?;
+        }
         run.touched = true;
         Ok(HostValue::Undefined)
     })
@@ -1752,7 +2187,39 @@ fn select_set(args: Vec<HostValue>) -> Host {
 fn select_get(args: Vec<HostValue>) -> Host {
     step("select_get", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        Ok(HostValue::Bool(run.engine.object_selected(handle)?))
+        let selected = if let Some(layer) = optional_record_arg(run, args.get(1))? {
+            run.engine.object_selected_in_layer(handle, layer)?
+        } else {
+            run.engine.object_selected(handle)?
+        };
+        Ok(HostValue::Bool(selected))
+    })
+}
+
+fn optional_record_arg(run: &Run<'_>, arg: Option<&HostValue>) -> Rna<Option<Handle>> {
+    match arg {
+        Some(HostValue::Number(id)) => run.refs.record(*id).map(Some),
+        Some(HostValue::Null | HostValue::Undefined) | None => Ok(None),
+        _ => record_of(run, arg).map(Some),
+    }
+}
+
+fn object_base_state(args: Vec<HostValue>) -> Host {
+    step("object_visibility", |run| {
+        let object = run.refs.record(number(&args, 0)?)?;
+        let layer = match optional_record_arg(run, args.get(2))? { Some(layer) => layer, None => run.engine.view_layer()? };
+        let result = match text(&args, 1)?.as_str() {
+            "hide_get" => run.engine.object_base_hidden(object, layer, None)?,
+            "hide_set" => {
+                let Some(HostValue::Bool(hidden)) = args.get(3) else { return Err(ShimError::value("expected a boolean")); };
+                run.engine.object_base_hidden(object, layer, Some(*hidden))?;
+                run.touched = true;
+                return Ok(HostValue::Undefined);
+            }
+            "visible_get" => run.engine.object_base_visible(object, layer, optional_record_arg(run, args.get(3))?)?,
+            _ => return Err(ShimError::value("unknown base visibility operation")),
+        };
+        Ok(HostValue::Bool(result))
     })
 }
 
@@ -1791,7 +2258,7 @@ fn forward_evaluation_warnings(run: &mut Run<'_>) {
 }
 
 /// The plural bpy.data names its collection of a kind by.
-fn plural(kind: Kind) -> Option<&'static str> {
+pub(super) fn plural(kind: Kind) -> Option<&'static str> {
     Some(match kind {
         Kind::Scene => "scenes",
         Kind::Object => "objects",
@@ -1942,6 +2409,65 @@ fn material_slot_link(args: Vec<HostValue>) -> Host {
         run.touched = true;
         run.engine.set_material_slot_link(handle, index, &link)?;
         Ok(HostValue::Undefined)
+    })
+}
+
+fn geometry_viewer(args: Vec<HostValue>) -> Host {
+    step("Object.evaluated_viewer_geometry", |run| {
+        let object = run.refs.record(number(&args, 0)?)?;
+        let raw = text_ref(&args, 1)?;
+        let geometry = run.engine.evaluated_viewer_geometry(object, serde_json::from_str(&raw)?)?;
+        Ok(HostValue::String(geometry.to_string().into()))
+    })
+}
+
+fn geometry_set(args: Vec<HostValue>) -> Host {
+    step("Object.evaluated_geometry", |run| {
+        let object = run.refs.record(number(&args, 0)?)?;
+        let Some(geometry) = run.engine.evaluated_geometry_components(object)? else {
+            return Ok(HostValue::Null);
+        };
+        let count = geometry.instances.as_ref().map_or(0, |instance| instance.handles.len());
+        let columns = geometry.instances.map(|instance| super::host::sync(move |args, _| -> Host {
+            use super::bulk::{f32_array, i32_array};
+            let name = text_ref(&args, 0).map_err(|error| thrown(&error))?;
+            let row = match args.get(1) {
+                Some(HostValue::Number(index)) => Some(*index as usize),
+                _ => None,
+            };
+            Ok(match (name.as_ref(), row) {
+                ("position", Some(i)) => instance.transforms.get(i).map(|m| {
+                    HostValue::array(m.w_axis.truncate().to_array().map(|f| HostValue::Number(f.into())))
+                }).unwrap_or(HostValue::Undefined),
+                (".reference_index", Some(i)) => instance.handles.get(i)
+                    .map_or(HostValue::Undefined, |&index| HostValue::Number(index.into())),
+                ("instance_transform", Some(i)) => instance.transforms.get(i).map(|m| {
+                    HostValue::array(m.transpose().to_cols_array_2d().map(|row| {
+                        HostValue::array(row.map(|f| HostValue::Number(f.into())))
+                    }))
+                }).unwrap_or(HostValue::Undefined),
+                ("position", None) => f32_array(&instance.transforms.iter()
+                    .flat_map(|m| m.w_axis.truncate().to_array()).collect::<Vec<_>>()),
+                (".reference_index", None) => i32_array(&instance.handles),
+                ("instance_transform", None) => f32_array(&instance.transforms.iter()
+                    .flat_map(|m| m.transpose().to_cols_array()).collect::<Vec<_>>()),
+                _ => HostValue::Undefined,
+            })
+        })).map_or(HostValue::Null, HostValue::Function);
+        Ok(HostValue::object([
+            ("layout", HostValue::from(geometry.layout.to_string())),
+            ("count", HostValue::Number(count as f64)),
+            ("columns", columns),
+        ]))
+    })
+}
+
+fn studio_link_search(args: Vec<HostValue>) -> Host {
+    step("NodeTree.studio_link_search", |run| {
+        let tree = run.refs.record(number(&args, 0)?)?;
+        let socket = run.refs.record(number(&args, 1)?)?;
+        let names = super::ops::studio_link_search(run.engine, tree, socket)?;
+        Ok(HostValue::Array(names.into_iter().map(|name| Some(HostValue::String(name.into()))).collect()))
     })
 }
 
@@ -2139,15 +2665,19 @@ fn material_slot_set(args: Vec<HostValue>) -> Host {
 
 /// Before an operator whose body is JavaScript: keep the document, so one that fails leaves
 /// nothing of itself.
-fn operator_begin(_args: Vec<HostValue>) -> Host {
+fn operator_begin(args: Vec<HostValue>) -> Host {
     step("bpy.ops", |run| {
         if run.operators.len() >= 16 {
             return Err(ShimError::unsupported(
                 "bpy.ops: operators call each other more than 16 deep",
             ));
         }
+        let record = if let Some(HostValue::String(id)) = args.first() {
+            super::ops::script_repeat_eligible(run, &id.to_string_lossy())
+        } else { false };
+        if record { run.flush_keyframes()?; }
         run.operators.push(run.engine.checkpoint());
-        Ok(HostValue::Undefined)
+        Ok(HostValue::Bool(record))
     })
 }
 
@@ -2159,10 +2689,51 @@ fn operator_end(args: Vec<HostValue>) -> Host {
         };
         if !matches!(args.first(), Some(HostValue::Bool(true))) {
             run.engine.restore(&before).map_err(|e| thrown(&e))?;
+        } else if let [_, HostValue::String(id), HostValue::String(arguments), HostValue::String(context), rest @ ..] = args.as_slice() {
+            let arguments = serde_json::from_str(&arguments.to_string_lossy()).map_err(|e| thrown(&ShimError::value(e)))?;
+            let context = serde_json::from_str(&context.to_string_lossy()).map_err(|e| thrown(&ShimError::value(e)))?;
+            let remember=if matches!(rest.first(),Some(HostValue::Bool(true))) {
+                super::ops::remember_python_repeat
+            } else {super::ops::remember_script_repeat};
+            remember(run,id.to_string(),arguments,context,before).map_err(|e|thrown(&e))?;
         }
         Ok(HostValue::Undefined)
     });
     outcome.unwrap_or_else(|| Err(not_serving("bpy.ops")))
+}
+
+fn operator_repeat_script_begin(args: Vec<HostValue>) -> Host {
+    with_run(|run| {
+        if run.cancelled() { return Err(HostValue::Interrupt); }
+        let operator=args.get(1).and_then(HostValue::as_str).unwrap_or("ed.undo_redo");
+        if !matches!(operator,"ed.undo_redo"|"screen.repeat_last"|"screen.repeat_history") {
+            return Err(thrown(&ShimError::value("invalid repeat operator")));
+        }
+        let props=match args.get(2).and_then(HostValue::as_str) {
+            Some(props)=>serde_json::from_str(props).map_err(|e|thrown(&ShimError::value(e)))?,
+            None=>serde_json::Map::new(),
+        };
+        if let Some(error) = run.policy.operator_arguments_refusal(operator, &props) {
+            return Err(refused(run, error));
+        }
+        let overrides = match args.first() {
+            Some(HostValue::String(overrides)) => serde_json::from_str(&overrides.to_string_lossy()).map_err(|e| thrown(&ShimError::value(e)))?,
+            _ => serde_json::Map::new(),
+        };
+        let replay=if operator=="ed.undo_redo" {
+            super::ops::begin_script_repeat(run,&overrides)
+        } else {
+            super::ops::screen_script_repeat(run,operator,&props,&overrides)
+        };
+        Ok(replay.map_err(|e|thrown(&e))?.map_or(HostValue::Null,|record|HostValue::from_json(&record)))
+    }).unwrap_or_else(|| Err(not_serving("bpy.ops.ed.undo_redo")))
+}
+
+fn operator_repeat_script_end(args: Vec<HostValue>) -> Host {
+    step("bpy.ops.ed.undo_redo", |run| {
+        super::ops::finish_script_repeat(run, matches!(args.first(), Some(HostValue::Bool(true))))?;
+        Ok(HostValue::Undefined)
+    })
 }
 
 /// A data function this engine does not run: the policy's refusal when the run may not call
@@ -2241,6 +2812,9 @@ fn warn(args: Vec<HostValue>) -> Host {
         let op = text(&args, 0)?;
         let lines: Vec<String> = serde_json::from_str(&text(&args, 1)?).unwrap_or_default();
         for line in lines {
+            if matches!(args.get(2),Some(HostValue::Bool(true))) {
+                run.engine.record_info_report(format!("bpy.ops.{op}: {line}"),"WARNING",None);
+            }
             if run.warnings.len() < 20 {
                 run.warnings.push(format!("bpy.ops.{op}: {line}"));
             }
@@ -2430,7 +3004,12 @@ pub(super) fn populate_default_node_sockets(
 
 /// Resolve a caller-authorized media path on disk (expanding `~` / `//` and confining to `run.jail`
 /// when `script.run` was given a `root`). Never called for file-carried `.blend` programs.
-fn resolve_caller_media_path(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<std::path::PathBuf> {
+pub(super) fn resolve_caller_media_path(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<std::path::PathBuf> {
+    media_file(caller_media_candidate(run, raw_path, what)?)
+        .ok_or_else(|| missing_media(raw_path))
+}
+
+fn caller_media_candidate(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<std::path::PathBuf> {
     if run.policy.confined() {
         return Err(ShimError::unsupported(
             "file access denied in confined script",
@@ -2450,24 +3029,18 @@ fn resolve_caller_media_path(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<s
         )));
     }
     if run.policy.root.is_some() {
-        let resolved = run
-            .jail
-            .resolve(what, &expanded, false)
-            .map_err(|msg| ShimError::unsupported(format!("Cannot read '{raw_path}': {msg}")))?;
-        if !resolved.is_file() {
-            return Err(ShimError::unsupported(format!(
-                "Cannot read '{raw_path}': no such file"
-            )));
-        }
-        return Ok(resolved);
+        return run.jail.resolve(what, &expanded, false)
+            .map_err(|msg| ShimError::unsupported(format!("Cannot read '{raw_path}': {msg}")));
     }
-    let candidate = std::path::PathBuf::from(&expanded);
-    if !candidate.is_file() {
-        return Err(ShimError::unsupported(format!(
-            "Cannot read '{raw_path}': no such file"
-        )));
-    }
-    Ok(candidate)
+    Ok(std::path::PathBuf::from(expanded))
+}
+
+fn media_file(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    path.is_file().then_some(path)
+}
+
+fn missing_media(raw_path: &str) -> ShimError {
+    ShimError::unsupported(format!("Cannot read '{raw_path}': no such file"))
 }
 
 fn basename_or(path: &str, fallback: &str) -> String {
@@ -2478,32 +3051,6 @@ fn basename_or(path: &str, fallback: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback)
         .to_owned()
-}
-
-fn tree_interface_new_socket(args: Vec<HostValue>) -> Host {
-    step("NodeTree", |run| {
-        let tree = run.refs.record(number(&args, 0)?)?;
-        let name = text(&args, 1)?;
-        let in_out = text(&args, 2)?;
-        let socket_type = text(&args, 3)?;
-        let desc = text(&args, 4)?;
-        run.touched = true;
-        let (identifier, name, stype, is_out) =
-            run.engine
-                .tree_interface_new_socket(tree, &name, &in_out, &socket_type, &desc)?;
-        Ok(HostValue::object([
-            ("identifier", HostValue::from(identifier)),
-            ("name", HostValue::from(name)),
-            ("socket_type", HostValue::from(stype.as_str())),
-            ("bl_socket_idname", HostValue::from(stype)),
-            ("description", HostValue::from(desc)),
-            (
-                "in_out",
-                HostValue::from(if is_out { "OUTPUT" } else { "INPUT" }),
-            ),
-            ("item_type", HostValue::from("SOCKET")),
-        ]))
-    })
 }
 
 fn mark_asset(args: Vec<HostValue>) -> Host {
@@ -2537,8 +3084,11 @@ fn idprop_ui(args: Vec<HostValue>) -> Host {
             }
             _ => {}
         }
-        let raw: Value = serde_json::from_str(&text(&args, 2)?)
-            .map_err(|_| ShimError::invalid("id_properties_ui: invalid options"))?;
+        let raw: Value = match args.get(2) {
+            Some(value @ HostValue::Object(_)) => to_json(value)?,
+            _ => serde_json::from_str(&text(&args, 2)?)
+                .map_err(|_| ShimError::invalid("id_properties_ui: invalid options"))?,
+        };
         let map = raw
             .as_object()
             .ok_or_else(|| ShimError::invalid("id_properties_ui.update: expected an object"))?;
@@ -2553,25 +3103,27 @@ pub(super) fn resolve_operator_media_path(
     raw_path: &str,
     what: &str,
 ) -> Rna<std::path::PathBuf> {
-    let resolved = with_run(|run| {
-        let p = resolve_caller_media_path(run, raw_path, what)?;
-        run.commands.media_imported(run.engine, Some(&p));
-        Ok(p)
-    });
-    match resolved {
-        Some(res) => res,
-        None => {
-            let expanded = crate::expand_path(raw_path, &engine.file_path())
-                .map_err(|e| ShimError::unsupported(e.message))?;
-            let p = std::path::PathBuf::from(expanded);
-            if !p.is_file() {
-                return Err(ShimError::unsupported(format!(
-                    "Cannot read '{raw_path}': no such file"
-                )));
-            }
-            Ok(p)
+    try_operator_media_file(engine, raw_path, what)?.ok_or_else(|| missing_media(raw_path))
+}
+
+/// A missing caller-authorized input is distinct from unapproved access.
+pub(super) fn try_operator_media_file(
+    engine: &ba_core::dom::NativeEngine,
+    raw_path: &str,
+    what: &str,
+) -> Rna<Option<std::path::PathBuf>> {
+    if let Some(resolved) = with_run(|run| {
+        let path = media_file(caller_media_candidate(run, raw_path, what)?);
+        if let Some(path) = path.as_deref() {
+            run.commands.media_imported(run.engine, Some(path));
         }
+        Ok(path)
+    }) {
+        return resolved;
     }
+    let expanded = crate::expand_path(raw_path, &engine.file_path())
+        .map_err(|e| ShimError::unsupported(e.message))?;
+    Ok(media_file(std::path::PathBuf::from(expanded)))
 }
 
 fn copy_id_fn(args: Vec<HostValue>) -> Host {
@@ -2723,36 +3275,6 @@ fn curves_len_fn(args: Vec<HostValue>) -> Host {
     })
 }
 
-fn curves_attr_new_fn(args: Vec<HostValue>) -> Host {
-    step("Curves", |run| {
-        let cv = run.refs.record(number(&args, 0)?)?;
-        let name = text(&args, 1)?;
-        let ty = text(&args, 2)?;
-        let domain = text(&args, 3)?;
-        let width = match ty.as_str() {
-            "FLOAT" => 1,
-            "FLOAT2" => 2,
-            "FLOAT_VECTOR" => 3,
-            "FLOAT_COLOR" => 4,
-            _ => {
-                return Err(ShimError::unsupported(format!(
-                    "Curves attribute type '{ty}' not supported"
-                )));
-            }
-        };
-        let count = if domain == "CURVE" {
-            run.engine.curves_curve_count(cv)?
-        } else {
-            run.engine.curves_point_count(cv)?
-        };
-        let zeros = vec![0.0_f32; count * width];
-        run.touched = true;
-        run.engine
-            .curves_attribute_set_floats(cv, &name, &domain, width, &zeros)?;
-        Ok(HostValue::from(name))
-    })
-}
-
 fn curves_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let fail = |cx: &mut HostCtx<'a>, error: &ShimError| {
         let thrown = cx.error(&error.message);
@@ -2827,6 +3349,105 @@ fn repair_utf8(_args: Vec<HostValue>) -> Host {
     }).unwrap_or_else(|| Err(not_serving("text repair")))
 }
 
+fn python_active_armature_bone(args: Vec<HostValue>) -> Host {
+    step("Armature.bones.active", |run| {
+        let armature = run.refs.record(number(&args, 0)?)?;
+        Ok(run.engine.armature_active_bone(armature)?
+            .map_or(HostValue::Null, |bone| wrap_record(run, bone)))
+    })
+}
+
+pub(super) fn python_call(run: &mut Run<'_>, name: &str, args: Vec<HostValue>) -> Host {
+    let native: Plain = match name {
+        "root" => root, "info" => info, "get" => get, "set" => set,
+        "len" => len, "at" => item_at, "key" => python_item_named, "items" => python_items,
+        "make" => create, "remove" => remove, "link" => link, "unlink" => unlink,
+        "pg" => idprop_get, "ps" => idprop_set, "pdel" => idprop_remove, "pk" => idprop_keys,
+        "idpui" => idprop_ui, "iddata" => id_data, "idpropSetTyped" => idprop_set_typed,
+        "sel" => select_set, "selget" => select_get, "active" => active, "setactive" => set_active,
+        "basevis" => object_base_state,
+        "text" => text_get, "settext" => text_set, "uid" => session_uid,
+        "copyid" => copy_id_fn, "collclear" => collection_clear_fn, "msset" => material_slot_set, "ntact" => node_tree_active_fn,
+        "adtclear" => python_animation_clear,
+        "sysprop" => python_system_property,
+        "operator_available" => super::ops::has,
+        "active_armature_bone" => python_active_armature_bone,
+        "meshcolumn" => mesh_edit::python_column, "pydata" => mesh_edit::python_pydata,
+        "imgsave" => apidata::python_image_save,
+        "xr" => xr::call,
+        "lib" => library::library, "libid" => library::library_id, "libwrite" => library::library_write,
+        "assetmark" => mark_asset, "assetclear" => clear_asset,
+        // Explicitly expose the supported operations, not the whole dispatcher.
+        "apidatameta" if args.first().and_then(HostValue::as_str) == Some("type") =>
+            apidata::metadata,
+        "apidata" if args.first().and_then(HostValue::as_str).is_some_and(|op|
+            matches!(op, "graph_ensure" | "graph_update" | "asset_generate_preview" | "user_clear" | "id_type")) =>
+            apidata::call,
+        _ => [animation::PLAIN, mesh_edit::PLAIN, modifiers::PLAIN, geometry::PLAIN, apimesh::PLAIN, render::PLAIN]
+            .into_iter().flatten().find_map(|(id, body)| (*id == name).then_some(*body))
+            .ok_or_else(|| thrown(&ShimError::unsupported(format!("unsupported Python RNA method {name:?}"))))?,
+    };
+    super::host::publish(run, super::host::Boundary::Rna(name, &args)).map_err(|e| thrown(&e))?;
+    super::scope::enter(run, || native(args))
+}
+
+fn python_system_property(args:Vec<HostValue>)->Host {
+    fn map_ids(run:&mut Run<'_>,value:&mut Value,write:bool)->Rna<()> {
+        if let Some(map)=value.as_object_mut() {
+            if write && map.contains_key("\0id") {return Err(ShimError::value("invalid reserved property name"));}
+            if write && map.len()==1 && let Some(id)=map.get("__r").and_then(Value::as_f64) {
+                let h=run.refs.record(id)?;
+                if h.old()!=h.owner() || run.engine.value(h)?.field("id.us").is_none() {
+                    return Err(ShimError::value("runtime property pointer requires an ID data-block"));
+                }
+                *value=json!({"\0id":h.old().to_string()});
+            } else if !write && let Some(old)=map.get("\0id").and_then(Value::as_str).and_then(|s|s.parse().ok()) {
+                *value=run.engine.script_id_from_address(old).map_or(Value::Null,|h|json!({"__r":run.refs.intern(RnaRef::Record(h))}));
+            } else {
+                for child in map.values_mut() {map_ids(run,child,write)?;}
+            }
+        } else if let Some(array)=value.as_array_mut() {
+            for child in array {map_ids(run,child,write)?;}
+        }
+        Ok(())
+    }
+    step("runtime RNA property",|run|{
+        let h=run.refs.record(number(&args,0)?)?;
+        let name=text(&args,1)?;
+        if let Some(value)=args.get(2) {
+            let new=if matches!(value,HostValue::Undefined) {None} else {
+                let mut data=to_json(value).map_err(|e|ShimError::value(e.message))?;
+                map_ids(run,&mut data,true)?;
+                Some(data)
+            };
+            run.engine.script_set_system_property(h,&name,new)?;
+            run.touched=true;
+            return Ok(HostValue::Undefined);
+        }
+        let Some(mut value)=run.engine.script_system_property(h,&name)? else {return Ok(HostValue::Undefined);};
+        map_ids(run,&mut value,false)?;
+        Ok(HostValue::from_json(&value))
+    })
+}
+
+fn python_animation_clear(args:Vec<HostValue>)->Host {
+    step("animation_data_clear",|run|{
+        let handle=run.refs.record(number(&args,0)?)?;
+        run.engine.apidata_animation_clear(handle)?;
+        run.touched=true;
+        Ok(HostValue::Undefined)
+    })
+}
+
+fn python_items(args: Vec<HostValue>) -> Host {
+    step("bpy collection", |run| {
+        let reference = run.refs.get(number(&args, 0)?)?;
+        let items = reference.items(run.engine)?;
+        run.refs.reserve_records(items.len());
+        Ok(HostValue::array(items.into_iter().map(|h| wrap_record(run, h))))
+    })
+}
+
 pub(super) fn functions() -> HostValue {
     use super::host;
     let direct: &[(&str, Direct)] = &[
@@ -2841,17 +3462,26 @@ pub(super) fn functions() -> HostValue {
         ("obdata", object_data),
         ("obloc", object_location),
         ("obmat", object_matrix_world),
+        ("key", item_named),
+        ("intProperty", int_property),
+        ("plainFloat", plain_float_property),
         ("items", items),
     ];
     let plain: &[(&str, Plain)] = &[
         ("opbegin", operator_begin),
         ("utf8val", repair_utf8),
         ("opend", operator_end),
+        ("opredo_script_begin", operator_repeat_script_begin),
+        ("opredo_script_end", operator_repeat_script_end),
         ("mslots", material_slots),
         ("mspop", material_slot_pop),
         ("msset", material_slot_set),
+        ("basevis", object_base_state),
         ("mslink", material_slot_link),
         ("crget", color_ramp_get),
+        ("nodelinksearch", studio_link_search),
+        ("geometryviewer", geometry_viewer),
+        ("geometryset", geometry_set),
         ("crset", color_ramp_set),
         ("cmget", curve_mapping_get),
         ("cminit", curve_mapping_init),
@@ -2866,7 +3496,6 @@ pub(super) fn functions() -> HostValue {
         ("set", set),
         ("len", len),
         ("at", item_at),
-        ("key", item_named),
         ("make", create),
         ("remove", remove),
         ("link", link),
@@ -2888,16 +3517,15 @@ pub(super) fn functions() -> HostValue {
         ("assetmark", mark_asset),
         ("assetclear", clear_asset),
         ("spline", legacy_spline),
-        ("ntsock", tree_interface_new_socket),
         ("iddata", id_data),
         ("uid", session_uid),
         ("warn", warn),
+        ("xr", xr::call),
         ("copyid", copy_id_fn),
         ("purge", orphans_purge_fn),
         ("collclear", collection_clear_fn),
         ("ntact", node_tree_active_fn),
         ("cvlen", curves_len_fn),
-        ("cvattrnew", curves_attr_new_fn),
     ];
     let mut entries: Vec<(psychoscript::HostString, HostValue)> = direct
         .iter()
@@ -2906,7 +3534,9 @@ pub(super) fn functions() -> HostValue {
         .map(|(name, f)| {
             // `new Vector(...)` makes one as `Vector(...)` does.
             let function = match name {
-                "hi" | "Vector" | "global" | "gget" | "gset" => host::pure_direct(f),
+                // Scalar accessors publish their pending edits when switching targets.
+                "hi" | "Vector" | "global" | "gget" | "gset" | "meshFloatValue" | "vco"
+                | "intProperty" | "plainFloat" => host::pure_direct(f),
                 "obloc" => host::direct_location(f),
                 _ => host::direct(f),
             };
@@ -2930,6 +3560,7 @@ pub(super) fn functions() -> HostValue {
         vse::PLAIN,
         particles::PLAIN,
         apidata::PLAIN,
+        super::ui::PLAIN,
     ];
     entries.extend(plain.iter().chain(lanes.into_iter().flatten()).copied().map(|(name, f)| {
         (
@@ -2949,7 +3580,21 @@ pub(super) fn functions() -> HostValue {
         "knownop".into(),
         HostValue::Function(host::pure(|args, _| super::ops::known(args))),
     ));
+    use super::python_runtime as python;
+    for (name, body) in [
+        ("pyoff", python::off as Plain),
+        ("pyregistered", python::registered),
+        ("pyinvoke", python::invoke),
+        ("pyxrstart", python::xr_start),
+        ("pydraw", python::draw),
+        ("pypanels", python::panels),
+        ("pyaddons", python::addons),
+        ("pyconsole", python::console),
+    ] {
+        entries.push((name.into(), HostValue::Function(host::rna(name, body))));
+    }
     entries.push(("windows".into(), HostValue::Bool(cfg!(windows))));
+    entries.push(("xr_supported".into(), HostValue::Bool(ba_core::dom::xr::SUPPORTED)));
     HostValue::Object(entries)
 }
 

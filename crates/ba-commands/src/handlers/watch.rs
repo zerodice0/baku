@@ -120,12 +120,20 @@ pub fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
     ])
 }
 
-/// Encode an evaluated BSG1 mesh into the watch binary chunk wire layout.
+/// Mark triangulated edges that belong to the original polygon rings.
 pub fn triangle_edge_masks(
     mesh: &ba_core::dom::eval::EvaluatedMesh,
     authored: Option<&ba_blend::mesh::Mesh>,
 ) -> Vec<u8> {
-    let t = mesh.triangles.len();
+    triangle_edge_masks_from(mesh.positions.iter().copied(), mesh.triangles.iter().copied(), authored)
+}
+
+pub(super) fn triangle_edge_masks_from(
+    positions: impl ExactSizeIterator<Item = [f32; 3]>,
+    triangles: impl ExactSizeIterator<Item = [u32; 3]>,
+    authored: Option<&ba_blend::mesh::Mesh>,
+) -> Vec<u8> {
+    let t = triangles.len();
     let Some(auth) = authored else {
         return vec![0b111; t];
     };
@@ -133,78 +141,65 @@ pub fn triangle_edge_masks(
     if n_faces == 0 || auth.positions.is_empty() {
         return vec![0b111; t];
     }
-    let v_map: Option<Vec<usize>> = if auth.positions.len() == mesh.positions.len() {
-        Some((0..mesh.positions.len()).collect())
+    let n = auth.positions.len();
+    let v_map = if n == positions.len() {
+        None
     } else {
-        let mut by_pos = std::collections::HashMap::with_capacity(auth.positions.len());
-        let mut unique = true;
+        let mut by_pos = std::collections::HashMap::with_capacity(n);
         for (idx, p) in auth.positions.iter().enumerate() {
-            let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
-            if by_pos.insert(key, idx).is_some() {
-                unique = false;
-                break;
+            if by_pos.insert(p.map(f32::to_bits), idx).is_some() {
+                return vec![0b111; t];
             }
         }
-        if unique {
-            mesh.positions
-                .iter()
-                .map(|p| {
-                    by_pos
-                        .get(&[p[0].to_bits(), p[1].to_bits(), p[2].to_bits()])
-                        .copied()
-                })
-                .collect()
-        } else {
-            None
-        }
+        let Some(map) = positions.map(|p| by_pos.get(&p.map(f32::to_bits)).copied()).collect::<Option<Vec<_>>>() else {
+            return vec![0b111; t];
+        };
+        Some(map)
     };
-    let Some(v_map) = v_map else {
-        return vec![0b111; t];
+    let polygon = |face: usize| {
+        let start = auth.face_offsets[face].max(0) as usize;
+        let end = (auth.face_offsets[face + 1].max(0) as usize).min(auth.corner_verts.len());
+        &auth.corner_verts[start..end]
     };
-    let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); auth.positions.len()];
+    // One offset table and one flat incidence array, with the original face order.
+    let mut offsets = vec![0usize; n + 1];
     for fi in 0..n_faces {
-        let start = auth.face_offsets[fi].max(0) as usize;
-        let end = (auth.face_offsets[fi + 1].max(0) as usize).min(auth.corner_verts.len());
-        for &cv in &auth.corner_verts[start..end] {
-            if let Ok(vi) = usize::try_from(cv)
-                && vi < vert_faces.len()
-            {
-                vert_faces[vi].push(fi);
+        for &vertex in polygon(fi) {
+            if (vertex as usize) < n { offsets[vertex as usize] += 1; }
+        }
+    }
+    let mut end = 0;
+    for count in &mut offsets {
+        end += *count;
+        *count = end;
+    }
+    let mut faces = vec![0u32; end];
+    for fi in (0..n_faces).rev() {
+        for &vertex in polygon(fi) {
+            let vi = vertex as usize;
+            if vi < n {
+                offsets[vi] -= 1;
+                faces[offsets[vi]] = fi as u32;
             }
         }
     }
-    let mut masks = Vec::with_capacity(t);
-    for &[a, b, c] in &mesh.triangles {
-        let (ua, ub, uc) = (v_map[a as usize], v_map[b as usize], v_map[c as usize]);
-        let found = vert_faces[ua].iter().copied().find(|&fi| {
-            let start = auth.face_offsets[fi].max(0) as usize;
-            let end = (auth.face_offsets[fi + 1].max(0) as usize).min(auth.corner_verts.len());
-            let ring = &auth.corner_verts[start..end];
-            ring.contains(&(ub as i32)) && ring.contains(&(uc as i32))
-        });
-        if let Some(fi) = found {
-            let start = auth.face_offsets[fi].max(0) as usize;
-            let end = (auth.face_offsets[fi + 1].max(0) as usize).min(auth.corner_verts.len());
-            let ring = &auth.corner_verts[start..end];
-            let len = ring.len();
-            let tri = [ua as i32, ub as i32, uc as i32];
-            let mut mask = 0u8;
-            for i in 0..3 {
-                let (x, y) = (tri[i], tri[(i + 1) % 3]);
-                let real = (0..len).any(|k| {
-                    let (r0, r1) = (ring[k], ring[(k + 1) % len]);
-                    (r0 == x && r1 == y) || (r0 == y && r1 == x)
-                });
-                if real {
-                    mask |= 1 << i;
-                }
-            }
-            masks.push(mask);
-        } else {
-            masks.push(0b111);
+    triangles.map(|tri| {
+        let [a, b, c] = tri.map(|index| v_map.as_ref().map_or(index as usize, |map| map[index as usize]));
+        let Some(ring) = faces[offsets[a]..offsets[a + 1]].iter().copied().map(|face| polygon(face as usize))
+            .find(|ring| ring.contains(&(b as i32)) && ring.contains(&(c as i32))) else { return 0b111 };
+        let [a, b, c] = [a as i32, b as i32, c as i32];
+        let mut mask = 0u8;
+        let mut prev = *ring.last().unwrap();
+        for &cur in ring {
+            let p = prev.min(cur);
+            let q = prev.max(cur);
+            if p == a.min(b) && q == a.max(b) { mask |= 1; }
+            if p == b.min(c) && q == b.max(c) { mask |= 2; }
+            if p == c.min(a) && q == c.max(a) { mask |= 4; }
+            prev = cur;
         }
-    }
-    masks
+        mask
+    }).collect()
 }
 pub(super) fn encode_geometry(
     mesh: &ba_core::dom::eval::EvaluatedMesh,
@@ -742,6 +737,24 @@ impl Cursor {
 mod tests {
     use super::*;
     use ba_core::dom::ResetSpec;
+
+    #[test]
+    fn quad_overlay_hides_the_tessellation_diagonal() {
+        let authored = ba_blend::mesh::Mesh {
+            positions: vec![[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.], [2.,0.,0.], [2.,1.,0.]],
+            face_offsets: vec![0,4,8],
+            corner_verts: vec![0,1,2,3,1,4,5,2],
+            ..Default::default()
+        };
+        // The diagonal is the closing edge of the first triangle in each quad,
+        // and the first edge in the second triangle.
+        let triangles = [[0,1,2], [0,2,3], [1,4,5], [1,5,2]];
+        assert_eq!(triangle_edge_masks_from(authored.positions.iter().copied(), triangles.into_iter(), Some(&authored)),
+            [0b011,0b110,0b011,0b110]);
+        let remapped = [authored.positions[2],authored.positions[0],authored.positions[1],authored.positions[3]];
+        assert_eq!(triangle_edge_masks_from(remapped.into_iter(), [[1,2,0],[1,0,3]].into_iter(), Some(&authored)),
+            [0b011,0b110]);
+    }
 
     #[test]
     fn playback_drops_generation_on_invalidate() {

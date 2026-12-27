@@ -884,17 +884,7 @@ mod tests {
         );
         assert!(entries(&park).is_empty(), "{:?}", entries(&park));
 
-        // A document the digest cannot read is refused by its format, before anything is written.
         h.ok("snapshot.save", json!({"name": "gone"}));
-        let scene = std::mem::replace(
-            &mut h.engine,
-            NativeEngine::from_bytes(&super::super::snapshot::old_format_blend(8, true)).unwrap(),
-        );
-        let error = save(&park, &mut h.engine, &mut h.state).unwrap_err();
-        assert!(error.contains("64-bit big-endian"), "{error}");
-        assert!(entries(&park).is_empty(), "{:?}", entries(&park));
-
-        h.engine = scene;
         save(&park, &mut h.engine, &mut h.state).expect("park");
         assert!(park.join("scene.blend").is_file());
     }

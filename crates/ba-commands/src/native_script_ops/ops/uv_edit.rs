@@ -100,9 +100,9 @@ pub(super) const OPS:&[Op]=&[
     Op{id:"uv.snap_cursor",keys:&["target"],poll:cursor::poll,run:|e,k,t,_|cursor::snap(e,k,t)},
     uvop!("hide", hide,"unselected"),
     uvop!("reveal", reveal,"select"),
-    uvop!("mark_seam", mark_seam,"clear"),
+    Op{id:"uv.mark_seam",keys:&["clear"],poll:edit_uv,run:mark_seam},
     uvop!("rip", rip,"mirror","release_confirm","use_accurate","location"),
-    uvop!("rip_move", rip_move,"UV_OT_rip","TRANSFORM_OT_translate"),
+    Op{id:"uv.rip_move",keys:&["UV_OT_rip","TRANSFORM_OT_translate"],poll:edit_uv,run:rip_move},
     uvop!("select_all", select_all,"action"),
     uvop!("select_by_winding", select_winding,"winding","extend"),
     uvop!("select_linked", |e,k,t|select_linked(e,k,t,false),"delimit"),
@@ -127,9 +127,9 @@ fn location(k:&Kw,key:&str)->Rna<DVec2>{
 }
 
 #[derive(Clone,Copy)]
-struct Settings{sync:bool,mode:u8,mesh_mode:u8}
+pub(super) struct Settings{sync:bool,mode:u8,mesh_mode:u8}
 impl Settings{
-    fn read(e:&NativeEngine)->Rna<Self>{
+    pub(super) fn read(e:&NativeEngine)->Rna<Self>{
         let bits=setting_int(e,"uv_flag",1)?;
         let sync=bits&1!=0;
         let mesh_mode=e.mesh_select_mode()?;
@@ -138,7 +138,8 @@ impl Settings{
     }
 }
 
-struct Uv{
+pub(super) struct Uv{
+    object:Handle,
     handle:Handle,
     mesh:Mesh,
     selection:EditSelection,
@@ -146,26 +147,29 @@ struct Uv{
     verts:Vec<bool>,
     edges:Vec<bool>,
     faces:Vec<bool>,
-    coords:Vec<DVec2>,
+    pub(super) coords:Vec<DVec2>,
     layer:String,
 }
 
-fn load(e:&NativeEngine,t:&Targets,s:Settings)->Rna<Vec<Uv>>{
+pub(super) fn load(e:&NativeEngine,t:&Targets,s:Settings)->Rna<Vec<Uv>>{
     let mut work=Vec::new();
     for ob in edit_objects(e,t)?{
         let Some(h)=e.ptr(ob,"data")?else{continue};
-        let mesh=e.mesh_read(h)?;
+        let mut mesh=e.mesh_read_columns(h)?;
         let name=e.value(h)?.string("active_uv_map_attribute");
         let Some(layer)=mesh.uv_map(name).or_else(||mesh.uv_maps.first())else{continue};
         let coords=layer.values.iter().map(|v|DVec2::new(v[0].into(),v[1].into())).collect();
         let layer=layer.name.clone();
+        mesh.uvs = Default::default();
+        mesh.uv_maps = Vec::new();
+        mesh.float2_attributes = Vec::new();
         let selection=e.mesh_edit_selection(h)?;
         let visible=(0..mesh.face_count()).map(|i|selection.hidden[2][i]==0 && (s.sync||selection.flags[2][i]!=0)).collect();
         let n=mesh.corner_verts.len();
         let verts=if s.sync{mesh.corner_verts.iter().map(|&v|selection.flags[0][v as usize]!=0).collect()}else{flags(e,h,VERT,n)?};
         let edges=if s.sync{mesh.corner_edges.iter().map(|&v|selection.flags[1][v as usize]!=0).collect()}else{flags(e,h,EDGE,n)?};
         let faces=if s.sync{selection.flags[2].iter().map(|&n|n!=0).collect()}else{flags(e,h,FACE,mesh.face_count())?};
-        work.push(Uv{handle:h,mesh,selection,visible,verts,edges,faces,coords,layer});
+        work.push(Uv{object:ob,handle:h,mesh,selection,visible,verts,edges,faces,coords,layer});
     }
     Ok(work)
 }
@@ -179,8 +183,60 @@ impl Uv{
             _=>self.verts[l],
         }
     }
-    fn selected_loops(&self,s:Settings)->impl Iterator<Item=usize>+'_ {
+    pub(super) fn selected_loops(&self,s:Settings)->impl Iterator<Item=usize>+'_ {
         self.visible.iter().enumerate().filter(|(_,yes)|**yes).flat_map(move|(f,_)|self.range(f).filter(move|&l|self.selected(f,l,s)))
+    }
+    pub(super) fn transform_mesh_handle(&self) -> Handle { self.handle }
+
+    pub(super) fn transform_uv_target(&self) -> (Handle, &str) { (self.handle, &self.layer) }
+
+    pub(super) fn live_transform(
+        &self, e: &NativeEngine, t: &Targets, s: Settings, changed: &mut Vec<(usize, [f32; 2])>,
+    ) -> Rna<()> {
+        let pins = flags(e, self.handle, &format!(".pn.{}", self.layer), self.coords.len())?;
+        if !pins.contains(&true) { return Ok(()); }
+        let Some(ts) = e.value(t.scene(e)?)?.follow("toolsettings") else { return Ok(()); };
+        let visible = self.selection.hidden[2].iter().map(|&h| h == 0).collect::<Vec<_>>();
+        let seams = flags(e, self.handle, super::uv::seam_attribute(e, self.handle)?, self.mesh.edges.len())?;
+        let mut selected = vec![false; self.coords.len()];
+        for l in self.selected_loops(s) { selected[l] = true; }
+        let mut live = super::uv::LiveUvEdit::new(e, self.object, self.handle, ts, &self.mesh,
+            &visible, &seams, &pins, &selected, &self.coords, &mut Vec::new())?;
+        if live.is_empty() { return Ok(()); }
+        let mut uv = self.coords.clone();
+        for &(l, co) in changed.iter() { uv[l] = DVec2::from_array(co.map(f64::from)); }
+        live.solve(&mut uv);
+        changed.clear();
+        changed.extend(self.coords.iter().zip(uv).enumerate().filter_map(|(l, (&before, after))| {
+            let after = after.as_vec2();
+            (before.as_vec2() != after).then_some((l, after.to_array()))
+        }));
+        Ok(())
+    }
+
+    pub(super) fn transform_island_edges(&self, e: &NativeEngine) -> Rna<(&[i32], Vec<bool>)> {
+        let attr = super::uv::seam_attribute(e, self.handle)?;
+        Ok((&self.mesh.corner_edges, flags(e, self.handle, attr, self.mesh.edges.len())?))
+    }
+
+    pub(super) fn transform_island_uses_edges(&self, s: Settings) -> bool {
+        if s.sync { s.mesh_mode & 2 != 0 } else { s.mode == 2 }
+    }
+
+    pub(super) fn transform_edge_selected(&self, s: Settings, corner: usize) -> bool {
+        s.mode != 2 || self.edges[corner]
+    }
+
+    pub(super) fn transform_topology(&self) -> (&[i32], &[i32]) {
+        (&self.mesh.face_offsets, &self.mesh.corner_verts)
+    }
+    pub(super) fn transform_loops(&self, s:Settings, proportional:bool) -> impl Iterator<Item=(usize,bool)> + '_ {
+        self.visible.iter().enumerate().filter(|(_, yes)| **yes).flat_map(move |(f, _)| {
+            self.range(f).filter_map(move |l| {
+                let selected = self.selected(f, l, s);
+                (proportional || selected).then_some((l, selected))
+            })
+        })
     }
     fn select_face(&mut self,f:usize,on:bool){
         let r=self.range(f);
@@ -223,7 +279,12 @@ impl Uv{
         }
         self.save_flags(e)
     }
-    fn save_uv(&self,e:&mut NativeEngine)->Rna<()>{
+    /// Store only the named corners, keeping a transform proportional to them.
+    pub(super) fn save_uv_rows(&self,e:&mut NativeEngine,corners:&[usize])->Rna<()>{
+        let rows:Vec<_>=corners.iter().map(|&i|(i,self.coords[i].as_vec2().to_array())).collect();
+        e.mesh_set_uv_rows(self.handle,&self.layer,&rows)
+    }
+    pub(super) fn save_uv(&self,e:&mut NativeEngine)->Rna<()>{
         let vals:Vec<_>=self.coords.iter().flat_map(|p|[p.x as f32,p.y as f32]).collect();
         e.foreach_set_floats(self.handle,"uv_layers",&format!("{}.uv",self.layer),&vals)
     }
@@ -359,27 +420,42 @@ fn reveal(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
     OK
 }
 
-fn mark_seam(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
+fn mark_seam(e:&mut NativeEngine,k:&Kw,t:&Targets,warnings:&mut Vec<String>)->Rna<&'static str>{
     let s=Settings::read(e)?;
     let clear=flag(k,"clear")?;
+    let sticky=setting_int(e,"uv_sticky",0)?;
     for m in load(e,t,s)?{
-        let mut seam=flags(e,m.handle,"uv_seam",m.mesh.edges.len())?;
-        let mut changed=false;
+        if s.sync && !m.selection.flags[1].iter().any(|&selected|selected!=0) {continue;}
+        let synced=if s.sync&&sticky!=2 {
+            e.image_editor_uv_sync(m.handle,&m.layer,s.mesh_mode,&m.selection.flags)
+                .filter(|v|v[1].len()==m.coords.len()).map(|v|v[1].as_slice())
+        }else{None};
+        let seam_attr=super::uv::seam_attribute(e,m.handle)?;
+        let mut seam=flags(e,m.handle,seam_attr,m.mesh.edges.len())?;
+        let mut changed=Vec::new();
         for f in 0..m.visible.len(){
             if !m.visible[f]{continue}
             let r=m.range(f);
             for l in r.clone(){
                 let next=if l+1==r.end{r.start}else{l+1};
-                let on=match s.mode{1=>m.verts[l]&&m.verts[next],2=>m.edges[l],_=>m.faces[f]};
+                let on=if let Some(edges)=synced {edges[l]}
+                    else if s.sync {
+                        if s.mesh_mode==4&&sticky==2 {m.edges[l]}
+                        else if s.mesh_mode&4!=0 {m.faces[f]}
+                        else if s.mesh_mode==2 {m.edges[l]}
+                        else {m.verts[l]&&m.verts[next]}
+                    }else if s.mode==1 {m.verts[l]&&m.verts[next]}
+                    else {m.edges[l]};
                 if on{
                     let edge=m.mesh.corner_edges[l] as usize;
-                    if seam[edge]==clear{seam[edge]=!clear;changed=true;}
+                    if seam[edge]==clear{seam[edge]=!clear;changed.push(edge);}
                 }
             }
         }
-        if changed{
-            if seam.iter().any(|&v|v){set_flags(e,m.handle,"uv_seam",Domain::Edge,&seam)?;}
-            else{e.mesh_attribute_remove(m.handle,"uv_seam")?;}
+        if !changed.is_empty(){
+            if seam.iter().any(|&v|v){set_flags(e,m.handle,seam_attr,Domain::Edge,&seam)?;}
+            else{e.mesh_attribute_remove(m.handle,seam_attr)?;}
+            super::uv::live_unwrap(e,t,m.object,&changed,warnings)?;
         }
     }
     OK
@@ -437,18 +513,33 @@ fn select_faces(e:&mut NativeEngine,t:&Targets,extend:bool,select:impl Fn(&Uv,us
 
 fn select_split(e:&mut NativeEngine,_:&Kw,t:&Targets)->Rna<&'static str>{
     let s=Settings::read(e)?;
+    if s.sync && setting_int(e,"uv_sticky",0)? == 2 {
+        return Err(ShimError::value("Cannot split selection with \"Sync Select\" and \"Shared Vertex\" selection enabled"));
+    }
     let mut any=false;
     for mut m in load(e,t,s)?{
+        if s.sync && let Some([verts, edges, faces]) = e.image_editor_uv_sync(m.handle,&m.layer,s.mesh_mode,&m.selection.flags) {
+            m.verts.clone_from(verts);
+            m.edges.clone_from(edges);
+            m.faces.clone_from(faces);
+        }
         let mut changed=false;
         for f in 0..m.visible.len(){
             if !m.visible[f]{continue}
             let r=m.range(f);
-            let all=r.clone().all(|l|m.selected(f,l,s));
-            if !all&&(m.verts[r.clone()].iter().any(|&v|v)||m.edges[r].iter().any(|&v|v)||m.faces[f]){
-                m.select_face(f,false);changed=true;
+            let selection = r.clone().map(|i| (m.verts[i], m.edges[i]));
+            if selection.clone().any(|(v,edge)| v||edge) && selection.into_iter().any(|(v,edge)| !v||!edge) {
+                m.verts[r.clone()].fill(false);
+                m.edges[r].fill(false);
+                changed=true;
             }
         }
-        if changed{m.save_selection(e,s)?;any=true;}
+        if changed {
+            if s.sync {
+                e.image_editor_store_uv_sync(m.handle,m.layer,s.mesh_mode,m.selection.flags,[m.verts,m.edges,m.faces]);
+            } else { m.save_flags(e)?; }
+            any=true;
+        }
     }
     if any{OK}else{CANCEL}
 }
@@ -472,31 +563,37 @@ fn delimit(e:&NativeEngine,m:&Uv,k:&Kw)->Rna<Vec<bool>>{
     Ok(edges)
 }
 
-fn segment_distance(p:DVec2,a:DVec2,b:DVec2)->f64{
-    let d=b-a;
-    let t=if d==DVec2::ZERO{0.}else{((p-a).dot(d)/d.length_squared()).clamp(0.,1.)};
-    p.distance_squared(a+d*t)
-}
-fn face_distance(p:DVec2,poly:&[DVec2])->f64{
-    let mut inside=false;
-    let mut best=f64::INFINITY;
-    for (&a,&b) in poly.iter().zip(poly.iter().cycle().skip(1)){
-        if (a.y>p.y)!=(b.y>p.y)&&p.x<a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y){inside=!inside;}
-        best=best.min(segment_distance(p,a,b));
-    }
-    if inside{0.}else{best}
-}
 
 fn select_linked(e:&mut NativeEngine,k:&Kw,t:&Targets,pick:bool)->Rna<&'static str>{
     let s=Settings::read(e)?;
-    let mouse=location(k,"location")?;
+    let mut mouse=location(k,"location")?;
+    let mut scale=DVec2::ONE;
+    if pick && t.region.is_some() {
+        let Ok((x,y))=super::uv_image::axes(e,t) else {return CANCEL;};
+        if t.invoked() {
+            let Some(p)=super::uv_image::event_position(t)? else {return CANCEL;};
+            mouse=DVec2::new(x.view(p[0]).into(),y.view(p[1]).into());
+        }
+        scale=DVec2::new((x.pixel(1.)-x.pixel(0.)).abs().into(),(y.pixel(1.)-y.pixel(0.)).abs().into());
+    }
     let extend=flag(k,"extend")?;
     let deselect=flag(k,"deselect")?;
     let mut work=load(e,t,s)?;
-    let picked=if pick{
-        work.iter().enumerate().flat_map(|(ob,m)|m.visible.iter().enumerate().filter(|(_,v)|**v).map(move|(f,_)|(face_distance(mouse,&m.coords[m.range(f)]),ob,f)))
-            .min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,ob,f)|(ob,f))
-    }else{None};
+    let mut best=None;
+    if pick {
+        for (object,m) in work.iter().enumerate() {
+            for (face,_) in m.visible.iter().enumerate().filter(|(_,visible)|**visible) {
+                let poly=&m.coords[m.range(face)];
+                for (&a,&b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+                    let d=b-a;
+                    let weight=if d==DVec2::ZERO {0.} else {((mouse-a).dot(d)/d.length_squared()).clamp(0.,1.)};
+                    let distance=((a+d*weight-mouse)*scale).length_squared();
+                    if best.is_none_or(|(min,_,_)|distance<min) { best=Some((distance,object,face)); }
+                }
+            }
+        }
+    }
+    let picked=best.map(|(_,ob,face)|(ob,face));
     if pick&&picked.is_none(){return CANCEL}
     for (ob,m) in work.iter_mut().enumerate(){
         let barriers=delimit(e,m,k)?;
@@ -555,62 +652,16 @@ fn select_overlap(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
     OK
 }
 
-fn uv_key(m:&Uv,l:usize)->(i32,[u64;2]){
-    (m.mesh.corner_verts[l],m.coords[l].to_array().map(|v|if v==0.{0}else{v.to_bits()}))
-}
-
 fn rip(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
-    super::transform::unsupported(k,"mirror",json!(false))?;
-    let mouse=location(k,"location")?;
-    let s=Settings::read(e)?;
-    if s.sync || s.mode!=1 {
-        return Err(ShimError::unsupported(format!(
-            "UV rip needs asynchronous vertex selection; use_uv_select_sync={}, uv_select_mode={}",
-            s.sync,s.mode
-        )));
-    }
-    let mut found=false;
-    for mut m in load(e,t,s)?{
-        let mut split=BTreeMap::<_,Vec<(usize,usize)>>::new();
-        for f in 0..m.visible.len(){
-            if !m.visible[f]{continue}
-            for l in m.range(f){if m.selected(f,l,s){split.entry(uv_key(&m,l)).or_default().push((f,l));}}
-        }
-        let mut changed=false;
-        for loops in split.into_values(){
-            if loops.len()<=1{continue}
-            if loops.len()!=2{return Err(ShimError::unsupported(format!("'location={mouse}' cannot split more than two adjacent UV face corners")));}
-            let closest=loops.iter().enumerate().min_by(|(_,a),(_,b)|{
-                let center=|f|{let xy=&m.coords[m.range(f)];xy.iter().sum::<DVec2>()/xy.len() as f64};
-                center(a.0).distance_squared(mouse).total_cmp(&center(b.0).distance_squared(mouse))
-            }).map(|(i,_)|i).unwrap();
-            let (_,remove)=loops[closest];
-            m.verts[remove]=false;
-            changed=true;
-        }
-        if !changed{
-            if !split_selection_exists(&m,s){continue}
-            return Err(ShimError::value("Vertex must have connected vertices"));
-        }
-        m.save_flags(e)?;
-        found=true;
-    }
-    if found{OK}else{CANCEL}
+    super::uv_image::rip(e,t,location(k,"location")?.as_vec2(),glam::Vec2::ZERO,None)
 }
-
-fn split_selection_exists(m:&Uv,s:Settings)->bool{m.selected_loops(s).next().is_some()}
-fn rip_move(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
+fn rip_move(e:&mut NativeEngine,k:&Kw,t:&Targets,reports:&mut Vec<String>)->Rna<&'static str>{
     let empty=Kw::new();
     let nested=|key|k.get(key).map_or(Ok(&empty),|v|v.as_object().ok_or_else(||ShimError::value(format!("'{key}={v}' expects an object"))));
     let r=nested("UV_OT_rip")?;
     for (k,v) in r{if !["location","mirror","release_confirm","use_accurate"].contains(&k.as_str()){return Err(ShimError::unsupported(format!("'UV_OT_rip.{k}={v}' is not supported")));}}
     let movement=nested("TRANSFORM_OT_translate")?;
     for (k,v) in movement{if k!="value"{return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.{k}={v}' is not supported for UV rip")));}}
-    if let Some(value)=movement.get("value"){
-        let parsed=super::mesh_edit::json_vec(Some(value),glam::DVec3::ZERO)?;
-        if parsed!=glam::DVec3::ZERO{
-            return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.value={value}' requires a UV editor transform context")));
-        }
-    }
-    rip(e,r,t)
+    let delta=super::mesh_edit::json_vec(movement.get("value"),glam::DVec3::ZERO)?.truncate().as_vec2();
+    super::uv_image::rip(e,t,location(r,"location")?.as_vec2(),delta,Some(reports))
 }

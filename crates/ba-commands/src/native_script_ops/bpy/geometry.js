@@ -1,7 +1,21 @@
 /* Geometry group interfaces, modifier properties, and dynamic node socket items. */
+const __geometryRootOwner = new WeakMap();
+function __geometryRootPanel(tree) {
+  const root = __sub(tree.__h, "interface.root_panel", tree.__type, "bNodeTreeInterfacePanel");
+  __geometryRootOwner.set(root, tree);
+  return root;
+}
+function __geometryParentArg(tree, panel) {
+  const owner = __geometryRootOwner.get(panel);
+  if (owner === undefined) return __unwrap(panel);
+  if (owner === tree) return null;
+  throw __err(TypeError, "parent is in another node tree", "RNA_TYPE");
+}
 function __geometryInterfaceMetadata(iface, tree) {
   __adRna(iface, "NodeTreeInterface");
   const h = tree.__h;
+  __member(iface, "root_panel", () => __geometryRootPanel(tree));
+  __member(iface, "id_data", () => tree);
   __member(iface, "active_index", () => __host.get(h, "interface.active_index"),
     value => __host.set(h, "interface.active_index", value));
   __member(iface, "active", function () { return this.items_tree.get(this.active_index) ?? null; },
@@ -18,15 +32,23 @@ function __geometryInterface(tree) {
   function options(name, opts) { return name !== null && typeof name === "object" ? name : { ...(opts || {}), name }; }
   __method(iface, "new_socket", function (name, opts) {
     const o = options(name, opts);
-    return __wrap(__host.geoInterfaceNew(tree.__h, __unwrap(o.parent), String(o.name), String(o.description ?? ""), String(o.socket_type ?? "NodeSocketFloat"), String(o.in_out ?? "INPUT"), false));
+    return __wrap(__host.geoInterfaceNew(tree.__h, __geometryParentArg(tree, o.parent), String(o.name), String(o.description ?? ""), String(o.socket_type ?? "NodeSocketFloat"), String(o.in_out ?? "INPUT"), false));
   });
   __method(iface, "new_panel", function (name, opts) {
     const o = options(name, opts);
-    return __wrap(__host.geoInterfaceNew(tree.__h, __unwrap(o.parent), String(o.name), String(o.description ?? ""), null, null, !!o.default_closed));
+    return __wrap(__host.geoInterfaceNew(tree.__h, __geometryParentArg(tree, o.parent), String(o.name), String(o.description ?? ""), null, null, !!o.default_closed));
   });
   __method(iface, "remove", function (item, opts) {
     if (item && item.item !== undefined) { opts = item; item = opts.item; }
     return __host.geoInterfaceRemove(tree.__h, __unwrap(item), !(opts === false || opts?.move_content_to_parent === false));
+  });
+  __method(iface, "copy", function (item) {
+    return __wrap(__host.geoInterfaceCopy(tree.__h, __unwrap(item?.item ?? item)));
+  });
+  __method0(iface, "clear", function () {
+    for (const item of this.items_tree.values().filter(item => __host.geoInterfaceParent(item.__h) == null)) {
+      __host.geoInterfaceRemove(tree.__h, __unwrap(item), false);
+    }
   });
   __method(iface, "move", function (item, to_position) {
     if (item && item.item !== undefined) { to_position = item.to_position; item = item.item; }
@@ -34,7 +56,7 @@ function __geometryInterface(tree) {
   });
   __method(iface, "move_to_parent", function (item, parent, to_position) {
     if (item && item.item !== undefined) { const o = item; item = o.item; parent = o.parent; to_position = o.to_position; }
-    return __host.geoInterfaceMove(tree.__h, __unwrap(item), __unwrap(parent ?? null), to_position);
+    return __host.geoInterfaceMove(tree.__h, __unwrap(item), __geometryParentArg(tree, parent ?? null), to_position);
   });
   return iface;
 }
@@ -188,7 +210,10 @@ function __geometryBakes(mod) {
 
 function __geometryMembers(p, type) {
   if (type === "bNodeTreeInterfaceSocket" || type === "bNodeTreeInterfacePanel") {
-    __member(p, "parent", function () { return __wrap(__host.geoInterfaceParent(this.__h)); });
+    __member(p, "parent", function () {
+      const parent = __wrap(__host.geoInterfaceParent(this.__h));
+      return parent ?? __geometryRootPanel(this.id_data);
+    });
   } else if (type === "Node") {
     for (const key of ["enum_items", "index_switch_items", "bake_items", "capture_items", "repeat_items", "state_items", "input_items", "main_items", "generation_items", "output_items", "format_items", "bundle_items", "file_output_items", "list_items", "combine_list_items", "grid_items", "viewer_items", "rasterize_items"]) {
       __member(p, key, function () { return __geometryItems(this, key); });

@@ -707,7 +707,7 @@ mod tests {
         assert_ne!(jet.body, jet.spray);
         let body = &d.textures.graphs[&(jet.body as usize)];
         // Dual-BSDF turbid RANDOM_WALK + clear mix + Beer-Lambert volume + 2-octave micro-ripples + heterogeneity ColorRamp
-        assert!(body.nodes.values().any(|n| n.ty == "add_closure"));
+        assert!(body.links.iter().any(|l| l.dst == 0 && l.inlet == "volume"));
         assert!(body.nodes.values().any(|n| n.ty == "mix_closure"));
         assert_eq!(
             body.nodes.values().filter(|n| n.ty == "principled_bsdf").count(),

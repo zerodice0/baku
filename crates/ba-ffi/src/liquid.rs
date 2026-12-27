@@ -2763,7 +2763,7 @@ mod tests {
                 .expect("expected PR #487 dual-BSDF blood shader graph");
             assert!(body_graph.nodes.values().any(|n| n.ty == "rgb_ramp"));
             assert!(body_graph.nodes.values().any(|n| n.ty == "bump"));
-            assert!(body_graph.nodes.values().any(|n| n.ty == "add_closure"));
+            assert!(body_graph.links.iter().any(|l| l.dst == 0 && l.inlet == "volume"));
 
             let sample0 = d.film.sample(&d.scene, 0)?;
             let liq = sample0

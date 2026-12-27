@@ -314,6 +314,10 @@ pub(super) mod tests {
             flag: 0,
             segments: 1,
             inherit_scale_mode: INHERIT_FULL,
+            head_radius: 0.,
+            tail_radius: 0.,
+            envelope_distance: 0.,
+            envelope_weight: 1.,
         }
     }
 

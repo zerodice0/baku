@@ -23,7 +23,10 @@ pub(super) fn apply(
         return Ok(None);
     }
     let Some(lines) = engine
-        .freestyle_layer([image.width, image.height])
+        .freestyle_layer_for_render(
+            [image.width, image.height], Some(&image.engine), image.samples,
+            &super::effective_cycles_backend(engine),
+        )
         .map_err(render_err)?
     else {
         return Ok(None);
@@ -43,6 +46,7 @@ pub(super) fn apply(
                     configured: true,
                 },
                 pixel: lines.pixels,
+                metadata: Vec::new(),
             }));
         }
     } else {

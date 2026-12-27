@@ -64,7 +64,7 @@ fn background_data_operators_edit_only_selected_unlocked_keys() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
     let actual = b.result(r#"
-const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceDopeSheetEditor');
 const override={area,region:area.regions.find(r=>r.type==='WINDOW')};
 const object=C.object;
 const light=D.objects.new('Unanimated light',D.lights.new('Unanimated light','POINT'));
@@ -100,7 +100,7 @@ fn background_animation_operators_merge_and_copy_selected_keys() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
     let actual = b.result(r#"
-const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceDopeSheetEditor');
 const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
 const ob=C.object;
 ob.select_set(true);
@@ -138,7 +138,7 @@ fn background_animation_operators_insert_and_select_key_columns() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
     let actual = b.result(r#"
-const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceDopeSheetEditor');
 const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
 const ob=C.object;
 ob.select_set(true);
@@ -176,7 +176,7 @@ fn background_animation_operators_move_slots_convert_and_insert_keys() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
     let actual = b.result(r#"
-const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceAction');
+const area=C.screen.areas.find(a=>a.spaces[0].bl_rna.identifier==='SpaceDopeSheetEditor');
 const ctx={area,region:area.regions.find(r=>r.type==='WINDOW')};
 const object=C.object;
 object.select_set(true);
@@ -241,13 +241,36 @@ return [r,groups,world===C.scene.world,
 }
 
 #[test]
+fn background_data_keeps_unlinked_brush_palette_and_loaded_text() {
+    let mut b = Bench::new();
+    let root = b.scratch.path().to_path_buf();
+    let source = root.join("notes.txt");
+    std::fs::write(&source, "persisted text").unwrap();
+    let source = json!(source);
+    let loaded = b.request(json!({"root": root, "code": format!(r#"
+D.brushes.new('Loose Brush',{{mode:'SCULPT'}});
+D.palettes.new('Loose Palette');
+return bpy.ops.text.open({{filepath:{source}}});
+"#)})).unwrap();
+    assert_eq!(loaded["result"], json!(["FINISHED"]));
+    let scene = b.scratch.path().join("unlinked.blend");
+    b.engine.file_save(&scene, false, false).unwrap();
+    b.engine.file_open(&scene).unwrap();
+    assert_eq!(b.result(r#"
+return [D.brushes['Loose Brush'].use_fake_user,
+        D.palettes['Loose Palette'].use_fake_user,
+        D.texts['notes.txt'].as_string()];
+"#), json!([true, true, "persisted text"]));
+}
+
+#[test]
 fn background_data_operators_duplicate_selected_markers_and_reset_preview() {
     let mut b = Bench::new();
     b.engine = NativeEngine::from_bytes(include_bytes!("../../../../ba-blend/tests/geometry.blend")).unwrap();
     let actual = b.result(r#"
 const scene=C.scene;
 scene.timeline_markers.clear();
-const area=Array.from(C.screen.areas).find(a=>a.spaces[0]?.bl_rna.identifier==='SpaceAction');
+const area=Array.from(C.screen.areas).find(a=>a.spaces[0]?.bl_rna.identifier==='SpaceDopeSheetEditor');
 const region=Array.from(area.regions).find(r=>r.type==='WINDOW');
 const ctx={area,region};
 const noArea=bpy.ops.marker.add.poll();
@@ -304,6 +327,50 @@ return [ordered,atEdge,removed,remaining,c.constraints.Limit.distance,empty,setu
         ["Stretch","Copy","Limit"],["CANCELLED"],["FINISHED"],["Stretch","Limit"],0,false,
         ["KeyingSet.001","Keying Set.001",2,1],[1,0],"Keying Set"
     ]));
+}
+
+#[test]
+fn background_cache_file_selector_keeps_the_original_pointer() {
+    let mut b = Bench::new();
+    b.engine.set_screen_editor_attached(true);
+    let archive = b.scratch.path().join("main.usda");
+    let overlay = b.scratch.path().join("layer.usda");
+    for path in [&archive, &overlay] {
+        std::fs::write(path, "#usda 1.0\ndef Xform \"Root\" {}\n").unwrap();
+    }
+    let archive = json!(archive);
+    let overlay = json!(overlay);
+    assert_eq!(b.result(r#"
+const c=D.objects.get('Cube').constraints.new('TRANSFORM_CACHE');
+return bpy.ops.cachefile.open('INVOKE_DEFAULT',{}, {button_pointer:c,button_prop:'cache_file'});
+"#), json!(["RUNNING_MODAL"]));
+    let request = b.engine.take_file_editor_request().unwrap();
+    assert_eq!((request.operator,request.mode), ("cachefile.open","open"));
+    assert_eq!(b.result(&format!(r#"
+const done=bpy.ops.cachefile.open({{filepath:{archive}}});
+const cache=D.objects.get('Cube').constraints[0].cache_file;
+const start=bpy.ops.cachefile.layer_add('INVOKE_DEFAULT',{{}},{{edit_cachefile:cache}});
+return [done,cache.name,start];
+"#)), json!([["FINISHED"],"main.usda",["RUNNING_MODAL"]]));
+    let request = b.engine.take_file_editor_request().unwrap();
+    assert_eq!((request.operator,request.mode), ("cachefile.layer_add","open"));
+    let root = b.scratch.path().to_owned();
+    let result = b.request(json!({"root":root,"code":format!(r#"
+const added=bpy.ops.cachefile.layer_add({{filepath:{overlay},relative_path:false}});
+const c=D.objects.get('Cube').constraints[0].cache_file;
+return [added,c.layers.map(layer=>layer.filepath),c.layers.active.filepath];
+"#)})).unwrap();
+    assert_eq!(result["result"], json!([["FINISHED"],[overlay.clone()],overlay]));
+    assert_eq!(b.result(r#"
+const c=D.objects.get('Cube').constraints[0].cache_file;
+return bpy.ops.cachefile.layer_add('INVOKE_DEFAULT',{}, {edit_cachefile:c});
+"#), json!(["RUNNING_MODAL"]));
+    b.engine.take_file_editor_request().unwrap();
+    b.engine.cancel_file_editor_request("cachefile.layer_add");
+    assert_eq!(b.result(&format!(r#"
+const c=D.objects.get('Cube').constraints[0].cache_file;
+return [bpy.ops.cachefile.layer_add({{filepath:{archive}}}),c.layers.length];
+"#)), json!([["CANCELLED"],1]));
 }
 
 #[test]

@@ -1409,7 +1409,7 @@ static ITEMS_EXPORT_SCENE_GLTF_EXPORT_MERGE_ANIMATION: &[EnumItem] = &[
 pub static EXPORT_SCENE_GLTF: OpSpec = OpSpec {
     id: "export_scene.gltf",
     label: "Export glTF 2.0",
-    description: "Export scene as glTF 2.0 file. Baku's native writer applies the core set: export_format, filepath, copyright, y-up, current frame, the selection/scene-collection/visibility/renderable scope, extras, cameras, lights, meshes (normals, texcoords, tangents, attributes, morph targets), skins and influences, animation range/sampling/optimisation, materials and images, Draco and meshopt. The other properties declared here are stock's schema, not this writer's behaviour: an option it does not implement (export_use_gltfpack, use_active_scene, export_morph_normal, ...) is not applied. Prefer asset.export for the options it names.",
+    description: "Export scene as glTF 2.0 file, as the stock add-on does. GLTF_EMBEDDED needs its add-on preference, export_use_gltfpack needs the gltfpack program, and UDIM textures and point cloud attributes are left out with a warning.",
     options: &["PRESET"],
     props: &[
         str_prop!(

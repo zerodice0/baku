@@ -47,6 +47,7 @@ pub const KEYS: &[&str] = &[
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "filepaths",
     "file_rollback_max_bytes",
     "tasks",
 ];
@@ -76,6 +77,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ),
     ("BAKU_SCRIPT_MAX_SOURCE_BYTES", "script_max_source_bytes"),
     ("BAKU_SCRIPT_MODULE_PATHS", "script_module_paths"),
+    ("BAKU_PYTHON_INTERPRETER", "python_interpreter"),
     ("BAKU_TASKS", "tasks"),
 ];
 
@@ -144,7 +146,8 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
                         if key.as_str() == "farm" {
                             return false;
                         }
-                        !KEYS.contains(&key.as_str()) && !HOST_KEYS.contains(&key.as_str())
+                        key.as_str() != "python_interpreter"
+                            && !KEYS.contains(&key.as_str()) && !HOST_KEYS.contains(&key.as_str())
                     })
                     .cloned()
                     .collect();
@@ -220,8 +223,15 @@ fn expand_config_paths(cfg: &mut BaConfig) {
     if let Some(prefix) = &mut cfg.gpu_slot_prefix {
         *prefix = ba_protocol::platform::expand_home(&prefix.to_string_lossy());
     }
+    if cfg.python_interpreter.starts_with('~') {
+        cfg.python_interpreter = ba_protocol::platform::expand_home(&cfg.python_interpreter)
+            .to_string_lossy().into_owned();
+    }
     for dir in &mut cfg.script_module_paths {
         *dir = ba_protocol::platform::expand_home(&dir.to_string_lossy());
+    }
+    for library in &mut cfg.filepaths.asset_libraries {
+        library.directory = ba_protocol::platform::expand_home(&library.directory.to_string_lossy());
     }
 }
 
@@ -317,6 +327,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             )?
         }
         "cycles_device" => cfg.cycles_device = as_choice(key, value, ba_protocol::CYCLES_DEVICES)?,
+        "python_interpreter" => cfg.python_interpreter = as_string(key, value)?,
         "script_module_paths" => {
             let list = value
                 .as_array()
@@ -327,6 +338,14 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                 .iter()
                 .map(|p| as_string(key, p).map(PathBuf::from))
                 .collect::<Result<_, _>>()?;
+        }
+        "filepaths" => {
+            let mut filepaths: ba_protocol::config::FilePathPreferences = serde_json::from_value(value.clone())
+                .map_err(|error| invalid(key, format!("expected {{asset_libraries: [{{name, directory}}]}}: {error}")))?;
+            for library in &mut filepaths.asset_libraries {
+                library.directory = ba_protocol::platform::expand_home(&library.directory.to_string_lossy());
+            }
+            cfg.filepaths = filepaths;
         }
         "cache_dir" => {
             if value.is_null() {

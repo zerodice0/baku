@@ -224,6 +224,7 @@ mod tests {
             ("gpu_priority", json!({"film-*": 10, "scratch": -5})),
             ("script_max_source_bytes", json!(65_536)),
             ("script_module_paths", json!(["/tmp/modules"])),
+            ("filepaths", json!({"asset_libraries": [{"name": "Props", "directory": "/assets/props"}]})),
             ("file_rollback_max_bytes", json!(4096)),
             ("tasks", json!(false)),
         ];

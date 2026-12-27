@@ -17,10 +17,19 @@ mod bloom;
 pub mod compositor;
 mod compositor_io;
 mod denoise;
+pub(crate) mod file_scope;
 mod isolate;
+mod mask_raster;
+mod motion;
+#[cfg(feature = "script")]
+pub(crate) mod node_preview;
+#[cfg(feature = "script")]
+pub(crate) mod operator;
 pub mod metal_watchdog;
 mod passes;
-mod vse;
+pub(crate) use passes::load_node_editor_exr;
+pub(crate) mod vse;
+pub use vse::playback::SequencerPlayback;
 mod freestyle;
 mod pipeline;
 pub(super) mod views;
@@ -74,7 +83,8 @@ const MAX_FRAME: i32 = 1_048_574;
 /// Cycles' sample limit (1 << 24); EEVEE accepts at least as many.
 const SAMPLES_MAX: i32 = 16_777_216;
 
-const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
+use ba_core::dom::render::storm::ENGINE as STORM;
+const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES", STORM];
 /// render.frame's formats: PNG and JPEG are read back for stats and the preview; OPEN_EXR keeps
 /// linear float data, its stats and preview come from the render result it was written from.
 const ALLOWED_FORMATS: &[&str] = &["PNG", "JPEG", "OPEN_EXR", "OPEN_EXR_MULTILAYER"];
@@ -165,17 +175,17 @@ pub fn retry_cold_metal<T>(
 }
 
 fn local_metal(eng: &NativeEngine, engine: Option<&str>) -> bool {
-    if !cfg!(target_os = "macos") || !eng.gpu_enabled() {
-        return false;
-    }
-    let state = cycles_device_state(eng);
-    state.compute_type == "METAL"
-        && state.scene_device == "GPU"
-        && state.devices_enabled > 0
-        && engine.map_or_else(
+    if !cfg!(target_os = "macos")
+        || !eng.gpu_enabled()
+        || !engine.map_or_else(
             || rna_str(eng, "scene.render.engine").as_deref() == Some("CYCLES"),
             |e| e == "CYCLES",
         )
+    {
+        return false;
+    }
+    let state = cycles_device_state(eng);
+    state.compute_type == "METAL" && state.scene_device == "GPU" && state.devices_enabled > 0
 }
 
 /// Map a render failure, adding an actionable hint for the common "no camera" case.
@@ -262,10 +272,44 @@ fn ensure_render_device(eng: &NativeEngine, engine: Option<&str>) -> Result<(), 
     Ok(())
 }
 
-/// Whether this process is a daemon session that must never open the GPU. Outside a
-/// daemon, Workbench and EEVEE render in process without one.
-fn daemon_gpu_free(eng: &NativeEngine) -> bool {
-    !eng.gpu_enabled() && !crate::render_executor::enabled() && super::gpu::has_daemon_session()
+fn realtime_engine(engine: &str) -> bool {
+    matches!(engine, "BLENDER_EEVEE" | "BLENDER_WORKBENCH" | STORM)
+}
+
+/// These previews use the editor's raster backend, never a Cycles replica.
+pub fn watch_uses_realtime(eng: &NativeEngine) -> bool {
+    rna_str(eng, "scene.render.engine").as_deref().is_some_and(realtime_engine)
+}
+
+fn default_raster_gpu(config: &ba_protocol::BaConfig) -> bool {
+    match config.gpu {
+        ba_protocol::GpuMode::Off => false,
+        ba_protocol::GpuMode::On => true,
+        ba_protocol::GpuMode::Auto => ba_fluid_gpu::gpu_context::hardware_gpu_available(),
+    }
+}
+
+fn raster_gpu(eng: &NativeEngine) -> bool {
+    RASTER_GPU.get().unwrap_or_else(|| eng.gpu_enabled())
+}
+
+struct StormDevice {
+    previous: Option<bool>,
+    _slot: super::gpu::SolverSlot,
+}
+
+impl StormDevice {
+    fn reserve(config: &ba_protocol::BaConfig, requested: &str) -> Result<Self, CommandError> {
+        if !matches!(requested,"AUTO" | "GPU") || !default_raster_gpu(config) {
+            return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a hardware GPU").with_hint(GPU_OPT_IN_HINT));
+        }
+        let slot = super::gpu::solver_slot(config)?;
+        Ok(Self { previous:RASTER_GPU.replace(Some(true)), _slot:slot })
+    }
+}
+
+impl Drop for StormDevice {
+    fn drop(&mut self) { RASTER_GPU.set(self.previous); }
 }
 
 fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandError> {
@@ -273,9 +317,17 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
-    let daemon_gpu_free = daemon_gpu_free(eng);
-    if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
-        if !super::gpu::cpu_renders_queue() {
+    if effective == STORM {
+        if !eng.storm_enabled().map_err(render_err)? {
+            return Err(invalid("Hydra Storm is not enabled", "Enable the Hydra Storm add-on in Preferences."));
+        }
+        if !raster_gpu(eng) {
+            return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a GPU").with_hint(GPU_OPT_IN_HINT));
+        }
+        return super::gpu::acquire();
+    }
+    if realtime_engine(&effective) {
+        if !raster_gpu(eng) && !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
         return super::gpu::acquire();
@@ -288,10 +340,7 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         }
         return super::gpu::acquire();
     }
-    if effective == "CYCLES"
-        || effective.is_empty()
-        || (effective == "BLENDER_EEVEE" && !daemon_gpu_free)
-    {
+    if effective == "CYCLES" || effective.is_empty() {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -1020,6 +1069,7 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RASTER_GPU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_DISPLAY_RGBA: RefCell<Option<(Vec<u8>, u32, u32)>> = const { RefCell::new(None) };
@@ -1158,6 +1208,7 @@ struct DeviceOverride {
     previous: Option<String>,
     previous_reason: Option<String>,
     previous_gpu: Option<bool>,
+    previous_raster: Option<Option<bool>>,
     scene_checkpoint: Option<Checkpoint>,
     active: bool,
 }
@@ -1187,7 +1238,22 @@ impl DeviceOverride {
             .map(str::to_string)
             .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
             .unwrap_or_default();
-        if effective != "CYCLES" && effective != "BLENDER_EEVEE" {
+        if realtime_engine(&effective) {
+            if !matches!(requested.as_str(), "CPU" | "GPU") {
+                return Err(invalid(format!("{effective} does not use the {requested} Cycles backend"),
+                    "Choose GPU for wgpu, or CPU for software rendering."));
+            }
+            let gpu = requested == "GPU";
+            if gpu && !ctx.engine.gpu_enabled()
+                && matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+            {
+                return Err(CommandError::new(ErrorCode::InvalidState, "GPU rendering is disabled for this session")
+                    .with_hint(GPU_OPT_IN_HINT));
+            }
+            return Ok(Some(Self { previous: None, previous_reason: None, previous_gpu: None,
+                previous_raster: Some(RASTER_GPU.replace(Some(gpu))), scene_checkpoint: None, active: false }));
+        }
+        if effective != "CYCLES" {
             return Err(invalid(
                 format!(
                     "device {requested} applies to Cycles renders, but this call renders with {} ({engine_source})",
@@ -1204,6 +1270,7 @@ impl DeviceOverride {
             previous: last_cycles_device(),
             previous_reason: cycles_device_reason(),
             previous_gpu: None,
+            previous_raster: None,
             scene_checkpoint: None,
             active: false,
         };
@@ -1294,6 +1361,9 @@ impl DeviceOverride {
 impl Drop for DeviceOverride {
     fn drop(&mut self) {
         self.restore_global();
+        if let Some(previous) = self.previous_raster.take() {
+            RASTER_GPU.set(previous);
+        }
     }
 }
 
@@ -1357,25 +1427,16 @@ fn first_scene_camera(eng: &NativeEngine) -> Result<Option<String>, CommandError
     }).min().map(str::to_owned))
 }
 
-fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
-    match requested {
-        Some(raw) => Some(ba_spec::deprecated::canonical_value(
-            "render.frame",
-            "engine",
-            raw,
-        )),
-        None if fallback => Some("CYCLES"),
-        engine => engine,
-    }
+fn frame_engine(requested: Option<&str>) -> Option<&str> {
+    requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw))
 }
 
 #[test]
 fn explicit_engines_never_fall_back() {
     for eevee in ["EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"] {
-        assert_eq!(frame_engine(Some(eevee), true), Some("BLENDER_EEVEE"));
+        assert_eq!(frame_engine(Some(eevee)), Some("BLENDER_EEVEE"));
     }
-    assert_eq!(frame_engine(None, true), Some("CYCLES"));
-    assert_eq!(frame_engine(None, false), None);
+    assert_eq!(frame_engine(None), None);
 }
 
 /// The camera a render at `frame` goes through and where it comes from: the `camera` override,
@@ -1419,6 +1480,8 @@ type FrameCb = fn(i32, i32, i32, f32);
 #[derive(Default, Clone, Copy, Debug)]
 struct RenderResult {
     render_ms: f64,
+    evaluation_ms: f64,
+    rendered_samples: u32,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -1442,17 +1505,19 @@ fn effective_cycles_backend(eng: &NativeEngine) -> String {
 
 /// Build the active scene's full OCIO `DisplayView` (display device, view
 /// transform, look, exposure, gamma, white balance, and curve mapping).
-fn scene_display_view(eng: &NativeEngine) -> (ba_imaging::view::DisplayView, bool) {
-    let cs = eng.scene_color_settings();
-    let mut view = ba_imaging::view::DisplayView::with_display(
-        &cs.display,
-        &cs.view,
-        &cs.look,
-        cs.exposure,
-        cs.gamma,
-    )
-    .or_else(|_| ba_imaging::view::DisplayView::new("AgX", "None", cs.exposure, cs.gamma))
-    .expect("built-in AgX DisplayView");
+pub(crate) fn scene_display_view(eng: &NativeEngine) -> ba_core::dom::Result<(ba_imaging::view::DisplayView,bool)> {
+    display_view_settings(eng,eng.scene_color_settings())
+}
+
+fn display_view_settings(eng: &NativeEngine, cs: ba_core::blend_bridge::SceneColorSettings)
+    -> ba_core::dom::Result<(ba_imaging::view::DisplayView,bool)>
+{
+    let mut view = match eng.ocio_display_view(&cs.display,&cs.view,&cs.look,cs.exposure,cs.gamma)? {
+        Some(view) => view,
+        None => ba_imaging::view::DisplayView::with_display(&cs.display,&cs.view,&cs.look,cs.exposure,cs.gamma)
+            .or_else(|_| ba_imaging::view::DisplayView::new("AgX","None",cs.exposure,cs.gamma))
+            .expect("built-in AgX DisplayView"),
+    };
     let mut wb_active = false;
     if cs.use_white_balance {
         let neutral = (cs.white_balance_temperature - 6500.0).abs() < 1e-3
@@ -1468,7 +1533,7 @@ fn scene_display_view(eng: &NativeEngine) -> (ba_imaging::view::DisplayView, boo
     {
         view = view.with_curves(curves);
     }
-    (view, wb_active)
+    Ok((view,wb_active))
 }
 
 fn effective_denoise(eng: &NativeEngine) -> bool {
@@ -1548,6 +1613,131 @@ fn native_render_one(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A viewport render uses a private scene-graph patch; it never changes the Blender scene camera.
+pub(crate) fn paint_view_snapshot(
+    eng:&mut NativeEngine,config:&ba_protocol::BaConfig,
+    view:glam::Mat4,projection:glam::Mat4,clip:[f32;2],size:[u32;2],
+    ortho:bool,shading:i64,space:Option<ba_core::dom::Handle>,
+) -> Result<RenderOutput,CommandError> {
+    use ba_scene_graph::{Camera,Entity,NULL,SnapshotPatch};
+    let world=view.inverse();
+    let x=projection.x_axis.x;
+    let y=projection.y_axis.y;
+    let aspect=y/x;
+    if !world.is_finite()||!aspect.is_finite()||aspect<=0.||x<=0.||y<=0. {
+        return Err(CommandError::new(ErrorCode::InvalidState,"Invalid paint viewport camera"));
+    }
+    let shift=if ortho {-projection.w_axis.truncate()}else{projection.z_axis.truncate()};
+    let material=shading==4;
+    let engine=rna_str(eng,"scene.render.engine");
+    let workbench=shading==3||shading==6&&engine.as_deref()==Some("BLENDER_WORKBENCH");
+    let storm=shading==6&&engine.as_deref()==Some(STORM);
+    if material || workbench || storm || shading==6&&engine.as_deref()==Some("BLENDER_EEVEE") {
+        use ba_core::preview_raster::{Camera as PreviewCamera,Projection};
+        let eye=world.w_axis.truncate();
+        let projection=if ortho {Projection::Orthographic {height:2./y}}
+            else{Projection::Perspective {vertical_fov:2.*(1./y).atan()}};
+        let camera=PreviewCamera {eye,target:eye-world.z_axis.truncate(),up:world.y_axis.truncate(),
+            projection,near:clip[0],far:clip[1],shift:shift.truncate()*0.5,pixel_aspect:aspect*size[1] as f32/size[0] as f32};
+        let samples=if workbench {0}else{
+            rna_i32(eng,"scene.eevee.taa_samples").unwrap_or(16).max(1) as u32
+        };
+        let gpu=default_raster_gpu(config);
+        let mut out=None;
+        super::gpu::run_command(super::gpu::settings(config,gpu),||{
+            if storm {
+                if !gpu { return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a GPU").with_hint(GPU_OPT_IN_HINT)); }
+                super::gpu::acquire()?;
+                out=Some(eng.render_storm(size,Some(camera),space,true,super::jobs::cancel_check()).map_err(render_err)?);
+            } else {
+                if gpu {super::gpu::acquire()?;}
+                out=Some(if let Some(space) = space {
+                    eng.render_paint_view_output(workbench,size,samples,gpu,camera,space,super::jobs::cancel_check())
+                } else {
+                    eng.render_realtime_output(workbench,size,samples,gpu,Some(camera),None,super::jobs::cancel_check())
+                }.map_err(render_err)?);
+            }
+            Ok(Value::Null)
+        })?;
+        let mut out=out.ok_or_else(||invalid("Missing paint viewport output","The viewport did not render"))?;
+        if out.rgba.is_empty() {
+            let mut settings = eng.scene_color_settings();
+            let flags = space.and_then(|s| eng.value(s).ok())
+                .and_then(|s| s.field("shading")).map_or(0, |s| s.int("flag"));
+            let use_render_settings = match shading {
+                4 => flags & ((1 << 3) | (1 << 7)) != 0,
+                6 => workbench || flags & ((1 << 12) | (1 << 13)) != 0,
+                _ => false,
+            };
+            if !use_render_settings {
+                settings.exposure = 0.;
+                settings.gamma = 1.;
+                settings.use_white_balance = false;
+                settings.use_curve_mapping = false;
+                if shading < 4 {
+                    settings.view.clear();
+                    settings.look.clear();
+                }
+            }
+            let (display,_) = if settings.view.is_empty() {
+                // Workbench uses the default view of the selected display,
+                // not the scene's render view, look, or grading settings.
+                let view = eng.ocio_display_view(&settings.display,"","",0.,1.).map_err(render_err)?;
+                (view.unwrap_or_else(|| ba_imaging::view::DisplayView::with_display(&settings.display,"Standard","None",0.,1.)
+                    .or_else(|_| ba_imaging::view::DisplayView::new("Standard","None",0.,1.))
+                    .expect("built-in Standard DisplayView")),false)
+            } else {
+                display_view_settings(eng,settings).map_err(render_err)?
+            };
+            let dither=if space.is_some() { 0. } else { rna_f64(eng,"scene.render.dither_intensity").unwrap_or(1.) as f32 };
+            display_linear(&mut out,&display,dither);
+        }
+        return Ok(out);
+    }
+    ensure_render_device(eng,Some("CYCLES"))?;
+    let col=world.to_cols_array_2d();
+    let transform=[col[0][0],col[1][0],col[2][0],col[3][0],col[0][1],col[1][1],col[2][1],col[3][1],col[0][2],col[1][2],col[2][2],col[3][2]];
+    let base=eng.snapshot();
+    let mut id=*b"paint_viewport\0\0";
+    while base.entity(id).is_some()||base.camera(id).is_some() {
+        id=u128::from_le_bytes(id).wrapping_add(1).to_le_bytes();
+    }
+    let camera=Camera {
+        entity:id,projection:if ortho {2}else{1},fit:2,lens_mm:12.*y,sensor_x_mm:36.,sensor_y_mm:24.,
+        shift_x:shift.x*aspect*0.5,shift_y:shift.y*0.5,ortho_scale:2./y,near:clip[0],far:clip[1],
+        focus_m:0.,fstop:0.,aperture_ratio:1.,blade_rotation:0.,blades:0,options:NULL,
+    };
+    let entity=Entity {id,parent:[0;16],geometry:[0;16],override_slots:NULL,visibility:0,flags:0,
+        transform,motion:NULL,attrs:NULL,name:NULL};
+    let mut render=base.render_settings();
+    let [w,h]=size;
+    render.width=w;render.height=h;
+    render.aspect=[aspect*h as f32/w as f32,1.];
+    render.camera=id;render.border=[0.,0.,1.,1.];
+    let samples=rna_i32(eng,"scene.cycles.preview_samples").filter(|&n|n>0).unwrap_or(16) as u32;
+    let snapshot=base.patch_incremental(SnapshotPatch {
+        entities_put:vec![entity],cameras_put:vec![(id,camera)],render:Some(render),..SnapshotPatch::default()
+    }).map_err(|e|CommandError::new(ErrorCode::InvalidState,e.to_string()))?;
+    let config=LiveConfig::new(discover_cycles_worker()?,w,h,vec![samples])
+        .with_device(effective_cycles_backend(eng)).with_linear(false);
+    eng.render_cycles_snapshot_overlapping(std::sync::Arc::new(snapshot),config,CYCLES_RENDER_TIMEOUT,
+        super::jobs::cancel_check(),|_|{},|_|Ok(())).map_err(render_err)
+}
+
+pub(crate) fn encode_image_editor_exr(
+    engine:&NativeEngine,image:ba_core::dom::Handle,format:ba_blend::Value<'_>,view:Option<&str>,
+) -> Result<Vec<u8>,CommandError> {
+    let passes=engine.image_editor_render_passes(image).ok_or_else(||io_err("No render passes to save",""))?;
+    let depth=if format.int("depth")==16 {ba_imaging::ExrDepth::Half}else{ba_imaging::ExrDepth::Float};
+    let codec=match format.int("exr_codec")&15 {
+        0=>ba_imaging::ExrCodec::None, 1=>ba_imaging::ExrCodec::Pxr24,
+        3=>ba_imaging::ExrCodec::Piz, 4=>ba_imaging::ExrCodec::Rle, 5=>ba_imaging::ExrCodec::Zips,
+        6=>ba_imaging::ExrCodec::B44, 7=>ba_imaging::ExrCodec::B44a,
+        8=>ba_imaging::ExrCodec::Dwaa, 9=>ba_imaging::ExrCodec::Dwab, _=>ba_imaging::ExrCodec::Zip,
+    };
+    passes::encode_editor_exr(passes,depth,codec,view)
+}
+
 fn native_render_one_with(
     eng: &mut NativeEngine,
     engine: Option<&str>,
@@ -1562,8 +1752,142 @@ fn native_render_one_with(
 ) -> Result<RenderOutput, CommandError> {
     native_render_products(
         eng, engine, frame, width, height, percentage, samples, simplify_subdiv,
-        device_override, restore_frame, false, None,
+        device_override, restore_frame, false, None, None,
     ).map(|products| products.image)
+}
+
+pub(crate) fn render_id_preview(
+    eng: &mut NativeEngine, engine: &str, size: i32,
+) -> Result<RenderOutput, CommandError> {
+    admit_render(eng, Some(engine))?;
+    let result = native_render_one_with(eng, Some(engine), None, size, size, 100, 16, -1, None, true);
+    super::gpu::release_slot();
+    result
+}
+
+#[derive(Clone, Copy)]
+enum NodeEditorRender { Viewer(ba_core::dom::Handle), Layer }
+
+pub(crate) fn render_node_editor_layer(eng: &mut NativeEngine, layer: ba_core::dom::Handle) -> Result<(), CommandError> {
+    admit_render(eng, None)?;
+    let checkpoint = eng.checkpoint();
+    let result = (|| {
+        let scene = eng.active_scene().map_err(render_err)?;
+        let record = eng.value(scene).map_err(render_err)?;
+        let current = record.int("r.actview");
+        let views = ba_core::dom::render::enabled_render_views(record)
+            .map(|(index, _)| index).collect::<Vec<_>>();
+        eng.set_view_layer(layer).map_err(render_err)?;
+        let mut render = |view: i64| {
+            if current != view {
+                eng.set_json(scene, "render.views.active_index", serde_json::json!(view)).map_err(render_err)?;
+            }
+            native_render_products(eng, None, None, 0, 0, 0, 0, -1, None, true, true, None, Some(NodeEditorRender::Layer))
+        };
+        if views.is_empty() {
+            render(current)?;
+        } else {
+            // Render the originally selected eye first, avoiding an edit immediately after set_view_layer.
+            if views.iter().any(|&view| view as i64 == current) { render(current)?; }
+            for view in views.into_iter().map(|view| view as i64).filter(|&view| view != current) {
+                render(view)?;
+            }
+        }
+        Ok(())
+    })();
+    super::gpu::release_slot();
+    eng.restore(&checkpoint).map_err(render_err)?;
+    result
+}
+
+pub(crate) fn render_node_editor_viewer(eng: &mut NativeEngine, tree: ba_core::dom::Handle) -> Result<Option<ba_core::dom::media::ImagePixels>, CommandError> {
+    use {compositor::PassSource, std::borrow::Cow};
+    struct Cached<'a>(Vec<(&'a str, &'a str, Cow<'a, [[f32; 4]]>)>);
+    impl PassSource for Cached<'_> {
+        fn pass(&self, layer: &str, pass: &str) -> Option<&[[f32; 4]]> {
+            self.0.iter().find(|&&(l, p, _)| l == layer && p == pass).map(|(_, _, pixels)| pixels.as_ref())
+        }
+    }
+    let (width, height) = scale_dims(eng, 0, 0, 0);
+    let mut profile = ba_core::dom::NodeProfile::new();
+    let plane = {
+        let Some(plan) = compositor::plan_viewer_tree(eng, tree)? else { return Ok(None); };
+        let scene = eng.active_scene().map_err(render_err)?;
+        let layer = eng.view_layer().map_err(render_err)?;
+        let layers = eng.collection_items(scene, "view_layers").map_err(render_err)?;
+        let required = plan.required_passes();
+        let mut planes = Vec::with_capacity(required.len());
+        for (name, pass) in required {
+            let layer = if name.is_empty() { Some(layer) }
+                else { layers.iter().copied().find(|&h| eng.value(h).is_ok_and(|v| v.string("name") == name)) };
+            let Some((_, pixels)) = layer.and_then(|h| eng.editor_cached_render_pass(scene, h, pass))
+                .filter(|(size, _)| *size == [width, height]) else { break; };
+            planes.push((name.as_str(), pass.as_str(), pixels));
+        }
+        (planes.len() == required.len()).then(|| plan.apply_profiled(&Cached(planes), width, height, Some(&mut profile)))
+    };
+    let (width, height, pixels) = if let Some(plane) = plane {
+        eng.editor_set_compositor_profile(profile);
+        let plane = plane?;
+        (plane.width, plane.height, plane.pixels)
+    } else {
+        admit_render(eng, None)?;
+        let result = native_render_products(eng, None, None, 0, 0, 0, 0, -1, None, true, false, None, Some(NodeEditorRender::Viewer(tree)));
+        super::gpu::release_slot();
+        let products = result?;
+        let image = products.image;
+        (image.width, image.height, image.linear)
+    };
+    let stride = width as usize;
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for row in pixels.chunks_exact(stride).rev() { rgba.extend_from_slice(row.as_flattened()); }
+    ba_core::dom::media::ImagePixels::new(width, height, rgba).map(Some).map_err(render_err)
+}
+
+pub(crate) fn render_node_editor_preview(
+    eng:&NativeEngine,tree:ba_core::dom::Handle,node:ba_core::dom::Handle,side:u32,
+)->Result<Option<(u32,u32,Vec<[f32;4]>)>,CommandError> {
+    if eng.value(tree).map_err(render_err)?.string("idname")=="TextureNodeTree" {
+        let pixels=eng.texture_preview_rgba(tree,Some(node),side as usize).map_err(render_err)?;
+        let top_down=pixels.chunks_exact(side as usize*4).rev()
+            .flat_map(|row|row.as_chunks::<4>().0.iter().copied()).collect();
+        return Ok(Some((side,side,top_down)));
+    }
+    use compositor::PassSource;
+    struct PreviewPasses<'a>(Vec<(&'a str,&'a str,Vec<[f32;4]>)>);
+    impl PassSource for PreviewPasses<'_> {
+        fn pass(&self,layer:&str,pass:&str)->Option<&[[f32;4]]> {
+            self.0.iter().find(|(l,p,_)|*l==layer&&*p==pass).map(|(_,_,v)|v.as_slice())
+        }
+    }
+    let Some(plan)=compositor::plan_node_preview(eng,tree,node)? else{return Ok(None);};
+    let (w,h)=scale_dims(eng,0,0,0);
+    let divisor=w.max(h).max(side);
+    let width=(u64::from(w)*u64::from(side)/u64::from(divisor)).max(1) as u32;
+    let height=(u64::from(h)*u64::from(side)/u64::from(divisor)).max(1) as u32;
+    let (sw,sh,dw,dh)=(w as usize,h as usize,width as usize,height as usize);
+    let required=plan.required_passes();
+    let mut passes=Vec::with_capacity(required.len());
+    if !required.is_empty() {
+        let scene=eng.active_scene().map_err(render_err)?;
+        let layer=eng.view_layer().map_err(render_err)?;
+        let layers=eng.collection_items(scene,"view_layers").map_err(render_err)?;
+        for (name,pass) in required {
+            let layer=if name.is_empty() {Some(layer)} else {
+                layers.iter().copied().find(|&h|eng.value(h).is_ok_and(|r|r.string("name")==name))
+            };
+            let Some((_,pixels))=layer.and_then(|h|eng.editor_cached_render_pass(scene,h,pass))
+                .filter(|(size,_)|*size==[w,h]) else{return Ok(None);};
+            let pixels=(0..dh).flat_map(|y|{
+                let row=y*sh/dh*sw;
+                let pixels=&pixels;
+                (0..dw).map(move|x|pixels[row+x*sw/dw])
+            }).collect();
+            passes.push((name.as_str(),pass.as_str(),pixels));
+        }
+    }
+    let image=plan.apply(&PreviewPasses(passes),width,height)?;
+    Ok(Some((image.width,image.height,image.pixels)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1580,6 +1904,7 @@ fn native_render_products(
     restore_frame: bool,
     export: bool,
     explicit: Option<&[AovSpec]>,
+    editor: Option<NodeEditorRender>,
 ) -> Result<passes::Products, CommandError> {
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
@@ -1607,7 +1932,7 @@ fn native_render_products(
         None
     };
     let target_frame = frame.unwrap_or_else(|| eng.frame());
-    if vse::enabled(eng) {
+    if editor.is_none() && vse::enabled(eng) {
         if explicit.is_some_and(|passes| !passes.is_empty()) {
             return Err(invalid(
                 "Additional EXR passes require rendered view layers",
@@ -1666,9 +1991,11 @@ fn native_render_products(
             }).map_err(render_err)?;
             result?;
         }
-        // Trigger exactly ONE evaluation flush for all batched setup edits.
-        eng.flush_deferred().map_err(render_err)?;
-        Ok(())
+        // A file-confined render cannot reuse unrestricted evaluated assets.
+        if file_scope::jailed() {
+            return eng.flush_confined_render().map_err(render_err);
+        }
+        eng.flush_deferred().map_err(render_err)
     })();
     if let Err(err) = setup_result {
         if let Some(cp) = frame_cp {
@@ -1676,18 +2003,15 @@ fn native_render_products(
         }
         return Err(err);
     }
-    let (display_view, wb_active) = scene_display_view(eng);
-    let grey = rna_str(eng, "scene.render.image_settings.color_mode").as_deref() == Some("BW");
-    let dither = if grey { rna_f64(eng, "scene.render.dither_intensity").unwrap_or(0.) as f32 } else { 0. };
-    let outcome = (|| {
-    let config = if effective == "BLENDER_WORKBENCH" {
+    let grey = rna_str(eng,"scene.render.image_settings.color_mode").as_deref() == Some("BW");
+    let dither = rna_f64(eng,"scene.render.dither_intensity").unwrap_or(1.) as f32;
+    let outcome = scene_display_view(eng).map_err(render_err).and_then(|(display_view,wb_active)| {
+    let config = if realtime_engine(&effective) {
         None
     } else {
         let worker = discover_cycles_worker()?;
         let spp = if samples > 0 {
             samples as u32
-        } else if effective == "BLENDER_EEVEE" {
-            rna_i32(eng, "scene.eevee.taa_render_samples").filter(|n| *n > 0).unwrap_or(16) as u32
         } else {
             let scene = eng.active_scene().map_err(render_err)?;
             eng.render_cycles_samples(scene).map_err(render_err)?
@@ -1701,6 +2025,7 @@ fn native_render_products(
             || grey
             || bloom::is_active()
             || wb_active
+            || matches!(editor, Some(NodeEditorRender::Viewer(_)))
             || passes::has_compositor(eng)
             || eng.has_grease_pencil_render()
             || rna_bool(eng, "scene.render.use_freestyle") == Some(true)
@@ -1712,19 +2037,29 @@ fn native_render_products(
             .with_denoise(denoise)
             .with_linear(need_linear))
     };
-    let result = passes::render(eng, config.as_ref(), [w, h], CYCLES_RENDER_TIMEOUT, export, explicit, |eng| {
+    let result = passes::render(eng, config.as_ref(), &effective, [w, h], CYCLES_RENDER_TIMEOUT, export, explicit, editor, |eng, kinds| {
         if let Some(config) = &config {
             let token = eng.cancel_token();
             super::jobs::install_render_cancel(move || token.cancel());
             return eng
                 .render_cycles_output_cancellable(config.clone(), CYCLES_RENDER_TIMEOUT, super::jobs::cancel_check(), |_| {})
+                .map(|image| (image, Vec::new()))
                 .map_err(render_err);
         }
-        let preset = if WIREFRAME_MODE.get() {
-            preview_raster::Preset::Wireframe
-        } else {
-            preview_raster::Preset::Workbench
-        };
+        if !WIREFRAME_MODE.get() {
+            let token = eng.cancel_token();
+            super::jobs::install_render_cancel(move || token.cancel());
+            let samples = samples.max(0) as u32;
+            let gpu = raster_gpu(eng);
+            return if effective == STORM {
+                eng.render_storm([w, h], None, None, false, super::jobs::cancel_check()).map(|image| (image, Vec::new())).map_err(render_err)
+            } else if effective == "BLENDER_WORKBENCH" {
+                eng.render_realtime_with_passes(true, [w, h], samples, gpu, None, None, kinds, None, None, super::jobs::cancel_check()).map_err(render_err)
+            } else {
+                motion::render(eng, [w, h], samples, gpu, kinds)
+            };
+        }
+        let preset = preview_raster::Preset::Wireframe;
         let background = if film_transparent(eng) {
             [0, 0, 0, 0]
         } else {
@@ -1737,25 +2072,25 @@ fn native_render_products(
             background,
             ..Default::default()
         };
-        eng.render_preview_output(settings).map_err(render_err)
+        eng.render_preview_output(settings).map(|image| (image, Vec::new())).map_err(render_err)
     });
     if result.is_ok() && config.as_ref().is_some_and(|c| c.device != "CPU") {
         KERNELS_READY.store(true, Ordering::Release);
     }
-    result
-    })();
+    result.map(|products| (products,display_view,wb_active))
+    });
     if let Some(cp) = frame_cp {
         let _ = eng.restore(&cp);
     }
-    let mut products = outcome?;
+    let (mut products,display_view,wb_active) = outcome?;
     let out = &mut products.image;
     if bloom::is_active() {
         bloom::process(out, &display_view);
     }
     if grey {
-        display_grey(out, &display_view, dither);
+        timed_render_phase("convert", || display_grey(out, &display_view, dither));
     } else if !bloom::is_active() && (out.rgba.is_empty() || wb_active) && out.linear.len() == out.pixel_count() {
-        display_linear(out, &display_view);
+        timed_render_phase("convert", || display_linear(out, &display_view, dither));
     }
     if let Some(rect) = crop_rect {
         products.image = crop_render_output(products.image, rect)?;
@@ -1764,13 +2099,98 @@ fn native_render_products(
     Ok(products)
 }
 
-fn display_linear(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView) {
-    let mut flat = out.linear.as_flattened().to_vec();
-    view.apply_rgba(&mut flat, true);
-    out.rgba.clear();
-    out.rgba.extend(flat.into_iter().map(|v| if v.is_nan() { 0 } else {
-        (v.clamp(0.0, 1.0) * 255.0).round() as u8
-    }));
+/// Opt-in timings for pipeline work outside the render-engine callbacks.
+fn timed_render_phase<T>(phase: &str, run: impl FnOnce() -> T) -> T {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static EXPORT: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| std::env::var_os("BAKU_TRACE_RENDER_PHASES").is_some());
+    let export = EXPORT.get_or_init(|| std::env::var_os("BA_CYCLES_TRACE_EXPORT"));
+    if !enabled && export.is_none() {
+        return run();
+    }
+    let start = Instant::now();
+    let result = run();
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    if enabled {
+        eprintln!("render_phase {phase} {ms:.3} ms");
+    }
+    if let Some(path) = export
+        && let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(log, "render_phase {phase} {ms:.3} ms");
+    }
+    result
+}
+
+fn display_dither(width: u32, height: u32, index: usize, dither: f32) -> f32 {
+    if dither <= 0. {
+        return 0.;
+    }
+    let x = (index % width as usize) as u32;
+    let y = height - 1 - (index / width as usize) as u32;
+    display_dither_at(x, y, dither)
+}
+
+fn display_dither_at(x: u32, y: u32, dither: f32) -> f32 {
+    let hash = |n: u32| n.wrapping_mul(1_103_515_245);
+    let n = hash(hash((x >> 1) ^ y) ^ (hash((y >> 1) ^ x) >> 3));
+    let v = n as f32 * (1. / u32::MAX as f32) * 2. - 1.;
+    (1. - (1. - v.abs()).sqrt()).copysign(v) * 0.0033 * dither
+}
+
+fn realtime_trace_start() -> Option<Instant> {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("BA_EEVEE_TRACE_PHASES").is_some());
+    ENABLED.then(Instant::now)
+}
+
+fn realtime_trace_end(phase: &str, start: Option<Instant>) {
+    if let Some(start) = start {
+        eprintln!("REALTIME {phase}_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+    }
+}
+
+fn display_linear(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView, dither: f32) {
+    use rayon::prelude::*;
+    let started = realtime_trace_start();
+    const CHUNK: usize = 4096;
+    let [width,height] = [out.width,out.height];
+    let byte = |v: f32| (v.clamp(0.,1.)*255.+0.5) as u8;
+    out.rgba.resize(out.linear.len()*4,0);
+    let pixels = out.rgba.as_chunks_mut::<4>().0;
+    let convert = |chunk: usize, input: &[[f32;4]], output: &mut [[u8;4]]| {
+        let mut last: Option<u128> = None;
+        let mut shown = [0.;3];
+        let mut encoded = [0;4];
+        let mut x = if dither <= 0. { 0 } else { ((chunk * CHUNK) % width as usize) as u32 };
+        let mut y = if dither <= 0. { 0 } else { height - 1 - ((chunk * CHUNK) / width as usize) as u32 };
+        for (&pixel,dst) in input.iter().zip(output) {
+            let key = bytemuck::cast(pixel);
+            let [r,g,b,a] = pixel;
+            if last != Some(key) {
+                let color = [r,g,b];
+                shown = view.apply(if a != 0. && a != 1. { color.map(|x| x/a) } else { color });
+                if dither <= 0. {
+                    encoded = [byte(shown[0]),byte(shown[1]),byte(shown[2]),byte(a)];
+                }
+                last = Some(key);
+            }
+            *dst = if dither <= 0. { encoded } else {
+                let noise = display_dither_at(x, y, dither);
+                x += 1;
+                if x == width { x = 0; y = y.saturating_sub(1); }
+                [byte(shown[0]+noise),byte(shown[1]+noise),byte(shown[2]+noise),byte(a)]
+            };
+        }
+    };
+    if pixels.len() <= CHUNK {
+        convert(0,&out.linear,pixels);
+    } else {
+        out.linear.par_chunks(CHUNK).zip(pixels.par_chunks_mut(CHUNK)).enumerate()
+            .for_each(|(chunk,(input,output))| convert(chunk,input,output));
+    }
+    realtime_trace_end("display",started);
 }
 
 fn display_grey(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView, dither: f32) {
@@ -1790,17 +2210,7 @@ fn display_grey(out: &mut RenderOutput, view: &ba_imaging::view::DisplayView, di
         // RGB has already been multiplied by alpha: this is the light over black,
         // so do not unpremultiply before the display transform.
         let [r, g, b] = view.apply([r, g, b]);
-        let noise = if dither > 0. {
-            // Same triangular noise as the worker's display transform.
-            let x = index as u32 % out.width;
-            let y = out.height - 1 - (index / out.width as usize) as u32;
-            let hash = |n: u32| n.wrapping_mul(1_103_515_245);
-            let n = hash(hash((x >> 1) ^ y) ^ (hash((y >> 1) ^ x) >> 3));
-            let v = n as f32 * (1. / u32::MAX as f32) * 2. - 1.;
-            (1. - (1. - v.abs()).sqrt()).copysign(v) * 0.0033 * dither
-        } else {
-            0.
-        };
+        let noise = display_dither(out.width, out.height, index, dither);
         let grey = ((0.2126 * r + 0.7152 * g + 0.0722 * b + noise).clamp(0., 1.) * 255.).round() as u8;
         out.rgba.extend_from_slice(&[grey, grey, grey, 255]);
     }
@@ -2022,10 +2432,11 @@ fn encode_render_output(
             Ok(buf)
         }
         "OPEN_EXR" => {
-            let full_linear: Vec<[f32; 4]> = if out.linear.len() == count {
-                out.linear.clone()
+            use std::borrow::Cow;
+            let full_linear: Cow<'_, [[f32; 4]]> = if out.linear.len() == count {
+                Cow::Borrowed(&out.linear)
             } else {
-                out.rgba
+                Cow::Owned(out.rgba
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -2037,7 +2448,7 @@ fn encode_render_output(
                             f32::from(px[3]) / 255.0,
                         ]
                     })
-                    .collect()
+                    .collect())
             };
             let codec = ba_imaging::ExrCodec::parse(settings.exr_codec).map_err(|e| {
                 invalid(
@@ -2053,7 +2464,7 @@ fn encode_render_output(
                     data_origin: [rect[0] as i32, rect[1] as i32],
                     data_size: [rect[2], rect[3]],
                 };
-                (win, slice_linear_rect(&full_linear, w, rect))
+                (win, Cow::Owned(slice_linear_rect(&full_linear, w, rect)))
             } else {
                 (ba_imaging::ExrWindow::full(w, h), full_linear)
             };
@@ -2272,7 +2683,8 @@ fn render_frame_raw(
     png_compression: i32,
     path: &Path,
     explicit_passes: Option<&[(&'static str, &'static str)]>,
-) -> Result<RenderResult, CommandError> {
+    exr_window: Option<([u32; 2], Option<[f32; 4]>, bool)>,
+) -> Result<(RenderResult, Option<Value>), CommandError> {
     ensure_render_device(eng, engine)?;
     let format =
         rna_str(eng, "scene.render.image_settings.file_format").unwrap_or_else(|| "PNG".into());
@@ -2294,14 +2706,25 @@ fn render_frame_raw(
     } else {
         (None, None)
     };
-    let (display_view, _) = scene_display_view(eng);
-    let products = denoise::render(eng, engine, |eng| {
+    let (display_view,_) = scene_display_view(eng).map_err(render_err)?;
+    let products = denoise::render(eng,engine,|eng| {
         native_render_products(
             eng, engine, Some(frame), width, height, percentage, samples, simplify_subdiv,
-            None, true, exports_exr_passes(&format, explicit_passes), explicit_passes,
+            None, true, exports_exr_passes(&format, explicit_passes), explicit_passes, None,
         )
     })?;
-    let (out, bytes) = encode_products(
+    let mut editor_passes=Vec::with_capacity(products.exr_passes.len());
+    for pass in &products.exr_passes {
+        let width=products.image.width as usize;
+        let height=products.image.height as usize;
+        if width==0 || pass.pixel.len()!=width*height {continue;}
+        let rgba=pass.pixel.chunks_exact(width).rev().flat_map(|row|row.iter().flatten().copied()).collect();
+        let mut pixels=ba_core::dom::media::ImagePixels::new(width as u32,height as u32,rgba).map_err(render_err)?;
+        pixels.depth=128;
+        editor_passes.push(ba_core::dom::media::EditorRenderPass::from_pixels(
+            pass.layer.clone(),pass.pass.name.clone(),pixels,pass.pass.channels,pass.pass.data));
+    }
+    let (mut out, bytes) = timed_render_phase("encode", || encode_products(
         products,
         [w, h],
         crop,
@@ -2315,14 +2738,21 @@ fn render_frame_raw(
             uncropped_exr_border,
             display_view: &display_view,
         },
-    )?;
-    write_bytes(path, &bytes)?;
+    ))?;
+    let receipt = timed_render_phase("receipt", || exr_window.map(|(canvas, border, crop)| {
+        window::receipt(&bytes, canvas, border, crop)
+            .map_err(|e| io_err(format!("EXR receipt: {e}"), "Check the render border."))
+    }).transpose())?;
+    timed_render_phase("write", || write_bytes(path, &bytes))?;
+    timed_render_phase("editor", || eng.image_editor_record_render(&mut out,editor_passes)).map_err(render_err)?;
     LAST_DISPLAY_RGBA.with(|slot| {
         *slot.borrow_mut() = Some((out.rgba, out.width, out.height));
     });
-    Ok(RenderResult {
+    Ok((RenderResult {
         render_ms: out.render_ms,
-    })
+        evaluation_ms: out.elapsed_ms,
+        rendered_samples: out.samples,
+    }, receipt))
 }
 
 #[allow(dead_code)]
@@ -2370,7 +2800,7 @@ fn render_sequence_run_with(
     let exr_codec =
         rna_str(eng, "scene.render.image_settings.exr_codec").unwrap_or_else(|| "ZIP".into());
     let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
-    let (display_view, wb_active) = scene_display_view(eng);
+    let (display_view,wb_active) = scene_display_view(eng).map_err(render_err)?;
     let pipeline_size = (format.is_png()
         && uncached
         && !vse::enabled(eng)
@@ -2519,7 +2949,7 @@ fn render_sequence_run_with(
             }
             let products = native_render_products(
                 eng, None, Some(frame), width, height, percentage, samples, -1,
-                None, restore_frame, export_passes, explicit_passes,
+                None, restore_frame, export_passes, explicit_passes, None,
             )?;
             let (_, encoded) = encode_products(
                 products,
@@ -2608,6 +3038,7 @@ fn extension_for(format: &str) -> &'static str {
     match format {
         "JPEG" => ".jpg",
         "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => ".exr",
+        "TARGA" | "TARGA_RAW" => ".tga",
         _ => ".png",
     }
 }
@@ -3753,18 +4184,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         Some((engine, _)) => Some(engine.as_str()),
         None => get_str(params, "engine")?,
     };
-    // The frame shim already scopes an engine override on every exit. Keep
-    // explicit engine/preset requests on the normal device admission path.
-    let canonical_req =
-        requested.map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
-    let fallback = (!daemon_gpu_free(eng) && canonical_req == Some("BLENDER_EEVEE"))
-        || (canonical_req.is_none()
-            && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE"));
-    let engine = if fallback {
-        Some("CYCLES")
-    } else {
-        frame_engine(requested, false)
-    };
+    let engine = frame_engine(requested);
     if let Some(e) = engine
         && !ALLOWED_ENGINES.contains(&e)
     {
@@ -3779,9 +4199,6 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     };
     let samples = match get_i32(params, "samples")? {
         Some(n) => n,
-        None if fallback => rna_i32(eng, "scene.eevee.taa_render_samples")
-            .filter(|n| *n > 0)
-            .unwrap_or(64),
         None if preview.is_some() => 4,
         None => 0,
     };
@@ -3907,11 +4324,11 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         && !ba_core::cam_sidecar::is_internal_staging_file(&out);
     let mut pre_cam_sidecar: Option<ba_core::cam_sidecar::CamSidecar> = None;
     let mut pre_model_image: Option<Result<ba_imaging::ModelImage, String>> = None;
-    let (image, render_ms, bytes, encoded) = if format == "PNG" && color_depth != "16" {
+    let (image, receipt, bytes, encoded) = if format == "PNG" && color_depth != "16" {
         let mut draw = |eng: &mut NativeEngine| {
             ensure_render_device(eng, engine)?;
             let mut captured = None;
-            let out_frame = denoise::render(eng, engine, |eng| {
+            let mut out_frame = denoise::render(eng, engine, |eng| {
                 let out_frame = native_render_one_with(
                     eng,
                     engine,
@@ -3938,6 +4355,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 Ok(out_frame)
             })?;
             pre_cam_sidecar = captured;
+            eng.image_editor_record_render(&mut out_frame,Vec::new()).map_err(render_err)?;
             Ok::<_, CommandError>((
                 RgbaImage {
                     width: out_frame.width,
@@ -3946,6 +4364,8 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 },
                 RenderResult {
                     render_ms: out_frame.render_ms,
+                    evaluation_ms: out_frame.elapsed_ms,
+                    rendered_samples: out_frame.samples,
                 },
             ))
         };
@@ -3999,12 +4419,17 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             png_res
         })
         .map_err(|e| rebase_path_in_error(e, &temp.0, &out))?;
-        (image, res.render_ms, bytes, png)
+        (image, res, bytes, png)
     } else {
         let guard = SceneFormatGuard::capture(ctx.engine);
         set_format(ctx.engine, &format)?;
         set_use_file_extension(ctx.engine, false)?;
-        let res = render_frame_raw(
+        let exr_window = matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER").then(|| {
+            let canvas =
+                [width, height].map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
+            (canvas, border, crop)
+        });
+        let (res, receipt) = render_frame_raw(
             ctx.engine,
             engine,
             frame,
@@ -4016,16 +4441,10 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             -1,
             &temp.0,
             parsed_passes.as_ref().map(|(_, extra)| extra.as_slice()),
+            exr_window,
         )
         .map_err(|error| rebase_path_in_error(error, &temp.0, &out))?;
-        if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
-            let canvas =
-                [width, height].map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
-            exr_receipt =
-                Some(window::receipt(&temp.0, canvas, border, crop).map_err(|e| {
-                    io_err(format!("EXR receipt: {e}"), "Check the render border.")
-                })?);
-        }
+        exr_receipt = receipt;
         let display = if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER" | "PNG") {
             let (rgba, w, h) = LAST_DISPLAY_RGBA
                 .with(|slot| slot.borrow_mut().take())
@@ -4048,7 +4467,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         };
         if let Some(image) = display {
             let bytes = std::fs::metadata(&temp.0).map_err(missing)?.len();
-            (image, res.render_ms, bytes, None)
+            (image, res, bytes, None)
         } else {
             let jpeg = std::fs::read(&temp.0).map_err(missing)?;
             let (width, height, data) = ba_imaging::decode_rgba8(&jpeg)
@@ -4059,7 +4478,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                     height,
                     data,
                 },
-                res.render_ms,
+                res,
                 jpeg.len() as u64,
                 Some(jpeg),
             )
@@ -4081,7 +4500,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         _ => channels,
     };
     let alpha = channels == ba_imaging::PngChannels::Rgba;
-    let stats = measured.unwrap_or_else(|| image.stats_json(channels))?;
+    let stats = measured.unwrap_or_else(|| timed_render_phase("stats", || image.stats_json(channels)))?;
     let compared = reference
         .as_deref()
         .map(|path| {
@@ -4132,8 +4551,11 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let engine_name = engine
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(ctx.engine, "scene.render.engine").unwrap_or_default());
-    let (device_used, cpu_warning) =
-        render_device_report(ctx.engine, &engine_name, params["device"].as_str());
+    let (device_used, cpu_warning) = if preset == "wireframe" {
+        ("CPU".into(), None)
+    } else {
+        render_device_report(ctx.engine, &engine_name, params["device"].as_str())
+    };
     let cam_sidecar = if pre_cam_sidecar.is_some() {
         pre_cam_sidecar
     } else if want_cam_sidecar {
@@ -4169,9 +4591,6 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     note_gpu_backend(ctx.engine);
     let mut warnings: Vec<String> = Vec::new();
     extend_engine_warnings(ctx.engine, &mut warnings);
-    if fallback {
-        warnings.push("BLENDER_EEVEE was requested, but this frame was rendered with CYCLES.".into());
-    }
     if let Some(reason) = &cpu_warning
         && !warnings.iter().any(|seen| seen == reason)
     {
@@ -4184,7 +4603,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "width": width_px,
         "height": height_px,
         "bytes": bytes,
-        "render_ms": round2(render_ms),
+        "render_ms": round2(receipt.render_ms),
+        "evaluation_ms": round2(receipt.evaluation_ms),
+        "rendered_samples": receipt.rendered_samples,
         "first_render_in_session": first_render_in_session,
         "elapsed_ms": ms_since(started),
         "file_format": format,
@@ -4200,9 +4621,6 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if auto_camera {
         result["auto_camera"] = json!(camera_name);
     }
-    if fallback {
-        result["fallback_engine"] = json!("CYCLES");
-    }
     if let Some(Value::Object(fields)) = exr_receipt {
         result.as_object_mut().unwrap().extend(fields);
     }
@@ -4217,9 +4635,13 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     // Samples rendered with: the override (or the preset's 4), else the scene's own.
     let samples_used = match engine_name.as_str() {
+        STORM => Some(1),
         _ if samples != 0 => Some(samples),
         "CYCLES" => rna_i32(ctx.engine, "scene.cycles.samples"),
         "BLENDER_EEVEE" => rna_i32(ctx.engine, "scene.eevee.taa_render_samples"),
+        "BLENDER_WORKBENCH" => ctx.engine.active_scene().ok()
+            .and_then(|scene| ctx.engine.value(scene).ok())
+            .map(|scene| scene.int("display.render_aa").max(1) as i32),
         _ => None,
     };
     if let Some(samples) = samples_used {
@@ -4813,7 +5235,7 @@ fn handle_contact_sheet_scene(
         "requested_frames": requested,
         "preview": preview,
     });
-    if engine_name == "CYCLES" {
+    if engine_name == "CYCLES" || realtime_engine(&engine_name) {
         result["device"] = json!(device);
     }
     #[cfg(feature = "farm")]
@@ -6218,40 +6640,26 @@ fn encode_mp4(
         hdr: false,
         crf: 20,
     };
-    let mut segments = Vec::new();
-    for chunk in frames.chunks(48) {
-        let packets = ba_edit::codec::picture(spec, chunk.len(), |i| {
-            let path = frame_png_path(out_dir, chunk[i]);
-            let mut rgb = image::open(&path)
-                .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?
-                .to_rgb8();
-            if rgb.width() != even_w || rgb.height() != even_h {
-                rgb = image::imageops::crop_imm(
-                    &rgb,
-                    0,
-                    0,
-                    even_w.min(rgb.width()),
-                    even_h.min(rgb.height()),
-                )
-                .to_image();
-            }
-            Ok(rgb)
-        })
-        .map_err(movie_err)?;
-        segments.push(packets);
-    }
     let samples = video_rate.sample(frames.len() as i64).map_err(movie_err)?;
-    let target_len = (samples.max(1) as usize) * 2;
-    let mut pcm = match audio {
-        Some(audio_path) => ba_edit::decode_audio_48k_stereo(audio_path).map_err(movie_err)?,
+    let pcm = match audio {
+        Some(audio_path) => Some(ba_edit::decode_audio_48k_stereo(audio_path).map_err(movie_err)?),
         None => sequencer.map(|e| vse::mix(e, frames, rate, samples.max(1) as usize))
-            .transpose().map_err(movie_err)?.flatten().unwrap_or_default(),
+            .transpose().map_err(movie_err)?.flatten(),
     };
-    pcm.resize(target_len, 0.0);
-    let audio_packets = ba_edit::codec::audio(&pcm).map_err(movie_err)?;
+    let audio_packets = pcm.map(|mut pcm| {
+        pcm.resize((samples.max(1) as usize) * 2, 0.0);
+        ba_edit::codec::audio(&pcm)
+    }).transpose().map_err(movie_err)?;
     let abs_video = std::path::absolute(video).map_err(|e| movie_err(e.into()))?;
-    ba_edit::codec::mux(&abs_video, spec, &segments, &audio_packets, samples).map_err(movie_err)?;
-    Ok(())
+    let parent = abs_video.parent().ok_or_else(|| movie_err(anyhow::anyhow!("expected a movie file path")))?;
+    let staged = TempFile(unique_path(parent, ".baku-sequence"));
+    ba_edit::codec::encode_render_movie(&staged.0, spec, frames.len(), |i| {
+        let path = frame_png_path(out_dir, frames[i]);
+        Ok(image::open(&path)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?
+            .into_rgba8())
+    }, audio_packets.as_ref().map(|packets| (packets, samples))).map_err(movie_err)?;
+    ba_protocol::platform::replace_file(&staged.0, &abs_video).map_err(|e| movie_err(e.into()))
 }
 #[cfg(feature = "test-hooks")]
 pub static SEQUENCE_FREEZES: AtomicU64 = AtomicU64::new(0);
@@ -6489,10 +6897,13 @@ fn render_device_report(
     engine: &str,
     requested: Option<&str>,
 ) -> (String, Option<String>) {
-    if engine == "BLENDER_WORKBENCH" {
-        return ("CPU".into(), None);
+    if engine == STORM {
+        return ("WGPU".into(), None);
     }
-    if engine != "CYCLES" && engine != "BLENDER_EEVEE" {
+    if realtime_engine(engine) {
+        return (if raster_gpu(eng) { "WGPU" } else { "CPU" }.into(), None);
+    }
+    if engine != "CYCLES" {
         return ("CPU".into(), None);
     }
     if requested.is_some_and(|d| d.eq_ignore_ascii_case("CPU")) {
@@ -8226,19 +8637,14 @@ fn dispatch_render(
     } else {
         None
     };
-    let scene_fallback = matches!(
-        scene_engine.as_deref(),
-        Some("BLENDER_EEVEE" | "BLENDER_WORKBENCH")
-    );
+    let engine = p["engine"].as_str().or(scene_engine.as_deref());
+    let engine = frame_engine(engine);
+    let realtime = preview || engine.is_some_and(realtime_engine);
     let requested = p["device"].as_str().unwrap_or("AUTO");
     let explicit_cpu = requested.eq_ignore_ascii_case("CPU");
     let auto = requested.eq_ignore_ascii_case("AUTO");
-    let replica = !file_sheet && render_executor::enabled();
-    let mut fallback = if !replica && scene_fallback && auto && daemon_gpu_free(ctx.engine) {
-        Some("GPU rendering is disabled in this session".to_owned())
-    } else {
-        None
-    };
+    let replica = !file_sheet && !realtime && render_executor::enabled();
+    let mut fallback = None;
     if replica {
         let engine = p["engine"].as_str().or(scene_engine.as_deref());
         let scene_cycles = !preview && engine == Some("CYCLES");
@@ -8290,7 +8696,7 @@ fn dispatch_render(
             match outcome {
                 Some(Err(err))
                     if auto
-                        && (scene_cycles || scene_fallback)
+                        && scene_cycles
                         && ctx.config.cycles_device == "AUTO"
                         && err.details.as_ref().is_some_and(|detail| {
                             detail["reason"] == "cycles_gpu_unavailable"
@@ -8311,19 +8717,9 @@ fn dispatch_render(
     } else {
         p
     };
+    let _storm_device = (!file_sheet && !preview && engine == Some(STORM))
+        .then(|| StormDevice::reserve(ctx.config, &requested.to_ascii_uppercase())).transpose()?;
     let mut result = preserve_subframe(ctx.engine, |eng| {
-        // The frame handler already runs inherited EEVEE on Cycles. Otherwise
-        // scope the engine change to the CPU render without rewriting the scene.
-        let frame_fallback =
-            matches!(op, Operation::Frame) && scene_engine.as_deref() == Some("BLENDER_EEVEE");
-        let checkpoint = if scene_fallback && (explicit_cpu || fallback.is_some()) && !frame_fallback {
-            let checkpoint = eng.checkpoint();
-            eng.rna_set_str("scene.render.engine", "CYCLES")
-                .map_err(map_err)?;
-            Some(checkpoint)
-        } else {
-            None
-        };
         let mut inner = CommandContext {
             engine: eng,
             state: ctx.state,
@@ -8331,14 +8727,17 @@ fn dispatch_render(
             registry: ctx.registry,
             registered_commands: ctx.registered_commands,
         };
-        let result = local(&mut inner, p);
-        if let Some(checkpoint) = checkpoint {
-            let _ = inner.engine.restore(&checkpoint);
-        }
-        result
+        local(&mut inner, p)
     })?;
-    if let Some(reason) = fallback {
-        let warning = json!(format!("Cycles AUTO rendered on the CPU: {reason}"));
+    let warning = if let Some(reason) = fallback {
+        Some(format!("Cycles AUTO rendered on the CPU: {reason}"))
+    } else if !file_sheet && auto && matches!(ctx.config.gpu,ba_protocol::GpuMode::On)
+        && result["device"]=="CPU" && result["engine"].as_str().is_some_and(realtime_engine)
+    {
+        Some("No usable GPU backend is active in this session; the realtime renderer used the CPU.".into())
+    } else { None };
+    if let Some(warning) = warning {
+        let warning = json!(warning);
         if let Some(warnings) = result["warnings"].as_array_mut() {
             warnings.insert(0, warning.clone());
         } else {
@@ -8424,7 +8823,13 @@ pub fn watch_preview_rgba8(
 ) -> Result<(u32, u32, Vec<u8>), CommandError> {
     let width = params["width"].as_u64().unwrap_or(640);
     let height = params["height"].as_u64().unwrap_or(360);
-    if !(4..=2048).contains(&width) || !(4..=2048).contains(&height) || width * height > 1_000_000 {
+    let viewport = params.get("viewport");
+    let invalid_size = if viewport.is_some() {
+        width == 0 || height == 0 || width > i32::MAX as u64 || height > i32::MAX as u64
+    } else {
+        !(4..=2048).contains(&width) || !(4..=2048).contains(&height) || width * height > 1_000_000
+    };
+    if invalid_size {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
             "invalid preview dimensions",
@@ -8436,9 +8841,26 @@ pub fn watch_preview_rgba8(
             "preview unavailable: samples must be 1..=16",
         ));
     }
+    let scene_engine = rna_str(eng, "scene.render.engine");
+    if let Some(values) = viewport {
+        let material = values["material"].as_bool() == Some(true);
+        if material || scene_engine.as_deref() == Some(STORM) {
+            return studio_raster_preview(eng, config, samples, [width as u32,height as u32], values, !material);
+        }
+    }
+    let engine=scene_engine
+        .filter(|engine| ALLOWED_ENGINES.contains(&engine.as_str()))
+        .ok_or_else(|| CommandError::new(ErrorCode::InvalidState, "unsupported preview engine"))?;
+    let raster = realtime_engine(&engine);
+    let device = if raster { default_raster_gpu(config) } else { eng.gpu_enabled() };
+    let _device = raster.then(|| DeviceOverride {
+        previous: None, previous_reason: None, previous_gpu: None,
+        previous_raster: Some(RASTER_GPU.replace(Some(device))), scene_checkpoint: None, active: false,
+    });
+
     let mut raw_out: Option<(u32, u32, Vec<u8>)> = None;
     let checkpoint = eng.checkpoint();
-    let run = super::gpu::run_command(super::gpu::settings(config, eng.gpu_enabled()), || {
+    let run = super::gpu::run_command(super::gpu::settings(config, device), || {
         let safe = eng
             .active_scene()
             .ok()
@@ -8463,14 +8885,16 @@ pub fn watch_preview_rgba8(
                 "preview unavailable for sequencer or compositor scenes",
             ));
         }
-        let engine = rna_str(eng, "scene.render.engine")
-            .filter(|engine| ALLOWED_ENGINES.contains(&engine.as_str()))
-            .ok_or_else(|| {
-                CommandError::new(ErrorCode::InvalidState, "unsupported preview engine")
-            })?;
         ensure_render_device(eng, Some(&engine))?;
         let mut tile_cap = metal_watchdog::TileCapGuard::apply(eng, Some(&engine))?;
         let camera = CameraOverride::apply(eng, params)?;
+        let view_camera = if let Some(values) = viewport {
+            let view = views::View::parse(values, "viewport")?;
+            let camera = views::ViewCamera::new(eng)?;
+            camera.aim(eng, &view)?;
+            if let Some(scale) = values["ortho_scale"].as_f64() { camera.set_orthographic(eng, scale)?; }
+            Some(camera)
+        } else { None };
         let res = preserve_subframe(eng, |eng| {
             let draw = |eng: &mut NativeEngine| {
                 native_render_one(
@@ -8512,10 +8936,11 @@ pub fn watch_preview_rgba8(
                 run_draw()
             }
         });
+        if let Some(cam) = view_camera { cam.restore(eng); }
         if let Some(cam) = camera {
             cam.restore(eng);
         }
-        if let Some(ref mut cap) = tile_cap {
+        if let Some(cap) = &mut tile_cap {
             let _ = cap.restore(eng);
         }
         let out = res?;
@@ -8525,6 +8950,53 @@ pub fn watch_preview_rgba8(
     let _ = eng.restore(&checkpoint);
     run?;
     raw_out.ok_or_else(|| CommandError::new(ErrorCode::InternalError, "missing preview buffer"))
+}
+
+fn studio_raster_preview(eng:&mut NativeEngine,config:&ba_protocol::BaConfig,samples:u8,
+    size:[u32;2],values:&Value,storm:bool)->Result<(u32,u32,Vec<u8>),CommandError> {
+    use ba_core::preview_raster::{Camera,Projection};
+    let (view,lens_ratio,near,far)=views::software_view(values)?;
+    let matrix=view.inverse().as_mat4();
+    let eye=matrix.w_axis.truncate();
+    let projection=if let Some(scale)=values["ortho_scale"].as_f64() {
+        let height=scale as f32/(size[0] as f32/size[1] as f32).max(1.0);
+        if !(height>0.0 && height.is_finite()) {return Err(invalid("Invalid viewport orthographic scale","Expected a positive finite scale"));}
+        Projection::Orthographic {height}
+    } else {Projection::Perspective {vertical_fov:(2.0*(0.5/lens_ratio).atan()) as f32}};
+    let camera=Camera {eye,target:eye-matrix.z_axis.truncate(),up:matrix.y_axis.truncate(),projection,
+        near:near as f32,far:far as f32,shift:glam::Vec2::ZERO,pixel_aspect:1.0};
+    let mut space=None;
+    if let Some(index)=values["area"].as_u64() {
+        let window=values["window"].as_u64().map(|token|eng.screen_window_from_token(token)
+            .ok_or_else(||invalid("Viewport window no longer exists","Select a 3D viewport"))).transpose()?;
+        space=eng.screen_active(window).and_then(|screen|eng.collection_items(screen,"areas").ok())
+            .and_then(|areas|if let Some(token)=values["area_token"].as_u64(){
+                areas.into_iter().find(|area|area.token()==token)
+            }else{areas.get(usize::try_from(index).ok()?).copied()})
+            .and_then(|area|eng.ptr(area,"spaces.active").ok().flatten())
+            .filter(|&handle|eng.value(handle).is_ok_and(|record|record.ty()=="View3D"));
+        if space.is_none() {return Err(invalid("Viewport area no longer exists","Select a 3D viewport"));}
+    }
+    let gpu=default_raster_gpu(config);
+    let mut image=None;
+    super::gpu::run_command(super::gpu::settings(config,gpu),|| {
+        image = Some(if storm {
+            if !gpu { return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a GPU").with_hint(GPU_OPT_IN_HINT)); }
+            super::gpu::acquire()?;
+            eng.render_storm(size,Some(camera),space,true,super::jobs::cancel_check()).map_err(render_err)?
+        } else {
+            if gpu {super::gpu::acquire()?;}
+            eng.render_realtime_output(false,size,u32::from(samples),gpu,Some(camera),space,super::jobs::cancel_check())
+                .map_err(render_err)?
+        });
+        Ok(Value::Null)
+    })?;
+    let mut image=image.ok_or_else(||CommandError::new(ErrorCode::InternalError,"missing viewport raster"))?;
+    if image.rgba.is_empty() {
+        let (view,_) = scene_display_view(eng).map_err(render_err)?;
+        display_linear(&mut image,&view,rna_f64(eng,"scene.render.dither_intensity").unwrap_or(1.0) as f32);
+    }
+    Ok((image.width,image.height,image.rgba))
 }
 
 pub fn watch_preview_options(
@@ -10323,7 +10795,7 @@ mod tests {
     }
 
     #[test]
-    fn native_render_cycles_and_eevee_fallback() {
+    fn native_render_cycles_and_eevee_use_the_requested_engine() {
         if std::env::var_os("BA_CYCLES_WORKER").is_none() {
             return;
         }
@@ -10372,8 +10844,10 @@ mod tests {
                 &specs,
             )
             .unwrap();
-        assert_eq!(eevee["engine"], "CYCLES");
-        assert_eq!(eevee["fallback_engine"], "CYCLES");
+        assert_eq!(eevee["engine"], "BLENDER_EEVEE");
+        assert_eq!(eevee["device"], "CPU");
+        assert_eq!(eevee["samples"], 1);
+        assert!(eevee.get("fallback_engine").is_none());
         assert!(eevee_path.is_file());
     }
 

@@ -12,6 +12,7 @@ pub mod native_core_ops;
 pub mod native_physics_bake_ops;
 pub mod native_script_ops;
 pub mod phases;
+mod primitive_mesh;
 pub mod render_bake;
 pub mod render_executor;
 #[cfg(feature = "farm")]
@@ -431,11 +432,11 @@ impl HandlerRegistry {
             Ok(value)
         });
         let clock = timing.map(phases::Scope::finish);
-        if writes && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none())) {
-            ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
-        }
         match result {
             Ok(mut val) => {
+                if writes && (!script || val.get("changed").is_some()) {
+                    ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+                }
                 if let Some(dirty) = take_dirty_override() {
                     ctx.state.dirty = dirty;
                 }
@@ -496,6 +497,20 @@ impl HandlerRegistry {
                     return Err(with_rollback_error(e, restore.to_string()));
                 }
                 ctx.state.dirty = dirty.unwrap_or(prev_dirty);
+                // A failed Studio read must not publish a revision that makes the
+                // client immediately retry every read. Partial script writes still
+                // invalidate the scene when non-atomic execution kept them.
+                if writes && (if script {
+                    before.as_ref().is_some_and(|before| {
+                        ctx.engine.authored_changed_since(before)
+                            || ctx.engine.file_path() != path
+                            || ctx.engine.animated_writes() != pending_before
+                    })
+                } else {
+                    dirty.is_some()
+                }) {
+                    ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+                }
                 Err(e)
             }
         }

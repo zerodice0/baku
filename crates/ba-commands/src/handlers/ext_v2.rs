@@ -211,6 +211,13 @@ pub fn is_ext_v2_command(cmd: &str) -> bool {
     )
 }
 
+pub(crate) fn load_local(path: &Path) -> Result<NativeExtInfo, CommandError> {
+    // This is an explicit request to run a trusted local extension.
+    let host_api = ba_ffi::ba_host_api().cast();
+    unsafe { native_ext_registry().load_path(path, host_api) }
+        .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     ba_ffi::install_actors();
     reg.register("ext.v2.discover", |ctx, p| {
@@ -233,11 +240,7 @@ pub fn register(reg: &mut HandlerRegistry) {
         let path = p["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
             CommandError::new(ErrorCode::ValidationError, "ext.v2.load requires 'path'")
         })?;
-        let registry = native_ext_registry();
-        let host_api = ba_ffi::ba_host_api().cast();
-        let info = unsafe { registry.load_path(Path::new(path), host_api) }
-            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))?;
-        Ok(ext_info_json(&info))
+        load_local(Path::new(path)).map(|info| ext_info_json(&info))
     });
 
     reg.register("ext.v2.list", |ctx, _p| {

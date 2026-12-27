@@ -40,7 +40,13 @@ pub(super) fn capture(engine: &NativeEngine, data: Handle) -> Option<ba_alembic:
         // Alembic's Blender exporter writes widths only on geometric controls.
         positions = bezier;
     }
+    // Blender writes one velocity per stored point, handles not included.
+    let attributes = velocity(engine, data)
+        .map(super::export::velocity_attribute)
+        .into_iter()
+        .collect();
     Some(ba_alembic::Curves {
+        attributes,
         positions,
         counts,
         basis: [ty, u8::from(cyclic), basis, basis],
@@ -58,8 +64,15 @@ pub(super) fn capture(engine: &NativeEngine, data: Handle) -> Option<ba_alembic:
         } else {
             Vec::new()
         },
-        ..Default::default()
     })
+}
+
+/// The point-domain float3 `velocity` attribute of a Curves ID.
+fn velocity(engine: &NativeEngine, data: Handle) -> Option<Vec<f32>> {
+    let attribute = ba_blend::strands::stored_attributes(engine.document(), data.old())?
+        .into_iter()
+        .find(|a| a.name == "velocity" && a.domain == 0 && a.data_type == 7 && !a.single)?;
+    Some(attribute.bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
 }
 
 pub(super) fn data(
@@ -93,6 +106,10 @@ pub(super) fn data(
         kind = 1;
     }
     let data = engine.create(ba_core::dom::Kind::Curves, name)?;
+    if c.counts.is_empty() {
+        engine.curves_attribute_set_floats(data, "position", "POINT", 3, &[])?;
+        return Ok((data, needs_archive));
+    }
     let orders = if curve_type == 2 {
         c.orders
     } else {
@@ -215,7 +232,10 @@ pub(super) fn data(
         if let Values::Floats(v) = a.values
             && !domain.is_empty()
             && (1..=4).contains(&extent)
-            && (v.len() == n * extent || (a.scope == Scope::Constant && v.len() == extent))
+            // Velocities are stored per control point, without Bézier handles.
+            && (v.len() == n * extent
+                || v.len() == indices.len() * extent && a.name == "velocity"
+                || (a.scope == Scope::Constant && v.len() == extent))
             && !matches!(
                 a.name.as_str(),
                 "position"

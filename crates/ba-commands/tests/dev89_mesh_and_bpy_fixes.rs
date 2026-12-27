@@ -201,8 +201,7 @@ fn new_from_object_copies_mesh_and_evaluated_geometry() {
                 [],
                 [[0,1,2,3]]
             );
-            const uv = me.uv_layers.new({name: 'UVMap'});
-            uv.data.foreach_set('uv', new Float32Array([0,0,1,0,1,1,0,1]));
+            me.uv_layers.new({name: 'UVMap'});
             const col = me.color_attributes.new('Tint', 'FLOAT_COLOR', 'POINT');
             col.data.foreach_set('color', new Float32Array([1,0,0,1, 0,1,0,1, 0,0,1,1, 1,1,0,1]));
             const weight = me.attributes.new('weight', 'FLOAT', 'POINT');

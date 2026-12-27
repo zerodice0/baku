@@ -276,13 +276,26 @@ fn open_with(
         dirty: ctx.state.dirty,
     });
     // Opening executes nothing: a file's text blocks run only through run_scripts, below.
-    let objects = if run_scripts {
-        ctx.engine.file_open(&file)
+    let load_ui = bool_param(params, "load_ui", true);
+    let startup_empty = bool_param(params, "startup_empty", false);
+    let recover = bool_param(params,"recover",false);
+    let objects = if recover {
+        ctx.engine.file_recover(&file, |path| {
+            let path = source::absolute(path).map_err(|e|ba_core::dom::ShimError::value(e.message))?;
+            #[cfg(feature="script")]
+            if let Some(jail) = crate::native_script_ops::active_jail().filter(|jail| jail.root.is_some() || !jail.modules.is_empty()) {
+                return jail.resolve("recover",&path.to_string_lossy(),false).map_err(ba_core::dom::ShimError::value);
+            }
+            Ok(path)
+        })
+    } else if run_scripts || !load_ui || startup_empty {
+        ctx.engine.file_open_with_layout(&file, load_ui, startup_empty)
     } else {
         ctx.engine.file_open_reclaiming_evaluation(&file)
     }.map_err(shim)?;
     ctx.state.dirty = false;
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
+    if recover { result["filepath"] = json!(ctx.engine.file_path()); }
     let open_warnings = scene_open_warnings(ctx.engine);
     if !open_warnings.is_empty() {
         result["warnings"] = json!(open_warnings);

@@ -17,6 +17,7 @@ fn fixture() -> Vec<u8> {
         hidden: Vec::new(),
         shapes,
         extra_shapes: Vec::new(),
+        ..Default::default()
     };
     let mut positions = Vec::new();
     let mut surface = Vec::new();

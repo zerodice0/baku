@@ -9,8 +9,7 @@
  *   - a false poll() throws (bpy raises RuntimeError: poll() failed, context is incorrect);
  *   - a call returns the operator's status set as an array, ["FINISHED"] or ["CANCELLED"]. An
  *     operator that returns no status is a bug in its own body, not a success: the call throws;
- *   - a context override replaces only the documented context members listed in
- *     __BL_OVERRIDE_KEYS (below) and refuses any other key.
+ *   - a context override may name any context member, as bpy's temp_override does.
  *
  * The registry is writable only while the module is being built: install_specs() runs after the
  * batch files, and from then on register() and install_specs() refuse, so a program cannot
@@ -263,38 +262,8 @@ function __bl_coerce(id, prop, value) {
   return value;
 }
 
-/* The context members a caller may override, and nothing else. The first group is the scene
-   selection every operator understands (bpy's temp_override names); the second is the pointer
-   operators whose poll reads a UI selection need, which a headless session can only supply as an
-   override:
-     active_object, object, selected_objects, edit_object, particle_system
-       the selection, the object being edited and the particle system an operator acts on
-       (object.quick_explode's BLEND style passes its own system to particle.new_target);
-     id, asset, constraint, nla_strip, animated_id, selected_pose_bones_from_active_object,
-     window_manager
-       the screen-context pointers the pose-library and animation-slot operators poll
-       (asset.assign_action, poselib.*, anim.slot_unassign_from_*), which a background session
-       has no way to set, and the window manager whose poselib_previous_action a caller may
-       supply for poselib.restore_previous_action. */
-const __BL_OVERRIDE_KEYS = [
-  "active_object",
-  "object",
-  "selected_objects",
-  "edit_object",
-  "particle_system",
-  "id",
-  "asset",
-  "constraint",
-  "nla_strip",
-  "animated_id",
-  "selected_pose_bones_from_active_object",
-  "window_manager",
-  "space_data",
-  "area",
-];
-
-/* A context view: everything reads through C, except the members the override replaces. An
-   unknown key is refused, as bpy refuses a temp_override member the context type has not got. */
+/* A context view: everything reads through C, except the members the override replaces. As
+   in bpy's temp_override, a member may have any name. */
 function __bl_context(C, override_) {
   if (override_ === null || override_ === undefined) {
     return C;
@@ -305,13 +274,6 @@ function __bl_context(C, override_) {
   const keys = Object.keys(override_);
   if (keys.length === 0) {
     return C;
-  }
-  for (const key of keys) {
-    if (__BL_OVERRIDE_KEYS.indexOf(key) < 0) {
-      throw new TypeError(
-        "context override member '" + key + "' is not supported; use " + __BL_OVERRIDE_KEYS.join(", ")
-      );
-    }
   }
   const active = override_.active_object;
   const object = override_.object;

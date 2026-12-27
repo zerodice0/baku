@@ -880,12 +880,10 @@ mod tests {
 
     #[test]
     fn a_step_samples_fewer_keys_and_a_filter_keys_one_body() {
-        if !testing::gpu() {
-            return;
-        }
         let mut session = Session::new(testing::fixture("rigid"));
-        let params =
-            json!({"objects": ["BoxA"], "frame_start": 2, "frame_end": 10, "frame_step": 4});
+        let params = json!({
+            "objects": ["BoxA"], "frame_start": 2, "frame_end": 10, "frame_step": 4, "solver": "BULLET"
+        });
         let result = session.run("rigid.solve", params.clone()).unwrap();
         testing::assert_contract("rigid.solve", &params, &result);
         assert_eq!(result["keyed_frames"], 3);
@@ -904,7 +902,6 @@ mod tests {
         let mut session = Session::new(testing::fixture("rigid"));
         let before = session.engine.exact_save().to_vec();
         for (params, code) in [
-            (json!({"solver": "BULLET"}), ErrorCode::InvalidState),
             (json!({"to_keyframes": false, "solver": "GPU"}), ErrorCode::InvalidState),
             (json!({"objects": ["Floor"]}), ErrorCode::InvalidState),
             (json!({"rigid_preset": "ultra"}), ErrorCode::ValidationError),

@@ -59,6 +59,17 @@ function __animationCollection(p, info) {
       __hidden(p, "__eb", true);
       __eb_install(p);
     }
+  } else if (info.owner === "Armature" && info.of === "collections") {
+    __member(p, "active", function () { return __wrap(__host.bonecollactive(this.__h, false)); },
+      function (value) { __host.bonecollactive(this.__h, false, __unwrap(value)); });
+    __member(p, "active_index", function () { return __host.bonecollactive(this.__h, true); },
+      function (value) { __host.bonecollactive(this.__h, true, value); });
+    __member(p, "is_solo_active", function () { return __host.bonecollsolo(this.__h); });
+    __method(p, "new", function (name, parent) {
+      if (name && typeof name === "object") { parent = name.parent; name = name.name; }
+      else if (parent && parent.__h === undefined) parent = parent.parent;
+      return __wrap(__host.make(this.__h, String(name ?? ""), __unwrap(parent ?? null)));
+    });
   } else if (info.of === "fcurves" || info.of === "drivers") {
     __fcurves_install(p);
     if (info.owner === "ActionChannelBag" || info.owner === "NlaStrip" || info.owner === "AnimData") {
@@ -96,13 +107,6 @@ function __animationCollection(p, info) {
       if (name && typeof name === "object") { action = name.action; start = name.start; name = name.name; }
       else if (start && typeof start === "object") { action = start.action; start = start.start; }
       return __wrap(__host.make(this.__h, String(name ?? ""), start, __unwrap(action)));
-    });
-  } else if (info.owner === "Armature" && info.of === "collections") {
-    __member(p, "is_solo_active", function () { return __host.bonecollsolo(this.__h); });
-    __method(p, "new", function (name, parent) {
-      if (name && typeof name === "object") { parent = name.parent; name = name.name; }
-      else if (parent && parent.__h === undefined) parent = parent.parent;
-      return __wrap(__host.make(this.__h, String(name ?? ""), __unwrap(parent ?? null)));
     });
   }
 }
@@ -252,6 +256,7 @@ function __shapekey_members(p) {
     __method(dp, "foreach_set", function (attr, arr) { __float_foreach(arr, true, data => __host.skforeach(kb.__h, String(attr), data, true, "Float32Array")); });
     return __indexed_view(dp, () => __host.sklen(kb.__h), (i) => {
       const pt = {};
+      __adRna(pt, "ShapeKeyPoint");
       __member(pt, "co", function () { return __custom_vec(3, "v", () => __host.skget(kb.__h, i), (a) => __host.skset(kb.__h, i, a)); }, function (v) { __host.skset(kb.__h, i, __unwrap(v)); });
       return pt;
     });

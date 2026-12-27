@@ -19,6 +19,7 @@
 //! smooth triangles; spray is a mesh of loose vertices.
 
 pub(crate) mod material;
+pub(crate) mod manta;
 mod playback;
 /// Synthetic sequences for tests and the property suite.
 #[cfg(any(test, feature = "test-hooks"))]

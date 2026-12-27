@@ -1,4 +1,4 @@
-use super::{Op, Rna, Targets, choice};
+use super::{Op, Rna, Run, RunOp, Targets, choice};
 use ba_core::dom::{Handle, NativeEngine, ShimError};
 use serde_json::{Map, Value};
 type Args = Map<String, Value>;
@@ -9,89 +9,72 @@ pub(super) const OPS: &[Op] = &[
     Op {
         id: "object.particle_system_add",
         keys: &[],
-        poll: mesh,
+        poll: editable_object,
         run: add,
     },
     Op {
         id: "object.particle_system_remove",
         keys: &[],
-        poll: has_system,
+        poll: editable_object,
         run: remove,
     },
     Op {
         id: "boid.rule_add",
         keys: &["type"],
-        poll: has_system,
+        poll: |_, _, _| true,
         run: boid_add,
     },
     Op {
         id: "particle.new_target",
         keys: &[],
-        poll: has_system,
-        run: target_add,
-    },
-    Op {
-        id: "ptcache.bake",
-        keys: &["bake"],
-        poll: has_system,
-        run: bake,
-    },
-    Op {
-        id: "ptcache.bake_all",
-        keys: &["bake"],
         poll: scene,
-        run: bake_all,
+        run: target_add,
     },
     Op {
         id: "ptcache.free_bake",
         keys: &[],
-        poll: has_system,
+        poll: has_cache,
         run: free,
     },
     Op {
         id: "ptcache.free_bake_all",
         keys: &[],
-        poll: scene,
+        poll: |engine, target, _| target.scene(engine).is_ok(),
         run: free_all,
     },
 ];
+pub(super) const RUN_OPS: &[RunOp] = &[
+    RunOp::new("ptcache.bake", &["bake"], has_cache, bake::<false>),
+    RunOp::new("ptcache.bake_all", &["bake"], scene, bake::<true>),
+];
+
 fn scene(engine: &NativeEngine, _: &Targets, _: &str) -> bool {
     engine.active_scene().is_ok()
 }
-fn mesh(engine: &NativeEngine, target: &Targets, mode: &str) -> bool {
-    mode == "OBJECT"
-        && target.active(engine).is_some_and(|h| {
-            engine
-                .value(h)
-                .is_ok_and(|ob| ob.int("type") == 1 && ob.ptr("id.lib") == 0)
-        })
+fn editable_object(engine: &NativeEngine, target: &Targets, _: &str) -> bool {
+    target.active(engine).is_some_and(|h| {
+        engine.value(h).is_ok_and(|ob| ob.ptr("id.lib") == 0)
+    })
 }
-fn system(engine: &NativeEngine, target: &Targets) -> Rna<Option<Handle>> {
-    if let Some(cache) = target.point_cache {
-        let owner = engine
-            .items(ba_core::dom::Kind::Object)
-            .into_iter()
-            .find(|h| h.old() == cache.owner());
-        if let Some(owner) = owner {
-            for h in engine.collection_items(owner, "particle_systems")? {
-                if engine.ptr(h, "point_cache")? == Some(cache) {
-                    return Ok(Some(h));
-                }
-            }
-        }
-        return Ok(None);
-    }
-    if let Some(system) = target.particle_system {
-        return Ok(Some(system));
-    }
-    target
-        .active(engine)
-        .map(|h| engine.active_particle_system(h))
-        .transpose()
-        .map(Option::flatten)
+fn cache(engine: &NativeEngine, target: &Targets) -> Rna<Option<Handle>> {
+    if let Some(cache) = target.point_cache { return Ok(Some(cache)); }
+    if let Some(system) = target.particle_system { return engine.ptr(system, "point_cache"); }
+    Ok(None)
 }
-fn has_system(engine: &NativeEngine, target: &Targets, _: &str) -> bool {
-    system(engine, target).is_ok_and(|x| x.is_some())
+
+pub(super) fn context_system(engine:&NativeEngine,target:&Targets)->Rna<Option<Handle>>{
+    if let Some(system)=target.particle_system{return Ok(Some(system));}
+    let Some((4,space))=target.area_space(engine) else{return Ok(None);};
+    let space=engine.value(space)?;
+    if space.int("mainb")!=7{return Ok(None);}
+    let object=if space.int("flag")&2!=0 && space.ptr("pinid")!=0 {
+        engine.items(ba_core::dom::Kind::Object).into_iter().find(|h|h.old()==space.ptr("pinid"))
+    } else {target.active(engine)};
+    object.map(|h|engine.active_particle_system(h)).transpose().map(Option::flatten)
+}
+
+fn has_cache(engine: &NativeEngine, target: &Targets, _: &str) -> bool {
+    cache(engine, target).is_ok_and(|c| c.is_some_and(|h| engine.point_cache_editable(h, false)))
 }
 fn add(
     engine: &mut NativeEngine,
@@ -102,8 +85,10 @@ fn add(
     let Some(ob) = target.active(engine) else {
         return Ok(CANCELLED);
     };
-    let m = engine.create_modifier(ob, "PARTICLE_SYSTEM", "ParticleSystem")?;
-    engine.set_active_modifier(ob, Some(m))?;
+    if engine.value(ob)?.int("type") == 1 {
+        let m = engine.create_modifier(ob, "PARTICLE_SYSTEM", "ParticleSystem")?;
+        engine.set_active_modifier(ob, Some(m))?;
+    }
     Ok(FINISHED)
 }
 fn remove(
@@ -115,11 +100,8 @@ fn remove(
     let Some(ob) = target.active(engine) else {
         return Ok(CANCELLED);
     };
-    Ok(if engine.remove_active_particle_system(ob)? {
-        FINISHED
-    } else {
-        CANCELLED
-    })
+    engine.remove_active_particle_system(ob)?;
+    Ok(FINISHED)
 }
 fn boid_add(
     engine: &mut NativeEngine,
@@ -127,7 +109,15 @@ fn boid_add(
     target: &Targets,
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let Some(ps) = system(engine, target)? else {
+    if target.invoked() && !args.contains_key("type") {
+        return Ok("INTERFACE");
+    }
+    let part = if let Some(part) = target.member("particle_settings") {
+        Some(part)
+    } else {
+        context_system(engine, target)?.map(|system| engine.ptr(system, "settings")).transpose()?.flatten()
+    };
+    let Some(part) = part.filter(|&h| engine.value(h).is_ok_and(|v| v.ty() == "ParticleSettings" && v.int("phystype") == 3)) else {
         return Ok(CANCELLED);
     };
     let name = choice(
@@ -145,7 +135,7 @@ fn boid_add(
             "FIGHT",
         ],
     )?;
-    engine.add_particle_boid_rule(ps, name)?;
+    engine.add_particle_boid_rule(part, name)?;
     Ok(FINISHED)
 }
 fn target_add(
@@ -154,9 +144,7 @@ fn target_add(
     target: &Targets,
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let Some(ps) = system(engine, target)? else {
-        return Ok(CANCELLED);
-    };
+    let Some(ps)=context_system(engine,target)? else{return Ok(CANCELLED);};
     engine.add_particle_target(ps)?;
     Ok(FINISHED)
 }
@@ -167,96 +155,69 @@ fn bake_option(args: &Args, default: bool) -> Rna<bool> {
     })
 }
 
-fn bake(
-    engine: &mut NativeEngine,
-    args: &Args,
-    target: &Targets,
-    warnings: &mut Vec<String>,
+fn bake<const ALL: bool>(
+    run: &mut Run<'_>, args: &Args, target: &Targets, warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let Some(ps) = system(engine, target)? else {
-        return Ok(CANCELLED);
-    };
-    let (_, notes) = if bake_option(args, false)? {
-        engine.bake_particle_system(ps, None, || false)?
+    use super::physics_cache::jobs;
+    let bake = bake_option(args, ALL)?;
+    let scene = target.scene(run.engine)?;
+    let caches = if ALL {
+        run.engine.point_caches_to_bake(scene)?
     } else {
-        engine.calculate_particle_system(ps)?
+        let Some(cache) = cache(run.engine, target)? else { return Ok(CANCELLED); };
+        vec![cache]
     };
-    warnings.extend(notes);
-    Ok(FINISHED)
-}
-fn bake_all(
-    engine: &mut NativeEngine,
-    args: &Args,
-    _: &Targets,
-    warnings: &mut Vec<String>,
-) -> Rna<&'static str> {
-    let is_bake = bake_option(args, true)?;
-    let mut any = false;
-    for ob in super::scene_objects(engine)? {
-        for ps in engine.collection_items(ob, "particle_systems")? {
-            if engine
-                .ptr(ps, "settings")?
-                .is_some_and(|h| engine.value(h).is_ok_and(|p| p.int("type") == 2))
-            {
-                if engine.value(ps)?.int("flag") & 4 != 0 {
-                    warnings.push(format!(
-                        "Object '{}': hair dynamics cache is not evaluated",
-                        engine.value(ob)?.id_name()
-                    ));
-                }
-                continue;
-            }
-            let result = if is_bake {
-                engine.bake_particle_system(ps, None, || false)
-            } else {
-                engine.calculate_particle_system(ps)
-            };
-            match result {
-                Ok((_, notes)) => {
-                    warnings.extend(notes);
-                    any = true;
-                }
-                Err(e) => warnings.push(format!(
-                    "Object '{}': particle cache: {e}",
-                    engine.value(ob)?.id_name()
-                )),
-            }
+    if run.engine.session_job_running("ptcache.bake") || run.engine.session_job_running("ptcache.bake_all") {
+        return Err(ShimError::value("A point cache bake is already running"));
+    }
+    if jobs::interactive(run, target) {
+        let op = if ALL { "ptcache.bake_all" } else { "ptcache.bake" };
+        let work = run.engine.point_cache_bake_job(scene, caches, bake)?;
+        let jail = run.jail.clone();
+        return jobs::start(run.engine, op, move |control|
+            jobs::confined(jail.clone(), || work(control, &mut |path, bytes| jobs::write(&jail, op, path, bytes))),
+            |apply, engine| apply(engine));
+    }
+    let cancelled = || run.cancel.as_ref().is_some_and(|c| c());
+    let files = run.commands.files();
+    let mut write = |path: &std::path::Path, bytes: &[u8]| {
+        let mut tracked = None;
+        let result = run.jail.write("ptcache.bake", &path.to_string_lossy(), bytes, &mut |path| {
+            tracked = files.before_write(path)?;
+            Ok(())
+        });
+        if let Some(key) = tracked { files.after_write(&key); }
+        let full = result.map_err(|error| ShimError::invalid(error.message))?.to_string_lossy().into_owned();
+        if !run.files.contains(&full) { run.files.push(full); }
+        Ok(())
+    };
+    for cache in caches {
+        if cancelled() { break; }
+        if let Err(error) = run.engine.point_cache_bake(scene, cache, bake, cancelled, &mut write, warnings) {
+            if !ALL { return Err(error); }
+            let owner = run.engine.point_cache_owner(cache)?;
+            warnings.push(format!("'{}': {}", run.engine.value(owner)?.id_name(), error.message));
         }
     }
-    Ok(if any { FINISHED } else { CANCELLED })
+    Ok(FINISHED)
 }
+
 fn free(
     engine: &mut NativeEngine,
     _: &Args,
     target: &Targets,
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let Some(ps) = system(engine, target)? else {
-        return Ok(CANCELLED);
-    };
-    Ok(if engine.free_particle_bake(ps)? {
-        FINISHED
-    } else {
-        CANCELLED
-    })
+    let Some(cache) = cache(engine, target)? else { return Ok(CANCELLED); };
+    engine.point_cache_free(cache)?;
+    Ok(FINISHED)
 }
 fn free_all(
     engine: &mut NativeEngine,
     _: &Args,
-    _: &Targets,
-    warnings: &mut Vec<String>,
+    target: &Targets,
+    _: &mut Vec<String>,
 ) -> Rna<&'static str> {
-    let mut any = false;
-    for ob in super::scene_objects(engine)? {
-        for ps in engine.collection_items(ob, "particle_systems")? {
-            match engine.free_particle_bake(ps) {
-                Ok(freed) => any |= freed,
-                Err(e) => warnings.push(format!(
-                    "Object '{}': particle cache: {e}",
-                    engine.value(ob)?.id_name()
-                )),
-            }
-        }
-    }
-    Ok(if any { FINISHED } else { CANCELLED })
+    engine.point_cache_free_all(target.scene(engine)?)?;
+    Ok(FINISHED)
 }

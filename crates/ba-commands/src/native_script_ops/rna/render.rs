@@ -14,9 +14,11 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("imgpxlen", image_pixels_len),
     ("imgpxat", image_pixel_get),
     ("imgpxset", image_pixel_set),
+    ("imgcolumn", image_column),
     ("imgdirty", image_dirty_fn),
     ("imgscale", image_scale_fn),
     ("imgreload", image_reload_fn),
+    ("imgstudio", image_studio_texture),
 ];
 pub(super) const DIRECT: &[(&str, Direct)] = &[("imgpx", image_pixels_foreach)];
 
@@ -87,6 +89,8 @@ pub(super) fn name(idname: &str) -> Option<&'static str> {
         "CompositorNodeRLayers" => "Render Layers",
         "CompositorNodeViewer" => "Viewer",
         "CompositorNodeImage" => "Image",
+        "CompositorNodeMovieClip" => "Movie Clip",
+        "CompositorNodeMovieDistortion" => "Movie Distortion",
         "CompositorNodeImageCoordinates" => "Image Coordinates",
         "CompositorNodeImageInfo" => "Image Info",
         "CompositorNodeRGB" => "Color",
@@ -113,7 +117,7 @@ pub(super) fn name(idname: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) fn sockets(
+pub(in super::super) fn sockets(
     engine: &mut NativeEngine,
     _tree: Handle,
     node: Handle,
@@ -124,6 +128,17 @@ pub(super) fn sockets(
             let scene = engine.active_scene()?;
             engine.set_ptr(node, "scene", Some(scene))?;
             engine.refresh_compositor_render_layer(node)?;
+        }
+        "CompositorNodeMovieClip" => {
+            compositor_sockets(engine,node,idname)?;
+            engine.set_node_storage(node,"MovieClipUser",&[ba_core::dom::StorageField::Int("framenr",1)])?;
+            let clip=engine.ptr(engine.active_scene()?,"active_clip")?;
+            engine.set_ptr(node,"clip",clip)?;
+        }
+        "CompositorNodeMovieDistortion" => {
+            compositor_sockets(engine,node,idname)?;
+            let clip=engine.ptr(engine.active_scene()?,"active_clip")?;
+            engine.set_ptr(node,"clip",clip)?;
         }
         "CompositorNodeCurveRGB" => {
             compositor_sockets(engine, node, idname)?;
@@ -166,6 +181,10 @@ fn compositor_sockets(engine: &mut NativeEngine, node: Handle, idname: &str) -> 
     type Sockets = &'static [(&'static str, &'static str, CompositorSocket)];
     let (inputs, outputs): (Sockets, Sockets) = match idname {
         "CompositorNodeImage" => (&[], &[IMAGE, ("Alpha", "Alpha", Float(0.))]),
+        "CompositorNodeMovieClip" => (&[], &[IMAGE,("Alpha","Alpha",Float(1.)),
+            ("Offset X","Offset X",Float(0.)),("Offset Y","Offset Y",Float(0.)),
+            ("Scale","Scale",Float(1.)),("Angle","Angle",Float(0.))]),
+        "CompositorNodeMovieDistortion" => (&[IMAGE,("Type","Type",Menu(0))], &[IMAGE]),
         "CompositorNodeImageCoordinates" => (
             &[IMAGE],
             &[
@@ -543,27 +562,30 @@ fn image_load(args: Vec<HostValue>) -> Host {
                 }
             }
             let movie = super::apidata::is_movie(&resolved);
-            let pixels = if movie {
-                None
-            } else {
-                Some(ba_core::dom::media::decode_bounded_image_pixels(
-                    &super::apidata::read_bounded(&resolved)?,
-                )?)
+            let (pixels,passes,colorspace) = if movie {(None,None,None)}else{
+                super::file_exr::load_image(&super::apidata::read_bounded(&resolved)?,true)?
             };
-            let [width, height] = if let Some(px) = pixels.as_ref() {
-                [px.width, px.height]
-            } else {
+            let [width,height]=if movie {
                 super::apidata::movie_info(&resolved)?.size
+            }else if let Some(px)=pixels.as_ref(){
+                [px.width,px.height]
+            }else{
+                passes.as_ref().and_then(|p|p.first()).map(|p|p.display_size)
+                    .ok_or_else(||ShimError::missing("EXR has no flat image passes"))?
             };
             let name = basename_or(&path, "Image");
             let made = run.engine.transaction(|engine| {
                 let img = engine.create(Kind::Image, &name)?;
                 engine.set_image_external_meta(img, &path, width, height)?;
+                if let Some(colorspace)=colorspace {engine.set_str(img,"colorspace_settings.name",colorspace)?;}
                 if movie {
                     engine.apidata_image_movie_meta(img)?;
+                }else if passes.is_some(){
+                    engine.image_editor_file_type(img,true)?;
                 }
                 Ok(img)
             })?;
+            if let Some(passes)=passes {run.engine.image_editor_cache_render(made,passes)?;}
             if let Some(px) = pixels {
                 run.engine
                     .apidata_remember_pixels(made, 0, Some(resolved.clone()), px);
@@ -648,12 +670,194 @@ fn image_size(args: Vec<HostValue>) -> Host {
             Ok(px) => (px.width as f64, px.height as f64),
             Err(_) => {
                 let v = run.engine.value(handle)?;
-                (v.int("gen_x").max(0) as f64, v.int("gen_y").max(0) as f64)
+                if v.int("source") == 5 && v.int("type") == 4 { (0., 0.) }
+                else { (v.int("gen_x").max(0) as f64, v.int("gen_y").max(0) as f64) }
             }
         };
         Ok(HostValue::array([
             HostValue::Number(w),
             HostValue::Number(h),
+        ]))
+    })
+}
+
+pub(in crate::native_script_ops) fn studio_sample_line(
+    px:&ba_core::dom::media::ImagePixels, from:[f32;2],to:[f32;2],display:Option<&ba_imaging::view::DisplayView>,
+)->[[f32;256];5] {
+    let size=[px.width as f32,px.height as f32];
+    let a=std::array::from_fn::<_,2,_>(|i|(from[i]*size[i]).round());
+    let b=std::array::from_fn::<_,2,_>(|i|(to[i]*size[i]).round());
+    let mut line=[[0.;256];5];
+    for i in 0..256 {
+        let [x,y]=std::array::from_fn::<_,2,_>(|j|(0.5+a[j]+i as f32*(b[j]-a[j])/255.) as i64);
+        if x<0||y<0||x>=i64::from(px.width)||y>=i64::from(px.height) {continue;}
+        let start=(y as usize*px.width as usize+x as usize)*4;
+        let mut p:[f32;4]=px.rgba[start..start+4].try_into().expect("RGBA pixel");
+        if let Some(display)=display {display.apply_rgba(&mut p,false);}
+        let luma=p[0]*0.2126+p[1]*0.7152+p[2]*0.0722;
+        line[0][i]=if display.is_none(){(luma*255.).round()/255.}else{luma};
+        for (channel,value) in line[1..].iter_mut().zip(p) {channel[i]=value;}
+    }
+    line
+}
+
+pub(super) fn studio_window_stereo(window:Option<ba_blend::Value<'_>>)->crate::native_assets_ops::image::Stereo {
+    use crate::native_assets_ops::image::Stereo;
+    window.and_then(|w|w.follow("stereo3d_format")).map_or_else(Stereo::default,Stereo::from_format)
+}
+
+fn image_studio_texture(args: Vec<HostValue>) -> Host {
+    use base64::Engine as _;
+    step("Image", |run| {
+        let image = run.refs.record(number(&args, 0)?)?;
+        let index = |i: usize| match args.get(i) {
+            Some(HostValue::Number(v)) => Some(*v as i64),
+            _ => None,
+        };
+        let tile = index(1);
+        let frame = index(2);
+        let channels = text_ref(&args, 3)?;
+        let side = number(&args, 4)?;
+        if !(1.0..=i32::MAX as f64).contains(&side) || side.fract() != 0.0 {
+            return Err(ShimError::value("invalid display texture dimension"));
+        }
+        let side = side as usize;
+        super::file_exr::ensure_passes(run,image)?;
+        let record = run.engine.value(image)?;
+        let viewer = record.int("source") == 5;
+        let with_view = viewer || record.int("flag") & (1 << 11) != 0;
+        let color_space = record.string("colorspace_settings.name");
+        let associated = viewer || record.int("alpha_mode") == 1;
+        let space = match args.get(5) {Some(HostValue::Number(id))=>Some(run.refs.record(*id)?),_=>None};
+        let depth=channels=="Z_BUFFER";
+        let [near,far]=if depth {
+            run.engine.value(run.engine.active_scene()?)?.follow("camera").and_then(|ob|ob.follow("data"))
+                .map(|camera|[camera.float("clip_start"),camera.float("clip_end")])
+                .filter(|[n,f]|*f>*n).unwrap_or([0.,100.])
+        } else { [0.,1.] };
+        let user=space.map(|h|run.engine.value(h)).transpose()?;
+        let rows=run.engine.image_editor_render_passes(image);
+        let selected=ImagePassChoices::new(rows,Some(record),user);
+        let window=match args.get(7) {Some(HostValue::Number(h))=>Some(run.engine.value(run.refs.record(*h)?)?),_=>None};
+        let stereo=selected.stereo.filter(|_|user.is_some_and(|u|u.int("iuser.flag")&(1<<4)!=0))
+            .map(|eyes|(studio_window_stereo(window),eyes));
+        let load=|view|{
+            let pass=rows.and_then(|rows|selected.pick_view(rows,depth,view));
+            let px=if let Some(pass)=pass {std::sync::Arc::clone(&pass.pixels)}
+            else if rows.is_some() {return Err(ShimError::missing(if depth{"image depth pass for this view"}else{"image render pass for this view"}));}
+            else if space.is_some()&&record.int("source")==1&&record.int("type")==1 {
+                super::file_exr::pixels(run,image,[selected.layer,selected.pass,view])?
+            }
+            else if space.is_some() {image_user_view_pixels(run,image,frame,tile,view)?}
+            else {image_user_pixels(run,image,frame,tile)?};
+            if depth && pass.is_none() && !px.scalar {return Err(ShimError::missing("image depth channel"));}
+            Ok::<_,ShimError>((px,pass.and_then(|p|selected.depth_channel(p))))
+        };
+        let (left,left_z)=load(stereo.map_or(selected.view,|(_,eyes)|eyes[0]))?;
+        let other=stereo.map(|(_,eyes)|load(eyes[1])).transpose()?;
+        let (eye_w,eye_h)=(left.width as usize,left.height as usize);
+        if other.as_ref().is_some_and(|(px,_)|px.width!=left.width||px.height!=left.height) {
+            return Err(ShimError::value("stereo images have different dimensions"));
+        }
+        let mode=stereo.map_or(-1,|(format,_)|format.fields()[0]);
+        let source_w=eye_w*if mode==3{2}else{1};
+        let source_h=eye_h*if mode==4{2}else{1};
+        let source = if depth || channels == "ALPHA" { None } else {
+            let path = if !viewer && color_space.is_empty() { run.engine.image_filepath(image)? } else { String::new() };
+            let input = (!viewer).then_some((color_space, path.as_str(), left.depth > 32));
+            run.engine.ocio_image_color_transform(input, with_view)?
+        };
+        let display = if with_view && source.is_some() {
+            Some(crate::handlers::render::scene_display_view(run.engine)?.0)
+        } else { None };
+        let repeat=matches!(args.get(6),Some(HostValue::Bool(true)));
+        let (width,height)=if repeat&&source_w.max(source_h)>side {
+            let max=source_w.max(source_h);
+            ((source_w*side/max).max(1),(source_h*side/max).max(1))
+        } else {(source_w,source_h)};
+        let chan=|n:f32|(n.clamp(0.,1.)*255.).round() as u8;
+        let rgba=|eye:usize,x:usize,y:usize|{
+            use ba_core::dom::media::RenderChannel;
+            let (px,z)=if eye==0 {(&left,left_z)}else{
+                let (right,z)=other.as_ref().expect("stereo eye");
+                (right,*z)
+            };
+            let i=y*eye_w+x;
+            let pixel=&px.rgba[i*4..i*4+4];
+            let alpha=pixel[3];
+            if depth {
+                let top=(eye_h-1-y)*eye_w+x;
+                let z=match z {
+                    Some(RenderChannel::Plane(v))=>v[top],
+                    Some(RenderChannel::Unsigned(v))=>v[top] as f32,
+                    Some(RenderChannel::Rgba(c))=>pixel[*c],
+                    None=>pixel[0],
+                };
+                let z=((far-z)/(far-near)).clamp(0.,1.);
+                let l=chan(z*z*(3.-2.*z));
+                return [l,l,l,255];
+            }
+            if channels=="ALPHA" {let a=chan(alpha);return [a,a,a,255];}
+            let mut rgb=[pixel[0],pixel[1],pixel[2]];
+            if associated&&alpha!=0.&&alpha!=1. {rgb=rgb.map(|n|n/alpha);}
+            if let Some(source)=&source {rgb=source.apply(rgb);}
+            if let Some(display)=&display {rgb=display.apply(rgb);}
+            let [r,g,b]=match channels.as_ref() {"RED"=>[rgb[0];3],"GREEN"=>[rgb[1];3],"BLUE"=>[rgb[2];3],_=>rgb}.map(chan);
+            [r,g,b,if channels=="COLOR_ALPHA"{chan(alpha)}else{255}]
+        };
+        let anaglyph=stereo.map(|(f,_)|f.channel_eyes());
+        let sample=|phase,x,y|{
+            let x=x*source_w/width;
+            let y=y*source_h/height;
+            let Some((format,_))=stereo else{return rgba(0,x,y);};
+            match mode {
+                0=>{
+                    let l=rgba(0,x,y);let r=rgba(1,x,y);let plane=[l,r];
+                    let [red,green,blue]=anaglyph.unwrap();
+                    [plane[red][0],plane[green][1],plane[blue][2],l[3].max(r[3])]
+                }
+                1=>rgba(format.interlace_eye(x,y),x,y),
+                2=>rgba(phase,x,y),
+                3=>rgba(format.slot(0,x/eye_w),x%eye_w,y),
+                4=>rgba(format.slot(1,y/eye_h),x,y%eye_h),
+                _=>rgba(0,x,y),
+            }
+        };
+        let stamp = [selected.layer, selected.pass, selected.view];
+        let token = |rev| format!("{rev:x}:{:x}:{tile:?}:{frame:?}:{channels}:{side}:{repeat}:{stamp:?}", image.old());
+        let delta = if !depth && !viewer && stereo.is_none() && width == eye_w && height == eye_h {
+            run.engine.apidata_paint_bounds(image,tile).and_then(|(before,[x0,y0,x1,y1])| {
+                (matches!(args.get(8),Some(HostValue::String(s)) if s.to_string_lossy() == token(before))
+                    && x0 < x1 && y0 < y1 && x1 <= width && y1 <= height)
+                    .then_some([x0,height-y1,x1,height-y0])
+            })
+        } else {None};
+        let [x0,y0,x1,y1] = delta.unwrap_or([0,0,width,height]);
+        let mut scratch=Vec::new();
+        let mut chunks=|phase|{
+            let mut result=Vec::new();
+            for band in (y0/side*side..y1).step_by(side) {
+                let y=y0.max(band);
+                let h=(band+side).min(y1)-y;
+                for part in (x0/side*side..x1).step_by(side) {
+                    let x=x0.max(part);
+                    let w=(part+side).min(x1)-x;
+                    scratch.clear();scratch.reserve(w*h*4);
+                    for row in (height-y-h..height-y).rev() {
+                        for col in x..x+w {scratch.extend(sample(phase,col,row));}
+                    }
+                    result.push(HostValue::array([HostValue::Number(x as f64),HostValue::Number(y as f64),
+                        HostValue::Number(w as f64),HostValue::Number(h as f64),
+                        HostValue::from(base64::engine::general_purpose::STANDARD.encode(&scratch))]));
+                }
+            }
+            HostValue::array(result)
+        };
+        Ok(HostValue::object([
+            ("tile",tile.map_or(HostValue::Null,|n|HostValue::Number(n as f64))),
+            ("w",HostValue::Number(width as f64)),("h",HostValue::Number(height as f64)),
+            ("chunks",chunks(0)),("alternate",if mode==2{chunks(1)}else{HostValue::Null}),
+            ("version",HostValue::from(token(run.engine.authored_rev()))),("partial",HostValue::Bool(delta.is_some())),
         ]))
     })
 }
@@ -671,6 +875,26 @@ fn image_pixels_len(args: Vec<HostValue>) -> Host {
             }
         };
         Ok(HostValue::Number(n as f64))
+    })
+}
+
+/// The whole pixel buffer as little-endian f32 bytes; a second argument replaces it.
+fn image_column(args: Vec<HostValue>) -> Host {
+    step("Image", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let px = image_pixels_for_run(run, handle)?;
+        let Some(HostValue::Bytes(bytes)) = args.get(1) else {
+            return Ok(HostValue::Bytes(px.rgba.iter().flat_map(|v| v.to_le_bytes()).collect()));
+        };
+        let values = float_column(bytes);
+        if values.len() != px.rgba.len() || values.iter().any(|v| !v.is_finite()) {
+            return Err(ShimError::value(format!("Image.pixels: expected {} finite floats", px.rgba.len())));
+        }
+        let mut replacement = ba_core::dom::media::ImagePixels::new(px.width, px.height, values)?;
+        replacement.depth = px.depth;
+        replacement.resolution = px.resolution;
+        write_image_pixels(run, handle, &replacement)?;
+        Ok(HostValue::Undefined)
     })
 }
 
@@ -854,15 +1078,133 @@ pub(super) fn image_pixels_for_run(
     image_user_pixels(run, image, None, None)
 }
 
-pub(super) fn image_user_pixels(
+pub(in crate::native_script_ops) fn image_user_pixels(
     run: &Run<'_>,
     image: Handle,
     index: Option<i64>,
     tile: Option<i64>,
 ) -> Rna<std::sync::Arc<ba_core::dom::media::ImagePixels>> {
-    use ba_core::dom::media::{ImagePixels, decode_bounded_image_pixels};
+    image_user_view_pixels(run,image,index,tile,0)
+}
+
+pub(super) struct ImagePassChoices<'a> {
+    pub layers:Vec<&'a str>,
+    pub passes:Vec<&'a str>,
+    pub views:Vec<&'a str>,
+    pub stereo:Option<[usize;2]>,
+    pub eye:usize,
+    pub layer:usize,
+    pub pass:usize,
+    pub view:usize,
+}
+
+impl<'a> ImagePassChoices<'a> {
+    pub(super) fn new(rows:Option<&'a [ba_core::dom::media::EditorRenderPass]>,image:Option<ba_blend::Value<'a>>,user:Option<ba_blend::Value<'_>>)->Self {
+        let index=|field|user.map_or(0,|u|u.int(field).max(0) as usize);
+        let layer=index("iuser.layer");
+        let pass=index("iuser.pass");
+        let eye=index("iuser.multiview_eye").min(1);
+        let mut views=image.into_iter().flat_map(|im|im.list("views")).map(|v|v.string("name")).collect::<Vec<_>>();
+        if views.is_empty()&&image.is_some_and(|im|crate::native_assets_ops::image::Stereo::from_image(im).is_some()) {
+            views.extend(["left","right"]);
+        }
+        let mut layers=Vec::new();
+        let mut passes=Vec::new();
+        for row in rows.into_iter().flatten() {
+            if !layers.contains(&row.layer.as_str()) {layers.push(row.layer.as_str());}
+            if !row.view.is_empty()&&!views.contains(&row.view.as_str()) {views.push(row.view.as_str());}
+        }
+        for row in rows.into_iter().flatten().filter(|p|layers.get(layer).is_some_and(|name|*name==p.layer)) {
+            if !passes.contains(&row.pass.as_str()){passes.push(row.pass.as_str());}
+        }
+        if let Some(combined)=passes.iter().position(|p|*p=="Combined"){passes[..=combined].rotate_right(1);}
+        let stereo=views.iter().position(|v|v.eq_ignore_ascii_case("left")).zip(
+            views.iter().position(|v|v.eq_ignore_ascii_case("right"))).map(|(left,right)|[left,right]);
+        let view=if user.is_some_and(|u|u.int("iuser.flag")&(1<<4)!=0) {
+            stereo.map_or(index("iuser.view"),|pair|pair[eye])
+        } else {index("iuser.view")};
+        Self {layers,passes,views,stereo,eye,layer,pass,view}
+    }
+
+    fn depth_name(name:&str)->bool {
+        matches!(name.rsplit('.').next().unwrap_or(name),"Z"|"z"|"Depth"|"depth"|"ZDepth"|"ZDEPTH")
+    }
+
+    fn depth_channel<'r>(&self,row:&'r ba_core::dom::media::EditorRenderPass)->Option<&'r ba_core::dom::media::RenderChannel> {
+        row.channels.iter().find(|(name,_)|Self::depth_name(name)).or_else(||
+            (Self::depth_name(&row.pass)||row.pixels.scalar).then(||row.channels.first()).flatten()).map(|(_,chan)|chan)
+    }
+
+    pub(super) fn pick<'r>(&self,rows:&'r [ba_core::dom::media::EditorRenderPass],depth:bool)->Option<&'r ba_core::dom::media::EditorRenderPass> {
+        self.pick_view(rows,depth,self.view)
+    }
+
+    pub(super) fn pick_view<'r>(&self,rows:&'r [ba_core::dom::media::EditorRenderPass],depth:bool,view:usize)->Option<&'r ba_core::dom::media::EditorRenderPass> {
+        let layer=*self.layers.get(self.layer)?;
+        let pass=self.passes.get(self.pass).or_else(||self.passes.first()).copied();
+        let view=self.views.get(view).or_else(||self.views.first()).copied().unwrap_or("");
+        let mut best=None;
+        let mut rank=0;
+        for row in rows.iter().filter(|r|r.layer==layer&&(r.view==view||self.stereo.is_none()&&r.view.is_empty())) {
+            let active=Some(row.pass.as_str())==pass;
+            let priority=if depth {
+                if Self::depth_name(&row.pass)||row.channels.iter().any(|(name,_)|Self::depth_name(name)) {
+                    if active{3}else{2}
+                } else if active&&row.pixels.scalar{1}else{continue;}
+            } else if active {1} else {continue;};
+            let candidate=priority*2+usize::from(row.view==view);
+            if candidate>rank {best=Some(row);rank=candidate;}
+        }
+        best
+    }
+}
+
+pub(in crate::native_script_ops) fn image_editor_pixels(
+    run: &Run<'_>,
+    space: Handle,
+    image: Handle,
+    frame: i64,
+    tile: Option<i64>,
+) -> Rna<std::sync::Arc<ba_core::dom::media::ImagePixels>> {
+    let user=run.engine.value(space)?;
+    let data=run.engine.value(image)?;
+    let rows=run.engine.image_editor_render_passes(image);
+    let selected=ImagePassChoices::new(rows,Some(data),Some(user));
+    let selection=[selected.layer,selected.pass,selected.view];
+    if let Some(rows)=rows {
+        return selected.pick(rows,false).map(|p|std::sync::Arc::clone(&p.pixels))
+            .ok_or_else(||ShimError::missing("image render pass for this view"));
+    }
+    if data.int("source") == 1 && data.int("type") == 1 {
+        return super::file_exr::pixels(run, image, selection);
+    }
+    image_user_view_pixels(run, image, Some(frame), tile, selection[2])
+}
+
+pub(in crate::native_script_ops) fn image_user_view_pixels(
+    run:&Run<'_>,image:Handle,index:Option<i64>,tile:Option<i64>,view:usize,
+) -> Rna<std::sync::Arc<ba_core::dom::media::ImagePixels>> {
+    use ba_core::dom::media::ImagePixels;
     let v = run.engine.value(image)?;
     let source = v.int("source");
+    let stereo=crate::native_assets_ops::image::Stereo::from_image(v);
+    let split=|pixels| match stereo {
+        Some(s)=>s.split(pixels,view).map_err(ShimError::value),
+        None=>Ok(pixels),
+    };
+    if source == 5 {
+        let pixels = match v.int("type") {
+            4 => run.engine.image_editor_render_pixels(image, Some([0, 0, view])),
+            5 => run.engine.editor_current_viewer_pixels(),
+            _ => None,
+        };
+        if let Some(pixels) = pixels {
+            return Ok(pixels);
+        }
+    }
+    if source==1 && v.int("type")==1 {
+        return super::file_exr::pixels(run,image,[0,0,view]);
+    }
     let frame = if source == 3 || source == 2 {
         index.unwrap_or_else(|| v.int("lastframe").max(1))
     } else {
@@ -873,17 +1215,28 @@ pub(super) fn image_user_pixels(
     } else {
         None
     };
-    let slot = tile.unwrap_or(frame);
+    let slot = if view==0 { tile.unwrap_or(frame) } else { -((view as i64)<<32 | (tile.unwrap_or(frame)&0xFFFF_FFFF)) };
+    if view==0 && source == 2 && let Some(pixels) = run.engine.image_editor_sequence_get(image, frame) {
+        return Ok(pixels);
+    }
     if let Some(pixels) = run.engine.apidata_cached_pixels(image, slot, None) {
         return Ok(pixels);
     }
-    if let Some(pixels) = run.engine.apidata_inline_tile(image, tile)? {
+    // Before a render Blender has no buffer for its result, and a 256 px placeholder for a viewer.
+    if source == 5 && matches!(v.int("type"), 4 | 5) {
+        if v.int("type") == 4 {
+            return Err(ShimError::missing("no render result"));
+        }
+        return Ok(std::sync::Arc::new(ImagePixels::new(256, 256, vec![0.; 256 * 256 * 4])?));
+    }
+    if let Some(pixels) = run.engine.apidata_inline_view(image,tile,if stereo.is_some() {0} else {view})? {
+        let pixels=split(pixels)?;
         return Ok(run
             .engine
             .apidata_remember_pixels(image, slot, None, pixels));
     }
     if !run.policy.confined() {
-        let raw = super::apidata::image_raw_path(run.engine, image, frame, tile)?;
+        let raw = super::apidata::image_raw_view_path(run.engine, image, frame, tile,view)?;
         if !raw.is_empty() {
             let resolved = resolve_caller_media_path(run, &raw, "image")?;
             if let Some(px) = run
@@ -915,11 +1268,12 @@ pub(super) fn image_user_pixels(
                 px.depth = 24;
                 px
             } else {
-                decode_bounded_image_pixels(&super::apidata::read_bounded(&resolved)?)?
+                super::file_exr::load_image(&super::apidata::read_bounded(&resolved)?,false)?.0
+                    .ok_or_else(||ShimError::missing("file has no flat image pixels"))?
             };
             return Ok(run
                 .engine
-                .apidata_remember_pixels(image, slot, Some(resolved), pixels));
+                .apidata_remember_pixels(image, slot, Some(resolved), split(pixels)?));
         }
     }
     let name = v.id_name();

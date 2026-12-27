@@ -130,6 +130,12 @@ const FILE_LIFECYCLE_OPS: &[&str] = &[
     "wm.save_as_mainfile",
     "wm.save_mainfile",
     "wm.save_userpref",
+    "wm.revert_mainfile",
+    "wm.save_auto_save",
+    "wm.save_homefile",
+    "wm.read_history",
+    "wm.clear_recent_files",
+    "wm.clear_recent_projects",
 ];
 
 /// The operator roots that render or bake for output.
@@ -167,6 +173,7 @@ const FILE_IO_OPS: &[&str] = &[
     "wm.obj_import",
     "wm.stl_export",
     "wm.stl_import",
+    "wm.spz_import",
     "wm.usd_export",
     "wm.usd_import",
 ];
@@ -343,21 +350,17 @@ impl Policy {
     /// Why this run may not call the operator `canonical` (see [`canonical_operator`]) with a
     /// file argument `path`, if it may not.
     pub fn operator_refusal(&self, canonical: &str, path: Option<&str>) -> Option<CommandError> {
-        if matches!(canonical, "text.run_script" | "script.python_file_run" | "script.reload") {
-            let reason = "it runs Python, so Baku refuses it";
-            let call = format!("call bpy.ops.{canonical}");
-            return Some(if self.confined() {
-                denied(&call, self.origin, reason)
-            } else {
-                CommandError::new(ErrorCode::ScriptError, format!("Cannot {call}: {reason}"))
-            });
+        if self.confined() && matches!(canonical, "text.run_script" | "script.python_file_run" | "script.reload") {
+            return Some(denied(
+                &format!("call bpy.ops.{canonical}"),
+                self.origin,
+                "embedded Python is never executed automatically",
+            ));
         }
         if self.rollback && !rollback_operator(canonical) {
             return Some(rollback_refused(&format!("bpy.ops.{canonical}")));
         }
-        if !self.confined()
-            && !matches!(canonical, "wm.recover_last_session" | "wm.recover_auto_save")
-        {
+        if !self.confined() {
             return None;
         }
         let call = format!("call bpy.ops.{canonical}");
@@ -367,6 +370,17 @@ impl Policy {
                 self.origin,
                 "it replaces the open file or the preferences; ba.session.open, session.save and session.reset do that for a caller's program",
             ));
+        }
+        if canonical.starts_with("file.")
+            || canonical.starts_with("project.")
+            || canonical.contains("_preset_")
+            || matches!(canonical, "wm.path_open" | "wm.drop_import_file" | "buttons.file_browse"
+                | "buttons.directory_browse" | "scene.freestyle_module_open"
+                | "asset.browse_containing_blend_file" | "asset.open_containing_blend_file"
+                | "asset.external_asset_rename" | "asset.asset_download" | "asset.assets_download"
+                | "asset.library_reload_listing")
+        {
+            return Some(denied(&call, self.origin, "it accesses host files or configuration"));
         }
         if let Some(reason) = denied_operator(canonical) {
             return Some(denied(&call, self.origin, reason));
@@ -478,7 +492,11 @@ impl Policy {
             }
             ("Image", "unpack") => "Use the image.save command to export the pixels.",
             ("Depsgraph", "debug_relations_graphviz" | "debug_stats_gnuplot")
-            | ("VolumeGrids", "load") => "There is no equivalent Baku command.",
+                if self.root.is_none() =>
+            {
+                "Set a script.run root; there is no equivalent Baku command."
+            }
+            ("VolumeGrids", "load") => "There is no equivalent Baku command.",
             ("Strips", "new_sound") if self.root.is_none() => {
                 "Set a script.run root or add the source when assembling a render.sequence."
             }

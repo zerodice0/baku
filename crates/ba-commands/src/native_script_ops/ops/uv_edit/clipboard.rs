@@ -72,16 +72,14 @@ fn islands(m:&Uv,s:Settings)->Vec<Island> {
 
 pub(super) fn copy(e:&mut NativeEngine,_:&Kw,t:&Targets)->Rna<&'static str> {
     let s=Settings::read(e)?;
-    if s.mode==2 {return Err(ShimError::unsupported("UV clipboard does not yet support edge-selection connectivity"));}
     let selected=load(e,t,s)?.iter().flat_map(|m|islands(m,s)).map(|i|i.graph).collect();
     e.uv_copy_islands(selected);
     OK
 }
 
 pub(super) fn paste(e:&mut NativeEngine,_:&Kw,t:&Targets)->Rna<&'static str> {
-    let Some(source)=e.uv_clipboard() else {return CANCEL;};
+    let Some(source)=e.uv_clipboard() else {return OK;};
     let s=Settings::read(e)?;
-    if s.mode==2 {return Err(ShimError::unsupported("UV clipboard does not yet support edge-selection connectivity"));}
     let mut matched=false;
     for mut m in load(e,t,s)? {
         let mut changed=false;

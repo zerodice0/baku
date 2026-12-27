@@ -3,15 +3,15 @@
 //! GLB and .gltf come from the evaluated frame through `ba_core::glb`, with
 //! the document's material names and PBR images, then have their textures
 //! resized and their geometry compressed as asked, and with the objects'
-//! motion over a frame range as an animation. OBJ, STL, PLY, ASCII USD and
-//! FBX come from the polygon model.
+//! motion over a frame range as an animation. ASCII USD and FBX come from the
+//! polygon model; OBJ, STL and PLY from the mesh columns (`mesh_export`).
 use super::{
     NativeContext, animation, deform, draco, elapsed_ms, failed, fbx,
     files::{Output, Payload, same_file, stage_beside},
     flag, gltf, invalid, ktx2, meshopt,
-    names, obj, ply, required_text,
+    names, required_text,
     scene::{self, Selection},
-    stl, text, usd,
+    text,
 };
 use ba_core::{
     dom::{
@@ -197,7 +197,7 @@ fn resolve_format(params: &Value, path: &Path) -> Result<(Format, bool), Command
 }
 
 /// A request the native writers cannot honour is refused, never approximated.
-fn unsupported(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
+pub(super) fn unsupported(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::InvalidState, message).with_hint(hint)
 }
 
@@ -282,14 +282,14 @@ fn is_jpeg(bytes: &[u8]) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct Rgba8 {
-    width: u32,
-    height: u32,
-    data: Arc<[u8]>,
+pub(super) struct Rgba8 {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) data: Arc<[u8]>,
 }
 
 #[derive(Clone)]
-enum RawImage {
+pub(super) enum RawImage {
     Encoded(Arc<[u8]>),
     Bytes(Arc<[u8]>),
     Pixels(Arc<Rgba8>),
@@ -316,7 +316,7 @@ fn linear_to_srgb_u8(value: f32) -> u8 {
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn image_is_srgb(engine: &NativeEngine, handle: Handle) -> bool {
+pub(super) fn image_is_srgb(engine: &NativeEngine, handle: Handle) -> bool {
     let cs = engine
         .get_json(handle, "colorspace_settings.name")
         .ok()
@@ -325,7 +325,7 @@ fn image_is_srgb(engine: &NativeEngine, handle: Handle) -> bool {
     cs.is_empty() || cs.eq_ignore_ascii_case("sRGB")
 }
 
-fn pixels_to_rgba8(pixels: &ImagePixels, srgb: bool) -> Rgba8 {
+pub(super) fn pixels_to_rgba8(pixels: &ImagePixels, srgb: bool) -> Rgba8 {
     let width = pixels.width;
     let height = pixels.height;
     let row = width as usize * 4;
@@ -351,7 +351,7 @@ fn pixels_to_rgba8(pixels: &ImagePixels, srgb: bool) -> Rgba8 {
     }
 }
 
-fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8, String> {
+pub(super) fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8, String> {
     if let Ok(image) = image::load_from_memory(bytes) {
         let rgba = image.to_rgba8();
         let (width, height) = rgba.dimensions();
@@ -367,18 +367,41 @@ fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8, String> {
 
 /// Read one authored Image once: packed or external bytes when there are any,
 /// otherwise its pixels. The live document is never touched.
-fn read_raw_image(
+pub(super) fn read_raw_image(
     engine: &NativeEngine,
     files: &dyn super::files::FileHost,
     handle: Handle,
     doc_path: &str,
+) -> Result<RawImage, CommandError> {
+    read_raw_image_tile(engine, files, handle, doc_path, None)
+}
+
+pub(super) fn read_raw_image_tile(
+    engine: &NativeEngine,
+    files: &dyn super::files::FileHost,
+    handle: Handle,
+    doc_path: &str,
+    tile: Option<u32>,
 ) -> Result<RawImage, CommandError> {
     let value = engine
         .value(handle)
         .map_err(|error| failed(format!("glTF export image: {}", error.message)))?;
     let name = value.id_name().to_owned();
     let srgb = image_is_srgb(engine, handle);
-    let packed = engine.image_packed_bytes(handle).ok().flatten();
+    if let Some(tile) = tile {
+        if let Some(packed) = value.list("packedfiles")
+            .find(|p| p.int("view") == 0 && p.int("tile_number") == i64::from(tile))
+            .and_then(|p| p.follow("packedfile"))
+            && let Some(bytes) = packed.data("data").and_then(|b| b.get(..packed.int("size") as usize))
+            && !bytes.starts_with(b"v/1\x01")
+        {
+            return Ok(classify_image_bytes(bytes.to_vec()));
+        }
+        if let Some(pixels) = engine.apidata_inline_tile(handle, Some(i64::from(tile)))? {
+            return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels, srgb))));
+        }
+    }
+    let packed = if tile.is_none() { engine.image_packed_bytes(handle).ok().flatten() } else { None };
     let ephemeral = engine.image_is_ephemeral_packed(handle);
     if let Some(bytes) = packed {
         if !ephemeral {
@@ -398,7 +421,10 @@ fn read_raw_image(
             .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
         return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels, srgb))));
     }
-    let raw_fp = engine.image_filepath(handle).unwrap_or_default();
+    let mut raw_fp = engine.image_filepath(handle).unwrap_or_default();
+    if let Some(tile) = tile {
+        raw_fp = ba_core::dom::media::image_udim_path(raw_fp, tile);
+    }
     if !raw_fp.is_empty() {
         let lib_path = value.follow("id.lib").map(|lib| {
             let fp = if lib.field("filepath").is_some() && !lib.string("filepath").is_empty() {
@@ -498,7 +524,7 @@ fn classify_image_bytes(bytes: Vec<u8>) -> RawImage {
     }
 }
 
-fn encode_png_rgba8(width: u32, height: u32, data: &[u8], rgb: bool) -> Result<Vec<u8>, String> {
+pub(super) fn encode_png_rgba8(width: u32, height: u32, data: &[u8], rgb: bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(if rgb {
@@ -523,7 +549,7 @@ fn encode_png_rgba8(width: u32, height: u32, data: &[u8], rgb: bool) -> Result<V
     Ok(out)
 }
 
-fn encode_jpeg_rgba8(width: u32, height: u32, data: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+pub(super) fn encode_jpeg_rgba8(width: u32, height: u32, data: &[u8], quality: u8) -> Result<Vec<u8>, String> {
     let rgb: Vec<u8> = data
         .as_chunks::<4>()
         .0
@@ -537,7 +563,7 @@ fn encode_jpeg_rgba8(width: u32, height: u32, data: &[u8], quality: u8) -> Resul
     Ok(out)
 }
 
-fn encode_webp_rgba8(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn encode_webp_rgba8(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     image::codecs::webp::WebPEncoder::new_lossless(&mut out)
         .encode(data, width, height, image::ExtendedColorType::Rgba8)
@@ -1543,7 +1569,7 @@ enum OutRef {
     Pack(usize),
 }
 
-fn collect_extras(engine: &NativeEngine, handle: Handle) -> Option<Value> {
+pub(super) fn collect_extras(engine: &NativeEngine, handle: Handle) -> Option<Value> {
     let keys = engine.idprop_keys(handle).ok()?;
     let mut map = Map::new();
     for key in keys {
@@ -2834,7 +2860,7 @@ type PreparedImages = (HashMap<u64, Arc<[u8]>>, Vec<Arc<[u8]>>, Vec<PreparedRole
 #[allow(clippy::too_many_arguments)]
 fn material_notes(
     engine: &NativeEngine,
-    material_ids: &HashMap<String, ba_scene_graph::Id>,
+    material_ids: &HashMap<u64, ba_scene_graph::Id>,
     files: &dyn super::files::FileHost,
     uv_names: &[String],
     active_uv: usize,
@@ -2847,7 +2873,7 @@ fn material_notes(
     let mut defaults: Option<usize> = None;
     for handle in engine.items(Kind::Material) {
         let Ok(value) = engine.value(handle) else { continue };
-        let Some(&id) = material_ids.get(value.id_name()) else { continue };
+        let Some(&id) = material_ids.get(&handle.old()) else { continue };
         // This tag certifies unchanged authored defaults, including the
         // absence of custom properties; only the export name and ID vary.
         let canonical = engine.document().is_default_material(value.old());
@@ -4074,8 +4100,7 @@ fn stage_glb(
         for (index, slot) in slots.into_iter().enumerate() {
             let fallback = existing.get(index).copied().unwrap_or([0; 16]);
             let id = slot
-                .and_then(|handle| engine.value(handle).ok())
-                .and_then(|material| material_ids.get(material.id_name()).copied())
+                .and_then(|handle| material_ids.get(&handle.old()).copied())
                 .filter(|id| scene.materials.contains_key(id))
                 .unwrap_or(fallback);
             resolved.push(id);
@@ -4262,7 +4287,7 @@ fn violations(receipt: &Value, budget: &Map<String, Value>, contributors: &gltf:
 }
 
 /// Follow an existing chain of links, never create what a dangling one names.
-fn dangling(ctx: &NativeContext<'_>, path: &Path) -> Result<(), CommandError> {
+pub(super) fn dangling(ctx: &NativeContext<'_>, path: &Path) -> Result<(), CommandError> {
     let given = ctx.files.locate(path)?;
     if given.is_symlink() && !given.exists() {
         return Err(failed(format!(
@@ -4274,7 +4299,7 @@ fn dangling(ctx: &NativeContext<'_>, path: &Path) -> Result<(), CommandError> {
 }
 
 /// Where a sidecar of `path` goes. It must be a file of its own.
-fn sidecar(
+pub(super) fn sidecar(
     ctx: &NativeContext<'_>,
     path: &Path,
     extension: &str,
@@ -4295,11 +4320,12 @@ fn sidecar(
     Ok((destination, name))
 }
 
-fn stage_encoded<T>(
+pub(super) fn stage_encoded<T>(
     path: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<T>,
 ) -> Result<(Output, u64, T), CommandError> {
     use std::io::Write as _;
+    let _encode = ba_core::dom::file_phase("file.encode_staged");
     let staged = stage_beside(path)?;
     let io = |e| failed(format!("Cannot write '{}': {e}", path.display()));
     let mut out = std::io::BufWriter::with_capacity(128 * 1024, std::fs::File::create(&staged).map_err(io)?);
@@ -4414,18 +4440,26 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             "Omit apply_modifiers, or export to glb/gltf, fbx, obj or stl to keep modifiers unapplied.",
         ));
     }
+    if matches!(format, Format::Obj | Format::Stl | Format::Ply) {
+        return super::mesh_export::export(
+            ctx, path, path_text, params, format, &selection, span, animate, animations, started,
+        );
+    }
     ctx.engine.depsgraph_update()?;
     if format == Format::Abc {
         return super::alembic::export(ctx, path, params, &selection);
     }
+    if format == Format::Usd {
+        let warnings = if animations.is_none() && !animate && has_actions {
+            vec!["animation is not exported: the native writer writes the current frame".to_owned()]
+        } else {
+            Vec::new()
+        };
+        return super::usd::export(ctx, path, params, &selection, animate.then_some(span), warnings);
+    }
     let wanted = scene::wanted(ctx.engine, &selection)?;
 
-    let path_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if animate && !is_gltf && !matches!(format, Format::Fbx | Format::Obj | Format::Usd) {
+    if animate && !is_gltf && format != Format::Fbx {
         return Err(unsupported(
             format!(
                 "The native {} writer exports the current frame only",
@@ -4444,25 +4478,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     if is_gltf {
         scene::append_warnings(&mut warnings, ctx.engine.warnings());
     }
-    // These formats write the current geometry, not its skin.
-    if matches!(format, Format::Obj | Format::Stl | Format::Ply) {
-        for name in scene::object_names(ctx.engine) {
-            let chosen = wanted.as_ref().is_none_or(|wanted| wanted.contains(&name));
-            let rigged = chosen
-                && ctx.engine.find(Kind::Object, &name).is_ok_and(|object| {
-                    ctx.engine.modifiers(object).is_ok_and(|modifiers| {
-                        modifiers.iter().any(|&modifier| {
-                            ctx.engine.modifier_kind(modifier).is_ok_and(|kind| kind == "ARMATURE")
-                        })
-                    })
-                });
-            if rigged {
-                warnings.push(format!(
-                    "'{name}': its skin is not exported; the mesh is written in its current pose"
-                ));
-            }
-        }
-    }
     if !qa && animations.is_none() && !animate && has_actions {
         warnings.push("animation is not exported: the native writer writes the current frame".into());
     }
@@ -4475,6 +4490,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let gltf_params = parse_gltf_params(params)?;
         let object_index = scene::ObjectIndex::new(ctx.engine);
         let mut deformation = deform::collect(ctx.engine, &object_index, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
+        if gltf_params.extras { deformation.capture_gltf_extras(ctx.engine)?; }
         let camera_fovs = gltf_params.cameras && gltf_params.pointer_animation;
         // Bare frame bounds still request a baked slice; glTF's default mode
         // without a range is ACTIONS, as in Blender.
@@ -4676,12 +4692,10 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         bytes = file_bytes;
         result.insert("gltf".into(), receipt);
     } else {
-        let mut deform = if matches!(format, Format::Fbx | Format::Usd) {
+        let mut deform = if format == Format::Fbx {
             let objects = scene::ObjectIndex::new(ctx.engine);
             let mut deform = deform::collect(ctx.engine, &objects, wanted.as_ref(), selection.apply_modifiers, &mut warnings)?;
-            if format == Format::Fbx {
-                deform.collect_fbx_rigs(ctx.engine, &objects, wanted.as_ref())?;
-            }
+            deform.collect_fbx_rigs(ctx.engine, &objects, wanted.as_ref())?;
             deform
         } else {
             deform::Deformations::default()
@@ -4689,7 +4703,7 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         let (fbx_actions, fbx_nla) = if format == Format::Fbx && animate && !ranged {
             (flag(params, "bake_anim_use_all_actions", true)?, flag(params, "bake_anim_use_nla_strips", true)?)
         } else { (false, false) };
-        let samples = if animate && matches!(format, Format::Fbx | Format::Usd) && !fbx_actions && !fbx_nla {
+        let samples = if animate && format == Format::Fbx && !fbx_actions && !fbx_nla {
             deform.sample(ctx.engine, span, false, &mut warnings)?
         } else {
             Vec::new()
@@ -4700,11 +4714,11 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
         )?;
         scene::append_warnings(&mut warnings, std::mem::take(&mut model.warnings));
         let mesh_names = written.clone();
-        if matches!(format, Format::Fbx | Format::Usd) {
+        if format == Format::Fbx {
             scene::collect_optics(ctx.engine, &selection, &mut model, &mut written)?;
         }
         if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
-            && !matches!(format, Format::Usd | Format::Fbx)
+            && format != Format::Fbx
         {
             return Err(invalid(
                 "Nothing to export: the selection has no mesh geometry",
@@ -4712,204 +4726,95 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
             ));
         }
         objects = written;
-        match format {
-            Format::Obj => {
-                let out_dir = path.parent().unwrap_or(Path::new(".")).to_owned();
-                if animate && span.1 > span.0 {
-                    // Multi-frame OBJ sequence export: {stem}_{frame:04}.obj + shared .mtl & textures
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "export".into());
-                    let checkpoint = ctx.engine.checkpoint();
-                    let mut total_bytes = 0u64;
-                    let mut emitted_tex: HashSet<String> = HashSet::new();
-                    let mut frame_files: Vec<String> = Vec::new();
-                    let seq_res: Result<(), CommandError> = (span.0..=span.1).try_for_each(|f| {
-                        let fi = i32::try_from(f).map_err(|_| failed("frame out of range"))?;
-                        ctx.engine.frame_set(fi)?;
-                        let (mut frame_model, _) = scene::collect_deformed(
-                            ctx.engine, &selection, wanted.as_ref(), &mut Default::default(), &*ctx.files, false,
-                        )?;
-                        scene::append_warnings(&mut warnings, std::mem::take(&mut frame_model.warnings));
-                        let base = stem.trim_end_matches('#');
-                        let digits = if base.len() == stem.len() { 4 } else { stem.len() - base.len() };
-                        let sign = if fi < 0 { "-" } else { "" };
-                        let number = fi.unsigned_abs();
-                        let frame_obj_path = ctx.files.destination(
-                            &out_dir.join(format!("{base}{sign}{number:0digits$}.obj")),
-                        )?;
-                        let (mtl_path, mtl_name) = sidecar(ctx, &frame_obj_path, "mtl")?;
-                        let (obj, len, written) = stage_encoded(&frame_obj_path, |out| obj::write_to(&frame_model, &mtl_name, out))?;
-                        total_bytes += len;
-                        frame_files.push(frame_obj_path.to_string_lossy().into_owned());
-                        outputs.push(obj);
-                        outputs.push(Output::bytes(mtl_path, written.mtl));
-                        for (tname, tbytes) in written.textures {
-                            if emitted_tex.insert(tname.clone()) {
-                                let tpath = ctx.files.destination(&out_dir.join(&tname))?;
-                                outputs.push(Output::bytes(tpath, tbytes));
-                            }
-                        }
-                        Ok(())
-                    });
-                    let _ = ctx.engine.restore(&checkpoint);
-                    seq_res?;
-                    bytes = total_bytes;
-                    result.insert("files".into(), json!(frame_files));
-                } else {
-                    let (mtl_path, mtl_name) = sidecar(ctx, &path, "mtl")?;
-                    let (obj, len, written) = stage_encoded(&path, |out| obj::write_to(&model, &mtl_name, out))?;
-                    if !obj::representable(&mtl_name) {
-                        warnings.push(format!(
-                            "an OBJ line cannot name '{mtl_name}': readers will not find the material library"
-                        ));
-                    }
-                    bytes = len;
-                    outputs.push(obj);
-                    outputs.push(Output::bytes(mtl_path, written.mtl));
-                    for (tname, tbytes) in written.textures {
-                        let tpath = ctx.files.destination(&out_dir.join(&tname))?;
-                        outputs.push(Output::bytes(tpath, tbytes));
-                    }
-                }
+        model.fbx_add_leaf_bones = flag(params, "add_leaf_bones", false)?;
+        if let Some((first, _)) = model.rig_frames {
+            scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
+        }
+        fbx::collect_empty_hierarchy(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &samples)?;
+        fbx::collect_rig_children(ctx.engine, &mut model, &mesh_names, &samples)?;
+        if fbx_actions || fbx_nla {
+            model.fbx_force_startend = flag(params, "bake_anim_force_startend_keying", true)?;
+            fbx::takes::collect(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &deform, &mut warnings, fbx_actions, fbx_nla)?;
+        }
+        if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
+            && model.import_parents.is_empty() && model.rigs.is_empty()
+        {
+            return Err(invalid("Nothing to export: no selected FBX objects", "Select an object or omit 'objects'."));
+        }
+        objects.extend(model.import_parents.iter().map(|node| node.name.clone()));
+        objects.extend(model.rigs.iter().map(|rig| rig.name.clone()));
+        if model.rig_frames.is_some() {
+            if model.animations.is_empty() && !deformation_moves && (animations == Some(true) || ranged) {
+                warnings.push(format!(
+                    "no object moves or deforms between frames {} and {}: no animation was written",
+                    span.0, span.1
+                ));
             }
-            Format::Stl => {
-                let ascii = flag(params, "ascii", false)? || flag(params, "ascii_format", false)?;
-                let (stl, len, ()) = stage_encoded(&path, |out| {
-                    if ascii {
-                        let stem = path.file_stem().map_or(std::borrow::Cow::Borrowed("Baku"), |s| s.to_string_lossy());
-                        stl::write_ascii_to(&model, &stem, out)
-                    } else {
-                        stl::write_binary_to(&model, out)
-                    }
-                })?;
-                bytes = len;
-                outputs.push(stl);
+        }
+        let fps = animation::fps(ctx.engine)?;
+        let staged = stage_beside(&path)?;
+        let out_dir = path.parent().unwrap_or(Path::new("."));
+        let mut used = HashSet::new();
+        let mut filenames = Vec::with_capacity(model.textures.len());
+        let mut sidecars = Vec::with_capacity(model.textures.len());
+        for texture in &model.textures {
+            let image = ctx.engine.find(Kind::Image, &texture.name).ok();
+            let source = image.and_then(|image| {
+                if ctx.engine.image_packed_bytes(image).ok().flatten().is_some() {
+                    return None;
+                }
+                ctx.engine.image_filepath(image).ok().filter(|p| !p.is_empty())
+            });
+            let Some(source) = source else {
+                filenames.push(None);
+                sidecars.push(None);
+                continue;
+            };
+            let base = fbx::texture_name(texture);
+            let expanded = crate::expand_path(&source, &ctx.engine.file_path()).ok();
+            let existing = expanded.as_deref().and_then(|p| ctx.files.source(Path::new(p)).ok());
+            if existing.as_deref().is_some_and(|p| p == out_dir.join(&base))
+                && used.insert(base.to_lowercase())
+            {
+                filenames.push(Some(base));
+                sidecars.push(None);
+                continue;
             }
-            Format::Ply => {
-                let ascii = flag(params, "ascii", false)? || flag(params, "ascii_format", false)?;
-                let (ply, len, ()) = stage_encoded(&path, |out| ply::write_to(&model, ascii, out))?;
-                bytes = len;
-                outputs.push(ply);
+            let mut name = format!("textures/{base}");
+            let mut suffix = 1;
+            while !used.insert(name.to_lowercase()) {
+                let (stem, ext) = base.rsplit_once('.').unwrap_or((&base, "png"));
+                name = format!("textures/{stem}_{suffix}.{ext}");
+                suffix += 1;
             }
-            Format::Usd => {
-                usd::collect_hierarchy(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), animate.then_some(span), &mut warnings)?;
-                objects = model.usd.nodes.iter()
-                    .filter(|node| node.target.is_some() || wanted.as_ref().is_none_or(|names| names.contains(&node.name)))
-                    .map(|node| node.name.clone()).collect();
-                usd::capture_materials(ctx.engine, &mut model, &mut warnings)?;
-                for mesh in &model.meshes {
-                    let mut sides = mesh.slots.iter().map(|&slot| slot.is_none_or(|i| model.materials[i].double_sided));
-                    if let Some(first) = sides.next() && sides.any(|side| side != first) {
-                        warnings.push(format!("'{}': USD writes mixed material backface settings as double-sided", mesh.name));
-                    }
+            let given = out_dir.join(&name);
+            dangling(ctx, &given)?;
+            sidecars.push(Some(ctx.files.destination(&given)?));
+            filenames.push(Some(name));
+        }
+        bytes = fbx::write_at_with_textures(&model, &staged, fps, &filenames)
+            .map_err(|e| failed(format!("FBX export failed: {e}")))?;
+        for (texture, output) in model.textures.drain(..).zip(sidecars) {
+            if let Some(output) = output {
+                if same_file(&output, &path) || outputs.iter().any(|out| same_file(&out.path, &output)) {
+                    return Err(failed(format!("'{}' names another output of this export", output.display())));
                 }
-                if model.usd.nodes.is_empty() {
-                    return Err(invalid("Nothing to export: no selected USD prims", "Select an object or omit 'objects'."));
-                }
-                let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("stage");
-                let (usd, len, textures) = stage_encoded(&path, |out| usd::write(&model, &path_ext, stem, out))?;
-                bytes = len;
-                outputs.push(usd);
-                let dir = path.parent().unwrap_or(Path::new("."));
-                for (name, data) in textures {
-                    let resource = ctx.files.destination(&dir.join(name))?;
-                    outputs.push(Output::bytes(resource, data));
-                }
+                outputs.push(Output::bytes(output, texture.bytes));
             }
-            _ => {
-                model.fbx_add_leaf_bones = flag(params, "add_leaf_bones", false)?;
-                if let Some((first, _)) = model.rig_frames {
-                    scene::collect_motions(&mut model, &mesh_names, ctx.engine, &samples, first);
-                }
-                fbx::collect_empty_hierarchy(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &samples)?;
-                fbx::collect_rig_children(ctx.engine, &mut model, &mesh_names, &samples)?;
-                if fbx_actions || fbx_nla {
-                    model.fbx_force_startend = flag(params, "bake_anim_force_startend_keying", true)?;
-                    fbx::takes::collect(ctx.engine, &mut model, &mesh_names, wanted.as_ref(), &deform, &mut warnings, fbx_actions, fbx_nla)?;
-                }
-                if model.meshes.is_empty() && model.cameras.is_empty() && model.lights.is_empty()
-                    && model.import_parents.is_empty() && model.rigs.is_empty()
-                {
-                    return Err(invalid("Nothing to export: no selected FBX objects", "Select an object or omit 'objects'."));
-                }
-                objects.extend(model.import_parents.iter().map(|node| node.name.clone()));
-                objects.extend(model.rigs.iter().map(|rig| rig.name.clone()));
-                if model.rig_frames.is_some() {
-                    if model.animations.is_empty() && !deformation_moves && (animations == Some(true) || ranged) {
-                        warnings.push(format!(
-                            "no object moves or deforms between frames {} and {}: no animation was written",
-                            span.0, span.1
-                        ));
-                    }
-                }
-                let fps = animation::fps(ctx.engine)?;
-                let staged = stage_beside(&path)?;
-                let out_dir = path.parent().unwrap_or(Path::new("."));
-                let mut used = HashSet::new();
-                let mut filenames = Vec::with_capacity(model.textures.len());
-                let mut sidecars = Vec::with_capacity(model.textures.len());
-                for texture in &model.textures {
-                    let image = ctx.engine.find(Kind::Image, &texture.name).ok();
-                    let source = image.and_then(|image| {
-                        if ctx.engine.image_packed_bytes(image).ok().flatten().is_some() {
-                            return None;
-                        }
-                        ctx.engine.image_filepath(image).ok().filter(|p| !p.is_empty())
-                    });
-                    let Some(source) = source else {
-                        filenames.push(None);
-                        sidecars.push(None);
-                        continue;
-                    };
-                    let base = fbx::texture_name(texture);
-                    let expanded = crate::expand_path(&source, &ctx.engine.file_path()).ok();
-                    let existing = expanded.as_deref().and_then(|p| ctx.files.source(Path::new(p)).ok());
-                    if existing.as_deref().is_some_and(|p| p == out_dir.join(&base))
-                        && used.insert(base.to_lowercase())
-                    {
-                        filenames.push(Some(base));
-                        sidecars.push(None);
-                        continue;
-                    }
-                    let mut name = format!("textures/{base}");
-                    let mut suffix = 1;
-                    while !used.insert(name.to_lowercase()) {
-                        let (stem, ext) = base.rsplit_once('.').unwrap_or((&base, "png"));
-                        name = format!("textures/{stem}_{suffix}.{ext}");
-                        suffix += 1;
-                    }
-                    let given = out_dir.join(&name);
-                    dangling(ctx, &given)?;
-                    sidecars.push(Some(ctx.files.destination(&given)?));
-                    filenames.push(Some(name));
-                }
-                bytes = fbx::write_at_with_textures(&model, &staged, fps, &filenames)
-                    .map_err(|e| failed(format!("FBX export failed: {e}")))?;
-                for (texture, output) in model.textures.drain(..).zip(sidecars) {
-                    if let Some(output) = output {
-                        if same_file(&output, &path) || outputs.iter().any(|out| same_file(&out.path, &output)) {
-                            return Err(failed(format!("'{}' names another output of this export", output.display())));
-                        }
-                        outputs.push(Output::bytes(output, texture.bytes));
-                    }
-                }
-                outputs.push(Output {
-                    path: path.clone(),
-                    data: Payload::Staged(staged),
-                });
-                if model
-                    .materials
-                    .iter()
-                    .any(|material| material.metallic_roughness_texture.is_some())
-                {
-                    warnings.push(
-                        "metallic-roughness textures are not written: an FBX Phong material has no slot for them"
-                            .into(),
-                    );
-                }
-            }
+        }
+        outputs.push(Output {
+            path: path.clone(),
+            data: Payload::Staged(staged),
+        });
+        if model
+            .materials
+            .iter()
+            .any(|material| material.metallic_roughness_texture.is_some())
+        {
+            warnings.push(
+                "metallic-roughness textures are not written: an FBX Phong material has no slot for them"
+                    .into(),
+            );
         }
     }
     ctx.files.publish(outputs)?;
@@ -4956,12 +4861,20 @@ mod tests {
         let mut engine = factory();
         let cube = engine.find(Kind::Object, "Cube").unwrap();
         let modifier = engine.create_modifier(cube, "DYNAMIC_PAINT", "Wet map").unwrap();
-        engine.depsgraph_update().unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let scene = engine.active_scene().unwrap();
+        engine.set_json(scene, "frame_end", json!(1)).unwrap();
+        assert!(engine.dynamic_paint_type_toggle(cube, "CANVAS").unwrap());
+        let canvas = engine.dynamic_paint_canvas(cube).unwrap().unwrap();
+        let surface = engine.dynamic_paint_active_surface(canvas).unwrap().unwrap();
+        let cache = engine.ptr(surface, "pointcache").unwrap().unwrap();
+        engine.set_json(cache, "filepath", json!(directory.path())).unwrap();
+        engine.set_json(cache, "use_external", json!(true)).unwrap();
+        engine.depsgraph_update().unwrap();
         let mut files = super::super::files::DirectFiles;
         let mut ctx = NativeContext { engine: &mut engine, files: &mut files };
         let expected = ctx.engine.warnings().iter()
-            .find(|warning| warning.contains("'Wet map' (DYNAMIC_PAINT)"))
+            .find(|warning| warning.contains("'Wet map' (DYNAMIC_PAINT)") && warning.contains("missing Dynamic Paint cache"))
             .expect("the evaluator reports the ignored stack").clone();
         for ext in ["glb", "gltf", "fbx", "obj", "stl", "ply", "usda"] {
             let params = json!({"path":directory.path().join(format!("cube.{ext}"))});

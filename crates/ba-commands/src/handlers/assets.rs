@@ -3,7 +3,7 @@
 //! roots when a program with roots made the call, and every file a command replaces is kept
 //! in the session's journal first, so a snapshot restore or a failed atomic run puts it back.
 
-use crate::native_assets_ops::files::{DirectFiles, FileHost, Output};
+use crate::native_assets_ops::files::{DirectFiles, FileHost, Input, Output};
 use crate::native_assets_ops::{self, NativeContext};
 use crate::native_script_ops::fs::Jail;
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
@@ -125,6 +125,102 @@ impl<'a> SessionFiles<'a> {
     }
 }
 
+#[cfg(feature = "script")]
+impl SessionFiles<'_> {
+    /// Publish directory deletion as a set of sibling renames after keeping each entry.
+    pub(crate) fn remove_trees(&mut self, roots: &[PathBuf]) -> Result<(), CommandError> {
+        use std::fs;
+        fn entries(files: &SessionFiles<'_>, path: &Path, paths: &mut Vec<PathBuf>) -> Result<bool,CommandError> {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(v) => v,
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(refused(e)),
+            };
+            if metadata.is_dir() {
+                let p=files.locate(path)?;
+                paths.push(p.clone());
+                for item in fs::read_dir(&p).map_err(refused)? {
+                    entries(files, &item.map_err(refused)?.path(), paths)?;
+                }
+            } else if metadata.is_file() {
+                let p=files.destination(path)?;
+                paths.push(p);
+            } else {
+                return Err(refused(format!("Cannot delete special entry '{}'",path.display())));
+            }
+            Ok(true)
+        }
+        let mut paths=Vec::new();
+        let mut staged=Vec::new();
+        for root in roots {
+            let offset=paths.len();
+            if entries(self,root,&mut paths)? {
+                let path=paths[offset].clone();
+                let parent=path.parent().ok_or_else(||refused("Cannot delete filesystem root"))?;
+                let temporary=tempfile::Builder::new().prefix(".baku-remove-").tempdir_in(parent).map_err(refused)?;
+                let dest=temporary.path().join("entry");
+                staged.push((path,dest,temporary));
+            }
+        }
+        let position=self.journal.position();
+        let mut keys=Vec::new();
+        for path in paths {
+            match self.journal.before_write(&path) {
+                Ok(key)=>keys.extend(key),
+                Err(e)=>{
+                    self.journal.abandon_since(position);
+                    return Err(e);
+                }
+            }
+        }
+        for (i,(root, dest, _)) in staged.iter().enumerate() {
+            if let Err(e)=fs::rename(root,dest) {
+                let mut keep=Vec::new();
+                for (source,destination,_) in staged[..i].iter().rev() {
+                    if fs::symlink_metadata(source).is_ok() || fs::rename(destination,source).is_err() {
+                        keep.push(destination.clone());
+                    }
+                }
+                for (_,original,temporary) in staged {
+                    if keep.contains(&original) {temporary.keep();}
+                }
+                self.journal.abandon_since(position);
+                return Err(refused(format!("Cannot stage proxy deletion: {e}; retained copies: {keep:?}")));
+            }
+        }
+        for k in keys {self.journal.after_write(&k);}
+        Ok(())
+    }
+
+    pub(crate) fn remove_empty_dir(&mut self, path: &Path) {
+        use std::fs;
+        if !fs::symlink_metadata(path).is_ok_and(|v|v.is_dir()) {return;}
+        let Ok(path)=self.locate(path) else{return;};
+        let Ok(mut entries)=fs::read_dir(&path) else{return;};
+        if entries.next().is_some(){return;}
+        let point=self.journal.position();
+        if let Ok(key)=self.journal.before_write(&path) {
+            if fs::remove_dir(&path).is_ok() {
+                if let Some(key)=key {self.journal.after_write(&key);}
+            } else {self.journal.abandon_since(point);}
+        }
+    }
+
+    pub(crate) fn remove_regular_file(&mut self, path: &Path) -> Result<(), CommandError> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(refused(error)),
+        };
+        if !metadata.is_file() { return Err(refused(format!("'{}' is not a regular file", path.display()))); }
+        let path = self.destination(path)?;
+        let key = self.journal.before_write(&path)?;
+        std::fs::remove_file(&path).map_err(refused)?;
+        if let Some(key) = key { self.journal.after_write(&key); }
+        Ok(())
+    }
+}
+
 impl FileHost for SessionFiles<'_> {
     fn locate(&self, path: &Path) -> Result<PathBuf, CommandError> {
         match self.roots {
@@ -147,6 +243,13 @@ impl FileHost for SessionFiles<'_> {
         match self.roots {
             Some(jail) => self.direct.read(&source_in(jail, path)?),
             None => self.direct.read(path),
+        }
+    }
+
+    fn read_input(&self, path: &Path) -> Result<Input, CommandError> {
+        match self.roots {
+            Some(jail) => self.direct.read_input(&source_in(jail, path)?),
+            None => self.direct.read_input(path),
         }
     }
 

@@ -340,8 +340,7 @@ const attempt = (f) => { try { f(); return 'allowed'; } catch (e) { return e.mes
 const fs_err = attempt(() => fs.read('/etc/hostname'));
 const python_err = attempt(() => bpy.ops.text.run_script());
 const prefs_err = attempt(() => { C.preferences.view.ui_scale = 2; });
-const problems = [fs_err, python_err, prefs_err].filter((e) => !(e.includes('no root') || e.includes('runs Python') || e.includes('read-only')));
-if (problems.length > 0) { throw new Error('confinement: ' + JSON.stringify([fs_err, python_err, prefs_err])); }
+if (!fs_err.includes('no root') || !python_err.includes('Python is disabled') || !prefs_err.includes('read-only')) { throw new Error('confinement: ' + JSON.stringify([fs_err, python_err, prefs_err])); }
 C.scene['confined'] = true;
 return 'ok';
 "#,
@@ -356,7 +355,7 @@ return 'ok';
         let probes = &out["result"];
         assert!(probes["fs"].as_str().unwrap().contains("no root"), "{out}");
         assert!(
-            probes["python"].as_str().unwrap().contains("runs Python"),
+            probes["python"].as_str().unwrap().contains("Python is disabled"),
             "{out}"
         );
         assert!(
@@ -462,10 +461,8 @@ fn runtime_caps_apply_to_text_blocks() {
     });
 }
 
-/// A session.open {run_scripts: true} inside a running program is refused cleanly instead of
-/// replacing the program's VM state, and the open file is untouched.
 #[test]
-fn nested_open_run_scripts_is_refused() {
+fn nested_open_runs_text_in_a_confined_vm_and_resumes_the_caller() {
     shared_engine(|eng| {
         let dir = temp_dir("nested");
         let mut s = Session::new(eng);
@@ -473,7 +470,7 @@ fn nested_open_run_scripts_is_refused() {
             &mut s,
             &dir,
             "other.blend",
-            &[("Other", "return 'other';", true)],
+            &[("Other", "if (typeof fs.write === 'function') { try { fs.write('escaped', 'forbidden'); throw new Error('sentinel'); } catch (e) { if (e.message === 'sentinel') throw e; } } const marker = D.objects.new('Marker', null); C.scene.collection.objects.link(marker); marker.location = [8,0,0];", true)],
         );
         let mine = write_blend(
             &mut s,
@@ -485,21 +482,12 @@ fn nested_open_run_scripts_is_refused() {
         s.open(&mine, None).expect("the file opens");
 
         let code = format!(
-            "try {{ await ba.session.open({{path: {}, run_scripts: true}}); return ['opened']; }} catch (e) {{ return [e.code, e.message, e.fix_hint, (await ba.session.info({{}})).filepath]; }}",
+            "let state = 17; let r = await ba.session.open({{path: {}, run_scripts: true}}); return [state, r.scripts_ran, D.objects['Marker'].location[0], r.dirty];",
             json!(other.to_string_lossy()),
         );
-        let out = s.ok("script.run", json!({"code": code}));
-        let result = out["result"].as_array().expect("result array");
-        assert_eq!(result[0], json!("INVALID_STATE"), "{out}");
-        assert!(
-            result[1].as_str().unwrap().contains("already running"),
-            "{out}"
-        );
-        assert!(
-            result[2].as_str().unwrap().contains("its own request"),
-            "{out}"
-        );
-        assert_eq!(result[3], json!(mine.to_string_lossy()), "{out}");
+        let out = s.ok("script.run", json!({"code": code, "root": dir}));
+        assert_eq!(out["result"], json!([17, ["Other"], 8.0, true]), "{out}");
+        assert!(!dir.join("escaped").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     });

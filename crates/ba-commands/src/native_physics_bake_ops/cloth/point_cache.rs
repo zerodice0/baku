@@ -161,11 +161,12 @@ pub(crate) fn frame_file(name: &str) -> bool {
 }
 
 /// One `.bphys` frame: the header, then location, velocity and (cloth) goal of every point.
-/// Velocities are in units per frame, the difference to the previous frame's positions.
+/// Use exact solver velocities if provided; otherwise infer displacement between frames.
 pub(crate) fn encode(
     kind: PointCacheKind,
     positions: &[Point],
     previous: Option<&[Point]>,
+    velocities: Option<&[Point]>,
     goals: Option<&[Point]>,
 ) -> Vec<u8> {
     let channels = LOCATION | VELOCITY | if goals.is_some() { GOAL } else { 0 };
@@ -176,12 +177,10 @@ pub(crate) fn encode(
     bytes.extend_from_slice(&(positions.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&channels.to_le_bytes());
     for (index, point) in positions.iter().enumerate() {
-        let before = previous.map_or(*point, |previous| previous[index]);
-        let velocity = [
-            point[0] - before[0],
-            point[1] - before[1],
-            point[2] - before[2],
-        ];
+        let velocity = velocities.map_or_else(|| {
+            let before = previous.map_or(*point, |previous| previous[index]);
+            [point[0] - before[0], point[1] - before[1], point[2] - before[2]]
+        }, |v| v[index]);
         bytes.extend_from_slice(bytemuck::cast_slice(point));
         bytes.extend_from_slice(bytemuck::cast_slice(&velocity));
         if let Some(goals) = goals {
@@ -191,13 +190,35 @@ pub(crate) fn encode(
     bytes
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Frames {
+    pub start: i32,
+    pub end: i32,
+    pub step: i32,
+}
+
+impl Frames {
+    pub fn keeps(self, frame: i32) -> bool {
+        frame == self.end || (frame - self.start) % self.step == 0
+    }
+
+    pub fn len(self) -> usize {
+        let span = self.end - self.start;
+        (1 + span / self.step + i32::from(span % self.step != 0)) as usize
+    }
+
+    fn iter(self) -> impl Iterator<Item = i32> {
+        (self.start..=self.end).step_by(self.step as usize)
+            .chain(((self.end - self.start) % self.step != 0).then_some(self.end))
+    }
+}
+
 /// What a bake stores in a `PointCache`.
 struct Stamp<'a> {
     name: &'a str,
     /// The cache folder, relative to the document.
     path: &'a str,
-    frame_start: i64,
-    frame_end: i64,
+    frames: Frames,
     points: usize,
 }
 
@@ -214,11 +235,11 @@ fn stamp(patches: &mut FieldEdits, owner: &str, cache: Value<'_>, stamp: &Stamp<
     let flag = (cache.int("flag") | BAKED | SIMULATION_VALID | DISK_CACHE | EXTERNAL | INFO_DIRTY)
         & !(OUTDATED | BAKING | FRAMES_SKIPPED | READ_INFO | REDO_NEEDED);
     patches.int(field("flag")?, flag)?;
-    patches.int(field("startframe")?, stamp.frame_start)?;
-    patches.int(field("endframe")?, stamp.frame_end)?;
-    patches.int(field("step")?, 1)?;
-    patches.int(field("simframe")?, stamp.frame_end)?;
-    patches.int(field("last_exact")?, stamp.frame_end)?;
+    patches.int(field("startframe")?, i64::from(stamp.frames.start))?;
+    patches.int(field("endframe")?, i64::from(stamp.frames.end))?;
+    patches.int(field("step")?, i64::from(stamp.frames.step))?;
+    patches.int(field("simframe")?, i64::from(stamp.frames.end))?;
+    patches.int(field("last_exact")?, i64::from(stamp.frames.end))?;
     patches.int(field("totpoint")?, stamp.points as i64)?;
     patches.int(field("index")?, cache.int("index").max(0))?;
     patches.text(field("name")?, stamp.name)?;
@@ -228,15 +249,13 @@ fn stamp(patches: &mut FieldEdits, owner: &str, cache: Value<'_>, stamp: &Stamp<
     Ok(())
 }
 
-/// Check that every subject has a point cache that can take a bake of `frames` frames from
-/// `frame_start`, so that nothing is solved or written for a bake that cannot be recorded.
+/// Check that every subject has a point cache that can take the planned frame range.
 pub(crate) fn check(
     engine: &NativeEngine,
     family: Family,
     folder: &Folder,
     subjects: &[Subject],
-    frame_start: i32,
-    frames: usize,
+    frames: Frames,
 ) -> Result<()> {
     let mut patches = engine.field_edits();
     for subject in subjects {
@@ -249,8 +268,7 @@ pub(crate) fn check(
             &Stamp {
                 name: &cache_name(&subject.name, family),
                 path: &folder.relative(),
-                frame_start: i64::from(frame_start),
-                frame_end: i64::from(frame_start) + frames as i64 - 1,
+                frames,
                 points: sim::cage_vertices(engine, object)?,
             },
         )?;
@@ -263,6 +281,7 @@ pub(crate) struct Take<'a> {
     pub subject: &'a Subject,
     /// World positions, one entry per frame.
     pub positions: &'a [Vec<Point>],
+    pub velocities: &'a [Vec<Point>],
     /// The simulation's input positions per frame, in world space; empty for a family whose
     /// cache has no goal channel.
     pub goals: &'a [Vec<Point>],
@@ -377,7 +396,7 @@ impl Swap {
     }
 }
 
-/// Write every take's frames from `frame_start` on and make the document play them back.
+/// Publish each take's sampled frames and make the document play them back.
 /// When anything fails the cache folder is as it was before the call; the caller's
 /// dispatcher restores the document.
 pub(crate) fn publish(
@@ -385,11 +404,11 @@ pub(crate) fn publish(
     family: Family,
     folder: &Folder,
     takes: &[Take<'_>],
-    frame_start: i32,
+    frames: Frames,
     batch: &mut Vec<Swap>,
 ) -> Result<()> {
     let mut swap = Swap::default();
-    let outcome = replace(ctx, family, folder, takes, frame_start, &mut swap);
+    let outcome = replace(ctx, family, folder, takes, frames, &mut swap);
     if outcome.is_ok() {
         batch.push(swap);
     } else {
@@ -403,7 +422,7 @@ fn replace(
     family: Family,
     folder: &Folder,
     takes: &[Take<'_>],
-    frame_start: i32,
+    frames: Frames,
     swap: &mut Swap,
 ) -> Result<()> {
     let directory = ctx.host.resolve(&folder.path(), true)?;
@@ -420,8 +439,8 @@ fn replace(
             .int("index")
             .max(0);
         let stem = cache_name(&take.subject.name, family);
-        let frames: Vec<String> = (0..take.positions.len())
-            .map(|position| frame_name(&stem, i64::from(frame_start) + position as i64, index))
+        let frames: Vec<String> = frames.iter()
+            .map(|frame| frame_name(&stem, i64::from(frame), index))
             .collect();
         targets.push(
             frames
@@ -455,13 +474,14 @@ fn replace(
                 position
                     .checked_sub(1)
                     .map(|before| &take.positions[before][..]),
+                take.velocities.get(position).map(Vec::as_slice),
                 take.goals.get(position).map(Vec::as_slice),
             );
             swap.stage(target, &bytes)?;
         }
     }
     swap.install()?;
-    let stale = mark(ctx, family, folder, takes, frame_start, names, &directory)?;
+    let stale = mark(ctx, family, folder, takes, frames, names, &directory)?;
     for name in stale {
         // A name the host refuses is not this bake's to delete.
         let Ok(path) = ctx.host.resolve(&folder.path().join(&name), true) else {
@@ -537,7 +557,7 @@ fn mark(
     family: Family,
     folder: &Folder,
     takes: &[Take<'_>],
-    frame_start: i32,
+    frames: Frames,
     names: Vec<Vec<String>>,
     directory: &Path,
 ) -> Result<Vec<String>> {
@@ -593,8 +613,8 @@ fn mark(
             BakeRecord {
                 kind: family.kind.into(),
                 object: object.clone(),
-                frame_start: i64::from(frame_start),
-                frame_end: i64::from(frame_start) + take.positions.len() as i64 - 1,
+                frame_start: i64::from(frames.start),
+                frame_end: i64::from(frames.end),
                 files: files.clone(),
                 disabled,
             },
@@ -610,8 +630,7 @@ fn mark(
             &Stamp {
                 name: &cache_name(&take.subject.name, family),
                 path: &folder.relative(),
-                frame_start: i64::from(frame_start),
-                frame_end: i64::from(frame_start) + take.positions.len() as i64 - 1,
+                frames,
                 points: take.positions.first().map_or(0, Vec::len),
             },
         )?;
@@ -636,7 +655,7 @@ mod tests {
         let before = [[0., 0., 1.], [1., 0., 1.]];
         let points = [[0., 0.5, 0.75], [1., -2., 3.5]];
         let goals = [[9., 9., 9.], [8., 8., 8.]];
-        let cloth = encode(PointCacheKind::Cloth, &points, Some(&before), Some(&goals));
+        let cloth = encode(PointCacheKind::Cloth, &points, Some(&before), None, Some(&goals));
         assert_eq!(cloth.len(), 20 + 2 * 36);
         assert_eq!(&cloth[..8], b"BPHYSICS");
         assert_eq!(cloth[8..20], [2, 0, 0, 0, 2, 0, 0, 0, 22, 0, 0, 0]);
@@ -647,7 +666,7 @@ mod tests {
         let goal: [f32; 3] = bytemuck::pod_read_unaligned(&cloth[80..92]);
         assert_eq!(goal, [8., 8., 8.]);
 
-        let soft = encode(PointCacheKind::SoftBody, &points, None, None);
+        let soft = encode(PointCacheKind::SoftBody, &points, None, None, None);
         assert_eq!(soft.len(), 20 + 2 * 24);
         assert_eq!(soft[8..20], [0, 0, 0, 0, 2, 0, 0, 0, 6, 0, 0, 0]);
         assert_eq!(

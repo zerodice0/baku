@@ -59,6 +59,14 @@ fn active_body(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
         && t.active(e)
             .is_some_and(|o| e.ptr(o, "rigid_body").ok().flatten().is_some())
 }
+/// `operator_rigidbody_add_poll`: an editable active mesh, in any mode.
+fn addable_body(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.active(e).is_some_and(|o| mesh(e, o))
+}
+/// `operator_rigidbody_active_poll`: the editable active object is a rigid body, in any mode.
+fn existing_body(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.active(e).is_some_and(|o| editable(e, o) && e.ptr(o, "rigid_body").ok().flatten().is_some())
+}
 fn active_joint(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     active_object(e, t, mode)
         && t.active(e)
@@ -264,7 +272,7 @@ fn keyframes(
 fn effector(
     e: &mut NativeEngine,
     kw: &Map<String, Value>,
-    _: &Targets,
+    targets: &Targets,
     _: &mut Vec<String>,
 ) -> Rna<&'static str> {
     let items = [
@@ -292,16 +300,18 @@ fn effector(
         "Magnet",
         "Wind",
         "CurveGuide",
-        "Texture",
+        "TextureField",
         "Harmonic",
         "Charge",
         "Lennard-Jones",
         "Boid",
         "Turbulence",
         "Drag",
-        "Fluid",
+        "FluidField",
     ];
-    let placement = super::Placement::of(kw)?;
+    let mut placement = super::object_author::placement(e, kw, targets)?;
+    // Object adds take no scale.
+    placement.scale = None;
     let size = number(kw, "radius", 1., 0., f64::from(f32::MAX))?;
     let data = if kind == 4 {
         Some(e.rigid_guide_curve(names[kind], size as f32)?)
@@ -309,6 +319,9 @@ fn effector(
         None
     };
     let object = super::add_object(e, names[kind], data, &placement)?;
+    if data.is_some() && placement.enter_editmode {
+        e.set_i32(object, "mode", 1)?;
+    }
     if data.is_none() {
         e.set_json(object, "empty_display_size", json!(size))?;
     }
@@ -322,7 +335,7 @@ fn effector(
 pub(super) const OPS: &[Op] = &[
     Op {
         id: "object.effector_add",
-        keys: &["type", "radius"],
+        keys: &["type", "radius", "enter_editmode", "align", "location", "rotation"],
         poll: object_mode,
         run: effector,
     },
@@ -353,25 +366,25 @@ pub(super) const OPS: &[Op] = &[
     Op {
         id: "rigidbody.object_add",
         keys: &["type"],
-        poll: active_mesh,
+        poll: addable_body,
         run: |e, k, t, _| add(e, k, t, false),
     },
     Op {
         id: "rigidbody.objects_add",
         keys: &["type"],
-        poll: object_mode,
+        poll: addable_body,
         run: |e, k, t, _| add(e, k, t, true),
     },
     Op {
         id: "rigidbody.object_remove",
         keys: &[],
-        poll: active_body,
+        poll: existing_body,
         run: |e, _, t, _| remove(e, t, false),
     },
     Op {
         id: "rigidbody.objects_remove",
         keys: &[],
-        poll: object_mode,
+        poll: existing_body,
         run: |e, _, t, _| remove(e, t, true),
     },
     Op {
@@ -389,8 +402,12 @@ pub(super) const OPS: &[Op] = &[
     Op {
         id: "rigidbody.constraint_add",
         keys: &["type"],
-        poll: active_object,
+        poll: |e, t, _| t.active(e).is_some_and(|o| editable(e, o)
+            && e.ptr(o, "rigid_body_constraint").is_ok_and(|c| c.is_none())),
         run: |e, k, t, _| {
+            if !in_world(e) {
+                return Err(ShimError::value("No Rigid Body World to add Rigid Body Constraint to"));
+            }
             let name = choice(k, "type", "FIXED", JOINTS)?;
             let index = JOINTS
                 .iter()

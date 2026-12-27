@@ -9,7 +9,7 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "clip.select_all", keys: &["action"], poll: has_clip, run: clip_select },
     Op { id: "clip.set_active_clip", keys: &[], poll: has_clip, run: clip_activate },
     Op { id: "paint.add_simple_uvs", keys: &[], poll: texture_paint, run: simple_uvs },
-    Op { id: "paint.add_texture_paint_slot", keys: &["type", "slot_type", "name", "color", "width", "height", "alpha", "generated_type", "float", "tiled", "domain", "data_type"], poll: texture_paint, run: paint_slot },
+    Op { id: "paint.add_texture_paint_slot", keys: &["type", "slot_type", "name", "color", "width", "height", "alpha", "generated_type", "float", "tiled", "domain", "data_type"], poll: paint_slot_poll, run: paint_slot },
     Op { id: "view3d.edit_mesh_extrude_individual_move", keys: &[], poll: view_extrude, run: extrude::<0> },
     Op { id: "view3d.edit_mesh_extrude_move_normal", keys: &["dissolve_and_intersect"], poll: view_extrude, run: extrude::<1> },
     Op { id: "view3d.edit_mesh_extrude_move_shrink_fatten", keys: &[], poll: view_extrude, run: extrude::<2> },
@@ -30,7 +30,7 @@ fn clip_marker(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mu
             *value = coord.as_f64().map(|n| n as f32).filter(|n| n.is_finite()).ok_or_else(|| ShimError::value("'location' expects finite coordinates"))?;
         }
     }
-    let frame = e.value(t.scene(e)?)?.int("r.cfra") as i32;
+    let frame = clip_mask::current(e,t)?;
     e.clip_add_marker(clip(e, t)?, frame, location)?;
     Ok(FINISHED)
 }
@@ -52,91 +52,46 @@ fn texture_paint(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     })
 }
 
-fn simple_uvs(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
-    use glam::{Vec2, Vec3};
+fn simple_uvs(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, warnings: &mut Vec<String>) -> Rna<&'static str> {
     let object = t.active(e).ok_or_else(|| ShimError::missing("no paint object"))?;
-    let mesh = e.ptr(object, "data")?.ok_or_else(|| ShimError::missing("no paint mesh"))?;
-    let geometry = e.mesh_read(mesh)?;
-    let project = |p: Vec3, axis| match axis {
-        0 => Vec2::new(p.z, -p.y),
-        1 => Vec2::new(p.z, -p.x),
-        _ => Vec2::new(p.y, -p.x),
-    };
-    let unsupported = || ShimError::unsupported("paint.add_simple_uvs cannot pack this mesh's projected UV islands");
-    let faces = geometry.face_offsets.windows(2).map(|w| w[0] as usize..w[1] as usize).collect::<Vec<_>>();
-    if faces.is_empty() { return Ok("CANCELLED"); }
-    let mut charts = Vec::with_capacity(faces.len());
-    let mut box_faces = 0;
-    for corners in &faces {
-        let mut iter = corners.clone().map(|i| Vec3::from_array(geometry.positions[geometry.corner_verts[i] as usize]));
-        let first = iter.next().ok_or_else(unsupported)?;
-        let mut previous = iter.next().ok_or_else(unsupported)?;
-        let mut normal = Vec3::ZERO;
-        for p in iter {
-            normal += (previous - first).cross(p - first);
-            previous = p;
-        }
-        let absolute = normal.abs();
-        let axis = if absolute.x >= absolute.y && absolute.x >= absolute.z { 0 } else if absolute.y >= absolute.z { 1 } else { 2 };
-        if absolute[axis] <= f32::EPSILON { return Err(unsupported()); }
-        let negative = normal[axis] < 0.;
-        let points = corners.clone().map(|i| project(Vec3::from_array(geometry.positions[geometry.corner_verts[i] as usize]), axis));
-        let (min, max) = points.fold((Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)), |(lo, hi), p| (lo.min(p), hi.max(p)));
-        if corners.len() == 4 && absolute[axis] == absolute.element_sum() {
-            box_faces |= 1 << (axis * 2 + usize::from(negative));
-        }
-        charts.push((axis, negative, min, max));
-    }
-    let extent = (charts[0].3 - charts[0].2).x;
-    let stack = faces.len() == 6 && geometry.positions.len() == 8 && box_faces == 0b11_1111
-        && charts.iter().all(|&(_, _, min, max)| (max - min - Vec2::splat(extent)).abs().max_element() <= 1e-6);
-    if faces.len() != 1 && !stack { return Err(unsupported()); }
-    let mut uv = Vec::with_capacity(2 * geometry.corner_verts.len());
-    let margin = 1e-4;
-    let cell = if stack { 0.5 } else { 1. };
-    for (range, &(axis, negative, min, max)) in faces.iter().zip(&charts) {
-        let span = max - min;
-        let scale = (cell - 2. * margin) / span.max_element();
-        let flip = !stack && span.x > span.y;
-        let offset = if stack && negative != charts[0].1 { cell } else { 0. };
-        for i in range.clone() {
-            let p = Vec3::from_array(geometry.positions[geometry.corner_verts[i] as usize]);
-            let q = (project(p, axis) - min) * scale;
-            uv.extend(if flip { [span.y * scale - q.y + margin, q.x + margin] } else { [q.x + margin, q.y + offset + margin] });
-        }
-    }
-    let record = e.value(mesh)?;
-    let layer = geometry.uv_map(record.string("active_uv_map_attribute"))
-        .or_else(|| geometry.uv_map(record.string("default_uv_map_attribute")))
-        .or_else(|| geometry.uv_maps.first());
-    if let Some(layer) = layer {
-        e.foreach_set_floats(mesh, "uv_layers", &format!("{}.uv", layer.name), &uv)?;
-    } else {
-        let attributes = e.mesh_attributes(mesh)?;
-        let mut name = "UVMap".to_owned();
-        for i in 1..=attributes.len() {
-            if !attributes.iter().any(|a| a.name == name) { break; }
-            name = format!("UVMap.{i:03}");
-        }
-        e.mesh_attribute_set(mesh, &name, MeshAttributeDomain::Corner, MeshAttributeType::Float2, MeshAttributeValues::Floats(&uv))?;
-        e.set_json(mesh, "active_uv_map_attribute", json!(name))?;
-    }
-    Ok(FINISHED)
+    super::uv::paint_simple_uvs(e, object, warnings)
+}
+
+fn paint_slot_poll(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.active(e).is_some_and(|h| e.value(h).is_ok_and(|object| {
+        object.int("type") == 1 && object.int("visibility_flag") & 1 == 0
+            && (object.ptr("id.lib") == 0 || object.ptr("id.override_library") != 0)
+            && object.follow("data").is_some_and(|mesh| {
+                mesh.ty() == "Mesh" && mesh.ptr("id.lib") == 0 && mesh.ptr("id.override_library") == 0
+            })
+    }))
+}
+
+/// Place `src` to the left of the input it feeds (`node_position_relative`).
+fn paint_position(e: &mut NativeEngine, src: Handle, out: Handle, dst: Handle, input: Handle) -> Rna<()> {
+    let to = e.inputs(dst)?.iter().position(|&s| s == input).unwrap_or_default() + e.outputs(dst)?.len();
+    let from = e.outputs(src)?.iter().position(|&s| s == out).unwrap_or_default();
+    let [x, y] = e.value(dst)?.floats::<2>("location");
+    let width = e.value(src)?.float("width");
+    e.set_json(src, "location", json!([x - width - 50., y - 20. * (to as f32 - from as f32)]))?;
+    Ok(())
 }
 
 fn paint_slot(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let kind = choice(k, "type", "BASE_COLOR", &["BASE_COLOR", "SPECULAR", "ROUGHNESS", "METALLIC", "NORMAL", "BUMP", "DISPLACEMENT"])?;
-    choice(k, "slot_type", "IMAGE", &["IMAGE", "COLOR_ATTRIBUTE"])?;
-    choice(k, "domain", "POINT", &["POINT", "CORNER"])?;
-    choice(k, "data_type", "FLOAT_COLOR", &["FLOAT_COLOR", "BYTE_COLOR"])?;
+    use ba_core::dom::{MeshAttributeDomain as Domain, MeshAttributeType as Type, MeshAttributeValues as Values};
+    let slot_type = choice(k, "slot_type", "IMAGE", &["IMAGE", "COLOR_ATTRIBUTE"])?;
+    let domain = if choice(k, "domain", "POINT", &["POINT", "CORNER"])? == "POINT" { Domain::Point } else { Domain::Corner };
+    let color_type = if choice(k, "data_type", "FLOAT_COLOR", &["FLOAT_COLOR", "BYTE_COLOR"])? == "FLOAT_COLOR" {
+        Type::FloatColor
+    } else { Type::ByteColor };
     let generated = choice(k, "generated_type", "BLANK", &["BLANK", "UV_GRID", "COLOR_GRID"])?;
     let name = match k.get("name") {
         Some(v) => v.as_str().ok_or_else(|| ShimError::value("'name' expects a string"))?,
         None => "Untitled",
     };
-    let width = count(k, "width", 1024, 1, 32768)? as u32;
-    let height = count(k, "height", 1024, 1, 32768)? as u32;
+    let width = count(k, "width", 1024, 1, i32::MAX as u32)? as u32;
+    let height = count(k, "height", 1024, 1, i32::MAX as u32)? as u32;
     let tiled = operator_bool(k, "tiled", false)?;
     let float = operator_bool(k, "float", false)?;
     let alpha = operator_bool(k, "alpha", true)?;
@@ -144,7 +99,7 @@ fn paint_slot(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut
     if let Some(v) = k.get("color") {
         let rgba = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| ShimError::value("'color' expects four components"))?;
         for (dst, item) in color.iter_mut().zip(rgba) {
-            *dst = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| ShimError::value("'color' expects finite components"))?.clamp(0., 1.) as f32;
+            *dst = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| ShimError::value("'color' expects finite components"))?.clamp(0., f64::from(f32::MAX)) as f32;
         }
     }
     let object = t.active(e).ok_or_else(|| ShimError::missing("no paint object"))?;
@@ -158,6 +113,36 @@ fn paint_slot(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut
     };
     e.enable_nodes(mat)?;
     let tree = e.node_tree(mat)?.ok_or_else(|| ShimError::missing("no paint material tree"))?;
+    let (node_type, node_name) = if slot_type == "COLOR_ATTRIBUTE" && e.value(object)?.int("mode") & 2 != 0 {
+        ("ShaderNodeAttribute", "Attribute")
+    } else { ("ShaderNodeTexImage", "Image Texture") };
+    let texture = e.create_node_at(tree, node_type, node_name, [0.; 2])?;
+    super::super::rna::populate_default_node_sockets(e, tree, texture, node_type)?;
+    if node_type == "ShaderNodeAttribute" {
+        let mesh = e.ptr(object, "data")?.ok_or_else(|| ShimError::missing("no paint mesh"))?;
+        let attributes = e.mesh_attributes(mesh)?;
+        let base = if name.is_empty() { "Attribute" } else { name };
+        let name = if attributes.iter().any(|a| a.name == base) {
+            (1..).map(|i| format!("{base}.{i:03}")).find(|n| !attributes.iter().any(|a| a.name == *n)).unwrap()
+        } else { base.to_owned() };
+        for channel in &mut color[..3] {
+            *channel = if *channel <= 0.04045 { *channel / 12.92 } else { ((*channel + 0.055) / 1.055).powf(2.4) };
+        }
+        let values = color.repeat(e.mesh_attribute_domain_count(mesh, domain)?);
+        e.mesh_attribute_set(mesh, &name, domain, color_type, Values::Floats(&values))?;
+        e.set_str(mesh, "active_color_attribute", &name)?;
+        if e.value(mesh)?.ptr("default_color_attribute") == 0 { e.set_str(mesh, "default_color_attribute", &name)?; }
+        e.set_str(texture, "attribute_name", &name)?;
+    } else {
+        let image = e.create(Kind::Image, name)?;
+        if !alpha { color[3] = 1.; }
+        e.set_image_generated_meta(image, width, height, color, float, alpha)?;
+        if kind != "BASE_COLOR" { e.set_str(image, "colorspace_settings.name", "Non-Color")?; }
+        if tiled { e.set_str(image, "source", "TILED")?; }
+        e.apidata_media_field(image, "generated_type", Some(json!(generated)))?;
+        e.set_ptr(texture, "image", Some(image))?;
+    }
+    e.node_tree_active_set(tree, Some(texture))?;
     let (idname, input) = match kind {
         "BASE_COLOR" => ("ShaderNodeBsdfPrincipled", "Base Color"),
         "SPECULAR" => ("ShaderNodeBsdfPrincipled", "Specular IOR Level"),
@@ -166,42 +151,36 @@ fn paint_slot(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut
         "NORMAL" | "BUMP" => ("ShaderNodeBsdfPrincipled", "Normal"),
         _ => ("ShaderNodeOutputMaterial", "Displacement"),
     };
-    let dst = e.nodes(tree)?.into_iter().find(|&node| e.value(node).is_ok_and(|v| v.string("idname") == idname))
-        .ok_or_else(|| ShimError::unsupported(format!("'type'={kind:?} requires a {idname} node")))?;
-    let socket = e.find_socket(dst, input)?;
-    for link in e.links(tree)? {
-        if e.value(link)?.ptr("tosock") == socket.old() { e.remove_link(tree, link)?; }
+    let nodes = e.nodes(tree)?;
+    let find_node = |id: &str| nodes.iter().copied().find(|&n| e.value(n).is_ok_and(|v| v.string("idname") == id));
+    if find_node("ShaderNodeBsdfPrincipled").is_some()
+        && let Some(dst) = find_node(idname)
+    {
+        let socket = e.find_socket(dst, input)?;
+        let out_color = e.find_socket(texture, "Color")?;
+        let aux = match kind {
+            "NORMAL" => Some(("ShaderNodeNormalMap", "Normal Map", "Color")),
+            "BUMP" => Some(("ShaderNodeBump", "Bump", "Height")),
+            _ => None,
+        };
+        let free = !e.links(tree)?.into_iter().any(|l| e.value(l).is_ok_and(|v| v.ptr("tosock") == socket.old()));
+        if let Some((node_type, name, input)) = aux {
+            let node = e.create_node_at(tree, node_type, name, [0.; 2])?;
+            super::super::rna::populate_default_node_sockets(e, tree, node, node_type)?;
+            let aux_in = e.find_socket(node, input)?;
+            let out = e.outputs(node)?.into_iter().find(|&s| e.value(s).is_ok_and(|v| v.string("name") == "Normal"))
+                .ok_or_else(|| ShimError::missing("normal output socket"))?;
+            e.create_link(tree, texture, out_color, node, aux_in)?;
+            if free {
+                e.create_link(tree, node, out, dst, socket)?;
+                paint_position(e, node, out, dst, socket)?;
+            }
+            paint_position(e, texture, out_color, node, aux_in)?;
+        } else if free {
+            e.create_link(tree, texture, out_color, dst, socket)?;
+            paint_position(e, texture, out_color, dst, socket)?;
+        }
     }
-    let dst_loc = e.get_json(dst, "location")?;
-    let location = |i| dst_loc.get(i).and_then(Value::as_f64).unwrap_or_default() as f32;
-    let [x, y] = [location(0), location(1)];
-    let image = e.create(Kind::Image, name)?;
-    e.set_image_generated_meta(image, width, height, color, float, alpha)?;
-    if kind != "BASE_COLOR" { e.set_str(image, "colorspace_settings.name", "Non-Color")?; }
-    if tiled { e.set_str(image, "source", "TILED")?; }
-    e.apidata_media_field(image, "generated_type", Some(json!(generated)))?;
-    let aux = match kind {
-        "NORMAL" => Some(("ShaderNodeNormalMap", "Normal Map", "Color", 210.)),
-        "BUMP" => Some(("ShaderNodeBump", "Bump", "Height", 190.)),
-        _ => None,
-    };
-    let offset = aux.map_or(0., |(_, _, _, offset)| offset);
-    let texture = e.create_node_at(tree, "ShaderNodeTexImage", "Image Texture", [x - 290. - offset, y])?;
-    super::super::rna::populate_default_node_sockets(e, tree, texture, "ShaderNodeTexImage")?;
-    e.set_ptr(texture, "image", Some(image))?;
-    let color = e.find_socket(texture, "Color")?;
-    if let Some((node_type, name, input, offset)) = aux {
-        let node = e.create_node_at(tree, node_type, name, [x - offset, y])?;
-        super::super::rna::populate_default_node_sockets(e, tree, node, node_type)?;
-        e.create_link(tree, texture, color, node, e.find_socket(node, input)?)?;
-        // The Bump node has a Normal input and output; use the latter.
-        let out = e.outputs(node)?.into_iter().find(|&socket| e.value(socket).is_ok_and(|v| v.string("name") == "Normal"))
-            .ok_or_else(|| ShimError::missing("normal output socket"))?;
-        e.create_link(tree, node, out, dst, socket)?;
-    } else {
-        e.create_link(tree, texture, color, dst, socket)?;
-    }
-    e.node_tree_active_set(tree, Some(texture))?;
     Ok(FINISHED)
 }
 

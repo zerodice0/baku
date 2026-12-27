@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 /// custom property), a light, and three data-blocks marked as assets in one catalog.
 const BUILD_LIBRARY: &str = r#"const out = {};
 await ba.session.reset({});
+C.scene.world = null;
+for (const world of Array.from(D.worlds)) D.worlds.remove(world);
 const coll = D.collections.new('HeroRig');
 C.scene.collection.children.link(coll);
 const arm = D.armatures.new('HeroArm');
@@ -524,7 +526,7 @@ fn a_load_with_nothing_to_load_raises(s: &mut Session<'_>, path: &str) {
            types: types.sort(),
            all_are_bpy_data_collections: types.every((key) => D[key] !== undefined && typeof D[key].keys === 'function'),
            none_empty: types.every((key) => listed[key].length > 0),
-           absent: ['cameras', 'images', 'worlds'].filter((key) => listed[key] !== undefined),
+           absent: ['cameras', 'images', 'screens', 'worlds'].filter((key) => listed[key] !== undefined),
            objects: listed.objects,
            asset_objects: assets.objects,
            asset_types: Object.keys(assets).filter((key) => !fixed.includes(key)).sort(),

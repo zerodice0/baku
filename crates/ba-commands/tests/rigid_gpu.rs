@@ -413,7 +413,7 @@ fn fallback_phase() {
     );
     let auto = s.ok("rigid.solve", json!({"solver":"AUTO","frame_end":24}));
     s.assert_schema("rigid.solve", &auto);
-    assert_eq!(auto["solver"], "BULLET");
+    assert_eq!(auto["solver"], "CPU");
     assert_eq!(auto["keyed"].as_array().unwrap().len(), BOXES.len());
     let (rows, _) = sample(&mut s, &[24]);
     assert!(rows[0][0][2] < 0.0, "excluded floor stopped box: {rows:?}");

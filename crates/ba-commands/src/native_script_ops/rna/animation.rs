@@ -25,6 +25,7 @@ pub(super) const PLAIN: &[(&str, Plain)] = &[
     ("actbag", action_channelbag),
     ("actbind", action_binding),
     ("bonecollparent", bone_collection_parent),
+    ("bonecollactive", bone_collection_active),
     ("bonecollsolo", bone_collections_solo),
     ("armboneactive", armature_active_bone),
     ("bonecollassign", bone_collection_assign),
@@ -79,6 +80,7 @@ pub(super) fn create(
             run.engine.transaction(|engine| {
                 let bone =
                     engine.create_bone(*owner, &name, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], None)?;
+                engine.set_armature_bone_flags(&[(bone, 4)])?;
                 engine.sync_armature_poses(*owner)?;
                 Ok(bone)
             })?
@@ -130,7 +132,7 @@ pub(super) fn create(
                 .action_channelbag_fcurve_new(
                     *owner,
                     &text(args, 1)?,
-                    int_arg(args, 2)?,
+                    int_arg(args, 2)?.max(0),
                     optional_text(args, 3).as_deref(),
                 )?
         }
@@ -395,6 +397,42 @@ fn bone_collection_parent(args: Vec<HostValue>) -> Host {
     })
 }
 
+fn bone_collection_active(args: Vec<HostValue>) -> Host {
+    step("BoneCollections.active", |run| {
+        let RnaRef::Children(armature, key) = run.refs.get(number(&args, 0)?)? else {
+            return Err(ShimError::rna_type("expected armature bone collections"));
+        };
+        if key != "collections" || run.engine.kind(armature)? != Kind::Armature {
+            return Err(ShimError::rna_type("expected armature bone collections"));
+        }
+        let index = boolean(&args, 1)?;
+        if args.len() > 2 {
+            let collection = if index {
+                let value = number(&args, 2)?;
+                if !value.is_finite() || value.fract() != 0.0 {
+                    return Err(ShimError::value("active_index expects an integer"));
+                }
+                let all = run.engine.bone_collection_items(armature, "collections_all")?;
+                usize::try_from(value as i64).ok().and_then(|i| all.get(i).copied())
+            } else {
+                optional_record(run, args.get(2))?
+            };
+            run.engine.set_active_bone_collection(armature, collection)?;
+            run.touched = true;
+            Ok(HostValue::Undefined)
+        } else {
+            let active = run.engine.active_bone_collection(armature)?;
+            if index {
+                let all = run.engine.bone_collection_items(armature, "collections_all")?;
+                Ok(HostValue::Number(active.and_then(|active| all.iter().position(|&h| h == active))
+                    .map_or(-1.0, |i| i as f64)))
+            } else {
+                Ok(active.map_or(HostValue::Null, |h| wrap_record(run, h)))
+            }
+        }
+    })
+}
+
 fn bone_collection_assign(args: Vec<HostValue>) -> Host {
     step("BoneCollection.assign", |run| {
         let collection = run.refs.record(number(&args, 0)?)?;
@@ -531,8 +569,8 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
             };
             Some((written, keyed))
         });
-        run.engine.append_keyframe_buffered(handle, &path, index, frame)?;
-        if let Some((set_v, k_v)) = values
+        let inserted = run.engine.append_keyframe_buffered(handle, &path, index, frame)?;
+        if inserted && let Some((set_v, k_v)) = values
             && (set_v - k_v).abs() > 1e-6
         {
             let target_frame = frame.unwrap_or_else(|| f64::from(run.engine.frame()));
@@ -552,7 +590,7 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
             run.clobber_events
                 .push((id_label, path, index, target_frame, set_v, k_v));
         }
-        Ok(HostValue::Bool(true))
+        Ok(HostValue::Bool(inserted))
     })
 }
 
@@ -609,7 +647,9 @@ fn frame_set(args: Vec<HostValue>) -> Host {
             _ => 0.,
         };
         run.touched = true;
+        let previous=run.engine.frame();
         run.engine.frame_set_subframe(frame as i32, subframe)?;
+        super::super::ops::replay_at_frame(run,previous);
         // A new frame consumes pending animation tags, but does not recopy
         // an Action whose authored edits did not tag it.
         run.pending_actions.retain(|_, (_, tagged)| !*tagged);

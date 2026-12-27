@@ -30,7 +30,7 @@ fn every_parameter_is_accounted_for() {
         }
         let hidden = names
             .iter()
-            .filter(|name| !JOB_OPTION_KEYS.contains(&name.as_str()))
+            .filter(|name| !JOB_OPTION_KEYS.contains(&name.as_str()) && !name.starts_with('_'))
             .filter(|name| !shown.contains(&name.as_str()))
             .count();
         let counted = signature

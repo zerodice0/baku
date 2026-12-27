@@ -1,5 +1,5 @@
 use super::{
-    CommandError, HostIoCall, Map, Value, filepath, json, run, stock_default, unsupported,
+    CommandError, HostIoCall, Map, Value, filepath, json, run, unsupported,
 };
 use ba_protocol::ErrorCode;
 
@@ -34,6 +34,12 @@ const EXPORT: &[&str] = &[
     "evaluation_mode",
     "visible_objects",
     "visible_objects_only",
+    "collection",
+    "orcos",
+    "use_instancing",
+    "export_custom_properties",
+    "quad_method",
+    "ngon_method",
 ];
 
 pub(crate) fn wm_alembic_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
@@ -118,10 +124,8 @@ pub(crate) fn wm_alembic_export(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             "selected" => {
                 params.insert("selected_only".into(), value.clone());
             }
+            // Blender reads the scene range only when the dialog opens.
             "filter_glob" | "check_existing" | "as_background_job" | "init_scene_frame_range" => {}
-            "collection" if stock_default(value, json!("")) => {}
-            "quad_method" if stock_default(value, json!("SHORTEST_DIAGONAL")) => {}
-            "ngon_method" if stock_default(value, json!("BEAUTY")) => {}
             k if EXPORT.contains(&k) => {
                 params.insert(key.clone(), value.clone());
             }
@@ -129,7 +133,7 @@ pub(crate) fn wm_alembic_export(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                 return Err(unsupported(
                     op,
                     k,
-                    "filepath, start, end, xsamples, gsamples, selected, visible_objects_only, flatten, uvs, packuv, normals, vcolors, face_sets, subdiv_schema, apply_subdiv, curves_as_mesh, global_scale, triangulate, export_hair, export_particles, sh_open, sh_close, evaluation_mode",
+                    "filepath, start, end, xsamples, gsamples, selected, visible_objects_only, collection, flatten, uvs, packuv, normals, vcolors, orcos, face_sets, subdiv_schema, apply_subdiv, curves_as_mesh, use_instancing, global_scale, triangulate, quad_method, ngon_method, export_hair, export_particles, export_custom_properties, sh_open, sh_close, evaluation_mode",
                 ));
             }
         }

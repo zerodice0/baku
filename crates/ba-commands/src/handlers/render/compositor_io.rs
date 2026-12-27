@@ -166,7 +166,7 @@ impl Sink {
         if images.is_empty() { return warnings; }
         let mut output = |suffix: &str, format: Format, encode: &mut dyn FnMut(&Path) -> Result<(), String>| {
             let result = (|| {
-                let path = self.path(suffix, format)?;
+                let path = super::file_scope::approved_output(self.path(suffix, format)?)?;
                 if !used.insert(path.clone()) {
                     return Err(format!("multiple compositor outputs target {}", path.display()));
                 }

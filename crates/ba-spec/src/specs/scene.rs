@@ -414,7 +414,7 @@ fn object_data_properties() -> Value {
             "type": "object",
             "description": "Present when depth of field is enabled.",
             "properties": {
-                "focus_object": {"type": "string"},
+                "focus_object": {"type": ["string", "null"]},
                 "focus_distance": {"type": "number"},
                 "aperture_fstop": {"type": "number"}
             }
@@ -824,7 +824,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             "type": "object",
                             "properties": {
                                 "frame": {"type": "number"},
-                                "objects": {"type": "array", "description": "One row per object, in name order.", "items": evaluated_row()}
+                                "objects": {"type": "array", "description": "One row per object, in name order.", "items": evaluated_row()},
+                                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Evaluation warnings for this frame, when present."}
                             },
                             "required": ["frame", "objects"],
                             "additionalProperties": false

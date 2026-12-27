@@ -14,10 +14,16 @@ function __renderCollection(p, info) {
       function (view) { const index = this.values().findIndex(item => item === view); if (index >= 0) this.active_index = index; });
   }
   if (info.of === "Image") __img_install(p);
-  if (info.owner === "ViewLayer" && (info.of === "aovs" || info.of === "lightgroups")) {
-    __method(p, "add", info.of === "aovs"
-      ? function () { return this.new(); }
-      : function (arg) { return this.new(typeof arg === "object" && arg !== null ? arg.name : arg); });
+  if (info.owner === "ViewLayer" && info.of === "aovs") {
+    __method0(p, "add", function () { return this.new(); });
+  } else if (info.owner === "ViewLayer" && info.of === "lightgroups") {
+    __method(p, "add", function (arg = "Lightgroup") {
+      const name = arg && typeof arg === "object" ? arg.name : arg;
+      if (arguments.length > 1 || typeof name !== "string") {
+        throw __err(TypeError, "Lightgroups.add expects a name string", "RNA_TYPE");
+      }
+      return this.new(name);
+    });
   }
 }
 
@@ -95,6 +101,10 @@ function __image_members(p) {
   __member(p, "packed_file", function () { return __host.imgpacked(this.__h); });
   __member(p, "size", function () { return __host.imgsize(this.__h); });
   __member(p, "is_dirty", function () { return __host.imgdirty(this.__h); });
+  __method(p, "studio_read_texture", function (opts) {
+    return __host.imgstudio(this.__h, opts.tile ?? null, opts.frame ?? null, opts.channels, opts.max_texture,
+        opts.space?.__h, !!opts.repeat, opts.window?.__h, opts.previous ?? null);
+  });
   __member(p, "pixels", function () {
     const img = this, px = {};
     __member(px, "length", function () { return __host.imgpxlen(img.__h); });

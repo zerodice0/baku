@@ -8,7 +8,7 @@ use ba_protocol::config::{
 };
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 21] = [
+const CONFIG_KEYS: [&str; 23] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -25,6 +25,8 @@ const CONFIG_KEYS: [&str; 21] = [
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "filepaths",
+    "python_interpreter",
     "file_rollback_max_bytes",
     "tasks",
     "max_gpu_sessions",
@@ -38,7 +40,7 @@ fn session_keys() -> Vec<&'static str> {
     CONFIG_KEYS
         .iter()
         .copied()
-        .filter(|key| !HOST_POLICY_KEYS.contains(key))
+        .filter(|key| *key != "python_interpreter" && !HOST_POLICY_KEYS.contains(key))
         .collect()
 }
 
@@ -150,6 +152,31 @@ fn config_properties() -> Value {
             "default": [],
             "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BAKU_SCRIPT_MODULE_PATHS (';' on Windows, ':' on Unix)."
         },
+        "filepaths": {
+            "type": "object",
+            "properties": {
+                "asset_libraries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "directory": {"type": "string"}
+                        },
+                        "required": ["name", "directory"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "additionalProperties": false,
+            "default": {"asset_libraries": []},
+            "description": "Named asset library directories exposed by preferences.filepaths."
+        },
+        "python_interpreter": {
+            "type": "string",
+            "default": "",
+            "description": "Path or executable name of a locally installed Python interpreter. Empty keeps Python disabled. Set in the host configuration file or through BAKU_PYTHON_INTERPRETER, not in a session."
+        },
         "max_gpu_sessions": {
             "type": "integer",
             "minimum": 1,
@@ -234,6 +261,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 for key in HOST_POLICY_KEYS {
                     props.remove(*key);
                 }
+                props.remove("python_interpreter");
                 props.insert(
                     "persist".into(),
                     json!({"type": "boolean", "default": false, "description": "Merge the keys set here into the user config file, keeping its other keys: every running and new daemon on this machine uses them (keys a session set without persist stay its own)."}),

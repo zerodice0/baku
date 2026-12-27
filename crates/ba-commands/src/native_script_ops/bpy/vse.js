@@ -1,12 +1,43 @@
 /* Blender 5.3 sequence editor and strip collections. */
 function __vseContext() {
-  __cmember("sequencer_scene", function () { return this.scene; });
-  __cmember("selected_strips", function () { const editor = this.scene.sequence_editor; return editor === null ? [] : editor.strips.filter((s) => s.select); });
-  __cmember("active_strip", function () { return this.scene.sequence_editor?.active_strip ?? null; });
+  __cmember("sequencer_scene", function () { return this.workspace?.sequencer_scene ?? null; });
+  __cmember("selected_strips", function () { const editor = this.sequencer_scene?.sequence_editor; return editor == null ? [] : editor.strips.filter((s) => s.select); });
+  __cmember("active_strip", function () { return this.sequencer_scene?.sequence_editor?.active_strip ?? null; });
+}
+
+const __MASK_POINT_REFS = new WeakMap();
+function __maskPoint(spline, i) {
+  const h = __unwrap(spline);
+  const point = {};
+  __adRna(point, "MaskSplinePoint");
+  __MASK_POINT_REFS.set(point, [h, i]);
+  for (const k of ["co", "handle_left", "handle_right", "weight", "handle_type", "handle_left_type", "handle_right_type",
+    "select", "select_control_point", "select_left_handle", "select_right_handle"]) {
+    const get = () => __host.vse("mask_point", h, i, k);
+    const set = value => __host.vse("mask_point", h, i, k, __unwrap(value));
+    __member(point, k, k === "co" || k.startsWith("handle_") && !k.endsWith("type")
+      ? () => __custom_vec(2, "v", get, set) : get, set);
+  }
+  const parent = {};
+  __adRna(parent, "MaskParent");
+  for (const key of ["id", "id_type", "type", "parent", "sub_parent"]) {
+    __member(parent, key, () => {
+      const value = __host.vse("mask_point_parent", h, i, key);
+      return key === "id" ? __wrap(value) : value;
+    }, value => __host.vse("mask_point_parent", h, i, key, __unwrap(value)));
+  }
+  __member(point, "parent", () => parent);
+  return point;
 }
 
 function __vseMembers(p, type) {
+  if (type === "WorkSpace") {
+    __member(p, "studio_sequence_tools", function () { return JSON.parse(__host.vse("studio_sequence_tools", __unwrap(this))); });
+  }
   if (type === "Scene") {
+    __method(p, "studio_preview_overlay", function (area) {
+      return JSON.parse(__host.vse("preview_overlay", __unwrap(this), __unwrap(area)));
+    });
     __method(p, "sequence_editor_create", function () { return __wrap(__host.vse("ensure", __unwrap(this))); });
     __method(p, "sequence_editor_clear", function () { __host.vse("clear", __unwrap(this)); });
     __member(p, "sequencer_colorspace_settings", function () { return __sub(this.__h, "sequencer_colorspace_settings", type); });
@@ -41,7 +72,13 @@ function __vseMembers(p, type) {
       __method(proto, Symbol.iterator, function* () { const n = read().length; for (let i = 0; i < n; ++i) yield element(i); });
       return __indexed_view(proto, () => read().length, element);
     });
+    __member(p, "studio_retiming_keys", function () { return JSON.parse(__host.vse("retiming_keys", __unwrap(this))); });
+    __member(p, "studio_elements", function () { return JSON.parse(__host.vse("elements", __unwrap(this))); });
+    __member(p, "studio_media_stamp", function () { return JSON.parse(__host.vse("studio_media_stamp", __unwrap(this))); });
+    __member(p, "studio_text_editing", function () { return __host.vse("studio_text_editing", __unwrap(this)); });
     __member(p, "retiming_keys", function () {
+      // Only media strips carry retiming; effect and meta strips lack the property.
+      if (!["IMAGE", "SCENE", "MOVIE", "SOUND"].includes(this.type)) return undefined;
       const h = __unwrap(this), read = () => JSON.parse(__host.vse("retiming_keys", h));
       const proto = {};
       __member(proto, "length", () => read().length);
@@ -66,18 +103,12 @@ function __vseMembers(p, type) {
     __member(p, "points", function () {
       const h = __unwrap(this);
       const count = () => __host.vse("mask_count", h);
-      const create = (i) => {
-        const point = {};
-        __hidden(point, "__mask_point_index", i);
-        for (const k of ["co", "handle_left", "handle_right", "weight", "handle_type", "handle_left_type", "handle_right_type"]) {
-          __member(point, k, () => __host.vse("mask_point", h, i, k), (value) => __host.vse("mask_point", h, i, k, value));
-        }
-        return point;
-      };
+      const spline = this;
+      const create = (i) => __maskPoint(spline, i);
       const coll = {};
       __member(coll, "length", count);
       __method(coll, "add", (n=1) => __host.vse("mask_add_points", h, Number(n?.count ?? n)));
-      __method(coll, "remove", (point) => __host.vse("mask_remove_point", h, Number(point?.__mask_point_index ?? point)));
+      __method(coll, "remove", (point) => __host.vse("mask_remove_point", h, Number(__MASK_POINT_REFS.get(point)?.[1] ?? point)));
       return __indexed_view(coll, count, create);
     });
   } else if (type === "CurvesModifier" || type === "HueCorrectModifier" || type === "EQCurveMappingData") {
@@ -97,6 +128,22 @@ function __vseMembers(p, type) {
 }
 
 function __vseCollection(p, info) {
+  if (info.owner === "Mask" && info.of === "layers" || info.owner === "MaskLayer" && info.of === "splines") {
+    const owner = { __r: info.parent };
+    __adRna(p, info.owner === "Mask" ? "MaskLayers" : "MaskSplines");
+    const action = info.owner === "Mask" ? "mask_active_layer" : "mask_active_spline";
+    __member(p, "active", () => __wrap(__host.vse(action, owner)), value => __host.vse(action, owner, __unwrap(value)));
+    if (info.owner === "MaskLayer") {
+      __member(p, "active_point", () => {
+        const point = __host.vse("mask_active_point", owner);
+        return point === null ? null : __maskPoint(__wrap(point.spline), point.index);
+      }, value => {
+        const ref = __MASK_POINT_REFS.get(value);
+        if (value != null && ref === undefined) throw new TypeError("expected a mask spline point");
+        __host.vse("mask_active_point", owner, ...(ref ?? [null]));
+      });
+    }
+  }
   if (info.of !== "strips" || (info.owner !== "SequenceEditor" && info.owner !== "Strip")) return;
   const spec = {
     new_image: ["name", "filepath", "channel", "frame_start", "fit_method"],

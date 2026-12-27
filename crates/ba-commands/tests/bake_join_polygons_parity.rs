@@ -411,9 +411,10 @@ fn gltf_exports_all_color_layers_and_pbr_extensions() {
 
         let sh = &exts["KHR_materials_sheen"];
         let sc = sh["sheenColorFactor"].as_array().expect("sheenColorFactor");
-        assert!((sc[0].as_f64().unwrap() - 0.6).abs() < 1e-4, "{mat}");
-        assert!((sc[1].as_f64().unwrap() - 0.3).abs() < 1e-4, "{mat}");
-        assert!((sc[2].as_f64().unwrap() - 0.15).abs() < 1e-4, "{mat}");
+        // The sheen tint, not scaled by the sheen weight.
+        assert!((sc[0].as_f64().unwrap() - 1.0).abs() < 1e-4, "{mat}");
+        assert!((sc[1].as_f64().unwrap() - 0.5).abs() < 1e-4, "{mat}");
+        assert!((sc[2].as_f64().unwrap() - 0.25).abs() < 1e-4, "{mat}");
         assert!((sh["sheenRoughnessFactor"].as_f64().unwrap() - 0.4).abs() < 1e-4, "{mat}");
 
         let used = doc["extensionsUsed"].as_array().expect("extensionsUsed");

@@ -124,51 +124,30 @@ fn write_blend(
 }
 
 // --------------------------------------------------------------------------- //
-// M1: recovery operators refused; selection override restores by session UID
+// M1: recovery is available to the caller, not to embedded text; selection override restores by session UID
 // --------------------------------------------------------------------------- //
 
 #[test]
-fn m1_recovery_operators_are_refused_and_reported() {
+fn m1_recovery_operators_restore_files_for_the_caller_only() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "m1-recover");
-
-        // schema.describe and bpy.ops.poll() report that file-lifecycle recovery operators cannot
-        // run inside a managed headless session.
-        for op in ["wm.recover_last_session", "wm.recover_auto_save"] {
-            let described = s.ok("schema.describe", json!({"id": op, "kind": "operator"}));
-            let text = serde_json::to_string(&described).unwrap();
-            if text.contains("file_lifecycle") {
-                assert!(
-                    text.contains(op),
-                    "schema.describe({op}) names the file_lifecycle operators: {described}"
-                );
-            } else {
-                let poll = s.run(&format!("return Boolean(bpy.ops.{op}.poll());"));
-                assert!(
-                    described["headless_safe"] == json!(false)
-                        || described["poll_error"].is_string()
-                        || poll == json!(false),
-                    "schema.describe({op}) claims it can run and poll() does not refuse it: {described} poll={poll}"
-                );
-            }
-        }
-
-        // A caller's own program gets the structured refusal, not a file replacement.
-        for op in ["wm.recover_last_session", "wm.recover_auto_save"] {
-            let outcome = s.run(&format!(
-                "try {{ await bpy.ops.{op}(); return 'ran'; }} catch (e) {{ return e.message; }}"
-            ));
-            let message = outcome.as_str().unwrap_or_default();
-            assert!(
-                message.contains("session.open")
-                    || message.contains("lifecycle")
-                    || message.contains("poll() is false"),
-                "{op} must be refused, not run: {outcome}"
-            );
+        let dir = tempfile::tempdir().unwrap();
+        let quit = dir.path().join("quit.blend");
+        s.eng.edit_user_preferences(|u| Ok(u.set_text(u.root(), "tempdir", dir.path().to_str().unwrap())?)).unwrap();
+        reset(&mut s);
+        s.run("C.scene.name = 'Recovery fixture';");
+        save_blend(&mut s, &quit);
+        for (op, args) in [
+            ("wm.recover_last_session", json!({})),
+            ("wm.recover_auto_save", json!({"filepath": quit})),
+        ] {
+            s.run("C.scene.name = 'Unrecovered';");
+            assert_eq!(s.run(&format!("return bpy.ops.{op}.poll();")), json!(true));
+            assert_eq!(s.run(&format!("return await bpy.ops.{op}({args});")), json!(["FINISHED"]));
+            assert_eq!(s.run("return C.scene.name;"), json!("Recovery fixture"));
         }
 
         // A Text block a .blend carries is refused before any poll or execution.
-        let dir = temp_dir("m1-blocks");
         let blocks = vec![
             (
                 "RecoverLast",
@@ -181,7 +160,7 @@ fn m1_recovery_operators_are_refused_and_reported() {
                 false,
             ),
         ];
-        let blend = write_blend(&mut s, &dir, "recover.blend", &blocks);
+        let blend = write_blend(&mut s, dir.path(), "recover.blend", &blocks);
         reset(&mut s);
         s.ok("session.open", json!({"path": blend.to_string_lossy()}));
         for name in ["RecoverLast", "RecoverAuto"] {
@@ -192,7 +171,6 @@ fn m1_recovery_operators_are_refused_and_reported() {
                 "{name}: refusal must name the recovery: {message}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 

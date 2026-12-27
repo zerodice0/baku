@@ -58,7 +58,7 @@ struct Recorder {
 }
 
 impl CommandHost for Recorder {
-    fn commands(&self) -> Vec<String> {
+    fn commands(&self) -> std::borrow::Cow<'static, [String]> {
         [
             "scene.inspect",
             "scene.touch",
@@ -82,7 +82,7 @@ impl CommandHost for Recorder {
             "test.nested",
         ]
         .map(String::from)
-        .to_vec()
+        .to_vec().into()
     }
 
     fn writes_scene(&self, cmd: &str, _params: &Value) -> bool {
@@ -239,6 +239,8 @@ impl CommandHost for Recorder {
 mod vse;
 #[path = "rigid_tests.rs"]
 mod rigid_tests;
+#[path = "fluid_tests.rs"]
+mod fluid_tests;
 
 struct Bench {
     engine: NativeEngine,
@@ -312,6 +314,42 @@ impl Bench {
         let cube = self.engine.find(Kind::Object, "Cube").unwrap();
         self.engine.get_json(cube, "location").unwrap()
     }
+}
+
+#[test]
+fn studio_records_are_resent_only_when_they_changed() {
+    let mut bench = Bench::new();
+    let params = json!({"what": "class", "name": "OBJECT_PT_transform"});
+    let mut draw = |bench: &mut Bench, etag: Value| {
+        let started = std::time::Instant::now();
+        let request = json!({"params": params, "etag": etag});
+        let reply = ui_records(&mut bench.session(), &[request]).unwrap().remove(0);
+        eprintln!("interface record: {:?}", started.elapsed());
+        assert!(reply["error"].is_null(), "{reply}");
+        reply
+    };
+    let first = draw(&mut bench, Value::Null);
+    assert!(first["record"].is_string(), "{first}");
+    assert_eq!(draw(&mut bench, first["etag"].clone()), json!({"same": true}));
+    bench.result("C.object.location.x = 3; return true;");
+    let moved = draw(&mut bench, first["etag"].clone());
+    assert!(moved["record"].is_string() && moved["etag"] != first["etag"], "{moved}");
+    assert_eq!(draw(&mut bench, moved["etag"].clone()), json!({"same": true}));
+}
+
+// The paths interface records name their owners by, as Blender's `path_from_id` answers.
+#[test]
+fn records_below_a_data_block_have_their_full_path() {
+    let mut bench = Bench::new();
+    let paths = bench.result(
+        "return [C.tool_settings.gpencil_sculpt.path_from_id(), C.tool_settings.gpencil_sculpt.guide.path_from_id(), \
+         C.scene.cursor.path_from_id(), C.scene.transform_orientation_slots[1].path_from_id(), \
+         C.view_layer.layer_collection.path_from_id(), C.window.screen.areas[0].spaces[0].path_from_id()];",
+    );
+    assert_eq!(paths, json!([
+        "tool_settings.gpencil_sculpt", "tool_settings.gpencil_sculpt.guide", "cursor",
+        "transform_orientation_slots[1]", "view_layers[\"ViewLayer\"].layer_collection", "areas[0].spaces[0]",
+    ]));
 }
 
 /// A library file holding the factory scene, and its directory.
@@ -479,11 +517,11 @@ fn a_bad_write_fails_loud_with_its_code_and_changes_nothing() {
 fn custom_properties_are_bracket_keys() {
     let mut bench = Bench::new();
     assert_eq!(
-        bench.result("const ob = D.objects.get('Cube'); ob['tag'] = 7; ob['list'] = [1, 2, 3]; ob['note'] = 'x'; const keys = ob.keys(); const popped = ob.pop('note'); delete ob['list']; return [ob['tag'], ob.tag, ob.get('missing', 4), keys, popped, ob.keys(), ob.items()];"),
-        json!([7, 7, 4, ["tag", "list", "note"], "x", ["tag"], [["tag", 7]]])
+        bench.result("const ob = D.objects.get('Cube'); ob['fixture_tag'] = 7; ob['list'] = [1, 2, 3]; ob['note'] = 'x'; const keys = ob.keys(); const popped = ob.pop('note'); delete ob['list']; return [ob['fixture_tag'], ob.fixture_tag, ob.tag, ob.get('missing', 4), keys, popped, ob.keys(), ob.items()];"),
+        json!([7, 7, false, 4, ["fixture_tag", "list", "note"], "x", ["fixture_tag"], [["fixture_tag", 7]]])
     );
     let cube = bench.engine.find(Kind::Object, "Cube").unwrap();
-    assert_eq!(bench.engine.idprop_get(cube, "tag").unwrap(), json!(7));
+    assert_eq!(bench.engine.idprop_get(cube, "fixture_tag").unwrap(), json!(7));
     assert_eq!(
         bench.result("const ob = D.objects.get('Cube'); const camera = D.objects.get('Camera'); ob['ref'] = camera; return ob['ref'] === camera;"),
         json!(true)
@@ -513,7 +551,7 @@ fn collections_make_link_and_remove() {
     );
     assert_eq!(
         bench.result("const ob = D.objects.get('O'); const mod = ob.modifiers.new('Sub', 'SUBSURF'); mod.levels = 2; const c = ob.constraints.new('TRACK_TO'); c.target = D.objects.get('Camera'); const m = D.materials.new('Mat'); m.use_nodes = true; const t = m.node_tree; t.nodes.get('Principled BSDF').inputs.get('Base Color').default_value = [1, 0, 0, 1]; t.links.remove(t.links.get(0)); t.links.new(t.nodes.get('Material Output').inputs.get(0), t.nodes.get('Principled BSDF').outputs.get(0)); ob.data.materials.append(m); return [ob.modifiers.keys(), mod.levels, c.target.name, t.nodes.keys(), t.links.length, [...t.nodes.get('Principled BSDF').inputs.get('Base Color').default_value], ob.active_material.name];"),
-        json!([["Sub"], 2, "Camera", ["Material Output", "Principled BSDF"], 1, [1, 0, 0, 1], "Mat"])
+        json!([["Sub"], 2, "Camera", ["Principled BSDF", "Material Output"], 1, [1, 0, 0, 1], "Mat"])
     );
     assert_eq!(
         bench.result("const t = D.texts.new('note'); t.from_string('a'); t.write('b'); t.use_module = true; return [t.as_string(), t.use_module];"),
@@ -692,8 +730,8 @@ fn operators_run_natively_or_in_bl_ops() {
         ])
     );
     assert_eq!(
-        bench.result("bpy.ops.object.light_add({type: 'SUN'}); bpy.ops.object.camera_add(); bpy.ops.object.empty_add({location: [0, 0, 2]}); const added = [D.objects.get('Sun').data.type, D.objects.get('Camera.001').type, C.object.name]; bpy.ops.object.select_all({action: 'DESELECT'}); D.objects.get('Sphere').select_set(true); D.objects.get('Grid').select_set(true); bpy.ops.object.shade_smooth(); const status = bpy.ops.object.delete(); return [added, status, bpy.ops.object.delete(), D.objects.keys().includes('Sphere'), bpy.ops.object.select_all.poll()];"),
-        json!([["SUN", "CAMERA", "Empty"], ["FINISHED"], ["CANCELLED"], false, true])
+        bench.result("bpy.ops.object.light_add({type: 'SUN'}); bpy.ops.object.camera_add(); bpy.ops.object.empty_add({location: [0, 0, 2]}); const added = [D.objects.get('Sun').data.type, D.objects.get('Camera.001').type, C.object.name]; bpy.ops.object.select_all({action: 'DESELECT'}); const sphere = D.objects.get('Sphere'); sphere.select_set(true); D.objects.get('Grid').select_set(true); const shadeWithoutActive = bpy.ops.object.shade_smooth.poll(); C.view_layer.objects.active = sphere; const shade = bpy.ops.object.shade_smooth(); const status = bpy.ops.object.delete(); return [added, shadeWithoutActive, shade, status, bpy.ops.object.delete(), D.objects.keys().includes('Sphere'), bpy.ops.object.select_all.poll()];"),
+        json!([["SUN", "CAMERA", "Empty"], false, ["FINISHED"], ["FINISHED"], ["CANCELLED"], false, true])
     );
     assert_eq!(
         bench.result("return Array.from(D.objects.get('Cube.001').data.uv_layers.active.uv, v => Array.from(v.vector));"),
@@ -737,11 +775,6 @@ fn operators_run_natively_or_in_bl_ops() {
             "bpy.ops.mesh.primitive_grid_add({x_subdivisions: 10000000, y_subdivisions: 10000000});",
             "more than a mesh's indices can address",
         ),
-        ("bpy.ops.wm.save_mainfile();", "is not available"),
-        (
-            "bpy.ops.cycles.denoise_animation();",
-            "its body (the render commands) is not bound to this host yet.",
-        ),
         (
             "bpy.ops.import_anim.bvh({filepath: '/a.bvh'});",
             "Cannot read '/a.bvh'",
@@ -754,6 +787,19 @@ fn operators_run_natively_or_in_bl_ops() {
         let error = bench.fails(code);
         assert!(error.message.contains(needle), "{}", error.message);
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = bench.request(json!({
+        "root": dir.path(),
+        "code": format!(
+            "C.scene.frame_start = 1; C.scene.frame_end = 1; C.scene.render.filepath = {}; return bpy.ops.cycles.denoise_animation();",
+            json!(dir.path().join("missing-"))
+        )
+    })).unwrap();
+    assert_eq!(report["result"], json!(["CANCELLED"]));
+    assert!(report["warnings"].as_array().unwrap().iter().any(|warning| {
+        warning.as_str().is_some_and(|s| s.contains("missing-0001.png") && s.contains("not found"))
+    }), "{report}");
 }
 
 #[test]
@@ -876,8 +922,12 @@ fn vertex_groups_are_removed_and_attributes_made() {
             "id": ["id", "FACE", "INT", [0, 0, 0, 0, 0, 0]],
             "old": ["Col.002", ["Col.001", "Col.002"]],
             "colors": [["Col", "Col.001", "Col.002"], "Col", 0],
-            "errors": ["RNA_VALUE", "RNA_VALUE", "RNA_VALUE", "RNA_TYPE", "RNA_INVALID"],
+            "errors": ["ran", "RNA_VALUE", "RNA_VALUE", "RNA_TYPE", "RNA_INVALID"],
         })
+    );
+    assert_eq!(
+        bench.result("const s = D.objects.get('Cube').data.attributes.get('q'); return [s.name, s.data_type, s.domain, s.data.length];"),
+        json!(["q", "STRING", "POINT", 8])
     );
     // Mesh.attributes.remove(attr) removes custom attributes by handle or name and allows
     // replacing them in-place on the same mesh datablock.
@@ -2598,10 +2648,12 @@ fn an_operator_override_names_its_objects() {
     let mut bench = Bench::new();
     assert_eq!(
         bench.result("try { bpy.ops.mesh.primitive_cube_add({location: [1, 2]}); } catch (e) {} const fan = bpy.ops.mesh.primitive_cylinder_add({vertices: 5, end_fill_type: 'TRIFAN'}); const cyl = C.object.data; bpy.ops.mesh.primitive_cone_add({vertices: 5, radius1: 0, radius2: 1}); const cone = C.object.data; return [D.meshes.keys(), cyl.vertices.length, cyl.polygons.length, cone.vertices.length, cone.polygons.length, bpy.ops.wm.save_mainfile.poll(), bpy.ops.object.delete.poll(), bpy.ops.render.swap_dimensions.poll()];"),
-        json!([["Cone", "Cube", "Cylinder"], 12, 15, 6, 6, false, true, true])
+        json!([["Cone", "Cube", "Cylinder"], 12, 15, 6, 6, true, true, true])
     );
-    let out = bench.run("bpy.ops.mesh.primitive_plane_add(); bpy.ops.mesh.primitive_plane_add({calc_uvs: false});").unwrap();
-    assert_eq!(out["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        bench.result("bpy.ops.mesh.primitive_plane_add(); const first = C.object.data.uv_layers.length; bpy.ops.mesh.primitive_plane_add({calc_uvs: false}); return [first, C.object.data.uv_layers.length];"),
+        json!([1, 0])
+    );
 }
 
 #[test]
@@ -3236,11 +3288,49 @@ fn solid_boolean_and_linked_instances_agree_with_the_native_stage() {
 }
 
 #[test]
+fn evaluated_boolean_follows_cutter_motion_and_mesh_edits() {
+    let mut bench = Bench::new();
+    assert_eq!(
+        bench.result(r#"
+            bpy.ops.mesh.primitive_cube_add({size:2,location:[0,0,0]});
+            const target = C.active_object;
+            bpy.ops.mesh.primitive_cube_add({size:2,location:[1,0,0]});
+            const cutter = C.active_object;
+            const mod = target.modifiers.new("Cut", "BOOLEAN");
+            mod.object = cutter;
+            mod.operation = "DIFFERENCE";
+            mod.solver = "EXACT";
+            const maxX = () => {
+                const mesh = target.evaluated_get(C.evaluated_depsgraph_get()).data;
+                const position = new Float32Array(3 * mesh.vertices.length);
+                mesh.vertices.foreach_get("co", position);
+                let result = -Infinity;
+                for (let i = 0; i < position.length; i += 3) result = Math.max(result, position[i]);
+                return result;
+            };
+            const overlap = maxX();
+            cutter.location.x = 3;
+            const disjoint = maxX();
+            const verts = cutter.data.vertices;
+            const position = new Float32Array(3 * verts.length);
+            verts.foreach_get("co", position);
+            for (let i = 0; i < position.length; i += 3) position[i] -= 2;
+            verts.foreach_set("co", position);
+            const reshaped = maxX();
+            mod.show_viewport = false;
+            return [overlap, disjoint, reshaped, maxX()];
+        "#),
+        json!([0, 1, 0, 1])
+    );
+}
+
+#[test]
 fn script_boot_does_not_keep_the_previous_run_s_bindings() {
     let mut first = Bench::new();
     first.result(
         "import { report_warning } from 'bl_ops'; \
          report_warning('from the first run'); Vector.prototype.marker = 12; \
+         bpy.path.extensions_image.add('.first-run'); \
          const first = D.objects.new('First', null); C.collection.objects.link(first);",
     );
 
@@ -3251,9 +3341,10 @@ fn script_boot_does_not_keep_the_previous_run_s_bindings() {
              import { Vector as ImportedVector } from 'mathutils'; \
              const v = new Vector([1, 2, 3]); \
              return [ImportedVector === Vector, v.marker ?? null, v.toArray(), \
-                     drain_warnings(), D.objects.get('First')?.name ?? null];"
+                     drain_warnings(), D.objects.get('First')?.name ?? null, \
+                     bpy.path.extensions_image.has('.first-run')];"
         ),
-        json!([true, null, [1, 2, 3], [], null])
+        json!([true, null, [1, 2, 3], [], null, false])
     );
 }
 

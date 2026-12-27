@@ -221,7 +221,9 @@ me.materials.append(mat);
 const ob = D.objects.new('Quad', me);
 ob.location = [1, 2, 3];
 C.scene.collection.objects.link(ob);
+ob.tag = true;
 ob['tag'] = 'hero';
+if (ob.tag !== true || ob['tag'] !== 'hero') throw new Error('ID.tag and the custom tag must be independent');
 me['asset'] = 'QuadMesh';
 mat['shader'] = 'pbr';
 const me2 = D.meshes.new('Tri2');
@@ -251,6 +253,7 @@ return [D.objects.length, me.uv_layers.length, me.color_attributes.length];
         "export_format": "GLB",
         "export_apply": false,
         "export_attributes": true,
+        "export_tangents": true,
         "export_yup": true,
         "export_vertex_color": "MATERIAL",
         "export_image_format": "AUTO",
@@ -433,10 +436,10 @@ return [nt.nodes.length, nt.links.length];
         .as_array()
         .and_then(|list| list.iter().find(|m| m["name"] == "MapMat"))
         .unwrap_or_else(|| panic!("no MapMat: {doc}"));
-    assert!(material["occlusionTexture"]["index"].is_u64(), "{material}");
-    assert_eq!(
-        material["occlusionTexture"]["index"],
-        material["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"],
+    // Occlusion comes only from a glTF Material Output node, which this material lacks.
+    assert!(material["occlusionTexture"].is_null(), "{material}");
+    assert!(
+        material["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"].is_u64(),
         "{material}"
     );
     let info = &material["pbrMetallicRoughness"]["baseColorTexture"];

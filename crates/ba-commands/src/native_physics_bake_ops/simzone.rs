@@ -368,30 +368,43 @@ fn apply(call: &mut HostIoCall<'_>, single: bool, clear_cache: bool) -> Result<V
             &["selected"]
         },
     )?;
-    let objects = objects(call)?;
     let selection = if single {
-        Selection {
-            modifier: Some(
-                call.kwargs
-                    .get("modifier_name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad("modifier_name is required"))?,
-            ),
-            id: Some(
-                call.kwargs
-                    .get("bake_id")
-                    .and_then(Value::as_i64)
-                    .and_then(|id| i32::try_from(id).ok())
-                    .ok_or_else(|| bad("bake_id is required"))?,
-            ),
-            ..Default::default()
+        let name = call.kwargs.get("modifier_name").map_or(Ok(""), |v| v.as_str().ok_or_else(|| bad("modifier_name expects a string")))?;
+        let id = call.kwargs.get("bake_id").map_or(Ok(0), |v| {
+            v.as_i64().and_then(|id| i32::try_from(id).ok()).ok_or_else(|| bad("bake_id expects an integer"))
+        })?;
+        if name.is_empty()
+            || (!call.kwargs.get("name").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+                && !call.kwargs.get("session_uid").and_then(Value::as_i64).is_some_and(|v| v != 0))
+        {
+            return Ok(json!({"status":"CANCELLED"}));
         }
+        Selection { modifier: Some(name), id: Some(id.max(0)), ..Default::default() }
     } else {
         Selection {
-            simulation_only: true,
+            simulation_only: !clear_cache,
             ..Default::default()
         }
     };
+    let objects = if single {
+        let uid = call.kwargs.get("session_uid").and_then(Value::as_i64).unwrap_or(0);
+        let object = if uid != 0 {
+            call.engine.items(Kind::Object).into_iter().find(|&object| {
+                call.engine.value(object).is_ok_and(|o| o.int("id.session_uid") == uid)
+            })
+        } else {
+            call.kwargs.get("name").and_then(Value::as_str).and_then(|name| call.engine.find(Kind::Object, name).ok())
+        };
+        let Some(object) = object else { return Ok(json!({"status":"CANCELLED"})); };
+        if !call.engine.modifiers(object)?.into_iter().any(|modifier| call.engine.value(modifier)
+            .is_ok_and(|m| m.ty() == "NodesModifierData" && Some(m.string("modifier.name")) == selection.modifier)) {
+            return Ok(json!({"status":"CANCELLED"}));
+        }
+        vec![object]
+    } else {
+        objects(call)?
+    };
+    let completed_clear = clear_cache && !objects.is_empty();
     let mut touched = 0;
     let mut host = ScriptHost {
         jail: call.jail,
@@ -406,7 +419,7 @@ fn apply(call: &mut HostIoCall<'_>, single: bool, clear_cache: bool) -> Result<V
                 .len()
         };
     }
-    Ok(json!({"status":if touched>0 {"FINISHED"} else {"CANCELLED"}}))
+    Ok(json!({"status":if completed_clear || touched > 0 {"FINISHED"} else {"CANCELLED"}}))
 }
 
 #[cfg(feature = "script")]
@@ -428,17 +441,34 @@ pub(crate) fn bpy_delete_single(call: &mut HostIoCall<'_>) -> Result<Value> {
 #[cfg(feature = "script")]
 pub(crate) fn bpy_calculate(call: &mut HostIoCall<'_>) -> Result<Value> {
     check_keys(call, &["selected"])?;
-    let mut done = 0;
-    for object in objects(call)? {
-        if !call.engine.simzone_has_bakes(object)? {
-            continue;
-        }
-        let mut warnings = Vec::new();
-        call.engine.evaluated_polygon_mesh(object, &mut warnings)?;
-        if !warnings.is_empty() {
-            return Err(bad(warnings.join("; ")));
-        }
-        done += 1;
+    if !call.overrides.get("operator_context").and_then(Value::as_str).is_some_and(|context| context.starts_with("INVOKE")) {
+        return Ok(json!({"status":"PASS_THROUGH"}));
     }
-    Ok(json!({"status":if done>0 {"FINISHED"} else {"CANCELLED"}}))
+    let scene = call.engine.active_scene()?;
+    let row = call.engine.value(scene)?;
+    let first = row.int("r.sfra") as i32;
+    let current = row.int("r.cfra") as i32;
+    let subframe = row.float("r.subframe");
+    let mut simulated = Vec::new();
+    for object in objects(call)? {
+        if call.engine.value(object)?.ptr("id.lib") == 0 && call.engine.simzone_has_bakes(object)? {
+            call.engine.simzone_forget(object);
+            simulated.push(object);
+        }
+    }
+    if simulated.is_empty() { return Ok(json!({"status":"CANCELLED"})); }
+    let result = (|| -> Result<()> {
+        let mut warnings = Vec::new();
+        for frame in first..=current {
+            call.engine.frame_set(frame)?;
+            for &object in &simulated {
+                call.engine.evaluated_polygon_mesh(object, &mut warnings)?;
+                if !warnings.is_empty() { return Err(bad(warnings.join("; "))); }
+            }
+        }
+        Ok(())
+    })();
+    call.engine.frame_set_subframe(current, subframe)?;
+    result?;
+    Ok(json!({"status":"FINISHED"}))
 }

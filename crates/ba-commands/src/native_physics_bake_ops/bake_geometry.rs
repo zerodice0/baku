@@ -12,7 +12,8 @@
 //! out. UVs and colours are therefore taken from the authored mesh wherever the evaluated
 //! mesh still has its faces, and hidden objects are shown while their geometry is read.
 
-use super::{scene, xform};
+use super::scene;
+use crate::handlers::watch::affine_to_mat4;
 use ba_bake_gpu::{Corner, Triangle};
 use ba_blend::mesh::{Mesh, MeshDomain};
 use ba_core::dom::{Handle, Kind, NativeEngine, eval::EvaluatedMesh};
@@ -122,7 +123,9 @@ fn source(engine: &NativeEngine, role: Role, name: &str) -> Result<(Handle, Eval
     let world = if singular {
         Mat4::ZERO
     } else {
-        xform::to_glam(scene::world_matrix(engine, object)?).as_mat4()
+        // Keep geometry and transforms on the same evaluated snapshot. RNA can
+        // retain a temporary authored transform until the next depsgraph update.
+        affine_to_mat4(&mesh.transform)
     };
     Ok((object, mesh, world))
 }

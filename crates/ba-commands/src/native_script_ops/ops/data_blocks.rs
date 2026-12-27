@@ -45,12 +45,7 @@ pub(super) fn operator_int(kw: &Map<String, Value>, name: &str, default: i32) ->
 
 fn new_world(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let world = match t.world {
-        Some(old) => {
-            if e.value(old)?.ptr("adt") != 0 {
-                return Err(ShimError::unsupported("copying animated worlds is not supported by world.new"));
-            }
-            e.copy_id(old)?
-        }
+        Some(old) => e.copy_id_with_actions(old)?,
         None => e.create(Kind::World, "World")?,
     };
     e.apidata_add_initial_user(world)?;
@@ -58,17 +53,16 @@ fn new_world(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut 
 }
 
 fn new_palette(e: &mut NativeEngine, _: &Map<String, Value>, _: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let palette = e.create(Kind::Palette, "Palette")?;
-    e.set_bool(palette, "use_fake_user", true)?;
+    e.create(Kind::Palette, "Palette")?;
     Ok(FINISHED)
 }
 
 fn new_node_tree(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    if t.area_space(e).is_some_and(|(ty, _)| ty == 16) {
-        return Err(ShimError::unsupported("assigning a new node tree to a live node editor is not supported"));
-    }
+    let space = super::node_edit::space(e, t);
     let ty = if kw.contains_key("type") {
         choice(kw, "type", "", &["GeometryNodeTree", "CompositorNodeTree", "ShaderNodeTree", "TextureNodeTree"])?
+    } else if let Some(space) = space {
+        e.value(space)?.string("tree_idname")
     } else {
         return Ok("CANCELLED");
     };
@@ -79,16 +73,18 @@ fn new_node_tree(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: 
         _ => "Texture Node Editor",
     };
     let name = operator_string(kw, "name", default_name)?;
-    let tree = e.create_node_group(if name.is_empty() { "NodeTree" } else { name }, ty)?;
-    e.apidata_add_initial_user(tree)?;
-    Ok(FINISHED)
+    let ty = ty.to_owned();
+    e.transaction(|e| {
+        let tree = e.create_node_group(if name.is_empty() { "NodeTree" } else { name }, &ty)?;
+        e.apidata_add_initial_user(tree)?;
+        if let Some(space) = space { e.editor_node_path_start(space, t.region, tree)?; }
+        Ok(FINISHED)
+    })
 }
 
 fn new_compositing_tree(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    if t.area_space(e).is_some_and(|(ty, _)| ty == 16) {
-        return Err(ShimError::unsupported("assigning a new node tree to a live node editor is not supported"));
-    }
-    let name = operator_string(kw, "name", "")?;
+    let space = super::node_edit::space(e, t);
+    let name = operator_string(kw, "name", if t.invoked() { "Compositor Nodes" } else { "" })?;
     let tree = e.create_node_group(if name.is_empty() { "NodeTree" } else { name }, "CompositorNodeTree")?;
     e.tree_interface_new_socket(tree, "Image", "INPUT", "NodeSocketColor", "")?;
     e.tree_interface_new_socket(tree, "Image", "OUTPUT", "NodeSocketColor", "")?;
@@ -104,6 +100,7 @@ fn new_compositing_tree(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targe
     e.set_bool(input, "select", true)?;
     e.node_tree_active_set(tree, Some(input))?;
     e.apidata_add_initial_user(tree)?;
+    if let Some(space) = space { e.editor_node_path_start(space, t.region, tree)?; }
     Ok(FINISHED)
 }
 

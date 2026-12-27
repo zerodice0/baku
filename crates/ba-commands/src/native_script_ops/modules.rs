@@ -16,7 +16,15 @@ use builtin_source::{BL_OPS_PROGRAM_ID, BUILTINS, Compiled, source};
 /// The program's first line: it imports the builtins, so their one instance in the run is the
 /// program's, and makes the program's conveniences globals (D, C, bpy, mathutils and its types,
 /// globalThis), which the program may shadow.
-pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } if (__ext !== undefined) ba.extensions = Object.freeze({ asset: (s, name) => __ext.asset(s, name), list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p, input) => { if (typeof p === "string") { const api = await import(p.startsWith("ext:") ? p : __ext.selector(p)); return (await api.submit(input === undefined ? {} : input)).output; } if (p && typeof p.id === "string" && typeof p.op === "string" && p.module === undefined) { const api = await import(__ext.selector(p.id + '#' + p.op)); return await api.submit(p.input === undefined ? {} : p.input); } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected id#operation, {id,op,input} or {module,input}"); const m = await import(p.module); return await m.submit(p.input); } }); if (typeof ba !== "undefined" && ba.anim && typeof ba.anim.fullbody_ik === "function" && typeof ba.anim.solve_fullbody_ik !== "function") { ba.anim.solve_fullbody_ik = ba.anim.fullbody_ik; } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+pub(super) const STUB: &str = concat!(
+    r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; "#,
+    r#"__rna.global("D", __ba_bpy.data); __rna.global("C", __ba_bpy.context); __rna.global("bpy", __ba_bpy.default); "#,
+    r#"__rna.global("mathutils", __ba_mathutils.default); __rna.global("Vector", __ba_mathutils.Vector); "#,
+    r#"__rna.global("Matrix", __ba_mathutils.Matrix); __rna.global("Euler", __ba_mathutils.Euler); "#,
+    r#"__rna.global("Quaternion", __ba_mathutils.Quaternion); __rna.global("Color", __ba_mathutils.Color); "#,
+    r#"if (__ext !== undefined) ba.extensions = Object.freeze({ asset: (s, name) => __ext.asset(s, name), list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p, input) => { if (typeof p === "string") { const api = await import(p.startsWith("ext:") ? p : __ext.selector(p)); return (await api.submit(input === undefined ? {} : input)).output; } if (p && typeof p.id === "string" && typeof p.op === "string" && p.module === undefined) { const api = await import(__ext.selector(p.id + '#' + p.op)); return await api.submit(p.input === undefined ? {} : p.input); } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected id#operation, {id,op,input} or {module,input}"); const m = await import(p.module); return await m.submit(p.input); } }); "#,
+    r#"if (typeof ba !== "undefined" && ba.anim && typeof ba.anim.fullbody_ik === "function" && typeof ba.anim.solve_fullbody_ik !== "function") { ba.anim.solve_fullbody_ik = ba.anim.fullbody_ik; } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#,
+);
 
 /// The lines of the stub, which errors subtract from a program's own line numbers.
 pub(super) const STUB_LINES: u32 = 1;
@@ -51,6 +59,7 @@ fn compiled(id: &str) -> Result<&'static (CompiledModule, bool), String> {
         "bpy_extras.object_utils" => builtin!("bpy_extras.object_utils"),
         "bl_ops" => builtin!("bl_ops"),
         "bl_ops.program" => builtin!("bl_ops.program"),
+        "bl_ui" => builtin!("bl_ui"),
         _ => None,
     };
     if let Some(module) = module {
@@ -93,6 +102,8 @@ pub(super) fn prewarm() {
     // A thread that cannot start leaves the work to the first script.
     let _ = std::thread::Builder::new().name("ba-script-prewarm".into()).spawn(|| {
         prepare_prelude();
+        let _ = compiled("bl_ui");
+        super::ui::prewarm();
         if let Ok(runtime) = runtime(&Modules::new(BuiltinsOnly))
             && let Ok(program) = runtime.compile("0")
         {

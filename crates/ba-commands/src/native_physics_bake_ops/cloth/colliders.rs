@@ -70,7 +70,7 @@ pub(crate) fn validate(engine: &NativeEngine, name: &str) -> Result<()> {
                 m.name, m.kind
             ))
             .with_hint(
-                "Apply, bake, or remove the unsupported collider modifier (such as bone-envelope or secondary ARMATURE, HOOK, SURFACE_DEFORM, or LATTICE) before solving.",
+                "Apply, bake, or remove the unsupported collider modifier (such as secondary ARMATURE, HOOK, SURFACE_DEFORM, or LATTICE) before solving.",
             ));
         }
         position += 1;
@@ -221,25 +221,28 @@ mod tests {
     }
 
     #[test]
-    fn bone_envelope_and_second_armature_colliders_fail_closed() {
+    fn a_bone_envelope_deforms_the_collider_but_a_second_armature_is_rejected() {
         let (mut engine, cube) = scene_with_collider();
+        let rest = scene::evaluated_mesh(&engine, "Cube").unwrap();
         let arm_data = engine.create(Kind::Armature, "Rig").unwrap();
+        let bone = engine.create_bone(arm_data, "Bone", [0., 0., 0.], [0., 1., 0.], None).unwrap();
+        for key in ["head_radius", "tail_radius", "envelope_distance"] {
+            engine.set_json(bone, key, serde_json::json!(4.)).unwrap();
+        }
         let rig = engine.create_object("Rig", Some(arm_data)).unwrap();
         let m1 = engine.create_modifier(cube, "ARMATURE", "Arm1").unwrap();
         engine.set_ptr(m1, "object", Some(rig)).unwrap();
-        // Leading vertex-group ARMATURE without envelopes is supported.
-        assert!(validate(&engine, "Cube").is_ok());
-
-        // Enabling bone envelopes must fail closed.
+        engine.set_bool(m1, "use_vertex_groups", false).unwrap();
         engine.set_bool(m1, "use_bone_envelopes", true).unwrap();
-        let env_err = validate(&engine, "Cube").unwrap_err();
-        assert!(
-            env_err.message.contains("ARMATURE"),
-            "expected ARMATURE error for bone envelopes: {}",
-            env_err.message
-        );
-        engine.set_bool(m1, "use_bone_envelopes", false).unwrap();
-        assert!(validate(&engine, "Cube").is_ok());
+        engine.ensure_object_pose(rig).unwrap();
+        let pose = engine.find_pose_bone(rig, "Bone").unwrap();
+        engine.set_json(pose, "location", serde_json::json!([0., 0., 0.5])).unwrap();
+        validate(&engine, "Cube").unwrap();
+        let posed = scene::evaluated_mesh(&engine, "Cube").unwrap();
+        assert_eq!(posed.positions.len(), rest.positions.len());
+        for (a, b) in posed.positions.iter().zip(&rest.positions) {
+            assert!((a[2] - b[2] - 0.5).abs() < 1e-5);
+        }
 
         // Adding a second active ARMATURE modifier must fail closed.
         let m2 = engine.create_modifier(cube, "ARMATURE", "Arm2").unwrap();

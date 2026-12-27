@@ -6,10 +6,10 @@
 //! three indices) use the triangle codec, and every other index stream (lines, line strips, line
 //! loops, points, triangle strips and fans) uses the order-preserving index codec, because the
 //! triangle codec is allowed to rotate index triples. A view whose stream would not be smaller
-//! than its bytes stays raw, an encoding failure is reported instead of replaced by an empty
-//! range, and the uncompressed layout stays described by a URI-less fallback buffer.
+//! than its bytes stays raw in lossless mode, and the uncompressed layout stays described by
+//! a URI-less fallback buffer. Blender's glTF operator also uses quantization filters.
 
-use std::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 use meshoptimizer as meshopt;
 use serde_json::{Value, json};
@@ -23,10 +23,30 @@ const UNSIGNED_INT: u64 = 5_125;
 const TRIANGLES: u64 = 4;
 pub(super) const EXTENSION: &str = "EXT_meshopt_compression";
 
-/// Encoded stream with its extension mode, byte stride and element count.
-type Encoded = (Vec<u8>, &'static str, usize, usize);
+struct Encoded {
+    stream: Vec<u8>,
+    mode: &'static str,
+    stride: usize,
+    count: usize,
+    filter: Option<Filter>,
+}
 
-/// How the document's primitives use one accessor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Exponential,
+    Quaternion,
+}
+
+impl Filter {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exponential => "EXPONENTIAL",
+            Self::Quaternion => "QUATERNION",
+        }
+    }
+}
+
+/// How the document references one accessor.
 #[derive(Default)]
 struct Usage {
     /// The accessor is an attribute of some primitive.
@@ -35,6 +55,17 @@ struct Usage {
     indices: bool,
     /// Every primitive that indexes through this accessor draws plain triangles.
     triangles: bool,
+    /// Animation and instancing views do not carry an ARRAY_BUFFER target.
+    untargeted: bool,
+    filter: Option<Filter>,
+}
+
+impl Usage {
+    fn attribute(&mut self, untargeted: bool, filter: Option<Filter>) {
+        self.filter = if !self.attribute || self.filter == filter { filter } else { None };
+        self.attribute = true;
+        self.untargeted |= untargeted;
+    }
 }
 
 fn number(value: &Value, key: &str) -> Option<usize> {
@@ -45,19 +76,21 @@ fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map_or(&[], Vec::as_slice)
 }
 
-/// Every accessor a mesh primitive references, with the role it plays there.
-fn usage(root: &Value) -> HashMap<usize, Usage> {
+/// Accessor roles determine the codec and, in Blender mode, its filter.
+fn usage(root: &Value, blender_filters: bool) -> HashMap<usize, Usage> {
     let mut uses: HashMap<usize, Usage> = HashMap::new();
     for mesh in array(root, "meshes") {
         for primitive in array(mesh, "primitives") {
             let triangles = primitive["mode"].as_u64().unwrap_or(TRIANGLES) == TRIANGLES;
-            for accessor in std::iter::once(&primitive["attributes"])
+            for (name, accessor) in std::iter::once(&primitive["attributes"])
                 .chain(array(primitive, "targets"))
                 .filter_map(Value::as_object)
-                .flat_map(|attributes| attributes.values())
+                .flatten()
             {
                 if let Some(id) = accessor.as_u64().and_then(|id| usize::try_from(id).ok()) {
-                    uses.entry(id).or_default().attribute = true;
+                    let filter = (blender_filters && matches!(name.as_str(), "POSITION" | "NORMAL" | "TANGENT"))
+                        .then_some(Filter::Exponential);
+                    uses.entry(id).or_default().attribute(false, filter);
                 }
             }
             if let Some(id) = primitive["indices"]
@@ -74,13 +107,47 @@ fn usage(root: &Value) -> HashMap<usize, Usage> {
             }
         }
     }
+    if blender_filters {
+        for animation in array(root, "animations") {
+            let samplers = array(animation, "samplers");
+            for channel in array(animation, "channels") {
+                let Some(sampler) = number(channel, "sampler").and_then(|i| samplers.get(i)) else { continue };
+                if let Some(input) = number(sampler, "input") {
+                    uses.entry(input).or_default().attribute(true, Some(Filter::Exponential));
+                }
+                if let Some(output) = number(sampler, "output") {
+                    let filter = match channel["target"]["path"].as_str() {
+                        Some("translation" | "scale" | "weights") => Some(Filter::Exponential),
+                        Some("rotation") if sampler["interpolation"].as_str() != Some("CUBICSPLINE") => {
+                            Some(Filter::Quaternion)
+                        }
+                        _ => None,
+                    };
+                    uses.entry(output).or_default().attribute(true, filter);
+                }
+            }
+        }
+        for node in array(root, "nodes") {
+            if let Some(attributes) = node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"].as_object() {
+                for (name, accessor) in attributes {
+                    let Some(id) = accessor.as_u64().and_then(|id| usize::try_from(id).ok()) else { continue };
+                    let filter = match name.as_str() {
+                        "TRANSLATION" | "SCALE" => Some(Filter::Exponential),
+                        "ROTATION" => Some(Filter::Quaternion),
+                        _ => None,
+                    };
+                    uses.entry(id).or_default().attribute(true, filter);
+                }
+            }
+        }
+    }
     uses
 }
 
-fn vertex_stream(raw: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
+fn vertex_stream(raw: &[u8], count: usize, stride: usize, version: i32) -> Result<Vec<u8>> {
     let bound = meshopt::encode_vertex_buffer_bound(count, stride).map_err(|e| e.to_string())?;
     let mut stream = vec![0u8; bound];
-    let length = meshopt::encode_vertex_buffer_level(&mut stream, bound, raw, count, stride, 2, 0)
+    let length = meshopt::encode_vertex_buffer_level(&mut stream, bound, raw, count, stride, 2, version)
         .map_err(|e| e.to_string())?;
     stream.truncate(length);
     Ok(stream)
@@ -130,13 +197,24 @@ fn index_stream(raw: &[u8], count: usize, wide: bool, triangles: bool) -> Result
 /// `root.buffers[0]` holds `bin`; the uncompressed layout is described by a placeholder buffer
 /// appended after the last buffer when at least one view compresses.
 pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
+    compress_impl(root, bin, EXTENSION, false)
+}
+
+/// Blender's glTF exporter uses its quantization filters and writes version 1
+/// vertex streams under `KHR_meshopt_compression`.
+pub fn compress_as(root: &mut Value, bin: &mut Vec<u8>, extension: &str) -> Result<()> {
+    compress_impl(root, bin, extension, true)
+}
+
+fn compress_impl(root: &mut Value, bin: &mut Vec<u8>, extension: &str, blender_filters: bool) -> Result<()> {
+    let version = i32::from(extension != EXTENSION);
     let used = root.get("extensionsUsed").and_then(Value::as_array);
-    if used.is_some_and(|used| used.iter().any(|name| name.as_str() == Some(EXTENSION))) {
+    if used.is_some_and(|used| used.iter().any(|name| name.as_str() == Some(extension))) {
         return Ok(());
     }
     let views = array(root, "bufferViews");
     let accessors = array(root, "accessors");
-    let uses = usage(root);
+    let uses = usage(root, blender_filters);
     let mut owner = HashMap::new();
     let mut shared = HashSet::new();
     for (id, accessor) in accessors.iter().enumerate() {
@@ -190,7 +268,10 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
         let scalar = accessor["type"].as_str() == Some("SCALAR");
         let component = accessor["componentType"].as_u64();
         let mode = match number(view, "target") {
-            Some(ARRAY_BUFFER) if (4..=256).contains(&stride) && stride.is_multiple_of(4) => {
+            Some(ARRAY_BUFFER) | None
+                if use_.attribute && (use_.untargeted || number(view, "target") == Some(ARRAY_BUFFER))
+                    && (4..=256).contains(&stride) && stride.is_multiple_of(4) =>
+            {
                 "ATTRIBUTES"
             }
             Some(ELEMENT_ARRAY_BUFFER)
@@ -211,16 +292,37 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
         let Some(raw) = bin.get(offset..offset + length) else {
             continue;
         };
-        let stream = if mode == "ATTRIBUTES" {
-            vertex_stream(raw, count, stride)?
+        let filter = if mode == "ATTRIBUTES" && component == Some(5126) {
+            use_.filter.filter(|&f| f != Filter::Quaternion || stride == 16)
         } else {
-            index_stream(raw, count, stride == 4, mode == "TRIANGLES")?
+            None
         };
-        // Never pay for a stream that does not shrink the view.
-        if stream.len() >= length {
+        let (stream, stride) = if let Some(filter) = filter {
+            let data = if cfg!(target_endian = "little") {
+                bytemuck::try_cast_slice::<_, f32>(raw).ok().map(Cow::Borrowed)
+            } else {
+                None
+            }.unwrap_or_else(|| Cow::Owned(raw.chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect()));
+            let stride = if filter == Filter::Quaternion { 8 } else { stride };
+            let mut filtered = vec![0; count * stride];
+            match filter {
+                Filter::Exponential => meshopt::encode_filter_exp(
+                    &mut filtered, count, stride, 12, &data, meshopt::EncodeExpMode::SharedVector,
+                ),
+                Filter::Quaternion => meshopt::encode_filter_quat(&mut filtered, count, stride, 8, &data),
+            }.map_err(|e| e.to_string())?;
+            (vertex_stream(&filtered, count, stride, version)?, stride)
+        } else if mode == "ATTRIBUTES" {
+            (vertex_stream(raw, count, stride, version)?, stride)
+        } else {
+            (index_stream(raw, count, stride == 4, mode == "TRIANGLES")?, stride)
+        };
+        if !blender_filters && stream.len() >= length {
             continue;
         }
-        encoded[index] = Some((stream, mode, stride, count));
+        encoded[index] = Some(Encoded { stream, mode, stride, count, filter });
     }
     if encoded.iter().all(Option::is_none) {
         return Ok(());
@@ -237,7 +339,7 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
         packed.resize(packed.len() + (4 - packed.len() % 4) % 4, 0);
         positions[index] = packed.len();
         match &encoded[index] {
-            Some((stream, _, _, _)) => packed.extend_from_slice(stream),
+            Some(encoded) => packed.extend_from_slice(&encoded.stream),
             None => {
                 let end = offset + length;
                 let range = bin.get(offset..end).ok_or_else(|| {
@@ -254,21 +356,39 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
     };
     for (index, view) in list.iter_mut().enumerate() {
         match &encoded[index] {
-            Some((stream, mode, stride, count)) => {
-                view["extensions"][EXTENSION] = json!({
+            Some(encoded) => {
+                let mut codec = json!({
                     "buffer": 0,
                     "byteOffset": positions[index],
-                    "byteLength": stream.len(),
-                    "byteStride": stride,
-                    "count": count,
-                    "mode": mode,
+                    "byteLength": encoded.stream.len(),
+                    "byteStride": encoded.stride,
+                    "count": encoded.count,
+                    "mode": encoded.mode,
                 });
+                if let Some(filter) = encoded.filter {
+                    codec["filter"] = json!(filter.name());
+                }
+                view["extensions"][extension] = codec;
                 view["buffer"] = json!(placeholder);
-                if *mode == "ATTRIBUTES" {
-                    view["byteStride"] = json!(stride);
+                if encoded.mode == "ATTRIBUTES" && (view.get("target").is_some() || view.get("byteStride").is_some()) {
+                    view["byteStride"] = json!(encoded.stride);
+                }
+                if encoded.filter == Some(Filter::Quaternion) {
+                    view["byteLength"] = json!(encoded.stride * encoded.count);
                 }
             }
             None => view["byteOffset"] = json!(positions[index]),
+        }
+    }
+    for (i, encoded) in encoded.iter().enumerate() {
+        if encoded.as_ref().is_some_and(|encoded| encoded.filter == Some(Filter::Quaternion)) {
+            let accessor = &mut root["accessors"][owner[&i]];
+            accessor["componentType"] = json!(5122);
+            accessor["normalized"] = json!(true);
+            if let Some(accessor) = accessor.as_object_mut() {
+                accessor.remove("min");
+                accessor.remove("max");
+            }
         }
     }
     let buffers = root["buffers"]
@@ -279,14 +399,14 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
     }
     buffers[0]["byteLength"] = json!(length);
     buffers.push(json!({"byteLength": original}));
-    buffers.last_mut().unwrap()["extensions"][EXTENSION] = json!({"fallback": true});
+    buffers.last_mut().unwrap()["extensions"][extension] = json!({"fallback": true});
     for key in ["extensionsUsed", "extensionsRequired"] {
         if !root[key].is_array() {
             root[key] = json!([]);
         }
         let list = root[key].as_array_mut().unwrap();
-        if !list.iter().any(|name| name.as_str() == Some(EXTENSION)) {
-            list.push(json!(EXTENSION));
+        if !list.iter().any(|name| name.as_str() == Some(extension)) {
+            list.push(json!(extension));
         }
     }
     *bin = packed;
@@ -295,7 +415,7 @@ pub fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXTENSION, compress};
+    use super::{EXTENSION, compress, compress_as};
     use serde_json::{Value, json};
 
     /// The compressed bytes and their length for `bufferViews[view]`.
@@ -343,6 +463,47 @@ mod tests {
         let (data, length) = stream(&root, 1, &bin);
         meshoptimizer::decode_index_buffer(&mut decoded, indices.len(), data, length).unwrap();
         assert_eq!(decoded, indices);
+    }
+
+    #[test]
+    fn blender_meshopt_filters_time_and_quaternion_animation() {
+        let values = [1.0f32 / 24., 2. / 24., 0., 0., 0., 1., 0., 0.6, 0., 0.8];
+        let mut bin: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut root = json!({
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 8, "byteLength": 32}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC4"}
+            ],
+            "animations": [{
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}],
+                "samplers": [{"input": 0, "output": 1}]
+            }]
+        });
+        compress_as(&mut root, &mut bin, EXTENSION).unwrap();
+        let (data, length) = stream(&root, 0, &bin);
+        let mut time = [0; 8];
+        meshoptimizer::decode_vertex_buffer(&mut time, 2, 4, data, length).unwrap();
+        meshoptimizer::decode_filter_exp(&mut time, 2, 4).unwrap();
+        let time = time.as_chunks::<4>().0;
+        assert_eq!(f32::from_le_bytes(time[0]), 1365. / 32768.);
+        assert_eq!(f32::from_le_bytes(time[1]), 1365. / 16384.);
+
+        assert_eq!(root["accessors"][1]["componentType"], 5122);
+        assert_eq!(root["accessors"][1]["normalized"], true);
+        let (data, length) = stream(&root, 1, &bin);
+        let mut rotations = [0; 16];
+        meshoptimizer::decode_vertex_buffer(&mut rotations, 2, 8, data, length).unwrap();
+        meshoptimizer::decode_filter_quat(&mut rotations, 2, 8).unwrap();
+        let mut components = rotations.chunks_exact(2)
+            .map(|v| f32::from(i16::from_le_bytes(v.try_into().unwrap())) / 32767.);
+        for expected in &values[2..] {
+            assert!((components.next().unwrap() - *expected).abs() < 0.006);
+        }
     }
 
     /// Loose-edge line lists keep their exact element order through the shared index view.

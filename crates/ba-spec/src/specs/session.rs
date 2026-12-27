@@ -184,14 +184,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1080, "description": "Render height in pixels."},
                     "samples": {"title": "EEVEE taa_render_samples", "type": "integer", "minimum": 1, "maximum": 16777216, "default": 16},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "default": 24, "description": "Scene frame rate in frames per second."},
-                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's snapshots."}
+                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's snapshots."},
+                    "factory_startup": {"type": "boolean", "default": false, "description": "Keep the factory camera, cube and light."},
+                    "load_ui": {"type": "boolean", "default": true, "description": "Load the factory workspace layout. Set false to retain the current layout."}
                 },
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "object_count": {"type": "integer", "description": "Always 0."},
+                    "object_count": {"type": "integer", "description": "Number of objects in the reset scene."},
                     "engine": {"type": "string", "description": "Active render engine id, e.g. BLENDER_EEVEE."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage]."},
                     "fps": {"type": "integer"}
@@ -221,6 +223,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "read_only": {"type": "boolean", "default": false, "description": "Inspect or render concurrently without taking the shot's edit lease. Saves are refused; superseded takes open this way automatically."},
                     "offline_assets":{"type":"boolean","description":"Only resolve extension assets from the local project or user cache."},
                     "no_default_extensions":{"type":"boolean","description":"Exclude bundled extensions in registered scripts."},
+                    "load_ui":{"type":"boolean","default":true,"description":"Load the file's windows, workspaces, and screens. Set false to keep the current layout."},
+                    "startup_empty":{"type":"boolean","default":false,"description":"Remove document content from the opened startup template, retaining its scenes and layout."},
+                    "recover":{"type":"boolean","default":false,"description":"Restore the original document path recorded by an autosave, so relative paths resolve against it."},
                     "disable_extension":{"type":"array","items":{"type":"string"},"description":"Extension IDs excluded in registered scripts."},
                     "run_scripts": {"type": "boolean", "default": false, "description": "After opening, run the file's registered text blocks (Text datablocks with use_module, Blender's Register flag) in the confined VM, in datablock order, and allow the file's Freestyle Psychoscript style modules to run. Off by default: opening executes nothing and a file's styles stay fail-closed. The blocks are compiled as Psychoscript JavaScript, so Python syntax in one fails to compile and the error names it; a block that does run edits the open scene in memory only (the scene-editing command roots, no configuration, session lifecycle, asset, render, bake, snapshot or filesystem authority). The open is one transaction: a failing block restores the prior session, unsaved image pixels included."}
                 },
@@ -260,7 +265,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Destination .blend file path; parent directories are created when missing."},
                     "copy": {"title": "Write a copy, leaving the active filepath and dirty flag untouched", "type": "boolean", "default": false},
-                    "compress": {"type": "boolean", "default": false, "description": "Compress the .blend with zstd."}
+                    "compress": {"type": "boolean", "default": false, "description": "Compress the .blend with zstd."},
+                    "relative_remap": {"type":"boolean","default":true,"description":"Keep relative references pointing to the same external files when changing directories."},
+                    "check_existing": {"type":"boolean","default":false,"description":"Refuse if the output file already exists."},
+                    "recovery": {"type":"boolean","default":false,"description":"Write a recovery copy with the original document path: compressed, unless it shares unchanged extents with the open file."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -269,7 +277,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "bytes": {"type": "integer", "description": "Size of the written file."},
+                    "bytes": {"type": "integer", "description": "Size of the written file; absent while an autosave is still being written."},
+                    "pending": {"type": "boolean", "description": "The autosave is being written behind the edits."},
                     "problems": {
                         "type": "object",
                         "description": "Present only when the saved file holds data a reopen loses, as script.run's problems: one warning per kind with its count, a few names and \"N more\" (override_copy_dropped, override_property_dropped, override_stale_rule, missing_library).",
@@ -282,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "required": ["errors", "warnings", "info", "top"]
                     }
                 },
-                "required": ["path", "bytes"]
+                "required": ["path"]
             }),
             examples: vec![
                 CommandExample { params: json!({"path": "/tmp/out.blend"}), note: "Save and make /tmp/out.blend the active file.".into() },

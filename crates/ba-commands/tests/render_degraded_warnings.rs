@@ -140,7 +140,8 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
         .unwrap();
     assert!(still.get("degraded_warnings").is_none());
     render_executor::install(Some(Box::new(Worker(still))));
-    params["engine"] = json!("BLENDER_EEVEE");
+    params["engine"] = json!("CYCLES");
+    params["device"] = json!("GPU");
     let error = reg
         .dispatch("render.frame", &params, &mut eng, &mut state, &mut cfg, &specs)
         .unwrap_err();

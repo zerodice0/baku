@@ -24,13 +24,20 @@ fn parity_freestyle_authoring_operators_and_mesh_marks() {
         const mesh = D.objects.get('Cube').data;
         mesh.edges[0].use_freestyle_mark = true;
         mesh.polygons[0].use_freestyle_mark = true;
-         bpy.ops.scene.freestyle_stroke_material_create();
-         const inkShader = D.materials.get('stroke_shader').node_tree;
-         const attributes = [...inkShader.nodes].filter(n => n.bl_idname === 'ShaderNodeAttribute')
+        bpy.ops.scene.freestyle_stroke_material_create();
+        const inkShader = D.materials.get('stroke_shader').node_tree;
+        const attributes = [...inkShader.nodes].filter(n => n.bl_idname === 'ShaderNodeAttribute')
             .map(n => n.attribute_name).sort();
+        const moveAtLast = [...bpy.ops.scene.freestyle_lineset_move({direction:'DOWN'})];
+        const last = sets.active.name;
+        bpy.ops.scene.freestyle_lineset_move({});
+        const moveOrder = [...sets].map(s => s.name);
+        bpy.ops.material.new();
         return [target.name, stroke.name, target.select_border, mod.curve.curves[0].points[1].location,
                 light.color_ramp.elements[1].color, mesh.edges[0].use_freestyle_mark,
-                 mesh.edges[1].use_freestyle_mark, mesh.polygons[0].use_freestyle_mark, attributes];
+                mesh.edges[1].use_freestyle_mark, mesh.polygons[0].use_freestyle_mark,
+                attributes, inkShader.nodes.active.name, moveAtLast, last, moveOrder,
+                D.materials.get('Material').node_tree.nodes.active.name];
     "#);
     assert_eq!(
         result,
@@ -43,7 +50,12 @@ fn parity_freestyle_authoring_operators_and_mesh_marks() {
             true,
             false,
             true,
-            ["Alpha", "Color"]
+            ["Alpha", "Color"],
+            "Material Output",
+            ["FINISHED"],
+            "Source.001",
+            ["LineSet", "Source.001", "Source"],
+            "Material Output"
         ])
     );
 }

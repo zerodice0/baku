@@ -38,11 +38,6 @@ fn filepath(op: &str, value: &Value, what: &str) -> Result<Value, CommandError> 
     }
 }
 
-/// Whether a keyword holds the value stock gives it when it is left out.
-fn stock_default(value: &Value, default: Value) -> bool {
-    *value == default
-}
-
 /// Run `command` with `params` as the operator's body: admitted against the command's spec,
 /// its files the run's. A failure leaves the document as the operator found it.
 fn run(
@@ -128,303 +123,494 @@ fn run_extra(
     }
 }
 
-/// `export_scene.gltf`: `asset.export` as GLB or glTF.
+/// `export_scene.gltf`: Blender's glTF exporter.
 pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    use crate::native_assets_ops::gltf_export;
     const OP: &str = "export_scene.gltf";
-    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_animation_mode (ACTIONS, ACTIVE_ACTIONS, NLA_TRACKS, SCENE), export_force_sampling, export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_vertex_color_name, export_all_vertex_colors, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright, export_pointer_animation";
-    const EXTRA: &[&str] = &[
-        "export_current_frame",
-        "export_animation_mode",
-        "export_force_sampling",
-        "use_mesh_edges",
-        "export_yup",
-        "export_cameras",
-        "export_lights",
-        "export_extras",
-        "export_attributes",
-        "export_vertex_color",
-        "export_vertex_color_name",
-        "export_all_vertex_colors",
-        "export_image_format",
-        "export_tangents",
-        "export_texcoords",
-        "export_normals",
-        "export_materials",
-        "export_copyright",
-        "export_pointer_animation",
-        "export_draco_mesh_compression_level",
-        "export_draco_position_quantization",
-        "export_draco_normal_quantization",
-        "export_draco_texcoord_quantization",
-        "export_draco_color_quantization",
-        "export_draco_generic_quantization",
-    ];
     const WHAT: &str = "the .glb or .gltf to write";
-    let mut params = Map::new();
-    // Stock applies no modifiers and leaves cameras/lights out unless asked.
-    params.insert("apply_modifiers".into(), json!(false));
-    params.insert("export_cameras".into(), json!(false));
-    params.insert("export_lights".into(), json!(false));
-    params.insert("export_current_frame".into(), json!(false));
-    params.insert("export_tangents".into(), json!(false));
-    params.insert("export_force_sampling".into(), json!(true));
-    let mut ignored = Vec::new();
-    let unsupported_value = |key: &str, value: &Value| {
-        let rendered = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
-        CommandError::new(
-            ErrorCode::ValidationError,
-            format!(
-                "Operator '{OP}': the option '{key}' value '{rendered}' is not supported by the native implementation"
-            ),
-        )
-        .with_hint(format!(
-            "The native {OP} implements: {SUPPORTED}. Drop '{key}', or call the ba command for it."
-        ))
-        .with_details(json!({"op": OP, "unsupported": key, "value": value}))
+    let named = |error: CommandError| CommandError {
+        message: format!("Operator '{OP}': {}", error.message),
+        ..error
     };
-    for (key, value) in call.kwargs {
-        match key.as_str() {
-            "filepath" => {
-                params.insert("path".into(), filepath(OP, value, WHAT)?);
+    let embedded = call
+        .engine
+        .user_addon_bool("io_scene_gltf2", "allow_embedded_format")?
+        .unwrap_or(false);
+    let mut options = gltf_export::Options::parse(call.kwargs, embedded)?;
+    if options.filepath.is_empty() {
+        return Err(filepath(OP, &Value::Null, WHAT).unwrap_err());
+    }
+    options.filepath =
+        crate::expand_path(&options.filepath, &call.engine.file_path()).map_err(named)?;
+    let before = call.engine.checkpoint();
+    let mut files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    let result = gltf_export::export(
+        &mut NativeContext {
+            engine: &mut *call.engine,
+            files: &mut files,
+        },
+        &options,
+    );
+    match result {
+        Ok(report) => Ok(json!({
+            "status": "FINISHED",
+            "path": options.filepath,
+            "bytes": report.bytes,
+            "objects": report.objects,
+            "warnings": report.warnings,
+        })),
+        Err(error) => {
+            let error = if error.message.starts_with("Operator '") { error } else { named(error) };
+            if call.engine.diff(&before).authored_changed
+                && let Err(restore) = call.engine.restore(&before)
+            {
+                return Err(error.with_details(json!({"rollback_error": restore.message})));
             }
-            "export_format" => {
-                if !matches!(value.as_str(), Some("GLB" | "GLTF_SEPARATE")) {
-                    return Err(unsupported_value(key, value));
-                }
-                params.insert("format".into(), value.clone());
-            }
-            "use_selection" => {
-                params.insert("selected_only".into(), value.clone());
-            }
-            "export_apply" => {
-                params.insert("apply_modifiers".into(), value.clone());
-            }
-            "export_animations" | "export_current_frame" | "export_force_sampling" | "use_mesh_edges" => {
-                if !value.is_boolean() {
-                    return Err(unsupported_value(key, value));
-                }
-                params.insert(key.clone(), value.clone());
-            }
-            "export_animation_mode" => {
-                if !matches!(value.as_str(), Some("ACTIONS" | "ACTIVE_ACTIONS" | "NLA_TRACKS" | "SCENE")) {
-                    return Err(unsupported_value(key, value));
-                }
-                params.insert(key.clone(), value.clone());
-            }
-            "export_draco_mesh_compression_enable" | "export_meshopt_compression_enable" => {
-                let codec = if key.contains("draco") {
-                    "draco"
-                } else {
-                    "meshopt"
-                };
-                match value.as_bool() {
-                    Some(false) => {}
-                    Some(true) if !params.contains_key("gltf_compression") => {
-                        params.insert("gltf_compression".into(), json!(codec));
-                    }
-                    _ => return Err(unsupported(OP, key, SUPPORTED)),
-                }
-            }
-            "export_texture_dir" => return Err(unsupported(OP, key, SUPPORTED)),
-            "export_use_gltfpack" => {
-                if value.as_bool() != Some(false) {
-                    return Err(unsupported(OP, key, SUPPORTED));
-                }
-            }
-            "export_meshopt_extension" => {
-                if value.as_str() == Some("EXT_meshopt_compression") || value.is_null() {
-                    // The native writer always writes EXT_meshopt_compression.
-                } else if value.as_str().is_some() {
-                    return Err(unsupported_value(key, value));
-                }
-            }
-            "export_image_format" => {
-                match value.as_str().map(str::to_ascii_uppercase).as_deref() {
-                    Some("AUTO") | Some("JPEG") | Some("WEBP") | Some("KTX2") => {
-                        params.insert(key.clone(), value.clone());
-                    }
-                    _ => return Err(unsupported_value(key, value)),
-                }
-            }
-            "export_yup" | "export_cameras" | "export_lights" | "export_extras"
-            | "export_attributes" | "export_vertex_color" | "export_vertex_color_name"
-            | "export_all_vertex_colors"
-            | "export_tangents" | "export_texcoords" | "export_normals"
-            | "export_materials" | "export_copyright" | "export_pointer_animation"
-            | "export_draco_mesh_compression_level"
-            | "export_draco_position_quantization"
-            | "export_draco_normal_quantization"
-            | "export_draco_texcoord_quantization"
-            | "export_draco_color_quantization"
-            | "export_draco_generic_quantization" => {
-                params.insert(key.clone(), value.clone());
-            }
-            _ => {
-                // Standard Blender UI/behaviour flags the native writer leaves at its own
-                // equivalent: warn and ignore rather than refuse a valid operator call.
-                ignored.push(key.clone());
-            }
+            Err(error)
         }
     }
-    let mut result = run_extra(call, OP, "asset.export", params, WHAT, EXTRA)?;
-    if !ignored.is_empty() {
-        let warnings = result["warnings"]
-            .as_array_mut()
-            .map(|list| {
-                for key in &ignored {
-                    list.push(json!(format!(
-                        "Operator '{OP}': option '{key}' was ignored by the native implementation"
-                    )));
+}
+
+/// `import_scene.gltf`: Blender's glTF importer.
+pub(crate) fn import_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    use crate::native_assets_ops::gltf_scene::{self, Heuristic, Lighting, Options, Shading};
+    const OP: &str = "import_scene.gltf";
+    const WHAT: &str = "the .glb or .gltf to read";
+    let mut options = Options::default();
+    let mut path = None;
+    let mut directory = "";
+    let mut names = Vec::new();
+    for (key, value) in call.kwargs {
+        let invalid = || {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{OP}': invalid value {value} for '{key}'"),
+            )
+        };
+        let flag = || value.as_bool().ok_or_else(invalid);
+        match key.as_str() {
+            "filepath" => path = Some(filepath(OP, value, WHAT)?),
+            "merge_vertices" | "import_merge_vertices" => options.merge_vertices = flag()?,
+            "import_pack_images" => options.pack_images = flag()?,
+            "import_merge_material_slots" => options.merge_material_slots = flag()?,
+            "import_point_as_pointcloud" => options.point_cloud = flag()?,
+            "disable_bone_shape" => options.disable_bone_shape = flag()?,
+            "guess_original_bind_pose" => options.guess_original_bind_pose = flag()?,
+            "import_webp_texture" => options.webp = flag()?,
+            "import_ktx_texture" => options.ktx = flag()?,
+            "import_unused_materials" => options.unused_materials = flag()?,
+            "import_select_created_objects" => options.select_created = flag()?,
+            "import_scene_extras" => options.scene_extras = flag()?,
+            "import_scene_as_collection" => options.scene_as_collection = flag()?,
+            "bone_shape_scale_factor" => {
+                options.bone_shape_scale_factor = value.as_f64().ok_or_else(invalid)? as f32;
+            }
+            "bone_heuristic" => {
+                options.bone_heuristic = match value.as_str() {
+                    Some("BLENDER") => Heuristic::Blender,
+                    Some("TEMPERANCE") => Heuristic::Temperance,
+                    Some("FORTUNE") => Heuristic::Fortune,
+                    _ => return Err(invalid()),
+                };
+            }
+            "import_shading" => {
+                options.shading = match value.as_str() {
+                    Some("NORMALS") => Shading::Normals,
+                    Some("FLAT") => Shading::Flat,
+                    Some("SMOOTH") => Shading::Smooth,
+                    _ => return Err(invalid()),
+                };
+            }
+            "export_import_convert_lighting_mode" => {
+                options.convert_lighting = match value.as_str() {
+                    Some("SPEC") => Lighting::Spec,
+                    Some("COMPAT") => Lighting::Compat,
+                    Some("RAW") => Lighting::Raw,
+                    _ => return Err(invalid()),
+                };
+            }
+            "directory" => directory = value.as_str().ok_or_else(invalid)?,
+            "files" => {
+                for file in value.as_array().ok_or_else(invalid)? {
+                    names.push(file["name"].as_str().ok_or_else(invalid)?);
                 }
-                list.len()
-            });
-        if warnings.is_none() && !result["warnings"].is_array() {
-            result["warnings"] = json!(
-                ignored
-                    .iter()
-                    .map(|key| format!(
-                        "Operator '{OP}': option '{key}' was ignored by the native implementation"
-                    ))
-                    .collect::<Vec<_>>()
-            );
+            }
+            // Console output and file browser state.
+            "loglevel" | "filter_glob" | "ui_tab" | "check_existing" => {}
+            _ => return Err(unsupported(OP, key, "Blender's glTF import options")),
         }
+    }
+    let mut paths = Vec::new();
+    for name in names.iter().filter(|name| !name.is_empty()) {
+        paths.push(std::path::Path::new(directory).join(name).to_string_lossy().into_owned());
+    }
+    if paths.is_empty() {
+        let path = path.ok_or_else(|| filepath(OP, &Value::Null, WHAT).unwrap_err())?;
+        paths.push(path.as_str().unwrap_or_default().to_owned());
+    }
+    let before = call.engine.checkpoint();
+    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    let result = paths.iter().try_fold(Vec::new(), |mut warnings, path| {
+        use crate::native_assets_ops::files::FileHost;
+        let path = crate::expand_path(path, &call.engine.file_path())?;
+        let path = files.source(std::path::Path::new(&path))?;
+        warnings.extend(gltf_scene::import(call.engine, &files, &path, options.clone()).map_err(|error| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{OP}': cannot import '{}': {error}", path.display()),
+            )
+            .with_hint("Nothing was added to the scene.")
+        })?);
+        Ok::<_, CommandError>(warnings)
+    });
+    match result {
+        Ok(warnings) => Ok(json!({"status": "FINISHED", "path": paths[0], "warnings": warnings})),
+        Err(error) => {
+            if call.engine.diff(&before).authored_changed
+                && let Err(restore) = call.engine.restore(&before)
+            {
+                return Err(error.with_details(json!({"rollback_error": restore.message})));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// `export_scene.fbx`: Blender's FBX exporter with its options.
+pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    use crate::native_assets_ops::fbx_export;
+    const OP: &str = "export_scene.fbx";
+    const WHAT: &str = "the .fbx to write";
+    let named = |error: CommandError| CommandError {
+        message: format!("Operator '{OP}': {}", error.message),
+        ..error
+    };
+    let mut options = fbx_export::Options::default();
+    let mut path = None;
+    for (key, value) in call.kwargs {
+        if key == "filepath" {
+            path = Some(filepath(OP, value, WHAT)?);
+            continue;
+        }
+        match options.set(key, value) {
+            Some(Ok(())) => {}
+            Some(Err(expected)) => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("Operator '{OP}': invalid value {value} for '{key}': {expected}"),
+                ));
+            }
+            None => return Err(unsupported(OP, key, "the keywords of Blender's FBX exporter")),
+        }
+    }
+    let Some(path) = path else {
+        return Err(filepath(OP, &Value::Null, WHAT).unwrap_err());
+    };
+    let path = crate::expand_path(path.as_str().unwrap_or_default(), &call.engine.file_path()).map_err(named)?;
+    let mut files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    let warnings = fbx_export::export(call.engine, &mut files, &options, &path, call.selected_objects.as_deref())
+        .map_err(named)?;
+    Ok(json!({"status": "FINISHED", "path": path, "warnings": warnings}))
+}
+
+/// `import_scene.fbx`: the Python importer's options over the ported reader.
+pub(crate) fn import_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    fbx_import(call, "import_scene.fbx", true)
+}
+
+fn fbx_import(call: &mut HostIoCall<'_>, op: &str, image_search: bool) -> Result<Value, CommandError> {
+    use crate::native_assets_ops::fbx_scene::{self, Colors, Options, axis};
+    const WHAT: &str = "the .fbx to read";
+    let mut options = Options { legacy: op == "import_scene.fbx", image_search, ..Options::default() };
+    let mut path = None;
+    let mut directory = "";
+    let mut names = Vec::new();
+    let mut manual = false;
+    let (mut forward, mut up) = ("-Z", "Y");
+    for (key, value) in call.kwargs {
+        let invalid = || {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}': invalid value {value} for '{key}'"),
+            )
+        };
+        let flag = || value.as_bool().ok_or_else(invalid);
+        let number = || value.as_f64().ok_or_else(invalid);
+        let text = || value.as_str().ok_or_else(invalid);
+        let direction = || text().and_then(|name| axis(name).ok_or_else(invalid));
+        match key.as_str() {
+            "filepath" => path = Some(filepath(op, value, WHAT)?),
+            "directory" => directory = value.as_str().ok_or_else(invalid)?,
+            "files" => {
+                for file in value.as_array().ok_or_else(invalid)? {
+                    names.push(file["name"].as_str().ok_or_else(invalid)?);
+                }
+            }
+            "global_scale" => {
+                let scale = number()?;
+                if !(scale.is_finite() && scale > 0.) {
+                    return Err(invalid());
+                }
+                options.global_scale = scale;
+            }
+            "mtl_name_collision_mode" => {
+                options.reuse_materials = match text()? {
+                    "MAKE_UNIQUE" => false,
+                    "REFERENCE_EXISTING" => true,
+                    _ => return Err(invalid()),
+                };
+            }
+            "import_colors" | "colors_type" => {
+                options.colors = match text()? {
+                    "NONE" => Colors::None,
+                    "SRGB" => Colors::Srgb,
+                    "LINEAR" => Colors::Linear,
+                    _ => return Err(invalid()),
+                };
+            }
+            "use_custom_normals" => options.custom_normals = flag()?,
+            "use_custom_props" => options.custom_props = flag()?,
+            "use_custom_props_enum_as_string" => options.enum_as_string = flag()?,
+            "import_subdivision" | "use_subsurf" => options.subdivision = flag()?,
+            "ignore_leaf_bones" => options.ignore_leaf_bones = flag()?,
+            "validate_meshes" => options.validate_meshes = flag()?,
+            "use_anim" => options.use_anim = flag()?,
+            "anim_offset" => options.anim_offset = number()?,
+            "use_manual_orientation" => manual = flag()?,
+            "axis_forward" => {
+                direction()?;
+                forward = value.as_str().ok_or_else(invalid)?;
+            }
+            "axis_up" => {
+                direction()?;
+                up = value.as_str().ok_or_else(invalid)?;
+            }
+            "bake_space_transform" => options.bake_space_transform = flag()?,
+            "use_image_search" => options.image_search = flag()?,
+            "use_alpha_decals" => options.alpha_decals = flag()?,
+            "decal_offset" => options.decal_offset = number()? as f32,
+            "force_connect_children" => options.force_connect_children = flag()?,
+            "automatic_bone_orientation" => options.automatic_bone_orientation = flag()?,
+            "primary_bone_axis" => options.primary_bone_axis = direction()?,
+            "secondary_bone_axis" => options.secondary_bone_axis = direction()?,
+            "use_prepost_rot" => options.prepost_rotation = flag()?,
+            // File browser state.
+            "check_existing" | "filter_glob" | "ui_tab" => {}
+            _ => return Err(unsupported(op, key, "Blender's FBX import options")),
+        }
+    }
+    if manual {
+        let (Some(forward), Some(up)) = (axis(forward), axis(up)) else { unreachable!("axis names were checked") };
+        if forward.dot(up) != 0. {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}': axis_forward and axis_up share an axis"),
+            ));
+        }
+        options.manual_axes = Some((forward, up));
+    }
+    let mut paths = Vec::new();
+    for name in names.iter().filter(|name| !name.is_empty()) {
+        paths.push(std::path::Path::new(directory).join(name).to_string_lossy().into_owned());
+    }
+    if paths.is_empty() {
+        let path = path.ok_or_else(|| filepath(op, &Value::Null, WHAT).unwrap_err())?;
+        paths.push(path.as_str().unwrap_or_default().to_owned());
+    }
+    let before = call.engine.checkpoint();
+    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
+    let result = paths.iter().try_fold(Vec::new(), |mut warnings, path| {
+        use crate::native_assets_ops::files::FileHost;
+        let path = crate::expand_path(path, &call.engine.file_path())?;
+        let path = files.source(std::path::Path::new(&path))?;
+        warnings.extend(fbx_scene::import(call.engine, &files, &path, options.clone()).map_err(|error| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}': cannot import '{}': {error}", path.display()),
+            )
+            .with_hint("Nothing was added to the scene.")
+        })?);
+        Ok::<_, CommandError>(warnings)
+    });
+    match result {
+        Ok(warnings) => Ok(json!({"status": "FINISHED", "path": paths[0], "warnings": warnings})),
+        Err(error) => {
+            if call.engine.diff(&before).authored_changed
+                && let Err(restore) = call.engine.restore(&before)
+            {
+                return Err(error.with_details(json!({"rollback_error": restore.message})));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// `wm.obj_import`, `wm.stl_import` and `wm.ply_import` with every keyword
+/// Blender's operators take.
+fn mesh_import_operator(call: &mut HostIoCall<'_>, op: &str, what: &str) -> Result<Value, CommandError> {
+    const SHARED: &[&str] = &["global_scale", "forward_axis", "up_axis"];
+    let own: &[&str] = match op {
+        "wm.obj_import" => &[
+            "clamp_size", "use_split_objects", "use_split_groups", "import_vertex_groups",
+            "mtl_name_collision_mode", "collection_separator", "close_spline_loops",
+        ],
+        "wm.stl_import" => &["use_scene_unit", "use_facet_normal"],
+        _ => &["use_scene_unit", "import_colors", "import_attributes"],
+    };
+    let mut params = Map::new();
+    let mut directory = "";
+    let mut files = Vec::new();
+    for (key, value) in call.kwargs {
+        let key = key.as_str();
+        let invalid = || {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}': invalid value {value} for '{key}'"),
+            )
+        };
+        match key {
+            "filepath" => {
+                params.insert("path".into(), filepath(op, value, what)?);
+            }
+            "directory" => directory = value.as_str().ok_or_else(invalid)?,
+            "files" => {
+                for file in value.as_array().ok_or_else(invalid)? {
+                    files.push(file["name"].as_str().ok_or_else(invalid)?);
+                }
+            }
+            "merge_verts" if op == "wm.ply_import" => {
+                params.insert("merge_vertices".into(), value.clone());
+            }
+            // The readers always validate indices.
+            "validate_meshes" if op == "wm.obj_import" => {
+                value.as_bool().ok_or_else(invalid)?;
+            }
+            "use_mesh_validate" if op == "wm.stl_import" => {
+                value.as_bool().ok_or_else(invalid)?;
+            }
+            // File browser state.
+            "check_existing" | "filter_glob" => {}
+            key if SHARED.contains(&key) || own.contains(&key) => {
+                params.insert(key.into(), value.clone());
+            }
+            _ => return Err(unsupported(op, key, "Blender's import options")),
+        }
+    }
+    let extra: Vec<&str> = SHARED.iter().chain(own).copied().chain(["merge_vertices"]).collect();
+    let paths: Vec<String> = files
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| std::path::Path::new(directory).join(name).to_string_lossy().into_owned())
+        .collect();
+    if paths.is_empty() {
+        return run_extra(call, op, "asset.import", params, what, &extra);
+    }
+    let mut result = Value::Null;
+    for path in paths {
+        let mut params = params.clone();
+        params.insert("path".into(), json!(path));
+        result = run_extra(call, op, "asset.import", params, what, &extra)?;
     }
     Ok(result)
 }
 
-/// `import_scene.gltf`: `asset.import` of a .glb or .gltf.
-pub(crate) fn import_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-    const OP: &str = "import_scene.gltf";
-    const SUPPORTED: &str = "filepath, import_pack_images, import_merge_material_slots, import_point_as_pointcloud, merge_vertices";
-    const WHAT: &str = "the .glb or .gltf to read";
-    let mut params = Map::new();
-    for (key, value) in call.kwargs {
-        match key.as_str() {
-            "filepath" => {
-                params.insert("path".into(), filepath(OP, value, WHAT)?);
-            }
-            "import_pack_images" | "import_merge_material_slots" | "import_point_as_pointcloud" => {
-                params.insert(key.clone(), value.clone());
-            }
-            "merge_vertices" | "import_merge_vertices" => {
-                params.insert("merge_vertices".into(), value.clone());
-            }
-            "disable_bone_shape" if value.is_boolean() => {}
-            "bone_heuristic" if stock_default(value, json!("BLENDER")) => {}
-            "guess_original_bind_pose" if stock_default(value, json!(true)) => {}
-            "import_shading" if stock_default(value, json!("NORMALS")) => {}
-            _ => return Err(unsupported(OP, key, SUPPORTED)),
-        }
-    }
-    run(call, OP, "asset.import", params, WHAT)
-}
-
-/// `export_scene.fbx`: `asset.export` as FBX.
-pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-    const OP: &str = "export_scene.fbx";
-    const SUPPORTED: &str = "filepath, use_selection, use_mesh_modifiers, bake_anim, use_anim, add_leaf_bones, bake_anim_use_all_actions, bake_anim_use_nla_strips, bake_anim_force_startend_keying";
-    const WHAT: &str = "the .fbx to write";
-    let mut params = Map::new();
-    params.insert("format".into(), json!("FBX"));
-    params.insert("add_leaf_bones".into(), json!(true));
-    for (key, value) in call.kwargs {
-        match key.as_str() {
-            "filepath" => {
-                let path = filepath(OP, value, WHAT)?;
-                let text = path.as_str().unwrap_or_default();
-                if !text.to_ascii_lowercase().ends_with(".fbx") {
-                    return Err(CommandError::new(
-                        ErrorCode::ValidationError,
-                        format!("Operator '{OP}': filepath '{text}' is not a .fbx file"),
-                    )
-                    .with_hint("Pass a path ending in .fbx."));
-                }
-                params.insert("path".into(), path);
-            }
-            "use_selection" => {
-                params.insert("selected_only".into(), value.clone());
-            }
-            "use_mesh_modifiers" => {
-                params.insert("apply_modifiers".into(), value.clone());
-            }
-            "bake_anim" | "use_anim" => {
-                params.insert("export_animations".into(), value.clone());
-            }
-            "add_leaf_bones" | "bake_anim_use_all_actions" | "bake_anim_use_nla_strips"
-            | "bake_anim_force_startend_keying" => {
-                params.insert(key.clone(), value.clone());
-            }
-            "use_custom_props" if stock_default(value, json!(false)) => {}
-            "axis_forward" if stock_default(value, json!("-Z")) => {}
-            "axis_up" if stock_default(value, json!("Y")) => {}
-            "apply_scale_options" if stock_default(value, json!("FBX_SCALE_NONE")) => {}
-            "global_scale" if value.as_f64() == Some(1.0) => {}
-            _ => return Err(unsupported(OP, key, SUPPORTED)),
-        }
-    }
-    run(call, OP, "asset.export", params, WHAT)
-}
-
-/// `import_scene.fbx`: `asset.import` of an .fbx.
-pub(crate) fn import_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-    const OP: &str = "import_scene.fbx";
-    const SUPPORTED: &str = "filepath, use_anim, anim_offset";
-    const WHAT: &str = "the .fbx to read";
-    let mut params = Map::new();
-    params.insert("anim_offset".into(), json!(1.0));
-    for (key, value) in call.kwargs {
-        match key.as_str() {
-            "filepath" => {
-                let path = filepath(OP, value, WHAT)?;
-                if !path.as_str().is_some_and(|path| path.to_ascii_lowercase().ends_with(".fbx")) {
-                    return Err(CommandError::new(ErrorCode::ValidationError,
-                        format!("Operator '{OP}' requires a path ending in .fbx")));
-                }
-                params.insert("path".into(), path);
-            }
-            "use_anim" | "anim_offset" => {
-                params.insert(key.clone(), value.clone());
-            }
-            "check_existing" | "filter_glob" | "ui_tab" => {}
-            "directory" if stock_default(value, json!("")) => {}
-            "files" if stock_default(value, json!([])) => {}
-            "global_scale" if value.as_f64() == Some(1.0) => {}
-            "use_custom_normals" | "use_custom_props" | "use_custom_props_enum_as_string"
-            | "use_prepost_rot" | "validate_meshes" if stock_default(value, json!(true)) => {}
-            "use_image_search" if stock_default(value, json!(false)) => {}
-            "use_subsurf" | "ignore_leaf_bones" | "force_connect_children"
-            | "automatic_bone_orientation" | "use_alpha_decals" | "use_manual_orientation"
-            | "bake_space_transform" if stock_default(value, json!(false)) => {}
-            "colors_type" if stock_default(value, json!("SRGB")) => {}
-            "primary_bone_axis" if stock_default(value, json!("Y")) => {}
-            "secondary_bone_axis" if stock_default(value, json!("X")) => {}
-            "axis_forward" if stock_default(value, json!("-Z")) => {}
-            "axis_up" if stock_default(value, json!("Y")) => {}
-            "decal_offset" if value.as_f64() == Some(0.0) => {}
-            _ => return Err(unsupported(OP, key, SUPPORTED)),
-        }
-    }
-    run(call, OP, "asset.import", params, WHAT)
-}
-
 /// Generic `wm.<fmt>_import` handler delegating to `asset.import`.
 fn wm_import(call: &mut HostIoCall<'_>, op: &str, what: &str) -> Result<Value, CommandError> {
+    if matches!(op, "wm.obj_import" | "wm.stl_import" | "wm.ply_import") {
+        return mesh_import_operator(call, op, what);
+    }
+    const EXTRA: &[&str]=&["global_scale","forward_axis","up_axis","use_scene_unit","use_facet_normal","import_colors",
+        "read_mesh_uvs","read_mesh_colors","import_materials","use_split_objects","use_split_groups",
+        "import_vertex_groups","clamp_size","mtl_name_collision_mode",
+        "import_guide","import_proxy","import_render","import_visible_only","merge_parent_xform","prim_path_mask",
+        "import_subdivision","import_meshes","import_points","import_curves","import_cameras","import_lights",
+        "read_mesh_attributes","light_intensity_scale","scale","set_frame_range","create_collection",
+        "import_volumes","import_shapes","import_skeletons","import_blendshapes","support_scene_instancing",
+        "import_all_materials","import_usd_preview","set_material_blend","mtl_purpose","import_textures_mode",
+        "import_textures_dir","tex_name_collision_mode","property_import_mode","create_world_material",
+        "import_defined_only","apply_unit_conversion_scale","validate_meshes","relative_path"];
     let mut params = Map::new();
     for (key, value) in call.kwargs {
         match key.as_str() {
             "filepath" => {
                 params.insert("path".into(), filepath(op, value, what)?);
             }
-            "merge_vertices" => {
+            "merge_vertices" | "merge_verts" => {
                 params.insert("merge_vertices".into(), value.clone());
             }
+            key if EXTRA.contains(&key) => {params.insert(key.into(),value.clone());}
             _ => {}
         }
     }
-    run(call, op, "asset.import", params, what)
+    run_extra(call, op, "asset.import", params, what, EXTRA)
+}
+
+/// `wm.obj_export`, `wm.stl_export` and `wm.ply_export` with every keyword
+/// Blender's operators take.
+fn mesh_export_operator(
+    call: &mut HostIoCall<'_>,
+    op: &str,
+    format: Option<&str>,
+    what: &str,
+) -> Result<Value, CommandError> {
+    const SHARED: &[&str] = &["forward_axis", "up_axis", "global_scale", "apply_modifiers", "collection"];
+    let own: &[&str] = match op {
+        "wm.obj_export" => &[
+            "apply_transform", "export_eval_mode", "export_uv", "export_normals", "export_colors",
+            "export_materials", "export_pbr_extensions", "path_mode", "export_triangulated_mesh",
+            "export_curves_as_nurbs", "export_object_groups", "export_material_groups",
+            "export_vertex_groups", "export_smooth_groups", "smooth_group_bitflags",
+        ],
+        "wm.stl_export" => &["ascii_format", "use_batch", "use_scene_unit", "evaluation_mode"],
+        _ => &[
+            "evaluation_mode", "export_uv", "export_normals", "export_colors", "export_attributes",
+            "export_triangulated_mesh", "ascii_format",
+        ],
+    };
+    let mut params = Map::new();
+    if let Some(fmt) = format {
+        params.insert("format".into(), json!(fmt));
+    }
+    if op == "wm.obj_export" {
+        params.insert("path_mode".into(), json!("AUTO"));
+    }
+    params.insert("visible_only".into(), json!(true));
+    let animation = op == "wm.obj_export"
+        && call.kwargs.iter().any(|(key, value)| key.as_str() == "export_animation" && value.as_bool() == Some(true));
+    params.insert("export_animations".into(), json!(animation));
+    for (key, value) in call.kwargs {
+        let key = key.as_str();
+        match key {
+            "filepath" => {
+                params.insert("path".into(), filepath(op, value, what)?);
+            }
+            "export_selected_objects" => {
+                params.insert("selected_only".into(), value.clone());
+            }
+            // The frame range only applies to an animation export.
+            "export_animation" | "start_frame" | "end_frame" if op == "wm.obj_export" => {
+                let bound = if key == "start_frame" { "frame_start" } else { "frame_end" };
+                if animation && key != "export_animation" && value.as_i64() != Some(i64::from(i32::MIN))
+                    && value.as_i64() != Some(i64::from(i32::MAX))
+                {
+                    params.insert(bound.into(), value.clone());
+                }
+            }
+            // File browser state.
+            "check_existing" | "filter_glob" => {}
+            key if SHARED.contains(&key) || own.contains(&key) => {
+                params.insert(key.into(), value.clone());
+            }
+            _ => return Err(unsupported(op, key, "Blender's export options")),
+        }
+    }
+    let extra: Vec<&str> = SHARED
+        .iter()
+        .chain(own)
+        .copied()
+        .chain(["visible_only", "selected_only", "export_animations", "frame_start", "frame_end"])
+        .collect();
+    run_extra(call, op, "asset.export", params, what, &extra)
 }
 
 /// Generic `wm.<fmt>_export` handler delegating to `asset.export`.
@@ -434,10 +620,23 @@ fn wm_export(
     format: Option<&str>,
     what: &str,
 ) -> Result<Value, CommandError> {
-    const EXTRA: &[&str] = &["ascii", "ascii_format"];
+    const EXTRA: &[&str] = &["ascii","ascii_format","global_scale","forward_axis","up_axis","use_scene_unit",
+        "export_uv","export_uvmaps","export_normals","export_colors","export_materials","export_mesh_colors","path_mode",
+        "visible_only","collection","root_prim_path","export_custom_properties","author_blender_name",
+        "meters_per_unit","convert_scene_units","export_meshes","export_lights","export_cameras","export_curves",
+        "export_points","export_shapekeys","export_armatures","export_subdivision","triangulate_meshes",
+        "quad_method","ngon_method","convert_orientation","export_global_forward_selection",
+        "export_global_up_selection","relative_paths","export_textures_mode",
+        "allow_unicode","custom_properties_namespace","accessibility_label","accessibility_description","export_volumes","only_deform_bones","rename_uvmaps","merge_parent_xform","xform_op_mode","generate_preview_surface","generate_materialx_network","convert_world_material","export_textures","overwrite_textures","usdz_downscale_size","usdz_downscale_custom_size","incremental_frames","export_hair","evaluation_mode","use_instancing"];
+    if matches!(op, "wm.obj_export" | "wm.stl_export" | "wm.ply_export") {
+        return mesh_export_operator(call, op, format, what);
+    }
     let mut params = Map::new();
     if let Some(fmt) = format {
         params.insert("format".into(), json!(fmt));
+    }
+    if op == "wm.usd_export" {
+        params.insert("visible_only".into(), json!(true));
     }
     for (key, value) in call.kwargs {
         match key.as_str() {
@@ -462,6 +661,7 @@ fn wm_export(
             "end_frame" | "frame_end" => {
                 params.insert("frame_end".into(), value.clone());
             }
+            key if EXTRA.contains(&key) => {params.insert(key.into(),value.clone());}
             _ => {}
         }
     }
@@ -487,7 +687,7 @@ pub(crate) fn wm_stl_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandE
     wm_export(call, "wm.stl_export", Some("STL"), "the .stl to write")
 }
 pub(crate) fn wm_fbx_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-    import_scene_fbx(call)
+    fbx_import(call, "wm.fbx_import", false)
 }
 pub(crate) fn wm_fbx_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     export_scene_fbx(call)
@@ -518,7 +718,8 @@ fn library_type(group: &str) -> Option<&'static str> {
         "Image" => "images",
         "Lattice" => "lattices",
         "Light" | "Lamp" => "lights",
-        "LineStyle" => "linestyles",
+        "LightProbe" => "lightprobes",
+        "LineStyle" | "FreestyleLineStyle" => "linestyles",
         "Mask" => "masks",
         "Material" => "materials",
         "Mesh" => "meshes",
@@ -526,8 +727,9 @@ fn library_type(group: &str) -> Option<&'static str> {
         "MovieClip" => "movieclips",
         "NodeTree" => "node_groups",
         "Object" => "objects",
+        "PaintCurve" => "paint_curves",
         "Palette" => "palettes",
-        "ParticleSettings" => "particle_settings",
+        "ParticleSettings" => "particles",
         "PointCloud" => "pointclouds",
         "Scene" => "scenes",
         "Screen" => "screens",
@@ -550,7 +752,7 @@ fn wm_library(call: &mut HostIoCall<'_>, link: bool) -> Result<Value, CommandErr
         .ok_or_else(|| invalid(&format!("'{key}' must be a boolean"))));
     for (key, value) in kwargs {
         match key.as_str() {
-            "filepath" | "directory" | "filename" | "files" | "relative_path" | "link" |
+            "filepath" | "directory" | "filename" | "files" | "relative_path" | "link" | "pack" |
             "autoselect" | "instance_collections" | "instance_object_data" | "active_collection" |
             "do_reuse_local_id" | "set_fake" | "clear_asset_data" | "use_recursive" => {}
             _ => return Err(unsupported(op, key, "directory/filename or filepath, and library placement options")),
@@ -561,9 +763,6 @@ fn wm_library(call: &mut HostIoCall<'_>, link: bool) -> Result<Value, CommandErr
     }
     if boolean("link", link)? != link {
         return Err(invalid("call wm.link to link and wm.append to append"));
-    }
-    if !boolean("use_recursive", true)? {
-        return Err(unsupported(op, "use_recursive=false", "recursive append only"));
     }
     let raw = kwargs.get("directory").and_then(Value::as_str).filter(|p| !p.is_empty())
         .or_else(|| kwargs.get("filepath").and_then(Value::as_str))
@@ -579,6 +778,9 @@ fn wm_library(call: &mut HostIoCall<'_>, link: bool) -> Result<Value, CommandErr
         .unwrap_or((&normalized[marker + 7..], ""));
     let group = library_type(group)
         .ok_or_else(|| invalid("unknown Blender data-block type in library path"))?;
+    if link && matches!(group, "screens" | "workspaces") {
+        return Err(invalid("screens and workspaces can be appended but not linked"));
+    }
     let names = if let Some(files) = kwargs.get("files") {
         files.as_array().ok_or_else(|| invalid("'files' must be an array"))?.iter()
             .map(|file| file["name"].as_str().filter(|name| !name.is_empty())
@@ -596,8 +798,10 @@ fn wm_library(call: &mut HostIoCall<'_>, link: bool) -> Result<Value, CommandErr
         "path": path.to_string_lossy(),
         "datablocks": datablocks,
         "link": link,
+        "pack": boolean("pack", false)?,
         "relative": boolean("relative_path", true)?,
         "reuse_local": boolean("do_reuse_local_id", false)?,
+        "recursive": boolean("use_recursive", true)?,
         "placement": placement,
         "collection": call.overrides["collection"],
         "set_fake": boolean("set_fake", false)?,

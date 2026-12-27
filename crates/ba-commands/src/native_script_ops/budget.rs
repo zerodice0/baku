@@ -185,6 +185,10 @@ pub(super) fn with_budget<T>(budget: Arc<Budget>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(super) fn enclosing_budget() -> Option<Arc<Budget>> {
+    BUDGET.with(|slot| slot.borrow().clone())
+}
+
 /// Whether the program running on this thread has used its budget. A command a program calls
 /// waits on this same clock instead of imposing a second limit.
 pub fn budget_expired() -> bool {

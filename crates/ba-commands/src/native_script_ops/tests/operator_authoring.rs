@@ -165,23 +165,23 @@ fn operator_authoring_material_paste_retains_slots_after_donor_deletion() {
 }
 
 #[test]
-fn operator_authoring_empty_hair_without_assets_keeps_parent_and_selection() {
+fn operator_authoring_empty_hair_imports_essentials_and_attaches_to_surface() {
     let mut bench = Bench::new();
     let result = bench.result(r#"
         const cube = D.objects.get('Cube');
         C.view_layer.objects.active = cube;
         cube.select_set(true);
-        const active = C.object.name;
         const count = C.scene.objects.length;
-        const stack = cube.modifiers.length;
         const poll = bpy.ops.object.curves_empty_hair_add.poll();
-        let denied = false;
-        try { bpy.ops.object.curves_empty_hair_add(); }
-        catch (e) { denied = String(e).includes('Capture Rest Geometry'); }
-        return [poll, denied, C.object.name === active, C.scene.objects.length === count,
-            cube.modifiers.length === stack, cube.add_rest_position_attribute];
+        const [status] = bpy.ops.object.curves_empty_hair_add();
+        const hair = C.object;
+        return [poll, status, hair.type, C.scene.objects.length - count, hair.parent.name,
+            hair.data.surface.name, cube.add_rest_position_attribute,
+            Array.from(cube.modifiers, m => m.node_group.name),
+            Array.from(hair.modifiers, m => [m.node_group.name, m.use_pin_to_last])];
     "#);
-    assert_eq!(result, json!([true, true, true, true, true, false]));
+    assert_eq!(result, json!([true, "FINISHED", "CURVES", 1, "Cube", "Cube", true,
+        ["Capture Rest Geometry"], [["Hair Dynamics", true]]]));
 }
 
 #[test]

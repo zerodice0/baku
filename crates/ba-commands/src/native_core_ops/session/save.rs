@@ -6,9 +6,9 @@ use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
 use ba_blend::Compression;
 use ba_core::dom::{NativeEngine, ShimError};
+use ba_core::file_source::{self, SpliceFile};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
 
 pub(super) fn handle_save(
@@ -17,10 +17,22 @@ pub(super) fn handle_save(
 ) -> Result<Value, CommandError> {
     // Already home-expanded by the registry.
     let path = str_param(params, "path").unwrap_or("");
-    let copy = bool_param(params, "copy", false);
-    let compress = bool_param(params, "compress", false);
-    let relative_remap = bool_param(params, "relative_remap", true);
+    let recovery = bool_param(params, "recovery", false);
+    let copy = recovery || bool_param(params, "copy", false);
+    // An autosave of a mapped file shares its unchanged extents and writes almost nothing;
+    // compressing would copy all of it. Without a mapping it is compressed, as Blender's is.
+    let compress = if recovery {
+        ctx.engine.document().mapping().is_none()
+    } else {
+        bool_param(params, "compress", false)
+    };
+    let relative_remap = !recovery && bool_param(params, "relative_remap", true);
     let check_existing = bool_param(params, "check_existing", false);
+    // An autosave still being written finishes before this save touches any file.
+    let mut unsettled = Vec::new();
+    if let Err(error) = file_source::settle() {
+        unsettled.push(format!("the previous autosave failed: {error}"));
+    }
     // Everything that can refuse the save comes before anything is written: where the file
     // goes, whether the session may write it, and the stream itself.
     let file = source::absolute(Path::new(path))?;
@@ -78,16 +90,9 @@ pub(super) fn handle_save(
 
     let bytes = if needs_remap && copy {
         let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
-        let mut copy_bytes: Option<Result<u64, CommandError>> = None;
-        let _ = ctx.engine.transaction(|scratch| -> Result<(), ShimError> {
-            let res = scratch
-                .remap_relative_paths(&from, &to)
-                .and_then(|_| write_scene(scratch, &dest, compress))
-                .map_err(shim);
-            copy_bytes = Some(res);
-            Err(ShimError::invalid("read-only copy"))
-        });
-        copy_bytes.unwrap_or_else(|| Err(shim(ShimError::invalid("copy save failed"))))?
+        ctx.engine.with_remapped_copy(&from, &to, |scratch| {
+            write_scene(scratch, &dest, compress, None, false)
+        }).map_err(shim)?
     } else {
         let remapped_backup = if needs_remap {
             let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
@@ -97,7 +102,9 @@ pub(super) fn handle_save(
         } else {
             None
         };
-        let written = write_scene(ctx.engine, &dest, compress).map_err(shim);
+        // An autosave is written behind the edits; loads, saves and exit wait for it.
+        let behind = recovery && save.is_none();
+        let written = write_scene(ctx.engine, &dest, compress, recovery.then_some(old_path.as_str()), behind).map_err(shim);
         match written {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -117,9 +124,19 @@ pub(super) fn handle_save(
     }
     // A copy does not update the open file: the session stays as dirty as it was.
     ctx.state.dirty = copy && ctx.state.dirty;
-    let mut result = json!({"path": path, "bytes": bytes});
+    // An autosave still being written has no size yet.
+    let mut result = json!({"path": path});
+    match bytes {
+        Some(bytes) => result["bytes"] = json!(bytes),
+        None => result["pending"] = json!(true),
+    }
+    if !unsettled.is_empty() {
+        result["warnings"] = json!(unsettled);
+    }
     source::saved(ctx, save, copy, &mut result);
-    if let Some(problems) = reopen_problems(ctx.engine, &dest) {
+    if bytes.is_some()
+        && let Some(problems) = reopen_problems(ctx.engine, &dest)
+    {
         result["problems"] = problems;
     }
     Ok(result)
@@ -127,52 +144,75 @@ pub(super) fn handle_save(
 
 /// The scene as a save writes it: without the datablocks nothing uses, which stay in the
 /// session.
-fn write_scene(engine: &NativeEngine, dest: &Path, compress: bool) -> Result<u64, ShimError> {
+fn write_scene(
+    engine: &NativeEngine,
+    dest: &Path,
+    compress: bool,
+    recovery_path: Option<&str>,
+    behind: bool,
+) -> Result<Option<u64>, ShimError> {
     let authored = engine.document();
+    let recovery = ba_blend::linker::save_recovery_filepath(authored,recovery_path)?;
+    let authored = recovery.as_ref().unwrap_or(authored);
+    // Blender keeps numbered backups of saved files, not of autosaves, quit.blend or the
+    // startup file.
+    let startup = dest.file_name().is_some_and(|name| name == "startup.blend")
+        && dest.starts_with(ba_protocol::platform::config_dir());
+    let versions = if recovery_path.is_some() || startup {
+        0
+    } else {
+        engine.with_user_preferences(|u| Ok(u.int(u.root(), "versions").unwrap_or(1)))?
+    };
+    let versions = u32::try_from(versions).unwrap_or(0);
     let plan = unused::write_plan(authored, |id| engine.apidata_session_users(id));
     let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
-    write_file(dest, |out| {
+    let encode = move |file: &ba_blend::Blend<'_>, out: &mut std::io::BufWriter<SpliceFile<'_>>| -> Result<(), ShimError> {
         if !linked {
             return if compress {
-                Ok(plan.write_zstd(authored, out)?)
+                Ok(plan.write_zstd(file, out)?)
             } else {
-                Ok(plan.write(authored, out)?)
+                Ok(plan.write(file, out)?)
             };
         }
         let mode = if compress { Compression::Zstd } else { Compression::Raw };
         let filtered;
         let file = if plan.unchanged() {
-            authored
+            file
         } else {
-            filtered = plan.filtered(authored)?;
+            filtered = plan.filtered(file)?;
             &filtered
         };
         Ok(ba_blend::linked::write_library_references(file, out, mode)?)
-    })
+    };
+    if behind {
+        let (snapshot, dest) = (authored.clone_shared(), dest.to_path_buf());
+        file_source::write_behind(move || {
+            write_file(&dest, &snapshot, 0, |out| encode(&snapshot, out))
+                .map(drop)
+                .map_err(|error| error.message)
+        })
+        .map_err(ShimError::invalid)?;
+        return Ok(None);
+    }
+    write_file(dest, authored, versions, |out| encode(authored, out)).map(Some)
 }
 
-/// Write `bytes` to `dest`, making the folders it lacks. The file is replaced only once the
-/// whole stream is on disk, and a write that fails leaves no folder it made.
-fn write_file(dest: &Path, write: impl FnOnce(&mut std::io::BufWriter<&mut std::fs::File>) -> Result<(), ShimError>) -> Result<u64, ShimError> {
+/// Write `dest`, making the folders it lacks. The file is replaced only once the whole stream
+/// is written, and a write that fails leaves no folder it made.
+fn write_file(
+    dest: &Path,
+    document: &ba_blend::Blend<'_>,
+    versions: u32,
+    write: impl FnOnce(&mut std::io::BufWriter<SpliceFile<'_>>) -> Result<(), ShimError>,
+) -> Result<u64, ShimError> {
     let folder = dest
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let made = crate::file_rollback::missing_dirs(Some(folder));
-    let written = (|| {
-        std::fs::create_dir_all(folder)?;
-        let mut pending = tempfile::NamedTempFile::new_in(folder)?;
-        // Structural overlays emit many small headers and medium payloads.
-        // Combine them rather than writing each mesh array separately.
-        let mut out = std::io::BufWriter::with_capacity(128 * 1024, pending.as_file_mut());
-        write(&mut out)?;
-        out.flush()?;
-        drop(out);
-        let len = pending.as_file().metadata()?.len();
-        pending.as_file().sync_all()?;
-        pending.persist(dest).map_err(|e| e.error)?;
-        Ok(len)
-    })();
+    let written = std::fs::create_dir_all(folder)
+        .map_err(ShimError::from)
+        .and_then(|()| file_source::replace_file(dest, document, versions, write));
     if written.is_err() {
         for folder in made.iter().rev() {
             let _ = std::fs::remove_dir(folder);
@@ -304,6 +344,26 @@ mod tests {
     use ba_blend::Blend;
     use ba_core::dom::Kind;
     use ba_protocol::ErrorCode;
+
+    #[test]
+    fn save_keeps_the_previous_version_as_blender_does() {
+        let mut h = Harness::factory();
+        let path = h.path("shot.blend");
+        let backup = format!("{path}1");
+        h.ok("session.save", json!({"path": path}));
+        assert!(!Path::new(&backup).exists());
+        let first = std::fs::read(&path).unwrap();
+        h.ok("session.save", json!({"path": path}));
+        assert_eq!(std::fs::read(&backup).unwrap(), first);
+        // Autosaves and quit.blend are not versioned.
+        let auto = h.path("auto.blend");
+        h.ok("session.save", json!({"path": auto, "recovery": true}));
+        h.ok("session.save", json!({"path": auto, "recovery": true}));
+        // Written behind the call, and waited for by whatever comes next.
+        file_source::settle().unwrap();
+        assert!(Path::new(&auto).is_file());
+        assert!(!Path::new(&format!("{auto}1")).exists());
+    }
 
     #[test]
     fn save_writes_the_scene_and_takes_the_path() {
@@ -880,6 +940,16 @@ mod tests {
             .set_json(img, "use_fake_user", json!(true))
             .unwrap();
         h.ok("session.save", json!({"path": orig}));
+
+        let copy = h.path("exports/v2/scene_copy.blend");
+        h.ok("session.save", json!({"path": copy, "copy": true}));
+        let copied = NativeEngine::open(&copy).unwrap();
+        assert_eq!(
+            copied.image_filepath(copied.find(Kind::Image, "Albedo").unwrap()).unwrap(),
+            "//../../proj/tex/albedo.png"
+        );
+        assert_eq!(h.engine.file_path(), orig);
+        assert_eq!(h.engine.image_filepath(img).unwrap(), "//tex/albedo.png");
 
         // Save-As to a sibling/nested directory must remap //tex/albedo.png -> //../../proj/tex/albedo.png
         let moved = h.path("exports/v2/scene_moved.blend");

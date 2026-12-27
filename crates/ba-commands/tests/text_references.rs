@@ -569,6 +569,11 @@ const EXEMPT: &[(&str, &str, &str)] = &[
         "bpy.ops.x.y",
         "the guide's placeholder operator in the spelling-examples line",
     ),
+    (
+        "js bpy",
+        "Function.count",
+        "Blender's own words for a wrong argument type, naming the RNA function's parameter",
+    ),
 ];
 
 /// The EXEMPT entry (its index) that covers `name` in the text from `origin`.
@@ -812,6 +817,8 @@ fn classify(
         "scene" => path("C.scene", &segs[1..], None),
         word => match typed_root(word) {
             Some(root) => path(root, &segs[1..], None),
+            // A reserved word names no global: "... function.\n" in quoted source.
+            None if word == "function" => None,
             None => Some(Want::Global {
                 root: word.to_string(),
                 attrs: segs[1..].to_vec(),
@@ -992,7 +999,11 @@ fn shipped_text_names_paths_and_commands_that_exist() {
         }
     }
     let hint_count = texts.len();
-    for (module, source) in ba_commands::native_script_ops::js_sources() {
+    // bl_ui is Blender's interface: its strings are operator ids for buttons, not advice.
+    for (module, source) in ba_commands::native_script_ops::js_sources()
+        .into_iter()
+        .filter(|(module, _)| *module != "bl_ui")
+    {
         for s in js_strings(&source) {
             texts.push(Text {
                 origin: format!("js {module}"),
@@ -1118,7 +1129,12 @@ return true;"#}),
         ));
     }
     program.push_str("return r;");
-    let results = ok("script.run", json!({"code": program}))["result"].clone();
+    let response = ok("script.run", json!({"code": program}));
+    // A long result comes back as a file.
+    let results = match response["result_file"].as_str() {
+        Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
+        None => response["result"].clone(),
+    };
     let results = results.as_array().expect("one result per path");
 
     let mut failures = Vec::new();

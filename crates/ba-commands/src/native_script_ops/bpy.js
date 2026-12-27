@@ -9,6 +9,15 @@ import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as
 function __err(Type, message, code) { const e = new Type(message); e.code = code; return e; }
 function __fixed(name) { return function () { throw new TypeError("cannot overwrite member '" + name + "'"); }; }
 function __method(p, name, fn) { Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set: __fixed(name) }); }
+function __method0(p, name, fn) {
+  __method(p, name, function () {
+    if (arguments.length !== 0) {
+      const type = this?.__rnaTypeName ?? this?.__type ?? "Struct";
+      throw __err(TypeError, `${type}.${name}(): takes at most 0 arguments, got ${arguments.length}`, "RNA_TYPE");
+    }
+    return fn.call(this);
+  });
+}
 function __member(p, name, get, set) { Object.defineProperty(p, name, { configurable: true, get, set: set === undefined ? __fixed(name) : set }); }
 function __hidden(o, name, value) { Object.defineProperty(o, name, { value }); return o; }
 
@@ -25,10 +34,11 @@ function __unwrap(v) {
   return v;
 }
 function __idprop_set(h, key, v) {
+  if (typeof v === "number" && __host.intProperty(h, key, v) !== undefined) return;
   if (v?.__temporary_mesh || v?.__eval) {
     throw __err(TypeError, "an ID property cannot refer to a temporary or evaluated data-block", "RNA_TYPE");
   }
-  if (v !== null && typeof v === "object" && __WC.get(v.__h) === v) {
+  if (v !== null && typeof v === "object" && __WC[v.__h] === v) {
     __host.ps(h, key, undefined, v.__h);
   } else {
     __host.ps(h, key, v?.__h === undefined ? __unwrap(v) : v);
@@ -40,10 +50,8 @@ function __idprop_get(h, key) {
 }
 
 /* ---- live vectors: ob.location.x = 1 writes the document ---- */
-/* The host functions as this module found them: a program that replaces the global, or a
-   member of it, changes nothing here. */
-const __host = Object.freeze({...__rna});
-const __KINDS = { location: "v", scale: "v", translation: "v", rotation: "v", relative_offset_displace: "v", constant_offset_displace: "v", delta_location: "v", delta_scale: "v", head: "v", tail: "v", instance_offset: "v", rotation_euler: "u", delta_rotation_euler: "u", rotation_quaternion: "q", color: "k", diffuse_color: "k" };
+let __host;
+const __KINDS = { location: "v", scale: "v", translation: "v", rotation: "v", relative_offset_displace: "v", constant_offset_displace: "v", delta_location: "v", delta_scale: "v", head: "v", tail: "v", instance_offset: "v", rotation_euler: "u", delta_rotation_euler: "u", rotation_quaternion: "q", view_location: "v", view_rotation: "q", color: "k", diffuse_color: "k" };
 function __leaf(key) { const i = key.lastIndexOf("."); return i < 0 ? key : key.slice(i + 1); }
 function __seti(self, n, value) { if (self.__set !== undefined) { const a = self.toArray(); a[n] = value; self.__set(a); return; } __host.seti(self.__o, self.__k, n, value); }
 const __VB = {
@@ -148,18 +156,34 @@ function __custom_vec(len, sub, get, set) {
   if (set !== undefined) __hidden(v, "__set", set);
   return Object.preventExtensions(v);
 }
+/* Records without an RNA path of their own are named by where they were read: handle ->
+   [owner handle, key, is a property]. Interface code asks for this while it draws. */
+let __origins = null;
+function __noted(item, owner, key, member) {
+  if (__origins !== null && item !== null && !__origins.has(item.__h)) __origins.set(item.__h, [owner, key, member]);
+  return item;
+}
+function __track_origins() { return (__origins = new Map()); }
 function __out(h, key, r) {
   if (r === null || r === undefined || typeof r !== "object") return r;
+  if (key === "studio_animation_rows") return r.map(([record,depth,curve,...fields]) =>
+    [__wrap(record.__r),depth,curve ? __wrap(curve.__r) : null,...fields]);
+  if (key === "studio_graph_curves") return r.map(([curve,transform,evaluator]) =>
+    [__wrap(curve.__r),transform,evaluator]);
   if (r.__r !== undefined) {
-    const item=__wrap(r.__r);
+    const item=__noted(__wrap(r.__r), h, key, true);
     if (item?.__type === "FieldSettings" && (key === "collision" || key === "settings")) {
       return __sub(r.__r, "collision_settings", "FieldSettings");
     }
     return item?.__type === "CurveMapping" ? __curveMapping(r.__r) : item;
   }
-  if (r.__rna_subrecord === true) return __sub(h, key, __host.info(h).t);
+  if (typeof r.__rna_subrecord === "string") return __sub(h, key, __host.info(h).t, r.__rna_subrecord);
+  if (key === "outliner_rows" && Array.isArray(r)) {
+    for (const row of r) for (const field of ["target", "collection", "layer", "owner"]) row[field] = __wrap(row[field]);
+    return r;
+  }
   if (Array.isArray(r) && r.length > 0 && (typeof r[0] === "number" || typeof r[0] === "boolean")) {
-    if (r.length === 16 && __leaf(key).startsWith("matrix")) { return __Matrix.__owned(() => __Matrix(__host.get(h, key)).m, (a) => __host.set(h, key, Array.from(a)), 4); }
+    if (r.length === 16 && /^matrix|_matrix$/.test(__leaf(key))) { return __Matrix.__owned(() => __Matrix(__host.get(h, key)).m, (a) => __host.set(h, key, Array.from(a)), 4); }
     return __live(h, key, r.length);
   }
   return r;
@@ -171,6 +195,9 @@ const __SUBS = {
   Image: ["colorspace_settings"], Node: ["texture_mapping"], Material: ["cycles"], Camera: ["dof"],
   ViewLayer: ["freestyle_settings"], CollectionObject: ["light_linking"], CollectionChild: ["light_linking"],
   Bone: ["color"], PoseBone: ["color"],
+  ToolSettings: ["particle_edit"],
+  Brush: ["brush_capabilities", "sculpt_capabilities", "image_paint_capabilities", "vertex_paint_capabilities", "weight_paint_capabilities"],
+  PointCloud: ["attributes"],
 };
 const __CYCLES_SUBS = {
   Scene:{cycles:"CyclesRenderSettings",cycles_curves:"CyclesCurveRenderSettings"},
@@ -182,30 +209,38 @@ const __CYCLES_SUBS = {
   World:{cycles:"CyclesWorldSettings",cycles_visibility:"CyclesVisibilitySettings"},
   ViewLayer:{cycles:"CyclesRenderLayerSettings"},
 };
-const __SC = new Map();
-function __sub(h, prefix, type) {
+const __SC = new Map(), __imageFormatScenes = new WeakMap();
+function __sub(h, prefix, type, sdna) {
   const id = h + ":" + prefix; let o = __SC.get(id); if (o !== undefined) return o;
   const sub_proto = {}, cycle = __CYCLES_SUBS[type]?.[prefix];
-  __adSub(sub_proto, h, prefix, type);
-  if (type === "Image" && prefix === "colorspace_settings") {
-    __member(sub_proto, "is_data", function () { return __host.get(h, "colorspace_settings.name") === "Non-Color"; });
+  __adStruct(sub_proto, false);
+  __adSub(sub_proto, h, prefix, type, sdna);
+  __member(sub_proto, "id_data", () => __wrap(__host.iddata(h)));
+  __member(sub_proto, "__ui_sub", () => [__wrap(h), prefix]);
+  if (prefix === "interface.root_panel") {
+    __adRna(sub_proto, "NodeTreeInterfacePanel");
+    __member(sub_proto, "parent", () => null);
   }
   if (cycle !== undefined) {
     __adRna(sub_proto, cycle);
     __method(sub_proto, "toString", () => "<" + cycle + ">");
   }
+  if (cycle !== undefined) __adSystemProperties(sub_proto, h, null, prefix);
   __method(sub_proto, "path_from_id", function (k) {
-    if (k === undefined || k === null) return prefix;
+    // The owner may itself be a record below the data-block (tool settings, a view layer).
+    const owner = __wrap(h), base = owner === __wrap(__host.iddata(h)) ? "" : owner.path_from_id() + ".";
+    if (k === undefined || k === null) return base + prefix;
     const key = prefix + "." + String(k?.property ?? k);
     if (!__host.has(h, key)) throw __err(TypeError, key + " not found", "RNA_TYPE");
-    return key;
+    return base + key;
   });
   __method(sub_proto, "is_property_set", function (k) {
     const key = String(k);
     if (cycle !== undefined) return __host.acycles(h, prefix, key, undefined, true);
-    return __host.has(h, prefix + "." + key);
+    if (this.bl_rna?.properties.get(key) != null || __host.has(h, prefix + "." + key)) return true;
+    throw __err(TypeError, `${this.__rnaTypeName}.is_property_set(${JSON.stringify(key)}) not found`, "RNA_TYPE");
   });
-  if (prefix === "dof" || prefix === "render" || cycle !== undefined) {
+  {
     const propertyPath = (p) => { p = String(p); return p.startsWith(prefix + ".") ? p : prefix + "." + p; };
     __method(sub_proto, "keyframe_insert", function (data_path, index, frame) {
       if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; index = o.index; frame = o.frame; }
@@ -224,10 +259,15 @@ function __sub(h, prefix, type) {
   o = __host.hi(sub_proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     if (prefix === "render" && k === "image_settings") return __sub(h, "render.image_settings", type);
+    if (prefix === "render.image_settings" && k === "stereo_3d_format") return __sub(h, prefix + ".stereo_3d_format", type);
     if (prefix === "render" && k === "motion_blur_shutter_curve") return __curveMapping(h, "AUTO", "render.motion_blur_shutter_curve");
     if (prefix === "render" && k === "bake") return __sub(h, "render.bake", type);
+    if (prefix === "hydra_storm" && (k === "final" || k === "viewport")) return __sub(h, prefix + "." + k, type, "RenderProperties");
     if (prefix === "color" && k === "custom") return __sub(h, "color.custom", type);
-    const r = __host.get(h, prefix + "." + k);
+    if (prefix === "particle_edit" && k === "brush") return __sub(h, "particle_edit.brush", type, "ParticleBrushData");
+    const path = prefix + "." + k;
+    const r = __host.get(h, path);
+    if (typeof r?.__rna_subrecord === "string") return __sub(h, path, type, r.__rna_subrecord);
     return r === undefined && cycle !== undefined ? __host.acycles(h, prefix, k) : __out(h, prefix + "." + k, r);
   }, function (k, v) {
     const path = prefix + "." + k;
@@ -235,20 +275,55 @@ function __sub(h, prefix, type) {
     if (cycle !== undefined) { __host.acycles(h, prefix, k, __unwrap(v)); return; }
     throw __err(TypeError, "'" + type + "." + path + "' is not a property this engine writes", "RNA_TYPE");
   });
+  if (prefix === "render.image_settings") __imageFormatScenes.set(o, h);
   __SC.set(id, o); return o;
 }
-const __RG = function (k) {
-  if (k === "then" || k === "toJSON") return undefined;
+const __LIGHT_SUBTYPE_PROPERTIES = {
+  angle: ["SUN"],
+  shape: ["AREA"], size: ["AREA"], size_y: ["AREA"], spread: ["AREA"],
+  spot_size: ["SPOT"], spot_blend: ["SPOT"], show_cone: ["SPOT"], use_square: ["SPOT"],
+  use_soft_falloff: ["POINT", "SPOT"],
+};
+function __light_supports(h, key) {
+  const subtypes = Object.hasOwn(__LIGHT_SUBTYPE_PROPERTIES, key) ? __LIGHT_SUBTYPE_PROPERTIES[key] : undefined;
+  return subtypes === undefined || subtypes.includes(__host.get(h, "type"));
+}
+const __RG = function (k, computed) {
+  if (k === "then" || k === "toJSON" || (!computed && (k === "__eval" || k === "__temporary_mesh"))) {
+    return undefined;
+  }
   const type = this.__type;
+  if (__AD_ID_WRITABLE_FLAGS.has(k) && __AD_ID_TYPES.has(type)) {
+    return computed ? __idprop_get(this.__h, k) : __ad("idflags", this, k);
+  }
+  if (computed && __AD_ID_TYPES.has(type)) {
+    const value = __host.intProperty(this.__h, k);
+    if (value !== undefined) return value;
+  }
+  if (type === "Scene" && k === "hydra_storm") {
+    return __host.has(this.__h, "hydra_storm.final.max_lights") ? __sub(this.__h, k, type, "SceneProperties") : undefined;
+  }
   if (type === "Object") {
     if (k === "type") return __host.obtype(this.__h);
     if (k === "location") return __object_location(this.__h);
     if (k === "data") return __wrap(__host.obdata(this.__h));
+    if (k === "empty_display_size") {
+      const value = __host.plainFloat(this.__h, k);
+      if (value !== undefined) return value;
+    }
   } else if (type === "Mesh" && k === "name") {
     return __host.obname(this.__h);
+  } else if (type === "Light" && !__light_supports(this.__h, k)) {
+    return undefined;
   }
   const subs = this.__subs, cycles = __CYCLES_SUBS[type];
   if (subs?.includes(k) || (cycles !== undefined && Object.hasOwn(cycles, k))) return __sub(this.__h, k, type);
+  if ((k === "studio_animation_expand" || k === "studio_animation_shift") && type === "Area") {
+    return (...args) => __host.apidata(k,this.__h,...args);
+  }
+  if (k === "studio_clip_pixels" && type === "SpaceClipEditor") {
+    return (frame,width,height) => __host.apidata(k,this.__h,frame,width,height);
+  }
   const r = __host.get(this.__h, k);
   if (r !== undefined) return __out(this.__h, k, r);
   return __idprop_get(this.__h, k);
@@ -269,11 +344,17 @@ const __RS = function (k, v, computed) {
     __idprop_set(this.__h, k, v);
     return;
   }
+  if (__AD_ID_WRITABLE_FLAGS.has(k) && __AD_ID_TYPES.has(this.__type)) {
+    __ad("idflags", this, k, __adType(v, "boolean", k));
+    return;
+  }
   if (computed && this.__type.endsWith("Modifier") && this.type === "NODES") {
     throw __err(TypeError, "Nodes modifiers do not support custom properties. To set an interface input, use mod.properties.inputs[id].value.", "RNA_TYPE");
   }
-  if (__host.has(this.__h, k)) {
-    if (k === "matrix_parent_inverse" || (k === "inverse_matrix" && this.__type === "Constraint" && this.type === "CHILD_OF")) {
+  if (this.__type === "Object" && k === "empty_display_size" && typeof v === "number"
+      && __host.plainFloat(this.__h, k, v) !== undefined) return;
+  if ((this.__type !== "Light" || __light_supports(this.__h, k)) && __host.has(this.__h, k)) {
+    if (k === "matrix_parent_inverse" || (k === "inverse_matrix" && this.__type === "ChildOfConstraint")) {
       __host.set(this.__h, k, __rnaMatrixRows(v));
     } else {
       __host.set(this.__h, k, __unwrap(v));
@@ -325,7 +406,7 @@ __method(__SB, "id_properties_ui", function (k) {
     clear() { __host.idpui(self.__h, key, null); },
   };
 });
-__method(__SB, "copy", function () { return __wrap(__host.copyid(this.__h)); });
+__method0(__SB, "copy", function () { return __wrap(__host.copyid(this.__h)); });
 __method(__SB, "toString", function () { return "<" + (this.__rna_label ?? this.__type) + ">"; });
 __member(__SB, "id_data", function () { return __wrap(__host.iddata(this.__h)); });
 __member(__SB, "session_uid", function () { return __host.uid(this.__h); });
@@ -429,14 +510,14 @@ function __collection_column(collection, attr, buffer, write) {
     } else buffer[offset++] = value;
   }
 }
-function __indexed_view(proto, get_len, make_item) {
+function __indexed_view(proto, get_len, make_item, by_name) {
   if (!("length" in proto)) __member(proto, "length", get_len);
   __method(proto, Symbol.iterator, function () { return __iter(get_len(), make_item); });
   __collection_protocol(proto);
   return __host.hi(proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     const idx = __index_of(k, get_len());
-    return idx < 0 ? undefined : make_item(idx);
+    return idx < 0 ? by_name?.(k) : make_item(idx);
   }, function () { throw __err(TypeError, "element collection is read-only; mutate element properties or use foreach_set", "RNA_READ_ONLY"); });
 }
 const __MESH_ROWS = new Map();
@@ -481,11 +562,32 @@ function __mesh_foreach(mesh, collection, attr, arr, write) {
 }
 const __bool_column = new Set(["use_smooth","select","hide","use_seam","use_edge_sharp"]);
 function __mesh_column_number(value) { return +value; }
+const __MESH_ADD = {
+  vertices: ["MeshVertices", "POINT"], edges: ["MeshEdges", "EDGE"],
+  loops: ["MeshLoops", "CORNER"], polygons: ["MeshPolygons", "FACE"],
+};
 function __elements(mesh, name) {
   const p = {}, h = mesh.__h;
   const len = () => __host.mlen(h, name);
   __member(p, "length", len);
-  if (name === "vertices") __method(p, "add", function (count) { __apiMeshCall(h, "add_vertices", count?.count ?? count); });
+  const addition = __MESH_ADD[name];
+  if (addition !== undefined) {
+    const [type, domain] = addition;
+    __adRna(p, type);
+    __method(p, "add", function (arg) {
+      if (arguments.length !== 1) {
+        const error = arguments.length === 0 ? 'missing required argument "count"' : `takes at most 1 argument, got ${arguments.length}`;
+        throw __err(TypeError, `${type}.add(): ${error}`, "RNA_TYPE");
+      }
+      const count = typeof arg === "boolean" ? +arg : arg?.count ?? arg;
+      if (!Number.isInteger(count)) {
+        const kind = count === null ? "NoneType" : typeof count === "object" ? (Array.isArray(count) ? "list" : "dict") :
+          typeof count === "number" ? "float" : typeof count === "string" ? "str" : typeof count;
+        throw __err(TypeError, `${type}.add(): error with argument 1, "count" -  Function.count expected an int type, not ${kind}`, "RNA_TYPE");
+      }
+      __apiMeshCall(h, "add_rows", domain, Math.max(0, count));
+    });
+  }
   __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, name, attr, arr, false); });
   __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, name, attr, arr, true); });
   __method(p, "toString", function () { return "<Mesh " + name + ">"; });
@@ -500,19 +602,52 @@ const __rnaAttributeValue = {
   BOOLEAN:"BoolAttributeValue", STRING:"StringAttributeValue", QUATERNION:"QuaternionAttributeValue",
   FLOAT4X4:"Float4x4AttributeValue", FLOAT4:"Float4AttributeValue",
 };
+const __rnaAttribute = {FLOAT:"FloatAttribute", INT:"IntAttribute", BOOLEAN:"BoolAttribute", FLOAT_VECTOR:"FloatVectorAttribute",
+  FLOAT_COLOR:"FloatColorAttribute", BYTE_COLOR:"ByteColorAttribute", STRING:"StringAttribute", INT8:"ByteIntAttribute",
+  INT16_2D:"Short2Attribute", INT32_2D:"Int2Attribute", FLOAT2:"Float2Attribute", QUATERNION:"QuaternionAttribute",
+  FLOAT4X4:"Float4x4Attribute", FLOAT4:"Float4Attribute"};
+const __attributeTypes = Object.keys(__rnaAttribute);
+const __requiredAttributes = new Set(["position", ".edge_verts", ".corner_vert", ".corner_edge"]);
+/* The members every `Attribute` has, whatever stores its values. */
+/* An attribute as its collections list it: Blender's typed struct at `attributes["name"]`. */
+function __attributeRecord(p, owner, name, data_type) {
+  __identify(p, () => owner, "attributes[" + JSON.stringify(name) + "]", __rnaAttribute[data_type]);
+  __member(p, "storage_type", () => "ARRAY");
+  __member(p, "is_internal", () => name.startsWith("."));
+  __member(p, "is_required", () => __requiredAttributes.has(name));
+  return p;
+}
 function __typedValue(value, type) {
   if (type) __adRna(value, type);
   return value;
 }
+const __FLOAT_ATTRIBUTE_VALUE = {};
+__adRna(__FLOAT_ATTRIBUTE_VALUE, "FloatAttributeValue");
+__member(__FLOAT_ATTRIBUTE_VALUE, "value", function () {
+  return __host.meshFloatValue(this.__column, this.__row);
+}, function (value) {
+  __host.meshFloatValue(this.__column, this.__row, value);
+});
 function __attribute(mesh, row) {
   const [name, domain, data_type] = row;
   const elements = { POINT: "vertices", EDGE: "edges", FACE: "polygons", CORNER: "loops" }[domain];
   const coll = "attributes." + name;
   const p = {};
   __member(p, "length", function () { return __host.mlen(mesh.__h, elements); });
-  __method(p, "foreach_get", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, false); });
-  __method(p, "foreach_set", function (attr, arr) { __mesh_foreach(mesh, coll, attr, arr, true); });
+  const foreach = (attr, arr, write) => {
+    if (data_type === "STRING") __attribute_string_foreach_error();
+    __mesh_foreach(mesh, coll, attr, arr, write);
+  };
+  __method(p, "foreach_get", (attr, arr) => foreach(attr, arr, false));
+  __method(p, "foreach_set", (attr, arr) => foreach(attr, arr, true));
+  let column;
   const data = __indexed_view(p, () => __host.mlen(mesh.__h, elements), (i) => {
+    if (data_type === "FLOAT") {
+      column ??= __host.meshFloatColumn(mesh.__h, coll);
+      const item = Object.create(__FLOAT_ATTRIBUTE_VALUE);
+      __hidden(item, "__column", column);
+      return __hidden(item, "__row", i);
+    }
     const item = __typedValue({}, __rnaAttributeValue[data_type]);
     if (data_type === "FLOAT_COLOR" || data_type === "BYTE_COLOR") {
       const vec = (field) => () => __custom_vec(4, undefined, () => __host.mget(mesh.__h, coll, field, i), (a) => __host.mset(mesh.__h, coll, field, i, a));
@@ -522,14 +657,55 @@ function __attribute(mesh, row) {
       __member(item, "vector", function () { return __custom_vec(3, "v", () => __host.mget(mesh.__h, coll, "vector", i), (a) => __host.mset(mesh.__h, coll, "vector", i, a)); }, function (v) { __host.mset(mesh.__h, coll, "vector", i, __unwrap(v)); });
     } else if (data_type === "FLOAT2") {
       __member(item, "vector", function () { return __custom_vec(2, "v", () => __host.mget(mesh.__h, coll, "vector", i), (a) => __host.mset(mesh.__h, coll, "vector", i, a)); }, function (v) { __host.mset(mesh.__h, coll, "vector", i, __unwrap(v)); });
+    } else if (data_type === "FLOAT4") {
+      __member(item, "vector", function () { return __custom_vec(4, "v", () => __host.mget(mesh.__h, coll, "vector", i), (a) => __host.mset(mesh.__h, coll, "vector", i, a)); }, function (v) { __host.mset(mesh.__h, coll, "vector", i, __unwrap(v)); });
+    } else if (data_type === "FLOAT4X4") {
+      const write = (a) => __host.mset(mesh.__h, coll, "value", i, Array.from(a));
+      __member(item, "value", function () { return __Matrix.__owned(() => __host.mget(mesh.__h, coll, "value", i), write, 4); }, (v) => write(__matrix_column(v)));
     } else if (data_type === "QUATERNION") {
       __member(item, "value", function () { return __custom_vec(4, "q", () => __host.mget(mesh.__h, coll, "value", i), (a) => __host.mset(mesh.__h, coll, "value", i, a)); }, function (v) { __host.mset(mesh.__h, coll, "value", i, __unwrap(v)); });
+    } else if (data_type === "STRING") {
+      __member(item, "value", () => Uint8Array.from(__host.apidata("geometry_attribute_io", mesh.__h, name, i, false)),
+        v => __host.apidata("geometry_attribute_io", mesh.__h, name, i, false, __attribute_bytes(v)));
     } else {
       __member(item, "value", function () { return __host.mget(mesh.__h, coll, "value", i); }, function (v) { __host.mset(mesh.__h, coll, "value", i, __unwrap(v)); });
     }
     return item;
   });
-  return { name, domain, data_type, data };
+  return __attributeRecord({ name, domain, data_type, data }, mesh, name, data_type);
+}
+/* Blender's struct names of the collections that interface lists are addressed through. */
+const __COLLECTION_RNA = {
+  vertex_groups: "VertexGroups", particle_systems: "ParticleSystems", "render.views": "RenderViews",
+  "freestyle_settings.linesets": "Linesets",
+};
+/* A collection below a record is addressed as `owner.key`, like Blender's collection structs. */
+function __identify(list, owner, key, rna) {
+  if (rna !== undefined) __adRna(list, rna);
+  __member(list, "__ui_sub", () => [owner(), key]);
+  __member(list, "id_data", () => owner().id_data);
+  __method(list, "path_from_id", () => {
+    const at = owner();
+    return (at === at.id_data ? "" : at.path_from_id() + ".") + key;
+  });
+}
+/* RNA stores a Matrix by its columns and a nested sequence row after row. */
+function __matrix_column(v) {
+  if (v instanceof __Matrix && v.n === 4) return Array.from(v.m);
+  if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+    if (v.length === 16 && typeof v[0] === "number") return Array.from(v);
+    if (v.length === 4 && v.every(row => row?.length === 4)) return Array.from(v).flatMap(row => Array.from(row));
+  }
+  throw __err(TypeError, "expected a 4×4 matrix", "RNA_TYPE");
+}
+function __attribute_string_foreach_error() {
+  const error = __err(Error, "Only boolean, int, float, and enum properties supported", "RNA_ERROR");
+  error.name = "RuntimeError";
+  throw error;
+}
+function __attribute_bytes(v) {
+  if (!(v instanceof Uint8Array)) throw __err(TypeError, "expected a Uint8Array for a byte string", "RNA_TYPE");
+  return Array.from(v);
 }
 function __attr_args(what, args, names) {
   /* Positional values, or one object of named ones. */
@@ -576,11 +752,12 @@ function __color_list(mesh, what, pick, make) {
   __member(list, "render_color_index", function () { const a = named("default_color_attribute"); return a === null ? -1 : list.indexOf(list.get(a.name)); });
   return list;
 }function __pydata(message) { return __err(TypeError, "from_pydata(): " + message, "RNA_VALUE"); }
-let __WORLD_MATRIX;
-function __world_matrix_proto() {
-  if (__WORLD_MATRIX !== undefined) return __WORLD_MATRIX;
+const __WORLD_MATRIX = [];
+function __world_matrix_proto(evaluated) {
+  const idx = +evaluated;
+  if (__WORLD_MATRIX[idx] !== undefined) return __WORLD_MATRIX[idx];
   const matrix = Object.create(__Matrix.prototype);
-  Object.defineProperty(matrix, "m", { get() { return new Float32Array(__host.obmat(this.__owner).buffer); } });
+  Object.defineProperty(matrix, "m", { get() { return new Float32Array(__host.obmat(this.__owner, undefined, evaluated).buffer); } });
   __hidden(matrix, "__wb", function (a) { __host.set(this.__owner, "matrix_world", Array.from(a)); });
   for (let i = 0; i < 4; ++i) {
     const row = Object.create(__Vector.prototype);
@@ -595,7 +772,7 @@ function __world_matrix_proto() {
     __hidden(row, "__wb", function (v) { this.__matrix[i] = v; });
     for (const [key, j] of [[0, 0], [1, 1], [2, 2], [3, 3], ["x", 0], ["y", 1], ["z", 2], ["w", 3]]) {
       Object.defineProperty(row, key, {
-        get() { return this.__matrix.n === 4 ? __host.obmat(this.__matrix.__owner, 4 * j + i) : this.v[j]; },
+        get() { return this.__matrix.n === 4 ? __host.obmat(this.__matrix.__owner, 4 * j + i, evaluated) : this.v[j]; },
         set(v) { const a = this.v; a[j] = v; this.__wb(a); },
       });
     }
@@ -608,7 +785,7 @@ function __world_matrix_proto() {
       set: base.set,
     });
   }
-  __WORLD_MATRIX = matrix;
+  __WORLD_MATRIX[idx] = matrix;
   return matrix;
 }
 let __DIMENSION_VIEWS;
@@ -632,21 +809,35 @@ function __dimensions_view(ob) {
 }
 function __object_members(p) {
   __hidden(p, "__rna_label", "Object");
-  __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { __RS.call(this, "name", name, false); });
+  __member(p, "name", function () { return __host.obname(this.__h); }, function (name) { if (this.__eval) throw __err(TypeError, "an evaluated data-block is read-only", "RNA_READ_ONLY"); __RS.call(this, "name", name, false); });
   __member(p, "matrix_world", function () {
-    const h = this.__h, nonfinite = __host.obmat(h, true);
+    const h = this.__h, evaluated = !!this.__eval, nonfinite = __host.obmat(h, true, evaluated);
     if (nonfinite !== undefined) return nonfinite;
-    const matrix = Object.create(__world_matrix_proto());
+    const matrix = Object.create(__world_matrix_proto(evaluated));
     matrix.n = 4;
     return __hidden(matrix, "__owner", h);
   }, function (value) { __RS.call(this, "matrix_world", value, false); });
-  __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
-  __method(p, "select_get", function () { return __host.selget(this.__h); });
+  __method(p, "select_set", function (state, options) {
+    if (state != null && typeof state === "object") ({state, view_layer: options} = state);
+    __host.sel(this.__h, !!state, (options?.view_layer ?? options)?.__h);
+  });
+  __method(p, "select_get", function (options) {
+    return __host.selget(this.__h, (options?.view_layer ?? options)?.__h);
+  });
+  __method(p, "hide_get", function ({view_layer} = {}) { return __host.basevis(this.__h, "hide_get", view_layer?.__h); });
+  __method(p, "hide_set", function (state, {view_layer} = {}) { return __host.basevis(this.__h, "hide_set", view_layer?.__h, !!state); });
+  __method(p, "visible_get", function ({view_layer, viewport} = {}) { return __host.basevis(this.__h, "visible_get", view_layer?.__h, viewport?.__h); });
+  __method(p, "local_view_get", function (viewport) { return __ad("local_view_get", this, (viewport?.viewport ?? viewport)?.__h); });
+  __method(p, "local_view_set", function (viewport, state) {
+    if (viewport?.viewport !== undefined) ({viewport, state} = viewport);
+    __ad("local_view_set", this, viewport?.__h, !!state);
+  });
   __member(p, "dimensions", function () { return __dimensions_view(this); },
     function (v) { __set_dimensions(this, __unwrap(v), !!this.__eval); });
-  __member(p, "bound_box", function () { return __host.obbb(this.__h, false); });
+  __member(p, "bound_box", function () { return __host.obbb(this.__h, true); });
   __member(p, "light_linking", function () {
-    const h = this.__h, settings = {};
+    const ob = this, h = this.__h, settings = {};
+    __identify(settings, () => ob, "light_linking", "ObjectLightLinking");
     for (const field of ["receiver_collection", "blocker_collection"]) {
       __member(settings, field, () => __out(h, field, __host.get(h, field)),
         (v) => __host.set(h, field, __unwrap(v)));
@@ -669,28 +860,18 @@ function __object_members(p) {
     return __D.scenes.filter(scene => scene.objects.values().includes(this));
   });
   /* A slot holds a material or none; the object's slots are its data's. */
-  __member(p, "material_slots", function () { const ob = this; return __array_collection(__host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return __host.mslink(ob.__h, i); }, function (v) { __host.mslink(ob.__h, i, String(v)); }); return slot; })); });
+  __member(p, "material_slots", function () { const ob = this; return __array_collection(__host.mslots(ob.__h).map((e, i) => { const slot = {}; __identify(slot, () => ob, "material_slots[" + i + "]", "MaterialSlot"); __member(slot, "slot_index", () => i); __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return __host.mslink(ob.__h, i); }, function (v) { __host.mslink(ob.__h, i, String(v)); }); return slot; })); });
   __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { __host.msset(this.__h, null, h); return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
 }
 function __text_members(p) {
   __method(p, "as_string", function () { return __host.text(this.__h); });
-  __method(p, "clear", function () { __host.settext(this.__h, ""); });
+  __method0(p, "clear", function () { __host.settext(this.__h, ""); });
 }
 function __nodetree_members(p, type) {
-  __member(p, "interface", function () {
-    if ((type === "NodeTree" || type === "GeometryNodeTree") && __host.geoInterface(this.__h)) return __geometryInterface(this);
-    const tree = this, iface = __geometryInterfaceMetadata({}, tree);
-    __member(iface, "items_tree", function () { return __wrap(__host.get(tree.__h, "interface_items").__r); });
-    __method(iface, "new_socket", function (name, opts) {
-      let nm = name, o = opts === undefined || opts === null ? {} : opts;
-      if (name !== null && typeof name === "object" && !Array.isArray(name)) { o = name; nm = o.name; }
-      const in_out = o.in_out === undefined ? "INPUT" : String(o.in_out);
-      const socket_type = o.socket_type === undefined ? "NodeSocketFloat" : String(o.socket_type);
-      const description = o.description === undefined ? "" : String(o.description);
-      return __host.ntsock(tree.__h, String(nm), in_out, socket_type, description);
-    });
-    return iface;
+  __method(p, "studio_link_search", function (socket) {
+    return __host.nodelinksearch(this.__h, socket.__h);
   });
+  __member(p, "interface", function () { return __geometryInterface(this); });
 }
 function __spline_members(p) {
   __method(p, "calc_length", function (resolution = 0) {
@@ -727,20 +908,71 @@ function __curves_attr_view(cv, attr_name, domain, width, prop_name) {
   __method(dp, "foreach_set", function (attr, arr) { const f32 = arr instanceof Float32Array ? arr : new Float32Array(arr); __host.cvforeach(cv.__h, attr_name, domain, width, f32, true, "Float32Array"); });
   return dp;
 }
-function __curves_members(p) {
-  __member(p, "attributes", function () {
-    const cv = this, list = [];
-    __method(list, "new", function (...args) {
-      const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
-      const nm = __attr_name("attributes", name, undefined);
-      const ty = __attr_choice("attributes", "type", type, ["FLOAT", "FLOAT2", "FLOAT_VECTOR", "FLOAT_COLOR"]);
-      const dom = __attr_choice("attributes", "domain", domain, ["POINT", "CURVE"]);
-      const width = { FLOAT: 1, FLOAT2: 2, FLOAT_VECTOR: 3, FLOAT_COLOR: 4 }[ty];
-      __host.cvattrnew(cv.__h, nm, ty, dom);
-      return { name: nm, domain: dom, data_type: ty, data: __curves_attr_view(cv, nm, dom, width, width === 1 ? "value" : "vector") };
-    });
-    return list;
+function __pointGeometryAttributeRows(owner) {
+  return __host.apidata("geometry_attributes",owner.__h);
+}
+function __pointGeometryAttribute(owner, [name, domain, data_type, size]) {
+  const width = __meshAttributeWidths[data_type] ?? 1;
+  const vector = ["FLOAT2", "FLOAT_VECTOR", "FLOAT4"].includes(data_type);
+  const color = data_type.endsWith("_COLOR");
+  const key = vector ? "vector" : color ? "color" : "value";
+  const io = (i, srgb, ...args) => __host.apidata("geometry_attribute_io", owner.__h, name, i, srgb, ...args);
+  const p = {};
+  const foreach = (write, prop, buffer) => {
+    if (prop !== key && !(color && prop === "color_srgb")) {
+      throw __err(TypeError, "unknown attribute value property", "RNA_TYPE");
+    }
+    if (data_type === "STRING") __attribute_string_foreach_error();
+    if (buffer?.length !== size * width) {
+      throw __err(RangeError, "wrong attribute buffer length", "RNA_RANGE");
+    }
+    if (write) io(null, prop === "color_srgb", __unwrap(buffer));
+    else {
+      const column = io(null, prop === "color_srgb");
+      if (ArrayBuffer.isView(buffer)) buffer.set(column);
+      else for (let index = 0; index < column.length; ++index) buffer[index] = column[index];
+    }
+  };
+  __method(p, "foreach_get", (prop, buffer) => foreach(false, prop, buffer));
+  __method(p, "foreach_set", (prop, buffer) => foreach(true, prop, buffer));
+  const data = __indexed_view(p, () => size, i => {
+    const item = __typedValue({}, __rnaAttributeValue[data_type]);
+    const get = () => io(i, false), set = v => io(i, false, __unwrap(v));
+    if (data_type === "FLOAT4X4") {
+      __member(item, key, () => __Matrix.__owned(get, set, 4), v => set(__matrix_column(v)));
+    } else if (data_type === "STRING") {
+      __member(item, key, () => Uint8Array.from(get()), v => set(__attribute_bytes(v)));
+    } else if (vector || color || data_type === "QUATERNION") {
+      __member(item, key, () => __custom_vec(width, data_type === "QUATERNION" ? "q" : "v", get, set), set);
+    } else {
+      __member(item, key, get, set);
+    }
+    if (color) __member(item, "color_srgb",
+      () => __custom_vec(4, "v", () => io(i, true), v => io(i, true, v)),
+      v => io(i, true, __unwrap(v)));
+    return item;
   });
+  return __attributeRecord({name, domain, data_type, data}, owner, name, data_type);
+}
+function __pointGeometryAttributes(owner, type, domains) {
+  const list = {}, rows = () => __pointGeometryAttributeRows(owner);
+  const item = row => row === undefined ? null : __pointGeometryAttribute(owner, row);
+  __method(list, "get", (k, fallback = null) =>
+    item(typeof k === "number" ? rows()[k] : rows().find(row => row[0] === k)) ?? fallback);
+  __member(list, "active_index", () => __host.get(owner.__h, "attributes.active_index"),
+    v => __host.set(owner.__h, "attributes.active_index", v));
+  __member(list, "active", () => list.get(list.active_index));
+  __identify(list, () => owner, "attributes", type);
+  __method(list, "new", function (...args) {
+    const [name, type, domain] = __attr_args("attributes", args, ["name", "type", "domain"]);
+    const n = __host.apidata("geometry_attribute_new", owner.__h, __attr_name("attributes", name, undefined),
+      __attr_choice("attributes", "type", type, __attributeTypes), __attr_choice("attributes", "domain", domain, domains));
+    return list.get(n);
+  });
+  return __indexed_view(list, () => rows().length, i => item(rows()[i]));
+}
+function __curves_members(p) {
+  __member(p, "attributes", function () { return __pointGeometryAttributes(this, "AttributeGroupCurves", ["POINT", "CURVE"]); });
 }
 const __EBC = new Map();
 const __EBP = {};
@@ -891,6 +1123,7 @@ function __curveMapping(h, defaultHandle = "AUTO", field = null) {
     };
     const makeCurve = (ci) => {
       const crv = {};
+      __member(crv, "__curve_index", () => ci);
       __adRna(crv, "CurveMap");
       __member(crv, "points", () => {
         const proto = {};
@@ -932,7 +1165,7 @@ function __curveMapping(h, defaultHandle = "AUTO", field = null) {
       __member(proto, "length", () => read().curves.length);
       return __indexed_view(proto, () => read().curves.length, makeCurve);
     });
-    __method(mapping, "update", () => {
+    __method0(mapping, "update", () => {
       const s = read();
       for (const pts of s.curves) {
         if (s.use_clip) {
@@ -950,7 +1183,14 @@ function __curveMapping(h, defaultHandle = "AUTO", field = null) {
       }
       save(s);
     });
-    __method(mapping, "initialize", () => {
+    __method(mapping, "evaluate", (curve, position) => {
+      if (curve?.curve !== undefined) { position = curve.position; curve = curve.curve; }
+      const channel = curve?.__curve_index;
+      if (channel === undefined) throw __err(TypeError, "CurveMapping.evaluate: expected a CurveMap", "RNA_TYPE");
+      return __host.apidata("curve_mapping_evaluate", h, field, channel, position);
+    });
+    __method0(mapping, "reset_view", () => { __host.apidata("curve_mapping_reset_view", h, field); });
+    __method0(mapping, "initialize", () => {
       if (field === null) __host.cminit(h);
       else __host.apidata("curve_mapping_property",h,"initialize",field);
     });
@@ -964,14 +1204,25 @@ function __proto(type) {
   if (__SUBS[type] !== undefined) __hidden(p, "__subs", __SUBS[type]);
   if (type === "Object") __object_members(p);
   else if (type === "Text") __text_members(p);
+  else if (type === "TextureNodeTree") {
+    __nodetree_members(p, type);
+    __method(p, "studio_texture_preview", function (node) {
+      return __host.apidata("node_editor_texture_preview", this.__h, node?.__h ?? null);
+    });
+  }
   else if (type === "Node") __node_members(p);
   else if (type === "NodeSocket") __member(p, "links", function () {
     const ref = __host.get(this.__h, "links");
     return __wrap(ref.__r).values();
   });
-  else if (type === "NodeTree" || type === "ShaderNodeTree" || type === "CompositorNodeTree" || type === "GeometryNodeTree" || type === "TextureNodeTree") __nodetree_members(p, type);
+  else if (type === "NodeTree" || type === "ShaderNodeTree" || type === "CompositorNodeTree" || type === "GeometryNodeTree") __nodetree_members(p, type);
   else if (type === "Curves") __curves_members(p);
   else if (type === "Spline") __spline_members(p);
+  // `"body" in curve` tells a text curve from the other legacy curves.
+  else if (type === "TextCurve") for (const name of ["body", "body_format"]) {
+    __member(p, name, function () { return __out(this.__h, name, __host.get(this.__h, name)); },
+      function (v) { __host.set(this.__h, name, __unwrap(v)); });
+  }
   __renderMembers(p, type);
   __freestyleMembers(p, type);
   __modifiersMembers(p, type);
@@ -988,7 +1239,7 @@ function __proto(type) {
 }
 
 /* ---- collections ---- */
-const __CG = function (k) { if (k === "then" || k === "toJSON") return undefined; const n = +k; const e = Number.isInteger(n) && String(n) === k ? __host.at(this.__h, n) : __host.key(this.__h, k); return e < 0 ? undefined : (this.__eb ? __wrap_eb(e) : __wrap(e)); };
+const __CG = function (k) { if (k === "then" || k === "toJSON") return undefined; const n = +k; const at = Number.isInteger(n) && String(n) === k; const e = at ? __host.at(this.__h, n) : __host.key(this.__h, k); return e < 0 ? undefined : (this.__eb ? __wrap_eb(e) : __noted(__wrap(e), this.__h, at ? n : k, false)); };
 const __CS = function (k, value) {
   if (k === "active" && this.__armatureBones) return __set_active_bone.call(this, value);
   const index = +k;
@@ -1000,18 +1251,24 @@ const __CS = function (k, value) {
 const __CD = function (k) { throw __err(TypeError, this.__type + "['" + k + "']: collections are changed through their functions (remove, unlink, ...)", "RNA_TYPE"); };
 const __CB = {};
 __member(__CB, "length", function () { return __host.len(this.__h); });
-__method(__CB, "get", function (k, d) { const e = typeof k === "number" ? __host.at(this.__h, k) : __host.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); });
+__method(__CB, "get", function (k, d) { const e = typeof k === "number" ? __host.at(this.__h, k) : __host.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __noted(__wrap(e), this.__h, typeof k === "number" ? k : String(k), false); });
 __method(__CB, "at", function (i) { return this.get(i); });
 __method(__CB, "values", function () {
   const items = __host.items(this.__h, true);
-  for (let i = 0; i < items.length; ++i) items[i] = __wrap(items[i]);
+  for (let i = 0; i < items.length; ++i) items[i] = __noted(__wrap(items[i]), this.__h, i, false);
   return items;
 });
-__method(__CB, Symbol.iterator, function () { return this.values()[Symbol.iterator](); });
+__method(__CB, Symbol.iterator, function () {
+  if (this.values !== __CB.values) return this.values()[Symbol.iterator]();
+  const owner = this.__h, items = __host.items(owner, true);
+  return __iter(items.length, __origins === null
+    ? i => __wrap(items[i])
+    : i => __noted(__wrap(items[i]), owner, i, false));
+});
 __collection_protocol(__CB);
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
 __method(__CB, "remove", function (item, opts) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } let do_unlink = true; if (typeof opts === "boolean") { do_unlink = opts; } else if (opts !== undefined && opts !== null && typeof opts === "object" && opts.do_unlink !== undefined) { do_unlink = !!opts.do_unlink; } __host.remove(this.__h, __unwrap(item), do_unlink); });
-__method(__CB, "clear", function () { __host.collclear(this.__h); });
+__method0(__CB, "clear", function () { __host.collclear(this.__h); });
 __method(__CB, "link", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".link(item): item is a data-block", "RNA_TYPE"); } __host.link(this.__h, __unwrap(item)); });
 __method(__CB, "append", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".append(item): item is a data-block", "RNA_TYPE"); } __host.link(this.__h, __unwrap(item)); });
 __method(__CB, "unlink", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".unlink(item): item is a data-block", "RNA_TYPE"); } __host.unlink(this.__h, __unwrap(item)); });
@@ -1020,20 +1277,19 @@ __method(__CB, "write", function () { __host.fnrefuse(this.__type, "write"); });
 __method(__CB, "toString", function () { return "<" + this.__type + ">"; });
 
 /* ---- wrappers ---- */
-const __WC = new Map();
+const __WC = Object.create(null);
 let __OBJECT_PROTO;
 function __wrap(h) {
   if (h >= 0x100000000 && h < 0x200000000) {
     h -= 0x100000000;
-    const known = __WC.get(h); if (known !== undefined) return known;
+    const known = __WC[h]; if (known !== undefined) return known;
     const o = __host.hi(__OBJECT_PROTO ??= __proto("Object"), __RG, __RS, __RD);
-    __WC.set(h, __hidden(o, "__h", h));
-    return o;
+    return __WC[h] = __hidden(o, "__h", h);
   }
   if (h === null || h === undefined || h < 0) return null;
   const mesh = h >= 0x200000000;
   if (mesh) h -= 0x200000000;
-  const known = __WC.get(h); if (known !== undefined) return known;
+  const known = __WC[h]; if (known !== undefined) return known;
   const info = mesh ? "Mesh" : __host.info(h, true);
   let o;
   if (info === "Mesh") {
@@ -1045,7 +1301,18 @@ function __wrap(h) {
   }
   else if (info.k === "coll") {
     const p = Object.create(__CB); __hidden(p, "__type", info.t);
+    if (info.p !== undefined) __identify(p, () => __wrap(info.p), info.of, __COLLECTION_RNA[info.of]);
     if (info.of === "nodes") { __nodes_install(p); }
+    if (info.owner === "Area" && info.of === "spaces") {
+      __member(p,"active",function(){return __out(this.__h,"active",__host.get(this.__h,"active"));});
+    }
+    if (info.owner === "SpaceNodeEditor" && info.of === "path") {
+      const space=info.parent;
+      __adRna(p,"SpaceNodeEditorPath");
+      __method(p,"start",tree=>__host.apidata("node_editor_path_start",space,(tree?.node_tree??tree)?.__h??null));
+      __method(p,"append",(tree,node)=>__host.apidata("node_editor_path_append",space,(tree?.node_tree??tree)?.__h,(tree?.node??node)?.__h));
+      __method(p,"pop",()=>__host.apidata("node_editor_path_pop",space));
+    }
     __renderCollection(p, info);
     __freestyleCollection(p, info);
     __modifiersCollection(p, info);
@@ -1092,13 +1359,10 @@ function __wrap(h) {
     __hidden(o, "__rna_label", info.label);
   }
   else { throw new TypeError("not a data-block handle"); }
-  __hidden(o, "__h", h); __WC.set(h, o); return o;
+  return __WC[h] = __hidden(o, "__h", h);
 }
-__host.global("__wrap", __wrap);
-
 /* ---- D and C ---- */
-const __DH = __host.root(0);
-const __CH = __host.root(1);
+let __DH, __CH, __D, __C;
 const __DP = {};
 __method(__DP, "orphans_purge", function (opts) {
   const o = opts === undefined || opts === null ? {} : opts;
@@ -1108,11 +1372,12 @@ __method(__DP, "orphans_purge", function (opts) {
   return __host.purge(do_local, do_linked, do_rec);
 });
 __adData(__DP);
-const __D = __host.hi(__DP, function (k) {
+function __dataGet(k) {
   if (k === "then" || k === "toJSON") return undefined;
   const r = __host.get(__DH, k);
   return r === undefined ? undefined : __out(__DH, k, r);
-}, function (k) { throw __err(TypeError, "bpy.data." + k + " is read-only; change data through its collections (D.objects.new, D.objects.remove, ...)", "RNA_READ_ONLY"); });
+}
+function __dataSet(k) { throw __err(TypeError, "bpy.data." + k + " is read-only; change data through its collections (D.objects.new, D.objects.remove, ...)", "RNA_READ_ONLY"); }
 function __ray_options(options, depsgraph) {
   if (options && typeof options === "object") { depsgraph = options.depsgraph; options = options.distance; }
   if (depsgraph !== undefined && depsgraph !== null) __adRequireGraph(depsgraph);
@@ -1127,7 +1392,8 @@ __cmember("blend_data", function () { return __D; });
 __cmember("mode", function () { return __host.get(__CH, "mode"); });
 __vseContext(__CP);
 __adCtxMembers(__CP);
-const __C = __host.hi(__CP, function (k) { return undefined; }, function (k) { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); });
+function __contextGet() { return undefined; }
+function __contextSet(k) { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); }
 
 /* ---- bpy.ops ---- */
 const __OM = new Map();
@@ -1138,14 +1404,83 @@ function __finite(k, v) { if (typeof v === "number" && !Number.isFinite(v)) { th
 function __names(o) { o = __opargs("the arguments", o); const r = {}; for (const k of Object.keys(o)) { if (o[k] !== undefined) { r[k] = __nm(o[k]); } } return JSON.stringify(r, __finite); }
 /* A context override names its objects by what they are, not by a name another may share. */
 function __ov(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? { __r: v.__h } : Array.isArray(v) ? v.map(__ov) : v; }
-function __over(o) { o = __opargs("the context override", o); const r = Object.create(null); for (const k of Object.keys(o)) { r[k] = __ov(o[k]); } return JSON.stringify(r, __finite); }
+function __over(o) { o = __opargs("the context override", o); const r = Object.create(null); for (const k of Object.keys(o)) { const format = k === "image_format" ? __imageFormatScenes.get(o[k]) : undefined; r[k] = format === undefined ? __ov(o[k]) : {__r: format}; } return JSON.stringify(r, __finite); }
 function __opwarn(id) { try { const w = __blops_take_warnings(); if (w.length) { __host.warn(id, JSON.stringify(w)); for (let i = 0; i < w.length; i++) { __blops_report_warning(w[i]); } } } catch (e) {} }
 function __script_op(id, context, data, kw, override) {
-  /* Check the run's policy, and leave no partial changes if the JS operator throws. */
+  /* Policy arguments are names; replay arguments preserve RNA identity and JS types. */
   __host.opcheck(id, __names(kw));
-  __host.opbegin();
-  let done = false;
-  try { const out = __blops_call(id, context, data, kw, override); done = true; return out; } finally { __host.opend(done); __opwarn(id); }
+  const record = __host.opbegin(data === __D ? id : null);
+  let done = false, finished = false, saved = null;
+  try {
+    if (record) {
+      try {
+        saved = [JSON.stringify(__record_repeat_arg(kw ?? {})), __native_table_override(context, data, override) ?? "{}"];
+      } catch (_) { /* A non-serializable operator invocation can run but cannot be repeated. */ }
+    }
+    const out = __blops_call(id, context, data, kw, override);
+    finished = record && __op_finished(out);
+    done = true;
+    return out;
+  } finally {
+    if (finished && saved !== null) __host.opend(done, id, saved[0], saved[1]);
+    else __host.opend(done);
+    __opwarn(id);
+  }
+}
+function __op_finished(result) {
+  return typeof result === "string" ? result.split("|").includes("FINISHED") : Array.from(result ?? []).includes("FINISHED");
+}
+function __record_repeat_arg(value) {
+  if (value === undefined) return { __undefined: true };
+  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value !== "object") throw new TypeError("unsupported repeat value");
+  if (value.__h !== undefined) return { __r: value.__h };
+  if (value instanceof Set) return { __set: Array.from(value, __record_repeat_arg) };
+  if (Array.isArray(value)) return value.map(__record_repeat_arg);
+  const unwrapped = __unwrap(value);
+  if (unwrapped !== value) return __record_repeat_arg(unwrapped);
+  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) {
+    throw new TypeError("unsupported repeat object");
+  }
+  return { __dict: Object.entries(value).map(([key, item]) => [key, __record_repeat_arg(item)]) };
+}
+function __restore_repeat_arg(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(__restore_repeat_arg);
+  if (Object.hasOwn(value, "__r")) return __wrap(value.__r);
+  if (Object.hasOwn(value, "__set")) return new Set(value.__set.map(__restore_repeat_arg));
+  if (Object.hasOwn(value, "__undefined")) return undefined;
+  return Object.fromEntries(value.__dict.map(([key, item]) => [key, __restore_repeat_arg(item)]));
+}
+function __script_repeat_context(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(__script_repeat_context);
+  if (Object.keys(value).length === 1 && Object.hasOwn(value, "__r")) return __wrap(value.__r);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, __script_repeat_context(item)]));
+}
+function __repeat_script(id, args, override_json) {
+  const redo = id === "ed.undo_redo";
+  if (redo ? args !== "{}" : id !== "screen.repeat_last" && id !== "screen.repeat_history") return null;
+  const last = __host.opredo_script_begin(override_json, id, args);
+  if (!last) return null;
+  if (last.cancelled) return ["CANCELLED"];
+  if (!redo) __host.opbegin(null);
+  let finished = false;
+  try {
+    const context = __script_repeat_context(last.context);
+    if (last.python && __host.pyregistered(last.id)) {
+      finished = __op_finished(__host.pyinvoke(last.id, JSON.stringify(last.arguments), __over(context)));
+    } else if (!last.python && __blops_has(last.id)) {
+      const properties = __restore_repeat_arg(last.arguments);
+      if (__script_poll(last.id, __C, __D, context)) finished = __op_finished(__script_op(last.id, __C, __D, properties, context));
+    } else {
+      __host.warn(last.id, JSON.stringify(["The script operator is no longer registered"]), true);
+    }
+    return [finished && id !== "screen.repeat_last" ? "FINISHED" : "CANCELLED"];
+  } finally {
+    if (redo) __host.opredo_script_end(finished);
+    else __host.opend(finished, last.id, JSON.stringify(last.arguments), JSON.stringify(last.context), last.python);
+  }
 }
 function __script_poll(id, context, data, override) {
   try { __host.opcheck(id, null, true); } catch (e) { return false; }
@@ -1165,13 +1500,26 @@ function __session_op(id, kw) {
 function __session_poll(id) {
   try { __host.opcheck(id, null, true); return true; } catch (e) { return false; }
 }
+const __OPCTX = new Set(["INVOKE", "EXEC"].flatMap(function (k) { return ["DEFAULT", "REGION_WIN", "REGION_CHANNELS", "REGION_PREVIEW", "AREA", "SCREEN"].map(function (r) { return k + "_" + r; }); }));
 function __opfn(id) {
   const valid = id === id.trim() && /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/i.test(id);
   const f = function (kw, override) {
     if (!valid) throw __err(TypeError, "operator must be a 'category.name' identifier", "RNA_TYPE");
+    /* bpy's positional arguments: an execution context, then the undo flag. */
+    if (typeof kw === "string") {
+      if (!__OPCTX.has(kw)) throw __err(TypeError, 'expected a string enum in ' + [...__OPCTX].join(", ") + ', not "' + kw + '"', "RNA_TYPE");
+      const at = typeof override === "boolean" ? 2 : 1;
+      override = Object.assign({ operator_context: kw }, arguments[at + 1] ?? {});
+      kw = arguments[at];
+    }
     override = __adActiveOverride(override);
+    __host.pyoff(id, false, kw?.filepath, kw?.module);
+    if (__host.pyregistered(id)) return __host.pyinvoke(id, __names(kw), override == null ? null : __over(override));
     if (__host.hasop(id)) {
-      return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
+      const args = __names(kw), context = override === undefined || override === null ? null : __over(override);
+      const repeated = __repeat_script(id, args, context);
+      if (repeated !== null) return repeated;
+      return __after_xr_op(id,__host.op(id, args, context),context);
     }
     if (__blops_has(id)) return __script_op(id, __C, __D, kw, override);
     if (id === __SESSION_OP) return __session_op(id, kw);
@@ -1179,6 +1527,8 @@ function __opfn(id) {
     return __host.op(id, __names(kw), override === undefined || override === null ? null : __over(override));
   };
   f.poll = function (override) {
+    if (valid && __host.pyoff(id, true)) return false;
+    if (valid && __host.pyregistered(id)) return __host.pyinvoke(id, null, override == null ? null : __over(override));
     if (valid && __host.hasop(id)) {
       override = __adActiveOverride(override);
       return __host.op(id, null, override === undefined || override === null ? null : __over(override));
@@ -1211,9 +1561,16 @@ function __native_table_override(context, data, override) {
   return __over(Object.assign(targets, __opargs("the context override", override)));
 }
 /* The operator table a program imports uses the same native priority as bpy.ops. */
-function __table_has(id) { return __host.hasop(id) || __blops_has(id) || id === __SESSION_OP || (__baku_native_operator?.(id) ?? false); }
+function __table_has(id) { return __host.pyregistered(id) || __host.hasop(id) || __blops_has(id) || id === __SESSION_OP || (__baku_native_operator?.(id) ?? false); }
 function __table_call(id, context, data, kw, override) {
-  if (__host.hasop(id)) { return __host.op(id, __names(kw), __native_table_override(context, data, override)); }
+  __host.pyoff(id, false, kw?.filepath, kw?.module);
+  if (__host.pyregistered(id)) return __host.pyinvoke(id, __names(kw), __native_table_override(context, data, override));
+  if (__host.hasop(id)) {
+    const args = __names(kw), targets = __native_table_override(context, data, override);
+    const repeated = __repeat_script(id, args, targets);
+    if (repeated !== null) return repeated;
+    return __after_xr_op(id,__host.op(id, args, targets),targets);
+  }
   if (!__blops_has(id)) {
     if (id === __SESSION_OP) return __session_op(id, kw);
     if (__baku_native_operator?.(id)) return __baku_native_required("bpy.ops." + id);
@@ -1221,7 +1578,9 @@ function __table_call(id, context, data, kw, override) {
   }
   return __script_op(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, kw, override);
 }
-function __table_poll(id, context, data, override) {
+function __table_poll(id, context, data, override, args) {
+  if (__host.pyoff(id, true, args?.filepath, args?.module)) return false;
+  if (__host.pyregistered(id)) return __host.pyinvoke(id, null, __native_table_override(context, data, override));
   if (__host.hasop(id)) {
     let targets;
     try { targets = __native_table_override(context, data, override); } catch (e) { return false; }
@@ -1235,7 +1594,8 @@ function __table_poll(id, context, data, override) {
   return __script_poll(id, context === undefined || context === null ? __C : context, data === undefined || data === null ? __D : data, override);
 }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __host.hi(Object.prototype, function (n) { if (n === "then" || n === "toJSON") return undefined; let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
-const __ops = __host.hi(Object.prototype, function (m) { return m === "then" || m === "toJSON" ? undefined : __opmod(m); }, undefined);
+let __ops;
+function __operatorGet(m) { return m === "then" || m === "toJSON" ? undefined : __opmod(m); }
 
 /* ---- bpy.path ---- */
 function __path_error(message) { return __err(TypeError, message, "RNA_TYPE"); }
@@ -1331,22 +1691,76 @@ const __path = {
   native_pathsep(path) { path = __path_str("native_pathsep", "path", path); if (!__host.windows) { return path.replace(/\\/g, "/"); } return path.startsWith("//") ? "//" + __native(path.slice(2)) : __native(path); },
 };
 
+function __after_xr_op(id, result, targets) {
+  if (id==="wm.xr_session_toggle" && __xr("is_running")) {
+    try {
+      __host.pyxrstart(targets);
+      for(const callback of [...__app.handlers.xr_session_start_pre]) callback(null);
+    } finally {
+      __xr("begin");
+    }
+  }
+  return result;
+}
+
 const __app = Object.create(null);
 for (const [name, value] of Object.entries({
-  version: Object.freeze([5, 3, 1]), version_string: "5.3.1", background: true, autoexec: false,
-  build_options: Object.freeze({fluid: true, openvdb: true}),
+  version: Object.freeze([5, 3, 1]), version_string: "5.3.1", autoexec: false,
+  build_options: Object.freeze({fluid: true, openvdb: true, get xr_openxr(){return __host.xr_supported;}}),
+  handlers: Object.freeze({xr_session_start_pre:[],persistent:f=>f}),
 })) {
   Object.defineProperty(__app, name, {value, enumerable: true});
 }
+Object.defineProperty(__app, "background", {get: () => __host.apidata("background"), enumerable: true});
 Object.defineProperty(__app, "tempdir", {get: () => __host.tempdir(), enumerable: true});
 Object.freeze(__app);
-/* The native operators' bodies reach bpy through this one handle. */
-__blops_bind({ data: __D, context: __C, ops: __ops, app: __app, get path() { return __path; } });
-const __types = Object.freeze({ Bone: Object.freeze({
+const __typeSchema = new Map();
+const __typePrototype = Object.freeze({ Bone: Object.freeze({
   AxisRollFromMatrix: __apiAxisRollFromMatrix, MatrixFromAxisRoll: __apiMatrixFromAxisRoll,
+  get bl_rna() { return __adMeta("Bone"); },
 }) });
-export { __D as data, __C as context, __ops as ops, __path as path, __types as types, __table_has, __table_call, __table_poll };
-export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, app: __app, types: __types });
-
-/* fs: reading a member it does not have throws a TypeError naming its methods, at the read. */
-{ const __ba_fs = __host.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __host.global("fs", __ba_fs); }
+let __types;
+function __lookupType(name) {
+  if (typeof name !== "string" || name === "then" || name === "toJSON") return undefined;
+  if (Object.hasOwn(__xrTypes,name)) return __xrTypes[name];
+  if (__typeSchema.has(name)) return __typeSchema.get(name);
+  const raw = __host.apidatameta("type", name);
+  if (raw == null) return undefined;
+  const type = Object.freeze({ bl_rna: __adMeta(name, raw) });
+  __typeSchema.set(name, type);
+  return type;
+}
+const __utils = Object.freeze({
+  registered_panels: (override) => override===undefined?__host.pypanels():__host.pypanels(__over(override)),
+  python_draw_spaces: () => __host.pydraw(),
+  python_draw: (space, view, context) => __host.pydraw(space, view, __over(context)),
+  python_addons: () => __host.pyaddons(),
+  console_history: space => __host.pyconsole(space?.__h),
+});
+/* The interface runtime's record packing and RNA metadata. */
+function __ui_pack(tree) { return __host.uipack(tree); }
+function __ui_presets(dir) { return __host.uipresets(dir); }
+function __ui_meta(type) { return __host.uimeta(type); }
+function __ui_region_categories(region, categories) { return __host.uicategories(region, categories); }
+function __fsGet(k) {
+  if (k === "then" || k === "toJSON") return undefined;
+  throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : ""));
+}
+function __initialize_bpy(rna, fs) {
+  // Copy the run's host functions; reassigning a global must not redirect RNA.
+  __host = Object.freeze({...rna});
+  __host.global("__wrap", __wrap);
+  __DH = __host.root(0);
+  __CH = __host.root(1);
+  __D = __host.hi(__DP, __dataGet, __dataSet);
+  __C = __host.hi(__CP, __contextGet, __contextSet);
+  __ops = __host.hi(Object.prototype, __operatorGet, undefined);
+  __types = __host.hi(__typePrototype, __lookupType);
+  __blops_bind({ data: __D, context: __C, ops: __ops, app: __app, get path() { return __path; } });
+  const boundFs = __host.hi(Object.prototype, __fsGet);
+  for (const k of Object.keys(fs)) Object.defineProperty(boundFs, k, { value: fs[k], enumerable: true });
+  __host.global("fs", boundFs);
+  return Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, app: __app, types: __types, utils: __utils });
+}
+export { __D as data, __C as context, __ops as ops, __path as path, __app as app, __types as types, __utils as utils, __table_has, __table_call, __table_poll, __ui_pack, __ui_meta, __ui_presets, __ui_region_categories, __track_origins, __wrap };
+export default __initialize_bpy(__rna, fs);

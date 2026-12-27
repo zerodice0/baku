@@ -1,7 +1,8 @@
 use super::data_blocks::operator_bool;
 use super::mesh_edit::object_world_dmat4;
 use super::*;
-use glam::{DMat4, DVec3};
+use glam::{DMat4, DVec3, Mat4, Vec3};
+use super::screen_view::snap::{edit_center,edit_snap,pose_heads,pose_snap,set_location,AutoKey};
 
 const FINISHED: &str = "FINISHED";
 const CANCELLED: &str = "CANCELLED";
@@ -61,9 +62,7 @@ fn snap_cursor<const MODE:u8>(e: &mut NativeEngine, _: &Map<String, Value>, t: &
             DVec3::ZERO
         }
         2=>{
-            let (_,space)=t.area_space(e).ok_or_else(||ShimError::missing("no 3D view"))?;
-            let grid=f64::from(e.value(space)?.float("grid"));
-            if !grid.is_finite()||grid<=0.{return Err(ShimError::value("3D view has no positive grid scale"));}
+            let grid = f64::from(super::viewport::grid_spacing(e, t)?);
             let p=DVec3::from_array(e.value(scene)?.floats::<3>("cursor.location").map(f64::from));
             p.map(|n|((n/grid)+0.5).floor()*grid)
         }
@@ -172,56 +171,130 @@ fn matrices(e: &NativeEngine, t: &Targets) -> Rna<Vec<(Handle, DMat4)>> {
     let mut out = Vec::with_capacity(objects.len());
     for &object in &objects {
         let record = e.value(object)?;
-        if record.int("mode") != 0 {
-            return Err(ShimError::unsupported("snapping edit-mode components requires their transform selection"));
-        }
         if record.ptr("id.lib") != 0 { continue; }
-        if record.list("constraints").next().is_some() || record.int("protectflag") & 7 != 0 || objects.iter().any(|h| h.old() == record.ptr("parent")) {
-            return Err(ShimError::unsupported(format!("snapping constrained or locked object '{}' or an object with a selected parent", record.id_name())));
-        }
         out.push((object, object_world_dmat4(e, object)?));
     }
     Ok(out)
 }
 
-fn snapped_location(e: &NativeEngine, object: Handle, world: DMat4, at: DVec3) -> Rna<DVec3> {
-    let record = e.evaluated_value(object)?;
-    if record.ptr("parent") == 0 {
-        return Ok(at - DVec3::from_array(record.floats::<3>("dloc").map(f64::from)));
+fn snapped_location(e:&NativeEngine,object:Handle,world:DMat4,at:DVec3)->Rna<Vec3> {
+    // Between frame changes only the evaluated channels hold animated values; a value
+    // written since the last frame change stays in the document.
+    let mut loc=Vec3::from_array(e.evaluated_value(object)?.floats("loc"));
+    let authored=e.value(object)?.floats::<3>("loc");
+    let sampled=e.animated_values(object,"location",3)?.unwrap_or_default();
+    for (i,value) in sampled.into_iter().enumerate().take(3) {
+        if e.is_animated_write_held(object,"location",i as i32) {loc[i]=authored[i];}
+        else if let Some(value)=value {loc[i]=value;}
     }
-    let basis = e.get_json(object, "matrix_basis")?;
-    let basis: [f64; 16] = serde_json::from_value(basis).map_err(|_| ShimError::value("invalid object basis matrix"))?;
-    if world.determinant().abs() <= 1e-30 {
-        return Err(ShimError::unsupported("cannot snap with a singular parent transform"));
-    }
-    let local_delta = (DMat4::from_cols_array(&basis) * world.inverse()).transform_vector3(at - world.w_axis.truncate());
-    Ok(DVec3::from_array(record.floats::<3>("loc").map(f64::from)) + local_delta)
+    let delta=(at-world.w_axis.truncate()).as_vec3();
+    Ok(loc+e.object_local_translation(object,world.as_mat4(),delta)?)
 }
 
-fn snap_to_grid(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let (_, space) = t.area_space(e).ok_or_else(|| ShimError::missing("no 3D view"))?;
-    let scale = f64::from(e.value(space)?.float("grid"));
-    if !scale.is_finite() || scale <= 0. { return Err(ShimError::value("3D view has no positive grid scale")); }
-    let objects = matrices(e, t)?;
-    if objects.is_empty() { return Ok(CANCELLED); }
-    for (object, mat) in objects {
-        let at = mat.w_axis.truncate().map(|n| ((n / scale) + 0.5).floor() * scale);
-        let loc = snapped_location(e, object, mat, at)?;
-        e.set_json(object, "location", json!(loc.to_array()))?;
+fn active_mode(e:&NativeEngine,t:&Targets)->i64 {
+    t.active(e).and_then(|h|e.value(h).ok()).map_or(0,|object|object.int("mode"))
+}
+
+/// Component snapping acts on the active object's mode even when it is not selected.
+fn mode_objects(e:&NativeEngine,t:&Targets)->Rna<Vec<Handle>> {
+    let mut objects=t.selected(e)?;
+    if let Some(active)=t.active(e)&&!objects.contains(&active) {objects.push(active);}
+    Ok(objects)
+}
+
+fn selection_center(e:&NativeEngine,scene:Handle,objects:&[Handle])->Rna<Option<DVec3>> {
+    let mut seen=std::collections::HashSet::new();
+    let mut sum=DVec3::ZERO;
+    let mut lo=DVec3::splat(f64::INFINITY);
+    let mut hi=DVec3::splat(f64::NEG_INFINITY);
+    let mut count=0;
+    let mut include=|p:DVec3| {sum+=p;lo=lo.min(p);hi=hi.max(p);count+=1;};
+    for &object in objects {
+        for (_,head) in pose_heads(e,object)? {include(head.as_dvec3());}
+        let raw=e.value(object)?;
+        if raw.int("mode")&1==0||!seen.insert(raw.ptr("data")) {continue;}
+        let matrix=object_world_dmat4(e,object)?;
+        if raw.int("type")==1 {
+            let mesh=e.mesh_edit_source_columns(object)?;
+            let selected=e.mesh_edit_selection(object)?;
+            for (i,p) in mesh.positions.iter().enumerate() {
+                if selected.flags[0][i]!=0&&selected.hidden[0][i]==0 {
+                    include(matrix.transform_point3(Vec3::from_array(*p).as_dvec3()));
+                }
+            }
+        }else{
+            for geometry in e.transform_geometry(object,scene)? {
+                let matrix=matrix*geometry.local_to_object;
+                for p in geometry.points.iter().filter(|p|p.selected&&!p.hidden&&p.center) {
+                    include(matrix.transform_point3(Vec3::from_array(p.position).as_dvec3()));
+                }
+            }
+        }
+    }
+    let bounds=e.value(scene)?.follow("toolsettings").is_some_and(|tool|tool.int("transform_pivot_point")==0);
+    Ok((count>0).then(||if bounds {(lo+hi)*0.5}else{sum/f64::from(count)}))
+}
+
+fn snap_to_grid(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
+    let scale = f64::from(super::viewport::grid_spacing(e, t)?);
+    let round=|p:DVec3|p.map(|n|((n/scale)+0.5).floor()*scale);
+    let scene=t.scene(e)?;
+    let mode=active_mode(e,t);
+    if mode&1!=0 {
+        let objects=mode_objects(e,t)?;
+        e.transaction(|e|edit_snap(e,scene,objects,|p|round(p.as_dvec3()).as_vec3(),reports))?;
+    }else if mode&64!=0 {
+        let objects=mode_objects(e,t)?;
+        let autokey=AutoKey::new(e,scene)?;
+        e.transaction(|e|pose_snap(e,objects,|p|round(p.as_dvec3()).as_vec3(),false,&autokey))?;
+    }else{
+        let autokey=AutoKey::new(e,scene)?;
+        for (object,mat) in matrices(e,t)? {
+            let at=round(mat.w_axis.truncate());
+            let loc=snapped_location(e,object,mat,at)?;
+            set_location(e,object,loc)?;
+            autokey.apply(e,object,object)?;
+        }
     }
     Ok(FINISHED)
 }
 
-fn snap_to_cursor(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn snap_to_cursor(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
     let use_offset = operator_bool(k, "use_offset", true)?;
     let use_rotation = operator_bool(k, "use_rotation", false)?;
-    let objects = matrices(e, t)?;
-    if objects.is_empty() { return Ok(CANCELLED); }
     let scene = t.scene(e)?;
     let cursor = e.get_json(scene, "cursor.matrix")?;
     let values: [f64; 16] = serde_json::from_value(cursor).map_err(|_| ShimError::value("invalid 3D cursor matrix"))?;
     let cursor = DMat4::from_cols_array(&values);
     let loc = cursor.w_axis.truncate();
+    let mode=active_mode(e,t);
+    if mode&(1|64)!=0 {
+        let objects=mode_objects(e,t)?;
+        let offset=if use_offset {
+            let active_element=e.value(scene)?.follow("toolsettings").is_some_and(|tool|tool.int("transform_pivot_point")==4);
+            let active=match t.active(e).filter(|_|active_element&&mode&1!=0) {
+                Some(h)=>edit_center(e,h)?.map(|p|object_world_dmat4(e,h).map(|m|m.transform_point3(p.as_dvec3()))).transpose()?,
+                None=>None,
+            };
+            match active {
+                Some(center)=>Some((loc-center).as_vec3()),
+                None=>selection_center(e,scene,&objects)?.map(|center|(loc-center).as_vec3()),
+            }
+        }else{None};
+        if !use_offset||offset.is_some() {
+            let target=|p:Vec3|offset.map_or(loc.as_vec3(),|d|p+d);
+            if mode&1!=0 {
+                e.transaction(|e|edit_snap(e,scene,objects,target,reports))?;
+            }else{
+                let autokey=AutoKey::new(e,scene)?;
+                e.transaction(|e|pose_snap(e,objects,target,true,&autokey))?;
+            }
+        }
+        return Ok(FINISHED);
+    }
+    let autokey=AutoKey::new(e,scene)?;
+    let objects = matrices(e, t)?;
+    if objects.is_empty() { return Ok(FINISHED); }
     let center = if use_offset {
         let pivot = e.ptr(scene, "tool_settings")?.map(|s| e.get_json(s, "transform_pivot_point")).transpose()?.unwrap_or(json!("MEDIAN_POINT"));
         match pivot.as_str() {
@@ -237,19 +310,48 @@ fn snap_to_cursor(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: 
     } else { loc };
     let delta = loc - center;
     let rotation = use_rotation.then(|| cursor.to_scale_rotation_translation().1);
+    let selected:std::collections::HashSet<_>=objects.iter().map(|(h,_)|h.old()).collect();
     for (object, mat) in objects {
-        let at = if use_offset { mat.w_axis.truncate() + delta } else { loc };
-        let local = snapped_location(e, object, mat, at)?;
-        if let Some(rot) = rotation {
-            let record = e.value(object)?;
-            if record.int("protectflag") & 56 != 0 {
-                return Err(ShimError::unsupported("'use_rotation'=true with locked rotation"));
+        if use_offset {
+            let mut parent=e.value(object)?.follow("parent");
+            let mut ancestor_moves=false;
+            while let Some(p)=parent {
+                if selected.contains(&p.old()) {ancestor_moves=true;break;}
+                parent=p.follow("parent");
             }
-            let (scale, _, _) = mat.to_scale_rotation_translation();
-            let target = DMat4::from_scale_rotation_translation(scale, rot, at);
-            e.set_json(object, "matrix_world", json!(target.to_cols_array()))?;
+            if ancestor_moves {continue;}
         }
-        e.set_json(object, "location", json!(local.to_array()))?;
+        let at=if use_offset {
+            loc+rotation.map_or(mat.w_axis.truncate()+delta-loc,|r|r*(mat.w_axis.truncate()+delta-loc))
+        }else{loc};
+        let local=snapped_location(e,object,mat,at)?;
+        if let Some(rot)=rotation {
+            let raw=e.value(object)?;
+            let scale=raw.field("scale").map_or_else(||raw.floats::<3>("size"),|value|value.floats::<3>(""));
+            let old_location=raw.floats::<3>("loc");
+            let locks=raw.int("protectflag");
+            let (path,bits)=match raw.int("rotmode") {
+                0=>("rotation_quaternion", [1<<9,8,16,32].as_slice()),
+                -1=>("rotation_axis_angle", [1<<9,8,16,32].as_slice()),
+                _=>("rotation_euler", [8,16,32].as_slice()),
+            };
+            let before=e.get_json(object,path)?;
+            let target=Mat4::from_scale_rotation_translation(mat.to_scale_rotation_translation().0.as_vec3(),rot.as_quat(),at.as_vec3());
+            e.set_json(object,"matrix_world",json!(target.to_cols_array()))?;
+            if locks&56!=0||locks&(1<<9)!=0 {
+                let mut after=e.get_json(object,path)?;
+                if let (Some(after),Some(before))=(after.as_array_mut(),before.as_array()) {
+                    for (i,&bit) in bits.iter().enumerate() {
+                        if locks&bit!=0 {after[i]=before[i].clone();}
+                    }
+                }
+                e.set_json(object,path,after)?;
+            }
+            e.set_vec(object,"scale",&scale)?;
+            e.set_vec(object,"location",&old_location)?;
+        }
+        set_location(e,object,local)?;
+        autokey.apply(e,object,object)?;
     }
     Ok(FINISHED)
 }

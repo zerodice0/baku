@@ -156,8 +156,29 @@ pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 pub const SHADER_CACHE_SIZE_CEILING: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetLibraryPreference {
+    pub name: String,
+    pub directory: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilePathPreferences {
+    pub asset_libraries: Vec<AssetLibraryPreference>,
+}
+
+impl FilePathPreferences {
+    pub fn asset_library_path(&self, name: &str) -> Option<&std::path::Path> {
+        self.asset_libraries.iter().find(|library| library.name == name)
+            .map(|library| library.directory.as_path())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BaConfig {
+    /// Named asset directories, as exposed in Blender's `preferences.filepaths`.
+    pub filepaths: FilePathPreferences,
     /// Whether GPU rendering / the GPU backend (Vulkan, Metal or OpenGL) is initialised: auto
     /// (when a usable GPU device exists), true, or false (GPU-free mode).
     pub gpu: GpuMode,
@@ -208,6 +229,8 @@ pub struct BaConfig {
     /// Read-only directories script.run imports module files from (script.run module_paths
     /// overrides them per call).
     pub script_module_paths: Vec<PathBuf>,
+    /// Local Python executable, or an empty string to keep Python disabled.
+    pub python_interpreter: String,
     /// Cap in bytes on the previous contents a session keeps of the files it writes, to restore
     /// them on a failed atomic script.run or a snapshot.restore.
     pub file_rollback_max_bytes: u64,
@@ -233,6 +256,7 @@ pub struct BaConfig {
 impl Default for BaConfig {
     fn default() -> Self {
         Self {
+            filepaths: FilePathPreferences::default(),
             gpu: GpuMode::Auto,
             gpu_env: None,
             default_engine: "BLENDER_EEVEE".to_string(),
@@ -250,6 +274,7 @@ impl Default for BaConfig {
             gpu_priority: std::collections::BTreeMap::new(),
             script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             script_module_paths: Vec::new(),
+            python_interpreter: String::new(),
             file_rollback_max_bytes: DEFAULT_FILE_ROLLBACK_MAX_BYTES,
             tasks: true,
             #[cfg(feature = "farm")]
@@ -547,6 +572,9 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MAX_SOURCE_BYTES") {
             self.script_max_source_bytes = parse_env("BAKU_SCRIPT_MAX_SOURCE_BYTES", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_PYTHON_INTERPRETER") {
+            self.python_interpreter = value;
         }
         if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MODULE_PATHS") {
             // The platform's path list (':'-separated, ';' on Windows); empty entries are dropped.

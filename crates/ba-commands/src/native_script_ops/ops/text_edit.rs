@@ -4,6 +4,7 @@ use super::data_blocks::{operator_bool, operator_int, operator_string};
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice, json};
 
 const FINISHED: &str = "FINISHED";
+const CANCELLED: &str = "CANCELLED";
 const SPACE_TEXT: i64 = 9;
 const TABS_AS_SPACES: i64 = 1 << 10;
 
@@ -54,11 +55,11 @@ fn ranges<'a>(line:&'a str,needle:&'a str,case:bool)->impl Iterator<Item=(usize,
 fn search(e:&mut NativeEngine,h:Handle,sp:Handle)->Rna<&'static str>{
     let v=e.value(sp)?;
     let term=v.string("findstr").to_owned();
-    if term.is_empty(){return Ok(FINISHED);}
+    if term.is_empty(){return Ok(CANCELLED);}
     let flags=v.int("flags");
-    if flags&64!=0{return Err(ShimError::unsupported("'use_find_all'=true searches across text blocks"));}
     let case=flags&256!=0;
-    let wrap=flags&32!=0;
+    let across=flags&64!=0;
+    let wrap=flags&32!=0 && !across;
     let cursor=e.apidata_text_positions(h)?.into_iter().max().unwrap();
     let lines=e.text_lines(h)?;
     let all=||lines.iter().enumerate().flat_map(|(row,line)|ranges(line,&term,case).map(move |(a,b)|{
@@ -66,6 +67,15 @@ fn search(e:&mut NativeEngine,h:Handle,sp:Handle)->Rna<&'static str>{
     }));
     let found=all().find(|[from,_]|*from>=cursor).or_else(||wrap.then(||all().next()).flatten());
     if let Some([from,to])=found {e.apidata_text_cursor(h,from,to,false)?;}
+    else if across {
+        let texts=e.items(ba_core::dom::Kind::Text);
+        if let Some(next)=texts.iter().position(|&text|text==h)
+            .and_then(|i|texts.get(i+1)).or_else(||texts.first()).copied()
+        {
+            e.apidata_text_editor_set_text(sp,next)?;
+            e.apidata_text_cursor(next,[0,0],[0,0],false)?;
+        }
+    }
     Ok(FINISHED)
 }
 fn find(e:&mut NativeEngine,_:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
@@ -75,12 +85,9 @@ fn set_selected<const REPLACE:bool>(e:&mut NativeEngine,_:&Map<String,Value>,t:&
     let h=text(e,t)?;
     let sp=text_editor(e,t)?;
     let selected=e.apidata_text_region(h,None,None,false)?;
-    if !selected.is_empty(){
-        let mut end=selected.len().min(255);
-        while !selected.is_char_boundary(end){end-=1;}
-        e.set_json(sp,if REPLACE{"replace_text"}else{"find_text"},json!(&selected[..end]))?;
-    }
-    if REPLACE{Ok(FINISHED)}else{search(e,h,sp)}
+    let end=selected.floor_char_boundary(selected.len().min(255));
+    e.set_json(sp,if REPLACE{"replace_text"}else{"find_text"},json!(&selected[..end]))?;
+    if REPLACE || selected.is_empty(){Ok(FINISHED)}else{search(e,h,sp)}
 }
 fn replace(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
     let h=text(e,t)?;
@@ -88,7 +95,7 @@ fn replace(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String
     let v=e.value(sp)?;
     let flags=v.int("flags");
     let needle=v.string("findstr").to_owned();
-    if needle.is_empty(){return Ok(FINISHED);}
+    if needle.is_empty(){return Ok(CANCELLED);}
     let replacement=v.string("replacestr").to_owned();
     let case=flags&256!=0;
     if !operator_bool(k,"all",false)?{
@@ -98,43 +105,49 @@ fn replace(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String
         }
         return search(e,h,sp);
     }
-    if flags&64!=0{return Err(ShimError::unsupported("'use_find_all'=true replaces across text blocks"));}
-    if replacement.contains('\n'){return Err(ShimError::unsupported(format!("'replace_text'={replacement:?} contains a line break for 'all'=true")));}
-    let mut lines=e.text_lines(h)?;
+    let lines=e.text_lines(h)?;
+    let mut out=Vec::with_capacity(lines.len());
     let mut end=None;
-    for (row,line) in lines.iter_mut().enumerate(){
+    for line in lines {
         let mut offset=0;
         let mut next=String::new();
-        for (a,b) in ranges(line,&needle,case){
-            if a<offset{continue;}
+        for (a,b) in ranges(&line,&needle,case) {
+            if a<offset {continue;}
             next.push_str(&line[offset..a]);
             next.push_str(&replacement);
             offset=b;
-            end=Some([row as i64,next.chars().count() as i64]);
+            let (added,column)=next.split('\n').enumerate().last().unwrap_or((0,""));
+            end=Some([(out.len()+added) as i64,column.chars().count() as i64]);
         }
-        if offset!=0 {next.push_str(&line[offset..]);*line=next;}
+        if offset==0 {out.push(line);}
+        else {next.push_str(&line[offset..]);out.extend(next.split('\n').map(str::to_owned));}
     }
-    if let Some(end)=end{e.set_text_lines(h,&lines)?;e.apidata_text_cursor(h,end,end,false)?;}
+    let Some(end)=end else {return Ok(CANCELLED);};
+    e.set_text_lines(h,&out)?;
+    e.apidata_text_cursor(h,end,end,false)?;
     Ok(FINISHED)
 }
 fn to_3d_object(e:&mut NativeEngine,k:&Map<String,Value>,t:&Targets,_:&mut Vec<String>)->Rna<&'static str>{
     let h=text(e,t)?;
     let scene=t.scene(e)?;
-    let cursor=e.value(scene)?.floats::<3>("cursor.location");
+    let y=super::viewport::Viewport::from_context(e,t).ok().map_or(glam::Vec3::Y,|viewport|viewport.inverse_view.transform_vector3(glam::Vec3::Y));
     let split=operator_bool(k,"split_lines",false)?;
     let lines=e.text_lines(h)?;
+    let count=lines.len();
     let rows=if split{lines}else{vec![lines.join("\n")]};
-    let count=rows.len();
     let master=e.ptr(scene,"master_collection")?.ok_or_else(||ShimError::missing("no scene collection"))?;
     let dest=e.ptr(e.view_layer()?,"active_layer_collection")?.map(|layer|e.ptr(layer,"collection")).transpose()?.flatten().unwrap_or(master);
     let mut last=None;
     for (i,mut row) in rows.into_iter().enumerate(){
-        if split&&i+1<count{row.push('\n');}
+        if split && row.is_empty() {continue;}
+        let newline=split && i+1<count;
+        if newline {row.push('\n');}
         let font=e.legacy_curve_new("Text","FONT")?;
         e.set_json(font,"body",json!(row))?;
-        let object=e.create_object("Text",Some(font))?;
-        if dest!=master {e.link_object(dest,object)?;e.unlink_object(master,object)?;}
-        e.set_json(object,"location",json!([cursor[0],cursor[1]-i as f32,cursor[2]]))?;
+        if newline {e.legacy_font_truncate(font,row.chars().count()-1)?;}
+        let object=e.create_unlinked_object("Text",Some(font))?;
+        e.link_object(dest,object)?;
+        if i!=0 {e.set_json(object,"location",json!((y*-(i as f32)).to_array()))?;}
         last=Some(object);
     }
     if let Some(object)=last {e.select(&[object],Some(object))?;}
@@ -176,17 +189,55 @@ fn new_text(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut V
 }
 
 fn insert(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let value = operator_string(kw, "text", "")?;
-    if value.is_empty() { return Ok("CANCELLED"); }
+    let value = operator_string(kw, "text", "")?.split('\0').next().unwrap_or_default();
     let h = text(e, t)?;
-    let editor = space(e, t).ok_or_else(|| ShimError::missing("expected a Text Editor"))?;
-    if e.value(editor)?.int("overwrite") != 0 {
-        return Err(ShimError::unsupported("text.insert in overwrite mode is not supported"));
+    let record = e.value(h)?;
+    if value.is_empty() || record.ptr("curl") == 0 { return Ok(CANCELLED); }
+    let overwrite = e.value(text_editor(e, t)?)?.int("overwrite") != 0;
+    let expand_tabs = value.contains('\t') && record.int("flags") & TABS_AS_SPACES != 0;
+    if !overwrite && !expand_tabs {
+        e.apidata_text_region(h, None, Some(value), false)?;
+        return Ok(FINISHED);
     }
-    if value.contains('\t') && e.value(h)?.int("flags") & TABS_AS_SPACES != 0 {
-        return Err(ShimError::unsupported("text.insert with tabs converted to spaces is not supported"));
+
+    let [cursor, selection] = e.apidata_text_positions(h)?;
+    let cursor_byte = record.int("curc").max(0) as usize;
+    let selection_byte = record.int("selc").max(0) as usize;
+    let (start, mut end, mut column, tail_field, tail_byte) = if cursor <= selection {
+        (cursor, selection, cursor_byte, "sell", selection_byte)
+    } else {
+        (selection, cursor, selection_byte, "curl", cursor_byte)
+    };
+    let mut remaining = 0;
+    if overwrite && let Some(line) = record.follow(tail_field)
+        && let Some(suffix) = line.data("line").and_then(|bytes| {
+            bytes.get(tail_byte..usize::try_from(line.int("len")).ok()?)
+        })
+    {
+        remaining = suffix.iter().filter(|&&b| b & 0xc0 != 0x80).count();
     }
-    e.apidata_text_region(h, None, Some(value), false)?;
+    let mut expanded = expand_tabs.then(|| String::with_capacity(value.len()));
+    for (index, ch) in value.chars().enumerate() {
+        let selected = index == 0 && cursor != selection;
+        // A newline always inserts; following characters overwrite the suffix on the new line.
+        if ch == '\n' {
+            column = 0;
+        } else if remaining != 0 && !selected {
+            remaining -= 1;
+            end[1] += 1;
+            column += ch.len_utf8();
+        } else if ch == '\t' && expand_tabs {
+            // Blender expands the first tab at the original cursor, before deleting selection.
+            let width = 4 - (if selected { cursor_byte } else { column }) % 4;
+            expanded.as_mut().unwrap().push_str(&"    "[..width]);
+            column += width;
+            continue;
+        } else {
+            column += ch.len_utf8();
+        }
+        if let Some(body) = &mut expanded { body.push(ch); }
+    }
+    e.apidata_text_region(h, Some([start, end]), Some(expanded.as_deref().unwrap_or(value)), false)?;
     Ok(FINISHED)
 }
 
@@ -374,7 +425,10 @@ fn delete(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Ve
         return Ok(FINISHED);
     }
     if direction.ends_with("WORD") {
-        return Err(ShimError::unsupported("text.delete by word is not supported"));
+        let lines=e.text_lines(h)?;
+        let other=word_step(&lines,a,direction=="NEXT_WORD");
+        if a!=other {e.apidata_text_region(h,Some([a,other]),Some(""),false)?;}
+        return Ok(FINISHED);
     }
     let [row, col] = a;
     let lines = e.text_lines(h)?;
@@ -483,6 +537,45 @@ fn word_char(ch: char) -> bool {
     ch == '_' || ch.is_alphanumeric()
 }
 
+fn delimiter(ch:char)->u8 {
+    match ch {
+        ','|'.'|'…'|'。'|'，'|'｡'=>1,
+        '{'|'}'|'['|']'|'('|')'|'【'|'】'|'（'|'）'=>2,
+        '+'|'-'|'='|'~'|'%'|'/'|'<'|'>'|'^'|'*'|'&'|'|'|'—'|'《'|'》'|'／'|'～'=>3,
+        '\''|'"'|'`'|'´'|'‘'|'’'|'“'|'”'=>4,
+        ' '|'\t'|'\n'=>5,
+        '\\'|'@'|'#'|'$'|':'|';'|'?'|'!'|'£'|'\u{80}'|'、'|'！'|'､'|'･'|'：'|'；'|'？'=>6,
+        _=>0,
+    }
+}
+
+fn word_step(lines:&[String],at:[i64;2],forward:bool)->[i64;2] {
+    let [mut row,mut col]=at;
+    let Some(line)=lines.get(row as usize) else {return at;};
+    if forward && col==line.chars().count() as i64 && (row+1)<lines.len() as i64 {
+        row+=1;col=0;
+    } else if !forward && col==0 && row>0 {
+        row-=1;col=lines[row as usize].chars().count() as i64;
+    }
+    let line=&lines[row as usize];
+    if forward {
+        let mut chars=line.chars().skip(col as usize);
+        if chars.next().is_some() {
+            col+=1;
+            let mut rest=chars.map(delimiter).peekable();
+            if let Some(&kind)=rest.peek() {col+=rest.take_while(|&d|d==kind).count() as i64;}
+        }
+    } else if col>0 {
+        let end=line.char_indices().nth(col as usize).map_or(line.len(),|(i,_)|i);
+        let mut chars=line[..end].chars().rev();
+        chars.next();
+        col-=1;
+        let mut rest=chars.map(delimiter).peekable();
+        if let Some(&kind)=rest.peek() {col-=rest.take_while(|&d|d==kind).count() as i64;}
+    }
+    [row,col]
+}
+
 fn move_cursor<const EXTEND: bool>(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let direction = choice(kw, "type", "LINE_BEGIN", &["LINE_BEGIN", "LINE_END", "FILE_TOP", "FILE_BOTTOM", "PREVIOUS_CHARACTER", "NEXT_CHARACTER", "PREVIOUS_WORD", "NEXT_WORD", "PREVIOUS_LINE", "NEXT_LINE", "PREVIOUS_PAGE", "NEXT_PAGE"])?;
     let h = text(e, t)?;
@@ -504,22 +597,11 @@ fn move_cursor<const EXTEND: bool>(e: &mut NativeEngine, kw: &Map<String, Value>
         "FILE_TOP" => [0, 0],
         "FILE_BOTTOM" => [last, i64::MAX],
         "PREVIOUS_CHARACTER" if col > 0 => [row, col - 1],
-        "PREVIOUS_CHARACTER" | "PREVIOUS_WORD" if col == 0 && row > 0 => [row - 1, i64::MAX],
+        "PREVIOUS_CHARACTER" if col == 0 && row > 0 => [row - 1, i64::MAX],
         "NEXT_CHARACTER" if col < len => [row, col + 1],
-        "NEXT_CHARACTER" | "NEXT_WORD" if col == len && row < last => [row + 1, 0],
-        "PREVIOUS_WORD" => {
-            let mut chars = line.chars().take(col as usize).collect::<Vec<_>>();
-            while chars.last().is_some_and(|ch| !word_char(*ch)) { chars.pop(); }
-            while chars.last().is_some_and(|ch| word_char(*ch)) { chars.pop(); }
-            [row, (chars.len() as i64 - 1).max(0)]
-        }
-        "NEXT_WORD" => {
-            let mut chars = line.chars().skip(col as usize).peekable();
-            let mut at = col;
-            while chars.next_if(|ch| !word_char(*ch)).is_some() { at += 1; }
-            while chars.next_if(|ch| word_char(*ch)).is_some() { at += 1; }
-            [row, at]
-        }
+        "NEXT_CHARACTER" if col == len && row < last => [row + 1, 0],
+        "PREVIOUS_WORD"=>word_step(&lines,if EXTEND {b} else {a.min(b)},false),
+        "NEXT_WORD"=>word_step(&lines,if EXTEND {b} else {a.max(b)},true),
         "PREVIOUS_LINE" if row > 0 => move_row(row - 1)?,
         "NEXT_LINE" if row < last => move_row(row + 1)?,
         "PREVIOUS_PAGE" | "NEXT_PAGE" => {

@@ -217,7 +217,7 @@ impl Render {
         };
         let requested = frames(ctx.engine)?;
         let inputs = inputs(ctx.engine, &scene.path(), Some(&requested)).map_err(error)?;
-        let receipts = ctx.state.inputs.library_receipts().clone();
+        let receipts = ctx.state.inputs.library_receipts();
         let mut report = scene
             .check_render(hash.as_deref(), &inputs, &receipts)
             .map_err(error)?;

@@ -39,13 +39,17 @@ pub(super) const DIRECT: &[(&str, Direct)] = &[
     ("obbb", ob_bound_box_fn),
     ("obdim", ob_dimensions_fn),
     ("vco", vertex_co),
+    ("meshFloatColumn", mesh_float_column),
+    ("meshFloatValue", mesh_float_value),
     ("pyrows", mesh_from_pydata_rows),
 ];
 
 #[derive(Default)]
 pub(in crate::native_script_ops) struct ScriptBMesh {
     mesh: ba_core::bmesh::Mesh,
+    columns: Option<ba_core::dom::mesh::ColumnBMesh>,
     last_write: Option<(Handle, u64)>,
+    adjacency: Option<rustc_hash::FxHashMap<(usize,usize),usize>>,
 }
 
 fn bmesh_indices(indices: impl Iterator<Item = usize>) -> HostValue {
@@ -67,7 +71,18 @@ fn bmesh(args: Vec<HostValue>) -> Host {
         }
         let slot = run.bmeshes.get_mut(id as usize).filter(|slot| slot.is_some())
             .ok_or_else(|| ShimError::value("expected a live BMesh"))?;
-        let ScriptBMesh { mesh, last_write } = slot.as_mut().unwrap();
+        let ScriptBMesh { mesh, columns, last_write, adjacency } = slot.as_mut().unwrap();
+        if let Some(cage) = columns.as_ref() {
+            match action.as_str() {
+                "lengths" => return Ok(HostValue::array(cage.lengths().map(|n| HostValue::Number(n as f64)))),
+                "positions" => return Ok(HostValue::Bytes(cage.position_bytes())),
+                "free" | "to_mesh" => (),
+                _ => *mesh = columns.take().unwrap().into_mesh(),
+            }
+        }
+        if matches!(action.as_str(),"from_mesh"|"vert_new"|"edge_new"|"face_new"|"operate"|"operate_geom"|"bevel") {
+            *adjacency=None;
+        }
         match action.as_str() {
             "free" => {
                 *slot = None;
@@ -78,6 +93,12 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                     return Err(ShimError::value("expected a Mesh data-block"));
                 }
                 if action == "from_mesh" {
+                    if mesh.positions.is_empty() && let Some(cage) = run.engine.bmesh_read_columns(source)? {
+                        *mesh = Default::default();
+                        *columns = Some(cage);
+                        *last_write = None;
+                        return Ok(HostValue::Undefined);
+                    }
                     let input = run.engine.bmesh_read(source)?;
                     *last_write = None;
                     if mesh.positions.is_empty() {
@@ -90,12 +111,67 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                     }
                 } else {
                     if *last_write != Some((source, run.engine.doc_generation())) {
-                        run.engine.bmesh_write(source, mesh)?;
+                        let shared = if let Some(cage) = columns.as_ref() {
+                            run.engine.bmesh_write_columns(source, cage)?
+                        } else { false };
+                        if !shared {
+                            if let Some(cage) = columns.take() { *mesh = cage.into_mesh(); }
+                            run.engine.bmesh_write(source, mesh)?;
+                        }
                         *last_write = Some((source, run.engine.doc_generation()));
                     }
                     run.touched = true;
                     run.wrote = true;
                 }
+            }
+            "vert_new" | "edge_new" | "face_new" => {
+                let value = to_json(args.get(2).ok_or_else(|| ShimError::value("missing BMesh element data"))?)?;
+                let result = match action.as_str() {
+                    "vert_new" => {
+                        let point: [f32; 3] = serde_json::from_value(value).map_err(ShimError::value)?;
+                        mesh.append_vert(glam::Vec3::from_array(point))
+                    }
+                    "edge_new" => {
+                        let endpoints: [usize; 2] = serde_json::from_value(value).map_err(ShimError::value)?;
+                        mesh.append_edge(endpoints)
+                    }
+                    _ => {
+                        let vertices: Vec<usize> = serde_json::from_value(value).map_err(ShimError::value)?;
+                        mesh.append_face(&vertices)
+                    }
+                };
+                let index = result.map_err(ShimError::value)?;
+                *last_write = None;
+                return Ok(HostValue::Number(index as f64));
+            }
+            "positions" => return Ok(HostValue::Bytes(mesh.positions.iter().flat_map(|p| p.to_array().into_iter().flat_map(f32::to_le_bytes)).collect())),
+            "positions_set" => {
+                let Some(HostValue::Bytes(bytes)) = args.get(2) else {
+                    return Err(ShimError::value("expected a position buffer"));
+                };
+                let (rows, trailing) = bytes.as_chunks::<12>();
+                if !trailing.is_empty() || rows.len() != mesh.positions.len() {
+                    return Err(ShimError::value("BMesh position buffer length mismatch"));
+                }
+                for (position, row) in mesh.positions.iter_mut().zip(rows) {
+                    let [x, y, z]: &[[u8; 4]; 3] = row.as_chunks::<4>().0.try_into().unwrap();
+                    *position = glam::Vec3::from_array([x, y, z].map(|b| f32::from_le_bytes(*b)));
+                }
+                *last_write = None;
+            }
+            "position_set" => {
+                let index = number(&args, 2)? as usize;
+                let point = args.get(3).ok_or_else(|| ShimError::value("expected coordinates"))?;
+                let values = to_json(point)?;
+                let values = values.as_array().filter(|values| values.len() == 3)
+                    .ok_or_else(|| ShimError::value("expected three coordinates"))?;
+                let mut xyz = [0.; 3];
+                for (out, value) in xyz.iter_mut().zip(values) {
+                    *out = value.as_f64().filter(|v| (*v as f32).is_finite())
+                        .ok_or_else(|| ShimError::value("expected finite coordinates"))? as f32;
+                }
+                *mesh.positions.get_mut(index).ok_or_else(|| ShimError::range("BMesh vertex index out of range"))? = glam::Vec3::from_array(xyz);
+                *last_write = None;
             }
             "lengths" => return Ok(HostValue::array([
                 mesh.positions.len(), mesh.edges.len(), mesh.faces.len(),
@@ -109,6 +185,39 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                 let start = start as usize;
                 let rows = mesh.edges.get(start..).ok_or_else(|| ShimError::range("BMesh edge index out of range"))?;
                 return Ok(bmesh_indices(rows.iter().take(1024).flatten().copied()));
+            }
+            "face_page" => {
+                let start=number(&args,2)?;
+                if start<0. || start.fract()!=0. || start as usize>=mesh.faces.len() {
+                    return Err(ShimError::range("BMesh face index out of range"));
+                }
+                let include_edges=matches!(args.get(3),Some(HostValue::Bool(true)));
+                let pair=|a:usize,b:usize|(a.min(b),a.max(b));
+                let map=include_edges.then(||adjacency.get_or_insert_with(||{
+                    let mut map=rustc_hash::FxHashMap::with_capacity_and_hasher(mesh.edges.len(),Default::default());
+                    for (i,[a,b]) in mesh.edges.iter().copied().enumerate() {map.entry(pair(a,b)).or_insert(i);}
+                    map
+                }));
+                let mut count=0;
+                let mut rows=mesh.faces[start as usize..].iter().take(256);
+                let faces=rows.by_ref().take_while(|face|{
+                    let include=count==0 || count+face.corners.len()<=16_384;
+                    count+=face.corners.len();
+                    include
+                });
+                let mut bytes=Vec::new();
+                for face in faces {
+                    bytes.extend_from_slice(&(face.corners.len() as u32).to_le_bytes());
+                    if let Some(map)=map.as_ref() {
+                        for (a,b) in face.pairs() {
+                            let edge=map.get(&pair(a.vertex,b.vertex)).copied().unwrap_or(usize::MAX);
+                            bytes.extend_from_slice(&(edge as u32).to_le_bytes());
+                        }
+                    } else {
+                        for corner in &face.corners {bytes.extend_from_slice(&(corner.vertex as u32).to_le_bytes());}
+                    }
+                }
+                return Ok(HostValue::Bytes(bytes));
             }
             "co" | "verts" | "edges" => {
                 let domain = number(&args, 2)?;
@@ -140,11 +249,15 @@ fn bmesh(args: Vec<HostValue>) -> Host {
             }
             "operate" | "operate_geom" => {
                 let name = text(&args, 2)?;
-                let settings: Value = serde_json::from_str(&text(&args, 3)?)
-                    .map_err(|error| ShimError::value(error.to_string()))?;
+                let settings: Value = match args.get(3) {
+                    Some(HostValue::Object(_)) => to_json(&args[3])?,
+                    _ => serde_json::from_str(&text(&args, 3)?)
+                        .map_err(|error| ShimError::value(error.to_string()))?,
+                };
                 let indices = |i| match args.get(i) {
                     Some(HostValue::Null) => Ok(None),
                     Some(HostValue::TypedArray(array)) => Ok(Some(array.with_bytes(int_column))),
+                    Some(HostValue::Bytes(bytes)) if bytes.len() % 4 == 0 => Ok(Some(int_column(bytes))),
                     _ => Err(ShimError::value("expected a BMesh index buffer")),
                 };
                 let rows = if action == "operate_geom" {
@@ -223,22 +336,155 @@ fn mesh_column_is_integer(args: Vec<HostValue>) -> Host {
 
 fn vertex_co<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     step_vm(cx, |cx, run| {
-        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let key = FloatColumnKey::Positions(vm_number(&args, 0)?.to_bits());
         let index = vm_number(&args, 1)? as usize;
+        let component = args.get(2).as_f64().map(|n| n as usize).filter(|&n| n < 3);
+        let input = (args.len() > 3).then(|| float_input(&args, 3)).transpose()?;
+        run.bind_mesh_float_column(key)?;
+        if let Some(column) = run.mesh_float_column.as_mut().and_then(|cached| cached.column.as_mut()) {
+            match (component, input) {
+                (Some(component), Some(value)) if run.background => {
+                    column.write(run.engine, ("vertices", "co"), index, component, value)?;
+                    return Ok(Val::undefined());
+                }
+                (Some(component), None) => return Ok(vm_float(column.read(index, component)?)),
+                (None, None) => return Ok(cx.array(&column.read_vector(index)?.map(vm_float))),
+                _ => (),
+            }
+        }
+        let (mesh, _, _, _) = key.target(&run.refs)?;
         let mut row = [0.; 3];
-        run.engine.mesh_float_row(handle, "vertices", "co", index, &mut row)?;
-        Ok(cx.array(&row.map(vm_float)))
+        run.engine.mesh_float_row(mesh, "vertices", "co", index, &mut row)?;
+        if let Some(value) = input {
+            run.mesh_float_column = None;
+            let component = component.ok_or_else(|| ShimError::range("coordinate component out of range"))?;
+            row[component] = value;
+            run.engine.mesh_set_float_row(mesh, "vertices", "co", index, &row)?;
+            run.touched = true;
+            return Ok(Val::undefined());
+        }
+        Ok(match component {
+            Some(component) => vm_float(row[component]),
+            None => cx.array(&row.map(vm_float)),
+        })
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatColumnKey {
+    Attribute(usize),
+    Positions(u64),
+}
+
+impl FloatColumnKey {
+    fn target(self, refs: &Refs) -> Rna<(Handle, &str, &'static str, usize)> {
+        Ok(match self {
+            Self::Positions(id) => (refs.record(f64::from_bits(id))?, "vertices", "co", 3),
+            Self::Attribute(slot) => {
+                let (mesh, path) = refs.mesh_float_columns.get(slot)
+                    .ok_or_else(|| ShimError::removed("unknown attribute column"))?;
+                (*mesh, path, "value", 1)
+            }
+        })
+    }
+}
+
+pub(in crate::native_script_ops) struct BoundFloatColumn {
+    key: FloatColumnKey,
+    document: usize,
+    revision: u64,
+    column: Option<ba_core::dom::MeshFloatColumn>,
+}
+
+impl Run<'_> {
+    fn bind_mesh_float_column(&mut self, key: FloatColumnKey) -> Rna<()> {
+        let document = |run: &Run<'_>| std::ptr::from_ref(run.engine.document()) as usize;
+        if self.mesh_float_column.as_ref().is_some_and(|cached| {
+            cached.key == key && cached.revision == self.engine.doc_generation()
+                && cached.document == document(self)
+        }) {
+            return Ok(());
+        }
+        self.flush_rna_scalars()?;
+        self.flush_keyframes()?;
+        let (mesh, path, field, width) = key.target(&self.refs)?;
+        self.mesh_float_column = Some(BoundFloatColumn {
+            key,
+            document: document(self),
+            revision: self.engine.doc_generation(),
+            column: self.engine.resolve_mesh_float_column(mesh, path, field, width)?,
+        });
+        Ok(())
+    }
+
+    pub(in crate::native_script_ops) fn flush_mesh_float_column(&mut self) -> Rna<()> {
+        // A host call may replace the payload without replacing the document.
+        if let Some(column) = self.mesh_float_column.take().and_then(|cached| cached.column)
+            && column.changed()
+        {
+            column.publish(self.engine)?;
+            self.touched = true;
+        }
+        Ok(())
+    }
+}
+
+fn mesh_float_column<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |cx, run| {
+        let handle = run.refs.record(vm_number(&args, 0)?)?;
+        let collection = cx.text(args.get(1))
+            .ok_or_else(|| ShimError::value("expected an attribute collection"))?;
+        let slot = run.refs.mesh_float_columns.len();
+        run.refs.mesh_float_columns.push((handle, collection.into_owned()));
+        Ok(Val::num(slot as f64))
+    })
+}
+
+fn float_input(args: &Args<'_>, at: usize) -> Rna<f32> {
+    let value = vm_number(args, at)?;
+    if !value.is_finite() {
+        return Err(ShimError::value("expected a finite number"));
+    }
+    Ok(value as f32)
+}
+
+fn mesh_float_value<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+    step_vm(cx, |_, run| {
+        let slot = vm_number(&args, 0)? as usize;
+        let row = vm_number(&args, 1)? as usize;
+        let input = (args.len() > 2).then(|| float_input(&args, 2)).transpose()?;
+        run.bind_mesh_float_column(FloatColumnKey::Attribute(slot))?;
+        if let Some(column) = run.mesh_float_column.as_mut().and_then(|cached| cached.column.as_mut()) {
+            if let Some(value) = input {
+                if run.background {
+                    column.write(run.engine, (&run.refs.mesh_float_columns[slot].1, "value"), row, 0, value)?;
+                    return Ok(Val::undefined());
+                }
+            } else {
+                return Ok(vm_float(column.read(row, 0)?));
+            }
+        }
+        let (mesh, path) = &run.refs.mesh_float_columns[slot];
+        if let Some(value) = input {
+            run.mesh_float_column = None;
+            run.engine.mesh_set_float_row(*mesh, path, "value", row, &[value])?;
+            run.touched = true;
+            return Ok(Val::undefined());
+        }
+        let mut value = [0.0];
+        run.engine.mesh_float_row(*mesh, path, "value", row, &mut value)?;
+        Ok(vm_float(value[0]))
     })
 }
 
 fn mesh_elem_get(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        let collection = text(&args, 1)?;
-        let attr = text(&args, 2)?;
+        let collection = text_ref(&args, 1)?;
+        let attr = text_ref(&args, 2)?;
         let index = row_index(&args)?;
         let floats = |field: &str, width: usize| -> Rna<HostValue> {
-            let mut row = [0.; 4];
+            let mut row = [0.; 16];
             run.engine.mesh_float_row(handle, &collection, field, index, &mut row[..width])?;
             Ok(if width == 1 { HostValue::Number(f64::from(row[0])) }
                 else { HostValue::array(row[..width].iter().copied().map(float_value)) })
@@ -260,13 +506,16 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
                 "FLOAT_VECTOR" => floats("vector", 3),
                 "FLOAT2" => floats("vector", 2),
                 "QUATERNION" => floats("value", 4),
+                "FLOAT4" => floats("vector", 4),
+                "FLOAT4X4" => floats("value", 16),
                 "FLOAT" => floats("value", 1),
-                "INT" => ints(1, false),
+                "INT" | "INT8" => ints(1, false),
+                "INT16_2D" | "INT32_2D" => ints(2, false),
                 "BOOLEAN" => ints(1, true),
                 other => Err(ShimError::unsupported(format!("attribute type '{other}'"))),
             };
         }
-        match (collection.as_str(), attr.as_str()) {
+        match (collection.as_ref(), attr.as_ref()) {
             ("vertices", "co" | "normal") | ("polygons", "normal" | "center") => floats(&attr, 3),
             ("polygons", "area") | ("edges", "crease" | "bevel_weight") => floats(&attr, 1),
             ("polygons", "loop_start" | "loop_total" | "material_index")
@@ -313,18 +562,32 @@ fn mesh_element_attribute(
 fn mesh_elem_set(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
-        let collection = text(&args, 1)?;
-        let attr = text(&args, 2)?;
+        let collection = text_ref(&args, 1)?;
+        let attr = text_ref(&args, 2)?;
         let index = row_index(&args)?;
-        let val = to_json(args.get(4).ok_or_else(|| ShimError::value("missing value"))?)?;
+        let input = args.get(4).ok_or_else(|| ShimError::value("missing value"))?;
+        if let Some(name) = collection.strip_prefix("attributes.")
+            && attr == "value"
+            && let HostValue::Number(value) = input
+            && run.engine.rna_geometry_attribute(handle, name)
+                .is_ok_and(|(attr, _)| attr.int("data_type") == i64::from(ba_blend::mesh::ATTR_FLOAT))
+        {
+            if !value.is_finite() {
+                return Err(ShimError::value("expected a finite number"));
+            }
+            run.engine.mesh_set_float_row(handle, &collection, &attr, index, &[*value as f32])?;
+            run.touched = true;
+            return Ok(HostValue::Undefined);
+        }
+        let val = to_json(input)?;
         let float = |v: &Value| v.as_f64().filter(|n| n.is_finite()).map(|n| n as f32)
             .ok_or_else(|| ShimError::value("non-finite number"));
-        let int = || val.as_i64().and_then(|n| i32::try_from(n).ok())
+        let int = |v: &Value| v.as_i64().and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| ShimError::value("expected an integer"));
         let flag = || val.as_bool().map(i32::from).or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
             .ok_or_else(|| ShimError::value("expected a boolean"));
         let floats = |run: &mut Run<'_>, field: &str, width: usize| -> Rna<()> {
-            let mut row = [0.; 4];
+            let mut row = [0.; 16];
             if width == 1 {
                 row[0] = float(&val).map_err(|_| ShimError::value("expected a finite number"))?;
             } else {
@@ -348,18 +611,35 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 "FLOAT_VECTOR" => floats(run, "vector", 3)?,
                 "FLOAT2" => floats(run, "vector", 2)?,
                 "QUATERNION" => floats(run, "value", 4)?,
+                "FLOAT4" => floats(run, "vector", 4)?,
+                "FLOAT4X4" => floats(run, "value", 16)?,
                 "FLOAT" => floats(run, "value", 1)?,
-                "INT" => run.engine.mesh_set_int_row(handle, &collection, "value", index, &[int()?])?,
+                "INT" | "INT8" => {
+                    let mut value = int(&val)?;
+                    if info.data_type == "INT8" {
+                        value = value.clamp(i32::from(i8::MIN), i32::from(i8::MAX));
+                    }
+                    run.engine.mesh_set_int_row(handle, &collection, "value", index, &[value])?;
+                }
+                "INT16_2D" | "INT32_2D" => {
+                    let values = val.as_array().filter(|values| values.len() == 2)
+                        .ok_or_else(|| ShimError::value("expected two integers"))?;
+                    let mut pair = [int(&values[0])?, int(&values[1])?];
+                    if info.data_type == "INT16_2D" {
+                        pair = pair.map(|v| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)));
+                    }
+                    run.engine.mesh_set_int_row(handle, &collection, "value", index, &pair)?;
+                }
                 "BOOLEAN" => run.engine.mesh_set_int_row(handle, &collection, "value", index, &[flag()?])?,
                 other => return Err(ShimError::unsupported(format!("attribute type '{other}'"))),
             }
             return Ok(HostValue::Undefined);
         }
-        match (collection.as_str(), attr.as_str()) {
+        match (collection.as_ref(), attr.as_ref()) {
             ("vertices", "co" | "normal") => floats(run, &attr, 3)?,
             ("edges", "crease" | "bevel_weight") => floats(run, &attr, 1)?,
             ("polygons", "material_index") => {
-                run.engine.mesh_set_int_row(handle, &collection, &attr, index, &[int()?])?;
+                run.engine.mesh_set_int_row(handle, &collection, &attr, index, &[int(&val)?])?;
             }
             ("vertices" | "edges" | "polygons", "select")
                 if run.engine.active_object().is_some_and(|o| {
@@ -370,7 +650,7 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 let selected = val.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
                 let mesh = run.engine.bmesh_read(handle)?;
                 let mut state = run.engine.mesh_edit_selection(handle)?;
-                let domain = match collection.as_str() {
+                let domain = match collection.as_ref() {
                     "vertices" => 0,
                     "edges" => 1,
                     _ => 2,
@@ -501,14 +781,26 @@ fn uv_flag(args: Vec<HostValue>) -> Host {
     })
 }
 
-/// A mesh's attributes as `[name, domain, type, elements]`, in stored order.
+/// A mesh's attributes as `[name, domain, type, elements]`, in RNA order.
 fn mesh_attributes(args: Vec<HostValue>) -> Host {
     step("Mesh", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
+        let edit = run.engine.items(Kind::Object).into_iter().any(|object| {
+            run.engine.value(object).is_ok_and(|ob| ob.ptr("data") == handle.old() && ob.int("mode") & 1 != 0)
+        });
+        let mut attrs=run.engine.mesh_attributes(handle)?;
+        if edit {
+            // BMesh stores these values directly in element records, not in CustomData.
+            attrs.retain(|attr| !matches!(attr.name.as_str(),
+                "position" | "uv_seam" | "material_index" | "sharp_face" | "sharp_edge" |
+                ".edge_verts" | ".corner_vert" | ".corner_edge" |
+                ".hide_vert" | ".hide_edge" | ".hide_poly" |
+                ".select_vert" | ".select_edge" | ".select_poly" |
+                ".uv_select_vert" | ".uv_select_edge" | ".uv_select_face"));
+            attrs.sort_by_key(|attr| match attr.domain { "POINT"=>0, "EDGE"=>1, "FACE"=>2, _=>3 });
+        }
         Ok(HostValue::array(
-            run.engine
-                .mesh_attributes(handle)?
-                .into_iter()
+            attrs.into_iter()
                 .map(|attribute| {
                     HostValue::array([
                         HostValue::from(attribute.name),
@@ -536,29 +828,29 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
         if name.is_empty() {
             return Err(ShimError::value("an attribute needs a name"));
         }
-        let ty = MeshAttributeType::from_name(&type_name).ok_or_else(|| {
-            ShimError::value(format!(
-                "attribute type '{type_name}' is not one this engine creates: BOOLEAN, INT, FLOAT, FLOAT2, FLOAT_VECTOR, FLOAT_COLOR, BYTE_COLOR or QUATERNION"
-            ))
-        })?;
         let domain = MeshAttributeDomain::from_name(&domain_name).ok_or_else(|| {
             ShimError::value(format!(
                 "attribute domain '{domain_name}' is not POINT, EDGE, FACE or CORNER"
             ))
         })?;
         let existing = run.engine.mesh_attributes(handle)?;
-        if type_name == "FLOAT2"
-            && domain_name == "CORNER"
-            && existing
-                .iter()
-                .filter(|a| a.data_type == "FLOAT2" && a.domain == "CORNER")
-                .count()
-                >= 8
-        {
+        let uv_layers = if type_name == "FLOAT2" && domain == MeshAttributeDomain::Corner {
+            existing.iter().filter(|a| a.data_type == "FLOAT2" && a.domain == "CORNER").count()
+        } else {
+            0
+        };
+        if uv_layers >= 8 {
             return Err(ShimError::value("a mesh holds at most 8 UV maps"));
         }
         let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
         let name = unique_attribute_name(&taken, &name);
+        run.touched = true;
+        if matches!(type_name.as_str(), "FLOAT4" | "STRING") {
+            run.engine.mesh_attribute_add_raw(handle, &name, domain, &type_name)?;
+            return Ok(HostValue::from(name));
+        }
+        let ty = MeshAttributeType::from_name(&type_name)
+            .ok_or_else(|| ShimError::value(format!("unknown attribute type '{type_name}'")))?;
         let collection = match domain {
             MeshAttributeDomain::Point => "vertices",
             MeshAttributeDomain::Edge => "edges",
@@ -569,9 +861,9 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
         let count = elements
             .checked_mul(ty.width())
             .ok_or_else(|| ShimError::range("attribute too large"))?;
-        run.touched = true;
         match ty {
-            MeshAttributeType::Bool | MeshAttributeType::Int => run.engine.mesh_attribute_set(
+            MeshAttributeType::Bool | MeshAttributeType::Int | MeshAttributeType::Int8
+            | MeshAttributeType::Int16_2D | MeshAttributeType::Int32_2D => run.engine.mesh_attribute_set(
                 handle,
                 &name,
                 domain,
@@ -594,13 +886,11 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
                         .cycle()
                         .take(count)
                         .collect(),
+                    MeshAttributeType::Float2 if copy_active_uv && uv_layers == 0 => {
+                        run.engine.mesh_initial_uvs(handle)?
+                    }
                     MeshAttributeType::Float2 if copy_active_uv => {
-                        let mesh = run.engine.mesh_read(handle)?;
-                        if mesh.uvs.len() == elements {
-                            mesh.uvs.iter().flatten().copied().collect()
-                        } else {
-                            vec![0.; count]
-                        }
+                        run.engine.foreach_get_floats(handle, "uv_layers", "uv", 2)?
                     }
                     _ => vec![0.; count],
                 };
@@ -662,6 +952,68 @@ fn pydata_write(run: &mut super::super::scope::Run<'_>, id: f64, geometry: MeshG
     run.engine.mesh_replace_from_pydata(handle, &geometry)?;
     run.touched = true;
     Ok(())
+}
+
+pub(super) fn python_pydata(args: Vec<HostValue>) -> Host {
+    step("Mesh.from_pydata", |run| {
+        let bytes = |index, width| match args.get(index) {
+            Some(HostValue::Bytes(b)) if b.len() % width == 0 => Ok(b.as_slice()),
+            _ => Err(ShimError::value("invalid mesh column buffer")),
+        };
+        let positions = bytes(1, 12)?.as_chunks::<12>().0.iter().map(|row| {
+            let [x, y, z]: &[[u8; 4]; 3] = row.as_chunks::<4>().0.try_into().unwrap();
+            [x, y, z].map(|b| f32::from_le_bytes(*b))
+        }).collect();
+        let corner_verts = int_column(bytes(2, 4)?);
+        let sizes = int_column(bytes(3, 4)?);
+        let edges = bytes(4, 8)?.as_chunks::<8>().0.iter().map(|row| {
+            let [a, b]: &[[u8; 4]; 2] = row.as_chunks::<4>().0.try_into().unwrap();
+            [i32::from_le_bytes(*a), i32::from_le_bytes(*b)]
+        }).collect();
+        let mut face_offsets = Vec::with_capacity(sizes.len() + usize::from(!sizes.is_empty()));
+        let mut offset = 0i32;
+        if !sizes.is_empty() { face_offsets.push(0); }
+        for size in &sizes {
+            offset = offset.checked_add(*size).filter(|_| *size >= 3)
+                .ok_or_else(|| ShimError::value("invalid face sizes"))?;
+            face_offsets.push(offset);
+        }
+        if offset as usize != corner_verts.len() {
+            return Err(ShimError::value("the faces do not account for their corners"));
+        }
+        let sharp_face = if matches!(args.get(5), Some(HostValue::Bool(false))) { Vec::new() } else { vec![true; sizes.len()] };
+        pydata_write(run, number(&args, 0)?, MeshGeometry {
+            positions, edges, face_offsets, corner_verts, sharp_face, ..MeshGeometry::default()
+        })?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+pub(super) fn python_column(mut args: Vec<HostValue>) -> Host {
+    step("Mesh.foreach", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        let attr = text(&args, 2)?;
+        let layout = match text_ref(&args, 3)?.as_ref() {
+            "f" => Column::Float, "i" => Column::Int, "b" => Column::Byte,
+            _ => return Err(ShimError::value("invalid mesh column layout")),
+        };
+        let width = if layout == Column::Byte { 1 } else { 4 };
+        let input = args.pop().ok_or_else(|| ShimError::value("missing mesh column buffer"))?;
+        let (write, mut buf) = match input {
+            HostValue::Bytes(bytes) if bytes.len() % width == 0 => (true, bytes),
+            HostValue::Number(n) if n >= 0. && n.fract() == 0. => {
+                let size = (n as usize).checked_mul(width).ok_or_else(|| ShimError::range("mesh column overflow"))?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).map_err(|_| ShimError::range("cannot allocate mesh column"))?;
+                bytes.resize(size, 0);
+                (false, bytes)
+            }
+            _ => return Err(ShimError::value("invalid mesh column buffer")),
+        };
+        column(run, handle, &name, &attr, layout, write, &mut buf)?;
+        Ok(if write { HostValue::Undefined } else { HostValue::Bytes(buf) })
+    })
 }
 
 /// Read ordinary JS row collections directly into the native mesh columns.
@@ -859,8 +1211,12 @@ fn snapshot_attribute_layout(
     let geometry = SNAPSHOT_BUILTINS.iter().copied();
     let active = source.map_or(-1, |m| m.int("attributes_active_index"));
     let builtin = |name: &str| geometry.clone().find(|b| b.0 == name);
+    // A mesh that never had a vertex has no position column; one emptied by an edit keeps it.
+    let has_positions = !mesh.positions.is_empty()
+        || source.is_none_or(|m| m.int("totvert") != 0)
+        || source_attrs.iter().any(|a| a.name == "position");
     let required = [
-        !mesh.positions.is_empty(), edge_count != 0,
+        has_positions, edge_count != 0,
         !mesh.corner_verts.is_empty(), corner_edges != 0,
     ].into_iter().zip(geometry.clone()).filter_map(|(present, row)| present.then_some(row));
     if !same_topology {
@@ -869,25 +1225,33 @@ fn snapshot_attribute_layout(
     for a in &source_attrs {
         let name = a.name.as_str();
         if let Some(row) = builtin(name) {
+            // Changed topology owns its named shading columns. An authored
+            // sharp_face or material_index cannot synthesize a column that a
+            // generated mesh (Ocean, Remesh, Skin) never produced.
+            if !same_topology { continue; }
             let has_elements = match row.2 {
-                "POINT" => !mesh.positions.is_empty(),
+                "POINT" => name == "position" || !mesh.positions.is_empty(),
                 "EDGE" => edge_count != 0,
                 "FACE" => mesh.face_count() != 0,
                 _ => !mesh.corner_verts.is_empty(),
             };
-            if has_elements && (same_topology || !geometry.clone().take(4).any(|b| b.0 == name)) {
+            if has_elements {
                 layers.push((name, row.1, row.2, row.3));
             }
-        } else if same_topology || mesh.uv_map(name).is_some()
+        } else if let Some(layer) = mesh.layer(name) {
+            layers.push((name, layer.type_name(), layer.domain.as_str(), ""));
+        } else if mesh.uv_map(name).is_some()
             || mesh.float2_attributes.iter().any(|layer| layer.name == name)
-            || mesh.colors.iter().any(|layer| layer.name == name)
+            // An evaluated mesh with generic layers lists what survived.
+            || (same_topology && (mesh.layers.is_empty() || name == "custom_normal"))
+            || (mesh.layers.is_empty() && mesh.colors.iter().any(|layer| layer.name == name))
         {
             layers.push((name, a.data_type, a.domain, ""));
         }
     }
     let mut names: std::collections::HashSet<_> = layers.iter().map(|row| row.0).collect();
     let optional = [
-        (mesh.material_indices.iter().any(|&i| i != 0), SNAPSHOT_BUILTINS[4]),
+        (mesh.material_indices.iter().any(|&i| i != 0) || mesh.layer("material_index").is_some(), SNAPSHOT_BUILTINS[4]),
         (mesh.sharp_face.contains(&true), SNAPSHOT_BUILTINS[5]),
         (mesh.sharp_edge.contains(&true), SNAPSHOT_BUILTINS[6]),
     ];
@@ -895,6 +1259,8 @@ fn snapshot_attribute_layout(
         .chain(optional.into_iter().filter_map(|(present, row)| present.then_some(row)))
         .chain(mesh.uv_maps.iter().chain(&mesh.float2_attributes)
             .map(|a| (a.name.as_str(), "FLOAT2", a.domain.as_str(), "")))
+        .chain(mesh.layers.iter()
+            .map(|a| (a.name.as_str(), a.type_name(), a.domain.as_str(), "")))
     {
         if names.insert(row.0) { layers.push(row); }
     }
@@ -911,7 +1277,7 @@ fn snapshot_attribute_layout(
                 names.insert(name);
                 layers.push((name, ty, a.domain.as_str(), ""));
             }
-        } else if !a.name.starts_with(".ba_") && names.insert(&a.name) {
+        } else if !a.name.starts_with(".ba_") && mesh.layer(&a.name).is_none() && names.insert(&a.name) {
             layers.push((&a.name, "FLOAT_COLOR", a.domain.as_str(), ""));
         }
     }
@@ -976,10 +1342,27 @@ fn snapshot_attribute_column<'a>(
     if let Some(a) = mesh.uv_map(name).or_else(|| mesh.float2_attributes.iter().find(|a| a.name == name)) {
         return Ok(f32_array(snapshot_slice(a.values.as_flattened(), range)));
     }
+    if let Some(layer) = mesh.layer(name) {
+        if layer.data_type == ba_blend::mesh::ATTR_BOOL {
+            return Ok(HostValue::Bytes(snapshot_slice(&layer.data, range).to_vec()));
+        }
+        if let Some(values) = layer.int_components() {
+            return Ok(i32_array(snapshot_slice(&values, range)));
+        }
+        if let Some(values) = layer.float_components() {
+            return Ok(f32_array(snapshot_slice(&values, range)));
+        }
+        let values = layer.strings().unwrap_or_default();
+        return Ok(HostValue::array(snapshot_slice(&values, range).iter().map(|v| HostValue::from(v.as_str()))));
+    }
     if let Some(a) = mesh.colors.iter().find(|a| a.name == name) {
         return Ok(f32_array(snapshot_slice(a.values.as_flattened(), range)));
     }
-    Ok(match source().map(|m| NativeEngine::mesh_attribute_column(m, name)).transpose()?.flatten() {
+    let Some(source) = source() else { return Ok(HostValue::Null) };
+    if let Some(values) = NativeEngine::mesh_string_column(source, name)? {
+        return Ok(HostValue::array(snapshot_slice(&values, range).iter().map(|v| HostValue::from(v.as_str()))));
+    }
+    Ok(match NativeEngine::mesh_attribute_column(source, name)? {
         Some(MeshAttributeColumn::Floats(values)) => f32_array(snapshot_slice(&values, range)),
         Some(MeshAttributeColumn::Ints(values)) => i32_array(snapshot_slice(&values, range)),
         None => HostValue::Null,
@@ -995,8 +1378,10 @@ fn snapshot_slice<T>(values: &[T], range: Option<(usize, usize)>) -> &[T] {
     }
 }
 
+type SkinSnapshot = (std::sync::Arc<ba_scene_graph::Snapshot>, ba_scene_graph::Id);
+
 enum MeshSnapshotBacking {
-    Authored(ba_core::dom::AuthoredMeshColumns, std::sync::OnceLock<Rna<ba_blend::mesh::Mesh>>),
+    Authored(ba_core::dom::AuthoredMeshColumns, std::sync::OnceLock<Rna<ba_blend::mesh::Mesh>>, Option<SkinSnapshot>),
     Cage(std::sync::Arc<ba_blend::mesh::Mesh>, GeneratedEdges),
 }
 
@@ -1027,7 +1412,14 @@ impl MeshSnapshotBacking {
             return false;
         }
         out.with_bytes_mut(|out| match self {
-            Self::Authored(columns, _) => columns.copy_words(key, out),
+            Self::Authored(_, _, Some((snapshot, id))) if key == "positions" => {
+                let view = snapshot.mesh_view(*id).expect("captured skin stream");
+                let bytes = view.positions.as_flattened();
+                if bytes.len() != out.len() { return false; }
+                out.copy_from_slice(bytes);
+                true
+            }
+            Self::Authored(columns, _, _) => columns.copy_words(key, out),
             Self::Cage(mesh, edges) if cfg!(target_endian = "little") => {
                 let source = match key {
                     "positions" => bytemuck::cast_slice(&mesh.positions),
@@ -1055,11 +1447,12 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
         let evaluated = matches!(args.get(1), Some(HostValue::Bool(true)));
         let value = run.engine.value(object)?;
         let rest = evaluated && value.int("modifier_flag") & 1 != 0 && value.int("type") == 1;
+        let skin = evaluated.then(|| run.engine.object_skin_snapshot(object)).transpose()?.flatten();
         let (backing, source_old, authored, original_rest, rest_position, name, lengths, slots) =
-            if let Some((mesh, columns)) = run.engine.object_authored_mesh_columns(object, evaluated)? {
+            if let Some((mesh, columns)) = run.engine.object_authored_mesh_columns(object, evaluated && skin.is_none())? {
                 let name = if mesh.id_name().is_empty() { value.id_name() } else { mesh.id_name() };
                 let lengths = columns.lengths();
-                (MeshSnapshotBacking::Authored(columns, Default::default()),
+                (MeshSnapshotBacking::Authored(columns, Default::default(), skin),
                     mesh.old(), true, None, rest, HostValue::from(name), lengths,
                     run.engine.object_conversion_materials(object)?)
             } else {
@@ -1127,7 +1520,13 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
             }
             let mesh = match backing {
                 MeshSnapshotBacking::Cage(mesh, _) => mesh.as_ref(),
-                MeshSnapshotBacking::Authored(columns, mesh) => {
+                MeshSnapshotBacking::Authored(columns, mesh, skin) => {
+                    if key == "positions" && let Some((snapshot, id)) = skin {
+                        let view = snapshot.mesh_view(*id).expect("captured skin stream");
+                        let rows = view.positions.as_flattened().as_chunks::<4>().0;
+                        let bytes = snapshot_slice(rows, range).as_flattened().to_vec();
+                        return Ok(HostValue::TypedArray(TypedArray::new(TypedKind::F32, bytes).expect("whole words")));
+                    }
                     match key {
                         "uvNames" => return Ok(HostValue::array(columns.uv_names().map(HostValue::from))),
                         "activeUV" => return Ok(document.get(source_old).map(|m| m.string("active_uv_map_attribute"))
@@ -1135,14 +1534,24 @@ fn object_mesh_snapshot(args: Vec<HostValue>) -> Host {
                         "restPosition" if !rest_position => return Ok(HostValue::Null),
                         _ => {}
                     }
-                    if let Some(bytes) = columns.read_words(key, range) {
+                    if (skin.is_none() || key != "normals") && let Some(bytes) = columns.read_words(key, range) {
                         let kind = match key {
                             "edges" | "offsets" | "corners" | "cornerEdges" => TypedKind::I32,
                             _ => TypedKind::F32,
                         };
                         return Ok(HostValue::TypedArray(TypedArray::new(kind, bytes).expect("whole words")));
                     }
-                    mesh.get_or_init(|| document.mesh(source_old).map_err(Into::into))
+                    mesh.get_or_init(|| {
+                        let mut mesh = document.mesh(source_old)?;
+                        if let Some((snapshot, id)) = skin {
+                            let view = snapshot.mesh_view(*id).expect("captured skin stream");
+                            mesh.positions = view.positions.iter().map(|row|
+                                row.as_chunks::<4>().0.first_chunk::<3>().unwrap().map(f32::from_le_bytes)).collect();
+                            mesh.normals.clear();
+                            document.refresh_deformed_custom_normals(&mut mesh)?;
+                        }
+                        Ok(mesh)
+                    })
                         .as_ref().map_err(|error| thrown(error))?
                 }
             };
@@ -1234,9 +1643,14 @@ fn ob_bound_box_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, 
     step_vm(cx, |cx, run| {
         let ob = run.refs.record(vm_number(&args, 0)?)?;
         let evaluated = args.get(1).as_bool() == Some(true);
-        let rows = run.engine.object_bound_box(ob, evaluated)?.map(|row| {
-            cx.array(&row.map(vm_float))
-        });
+        // A lattice has no display-list geometry to sync back to the authored
+        // object. The evaluated copy still reads the lattice control points.
+        let bounds = if run.apidata_graphs.lattice_bounds_synced(run.engine, ob)? {
+            [[0.0; 3]; 8]
+        } else {
+            run.engine.object_bound_box(ob, evaluated)?
+        };
+        let rows = bounds.map(|row| cx.array(&row.map(vm_float)));
         Ok(cx.array(&rows))
     })
 }
@@ -1245,7 +1659,11 @@ fn ob_dimensions_fn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>,
     step_vm(cx, |cx, run| {
         let ob = run.refs.record(vm_number(&args, 0)?)?;
         let eval = args.get(1).as_bool() == Some(true);
-        let dim = run.engine.object_dimensions(ob, eval)?;
+        let dim = if run.apidata_graphs.lattice_bounds_synced(run.engine, ob)? {
+            [0.0; 3]
+        } else {
+            run.engine.object_dimensions(ob, eval)?
+        };
         Ok(if let Some(axis) = args.get(2).as_f64() {
             dim.get(axis as usize).copied().map_or(Val::undefined(), vm_float)
         } else {
@@ -1575,7 +1993,7 @@ fn copy_mesh_array_in<'a>(
 }
 
 /// `name`, or the first `name.NNN` no attribute of the mesh has, as Blender names a new one.
-fn unique_attribute_name(taken: &[String], name: &str) -> String {
+pub(super) fn unique_attribute_name(taken: &[String], name: &str) -> String {
     if !taken.iter().any(|other| other == name) {
         return name.to_string();
     }

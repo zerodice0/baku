@@ -8,8 +8,9 @@ function __particleMembers(p, type) {
       const h = this.__h;
       const read = () => __host.particleTextureSlots(h).map(ref => ref === null ? null : __wrap(ref));
       const slots = read();
+      __adRna(slots, "ParticleSettingsTextureSlots");
       const refresh = () => slots.splice(0, slots.length, ...read());
-      __method(slots, "add", function () {
+      __method0(slots, "add", function () {
         const slot = __wrap(__host.particleTextureSlotCreate(h));
         refresh();
         return slot;
@@ -28,18 +29,77 @@ function __particleMembers(p, type) {
     });
   }
   if (type === "ParticleSystem") {
-    __member(p, "particles", function () {
-      const data = __host.particleFrame(this.__h, true);
-      return data.particles.map(p => Object.freeze({
-        ...p, location: __Vector(p.location), velocity: __Vector(p.velocity),
-        angular_velocity: __Vector(p.angular_velocity), rotation: __Quaternion(p.rotation),
-        hair_keys: Object.freeze((p.hair_keys ?? []).map(key => Object.freeze({
-          ...key, co: __Vector(key.co), co_local: __Vector(key.co_local),
-        }))),
-      }));
+    __member(p, "is_editable", function () {
+      return this.settings?.type === "HAIR" && !!(__adRaw(this, "flag") & (1 << 11));
     });
+    __member(p, "particles", function () {
+      const system = this;
+      const data = __host.particleFrame(this.__h, true, !!__adInGraph.active);
+      let active_uv;
+      const make = (p, index) => {
+        const particle = {
+          ...p, location: __Vector(p.location), velocity: __Vector(p.velocity),
+          angular_velocity: __Vector(p.angular_velocity), rotation: __Quaternion(p.rotation),
+          prev_location: __Vector(p.prev_location), prev_velocity: __Vector(p.prev_velocity),
+          prev_angular_velocity: __Vector(p.prev_angular_velocity), prev_rotation: __Quaternion(p.prev_rotation),
+          particle_keys: Object.freeze([]),
+          hair_keys: Object.freeze((p.hair_keys ?? []).map(key => {
+            const hair = {
+              ...key, co: __Vector(key.co), co_local: __Vector(key.co_local),
+              co_object(object, modifier, particle) {
+                if (object == null || modifier == null || particle == null) {
+                  throw new TypeError("co_object requires an object, a particle modifier and a particle");
+                }
+                return __Vector(key.co);
+              },
+            };
+            __adRna(hair, "ParticleHairKey");
+            return Object.freeze(hair);
+          })),
+        };
+        __adRna(particle, "Particle");
+        __member(particle, "__particle_index", () => index);
+        __method(particle, "uv_on_emitter", function (modifier) {
+          __adEmitterModifier(modifier?.modifier ?? modifier, "uv_on_emitter");
+          active_uv ??= __host.particleEmitterValues(system.__h, false);
+          const uv = active_uv[index] ?? [0, 0];
+          return __Vector([uv[0], uv[1]]);
+        });
+        return Object.freeze(particle);
+      };
+      if (!(data instanceof Float32Array)) return Object.freeze(data.particles.map(make));
+      const view = {};
+      const length = data.length / 32;
+      for (const name of ["every", "some", "findIndex", "reduce"]) {
+        __method(view, name, function (...args) { return Array.from(this)[name](...args); });
+      }
+      return __indexed_view(view, () => length, i => {
+        const at = i * 32;
+        const row = (offset, width) => data.subarray(at + offset, at + offset + width);
+        return make({
+          location: row(0, 3), velocity: row(3, 3), angular_velocity: row(6, 3), rotation: row(9, 4),
+          prev_location: row(13, 3), prev_velocity: row(16, 3),
+          prev_angular_velocity: row(19, 3), prev_rotation: row(22, 4),
+          birth_time: data[at + 26], die_time: data[at + 27], lifetime: data[at + 28], size: data[at + 29],
+          alive_state: ["UNBORN", "ALIVE", "DYING", "DEAD"][data[at + 30]],
+          is_exist: true, is_visible: !!data[at + 31],
+        }, i);
+      });
+    });
+    // `particle` wins over `particle_no`, as in Blender.
+    const onEmitter = (color, layer_key, name) => function (modifier, particle, particle_no, layer) {
+      const options = modifier?.modifier !== undefined ? modifier
+        : { modifier, particle, particle_no, [layer_key]: layer };
+      __adEmitterModifier(options.modifier, name);
+      const number = options.particle?.__particle_index ?? options.particle_no ?? 0;
+      const values = __host.particleEmitterValues(this.__h, color, options[layer_key] ?? 0);
+      const value = values[number] ?? [0, 0, 0];
+      return __Vector(color ? [value[0], value[1], value[2]] : [value[0], value[1]]);
+    };
+    __method(p, "uv_on_emitter", onEmitter(false, "uv_no", "uv_on_emitter"));
+    __method(p, "mcol_on_emitter", onEmitter(true, "vcol_no", "mcol_on_emitter"));
     __member(p, "child_particles", function () {
-      const data = __host.particleFrame(this.__h);
+      const data = __host.particleFrame(this.__h, false, !!__adInGraph.active);
       if (data.offsets === undefined) return [];
       const children = [];
       for (let i = 0; i < data.path_indices.length; i++) {
@@ -49,7 +109,7 @@ function __particleMembers(p, type) {
       return children;
     });
     __method(p, "co_hair", function (object, opts) {
-      const data = __host.particleFrame(this.__h);
+      const data = __host.particleFrame(this.__h, false, true);
       const particle = opts === undefined || opts.particle_no === undefined ? 0 : opts.particle_no;
       const step = opts === undefined || opts.step === undefined ? 0 : opts.step;
       const index = data.path_indices === undefined ? -1 : data.path_indices.indexOf(particle);
@@ -60,13 +120,20 @@ function __particleMembers(p, type) {
   }
 }
 
+function __adEmitterModifier(modifier, name) {
+  if (modifier == null || modifier.type !== "PARTICLE_SYSTEM") {
+    throw new TypeError(`${name}() requires a particle system modifier`);
+  }
+}
+
 function __particleCollection(p, info) {
   if (info.of === "particle_systems") {
     __member(p, "active", function () { return __wrap(__host.particleActive(this.__h)); });
     __member(p, "active_index", function () {
       const h = __host.particleActive(this.__h);
+      // `psys_get_current_num` returns the count when no system is current.
       for (let i = 0; i < this.length; i++) if (this[i].__h === h) return i;
-      return -1;
+      return this.length;
     }, function (index) { __host.particleSetActive(this.__h, index); });
   }
 }

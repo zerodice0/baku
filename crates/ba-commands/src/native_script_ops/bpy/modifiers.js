@@ -26,6 +26,16 @@ function __modifiersMembers(p, type) {
 }
 
 function __modifiersCollection(p, info) {
+  if (info.owner === "DynamicPaintCanvasSettings" && info.of === "canvas_surfaces") {
+    const owner = info.parent;
+    __member(p, "active_index", () => __host.get(owner, "canvas_surfaces.active_index"),
+      value => __host.set(owner, "canvas_surfaces.active_index", value));
+    __member(p, "active", function () {
+      const index = this.active_index;
+      return index < 0 ? null : this.get(index);
+    });
+    return;
+  }
   if (info.owner !== "Object" || info.of !== "modifiers") return;
   __method(p, "new", function (name, type) {
     if (name !== null && typeof name === "object") {

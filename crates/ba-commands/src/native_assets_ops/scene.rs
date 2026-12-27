@@ -5,7 +5,7 @@ use super::model::{
     matrix,
 };
 use ba_core::dom::{
-    Handle, Kind, NativeEngine, Result as DomResult, ShimError, StorageField,
+    Handle, Kind, MeshPublish, NativeEngine, Result as DomResult, ShimError, StorageField, WrittenMesh,
     mesh::MeshGeometry,
 };
 use ba_protocol::{CommandError, ErrorCode};
@@ -123,16 +123,6 @@ pub(super) fn floats<const N: usize>(value: Option<Value>) -> Option<[f32; N]> {
     (list.len() >= N).then_some(out)
 }
 
-fn image_bytes(engine: &NativeEngine, image: Handle) -> Option<Vec<u8>> {
-    if let Ok(Some(bytes)) = engine.image_packed_bytes(image) {
-        return Some(bytes);
-    }
-    engine
-        .image_pixels(image)
-        .ok()
-        .and_then(|pixels| pixels.encoded("PNG").ok())
-}
-
 /// The node feeding an input, with the identifier of the output it leaves by.
 pub(super) fn source_of(
     engine: &NativeEngine,
@@ -210,25 +200,6 @@ fn normal_image(engine: &NativeEngine, tree: Handle, node: Handle) -> Option<(Ha
         .then(|| linked_image(engine, tree, map, "Color"))
         .flatten()
         .map(|(node, image)| (node, image, strength))
-}
-
-/// The model's index of an image, added when it is new.
-pub(super) fn texture_of(engine: &NativeEngine, image: Handle, model: &mut Model) -> Option<usize> {
-    let name = engine.value(image).ok()?.id_name().to_owned();
-    if let Some(index) = model.textures.iter().position(|t| t.name == name) {
-        return Some(index);
-    }
-    let bytes = image_bytes(engine, image)?;
-    model.textures.push(Texture { name, bytes });
-    Some(model.textures.len() - 1)
-}
-
-pub(super) fn read_material(
-    engine: &NativeEngine,
-    handle: Handle,
-    model: &mut Model,
-) -> DomResult<Material> {
-    read_material_with(engine, handle, model, false, &|image, model| Ok(texture_of(engine, image, model)))
 }
 
 fn read_material_with(
@@ -1070,7 +1041,11 @@ fn place_rig_node(engine: &mut NativeEngine, object: Handle, matrix: Mat4, name:
     engine.set_vec(object, "scale", &scale)
 }
 
-fn create_armature(engine: &mut NativeEngine, skin: &Skin) -> DomResult<ImportedRig> {
+fn create_armature(
+    engine: &mut NativeEngine,
+    skin: &Skin,
+    extras: Option<&HashMap<usize, serde_json::Map<String, Value>>>,
+) -> DomResult<ImportedRig> {
     let name = id_name(engine, &skin.name, "Armature");
     let armature = engine.create(Kind::Armature, &name)?;
     let object = engine.create_object(&name, Some(armature))?;
@@ -1099,9 +1074,13 @@ fn create_armature(engine: &mut NativeEngine, skin: &Skin) -> DomResult<Imported
                 &joint.name
             };
             let label = id_name(engine, label, "Bone");
-            bones[index] = Some(engine.create_bone_with_roll(
+            let bone=engine.create_bone_with_roll(
                 armature, &label, joint.head, joint.tail, parent, joint_roll(joint),
-            )?);
+            )?;
+            if let Some(values)=extras.and_then(|extras|extras.get(&index)) {
+                for (key,value) in values { engine.idprop_set(bone,key,value.clone())?; }
+            }
+            bones[index]=Some(bone);
         }
         if waiting.len() == before {
             return Err(ShimError::value(format!(
@@ -1243,7 +1222,7 @@ pub(super) fn id_name(engine: &NativeEngine, name: &str, fallback: &str) -> Stri
 }
 
 /// An Image Texture node reading `image`: the node, its Color and its Alpha output.
-fn image_node(
+pub(super) fn image_node(
     engine: &mut NativeEngine,
     tree: Handle,
     image: Handle,
@@ -1919,11 +1898,18 @@ fn create_material(
 /// new objects. A failure leaves the document as it was.
 pub fn build(
     engine: &mut NativeEngine,
-    model: &Model,
+    model: &mut Model,
     options: &BuildOptions,
 ) -> Result<Built, CommandError> {
-    Ok(engine.transaction(|engine| engine.defer_edit_no_flush(|engine| {
+    let _phase = ba_core::dom::file_phase("model.install");
+    let plain = model.obj.curves.is_empty() && model.obj.point_normals.iter().all(Option::is_none)
+        && model.skins.is_empty() && model.cameras.is_empty()
+        && model.lights.is_empty() && model.import_parents.is_empty() && model.animations.is_empty()
+        && model.meshes.iter().all(|mesh| mesh.morph_targets.is_empty() && mesh.normals.is_empty()
+            && mesh.colors.is_empty() && mesh.extra_uvs.is_empty() && mesh.custom_attrs.is_empty());
+    let mut write = |engine: &mut NativeEngine| engine.defer_edit_no_flush(|engine| {
         let mut built = Built::default();
+        let mut written = Vec::new();
         let variant_indices = super::variants::register_scene(engine, &model.variants)?;
         if let Some(rate) = model.import_fps {
             let scene = engine.active_scene()?;
@@ -1939,6 +1925,9 @@ pub fn build(
         for (tex_idx, texture) in model.textures.iter().enumerate() {
             let name = id_name(engine, &texture.name, "Image");
             let handle = engine.create(Kind::Image, &name)?;
+            if let Some(extras)=model.gltf.image_extras.get(&tex_idx) {
+                for (key,value) in extras { engine.idprop_set(handle,key,value.clone())?; }
+            }
             images.push(name_of(engine, handle)?);
             image_handles.push(handle);
             pending_image_bytes.push((handle, tex_idx));
@@ -1957,8 +1946,18 @@ pub fn build(
         }
         let mut non_color_clones: HashMap<usize, Handle> = HashMap::new();
         let mut materials = Vec::with_capacity(model.materials.len());
-        for material in &model.materials {
-            materials.push(create_material(
+        let mut mtl_images = HashMap::new();
+        for (index,material) in model.materials.iter().enumerate() {
+            if let Some(mtl) = &material.mtl {
+                let existing = mtl.reuse_existing.then(|| engine.find(Kind::Material, &material.name).ok()).flatten();
+                let handle = match existing {
+                    Some(handle) => handle,
+                    None => super::obj_material::create(engine, &material.name, mtl, &mut mtl_images)?,
+                };
+                materials.push(handle);
+                continue;
+            }
+            let handle=create_material(
                 engine,
                 material,
                 &image_handles,
@@ -1966,10 +1965,17 @@ pub fn build(
                 &srgb_used,
                 &mut non_color_clones,
                 &mut built.warnings,
-            )?);
+            )?;
+            if let Some(extras)=model.gltf.material_extras.get(&index) {
+                for (key,value) in extras { engine.idprop_set(handle,key,value.clone())?; }
+            }
+            materials.push(handle);
         }
         for cloned in non_color_clones.values() {
             images.push(name_of(engine, *cloned)?);
+        }
+        for image in mtl_images.values() {
+            images.push(name_of(engine, *image)?);
         }
         let mut objects = Vec::new();
         let mut meshes = Vec::new();
@@ -1985,8 +1991,11 @@ pub fn build(
             parent_objects.push(object);
         }
         let mut rigs = Vec::with_capacity(model.skins.len());
-        for skin in &model.skins {
-            let rig = create_armature(engine, skin)?;
+        for (index,skin) in model.skins.iter().enumerate() {
+            let rig=create_armature(engine,skin,model.gltf.bone_extras.get(&index))?;
+            if let Some(extras)=model.gltf.armature_extras.get(&index) {
+                for (key,value) in extras { engine.idprop_set(rig.object,key,value.clone())?; }
+            }
             if let Some(parent) = skin.parent {
                 engine.set_ptr(rig.object, "parent", Some(parent_objects[parent]))?;
             }
@@ -1994,31 +2003,13 @@ pub fn build(
             rigs.push(rig);
         }
         let before: HashSet<Handle> = engine.items(Kind::Action).into_iter().collect();
-        let usd = !model.usd.nodes.is_empty();
-        let mut usd_geometry = vec![None; if usd { model.meshes.len() } else { 0 }];
-        for node in &model.usd.nodes {
-            if let Some(Target::Mesh(i)) = node.target {
-                usd_geometry[i] = Some(&node.geometry);
-            }
-        }
         let mut mesh_keys = Vec::with_capacity(model.meshes.len());
-        for (index, source) in model.meshes.iter().enumerate() {
-            if let Some(&Some(geometry)) = usd_geometry.get(index)
-                && let Some((object, data, plural)) = super::usd::create_nonmesh(engine, source, geometry, &materials)?
-            {
-                objects.push(object);
-                mesh_keys.push(Vec::new());
-                built.datablocks.entry(plural.into()).or_default().push(name_of(engine, data)?);
-                continue;
-            }
-            let mut mesh = source.clone();
+        for (index, mut mesh) in std::mem::take(&mut model.meshes).into_iter().enumerate() {
             let identity = ([0.; 3], [0.; 3], [1.; 3]);
-            let (location, rotation, scale) = if usd { identity } else {
-                decompose(mesh.matrix()).unwrap_or_else(|| {
-                    mesh.bake();
-                    identity
-                })
-            };
+            let (location, rotation, scale) = decompose(mesh.matrix()).unwrap_or_else(|| {
+                mesh.bake();
+                identity
+            });
             if options.merge_vertices {
                 weld(&mut mesh);
                 // Welding can fold a face onto one vertex.
@@ -2051,7 +2042,13 @@ pub fn build(
                     });
                 }
             }
-            let (sharp_face, sharp_edge) = shading(&mesh);
+            let point_normals = model.obj.point_normals.get_mut(index).and_then(Option::take);
+            let blender_normals = mesh.sharp_faces.is_some();
+            let (sharp_face, sharp_edge) = match mesh.sharp_faces.take() {
+                Some(sharp) => (sharp, Vec::new()),
+                None if point_normals.is_some() => (Vec::new(), Vec::new()),
+                None => shading(&mesh),
+            };
             let material_indices = if mesh.face_slots.is_empty() || used.is_empty() {
                 Vec::new()
             } else {
@@ -2068,20 +2065,40 @@ pub fn build(
             let variant_materials = std::mem::take(&mut mesh.variant_materials);
             let base_positions = (!morph_targets.is_empty()).then(|| mesh.positions.clone());
             let corner_count = mesh.corners.len();
-            let edges: Vec<[i32; 2]> = mesh.edges.iter().map(|&[a, b]| [a as i32, b as i32]).collect();
+            let mut edges: Vec<[i32; 2]> = mesh.edges.into_iter().map(|[a, b]| [a as i32, b as i32]).collect();
+            if !sharp_edge.is_empty() && !edges.is_empty() {
+                let mut seen = rustc_hash::FxHashSet::default();
+                let explicit = std::mem::take(&mut edges);
+                for face in mesh.face_offsets.windows(2) {
+                    let ring = &mesh.corners[face[0] as usize..face[1] as usize];
+                    for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                        let edge = [a.min(b) as i32, a.max(b) as i32];
+                        if seen.insert(edge) { edges.push(edge); }
+                    }
+                }
+                for [a, b] in explicit {
+                    let edge = [a.min(b), a.max(b)];
+                    if seen.insert(edge) { edges.push(edge); }
+                }
+            }
+            let mut sharp_edge = sharp_edge;
+            if !edges.is_empty() && !sharp_edge.is_empty() { sharp_edge.resize(edges.len(), false); }
             engine.mesh_replace(
                 data,
                 &MeshGeometry {
                     positions: mesh.positions,
                     edges,
-                    face_offsets: mesh.face_offsets.iter().map(|&o| o as i32).collect(),
-                    corner_verts: mesh.corners.iter().map(|&v| v as i32).collect(),
+                    face_offsets: mesh.face_offsets.into_iter().map(|o| o as i32).collect(),
+                    corner_verts: mesh.corners.into_iter().map(|v| v as i32).collect(),
                     uvs: mesh.uvs,
                     material_indices,
                     sharp_face,
                     sharp_edge,
                 },
             )?;
+            if plain {
+                written.push(WrittenMesh { mesh: data, typed: engine.mesh_write_is_typed(data), new: true });
+            }
             use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
             // Write secondary UV layers (TEXCOORD_1+)
             for (uv_name, uv_vals) in extra_uvs {
@@ -2129,14 +2146,18 @@ pub fn build(
                 }
             }
             // Write exact split corner normals when present
-            if !mesh.normals.is_empty() && mesh.normals.len() == corner_count {
-                let flat: Vec<f32> = mesh.normals.iter().flatten().copied().collect();
+            if let Some(normals) = point_normals {
+                engine.api_mesh_set_custom_normals(data, &normals, true)?;
+            } else if blender_normals && !mesh.normals.is_empty() && mesh.normals.len() == corner_count {
+                engine.api_mesh_set_custom_normals(data, &mesh.normals, false)?;
+            } else if !mesh.normals.is_empty() && mesh.normals.len() == corner_count {
+                let flat = mesh.normals.as_flattened();
                 let _ = engine.mesh_attribute_set(
                     data,
                     "custom_normal",
                     MeshAttributeDomain::Corner,
                     MeshAttributeType::FloatVector,
-                    MeshAttributeValues::Floats(&flat),
+                    MeshAttributeValues::Floats(flat),
                 );
             }
             // Keep the actual KeyBlock handles; names can be truncated or disambiguated.
@@ -2166,7 +2187,7 @@ pub fn build(
             engine.set_vec(object, "location", &location)?;
             engine.set_vec(object, "rotation_euler", &rotation)?;
             engine.set_vec(object, "scale", &scale)?;
-            if let Some(rig) = source.skin.and_then(|skin| rigs.get(skin)) {
+            if let Some(rig) = mesh.skin.and_then(|skin| rigs.get(skin)) {
                 engine.set_ptr(object, "parent", Some(rig.object))?;
                 bind_skin(engine, object, &skin_weights, rig.object, &rig.names)?;
             } else if let Some(&parent) = model.fbx_parents.get(&Target::Mesh(index)) {
@@ -2182,6 +2203,27 @@ pub fn build(
             meshes.push(name_of(engine, data)?);
         }
         let mesh_objects = objects.clone();
+        let mut curves = Vec::with_capacity(model.obj.curves.len());
+        for src in std::mem::take(&mut model.obj.curves) {
+            use ba_core::dom::LegacySplineGeometry;
+            let name = id_name(engine, &src.name, "Curve");
+            let data = engine.legacy_curve_new(&name, "CURVE")?;
+            engine.set_json(data, "dimensions", json!("3D"))?;
+            let points = u16::try_from(src.points.len()).map_err(|_| ShimError::range("too many OBJ curve points"))?;
+            let spline = engine.legacy_spline_append(data, LegacySplineGeometry::Nurbs {
+                points: &src.points, dimensions: [points, 1], orders: [src.order; 2],
+                flags: [src.flags & 7, 0], radius_and_softbody_weight: 1.0,
+            }, false)?;
+            if !src.knots.is_empty() { engine.legacy_spline_custom_knots(spline, &src.knots)?; }
+            let object = engine.create_object(&name, Some(data))?;
+            let (location, rotation, scale) = decompose(src.transform)
+                .ok_or_else(|| ShimError::value("invalid OBJ curve transform"))?;
+            engine.set_vec(object, "location", &location)?;
+            engine.set_vec(object, "rotation_euler", &rotation)?;
+            engine.set_vec(object, "scale", &scale)?;
+            curves.push(name_of(engine, data)?);
+            objects.push(object);
+        }
         objects.extend(rigs.iter().map(|rig| rig.object));
         objects.extend(&parent_objects);
         let place = |engine: &mut NativeEngine,
@@ -2242,14 +2284,11 @@ pub fn build(
                 engine.set_json(data, "sensor_height", json!(optics.sensor[1]))?;
                 engine.set_json(data, "sensor_fit", json!("AUTO"))?;
             }
-            if let Some(&optics) = model.usd.cameras.get(index) {
-                super::usd::set_camera(engine, data, optics, matches!(camera.projection, Projection::Orthographic { .. }))?;
-            }
             let object = engine.create_object(&name, Some(data))?;
             if let Some(&parent) = model.gltf.optic_parents.get(&Target::Camera(index)) {
                 engine.set_ptr(object, "parent", Some(mesh_objects[parent]))?;
                 engine.set_vec(object, "rotation_euler", &[std::f32::consts::FRAC_PI_2, 0., 0.])?;
-            } else if !usd {
+            } else {
                 if let Some(&parent) = model.fbx_parents.get(&Target::Camera(index)) {
                     engine.set_ptr(object, "parent", Some(parent_objects[parent]))?;
                 }
@@ -2304,14 +2343,11 @@ pub fn build(
             {
                 let _ = engine.idprop_set(data, "gltf_light_range", json!(range));
             }
-            if let Some(&optics) = model.usd.lights.get(index) {
-                super::usd::set_light(engine, data, optics, light.kind)?;
-            }
             let object = engine.create_object(&name, Some(data))?;
             if let Some(&parent) = model.gltf.optic_parents.get(&Target::Light(index)) {
                 engine.set_ptr(object, "parent", Some(mesh_objects[parent]))?;
                 engine.set_vec(object, "rotation_euler", &[std::f32::consts::FRAC_PI_2, 0., 0.])?;
-            } else if !usd {
+            } else {
                 if let Some(&parent) = model.fbx_parents.get(&Target::Light(index)) {
                     engine.set_ptr(object, "parent", Some(parent_objects[parent]))?;
                 }
@@ -2320,9 +2356,6 @@ pub fn build(
             objects.push(object);
             light_objects.push(object);
             lights.push(name_of(engine, data)?);
-        }
-        if usd {
-            objects.extend(super::usd::attach(engine, model, &mesh_objects, &camera_objects, &light_objects, &mut built.warnings)?);
         }
         // Each animation is an action of its own per object it moves. The
         // first stays bound; the rest are kept for the user to assign.
@@ -2490,7 +2523,7 @@ pub fn build(
                 let name = name_of(engine, object)?;
                 let title = id_name(engine, &format!("{label}_{name}"), "Action");
                 engine.set_json(action, "name", json!(title))?;
-                if animation == 0 || usd {
+                if animation == 0 {
                     playing.insert(object, Some((action, slot)));
                 } else {
                     engine.set_json(action, "use_fake_user", json!(true))?;
@@ -2550,7 +2583,7 @@ pub fn build(
                     let mname = name_of(engine, mesh_obj)?;
                     let title = id_name(engine, &format!("{label}_{mname}_Key"), "Action");
                     engine.set_json(action, "name", json!(title))?;
-                    if anim_idx == 0 || usd {
+                    if anim_idx == 0 {
                         playing.insert(key_handle, Some((action, slot)));
                     } else {
                         engine.set_json(action, "use_fake_user", json!(true))?;
@@ -2595,6 +2628,7 @@ pub fn build(
         for (plural, names) in [
             ("objects", built.objects.clone()),
             ("meshes", meshes),
+            ("curves", curves),
             ("materials", material_names),
             ("images", images),
             ("cameras", cameras),
@@ -2606,6 +2640,11 @@ pub fn build(
                 built.datablocks.insert(plural.to_owned(), names);
             }
         }
-        Ok(built)
-    }))?)
+        Ok(MeshPublish { value: built, meshes: written, objects })
+    });
+    // Retain the writer's column proof across placement and selection so the
+    // command boundary doesn't tessellate these static meshes again.
+    engine.transaction(|engine| {
+        if plain { engine.publish_meshes(write) } else { write(engine).map(|done| done.value) }
+    }).map_err(Into::into)
 }

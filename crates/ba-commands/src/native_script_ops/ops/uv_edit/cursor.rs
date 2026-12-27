@@ -1,8 +1,7 @@
 use super::*;
 
 fn editor(e:&NativeEngine,t:&Targets)->Option<Handle> {
-    let (kind,space)=t.area_space(e)?;
-    (kind==6 && e.value(space).is_ok_and(|v|v.ty()=="SpaceImage"&&v.int("mode")==3)).then_some(space)
+    super::super::uv_image::space(e,t).filter(|&h|e.value(h).is_ok_and(|v|v.int("mode")==3))
 }
 
 pub(super) fn set_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {editor(e,t).is_some()}
@@ -20,13 +19,9 @@ pub(super) fn snap(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str> {
     let p=match choice(k,"target","PIXELS",&["PIXELS","SELECTED","ORIGIN"])? {
         "ORIGIN"=>DVec2::ZERO,
         "PIXELS"=>{
-            let editor=e.value(h)?;
-            if editor.ptr("image")!=0 {
-                return Err(ShimError::unsupported("'target=PIXELS' requires the UV editor display buffer dimensions"));
-            }
-            // Blender uses a 256×256 fallback grid when no image is assigned.
-            let p=DVec2::from_array(editor.floats::<2>("cursor").map(f64::from));
-            (p*256.).round()/256.
+            let size=super::super::uv_image::image_size(e,t);
+            let p=glam::Vec2::from_array(e.value(h)?.floats("cursor"));
+            ((p*size).round()/size).as_dvec2()
         }
         _=>{
             let around=e.value(h)?.int("around");

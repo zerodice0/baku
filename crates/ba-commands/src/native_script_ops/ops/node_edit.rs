@@ -1,7 +1,7 @@
 //! Data operations for the node editor, also available in a saved editor context.
 
 use super::data_blocks::{operator_bool, operator_int, operator_string};
-use super::animation_editor::{pixel, view_axis};
+use super::node_tree::region_select;
 use super::{Handle, Map, NativeEngine, Op, Rna, ShimError, Targets, Value, choice};
 use serde_json::json;
 use std::collections::HashSet;
@@ -39,6 +39,9 @@ const ITEM_FAMILIES: &[(&str, &str)] = &[
     ("GeometryNodeFieldToGrid", "grid_items"),
     ("GeometryNodeViewer", "viewer_items"),
     ("GeometryNodeRasterizePoints", "rasterize_items"),
+    ("GeometryNodeBake", "bake_items"),
+    ("GeometryNodeFieldToList", "list_items"),
+    ("ShaderNodeRaycast", "sample_attribute_items"),
 ];
 
 macro_rules! item_op {
@@ -51,26 +54,26 @@ macro_rules! item_op {
 pub(super) const OPS: &[Op] = &[
     Op { id: "node.add_node", keys: &["settings", "use_transform", "type", "visible_output"], poll: editable, run: add_node },
     Op { id: "node.add_empty_group", keys: ADD_KEYS, poll: editable, run: add_empty_group },
-    Op { id: "node.add_typed_bundle", keys: ADD_KEYS, poll: bundle_tree, run: add_bundle },
-    Op { id: "node.add_simulation_zone", keys: ZONE_KEYS, poll: geometry_tree, run: zone::<0> },
-    Op { id: "node.add_repeat_zone", keys: ZONE_KEYS, poll: geometry_tree, run: zone::<1> },
-    Op { id: "node.add_foreach_geometry_element_zone", keys: ZONE_KEYS, poll: geometry_tree, run: zone::<2> },
-    Op { id: "node.add_closure_zone", keys: ZONE_KEYS, poll: bundle_tree, run: zone::<3> },
+    Op { id: "node.add_typed_bundle", keys: ADD_KEYS, poll: editable, run: add_bundle },
+    Op { id: "node.add_simulation_zone", keys: ZONE_KEYS, poll: editable, run: zone::<0> },
+    Op { id: "node.add_repeat_zone", keys: ZONE_KEYS, poll: editable, run: zone::<1> },
+    Op { id: "node.add_foreach_geometry_element_zone", keys: ZONE_KEYS, poll: editable, run: zone::<2> },
+    Op { id: "node.add_closure_zone", keys: ZONE_KEYS, poll: editable, run: zone::<3> },
     Op { id: "node.select_all", keys: &["action"], poll: has_tree, run: select_all },
-    Op { id: "node.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "tweak"], poll: node_region, run: select_region::<false> },
-    Op { id: "node.select_circle", keys: &["x", "y", "radius", "mode", "wait_for_input"], poll: node_region, run: select_region::<true> },
+    Op { id: "node.select_box", keys: &["xmin", "xmax", "ymin", "ymax", "mode", "wait_for_input", "tweak"], poll: node_region, run: region_select::<false> },
+    Op { id: "node.select_circle", keys: &["x", "y", "radius", "mode", "wait_for_input"], poll: node_region, run: region_select::<true> },
     Op { id: "node.hide_toggle", keys: &[], poll: has_tree, run: toggle_display::<0> },
     Op { id: "node.hide_socket_toggle", keys: &[], poll: has_tree, run: toggle_display::<1> },
     Op { id: "node.collapse_hide_unused_toggle", keys: &[], poll: has_tree, run: toggle_display::<2> },
     Op { id: "node.mute_toggle", keys: &[], poll: editable, run: mute_toggle },
     Op { id: "node.duplicate", keys: &["keep_inputs", "linked"], poll: editable, run: duplicate },
-    Op { id: "node.add_color", keys: &["color", "gamma", "has_alpha"], poll: editable, run: background_node_placement::<0> },
-    Op { id: "node.join", keys: &[], poll: editable, run: background_node_placement::<1> },
-    Op { id: "node.duplicate_move", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
-    Op { id: "node.duplicate_move_keep_inputs", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
-    Op { id: "node.duplicate_move_linked", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<2> },
-    Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: background_node_placement::<3> },
-    Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: background_node_placement::<3> },
+    Op { id: "node.add_color", keys: &["color", "gamma", "has_alpha"], poll: color_tree, run: add_color },
+    Op { id: "node.join", keys: &[], poll: editable, run: join_frame },
+    Op { id: "node.duplicate_move", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: duplicate_move::<false,false> },
+    Op { id: "node.duplicate_move_keep_inputs", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: duplicate_move::<true,true> },
+    Op { id: "node.duplicate_move_linked", keys: &["NODE_OT_duplicate", "NODE_OT_translate_attach"], poll: editable, run: duplicate_move::<false,true> },
+    Op { id: "node.move_detach_links", keys: &["NODE_OT_links_detach", "TRANSFORM_OT_translate"], poll: editable, run: detach_move::<0> },
+    Op { id: "node.move_detach_links_release", keys: &["NODE_OT_links_detach", "NODE_OT_translate_attach"], poll: editable, run: detach_move::<1> },
     Op { id: "node.test_inlining_shader_nodes", keys: &[], poll: editable, run: inline_shader_nodes },
     Op { id: "node.group_make", keys: &[], poll: editable, run: group_make::<false> },
     Op { id: "node.group_insert", keys: &[], poll: editable, run: group_make::<true> },
@@ -80,12 +83,12 @@ pub(super) const OPS: &[Op] = &[
     Op { id: "node.links_detach", keys: &[], poll: editable, run: cut_nodes::<2> },
     Op { id: "node.parent_set", keys: &[], poll: editable, run: parent_set },
     Op { id: "node.detach", keys: &[], poll: editable, run: detach },
-    Op { id: "node.detach_translate_attach", keys: &["NODE_OT_detach", "TRANSFORM_OT_translate", "NODE_OT_attach"], poll: editable, run: background_node_placement::<3> },
+    Op { id: "node.detach_translate_attach", keys: &["NODE_OT_detach", "TRANSFORM_OT_translate", "NODE_OT_attach"], poll: editable, run: detach_move::<2> },
     Op { id: "node.interface_item_new", keys: &["item_type"], poll: editable, run: interface_item::<0> },
     Op { id: "node.interface_item_duplicate", keys: &[], poll: interface_active, run: interface_item::<1> },
     Op { id: "node.interface_item_new_panel_toggle", keys: &[], poll: panel_without_toggle, run: panel_toggle },
     Op { id: "node.interface_item_remove", keys: &[], poll: interface_active, run: interface_item::<2> },
-    Op { id: "node.duplicate_compositing_node_group", keys: &["SCENE_OT_duplicate_compositor_effect_node_group"], poll: has_compositing_tree, run: duplicate_compositing_tree },
+    Op { id: "node.duplicate_compositing_node_group", keys: &["SCENE_OT_duplicate_compositor_effect_node_group"], poll: |e,t,_| t.scene(e).is_ok(), run: duplicate_compositing_tree },
     Op { id: "node.new_compositor_sequencer_node_group", keys: &["name"], poll: |_, _, _| true, run: new_sequencer_compositor },
     item_op!("capture_attribute",0,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
     item_op!("capture_attribute",0,"move",2,"direction"),
@@ -124,6 +127,7 @@ pub(super) const OPS: &[Op] = &[
     item_op!("format_string",11,"move",2,"direction"),
     item_op!("format_string",11,"remove",0),
     item_op!("index_switch",12,"add",1,"show_dialog","init_from_active"),
+    Op { id: "node.index_switch_item_move", keys: &["node_identifier", "direction"], poll: item_context::<12>, run: move_item_without_active_index },
     Op { id: "node.index_switch_item_remove", keys: &["index"], poll: item_context::<12>, run: remove_index_item::<12> },
     item_op!("repeat_zone",13,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
     item_op!("repeat_zone",13,"move",2,"direction"),
@@ -136,6 +140,7 @@ pub(super) const OPS: &[Op] = &[
     item_op!("closure_to_list",16,"move",2,"direction"),
     item_op!("closure_to_list",16,"remove",0),
     item_op!("combine_list",17,"add",1,"show_dialog","init_from_active"),
+    Op { id: "node.combine_list_item_move", keys: &["node_identifier", "direction"], poll: item_context::<17>, run: move_item_without_active_index },
     Op { id: "node.combine_list_item_remove", keys: &["index"], poll: item_context::<17>, run: remove_index_item::<17> },
     item_op!("field_to_grid",18,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
     item_op!("field_to_grid",18,"move",2,"direction"),
@@ -146,9 +151,18 @@ pub(super) const OPS: &[Op] = &[
     item_op!("rasterize_points",20,"add",1,"show_dialog","init_from_active","item_name"),
     item_op!("rasterize_points",20,"move",2,"direction"),
     item_op!("rasterize_points",20,"remove",0),
+    item_op!("bake_node",21,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("bake_node",21,"remove",0),
+    item_op!("bake_node",21,"move",2,"direction"),
+    item_op!("field_to_list",22,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("field_to_list",22,"remove",0),
+    item_op!("field_to_list",22,"move",2,"direction"),
+    item_op!("sample_attribute_items",23,"add",1,"show_dialog","init_from_active","socket_type","item_name"),
+    item_op!("sample_attribute_items",23,"remove",0),
+    item_op!("sample_attribute_items",23,"move",2,"direction"),
 ];
 
-fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
+pub(super) fn space(e: &NativeEngine, t: &Targets) -> Option<Handle> {
     t.area_space(e).and_then(|(ty, h)| (ty == SPACE_NODE).then_some(h))
 }
 
@@ -164,12 +178,33 @@ fn resolve_tree(e: &NativeEngine, t: &Targets) -> Rna<Option<Handle>> {
     for path in ["edittree", "nodetree"] {
         if let Some(node_tree) = e.ptr(s, path)? { return Ok(Some(node_tree)); }
     }
+    if raw.int("flag") & (1 << 12) != 0 { return Ok(None); }
     // Unpinned spaces do not have an editing tree in old files. The editor's scene/owner
     // determines the appropriate tree rather than whichever node group happens to be first.
     Ok(match raw.string("tree_idname") {
         "CompositorNodeTree" => e.ptr(t.scene(e)?, "compositing_node_group")?,
         "ShaderNodeTree" if raw.int("shaderfrom") == 1 => {
-            match e.ptr(t.scene(e)?, "world")? { Some(w) => e.node_tree(w)?, None => None }
+            match t.world.or(e.ptr(t.scene(e)?, "world")?) { Some(w) => e.node_tree(w)?, None => None }
+        }
+        "ShaderNodeTree" if raw.int("shaderfrom") == 0 => {
+            let owner = if let Some(material) = t.material { material }
+            else if let Some(object) = t.active(e) {
+                let record = e.value(object)?;
+                if record.int("type") == 10 { e.ptr(object, "data")? }
+                else if record.int("totcol") != 0 {
+                    let index = (record.int("actcol") - 1).max(0) as usize;
+                    e.material_slots(object)?.get(index).copied().flatten()
+                } else { None }
+            } else { None };
+            match owner { Some(owner) => e.node_tree(owner)?, None => None }
+        }
+        "GeometryNodeTree" => {
+            if let Some(object) = t.active(e)
+                && let Some(modifier) = e.active_modifier(object)?
+                && e.value(modifier)?.ty() == "NodesModifierData"
+            {
+                e.ptr(modifier, "node_group")?
+            } else { None }
         }
         _ => None,
     })
@@ -179,7 +214,7 @@ pub(super) fn tree(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     resolve_tree(e, t)?.ok_or_else(|| ShimError::missing("the node editor has no editing tree"))
 }
 
-fn has_tree(e: &NativeEngine, t: &Targets, _: &str) -> bool { tree(e, t).is_ok() }
+pub(super) fn has_tree(e: &NativeEngine, t: &Targets, _: &str) -> bool { tree(e, t).is_ok() }
 
 pub(super) fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
     tree(e, t).and_then(|h| e.value(h)).is_ok_and(|v| v.ptr("id.lib") == 0)
@@ -204,10 +239,18 @@ fn item_node<const FAMILY: usize>(e: &NativeEngine, t: &Targets, identifier: Opt
 }
 
 fn item_context<const FAMILY: usize>(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
-    editable(e,t,mode) && item_node::<FAMILY>(e,t,None).is_ok_and(|h| h.is_some())
+    editable(e,t,mode)
 }
 
-fn edit_item<const FAMILY: usize,const EDIT: u8>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn move_item_without_active_index(_: &mut NativeEngine, kw: &Map<String, Value>, _: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let direction = operator_string(kw, "direction", "UP")?;
+    if !matches!(direction, "UP" | "DOWN") { return Err(ShimError::value("direction must be UP or DOWN")); }
+    operator_int(kw, "node_identifier", 0)?;
+    // These collections have no active index; Blender's generic move operator dereferences it.
+    Ok(CANCELLED)
+}
+
+pub(super) fn edit_item<const FAMILY: usize,const EDIT: u8>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let id = kw.contains_key("node_identifier").then(|| operator_int(kw,"node_identifier",0)).transpose()?;
     let Some(node) = item_node::<FAMILY>(e,t,id)? else { return Ok(CANCELLED) };
     let key = ITEM_FAMILIES[FAMILY].1;
@@ -235,70 +278,39 @@ fn remove_index_item<const FAMILY:usize>(e: &mut NativeEngine, kw: &Map<String,V
     Ok(FINISHED)
 }
 
-fn node_region(e: &NativeEngine, t: &Targets, op: &str) -> bool {
-    has_tree(e, t, op) && t.region.and_then(|r| e.value(r).ok()).is_some_and(|r| r.int("regiontype") == 0)
-}
-
-fn select_region<const CIRCLE: bool>(
-    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
-) -> Rna<&'static str> {
-    let mode = choice(kw, "mode", "SET", &["SET", "ADD", "SUB"])?;
-    operator_bool(kw, "wait_for_input", true)?;
-    let region = e.value(t.region.ok_or_else(|| ShimError::missing("the node editor has no window region"))?)?;
-    let x_axis = view_axis(region, true)?;
-    let y_axis = view_axis(region, false)?;
-    // Background Blender loads node draw bounds as empty rectangles at the
-    // origin; their displayed bounds are computed only when drawing an editor.
-    let hit = if CIRCLE {
-        let x = x_axis.view(pixel(kw, "x", 0)? as f32);
-        let y = y_axis.view(pixel(kw, "y", 0)? as f32);
-        let width = region.int("winrct.xmax") as f32 - region.int("winrct.xmin") as f32;
-        if width <= 0. { return Err(ShimError::unsupported("saved node window has no width for circle selection")); }
-        let radius = pixel(kw, "radius", 25)?.max(1) as f32 * x_axis.span / width;
-        x * x + y * y <= radius * radius
-    } else {
-        operator_bool(kw, "tweak", false)?;
-        let [left, right] = ["xmin", "xmax"].map(|name| pixel(kw, name, 0).map(|x| x_axis.view(x as f32)));
-        let [bottom, top] = ["ymin", "ymax"].map(|name| pixel(kw, name, 0).map(|y| y_axis.view(y as f32)));
-        (left?..=right?).contains(&0.) && (bottom?..=top?).contains(&0.)
-    };
-    if !hit && mode != "SET" { return Ok(FINISHED); }
-    let nodes = e.nodes(tree(e, t)?)?;
-    let select = hit && mode != "SUB";
-    e.transaction(|e| {
-        for node in nodes {
-            if (e.value(node)?.int("flag") & SELECTED != 0) != select { e.set_bool(node, "select", select)?; }
-        }
-        Ok(FINISHED)
+pub(super) fn window_region(e: &NativeEngine, t: &Targets) -> Option<Handle> {
+    let window = |&r: &Handle| e.value(r).is_ok_and(|v| v.int("regiontype") == 0);
+    t.region.filter(window).or_else(|| {
+        e.collection_items(t.area?, "regions").ok()?.into_iter().find(window)
     })
 }
 
-fn geometry_tree(e: &NativeEngine, t: &Targets, op: &str) -> bool {
-    editable(e, t, op) && tree(e, t).and_then(|h| e.value(h)).is_ok_and(|v| v.string("idname") == "GeometryNodeTree")
+pub(super) fn node_region(e: &NativeEngine, t: &Targets, op: &str) -> bool {
+    has_tree(e, t, op) && window_region(e, t).is_some()
 }
 
-fn bundle_tree(e: &NativeEngine, t: &Targets, op: &str) -> bool {
+fn color_tree(e: &NativeEngine, t: &Targets, op: &str) -> bool {
     editable(e, t, op) && tree(e, t).and_then(|h| e.value(h)).is_ok_and(|v| {
-        matches!(v.string("idname"), "GeometryNodeTree" | "CompositorNodeTree")
+        matches!(v.string("idname"), "GeometryNodeTree" | "CompositorNodeTree" | "ShaderNodeTree")
     })
 }
 
-fn nodes_selected(e: &NativeEngine, tree: Handle) -> Rna<Vec<Handle>> {
+pub(super) fn nodes_selected(e: &NativeEngine, tree: Handle) -> Rna<Vec<Handle>> {
     let mut nodes = e.nodes(tree)?;
     nodes.retain(|&node| e.value(node).is_ok_and(|v| v.int("flag") & SELECTED != 0));
     Ok(nodes)
 }
 
-fn deselect(e: &mut NativeEngine, tree: Handle) -> Rna<()> {
+pub(super) fn deselect(e: &mut NativeEngine, tree: Handle) -> Rna<()> {
     for node in nodes_selected(e, tree)? { e.set_bool(node, "select", false)?; }
     Ok(())
 }
 
-fn cursor(e: &NativeEngine, t: &Targets) -> [f32; 2] {
+pub(super) fn cursor(e: &NativeEngine, t: &Targets) -> [f32; 2] {
     space(e, t).and_then(|h| e.value(h).ok()).map_or([0.; 2], |v| v.floats::<2>("cursor"))
 }
 
-fn finite_vec2(value: &Value, name: &str) -> Rna<[f32; 2]> {
+pub(super) fn finite_vec2(value: &Value, name: &str) -> Rna<[f32; 2]> {
     let point = serde_json::from_value::<[f32; 2]>(value.clone())
         .map_err(|_| ShimError::value(format!("'{name}' expects two numbers")))?;
     if point.iter().any(|p| !p.is_finite()) { return Err(ShimError::value(format!("'{name}' expects finite coordinates"))); }
@@ -319,10 +331,8 @@ fn py_literal(raw: &str) -> Option<Value> {
     }
 }
 
-fn add_settings(kw: &Map<String, Value>) -> Rna<Vec<(&str, Value)>> {
-    if operator_bool(kw, "use_transform", false)? {
-        return Err(ShimError::unsupported("use_transform=true requires an interactive transform"));
-    }
+pub(super) fn add_settings(kw: &Map<String, Value>) -> Rna<Vec<(&str, Value)>> {
+    operator_bool(kw, "use_transform", false)?;
     let Some(settings) = kw.get("settings") else { return Ok(Vec::new()); };
     settings.as_array().ok_or_else(|| ShimError::value("'settings' expects a list"))?.iter().map(|entry| {
         let item = entry.as_object().ok_or_else(|| ShimError::value("settings entries require name and value"))?;
@@ -334,7 +344,7 @@ fn add_settings(kw: &Map<String, Value>) -> Rna<Vec<(&str, Value)>> {
     }).collect()
 }
 
-fn apply_settings(e: &mut NativeEngine, node: Handle, settings: &[(&str, Value)]) -> Rna<()> {
+pub(super) fn apply_settings(e: &mut NativeEngine, node: Handle, settings: &[(&str, Value)]) -> Rna<()> {
     for (path, value) in settings {
         // Assign RNA properties, never eval() or create arbitrary custom properties.
         e.set_json(node, path, value.clone()).map_err(|err| {
@@ -344,12 +354,14 @@ fn apply_settings(e: &mut NativeEngine, node: Handle, settings: &[(&str, Value)]
     Ok(())
 }
 
-fn make_node(e: &mut NativeEngine, tree: Handle, ty: &str, at: [f32; 2]) -> Rna<Handle> {
+pub(super) fn make_node(e: &mut NativeEngine, tree: Handle, ty: &str, at: [f32; 2]) -> Rna<Handle> {
     let kind = e.value(tree)?.string("idname");
     let Some((name, _)) = NativeEngine::blender_editor_node(kind, ty) else {
         return Err(ShimError::value(format!("type={ty:?} is not registered for {kind}")));
     };
-    e.create_node_at(tree, ty, name, at)
+    let node = e.create_node_at(tree, ty, name, at)?;
+    super::super::rna::populate_default_node_sockets(e, tree, node, ty)?;
+    Ok(node)
 }
 
 fn add_node(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
@@ -377,16 +389,22 @@ fn add_node(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut 
     })
 }
 
+fn builtin_group_node(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "GeometryNodeTree" => "GeometryNodeGroup",
+        "ShaderNodeTree" => "ShaderNodeGroup",
+        "CompositorNodeTree" => "CompositorNodeGroup",
+        "TextureNodeTree" => "TextureNodeGroup",
+        _ => return None,
+    })
+}
+
 fn add_empty_group(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let settings = add_settings(kw)?;
     let host = tree(e, t)?;
     let at = cursor(e, t);
     let kind = e.value(host)?.string("idname").to_owned();
-    let group_node = match kind.as_str() {
-        "GeometryNodeTree" => "GeometryNodeGroup", "ShaderNodeTree" => "ShaderNodeGroup",
-        "CompositorNodeTree" => "CompositorNodeGroup", "TextureNodeTree" => "TextureNodeGroup",
-        _ => return Err(ShimError::unsupported(format!("empty group in {kind}"))),
-    };
+    let Some(group_node) = builtin_group_node(&kind) else { return Ok(CANCELLED); };
     e.transaction(|e| {
         let group = e.create_node_group("NodeGroup", &kind)?;
         let input = make_node(e, group, "NodeGroupInput", [-340., 0.])?;
@@ -409,9 +427,7 @@ fn add_empty_group(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _
 
 fn add_bundle(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     // Blender's typed-bundle operator declares settings but does not read them.
-    if operator_bool(kw, "use_transform", false)? {
-        return Err(ShimError::unsupported("use_transform=true requires an interactive transform"));
-    }
+    operator_bool(kw, "use_transform", false)?;
     let tree = tree(e, t)?;
     let at = cursor(e, t);
     e.transaction(|e| {
@@ -423,12 +439,17 @@ fn add_bundle(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mu
     })
 }
 
-fn zone<const KIND: u8>(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+pub(super) fn zone<const KIND: u8>(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let (input, output, connect) = match KIND {
         0 => ("GeometryNodeSimulationInput", "GeometryNodeSimulationOutput", true),
         1 => ("GeometryNodeRepeatInput", "GeometryNodeRepeatOutput", true),
         2 => ("GeometryNodeForeachGeometryElementInput", "GeometryNodeForeachGeometryElementOutput", false),
-        _ => ("NodeClosureInput", "NodeClosureOutput", false),
+        3 => ("NodeClosureInput", "NodeClosureOutput", false),
+        _ => (
+            operator_string(kw, "input_node_type", "")?,
+            operator_string(kw, "output_node_type", "")?,
+            operator_bool(kw, "add_default_geometry_link", false)?,
+        ),
     };
     let settings = add_settings(kw)?;
     let [x, y] = cursor(e, t);
@@ -445,7 +466,7 @@ fn zone<const KIND: u8>(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targe
             let [nx, ny] = finite_vec2(&e.get_json(node, "location")?, "location")?;
             e.set_json(node, "location", json!([nx + sign*dx, ny + sign*dy]))?;
         }
-        if connect {
+        if connect && e.value(tree)?.string("idname") == "GeometryNodeTree" {
             let socket = |e: &NativeEngine, node, list| -> Rna<Handle> {
                 e.collection_items(node, list)?.into_iter().find(|&h| {
                     e.value(h).is_ok_and(|v| v.string("idname") == "NodeSocketGeometry")
@@ -533,16 +554,70 @@ fn duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut
     if e.editor_duplicate_nodes(tree, keep, linked)? { Ok(FINISHED) } else { Ok(CANCELLED) }
 }
 
-fn background_node_placement<const KIND: u8>(
-    e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>,
-) -> Rna<&'static str> {
-    if KIND != 0 && nodes_selected(e, tree(e, t)?)?.is_empty() {
-        return Ok(if KIND == 2 { CANCELLED } else { FINISHED });
+fn add_color(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    let ty = match e.value(graph)?.string("idname") {
+        "ShaderNodeTree" => "ShaderNodeRGB",
+        "CompositorNodeTree" => "CompositorNodeRGB",
+        "GeometryNodeTree" => "FunctionNodeInputColor",
+        _ => return Ok(CANCELLED),
+    };
+    let mut rgba: [f32;4] = kw.get("color").map_or(Ok([0.;4]), |value|
+        serde_json::from_value(value.clone()).map_err(|_| ShimError::value("color expects four components")))?;
+    if !operator_bool(kw,"has_alpha",false)? { rgba[3] = 1.; }
+    if operator_bool(kw,"gamma",false)? {
+        for c in &mut rgba[..3] {
+            *c = if *c <= 0.04045 { (*c).max(0.) / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) };
+        }
     }
-    Err(ShimError::unsupported(format!(
-        "args={}: background Blender node placement requires a nonzero UI scale to keep node locations finite",
-        Value::Object(kw.clone()),
-    )))
+    let [x,y] = cursor(e,t);
+    e.transaction(|e| {
+        deselect(e,graph)?;
+        let node = make_node(e,graph,ty,[x-30.,y+10.])?;
+        if ty == "FunctionNodeInputColor" {
+            e.set_json(node,"value",json!(rgba))?;
+        } else {
+            let output = e.collection_items(node,"outputs")?.into_iter().next().ok_or_else(|| ShimError::missing("color output"))?;
+            e.set_json(output,"default_value",json!(rgba))?;
+        }
+        e.node_tree_active_set(graph,Some(node))?;
+        Ok(FINISHED)
+    })
+}
+
+fn join_frame(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    e.transaction(|e| {
+        super::node_tree::make_frame(e,t)?;
+        Ok(FINISHED)
+    })
+}
+
+fn macro_options<'a>(kw: &'a Map<String,Value>, key: &str) -> Rna<Option<&'a Map<String,Value>>> {
+    kw.get(key).map(|value| value.as_object().ok_or_else(|| ShimError::value(format!("{key} expects an options object")))).transpose()
+}
+
+fn duplicate_move<const KEEP:bool,const LINKED:bool>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    let empty = Map::new();
+    let duplicate = macro_options(kw,"NODE_OT_duplicate")?.unwrap_or(&empty);
+    let transform = macro_options(kw,"NODE_OT_translate_attach")?.unwrap_or(&empty);
+    let keep = operator_bool(duplicate,"keep_inputs",KEEP)?;
+    let linked = operator_bool(duplicate,"linked",LINKED)?;
+    e.transaction(|e| {
+        if !e.editor_duplicate_nodes(graph,keep,linked)? { return Ok(CANCELLED); }
+        super::node_tree::translate_nodes(e,transform,t,reports)
+    })
+}
+
+fn detach_move<const MODE:u8>(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
+    let graph = tree(e,t)?;
+    let empty = Map::new();
+    let transform = if MODE == 1 { macro_options(kw,"NODE_OT_translate_attach")?.unwrap_or(&empty) } else { kw };
+    e.transaction(|e| {
+        if MODE == 2 { e.editor_parent_nodes(graph,None)?; }
+        else { e.editor_cut_nodes(graph,true,false)?; }
+        super::node_tree::translate_nodes(e,transform,t,reports)
+    })
 }
 
 fn inline_shader_nodes(
@@ -551,37 +626,12 @@ fn inline_shader_nodes(
     let host = tree(e, t)?;
     let tree_value = e.value(host)?;
     let kind = tree_value.string("idname").to_owned();
-    let group_node = match kind.as_str() {
-        "GeometryNodeTree" => "GeometryNodeGroup",
-        "ShaderNodeTree" => "ShaderNodeGroup",
-        "CompositorNodeTree" => "CompositorNodeGroup",
-        "TextureNodeTree" => "TextureNodeGroup",
-        _ => return Err(ShimError::unsupported(format!("shader inlining for tree type {kind:?}"))),
-    };
+    let Some(group_node) = builtin_group_node(&kind) else { return Ok(CANCELLED); };
     let name = format!("NT{} Inlined", tree_value.id_name());
-    let mut stack = vec![host];
-    let mut visited = HashSet::new();
-    while let Some(tree) = stack.pop() {
-        if !visited.insert(tree) { continue; }
-        for node in e.nodes(tree)? {
-            let value = e.value(node)?;
-            let id = value.string("idname");
-            if matches!(id, "ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld" | "ShaderNodeOutputLight" |
-                "ShaderNodeOutputAOV" | "ShaderNodeOutputLineStyle" | "GeometryNodeWarning")
-            {
-                return Err(ShimError::unsupported(format!("evaluating {id} while inlining a shader node tree")));
-            }
-            if matches!(id, "GeometryNodeGroup" | "ShaderNodeGroup" | "CompositorNodeGroup" | "TextureNodeGroup")
-                && let Some(nested) = e.ptr(node, "id")?
-            {
-                stack.push(nested);
-            }
-        }
-    }
     e.transaction(|e| {
-        // With no shader output sockets or side-effect nodes, there is no
-        // work scheduled in the inliner and the generated tree remains empty.
         let out = e.create_node_group(&name, &kind)?;
+        // Only shader trees have shader outputs; without them nothing is scheduled.
+        if kind == "ShaderNodeTree" { e.editor_inline_shader_tree(host, out)?; }
         deselect(e, host)?;
         let node = make_node(e, host, group_node, [0., 0.])?;
         e.set_ptr(node, "node_tree", Some(out))?;
@@ -595,12 +645,14 @@ fn group_make<const INSERT:bool>(e: &mut NativeEngine, _: &Map<String, Value>, t
     let space = space(e, t);
     let existing = if INSERT {
         let Some(node) = t.active_node.or(e.node_tree_active_get(tree)?) else { return Ok(CANCELLED); };
-        if e.value(node)?.string("idname") != "GeometryNodeGroup" { return Ok(CANCELLED); }
+        if !matches!(e.value(node)?.string("idname"),"GeometryNodeGroup"|"ShaderNodeGroup"|"CompositorNodeGroup"|"TextureNodeGroup") {
+            return Ok(CANCELLED);
+        }
         Some(node)
     } else { None };
     e.transaction(|e| {
-        let Some(wrapper) = e.editor_group_geometry_nodes(tree,existing)? else { return Ok(CANCELLED); };
-        if let Some(space) = space { e.editor_enter_node_group(space, wrapper)?; }
+        let Some(wrapper) = e.editor_group_nodes(tree,existing)? else { return Ok(CANCELLED); };
+        if let Some(space) = space { e.editor_node_path_push(space, window_region(e, t), tree, wrapper)?; }
         Ok(FINISHED)
     })
 }
@@ -643,25 +695,21 @@ fn interface_active(e: &NativeEngine, t: &Targets, op: &str) -> bool {
     editable(e, t, op) && tree(e, t).and_then(|h| e.node_editor_interface_active(h)).is_ok_and(|i| i.is_some())
 }
 
-fn compositing_tree(e: &NativeEngine, t: &Targets) -> Rna<Option<Handle>> {
-    e.ptr(t.scene(e)?, "compositing_node_group")
-}
-
-fn has_compositing_tree(e: &NativeEngine, t: &Targets, _: &str) -> bool {
-    compositing_tree(e, t).is_ok_and(|h| h.is_some())
-}
-
 fn duplicate_compositing_tree(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     if kw.get("SCENE_OT_duplicate_compositor_effect_node_group").is_some_and(|v| v.as_object().is_none_or(|o| !o.is_empty())) {
         return Err(ShimError::value("SCENE_OT_duplicate_compositor_effect_node_group expects an empty options object"));
     }
     let scene = t.scene(e)?;
-    let tree = compositing_tree(e, t)?.ok_or_else(|| ShimError::missing("the scene has no compositor node group"))?;
+    let effects = e.scene_compositor_effects(scene)?;
+    let effect = t.member("effect").filter(|h| effects.contains(h)).or_else(|| {
+        effects.into_iter().find(|&h| e.value(h).is_ok_and(|v| v.int("flags") & 4 != 0))
+    });
+    let Some(effect) = effect else { return Ok(CANCELLED); };
+    let Some(tree) = e.ptr(effect,"node_group")? else { return Ok(CANCELLED); };
+    if e.value(tree)?.int("id.tag") & 8 != 0 { return Ok(CANCELLED); }
     e.transaction(|e| {
         let copy = e.copy_id(tree)?;
-        e.set_ptr(scene, "compositing_node_group", Some(copy))?;
-        // The Blender macro preserves the old group's accumulated user count.
-        e.apidata_add_initial_user(tree)?;
+        e.assign_scene_compositor_effect_tree(effect,Some(copy),true)?;
         Ok(FINISHED)
     })
 }

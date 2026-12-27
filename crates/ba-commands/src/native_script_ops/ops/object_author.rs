@@ -4,28 +4,36 @@ use serde_json::{Map, Value, json};
 
 const PLACEMENT: &[&str] = &["align", "location", "rotation", "scale"];
 pub(super) const OPS: &[Op] = &[
-    Op { id: "object.add", keys: &["radius", "type", "enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: |e, a, _, _| add(e, a, "") },
-    Op { id: "object.add_named", keys: &["linked", "name", "session_uid", "matrix", "drop_x", "drop_y"], poll: scene, run: |e, a, _, _| add_named(e, a) },
-    Op { id: "object.data_instance_add", keys: &["name", "session_uid", "type", "align", "location", "rotation", "scale", "drop_x", "drop_y"], poll: scene, run: |e, a, _, _| add_instance(e, a) },
-    Op { id: "object.forcefield_toggle", keys: &[], poll: active, run: |e, _, t, _| toggle_force(e, t) },
-    Op { id: "object.modifier_copy", keys: &["modifier", "use_selected_objects"], poll: active, run: |e, a, t, _| copy_modifier(e, a, t) },
+    Op { id: "object.add", keys: &["radius", "type", "enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: |e, a, t, _| add(e, a, t, "") },
+    Op { id: "object.add_named", keys: &["linked", "name", "session_uid", "matrix", "drop_x", "drop_y"], poll: scene, run: |e, a, t, _| add_named(e, a, t) },
+    Op { id: "object.data_instance_add", keys: &["name", "session_uid", "type", "align", "location", "rotation", "scale", "drop_x", "drop_y"], poll: scene, run: |e, a, t, _| add_instance(e, a, t) },
+    Op { id: "object.forcefield_toggle", keys: &[], poll: active_editable, run: |e, _, t, _| toggle_force(e, t) },
+    Op { id: "object.modifier_copy", keys: &["modifier", "use_selected_objects"], poll: |e, t, _| {
+        t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v| v.ptr("id.lib") == 0))
+    }, run: |e, a, t, _| copy_modifier(e, a, t) },
     Op { id: "object.track_clear", keys: &["type"], poll: active, run: |e, a, t, _| track_clear(e, a, t) },
-    Op { id: "object.speaker_add", keys: &["enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: |e, a, _, _| add(e, a, "SPEAKER") },
-    Op { id: "object.volume_add", keys: PLACEMENT, poll: scene, run: |e, a, _, _| add(e, a, "VOLUME") },
-    Op { id: "object.lightprobe_add", keys: &["type", "radius", "enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: |e, a, _, _| add(e, a, "LIGHT_PROBE") },
+    Op { id: "object.text_add", keys: &["size", "enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: text_add },
+    Op { id: "object.empty_add", keys: &["type", "radius", "align", "location", "rotation", "scale"], poll: scene, run: empty_add },
+    Op { id: "object.metaball_add", keys: &["type", "radius", "enter_editmode", "align", "location", "rotation", "scale"], poll: |e, t, _| t.scene(e).is_ok_and(|h| e.value(h).is_ok_and(|v| v.ptr("id.lib") == 0)), run: metaball_add },
+    Op { id: "object.speaker_add", keys: &["enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: |e, a, t, _| add(e, a, t, "SPEAKER") },
+    Op { id: "object.volume_add", keys: PLACEMENT, poll: scene, run: |e, a, t, _| add(e, a, t, "VOLUME") },
+    Op { id: "object.lightprobe_add", keys: &["type", "radius", "enter_editmode", "align", "location", "rotation", "scale"], poll: scene, run: |e, a, t, _| add(e, a, t, "LIGHT_PROBE") },
     Op { id: "object.editmode_toggle", keys: &[], poll: |e, t, _| t.active(e).is_some_and(|ob| e.value(ob).is_ok_and(|v| v.ptr("id.lib") == 0 && matches!(v.int("type"), 1 | 2 | 3 | 4 | 5 | 22 | 25 | 30))), run: |_, _, _, _| unreachable!("mode operators are dispatched in the script context") },
     Op { id: "object.duplicate_move", keys: &["OBJECT_OT_duplicate", "TRANSFORM_OT_translate"], poll: scene, run: |e, a, t, _| duplicate_move(e, a, t, false) },
     Op { id: "object.duplicate_move_linked", keys: &["OBJECT_OT_duplicate", "TRANSFORM_OT_translate"], poll: scene, run: |e, a, t, _| duplicate_move(e, a, t, true) },
-    Op { id: "object.constraint_add", keys: &["type"], poll: active, run: |e, a, t, _| add_constraint(e, a, t, false) },
-    Op { id: "object.constraint_add_with_targets", keys: &["type"], poll: active, run: |e, a, t, _| add_constraint(e, a, t, true) },
-    Op { id: "object.constraints_clear", keys: &[], poll: active, run: |e, _, t, _| {
+    Op { id: "object.constraint_add", keys: &["type"], poll: constraint_object, run: |e, a, t, _| add_constraint(e, a, t, false) },
+    Op { id: "object.constraint_add_with_targets", keys: &["type"], poll: constraint_object, run: |e, a, t, _| add_constraint(e, a, t, true) },
+    Op { id: "object.constraints_clear", keys: &[], poll: constraint_local_object, run: |e, _, t, _| {
         for ob in editable_selection(e, t)? {
             for constraint in e.constraints(ob)? { e.remove_constraint(ob, constraint)?; }
         }
         Ok("FINISHED")
     } },
-    Op { id: "object.constraints_copy", keys: &[], poll: active, run: |e, _, t, _| link_data(e, t, "CONSTRAINTS") },
-    Op { id: "object.modifiers_copy_to_selected", keys: &[], poll: active, run: |e, _, t, _| link_data(e, t, "MODIFIERS") },
+    Op { id: "object.constraints_copy", keys: &[], poll: constraint_object, run: |e, _, t, _| link_data(e, t, "CONSTRAINTS") },
+    Op { id: "object.modifiers_copy_to_selected", keys: &[], poll: |e, t, _| t.active(e).is_some_and(|o| {
+        e.value(o).is_ok_and(|v| v.ptr("id.lib") == 0 && matches!(v.int("type"), 1..=4 | 22 | 27..=30))
+            && e.collection_items(o, "modifiers").is_ok_and(|m| !m.is_empty())
+    }), run: |e, _, t, _| link_data(e, t, "MODIFIERS") },
     Op { id: "object.make_links_data", keys: &["type"], poll: active, run: |e, a, t, _| {
         let kind = choice(a, "type", "OBDATA", &["OBDATA", "MATERIAL", "ANIMATION", "GROUPS", "DUPLICOLLECTION", "FONTS", "MODIFIERS", "CONSTRAINTS", "EFFECTS", "LIGHT_LINKING", "SHADOW_LINKING"])?;
         link_data(e, t, kind)
@@ -80,12 +88,17 @@ pub(super) fn text<'a>(a: &'a Map<String, Value>, name: &str, default: &'a str) 
     a.get(name).map_or(Ok(default), |v| v.as_str().ok_or_else(|| ShimError::value(format!("'{name}' expects a string"))))
 }
 
-fn scene(e: &NativeEngine, _: &Targets, mode: &str) -> bool {
-    mode == "OBJECT" && e.active_scene().is_ok()
+fn scene(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    mode == "OBJECT" && t.scene(e).is_ok_and(|scene| e.value(scene).is_ok_and(|row| row.ptr("id.lib") == 0))
 }
 
 pub(super) fn active(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     mode == "OBJECT" && t.active(e).is_some_and(|h| e.value(h).is_ok_and(|v| v.ptr("id.lib") == 0))
+}
+
+/// `ED_operator_object_active_editable`: any mode, a visible local active object.
+pub(super) fn active_editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.active(e).is_some_and(|h| e.value(h).is_ok_and(|v| v.ptr("id.lib") == 0 && ba_blend::scene::object_restrict_bits(v) & 1 == 0))
 }
 
 pub(super) fn mesh_submode(value: &Value) -> Rna<u8> {
@@ -102,6 +115,21 @@ pub(super) fn require_active(e: &NativeEngine, t: &Targets) -> Rna<Handle> {
     t.active(e).ok_or_else(|| ShimError::missing("active object"))
 }
 
+/// `editmode_exit_multi_ex`: adding an object leaves Edit Mode everywhere.
+pub(super) fn exit_edit_modes(e: &mut NativeEngine) -> Rna<()> {
+    for object in e.items(Kind::Object) {
+        let row = e.value(object)?;
+        if row.int("mode") != 1 || row.ptr("id.lib") != 0 { continue; }
+        if row.int("type") == 1 {
+            e.mesh_finish_edit_uv_selection(object)?;
+            e.mesh_set_edit_mode(object, 0)?;
+        } else {
+            e.set_i32(object, "mode", 0)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn current_collection(e: &NativeEngine) -> Rna<Handle> {
     let active = e.apidata_layer_collection(e.view_layer()?)?;
     if let Some(layer) = active && let Some(collection) = e.ptr(layer, "collection")? {
@@ -110,14 +138,36 @@ pub(super) fn current_collection(e: &NativeEngine) -> Rna<Handle> {
     e.ptr(e.active_scene()?, "collection")?.ok_or_else(|| ShimError::missing("scene collection"))
 }
 
-pub(super) fn placement(e: &NativeEngine, a: &Map<String, Value>) -> Rna<Placement> {
+pub(super) fn placement(e: &NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<Placement> {
+    placement_aligned(e, a, t, false)
+}
+
+pub(super) fn placement_aligned(e: &NativeEngine, a: &Map<String, Value>, t: &Targets, force_view: bool) -> Rna<Placement> {
     let align = choice(a, "align", "WORLD", &["WORLD", "VIEW", "CURSOR"])?;
-    if align == "VIEW" {
-        return Err(ShimError::unsupported("align=VIEW requires a 3D view"));
-    }
-    let cursor = e.value(e.active_scene()?)?;
+    let scene = t.scene(e)?;
+    let cursor = e.value(scene)?;
     let location = vector3(a, "location")?.or_else(|| Some(json!(cursor.floats::<3>("cursor.location"))));
-    let rotation = vector3(a, "rotation")?.or_else(|| (align == "CURSOR").then(|| json!(cursor.floats::<3>("cursor.rotation_euler"))));
+    let rotation = vector3(a, "rotation")?;
+    let rotation = if rotation.is_some() { rotation } else {
+        match if force_view { "VIEW" } else { align } {
+            "CURSOR" => {
+                let transform: [f32; 16] = serde_json::from_value(e.get_json(scene, "cursor.matrix")?)
+                    .map_err(|err| ShimError::value(err.to_string()))?;
+                let (_, q, _) = glam::Mat4::from_cols_array(&transform).to_scale_rotation_translation();
+                Some(json!(q.to_euler(glam::EulerRot::XYZEx)))
+            }
+            "VIEW" => {
+                let angles = super::viewport::region_data(e, t).map_or((0.0, 0.0, 0.0), |region| {
+                    let [w, x, y, z] = region.floats("viewquat");
+                    let q = glam::Quat::from_xyzw(-x, -y, -z, w);
+                    if q.length_squared() == 0.0 { return (0.0, 0.0, 0.0); }
+                    q.normalize().to_euler(glam::EulerRot::XYZEx)
+                });
+                Some(json!(angles))
+            }
+            _ => None,
+        }
+    };
     let scale = vector3(a, "scale")?.filter(|v| v.as_array().is_some_and(|a| a.iter().any(|x| x.as_f64() != Some(0.0))));
     Ok(Placement { location, rotation, scale, matrix: None, enter_editmode: flag(a, "enter_editmode", false)? })
 }
@@ -136,8 +186,66 @@ pub(super) fn place(e: &mut NativeEngine, name: &str, data: Option<Handle>, p: &
     Ok(ob)
 }
 
-fn add(e: &mut NativeEngine, a: &Map<String, Value>, requested: &str) -> Rna<&'static str> {
-    let placement = placement(e, a)?;
+fn text_add(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let mut placement = placement(e, a, t)?;
+    placement.scale = None;
+    let size = number(a, "size", 1.0, 0.0, super::SIZE_MAX)?;
+    let curve = e.legacy_curve_new("Text", "FONT")?;
+    e.set_json(curve, "size", json!(size))?;
+    let object = place(e, "Text", Some(curve), &placement)?;
+    if placement.enter_editmode { e.set_i32(object, "mode", 1)?; }
+    Ok("FINISHED")
+}
+
+fn empty_add(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    let mut placement = placement(e, a, t)?;
+    placement.scale = None;
+    let kind = choice(a, "type", "PLAIN_AXES", &["PLAIN_AXES", "ARROWS", "SINGLE_ARROW", "CIRCLE", "CUBE", "CONE", "SPHERE", "IMAGE"])?;
+    let size = number(a, "radius", 1.0, 0.0001, 1000.0)?;
+    let object = place(e, "Empty", None, &placement)?;
+    e.set_str(object, "empty_display_type", kind)?;
+    e.set_f64(object, "empty_display_size", f64::from(size))?;
+    Ok("FINISHED")
+}
+
+fn metaball_add(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+    use glam::{Mat4, Vec3};
+    let mut placement = placement(e, a, t)?;
+    placement.scale = None;
+    let kind = choice(a, "type", "BALL", &["BALL", "CAPSULE", "PLANE", "ELLIPSOID", "CUBE"])?;
+    let radius = number(a, "radius", 2.0, 0.0, 5000.0)?;
+    let editing = t.active(e).filter(|&object| e.value(object).is_ok_and(|v| v.int("type") == 5 && v.int("mode") == 1));
+    if editing.is_none() { exit_edit_modes(e)?; }
+    let (data, location) = if let Some(object) = editing {
+        let data = e.ptr(object, "data")?.ok_or_else(|| ShimError::missing("Metaball data"))?;
+        let global: [f32; 3] = serde_json::from_value(placement.location.take().unwrap()).map_err(|err| ShimError::value(err.to_string()))?;
+        let local = Mat4::from_cols_array(&e.object_world_matrix(object)?).inverse().transform_point3(Vec3::from(global));
+        for element in e.collection_items(data, "elements")? { e.set_bool(element, "select", false)?; }
+        (data, local.to_array())
+    } else {
+        let data = e.create(Kind::MetaBall, "Mball")?;
+        for prop in ["resolution", "render_resolution"] {
+            let base = e.get_json(data, prop)?.as_f64().ok_or_else(|| ShimError::missing(prop))?;
+            e.set_f64(data, prop, base * f64::from(radius * 0.5))?;
+        }
+        let object = place(e, "Mball", Some(data), &placement)?;
+        if placement.enter_editmode { e.set_i32(object, "mode", 1)?; }
+        (data, [0.0; 3])
+    };
+    let element = e.apidata_mball_element(data, kind)?;
+    e.apidata_meta_vector(element,"co",Some(json!(location)))?;
+    e.set_f64(element, "radius", f64::from(radius))?;
+    if kind != "ELLIPSOID" {
+        for prop in ["size_x", "size_y", "size_z"] { e.set_f64(element, prop, f64::from(radius * 0.5))?; }
+    }
+    e.set_bool(element, "select", true)?;
+    Ok("FINISHED")
+}
+
+fn add(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, requested: &str) -> Rna<&'static str> {
+    let mut placement = placement(e, a, t)?;
+    // Object adds take no scale.
+    placement.scale = None;
     let radius = number(a, "radius", 1.0, 0.0001, super::SIZE_MAX)?;
     let object_type = if requested.is_empty() {
         choice(a, "type", "EMPTY", &["MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME", "GREASEPENCIL", "ARMATURE", "LATTICE", "EMPTY", "LIGHT", "LIGHT_PROBE", "CAMERA", "SPEAKER"])?
@@ -145,13 +253,13 @@ fn add(e: &mut NativeEngine, a: &Map<String, Value>, requested: &str) -> Rna<&'s
     let (name, kind) = match object_type {
         "MESH" => ("Mesh", Some(Kind::Mesh)),
         "CURVE" => ("Curve", Some(Kind::Curve)),
-        "SURFACE" => ("Surface", Some(Kind::Curve)),
+        "SURFACE" => ("Surf", Some(Kind::Curve)),
         "FONT" => ("Text", Some(Kind::Curve)),
         "META" => ("Mball", Some(Kind::MetaBall)),
         "CURVES" => ("Curves", Some(Kind::Curves)),
         "POINTCLOUD" => ("PointCloud", Some(Kind::PointCloud)),
         "VOLUME" => ("Volume", Some(Kind::Volume)),
-        "GREASEPENCIL" => ("Grease Pencil", Some(Kind::GreasePencil)),
+        "GREASEPENCIL" => ("GreasePencil", Some(Kind::GreasePencil)),
         "ARMATURE" => ("Armature", Some(Kind::Armature)),
         "LATTICE" => ("Lattice", Some(Kind::Lattice)),
         "LIGHT" => ("Light", Some(Kind::Light)),
@@ -171,21 +279,41 @@ fn add(e: &mut NativeEngine, a: &Map<String, Value>, requested: &str) -> Rna<&'s
     if requested == "LIGHT_PROBE" && let Some(data) = data {
         e.set_light_probe_subtype(data, name)?;
     }
+    // A new Curves data-block stores an empty position attribute.
+    if kind == Some(Kind::Curves) && let Some(data) = data {
+        e.curves_add(data, &[])?;
+    }
+    if requested == "SPEAKER" { placement.enter_editmode = false; }
     let ob = place(e, name, data, &placement)?;
     if kind.is_none() { e.set_f64(ob, "empty_display_size", f64::from(radius))?; }
-    if requested == "LIGHT_PROBE" && placement.scale.is_none() {
+    if requested == "LIGHT_PROBE" {
         e.set_vec(ob, "scale", &[radius; 3])?;
+    }
+    if requested == "SPEAKER" {
+        let start = e.value(t.scene(e)?)?.int("r.cfra") as f32;
+        let adt = e.animation_data_create(ob)?;
+        e.nla_sound_track_new(adt, start)?;
     }
     Ok("FINISHED")
 }
 
-pub(super) fn reject_view_drop(a: &Map<String, Value>) -> Rna<()> {
-    for key in ["drop_x", "drop_y"] {
-        if let Some(value) = a.get(key) && value.as_i64() != Some(-1) {
-            return Err(ShimError::unsupported(format!("{key}={value}: a viewport drop coordinate requires a 3D view")));
-        }
+/// `object_add_drop_xy_get` + `ED_view3d_cursor3d_position`: the point under the
+/// dropped pixel at the 3D cursor's depth. `None` unless both coordinates are
+/// given and the context region is a 3D view.
+pub(super) fn drop_location(e: &NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<Option<[f32; 3]>> {
+    use super::viewport::{Viewport, region, region_data};
+    use glam::{Vec2, Vec3};
+    let pixel = |key| a.get(key).map(|v| v.as_i64().and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| ShimError::value(format!("'{key}' expects an integer")))).transpose();
+    let (Some(x), Some(y)) = (pixel("drop_x")?, pixel("drop_y")?) else { return Ok(None); };
+    let (Some(region), Some(rv3d)) = (region(e, t), region_data(e, t)) else { return Ok(None); };
+    let viewport = Viewport::from_context(e, t)?;
+    let mut reference = Vec3::from_array(e.value(t.scene(e)?)?.floats("cursor.location"));
+    if viewport.project_depth(reference).is_none() {
+        reference = -Vec3::from_array(rv3d.floats("ofs"));
     }
-    Ok(())
+    let point = Vec2::new(x as f32 - region.int("winrct.xmin") as f32, y as f32 - region.int("winrct.ymin") as f32);
+    Ok(Some(viewport.world_at(point, reference).to_array()))
 }
 
 pub(super) fn session_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -> Rna<Option<Handle>> {
@@ -193,14 +321,9 @@ pub(super) fn session_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -
     let uid = value.as_u64().filter(|&n| n <= (1_u64 << 53) - 1)
         .ok_or_else(|| ShimError::value(format!("session_uid={value}: expected an exactly representable unsigned integer")))?;
     if uid == 0 { return Ok(None); }
-    let mut matches = e.items(kind).into_iter().filter(|id| id.session_uid() == uid);
-    let id = matches.next().ok_or_else(|| ShimError::unsupported(format!(
+    e.id_from_session_uid(kind, uid).map(Some).ok_or_else(|| ShimError::unsupported(format!(
         "session_uid={uid}: data-block is not loaded in this session"
-    )))?;
-    if matches.next().is_some() {
-        return Err(ShimError::unsupported(format!("session_uid={uid}: more than one data-block matches")));
-    }
-    Ok(Some(id))
+    )))
 }
 
 fn named_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -> Rna<Handle> {
@@ -209,8 +332,7 @@ fn named_id(e: &NativeEngine, a: &Map<String, Value>, kind: Kind) -> Rna<Handle>
     e.find(kind, name)
 }
 
-fn add_named(e: &mut NativeEngine, a: &Map<String, Value>) -> Rna<&'static str> {
-    reject_view_drop(a)?;
+fn add_named(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
     let source = named_id(e, a, Kind::Object)?;
     let linked = flag(a, "linked", false)?;
     let copy = e.copy_id(source)?;
@@ -231,24 +353,45 @@ fn add_named(e: &mut NativeEngine, a: &Map<String, Value>) -> Rna<&'static str> 
             }
         }
         e.set_vec(copy, "matrix_world", &transform)?;
+    } else if let Some(location) = drop_location(e, a, t)? {
+        e.set_vec(copy, "location", &location)?;
     }
     e.select(&[copy], Some(copy))?;
     Ok("FINISHED")
 }
 
-fn add_instance(e: &mut NativeEngine, a: &Map<String, Value>) -> Rna<&'static str> {
-    reject_view_drop(a)?;
-    let kind = match text(a, "type", "ACTION")? {
-        "ARMATURE" => Kind::Armature, "CAMERA" => Kind::Camera, "CURVE" | "FONT" => Kind::Curve,
-        "CURVES" => Kind::Curves, "GREASEPENCIL" | "GREASEPENCIL_V3" => Kind::GreasePencil,
+fn add_instance(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
+    let ty = choice(a, "type", "ACTION", &[
+        "ACTION", "ARMATURE", "BRUSH", "CACHEFILE", "CAMERA", "COLLECTION", "CURVE",
+        "CURVES", "FONT", "GREASEPENCIL", "GREASEPENCIL_V3", "IMAGE", "KEY", "LATTICE",
+        "LIBRARY", "LIGHT", "LIGHT_PROBE", "LINESTYLE", "MASK", "MATERIAL", "MESH",
+        "META", "MOVIECLIP", "NODETREE", "OBJECT", "PAINTCURVE", "PALETTE", "PARTICLE",
+        "POINTCLOUD", "SCENE", "SCREEN", "SOUND", "SPEAKER", "TEXT", "TEXTURE",
+        "VOLUME", "WINDOWMANAGER", "WORKSPACE", "WORLD",
+    ])?;
+    let name = text(a, "name", "")?;
+    let uid = a.get("session_uid").map(|v| {
+        v.as_i64().and_then(|v| i32::try_from(v).ok()).map(|v| u64::from(v as u32))
+            .or_else(|| v.as_u64().filter(|&v| v <= (1_u64 << 53) - 1))
+            .ok_or_else(|| ShimError::value("'session_uid' expects an integer"))
+    }).transpose()?;
+    let mut place_at = placement(e, a, t)?;
+    let kind = match ty {
+        "ARMATURE" => Kind::Armature, "CAMERA" => Kind::Camera, "CURVE" => Kind::Curve,
+        "CURVES" => Kind::Curves, "GREASEPENCIL_V3" => Kind::GreasePencil,
         "LATTICE" => Kind::Lattice, "LIGHT" => Kind::Light, "LIGHT_PROBE" => Kind::LightProbe,
         "MESH" => Kind::Mesh, "META" => Kind::MetaBall, "POINTCLOUD" => Kind::PointCloud,
         "SPEAKER" => Kind::Speaker, "VOLUME" => Kind::Volume,
-        kind => return Err(ShimError::unsupported(format!("type={kind}: this data-block kind cannot be instanced as an object"))),
+        _ => return Ok("CANCELLED"),
     };
-    let data = named_id(e, a, kind)?;
+    let data = if let Some(uid) = uid { e.id_from_session_uid(kind, uid) }
+        else if name.is_empty() { None } else { e.find(kind, name).ok() };
+    let Some(data) = data else { return Ok("CANCELLED"); };
+    place_at.scale = None;
+    if !a.contains_key("location") && let Some(location) = drop_location(e, a, t)? {
+        place_at.location = Some(json!(location));
+    }
     let name = e.value(data)?.id_name().to_owned();
-    let place_at = placement(e, a)?;
     place(e, &name, Some(data), &place_at)?;
     Ok("FINISHED")
 }
@@ -269,26 +412,33 @@ fn copy_modifier(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> R
     let name = text(a, "modifier", "")?;
     let selected = flag(a, "use_selected_objects", false)?;
     let targets = if selected { editable_selection(e, t)? } else { vec![active] };
+    let mut copied = false;
     for target in targets {
-        let modifier = if name.is_empty() { e.active_modifier(target)? } else { e.find_modifier(target, name).ok() };
-        if let Some(modifier) = modifier {
+        if let Some(modifier) = e.modifier_named(target, name)? {
             e.copy_modifier_to_object(target, modifier, target)?;
+            copied = true;
         }
     }
-    Ok("FINISHED")
+    Ok(if copied { "FINISHED" } else { "CANCELLED" })
 }
 
 fn track_clear(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
     let keep = choice(a, "type", "CLEAR", &["CLEAR", "CLEAR_KEEP_TRANSFORM"])? == "CLEAR_KEEP_TRANSFORM";
-    for object in editable_selection(e, t)? {
-        let mut evaluated = None;
-        for c in e.constraints(object)? {
-            if !matches!(e.value(c)?.int("type"), 2 | 13 | 18) { continue; }
-            if keep && evaluated.is_none() { evaluated = Some(super::object_transform::matrix(e, object, "matrix_world")?); }
-            e.remove_constraint(object, c)?;
+    let objects = editable_selection(e, t)?;
+    let worlds = if keep {
+        objects.iter().map(|&object| super::object_transform::matrix(e, object, "matrix_world"))
+            .collect::<Rna<Vec<_>>>()?
+    } else { Vec::new() };
+    e.defer_edit_no_flush(|e| {
+        for (index, object) in objects.into_iter().enumerate() {
+            if e.value(object)?.ptr("track") != 0 { e.set_ptr(object, "track", None)?; }
+            for c in e.constraints(object)? {
+                if matches!(e.value(c)?.int("type"), 2 | 13 | 18) { e.remove_constraint(object, c)?; }
+            }
+            if let Some(world) = worlds.get(index) { e.set_vec(object, "matrix_world", &world.to_cols_array())?; }
         }
-        if let Some(world) = evaluated { e.set_vec(object, "matrix_world", &world.to_cols_array())?; }
-    }
+        Ok(())
+    })?;
     Ok("FINISHED")
 }
 
@@ -338,21 +488,27 @@ fn constraint_name(kind: &str) -> Rna<&'static str> {
         "COPY_TRANSFORMS" => "Copy Transforms", "LIMIT_DISTANCE" => "Limit Distance", "LIMIT_LOCATION" => "Limit Location",
         "LIMIT_ROTATION" => "Limit Rotation", "LIMIT_SCALE" => "Limit Scale", "MAINTAIN_VOLUME" => "Maintain Volume",
         "TRANSFORM" => "Transformation", "TRANSFORM_CACHE" => "Transform Cache", "CLAMP_TO" => "Clamp To",
-        "DAMPED_TRACK" => "Damped Track", "IK" => "IK", "LOCKED_TRACK" => "Locked Track", "SPLINE_IK" => "Spline IK",
+        "DAMPED_TRACK" => "Damped Track", "LOCKED_TRACK" => "Locked Track",
         "STRETCH_TO" => "Stretch To", "TRACK_TO" => "Track To", "ACTION" => "Action", "ARMATURE" => "Armature",
         "CHILD_OF" => "Child Of", "FLOOR" => "Floor", "FOLLOW_PATH" => "Follow Path", "PIVOT" => "Pivot",
         "SHRINKWRAP" => "Shrinkwrap", "GEOMETRY_ATTRIBUTE" => "Geometry Attribute",
-        _ => return Err(ShimError::unsupported(format!("type={kind}: unsupported object constraint"))),
+        _ => return Err(ShimError::rna_type(format!("'{kind}' is not an enum item of 'type'"))),
     })
+}
+
+fn constraint_object(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    t.active(e).is_some_and(|h|e.value(h).is_ok_and(|v|v.ptr("id.lib")==0))
+}
+
+fn constraint_local_object(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    constraint_object(e,t,mode) && t.active(e).is_some_and(|h|
+        e.value(h).is_ok_and(|v|v.ptr("id.override_library")==0))
 }
 
 fn add_constraint(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, with_targets: bool) -> Rna<&'static str> {
     let kind = text(a, "type", "")?;
     if kind.is_empty() { return Ok("CANCELLED"); }
     let name = constraint_name(kind)?;
-    if matches!(kind, "IK" | "SPLINE_IK") {
-        return Err(ShimError::unsupported(format!("type={kind} requires a pose bone")));
-    }
     let ob = require_active(e, t)?;
     let handle = e.create_constraint(ob, kind, name)?;
     if with_targets {
@@ -402,23 +558,63 @@ fn track(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets) -> Rna<&'sta
 
 fn link_data(e: &mut NativeEngine, t: &Targets, kind: &str) -> Rna<&'static str> {
     let source = require_active(e, t)?;
+    let targets = editable_selection(e, t)?;
+    if kind == "OBDATA" {
+        e.link_object_data(source, &targets)?;
+        return Ok("FINISHED");
+    }
+    if kind == "CONSTRAINTS" {
+        e.replace_object_constraint_lists(source, &targets)?;
+        return Ok("FINISHED");
+    }
     let data = e.ptr(source, "data")?;
+    if kind == "ANIMATION" {
+        let mut pairs = Vec::with_capacity(targets.len());
+        for target in targets {
+            if target == source { continue; }
+            pairs.push((source, target));
+            if let Some(from) = data && let Some(to) = e.ptr(target, "data")?
+                && e.value(to)?.ptr("id.lib") == 0
+            {
+                pairs.push((from, to));
+            }
+        }
+        e.replace_animation_data_batch(&pairs)?;
+        return Ok("FINISHED");
+    }
     let source_type = e.value(source)?.int("type");
-    for target in editable_selection(e, t)? {
+    for target in targets {
         if target == source { continue; }
         match kind {
-            "OBDATA" => {
-                if source_type == e.value(target)?.int("type") && let Some(data) = data {
-                    e.set_ptr(target, "data", Some(data))?;
-                }
-            }
-            "CONSTRAINTS" => e.replace_object_constraints(source, target)?,
             "MODIFIERS" => {
                 if !matches!(e.value(target)?.int("type"), 1..=5 | 22 | 27..=30) { continue; }
                 for modifier in e.modifiers(target)? { e.remove_modifier(target, modifier)?; }
                 for modifier in e.modifiers(source)? { e.copy_modifier_to_object(source, modifier, target)?; }
             }
-            "MATERIAL" => super::object_material::copy_slots(e, source, target)?,
+            "MATERIAL" => {
+                let target_type = e.value(target)?.int("type");
+                if matches!(source_type, 1..=5 | 27..=30) && matches!(target_type, 1..=5 | 27..=30)
+                    && (source_type == 30) == (target_type == 30)
+                {
+                    e.link_object_material_slots(source, target)?;
+                }
+            }
+            "FONTS" => {
+                if source_type == 4 && e.value(target)?.int("type") == 4
+                    && let Some(from) = data && let Some(to) = e.ptr(target, "data")?
+                    && from != to && e.value(to)?.ptr("id.lib") == 0
+                {
+                    for field in ["font", "font_bold", "font_italic", "font_bold_italic"] {
+                        e.set_ptr(to, field, e.ptr(from, field)?)?;
+                    }
+                }
+            }
+            "EFFECTS" => {
+                if source_type == 30 && e.value(target)?.int("type") == 30 {
+                    for effect in e.gp_effects(target)? { e.gp_remove_effect(target, effect)?; }
+                    for effect in e.gp_effects(source)? { e.outliner_copy_effect(target, effect)?; }
+                }
+            }
             "GROUPS" => super::collection_author::copy_memberships(e, source, target)?,
             "DUPLICOLLECTION" if source_type == 0 && e.value(target)?.int("type") == 0 => {
                 e.set_ptr(target, "instance_collection", e.ptr(source, "instance_collection")?)?;
@@ -427,10 +623,9 @@ fn link_data(e: &mut NativeEngine, t: &Targets, kind: &str) -> Rna<&'static str>
             "DUPLICOLLECTION" => continue,
             "LIGHT_LINKING" | "SHADOW_LINKING" => {
                 let field = if kind == "LIGHT_LINKING" { "receiver_collection" } else { "blocker_collection" };
-                let path = format!("light_linking.{field}");
-                e.set_ptr(target, &path, e.ptr(source, &path)?)?;
+                e.set_ptr(target, field, e.ptr(source, field)?)?;
             }
-            _ => return Err(ShimError::unsupported(format!("type={kind}: linking this data is not supported"))),
+            _ => unreachable!("validated make_links_data type"),
         }
     }
     Ok("FINISHED")

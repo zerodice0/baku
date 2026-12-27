@@ -158,7 +158,7 @@ fn the_last_renderer_keys_a_recipe_and_another_one_fences_its_record() {
         *pool.next.borrow_mut() = renderer(12090);
         let _installed = Installed::new(&pool);
         let render = |session: &mut Session| {
-            session.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+            session.ok("render.frame", json!({"engine": "CYCLES", "device": "GPU"}));
         };
 
         // A probe before the session's first GPU render may be recorded after it: same fence.
@@ -210,7 +210,7 @@ fn a_renderer_that_cannot_identify_itself_refuses_the_recipe() {
         let pool = Pool::default();
         *pool.next.borrow_mut() = json!({"error": "read /proc/self/maps: denied"});
         let _installed = Installed::new(&pool);
-        session.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+        session.ok("render.frame", json!({"engine": "CYCLES", "device": "GPU"}));
         let error = session
             .call("session.info", json!({"producer": true}))
             .unwrap_err();

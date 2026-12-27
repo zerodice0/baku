@@ -12,6 +12,7 @@ use crate::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::dom::{Checkpoint, NativeEngine};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,6 +53,8 @@ struct SessionCommands<'a> {
     /// The document as the session's dirty flag last accounted for it: at the start of the
     /// run, and after each command the program called.
     clean: Checkpoint,
+    clipboard_input: Option<Option<&'a str>>,
+    clipboard_output: Option<Vec<u8>>,
 }
 
 impl SessionCommands<'_> {
@@ -105,6 +108,18 @@ impl CommandHost for SessionCommands<'_> {
         self.state.script_touch_epoch = self.state.script_touch_epoch.wrapping_add(1);
     }
 
+    fn factory_startup_opened(&mut self) {
+        crate::render_executor::reset();
+        self.state.metal_tile_cap = None;
+        self.state.digest_cache = Default::default();
+        self.state.replica_sync = None;
+        self.state.blood_scene = None;
+        self.state.loaded_source = None;
+        self.state.access = Default::default();
+        self.state.inputs = Default::default();
+        self.state.dirty = false;
+    }
+
     fn private_tempdir(&self) -> Option<&Path> {
         Some(&self.state.scratch_dir)
     }
@@ -113,10 +128,37 @@ impl CommandHost for SessionCommands<'_> {
         Some(&mut self.state.clipboard)
     }
 
-    fn commands(&self) -> Vec<String> {
-        let mut names = HandlerRegistry::shared().names();
-        names.extend(physics::script_functions().map(str::to_string));
-        names
+    fn has_image_clipboard(&self) -> bool {
+        self.clipboard_input.is_some()
+    }
+
+    fn image_clipboard_png(&mut self) -> Result<Option<Vec<u8>>, CommandError> {
+        if let Some(png)=&self.clipboard_output {return Ok(Some(png.clone()));}
+        self.clipboard_input.flatten().map(|text| {
+            STANDARD.decode(text).map_err(|_| CommandError::new(
+                ErrorCode::ValidationError, "Studio clipboard does not contain valid base64"))
+        }).transpose()
+    }
+
+    fn set_image_clipboard_png(&mut self, png: &[u8]) -> Result<(), CommandError> {
+        self.clipboard_output = Some(png.to_vec());
+        Ok(())
+    }
+
+    #[cfg(feature = "script")]
+    fn python_session(&mut self) -> Option<&mut crate::native_script_ops::PythonSession> {
+        Some(&mut self.state.python)
+    }
+
+    fn commands(&self) -> std::borrow::Cow<'static, [String]> {
+        static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            let mut names = HandlerRegistry::shared().names();
+            names.extend(physics::script_functions().map(str::to_string));
+            names.sort_unstable();
+            names.dedup();
+            names
+        });
+        std::borrow::Cow::Borrowed(&NAMES)
     }
 
     fn writes_scene(&self, cmd: &str, params: &Value) -> bool {
@@ -278,7 +320,7 @@ pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
             "config.set" | "script.run" | "program.run" | "session.open" | "session.save",
             _,
         ) => Session,
-        ("bake.maps", _) | ("snow.solve", "output_dir") => Adapter,
+        ("bake.cycles" | "bake.maps" | "bake.snow", _) | ("snow.solve", "output_dir") => Adapter,
         _ if crate::native_assets_ops::handler(cmd).is_some() => Adapter,
         ("camera.fit", "reference" | "render") => Read,
         ("mesh.compare", "heatmap_out") => Write,
@@ -296,6 +338,10 @@ pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
         ("render.sequence", "encode_mp4" | "out_dir") => Write,
         ("scene.lint", "baseline") => Read,
         ("scene.lint", "save_baseline" | "crops") => Write,
+        ("spatial.lasso", "cam_meta" | "image" | "scene") => Read,
+        ("spatial.lasso", "out_crop") => Write,
+        ("spatial.visual_diff" | "diff.visual", "before" | "after") => Read,
+        ("spatial.visual_diff" | "diff.visual", "out" | "path") => Write,
         _ => return None,
     })
 }
@@ -415,8 +461,9 @@ impl FileTracking for SessionCommands<'_> {
 /// after the last command it called.
 fn with_session<T>(
     ctx: &mut CommandContext<'_>,
+    clipboard_input: Option<Option<&str>>,
     f: impl FnOnce(&mut Session<'_>) -> T,
-) -> (T, bool) {
+) -> (T, bool, Option<Vec<u8>>) {
     // The run reads the settings it started with; a config.set it calls is the session's.
     let config = ctx.config.clone();
     let scratch_dir = ctx.state.scratch_dir.clone();
@@ -427,6 +474,8 @@ fn with_session<T>(
         config: &mut *ctx.config,
         specs: ctx.registry,
         cap: config.file_rollback_max_bytes,
+        clipboard_input,
+        clipboard_output: None,
     };
     let out = f(&mut Session {
         engine: &mut *ctx.engine,
@@ -437,7 +486,14 @@ fn with_session<T>(
         cancel: Some(Arc::new(jobs::cancel_check())),
     });
     let wrote = ctx.engine.authored_changed_since(&commands.clean);
-    (out, wrote)
+    (out, wrote, commands.clipboard_output)
+}
+
+/// Studio's interface records (`native_script_ops::ui`), one reply per request. Drawing only
+/// reads, so no dirty flag moves.
+#[cfg(feature = "script")]
+pub fn studio_ui(ctx: &mut CommandContext<'_>, requests: &[Value]) -> Result<Vec<Value>, CommandError> {
+    with_session(ctx, None, |session| native_script_ops::ui_records(session, requests)).0
 }
 
 /// script.run. The registry leaves the dirty flag to this handler: a program that only reads
@@ -445,9 +501,16 @@ fn with_session<T>(
 pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let was_dirty = ctx.state.dirty;
     let rollback_requested = params.get("rollback").and_then(Value::as_bool) == Some(true);
-    let (result, wrote) = with_session(ctx, |session| {
+    let clipboard_input = params.get("_studio_clipboard_png").map(Value::as_str);
+    let (mut result, wrote, copied) = with_session(ctx, clipboard_input, |session| {
         native_script_ops::handle_run(session, params)
     });
+    if let (Ok(value), Some(png)) = (&mut result, copied) {
+        let requests = value.as_object_mut().expect("script result is an object")
+            .entry("editor_requests").or_insert_with(|| Value::Array(Vec::new()));
+        requests.as_array_mut().expect("editor requests are an array")
+            .push(serde_json::json!({"source":"image","kind":"COPY_CLIPBOARD","data":{"png":STANDARD.encode(png)}}));
+    }
     match &result {
         Ok(value) => {
             if rollback_requested {
@@ -485,8 +548,8 @@ fn run_registered_blocks(
 ) -> Result<Vec<String>, CommandError> {
     let request =
         crate::native_core_ops::session::open_request().unwrap_or_else(|| serde_json::json!({}));
-    let (ran, wrote) = with_session(ctx, |session| {
-        native_script_ops::run_text_scripts(session, &request)
+    let (ran, wrote, _) = with_session(ctx, None, |session| {
+        native_script_ops::run_open_text_scripts(session, &request)
     });
     if wrote {
         ctx.state.dirty = true;

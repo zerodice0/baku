@@ -1530,7 +1530,18 @@ fn perform_bake(
             .map(|v| v as u32)
             .unwrap_or(current_height);
         let float_image = engine.image_is_float(job.image_handle);
-        let output = lease.path().join(if float_image {
+        let space = engine.value(job.image_handle).map_err(invalid)?.string("colorspace_settings.name");
+        let processor = if matches!(pass.as_str(), "DEPTH" | "POSITION" | "NORMAL" | "VECTOR" | "INDEXOB" | "UV" | "INDEXMA")
+            || matches!(space, "Non-Color" | "Raw" | "data")
+        {
+            None
+        } else {
+            let space = if float_image { "scene_linear" } else if space.is_empty() { "default_byte" } else { space };
+            Some(engine.ocio_exact_transform("scene_linear", space).map_err(invalid)?)
+        };
+        // Keep the scene-linear values until after the color transform; an
+        // integer intermediate would clip highlights and quantize dark colors.
+        let output = lease.path().join(if float_image || processor.is_some() {
             format!("bake_{job_idx}.exr")
         } else {
             format!("bake_{job_idx}.png")
@@ -1619,6 +1630,13 @@ fn perform_bake(
             .unwrap_or(output);
         let bytes = fs::read(&baked_path).map_err(invalid)?;
         let mut pixels = ImagePixels::from_encoded(&bytes).map_err(invalid)?;
+        if let Some(processor) = processor {
+            for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
+                let [r, g, b, a] = *pixel;
+                let [r, g, b] = processor.apply([r, g, b]);
+                *pixel = [r, g, b, a];
+            }
+        }
         let first_write = touched_images.insert(job.image_handle.old());
         let merge_existing = !clear || !first_write;
         if merge_existing
@@ -1739,6 +1757,10 @@ pub(crate) fn bpy_bake(call: &mut HostIoCall<'_>) -> Result<Value, CommandError>
 
 #[cfg(feature = "script")]
 pub(crate) fn bpy_bake_image(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    // Only multires baking runs here; Blender cancels otherwise.
+    if !scene_bool(call.engine, "use_multires", false) {
+        return Ok(json!({"status": "CANCELLED"}));
+    }
     host_bake(call, "object.bake_image")
 }
 

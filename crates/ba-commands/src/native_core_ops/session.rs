@@ -463,11 +463,23 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
         samples: reset_integer(params, "samples", defaults.samples, 1, 16_777_216)?,
         fps: reset_integer(params, "fps", defaults.fps, 1, 32_767)?,
         clear_snapshots: bool_param(params, "clear_snapshots", defaults.clear_snapshots),
+        factory_startup: bool_param(params, "factory_startup", defaults.factory_startup),
     };
     // The scene is replaced first: everything after it cannot fail, and the snapshots are
     // only deleted once the reset stands.
-    if ctx.state.cli_scene_defaults {
-        ctx.engine.reset_cli_document(reset.width, reset.height, reset.samples, reset.fps)
+    if !bool_param(params, "load_ui", true) {
+        ctx.engine.reset_with_layout(ba_core::dom::ResetSpec {
+            width: reset.width, height: reset.height, samples: reset.samples, fps: reset.fps,
+            factory: reset.factory_startup,
+        })
+    } else if reset.factory_startup {
+        ctx.engine.reset(ba_core::dom::ResetSpec {
+            width: reset.width,
+            height: reset.height,
+            samples: reset.samples,
+            fps: reset.fps,
+            factory: true,
+        })
     } else {
         ctx.engine.file_reset(reset.width, reset.height, reset.samples, reset.fps)
     }.map_err(shim)?;
@@ -490,8 +502,8 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     // flag of the scene it replaced.
     crate::set_dirty_override(Some(false));
     let mut result = reset.result();
-    if ctx.state.cli_scene_defaults {
-        result["engine"] = json!("CYCLES");
+    if reset.factory_startup {
+        result["object_count"] = json!(ctx.engine.items(ba_core::dom::Kind::Object).len());
     }
     Ok(result)
 }
@@ -853,21 +865,17 @@ mod tests {
     }
 
     #[test]
-    fn a_digest_of_an_old_format_document_is_refused_by_its_format() {
+    fn a_refused_legacy_file_does_not_replace_the_session_digest() {
         let mut h = Harness::factory();
-        h.engine =
-            NativeEngine::from_bytes(&super::super::snapshot::old_format_blend(4, false)).unwrap();
-        let info = h.ok("session.info", json!({}));
-        assert_eq!(info["blender_version"], "5.3.0");
-        for params in [json!({"digest": true}), json!({"producer": true})] {
-            let refused = h.err("session.info", params.clone());
-            assert_eq!(refused.code, ErrorCode::InvalidState, "{params}");
-            assert!(
-                refused.message.contains("32-bit little-endian"),
-                "{params}: {}",
-                refused.message
-            );
-        }
+        let path = h.dir.path().join("legacy.blend");
+        std::fs::write(&path, b"BLENDER_v300").unwrap();
+        let params = json!({"digest": true, "producer": true});
+        let before = h.ok("session.info", params.clone());
+        let refused = h.err("session.open", json!({"path": path}));
+        assert!(refused.message.contains("re-save in Blender 5.0+"), "{refused:?}");
+        let after = h.ok("session.info", params);
+        assert_eq!(after["digest"], before["digest"]);
+        assert_eq!(after["producer"], before["producer"]);
     }
     #[test]
     fn the_producer_fingerprints_scene_config_and_class() {

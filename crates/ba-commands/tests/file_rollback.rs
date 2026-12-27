@@ -506,14 +506,14 @@ fn the_next_render_after_a_rollback_reads_the_restored_texture() {
         let _installed = Installed;
         let before = red_texture(&mut s, &tex);
         s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
-        s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+        s.ok("render.frame", json!({"engine": "CYCLES", "device": "GPU"}));
         s.fail(
             "await ba.image.save({image: 'Blue', path: params.path}); throw Error('boom');",
             json!({"path": tex}),
             None,
         );
         assert_eq!(std::fs::read(&tex).unwrap(), before);
-        s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+        s.ok("render.frame", json!({"engine": "CYCLES", "device": "GPU"}));
     });
 }
 

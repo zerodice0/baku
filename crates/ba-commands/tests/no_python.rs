@@ -1,7 +1,5 @@
-//! Baku's lib has no Python interpreter. Nothing a script, a user or a .blend brings can run
-//! Python: the operators Blender writes in Python do not exist here (the ones Baku needs are
-//! native crates: the bl_ops operators, the glTF and FBX exporters, Cycles registration),
-//! and the native operators whose work is running Python are refused.
+//! The default configuration never starts a Python interpreter. Python-dependent operators
+//! report how to opt in, while the operators Baku implements natively remain available.
 //! Registered Python text blocks and Python drivers beyond the restricted check
 //! never run, whatever opens the file.
 //! GPU-free; the tests share the process's one engine (crate::support::shared_engine).
@@ -62,27 +60,13 @@ impl<'a> Session<'a> {
             .run(code, params)
             .expect_err(&format!("{code}: not refused"));
         assert!(err.message.contains(REFUSED), "{code}: {err:?}");
+        assert!(err.message.contains("python_interpreter"), "{code}: {err:?}");
         assert!(
             err.fix_hint
                 .as_deref()
                 .is_some_and(|hint| hint.contains("Blender's own operators work")),
             "{code}: {err:?}"
         );
-    }
-
-    /// The operator is in Blender's registry but has no callable implementation in Baku.
-    fn unsupported(&mut self, code: &str, params: Value) {
-        let err = self
-            .run(code, params)
-            .expect_err(&format!("{code}: call succeeded"));
-        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{code}: {err:?}");
-        assert!(err.message.contains("is not available:"), "{code}: {err:?}");
-        let reason = if code.contains("execute_preset") {
-            "requires Blender's Python runtime, which Baku does not load"
-        } else {
-            "Baku does not support this Blender operator"
-        };
-        assert!(err.message.contains(reason), "{code}: {err:?}");
     }
 }
 
@@ -102,7 +86,7 @@ fn writes(marker: &Path) -> String {
 /// security audit's vectors reached: exec() of a value, a key configuration, an add-on, a preset,
 /// node settings, programs started. The ones Baku serves take literals only, and no vector runs.
 #[test]
-fn python_operators_do_not_exist() {
+fn python_operators_are_disabled_by_default() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = temp_dir("absent");
@@ -111,32 +95,27 @@ fn python_operators_do_not_exist() {
         std::fs::write(&py, writes(&marker)).unwrap();
         let p = json!({"py": py, "marker": marker.to_string_lossy(), "dir": dir});
 
-        for op in [
-            "wm.url_open",
-            "preferences.keyconfig_import",
-            "preferences.addon_enable",
-            "script.execute_preset",
-            "wm.path_open",
-            "image.external_edit",
-            "render.play_rendered_anim",
-            "scene.freestyle_module_open",
+        // The launchers are native. None runs the file, and none guesses at a missing path.
+        for code in [
+            "return await bpy.ops.wm.path_open({filepath: ''});",
+            "return await bpy.ops['wm']['path_open']({filepath: ''});",
         ] {
-            s.unsupported(
-                &format!("await bpy.ops.{op}({{filepath: params.py}});"),
-                p.clone(),
-            );
+            assert_eq!(s.run(code, p.clone()).unwrap()["result"], json!(["CANCELLED"]), "{code}");
         }
-        // Spelled as Blender's idname too.
-        s.unsupported(
-            "await bpy.ops['wm']['path_open']({filepath: 'x'});",
-            p.clone(),
-        );
-        // The poll of an unserved operator returns false.
+        for op in ["preferences.keyconfig_import", "preferences.addon_enable", "script.execute_preset"] {
+            s.run(&format!("await bpy.ops.{op}({{filepath: params.py}});"), p.clone())
+                .expect_err(op);
+            assert!(!marker.exists(), "{op} ran Python");
+        }
+        let err = s.run("await bpy.ops.image.external_edit({filepath: params.py});", p.clone())
+            .expect_err("the external image editor must refuse Python files");
+        assert!(err.message.contains("external image editor accepts only supported image files"), "{err:?}");
+        // Presets that only assign properties run natively, so the preset operator polls true.
         let poll = s.ok(
             "script.run",
             json!({"code": "return bpy.ops.script.execute_preset.poll();"}),
         );
-        assert_eq!(poll["result"], json!(false), "{poll}");
+        assert_eq!(poll["result"], json!(true), "{poll}");
         // wm.context_set_value is native. It writes literals, but must not evaluate Python values.
         let set = "return bpy.ops.wm.context_set_value({data_path: 'scene.frame_end', value: params.value});";
         s.ok("script.run", json!({"code": set, "params": {"value": "77"}}));
@@ -161,9 +140,7 @@ fn python_operators_do_not_exist() {
 }
 
 /// The native operators whose work is running Python (a .py file, a text block as a script, the
-/// script reload) carry OPTYPE_RUNS_PYTHON and are refused: this lib has no interpreter to run
-/// them, so it says so instead of a silent cancel. Nothing else is refused: the report names
-/// exactly them, and says the lib has no interpreter.
+/// script reload) report the setting and refuse to start with the default configuration.
 #[test]
 fn native_operators_that_run_python_are_refused() {
     shared_engine(|eng| {
@@ -253,73 +230,26 @@ fn scripts_a_file_carries_never_run() {
         s.ok("session.open", json!({"path": blend}));
         assert_eq!(ran(), Vec::<String>::new(), "session.open");
 
-        // The generic operator bridge refuses every file-lifecycle WM operator: it holds Main,
-        // Scene and ViewLayer across the call, and these free Main and read a new one. The
-        // dedicated session API is the only way to replace the file, so use_scripts has no
-        // interpreter and no bridge left to run in.
-        let before_objects = s.ok("script.run", json!({"code": "return D.objects.length;"}));
-        let before_info = s.ok("session.info", json!({}));
-        for (op, args) in [
-            (
-                "wm.open_mainfile",
-                format!("{{filepath: {}, use_scripts: true}}", json!(blend)),
-            ),
-            ("wm.revert_mainfile", "{}".to_string()),
-            ("wm.read_homefile", "{}".to_string()),
-            ("wm.read_factory_settings", "{}".to_string()),
-            ("wm.read_userpref", "{}".to_string()),
-            ("wm.read_factory_userpref", "{}".to_string()),
+        // The file operators replace the open file as Blender's do. use_scripts still finds no
+        // interpreter, whichever file they read.
+        // A registered block that is no Psychoscript program fails the open as a whole.
+        for (op, args, status) in [
+            ("wm.open_mainfile", format!("{{filepath: {}}}", json!(blend)), "FINISHED"),
+            ("wm.open_mainfile", format!("{{filepath: {}, use_scripts: true}}", json!(blend)), "CANCELLED"),
+            ("wm.revert_mainfile", "{}".to_string(), "FINISHED"),
+            ("wm.revert_mainfile", "{use_scripts: true}".to_string(), "CANCELLED"),
+            ("wm.read_homefile", "{}".to_string(), "FINISHED"),
+            ("wm.read_factory_settings", "{}".to_string(), "FINISHED"),
         ] {
-            // The poll says the operator cannot run here, and the call reports that.
-            let poll = s.ok(
-                "script.run",
-                json!({"code": format!("return bpy.ops.{op}.poll();")}),
-            );
-            assert_eq!(poll["result"], json!(false), "{op}.poll(): {poll}");
-            let err = s
-                .call(
-                    "script.run",
-                    json!({"code": format!("await bpy.ops.{op}({args});")}),
-                )
-                .expect_err(&format!("{op} must be refused through the generic bridge"));
-            assert!(
-                err.message.contains("poll() is false")
-                    || err.message.contains("refused")
-                    || err.message.contains("is not available")
-                    || err.message.contains("lifecycle"),
-                "{op}: {err:?}"
-            );
-            let err = s
-                .call(
-                    "script.run",
-                    json!({"code": format!(
-                        "await bpy.ops.{op}({args}, {{active_object: 'DriverCube'}});"
-                    )}),
-                )
-                .expect_err(&format!("{op} with an override must be refused too"));
-            assert!(
-                err.message.contains("refused")
-                    || err.message.contains("poll() is false")
-                    || err.message.contains("is not available")
-                    || err.message.contains("lifecycle"),
-                "{op} with override: {err:?}"
-            );
-            assert_eq!(
-                ran(),
-                Vec::<String>::new(),
-                "{op} must not run a file's Python"
-            );
+            for context in ["", ", {active_object: 'DriverCube'}"] {
+                s.ok("session.open", json!({"path": blend}));
+                let called = s.call("script.run", json!({"code": format!("return await bpy.ops.{op}({args}{context});")}));
+                let called = called.unwrap();
+                assert_eq!(called["result"], json!([status]), "{op}{context}: {called}");
+                s.ok("script.run", json!({"code": "C.scene.frame_set(4); C.view_layer.update(); return 1;"}));
+                assert_eq!(ran(), Vec::<String>::new(), "{op} must not run a file's Python");
+            }
         }
-        let after_objects = s.ok("script.run", json!({"code": "return D.objects.length;"}));
-        let after_info = s.ok("session.info", json!({}));
-        assert_eq!(
-            before_objects["result"], after_objects["result"],
-            "a refused file-lifecycle operator must not change the scene"
-        );
-        assert_eq!(
-            before_info["filepath"], after_info["filepath"],
-            "a refused file-lifecycle operator must not replace the file"
-        );
         // bpy.app.autoexec stays false: use_scripts has nothing to honour it with.
         let out = s.ok("script.run", json!({"code": "return bpy.app.autoexec;"}));
         assert_eq!(out["result"], json!(false), "auto-run stays off: {out}");

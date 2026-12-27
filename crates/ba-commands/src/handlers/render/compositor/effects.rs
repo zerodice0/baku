@@ -62,6 +62,11 @@ pub(super) fn operation(
             f("Fade", legacy_float("fade", 0.9)),
             f("Color Modulation", legacy_float("colmod", 0.25)),
             f("Diagonal Star", legacy_int("star_45", 0) as f32),
+            Arg::vector("Sun Position", 0.5, 0.5),
+            f("Jitter", 0.),
+            m("Kernel Data Type", 0),
+            f("Float Kernel", 0.),
+            Arg::color("Color Kernel", [0.; 4]),
         ],
     ))
 }
@@ -150,19 +155,40 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
             1.,
         ),
         4 => bloom(small, highlights, get_size()?),
-        _ => {
-            return Err(
-                "unsupported Glare Type (expected Simple Star, Fog Glow, Streaks, Ghosts or Bloom)".into(),
-            );
+        5 => (
+            sun_beams(small, highlights, get_size()?, a[17].constant("Sun Position").unwrap_or([0.; 4]),
+                f(18, "Jitter")?.clamp(0., 1.)),
+            1.,
+        ),
+        6 => {
+            let color = f(19, "Kernel Data Type")? == 1.;
+            let kernel = a[if color { 21 } else { 20 }].realized();
+            let Some((size, pixels)) = kernel.plane() else {
+                return Ok(mix_result(shape, input, small, &highlights, a, out, 1.)?);
+            };
+            let scaled = if factor == 1 { Data::Borrowed(size, pixels) } else {
+                let out = Shape { w: (size.w / factor).max(1), h: (size.h / factor).max(1) };
+                Data::owned(out, frame_pixels(out, |x, y| resized(pixels, size, out, x as f32, y as f32)))
+            };
+            let source = Data::owned(small, highlights);
+            let result = super::spatial::filters::correlate(&source, &scaled, color, true);
+            (result.into_frame(small), 1.)
         }
+        _ => return Err(format!("unknown Glare Type {mode}")),
     };
-    let strength = f(7, "Strength")?.max(0.) / norm;
-    let saturation = f(8, "Saturation")?.max(0.);
-    let tint = a[9].constant("Tint")?;
+    mix_result(shape, input, small, &blurred, a, out, norm)
+}
+
+fn mix_result<'a>(
+    shape: Shape, input: &[Pixel], small: Shape, blurred: &[Pixel], a: &[Data<'a>], out: Output, norm: f32,
+) -> Result<Data<'a>, String> {
+    let strength = a[7].scalar("Strength")?.max(0.) / norm;
+    let saturation = a[8].scalar("Saturation")?.max(0.);
+    let tint = a[9].constant("Tint").unwrap_or([0.; 4]);
     Ok(Data::owned(
         shape,
         frame_pixels(shape, |x, y| {
-            let r = resized(&blurred, small, shape, x as f32, y as f32);
+            let r = resized(blurred, small, shape, x as f32, y as f32);
             let [h, s, v, _] = rgb_to_hsv(r);
             let g = hsv_to_rgb([h, (s * saturation).clamp(0., 1.), v, 1.]);
             let mut p = if out == Output::Image {
@@ -176,6 +202,36 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
             p
         }),
     ))
+}
+
+fn sun_beams(shape: Shape, input: Vec<Pixel>, size: f32, position: Pixel, jitter: f32) -> Vec<Pixel> {
+    let dim = glam::Vec2::new(shape.w as f32, shape.h as f32);
+    let source = glam::Vec2::new(position[0], position[1]);
+    let max_steps = (size * dim.length()) as usize;
+    if max_steps == 0 { return input; }
+    frame_pixels(shape, |x, y| {
+        let pos = glam::Vec2::new(x as f32, (shape.h - 1 - y) as f32);
+        let unbounded = (pos - source * dim).length().max(1.);
+        let steps = max_steps.min(unbounded as usize);
+        let start = (pos + 0.5) / dim;
+        let step = (source - start) / unbounded;
+        let count = ((1. - jitter) * steps as f32) as usize;
+        let offset = if jitter == 0. { 0. } else {
+            ba_core::compositor::pixel_noise(x as u32, (shape.h - 1 - y) as u32)
+        };
+        let mut p = [0.; 4];
+        let mut weight = 0.;
+        for i in 0..=count {
+            let index = if jitter < 1. { (i as f32 + offset) / (1. - jitter) } else { 0. };
+            let st = start + index * step;
+            if st.x < 0. || st.x > 1. || st.y < 0. || st.y > 1. { break; }
+            let w = (1. - index / steps as f32).powi(2);
+            let color = sample(&input, shape, st.x * dim.x - 0.5, (1. - st.y) * dim.y - 0.5, 1, [0; 2]);
+            accum(&mut p, color, w);
+            weight += w;
+        }
+        if weight != 0. { p.map(|v| v / weight) } else { input[y * shape.w + x] }
+    })
 }
 
 fn simple_star(shape: Shape, input: &[Pixel], iterations: usize, fade: f32, diagonal: bool) -> Vec<Pixel> {
@@ -437,13 +493,9 @@ fn fog(shape: Shape, input: &[Pixel], size: f32) -> Result<Vec<Pixel>, String> {
     let kernel = shape.w.max(shape.h);
     let w = fft_size((shape.w + kernel - 1).max(2));
     let h = fft_size((shape.h + kernel - 1).max(2));
-    if w * h > 16_777_216 {
-        return Err(
-            "Fog Glow padded FFT exceeds 16M samples; reduce Quality or render size".into(),
-        );
-    }
+    let len = w.checked_mul(h).ok_or("Fog Glow FFT dimensions overflow")?;
     let degrees = lerp(180., 10., size.cbrt()) / kernel as f32;
-    let mut spectrum = vec![Complex32::default(); w * h];
+    let mut spectrum = vec![Complex32::default(); len];
     let mut norm = 0f64;
     for y in 0..h {
         let dy = y.min(h - y) as f32;

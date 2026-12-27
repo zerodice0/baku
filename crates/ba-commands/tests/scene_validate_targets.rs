@@ -342,7 +342,7 @@ fn validating_targets_keeps_the_warm_renderer_and_the_saved_state() {
         let log = Rc::new(RefCell::new(Log::default()));
         render_executor::install(Some(Box::new(Recorder(log.clone()))));
         let _lane = Installed;
-        s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+        s.ok("render.frame", json!({"engine": "CYCLES", "device": "GPU"}));
 
         let targets =
             json!([{"subject": "Box", "support": "Floor"}, {"subject": "Box", "light": "Key"}]);
@@ -360,7 +360,7 @@ fn validating_targets_keeps_the_warm_renderer_and_the_saved_state() {
 
         s.script("D.objects.get('Box').location.x = 0.7; return 1;");
         s.ok("scene.validate", json!({"targets": targets}));
-        s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+        s.ok("render.frame", json!({"engine": "CYCLES", "device": "GPU"}));
         assert_eq!(
             log.borrow().0,
             ["exact", "exact"],

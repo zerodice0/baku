@@ -7,7 +7,7 @@ use super::{
 use ba_core::dom::NativeEngine;
 
 pub(super) const PLAIN: &[(&str, Plain)] = &[
-    ("geoInterface", interface_supported),
+    ("geoInterfaceCopy", interface_copy),
     ("geoInterfaceItems", interface_items),
     ("geoInterfaceNew", interface_new),
     ("geoInterfaceParent", interface_parent),
@@ -52,15 +52,6 @@ pub(super) fn sockets(
         return engine.init_geometry_shared_node(tree, node, idname);
     }
     Ok(false)
-}
-
-fn interface_supported(args: Vec<HostValue>) -> Host {
-    step("NodeTree.interface", |run| {
-        let tree = run.refs.record(number(&args, 0)?)?;
-        Ok(HostValue::Bool(
-            run.engine.value(tree)?.string("idname") == "GeometryNodeTree",
-        ))
-    })
 }
 
 fn interface_items(args: Vec<HostValue>) -> Host {
@@ -141,6 +132,16 @@ fn interface_remove(args: Vec<HostValue>) -> Host {
             .geometry_interface_remove(tree, item, move_content)?;
         run.touched = true;
         Ok(HostValue::Undefined)
+    })
+}
+
+fn interface_copy(args: Vec<HostValue>) -> Host {
+    step("NodeTree.interface.copy", |run| {
+        let tree = run.refs.record(number(&args, 0)?)?;
+        let item = record_of(run, args.get(1))?;
+        let copy = run.engine.geometry_interface_copy(tree, item)?;
+        run.touched = true;
+        Ok(wrap_record(run, copy))
     })
 }
 

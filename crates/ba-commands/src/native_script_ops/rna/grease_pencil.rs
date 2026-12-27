@@ -52,6 +52,102 @@ fn dispatch(args: Vec<HostValue>) -> Host {
             Ok(HostValue::Undefined)
         };
         match op.as_str() {
+            "evaluated" => {
+                let data = record_of(run, args.get(2))?;
+                let engine = &run.engine;
+                if !engine.gp_needs_evaluated_geometry(handle, data)? {
+                    return Ok(HostValue::Null);
+                }
+                let (order_3d, layers) = engine.gp_capture_evaluated_data(handle, data, false, &mut Vec::new())?;
+                let nodes = engine.gp_has_node_modifier(handle)?;
+                let frame = engine.frame();
+                let mut rows = Vec::with_capacity(layers.len());
+                let keys = ["KEYFRAME", "EXTREME", "BREAKDOWN", "JITTER", "MOVING_HOLD", "GENERATED"];
+                for layer in layers {
+                    let source = layer.node_layer.as_ref().and_then(|n| n.source);
+                    let original = layer.layer;
+                    let offsets = layer.offsets.iter().flat_map(|&n| (n as u32).to_le_bytes()).collect();
+                    let name = if let Some(node) = &layer.node_layer {
+                        node.name.clone()
+                    } else if let Some(original) = layer.layer {
+                        engine.gp_get(original, "name")?.as_str().unwrap_or_default().to_owned()
+                    } else {
+                        continue;
+                    };
+                    let cols = if layer.node_layer.as_ref().is_none_or(|n| n.has_drawing) {
+                        HostValue::array(layer.into_rna_columns().map(|(name, kind, domain, bytes)| {
+                            HostValue::array([
+                                HostValue::from(name),
+                                HostValue::from(kind.name()),
+                                HostValue::Number(f64::from(domain)),
+                                if kind.name() == "STRING" {
+                                    HostValue::array(bytes.chunks_exact(256).map(|bytes| {
+                                        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                                        HostValue::from(String::from_utf8_lossy(&bytes[..len]).into_owned())
+                                    }).collect::<Vec<_>>())
+                                } else { HostValue::Bytes(bytes) },
+                            ])
+                        }).collect::<Vec<_>>())
+                    } else {
+                        HostValue::Null
+                    };
+                    // A Generate curve node can create a layer with no source frame map.
+                    // Authored layers keep their other drawings after the current one is evaluated.
+                    rows.push((name, source, original, HostValue::Bytes(offsets), cols));
+                }
+                if !nodes {
+                    let mut drawings: std::collections::HashMap<_, _> = rows.drain(..)
+                        .filter_map(|(_, _, original, offsets, cols)| original.map(|h| (h, (offsets, cols))))
+                        .collect();
+                    for (index, layer) in engine.gp_nodes(data, None, "GreasePencilLayer")?.into_iter().enumerate() {
+                        let name = engine.gp_get(layer, "name")?.as_str().unwrap_or_default().to_owned();
+                        let (offsets, cols) = drawings.remove(&layer).unwrap_or((HostValue::Null, HostValue::Null));
+                        rows.push((name, Some((handle, layer, index)), Some(layer), offsets, cols));
+                    }
+                }
+                let mut evaluated = Vec::with_capacity(rows.len());
+                for (name, source, original, offsets, columns) in rows {
+                    let (mut raw_keys, active) = if let Some((object, layer, index)) = source {
+                        let raw = engine.gp_evaluated_layer_keys(object, layer, index, frame, nodes)?;
+                        let selected = raw.partition_point(|f| f.number <= frame).checked_sub(1)
+                            .and_then(|i| raw.get(i)).filter(|f| f.index >= 0).map(|f| f.number);
+                        let records = raw.into_iter().filter(|f| f.index >= 0).map(|f| {
+                            Ok((f.number, keys.get(f.kind as usize).copied().unwrap_or("KEYFRAME"),
+                                f.flag & 1 != 0, engine.gp_layer_drawing_for_index(layer, f.index)?))
+                        }).collect::<Rna<Vec<_>>>()?;
+                        (records, selected)
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    let active = if active.is_none() && !matches!(columns, HostValue::Null) {
+                        raw_keys.push((frame, "KEYFRAME", false, None));
+                        Some(frame)
+                    } else { active };
+                    evaluated.push((name, original, raw_keys, active, offsets, columns));
+                }
+                let layers = HostValue::array(evaluated.into_iter().map(|(name, original, raw_keys, active, offsets, columns)| {
+                    let frames = HostValue::array(raw_keys.into_iter().map(|(number, kind, select, drawing)| {
+                        HostValue::array([
+                            HostValue::Number(f64::from(number)),
+                            HostValue::from(kind),
+                            HostValue::Bool(select),
+                            drawing.map_or(HostValue::Null, |h| wrap_record(run, h)),
+                            HostValue::Bool(active == Some(number)),
+                        ])
+                    }).collect::<Vec<_>>());
+                    HostValue::array([
+                        HostValue::from(name),
+                        original.map_or(HostValue::Null, |h| wrap_record(run, h)),
+                        frames,
+                        offsets,
+                        columns,
+                    ])
+                }).collect::<Vec<_>>());
+                Ok(HostValue::array([
+                    order_3d.map_or(HostValue::Null, HostValue::Bool),
+                    layers,
+                ]))
+            }
             "get" => read(run.engine.gp_get(handle, &text(&args, 2)?)?),
             "set" => {
                 run.engine.gp_set(handle, &text(&args, 2)?, &j(3)?)?;

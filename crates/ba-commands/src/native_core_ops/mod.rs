@@ -233,11 +233,11 @@ impl NativeRegistry {
             .then(crate::phases::Scope::begin);
         let result = handler(&mut ctx, &params);
         let clock = timing.map(crate::phases::Scope::finish);
-        if writes {
-            ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
-        }
         match result {
             Ok(mut value) => {
+                if writes {
+                    ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+                }
                 if let Some(dirty) = crate::take_dirty_override() {
                     ctx.state.dirty = dirty;
                 }
@@ -277,6 +277,11 @@ impl NativeRegistry {
                     return Err(with_rollback_error(error, restore.to_string()));
                 }
                 ctx.state.dirty = dirty.unwrap_or(prev_dirty);
+                if writes && dirty.is_some()
+                    && !error.details.as_ref().is_some_and(|details| details["rolled_back"] == true)
+                {
+                    ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+                }
                 Err(error)
             }
         }

@@ -31,6 +31,35 @@ impl Output {
     }
 }
 
+pub enum Input {
+    Bytes(Vec<u8>),
+    Mapped(ba_core::file_source::Source),
+}
+
+impl std::ops::Deref for Input {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Mapped(source) => source,
+        }
+    }
+}
+
+impl From<Input> for openusd::ar::AssetBuffer {
+    fn from(value: Input) -> Self {
+        match value {
+            Input::Bytes(bytes) => bytes.into(),
+            Input::Mapped(source) => {
+                let (map, len) = source.into_mapping();
+                let bytes = openusd::ar::SharedBuffer::new(map);
+                openusd::ar::AssetBuffer::Shared(if bytes.len() == len { bytes } else { bytes.slice(0..len).unwrap() })
+            }
+        }
+    }
+}
+
 pub trait FileHost {
     /// The absolute path a name stands for, its links unfollowed: where a
     /// relative path is rooted is the host's to say.
@@ -38,6 +67,9 @@ pub trait FileHost {
     /// The absolute path a command may read.
     fn source(&self, path: &Path) -> Result<PathBuf, CommandError>;
     fn read(&self, path: &Path) -> Result<Vec<u8>, CommandError>;
+    fn read_input(&self, path: &Path) -> Result<Input, CommandError> {
+        self.read(path).map(Input::Bytes)
+    }
     /// The absolute file a write to `path` replaces.
     fn destination(&self, path: &Path) -> Result<PathBuf, CommandError>;
     /// Replace every destination, or leave all of them as they were.
@@ -190,6 +222,15 @@ impl FileHost for DirectFiles {
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(error)?;
         Ok(data)
+    }
+
+    fn read_input(&self, path: &Path) -> Result<Input, CommandError> {
+        if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= 1 << 20)
+            && let Ok(Some(source)) = ba_core::file_source::Source::open(path)
+        {
+            return Ok(Input::Mapped(source));
+        }
+        self.read(path).map(Input::Bytes)
     }
 
     fn destination(&self, path: &Path) -> Result<PathBuf, CommandError> {

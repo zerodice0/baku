@@ -81,7 +81,14 @@ impl Session {
 #[test]
 fn every_command_of_the_spec_has_a_handler() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(HandlerRegistry::new().names(), specs.names());
+    let handlers = HandlerRegistry::new();
+    let (internal, public): (Vec<_>, Vec<_>) = handlers.names().into_iter()
+        .partition(|name| crate::handlers::ext_v2::is_ext_v2_command(name));
+    assert_eq!(public, specs.names());
+    assert_eq!(internal, [
+        "ext.v2.call", "ext.v2.discover", "ext.v2.eval", "ext.v2.list", "ext.v2.load",
+        "ext.v2.overlay", "ext.v2.panel", "ext.v2.state_get", "ext.v2.state_set",
+    ]);
     for name in crate::handlers::physics::script_functions() {
         assert!(specs.get(name).is_none(), "{name} is a command");
     }
@@ -447,7 +454,7 @@ mod script {
         let root = s.root();
         let out = run(
             &mut s,
-            json!({"root": root, "code": "const before = D.objects.length; const wrote = bpy.ops.export_scene.gltf({filepath: 'op/scene.glb', export_format: 'GLB'}); const read = bpy.ops.import_scene.gltf({filepath: 'op/scene.glb'}); let refused; try { bpy.ops.export_scene.gltf({filepath: 'op/other.glb', export_texture_dir: 'tex'}); } catch (e) { refused = [e.code, e.message.includes('export_texture_dir')]; } let outside; try { bpy.ops.export_scene.gltf({filepath: '/outside-the-root.glb'}); } catch (e) { outside = true; } return [wrote, read, D.objects.length > before, refused, outside];"}),
+            json!({"root": root, "code": "const before = D.objects.length; const wrote = bpy.ops.export_scene.gltf({filepath: 'op/scene.glb', export_format: 'GLB'}); const read = bpy.ops.import_scene.gltf({filepath: 'op/scene.glb'}); let refused; try { bpy.ops.export_scene.gltf({filepath: 'op/other.glb', not_an_option: true}); } catch (e) { refused = [e.code, e.message.includes('not_an_option')]; } let outside; try { bpy.ops.export_scene.gltf({filepath: '/outside-the-root.glb'}); } catch (e) { outside = true; } return [wrote, read, D.objects.length > before, refused, outside];"}),
         )
         .unwrap();
         assert_eq!(

@@ -51,6 +51,11 @@ path = "../../tear/tests/pbt_oblit_pr6.rs"
 required-features = ["script"]
 
 [dependencies]
+ba-sculpt = { path = "../ba-sculpt" }
+ba-softcpu = { path = "../ba-softcpu" }
+ba-manta = { path = "../ba-manta" }
+ba-track = { path = "../ba-track" }
+ba-pybridge = { path = "../ba-pybridge" }
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
 png = "0.18"
@@ -61,6 +66,7 @@ ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ba-eval-gpu = { path = "../ba-eval-gpu" }
 rayon = "1.12"
+lz4_flex = "0.14"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 rustfft = "6.4.1"
@@ -84,25 +90,36 @@ ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-bl-ops = { path = "../ba-bl-ops" }
+rustc-hash = "2"
 ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"
+md5 = "0.8.1"
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
 libc = { workspace = true }
-image = { workspace = true, features = ["webp", "tiff"] }
-bytemuck = "1"
+libloading = "0.8"
+image = { workspace = true, features = ["webp", "tiff", "hdr", "tga"] }
+jpeg-encoder = { version = "0.6", features = ["simd"] }
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 tempfile = "3"
+quick-xml = "0.42"
+toml = "0.9"
+unicode-width = "0.2"
+url = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils", "KHR_lights_punctual", "KHR_texture_transform", "allow_empty_texture", "extras"] }
 ufbx-write = { path = "../ufbx-write" }
 ufbx = "0.11.7"
 # USD crate files (USDC) and layer composition.
-openusd = "0.9.0"
+openusd = { version = "0.9.0", features = ["mmap"] }
 ruzstd = "0.9.1"
+flate2 = { workspace = true }
 meshopt-pure = "1.3.0"
+draco-core = { version = "=2.5.1", default-features = false, features = ["encoder"] }
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
 # Without default features: their serde_json preserve_order would change every crate's JSON maps,
 # and the ICU locale data stays out.
@@ -118,13 +135,14 @@ psychoscript-std = { version = "=0.8.0", default-features = false, features = ["
 [features]
 farm = ["ba-protocol/farm", "ba-supervisor/farm"]
 # script.run's JavaScript VM; ba-daemon's "script" feature turns it on.
-script = ["dep:ba-bl-ops", "dep:psychoscript", "dep:psychoscript-std"]
+script = ["dep:ba-bl-ops", "dep:psychoscript", "dep:psychoscript-std", "dep:windows"]
 # Failure injection for this crate's own tests (crate::file_rollback); never in a release build.
 test-hooks = []
 
 [target.'cfg(windows)'.dependencies]
 # GetFileInformationByHandle: a file's identity and link count (crate::file_rollback).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62.2", optional = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 exr.workspace = true
@@ -132,7 +150,6 @@ wgpu = "30"
 ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
 tempfile.workspace = true
 ba-commands = { path = ".", features = ["test-hooks"] }
-flate2 = "1"
 ba-mcp = { path = "../ba-mcp" }
 image = { workspace = true }
 

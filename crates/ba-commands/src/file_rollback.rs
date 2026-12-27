@@ -75,6 +75,8 @@ pub const STORE_DIR: &str = "file-preimages";
 pub enum Before {
     /// No file: the write created it, in these directories it made (outermost first).
     Absent { dirs: Vec<PathBuf> },
+    /// Directory entries are journaled individually.
+    Directory,
     /// A file of these bytes, stored under their hash.
     Blob { hash: String, size: u64 },
 }
@@ -83,6 +85,7 @@ pub enum Before {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stamp {
     Absent,
+    Directory,
     File {
         size: u64,
         mtime_ns: u128,
@@ -94,7 +97,7 @@ impl Stamp {
     /// The same content: size and hash (the time a tool may keep or change).
     fn same(&self, other: &Stamp) -> bool {
         match (self, other) {
-            (Stamp::Absent, Stamp::Absent) => true,
+            (Stamp::Absent, Stamp::Absent) | (Stamp::Directory, Stamp::Directory) => true,
             (
                 Stamp::File {
                     size: a, hash: x, ..
@@ -271,6 +274,7 @@ pub fn stamp(path: &Path) -> Result<Stamp, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stamp::Absent),
         Err(e) => Err(io("stat", path, e)),
+        Ok(meta) if meta.is_dir() => Ok(Stamp::Directory),
         Ok(meta) if !meta.is_file() => Err(format!("{} is not a regular file", path.display())),
         Ok(meta) => Ok(Stamp::File {
             size: meta.len(),
@@ -705,6 +709,7 @@ impl FileJournal {
                     std::fs::symlink_metadata(&event.path),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound
                 ),
+                Before::Directory => std::fs::symlink_metadata(&event.path).is_ok_and(|meta|meta.is_dir()),
                 Before::Blob { hash, size } => {
                     std::fs::symlink_metadata(&event.path)
                         .is_ok_and(|meta| meta.is_file() && meta.len() == *size)
@@ -728,6 +733,7 @@ impl FileJournal {
                 });
             }
             Err(e) => return Err(io("stat", key, e)),
+            Ok(meta) if meta.is_dir() => return Ok(Before::Directory),
             Ok(meta) if !meta.is_file() => {
                 return Err(format!("{} is not a regular file", key.display()));
             }
@@ -853,6 +859,9 @@ impl FileJournal {
                     continue;
                 }
             }
+            if before == Before::Directory && now == Stamp::Directory {
+                continue;
+            }
             if let Before::Blob { hash, size } = &before
                 && now.same(&Stamp::File {
                     size: *size,
@@ -928,10 +937,20 @@ impl FileJournal {
     /// Write a [`Plan`] back.
     pub fn apply(&mut self, store: &Path, plan: Plan) -> Restored {
         let Plan {
-            steps,
+            mut steps,
             mut dirs,
             mut report,
         } = plan;
+        if steps.iter().any(|s|s.before==Before::Directory || s.now==Stamp::Directory) {
+            steps.sort_by_key(|s|{
+                let depth=s.path.components().count();
+                match (&s.before,&s.now) {
+                    (Before::Directory,_) => (0,depth),
+                    (Before::Absent { .. },Stamp::Directory) => (2,usize::MAX-depth),
+                    _ => (1,0),
+                }
+            });
+        }
         for Step { path, before, now } in steps {
             // Still what the plan saw, just before it is replaced or removed.
             if !stamp(&path).is_ok_and(|again| again.same(&now)) {
@@ -941,8 +960,10 @@ impl FileJournal {
             let mut sibling = None;
             let result = match &before {
                 Before::Absent { .. } => {
-                    std::fs::remove_file(&path).map_err(|e| io("remove", &path, e))
+                    let remove=if now==Stamp::Directory {std::fs::remove_dir(&path)}else{std::fs::remove_file(&path)};
+                    remove.map_err(|e|io("remove",&path,e))
                 }
+                Before::Directory => std::fs::create_dir_all(&path).map_err(|e|io("restore directory",&path,e)),
                 // A file with other names (or whose names cannot be counted) gets the bytes back in
                 // place, so every name sees them; a rename would give them to this name only.
                 Before::Blob { hash, .. } if in_place(&path) => {
@@ -974,14 +995,14 @@ impl FileJournal {
                     self.retire(&path);
                     match before {
                         Before::Absent { .. } => report.removed.push(path),
-                        Before::Blob { .. } => report.restored.push(path),
+                        Before::Blob { .. } | Before::Directory => report.restored.push(path),
                     }
                 }
                 // Not Baku's write and never forgotten: kept, reported with its copy, retried.
                 Err(e) => {
                     let kept = sibling.clone().or_else(|| match &before {
                         Before::Blob { hash, .. } => Some(store.join(hash)),
-                        Before::Absent { .. } => None,
+                        Before::Absent { .. } | Before::Directory => None,
                     });
                     self.retire(&path);
                     let copies = self.copies(&path, kept);
@@ -1045,7 +1066,7 @@ impl FileJournal {
             .chain(self.stuck.iter().map(|s| &s.before))
             .filter_map(|before| match before {
                 Before::Blob { hash, .. } => Some(hash.as_str()),
-                Before::Absent { .. } => None,
+                Before::Absent { .. } | Before::Directory => None,
             })
             .collect();
         let Ok(entries) = std::fs::read_dir(store) else {
@@ -1075,7 +1096,7 @@ impl FileJournal {
             .chain(self.stuck.iter().map(|s| &s.before))
             .filter_map(|before| match before {
                 Before::Blob { hash, .. } => Some(hash.clone()),
-                Before::Absent { .. } => None,
+                Before::Absent { .. } | Before::Directory => None,
             })
             .collect()
     }

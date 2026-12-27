@@ -4,7 +4,7 @@ use super::{NativeEngine, rna_bool, rna_f64};
 use anyhow::{Context, Result, ensure};
 use exr::prelude::{IntegerBounds, MetaData};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::io::Cursor;
 
 /// Quantize both edges independently in `f64` so `u32` dimensions above 2^24
 /// stay exact, clamping to `[0, dim]` before subtracting. Flip *after*
@@ -35,12 +35,13 @@ fn bounds(b: IntegerBounds) -> [i32; 4] {
 }
 
 pub(super) fn receipt(
-    path: &Path,
+    data: &[u8],
     canvas: [u32; 2],
     border: Option<[f32; 4]>,
     crop: bool,
 ) -> Result<Value> {
-    let metadata = MetaData::read_from_file(path, false)?;
+    let metadata = MetaData::read_from_buffered(Cursor::new(data), false)?;
+    let hash = ba_frames::sha256(data);
     let header = metadata.headers.first().context("empty EXR")?;
     let data = header.data_window();
     let display = header.shared_attributes.display_window;
@@ -68,7 +69,7 @@ pub(super) fn receipt(
     Ok(
         json!({"dataWindow":bounds(data),"displayWindow":bounds(display),
         "canvas":canvas,"border":border.unwrap_or([0.,0.,1.,1.]),"render_window":rect,
-        "sha256":ba_frames::file_hash(path)?}),
+        "sha256":hash}),
     )
 }
 

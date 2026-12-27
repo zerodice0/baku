@@ -541,6 +541,12 @@ impl ViewCamera {
         Ok(())
     }
 
+    pub(super) fn set_orthographic(&self, eng: &mut NativeEngine, scale: f64) -> Result<(), CommandError> {
+        if !scale.is_finite() || scale <= 0.0 { return Err(failed("invalid viewport ortho scale".into())); }
+        eng.set_str(self.data, "type", "ORTHO").map_err(|e|failed(e.to_string()))?;
+        eng.set_f64(self.data, "ortho_scale", scale).map_err(|e|failed(e.to_string()))
+    }
+
     pub(super) fn restore(mut self, eng: &mut NativeEngine) {
         if let Some(cp) = self.checkpoint.take()
             && let Err(e) = eng.restore(&cp)

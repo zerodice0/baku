@@ -285,6 +285,14 @@ const ops = Object.freeze({
     invalidate(state);
     return {verts: rows[0].map(i => at(state, 0, i)), edges: rows[1].map(i => at(state, 1, i)), faces: rows[2].map(i => at(state, 2, i))};
   },
+  spin(bm, options = {}) {
+    const {geom, ...params} = optionsFor("spin", options, {
+      geom: [], cent: [0, 0, 0], axis: [0, 0, 0], dvec: [0, 0, 0], angle: 0, steps: 0,
+      space: undefined, use_merge: false, use_normal_flip: false, use_duplicate: false,
+    });
+    if (!Number.isInteger(params.steps)) throw new TypeError("Invalid steps");
+    return run(bm, "spin", params, geometry(meshHandle(bm), geom), params.steps > 0);
+  },
   extrude_face_region(bm, options = {}) {
     const {geom, edges_exclude, use_keep_orig, use_normal_flip, use_normal_from_adjacent,
       use_dissolve_ortho_edges, use_select_history, skip_input_flip} = optionsFor("extrude_face_region", options, {

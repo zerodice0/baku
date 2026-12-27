@@ -29,15 +29,25 @@ fn group_context(e: &NativeEngine, t: &Targets, _: &str) -> bool {
         .and_then(|(_, g)| e.gp_active_node(g, true))
         .is_ok_and(|g| g.is_some())
 }
-fn edit_context(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
-    mode == "EDIT" && context(e, t, mode)
+/// `editable_grease_pencil_poll`: in any mode, a visible, editable active Grease Pencil object.
+pub(super) fn editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
+    active(e, t).is_ok_and(|(object, data)| {
+        e.value(object).is_ok_and(|v| v.ptr("id.lib") == 0 && ba_blend::scene::object_restrict_bits(v) & 1 == 0)
+            && e.value(data).is_ok_and(|v| v.ptr("id.lib") == 0)
+    })
 }
 
-fn clipboard_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
-    matches!(mode, "EDIT" | "PAINT_GREASE_PENCIL" | "SCULPT_GREASE_PENCIL")
-        && active(e,t).is_ok_and(|(object,data)| [object,data].into_iter()
-            .all(|h| e.value(h).is_ok_and(|v| v.ptr("id.lib") == 0)))
+fn layer_masks(e: &NativeEngine, t: &Targets) -> usize {
+    active_layer(e, t).and_then(|layer| Ok(e.collection_items(layer, "mask_layers")?.len())).unwrap_or(0)
 }
+fn has_mask(e: &NativeEngine, t: &Targets, _: &str) -> bool { layer_masks(e, t) > 0 }
+fn has_masks(e: &NativeEngine, t: &Targets, _: &str) -> bool { layer_masks(e, t) > 1 }
+
+fn reproject_poll(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
+    t.area_space(e).is_none_or(|(kind, _)| kind == 1) && editable(e, t, mode)
+}
+
+fn clipboard_editable(e: &NativeEngine, t: &Targets, mode: &str) -> bool { editable(e, t, mode) }
 
 fn clipboard_has_strokes(e: &NativeEngine, t: &Targets, mode: &str) -> bool {
     clipboard_editable(e,t,mode) && e.gp_has_clipboard()
@@ -173,7 +183,7 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "separate",
-        edit_context,
+        editable,
         |e, k, t, _| {
             let mode = choice(k, "mode", "SELECTED", &["SELECTED", "MATERIAL", "LAYER"])?;
             let (ob, _) = active(e, t)?;
@@ -224,11 +234,11 @@ pub(super) const OPS: &[Op] = &[
             "stroke_depth_offset",
         ],
         poll: |_, _, mode| mode == "OBJECT",
-        run: |e, k, _, _| add(e, k),
+        run: |e, k, t, _| add(e, k, t),
     },
     gp_op!(
         "layer_active",
-        edit_context,
+        editable,
         |e, k, t, _| {
             let id = active(e, t)?.1;
             let i = k.get("layer").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -298,7 +308,7 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "layer_mask_reorder",
-        layer_context,
+        has_masks,
         |e, k, t, _| {
             let delta = if choice(k, "direction", "UP", &["UP", "DOWN"])? == "UP" {
                 -1
@@ -358,7 +368,7 @@ pub(super) const OPS: &[Op] = &[
         |e, k, t, _| mask(e, k, t, true),
         "mode"
     ),
-    gp_op!("layer_mask_remove", layer_context, |e, _, t, _| {
+    gp_op!("layer_mask_remove", has_mask, |e, _, t, _| {
         let l = active_layer(e, t)?;
         let i = e.gp_get(l, "active_mask_index")?.as_u64().unwrap_or(0) as usize;
         let Some(&mask) = e.gp_masks(l)?.get(i) else {
@@ -382,14 +392,14 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "set_curve_type",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "set_curve_type"),
         "type",
         "use_handles"
     ),
     gp_op!(
         "reproject",
-        edit_context,
+        reproject_poll,
         |e, k, t, _| edit(e, k, t, "reproject"),
         "type",
         "keep_original",
@@ -397,7 +407,7 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "outline",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "outline"),
         "type",
         "radius",
@@ -406,14 +416,14 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "convert_curve_type",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "convert_curve_type"),
         "type",
         "threshold"
     ),
     gp_op!(
         "stroke_simplify",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "stroke_simplify"),
         "factor",
         "length",
@@ -423,7 +433,7 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "stroke_smooth",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "stroke_smooth"),
         "iterations",
         "factor",
@@ -435,14 +445,14 @@ pub(super) const OPS: &[Op] = &[
     ),
     gp_op!(
         "stroke_subdivide",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "stroke_subdivide"),
         "number_cuts",
         "only_selected"
     ),
     gp_op!(
         "cyclical_set",
-        edit_context,
+        editable,
         |e, k, t, _| edit(e, k, t, "cyclical_set"),
         "type",
         "subdivide_cyclic_segment"
@@ -508,15 +518,29 @@ fn visibility(
     }
     Ok("FINISHED")
 }
-fn add(e: &mut NativeEngine, k: &Map<String, Value>) -> Rna<&'static str> {
-    let ty = choice(k, "type", "EMPTY", &["EMPTY", "STROKE", "MONKEY"])?;
-    let placement = Placement::of(k)?;
+fn add(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
+    let ty = choice(k, "type", "EMPTY", &["EMPTY", "STROKE", "MONKEY", "LINEART_SCENE", "LINEART_COLLECTION", "LINEART_OBJECT"])?;
+    let lineart=ty.starts_with("LINEART_");
+    let mut placement=super::object_author::placement(e,k,t)?;
+    placement.scale=None;
+    if !k.contains_key("rotation") && k.get("align").and_then(Value::as_str)==Some("VIEW")
+        && super::viewport::region_data(e,t).is_some()
+        && let Some(Value::Array(rotation))=&mut placement.rotation
+    {
+        rotation[0]=json!(rotation[0].as_f64().unwrap_or(0.)-std::f64::consts::FRAC_PI_2);
+    }
     let radius = k.get("radius").and_then(Value::as_f64).unwrap_or(1.) as f32;
     if radius < 0. || !radius.is_finite() {
         return Err(ShimError::range("invalid Grease Pencil primitive radius"));
     }
     let lights = switch(k, "use_lights", true)?;
-    let front = switch(k, "use_in_front", true)?;
+    let front = switch(k, "use_in_front", true)? && (!t.invoked() || lineart);
+    let order=choice(k,"stroke_depth_order","3D",&["2D","3D"])?;
+    let offset=k.get("stroke_depth_offset").and_then(Value::as_f64).unwrap_or(0.05).max(0.);
+    let source=t.active(e);
+    let collection=if ty=="LINEART_COLLECTION" {
+        Some(t.member("collection").map_or_else(||super::object_author::current_collection(e),Ok)?)
+    } else {None};
     // Preset points, materials and per-domain attributes were exported from
     // OBJECT_OT_grease_pencil_add in stock Blender 5.3.1 at radius 1. Suzanne
     // drawing by Matias Mendiola (grease_pencil_add.cc, GPL-2.0-or-later).
@@ -524,14 +548,13 @@ fn add(e: &mut NativeEngine, k: &Map<String, Value>) -> Rna<&'static str> {
         serde_json::from_str(include_str!("grease_pencil_primitives.json"))
             .expect("valid Blender primitive source data")
     });
-    let preset = &PRESETS[ty];
-    let name = preset["name"].as_str().unwrap();
+    let preset = &PRESETS[if lineart {"EMPTY"}else{ty}];
+    let name = if lineart {"LineArt"}else{preset["name"].as_str().unwrap()};
     let data = e.create(Kind::GreasePencil, name)?;
-    let ob = add_object(e, name, Some(data), &placement)?;
+    let ob = super::object_author::place(e,name,Some(data),&placement)?;
     e.gp_object_display(ob, front, lights)?;
     for mat in preset["materials"].as_array().unwrap() {
-        let m = e.create(Kind::Material, mat["name"].as_str().unwrap())?;
-        e.gp_material_init(m)?;
+        let m = e.create_gp_material(mat["name"].as_str().unwrap())?;
         let style = e.gp_ptr_get(m, "grease_pencil")?.unwrap();
         for (name, v) in mat["properties"].as_object().unwrap() {
             e.gp_set(style, name, v)?;
@@ -539,7 +562,7 @@ fn add(e: &mut NativeEngine, k: &Map<String, Value>) -> Rna<&'static str> {
         e.gp_edit_material(data, "append", Some(m), 0)?;
     }
     e.gp_object_material_slot(ob, 0)?;
-    let frame = e.frame();
+    let frame = e.value(t.scene(e)?)?.int("r.cfra") as i32;
     for row in preset["layers"].as_array().unwrap() {
         let layer = e.gp_add_node(data, row["name"].as_str().unwrap(), false, None, true)?;
         e.gp_set(layer, "use_lights", &json!(lights))?;
@@ -552,6 +575,23 @@ fn add(e: &mut NativeEngine, k: &Map<String, Value>) -> Rna<&'static str> {
             .map(|i| i.as_u64().unwrap() as usize)
             .collect::<Vec<_>>();
         e.gp_define_drawing(d, &offsets, row["attributes"].as_object().unwrap(), radius)?;
+    }
+    if lineart {
+        let modifier=e.add_object_modifier(ob,"LINEART",Some("Lineart"))?;
+        e.set_str(modifier,"source_type",match ty {
+            "LINEART_COLLECTION"=>"COLLECTION", "LINEART_OBJECT"=>"OBJECT", _=>"SCENE",
+        })?;
+        if ty=="LINEART_OBJECT" {e.set_ptr(modifier,"source_object",source)?;}
+        if collection.is_some() {e.set_ptr(modifier,"source_collection",collection)?;}
+        let layer=e.gp_active_node(data,false)?.ok_or_else(||ShimError::missing("Line Art layer"))?;
+        let layer=e.gp_get(layer,"name")?;
+        e.set_str(modifier,"target_layer",layer.as_str().unwrap_or_default())?;
+        let material=e.gp_materials(data)?.first().copied().flatten();
+        e.set_ptr(modifier,"target_material",material)?;
+        if !front {
+            if order=="3D" {e.gp_set(data,"stroke_depth_order",&json!("3D"))?;}
+            e.set_f64(modifier,"stroke_depth_offset",offset)?;
+        }
     }
     Ok("FINISHED")
 }
@@ -660,10 +700,23 @@ fn set_material(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets) -> Rn
 }
 fn edit(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, op: &str) -> Rna<&'static str> {
     let (object, id) = active(e, t)?;
-    if op == "reproject" && k.get("type").and_then(Value::as_str) == Some("SURFACE") {
-        e.gp_reproject_surface(object, id, k)?;
+    if op == "reproject" {
+        let viewport = match super::viewport::Viewport::from_context(e, t) {
+            Ok(viewport) => viewport,
+            Err(_) => super::viewport::Viewport::render_camera(e, e.value(t.scene(e)?)?)?,
+        };
+        e.gp_reproject(object, id, k, &ba_core::dom::GpView {
+            view: viewport.view,
+            perspective: viewport.is_perspective,
+            ray: &|world| viewport.clipped_ray(viewport.project(world)?),
+        })?;
         return Ok("FINISHED");
     }
+    let view = if op == "outline" {
+        super::viewport::Viewport::from_context(e, t).map_or(glam::Mat4::IDENTITY, |v| v.view)
+    } else {
+        glam::Mat4::IDENTITY
+    };
     let frame = e.frame();
     let mut seen = std::collections::HashSet::new();
     for layer in e.gp_nodes(id, None, LAYER)? {
@@ -674,8 +727,8 @@ fn edit(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, op: &str) -> 
             && let Some(d) = e.gp_frame_drawing(layer, key)?
             && seen.insert(d)
         {
-            if matches!(op, "outline" | "reproject") {
-                e.gp_projection_edit(object, layer, d, op == "outline", k)?;
+            if op == "outline" {
+                e.gp_outline_edit(object, layer, d, k, view)?;
             } else {
                 e.gp_edit_strokes(d, op, k)?;
             }

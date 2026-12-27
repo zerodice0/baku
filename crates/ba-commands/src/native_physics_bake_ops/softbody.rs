@@ -69,9 +69,7 @@ fn solver(params: &Value) -> Result<String, CommandError> {
     }
 }
 
-/// `softbody.solve`: a soft-body bake whose options sit beside the range and the object filter.
-/// The native engine has the GPU solver only, so BLENDER, and AUTO for a scene the GPU solver
-/// does not support, are refused with the reason.
+/// `softbody.solve` accepts the GPU tetrahedral solver or Blender's mass-spring solver.
 pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let solver = solver(params)?;
     let (request, options) = sim::solve_request(
@@ -86,20 +84,19 @@ pub fn handle_solve(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
             "solver",
         ],
     )?;
+    if solver == "BLENDER" {
+        if options.as_object().is_some_and(|o| !o.is_empty()) {
+            return Err(invalid("GPU settings are not used by solver: BLENDER", "Set Blender soft-body options on the modifier."));
+        }
+        return sim::cpu::bake_cpu(ctx, SOFT_BODY, &request);
+    }
     sim::check_range(SOFT_BODY, &request)?;
     parse_options(&options)?;
-    if solver == "BLENDER" {
-        return Err(state(
-            "Blender's soft body solver is not available on the native scene engine",
-            "Use solver: \"AUTO\" or \"GPU\".",
-        ));
-    }
     if let Some(reason) = unsupported(ctx, &request.objects)? {
-        return Err(failed(reason).with_hint(if solver == "GPU" {
-            "Use solver: BLENDER for native soft body."
-        } else {
-            "The GPU solver is the only soft body solver of the native scene engine; change the scene as the message says."
-        }));
+        if solver == "AUTO" && options.as_object().is_some_and(|o| o.is_empty()) {
+            return sim::cpu::bake_cpu(ctx, SOFT_BODY, &request);
+        }
+        return Err(failed(reason).with_hint("Use solver: BLENDER for native soft body."));
     }
     bake(ctx, &request, &options)
 }
@@ -248,6 +245,7 @@ pub(crate) fn bake_staged(
         SOFT_BODY,
         request,
         batch,
+        "GPU",
         |ctx, selection| solve(ctx, selection, &options, start, end),
         |layer| {
             let mut row = layer.metrics();
@@ -441,6 +439,7 @@ fn solve(
     end: i32,
 ) -> sim::Result<Outcome<Solid>> {
     sim::expose_inputs(ctx.engine, SOFT_BODY, &selection.subjects)?;
+    sim::require_gpu_inputs(ctx.engine, SOFT_BODY, &selection.subjects)?;
     sim::seek(ctx.engine, start)?;
     let engine: &NativeEngine = ctx.engine;
     let mut positions = Vec::new();
@@ -875,17 +874,12 @@ mod tests {
                 found,
                 Some(format!("{BLOB}: {property} requires Blender soft body"))
             );
-            for (solver, hint) in [
-                ("GPU", "Use solver: BLENDER"),
-                ("AUTO", "only soft body solver"),
-            ] {
-                let error = session
-                    .run("softbody.solve", json!({"frames": 2, "solver": solver}))
-                    .unwrap_err();
-                assert_eq!(error.code, ErrorCode::InvalidState);
-                assert_eq!(Some(&error.message), found.as_ref());
-                assert!(error.fix_hint.unwrap().contains(hint));
-            }
+            let error = session
+                .run("softbody.solve", json!({"frames": 2, "solver": "GPU"}))
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert_eq!(Some(&error.message), found.as_ref());
+            assert!(error.fix_hint.unwrap().contains("Use solver: BLENDER"));
         }
 
         let mut session = self::session(dir.path());
@@ -894,6 +888,13 @@ mod tests {
             reason(&mut session),
             Some(format!("{BLOB}: SUBSURF before SOFT_BODY requires Blender"))
         );
+        let baked = session
+            .run("softbody.solve", json!({"frames": 2, "solver": "AUTO"}))
+            .unwrap();
+        assert_eq!(baked["solver_used"], "BLENDER");
+        assert_eq!(baked["baked"][0]["frame_count"], 2);
+        assert_eq!(check::cache_files(dir.path()).len(), 2);
+        session.run("bake.clear", json!({"kind": "SOFT_BODY"})).unwrap();
         let smooth = sim::modifier(&session.engine, BLOB, "Smooth").unwrap();
         session
             .engine
@@ -1053,11 +1054,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         assert_eq!(error.message, "'solver' must be a string, got 3");
-        let error = session
-            .run("softbody.solve", json!({"solver": "BLENDER", "frames": 2}))
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidState);
         assert_eq!(session.engine.exact_save(), bytes);
         assert!(check::cache_files(dir.path()).is_empty());
+        let result = session
+            .run("softbody.solve", json!({"solver": "BLENDER", "frames": 2}))
+            .unwrap();
+        assert_eq!(result["solver_used"], "BLENDER");
+        assert_eq!(result["baked"][0]["frame_count"], 2);
     }
 }

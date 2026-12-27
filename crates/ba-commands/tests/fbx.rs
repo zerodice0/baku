@@ -1767,8 +1767,8 @@ print('COORDINATES=' + json.dumps([collect(path) for path in json.loads({paths})
 }
 
 /// The public operator endpoints, called as stock calls them: \`bpy.ops.export_scene.fbx\` writes
-/// a scene the native writer produces, \`bpy.ops.import_scene.fbx\` reads it back, and a stock
-/// keyword the native implementation has no equivalent for is refused by name.
+/// a scene the native writer produces, \`bpy.ops.import_scene.fbx\` reads it back, and an
+/// unknown keyword is refused by name.
 #[test]
 fn fbx_operators_round_trip_and_refuse_unknown_keywords() {
     shared_engine(|engine| {
@@ -1842,30 +1842,32 @@ return 1;
             "import_scene.fbx imported no OpTri: {objects}"
         );
 
-        // A stock keyword the writer cannot honour: refused by name, never silently ignored.
-        let error = {
+        // Without the unit conversion the file declares Blender's centimetre factor itself.
+        engine.file_reset(320, 180, 4, 24).unwrap();
+        let unscaled = dir.join("unscaled.fbx");
+        let status = {
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
             script_json(
                 &mut ctx,
                 &format!(
-                    "try {{ await bpy.ops.export_scene.fbx({{filepath: {:?}, apply_unit_scale: false}}); return null; }} catch (e) {{ return e.message; }}",
-                    dir.join("refused.fbx")
+                    "return await bpy.ops.export_scene.fbx({{filepath: {:?}, apply_unit_scale: false}});",
+                    unscaled
                 ),
             )
         };
         assert!(
-            error
-                .as_str()
-                .is_some_and(|message| message.contains("apply_unit_scale")
-                    && message.contains("not supported")),
-            "an unsupported FBX export keyword was accepted: {error}"
+            status
+                .as_array()
+                .is_some_and(|s| s.iter().any(|x| x.as_str() == Some("FINISHED"))),
+            "export_scene.fbx did not finish without unit scale: {status}"
         );
+        assert!(unscaled.is_file(), "export_scene.fbx wrote no file");
         let error = {
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
             script_json(
                 &mut ctx,
                 &format!(
-                    "try {{ await bpy.ops.import_scene.fbx({{filepath: {:?}, use_image_search: true}}); return null; }} catch (e) {{ return e.message; }}",
+                    "try {{ await bpy.ops.import_scene.fbx({{filepath: {:?}, use_magic: true}}); return null; }} catch (e) {{ return e.message; }}",
                     fbx
                 ),
             )
@@ -1873,9 +1875,8 @@ return 1;
         assert!(
             error
                 .as_str()
-                .is_some_and(|message| message.contains("use_image_search")
-                    && message.contains("not supported")),
-            "an unsupported FBX import keyword was accepted: {error}"
+                .is_some_and(|message| message.contains("use_magic")),
+            "an unknown FBX import keyword was accepted: {error}"
         );
         if std::env::var_os("BA_FBX_TEST_DIR").is_none() {
             let _ = std::fs::remove_dir_all(&dir);

@@ -13,7 +13,7 @@ use super::super::{gpu, jobs};
 use super::{
     EncodeSettings, FrameCb, RgbaImage, TempDir, cancelled_render, encode_products,
     exports_exr_passes, invalid, io_err, native_render_products, render_tiles_cb, rna_bool, rna_i32,
-    rna_str, scene_display_view, scene_exr_passes_override, unique_path, write_bytes,
+    render_err, rna_str, scene_display_view, scene_exr_passes_override, unique_path, write_bytes,
 };
 use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
@@ -319,7 +319,7 @@ fn render_sequence_unit(
             format.as_str(), depth, mode, scene_exr_passes_override(eng)?.map(|(_, passes)| passes),
         ),
     };
-    let (display_view, _) = scene_display_view(eng);
+    let (display_view,_) = scene_display_view(eng).map_err(render_err)?;
     let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
     let exr_codec = rna_str(eng, "scene.render.image_settings.exr_codec")
         .unwrap_or_else(|| "ZIP".into());
@@ -327,7 +327,7 @@ fn render_sequence_unit(
     let products = native_render_products(
         eng, Some("CYCLES"), Some(frame), width as i32, height as i32, 100,
         recipe.samples as i32, -1, Some(recipe.device.backend()), true,
-        exports_exr_passes(format, explicit), explicit,
+        exports_exr_passes(format, explicit), explicit, None,
     )?;
     on_farm_frame(frame, 1, 1, 1.0);
     let (_, bytes) = encode_products(

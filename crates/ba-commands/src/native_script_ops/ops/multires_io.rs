@@ -20,11 +20,32 @@ fn check_keys(call: &HostIoCall<'_>, allowed: &[&str]) -> Result<(),CommandError
 }
 
 pub(super) fn save(call: &mut HostIoCall<'_>) -> Result<Value,CommandError> {
-    check_keys(call,&["filepath","relative_path","modifier"])?;
-    if call.kwargs.get("modifier").is_some_and(|name| !name.is_string()) { return Err(invalid("modifier must be a string")); }
+    const FLAGS: &[&str] = &["hide_props_region", "check_existing", "filter_blender", "filter_backup",
+        "filter_image", "filter_movie", "filter_python", "filter_font", "filter_sound", "filter_text",
+        "filter_archive", "filter_btx", "filter_alembic", "filter_usd", "filter_obj", "filter_volume",
+        "filter_folder", "filter_blenlib"];
+    for (key, value) in call.kwargs {
+        let valid = match key.as_str() {
+            "filepath" | "modifier" => value.is_string(),
+            "relative_path" => value.is_boolean(),
+            "filemode" => value.as_i64().is_some(),
+            "display_type" => matches!(value.as_str(), Some("DEFAULT" | "LIST_VERTICAL" | "LIST_HORIZONTAL" | "THUMBNAIL")),
+            "sort_method" => matches!(value.as_str(), Some("DEFAULT" | "FILE_SORT_ALPHA" | "FILE_SORT_EXTENSION" | "FILE_SORT_TIME" | "FILE_SORT_SIZE")),
+            key if FLAGS.contains(&key) => value.is_boolean(),
+            key => return Err(invalid(format!("unexpected keyword argument '{key}'"))),
+        };
+        if !valid { return Err(invalid(format!("invalid value for '{key}'"))); }
+    }
     let relative = call.kwargs.get("relative_path").map_or(Ok(true),|value| value.as_bool().ok_or_else(|| invalid("relative_path must be a boolean")))?;
     let mesh = mesh(call)?;
-    let Some(data) = call.engine.multires_external_bytes(mesh).map_err(ShimError::command_error)? else { return Ok(json!({"status":"CANCELLED"})); };
+    let Some(data) = call.engine.multires_external_bytes(mesh).map_err(ShimError::command_error)? else {
+        // An undisplaced mesh has no CD_MDISPS layer to externalize. Blender
+        // completes without selecting a path or creating a file in this case.
+        let status=if call.engine.multires_external_path(mesh).map_err(ShimError::command_error)?.is_some() {
+            "CANCELLED"
+        }else{"FINISHED"};
+        return Ok(json!({"status":status}));
+    };
     let filepath = call.kwargs.get("filepath").and_then(Value::as_str).filter(|name| !name.is_empty())
         .ok_or_else(|| invalid("filepath is required in background mode"))?;
     let expanded = crate::expand_path(filepath,&call.engine.file_path())?;

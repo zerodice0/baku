@@ -59,6 +59,7 @@ pub(super) fn solve(
     let fabric = Material::named(name)
         .map_err(|e| super::super::invalid(e, "Name one of the garment fabrics."))?;
     sim::expose_inputs(ctx.engine, CLOTH, &selection.subjects)?;
+    sim::require_gpu_inputs(ctx.engine, CLOTH, &selection.subjects)?;
     sim::seek(ctx.engine, start)?;
     let engine: &NativeEngine = ctx.engine;
     let mut contact = vec![];
