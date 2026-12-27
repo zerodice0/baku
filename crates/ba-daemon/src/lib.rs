@@ -919,6 +919,9 @@ fn serve_in_runtime(
     let cli_scene_defaults = park_on_idle && restore.is_none();
     let mut engine = NativeEngine::init_default(local_gpu)
         .map_err(|e| format!("ba_init failed: {e}"))?;
+    if local_gpu {
+        let _ = ba_core::warm_realtime_gpu();
+    }
     if !local_gpu {
         ba_commands::handlers::gpu::renderer_state(
             serde_json::json!({

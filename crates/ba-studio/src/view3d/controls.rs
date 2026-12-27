@@ -301,7 +301,7 @@ impl Viewport {
     }
 
     fn sync_tool_settings(&mut self,cx:&mut Cx<'_>) {
-        let Some(Ok(settings))=cx.client.query("view3d:tool-settings",TOOL_SETTINGS,json!({})) else{return;};
+        let Some(Ok(settings))=cx.client.panel_query("view3d:tool-settings",TOOL_SETTINGS,json!({}),crate::client::PanelReadScope::SelectionInvariant) else{return;};
         self.snap=settings[0]==true;
         let element=settings[1][0].as_str();
         self.snap_element=SNAP_ELEMENTS.into_iter().find(|&e|Some(e)==element).unwrap_or(SNAP_ELEMENTS[0]);
@@ -512,6 +512,11 @@ impl Viewport {
                 Err(error)=>cx.client.reports.push(("Transform".into(),Err(error))),
             }
         }
+        // A redraw query can make the actor evaluate the whole edit mesh before the
+        // authored positions have reached the viewport. Draw the confirmed edit first.
+        if self.native_preview.is_some() || self.native_transform.as_ref().is_some_and(|modal|modal.confirming()) {
+            cx.client.prioritize_viewport_frame();
+        }
         if let Some(s)=&session {
             let (preview,mesh_positions)=if let Some(modal)=&self.native_transform {(modal.matrix,modal.mesh_positions.clone())}
                 else if let Some(committed)=&self.native_preview {(committed.matrix,committed.mesh_positions.clone())}
@@ -530,17 +535,29 @@ impl Viewport {
                 ||self.gesture.is_some()||had_transform||had_stroke||self.native_preview.is_some()||self.placement.active();
             let mut render_error=None;
             let mut rendered=false;
-            if self.shading>=2 && scene.ready
-                && !had_transform && !had_stroke && brush.is_none() && self.native_preview.is_none()
-                && self.gesture.as_ref().is_none_or(|g|g.draft.is_none())
-                && let Some(image)=self.rendered.image(ui.ctx(),s,camera,scene.revision,cx.area,
-                    area_token,self.shading==2,moving) {
-                match image {
-                    Ok(image)=>{
-                        painter.image(image.texture.id(),rect,Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)),Color32::WHITE);
-                        rendered=true;
+            use ba_ui_rpc::bku2::viewport::RenderMode;
+            let render_mode=match self.shading {
+                1 if mode&16!=0=>Some(RenderMode::TexturePaint),
+                2=>Some(RenderMode::Material),
+                3=>Some(RenderMode::Scene),
+                _=>None,
+            };
+            if let Some(render_mode)=render_mode && scene.ready
+                && !had_transform && (!had_stroke||render_mode==RenderMode::TexturePaint)
+                && brush.is_none() && self.native_preview.is_none()
+                && self.gesture.as_ref().is_none_or(|g|g.draft.is_none()) {
+                // The overlays and pick buffer use the clipped window, but the
+                // shading image must retain the full camera projection behind it.
+                let raster_camera=self.orbit.camera(area_bounds,&scene);
+                if let Some(image)=self.rendered.image(ui.ctx(),s,raster_camera,scene.revision,cx.area,
+                    area_token,render_mode,moving) {
+                    match image {
+                        Ok(image)=>{
+                            painter.image(image.texture.id(),raster_camera.rect,Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)),Color32::WHITE);
+                            rendered=true;
+                        }
+                        Err(error)=>render_error=Some(error),
                     }
-                    Err(error)=>render_error=Some(error),
                 }
             }
             let python=self.python_draw.update(ui,cx,"VIEW_3D",rect,||camera.context());
@@ -573,7 +590,7 @@ impl Viewport {
             let tools=cx.client.side_region_style("TOOLS").map_or(self.shelf,|(_,_,alpha)|alpha>0.);
             let left=if tools {64.} else {8.};
             painter.text(rect.left_top()+vec2(left,7.),Align2::LEFT_TOP,label,FontId::proportional(12.0),Color32::WHITE);
-            if let Some(label)=cx.client.query("view3d.scene_label",SCENE_LABEL,Value::Null)
+            if let Some(label)=cx.client.panel_query("view3d.scene_label",SCENE_LABEL,Value::Null,crate::client::PanelReadScope::MeshSelectionInvariant)
                 .and_then(|result|result.as_ref().ok()).and_then(Value::as_str) {
                 painter.text(rect.left_top()+vec2(left,24.),Align2::LEFT_TOP,label,FontId::proportional(12.0),Color32::WHITE);
             }
@@ -1219,7 +1236,8 @@ impl Viewport {
         });
         ui.data_mut(|data|data.insert_temp(global_id,global));
         let name=&active.object.name;
-        let weights=cx.client.query(&format!("view3d.weights.{}",active.object.id),EDIT_WEIGHTS,json!({"name":name}))
+        let weights=cx.client.panel_query(&format!("view3d.weights.{}",active.object.id),EDIT_WEIGHTS,json!({"name":name}),
+            crate::client::PanelReadScope::Contextual)
             .and_then(|result|result.as_ref().ok()).and_then(Value::as_array)
             .map(|rows|std::array::from_fn::<_,4,_>(|i|rows.get(i).and_then(Value::as_f64).map_or(0.,|x|x as f32)));
         if let Some(mut weights)=weights {

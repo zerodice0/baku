@@ -59,8 +59,13 @@ fn object_restrictions(nodes: &[Layer<'_>]) -> HashMap<u64, u8> {
             if flags & LAYER_HIDDEN == 0 { bits |= DEFAULT_SELECTABLE; }
         }
         if let Some(collection) = node.record.follow("collection") {
+            let mut ob_offset = None;
             for link in collection.list("gobject") {
-                *restrictions.entry(link.ptr("ob")).or_insert(0) |= bits;
+                let object = match *ob_offset.get_or_insert_with(|| link.path_offset("ob").map(|(offset, _)| offset)) {
+                    Some(offset) => link.ptr_at(offset),
+                    None => link.ptr("ob"),
+                };
+                *restrictions.entry(object).or_insert(0) |= bits;
             }
         }
     }
@@ -75,7 +80,13 @@ fn local_objects(nodes: &[Layer<'_>], mask: i64) -> HashSet<u64> {
             && node.parent.is_none_or(|i| inherited[i]);
         inherited.push(visible);
         if visible && let Some(collection) = node.record.follow("collection") {
-            objects.extend(collection.list("gobject").map(|link| link.ptr("ob")));
+            let mut ob_offset = None;
+            for link in collection.list("gobject") {
+                objects.insert(match *ob_offset.get_or_insert_with(|| link.path_offset("ob").map(|(offset, _)| offset)) {
+                    Some(offset) => link.ptr_at(offset),
+                    None => link.ptr("ob"),
+                });
+            }
         }
     }
     objects
@@ -97,8 +108,8 @@ impl NativeEngine {
         let Some(next) = set else { return Ok(hidden); };
         if hidden != next {
             self.writable(layer)?;
-            let key = Key::data(layer.owner(), base.old());
-            self.edit_view_state(|edit| edit.int(key, "flag", if next { flag | HIDDEN } else { flag & !HIDDEN }))?;
+            let next_flag = if next { flag | HIDDEN } else { flag & !HIDDEN };
+            self.apply_view_flags(layer, &[(base.old(), next_flag)], &[], None)?;
         }
         Ok(next)
     }
@@ -242,6 +253,7 @@ impl NativeEngine {
         let type_exclude = space.map_or(0, |s| s.int("object_type_exclude_viewport"));
         let restrictions = if !reveal { object_restrictions(&layers(view)) } else { HashMap::new() };
         let mut changes = Vec::new();
+        let mut selections = Vec::new();
         for base in view.list("object_bases") {
             if local_view.is_some_and(|uid| uid & base.int("local_view_bits") == 0) {
                 continue;
@@ -249,7 +261,12 @@ impl NativeEngine {
             let flag = base.int("flag");
             if reveal {
                 if flag & HIDDEN != 0 {
-                    changes.push((base.old(), (flag & !HIDDEN) | if option { SELECTED } else { 0 }));
+                    let next = (flag & !HIDDEN) | if option { SELECTED } else { 0 };
+                    let selected = flag & SELECTED != 0;
+                    if selected != (next & SELECTED != 0) {
+                        selections.push((base.old(), next & SELECTED != 0));
+                    }
+                    changes.push((base.old(), next));
                 }
             } else if flag & HIDDEN == 0 && (flag & SELECTED != 0) != option
                 && let Some(object) = base.follow("object")
@@ -261,6 +278,9 @@ impl NativeEngine {
                         bits & ENABLED != 0 && uid & base.int("local_collections_bits") != 0
                     })
                 {
+                    if flag & SELECTED != 0 {
+                        selections.push((base.old(), false));
+                    }
                     changes.push((base.old(), (flag & !SELECTED) | HIDDEN));
                 }
             }
@@ -270,12 +290,7 @@ impl NativeEngine {
         }
         // Base hide is per-view-layer state. Preserve the evaluated scene and
         // update the authored, sampled and cached view-layer records together.
-        self.edit_view_state(|e| {
-            for &(old, flag) in &changes {
-                e.int(Key::data(layer.owner(), old), "flag", flag)?;
-            }
-            Ok(())
-        })?;
+        self.apply_view_flags(layer, &changes, &selections, None)?;
         Ok(true)
     }
 

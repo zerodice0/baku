@@ -144,7 +144,7 @@ pub(in crate::blend_bridge) fn posed(
             let name = lattice_object.string("parsubstr");
             let (bone, length) = pose.bones.get(name)?;
             let data = file.get(rig)?.ptr("data");
-            let armature = file.armatures().find(|a| a.old == data)?;
+            let armature = file.armature(data)?;
             let rest = armature.bones.iter().find(|b| b.name == name)?;
             let offset = if i64::from(rest.flag) & BONE_RELATIVE_PARENTING != 0 {
                 invert(Mat4::from_cols_array_2d(&rest.rest))?

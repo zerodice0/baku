@@ -67,8 +67,10 @@ fn free_ui_enum_items(e: &mut Edit<'_>, ui: Key) -> Result<()> {
     Ok(())
 }
 
-fn write_ui_enum_items(e: &mut Edit<'_>, ui: Key, items: &[Option<UiEnumItem<'_>>]) -> Result<()> {
-    free_ui_enum_items(e, ui)?;
+fn write_ui_enum_items(e: &mut Edit<'_>, ui: Key, items: &[Option<UiEnumItem<'_>>], fresh: bool) -> Result<()> {
+    if !fresh {
+        free_ui_enum_items(e, ui)?;
+    }
     if items.is_empty() {
         e.ptr(ui, "enum_items", 0)?;
         return e.int(ui, "enum_items_num", 0);
@@ -467,16 +469,6 @@ fn read_block_ptr(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend
         return 0;
     };
     read_ptr_at(bytes, off, header).unwrap_or(0)
-}
-
-fn read_block_i32(e: &Edit<'_>, key: Key, ty: &str, path: &str, header: ba_blend::Header) -> i32 {
-    let Ok((off, _)) = field_span(e.file.dna(), ty, path) else {
-        return 0;
-    };
-    let Ok(bytes) = e.bytes(key) else {
-        return 0;
-    };
-    read_i32_at(bytes, off, header.endian).unwrap_or(0)
 }
 
 fn free_ui_data(e: &mut Edit<'_>, header: ba_blend::Header, owner: u64, ui_old: u64) -> Result<()> {
@@ -1748,12 +1740,13 @@ impl NativeEngine {
     fn idprop_store(&mut self, h: Handle, key: &str, value: JsonValue, pointer: Option<Key>) -> Result<()> {
         self.writable(h)?;
         validate_key(key)?;
-        let (props_path, root_old) = {
+        let (props_path, root_old, object_pose) = {
             let info = self.id_value_with_props(h)?;
             let ty = info.ty().to_owned();
             let path = id_properties_path(info.file().dna(), &ty)
                 .ok_or_else(|| ShimError::invalid("ID type has no properties field"))?;
-            (path, info.ptr(path))
+            let pose = ty == "Object" && self.ptr(h, "pose").is_ok_and(|pose| pose.is_some());
+            (path, info.ptr(path), pose)
         };
         let owner_old = h.owner();
         let target_key = h.key;
@@ -1782,6 +1775,7 @@ impl NativeEngine {
                 .is_ok_and(|old| old.is_none_or(|prop| {
                     matches!(prop.int("type"), 1 | 2 | 8 | 10)
                 }));
+        let pose_driver_only = object_pose && !metadata_only && pointer.is_none();
         let key_owned = key.to_owned();
         self.edit(move |e| {
             let layout = Layout::load(e.file.dna())?;
@@ -1845,6 +1839,9 @@ impl NativeEngine {
             }
             if metadata_only {
                 e.note_metadata_only();
+            }
+            if pose_driver_only {
+                e.note_pose_driver();
             }
             Ok(())
         })?;
@@ -2277,7 +2274,7 @@ impl NativeEngine {
         let values = items.iter().enumerate().map(|(index, (identifier, name))| {
             Some(UiEnumItem { identifier, name, description: "", icon: 0, value: index as i32 })
         }).collect::<Vec<_>>();
-        self.edit(|e| write_ui_enum_items(e, ui, &values))
+        self.edit(|e| write_ui_enum_items(e, ui, &values, false))
     }
 
     fn idprop_ui_update_root(
@@ -2502,7 +2499,7 @@ impl NativeEngine {
             } else if is_int {
                 if let Some(v) = i_step.or(fresh.then_some(1)) { e.int(ui_key, "step", i64::from(v))?; }
                 if let Some(v) = i_def { e.int(ui_key, "default_value", i64::from(v))?; }
-                if let Some(items) = &enum_items { write_ui_enum_items(e, ui_key, items)?; }
+                if let Some(items) = &enum_items { write_ui_enum_items(e, ui_key, items, fresh)?; }
             } else if let Some(v) = b_def {
                 e.int(ui_key, "default_value", i64::from(v))?;
             } else if let Some(v) = s_def {

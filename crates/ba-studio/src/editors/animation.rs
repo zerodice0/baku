@@ -60,21 +60,26 @@ const rows=native.map(([record,depth,f,transform,kind,expanded,summary,discrete]
     const keys=discrete.map(([frame,selected,type])=>[[frame,0],null,null,[false,selected,false],
         ['KEYFRAME','EXTREME','BREAKDOWN','JITTER','MOVING_HOLD','GENERATED'][type]??'KEYFRAME','CONSTANT']);
     const flags=flag(record);
-    if (object) flags[0]=selected.has(record.__h);
+    if (object) {
+        flags[0]=selected.has(record.__h);
+        if (nla) flags[1]=record.animation_data?.use_nla===false;
+    }
     if (mode==='MASK') {flags[2]=record.hide_select===true;flags[3]=record.hide===true;}
     const icon=object ? ({CAMERA:'OUTLINER_OB_CAMERA',MESH:'OUTLINER_OB_MESH',ARMATURE:'OUTLINER_OB_ARMATURE',
         CURVE:'OUTLINER_OB_CURVE',LIGHT:'OUTLINER_OB_LIGHT',EMPTY:'OUTLINER_OB_EMPTY'}[record.type]??'OBJECT_DATA')
         : record.__type==='AnimData' || record.__type==='Action' ? 'ACTION':null;
-    return [title,'',kind==='Summary'?'summary':keys.length?'discrete':object?'object':'group',
+    return [title,object&&nla&&record.animation_data?path('D.objects',record.name):'',
+        kind==='Summary'?'summary':keys.length?'discrete':object?'object':'group',
         flags,keys,depth,expanded,summary,null,null,null,icon];
 });
 if (mode==='TIMELINE' && !rows.some(row=>row?.[2]==='summary')) {
     rows.unshift(['Summary','','summary',[],[],0,filters?.show_expanded_summary??true]);
 }
 const src=`C.window.screen.areas[${params.area}].studio_graph_curves`;
+const activeCurve=graph ? C._studio_animation_context(area,"active_editable_fcurve")[0]?.__h : undefined;
 const curves=graph ? area.studio_graph_curves.map(([f,transform,evaluator],i)=>{
     const row=curve(f,`${src}[${i}][0]`,0,transform);
-    row[8]=evaluator;row[9]=transform;
+    row[8]=evaluator;row[9]=transform;row[12]=f.__h===activeCurve;
     return row;
 }) : [];
 return [rows,curves];
@@ -87,7 +92,7 @@ function owner(o, ref) {
     if (nla) {
         const tracks = asArray(ad.nla_tracks);
         if (!ad.action && !tracks.length) return;
-        add(o.name ?? 'Data', '', 'group', [], [], 0,o);
+        add(o.name ?? 'Data',ref,'object',[false,ad.use_nla===false],[],0);
         if (ad.action && (filters?.show_missing_nla ?? true)) {
             const range = ad.action.frame_range;
             const strips = range ? [[ad.action.name, range[0], range[1], 'ACTION', false, false, '', 'NOTHING', false]] : [];
@@ -207,10 +212,11 @@ impl Key {
     }
     fn time(&self) -> f32 { self.points[1][0] }
     fn selected(&self) -> bool { self.selected.contains(&true) }
-    fn moved(&self, offset: [f32; 2]) -> [[f32; 2]; 3] {
+    fn moved(&self, offset: [f32; 2], side: Option<HandleSide>) -> [[f32; 2]; 3] {
         std::array::from_fn(|i| {
             let p = self.points[i];
-            if self.selected[1] || self.selected[i] { [p[0]+offset[0],p[1]+offset[1]] } else { p }
+            let moves=side.map_or(self.selected[1]||self.selected[i],|side|side.part()==i&&self.selected[i]);
+            if moves { [p[0]+offset[0],p[1]+offset[1]] } else { p }
         })
     }
     fn info(&self) -> String {
@@ -247,7 +253,7 @@ impl Strip {
 struct Row {
     name: String, path: String, kind: String, flags: [bool; 5], depth: usize,
     keys: Vec<Key>, strips: Vec<Strip>, color: Color32, expanded:Option<bool>, aggregate:Vec<(f32,bool,u8,u8)>,
-    evaluator:Option<ba_blend::rig::FCurve>, transform:[f32;4], icon:Option<String>,
+    evaluator:Option<ba_blend::rig::FCurve>, transform:[f32;4], icon:Option<String>, active:bool,
 }
 
 impl Row {
@@ -273,7 +279,19 @@ impl Row {
                 k[2].as_u64().unwrap_or(0) as u8,k[3].as_u64().unwrap_or(0) as u8))).collect(),
             evaluator:v.get(8).and_then(|v|serde::Deserialize::deserialize(v).ok()),
             transform:v.get(9).and_then(|v|serde::Deserialize::deserialize(v).ok()).unwrap_or([1.,0.,1.,0.]),
-            icon:v[11].as_str().map(str::to_owned)}
+            icon:v[11].as_str().map(str::to_owned),active:v[12]==true}
+    }
+
+    fn graph_handle(&self,key:usize,part:usize,selected_only:bool) -> bool {
+        let item=&self.keys[key];
+        let owner=if part==0 {key.saturating_sub(1)} else {key};
+        !self.flags[2] && (!selected_only || item.selected()) && item.points[part]!=item.points[1]
+            && self.keys[owner].interpolation_name=="BEZIER"
+    }
+
+    fn graph_stroke(&self) -> Stroke {
+        let color=if self.flags[1] {self.color.gamma_multiply(0.45)} else {self.color};
+        Stroke::new(if self.active && !self.flags[2] {2.5} else {1.},color)
     }
 }
 
@@ -346,7 +364,18 @@ impl Model {
 }
 
 #[derive(Clone, Copy)]
-enum Drag { Keys, SelectMove(Pos2), MarkerlessScrub, Box }
+enum HandleSide { Left, Right }
+
+impl HandleSide {
+    fn part(self)->usize {match self{Self::Left=>0,Self::Right=>2}}
+    fn name(self)->&'static str {match self{Self::Left=>"LEFT",Self::Right=>"RIGHT"}}
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Keys, SelectMove(Pos2), MarkerlessScrub, Box,
+    Handle {side:HandleSide,select:Option<Pos2>,start:Option<Pos2>},
+}
 
 pub struct Animation {
     space: Space,
@@ -393,7 +422,7 @@ impl Animation {
         if self.model_rev == Some(revision) { return; }
         let space = match self.space { Space::Graph=>"graph", Space::Nla=>"nla", _=>"action" };
         let key = format!("timeline/{space}/rows/{}",cx.area);
-        match cx.client.query_versioned(&key,QUERY,json!({"area":cx.area,"space":space})) {
+        match cx.client.panel_query_versioned(&key,QUERY,json!({"area":cx.area,"space":space}),crate::client::PanelReadScope::MeshSelectionInvariant) {
             Some((r,Ok(v))) if Some(r) != self.model_rev => {
                 self.model = Model::new(v,self.space==Space::Graph,self.meta.show_extrapolation);
                 if self.space==Space::Graph && self.view.y.is_none() {
@@ -475,6 +504,7 @@ impl Animation {
             let mute_icon = if mute { "CHECKBOX_DEHLT" } else { "CHECKBOX_HLT" };
             let hide_icon = if hide { "HIDE_ON" } else { "HIDE_OFF" };
             let props: &[(&str,&str,&str,bool)] = match row.kind.as_str() {
+                "object" if nla=>&[("use_nla",mute_icon,"Evaluate NLA",!mute)],
                 "track"=>&[("is_solo",if solo{"SOLO_ON"}else{"SOLO_OFF"},"Solo Track",solo),("lock",lock_icon,"Lock Track",lock),
                     ("mute",mute_icon,"Mute Track",mute)],
                 "drawing"=>&[("lock",lock_icon,"Lock Layer",lock),("hide",hide_icon,"Hide Layer",hide)],
@@ -485,7 +515,8 @@ impl Animation {
                 if crate::layout_data::icons::image(&label, icon)
                     .is_some_and(|image| label.add(image.sense(egui::Sense::click()).alt_text(tip)).on_hover_text(tip).clicked())
                 {
-                    cx.client.set(&row.path,prop,json!(!value));
+                    if prop=="use_nla" {cx.client.set(&format!("{}.animation_data",row.path),prop,json!(!value));}
+                    else {cx.client.set(&row.path,prop,json!(!value));}
                 }
             }
         }
@@ -528,8 +559,8 @@ impl Animation {
             let text_rect = remaining.shrink2(vec2(1.,0.));
             let click = label.interact(text_rect,label.id().with("name"),egui::Sense::click()).on_hover_text(&row.name);
             match self.space{
-                Space::Nla=>{click.clone().context_menu(|ui|entries(ui,cx,"NLA_MT_channel_context_menu"));}
-                Space::DopeSheet=>{click.clone().context_menu(|ui|entries(ui,cx,"DOPESHEET_MT_channel_context_menu"));}
+                Space::Nla=>{click.clone().context_menu(|ui|entries(ui,cx,"NLA_MT_channel_context_menu","CHANNELS"));}
+                Space::DopeSheet=>{click.clone().context_menu(|ui|entries(ui,cx,"DOPESHEET_MT_channel_context_menu","CHANNELS"));}
                 _=>{}
             }
             let color = if matches!(row.kind.as_str(),"curve"|"linear") {row.color}
@@ -584,30 +615,31 @@ impl Animation {
     }
 
     fn graph_item(&self, canvas: &Canvas, p: &egui::Painter, item: GraphItem, offset: [f32;2],
-        evaluator:Option<&dyn Fn(f32)->f32>,interval:Option<[f32;2]>)
+        side:Option<HandleSide>,evaluator:Option<&dyn Fn(f32)->f32>,interval:Option<[f32;2]>)
     {
         let r=item.row();
         let row = &self.model.curves[r];
-        let color = if row.flags[1] { row.color.gamma_multiply(0.45) } else { row.color };
+        let stroke=row.graph_stroke();
         match item {
             GraphItem::Key(_,k) => {
                 let key = &row.keys[k];
-                let [left,mid,right] = key.moved(offset).map(|p|canvas.point(p));
-                if self.meta.show_handles && (!self.meta.selected_handles || key.selected()) {
+                let [left,mid,right] = key.moved(offset,side).map(|p|canvas.point(p));
+                if self.meta.show_handles {
                     for (i,pos) in [(0,left),(2,right)] {
-                        if pos == mid { continue; }
-                        let fill = if key.selected[i] { SELECTED } else { color };
-                        p.line_segment([mid,pos],Stroke::new(1.,color.gamma_multiply(0.6)));
-                        p.circle_filled(pos,2.8,fill);
+                        if !row.graph_handle(k,i,self.meta.selected_handles) {continue;}
+                        let fill=if key.selected[i]{Color32::from_rgb(255,133,0)}else{Color32::BLACK};
+                        let line=graph_handle_color(&key.handles[i/2],key.selected[1]||key.selected[i]);
+                        p.line_segment([mid,pos],Stroke::new(1.,line));
+                        p.circle_stroke(pos,2.5,Stroke::new(1.5,fill));
                     }
                 }
-                key_shape(p,mid,if key.selected[1] { SELECTED } else { color },&key.kind,0);
+                key_shape(p,mid,if key.selected[1] { SELECTED } else { stroke.color },&key.kind,0);
             }
             other=>if let Some(value)=evaluator {
                 let range=match other {
                     GraphItem::Segment(_,k)=>{
-                        let a=row.keys[k].moved(offset)[1][0];
-                        let b=row.keys[k+1].moved(offset)[1][0];
+                        let a=row.keys[k].moved(offset,side)[1][0];
+                        let b=row.keys[k+1].moved(offset,side)[1][0];
                         [a.min(b),a.max(b)]
                     }
                     GraphItem::Edge(_,right)=>if self.meta.show_extrapolation {
@@ -618,12 +650,12 @@ impl Animation {
                         else{interval.unwrap_or(canvas.bounds.x)},
                     GraphItem::Key(..)=>unreachable!(),
                 };
-                draw_evaluated(p,canvas,range,value,color);
+                draw_evaluated(p,canvas,range,value,stroke);
             },
         }
     }
 
-    fn draw_graph(&self, ui: &Ui, canvas: &Canvas, offset: [f32;2]) {
+    fn draw_graph(&self, ui: &Ui, canvas: &Canvas, offset: [f32;2], side:Option<HandleSide>) {
         let p = canvas.painter(ui);
         canvas.graph_values(ui, self.meta.grid_pixels, self.meta.graph_cursor);
         let dragging = offset != [0.,0.];
@@ -649,7 +681,7 @@ impl Animation {
                 for (i,k) in curve.keyframes.iter_mut().enumerate() {
                     let index=if reverse{last-i}else{i};
                     if let Some(key)=row.keys.get(index).filter(|k|k.selected()){
-                        let [left,mid,right]=key.moved(offset).map(to_native);
+                        let [left,mid,right]=key.moved(offset,side).map(to_native);
                         [k.frame,k.value]=mid;k.co=mid;
                         [k.handle_left,k.handle_right]=if reverse{[right,left]}else{[left,right]};
                     }
@@ -664,26 +696,26 @@ impl Animation {
             if let Some(curve)=preview.as_ref().filter(|_|evaluate.is_some())
                 && let Some([first,last])=interval
             {
-                let color=if row.flags[1]{row.color.gamma_multiply(0.45)}else{row.color};
+                let stroke=row.graph_stroke();
                 let at=|key:&ba_blend::rig::Keyframe|tx*key.frame+bx;
                 let keys=curve.keys();
                 for pair in keys.windows(2){
                     let (a,b)=(at(&pair[0]),at(&pair[1]));
-                    draw_evaluated(&p,canvas,[a.min(b),a.max(b)],&value,color);
+                    draw_evaluated(&p,canvas,[a.min(b),a.max(b)],&value,stroke);
                 }
                 if self.meta.show_extrapolation {
-                    draw_evaluated(&p,canvas,[f32::NEG_INFINITY,first],&value,color);
-                    draw_evaluated(&p,canvas,[last,f32::INFINITY],&value,color);
+                    draw_evaluated(&p,canvas,[f32::NEG_INFINITY,first],&value,stroke);
+                    draw_evaluated(&p,canvas,[last,f32::INFINITY],&value,stroke);
                 }
                 for &i in items {
                     if matches!(self.model.graph[i],GraphItem::Key(..)){
-                        self.graph_item(canvas,&p,self.model.graph[i],offset,None,interval);
+                        self.graph_item(canvas,&p,self.model.graph[i],offset,side,None,interval);
                     }
                 }
             }else{
                 for &i in items {
                     let delta=if moved&&self.model.moving.binary_search(&i).is_ok(){offset}else{[0.;2]};
-                    self.graph_item(canvas,&p,self.model.graph[i],delta,evaluate.as_ref().map(|_|&value as &dyn Fn(f32)->f32),interval);
+                    self.graph_item(canvas,&p,self.model.graph[i],delta,side,evaluate.as_ref().map(|_|&value as &dyn Fn(f32)->f32),interval);
                 }
             }
         }
@@ -710,7 +742,7 @@ impl Animation {
             let GraphItem::Key(r,k)=self.model.graph[i] else {continue};
             let row=&self.model.curves[r]; let key=&row.keys[k];
             for part in [1,0,2] {
-                if part!=1 && (!self.meta.show_handles || self.meta.selected_handles && !key.selected() || key.points[part]==key.points[1]) {continue;}
+                if part!=1 && (!self.meta.show_handles || !row.graph_handle(k,part,self.meta.selected_handles)) {continue;}
                 let d=c.point(key.points[part]).distance_sq(at);
                 if d<dist {dist=d;hit=Some((row,key,part));}
             }
@@ -855,21 +887,27 @@ return C.temp_override({window,area,region},()=>{
                 "wait_to_deselect_others":false,"deselect_all":!mods.shift}),"WINDOW");
         }
         if r.drag_started_by(PointerButton::Primary) && let Some(o)=origin {
-            let hit=if graph {self.graph_hit(c,o).filter(|(r,_,_)|!r.flags[2])
-                .map(|(_,k,i)|(k.selected[1]||k.selected[i],c.point(k.points[i])))}
-                else if nla {self.nla_hit(c,o).filter(|(r,s)|!r.flags[2]&&!s.path.is_empty()).map(|_|(true,o))}
-                else if timeline {None}
-                else {self.action_hit(c,o).filter(|(r,_)|!r.flags[2])
-                    .map(|(_,k)|(k.selected(),pos2(c.x(k.time()),c.row(c.row_at(o.y))+c.row_height*0.5)))};
-            let drag=match hit {
-                Some((true,_))=>Drag::Keys,Some((false,p))=>Drag::SelectMove(p),
-                None if timeline=>Drag::MarkerlessScrub,None=>Drag::Box,
-            };
+            let selection=|selected,point|if selected{Drag::Keys}else{Drag::SelectMove(point)};
+            let drag=if graph {
+                self.graph_hit(c,o).filter(|(r,_,_)|!r.flags[2]).map_or(Drag::Box,|(_,k,i)|{
+                    let point=c.point(k.points[i]);
+                    if i==1 {selection(k.selected[1],point)}
+                    else {Drag::Handle{side:if i==0{HandleSide::Left}else{HandleSide::Right},
+                        select:(!k.selected[i]).then_some(point),start:None}}
+                })
+            }else if nla {
+                if self.nla_hit(c,o).is_some_and(|(r,s)|!r.flags[2]&&!s.path.is_empty()){Drag::Keys}else{Drag::Box}
+            }else if timeline {Drag::MarkerlessScrub}
+            else {self.action_hit(c,o).filter(|(r,_)|!r.flags[2]).map_or(Drag::Box,|(_,k)|
+                selection(k.selected(),pos2(c.x(k.time()),c.row(c.row_at(o.y))+c.row_height*0.5)))};
             let invoked=pointer.unwrap_or(o);
             self.drag=if nla && matches!(drag,Drag::Box) && self.nla_hit(c,invoked).is_some() {
                 // The tweak box yields to strip transforms when its CLICK_DRAG location hits a strip.
                 None
             }else{Some((drag,if nla{invoked}else{o}))};
+        }
+        if let Some((Drag::Handle{start:anchor @ None,..},origin))=&mut self.drag {
+            *anchor=first_drag_motion(ui,*origin);
         }
         if r.clicked_by(PointerButton::Primary) && hit && let Some(at)=pointer {
             let frame=c.time(at.x);
@@ -900,9 +938,25 @@ return C.temp_override({window,area,region},()=>{
                     if let Drag::SelectMove(point)=target {
                         let [x,y]=self.native_pointer(c,point,graph,nla);
                         let select=if graph{"graph.clickselect"}else if nla{"nla.click_select"}else{"action.clickselect"};
-                        gesture(cx,"Move Animation Selection","WINDOW",select,json!({"mouse_x":x,"mouse_y":y,"extend":mods.shift}),id,kw);
+                        gesture(cx,"Move Animation Selection","WINDOW",(select,json!({"mouse_x":x,"mouse_y":y,"extend":mods.shift})),(id,kw),json!({}));
                     }else{op(cx,id,kw,"WINDOW");}
                 }
+                Drag::Handle{side,select,start:Some(anchor)}=>{
+                    let delta=[c.time(at.x)-c.time(anchor.x),c.value(at.y)-c.value(anchor.y),0.];
+                    let mut members=event(self.native_pointer(c,at,true,false),mods);
+                    members["event"]["graph_tweak_handle"]=json!(side.name());
+                    let args=json!({"value":delta});
+                    if let Some(point)=select {
+                        let [x,y]=self.native_pointer(c,point,true,false);
+                        gesture(cx,"Move Graph Handle","WINDOW",("graph.clickselect",json!({"mouse_x":x,"mouse_y":y,"extend":mods.shift})),
+                            ("transform.translate",args),members);
+                    }else{
+                        cx.client.op_in("transform.translate",args,crate::client::OpContext{
+                            area:cx.area,region:"WINDOW",exec:"EXEC_DEFAULT",members,
+                        });
+                    }
+                }
+                Drag::Handle{start:None,..}=>{}
                 Drag::MarkerlessScrub => self.meta.seek(cx,c.time(at.x),false),
                 Drag::Box => {
                     let a=self.native_pointer(c,start,graph,nla); let b=self.native_pointer(c,at,graph,nla);
@@ -1062,9 +1116,13 @@ impl Editor for Animation {
         }
         let brush=c.response.interact_pointer_pos();
         let at=self.drag.zip(brush);
-        let offset=at.filter(|((drag,_),_)|matches!(drag,Drag::Keys)).map_or([0.;2],|((_,start),end)|
-            [c.time(end.x)-c.time(start.x),c.value(end.y)-c.value(start.y)]);
-        if graph {self.draw_graph(ui,&c,offset);}
+        let (offset,side)=at.and_then(|((drag,start),end)|match drag{
+            Drag::Keys=>Some((start,end,None)),
+            Drag::Handle{side,select:None,start:Some(anchor)}=>Some((anchor,end,Some(side))),
+            _=>None,
+        }).map_or(([0.;2],None),|(start,end,side)|
+            ([c.time(end.x)-c.time(start.x),c.value(end.y)-c.value(start.y)],side));
+        if graph {self.draw_graph(ui,&c,offset,side);}
         else if nla {
             let rows=at.filter(|((drag,_),_)|matches!(drag,Drag::Keys)).map_or(0.,|((_,a),b)|((a.y-b.y)/c.row_height).round());
             self.draw_nla(ui,&c,vec2(offset[0],rows));
@@ -1073,6 +1131,9 @@ impl Editor for Animation {
         if let Some(((Drag::SelectMove(key),a),b))=at {
             let moved=key+vec2(b.x-a.x,if graph||nla{b.y-a.y}else{0.});
             key_shape(&c.painter(ui),moved,SELECTED,"KEYFRAME",0);
+        }
+        if let Some(((Drag::Handle{select:Some(handle),start:Some(anchor),..},_),end))=at {
+            c.painter(ui).circle_stroke(handle+(end-anchor),2.5,Stroke::new(1.5,SELECTED));
         }
         if let Some(((Drag::Box,a),b))=at {
             c.painter(ui).rect_stroke(Rect::from_two_pos(a,b),0.,Stroke::new(1.,PLAYHEAD),StrokeKind::Inside);
@@ -1093,7 +1154,7 @@ impl Editor for Animation {
         self.pointer(ui,cx,&c,graph,nla,timeline);
         self.view.transport_canvas(ui,cx,&c,&self.meta,false);
         if ui.input(|i|i.modifiers.is_none()){
-            c.response.clone().context_menu(|ui| entries(ui,cx,match self.space {Space::Graph=>"GRAPH_MT_context_menu",Space::Nla=>"NLA_MT_context_menu",_=>"DOPESHEET_MT_context_menu"}));
+            c.response.clone().context_menu(|ui| entries(ui,cx,match self.space {Space::Graph=>"GRAPH_MT_context_menu",Space::Nla=>"NLA_MT_context_menu",_=>"DOPESHEET_MT_context_menu"},"WINDOW"));
         }
     }
 }
@@ -1147,12 +1208,23 @@ fn key_shape(p:&egui::Painter,at:Pos2,color:Color32,kind:&str,handle:u8) {
     }
 }
 
-fn draw_evaluated(p:&egui::Painter,c:&Canvas,[a,b]:[f32;2],value:&dyn Fn(f32)->f32,color:Color32) {
+fn graph_handle_color(kind:&str,selected:bool) -> Color32 {
+    let pair=match kind {
+        "AUTO"=>[[116,13,0],[255,25,0]],
+        "VECTOR"=>[[35,35,116],[68,68,255]],
+        "ALIGNED"=>[[21,112,0],[114,255,87]],
+        "AUTO_CLAMPED"=>[[128,48,96],[240,144,160]],
+        _=>[[116,89,0],[255,195,0]],
+    };
+    let [r,g,b]=pair[usize::from(selected)];
+    Color32::from_rgb(r,g,b)
+}
+
+fn draw_evaluated(p:&egui::Painter,c:&Canvas,[a,b]:[f32;2],value:&dyn Fn(f32)->f32,stroke:Stroke) {
     let lo=a.max(c.bounds.x[0]);
     let hi=b.min(c.bounds.x[1]);
     if lo>=hi{return;}
     let count=((c.x(hi)-c.x(lo)).abs()*0.5).ceil().max(1.) as usize;
-    let stroke=Stroke::new(1.25,color);
     let mut points=Vec::with_capacity(count+3);
     let mut add=|x,y:f32|{
         if y.is_finite(){points.push(c.point([x,y]));}

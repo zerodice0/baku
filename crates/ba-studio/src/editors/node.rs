@@ -5,6 +5,7 @@ use crate::editor::{Cx, Editor, Space};
 use crate::editors::image::Pixels;
 use egui::{Align, Align2, Color32, ColorImage, FontId, Key, PointerButton, Pos2, Rect, ScrollArea, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
+use ba_ui_rpc::bku2::studio;
 use serde_json::{Value, json};
 use std::{collections::HashMap,path::{Path,PathBuf}};
 use std::sync::{Arc, LazyLock};
@@ -35,170 +36,6 @@ function node_tree() {
     return s.node_tree;
 }
 "#;
-static READ: LazyLock<String> = LazyLock::new(|| script(&format!(r#"{TREE}
-const t=node_tree(), nodes=t?.nodes.values()??[], links=t?.links.values()??[];
-const indexes=new Map(nodes.map((n,i)=>[n.__h,i]));
-const linked=new Set(),visibility=new Map();
-function hidden(p) {{
-    let value=visibility.get(p.__h);
-    if(value===undefined){{value=p.hide||p.is_unavailable;visibility.set(p.__h,value);}}
-    return value;
-}}
-const wires=links.map(l=>{{
-    const a=l.from_socket,b=l.to_socket;
-    linked.add(b.__h);
-    return [indexes.get(l.from_node.__h),a.identifier,indexes.get(l.to_node.__h),b.identifier,
-        l.is_muted,l.is_valid===false,l.multi_input_sort_id,hidden(a)||hidden(b)];
-}});
-function socket(p,outputValue,transformMode,transformMenu=false) {{
-    const identifier=p.identifier, idname=p.bl_idname, type=p.type;
-    const transformHidden=transformMode!=null&&(identifier==='Transform'?!transformMode:
-        transformMode&&(identifier==='Translation'||identifier==='Rotation'||identifier==='Scale'));
-    const hide=hidden(p)||!!transformHidden;
-    const value=!hide&&(outputValue??(!linked.has(p.__h)&&!p.hide_value))?read(()=>vec(p.default_value)):null;
-    const plain=typeof value==='number'||typeof value==='boolean'||typeof value==='string'||Array.isArray(value);
-    let choices=null;
-    if(type==='MENU'&&plain) {{
-        choices=Array.from(read(()=>enumItems(p,'default_value'))??[],item=>[item.identifier,item.name]);
-        if(transformMenu&&!choices.length)choices=[['COMPONENTS','Components'],['MATRIX','Matrix']];
-    }}
-    return [identifier,p.name,type,hide,p.is_multi_input,plain?value:null,p.display_shape,
-        idname?.includes('Direction')===true,idname?.endsWith('Factor')===true,choices,transformMenu];
-}}
-const operations=new Map();
-function title(n,type,name,label,group) {{
-    if(label)return label;
-    if(group)return group;
-    if(type==='CompositorNodeImage'&&n.image)return n.image.name;
-    if(type==='NodeGroupInput')return 'Group Input';
-    if(type==='NodeGroupOutput')return 'Group Output';
-    const operation=read(()=>n.operation);
-    if(operation!=null) {{
-        let titles=operations.get(type);
-        if(!titles) {{
-            titles=new Map(Array.from(read(()=>enumItems(n,'operation'))??[],p=>[p.identifier,p.name]));
-            operations.set(type,titles);
-        }}
-        if(titles.has(operation))return titles.get(operation);
-    }}
-    return n.bl_label||name;
-}}
-function inputs(n,type) {{
-    const input=n.inputs;
-    const mode=type==='GeometryNodeTransform'?input.get('Mode'):null;
-    const matrix=mode&&!mode.is_linked?String(mode.default_value).toUpperCase()==='MATRIX':null;
-    const modeHandle=mode?.__h;
-    return input.values().map(p=>socket(p,null,matrix,modeHandle!=null&&p.__h===modeHandle));
-}}
-function enumItems(n,key) {{
-    return n.bl_rna.properties.get(key)?.enum_items;
-}}
-function drawOptions(n,type) {{
-    let fields;
-    switch(type){{
-        case 'ShaderNodeOutputMaterial':case 'ShaderNodeOutputWorld':case 'ShaderNodeOutputLight':
-            fields=['target']; break;
-        case 'ShaderNodeMath':case 'CompositorNodeMath':case 'TextureNodeMath':
-            fields=['operation','use_clamp']; break;
-        case 'ShaderNodeVectorMath':
-            fields=['operation']; break;
-        case 'ShaderNodeMix':
-            fields=['data_type',...(n.data_type==='VECTOR'?['factor_mode']:[]),
-                ...(n.data_type==='RGBA'?['blend_type','clamp_result']:[]),'clamp_factor']; break;
-        case 'ShaderNodeOutputLineStyle':case 'ShaderNodeMixRGB':case 'CompositorNodeMixRGB':case 'TextureNodeMixRGB':
-            fields=['blend_type','use_clamp']; break;
-        case 'ShaderNodeSeparateColor':case 'ShaderNodeCombineColor':case 'CompositorNodeSeparateColor':case 'CompositorNodeCombineColor':
-            fields=['mode']; break;
-        case 'ShaderNodeTexNoise':
-            fields=['noise_dimensions','noise_type',...(n.noise_type==='FBM'?['normalize']:[])]; break;
-        case 'ShaderNodeTexImage':
-            fields=['image','interpolation','projection',...(n.projection==='BOX'?['projection_blend']:[]),'extension']; break;
-        case 'ShaderNodeTexEnvironment':
-            fields=['image','interpolation','projection']; break;
-        case 'ShaderNodeUVAlongStroke':fields=['use_tips']; break;
-        case 'TextureNodeOutput':fields=['filepath']; break;
-        case 'ShaderNodeTexSky':
-            fields=['sky_type',...(['PREETHAM','HOSEK_WILKIE'].includes(n.sky_type)
-                ?['sun_direction','turbidity',...(n.sky_type==='HOSEK_WILKIE'?['ground_albedo']:[])]
-                :['sun_disc',...(n.sun_disc?['sun_size','sun_intensity']:[]),'sun_elevation','sun_rotation',
-                    'altitude','air_density','aerosol_density','ozone_density'])]; break;
-        case 'CompositorNodeImage':
-            fields=['image',...(n.image?['image.source',
-                ...(['SEQUENCE','MOVIE'].includes(n.image.source)?['frame_duration','frame_start','frame_offset','use_cyclic','use_auto_refresh']:[]),
-                ...(n.has_layers?['layer']:[]),'image.colorspace_settings.name',
-                ...(n.image.source!=='GENERATED'?['image.alpha_mode']:[])]:[])];break;
-        case 'TextureNodeImage':fields=['image']; break;
-        default:return null;
-    }}
-    return fields.flatMap(key=>{{
-        const path=key.split('.'),field=path.pop();
-        const owner=path.reduce((owner,part)=>owner?.[part],n);
-        const value=owner?.[field],prop=owner?.bl_rna?.properties.get(field);
-        if(!prop)return [];
-        if(key==='image')return [[key,prop.name,value?.name??'',D.images.keys().map(name=>[name,name]),true]];
-        const label=key==='image.colorspace_settings.name'?'Color Space':prop.name;
-        return [[key,label,vec(value),Array.from(prop.enum_items??[],item=>[item.identifier,item.name]),false,prop.subtype]];
-    }});
-}}
-const declarations=new Map();
-function panels(n,type,group) {{
-    if(!group&&type!=='ShaderNodeBsdfPrincipled')return null;
-    const states=new Map(Array.from(n.panel_states??[],row=>[row.identifier,row.is_collapsed]));
-    if(!group)return [
-        [9,'Diffuse','Diffuse Roughness'],
-        [11,'Subsurface','Subsurface Weight','Subsurface Radius','Subsurface Scale','Subsurface IOR','Subsurface Anisotropy'],
-        [18,'Specular','Specular IOR Level','Specular Tint','Anisotropic','Anisotropic Rotation','Tangent'],
-        [25,'Transmission','Transmission Weight','Transmission Dispersion Scale','Transmission Dispersion Abbe Number'],
-        [29,'Coat','Coat Weight','Coat Roughness','Coat IOR','Coat Tint','Coat Normal'],
-        [35,'Sheen','Sheen Weight','Sheen Roughness','Sheen Tint'],
-        [39,'Emission','Emission Color','Emission Strength'],
-        [42,'Thin Film','Thin Film Thickness','Thin Film IOR'],
-    ].map(([id,title,...sockets])=>({{id,title,sockets,collapsed:states.get(id)??true}}));
-    let rows=declarations.get(group.name);
-    if(!rows) {{
-        const items=group.interface.items_tree.values();
-        const sockets=new Map();
-        for(const item of items) {{
-            const parent=item.parent?.persistent_uid;
-            if(item.item_type!=='SOCKET'||item.in_out==='OUTPUT'||parent==null)continue;
-            if(!sockets.has(parent))sockets.set(parent,[]);
-            sockets.get(parent).push(item.identifier);
-        }}
-        rows=items.filter(item=>item.item_type==='PANEL').map(item=>({{id:item.persistent_uid,
-            parent:item.parent?.persistent_uid,title:item.name,closed:item.default_closed,sockets:sockets.get(item.persistent_uid)??[]}}));
-        declarations.set(group.name,rows);
-    }}
-    if(!rows.length)return null;
-    return rows.map(row=>({{...row,collapsed:states.get(row.id)??row.closed}}));
-}}
-const active=t?.nodes.active;
-const overlay=s.overlay??s;
-const timing=overlay.show_timing;
-const treeKind=s.tree_type??t?.bl_idname;
-const preview=['CompositorNodeTree','ShaderNodeTree','TextureNodeTree'].includes(t?.bl_idname);
-const groups=bpy.data.node_groups.values().filter(g=>g.bl_idname===treeKind&&g.name!==t?.name&&!g.name.startsWith('.'));
-return {{tree:t?.name, kind:treeKind, readonly:!!t?.library,
-   path:read(tree_path), view:read(()=>s.studio_view_bounds()), shader:s.shader_type, subtype:s.node_tree_sub_type,
-   engine:C.engine, light:s.id_from?.type==='LIGHT'||C.object?.type==='LIGHT',
-   show_path:overlay.show_context_path===true, owner:read(()=>[C.object?.name,C.object?.data?.name,s.id?.name]),
-   active:indexes.get(active?.__h), overlays:overlay.show_overlays, timing, wires:overlay.show_wire_color,
-   backdrop:s.show_backdrop,
-   sidebar:s.show_region_ui, toolbar:s.show_region_toolbar, shelf:s.show_region_asset_shelf===true,
-   tool:read(()=>C.workspace?.tools.from_space_node()?.idname),
-   group:!!t&&bpy.data.node_groups.get(t.name)===t,
-   groups:groups.map(g=>g.name),zones:t?read(()=>s.studio_zones(t)):null,wire_style:t?read(()=>s.studio_wire_styles(t)):null,
-   nodes:nodes.map(n=>{{
-     const name=n.name,type=n.bl_idname,label=n.label,group=n.node_tree,groupName=group?.name;
-     const hide=n.hide,options=n.show_options,outputValue=type==='ShaderNodeValue'||type==='ShaderNodeRGB';
-     return [name,title(n,type,name,label,groupName),type,vec(n.location_absolute??n.location),n.width,n.height,
-        n.select,hide,n.mute,n.use_custom_color?vec(n.color):null,groupName,read(()=>panels(n,type,group)),
-        inputs(n,type),n.outputs.values().map(p=>socket(p,outputValue,null)),
-        timing?read(()=>n.execution_time):null,read(()=>n.warnings.map(w=>w.message)),read(()=>n.is_active_viewer),options,
-        indexes.get(n.parent?.__h),n.label_size,preview&&n.show_preview,
-        n.is_active_output,label,hide||!options?null:read(()=>drawOptions(n,type))];
-   }}),
-   links:wires}};
-"#)));
 static SET: LazyLock<String> = LazyLock::new(|| script(&format!(r#"{TREE}
 let owner=s;
 if(params.node) {{
@@ -493,101 +330,104 @@ struct Graph {
 
 
 impl Graph {
-    fn update(&mut self, data: &Value) {
+    fn update(&mut self, data: &studio::Doc) {
+        let header=&data.header;
         self.snapshot_epoch=self.snapshot_epoch.wrapping_add(1);
         let wire_style=(self.curving,self.dash_alpha,self.overlays,self.wire_colors);
-        self.name = owned(&data["tree"]);
-        self.kind = owned(&data["kind"]);
-        self.shader = owned(&data["shader"]);
-        self.subtype = owned(&data["subtype"]);
-        self.engine = owned(&data["engine"]);
-        self.light = flag(&data["light"]);
-        self.readonly = flag(&data["readonly"]);
-        self.is_group = flag(&data["group"]);
-        self.overlays = data["overlays"].as_bool().unwrap_or(true);
-        self.timing = flag(&data["timing"]);
-        self.wire_colors=data["wires"].as_bool().unwrap_or(true);
-        self.backdrop = flag(&data["backdrop"]);
-        self.path = list(&data["path"]).map(|p|owned(&p[1])).collect();
-        self.show_path=flag(&data["show_path"]);
-        self.owner=std::array::from_fn(|i|owned(&data["owner"][i]));
-        self.groups = list(&data["groups"]).map(owned).collect();
+        self.name = header.tree.clone();
+        self.kind = header.kind.clone();
+        self.shader = header.shader.clone();
+        self.subtype = header.subtype.clone();
+        self.engine = header.engine.clone();
+        self.light = header.light;
+        self.readonly = header.readonly;
+        self.is_group = header.group;
+        self.overlays = header.overlays;
+        self.timing = header.timing;
+        self.wire_colors=header.wires;
+        self.backdrop = header.backdrop;
+        self.path = header.path.iter().map(|p|p.1.clone()).collect();
+        self.show_path=header.show_path;
+        self.owner=header.owner.clone();
+        self.groups = header.groups.clone();
         let old_cards=std::mem::take(&mut self.cards);
         let old_epochs=std::mem::take(&mut self.card_epochs);
         self.cards.reserve(old_cards.len());
-        for row in list(&data["nodes"]) {
-            let origin = point(&row[3]).unwrap_or(Pos2::ZERO);
-            let origin = pos2(origin.x.round(),origin.y.round());
-            let kind = s(&row[2]);
-            let collapsed = flag(&row[7]);
-            let w = number(&row[4]).filter(|w| *w > 0.0).unwrap_or(140.0);
-            let n_out = list(&row[13]).filter(|r| !flag(&r[3])).count();
-            let n_in = list(&row[12]).filter(|r| !flag(&r[3])).count();
-            let option_rows=list(&row[23]).enumerate().map(|(i,v)|NodeOption {
-                id:owned(&v[0]),label:owned(&v[1]),value:v[2].clone(),
-                choices:list(&v[3]).map(|v|(owned(&v[0]),owned(&v[1]))).collect(),
-                image:flag(&v[4]),y:origin.y-36.0-(n_out+i) as f32*22.0,
-                unit:match s(&v[5]){"ANGLE"=>Some(OptionUnit::Angle),"DISTANCE"=>Some(OptionUnit::Distance),_=>None},
+        for row in &data.nodes {
+            let origin = pos2(row.x.round(),row.y.round());
+            let kind = row.kind.as_str();
+            let collapsed = row.collapsed;
+            let w = if row.width > 0.0 { row.width } else { 140.0 };
+            let n_out = row.outputs.iter().filter(|r| !r.hidden).count();
+            let n_in = row.inputs.iter().filter(|r| !r.hidden).count();
+            let option_rows=row.options.iter().flatten().enumerate().map(|(i,v)|NodeOption {
+                id:v.key.clone(),label:v.label.clone(),value:v.value.to_json(),
+                choices:v.choices.clone(),
+                image:v.image,y:origin.y-36.0-(n_out+i) as f32*22.0,
+                unit:match v.subtype.as_deref(){Some("ANGLE")=>Some(OptionUnit::Angle),Some("DISTANCE")=>Some(OptionUnit::Distance),_=>None},
             }).collect::<Vec<_>>();
             let n_options=option_rows.len();
             let input_gap=if n_options>0{4.0}else{0.0};
-            let stacked=|value:&Value| if !flag(&value[7])&&matches!(s(&value[2]),"VECTOR"|"INT_VECTOR"|"ROTATION"){
-                value[5].as_array().map_or(0,|v|v.len())
+            let stacked=|value:&studio::SocketRow| if !value.hidden&&matches!(value.kind.as_str(),"VECTOR"|"INT_VECTOR"|"ROTATION"){
+                value.value.as_array().map_or(0,|v|v.len())
             } else {0};
             let aligned=kind=="GeometryNodeTransform"&&n_out>0&&n_in>0;
-            let input_height=list(&row[12]).filter(|v|!flag(&v[3])).map(|v|socket_rows(stacked(v))).sum::<f32>();
+            let input_height=row.inputs.iter().filter(|v|!v.hidden).map(|v|socket_rows(stacked(v))).sum::<f32>();
             let h = if collapsed { n_out.max(n_in).max(2) as f32*10.0+8.0 } else if kind == "NodeFrame" {
-                number(&row[5]).filter(|h| *h > 0.0).unwrap_or(100.0)
+                if row.height > 0.0 { row.height } else { 100.0 }
             } else { ((n_out+n_options-usize::from(aligned)) as f32*SOCKET_ROW+input_height+26.0+input_gap).max(40.0) };
             let bounds = if kind == "NodeReroute" { Rect::from_center_size(origin, Vec2::splat(10.0)) }
                 else if collapsed {Rect::from_center_size(origin+vec2(w*0.5,-10.),vec2(w,h))}
                 else { Rect::from_min_max(pos2(origin.x, origin.y-h), pos2(origin.x+w, origin.y)) };
-            let sockets = |data: &Value, output, count: usize, offset: usize| {
+            let sockets = |rows: &[studio::SocketRow], output: bool, count: usize, offset: usize| {
                 let mut line=0;
                 let mut y=origin.y-34.0-offset as f32*22.0-if output{0.0}else{input_gap};
-                list(data).map(|row| {
-                    let hidden = flag(&row[3]);
+                rows.iter().map(|row| {
+                    let hidden = row.hidden;
                     let components=if output||collapsed{0}else{stacked(row)};
                     let at = if kind == "NodeReroute" { origin }
                         else if collapsed { pos2(if output { bounds.right() } else { bounds.left() }, bounds.center().y + ((count as f32-1.0)*0.5-line as f32)*10.0) }
                         else { pos2(if output { bounds.right() } else { bounds.left() },y) };
                     if !hidden {line+=1;y-=socket_rows(components);}
-                    Socket {id:owned(&row[0]),name:owned(&row[1]),kind:owned(&row[2]),hidden,folded:false,multi:flag(&row[4]),span:0.,
-                        value_label:(!row[5].is_null()&&components==0).then(||display(&row[5])),default:row[5].clone(),
-                        shape:SocketShape::read(s(&row[6])),factor:flag(&row[8]),components,at,
-                        choices:list(&row[9]).map(|v|(owned(&v[0]),owned(&v[1]))).collect(),optional_label:flag(&row[10])}
+                    let default=row.value.to_json();
+                    Socket {id:row.identifier.clone(),name:row.name.clone(),kind:row.kind.clone(),hidden,folded:false,multi:row.multi,span:0.,
+                        value_label:(!default.is_null()&&components==0).then(||display(&default)),default,
+                        shape:SocketShape::read(&row.display_shape),factor:row.factor,components,at,
+                        choices:row.choices.clone().unwrap_or_default(),optional_label:row.transform_menu}
                 }).collect()
             };
-            let warnings=list(&row[15]).map(owned).collect::<Vec<_>>();
-            let mut card=Card {name:owned(&row[0]),title:owned(&row[1]),kind:kind.to_owned(),label:owned(&row[22]),bounds,
-                selected:flag(&row[6]),output_active:flag(&row[21]),collapsed,muted:flag(&row[8]),color:rgb(&row[9]),group:row[10].is_string(),
-                input:sockets(&row[12],false,n_in,n_out+n_options-usize::from(aligned)),output:sockets(&row[13],true,n_out,0),
-                time:row[14].as_f64().map(|s|format!("{:.2} ms",s*1000.)),
+            let warnings=row.warnings.clone();
+            let mut card=Card {name:row.name.clone(),title:row.title.clone(),kind:kind.to_owned(),label:row.label.clone(),bounds,
+                selected:row.selected,output_active:row.active_output,collapsed,muted:row.muted,
+                color:row.color.map(|c|Color32::from_rgb((c[0]*255.0)as u8,(c[1]*255.0)as u8,(c[2]*255.0)as u8)),
+                group:row.group_name.is_some(),
+                input:sockets(&row.inputs,false,n_in,n_out+n_options-usize::from(aligned)),output:sockets(&row.outputs,true,n_out,0),
+                time:row.time.map(|s|format!("{:.2} ms",s*1000.)),
                 warning_label:(!warnings.is_empty()).then(||format!("{} Warning{}",warnings.len(),if warnings.len()==1{""}else{"s"})),
-                viewer:flag(&row[16]),options:option_rows,
-                parent:row[18].as_u64().map(|p|p as usize),frame_label_size:number(&row[19]).unwrap_or(20.),preview:flag(&row[20]),panels:Vec::new()};
-            if !collapsed&&!row[11].is_null() {place_panels(&mut card,&row[11],origin,n_out);}
+                viewer:row.viewer,options:option_rows,
+                parent:row.parent.map(|p|p as usize),frame_label_size:row.label_size,preview:row.preview,panels:Vec::new()};
+            if !collapsed&&let Some(panels)=&row.panels&&!panels.is_empty(){place_panels(&mut card,panels,origin,n_out);}
             self.cards.push(card);
         }
-        self.active = data["active"].as_u64().map(|v| v as usize).filter(|&v| v < self.cards.len());
+        self.active = header.active.map(|v| v as usize).filter(|&v| v < self.cards.len());
         let old_links=std::mem::take(&mut self.links);
         self.links.reserve(old_links.len());
         self.multi_links.clear();
         {
             let cards = &self.cards;
-            let port = |node: &Value, id: &Value, output| {
-                let node = usize::try_from(node.as_u64()?).ok()?;
-                let socket = cards.get(node)?.sockets(output).iter().position(|row| row.id == s(id))?;
+            let port = |node: u32, id: &str, output| {
+                let node = usize::try_from(node).ok()?;
+                let socket = cards.get(node)?.sockets(output).iter().position(|row| row.id == id)?;
                 Some(Port { node, output, socket })
             };
-            self.curving=number(&data["wire_style"]["curving"]).unwrap_or(4.);
-            self.dash_alpha=number(&data["wire_style"]["dash"]).unwrap_or(0.5);
-            for (row_index,row) in list(&data["links"]).enumerate() {
-                let wire=&data["wire_style"]["links"][row_index];
-                if let (Some(from), Some(to)) = (port(&row[0], &row[1], true), port(&row[2], &row[3], false)) {
+            self.curving=header.wire_style.curving;
+            self.dash_alpha=header.wire_style.dash;
+            for (row_index,(row,from_id,to_id)) in data.links.iter().enumerate() {
+                let wire=header.wire_style.links.get(row_index).copied().unwrap_or((0,false));
+                if let (Some(from), Some(to)) = (port(row.from_node, from_id, true), port(row.to_node, to_id, false)) {
                     let i=self.links.len();
-                    self.links.push(Link {from,to,muted:flag(&row[4]),invalid:flag(&row[5]),hidden:flag(&row[7]),
-                        order:row[6].as_i64().unwrap_or(0),y:0.,flags:wire[0].as_i64().unwrap_or(0),field:flag(&wire[1]),gizmo:false});
+                    self.links.push(Link {from,to,muted:row.muted,invalid:row.invalid,hidden:row.hidden,
+                        order:row.order,y:0.,flags:wire.0,field:wire.1,gizmo:false});
                     if !self.links[i].hidden&&cards[to.node].input[to.socket].multi {
                         self.multi_links.entry(to).or_default().push(i);
                     }
@@ -633,7 +473,7 @@ impl Graph {
             wire_points(pt(l.from),pt(l.to)+vec2(0.,l.y),self.curving).into_iter()
                 .fold(Rect::NOTHING,|r,p|r.union(Rect::from_min_max(p,p))).expand(5.)
         }));
-        self.zones=zone::Zone::read(&data["zones"]);
+        self.zones=zone::Zone::from_doc(&header.zones);
         self.outlines=zone::outlines(&self.zones,&self.cards,|_|Vec2::ZERO,None);
         self.zone_index.rebuild(self.outlines.iter().map(zone::Outline::bounds));
     }
@@ -769,25 +609,25 @@ impl Node {
     }
 
     fn sync(&mut self, ui:&Ui,cx: &mut Cx<'_>) {
-        let key = format!("studio-nodes:{}", cx.area);
-        match cx.client.query_serial(&key, &READ, json!({"area":cx.area})) {
-            Some((serial,Ok(data))) if Some(serial) != self.snapshot => {
-                let changed = self.graph.name != s(&data["tree"]) || self.graph.kind!=s(&data["kind"]) || self.view_path!=data["path"];
+        match cx.client.studio_nodes(cx.area) {
+            Some((serial,Ok(doc))) if Some(serial) != self.snapshot => {
+                let path=path_json(&doc.header.path);
+                let changed = self.graph.name != doc.header.tree || self.graph.kind != doc.header.kind || self.view_path != path;
                 self.snapshot=Some(serial);
                 self.previews.clear();
                 if let Some((source,delta))=self.pending_offset.take().filter(|_|!changed) {
-                    self.animation=insert_animation(&self.graph,data,source,delta,ui.input(|i|i.time));
+                    self.animation=insert_animation(&self.graph,doc,source,delta,ui.input(|i|i.time));
                 } else {self.animation=None;}
-                self.graph.update(data);
-                self.sidebar=flag(&data["sidebar"]);
-                self.toolbar=flag(&data["toolbar"]);
-                self.tool=data["tool"].as_str().unwrap_or("builtin.select_box").to_owned();
-                self.shelf=flag(&data["shelf"]);
+                self.graph.update(doc);
+                self.sidebar=doc.header.sidebar;
+                self.toolbar=doc.header.toolbar;
+                self.tool=doc.header.tool.clone();
+                self.shelf=doc.header.shelf;
                 self.error = None;
                 self.inline = None;
                 if changed {
-                    self.view_path=data["path"].clone();
-                    self.restore_view=view_bounds(&data["view"]);
+                    self.view_path=path;
+                    self.restore_view=view_bounds(doc.header.view);
                     self.fit=None;
                     self.view_changed_at=None;
                     self.drag=None;
@@ -796,8 +636,8 @@ impl Node {
                     self.placement=None;
                 }
             }
-            Some((_,Err(err))) => self.error = Some(err.clone()),
-            _ => {}
+            Some((_,Err(err))) => self.error=Some(err.clone()),
+            _=>{}
         }
     }
 
@@ -1106,7 +946,7 @@ impl Node {
                 else {self.pick(cx,at,shift);}
             }
         }
-        if !self.graph.readonly&&pos.is_none_or(free) { r.context_menu(|ui| crate::timeline::entries(ui,cx,"NODE_MT_context_menu")); }
+        if !self.graph.readonly&&pos.is_none_or(free) { r.context_menu(|ui| crate::timeline::entries(ui,cx,"NODE_MT_context_menu","WINDOW")); }
     }
 
     fn surface(&mut self, ui: &mut Ui, cx: &mut Cx<'_>, blocked:&[Rect]) {
@@ -1625,9 +1465,9 @@ impl Node {
     }
 }
 
-fn place_panels(card:&mut Card,data:&Value,origin:Pos2,out:usize) {
-    let Some(rows)=data.as_array().filter(|rows|!rows.is_empty()) else{return;};
-    let members=rows.iter().flat_map(|panel|list(&panel["sockets"]).filter_map(Value::as_str)).collect::<std::collections::HashSet<_>>();
+fn place_panels(card:&mut Card,rows:&[studio::PanelRow],origin:Pos2,out:usize) {
+    if rows.is_empty(){return;}
+    let members=rows.iter().flat_map(|panel|panel.sockets.iter().map(String::as_str)).collect::<std::collections::HashSet<_>>();
     let mut end=origin.y-24.0-out as f32*22.0;
     let mut last_header=false;
     let mut empty=out==0;
@@ -1641,21 +1481,21 @@ fn place_panels(card:&mut Card,data:&Value,origin:Pos2,out:usize) {
     let mut moves=Vec::new();
     let mut states=HashMap::<i64,(usize,Option<f32>)>::new();
     for panel in rows {
-        let Some(id)=panel["id"].as_i64() else{continue;};
-        let (depth,collapsed_into)=panel["parent"].as_i64().and_then(|id|states.get(&id)).map_or((0,None),|(d,y)|(d+1,*y));
-        let closed=flag(&panel["collapsed"]);
+        let id=panel.id;
+        let (depth,collapsed_into)=panel.parent.and_then(|id|states.get(&id)).map_or((0,None),|(d,y)|(d+1,*y));
+        let closed=panel.collapsed;
         let y=collapsed_into.unwrap_or_else(|| {
             end-=if empty{4.0}else if last_header{10.0}else{6.0};
             let center=end-5.0;
             end-=10.0;
-            card.panels.push(NodePanel {id,title:owned(&panel["title"]),closed,depth,y:center});
+            card.panels.push(NodePanel {id,title:panel.title.clone(),closed,depth,y:center});
             last_header=true;
             empty=false;
             center
         });
         let collapsed_into=collapsed_into.or(closed.then_some(y));
         states.insert(id,(depth,collapsed_into));
-        for name in list(&panel["sockets"]).filter_map(Value::as_str) {
+        for name in panel.sockets.iter().map(String::as_str) {
             let Some(&i)=index.get(name) else{continue;};
             if card.input[i].hidden {continue;}
             let y=collapsed_into.unwrap_or_else(||{
@@ -1672,17 +1512,17 @@ fn place_panels(card:&mut Card,data:&Value,origin:Pos2,out:usize) {
     card.bounds.min.y=end-if last_header{8.0}else{4.0};
 }
 
-fn insert_animation(graph:&Graph,next:&Value,source:usize,drag:Vec2,time:f64)->Option<OffsetAnimation> {
+fn insert_animation(graph:&Graph,next:&studio::Doc,source:usize,drag:Vec2,time:f64)->Option<OffsetAnimation> {
     let old=graph.cards.iter().enumerate().map(|(i,card)|(card.name.as_str(),i)).collect::<HashMap<_,_>>();
     let mut from=HashMap::new();
     let mut extent=Vec2::ZERO;
-    for (index,row) in list(&next["nodes"]).enumerate() {
-        let Some(&i)=old.get(s(&row[0])) else{continue;};
+    for (index,row) in next.nodes.iter().enumerate() {
+        let Some(&i)=old.get(row.name.as_str()) else{continue;};
         let card=&graph.cards[i];
         let old_pos=if card.reroute(){card.bounds.center()}else if card.collapsed {
             pos2(card.bounds.left(),card.bounds.center().y+10.)
         } else {pos2(card.bounds.left(),card.bounds.bottom())};
-        let Some(new_pos)=point(&row[3]) else{continue;};
+        let new_pos=pos2(row.x,row.y);
         let expected=old_pos+if graph.shifts(i,Some(source)){drag}else{Vec2::ZERO};
         let dx=expected.x-new_pos.x;
         if dx.abs()>0.01 {
@@ -1763,8 +1603,12 @@ fn frame_nodes(mut bounds:Rect,viewport:Vec2)->Option<View>{
     Some(node_view(Rect::from_center_size(bounds.center(),bounds.size()*1.1),viewport))
 }
 
-fn view_bounds(value:&Value)->Option<Rect> {
-    let [left,right,bottom,top]=[0,1,2,3].map(|i|value[i].as_f64().unwrap_or(f64::NAN) as f32);
+fn path_json(path:&[(String,String)])->Value {
+    json!(path.iter().map(|(a,b)|json!([a,b])).collect::<Vec<_>>())
+}
+
+fn view_bounds(value:Option<[f32;4]>)->Option<Rect> {
+    let Some([left,right,bottom,top])=value else{return None;};
     let bounds=Rect::from_min_max(pos2(left,bottom),pos2(right,top));
     (bounds.is_finite()&&bounds.is_positive()).then_some(bounds)
 }
@@ -1783,7 +1627,8 @@ mod tests {
 
     #[test]
     fn view_bounds_rejects_an_uninitialized_saved_region() {
-        assert!(view_bounds(&json!([225.0,225.0,null,null])).is_none());
+        assert!(view_bounds(None).is_none());
+        assert!(view_bounds(Some([225.0,225.0,f32::NAN,f32::NAN])).is_none());
     }
 }
 

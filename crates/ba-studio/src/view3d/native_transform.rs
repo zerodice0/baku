@@ -111,6 +111,8 @@ impl Modal {
         Request::Values(values)
     }
 
+    pub(super) fn confirming(&self)->bool {self.ending==Some(true)}
+
     pub(super) fn step(&mut self,ui:&egui::Ui,camera:Camera)->Result<Outcome,String> {
         ui.input(|input|{self.precision=input.modifiers.shift;self.input(&input.events)});
         if let Some(receive)=self.pending.take() {

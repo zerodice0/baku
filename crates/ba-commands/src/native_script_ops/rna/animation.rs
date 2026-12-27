@@ -69,8 +69,13 @@ pub(super) fn create(
         (_, "constraints") => {
             let kind = text(args, 1)?;
             let name = match args.get(2) {
-                None | Some(HostValue::Undefined | HostValue::Null) => kind.clone(),
+                None | Some(HostValue::Undefined | HostValue::Null) => String::new(),
                 _ => text(args, 2)?,
+            };
+            let name = if name.is_empty() {
+                constraint_display_name(&kind).map_or_else(|| kind.clone(), str::to_owned)
+            } else {
+                name
             };
             run.engine.create_constraint(*owner, &kind, &name)?
         }
@@ -613,9 +618,9 @@ fn driver_add(args: Vec<HostValue>) -> Host {
     step("driver_add", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
         run.touched = true;
-        let curves = run
-            .engine
-            .driver_add(handle, &text(&args, 1)?, number(&args, 2)? as i32)?;
+        let key = text(&args, 1)?;
+        let curves = run.engine.driver_add(handle, &key, number(&args, 2)? as i32)?;
+        run.driven_writes.insert((handle, key));
         Ok(HostValue::array(
             curves.into_iter().map(|curve| wrap_record(run, curve)),
         ))
@@ -999,6 +1004,22 @@ fn driver_target_prop(args: Vec<HostValue>) -> Host {
     })
 }
 
+pub(crate) fn constraint_display_name(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "CAMERA_SOLVER" => "Camera Solver", "FOLLOW_TRACK" => "Follow Track", "OBJECT_SOLVER" => "Object Solver",
+        "COPY_LOCATION" => "Copy Location", "COPY_ROTATION" => "Copy Rotation", "COPY_SCALE" => "Copy Scale",
+        "COPY_TRANSFORMS" => "Copy Transforms", "LIMIT_DISTANCE" => "Limit Distance", "LIMIT_LOCATION" => "Limit Location",
+        "LIMIT_ROTATION" => "Limit Rotation", "LIMIT_SCALE" => "Limit Scale",
+        "MAINTAIN_VOLUME" | "SAME_VOLUME" => "Maintain Volume", "TRANSFORM" => "Transformation",
+        "TRANSFORM_CACHE" => "Transform Cache", "CLAMP_TO" => "Clamp To", "DAMPED_TRACK" => "Damped Track",
+        "IK" => "IK", "LOCKED_TRACK" | "LOCK_TRACK" => "Locked Track", "SPLINE_IK" => "Spline IK",
+        "STRETCH_TO" => "Stretch To", "TRACK_TO" => "Track To", "ACTION" => "Action", "ARMATURE" => "Armature",
+        "CHILD_OF" => "Child Of", "FLOOR" | "MIN_MAX" => "Floor", "FOLLOW_PATH" => "Follow Path",
+        "PIVOT" => "Pivot", "SHRINKWRAP" => "Shrinkwrap", "GEOMETRY_ATTRIBUTE" => "Geometry Attribute",
+        _ => return None,
+    })
+}
+
 fn edit_bone_get(args: Vec<HostValue>) -> Host {
     step("EditBone", |run| {
         let bone = run.refs.record(number(&args, 0)?)?;
@@ -1211,14 +1232,6 @@ fn fcurve_kp_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>
             &ShimError::value("keyframe_points.foreach_get/set requires a Float32Array"),
         ));
     }
-    if attr != "co" {
-        return Err(fail(
-            cx,
-            &ShimError::unsupported(format!(
-                "keyframe_points.foreach('{attr}'): only 'co' is supported"
-            )),
-        ));
-    }
     let Some(bytes) = cx.bytes_mut(args.get(2)) else {
         return Err(fail(cx, &ShimError::value("expected a Float32Array")));
     };
@@ -1227,24 +1240,8 @@ fn fcurve_kp_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>
             return Err(ShimError::invalid("script.run cancelled"));
         }
         let curve = run.refs.record(id)?;
-        if write {
-            let vals = float_column(bytes);
-            run.touched = true;
-            run.engine.fcurve_keyframe_points_set_co(curve, &vals)
-        } else {
-            let vals = run.engine.fcurve_keyframe_points_get_co(curve)?;
-            let items = bytes.len() / 4;
-            if items != vals.len() {
-                return Err(ShimError::value(format!(
-                    "foreach_get('co'): expected {} floats, got {items}",
-                    vals.len()
-                )));
-            }
-            for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&vals) {
-                *slot = value.to_le_bytes();
-            }
-            Ok(())
-        }
+        if write { run.touched = true; }
+        run.engine.fcurve_foreach_key_points(curve, &attr, bytes, write)
     });
     match outcome {
         Some(Ok(())) => Ok(Val::undefined()),
@@ -1350,6 +1347,14 @@ fn note_action_edit(
 }
 
 pub(super) fn evaluate_tagged_actions(run: &mut Run<'_>) {
+    let driven = std::mem::take(&mut run.driven_writes);
+    if !driven.is_empty() {
+        let mut names = driven.into_iter().collect::<Vec<_>>();
+        names.retain(|(handle, key)| run.engine.is_driven(*handle, key));
+        let names = names.into_iter().collect::<std::collections::HashSet<_>>();
+        run.held.retain(|(handle, key, _)| !names.contains(&(*handle, key.clone())));
+        run.held_values.retain(|(handle, key, _), _| !names.contains(&(*handle, key.clone())));
+    }
     while let Some(action) = run
         .pending_actions
         .iter()

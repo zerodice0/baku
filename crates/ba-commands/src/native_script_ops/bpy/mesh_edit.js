@@ -61,6 +61,8 @@ function __mesh_members(p) {
     const rows = this.selection_history, row = rows[rows.length-1];
     return row ? this[["vertices","edges","polygons"][row[0]]][row[1]] : null;
   });
+  // Edit Mode hides these columns from `attributes`; the bundled UV operators read them here.
+  __method(p, "__uv_flags", function (name) { return Uint8Array.from(__host.uvflag(this.__h, name)); });
   __member(p, "uv_layers", function () {
     const mesh = this;
     const names = __host.uvnames(mesh.__h);
@@ -749,7 +751,7 @@ function __meshSnapshot(raw, frame, graph) {
         return __meshIndexArray(Array.from(values));
       },
         loop_start:()=>offsets(live())[0],loop_total:()=>{const [s,e]=offsets(live());return e-s;},
-        normal:()=>{live("MeshPolygon");return __Vector((faceNormals ??= geometry("normals","FACE"))[i]);},
+        normal:()=>{live("MeshPolygon");return __Vector((faceNormals ??= geometry("face_geometry_normals"))[i]);},
         material_index:()=>scalarAt(live(),"materialIndices",i) || 0,use_smooth:()=>!scalarAt(live(),"sharpFaces",i),
         select:()=>flagAt(selectionNames[2],i),hide:()=>flagAt(hiddenNames[2],i)}, {}, "MeshPolygon");
       __apiMeshElement(face,"polygons",(...args)=>{live("MeshPolygon");return geometry(...args);},i);return face;
@@ -818,13 +820,14 @@ function __vertexCoordinate(row) {
 function __meshEditElement(e, name) {
   const read = (row, key) => __host.mget(row.h, name, key, row.i);
   const write = (row, key, v) => __host.mset(row.h, name, key, row.i, v);
+  const elementType = { vertices: "MeshVertex", edges: "MeshEdge", loops: "MeshLoop", polygons: "MeshPolygon" }[name] ?? "Struct";
   const scalar = (key, coerce) => __member(e, key, function () {
     return read(__mesh_ref.get(this), key);
-  }, coerce === undefined ? undefined : function (v) { write(__mesh_ref.get(this), key, coerce(v)); });
+  }, coerce === undefined ? function () { throw __readOnly(elementType, key); } : function (v) { write(__mesh_ref.get(this), key, coerce(v)); });
   if (name !== "loops") for (const flag of ["select", "hide"]) scalar(flag, Boolean);
   const vector = (key, writable) => {
     const set = (row, v) => {
-      if (!writable) throw __err(TypeError, "MeshPolygon." + key + " is read-only", "RNA_READ_ONLY");
+      if (!writable) throw __readOnly(elementType, key);
       write(row, key, v);
     };
     __member(e, key, function () {
@@ -836,7 +839,7 @@ function __meshEditElement(e, name) {
     __member(e, "co", function () {
       return __vertexCoordinate(__mesh_ref.get(this));
     }, function (v) { write(__mesh_ref.get(this), "co", __unwrap(v)); });
-    vector("normal", true);
+    vector("normal", false);
   } else if (name === "polygons" || name === "edges") {
     __member(e, "vertices", function () { return __meshIndexArray(read(__mesh_ref.get(this), "vertices")); });
     scalar("use_freestyle_mark", Boolean);

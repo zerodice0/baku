@@ -11,16 +11,19 @@ pub(super) fn random(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Vec<Stri
     let on = choice(k, "action", "SELECT", &["SELECT", "DESELECT"])? == "SELECT";
     let mode = e.mesh_select_mode()?;
     let d = domain(mode);
-    let objects = edit_objects(e,t)?;
-    if objects.len() > 1 {
-        return Err(ShimError::unsupported(format!("'seed={initial_seed}' across multiple edit meshes")));
-    }
-    for o in objects {
+    for (index,o) in edit_objects(e,t)?.into_iter().enumerate() {
+        let seed = if index == 0 { initial_seed } else {
+            let id = e.value(o)?;
+            let hash = id.string("id.name").bytes().fold(5381u32, |h, byte| {
+                h.wrapping_mul(33).wrapping_add((byte as i8 as i32) as u32)
+            });
+            initial_seed.wrapping_add(hash)
+        };
         let mesh = e.bmesh_read(o)?;
         let mut state = e.mesh_edit_selection(o)?;
         let mut visible: Vec<_> = state.hidden[d].iter().enumerate().filter_map(|(i, &hidden)| (hidden == 0).then_some(i)).collect();
         let n = (ratio * visible.len() as f32) as usize;
-        BlenderRandom::new(initial_seed).shuffle(&mut visible);
+        BlenderRandom::new(seed).shuffle(&mut visible);
         for &i in &visible[..n] {
             state.flags[d][i] = i32::from(on);
         }
@@ -88,9 +91,6 @@ pub(super) fn linked_pick(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Vec
     let (Some(obj), Some(i)) = (index("object_index")?,index("index")?) else { return CANCEL; };
     let objects = edit_objects(e,t)?;
     let Some(&o) = objects.get(obj) else { return CANCEL; };
-    if objects.len() > 1 {
-        return Err(ShimError::unsupported(format!("'object_index={obj}' across multiple edit meshes")));
-    }
     let mode = e.mesh_select_mode()?;
     let m = e.bmesh_read(o)?;
     let mut s = e.mesh_edit_selection(o)?;

@@ -290,6 +290,7 @@ pub(super) fn tex_ies(
             };
             // Cycles treats an unreadable IES file as empty content. Keep
             // lease bytes beside the document; anything else is unreadable.
+            crate::blend_bridge::note_external_lookup();
             let root = base.canonicalize().ok()?;
             resolved
                 .canonicalize()

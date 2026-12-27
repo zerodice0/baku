@@ -1794,6 +1794,7 @@ pub(super) fn run(
         max_heap_bytes: limits.max_heap_bytes.unwrap_or(u64::MAX),
         asset_pins: Default::default(),
         held: Default::default(),
+        driven_writes: Default::default(),
         clean: checkpoint.clone(),
         modes: Default::default(),
         held_values: Default::default(),

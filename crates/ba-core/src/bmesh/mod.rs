@@ -533,25 +533,21 @@ impl Mesh {
         }
         Ok(())
     }
-    /// Append disconnected geometry, filling existing custom layers with their defaults.
-    pub fn append_geometry(&mut self, input: Mesh) -> Result<()> {
+    /// Append disconnected geometry and merge its custom-data layout by domain, type and name.
+    pub fn append_geometry(&mut self, mut input: Mesh) -> Result<()> {
         ensure!(self.positions.len() + input.positions.len() <= LIMIT
             && self.faces.len() + input.faces.len() <= LIMIT
             && self.edges.len() + input.edges.len() <= LIMIT * 3, "mesh append exceeds budget");
         input.validate()?;
         let start = self.positions.len();
-        for p in input.positions {
-            self.attrs.push_vert_default();
-            self.positions.push(p);
-        }
+        let mut data = std::mem::take(&mut input.attrs);
+        self.attrs.append_mesh(&mut data, start, &self.faces, &input.positions, &input.faces);
+        self.positions.extend(input.positions);
         self.edges.extend(input.edges.into_iter().map(|[a,b]| [start+a,start+b]));
-        let face_defaults = self.attrs.default_face();
-        let corner_default = self.attrs.default_corner();
-        for mut f in input.faces {
-            for c in &mut f.corners { c.vertex += start; }
-            self.attrs.push_face(&face_defaults, &vec![corner_default.clone(); f.corners.len()]);
-            self.faces.push(f);
-        }
+        self.faces.extend(input.faces.into_iter().map(|mut face| {
+            for corner in &mut face.corners { corner.vertex += start; }
+            face
+        }));
         self.rebuild(&FxHashSet::default());
         Ok(())
     }

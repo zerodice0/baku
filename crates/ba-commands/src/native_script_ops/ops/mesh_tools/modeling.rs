@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_script_ops::ops::mesh_edit::report_error;
 use std::collections::{BTreeMap,BTreeSet};
 
 pub(super) fn tris_to_quads(m:&mut Mesh,s:&EditSelection,k:&Kw)->Rna<bool> {
@@ -155,19 +156,68 @@ fn edit_coordinates_of(e:&mut NativeEngine,objects:&[Handle],edit:impl Fn(&mut M
         let mut mesh=e.bmesh_read(o)?;
         let s=e.mesh_edit_selection(o)?;
         if s.domain_ids(0).next().is_none() {continue;}
-        if let Some(key)=e.ptr(h,"key")? && (e.value(o)?.int("shapenr")>1 || e.value(key)?.int("type")!=1) {
-            return Err(ShimError::unsupported("editing a non-basis or absolute shape key"));
-        }
-        if !edit(&mut mesh,&s)? {continue;}
         if mesh.attrs.shape_keys.is_empty() {
+            if !edit(&mut mesh,&s)? {continue;}
             let coords=mesh.positions.iter().flat_map(|p|p.to_array()).collect::<Vec<_>>();
             e.foreach_set_floats(h,"vertices","co",&coords)?;
         } else {
+            let (active, parents, relative) = edit_key_references(e,o,h)?;
+            let basis=key_edit_begin(&mut mesh,active);
+            if !edit(&mut mesh,&s)? {continue;}
+            key_edit_end(&mut mesh,basis,active,&parents,relative);
             e.mesh_write_edit_geometry(o,mesh,&s,false)?;
         }
         any=true;
     }
     if any {DONE}else{CANCEL}
+}
+
+fn edit_key_references(e:&NativeEngine,o:Handle,h:Handle)->Rna<(usize,Vec<usize>,bool)> {
+    let key=e.ptr(h,"key")?.ok_or_else(||ShimError::missing("Mesh.key"))?;
+    let blocks=e.collection_items(key,"key_blocks")?;
+    let active=((e.value(o)?.int("shapenr")-1).max(0) as usize).min(blocks.len().saturating_sub(1));
+    let parents=blocks.iter().map(|&b|e.value(b).map(|v|v.int("relative").max(0) as usize))
+        .collect::<Rna<_>>()?;
+    Ok((active,parents,e.value(key)?.int("type")==1))
+}
+
+fn key_edit_begin(mesh:&mut Mesh,active:usize)->Vec<Vec3> {
+    let basis=mesh.positions.clone();
+    if active!=0 {
+        for (point,delta) in mesh.positions.iter_mut().zip(&mesh.attrs.shape_keys[active].deltas) {
+            *point+=*delta;
+        }
+    }
+    basis
+}
+
+fn key_edit_end(mesh:&mut Mesh,basis:Vec<Vec3>,active:usize,parents:&[usize],relative:bool) {
+    let depends_on_active=|mut layer:usize| {
+        for _ in 0..parents.len() {
+            let Some(&parent)=parents.get(layer) else {break;};
+            if parent==layer {break;}
+            if parent==active {return true;}
+            layer=parent;
+        }
+        false
+    };
+    let old_active=mesh.attrs.shape_keys[active].deltas.clone();
+    for (i,layer) in mesh.attrs.shape_keys.iter_mut().enumerate() {
+        if layer.is_basis {continue;}
+        if i==active {
+            for (j,delta) in layer.deltas.iter_mut().enumerate() {
+                *delta=mesh.positions[j]-basis[j];
+            }
+        } else {
+            let follows=relative && depends_on_active(i);
+            if follows == (active==0) {continue;}
+            for (j,delta) in layer.deltas.iter_mut().enumerate() {
+                let shift=mesh.positions[j]-basis[j]-old_active[j];
+                if follows {*delta+=shift;} else {*delta-=shift;}
+            }
+        }
+    }
+    if active!=0 {mesh.positions=basis;}
 }
 
 pub(super) fn smooth_laplacian(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rna<&'static str> {
@@ -322,19 +372,56 @@ pub(super) fn shape(e:&mut NativeEngine,k:&Kw,t:&Targets,propagate:bool)->Rna<&'
     let name=k.get("shape").map_or(Ok(""),|v|v.as_str().ok_or_else(||ShimError::value(format!("'shape={v}' expects a key name"))))?;
     let factor=number(k,"blend",1.,-10.,10.)?;
     let add=flag(k,"add",true)?;
-    edit_coordinates(e,t,|m,s| {
-        if m.attrs.shape_keys.is_empty() {return Ok(false);}
-        if propagate {
-            for shape in &mut m.attrs.shape_keys {
-                if !shape.is_basis {for i in s.domain_ids(0) {shape.deltas[i]=Vec3::ZERO;}}
+    let reference=if propagate {String::new()} else {
+        let object=super::super::object_author::require_active(e,t)?;
+        let mesh=e.bmesh_read(object)?;
+        if mesh.attrs.shape_keys.is_empty() {return Err(report_error("Active mesh does not have shape keys"));}
+        if name.is_empty() {mesh.attrs.shape_keys[0].name.clone()} else {
+            if !mesh.attrs.shape_keys.iter().any(|layer|layer.name==name) {
+                return Err(ShimError::rna_type(format!("enum \"{name}\" not found")));
             }
-        } else if !name.is_empty() {
-            let shape=m.attrs.shape_keys.iter().find(|key|key.name==name).ok_or_else(||ShimError::value(format!("unknown 'shape={name}'")))?;
-            if add {return Err(ShimError::unsupported(format!("'add=true' for 'shape={name}' needs its relative-key reference")));}
-            for i in s.domain_ids(0) {m.positions[i]+=shape.deltas[i]*factor;}
+            name.to_owned()
         }
-        Ok(true)
-    })
+    };
+    let mut selected=false;
+    let mut wrote=false;
+    for o in edit_objects(e,t)? {
+        let s=e.mesh_edit_selection(o)?;
+        if s.domain_ids(0).next().is_none() {continue;}
+        selected=true;
+        let Some(h)=e.ptr(o,"data")? else {continue;};
+        let Some(key)=e.ptr(h,"key")? else {continue;};
+        let mut m=e.bmesh_read(o)?;
+        if m.attrs.shape_keys.is_empty() {continue;}
+        let (active,parents,relative)=edit_key_references(e,o,h)?;
+        let blocks=e.collection_items(key,"key_blocks")?;
+        let locked=|i:usize| e.value(blocks[i]).is_ok_and(|key|key.int("flag") & (1<<3)!=0);
+        if locked(active) || (propagate && (0..blocks.len()).any(locked)) {continue;}
+        if propagate {
+            for v in s.domain_ids(0) {
+                let delta=m.attrs.shape_keys[active].deltas[v];
+                m.positions[v]+=delta;
+                for layer in &mut m.attrs.shape_keys {layer.deltas[v]=Vec3::ZERO;}
+            }
+        } else if let Some(src)=m.attrs.shape_keys.iter().position(|layer|layer.name==reference) {
+            let parent=parents.get(src).copied().filter(|&i|i<m.attrs.shape_keys.len()).unwrap_or(0);
+            let basis=key_edit_begin(&mut m,active);
+            for v in s.domain_ids(0) {
+                let source=m.attrs.shape_keys[src].deltas[v];
+                if add {
+                    m.positions[v]+=(source-m.attrs.shape_keys[parent].deltas[v])*factor;
+                } else {
+                    m.positions[v]=m.positions[v].lerp(basis[v]+source,factor);
+                }
+            }
+            key_edit_end(&mut m,basis,active,&parents,relative);
+        } else {continue;}
+        e.mesh_write_edit_geometry(o,m,&s,false)?;
+        wrote=true;
+    }
+    if !selected {return Err(report_error("No selected vertex"));}
+    if propagate && !wrote {return Err(report_error("Mesh(es) do not have shape keys"));}
+    DONE
 }
 
 pub(super) fn symmetry(e:&mut NativeEngine,k:&Kw,t:&Targets,warnings:&mut Vec<String>)->Rna<&'static str> {

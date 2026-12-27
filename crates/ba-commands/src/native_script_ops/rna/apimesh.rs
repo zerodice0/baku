@@ -784,6 +784,12 @@ fn snapshot(args: Vec<HostValue>) -> Host {
         }
         let out = match op.as_str() {
             "triangles" | "triangle_polygons" | "triangulate" => triangle_rows(&m, &op)?,
+            "face_geometry_normals" => {
+                let normals = m.face_offsets.windows(2).map(|range| {
+                    ba_blend::mesh::face_normal(&m.positions, &m.corner_verts[range[0] as usize..range[1] as usize])
+                }).collect::<ba_blend::Result<Vec<_>>>()?;
+                json!(normals)
+            }
             "normals" => json!(api_mesh_normals(&m, &text(&args, 2)?)?),
             "has_custom_normals" => json!(m.custom_normals.is_some()),
             "normals_domain" => json!(api_mesh_normals_domain(&m)),

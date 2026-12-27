@@ -29,19 +29,28 @@ int denoise_animation(const char *manifest)
   log_init(nullptr);
   const auto worker_dir = std::filesystem::path(OIIO::Sysutil::this_program_path()).parent_path();
   path_init(worker_dir.string(), std::filesystem::u8path(manifest).parent_path().string());
-  auto devices = Device::available_devices(DEVICE_MASK(DEVICE_OPTIX));
-  const auto device = std::find_if(devices.begin(), devices.end(), [](const DeviceInfo &info) {
-    return info.type == DEVICE_OPTIX && info.error_msg.empty() && info.meets_driver_requirement &&
-           (info.denoisers & DENOISER_OPTIX);
+  DenoiseParams params;
+  params.use = true;
+  params.type = request.at("denoiser") == "OPTIX" ? DENOISER_OPTIX : DENOISER_OPENIMAGEDENOISE;
+  params.use_gpu = request.at("use_gpu").get<bool>();
+  const auto usable = [](const DeviceInfo &info) {
+    return info.error_msg.empty() && info.meets_driver_requirement;
+  };
+  const uint gpu_mask = params.type == DENOISER_OPTIX ? DEVICE_MASK(DEVICE_OPTIX) : DEVICE_MASK_ALL;
+  auto devices = Device::available_devices(params.use_gpu ? gpu_mask | DEVICE_MASK(DEVICE_CPU) :
+                                                        DEVICE_MASK(DEVICE_CPU));
+  auto device = std::find_if(devices.begin(), devices.end(), [&](const DeviceInfo &info) {
+    return info.type != DEVICE_CPU && usable(info) && (info.denoisers & params.type);
   });
+  if (device == devices.end()) {
+    device = std::find_if(devices.begin(), devices.end(), [&](const DeviceInfo &info) {
+      return info.type == DEVICE_CPU && usable(info);
+    });
+  }
   if (device == devices.end()) {
     std::cerr << "Failed to create denoiser\n";
     return 1;
   }
-
-  DenoiseParams params;
-  params.use = true;
-  params.type = DENOISER_OPTIX;
   const auto passes = request.at("passes").get<std::string>();
   params.passes = DENOISER_PASS_NONE;
   if (passes != "RGB") {

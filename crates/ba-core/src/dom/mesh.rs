@@ -2376,7 +2376,13 @@ impl NativeEngine {
         let _plan = super::file_phase("mesh.plan");
         let doc = self.document();
         let matching_columns = matches!(sharing, GeometrySharing::MatchingColumns(_));
-        let primary_uv=rewrite_uv_name(me,&inspect,true);
+        let mut primary_uv=rewrite_uv_name(me,&inspect,true);
+        if built.uvs.is_empty() && !extra_attrs.iter().any(|a|
+            a.domain==DOMAIN_CORNER && a.data_type==DT_FLOAT2 && a.name==primary_uv)
+            && let Some(layer)=extra_attrs.iter().find(|a|a.domain==DOMAIN_CORNER && a.data_type==DT_FLOAT2)
+        {
+            primary_uv.clone_from(&layer.name);
+        }
         let carries_uv = !built.uvs.is_empty() || extra_attrs.iter()
             .any(|a| a.domain==DOMAIN_CORNER && a.data_type==DT_FLOAT2 && a.name==primary_uv);
         let uv_name = if carries_uv {primary_uv} else {String::new()};
@@ -3227,6 +3233,7 @@ fn visit_mesh_extra_attrs(
     doc: &Blend<'_>,
     me: Value<'_>,
     counts: [usize; 4],
+    include_primary_uv: bool,
     mut visit: impl FnMut(&OldAttr, Vec<crate::bmesh::attrs::AttrElem>),
 ) -> Result<()> {
     let Ok(schema) = require_modern_mesh(doc, me) else {
@@ -3248,7 +3255,7 @@ fn visit_mesh_extra_attrs(
                 (attr.name.as_str(), attr.domain, attr.data_type),
                 ("material_index", DOMAIN_FACE, DT_INT32) | ("sharp_face", DOMAIN_FACE, DT_BOOL)
             )
-            || (attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2 && attr.name == primary_uv)
+            || (!include_primary_uv && attr.domain == DOMAIN_CORNER && attr.data_type == DT_FLOAT2 && attr.name == primary_uv)
         {
             continue;
         }
@@ -3331,6 +3338,7 @@ fn populate_bmesh_attrs(
     me: Value<'_>,
     authored: &ba_blend::mesh::Mesh,
     out: &mut crate::bmesh::Mesh,
+    include_primary_uv: bool,
 ) -> Result<()> {
     use crate::bmesh::attrs::{
         AttrElem, CornerDomainAttr, DomainAttr, EdgeDomainAttr,
@@ -3352,7 +3360,7 @@ fn populate_bmesh_attrs(
     let n_faces = out.faces.len();
     let n_corners: usize = out.faces.iter().map(|f| f.corners.len()).sum();
 
-    visit_mesh_extra_attrs(doc, me, [n_verts, n_edges, n_faces, n_corners], |attr, elems| {
+    visit_mesh_extra_attrs(doc, me, [n_verts, n_edges, n_faces, n_corners], include_primary_uv, |attr, elems| {
         let default = AttrElem::layer_default(attr.data_type);
         match attr.domain {
             DOMAIN_POINT => {
@@ -3870,6 +3878,14 @@ impl NativeEngine {
     /// (secondary UVs, vertex colors, custom_normal, sharp_edge, creases, custom attrs),
     /// vertex group weights, and shape keys so topology edits preserve and interpolate them.
     pub fn bmesh_read(&self, h: Handle) -> Result<crate::bmesh::Mesh> {
+        self.bmesh_read_with_uv(h,false)
+    }
+
+    pub fn bmesh_read_detached(&self, h: Handle) -> Result<crate::bmesh::Mesh> {
+        self.bmesh_read_with_uv(h,true)
+    }
+
+    fn bmesh_read_with_uv(&self, h: Handle, include_primary_uv: bool) -> Result<crate::bmesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
         let doc = self.document();
         let mut authored = doc.mesh_for_edit(mesh.old())?;
@@ -3879,7 +3895,7 @@ impl NativeEngine {
             authored.uvs = uv.values.clone();
         }
         let mut out = blend_mesh_to_bmesh(&authored)?;
-        populate_bmesh_attrs(doc, value, &authored, &mut out)?;
+        populate_bmesh_attrs(doc, value, &authored, &mut out, include_primary_uv)?;
         Ok(out)
     }
 
@@ -3891,7 +3907,7 @@ impl NativeEngine {
         use ba_blend::mesh::MeshDomain;
         let counts = [mesh.positions.len(), mesh.edges.len(), mesh.face_count(), mesh.corner_verts.len()];
         let mut layers = Vec::new();
-        visit_mesh_extra_attrs(self.document(), owner, counts, |attr, values| {
+        visit_mesh_extra_attrs(self.document(), owner, counts, false, |attr, values| {
             let domain = [MeshDomain::Point, MeshDomain::Edge, MeshDomain::Face, MeshDomain::Corner]
                 [attr.domain as usize];
             layers.push(ModifierLayer { name: attr.name.clone(), domain, data_type: attr.data_type, single: attr.is_single, values });
@@ -3965,15 +3981,22 @@ impl NativeEngine {
     }
 
     fn bmesh_write_on(&mut self, target: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
-        self.bmesh_write_on_with_uv(target, mesh, false, false, None)
+        self.bmesh_write_on_with_uv(target, mesh, false, false, None, false)
+    }
+
+    pub fn bmesh_write_detached(&mut self, h: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
+        let target = self.mesh_target_write(h)?;
+        self.bmesh_write_on_with_uv(target, mesh, false, false, None, true)
     }
 
     fn bmesh_write_on_with_uv(
         &mut self, target: Handle, mesh: &crate::bmesh::Mesh, ensure_uv: bool,
         reuse_vertices_and_edges: bool, selection: Option<&crate::bmesh::EditSelection>,
+        detached: bool,
     ) -> Result<()> {
         let mut summary = self.mesh_summary_for(target)?;
-        summary.has_uv |= ensure_uv;
+        // Detached cages carry every UV map by name in the custom-data layers.
+        summary.has_uv = !detached && (summary.has_uv || ensure_uv);
         let mut geometry = bmesh_to_geometry(mesh, &summary)?;
         // A face may name a slot the mesh does not have, as Blender's join does.
         let materials = std::mem::take(&mut geometry.material_indices);
@@ -4562,7 +4585,7 @@ impl NativeEngine {
     ) -> Result<()> {
         let target = self.mesh_target_write(h)?;
         self.transaction(|e| {
-            e.bmesh_write_on_with_uv(target, &output, ensure_uv, false, Some(state))?;
+            e.bmesh_write_on_with_uv(target, &output, ensure_uv, false, Some(state), false)?;
             e.mesh_write_history(target, state)
         })
     }

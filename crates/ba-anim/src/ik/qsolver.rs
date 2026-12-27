@@ -40,27 +40,92 @@ pub(crate) struct SavedTask {
     pub(crate) iterations: usize,
 }
 
-/// New pose matrices of the chain.
+/// One bone of a legacy IK pose tree; parents always precede children.
+pub(crate) struct SavedTreeBone {
+    pub(crate) pose: Mat4,
+    pub(crate) length: f32,
+    pub(crate) rest: Mat3,
+    pub(crate) joint: IkJoint,
+    pub(crate) parent: Option<usize>,
+}
+
+pub(crate) struct SavedGoal {
+    /// Tip bone index in the tree.
+    pub(crate) tip: usize,
+    pub(crate) target: Mat4,
+    pub(crate) pole: Option<(Vec3, f32)>,
+    pub(crate) position_weight: f32,
+    pub(crate) rotation_weight: f32,
+    pub(crate) influence: f32,
+}
+
+pub(crate) struct SavedTreeTask {
+    pub(crate) parent: Option<(Mat4, f32)>,
+    pub(crate) goals: Vec<SavedGoal>,
+    pub(crate) stretch: bool,
+    pub(crate) iterations: usize,
+}
+
+enum SolverTaskKind {
+    Position { tip: usize, goal: DVec3, clamp: f64 },
+    Orientation { tip: usize, goal: DMat3 },
+}
+
+struct SolverTask {
+    kind: SolverTaskKind,
+    weight: f64,
+}
+
+/// New pose matrices of one linear IK chain.
 pub(crate) fn solve(bones: &[SavedBone], task: &SavedTask) -> Result<Vec<Mat4>> {
+    let tree_bones: Vec<_> = bones.iter().enumerate().map(|(a, b)| SavedTreeBone {
+        pose: b.pose,
+        length: b.length,
+        rest: b.rest,
+        joint: b.joint,
+        parent: a.checked_sub(1),
+    }).collect();
+    solve_tree(&tree_bones, &SavedTreeTask {
+        parent: task.parent,
+        goals: vec![SavedGoal {
+            tip: bones.len().saturating_sub(1),
+            target: task.target,
+            pole: task.pole,
+            position_weight: task.position_weight,
+            rotation_weight: task.rotation_weight,
+            influence: task.influence,
+        }],
+        stretch: task.stretch,
+        iterations: task.iterations,
+    })
+}
+
+/// Solve a legacy IK pose tree, matching `execute_posetree` in Blender's IK plugin.
+pub(crate) fn solve_tree(bones: &[SavedTreeBone], task: &SavedTreeTask) -> Result<Vec<Mat4>> {
     ensure!(!bones.is_empty(), "IK chain must contain at least one bone");
     ensure!(
-        task.target.is_finite() && bones.iter().all(|b| b.pose.is_finite() && b.length.is_finite()),
+        bones.iter().all(|b| b.pose.is_finite() && b.length.is_finite())
+            && task.goals.iter().all(|g| g.target.is_finite()),
         "IK chain must be finite"
     );
     let head = bones[0].pose.w_axis.truncate();
     let parent_pose = task.parent.map(|(pose, _)| pose);
 
     let mut segments = Vec::with_capacity(bones.len());
-    // Per bone: its rotation segment and its stretch segment.
     let mut bone_segments = Vec::with_capacity(bones.len());
+    let mut last_segment = Vec::with_capacity(bones.len());
     for (a, bone) in bones.iter().enumerate() {
+        if let Some(parent) = bone.parent {
+            ensure!(parent < a, "IK tree parent must precede its child");
+        }
         let joint = bone.joint;
         let rotation: [bool; 3] = std::array::from_fn(|axis| joint.flags & NO_DOF[axis] == 0);
         let stretches = task.stretch && joint.stretch > 0.0;
-        let parent = if a == 0 { task.parent } else { Some((bones[a - 1].pose, bones[a - 1].length)) };
+        let parent = bone.parent.map(|p| (bones[p].pose, bones[p].length))
+            .or_else(|| (a == 0).then_some(task.parent).flatten());
         let parent_rotation = parent.map_or(Mat3::IDENTITY, |(pose, _)| normalize_columns(Mat3::from_mat4(pose)));
-        let mut start = match parent {
-            Some((pose, length)) if a > 0 => {
+        let mut start = match (parent, bone.parent) {
+            (Some((pose, length)), Some(_)) => {
                 bone.pose.w_axis.truncate() - (pose.w_axis.truncate() + pose.y_axis.truncate() * length)
             }
             _ => Vec3::ZERO,
@@ -73,18 +138,22 @@ pub(crate) fn solve(bones: &[SavedBone], task: &SavedTask) -> Result<Vec<Mat4>> 
         let rot = rotation_kind(rotation);
         let trans = stretches.then(|| Kind::Translate(Translate::new([false, true, false])));
         let first = segments.len();
+        let segment_parent = bone.parent.map(|p| last_segment[p]);
         let (start, rest, basis) = (start.as_dvec3(), bone.rest.as_dmat3(), basis.as_dmat3());
         match (rot, trans) {
             (Some(rot), Some(trans)) => {
-                segments.push(Segment::new(rot, start, rest, basis, 0.0));
-                segments.push(Segment::new(trans, DVec3::ZERO, DMat3::IDENTITY, DMat3::IDENTITY, length.into()));
+                segments.push(Segment::new(rot, segment_parent, start, rest, basis, 0.0));
+                segments.push(Segment::new(trans, Some(first), DVec3::ZERO, DMat3::IDENTITY, DMat3::IDENTITY,
+                    length.into()));
             }
             (rot, trans) => {
-                segments.push(Segment::new(rot.or(trans).unwrap_or(Kind::Null), start, rest, basis, length.into()));
+                segments.push(Segment::new(rot.or(trans).unwrap_or(Kind::Null), segment_parent, start, rest, basis,
+                    length.into()));
             }
         }
         let last = segments.len() - 1;
         bone_segments.push((first, stretches.then_some(last)));
+        last_segment.push(last);
 
         for axis in 0..3 {
             if joint.flags & LIMIT[axis] != 0 {
@@ -106,62 +175,98 @@ pub(crate) fn solve(bones: &[SavedBone], task: &SavedTask) -> Result<Vec<Mat4>> 
     let root = Mat4::from_cols(root.x_axis.extend(0.0), root.y_axis.extend(0.0), root.z_axis.extend(0.0),
         head.extend(1.0));
     let to_root = root.inverse();
-    let goal = to_root * task.target;
-    let mut goal_position = goal.w_axis.truncate();
-    let mut goal_rotation = normalize_columns(Mat3::from_mat4(goal));
-    let pole = task.pole.map(|(point, angle)| (to_root.transform_point3(point), angle));
-    let result_blend = pole.is_some();
-    if !result_blend && task.influence != 1.0 {
-        let tip = &bones[bones.len() - 1];
-        let mut end = tip.pose;
-        end.w_axis = (tip.pose.w_axis.truncate() + tip.pose.y_axis.truncate() * tip.length).extend(1.0);
-        let end = to_root * end;
-        let fac = task.influence;
-        goal_position = fac * goal_position + (1.0 - fac) * end.w_axis.truncate();
-        let from = Quat::from_mat3(&goal_rotation).normalize();
-        let to = Quat::from_mat3(&normalize_columns(Mat3::from_mat4(end))).normalize();
-        goal_rotation = Mat3::from_quat(from.slerp(to, 1.0 - fac));
+
+    let mut result_blend = false;
+    let mut result_influence = 0.0f32;
+    let mut tasks = Vec::new();
+    let mut pole_setting: Option<(usize, DVec3, DVec3, f64)> = None;
+    let mut position_tasks = 0usize;
+    for goal in &task.goals {
+        let goal_matrix = to_root * goal.target;
+        let mut goal_position = goal_matrix.w_axis.truncate();
+        let mut goal_rotation = normalize_columns(Mat3::from_mat4(goal_matrix));
+        let pole = goal.pole.map(|(point, angle)| (to_root.transform_point3(point), angle));
+        if pole.is_some() {
+            result_blend = true;
+            result_influence = goal.influence;
+        }
+        if !result_blend && goal.influence != 1.0 {
+            let tip = &bones[goal.tip];
+            let mut end = tip.pose;
+            end.w_axis = (tip.pose.w_axis.truncate() + tip.pose.y_axis.truncate() * tip.length).extend(1.0);
+            let end = to_root * end;
+            let fac = goal.influence;
+            goal_position = fac * goal_position + (1.0 - fac) * end.w_axis.truncate();
+            let from = Quat::from_mat3(&goal_rotation).normalize();
+            let to = Quat::from_mat3(&normalize_columns(Mat3::from_mat4(end))).normalize();
+            goal_rotation = Mat3::from_quat(from.slerp(to, 1.0 - fac));
+        }
+        let tip_segment = last_segment[goal.tip];
+        if goal.position_weight != 0.0 {
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            let mut at = Some(tip_segment);
+            while let Some(index) = at {
+                sum += segments[index].max_extension;
+                count += 1;
+                at = segments[index].parent;
+            }
+            let clamp = if count == 0 { 0.0 } else { sum / (2.0 * count as f64) };
+            tasks.push(SolverTask {
+                kind: SolverTaskKind::Position { tip: tip_segment, goal: goal_position.as_dvec3(), clamp },
+                weight: f64::from(goal.position_weight),
+            });
+            position_tasks += 1;
+            if let Some((point, angle)) = pole {
+                pole_setting = Some((tip_segment, goal_position.as_dvec3(), point.as_dvec3(), f64::from(angle)));
+            }
+        }
+        if goal.rotation_weight != 0.0 {
+            tasks.push(SolverTask {
+                kind: SolverTaskKind::Orientation { tip: tip_segment, goal: goal_rotation.as_dmat3() },
+                weight: f64::from(goal.rotation_weight),
+            });
+        }
+    }
+    if position_tasks >= 2 {
+        pole_setting = None;
     }
 
     let mut solver = Solver { segments, root: DMat3::IDENTITY };
-    solver.solve(
-        (task.position_weight != 0.0).then(|| (goal_position.as_dvec3(), f64::from(task.position_weight))),
-        (task.rotation_weight != 0.0).then(|| (goal_rotation.as_dmat3(), f64::from(task.rotation_weight))),
-        pole.filter(|_| task.position_weight != 0.0)
-            .map(|(point, angle)| (goal_position.as_dvec3(), point.as_dvec3(), f64::from(angle))),
-        task.iterations,
-    );
+    solver.solve(&tasks, pole_setting, task.iterations);
 
     // Basis changes, with the stretch of each bone compensated for its parent's.
-    let mut parent_stretch = 1.0f32;
+    let any_stretch = bone_segments.iter().any(|&(_, stretched)| stretched.is_some());
+    let mut stretches = vec![1.0f32; bones.len()];
     let mut changes = Vec::with_capacity(bones.len());
-    for (bone, &(first, stretched)) in bones.iter().zip(&bone_segments) {
+    for (index, (bone, &(first, stretched))) in bones.iter().zip(&bone_segments).enumerate() {
         let segment = &solver.segments[first];
         let mut change = (segment.orig_basis.transpose() * segment.basis).as_mat3();
         let mut stretch = 1.0;
-        if let Some(index) = stretched {
-            let segment = &solver.segments[index];
+        if let Some(stretch_index) = stretched {
+            let segment = &solver.segments[stretch_index];
             let translation = (segment.translation - segment.orig_translation).y as f32;
             let length = bone.length * bone.pose.y_axis.truncate().length();
             if length != 0.0 {
                 stretch = (translation + length) / length;
             }
         }
-        if bone_segments.iter().any(|&(_, stretched)| stretched.is_some()) {
+        stretches[index] = stretch;
+        if any_stretch {
+            let parent_stretch = bone.parent.map_or(1.0, |p| stretches[p]);
             change *= if parent_stretch == 0.0 { 1.0 } else { stretch / parent_stretch };
         }
-        parent_stretch = stretch;
-        if result_blend && task.influence != 1.0 {
-            change = blend_from_identity(change, task.influence);
+        if result_blend && result_influence != 1.0 {
+            change = blend_from_identity(change, result_influence);
         }
         changes.push(change);
     }
 
     // `make_dmats` then `where_is_ik_bone`.
-    let mut parent_fk = parent_pose.unwrap_or(Mat4::IDENTITY);
-    let mut parent_new = parent_fk;
-    let mut out = Vec::with_capacity(bones.len());
-    for (bone, change) in bones.iter().zip(changes) {
+    let mut out = vec![Mat4::IDENTITY; bones.len()];
+    for (a, (bone, change)) in bones.iter().zip(changes).enumerate() {
+        let parent_fk = bone.parent.map(|p| bones[p].pose).or(parent_pose).unwrap_or(Mat4::IDENTITY);
+        let parent_new = bone.parent.map(|p| out[p]).or(parent_pose).unwrap_or(Mat4::IDENTITY);
         ensure!(parent_fk.determinant().abs() > 0.0, "singular transform");
         let delta = parent_fk.inverse() * bone.pose;
         let mut pose = parent_new * delta;
@@ -172,9 +277,7 @@ pub(crate) fn solve(bones: &[SavedBone], task: &SavedTask) -> Result<Vec<Mat4>> 
         set_length(&mut pose.x_axis, size[0] * change.x_axis.length());
         set_length(&mut pose.z_axis, size[2] * change.z_axis.length());
         ensure!(pose.is_finite(), "invalid IK result");
-        out.push(pose);
-        parent_fk = bone.pose;
-        parent_new = pose;
+        out[a] = pose;
     }
     Ok(out)
 }
@@ -291,6 +394,7 @@ enum Kind {
 
 struct Segment {
     kind: Kind,
+    parent: Option<usize>,
     dofs: usize,
     dof: usize,
     locked: [bool; 3],
@@ -308,7 +412,7 @@ struct Segment {
 }
 
 impl Segment {
-    fn new(mut kind: Kind, start: DVec3, rest: DMat3, basis: DMat3, length: f64) -> Self {
+    fn new(mut kind: Kind, parent: Option<usize>, start: DVec3, rest: DMat3, basis: DMat3, length: f64) -> Self {
         let orig_basis = basis;
         let (basis, dofs) = match &mut kind {
             Kind::Null => (DMat3::IDENTITY, 0),
@@ -327,7 +431,7 @@ impl Segment {
         };
         let translation = DVec3::new(0.0, length, 0.0);
         Self {
-            kind, dofs, dof: 0, locked: [false; 3], weight: [1.0; 3], start, rest, basis, orig_basis,
+            kind, parent, dofs, dof: 0, locked: [false; 3], weight: [1.0; 3], start, rest, basis, orig_basis,
             translation, orig_translation: translation, max_extension: start.length() + length,
             global_start: DVec3::ZERO, global_rotation: DMat3::IDENTITY, global_end: DVec3::ZERO,
         }
@@ -868,49 +972,59 @@ struct Solver {
 
 impl Solver {
     fn update_transforms(&mut self) {
-        let (mut rotation, mut end) = (self.root, DVec3::ZERO);
-        for segment in &mut self.segments {
+        for index in 0..self.segments.len() {
+            let (rotation, end) = match self.segments[index].parent {
+                Some(parent) => (self.segments[parent].global_rotation, self.segments[parent].global_end),
+                None => (self.root, DVec3::ZERO),
+            };
+            let segment = &mut self.segments[index];
             segment.global_start = end + rotation * segment.start;
             segment.global_rotation = rotation * segment.rest * segment.basis;
             segment.global_end = segment.global_start + segment.global_rotation * segment.translation;
-            (rotation, end) = (segment.global_rotation, segment.global_end);
         }
     }
 
     fn solve(
-        &mut self, position: Option<(DVec3, f64)>, orientation: Option<(DMat3, f64)>,
-        pole: Option<(DVec3, DVec3, f64)>, iterations: usize,
+        &mut self, tasks: &[SolverTask], pole: Option<(usize, DVec3, DVec3, f64)>, iterations: usize,
     ) {
         let mut dofs = 0;
         for segment in &mut self.segments {
             segment.dof = dofs;
             dofs += segment.dofs;
         }
-        let weight = position.map_or(0.0, |p| p.1) + orientation.map_or(0.0, |o| o.1);
-        if dofs == 0 || weight.abs() < EPSILON {
+        let total: f64 = tasks.iter().map(|task| task.weight).sum();
+        if dofs == 0 || tasks.is_empty() || total.abs() < EPSILON {
             return;
         }
-        let mut jacobian = Jacobian::new(dofs, 3 * (usize::from(position.is_some()) + usize::from(orientation.is_some())));
-        for segment in &self.segments {
-            for i in 0..segment.dofs {
-                jacobian.weight[segment.dof + i] = segment.weight[i];
-                jacobian.weight_sqrt[segment.dof + i] = segment.weight[i].sqrt();
-            }
-        }
         let extension: f64 = self.segments.iter().map(|s| s.max_extension).sum();
-        let mut clamp_length = extension / (2 * self.segments.len()) as f64;
-
         // Blender keeps the chain's scale factor in single precision.
         let scale = if extension == 0.0 { 1.0 } else { (1.0 / extension) as f32 };
         let down = f64::from(scale);
         for segment in &mut self.segments {
             segment.scale(down);
         }
-        clamp_length *= down;
-        let position = position.map(|(goal, w)| (goal * down, w / weight));
-        let orientation = orientation.map(|(goal, w)| (goal, w / weight));
-        let tip = self.segments.len() - 1;
-        if let Some((goal, pole_goal, angle)) = pole {
+        let reduced: Vec<_> = tasks.iter().map(|task| {
+            let weight = (task.weight / total).sqrt();
+            let kind = match &task.kind {
+                SolverTaskKind::Position { tip, goal, clamp } => SolverTaskKind::Position {
+                    tip: *tip, goal: *goal * down, clamp: *clamp * down,
+                },
+                SolverTaskKind::Orientation { tip, goal } => SolverTaskKind::Orientation {
+                    tip: *tip, goal: *goal,
+                },
+            };
+            (kind, weight)
+        }).collect();
+        let mut jacobian = Jacobian::new(dofs, 3 * reduced.len());
+        for segment in &self.segments {
+            for i in 0..segment.dofs {
+                jacobian.weight[segment.dof + i] = segment.weight[i];
+                jacobian.weight_sqrt[segment.dof + i] = segment.weight[i].sqrt();
+            }
+        }
+        let position_tasks = reduced.iter().filter(|(kind, _)| matches!(kind, SolverTaskKind::Position { .. })).count();
+        let pole = if position_tasks >= 2 { None } else { pole };
+        if let Some((tip, goal, pole_goal, angle)) = pole {
             self.constrain_pole(tip, goal * down, pole_goal * down, angle);
         }
         self.update_transforms();
@@ -918,42 +1032,52 @@ impl Solver {
         for iteration in 0..iterations {
             self.update_transforms();
             let mut row = 0;
-            if let Some((goal, weight)) = position {
-                let pos = self.segments[tip].global_end;
-                let mut d = goal - pos;
-                let length = d.length();
-                if length > clamp_length {
-                    d *= clamp_length / length;
-                }
-                jacobian.set_betas(row, weight * d);
-                for segment in self.segments.iter().rev() {
-                    let offset = segment.global_start - pos;
-                    for i in 0..segment.dofs {
-                        let axis = segment.axis(i) * weight;
-                        if segment.translational() {
-                            jacobian.set_derivative(row, segment.dof + i, axis, 1e2);
-                        } else {
-                            jacobian.set_derivative(row, segment.dof + i, offset.cross(axis), 1e0);
+            for (kind, weight) in &reduced {
+                match kind {
+                    SolverTaskKind::Position { tip, goal, clamp } => {
+                        let pos = self.segments[*tip].global_end;
+                        let mut d = *goal - pos;
+                        let length = d.length();
+                        if length > *clamp {
+                            d *= *clamp / length;
+                        }
+                        jacobian.set_betas(row, weight * d);
+                        let mut at = Some(*tip);
+                        while let Some(index) = at {
+                            let segment = &self.segments[index];
+                            let offset = segment.global_start - pos;
+                            for i in 0..segment.dofs {
+                                let axis = segment.axis(i) * weight;
+                                if segment.translational() {
+                                    jacobian.set_derivative(row, segment.dof + i, axis, 1e2);
+                                } else {
+                                    jacobian.set_derivative(row, segment.dof + i, offset.cross(axis), 1e0);
+                                }
+                            }
+                            at = segment.parent;
+                        }
+                    }
+                    SolverTaskKind::Orientation { tip, goal } => {
+                        let rotation = self.segments[*tip].global_rotation;
+                        let d = (*goal * rotation.transpose()).transpose();
+                        let at = |r: usize, c: usize| d.col(c)[r];
+                        let d_rot = -0.5 * DVec3::new(at(2, 1) - at(1, 2), at(0, 2) - at(2, 0), at(1, 0) - at(0, 1));
+                        jacobian.set_betas(row, weight * d_rot);
+                        let mut at = Some(*tip);
+                        while let Some(index) = at {
+                            let segment = &self.segments[index];
+                            for i in 0..segment.dofs {
+                                if segment.translational() {
+                                    jacobian.set_derivative(row, segment.dof + i, DVec3::ZERO, 1e2);
+                                } else {
+                                    jacobian.set_derivative(row, segment.dof + i, segment.axis(i) * weight, 1e0);
+                                }
+                            }
+                            at = segment.parent;
                         }
                     }
                 }
                 row += 3;
-            }
-            if let Some((goal, weight)) = orientation {
-                let rotation = self.segments[tip].global_rotation;
-                let d = (goal * rotation.transpose()).transpose();
-                let at = |r: usize, c: usize| d.col(c)[r];
-                let d_rot = -0.5 * DVec3::new(at(2, 1) - at(1, 2), at(0, 2) - at(2, 0), at(1, 0) - at(0, 1));
-                jacobian.set_betas(row, weight * d_rot);
-                for segment in self.segments.iter().rev() {
-                    for i in 0..segment.dofs {
-                        if segment.translational() {
-                            jacobian.set_derivative(row, segment.dof + i, DVec3::ZERO, 1e2);
-                        } else {
-                            jacobian.set_derivative(row, segment.dof + i, segment.axis(i) * weight, 1e0);
-                        }
-                    }
-                }
             }
             let mut norm = 0.0f64;
             loop {

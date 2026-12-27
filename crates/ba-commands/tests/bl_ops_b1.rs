@@ -993,13 +993,8 @@ return {{status: status, state: read()}};"#
                     "stock {name} step {index} status"
                 );
                 let moved = step["moved"].as_bool().unwrap();
-                let expected = if moved {
-                    json!(["FINISHED"])
-                } else {
-                    json!(["CANCELLED"])
-                };
                 assert_eq!(
-                    got["status"], expected,
+                    got["status"], step["status"],
                     "{name} step {index}: stock moved {moved}, native {:?}",
                     got["status"]
                 );

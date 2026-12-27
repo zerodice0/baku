@@ -625,7 +625,16 @@ mod tests {
         h.engine
             .create_constraint(cube, "COPY_ROTATION", "Turn")
             .unwrap();
-        let live = LiveContext::read(&h.engine);
+        // Blender makes a new constraint the active one.
+        assert_eq!(LiveContext::read(&h.engine).constraint, Some(true));
+
+        let mut bytes = h.engine.document().as_bytes().to_vec();
+        let document = h.engine.document();
+        let object = h.engine.value(cube).unwrap();
+        let second = object.list("constraints").nth(1).expect("two constraints");
+        let flag = second.int("flag") as u64;
+        poke(&mut bytes, document, second, "flag", flag & !(CONSTRAINT_ACTIVE as u64), 2);
+        let live = LiveContext::read(&NativeEngine::from_bytes(&bytes).unwrap());
         assert_eq!(
             live.constraint,
             Some(false),
@@ -637,18 +646,7 @@ mod tests {
         );
 
         // The second constraint as Blender marks the one its panel shows.
-        let mut bytes = h.engine.document().as_bytes().to_vec();
-        let document = h.engine.document();
-        let object = h.engine.value(cube).unwrap();
-        let second = object.list("constraints").nth(1).expect("two constraints");
-        poke(
-            &mut bytes,
-            document,
-            second,
-            "flag",
-            CONSTRAINT_ACTIVE as u64,
-            2,
-        );
+        poke(&mut bytes, document, second, "flag", flag | CONSTRAINT_ACTIVE as u64, 2);
         let marked = NativeEngine::from_bytes(&bytes).unwrap();
         let live = LiveContext::read(&marked);
         assert_eq!(live.active_name.as_deref(), Some("Cube"));

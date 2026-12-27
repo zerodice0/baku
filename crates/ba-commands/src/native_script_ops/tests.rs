@@ -3066,7 +3066,7 @@ fn records_describe_themselves() {
     );
     assert_eq!(
         bench.result("const out = []; for (const f of [() => D.images.load('/a.png'), () => D.libraries.write('/a.blend', [])]) { try { f(); out.push('ran'); } catch (e) { out.push(e.code); } } return out;"),
-        json!(["RNA_ERROR", "RNA_VALUE"])
+        json!(["RNA_CALL", "RNA_VALUE"])
     );
 }
 
@@ -3548,7 +3548,7 @@ fn half_done_work_is_not_left_behind() {
     // An image is the size it was asked for, or is not made.
     assert_eq!(
         bench.result("const made = D.images.new('Tex', 8, 4); const bad = []; for (const args of [['A', -5, 4], ['B', 8, NaN], ['C', 8], ['D', 8, 4, true], ['E', 1e9, 1e9]]) { try { D.images.new(...args); bad.push('made'); } catch (e) { bad.push(e.code); } } return [made.name, D.images.keys(), bad];"),
-        json!(["Tex", ["Tex"], ["RNA_RANGE", "RNA_VALUE", "RNA_VALUE", "RNA_ERROR", "RNA_RANGE"]])
+        json!(["Tex", ["Tex"], ["RNA_RANGE", "RNA_VALUE", "RNA_VALUE", "RNA_TYPE", "RNA_RANGE"]])
     );
     let image = bench.engine.find(Kind::Image, "Tex").unwrap();
     let pixels = bench.engine.image_pixels(image).unwrap();

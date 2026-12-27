@@ -100,6 +100,9 @@ pub(super) fn draw(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Reports) -
         2=>to_canvas.transform_point3((cur_lo+cur_span*((p-mask_lo)/mask_span)).extend(0.)),
         _=>((p-screen.0)/screen.1*100.).extend(0.),
     };
+    // The RNA EXEC path constrains its input to whole pixels. A live stroke's
+    // input, including points inserted between real motion events, is fractional.
+    let live=t.member_value("event").and_then(|e|e["annotation_live"].as_bool()).unwrap_or(false);
     let mut segments=vec![Vec::new()];
     for sample in samples {
         let Some(sample)=sample.as_object() else { return Err(ShimError::rna_type("invalid annotation stroke element")); };
@@ -107,7 +110,8 @@ pub(super) fn draw(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Reports) -
             None=>Vec2::ZERO,
             Some(v)=>{
                 let v=v.as_array().filter(|v|v.len()==2).ok_or_else(||ShimError::rna_type("mouse must be a pair"))?;
-                Vec2::new(number_value(&v[0],"mouse")? as i32 as f32,number_value(&v[1],"mouse")? as i32 as f32)
+                let [x,y]=[number_value(&v[0],"mouse")?,number_value(&v[1],"mouse")?];
+                if live {Vec2::new(x,y)} else {Vec2::new(x as i32 as f32,y as i32 as f32)}
             }
         };
         let pressure=sample.get("pressure").map(|v|number_value(v,"pressure")).transpose()?.unwrap_or(0.).clamp(0.,1.);

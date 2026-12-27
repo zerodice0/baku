@@ -28,15 +28,16 @@ pub enum MeshAttributeColumn {
 
 impl NativeEngine {
     pub fn point_geometry_attribute_new(
-        &mut self, h: Handle, name: &str, curve: bool, data_type: i16,
+        &mut self, h: Handle, name: &str, domain: u64, data_type: i16,
     ) -> Result<()> {
         use ba_blend::mesh::{ATTR_BYTE_COLOR, ATTR_FLOAT_COLOR, ATTR_QUATERNION, attribute_stride};
         let value = self.value(h)?;
-        let count = match (value.ty(), curve) {
-            ("Curves", true) => self.curves_curve_count(h)?,
-            ("Curves", false) => self.curves_point_count(h)?,
-            ("PointCloud", false) => usize::try_from(value.int("totpoint"))
+        let count = match (value.ty(), domain) {
+            ("Curves", 4) => self.curves_curve_count(h)?,
+            ("Curves", 0) => self.curves_point_count(h)?,
+            ("PointCloud", 0) => usize::try_from(value.int("totpoint"))
                 .map_err(|_| ShimError::invalid("negative point count"))?,
+            ("GreasePencil", 6) => self.gp_nodes(h, None, ba_blend::grease_pencil::LAYER)?.len(),
             _ => return Err(ShimError::rna_type("invalid attribute domain")),
         };
         let width = attribute_stride(data_type).ok_or_else(|| ShimError::value("invalid attribute type"))?;
@@ -48,7 +49,7 @@ impl NativeEngine {
             ATTR_QUATERNION => bytes.chunks_exact_mut(width).for_each(|q| super::put_f32(endian, q, 1.0)),
             _ => {}
         }
-        self.point_geometry_attribute_write(h, name, data_type as u64, if curve { 4 } else { 0 }, count, bytes)
+        self.point_geometry_attribute_write(h, name, data_type as u64, domain, count, bytes)
     }
 
     pub fn rna_geometry_attribute(

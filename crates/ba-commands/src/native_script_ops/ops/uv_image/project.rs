@@ -23,10 +23,6 @@ pub(super) fn external_edit(run: &mut Run<'_>, k: &Kw, t: &Targets, reports: &mu
         &path
     } else { raw };
     if raw.is_empty() { return Ok("CANCELLED"); }
-    if !Path::new(raw).extension().and_then(|e| e.to_str()).is_some_and(|e|
-        matches!(e.to_ascii_lowercase().as_str(), "bmp" | "exr" | "hdr" | "jpeg" | "jpg" | "png" | "tga" | "tif" | "tiff" | "webp")) {
-        return Err(ShimError::unsupported("external image editor accepts only supported image files"));
-    }
     if run.policy.rollback || run.policy.confined() {
         return Err(ShimError::unsupported("external image editing cannot run in an atomic or file-carried script"));
     }
@@ -34,7 +30,9 @@ pub(super) fn external_edit(run: &mut Run<'_>, k: &Kw, t: &Targets, reports: &mu
         Ok(p) => p.canonicalize()?,
         Err(error) => { reports.push(error.message); return Ok("CANCELLED"); }
     };
-    decode_bounded_image_pixels(&apidata::read_bounded(&file)?)?;
+    if apidata::read_bounded(&file).and_then(|data|decode_bounded_image_pixels(&data)).is_err() {
+        return Err(ShimError::unsupported("external image editor accepts only supported image files"));
+    }
     match launch(&file) {
         Ok(()) => Ok("FINISHED"),
         Err(message) => { reports.push(message); Ok("CANCELLED") }

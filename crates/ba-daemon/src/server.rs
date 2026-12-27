@@ -69,6 +69,7 @@ pub(crate) enum ActorMsg {
         /// queued since, so no job is ever wiped by it.
         scene_replace: bool,
         studio_attached: bool,
+        studio_enqueued: Option<Instant>,
     },
     StudioCancelFile(String),
     StudioJobs { cancel: Option<u64>, reply: Sender<Result<Value, CommandError>> },
@@ -1240,6 +1241,8 @@ fn connection_loop(
                 if scene_replace {
                     shared.begin_scene_replace();
                 }
+                let studio_enqueued=(studio.is_some() && req.cmd=="script.run"
+                    && req.params["params"]["_studioProfile"]==true).then(Instant::now);
                 let actor_gone = tx
                     .send(ActorMsg::Dispatch {
                         req: Box::new(req),
@@ -1248,6 +1251,7 @@ fn connection_loop(
                         gone: Arc::clone(&gone),
                         scene_replace,
                         studio_attached: studio.is_some(),
+                        studio_enqueued,
                     })
                     .is_err();
                 if actor_gone && scene_replace {

@@ -71,15 +71,14 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
     let material=object.material_slots.get(slot).map_or(0,|m|m.material);
     let local_origin=bounds[0]+cell*(Vec3::from_array(c.min.map(|x|x as f32))+Vec3::splat(0.5));
     let high=domain.int("flags")&2!=0;
-    let raw=domain.int("cache_data_format")==4;
-    let ext=if raw {"raw"}else{"uni"};
-    let vdb_format=domain.int("cache_data_format")==2;
+    let format=cache.volume_format(domain,false);
+    let noise_format=cache.volume_format(domain,true);
+    let extension=|format|match format {2=>"vdb",4=>"raw",_=>"uni"};
     let clipping=domain.float("clipping").max(0.);
     let velocity_scale = domain.float("velocity_scale");
-    let noise=cache.path("noise","density_noise",ext);
-    let noise_vdb=cache.path("noise","fluid_noise","vdb");
-    let use_noise=high && (noise.is_file() || (vdb_format && noise_vdb.is_file()));
-    if vdb_format && !use_noise {
+    let noise=cache.path("noise",if noise_format==2 {"fluid_noise"}else{"density_noise"},extension(noise_format));
+    let use_noise=high && noise.is_file();
+    if format==2 && !use_noise {
         let vdb=cache.path("data","fluid_data","vdb");
         if let Some(bytes)=read_vdb(&vdb,volume_limit(*remaining)) {
             charge(remaining,bytes.len().div_ceil(12))?;
@@ -91,15 +90,15 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
         }
     }
     let base=cache.path("data","fluid_data","vdb");
-    let archive=(vdb_format && base.is_file()).then(||ba_manta::cache::vdb::Archive::open(&base)).transpose()?;
-    let high_archive=(vdb_format && use_noise && noise_vdb.is_file()).then(||ba_manta::cache::vdb::Archive::open(&noise_vdb)).transpose()?;
+    let archive=(format==2 && base.is_file()).then(||ba_manta::cache::vdb::Archive::open(&base)).transpose()?;
+    let high_archive=(noise_format==2 && use_noise).then(||ba_manta::cache::vdb::Archive::open(&noise)).transpose()?;
     let high_scale=domain.int("noise_scale").max(1) as usize;
     let high_dims=c.dims.map(|n|n.saturating_mul(high_scale));
     let channels=[("density","density",Some("density_noise")),("temperature","heat",None),("flame","flame",Some("flame_noise")),
         ("color_r","color_r",Some("color_r_noise")),("color_g","color_g",Some("color_g_noise")),("color_b","color_b",Some("color_b_noise"))];
-    let read_column=|layer,channel,dims,budget| {
-        let path=cache.path(layer,channel,ext);
-        if raw {read_raw_scalar(&path,dims,budget)}else{read_scalar_bounded(&path,budget)}
+    let read_column=|layer,channel,dims,budget,format| {
+        let path=cache.path(layer,channel,extension(format));
+        if format==4 {read_raw_scalar(&path,dims,budget)}else{read_scalar_bounded(&path,budget)}
     };
     let mut volume=VolumeGeo { render_clipping: clipping, ..VolumeGeo::default() };
     for (name,base_name,high_name) in channels {
@@ -109,7 +108,7 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
                 if size(high_dims)>*remaining {charge(remaining,size(high_dims))?;}
                 vdb.scalar(channel,high_dims)?.map(|v|(high_dims,v))
             } else {
-                match read_column("noise",channel,high_dims,*remaining) {
+                match read_column("noise",channel,high_dims,*remaining,noise_format) {
                     Ok(f)=>Some(f),
                     Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
                     Err(e)=>return Err(e.into()),
@@ -122,7 +121,7 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
             let values=if values.is_none() && name!=base_name {vdb.scalar(base_name,c.dims)?}else{values};
             values.map(|v|(c.dims,v))
         } else {
-            match read_column("data",base_name,c.dims,*remaining) {
+            match read_column("data",base_name,c.dims,*remaining,format) {
                 Ok(f)=>Some(f),
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
                 Err(e)=>return Err(e.into()),
@@ -147,10 +146,10 @@ pub(in crate::blend_bridge) fn load(file: &ba_blend::Blend<'_>, cache:&Playback,
                 pack_volume_velocity(&mut volume, dims, cell, local_origin, velocity_scale, &vel, remaining)?;
             }
         } else {
-            let path = cache.path("data", "vel", ext);
+            let path = cache.path("data", "vel", extension(format));
             if path.is_file() {
                 if count.saturating_mul(3) > *remaining { charge(remaining, count.saturating_mul(3))?; }
-                let (stored, vel) = if raw { read_raw_vector(&path, dims)? }
+                let (stored, vel) = if format==4 { read_raw_vector(&path, dims)? }
                     else { read_vector_bounded(&path, count)? };
                 anyhow::ensure!(stored == dims, "smoke velocity differs from cached domain resolution");
                 pack_volume_velocity(&mut volume, dims, cell, local_origin, velocity_scale, &vel, remaining)?;

@@ -360,10 +360,8 @@ fn save_impl<const MODE: u8>(run: &mut Run<'_>, k: &Kw, t: &Targets, w: &mut Vec
         w.push("Unable to save an unsaved file with an empty or unset filepath property".into());
         return Ok(CANCELLED);
     }
-    let exit = flag(k,"exit",false)?;
-    if exit && !run.engine.screen_editor_attached() {
-        return Err(ShimError::unsupported("exit after save requires an attached editor"));
-    }
+    // Blender schedules exit in the window event loop; a background save still returns FINISHED.
+    let exit = MODE == 0 && flag(k,"exit",false)? && run.engine.screen_editor_attached();
     let incremental = flag(k,"incremental",false)?;
     if MODE==0 || MODE==3 {
         let mut name = path.as_os_str().to_os_string();

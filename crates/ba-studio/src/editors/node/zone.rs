@@ -10,10 +10,10 @@ pub(super) struct Zone {
 }
 
 impl Zone {
-    pub(super) fn read(rows:&Value)->Vec<Self> {
-        let parse=|v:&Value|v.as_u64().unwrap_or_default() as usize;
-        list(rows).map(|r|Self {input:parse(&r[0]),output:parse(&r[1]),members:list(&r[2]).map(parse).collect(),
-            children:list(&r[3]).map(parse).collect()}).collect()
+    pub(super) fn from_doc(rows:&[ba_ui_rpc::bku2::studio::Zone])->Vec<Self> {
+        rows.iter().map(|r|Self {input:r.input as usize,output:r.output as usize,
+            members:r.members.iter().map(|&n|n as usize).collect(),
+            children:r.children.iter().map(|&n|n as usize).collect()}).collect()
     }
 }
 

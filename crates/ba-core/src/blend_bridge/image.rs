@@ -217,6 +217,7 @@ fn relative(base: &Path, name: &str, bound: Option<&Path>) -> Result<Vec<u8>> {
         )),
         "expected a document-relative image path"
     );
+    crate::blend_bridge::note_external_lookup();
     let base = base.canonicalize()?;
     let root = bound.unwrap_or(&base);
     let path = base.join(relative).canonicalize()?;
@@ -465,6 +466,7 @@ pub(super) fn movie_texture(
     assets: &mut AssetIndex,
 ) -> Result<H> {
     ensure!(super::eval::external_reads_allowed(), "external movie access is disabled in file scripts");
+    crate::blend_bridge::note_external_lookup();
     let field = if image.field("filepath").is_some() { "filepath" } else { "name" };
     let raw = image.string(field).replace('\\', "/");
     let (candidate, bound) = if let Some(relative) = raw.strip_prefix("//") {

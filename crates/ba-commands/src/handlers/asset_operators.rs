@@ -2,9 +2,8 @@
 //! readers and writers behind `asset.import` and `asset.export`, called with the stock
 //! keywords. Each is bound to its operator in `native_script_ops::host_io`.
 //!
-//! A stock keyword the command has no equivalent for is refused by name, so an option never
-//! silently changes meaning. Files are read and written under the program's roots and kept in
-//! the run's journal, as the program's `fs.write` is.
+//! Unknown properties are rejected before the file operation. Files are read and written under
+//! the program's roots and kept in the run's journal, as the program's `fs.write` is.
 
 use super::assets::{Journal, SessionFiles};
 use crate::native_assets_ops::{self, NativeContext};
@@ -12,18 +11,21 @@ use crate::native_script_ops::HostIoCall;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 
-/// A stock operator keyword the native implementation has no equivalent for.
-fn unsupported(op: &str, key: &str, supported: &str) -> CommandError {
+fn unknown_keyword(op: &str, key: &str) -> CommandError {
     CommandError::new(
         ErrorCode::ValidationError,
-        format!(
-            "Operator '{op}': the option '{key}' is not supported by the native implementation"
-        ),
+        format!("Converting py args to operator properties:: keyword {key:?} unrecognized"),
     )
-    .with_hint(format!(
-        "The native {op} implements: {supported}. Drop '{key}', or call the ba command for it."
-    ))
     .with_details(json!({"op": op, "unsupported": key}))
+}
+
+/// Window Manager file-selector properties do not affect EXEC_DEFAULT.
+fn file_browser_key(key: &str) -> bool {
+    matches!(key, "check_existing" | "filter_blender" | "filter_backup" | "filter_image"
+        | "filter_movie" | "filter_python" | "filter_font" | "filter_sound" | "filter_text"
+        | "filter_archive" | "filter_btx" | "filter_alembic" | "filter_usd" | "filter_obj"
+        | "filter_volume" | "filter_folder" | "filter_blenlib" | "filemode"
+        | "display_type" | "sort_method")
 }
 
 /// The operator's `filepath`, which every one of these needs.
@@ -237,7 +239,7 @@ pub(crate) fn import_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             }
             // Console output and file browser state.
             "loglevel" | "filter_glob" | "ui_tab" | "check_existing" => {}
-            _ => return Err(unsupported(OP, key, "Blender's glTF import options")),
+            _ => return Err(unknown_keyword(OP, key)),
         }
     }
     let mut paths = Vec::new();
@@ -300,7 +302,7 @@ pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, Comma
                     format!("Operator '{OP}': invalid value {value} for '{key}': {expected}"),
                 ));
             }
-            None => return Err(unsupported(OP, key, "the keywords of Blender's FBX exporter")),
+            None => return Err(unknown_keyword(OP, key)),
         }
     }
     let Some(path) = path else {
@@ -396,7 +398,7 @@ fn fbx_import(call: &mut HostIoCall<'_>, op: &str, image_search: bool) -> Result
             "use_prepost_rot" => options.prepost_rotation = flag()?,
             // File browser state.
             "check_existing" | "filter_glob" | "ui_tab" => {}
-            _ => return Err(unsupported(op, key, "Blender's FBX import options")),
+            _ => return Err(unknown_keyword(op, key)),
         }
     }
     if manual {
@@ -488,12 +490,12 @@ fn mesh_import_operator(call: &mut HostIoCall<'_>, op: &str, what: &str) -> Resu
             "use_mesh_validate" if op == "wm.stl_import" => {
                 value.as_bool().ok_or_else(invalid)?;
             }
-            // File browser state.
-            "check_existing" | "filter_glob" => {}
+            "filter_glob" => {}
+            key if file_browser_key(key) => {}
             key if SHARED.contains(&key) || own.contains(&key) => {
                 params.insert(key.into(), value.clone());
             }
-            _ => return Err(unsupported(op, key, "Blender's import options")),
+            _ => return Err(unknown_keyword(op, key)),
         }
     }
     let extra: Vec<&str> = SHARED.iter().chain(own).copied().chain(["merge_vertices"]).collect();
@@ -596,12 +598,12 @@ fn mesh_export_operator(
                     params.insert(bound.into(), value.clone());
                 }
             }
-            // File browser state.
-            "check_existing" | "filter_glob" => {}
+            "filter_glob" => {}
+            key if file_browser_key(key) => {}
             key if SHARED.contains(&key) || own.contains(&key) => {
                 params.insert(key.into(), value.clone());
             }
-            _ => return Err(unsupported(op, key, "Blender's export options")),
+            _ => return Err(unknown_keyword(op, key)),
         }
     }
     let extra: Vec<&str> = SHARED
@@ -755,7 +757,8 @@ fn wm_library(call: &mut HostIoCall<'_>, link: bool) -> Result<Value, CommandErr
             "filepath" | "directory" | "filename" | "files" | "relative_path" | "link" | "pack" |
             "autoselect" | "instance_collections" | "instance_object_data" | "active_collection" |
             "do_reuse_local_id" | "set_fake" | "clear_asset_data" | "use_recursive" => {}
-            _ => return Err(unsupported(op, key, "directory/filename or filepath, and library placement options")),
+            key if file_browser_key(key) => {}
+            _ => return Err(unknown_keyword(op, key)),
         }
         if matches!(key.as_str(), "filepath" | "directory" | "filename") && !value.is_string() {
             return Err(invalid(&format!("'{key}' must be a string")));
@@ -866,10 +869,40 @@ pub(crate) fn object_make_override_poll(
     })
 }
 
-pub(crate) fn object_make_override(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-    if !call.kwargs.is_empty() {
-        return Err(unsupported("object.make_override_library", "collection", "use a linked active object or collection instance"));
+fn directly_placed_object(
+    engine: &ba_core::dom::NativeEngine,
+    object: ba_core::dom::Handle,
+) -> Result<bool, ba_core::dom::ShimError> {
+    use ba_core::dom::Kind;
+    for collection in engine.items(Kind::Collection) {
+        if engine.value(collection)?.ptr("id.lib") == 0
+            && engine.collection_items(collection, "objects")?.contains(&object)
+        {
+            return Ok(true);
+        }
     }
+    for scene in engine.items(Kind::Scene) {
+        if engine.value(scene)?.ptr("id.lib") == 0
+            && let Some(master) = engine.ptr(scene, "collection")?
+            && engine.collection_items(master, "objects")?.contains(&object)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn object_make_override(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    const OP: &str = "object.make_override_library";
+    if let Some(key) = call.kwargs.keys().find(|&key| key != "collection") {
+        return Err(unknown_keyword(OP, key));
+    }
+    let collection = call.kwargs.get("collection").map(|value| {
+        value.as_i64().and_then(|number| i32::try_from(number).ok()).map(|number| u64::from(number as u32))
+            .ok_or_else(|| CommandError::new(ErrorCode::ValidationError,
+                "Converting py args to operator properties: collection expected an int type")
+                .with_details(json!({"op": OP, "unsupported": "collection"})))
+    }).transpose()?.unwrap_or(0);
     let object = override_object(call.engine, &call.overrides["active"])
         .ok_or_else(|| CommandError::new(ErrorCode::ValidationError,
             "object.make_override_library: select a linked object or collection instance"))?;
@@ -890,8 +923,15 @@ pub(crate) fn object_make_override(call: &mut HostIoCall<'_>) -> Result<Value, C
         let root = if instance {
             engine.ptr(object, "instance_collection")?
                 .ok_or_else(|| ba_core::dom::ShimError::value("missing instance collection"))?
-        } else {
+        } else if directly_placed_object(engine, object)? {
             object
+        } else {
+            engine.library_find_session_uid(collection, Some("GR"))
+                .filter(|root| engine.value(*root).is_ok_and(|value| value.ptr("id.lib") != 0))
+                .ok_or_else(|| ba_core::dom::ShimError::value(format!(
+                    "Could not find an overridable root hierarchy for object '{}'",
+                    engine.value(object).map_or("", |value| value.id_name())
+                )))?
         };
         let editable = if instance {
             let mut arms = Vec::new();
@@ -919,7 +959,9 @@ pub(crate) fn object_make_override(call: &mut HostIoCall<'_>) -> Result<Value, C
             engine.library_replace_collection_instance(object, local)?;
         } else {
             engine.library_place_override(local)?;
-            engine.select(&[local], Some(local))?;
+            if root == object {
+                engine.select(&[local], Some(local))?;
+            }
         }
         engine.record_override_operations(false)?;
         Ok(())

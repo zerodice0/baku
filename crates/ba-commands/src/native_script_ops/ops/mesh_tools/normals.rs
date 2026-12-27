@@ -247,9 +247,8 @@ pub(super) fn tools(e:&mut NativeEngine,k:&Kw,t:&Targets,_:&mut Vec<String>)->Rn
                 let verts=state.domain_ids(0).count();
                 if faces==0 && verts==0 {continue;}
                 if copied || (faces!=1 && selected.len()!=1 && verts!=1) {
-                    use ba_core::dom::{BA_ERR_BLENDER,RNA_ERROR};
-                    return Err(ShimError::new(BA_ERR_BLENDER,RNA_ERROR,
-                        "Error: Can only copy one custom normal, vertex normal or face normal".into()));
+                    return Err(crate::native_script_ops::ops::mesh_edit::report_error(
+                        "Can only copy one custom normal, vertex normal or face normal"));
                 }
                 let normal=|l:usize|Vec3::from_array(out[l]);
                 if selected.len()==1 {

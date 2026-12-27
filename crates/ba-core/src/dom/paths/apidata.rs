@@ -819,22 +819,100 @@ impl NativeEngine {
         if v.ty() != "ViewLayer" {
             return Err(ShimError::value("expected a ViewLayer"));
         }
+        let dna = self.doc.blend().dna();
+        let object_layout = dna.find("Object").and_then(|sdna| {
+            let visibility = dna.path_layout(sdna, "visibility_flag")
+                .or_else(|| dna.path_layout(sdna, "restrictflag"))?;
+            let lib = dna.path_layout(sdna, "id.lib")?;
+            let override_library = dna.path_layout(sdna, "id.override_library")?;
+            Some((visibility.0, visibility.1, lib.0, override_library.0))
+        });
+        if matches!(filter, "selected_objects" | "selected_editable_objects") {
+            let view = crate::dom::view_data(Some(&self.doc.cache), layer.key, v);
+            let mut base_layout = None;
+            let mut out = Vec::with_capacity(view.selected.len());
+            for &base_old in view.selected.values() {
+                let Some(b) = v.local_get(base_old) else { continue; };
+                let (flag, object) = match base_layout {
+                    Some((object_offset, flag_offset, flag_size)) => {
+                        (b.uint_at(flag_offset, flag_size) as i64, b.ptr_at(object_offset))
+                    }
+                    None => {
+                        let layout = b.path_offset("object").and_then(|(object, _)| {
+                            b.path_layout("flag").map(|(flag, size, _)| (object, flag, size))
+                        });
+                        if let Some((object_offset, flag_offset, flag_size)) = layout {
+                            base_layout = Some((object_offset, flag_offset, flag_size));
+                            (b.uint_at(flag_offset, flag_size) as i64, b.ptr_at(object_offset))
+                        } else {
+                            (b.int("flag"), b.ptr("object"))
+                        }
+                    }
+                };
+                if object == 0 || flag & 1 == 0 {
+                    continue;
+                }
+                let Some(ob) = self.doc.blend().get(object) else { continue; };
+                let (visibility, editable) = match object_layout.filter(|_| ob.ty() == "Object") {
+                    Some((visibility_offset, visibility_size, lib_offset, override_offset)) => (
+                        ob.uint_at(visibility_offset, visibility_size) as i64,
+                        ob.ptr_at(lib_offset) == 0 || ob.ptr_at(override_offset) != 0,
+                    ),
+                    None => (
+                        object_visibility(ob),
+                        ob.ptr("id.lib") == 0 || ob.ptr("id.override_library") != 0,
+                    ),
+                };
+                let visible = graph_base_enabled(visibility, flag) && flag & (1 << 8) == 0;
+                if visible && (filter == "selected_objects" || editable) {
+                    out.push(self.handle(Key::id(ob.old()))?);
+                }
+            }
+            return Ok(out);
+        }
+        let mut base_layout = None;
         let mut out = Vec::new();
         for b in v.list("object_bases") {
-            let flag = b.int("flag");
-            let Some(ob) = b.follow("object") else {
+            let (flag, object) = match base_layout {
+                Some((object_offset, flag_offset, flag_size)) => {
+                    (b.uint_at(flag_offset, flag_size) as i64, b.ptr_at(object_offset))
+                }
+                None => {
+                    let layout = b.path_offset("object").and_then(|(object, _)| {
+                        b.path_layout("flag").map(|(flag, size, _)| (object, flag, size))
+                    });
+                    if let Some((object_offset, flag_offset, flag_size)) = layout {
+                        base_layout = Some((object_offset, flag_offset, flag_size));
+                        (b.uint_at(flag_offset, flag_size) as i64, b.ptr_at(object_offset))
+                    } else {
+                        (b.int("flag"), b.ptr("object"))
+                    }
+                }
+            };
+            if object == 0 {
+                continue;
+            }
+            let Some(ob) = self.doc.blend().get(object) else {
                 continue;
             };
-            let visibility = object_visibility(ob);
-            let editable = || ob.ptr("id.lib") == 0 || ob.ptr("id.override_library") != 0;
+            let (visibility, editable) = match object_layout.filter(|_| ob.ty() == "Object") {
+                Some((visibility_offset, visibility_size, lib_offset, override_offset)) => (
+                    ob.uint_at(visibility_offset, visibility_size) as i64,
+                    ob.ptr_at(lib_offset) == 0 || ob.ptr_at(override_offset) != 0,
+                ),
+                None => (
+                    object_visibility(ob),
+                    ob.ptr("id.lib") == 0 || ob.ptr("id.override_library") != 0,
+                ),
+            };
             let enabled = graph_base_enabled(visibility, flag);
             let visible = enabled && flag & (1 << 8) == 0;
             let include = match filter {
                 "selected_objects" => visible && flag & 1 != 0,
-                "selected_editable_objects" => visible && flag & 1 != 0 && editable(),
+                "selected_editable_objects" => visible && flag & 1 != 0 && editable,
                 "visible_objects" => visible,
                 "selectable_objects" => visible && visibility & 2 == 0 && flag & 4 != 0,
-                "editable_objects" => visible && editable(),
+                "editable_objects" => visible && editable,
                 "depsgraph" => enabled,
                 _ => true,
             };

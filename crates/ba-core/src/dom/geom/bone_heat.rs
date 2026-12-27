@@ -277,6 +277,9 @@ impl NativeEngine {
     pub fn object_parent_vertices(&self, object: Handle, evaluated: bool) -> Result<Vec<[f32; 3]>> {
         let ob = self.value(object)?;
         if ob.int("type") == 1 {
+            if evaluated && ob.int("mode") == 1 {
+                return Ok(Vec::new());
+            }
             return Ok(self.object_polygon_mesh(object, evaluated, &mut Vec::new())?
                 .map_or_else(Vec::new, |mesh| mesh.positions))
         }
@@ -377,7 +380,6 @@ impl NativeEngine {
 
     pub fn set_selected_vertex_parent(&mut self, parent: Handle, children: &[Handle], indices: &[usize]) -> Result<()> {
         let world = self.parenting_world(parent)?;
-        let object = self.value(parent)?;
         let vertices = self.object_parent_vertices(parent, true)?;
         let vertex = |i: usize| Vec3::from(vertices.get(i).copied().unwrap_or_default());
         let bind = match indices {
@@ -432,7 +434,7 @@ impl NativeEngine {
         }
         if kind == "ARMATURE_NAME" && armature && matches!(child_type,1|22|30) {
             let arm = self.value(parent)?.ptr("data");
-            let armature = self.document().armatures().find(|a| a.old == arm)
+            let armature = self.document().armature(arm)
                 .ok_or_else(|| ShimError::missing("armature"))?;
             let names = self.collection_items(child,"vertex_groups")?.into_iter()
                 .map(|group| self.value(group).map(|v| v.string("name").to_owned())).collect::<Result<Vec<_>>>()?;

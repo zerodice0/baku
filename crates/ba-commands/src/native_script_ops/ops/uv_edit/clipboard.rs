@@ -77,24 +77,36 @@ pub(super) fn copy(e:&mut NativeEngine,_:&Kw,t:&Targets)->Rna<&'static str> {
     OK
 }
 
-pub(super) fn paste(e:&mut NativeEngine,_:&Kw,t:&Targets)->Rna<&'static str> {
+pub(super) fn paste(e:&mut NativeEngine,_:&Kw,t:&Targets,reports:&mut Vec<String>)->Rna<&'static str> {
     let Some(source)=e.uv_clipboard() else {return OK;};
     let s=Settings::read(e)?;
     let mut matched=false;
+    let (mut skipped,mut total)=(0,0);
     for mut m in load(e,t,s)? {
         let mut changed=false;
         for i in islands(&m,s) {
+            total+=1;
+            let mut abandoned=false;
             for src in source.iter(){
-                if let Some(order)=src.matching_order(&i.graph).map_err(|err|ShimError::unsupported(err.to_string()))?{
-                    for (corners,j) in i.corners.iter().zip(order) {
-                        for &c in corners {m.coords[c]=src.coordinates()[j];}
+                match src.matching_order(&i.graph) {
+                    Ok(Some(order))=>{
+                        for (corners,j) in i.corners.iter().zip(order) {
+                            for &c in corners {m.coords[c]=src.coordinates()[j];}
+                        }
+                        changed=true;
+                        abandoned=false;
+                        break;
                     }
-                    changed=true;
-                    break;
+                    Ok(None)=>{},
+                    Err(_)=>abandoned=true,
                 }
             }
+            skipped+=usize::from(abandoned);
         }
         if changed {m.save_uv(e)?;matched=true;}
+    }
+    if skipped!=0 {
+        reports.push(format!("Skipped {skipped} of {total} island(s), geometry was too complicated to detect a match"));
     }
     if matched {OK}else{CANCEL}
 }

@@ -111,8 +111,9 @@ impl Editor for Outliner {
                 cx.client.invalidate(&key);
             }
             let labels=data_api&&self.value_column.as_ref().is_none_or(|(rev,f,_)|*rev!=revision||*f!=font);
-            let result=cx.client.query_versioned(&key,ROWS,json!({"area":area,"start":top,"end":bottom,"labels":labels,
-                "columns":keys,"users":state["users"],"mode":state["objectMode"],"page":page}));
+            let result=cx.client.panel_query_versioned(&key,ROWS,json!({"area":area,"start":top,"end":bottom,"labels":labels,
+                "columns":keys,"users":state["users"],"mode":state["objectMode"],"page":page}),
+                crate::client::PanelReadScope::MeshSelectionInvariant);
             let Some((version,Ok(result)))=result else {
                 ui.set_min_height(offset+self.count as f32*h);
                 ui.spinner();
@@ -379,7 +380,8 @@ fn row_icon(row: &Value) -> &'static str {
 
 fn state(cx: &mut Cx<'_>) -> Option<Value> {
     let area=cx.area;
-    fields::query(cx,&format!("outliner:state:{area}"),STATE_QUERY,json!({"area":area,"columns":COLUMNS.iter().map(|c|c.0).collect::<Vec<_>>() })).cloned()
+    cx.client.panel_query(&format!("outliner:state:{area}"),STATE_QUERY,json!({"area":area,"columns":COLUMNS.iter().map(|c|c.0).collect::<Vec<_>>() }),
+        crate::client::PanelReadScope::MeshSelectionInvariant).and_then(|r|r.as_ref().ok()).cloned()
 }
 
 fn row_op(cx: &mut Cx<'_>,id: &str,args: Value,event: Value) {

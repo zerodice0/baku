@@ -335,7 +335,6 @@ pub(super) fn browser<const MODE:u8>(run:&mut Run<'_>,k:&Kw,t:&Targets,reports:&
 }
 
 fn uninstall(run:&mut Run<'_>,repo:&pk::Repo,id:&str,manifest:&pk::Manifest) -> Rna<()> {
-    if repo.system {return Err(ShimError::unsupported("system extensions are read-only"));}
     let path=repo.dir.join(id);
     let trash=tempfile::tempdir_in(&repo.dir)?;
     fs::rename(&path,trash.path().join(id))?;

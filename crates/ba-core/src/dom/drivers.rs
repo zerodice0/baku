@@ -843,6 +843,48 @@ struct DriverTargetInfo {
     full_path: String,
 }
 
+/// One animated property: the block that stores its channels, its canonical path there, and
+/// the record and property that path resolves to.
+pub(super) struct Channel {
+    owner: Option<Handle>,
+    full_path: String,
+    record: Key,
+    leaf: String,
+}
+
+impl Channel {
+    /// Whether the text of `stored` rules this channel out. A rig has thousands of driven paths,
+    /// and resolving each one walks its bones.
+    fn excludes(&self, stored: &str) -> bool {
+        // Both spellings end with the property unless it is reached by a subscript.
+        if !self.leaf.ends_with(']') {
+            let name = self.leaf.rsplit(['.', ']']).next().unwrap_or(&self.leaf);
+            if !stored.trim_end().ends_with(name) {
+                return true;
+            }
+        }
+        matches!((self.pose_place(&self.full_path), self.pose_place(stored)), (Some(a), Some(b)) if a != b)
+    }
+
+    /// The bone and constraint names in `pose.bones["B"].leaf` or
+    /// `pose.bones["B"].constraints["C"].leaf`. Both are unique, so different names are different
+    /// records. None for a path that needs its escapes or pointers resolved.
+    fn pose_place<'a>(&self, path: &'a str) -> Option<(&'a str, Option<&'a str>)> {
+        if path.contains('\\') {
+            return None;
+        }
+        let (bone, rest) = path.strip_prefix("pose.bones[\"")?.split_once("\"]")?;
+        let (constraint, rest) = match rest.strip_prefix(".constraints[\"") {
+            Some(rest) => {
+                let (name, rest) = rest.split_once("\"]")?;
+                (Some(name), rest)
+            }
+            None => (None, rest),
+        };
+        (rest.strip_prefix('.').unwrap_or(rest) == self.leaf).then_some((bone, constraint))
+    }
+}
+
 impl NativeEngine {
     fn node_tree_path(&self, h: Handle) -> Result<Option<(Key, String)>> {
         self.node_tree_path_with_indices(h, false)
@@ -1003,6 +1045,9 @@ impl NativeEngine {
         let Ok(owner) = self.handle(target.target_key) else {
             return Vec::new();
         };
+        let channel = Channel {
+            owner: Some(owner), full_path: target.full_path.clone(), record: record.key, leaf: leaf.to_owned(),
+        };
         let Ok(value) = self.value(owner) else {
             return Vec::new();
         };
@@ -1011,29 +1056,37 @@ impl NativeEngine {
             .into_iter()
             .flat_map(|adt| adt.list("drivers"))
             .map(driver_curve_path)
-            .filter(|stored| {
-                *stored == target.full_path
-                    || self
-                        .resolve_record(owner, stored)
-                        .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
-            })
+            .filter(|stored| self.names_channel(&channel, stored))
             .collect()
     }
 
-    /// Whether the stored driver path `stored` names `path` on `h`.
-    pub(super) fn driver_names(&self, h: Handle, path: &str, stored: &str) -> bool {
+    /// The block whose animation data reaches `path` of `h`, and the path it uses.
+    pub(super) fn channel_path(&self, h: Handle, path: &str) -> Result<(Key, String)> {
+        self.driver_full_path(h, path).map(|target| (target.target_key, target.full_path))
+    }
+
+    /// The channel that animates `path` of `h`, to compare with stored paths.
+    pub(super) fn channel(&self, h: Handle, path: &str) -> Result<Channel> {
+        Ok(self.channel_at(self.driver_full_path(h, path)?, h, path))
+    }
+
+    fn channel_at(&self, target: DriverTargetInfo, h: Handle, path: &str) -> Channel {
         let h = self.driver_base(h, path);
-        let Ok(target) = self.driver_full_path(h, path) else {
-            return false;
-        };
-        let Ok(owner) = self.handle(target.target_key) else {
-            return false;
-        };
         let (record, leaf) = self.resolve_record(h, path).unwrap_or((h, path.to_owned()));
-        stored == target.full_path
-            || self
-                .resolve_record(owner, stored)
-                .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
+        Channel {
+            owner: self.handle(target.target_key).ok(), full_path: target.full_path, record: record.key, leaf,
+        }
+    }
+
+    /// Whether the stored path `stored` names `channel`. One property has several spellings,
+    /// so a path that differs is resolved, unless its text already names something else.
+    pub(super) fn names_channel(&self, channel: &Channel, stored: &str) -> bool {
+        stored == channel.full_path
+            || !channel.excludes(stored)
+                && channel.owner.is_some_and(|owner| {
+                    self.resolve_record(owner, stored)
+                        .is_ok_and(|(found, rest)| found.key == channel.record && rest == channel.leaf)
+                })
     }
 
     fn driver_record_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
@@ -1176,6 +1229,50 @@ impl NativeEngine {
                 target_key,
                 full_path: join(&prefix),
             });
+        }
+        if ty == "bConstraintTarget"
+            && let Some(owner) = self.document().get(h.owner())
+            && owner.ty() == "Object"
+        {
+            if let Some(pose) = owner.follow("pose") {
+                for channel in pose.list("chanbase") {
+                    for constraint in channel.list("constraints") {
+                        if let Some(index) = constraint
+                            .follow("data")
+                            .and_then(|data| data.list("targets").position(|target| target.old() == h.old()))
+                        {
+                            let prefix = format!(
+                                "pose.bones[\"{}\"].constraints[\"{}\"].targets[{}]",
+                                escape_rna_name(channel.string("name")),
+                                escape_rna_name(constraint.string("name")),
+                                index
+                            );
+                            return Ok(DriverTargetInfo {
+                                namespace_owner: h.owner(),
+                                target_key: Key::id(h.owner()),
+                                full_path: join(&prefix),
+                            });
+                        }
+                    }
+                }
+            }
+            for constraint in owner.list("constraints") {
+                if let Some(index) = constraint
+                    .follow("data")
+                    .and_then(|data| data.list("targets").position(|target| target.old() == h.old()))
+                {
+                    let prefix = format!(
+                        "constraints[\"{}\"].targets[{}]",
+                        escape_rna_name(constraint.string("name")),
+                        index
+                    );
+                    return Ok(DriverTargetInfo {
+                        namespace_owner: h.owner(),
+                        target_key: Key::id(h.owner()),
+                        full_path: join(&prefix),
+                    });
+                }
+            }
         }
         let id_old = h.owner();
         let owner = self

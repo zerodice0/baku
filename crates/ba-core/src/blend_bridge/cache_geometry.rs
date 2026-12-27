@@ -512,6 +512,7 @@ fn resolve_path(raw: &str, dir: &Path) -> Option<PathBuf> {
     {
         return None;
     }
+    crate::blend_bridge::note_external_lookup();
     let root = dir.canonicalize().ok()?;
     let resolved = root.join(relative).canonicalize().ok()?;
     resolved.starts_with(root).then_some(resolved)

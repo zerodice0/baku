@@ -5859,7 +5859,22 @@ impl NativeEngine {
         })
     }
 
-    /// Vertex group names on a mesh/object, in group-index order.
+    /// Create a new group with an attribute's positive point values. Unlike
+    /// the RNA assignment operator, attribute conversion does not clamp to one.
+    pub fn mesh_vertex_group_from_attribute(&mut self, object: Handle, name: &str, values: &[f64]) -> Result<()> {
+        let mesh=self.ptr(object,"data")?.ok_or_else(||ShimError::missing("mesh data"))?;
+        let vertices=self.mesh_attribute_domain_count(mesh,MeshAttributeDomain::Point)?;
+        if values.len()!=vertices {return Err(ShimError::value("attribute and point counts differ"));}
+        let index=self.mesh_vertex_group_names(object)?.len() as u32;
+        let ids=(0..vertices as i32).collect::<Vec<_>>();
+        let mut rows=self.mesh_weight_rows(mesh,&ids)?;
+        self.vertex_group_new(object,name)?;
+        for (row,&value) in rows.iter_mut().zip(values) {
+            if value>0. {row.push((index,value as f32));}
+        }
+        self.replace_mesh_weights(mesh,&rows)
+    }
+
     /// Replace all per-vertex group weights on `mesh` (resized to `weights.len()`),
     /// preserving the existing `vertex_group_names` list.
     pub(super) fn replace_mesh_weights(

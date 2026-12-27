@@ -72,6 +72,28 @@ impl IkTargets {
     }
 }
 
+#[derive(Clone)]
+struct ChainTarget {
+    tip: usize,
+    path: (String, i32),
+    targets: IkTargets,
+    angle: f32,
+    influence: f32,
+    ik: Option<IkSettings>,
+}
+
+struct LegacyTree {
+    bones: Vec<usize>,
+    parents: Vec<Option<usize>>,
+    targets: Vec<ChainTarget>,
+    stretch: bool,
+    iterations: usize,
+}
+
+struct LegacyGroup {
+    trees: Vec<LegacyTree>,
+}
+
 struct Chain {
     path: (String, i32),
     bones: Vec<usize>,
@@ -84,6 +106,7 @@ struct Chain {
     /// The tree of the iTaSC solver, which replaces the fields above but
     /// `bones`.
     tree: Option<Box<ItascTree>>,
+    legacy: Option<Box<LegacyGroup>>,
 }
 
 struct ItascTree {
@@ -112,7 +135,10 @@ struct Itasc {
 impl Chain {
     /// Every bone or object the chain reads besides its own bones.
     fn targets(&self) -> impl Iterator<Item = Target> + '_ {
-        self.tree.is_none().then(|| self.targets).into_iter().flat_map(IkTargets::iter)
+        let single = self.legacy.is_none() && self.tree.is_none();
+        single.then(|| self.targets).into_iter().flat_map(IkTargets::iter)
+            .chain(self.legacy.iter().flat_map(|group| &group.trees)
+                .flat_map(|tree| &tree.targets).flat_map(|target| target.targets.iter()))
             .chain(self.tree.iter().flat_map(|tree| &tree.targets).flat_map(|t| t.targets.iter()))
     }
 }
@@ -378,6 +404,9 @@ impl PosePlan {
         let itasc = owner.and_then(Itasc::read);
         let mut requests = Vec::new();
         let mut requested = Vec::new();
+        let mut legacy_trees: Vec<LegacyTree> = Vec::new();
+        let mut legacy_flags = vec![false; n];
+        let mut legacy_groups_meta: Vec<(usize, Vec<usize>, usize)> = Vec::new();
         for (channel_index, channel) in pose.channels.iter().enumerate() {
             let Some(&i) = names.get(&channel.name) else {
                 bail!("missing bone {}", channel.name)
@@ -392,6 +421,8 @@ impl PosePlan {
                     "transform constraint count mismatch"
                 );
             }
+            let mut legacy_tip = i;
+            let mut legacy_stop = false;
             let stretch_row = stretches.get(channel_index).map(Vec::as_slice);
             if let Some(row) = stretch_row {
                 ensure!(
@@ -492,7 +523,133 @@ impl PosePlan {
                     ));
                     continue;
                 }
-                let mut next = if spline.is_some() || c.data_flags & 1 != 0 {
+                if spline.is_none() {
+                    if legacy_stop {
+                        continue;
+                    }
+                    if c.data_flags & 1 == 0
+                        && let Some(parent) = armature.bones[legacy_tip].parent
+                    {
+                        legacy_tip = parent;
+                    }
+                    let mut chanlist = Vec::new();
+                    let mut next = Some(legacy_tip);
+                    while let Some(j) = next {
+                        legacy_flags[j] = true;
+                        chanlist.push(j);
+                        if chanlist.len() == c.chain_length || chanlist.len() > 255 {
+                            break;
+                        }
+                        next = armature.bones[j].parent;
+                    }
+                    if chanlist.is_empty() {
+                        continue;
+                    }
+                    let root = *chanlist.last().unwrap();
+                    let mut target = ChainTarget {
+                        tip: 0,
+                        path: path.clone(),
+                        targets,
+                        angle: c.pole_angle,
+                        influence: c.influence,
+                        ik,
+                    };
+                    legacy_flags[legacy_tip] = false;
+                    let mut merge_tree = None;
+                    for (index, tree) in legacy_trees.iter().enumerate() {
+                        if tree.bones.first() != Some(&root) {
+                            continue;
+                        }
+                        let mut all_in = true;
+                        for existing in &tree.targets {
+                            let tip_bone = tree.bones[existing.tip];
+                            if legacy_flags[tip_bone] {
+                                legacy_flags[tip_bone] = false;
+                            } else {
+                                all_in = false;
+                                break;
+                            }
+                        }
+                        if !all_in {
+                            merge_tree = Some(index);
+                            break;
+                        }
+                    }
+                    if let Some(index) = merge_tree {
+                        let tree = &mut legacy_trees[index];
+                        tree.iterations = tree.iterations.max(c.iterations);
+                        tree.stretch = tree.stretch && (c.data_flags & 16 == 0);
+                        let original = chanlist.len();
+                        let size = original.min(tree.bones.len());
+                        let (mut common, mut t) = (0usize, 0usize);
+                        while common < size && t < tree.bones.len() {
+                            while t < tree.bones.len()
+                                && tree.bones[t] != chanlist[original - common - 1]
+                            {
+                                t += 1;
+                            }
+                            if t >= tree.bones.len() {
+                                break;
+                            }
+                            while common < size
+                                && t < tree.bones.len()
+                                && tree.bones[t] == chanlist[original - common - 1]
+                            {
+                                common += 1;
+                                t += 1;
+                            }
+                        }
+                        let suffix = original - common;
+                        target.tip = tree.bones.len() + suffix.saturating_sub(1);
+                        if suffix > 0 {
+                            let suffix_root = chanlist[suffix - 1];
+                            let wanted_parent = armature.bones[suffix_root].parent;
+                            let old_len = tree.bones.len();
+                            let mut new_parent = old_len as isize;
+                            let mut parent = common as isize - 1;
+                            while parent < old_len as isize {
+                                if parent >= 0
+                                    && Some(tree.bones[parent as usize]) == wanted_parent
+                                {
+                                    new_parent = parent;
+                                    break;
+                                }
+                                parent += 1;
+                            }
+                            if new_parent == old_len as isize {
+                                new_parent = common as isize - 1;
+                            }
+                            for k in 0..suffix {
+                                let bone = chanlist[suffix - k - 1];
+                                tree.bones.push(bone);
+                                tree.parents.push(if k == 0 {
+                                    (new_parent >= 0).then_some(new_parent as usize)
+                                } else {
+                                    Some(old_len + k - 1)
+                                });
+                            }
+                        }
+                        tree.targets.push(target);
+                    } else {
+                        let mut bones = chanlist;
+                        bones.reverse();
+                        let len = bones.len();
+                        target.tip = len - 1;
+                        let parents = (0..len).map(|a| a.checked_sub(1)).collect();
+                        legacy_trees.push(LegacyTree {
+                            bones,
+                            parents,
+                            targets: vec![target],
+                            stretch: c.data_flags & 16 != 0,
+                            iterations: c.iterations,
+                        });
+                    }
+                    if c.influence != 0.0 {
+                        legacy_stop = true;
+                    }
+                    continue;
+                }
+                let mut next = if c.data_flags & 1 != 0 {
                     Some(i)
                 } else {
                     armature.bones[i].parent
@@ -523,13 +680,50 @@ impl PosePlan {
                     spline,
                     ik,
                     tree: None,
+                    legacy: None,
                 });
             }
+        }
+        let mut groups_by_root: std::collections::BTreeMap<usize, Vec<LegacyTree>> =
+            std::collections::BTreeMap::new();
+        for tree in legacy_trees {
+            if let Some(&root) = tree.bones.first() {
+                groups_by_root.entry(root).or_default().push(tree);
+            }
+        }
+        for (root, trees) in groups_by_root {
+            let mut bones = Vec::new();
+            for bone in trees.iter().flat_map(|tree| tree.bones.iter().copied()) {
+                if !bones.contains(&bone) {
+                    bones.push(bone);
+                }
+            }
+            let first = &trees[0].targets[0];
+            let index = chains.len();
+            for &bone in &bones {
+                if solved_by[bone].is_none() {
+                    solved_by[bone] = Some(n + index);
+                }
+            }
+            legacy_groups_meta.push((root, bones.clone(), index));
+            chains.push(Chain {
+                path: first.path.clone(),
+                bones,
+                targets: first.targets,
+                angle: first.angle,
+                influence: first.influence,
+                iterations: trees.iter().map(|tree| tree.iterations).max().unwrap_or(0),
+                spline: None,
+                ik: None,
+                tree: None,
+                legacy: Some(Box::new(LegacyGroup { trees })),
+            });
         }
         let mut joints = Vec::new();
         let posed = owner.and_then(|owner| owner.follow("pose"));
         if let Some(posed) = posed
-            && (!requests.is_empty() || chains.iter().any(|chain| chain.ik.is_some()))
+            && (!requests.is_empty()
+                || chains.iter().any(|chain| chain.ik.is_some() || chain.legacy.is_some()))
         {
             joints.resize(n, IkJoint::default());
             for channel in posed.list("chanbase") {
@@ -571,6 +765,7 @@ impl PosePlan {
                     spline: None,
                     ik: None,
                     tree: Some(Box::new(ItascTree { tree, specs, targets, state })),
+                    legacy: None,
                 });
             }
         }
@@ -620,15 +815,25 @@ impl PosePlan {
             }
         }
         for (i, chain) in chains.iter().enumerate() {
-            // A branched tree waits for every one of its bones.
-            let waited = if chain.tree.is_some() { chain.bones.len() } else { 1 };
+            // Branched and legacy trees wait for every one of their bones.
+            let waited = if chain.tree.is_some() || chain.legacy.is_some() { chain.bones.len() } else { 1 };
             ensure!(!chain.bones.is_empty(), "missing IK tip");
             for &bone in &chain.bones[chain.bones.len() - waited..] {
                 edge(bone, n + i);
             }
             for t in chain.targets() {
                 if let Target::Bone(j) = t {
-                    edge(solved_by[j].unwrap_or(j), n + i)
+                    let from = solved_by[j].unwrap_or(j);
+                    if from != n + i {
+                        edge(from, n + i);
+                    }
+                }
+            }
+        }
+        for (a, (root_a, bones_a, chain_a)) in legacy_groups_meta.iter().enumerate() {
+            for (root_b, bones_b, chain_b) in legacy_groups_meta.iter().skip(a + 1) {
+                if root_a < root_b && bones_a.iter().any(|bone| bones_b.contains(bone)) {
+                    edge(n + *chain_a, n + *chain_b);
                 }
             }
         }
@@ -838,6 +1043,7 @@ impl PosePlan {
         values: &crate::action::Values,
     ) -> Result<Vec<Mat4>> {
         self.evaluate_at(local, world, objects, values, 0., None)
+            .map(|(pose, _)| pose)
     }
 
     pub(crate) fn evaluate_at(
@@ -848,7 +1054,8 @@ impl PosePlan {
         values: &crate::action::Values,
         frame: f32,
         geometry: Option<&GeometryQuery<'_>>,
-    ) -> Result<Vec<Mat4>> {
+    ) -> Result<(Vec<Mat4>, Vec<(String, String, f32)>)> {
+        let mut stretch_writes: Vec<(String, String, f32)> = Vec::new();
         let bones = &self.armature.bones;
         ensure!(local.len() == bones.len(), "pose channel count");
         let world_inv = inverse(world)?;
@@ -899,7 +1106,10 @@ impl PosePlan {
                 let dirty = !state.ready || if let Some(chain) = chain {
                     // iTaSC carries joint values and caches between
                     // evaluations, so it runs every time.
-                    chain.tree.is_some() || world_changed || parameter(&chain.path)
+                    let path_changed = chain.legacy.as_ref().is_some_and(|group| {
+                        group.trees.iter().flat_map(|tree| &tree.targets).any(|target| parameter(&target.path))
+                    }) || parameter(&chain.path);
+                    chain.tree.is_some() || world_changed || path_changed
                         || chain.bones.iter().copied().any(bone) || chain.targets().any(target)
                 } else {
                     let target_with_parent = |t| target(t) || match t {
@@ -935,7 +1145,7 @@ impl PosePlan {
                 let chain = &self.chains[i - bones.len()];
                 // Blender's two IK solvers request the constraint target matrix with
                 // an object owner, then interpret it in world axes regardless of space.
-                let matrix = |spec: IkTargets, target: Target| -> Result<Mat4> {
+                let matrix = |spec: IkTargets, target: Target, pose: &[Mat4]| -> Result<Mat4> {
                     let m = match target {
                         Target::Object(id) => {
                             let o = object(&id)?;
@@ -971,10 +1181,78 @@ impl PosePlan {
                         None => m,
                     })
                 };
+                if let Some(group) = &chain.legacy {
+                    let mut done = vec![false; bones.len()];
+                    for tree in &group.trees {
+                        for &j in &tree.bones {
+                            if !done[j]
+                                && let Some(parent) = bones[j].parent
+                                && done[parent]
+                            {
+                                pose[j] = solve_bone(&self.armature, j, local[j], Some(pose[parent]))?;
+                            }
+                        }
+                        let saved: Vec<_> = tree.bones.iter().enumerate().map(|(a, &j)| {
+                            qsolver::SavedTreeBone {
+                                pose: pose[j],
+                                length: bones[j].length,
+                                rest: Mat3::from_cols_array_2d(&bones[j].bone_mat),
+                                joint: self.joints.get(j).copied().unwrap_or_default(),
+                                parent: tree.parents[a],
+                            }
+                        }).collect();
+                        let mut goals = Vec::with_capacity(tree.targets.len());
+                        let mut any_influence = false;
+                        for target in &tree.targets {
+                            let influence = values.get(&target.path).copied()
+                                .unwrap_or(target.influence).clamp(0.0, 1.0);
+                            any_influence |= influence != 0.0;
+                            let main = world_inv * matrix(target.targets, target.targets.main, &pose)?;
+                            let pole = match target.targets.pole {
+                                Some(p) => {
+                                    let m = matrix(target.targets, p, &pose)?;
+                                    Some(((world_inv * m.w_axis).truncate(), target.angle))
+                                }
+                                None => None,
+                            };
+                            let (position_weight, rotation_weight) = target.ik.map_or((1., 0.), |s| (
+                                if s.flags & 32 != 0 { s.position_weight } else { 0. },
+                                if s.flags & 2 != 0 && s.flags & 4 == 0 { s.rotation_weight } else { 0. },
+                            ));
+                            goals.push(qsolver::SavedGoal {
+                                tip: target.tip,
+                                target: main,
+                                pole,
+                                position_weight,
+                                rotation_weight,
+                                influence,
+                            });
+                        }
+                        if !any_influence {
+                            for &j in &tree.bones { done[j] = true; }
+                            continue;
+                        }
+                        let parent_pose = tree.bones.first()
+                            .and_then(|&j| bones[j].parent)
+                            .map(|p| (pose[p], bones[p].length));
+                        let solved = qsolver::solve_tree(&saved, &qsolver::SavedTreeTask {
+                            parent: parent_pose,
+                            goals,
+                            stretch: tree.stretch,
+                            iterations: tree.iterations.min(10_000),
+                        })?;
+                        for (&j, m) in tree.bones.iter().zip(solved) {
+                            ensure!(m.is_finite(), "invalid IK result");
+                            pose[j] = m;
+                            done[j] = true;
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(tree) = &chain.tree {
                     let solver = self.itasc.as_ref().context("missing iTaSC settings")?;
                     let samples = tree.targets.iter().map(|t| Ok(itasc::TargetSample {
-                        world: matrix(t.targets, t.targets.main)?,
+                        world: matrix(t.targets, t.targets.main, &pose)?,
                         influence: values.get(&t.path).copied().unwrap_or(t.influence).clamp(0.0, 1.0),
                         weight: t.ik.position_weight,
                         orient_weight: t.ik.rotation_weight,
@@ -982,7 +1260,7 @@ impl PosePlan {
                         mode: t.ik.mode,
                     })).collect::<Result<Vec<_>>>()?;
                     let pole = tree.targets.first()
-                        .and_then(|t| t.targets.pole.map(|pole| matrix(t.targets, pole)))
+                        .and_then(|t| t.targets.pole.map(|pole| matrix(t.targets, pole, &pose)))
                         .transpose()?;
                     let described = itasc::Chain {
                         armature: &self.armature,
@@ -1023,9 +1301,9 @@ impl PosePlan {
                     return Ok(());
                 }
                 let spec = chain.targets;
-                let target = world_inv * matrix(spec, spec.main)?;
+                let target = world_inv * matrix(spec, spec.main, &pose)?;
                 // The pole uses the same space and head/tail as the primary target.
-                let pole = spec.pole.map(|t| matrix(spec, t)).transpose()?
+                let pole = spec.pole.map(|t| matrix(spec, t, &pose)).transpose()?
                     .map(|m| ((world_inv * m.w_axis).truncate(), chain.angle));
                 // `CONSTRAINT_IK_*`: TIP 1, ROT 2, AUTO 4, STRETCH 16, POS 32.
                 let (position_weight, rotation_weight, stretch) = chain.ik.map_or((1., 0., false), |s| (
@@ -1293,7 +1571,7 @@ impl PosePlan {
                     // Child Of returns world space directly (SPACEONCE).
                     world_inv * constraints::child_of(c, owner, target, world)?
                 } else {
-                    let solved = constraints::evaluate_bone(
+                    let (solved, first_length) = constraints::evaluate_bone_tracked(
                         c,
                         owner,
                         target,
@@ -1302,6 +1580,9 @@ impl PosePlan {
                         owner_rotation_order,
                     )
                     .with_context(|| format!("{}: {}", b.name, c.name))?;
+                    if let Some(length) = first_length {
+                        stretch_writes.push((b.name.clone(), c.name.clone(), length));
+                    }
                     from_space(solved)?
                 };
                 // Influence is applied after converting back to world space.
@@ -1346,6 +1627,6 @@ impl PosePlan {
         for (i, _) in settled_bones.iter().enumerate().filter(|(_, c)| **c) {
             ensure!(settled(pose[i], self.saved[i]), "{CYCLIC}");
         }
-        Ok(pose)
+        Ok((pose, stretch_writes))
     }
 }

@@ -43,6 +43,7 @@ impl<'a> Source<'a> {
         {
             return Err("fluid-flow cache path must be document-relative");
         }
+        crate::blend_bridge::note_external_lookup();
         let root = dir
             .canonicalize()
             .map_err(|_| "fluid-flow document directory is missing")?;

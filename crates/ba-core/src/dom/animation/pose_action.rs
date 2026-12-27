@@ -418,9 +418,47 @@ impl NativeEngine {
             writes.push((target, property, custom, value));
         }
         if writes.is_empty() { return Ok(touched); }
+        // Batch the common pose channel writes into one edit instead of
+        // creating one delta transaction per property.
+        let mut simple = Vec::new();
+        let mut other = Vec::new();
+        for (target, property, custom, value) in writes {
+            let field_len = if custom.is_none() && self.value(target)?.ty() == "bPoseChannel" {
+                match property.as_str() {
+                    "location" => Some(("loc", 3)),
+                    "rotation_euler" => Some(("eul", 3)),
+                    "rotation_quaternion" => Some(("quat", 4)),
+                    "scale" => Some(("size", 3)),
+                    _ => None,
+                }
+            } else { None };
+            if let Some((field, len)) = field_len {
+                if let Some(items) = value.as_array() {
+                    let mut values = Vec::with_capacity(len);
+                    for index in 0..len {
+                        let Some(number) = items.get(index).and_then(Value::as_f64) else { break; };
+                        values.push(number as f32);
+                    }
+                    if values.len() == len {
+                        self.check_driven_indexed(target, &property, None)?;
+                        simple.push((target.key, field, values));
+                        continue;
+                    }
+                }
+            }
+            other.push((target, property, custom, value));
+        }
         self.transaction(|engine| {
             engine.defer_evaluation(|engine| {
-                for (target, property, custom, value) in writes {
+                if !simple.is_empty() {
+                    engine.edit(|edit| {
+                        for (key, field, values) in &simple {
+                            edit.floats(*key, field, values)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                for (target, property, custom, value) in other {
                     if let Some(key) = custom {
                         engine.idprop_set(target, &key, value)?;
                     } else {

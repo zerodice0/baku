@@ -64,7 +64,7 @@ pub(crate) fn with_scene_time(
 }
 
 pub use eval::{ExternalReadResolver, with_external_read_resolver, without_external_reads};
-pub(crate) use eval::{external_metadata, external_open, external_path, external_read, external_read_dir, external_reads_confined};
+pub(crate) use eval::{external_metadata, external_open, external_path, external_read, external_read_dir, external_reads_confined, note_external_lookup};
 pub(crate) fn implicit_external_reads_allowed() -> bool { eval::external_reads_allowed() }
 pub(crate) use eval::{SimzoneFiles, capture_simzone_frame, forget_simzone, simzone_disk_dir, simzone_scene_range};
 mod adaptive_subd;
@@ -1068,9 +1068,16 @@ fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
 
 #[derive(Default)]
 pub struct EvalCache(std::sync::Mutex<EvalCacheInner>, GeometryCache, AuthoredCages, rigs::SkinPrograms,
-                     particles::playback::Cache, rigid::Playback);
+                     particles::playback::Cache, rigid::Playback, std::sync::atomic::AtomicBool);
 
 impl EvalCache {
+    /// Whether an evaluation through this cache looked up a file outside the document.
+    /// Results it reuses may come from that file without another lookup.
+    pub(crate) fn external_reads(&self, since: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if eval::external_touches() != since { self.6.store(true, Relaxed); }
+        self.6.load(Relaxed)
+    }
     pub(crate) fn particle_playback(&self) -> &particles::playback::Cache { &self.4 }
     pub(crate) fn fluid_replay_frame(&self,domain:ba_blend::Value<'_>)->Option<i32> {self.1.fluid_replay_frame(domain)}
     pub(crate) fn remember_fluid_frame(&self,domain:ba_blend::Value<'_>,frame:i32) {self.1.remember_fluid_frame(domain,frame);}
@@ -3825,29 +3832,12 @@ fn mesh_input_hash(
                 &mut hasher,
             );
         }
-        // Ordinary visibility changes do not alter local modifier inputs.
-        // Fully disabled objects still use the authored cage.
-        if direct_stack {
-            hasher.update(&[u8::from(owner.hide_viewport && owner.hide_render)]);
-            // Per-object diagnostics are reused alongside the mesh.
-            hasher.update(&(owner.name.len() as u64).to_le_bytes());
-            hasher.update(owner.name.as_bytes());
-        } else {
-            hasher.update(
-                &[
-                    owner.hide_viewport,
-                    owner.hide_render,
-                    owner.hide_select,
-                    owner.hide_camera,
-                    owner.holdout,
-                    owner.shadow_catcher,
-                    owner.visible,
-                    owner.visibility.viewport(),
-                    owner.visibility.render(),
-                ]
-                .map(u8::from),
-            );
-        }
+        // Ordinary visibility changes do not alter an object's own modifier
+        // inputs; fully disabled objects still use the authored cage.
+        hasher.update(&[u8::from(owner.hide_viewport && owner.hide_render)]);
+        // Per-object diagnostics are reused alongside the mesh.
+        hasher.update(&(owner.name.len() as u64).to_le_bytes());
+        hasher.update(owner.name.as_bytes());
         hasher.update(&owner.duplicator_visibility_flag.to_le_bytes());
         hasher.update(&owner.transflag.to_le_bytes());
         frame_sensitive |= dep_time_dep(blend, owner.old, objects, &mut HashSet::new());

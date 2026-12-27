@@ -122,7 +122,7 @@ impl Renderer<'_, '_> {
     }
 
     fn select_modes(&mut self, ui: &mut Ui, node: &Node, style: &Style) {
-        let Some(state) = self.cx.client.query("record:active-mode", ACTIVE_MODE, json!({}))
+        let Some(state) = self.cx.client.panel_query("record:active-mode", ACTIVE_MODE, json!({}),crate::client::PanelReadScope::MeshSelectionInvariant)
             .and_then(|result|result.as_ref().ok()).cloned() else { return };
         if state["mode"] == "EDIT" {
             for (index,(icon,label,value)) in [
@@ -153,7 +153,7 @@ impl Renderer<'_, '_> {
         let area = self.cx.area;
         let key = format!("record:area-type:{area}");
         let current = self.cx.client
-            .query(&key, "return C.window.screen.areas[params.area]?.ui_type??''", json!({"area": area}))
+            .panel_query(&key, "return C.window.screen.areas[params.area]?.ui_type??''", json!({"area": area}),crate::client::PanelReadScope::SelectionInvariant)
             .and_then(|result| result.as_ref().ok())
             .and_then(Json::as_str)
             .unwrap_or_default()
@@ -188,7 +188,7 @@ impl Renderer<'_, '_> {
     }
 
     fn workspace_tabs(&mut self, ui: &mut Ui, node: &Node) {
-        let Some((active, names)) = self.cx.client.query("record:workspaces", WORKSPACES, Json::Null)
+        let Some((active, names)) = self.cx.client.panel_query("record:workspaces", WORKSPACES, Json::Null,crate::client::PanelReadScope::SelectionInvariant)
             .and_then(|result| result.as_ref().ok())
             .map(|value| {
                 let names: Vec<String> = value["names"].as_array().into_iter().flatten()
@@ -300,9 +300,9 @@ impl Renderer<'_, '_> {
             }
             if filled {
                 let item = format!("D.{collection}.get({})", Json::String(name.clone()));
-                let info = self.cx.client.query(&format!("record:id:{item}"),
+                let info = self.cx.client.panel_query(&format!("record:id:{item}"),
                     "const d=eval(params.id);return d?[d.users??0,d.use_fake_user===true,d.library!=null]:null",
-                    json!({"id": item}))
+                    json!({"id": item}),crate::client::PanelReadScope::SelectionInvariant)
                     .and_then(|result| result.as_ref().ok())
                     .cloned()
                     .unwrap_or_default();
@@ -494,7 +494,7 @@ impl Renderer<'_, '_> {
         let area = self.cx.area;
         let key = format!("record:area-kind:{area}");
         let kind = self.cx.client
-            .query(&key, "return C.window.screen.areas[params.area]?.type??''", json!({"area": area}))
+            .panel_query(&key, "return C.window.screen.areas[params.area]?.type??''", json!({"area": area}),crate::client::PanelReadScope::SelectionInvariant)
             .and_then(|result| result.as_ref().ok())
             .and_then(Json::as_str)
             .unwrap_or_default()
@@ -519,7 +519,7 @@ impl Renderer<'_, '_> {
         const STATUS: &str = "const v=C.preferences?.view;let t='';\
             if(v?.show_statusbar_stats===true) try{t=C.scene.statistics(C.view_layer)}catch{}\
             return [t,v?.show_statusbar_version!==false ? bpy.app.version_string : '', bpy.app.online_access===false]";
-        let Some(info) = self.cx.client.query("record:status-info", STATUS, Json::Null)
+        let Some(info) = self.cx.client.panel_query("record:status-info", STATUS, Json::Null,crate::client::PanelReadScope::Contextual)
             .and_then(|result| result.as_ref().ok())
         else {
             return;

@@ -653,14 +653,14 @@ impl Mesh {
         }
         // Radial traversal only schedules faces incident to a cut edge or an
         // existing vertex on the plane. Do not build radial rows elsewhere.
-        let mut incidence = FxHashMap::<_, Vec<_>>::default();
+        let mut incidence = FxHashMap::<u64, Vec<_>>::default();
         for (i, face) in self.faces.iter().enumerate() {
             for (j, (a, b)) in face.pairs().enumerate() {
                 let [a, b] = [a.vertex, b.vertex];
                 if (selected_vert[a] && d[a] == 0.) || (selected_vert[b] && d[b] == 0.)
                     || (d[a] < 0.) != (d[b] < 0.)
                 {
-                    incidence.entry(key(a, b)).or_default().push((i, j));
+                    incidence.entry(packed_edge(key(a, b))).or_default().push((i, j));
                 }
             }
         }
@@ -668,7 +668,7 @@ impl Mesh {
         self.edges.reserve(orig_edges.len());
         let mut half_edges=Vec::new();
         let mut cuts = FxHashMap::default();
-        let mut cut_edges = BTreeSet::new();
+        let mut cut_edges = FxHashSet::default();
         let mut output_edges = FxHashSet::default();
         let mut affected=vec![usize::MAX;self.faces.len()];
         let mut stack=Vec::new();
@@ -676,7 +676,7 @@ impl Mesh {
         if d.iter().zip(selected_vert).any(|(&d, &selected)| selected && d == 0.) {
             for &[a,b] in &orig_edges {
                 if d[a]!=0.&&d[b]!=0. {continue;}
-                let Some((last,rest))=incidence.get(&key(a,b)).and_then(|r|r.split_last()) else {continue;};
+                let Some((last,rest))=incidence.get(&packed_edge(key(a,b))).and_then(|r|r.split_last()) else {continue;};
                 // BM_LOOPS_OF_VERT visits the outgoing corners in disk then radial order.
                 for &(f,j) in std::iter::once(last).chain(rest) {
                     let v=self.faces[f].corners[j].vertex;
@@ -694,7 +694,7 @@ impl Mesh {
         for (i, [a, b]) in orig_edges.into_iter().enumerate() {
             let selected = tags.as_ref().map_or(selected_vert[a] && selected_vert[b], |tag| tag.edges[i]);
             if selected && d[a] != 0. && d[b] != 0. && (d[a] < 0.) != (d[b] < 0.) {
-                if let Some((last,rest))=incidence.get(&key(a,b)).and_then(|r|r.split_last()) {
+                if let Some((last,rest))=incidence.get(&packed_edge(key(a,b))).and_then(|r|r.split_last()) {
                     for &(f,_) in std::iter::once(last).chain(rest) {schedule(f);}
                 }
                 ensure!(self.positions.len() < LIMIT, "bisect exceeds mesh budget");
@@ -703,14 +703,14 @@ impl Mesh {
                 self.positions.push(self.positions[a] + (self.positions[b] - self.positions[a]) * t);
                 self.attrs.push_vert_interpolated(a, b, t, true);
                 self.attrs.propagate_edge_split(key(a, b), &[a, v, b]);
-                cuts.insert(key(a, b), (v, a, t));
+                cuts.insert(packed_edge(key(a, b)), (v, a, t));
                 if !remove(d[b]) {
                     self.edges.push([v, b]);
-                    if tags.is_some() { output_edges.insert(key(v, b)); }
+                    if tags.is_some() { output_edges.insert(packed_edge(key(v, b))); }
                 }
                 if !remove(d[a]) {
                     half_edges.push([a, v]);
-                    if tags.is_some() { output_edges.insert(key(a, v)); }
+                    if tags.is_some() { output_edges.insert(packed_edge(key(a, v))); }
                 }
             } else {
                 if selected {
@@ -722,7 +722,7 @@ impl Mesh {
                 }
                 if ![a,b].into_iter().any(|v| selected_vert[v] && remove(d[v])) {
                     self.edges.push([a, b]);
-                    if selected && (tags.is_some()||d[a]==0.&&d[b]==0.) { output_edges.insert(key(a, b)); }
+                    if selected && (tags.is_some()||d[a]==0.&&d[b]==0.) { output_edges.insert(packed_edge(key(a, b))); }
                 }
             }
         }
@@ -745,7 +745,7 @@ impl Mesh {
             let negative = face.corners.iter().any(|c| side(c.vertex) < 0.);
             let slot = affected[i];
             let split = slot != usize::MAX && positive && negative;
-            if !split && (cuts.is_empty() || !face.pairs().any(|(a, b)| cuts.contains_key(&key(a.vertex, b.vertex)))) {
+            if !split && (cuts.is_empty() || !face.pairs().any(|(a, b)| cuts.contains_key(&packed_edge(key(a.vertex, b.vertex))))) {
                 if !(inner && negative || outer && positive) {
                     if selected && let Some(tags) = &mut tags { tags.geom[2].push(self.faces.len()); }
                     self.faces.push(face);
@@ -773,7 +773,7 @@ impl Mesh {
             for (j, (a, b)) in face.pairs().enumerate() {
                 poly.push((a, side(a.vertex)));
                 data.push(ca[j].clone());
-                if let Some(&(v, start, t)) = cuts.get(&key(a.vertex, b.vertex)) {
+                if let Some(&(v, start, t)) = cuts.get(&packed_edge(key(a.vertex, b.vertex))) {
                     let next = (j + 1) % ca.len();
                     let forward = a.vertex == start;
                     let (u, w, near, far) = if forward { (a.uv,b.uv,j,next) } else { (b.uv,a.uv,next,j) };
@@ -810,10 +810,10 @@ impl Mesh {
                 else {split_faces[slot].push((face.child(corners),fa.clone(),rows));}
             }
         }
-        let mut edge_ids:FxHashSet<_>=self.edges.iter().map(|&[a,b]|key(a,b)).collect();
+        let mut edge_ids:FxHashSet<_>=self.edges.iter().map(|&[a,b]|packed_edge(key(a,b))).collect();
         for edges in split_edges.into_iter().rev() {
             for [a,b] in edges {
-                let k=key(a,b);
+                let k=packed_edge(key(a,b));
                 cut_edges.insert(k);
                 if edge_ids.insert(k) {self.edges.push([a,b]);}
             }
@@ -827,7 +827,8 @@ impl Mesh {
             }
         }
         if flag(op,"use_fill",false) {
-            cut_edges.extend(output_edges.iter().copied().filter(|&[a,b]| {
+            cut_edges.extend(output_edges.iter().copied().filter(|&k| {
+                let [a,b]=[(k>>32) as usize,(k&0xffff_ffff) as usize];
                 d.get(a).copied().unwrap_or(0.)==0. && d.get(b).copied().unwrap_or(0.)==0.
             }));
             let first=self.faces.len();
@@ -843,7 +844,7 @@ impl Mesh {
         self.rebuild(&FxHashSet::default());
         if let Some(tags) = tags {
             for (i, &[a, b]) in self.edges.iter().enumerate() {
-                let edge = key(a, b);
+                let edge = packed_edge(key(a, b));
                 let on_plane = |v| d.get(v).copied().unwrap_or(0.) == 0.;
                 if cut_edges.contains(&edge) || (output_edges.contains(&edge) && on_plane(a) && on_plane(b)) {
                     tags.cut[1].push(i);
@@ -869,17 +870,18 @@ impl Mesh {
         Ok(())
     }
 
-    fn bisect_fill_caps(&mut self,cut:&BTreeSet<Edge>,normal:Vec3)->Result<()> {
+    fn bisect_fill_caps(&mut self,cut:&FxHashSet<u64>,normal:Vec3)->Result<()> {
         if cut.is_empty() {return Ok(());}
+        let ordered: BTreeSet<Edge> = cut.iter().map(|&k| [(k>>32) as usize,(k&0xffff_ffff) as usize]).collect();
         let first=self.faces.len();
         let mut sides=FxHashMap::<Edge,Vec<(usize,usize)>>::default();
         for (f,face) in self.faces.iter().enumerate() {
             for (j,(a,b)) in face.pairs().enumerate() {
                 let e=key(a.vertex,b.vertex);
-                if cut.contains(&e) {sides.entry(e).or_default().push((f,j));}
+                if cut.contains(&packed_edge(key(e[0],e[1]))) {sides.entry(e).or_default().push((f,j));}
             }
         }
-        for ring in bisect_cap_rings(&self.positions,cut,normal)? {
+        for ring in bisect_cap_rings(&self.positions,&ordered,normal)? {
             let mut face=Face::new(ring);
             let edge=key(face.corners[0].vertex,face.corners[1].vertex);
             let duplicate=sides.get(&edge).is_some_and(|row|row.iter().any(|&(f,_)| {

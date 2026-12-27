@@ -307,9 +307,13 @@ struct CacheInner {
 
 fn scan_collection(value: Value<'_>) -> CollectionData {
     let mut data = CollectionData::default();
+    let mut ob_offset = None;
     for link in value.list("gobject") {
         let old = link.old();
-        let object = link.ptr("ob");
+        let object = match *ob_offset.get_or_insert_with(|| link.path_offset("ob").map(|(offset, _)| offset)) {
+            Some(offset) => link.ptr_at(offset),
+            None => link.ptr("ob"),
+        };
         if object != 0 {
             data.add_link(old, object);
         } else {
@@ -317,9 +321,16 @@ fn scan_collection(value: Value<'_>) -> CollectionData {
             data.links.push((old, 0));
         }
     }
+    let mut collection_offset = None;
     data.children = value
         .list("children")
-        .map(|link| (link.old(), link.ptr("collection")))
+        .map(|link| {
+            let child = match *collection_offset.get_or_insert_with(|| link.path_offset("collection").map(|(offset, _)| offset)) {
+                Some(offset) => link.ptr_at(offset),
+                None => link.ptr("collection"),
+            };
+            (link.old(), child)
+        })
         .collect();
     data
 }
@@ -332,15 +343,25 @@ fn active_view_layer_record<'a>(file: &'a Blend<'a>, scene: Value<'a>) -> Option
 
 fn scan_view(value: Value<'_>) -> ViewData {
     let mut data = ViewData::default();
+    let mut object_offset = None;
+    let mut flag_layout = None;
     for base in value.list("object_bases") {
-        data.positions.insert(base.old(), data.next_position);
+        let old = base.old();
+        data.positions.insert(old, data.next_position);
         data.next_position += 1;
-        let object = base.ptr("object");
+        let object = match *object_offset.get_or_insert_with(|| base.path_offset("object").map(|(offset, _)| offset)) {
+            Some(offset) => base.ptr_at(offset),
+            None => base.ptr("object"),
+        };
         if object != 0 {
-            data.add_base(object, base.old());
+            data.add_base(object, old);
         }
-        if base.int("flag") & 1 != 0 {
-            data.set_selected(base.old(), true);
+        let flags = match *flag_layout.get_or_insert_with(|| base.path_layout("flag").map(|(offset, size, _)| (offset, size))) {
+            Some((offset, size)) => base.uint_at(offset, size) as i64,
+            None => base.int("flag"),
+        };
+        if flags & 1 != 0 {
+            data.set_selected(old, true);
         }
     }
     data
@@ -1061,6 +1082,9 @@ struct Document {
     undo_bytes: usize,
     next_addr: u64,
     dirty: bool,
+    external_reads: bool,
+    /// A Stretch To constraint may still need its first evaluated length recorded.
+    stretch_unmeasured: bool,
     validate_library_geometry: bool,
     lazy: Arc<LazyDoc>,
 }
@@ -1098,10 +1122,12 @@ fn next_address(file: &Blend<'_>) -> u64 {
     next.max(max.saturating_add(8))
 }
 
-fn unlinked_mesh_copy(file: &Blend<'_>, old: u64) -> bool {
+fn unlinked_mesh_copy(file: &Blend<'_>, old: u64, new_objects: Option<&im::HashSet<u64>>) -> bool {
     file.mesh_origin(old).is_some()
         && file.get(old).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
-        && file.object_data_users(old).is_empty()
+        && file.object_data_users(old).iter().all(|object| {
+            new_objects.is_some_and(|objects| objects.contains(object))
+        })
 }
 
 /// A mesh's translation does not invalidate validation of its local geometry
@@ -1179,6 +1205,7 @@ impl Document {
         mesh_columns_validated: bool,
         read_authored: impl FnOnce() -> Result<Blend<'static>>,
     ) -> Result<Self> {
+        let external_start = crate::blend_bridge::eval::external_touches();
         let authored_rev = next_authored_rev();
         let driver_state;
         let plan_rev = authored_rev;
@@ -1385,6 +1412,8 @@ impl Document {
             editor_undo: previous.and_then(|d| d.editor_undo.clone()),
             undo_bytes: previous.map_or(0, |d| d.undo_bytes),
             dirty: mesh_columns_validated,
+            external_reads: false,
+            stretch_unmeasured: previous.is_some_and(|doc| doc.stretch_unmeasured),
             validate_library_geometry: false,
             lazy: Arc::new(LazyDoc::default()),
         };
@@ -1397,6 +1426,7 @@ impl Document {
         }
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
         doc.users_cache = Arc::new(std::sync::OnceLock::new());
+        doc.external_reads = doc.eval_cache.external_reads(external_start);
         Ok(doc)
     }
     fn tracking_result(&self) -> Option<&Document> {
@@ -1497,6 +1527,14 @@ impl Document {
         };
 
         let metadata_only = finished.metadata_only;
+        let plain_structure = finished.plain_objects.is_some();
+        let was_plain = self.plain_mesh_validated;
+        let was_topology = self.mesh_topology.is_some();
+        let created_objects: Vec<u64> = finished.delta.added.iter()
+            .filter(|block| block.owner.is_none() && block.code == *b"OB\0\0")
+            .map(|block| block.old)
+            .collect();
+        let copied_meshes: Vec<u64> = finished.delta.mesh_copies.iter().map(|&(copy, _)| copy).collect();
         let frame_bindings_changed = finished.delta.added.iter()
             .any(|row| row.owner.is_none() && row.code == *b"OB\0\0")
             || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys)
@@ -1532,6 +1570,15 @@ impl Document {
         } else {
             None
         };
+
+        let plain_mesh_basis = self.plain_mesh_validated && self.mesh_rows.is_none()
+            || (kind == Some(LocalEditKind::LocalModifier) && base.is_some()
+                && crate::blend_bridge::external_reads_confined()
+                // Confined lowering never records a shared render plan. Verify
+                // the authored basis here while the modifier list is unchanged.
+                && NativeEngine::validate_plain_mesh_scene(
+                    self.file.blend(), &self.path, (self.file.namespace(), self.file.document_id()), false,
+                ));
 
         if self.editor_undo.is_some() {
             let delta = &finished.delta;
@@ -1585,37 +1632,95 @@ impl Document {
         self.cache
             .apply_edit_classified(&finished.ops, &changed_kinds, &deleted_kinds);
 
-        if !metadata_only && (finished.mesh_topology.is_some() || finished.topology_neutral) {
-            if let Some(base) = base {
-                self.mesh_topology = Some(MeshTopologyEdits::new(base, self.plain_mesh_validated));
-            }
-            if let Some(edits) = &mut self.mesh_topology {
-                if let Some((mesh, proof)) = finished.mesh_topology {
-                    edits.record(mesh, proof);
+        if !metadata_only {
+            let keep_basis = finished.mesh_topology.is_some()
+                || finished.topology_neutral
+                || (plain_structure && (was_plain || was_topology));
+            if keep_basis {
+                let topology_base = self.mesh_topology.as_ref().map(|edits| edits.base).or(base);
+                if self.mesh_topology.is_none()
+                    && let Some(base) = topology_base
+                {
+                    self.mesh_topology = Some(MeshTopologyEdits::new(base, was_plain));
                 }
-                if finished.topology_neutral {
-                    edits.new_objects.extend(finished.ops.iter().filter_map(|op| match op {
-                        edit::CacheOp::ObjectCreated { old } => Some(*old),
-                        _ => None,
-                    }));
-                }
-            }
-        } else if !metadata_only {
-            self.mesh_topology = self.mesh_topology.take().and_then(|mut edits| {
-                (!finished.mesh_rows.is_empty() && finished.mesh_rows.iter().all(|(&(old, kind), rows)| {
-                    if kind == MeshEditKind::UnlinkedCopy {
-                        edits.record_rows(old, kind, &(0..0))
-                    } else {
-                        rows.spans().all(|span| edits.record_rows(old, kind, &span))
+                let mut keep = true;
+                if let Some(edits) = &mut self.mesh_topology {
+                    for &key in &finished.deleted {
+                        if !key.is_data() {
+                            let old = key.old;
+                            edits.unchecked.remove(&old);
+                            edits.meshes.remove(&old);
+                            edits.unlinked_copies.remove(&old);
+                            edits.new_objects.remove(&old);
+                            edits.positions.remove(&old);
+                        }
                     }
-                })).then_some(edits)
+                    if let Some((mesh, proof)) = finished.mesh_topology {
+                        edits.record(mesh, proof);
+                    }
+                    if finished.topology_neutral {
+                        edits.new_objects.extend(finished.ops.iter().filter_map(|op| match op {
+                            edit::CacheOp::ObjectCreated { old } => Some(*old),
+                            _ => None,
+                        }));
+                    }
+                    edits.new_objects.extend(created_objects.iter().copied());
+                    for &copy in &copied_meshes {
+                        edits.record(copy, MeshTopologyProof::Typed);
+                    }
+                    for (&(old, kind), rows) in &finished.mesh_rows {
+                        let ok = if kind == MeshEditKind::UnlinkedCopy {
+                            edits.record_rows(old, kind, &(0..0))
+                        } else {
+                            rows.spans().all(|span| edits.record_rows(old, kind, &span))
+                        };
+                        if !ok {
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+                if !keep {
+                    self.mesh_topology = None;
+                }
+            } else if !finished.mesh_rows.is_empty() {
+                self.mesh_topology = self.mesh_topology.take().and_then(|mut edits| {
+                    (finished.mesh_rows.iter().all(|(&(old, kind), rows)| {
+                        if kind == MeshEditKind::UnlinkedCopy {
+                            edits.record_rows(old, kind, &(0..0))
+                        } else {
+                            rows.spans().all(|span| edits.record_rows(old, kind, &span))
+                        }
+                    })).then_some(edits)
+                });
+            }
+        }
+
+        if let Some(edits) = &mut self.mesh_topology
+            && !edits.plain_base
+            && !edits.validated
+            && !edits.unchecked.is_empty()
+            && edits.unchecked.iter().all(|old| {
+                edits.meshes.get(old) == Some(&MeshTopologyProof::Typed)
+            })
+        {
+            let blend = self.file.blend();
+            let cache = &self.eval_cache;
+            let valid = edits.unchecked.iter().all(|&old| {
+                blend.get(old).is_some_and(|mesh| mesh.ty() == "Mesh" && mesh.ptr("key") == 0)
+                    && cache.authored_cage(blend, old).is_ok_and(|cage| {
+                        crate::blend_bridge::EvalCache::cage_valid_without_lowering(&cage)
+                    })
             });
+            if valid {
+                edits.validated = true;
+            }
         }
 
         if let Some(kind) = kind {
             if let Some(base) = base {
                 self.local_edits = Some(LocalEdits {
-                    kind, base, plain_mesh_basis: self.plain_mesh_validated && self.mesh_rows.is_none(),
+                    kind, base, plain_mesh_basis,
                     owners: im::HashSet::new(), pose_channels: im::HashMap::new(),
                     meshes: im::HashSet::new(), links: im::Vector::new(),
                     child_links: im::Vector::new(), bases: im::Vector::new(),
@@ -1779,6 +1884,8 @@ impl Document {
             undo_bytes: if previous.editor_undo.is_some() { usize::MAX } else { 0 },
             next_addr,
             dirty: true,
+            external_reads: true,
+            stretch_unmeasured: previous.stretch_unmeasured,
             validate_library_geometry: false,
             lazy: Arc::new(LazyDoc::default()),
         }
@@ -1826,17 +1933,20 @@ impl Document {
     }
 
     fn lower_document(&self, refresh: bool) -> Result<Document> {
+        let external_start = crate::blend_bridge::eval::external_touches();
         let mut doc = self.tracking_result().unwrap_or(self).clone();
         doc.lazy = Arc::new(LazyDoc::default());
         doc.tracking_writeback = self.tracking_result().is_some();
         let tracking_pending = rig_constraints::tracking_has_pending(doc.file.blend());
+        let stretch_pending = self.stretch_unmeasured && rig_constraints::stretch_has_pending(doc.file.blend());
+        doc.stretch_unmeasured = stretch_pending;
         doc.dirty = false;
         doc.validate_library_geometry = false;
         doc.evaluated = None;
         doc.local_edits = None;
         // Building a render snapshot does not change an already validated
         // authored cage. Preserve its proof only when nothing touched its rows.
-        doc.plain_mesh_validated &= !tracking_pending && doc.stacks.is_empty()
+        doc.plain_mesh_validated &= !tracking_pending && !stretch_pending && doc.stacks.is_empty()
             && doc.mesh_rows.is_none() && doc.mesh_topology.is_none();
         doc.mesh_rows = None;
         doc.mesh_topology = None;
@@ -1847,7 +1957,7 @@ impl Document {
             eprintln!("BA_MESH_PAGES lower rows={} confined={confined} tracking={} stacks={}",
                 self.mesh_rows.is_some(), tracking_pending || doc.tracking_writeback, self.stacks.len());
         }
-        if !confined && !tracking_pending && !doc.tracking_writeback && self.stacks.is_empty()
+        if (!confined || !self.external_reads) && !tracking_pending && !stretch_pending && !doc.tracking_writeback && self.stacks.is_empty()
             && let Some(edits) = &self.mesh_rows
             && let Some((snapshot, polygons)) = self.eval_cache.lower_position_edits(
                 &self.file, &self.path, self.plan_rev, edits,
@@ -1857,9 +1967,13 @@ impl Document {
                 Arc::clone(&snapshot), Vec::new(), polygons,
             ));
             doc.graph = snapshot;
+            doc.external_reads = doc.eval_cache.external_reads(external_start);
             return Ok(doc);
         }
-        if !confined && !tracking_pending && !doc.tracking_writeback && self.stacks.is_empty()
+        let local_edits_reusable = !confined || (!self.external_reads
+            && self.local_edits.as_ref().is_some_and(|edits| matches!(edits.kind,
+                LocalEditKind::Transform | LocalEditKind::Pose | LocalEditKind::LocalAnimation | LocalEditKind::ObjectName)));
+        if local_edits_reusable && !tracking_pending && !stretch_pending && !doc.tracking_writeback && self.stacks.is_empty()
             && let Some(edits) = &self.local_edits
             && let Some((sidecar, graph)) = eval::lower_local_edits(
                 &self.file, &self.path, &self.eval_cache, self.plan_rev, edits,
@@ -1867,6 +1981,7 @@ impl Document {
         {
             doc.file = sidecar;
             doc.graph = graph;
+            doc.external_reads = doc.eval_cache.external_reads(external_start);
             return Ok(doc);
         }
         if refresh && !confined {
@@ -1900,6 +2015,22 @@ impl Document {
                     doc.tracking_writeback = true;
                 }
             }
+            if stretch_pending {
+                let updates = rig_constraints::stretch_writebacks(
+                    patched.as_ref().unwrap_or(doc.file.blend()), &doc.path);
+                if !updates.is_empty() {
+                    let delta = rig_constraints::stretch_writeback_delta(doc.file.blend(), &updates)?;
+                    doc.file = Arc::new(doc.file.with_view_delta(delta)?);
+                    if let Some(patched) = &mut patched {
+                        let delta = rig_constraints::stretch_writeback_delta(patched, &updates)?;
+                        patched.apply_delta_in_place(delta)?;
+                    }
+                    doc.original = None;
+                    doc.authored_rev = next_authored_rev();
+                    doc.plan_rev = doc.authored_rev;
+                    doc.stretch_unmeasured = rig_constraints::stretch_has_pending(doc.file.blend());
+                }
+            }
             if let Some(patched) = patched {
                 let (sampled, graph) = eval::lower_blend_rev(
                     patched,
@@ -1929,6 +2060,7 @@ impl Document {
             Ok(())
         })?;
         doc.apply_stacks_only()?;
+        doc.external_reads = doc.eval_cache.external_reads(external_start);
         Ok(doc)
     }
     fn evaluation(&self) -> Result<&Document> {
@@ -2607,6 +2739,12 @@ impl NativeEngine {
     pub fn flush_confined_render(&mut self) -> Result<()> {
         self.materialize_pending_link()?;
         self.refresh_frame_data()?;
+        if !self.doc.dirty && !self.doc.external_reads
+            && self.doc.pending_frame.is_none() && self.doc.pending_bind.is_none()
+            && self.doc.pending_studio_props.is_empty()
+        {
+            return Ok(());
+        }
         let authored = self.doc.with_materialized_studio_edits()?;
         let next = authored.as_ref().unwrap_or(&self.doc).lower_document(false)?;
         self.publish_evaluation(next)
@@ -2614,7 +2752,14 @@ impl NativeEngine {
 
     fn finish_evaluation(&mut self, refresh: bool) -> Result<()> {
         if refresh && !self.doc.dirty && self.doc.stacks.is_empty()
-            && self.doc.eval_cache.can_reuse_static_snapshot(self.doc.plan_rev, &self.doc.graph)
+            && self.doc.pending_frame.is_none()
+            && self.doc.pending_bind.is_none()
+            && self.doc.pending_studio_props.is_empty()
+            && self.doc.tracking_result().is_none()
+            && !(self.doc.stretch_unmeasured && rig_constraints::stretch_has_pending(self.doc.file.blend()))
+            && (self.doc.eval_cache.can_reuse_static_snapshot(self.doc.plan_rev, &self.doc.graph)
+                || (!self.doc.external_reads
+                    && self.doc.graph.root() == self.store.head().root()))
         {
             return Ok(());
         }
@@ -2765,7 +2910,10 @@ impl NativeEngine {
                 };
                 match kind {
                     MeshEditKind::Uv | MeshEditKind::Color | MeshEditKind::Shading | MeshEditKind::Weights => true,
-                    MeshEditKind::UnlinkedCopy => unlinked_mesh_copy(self.doc.blend(), old),
+                    MeshEditKind::UnlinkedCopy => unlinked_mesh_copy(
+                        self.doc.blend(), old,
+                        self.doc.mesh_topology.as_ref().map(|edits| &edits.new_objects),
+                    ),
                     MeshEditKind::Positions => bulk::validated_position_ranges(mesh, rows),
                     _ => false,
                 }
@@ -2816,7 +2964,9 @@ impl NativeEngine {
         }
         *self.doc.lazy.topology_validation.get_or_init(|| {
             let file = self.doc.blend();
-            if edits.unlinked_copies.iter().any(|&old| !unlinked_mesh_copy(file, old)) {
+            if edits.unlinked_copies.iter().any(|&old| {
+                !unlinked_mesh_copy(file, old, Some(&edits.new_objects))
+            }) {
                 return false;
             }
             if edits.unchecked.is_empty() {
@@ -3818,19 +3968,33 @@ impl NativeEngine {
             return Ok(());
         }
         self.edit_view_state_indexed(|edit| {
-            let little_endian = edit.file.header().endian == ba_blend::Endian::Little;
-            for &(base, select) in changes {
-                let key = Key::data(layer.owner(), base);
-                let flags = edit.field(key, "flag")?;
-                let low = if little_endian { flags.first_mut() } else { flags.last_mut() };
-                let low = low.ok_or_else(|| ShimError::invalid("empty Base flag field"))?;
-                *low = (*low & !1) | u8::from(select);
-            }
+            edit.flag_column(layer.owner(), changes, "flag")?;
             if let Some(active) = active && edit.value(layer.key)?.ptr("basact") != active {
                 edit.ptr(layer.key, "basact", active)?;
             }
             Ok(())
         },Some((layer.key,changes)),false)
+    }
+
+    fn apply_view_flags(
+        &mut self,
+        layer: Handle,
+        updates: &[(u64, i64)],
+        selection: &[(u64, bool)],
+        active: Option<u64>,
+    ) -> Result<()> {
+        if updates.is_empty()
+            && active.is_none_or(|active| self.value(layer).is_ok_and(|view| view.ptr("basact") == active))
+        {
+            return Ok(());
+        }
+        self.edit_view_state_indexed(|edit| {
+            edit.word_column(layer.owner(), updates, "flag")?;
+            if let Some(active) = active && edit.value(layer.key)?.ptr("basact") != active {
+                edit.ptr(layer.key, "basact", active)?;
+            }
+            Ok(())
+        }, Some((layer.key, selection)), false)
     }
 
     pub fn select(&mut self, selected: &[Handle], active: Option<Handle>) -> Result<()> {

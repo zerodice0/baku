@@ -771,7 +771,7 @@ fn gpu_inputs(
                     .find(|h| h.old() == rig_val.old())
                     .ok_or("missing armature object")?;
                 let file = engine.document();
-                let Some(arm_parsed) = file.armatures().find(|a| a.old == arm_data.old()) else {
+                let Some(arm_parsed) = file.armature(arm_data.old()) else {
                     continue;
                 };
                 let mut bone_info: HashMap<&str, (usize, glam::Mat4, Option<String>)> =

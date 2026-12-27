@@ -285,11 +285,16 @@ impl UserPreferences {
         else { self.set_int(prev as u64,"next",next)?; }
         if next == 0 { self.set_int(owner,&format!("{path}.last"),prev)?; }
         else { self.set_int(next as u64,"prev",prev)?; }
-        let token = if path == "extension_repos" {
-            let token = self.int(addr, "access_token").unwrap_or(0) as u64;
+        let token_field = match path {
+            "extension_repos" => Some("access_token"),
+            "asset_libraries" => Some("auth_token"),
+            _ => None,
+        };
+        let token = token_field.and_then(|field| {
+            let token = self.int(addr, field)? as u64;
             self.records.get(&token).is_some_and(|record|record.header.code==DATA && record.header.sdna==0)
                 .then_some(token)
-        } else { None };
+        });
         self.records.remove(&addr);
         if let Some(token) = token { self.records.remove(&token); }
         self.order.retain(|&id|id!=addr && Some(id)!=token);

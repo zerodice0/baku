@@ -3,6 +3,15 @@ use super::geom::TriBvh;
 use glam::Vec3;
 use rayon::prelude::*;
 
+const DIRECT_MAX_ENTRIES: usize = 32_000_000;
+
+struct BandedFactor {
+    bandwidth: usize,
+    lower: Vec<f64>,
+    order: Vec<u32>,
+    inverse: Vec<u32>,
+}
+
 pub(super) struct Heat {
     offsets: Vec<usize>,
     neighbors: Vec<(usize, f64)>,
@@ -11,6 +20,7 @@ pub(super) struct Heat {
     pivots: Vec<f64>,
     sources: Vec<Vec<(usize, f64)>>,
     anchored: bool,
+    direct: Option<BandedFactor>,
 }
 
 struct Scratch {
@@ -31,6 +41,8 @@ pub(super) struct HeatSolve<'a> {
     from: usize,
     end: usize,
     normal_equations: bool,
+    solutions: Vec<Vec<f64>>,
+    solution_base: usize,
 }
 
 impl Heat {
@@ -187,7 +199,11 @@ impl Heat {
         let mut pivots = vec![0.; n];
         incomplete_cholesky(&offsets, &neighbors, &diagonal, &mut factor, &mut pivots);
         elapsed("preconditioner");
-        Self { offsets, neighbors, diagonal, factor, pivots, sources, anchored }
+        let direct = if anchored {
+            banded_factor(n, &offsets, &neighbors, &diagonal)
+        } else { None };
+        if direct.is_some() { elapsed("banded factor"); }
+        Self { offsets, neighbors, diagonal, factor, pivots, sources, anchored, direct }
     }
 
     pub(super) fn solver(&self, segments: Vec<usize>) -> HeatSolve<'_> {
@@ -197,12 +213,214 @@ impl Heat {
         let worker_bytes = n.saturating_mul(6 * size_of::<f64>());
         let count = (32 * 1024 * 1024 / worker_bytes.max(1))
             .min(rayon::current_num_threads()).min(segments.len()).clamp(1, 4);
-        let workers = if self.anchored && !segments.is_empty() {
+        let workers = if self.direct.is_none() && self.anchored && !segments.is_empty() {
             (0..count).map(|_| Scratch::new(n)).collect()
         } else {
             Vec::new()
         };
-        HeatSolve { system: self, segments, workers, next: 0, from: 0, end: 0, normal_equations: false }
+        HeatSolve {
+            system: self, segments, workers, next: 0, from: 0, end: 0,
+            normal_equations: false, solutions: Vec::new(), solution_base: 0,
+        }
+    }
+}
+
+fn bandwidth(offsets: &[usize], neighbors: &[(usize, f64)], inverse: &[u32]) -> usize {
+    let n = inverse.len();
+    let mut result = 0usize;
+    for i in 0..n {
+        let ri = inverse[i] as usize;
+        for &(j, _) in &neighbors[offsets[i]..offsets[i + 1]] {
+            let rj = inverse[j] as usize;
+            result = result.max(ri.abs_diff(rj));
+        }
+    }
+    result
+}
+
+fn bfs_last(
+    start: usize, offsets: &[usize], neighbors: &[(usize, f64)], degree: &[usize],
+    visited: &mut [bool], queue: &mut std::collections::VecDeque<usize>, scratch: &mut Vec<usize>,
+) -> usize {
+    let mut last = start;
+    visited[start] = true;
+    queue.push_back(start);
+    while let Some(u) = queue.pop_front() {
+        last = u;
+        scratch.clear();
+        for &(v, _) in &neighbors[offsets[u]..offsets[u + 1]] {
+            if !visited[v] { scratch.push(v); }
+        }
+        scratch.sort_unstable_by_key(|&v| degree[v]);
+        for &v in scratch.iter() {
+            if !visited[v] {
+                visited[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    last
+}
+
+fn rcm_order(offsets: &[usize], neighbors: &[(usize, f64)]) -> Vec<u32> {
+    use std::collections::VecDeque;
+    let n = offsets.len().saturating_sub(1);
+    let degree: Vec<usize> = (0..n).map(|i| offsets[i + 1] - offsets[i]).collect();
+    let mut seeds: Vec<u32> = (0..n as u32).collect();
+    seeds.sort_unstable_by_key(|&i| degree[i as usize]);
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut queue = VecDeque::new();
+    let mut scratch = Vec::new();
+    for &seed in &seeds {
+        let seed = seed as usize;
+        if visited[seed] { continue; }
+        let mut start = seed;
+        for _ in 0..2 {
+            let mut probe = vec![false; n];
+            let next = bfs_last(start, offsets, neighbors, &degree, &mut probe, &mut queue, &mut scratch);
+            if next == start { break; }
+            start = next;
+        }
+        visited[start] = true;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            order.push(u as u32);
+            scratch.clear();
+            for &(v, _) in &neighbors[offsets[u]..offsets[u + 1]] {
+                if !visited[v] { scratch.push(v); }
+            }
+            scratch.sort_unstable_by_key(|&v| degree[v]);
+            for &v in scratch.iter() {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+    order
+}
+
+fn banded_factor(
+    n: usize, offsets: &[usize], neighbors: &[(usize, f64)], diagonal: &[f64],
+) -> Option<BandedFactor> {
+    if n == 0 { return None; }
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    let mut inverse: Vec<u32> = (0..n as u32).collect();
+    let mut bw = bandwidth(offsets, neighbors, &inverse);
+    if n.saturating_mul(bw + 1) > DIRECT_MAX_ENTRIES {
+        let candidate = rcm_order(offsets, neighbors);
+        let mut candidate_inverse = vec![0u32; n];
+        for (new, &old) in candidate.iter().enumerate() { candidate_inverse[old as usize] = new as u32; }
+        let candidate_bw = bandwidth(offsets, neighbors, &candidate_inverse);
+        if n.saturating_mul(candidate_bw + 1) < n.saturating_mul(bw + 1) {
+            order = candidate;
+            inverse = candidate_inverse;
+            bw = candidate_bw;
+        }
+    }
+    let entries = n.checked_mul(bw + 1)?;
+    if entries > DIRECT_MAX_ENTRIES { return None; }
+    let width = bw + 1;
+    let mut lower = vec![0.0f64; entries];
+    for (new_row, &old) in order.iter().enumerate() {
+        let old = old as usize;
+        let base = new_row * width;
+        lower[base + bw] = diagonal[old];
+        for &(j, w) in &neighbors[offsets[old]..offsets[old + 1]] {
+            let col = inverse[j] as usize;
+            if col < new_row {
+                lower[base + bw - (new_row - col)] += w;
+            }
+        }
+    }
+    for i in 0..n {
+        let base = i * width;
+        let start = i.saturating_sub(bw);
+        for j in start..i {
+            let offset = bw - (i - j);
+            let mut sum = lower[base + offset];
+            let c0 = start.max(j.saturating_sub(bw));
+            if c0 < j {
+                let len = j - c0;
+                let ai = base + bw - (i - c0);
+                let bj = j * width + bw - (j - c0);
+                let mut dot = 0.0;
+                for t in 0..len { dot += lower[ai + t] * lower[bj + t]; }
+                sum -= dot;
+            }
+            let diag = lower[j * width + bw];
+            if !(diag > 0.0) || !diag.is_finite() { return None; }
+            lower[base + offset] = sum / diag;
+        }
+        let len = i - start;
+        let mut diag = lower[base + bw];
+        if len > 0 {
+            let mut dot = 0.0;
+            let begin = base + bw - len;
+            for t in 0..len { dot += lower[begin + t] * lower[begin + t]; }
+            diag -= dot;
+        }
+        if !(diag > 0.0) || !diag.is_finite() { return None; }
+        lower[base + bw] = diag.sqrt();
+    }
+    Some(BandedFactor { bandwidth: bw, lower, order, inverse })
+}
+
+impl BandedFactor {
+    fn solve_batch(&self, system: &Heat, bones: &[usize], out: &mut Vec<Vec<f64>>) {
+        let n = self.inverse.len();
+        let batch = bones.len();
+        if n == 0 || batch == 0 { out.clear(); return; }
+        let bw = self.bandwidth;
+        let width = bw + 1;
+        let mut y = vec![0.0f64; n * batch];
+        for (lane, &bone) in bones.iter().enumerate() {
+            for &(i, heat) in &system.sources[bone] {
+                let row = self.inverse[i] as usize;
+                y[row * batch + lane] = heat;
+            }
+        }
+        for row_index in 0..n {
+            let base = row_index * width;
+            let start = row_index.saturating_sub(bw);
+            let yi = row_index * batch;
+            for col in start..row_index {
+                let l = self.lower[base + bw - (row_index - col)];
+                let yc = col * batch;
+                for lane in 0..batch {
+                    y[yi + lane] -= l * y[yc + lane];
+                }
+            }
+            let diag = self.lower[base + bw];
+            for lane in 0..batch {
+                y[yi + lane] /= diag;
+            }
+        }
+        for row_index in (0..n).rev() {
+            let base = row_index * width;
+            let start = row_index.saturating_sub(bw);
+            let yi = row_index * batch;
+            let diag = self.lower[base + bw];
+            for lane in 0..batch {
+                y[yi + lane] /= diag;
+            }
+            for col in start..row_index {
+                let l = self.lower[base + bw - (row_index - col)];
+                let yc = col * batch;
+                for lane in 0..batch {
+                    y[yc + lane] -= l * y[yi + lane];
+                }
+            }
+        }
+        out.resize_with(batch, || vec![0.0f64; n]);
+        for row_index in 0..n {
+            let old = self.order[row_index] as usize;
+            for lane in 0..batch {
+                out[lane][old] = y[row_index * batch + lane];
+            }
+        }
     }
 }
 
@@ -224,6 +442,25 @@ impl HeatSolve<'_> {
     }
 
     pub(super) fn next(&mut self) -> Option<&[f64]> {
+        if let Some(factor) = self.system.direct.as_ref() {
+            if self.next == self.segments.len() { return None; }
+            if self.next == self.solution_base + self.solutions.len() {
+                let n = factor.inverse.len();
+                let batch_bytes = n.saturating_mul(size_of::<f64>());
+                let batch = (64 * 1024 * 1024 / batch_bytes.max(1)).clamp(1, 16);
+                let end = self.segments.len().min(self.next + batch);
+                let ids = self.segments[self.next..end].to_vec();
+                let started = std::env::var_os("BAKU_PROFILE_HEAT").map(|_| std::time::Instant::now());
+                factor.solve_batch(self.system, &ids, &mut self.solutions);
+                if let Some(started) = started {
+                    eprintln!("heat profile: direct batch {} bones {:.3} ms", ids.len(), started.elapsed().as_secs_f64() * 1000.);
+                }
+                self.solution_base = self.next;
+            }
+            let index = self.next - self.solution_base;
+            self.next += 1;
+            return Some(&self.solutions[index]);
+        }
         if self.workers.is_empty() || self.next == self.segments.len() { return None; }
         if self.next == self.end { self.prepare(); }
         if !self.workers[self.next - self.from].converged && !self.normal_equations {

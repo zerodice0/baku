@@ -130,6 +130,7 @@ fn with_session<T>(session: &mut Session<'_>, refs: &mut Refs, f: impl FnOnce() 
         max_heap_bytes: u64::MAX,
         asset_pins: Default::default(),
         held: Default::default(),
+        driven_writes: Default::default(),
         clean: checkpoint,
         modes: Default::default(),
         held_values: Default::default(),

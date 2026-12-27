@@ -48,7 +48,7 @@ mod tests {
         let moved=uv.map(|v|v+2.);
         e.mesh_attribute_set(mesh,"Atlas",Domain::Corner,MeshAttributeType::Float2,
             MeshAttributeValues::Floats(&moved))?;
-        assert_eq!(clipboard::paste(&mut e,&k,&target)?,"FINISHED");
+        assert_eq!(clipboard::paste(&mut e,&k,&target,&mut Vec::new())?,"FINISHED");
         let after=e.foreach_get_floats(mesh,"uv_layers","Atlas.uv",2)?;
         assert_eq!(&after[..8],&uv[..8]);
         assert_eq!(&after[8..],&moved[8..]);
@@ -93,9 +93,9 @@ pub(super) const OPS:&[Op]=&[
     uvop!("weld", weld),
     uvop!("remove_doubles", coordinates::merge,"threshold","use_unselected","use_shared_vertex"),
     uvop!("move_on_axis", coordinates::move_axis,"type","axis","distance"),
-    uvop!("copy_mirrored_faces", coordinates::copy_mirrored,"mesh_axis","uv_axis","precision"),
+    Op{id:"uv.copy_mirrored_faces",keys:&["mesh_axis","uv_axis","precision"],poll:edit_uv,run:coordinates::copy_mirrored},
     uvop!("copy", clipboard::copy),
-    uvop!("paste", clipboard::paste),
+    Op{id:"uv.paste",keys:&[],poll:edit_uv,run:clipboard::paste},
     Op{id:"uv.cursor_set",keys:&["location"],poll:cursor::set_poll,run:|e,k,t,_|cursor::set(e,k,t)},
     Op{id:"uv.snap_cursor",keys:&["target"],poll:cursor::poll,run:|e,k,t,_|cursor::snap(e,k,t)},
     uvop!("hide", hide,"unselected"),
@@ -653,15 +653,25 @@ fn select_overlap(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
 }
 
 fn rip(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str>{
-    super::uv_image::rip(e,t,location(k,"location")?.as_vec2(),glam::Vec2::ZERO,None)
+    super::uv_image::rip(e,t,location(k,"location")?.as_vec2(),None)
 }
 fn rip_move(e:&mut NativeEngine,k:&Kw,t:&Targets,reports:&mut Vec<String>)->Rna<&'static str>{
     let empty=Kw::new();
-    let nested=|key|k.get(key).map_or(Ok(&empty),|v|v.as_object().ok_or_else(||ShimError::value(format!("'{key}={v}' expects an object"))));
+    let nested=|key|k.get(key).map_or(Ok(&empty),|v|v.as_object().ok_or_else(||ShimError::rna_type(format!("'{key}={v}' expects an object"))));
+    let validate=|name:&str,keys:&[&str],props:&Kw|{
+        if let Some(key)=props.keys().find(|key|!keys.contains(&key.as_str())){
+            return Err(ShimError::rna_type(format!("'{name}': unexpected keyword argument '{key}'")));
+        }
+        Ok(())
+    };
     let r=nested("UV_OT_rip")?;
-    for (k,v) in r{if !["location","mirror","release_confirm","use_accurate"].contains(&k.as_str()){return Err(ShimError::unsupported(format!("'UV_OT_rip.{k}={v}' is not supported")));}}
-    let movement=nested("TRANSFORM_OT_translate")?;
-    for (k,v) in movement{if k!="value"{return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.{k}={v}' is not supported for UV rip")));}}
-    let delta=super::mesh_edit::json_vec(movement.get("value"),glam::DVec3::ZERO)?.truncate().as_vec2();
-    super::uv_image::rip(e,t,location(r,"location")?.as_vec2(),delta,Some(reports))
+    validate("UV_OT_rip",&["location","mirror","release_confirm","use_accurate"],r)?;
+    let translate=super::transform::OPS.iter().find(|op|op.id=="transform.translate").unwrap();
+    let mut movement=nested("TRANSFORM_OT_translate")?.clone();
+    validate("TRANSFORM_OT_translate",translate.keys,&movement)?;
+    movement.entry("mirror").or_insert(Value::Bool(false));
+    movement.entry("use_proportional_edit").or_insert(Value::Bool(false));
+    let status=super::uv_image::rip(e,t,location(r,"location")?.as_vec2(),Some(reports))?;
+    if status!="FINISHED" {return Ok(status);}
+    (translate.run)(e,&movement,t,reports)
 }

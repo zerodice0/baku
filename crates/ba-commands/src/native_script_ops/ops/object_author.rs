@@ -482,18 +482,8 @@ fn duplicate_move(e: &mut NativeEngine, a: &Map<String, Value>, t: &Targets, def
 }
 
 fn constraint_name(kind: &str) -> Rna<&'static str> {
-    Ok(match kind {
-        "CAMERA_SOLVER" => "Camera Solver", "FOLLOW_TRACK" => "Follow Track", "OBJECT_SOLVER" => "Object Solver",
-        "COPY_LOCATION" => "Copy Location", "COPY_ROTATION" => "Copy Rotation", "COPY_SCALE" => "Copy Scale",
-        "COPY_TRANSFORMS" => "Copy Transforms", "LIMIT_DISTANCE" => "Limit Distance", "LIMIT_LOCATION" => "Limit Location",
-        "LIMIT_ROTATION" => "Limit Rotation", "LIMIT_SCALE" => "Limit Scale", "MAINTAIN_VOLUME" => "Maintain Volume",
-        "TRANSFORM" => "Transformation", "TRANSFORM_CACHE" => "Transform Cache", "CLAMP_TO" => "Clamp To",
-        "DAMPED_TRACK" => "Damped Track", "LOCKED_TRACK" => "Locked Track",
-        "STRETCH_TO" => "Stretch To", "TRACK_TO" => "Track To", "ACTION" => "Action", "ARMATURE" => "Armature",
-        "CHILD_OF" => "Child Of", "FLOOR" => "Floor", "FOLLOW_PATH" => "Follow Path", "PIVOT" => "Pivot",
-        "SHRINKWRAP" => "Shrinkwrap", "GEOMETRY_ATTRIBUTE" => "Geometry Attribute",
-        _ => return Err(ShimError::rna_type(format!("'{kind}' is not an enum item of 'type'"))),
-    })
+    super::super::rna::animation::constraint_display_name(kind)
+        .ok_or_else(|| ShimError::rna_type(format!("'{kind}' is not an enum item of 'type'")))
 }
 
 fn constraint_object(e: &NativeEngine, t: &Targets, _: &str) -> bool {

@@ -18,16 +18,16 @@ pub(super) fn binding_count(device: &w::Device, library: &Library<'_>) -> Option
     let limits = device.limits();
     let images = &library.images;
     let count = NonZeroU32::new(u32::try_from(images.len()).ok()?)?;
-    if count.get() > limits.max_binding_array_elements_per_shader_stage
-        || count.get().saturating_add(2) > limits.max_sampled_textures_per_shader_stage
-        || limits.max_samplers_per_shader_stage < 9 {
+    let max_count = limits.max_binding_array_elements_per_shader_stage.min(limits.max_sampled_textures_per_shader_stage.saturating_sub(2));
+    if count.get() > max_count || limits.max_samplers_per_shader_stage < 9 {
         return None;
     }
     let mut material = images.iter().copied().filter(|image| image.is_material()).peekable();
     material.peek()?;
     let float_filtering = features.contains(w::Features::FLOAT32_FILTERABLE);
-    material.all(|image| image.width.max(image.height) <= limits.max_texture_dimension_2d
-        && (image.is_unorm8() || float_filtering)).then_some(count)
+    if !material.all(|image| image.width.max(image.height) <= limits.max_texture_dimension_2d
+        && (image.is_unorm8() || float_filtering)) { return None; }
+    NonZeroU32::new(count.get().checked_next_power_of_two().unwrap_or(max_count).min(max_count))
 }
 
 impl ImageLayout {
@@ -70,13 +70,15 @@ impl ImageLayout {
         Self { layout, samplers, dummy }
     }
 
-    pub fn bind(&self, device: &w::Device, queue: &w::Queue, library: &Library<'_>) -> w::BindGroup {
+    pub fn bind(&self, device: &w::Device, queue: &w::Queue, library: &Library<'_>, capacity: NonZeroU32) -> w::BindGroup {
         let mut bytes = Vec::new();
         let views: Vec<_> = library.images.iter().map(|&image| {
             if image.is_material() { upload_image(device, queue, image, &library.texels, &mut bytes) }
             else { self.dummy.clone() }
         }).collect();
-        let resources: Vec<_> = views.iter().collect();
+        let mut resources = Vec::with_capacity(capacity.get() as usize);
+        resources.extend(views.iter());
+        resources.resize(capacity.get() as usize, &self.dummy);
         let entries = std::array::from_fn::<_, 9, _>(|i| w::BindGroupEntry {
             binding: i as u32,
             resource: if i == 0 { w::BindingResource::TextureViewArray(&resources) }

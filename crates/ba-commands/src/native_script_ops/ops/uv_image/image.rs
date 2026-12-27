@@ -396,7 +396,7 @@ pub(super) fn encoded(px: &ImagePixels, fmt: &str, precision: u32) -> Rna<Vec<u8
 pub(super) fn transform<const OP: u8>(run: &mut Run<'_>, k: &Kw, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     let h = image_required(run.engine, t)?;
     let source = run.engine.value(h)?.int("source");
-    if matches!(source, 3 | 5) { return Err(ShimError::unsupported("the selected movie or render buffer cannot be edited")); }
+    if source == 5 { return Err(ShimError::unsupported("the selected render buffer cannot be edited")); }
     let x = OP == 0 && operator_bool(k, "use_flip_x", false)?;
     let y = OP == 0 && operator_bool(k, "use_flip_y", false)?;
     let angle = if OP == 1 { choice(k, "degrees", "90", &["90", "180", "270"])? } else { "" };
@@ -438,7 +438,7 @@ pub(super) fn transform<const OP: u8>(run: &mut Run<'_>, k: &Kw, t: &Targets, _:
         if OP == 3 { target.get_or_insert([current.width, current.height]); }
         if OP == 0 && !x && !y { continue; }
         if (OP == 2 && !invert.contains(&true)) || (OP == 3 && target == Some([current.width, current.height])) {
-            if source == 2 {
+            if matches!(source, 2 | 3) {
                 let index = frame(run.engine,t).unwrap_or_else(|| run.engine.value(h).map_or(1, |v| v.int("lastframe").max(1)));
                 run.engine.image_editor_store_sequence_frame(h,index,current)?;
             } else {
@@ -469,7 +469,7 @@ pub(super) fn transform<const OP: u8>(run: &mut Run<'_>, k: &Kw, t: &Targets, _:
             }
             result
         };
-        if source == 2 {
+        if matches!(source, 2 | 3) {
             let index = frame(run.engine, t).unwrap_or_else(|| run.engine.value(h).map_or(1, |v| v.int("lastframe").max(1)));
             run.engine.image_editor_store_sequence_frame(h, index, Arc::new(result))?;
         } else {

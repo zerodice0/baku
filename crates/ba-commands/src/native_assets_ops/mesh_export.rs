@@ -192,8 +192,8 @@ pub(super) fn export(
     started: Instant,
 ) -> Result<Value, CommandError> {
     if animate && format == Format::Ply {
-        return Err(super::export::unsupported(
-            "The native ply writer exports the current frame only",
+        return Err(invalid(
+            "PLY exports a single frame",
             "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb, .gltf, .fbx or .obj.",
         ));
     }

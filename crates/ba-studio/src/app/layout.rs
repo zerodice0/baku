@@ -33,6 +33,7 @@ pub(super) const SCREEN:&str=r#"
 const w=C.window,s=w?.screen,scene=C.scene;
 function safe(f,v) { try { return f()??v; } catch (_) { return v; } }
 return {workspace:w?.workspace?.name??'',screen:s?.name??'',workspaces:Array.from(D.workspaces,w=>w.name),
+    file_generation:D._studio_file_generation,
     mode:C.mode??'OBJECT',object:C.object?.type??'',
     active:C.object?.name??'',filepath:D.filepath??'',
     filename:scene?.name??'',scene:scene?.session_uid??0,frame:scene?.frame_current??1,
@@ -72,6 +73,7 @@ return {workspace:w?.workspace?.name??'',screen:s?.name??'',workspaces:Array.fro
 pub(super) struct Snapshot {
     pub workspace:String,
     pub screen:String,
+    pub file_generation:u64,
     pub workspaces:Vec<String>,
     pub areas:Vec<Surface>,
     pub mode:String,

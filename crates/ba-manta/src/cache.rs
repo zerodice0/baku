@@ -85,14 +85,26 @@ pub struct Configuration {
 }
 impl Configuration {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let mut bytes=[0;204];
+        Self::read_with_legacy_format(path).map(|(config,_)|config)
+    }
+
+    /// Whether the configuration predates the shared data/noise/particle format.
+    pub fn read_with_legacy_format(path: &Path) -> io::Result<(Self,bool)> {
+        let mut bytes=[0;200];
         let mut stream=GzDecoder::new(File::open(path)?);
         stream.read_exact(&mut bytes)?;
-        if stream.read(&mut [0])?!=0 {return Err(invalid("invalid C01 configuration size"));}
+        let mut version=[0;4];
+        let legacy=stream.read(&mut version[..1])?==0;
+        if !legacy {
+            stream.read_exact(&mut version[1..])?;
+            if version!=*b"C01\0" || stream.read(&mut [0])?!=0 {
+                return Err(invalid("invalid fluid cache configuration version"));
+            }
+        }
         let mut r=ReadBytes(&bytes);
         let config=Self {active_fields:r.int()?,dims:r.dims()?,dx:r.float()?,dt:r.float()?,p0:r.vec()?,p1:r.vec()?,dp0:r.vec()?,shift:r.ints()?,object_shift:r.vec()?,matrix:r.vec()?,base_dims:r.dims()?,min:r.ints()?,max:r.ints()?,color:r.vec()?,time_total:r.float()?};
-        if r.take(4)? != b"C01\0" || config.dx <= 0. {return Err(invalid("invalid C01 fluid configuration"));}
-        Ok(config)
+        if config.dx<=0. {return Err(invalid("invalid fluid cache cell size"));}
+        Ok((config,legacy))
     }
     pub fn write(&self,path:&Path) -> io::Result<()> {
         write_gzip(path,|w| {

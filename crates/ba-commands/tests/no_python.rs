@@ -231,13 +231,13 @@ fn scripts_a_file_carries_never_run() {
         assert_eq!(ran(), Vec::<String>::new(), "session.open");
 
         // The file operators replace the open file as Blender's do. use_scripts still finds no
-        // interpreter, whichever file they read.
-        // A registered block that is no Psychoscript program fails the open as a whole.
+        // interpreter, whichever file they read; a registered Python block is reported and left
+        // unrun rather than failing the open.
         for (op, args, status) in [
             ("wm.open_mainfile", format!("{{filepath: {}}}", json!(blend)), "FINISHED"),
-            ("wm.open_mainfile", format!("{{filepath: {}, use_scripts: true}}", json!(blend)), "CANCELLED"),
+            ("wm.open_mainfile", format!("{{filepath: {}, use_scripts: true}}", json!(blend)), "FINISHED"),
             ("wm.revert_mainfile", "{}".to_string(), "FINISHED"),
-            ("wm.revert_mainfile", "{use_scripts: true}".to_string(), "CANCELLED"),
+            ("wm.revert_mainfile", "{use_scripts: true}".to_string(), "FINISHED"),
             ("wm.read_homefile", "{}".to_string(), "FINISHED"),
             ("wm.read_factory_settings", "{}".to_string(), "FINISHED"),
         ] {

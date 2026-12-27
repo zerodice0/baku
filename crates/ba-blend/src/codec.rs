@@ -1034,23 +1034,27 @@ impl EditHistory {
             + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len()
             + delta.shared_data_runs.iter().map(|run| run.rows).sum::<usize>();
         let parent = std::mem::replace(&mut self.revision, revision);
-        if count > MAX_BLOCKS_PER_EDIT {
-            // Bulk selection may change thousands of Base blocks of one
-            // Scene. Preserve the owner without retaining every edited block.
-            if let Some(&(owner, sample, _)) = delta.changed_data.first()
-                && count == delta.changed_data.len()
-                && delta.changed_data.iter().all(|&(id, _, _)| id == owner)
-            {
-                self.push(parent, vec![(owner, Some(sample), true)]);
-            } else {
-                self.reset(revision);
-            }
-            return;
-        }
         if delta.added.iter().any(|block| {
             block.old == 0 || (block.owner.is_none() && !is_tracked_id(block.code, block.old))
         }) {
             self.reset(revision);
+            return;
+        }
+        if count > MAX_BLOCKS_PER_EDIT {
+            // Bulk columns may change thousands of blocks of one owner. Keep
+            // the affected owners and let their payload comparison decide.
+            let mut owners = Vec::new();
+            owners.extend(delta.deleted_ids.iter().copied());
+            owners.extend(delta.changed_ids.iter().map(|&(id, _)| id));
+            owners.extend(delta.deleted_data.iter().map(|&(id, _)| id));
+            owners.extend(delta.changed_data.iter().map(|&(id, _, _)| id));
+            owners.extend(delta.shared_data.iter().map(|&(id, _, _)| id));
+            owners.extend(delta.shared_data_runs.iter().map(|run| run.owner));
+            owners.extend(delta.added.iter().map(|block| block.owner.unwrap_or(block.old)));
+            owners.sort_unstable();
+            owners.dedup();
+            let blocks = owners.into_iter().map(|owner| (owner, None, true)).collect();
+            self.push(parent, blocks);
             return;
         }
         let mut blocks = Vec::with_capacity(count);

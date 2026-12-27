@@ -5,13 +5,8 @@ use crate::layout_data;
 use egui::Ui;
 
 /// The items of the menu class `id`; a pick runs in the region it belongs to.
-pub(crate) fn entries(ui: &mut Ui, cx: &mut Cx<'_>, id: &str) {
-    let region = match id {
-        "CLIP_MT_select_graph" | "SEQUENCER_MT_image" | "SEQUENCER_MT_preview_context_menu" => "PREVIEW",
-        "DOPESHEET_MT_channel_context_menu" | "NLA_MT_channel_context_menu" => "CHANNELS",
-        _ => "WINDOW",
-    };
-    let (shown, action) = layout_data::menu(ui, cx, id);
+pub(crate) fn entries(ui: &mut Ui, cx: &mut Cx<'_>, id: &str, region: &'static str) {
+    let (shown, action) = layout_data::menu_in(ui, cx, id, region);
     if let Some(action) = action {
         cx.host.push(HostRequest::Operator {
             id: action.id, args: action.args, exec: action.exec, region, members: action.context,

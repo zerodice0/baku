@@ -28,7 +28,8 @@ struct Frame {
 struct Pipeline {
     gpu: Arc<GpuContext>,
     layout: w::BindGroupLayout,
-    raster: [OnceCell<Raster>; 2],
+    shaders: [OnceCell<w::ShaderModule>; 2],
+    raster: OnceCell<Raster>,
     sampled: RefCell<Option<SampledRaster>>,
     volume: OnceCell<VolumePass>,
     depth_copy: OnceCell<w::ComputePipeline>,
@@ -36,11 +37,10 @@ struct Pipeline {
 }
 
 struct Raster {
-    module: w::ShaderModule,
     layout: w::PipelineLayout,
-    simple_inputs: bool,
-    surface: OnceCell<w::RenderPipeline>,
-    curves: OnceCell<w::RenderPipeline>,
+    indexed: bool,
+    surface: [OnceCell<w::RenderPipeline>; 2],
+    curves: [OnceCell<w::RenderPipeline>; 2],
     sky: OnceCell<w::RenderPipeline>,
 }
 
@@ -56,7 +56,8 @@ struct VolumePass {
 }
 
 impl VolumePass {
-    fn new(device: &w::Device, frame: &w::BindGroupLayout) -> Self {
+    fn new(gpu: &GpuContext, frame: &w::BindGroupLayout) -> Self {
+        let device = &gpu.device;
         let types = [
             w::BindingType::Buffer { ty: w::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
             w::BindingType::Buffer { ty: w::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
@@ -74,13 +75,15 @@ impl VolumePass {
         });
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Storm volume shader"),
-            source: w::ShaderSource::Wgsl(concat!(include_str!("storm.wgsl"), "\n", include_str!("sample_manual.wgsl"),
-                "\n", include_str!("program.wgsl"), "\n", include_str!("volume.wgsl")).into()),
+            source: w::ShaderSource::Wgsl(concat!(include_str!("frame.wgsl"), "\n", include_str!("volume.wgsl")).into()),
         });
+        const CACHE: &str = "storm-volume";
+        let cache = gpu.pipeline_cache(CACHE);
         let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
             label: Some("Storm volumes"), module: &shader, layout: Some(&pipeline_layout), entry_point: Some("raymarch"),
-            compilation_options: Default::default(), cache: None,
+            compilation_options: Default::default(), cache: cache.as_ref(),
         });
+        gpu.save_pipeline_cache(CACHE);
         Self { layout, pipeline }
     }
 }
@@ -124,44 +127,58 @@ impl Pipeline {
             let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor { label: Some("Storm film inputs"), entries: &layout_entries });
             let environment = dome::Environment::new(device);
             if let Some(error) = pollster::block_on(error.pop()) { return Err(ShimError::value(format!("Storm GPU: {error}"))); }
-            let result = Arc::new(Self { gpu, layout, raster: Default::default(), sampled: RefCell::new(None),
+            let result = Arc::new(Self { gpu, layout, shaders: Default::default(), raster: OnceCell::new(), sampled: RefCell::new(None),
                 volume: OnceCell::new(), depth_copy: OnceCell::new(), environment });
             *slot.borrow_mut() = Some(result.clone());
             Ok(result)
         })
     }
+
+    fn shader(&self, indexed: bool) -> &w::ShaderModule {
+        self.shaders[usize::from(indexed)].get_or_init(|| super::trace::phase("raster_shader", || {
+            macro_rules! source {
+                ($sampler:literal, $($extension:literal,)?) => {
+                    concat!($($extension,)? "diagnostic(off, derivative_uniformity);\n",
+                        include_str!("frame.wgsl"), "\n", include_str!("storm.wgsl"), "\n",
+                        include_str!($sampler), "\n", include_str!("program.wgsl"))
+                };
+            }
+            let source = if indexed { source!("sample_texture.wgsl", "enable wgpu_binding_array;\n",) }
+                else { source!("sample_manual.wgsl",) };
+            self.gpu.create_shader("Storm rasterizer", source)
+        }))
+    }
 }
 
 impl Raster {
-    fn new(device: &w::Device, base: &w::BindGroupLayout, images: Option<&w::BindGroupLayout>, simple_inputs: bool) -> Self {
+    fn new(device: &w::Device, base: &w::BindGroupLayout, images: Option<&w::BindGroupLayout>) -> Self {
         let layouts = [Some(base), images];
         let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("Storm pipeline"), bind_group_layouts: &layouts[..1 + usize::from(images.is_some())], immediate_size: 0,
         });
-        let source = if images.is_some() { concat!("enable wgpu_binding_array;\n", include_str!("storm.wgsl"), "\n",
-            include_str!("sample_texture.wgsl"), "\n", include_str!("program.wgsl")) }
-        else { concat!(include_str!("storm.wgsl"), "\n", include_str!("sample_manual.wgsl"), "\n", include_str!("program.wgsl")) };
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("Storm rasterizer"), source: w::ShaderSource::Wgsl(source.into()),
-        });
         Self {
-            module, layout: pipeline_layout, simple_inputs,
-            surface: OnceCell::new(), curves: OnceCell::new(), sky: OnceCell::new(),
+            layout: pipeline_layout, indexed: images.is_some(),
+            surface: Default::default(), curves: Default::default(), sky: OnceCell::new(),
         }
     }
 
-    fn draw(&self, gpu: &GpuContext, sky: bool, lines: bool) -> &w::RenderPipeline {
+    fn draw(&self, state: &Pipeline, sky: bool, lines: bool, simple_inputs: bool) -> &w::RenderPipeline {
+        let variant = usize::from(simple_inputs);
         let (pipeline, topology, label, phase) = if sky {
             (&self.sky, w::PrimitiveTopology::TriangleList, "Storm dome", "sky_pipeline")
         } else if lines {
-            (&self.curves, w::PrimitiveTopology::LineList, "Storm curves", "curves_pipeline")
+            (&self.curves[variant], w::PrimitiveTopology::LineList, "Storm curves", "curves_pipeline")
         } else {
-            (&self.surface, w::PrimitiveTopology::TriangleList, "Storm surface", "surface_pipeline")
+            (&self.surface[variant], w::PrimitiveTopology::TriangleList, "Storm surface", "surface_pipeline")
         };
-        pipeline.get_or_init(|| super::trace::phase(phase, || self.create(gpu, sky, topology, label)))
+        pipeline.get_or_init(|| {
+            let module = state.shader(self.indexed);
+            super::trace::phase(phase, || self.create(&state.gpu, module, sky, simple_inputs, topology, label))
+        })
     }
 
-    fn create(&self, gpu: &GpuContext, sky: bool, topology: w::PrimitiveTopology, label: &str) -> w::RenderPipeline {
+    fn create(&self, gpu: &GpuContext, module: &w::ShaderModule, sky: bool, simple_inputs: bool,
+        topology: w::PrimitiveTopology, label: &str) -> w::RenderPipeline {
         const CACHE: &str = "storm-raster";
         let cache = gpu.pipeline_cache(CACHE);
         let constants = [("STORM_SURFACE_INPUTS", 0.)];
@@ -172,7 +189,7 @@ impl Raster {
         let pipeline = gpu.device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some(label), layout: Some(&self.layout),
             vertex: w::VertexState {
-                module: &self.module, entry_point: Some(if sky { "sky_vertex" } else { "vertex" }), compilation_options: Default::default(),
+                module, entry_point: Some(if sky { "sky_vertex" } else { "vertex" }), compilation_options: Default::default(),
                 buffers: if sky { &[] } else { &vertex_layout },
             },
             primitive: w::PrimitiveState { topology, ..Default::default() },
@@ -181,9 +198,9 @@ impl Raster {
                 stencil: Default::default(), bias: Default::default() }),
             multisample: Default::default(), multiview_mask: None, cache: cache.as_ref(),
             fragment: Some(w::FragmentState {
-                module: &self.module, entry_point: Some(if sky { "sky_color" } else { "shade" }),
+                module, entry_point: Some(if sky { "sky_color" } else { "shade" }),
                 compilation_options: w::PipelineCompilationOptions {
-                    constants: if self.simple_inputs && !sky { &constants } else { &[] },
+                    constants: if simple_inputs && !sky { &constants } else { &[] },
                     ..Default::default()
                 },
                 targets: &[Some(w::ColorTargetState { format: COLOR, blend: None, write_mask: w::ColorWrites::ALL })],
@@ -214,22 +231,24 @@ pub(super) fn render(size: [u32; 2], camera: Camera, clipping: Option<[Vec4; 6]>
     let count = texture::binding_count(device, materials);
     let mut sampled = pipe.sampled.borrow_mut();
     let raster = if let Some(count) = count {
-        if sampled.as_ref().is_none_or(|p| p.count != count) {
+        if sampled.as_ref().is_none_or(|p| p.count < count) {
             *sampled = Some(super::trace::phase("anisotropic_pipeline", || {
                 let images = texture::ImageLayout::new(device, count);
-                let raster = Raster::new(device, &pipe.layout, Some(&images.layout), false);
+                let raster = Raster::new(device, &pipe.layout, Some(&images.layout));
                 SampledRaster { count, images, raster }
             }));
         }
         &sampled.as_ref().unwrap().raster
     } else {
-        // Uniform-only materials do not need the texture sampler or bytecode interpreter.
-        let simple = materials.program.len() == 1 && !materials.images.iter().any(|im| im.is_material());
-        pipe.raster[usize::from(simple)].get_or_init(|| super::trace::phase("raster_pipeline",
-            || Raster::new(device, &pipe.layout, None, simple)))
+        pipe.raster.get_or_init(|| Raster::new(device, &pipe.layout, None))
     };
+    // Uniform-only materials do not need the texture sampler or bytecode interpreter.
+    let simple = count.is_none() && materials.program.len() == 1 && !materials.images.iter().any(|im| im.is_material());
     let upload_timer = super::trace::Timer::start();
-    let image_group = count.map(|_| sampled.as_ref().unwrap().images.bind(device, &pipe.gpu.queue, materials));
+    let image_group = count.map(|_| {
+        let sampled = sampled.as_ref().unwrap();
+        sampled.images.bind(device, &pipe.gpu.queue, materials, sampled.count)
+    });
     let matrix = super::view_projection(camera, size);
     let perspective = matches!(camera.projection, Projection::Perspective { .. });
     let uniform = Frame {
@@ -295,7 +314,7 @@ pub(super) fn render(size: [u32; 2], camera: Camera, clipping: Option<[Vec4; 6]>
         pass.set_bind_group(0, &group, &[]);
         if let Some(images) = &image_group { pass.set_bind_group(1, images, &[]); }
         if dome.show && dome.texture != 0 {
-            pass.set_pipeline(raster.draw(&pipe.gpu, true, false));
+            pass.set_pipeline(raster.draw(&pipe, true, false, false));
             pass.draw(0..3, 0..1);
         }
         if let Some((vertices, indices)) = &buffers {
@@ -305,7 +324,7 @@ pub(super) fn render(size: [u32; 2], camera: Camera, clipping: Option<[Vec4; 6]>
             for prim in &geometry.primitives {
                 if tiny_cull && tiny(matrix,prim.bounds,width) { continue; }
                 if previous != Some(prim.lines) {
-                    pass.set_pipeline(raster.draw(&pipe.gpu, false, prim.lines));
+                    pass.set_pipeline(raster.draw(&pipe, false, prim.lines, simple));
                     previous = Some(prim.lines);
                 }
                 pass.draw_indexed(prim.indices.clone(),0,0..1);
@@ -313,7 +332,7 @@ pub(super) fn render(size: [u32; 2], camera: Camera, clipping: Option<[Vec4; 6]>
         }
     }
     let integrated = if has_volumes {
-        let volume = pipe.volume.get_or_init(|| VolumePass::new(device, &pipe.layout));
+        let volume = pipe.volume.get_or_init(|| VolumePass::new(&pipe.gpu, &pipe.layout));
         let usage = TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC;
         let output_color = texture(COLOR, usage);
         let output_depth = texture(TextureFormat::R32Float, usage);

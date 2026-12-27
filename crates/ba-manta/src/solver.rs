@@ -1,6 +1,6 @@
 use glam::Vec3;
 use rayon::prelude::*;
-use crate::{Behavior, Source, grid::{AXIS, Grid, advect, advect_mac, fill, update}, pressure::Pressure};
+use crate::{Behavior, Source, grid::{AXIS, Grid, advect, advect_mac, fill, fill_cells, update, update_cells}, pressure::Pressure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Gas, Flip, Apic }
@@ -231,18 +231,23 @@ fn face_fraction(a:f32,b:f32,threshold:f32)->f32 {
 
 pub(crate) fn extend_levelset(g:Grid,phi:&mut[f32],layer:&mut[usize],queue:&mut Vec<usize>,distance:usize,direction:f32) {
     queue.clear();
-    fill(layer,|i|usize::from(phi[i]*direction<0. && !g.boundary(g.coord(i))));
-    for i in 0..g.len {
-        if layer[i]!=0 {continue;}
-        let c=g.coord(i);
-        if !g.boundary(c) && g.neighbors(i,c).any(|j|layer[j]==1) {layer[i]=2;queue.push(i);}
-    }
+    fill_cells(g,layer,|i,c|usize::from(phi[i]*direction<0. && !g.boundary(c)));
+    for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+        let row=g.index([0,y,z]);
+        for x in 0..g.dims[0] {
+            let i=row+x;
+            if layer[i]!=0 {continue;}
+            let c=[x,y,z];
+            if !g.boundary(c) && g.neighbors(i,c).any(|j|layer[j]==1) {layer[i]=2;queue.push(i);}
+        }
+    }}
     let mut begin=0;
     for depth in 2..=distance {
         let end=queue.len();
         for i in begin..end {
             let item=queue[i];
-            for j in g.neighbors(item,g.coord(item)) {
+            let item_c=g.coord(item);
+            for j in g.neighbors(item,item_c) {
                 let c=g.coord(j);
                 if layer[j]!=0 || g.boundary(c) {continue;}
                 let (sum,n)=g.neighbors(j,c).filter(|&k|layer[k]==depth).fold((0.,0),|(sum,n),k|(sum+phi[k],n+1));
@@ -254,30 +259,40 @@ pub(crate) fn extend_levelset(g:Grid,phi:&mut[f32],layer:&mut[usize],queue:&mut 
         if queue.len()==end {break;}
         begin=end;
     }
-    for (i,p) in phi.iter_mut().enumerate() {
-        if layer[i]==0 && !g.boundary(g.coord(i)) {*p=direction*(distance+2) as f32;}
-    }
+    for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+        let row=g.index([0,y,z]);
+        for x in 0..g.dims[0] {
+            let i=row+x;
+            let c=[x,y,z];
+            if layer[i]==0 && !g.boundary(c) {phi[i]=direction*(distance+2) as f32;}
+        }
+    }}
 }
 
 fn extrapolate_centered(g:Grid,phi:&[f32],field:&mut[[f32;3]],layer:&mut[u8],queue:&mut Vec<usize>,inside:bool,dist:u8) {
     queue.clear();
-    fill(layer,|i|{
-        u8::from(!g.boundary(g.coord(i)) && if inside {phi[i]>0.}else{phi[i]<0.})
+    fill_cells(g,layer,|i,c|{
+        u8::from(!g.boundary(c) && if inside {phi[i]>0.}else{phi[i]<0.})
     });
-    for i in 0..g.len {
-        if layer[i]!=0 {continue;}
-        let c=g.coord(i);
-        if !g.boundary(c) && g.neighbors(i,c).any(|j|layer[j]==1) {
-            layer[i]=2;
-            queue.push(i);
+    for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+        let row=g.index([0,y,z]);
+        for x in 0..g.dims[0] {
+            let i=row+x;
+            if layer[i]!=0 {continue;}
+            let c=[x,y,z];
+            if !g.boundary(c) && g.neighbors(i,c).any(|j|layer[j]==1) {
+                layer[i]=2;
+                queue.push(i);
+            }
         }
-    }
+    }}
     let mut begin=0;
     for depth in 2..=dist {
         let end=queue.len();
         for i in begin..end {
             let item=queue[i];
-            for j in g.neighbors(item,g.coord(item)) {
+            let item_c=g.coord(item);
+            for j in g.neighbors(item,item_c) {
                 if layer[j]!=0 {continue;}
                 let c=g.coord(j);
                 if g.boundary(c) {continue;}
@@ -291,16 +306,20 @@ fn extrapolate_centered(g:Grid,phi:&[f32],field:&mut[[f32;3]],layer:&mut[u8],que
         if queue.len()==end {break;}
         begin=end;
     }
-    for (i,value) in field.iter_mut().enumerate() {
-        if layer[i]==0 && !g.boundary(g.coord(i)) {*value=[0.;3];}
-    }
+    for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+        let row=g.index([0,y,z]);
+        for x in 0..g.dims[0] {
+            let i=row+x;
+            let c=[x,y,z];
+            if layer[i]==0 && !g.boundary(c) {field[i]=[0.;3];}
+        }
+    }}
 }
 
 fn extrapolate_effector(g:Grid,phi:&[f32],field:&mut[[f32;3]],layer:&mut[u8],queue:&mut Vec<usize>,mac:&mut[[f32;3]]) {
     extrapolate_centered(g,phi,field,layer,queue,true,6);
     extrapolate_centered(g,phi,field,layer,queue,false,3);
-    fill(mac,|i|{
-        let c=g.coord(i);
+    fill_cells(g,mac,|i,c|{
         if g.boundary(c) {[0.;3]}else{std::array::from_fn(|a|0.5*(field[i][a]+field[i-g.stride[a]][a]))}
     });
     field.copy_from_slice(mac);
@@ -527,24 +546,28 @@ impl Solver {
         }
         let width=usize::from(self.settings.fractions.is_some());
         let store_obstacle_mesh = self.has_obstacle_mesh && self.settings.mode != Mode::Gas;
-        for i in 0..g.len {
-            if store_obstacle_mesh { self.scratch2[i] = self.obstacle[i]; }
-            let c=g.coord(i);
-            let w=width as f32;
-            for a in 0..3 {
-                if self.settings.closed[2*a] {
-                    self.obstacle[i]=self.obstacle[i].min(c[a] as f32-w-0.5);
-                    if c[a]<=width {self.wall[i]=[0.;3];}
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let c=[x,y,z];
+                let i=row+x;
+                if store_obstacle_mesh { self.scratch2[i] = self.obstacle[i]; }
+                let w=width as f32;
+                for a in 0..3 {
+                    if self.settings.closed[2*a] {
+                        self.obstacle[i]=self.obstacle[i].min(c[a] as f32-w-0.5);
+                        if c[a]<=width {self.wall[i]=[0.;3];}
+                    }
+                    if self.settings.closed[2*a+1] {
+                        self.obstacle[i]=self.obstacle[i].min((g.dims[a]-c[a]) as f32-1.5-w);
+                        if g.dims[a]-c[a]<=width+1 {self.wall[i]=[0.;3];}
+                    }
                 }
-                if self.settings.closed[2*a+1] {
-                    self.obstacle[i]=self.obstacle[i].min((g.dims[a]-c[a]) as f32-1.5-w);
-                    if g.dims[a]-c[a]<=width+1 {self.wall[i]=[0.;3];}
+                if boundary_kind(g,c,self.settings.closed,width)==Boundary::Open {
+                    self.outflow[i]=self.outflow[i].min(-0.5);
                 }
             }
-            if boundary_kind(g,c,self.settings.closed,width)==Boundary::Open {
-                self.outflow[i]=self.outflow[i].min(-0.5);
-            }
-        }
+        }}
         self.use_cached_material_mask();
     }
 
@@ -811,9 +834,8 @@ impl Solver {
         let g = self.grid;
         if self.settings.surface_tension != 0. {
             self.curvature.resize(g.len, 0.);
-            fill(&mut self.curvature, |i| {
+            fill_cells(g, &mut self.curvature, |i,c| {
                 if self.fluid[i] == 0 { return 0.; }
-                let c = g.coord(i);
                 let mut lap = 0.;
                 for a in 0..3 { for plus in [false,true] {
                     if let Some(j) = g.adjacent(i,c,a,plus) { lap += self.levelset[j] - self.levelset[i]; }
@@ -969,13 +991,12 @@ impl Solver {
         fill(&mut self.flame, |i| self.react[i].sqrt());
         fill(&mut self.fluid, |i| u8::from(self.valid[i] != 0 && self.outflow[i] >= 0.));
         fill(&mut self.levelset, |i| if self.valid[i] != 0 { -1. } else { 1. });
-        update(&mut self.velocity, |i, velocity| {
+        update_cells(g, &mut self.velocity, |i,c,velocity| {
             if self.valid[i] == 0 {
                 if self.settings.delete_in_obstacle { *velocity = [0.; 3]; }
                 return;
             }
             if self.outflow[i] < 0. { return; }
-            let c = g.coord(i);
             if g.boundary(c) { return; }
             if vorticity {
                 let p=g.cell(i);
@@ -1008,19 +1029,23 @@ impl Solver {
         let jitter=self.settings.particle_randomness*scale;
         let first=self.particles.len();
         let mut random=MantaRandom::new(self.settings.seed as u32);
-        for i in 0..g.len {
-            if self.inflow[i] >= 1.733 || self.valid[i] == 0 { continue; }
-            let c = g.cell(i) - Vec3::splat(0.5);
-            for z in 0..m { for y in 0..m { for x in 0..m {
-                let p = c + (Vec3::new(x as f32,y as f32,z as f32)+Vec3::splat(0.5))*scale
-                    + jitter * Vec3::from_array(std::array::from_fn(|_|1.-2.*random.real()));
-                if g.scalar(&self.inflow,p) <= 0. {
-                    let velocity=if self.source_velocity.is_empty() {[0.;3]}
-                        else {g.centered_vector(&self.source_velocity,p).to_array()};
-                    self.particles.push(Particle { position:p.to_array(), velocity, ..Particle::default() });
-                }
-            } } }
-        }
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let i=row+x;
+                if self.inflow[i] >= 1.733 || self.valid[i] == 0 { continue; }
+                let c = Vec3::new(x as f32+0.5,y as f32+0.5,z as f32+0.5) - Vec3::splat(0.5);
+                for z in 0..m { for y in 0..m { for x in 0..m {
+                    let p = c + (Vec3::new(x as f32,y as f32,z as f32)+Vec3::splat(0.5))*scale
+                        + jitter * Vec3::from_array(std::array::from_fn(|_|1.-2.*random.real()));
+                    if g.scalar(&self.inflow,p) <= 0. {
+                        let velocity=if self.source_velocity.is_empty() {[0.;3]}
+                            else {g.centered_vector(&self.source_velocity,p).to_array()};
+                        self.particles.push(Particle { position:p.to_array(), velocity, ..Particle::default() });
+                    }
+                } } }
+            }
+        }}
         insert_buffered(&mut self.particles,first,self.settings.particle_limit,9832);
     }
 
@@ -1085,8 +1110,7 @@ impl Solver {
         });
         retain_primary_particles(&mut self.particles,&mut self.primary_delete_chunk,|p|g.containing(Vec3::from_array(p.position)).is_some_and(|i|self.valid[i]!=0 && self.outflow[i]>=0.));
         fill(&mut self.fluid,|i|u8::from(self.levelset[i]<=0. && self.valid[i]!=0 && self.outflow[i]>=0.));
-        fill(&mut self.scratch, |i| {
-            let c=g.coord(i);
+        fill_cells(g, &mut self.scratch, |i,c| {
             if g.boundary(c) {return 1.;}
             let p=Vec3::from_array(c.map(|x|x as f32+0.5));
             g.scalar(&self.levelset,p-dt*g.centered(&self.velocity,i,c))+1.
@@ -1104,36 +1128,60 @@ impl Solver {
             let r = radius as usize + 1;
             let lo: [usize;3] = std::array::from_fn(|a|center[a].saturating_sub(r));
             let hi: [usize;3] = std::array::from_fn(|a|center[a].saturating_add(r).min(g.dims[a]-1));
-            for z in lo[2]..=hi[2] { for y in lo[1]..=hi[1] { for x in lo[0]..=hi[0] {
-                let i = g.index([x,y,z]);
-                let d=(g.cell(i)-p).length_squared();
-                if d<4.*radius*radius {self.particle_levelset[i]=self.particle_levelset[i].min(d.sqrt()-radius);}
-            } } }
+            for z in lo[2]..=hi[2] {
+                let zf=z as f32+0.5;
+                for y in lo[1]..=hi[1] {
+                    let yf=y as f32+0.5;
+                    let base=y*g.stride[1]+z*g.stride[2];
+                    for x in lo[0]..=hi[0] {
+                        let i = base+x;
+                        let d=(Vec3::new(x as f32+0.5,yf,zf)-p).length_squared();
+                        if d<4.*radius*radius {self.particle_levelset[i]=self.particle_levelset[i].min(d.sqrt()-radius);}
+                    }
+                }
+            }
             for a in 0..3 {
-                let (ids,w,coords) = g.stencil(p,Vec3::splat(0.5)-0.5*AXIS[a]);
-                let c = Vec3::from_array(part.affine[a]);
-                for j in 0..8 {
-                    let value = part.velocity[a] + if apic { c.dot(coords[j]-p) } else { 0. };
-                    self.v1[ids[j]][a] += w[j]*value;
-                    self.weights[ids[j]][a] += w[j];
+                if apic {
+                    let (ids,w,coords) = g.stencil(p,Vec3::splat(0.5)-0.5*AXIS[a]);
+                    let c = Vec3::from_array(part.affine[a]);
+                    for j in 0..8 {
+                        let value = part.velocity[a] + c.dot(coords[j]-p);
+                        self.v1[ids[j]][a] += w[j]*value;
+                        self.weights[ids[j]][a] += w[j];
+                    }
+                } else {
+                    let (ids,w)=g.stencil_weights(p,Vec3::splat(0.5)-0.5*AXIS[a]);
+                    for j in 0..8 {
+                        let value = part.velocity[a] + 0.;
+                        self.v1[ids[j]][a] += w[j]*value;
+                        self.weights[ids[j]][a] += w[j];
+                    }
                 }
             }
         }
-        for i in 0..g.len {
-            if g.boundary(g.coord(i)) {self.particle_levelset[i]=0.5;}
-            self.levelset[i]=self.levelset[i].min(self.particle_levelset[i]);
-        }
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let i=row+x;
+                if g.boundary([x,y,z]) {self.particle_levelset[i]=0.5;}
+                self.levelset[i]=self.levelset[i].min(self.particle_levelset[i]);
+            }
+        }}
         extend_levelset(g,&mut self.levelset,&mut self.counts,&mut self.band_queue,5,-1.);
         extend_levelset(g,&mut self.levelset,&mut self.counts,&mut self.band_queue,3,1.);
-        for i in 0..g.len {
-            let c=g.coord(i);
-            if g.boundary(c) {
-                let inner=std::array::from_fn(|a|c[a].clamp(1,g.dims[a]-2));
-                self.levelset[i]=self.levelset[g.index(inner)];
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let c=[x,y,z];
+                let i=row+x;
+                if g.boundary(c) {
+                    let inner=std::array::from_fn(|a|c[a].clamp(1,g.dims[a]-2));
+                    self.levelset[i]=self.levelset[g.index(inner)];
+                }
+                if self.outflow[i]<0. {self.levelset[i]=0.5;}
+                self.fluid[i]=u8::from(self.levelset[i]<=0. && self.valid[i]!=0);
             }
-            if self.outflow[i]<0. {self.levelset[i]=0.5;}
-            self.fluid[i]=u8::from(self.levelset[i]<=0. && self.valid[i]!=0);
-        }
+        }}
         if apic {
             for (v, (&sum,&weight)) in self.velocity.iter_mut().zip(self.v1.iter().zip(&self.weights)) {
                 *v=std::array::from_fn(|a|if weight[a]>0. {sum[a]/weight[a]}else{0.});
@@ -1144,22 +1192,27 @@ impl Solver {
             }
             self.extend_particle_velocities();
         }
-        for i in 0..g.len {
-            let c = g.coord(i);
-            for a in 0..3 {
-                let face=g.cell(i)-0.5*AXIS[a];
-                if !apic && self.weights[i][a]>0. && g.scalar(&self.levelset,face)>= -2. {self.velocity[i][a]=self.v1[i][a];}
-                self.old[i][a] = self.velocity[i][a];
-                if !g.boundary(c) && self.valid[i]!=0 {
-                    let j=i-g.stride[a];
-                    if self.valid[j]==0 || (self.fluid[i]==0 && self.fluid[j]==0) {continue;}
-                    self.velocity[i][a]+=dt*self.settings.gravity[a];
-                    if !self.external_force.is_empty() {
-                        self.velocity[i][a]+=0.5*(self.external_force[i][a]+self.external_force[i-g.stride[a]][a]);
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let c=[x,y,z];
+                let i=row+x;
+                let cell=Vec3::new(x as f32+0.5,y as f32+0.5,z as f32+0.5);
+                for a in 0..3 {
+                    let face=cell-0.5*AXIS[a];
+                    if !apic && self.weights[i][a]>0. && g.scalar(&self.levelset,face)>= -2. {self.velocity[i][a]=self.v1[i][a];}
+                    self.old[i][a] = self.velocity[i][a];
+                    if !g.boundary(c) && self.valid[i]!=0 {
+                        let j=i-g.stride[a];
+                        if self.valid[j]==0 || (self.fluid[i]==0 && self.fluid[j]==0) {continue;}
+                        self.velocity[i][a]+=dt*self.settings.gravity[a];
+                        if !self.external_force.is_empty() {
+                            self.velocity[i][a]+=0.5*(self.external_force[i][a]+self.external_force[i-g.stride[a]][a]);
+                        }
                     }
                 }
             }
-        }
+        }}
         let cut_cells = self.settings.fractions.is_some();
         self.extrapolate_mac(2, cut_cells);
         if self.settings.diffusion > 0. {
@@ -1191,15 +1244,19 @@ impl Solver {
         });
         let first=self.particles.len();
         let mut random=MantaRandom::new(self.settings.seed as u32);
-        for i in 0..g.len {
-            let phi=self.levelset[i];
-            if self.fluid[i]==0 || self.obstacle[i]<0. || phi> -2.*radius || (self.settings.particle_band>0. && phi< -self.settings.particle_band) {continue;}
-            let cell = g.coord(i);
-            for _ in self.counts[i]..self.settings.particle_minimum {
-                let position = cell.map(|c| c as f32 + random.real());
-                self.particles.push(Particle{position,velocity:g.velocity(&self.velocity,Vec3::from_array(position)).to_array(),..Particle::default()});
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let i=row+x;
+                let phi=self.levelset[i];
+                if self.fluid[i]==0 || self.obstacle[i]<0. || phi> -2.*radius || (self.settings.particle_band>0. && phi< -self.settings.particle_band) {continue;}
+                let cell = [x,y,z];
+                for _ in self.counts[i]..self.settings.particle_minimum {
+                    let position = cell.map(|c| c as f32 + random.real());
+                    self.particles.push(Particle{position,velocity:g.velocity(&self.velocity,Vec3::from_array(position)).to_array(),..Particle::default()});
+                }
             }
-        }
+        }}
         insert_buffered(&mut self.particles,first,self.settings.particle_limit,9832);
         let flip = self.settings.flip_ratio;
         update(&mut self.particles, |_, p| {
@@ -1220,28 +1277,37 @@ impl Solver {
     fn extend_particle_velocities(&mut self) {
         let g=self.grid;
         for a in 0..3 {
-            for (i,w) in self.weights.iter_mut().enumerate() {
-                if !g.boundary(g.coord(i)) && w[a]>0. {w[a]=1.;}
-            }
+            for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+                let row=g.index([0,y,z]);
+                for x in 0..g.dims[0] {
+                    let i=row+x;
+                    let w=&mut self.weights[i];
+                    if !g.boundary([x,y,z]) && w[a]>0. {w[a]=1.;}
+                }
+            }}
             // Only the preceding layer is read; each pass can update in place.
             for depth in [1.,2.] {
-                for i in 0..g.len {
-                    if self.weights[i][a]!=0. || g.boundary(g.coord(i)) {continue;}
-                    let mut sum=0.;
-                    let mut count=0;
-                    for s in g.stride {
-                        for j in [i+s,i-s] {
-                            if self.weights[j][a]==depth {
-                                sum+=self.v1[j][a];
-                                count+=1;
+                for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+                    let row=g.index([0,y,z]);
+                    for x in 0..g.dims[0] {
+                        let i=row+x;
+                        if self.weights[i][a]!=0. || g.boundary([x,y,z]) {continue;}
+                        let mut sum=0.;
+                        let mut count=0;
+                        for s in g.stride {
+                            for j in [i+s,i-s] {
+                                if self.weights[j][a]==depth {
+                                    sum+=self.v1[j][a];
+                                    count+=1;
+                                }
                             }
                         }
+                        if count!=0 {
+                            self.weights[i][a]=depth+1.;
+                            self.v1[i][a]=sum/count as f32;
+                        }
                     }
-                    if count!=0 {
-                        self.weights[i][a]=depth+1.;
-                        self.v1[i][a]=sum/count as f32;
-                    }
-                }
+                }}
             }
         }
     }
@@ -1251,10 +1317,9 @@ impl Solver {
         let fluid = &self.fluid;
         let valid = &self.valid;
         if !cut_cells {
-            update(&mut self.velocity, |i, v| {
+            update_cells(g, &mut self.velocity, |i, c, v| {
                 let solid = valid[i] == 0;
                 if solid || fluid[i] != 0 {
-                    let c = g.coord(i);
                     for (a, va) in v.iter_mut().enumerate() {
                         if let Some(j) = g.adjacent(i, c, a, false)
                             && (valid[j] == 0 || (solid && fluid[j] != 0))
@@ -1268,10 +1333,10 @@ impl Solver {
         }
         let phi = &self.obstacle;
         let velocity = &self.velocity;
-        fill(&mut self.v1, |i| {
+        fill_cells(g, &mut self.v1, |i,c| {
             let solid = valid[i] == 0;
             let mut v = velocity[i];
-            if (!solid && fluid[i] == 0) || g.boundary(g.coord(i)) {
+            if (!solid && fluid[i] == 0) || g.boundary(c) {
                 return v;
             }
             for (a, va) in v.iter_mut().enumerate() {
@@ -1313,16 +1378,20 @@ impl Solver {
         for (axis, stride) in g.stride.into_iter().enumerate() {
             layer.fill(0);
             queue.clear();
-            for (i, depth) in layer.iter_mut().enumerate() {
-                if g.boundary(g.coord(i)) { continue; }
-                let j = i - stride;
-                if (fluid[i] != 0 || fluid[j] != 0)
-                    && (!into_obstacles || (valid[i] != 0 && valid[j] != 0))
-                {
-                    *depth = 1;
-                    queue.push(i);
+            for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+                let row=g.index([0,y,z]);
+                for x in 0..g.dims[0] {
+                    let i=row+x;
+                    if g.boundary([x,y,z]) { continue; }
+                    let j = i - stride;
+                    if (fluid[i] != 0 || fluid[j] != 0)
+                        && (!into_obstacles || (valid[i] != 0 && valid[j] != 0))
+                    {
+                        layer[i] = 1;
+                        queue.push(i);
+                    }
                 }
-            }
+            }}
             let mut start = 0;
             for level in 1..=usize::from(distance) {
                 let end = queue.len();
@@ -1346,24 +1415,28 @@ impl Solver {
         // knExtrapolateIntoBnd: the last boundary axis supplies the vector,
         // inward components are clipped in solids, and the axis count divides.
         self.v1.copy_from_slice(&self.velocity);
-        for i in 0..g.len {
-            let c = g.coord(i);
-            let mut value = [0.; 3];
-            let mut axes = 0u8;
-            for a in 0..3 {
-                let inward = if c[a] == 0 { i + g.stride[a] }
-                    else if c[a] + 1 == g.dims[a] { i - g.stride[a] }
-                    else { continue };
-                value = self.v1[inward];
-                if self.valid[i] == 0 && (if c[a] == 0 { value[a] < 0. } else { value[a] > 0. }) {
-                    value[a] = 0.;
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let c=[x,y,z];
+                let i=row+x;
+                let mut value = [0.; 3];
+                let mut axes = 0u8;
+                for a in 0..3 {
+                    let inward = if c[a] == 0 { i + g.stride[a] }
+                        else if c[a] + 1 == g.dims[a] { i - g.stride[a] }
+                        else { continue };
+                    value = self.v1[inward];
+                    if self.valid[i] == 0 && (if c[a] == 0 { value[a] < 0. } else { value[a] > 0. }) {
+                        value[a] = 0.;
+                    }
+                    axes += 1;
                 }
-                axes += 1;
+                if axes > 0 {
+                    self.velocity[i] = value.map(|v| v / f32::from(axes));
+                }
             }
-            if axes > 0 {
-                self.velocity[i] = value.map(|v| v / f32::from(axes));
-            }
-        }
+        }}
     }
 }
 

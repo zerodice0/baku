@@ -184,7 +184,11 @@ fn playback_staging(run: &Run<'_>) -> Rna<tempfile::TempDir> {
 
 fn launch(mut command: Command, playlist: Option<String>, staging: Option<tempfile::TempDir>) -> Rna<&'static str> {
     let mut child = command.stdin(if playlist.is_some() { Stdio::piped() } else { Stdio::null() })
-        .spawn().map_err(|e| ShimError::unsupported(format!("cannot start animation player: {e}")))?;
+        .spawn().map_err(|e| {
+            let argv = std::iter::once(command.get_program()).chain(command.get_args()).collect::<Vec<_>>();
+            ShimError::new(ba_core::dom::BA_ERR_BLENDER, ba_core::dom::RNA_ERROR,
+                format!("Couldn't run external animation player with command {argv:?}\n{e}"))
+        })?;
     std::thread::spawn(move || {
         if let (Some(mut stdin),Some(playlist)) = (child.stdin.take(),playlist) { let _ = stdin.write_all(playlist.as_bytes()); }
         let _ = child.wait();
@@ -342,7 +346,8 @@ pub(super) fn generate_cache(run: &mut Run<'_>, k: &Map<String, Value>, t: &Targ
     let mut count = 0;
     if let Some(first) = pending.first() {
         let worker = ba_core::cycles_live::discover_binary(Path::new(""))
-            .map_err(|error| ShimError::unsupported(format!("Cycles texture cache worker: {error}")))?;
+            .map_err(|error| ShimError::new(ba_core::dom::BA_ERR_IO, ba_core::dom::RNA_ERROR,
+                format!("Failed to start Cycles texture cache worker: {error}")))?;
         let manifest = first.4.path().join("textures.json");
         let jobs: Vec<_> = pending.iter().map(|(source,_,color,alpha,_,staged)| (source,staged,color,alpha)).collect();
         serde_json::to_writer(fs::File::create(&manifest).map_err(invalid_cache)?, &jobs)

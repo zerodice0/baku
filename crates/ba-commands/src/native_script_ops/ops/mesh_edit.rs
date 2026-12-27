@@ -324,13 +324,15 @@ fn index(v: &Value, param: &str) -> Rna<usize> {
         .ok_or_else(|| ShimError::value(format!("{param} expects a non-negative integer")))
 }
 
-fn reject(k: &Map<String, Value>, name: &str, default: Value) -> Rna<()> {
-    if k.get(name)
-        .is_some_and(|v| v != &default && !(v.is_number() && v.as_f64() == default.as_f64()))
-    {
-        return Err(ShimError::unsupported(format!(
-            "non-default '{name}' is not supported by this edit operator"
-        )));
+/// The exception Blender raises for an operator's error report.
+pub(super) fn report_error(message: &str) -> ShimError {
+    use ba_core::dom::{BA_ERR_BLENDER, RNA_ERROR};
+    ShimError::new(BA_ERR_BLENDER, RNA_ERROR, format!("Error: {message}"))
+}
+
+pub(super) fn validate_macro_args(keys: &[&str], properties: &Map<String, Value>) -> Rna<()> {
+    if let Some(key) = properties.keys().find(|key| !keys.contains(&key.as_str())) {
+        return Err(ShimError::rna_type(format!("Converting py args to operator properties:: keyword \"{key}\" unrecognized")));
     }
     Ok(())
 }
@@ -811,6 +813,23 @@ pub(super) fn run_edit(
     targets: &Targets,
     warnings: &mut Vec<String>,
 ) -> Rna<&'static str> {
+    let transform = [
+        ("TRANSFORM_OT_translate","transform.translate"),
+        ("TRANSFORM_OT_shrink_fatten","transform.shrink_fatten"),
+        ("TRANSFORM_OT_edge_slide","transform.edge_slide"),
+    ].into_iter().find_map(|(property, op)| k.get(property).map(|value|(property,op,value)));
+    if let Some((property,id,value)) = transform {
+        let opts = value.as_object().ok_or_else(||ShimError::rna_type(format!("{property} expects an object")))?;
+        let transform = super::transform::OPS.iter().find(|op| op.id == id).unwrap();
+        validate_macro_args(transform.keys,opts)?;
+        if opts.keys().any(|key| key != "value") {
+            let mut topology = k.clone();
+            topology.remove(property);
+            let status = run_edit(e,name,&topology,targets,warnings)?;
+            if status != "FINISHED" { return Ok(status); }
+            return (transform.run)(e,opts,targets,warnings);
+        }
+    }
     if name=="bisect" { return bisect(e,k,targets); }
     if name=="flip_normals" && boolean(k,"only_clnors",false)? {
         return super::mesh_tools::flip_custom_normals(e,targets);
@@ -1403,15 +1422,6 @@ fn edit_kernel_with_ids(
                 let opts = translate
                     .as_object()
                     .ok_or_else(|| ShimError::value("TRANSFORM_OT_translate expects an object"))?;
-                if opts
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "value" | "orient_type" | "constraint_axis"))
-                {
-                    return Err(ShimError::unsupported(
-                        "unsupported extrude translation option",
-                    ));
-                }
-                reject(opts, "orient_type", json!("GLOBAL"))?;
                 if let Some(value) = opts.get("value") {
                     let offset = object_world_dmat4(e, o)?
                         .inverse()
@@ -1423,10 +1433,7 @@ fn edit_kernel_with_ids(
                 let opts = shrink.as_object().ok_or_else(|| {
                     ShimError::value("TRANSFORM_OT_shrink_fatten expects an object")
                 })?;
-                if opts.keys().any(|k| k != "value") {
-                    return Err(ShimError::unsupported("unsupported shrink/fatten option"));
-                }
-                op["normal_offset"] = opts.get("value").cloned().unwrap_or(json!(0.));
+                op["normal_offset"] = json!(super::number(opts,"value",0.,f32::MIN.into(),f32::MAX.into())?);
             }
             for key in [
                 "MESH_OT_extrude_region",
@@ -1435,19 +1442,20 @@ fn edit_kernel_with_ids(
                 "MESH_OT_extrude_edges_indiv",
                 "MESH_OT_extrude_verts_indiv",
             ] {
-                if let Some(opts) = k.get(key).and_then(Value::as_object) {
-                    for (key, value) in opts {
-                        if !matches!(
-                            key.as_str(),
-                            "use_normal_flip" | "use_dissolve_ortho_edges" | "mirror"
-                        ) || !value.is_boolean()
-                        {
-                            return Err(ShimError::unsupported(format!(
-                                "unsupported extrude option '{key}'"
-                            )));
-                        }
-                        if key != "mirror" {
-                            op[key.as_str()] = value.clone();
+                if let Some(value) = k.get(key) {
+                    let opts = value.as_object().ok_or_else(||ShimError::rna_type(format!("{key} expects an object")))?;
+                    let keys: &[_] = match key {
+                        "MESH_OT_extrude_faces_indiv" | "MESH_OT_extrude_verts_indiv" => &["mirror"],
+                        "MESH_OT_extrude_edges_indiv" => &["use_normal_flip","mirror"],
+                        _ => &["use_normal_flip","use_dissolve_ortho_edges","mirror"],
+                    };
+                    validate_macro_args(keys,opts)?;
+                    for &key in keys {
+                        if let Some(value) = opts.get(key) {
+                            if !value.is_boolean() {
+                                return Err(ShimError::rna_type(format!("{key} expects a boolean")));
+                            }
+                            if key != "mirror" { op[key] = value.clone(); }
                         }
                     }
                 }
@@ -1482,9 +1490,6 @@ fn edit_kernel_with_ids(
                 &["SMOOTH","SPHERE","ROOT","SHARP","LINEAR","CONSTANT","INVERSE_SQUARE"])?;
             let slide =
                 if let Some(slide) = k.get("TRANSFORM_OT_edge_slide").and_then(Value::as_object) {
-                    if slide.keys().any(|k| k != "value") {
-                        return Err(ShimError::unsupported("unsupported edge slide option"));
-                    }
                     super::number(slide, "value", 0., -1., 1.)?
                 } else {
                     0.

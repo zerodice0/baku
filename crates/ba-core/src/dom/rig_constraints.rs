@@ -90,6 +90,79 @@ pub(super) fn tracking_writeback_delta(file: &ba_blend::Blend<'static>, updates:
     Ok(edit.finish_meta()?.delta)
 }
 
+pub(super) struct StretchWriteback {
+    key: Key,
+    length: f32,
+}
+
+/// Rigs with an enabled Stretch To constraint that has no rest length yet.
+fn pending_pose_stretches<'a, 'b: 'a>(file: &'a ba_blend::Blend<'b>)
+    -> impl Iterator<Item = (u64, &'a str, ba_blend::Value<'a>)> + use<'a, 'b>
+{
+    file.ids("OB").filter(|o| o.ptr("id.lib") == 0).filter_map(|object| {
+        let pose = object.follow("pose")?;
+        pose.list("chanbase").filter(|bone| bone.ptr("constraints.first") != 0)
+            .flat_map(|bone| bone.list("constraints"))
+            .any(|c| {
+                c.int("type") == 15
+                    && c.int("flag") & ((1 << 2) | (1 << 9)) == 0
+                    && c.follow("data").is_some_and(|d| {
+                        d.ty() == "bStretchToConstraint" && d.float("orglength") == 0.0
+                    })
+            })
+            .then(|| (object.old(), object.id_name(), object))
+    })
+}
+
+pub(super) fn stretch_has_pending(file: &ba_blend::Blend<'_>) -> bool {
+    pending_pose_stretches(file).next().is_some()
+}
+
+pub(super) fn stretch_writebacks(
+    file: &ba_blend::Blend<'_>,
+    path: &Path,
+) -> Vec<StretchWriteback> {
+    let Some(scene) = super::scene(file) else { return Vec::new(); };
+    let frame = scene.int("r.cfra") as f32 + scene.float("r.subframe");
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    for (owner, name, object) in pending_pose_stretches(file) {
+        let Ok(rig) = Rig::read(file, name, &[]) else { continue; };
+        let Ok(sample) = crate::blend_bridge::rigs::evaluate_rig_with_path(file, dir, &rig, owner, frame)
+        else { continue; };
+        if sample.stretch_lengths.is_empty() { continue; }
+        let Some(pose) = object.follow("pose") else { continue; };
+        for (bone_name, constraint_name, length) in sample.stretch_lengths {
+            let Some(channel) = pose.list("chanbase").find(|b| b.string("name") == bone_name) else {
+                continue;
+            };
+            let Some(constraint) = channel.list("constraints").find(|c| {
+                c.int("type") == 15
+                    && c.string("name") == constraint_name
+                    && c.follow("data").is_some_and(|d| {
+                        d.ty() == "bStretchToConstraint" && d.float("orglength") == 0.0
+                    })
+            }) else { continue; };
+            out.push(StretchWriteback {
+                key: Key::data(owner, constraint.ptr("data")),
+                length,
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn stretch_writeback_delta(
+    file: &ba_blend::Blend<'static>,
+    updates: &[StretchWriteback],
+) -> Result<ba_blend::BlockDelta> {
+    let mut edit = Edit::new(file);
+    for StretchWriteback { key, length } in updates {
+        edit.floats(*key, "orglength", &[*length])?;
+    }
+    Ok(edit.finish_meta()?.delta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

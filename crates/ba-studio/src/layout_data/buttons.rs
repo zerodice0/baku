@@ -139,6 +139,7 @@ impl Renderer<'_, '_> {
         let icon = match node.str("icon") {
             icon if icons::shown(icon) => icon,
             _ if field.id == "use_preview_range" && style.kind == Kind::Header => "PREVIEW_RANGE",
+            _ if field.id == "use_snap" && style.kind == Kind::Header => "SNAP_OFF",
             icon => icon,
         };
         let boolean = field.kind() == "BOOLEAN" && !matches!(node.get("value"), Some(Value::List(_)));

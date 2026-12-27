@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 
 pub mod sequencer;
+pub mod studio;
 pub mod viewport;
 pub mod transform;
 
@@ -65,7 +66,8 @@ pub const CAP_SCENE_REVISION: u32 = 0x1000;
 pub const CAP_NATIVE_TRANSFORM: u32 = 0x2000;
 pub const CAP_VIEWPORT_CORNER_NORMALS: u32 = 0x4000;
 pub const CAP_VIEWPORT_COLUMN_PATCHES: u32 = 0x8000;
-pub const ALL_REMOTE_CAPS: u32 = CAP_BMOT_CHUNKS | CAP_BSG1_SLABS | CAP_VIEWPORT | CAP_SEQUENCER | CAP_SCENE_REVISION | CAP_NATIVE_TRANSFORM | CAP_VIEWPORT_CORNER_NORMALS | CAP_VIEWPORT_COLUMN_PATCHES;
+pub const CAP_STUDIO_DATA: u32 = 0x1_0000;
+pub const ALL_REMOTE_CAPS: u32 = CAP_BMOT_CHUNKS | CAP_BSG1_SLABS | CAP_VIEWPORT | CAP_SEQUENCER | CAP_SCENE_REVISION | CAP_NATIVE_TRANSFORM | CAP_VIEWPORT_CORNER_NORMALS | CAP_VIEWPORT_COLUMN_PATCHES | CAP_STUDIO_DATA;
 pub const ALL_LOCAL_CAPS: u32 = CAP_REGION_FD | CAP_POOL_SLOT | ALL_REMOTE_CAPS;
 
 /// Priority constants (`ChunkHeader::prio`).
@@ -432,6 +434,7 @@ pub enum ActionOp {
     SequencerPreview = 21,
     SequencerPcm = 22,
     SequencerOverview = 23,
+    StudioNodes = 24,
     NativeTransform = 48,
 }
 
@@ -465,6 +468,7 @@ impl ActionOp {
             21 => Some(Self::SequencerPreview),
             22 => Some(Self::SequencerPcm),
             23 => Some(Self::SequencerOverview),
+            24 => Some(Self::StudioNodes),
             48 => Some(Self::NativeTransform),
             _ => None,
         }
@@ -557,6 +561,12 @@ impl BufEnc {
         for &v in arr {
             self.f32(v)?;
         }
+        Ok(())
+    }
+
+    fn f64(&mut self, v: f64) -> io::Result<()> {
+        check(v.is_finite(), "non-finite f64 in BKU2")?;
+        self.bytes.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
 
@@ -676,6 +686,13 @@ impl<'a> BufDec<'a> {
         let b = self.take(4)?;
         let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         check(v.is_finite(), "non-finite f32 in BKU2")?;
+        Ok(v)
+    }
+
+    fn f64(&mut self) -> io::Result<f64> {
+        let b = self.take(8)?;
+        let v = f64::from_le_bytes(b.try_into().unwrap());
+        check(v.is_finite(), "non-finite f64 in BKU2")?;
         Ok(v)
     }
 
@@ -1346,6 +1363,7 @@ pub enum ActionCall {
     SequencerPcm(sequencer::Pcm),
     SequencerOverview(sequencer::Overview),
     NativeTransform(transform::Request),
+    StudioNodes(studio::NodesRequest),
     PerfDump,
     SessionList,
     ExtStateGet {
@@ -1393,6 +1411,7 @@ impl ActionCall {
             Self::SequencerPcm(_) => ActionOp::SequencerPcm,
             Self::SequencerOverview(_) => ActionOp::SequencerOverview,
             Self::NativeTransform(_) => ActionOp::NativeTransform,
+            Self::StudioNodes(_) => ActionOp::StudioNodes,
             Self::PerfDump => ActionOp::PerfDump,
             Self::SessionList => ActionOp::SessionList,
             Self::ExtStateGet { .. } => ActionOp::ExtStateGet,
@@ -1483,6 +1502,7 @@ impl ActionCall {
             Self::SequencerPcm(request) => request.encode(&mut e)?,
             Self::SequencerOverview(request) => request.encode(&mut e)?,
             Self::NativeTransform(request) => request.encode(&mut e)?,
+            Self::StudioNodes(request) => request.encode(&mut e)?,
             Self::ExtStateGet { entity, slot_id } => {
                 e.str(entity)?;
                 e.str(slot_id)?;
@@ -1601,6 +1621,7 @@ impl ActionCall {
             ActionOp::SequencerPcm => Self::SequencerPcm(sequencer::Pcm::decode(&mut d)?),
             ActionOp::SequencerOverview => Self::SequencerOverview(sequencer::Overview::decode(&mut d)?),
             ActionOp::NativeTransform => Self::NativeTransform(transform::Request::decode(&mut d)?),
+            ActionOp::StudioNodes => Self::StudioNodes(studio::NodesRequest::decode(&mut d)?),
             ActionOp::PerfDump => Self::PerfDump,
             ActionOp::SessionList => Self::SessionList,
             ActionOp::ExtStateGet => Self::ExtStateGet {

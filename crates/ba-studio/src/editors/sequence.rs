@@ -215,7 +215,11 @@ impl AnnotationGesture {
             let samples=if tool==Tool::Annotate {annotation_motion(raw)}else{raw.collect()};
             let stroke:Vec<_>=samples.into_iter().enumerate().map(|(i,p)|
                 json!({"mouse":[p.x,p.y],"pressure":1.,"time":i as f32/60.,"is_start":i==0||polygon})).collect();
-            if !stroke.is_empty() { op(cx,"gpencil.annotate",json!({"mode":mode,"stroke":stroke}),"PREVIEW"); }
+            if !stroke.is_empty() {
+                cx.client.op_in("gpencil.annotate",json!({"mode":mode,"stroke":stroke}),crate::client::OpContext{
+                    area:cx.area,region:"PREVIEW",exec:"EXEC_DEFAULT",members:json!({"event":{"annotation_live":true}}),
+                });
+            }
         }
     }
 
@@ -245,11 +249,15 @@ fn annotation_motion(raw:impl IntoIterator<Item=Vec2>)->Vec<Vec2> {
     for next in raw {
         let start=*samples.last().unwrap();
         // Blender fills gaps with positions between the last accepted sample and the next event.
-        let bias=Vec2::splat(1.);
-        let end=next+bias;
+        let end=next+Vec2::splat(1.);
         let length=(end-start).length();
         let slices=if length<=2. {2}else if length>=10. {2+((length-1.)/10.) as u32}else{1};
-        for i in 1..slices {add(&mut samples,start+(end-start)*(i as f32/slices as f32)-bias);}
+        let step=1./slices as f32;
+        for i in 1..slices {
+            let a=step*i as f32;
+            let interpolated=start*(1.-a)+end*a;
+            add(&mut samples,next-(end-interpolated));
+        }
         add(&mut samples,next);
     }
     samples
@@ -339,7 +347,7 @@ impl Model {
 }
 
 #[derive(Clone, Copy)]
-enum Gesture { Slide, Retime{strip:usize,frame:f32,selected:bool}, Box }
+enum Gesture { Slide(Option<Pos2>), Retime{strip:usize,frame:f32,selected:bool}, Box }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Tool { Box,Tweak,Lasso,Circle,Blade,Slip,Cursor,Sample,Move,Rotate,Scale,Transform,
@@ -700,7 +708,7 @@ impl Sequence {
         }
         if self.preview_tool.annotation().is_none() {
             self.annotation.points.clear();
-            img.context_menu(|ui|entries(ui,cx,"SEQUENCER_MT_preview_context_menu"));
+            img.context_menu(|ui|entries(ui,cx,"SEQUENCER_MT_preview_context_menu","PREVIEW"));
         }
         if self.model.rows.is_empty() {
             self.draw_annotations(&p,rect,pan,img.hover_pos());
@@ -1076,18 +1084,22 @@ impl Sequence {
             let what=if let Some((strip,frame,selected))=self.retime_hit(c,o) {
                 Gesture::Retime{strip,frame,selected}
             }else if self.hit_index(c,o).is_some_and(|i|self.model.rows[i].selected&&!self.model.locked(&self.model.rows[i])) {
-                Gesture::Slide
+                Gesture::Slide(None)
             }else{Gesture::Box};
-            // A CLICK_DRAG starts the slide at the first motion that crosses the drag threshold.
-            let start=if matches!(what,Gesture::Slide) {r.interact_pointer_pos().unwrap_or(o)}else{o};
-            self.drag=Some((what,start));
+            self.drag=Some((what,o));
+        }
+        // egui can start a drag on press. Blender's transform origin is the first
+        // motion beyond the click-drag threshold, not the button-down position.
+        if let Some((Gesture::Slide(start @ None),origin))=&mut self.drag {
+            *start=first_drag_motion(ui,*origin);
         }
         if r.drag_stopped_by(PointerButton::Primary)&&let (Some((what,a)),Some(b))=(self.drag.take(),r.interact_pointer_pos()){
             match what {
-                Gesture::Slide=>{
-                    let [x,y]=[(c.time(b.x)-c.time(a.x)).round(),(c.value(b.y)-c.value(a.y)).round()];
-                    op(cx,"transform.seq_slide",json!({"value":[x,y]}),"WINDOW");
+                Gesture::Slide(Some(start))=>{
+                    let [x,y]=[(c.time(b.x)-c.time(start.x)).round(),(c.value(b.y)-c.value(start.y)).round()];
+                    if x!=0.||y!=0. {op(cx,"transform.seq_slide",json!({"value":[x,y]}),"WINDOW");}
                 }
+                Gesture::Slide(None)=>{}
                 Gesture::Retime{strip,frame,selected}=>{
                     let delta=(c.time(b.x)-c.time(a.x)).round() as i32;
                     if delta==0 {return;}
@@ -1096,8 +1108,8 @@ impl Sequence {
                         op(cx,"transform.seq_slide",args,"WINDOW");
                     }else if let Some(strip)=self.model.rows.get(strip) {
                         let [x,y]=self.meta.retime_pixel(frame,strip.channel,self.point(c,a));
-                        gesture(cx,"Retime Keys","WINDOW","sequencer.select",
-                            json!({"mouse_x":x,"mouse_y":y,"deselect_all":!mods.shift,"extend":mods.shift}),"transform.seq_slide",args);
+                        gesture(cx,"Retime Keys","WINDOW",("sequencer.select",
+                            json!({"mouse_x":x,"mouse_y":y,"deselect_all":!mods.shift,"extend":mods.shift})),("transform.seq_slide",args),json!({}));
                     }
                 }
                 Gesture::Box=>{
@@ -1217,7 +1229,7 @@ impl Editor for Sequence {
         let drag=self.drag.zip(c.response.interact_pointer_pos());
         let sliding=self.timeline_modal(ui,cx,&c);
         let mut offset=sliding.unwrap_or([0.;2]);
-        if let Some(((Gesture::Slide,a),b))=drag {offset=[(c.time(b.x)-c.time(a.x)).round(),(c.value(b.y)-c.value(a.y)).round()];}
+        if let Some(((Gesture::Slide(Some(a)),_),b))=drag {offset=[(c.time(b.x)-c.time(a.x)).round(),(c.value(b.y)-c.value(a.y)).round()];}
         let retime=if let Some(((Gesture::Retime{strip,frame,selected},a),b))=drag {
             Some((strip,frame,selected,(c.time(b.x)-c.time(a.x)).round()))
         }else if let Some([dx,_])=sliding {
@@ -1241,7 +1253,7 @@ impl Editor for Sequence {
             if c.response.hovered()&&ui.input(|i|i.modifiers.is_none()&&i.pointer.button_pressed(PointerButton::Extra1)){
                 op(cx,"sequencer.view_selected",json!({}),"WINDOW");
             }
-            if !ui.input(|i|i.modifiers.shift){c.response.clone().context_menu(|ui|entries(ui,cx,"SEQUENCER_MT_context_menu"));}
+            if !ui.input(|i|i.modifiers.shift){c.response.clone().context_menu(|ui|entries(ui,cx,"SEQUENCER_MT_context_menu","WINDOW"));}
             self.pointer(ui,cx,&c);
             self.view.transport_canvas(ui,cx,&c,&self.meta,false);
         }else{c.playhead(ui,&self.meta,self.meta.frame);}

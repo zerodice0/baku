@@ -42,7 +42,7 @@ pub(crate) fn update<T:Send>(out:&mut[T],f:impl Fn(usize,&mut T)+Send+Sync) {
     }
 }
 
-pub(crate) fn update_pair<A: Send, B: Send>(
+ pub(crate) fn update_pair<A: Send, B: Send>(
     a: &mut [A], b: &mut [B], f: impl Fn(usize, &mut A, &mut B) + Send + Sync,
 ) {
     debug_assert_eq!(a.len(), b.len());
@@ -51,6 +51,33 @@ pub(crate) fn update_pair<A: Send, B: Send>(
     } else {
         a.iter_mut().zip(b).enumerate().for_each(|(i, (a, b))| f(i, a, b));
     }
+}
+
+pub(crate) fn update_cells<T:Send>(g:Grid,out:&mut[T],f:impl Fn(usize,[usize;3],&mut T)+Send+Sync) {
+    debug_assert_eq!(g.len,out.len());
+    let [width,height,_]=g.dims;
+    let write_row=|(row,values):(usize,&mut [T])| {
+        let (y,z)=(row%height,row/height);
+        let start=row*width;
+        for (x,value) in values.iter_mut().enumerate() {f(start+x,[x,y,z],value);}
+    };
+    if out.len()>=65_536 {out.par_chunks_mut(width).enumerate().for_each(write_row);}
+    else {out.chunks_mut(width).enumerate().for_each(write_row);}
+}
+
+pub(crate) fn update_pair_cells<A:Send,B:Send>(
+    g:Grid,a:&mut[A],b:&mut[B],f:impl Fn(usize,[usize;3],&mut A,&mut B)+Send+Sync,
+) {
+    debug_assert_eq!(g.len,a.len());
+    debug_assert_eq!(g.len,b.len());
+    let [width,height,_]=g.dims;
+    let write_row=|(row,values):(usize,(&mut [A],&mut [B]))| {
+        let (y,z)=(row%height,row/height);
+        let start=row*width;
+        for (x,(a,b)) in values.0.iter_mut().zip(values.1).enumerate() {f(start+x,[x,y,z],a,b);}
+    };
+    if a.len()>=65_536 {a.par_chunks_mut(width).zip(b.par_chunks_mut(width)).enumerate().for_each(write_row);}
+    else {a.chunks_mut(width).zip(b.chunks_mut(width)).enumerate().for_each(write_row);}
 }
 
 pub(crate) fn fill<T: Send>(out: &mut [T], f: impl Fn(usize) -> T + Send + Sync) {
@@ -130,6 +157,10 @@ impl Grid {
             if j & (1 << a) == 0 { lo[a] as f32 } else { hi[a] as f32 }
         })) + offset);
         (ids, weights, points)
+    }
+    pub fn stencil_weights(self, p: Vec3, offset: Vec3) -> ([usize; 8], [f32; 8]) {
+        let (ids, weights, _, _) = self.interpolate_stencil(p, offset);
+        (ids, weights)
     }
     pub fn component(self, data: &[[f32; 3]], p: Vec3, a: usize) -> f32 {
         let (ids, weights, _, _) = self.interpolate_stencil(p, Vec3::splat(0.5) - 0.5 * AXIS[a]);
@@ -219,15 +250,13 @@ pub(crate) fn advect(g: Grid, velocity: &[[f32; 3]], valid: &[u8], dt: f32, fiel
 }
 
 pub(crate) fn advect_centered_vec(g:Grid,velocity:&[[f32;3]],valid:&[u8],dt:f32,field:&mut[[f32;3]],first:&mut[[f32;3]],result:&mut[[f32;3]]) {
-    fill(first,|i|{
-        let c=g.coord(i);
+    fill_cells(g,first,|i,c|{
         if g.boundary(c){return [0.;3];}
-        g.centered_vector(field,g.cell(i)-dt*g.centered(velocity,i,c)).to_array()
+        g.centered_vector(field,Vec3::from_array(c.map(|v|v as f32+0.5))-dt*g.centered(velocity,i,c)).to_array()
     });
-    fill(result,|i|{
-        let c=g.coord(i);
+    fill_cells(g,result,|i,c|{
         if valid[i]==0 || g.boundary(c){return first[i];}
-        let p=g.cell(i);
+        let p=Vec3::from_array(c.map(|v|v as f32+0.5));
         let travel=dt*g.centered(velocity,i,c);
         let fwd=Vec3::from_array(first[i]);
         let v=fwd+0.5*(Vec3::from_array(field[i])-g.centered_vector(first,p+travel));
@@ -250,16 +279,15 @@ pub(crate) fn advect_liquid_mac(g:Grid,fluid:&[u8],dt:f32,vel:&mut[[f32;3]],firs
             }
         }))
     };
-    fill(first,|i|{
-        if g.boundary(g.coord(i)) {return [0.;3];}
-        let p=g.cell(i);
+    fill_cells(g,first,|i,c|{
+        if g.boundary(c) {return [0.;3];}
+        let p=Vec3::from_array(c.map(|v|v as f32+0.5));
         std::array::from_fn(|a|g.component(vel,p-0.5*AXIS[a]-trace(i,a),a))
     });
-    fill(out,|i|{
-        let c=g.coord(i);
+    fill_cells(g,out,|i,c|{
         if g.boundary(c) {return [0.;3];}
         if fluid[i]==0 {return first[i];}
-        let p=g.cell(i);
+        let p=Vec3::from_array(c.map(|v|v as f32+0.5));
         let index=Vec3::from_array(c.map(|n|n as f32));
         std::array::from_fn(|a|{
             let fwd=first[i][a];
@@ -275,17 +303,16 @@ pub(crate) fn advect_liquid_mac(g:Grid,fluid:&[u8],dt:f32,vel:&mut[[f32;3]],firs
 }
 
 pub(crate) fn advect_mac(g: Grid, valid: &[u8], dt: f32, velocity: &mut [[f32; 3]], first: &mut [[f32; 3]], result: &mut [[f32; 3]]) {
-    fill(first, |i| std::array::from_fn(|a| {
+    fill_cells(g, first, |i,c| std::array::from_fn(|a| {
         if valid[i] == 0 { return velocity[i][a]; }
-        let p = g.cell(i) - 0.5 * AXIS[a];
+        let p = Vec3::from_array(c.map(|v|v as f32+0.5)) - 0.5 * AXIS[a];
         g.component(velocity, p - dt * g.velocity(velocity, p), a)
     }));
-    fill(result, |i| std::array::from_fn(|a| {
+    fill_cells(g, result, |i,c| std::array::from_fn(|a| {
         if valid[i] == 0 { return first[i][a]; }
         let offset = Vec3::splat(0.5) - 0.5 * AXIS[a];
-        let p = g.cell(i) - 0.5 * AXIS[a];
+        let p = Vec3::from_array(c.map(|v|v as f32+0.5)) - 0.5 * AXIS[a];
         let travel = dt * g.velocity(velocity, p);
-        let c=g.coord(i);
         if g.adjacent(i,c,a,false).is_none_or(|j|valid[j]==0) { return first[i][a]; }
         let ids=g.clamp_stencil(p-offset-travel);
         let value = first[i][a] + 0.5 * (velocity[i][a] - g.component(first, p + travel, a));

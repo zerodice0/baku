@@ -126,29 +126,38 @@ fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> [f32; 9] {
     let [x, y, z] = axis;
     let c = angle.cos();
     let s = angle.sin();
-    let t = 1.0 - c;
+    let ico = 1.0 - c;
+    let nsi = [x * s, y * s, z * s];
+    let n00 = (x * x) * ico;
+    let n01 = (x * y) * ico;
+    let n11 = (y * y) * ico;
+    let n02 = (x * z) * ico;
+    let n12 = (y * z) * ico;
+    let n22 = (z * z) * ico;
     [
-        t * x * x + c,
-        t * x * y + s * z,
-        t * x * z - s * y,
-        t * x * y - s * z,
-        t * y * y + c,
-        t * y * z + s * x,
-        t * x * z + s * y,
-        t * y * z - s * x,
-        t * z * z + c,
+        n00 + c,
+        n01 + nsi[2],
+        n02 - nsi[1],
+        n01 - nsi[2],
+        n11 + c,
+        n12 + nsi[0],
+        n02 + nsi[1],
+        n12 - nsi[0],
+        n22 + c,
     ]
 }
 
 /// Blender's `vec_roll_to_mat3` for a normalized bone direction.
 fn vec_roll_to_mat3(vec: [f32; 3], roll: f32) -> [f32; 9] {
-    let len = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
-    if len <= 0.0 || !len.is_finite() {
+    let d = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+    if !(d > 1.0e-35_f32) || !d.is_finite() {
         return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     }
-    let x = vec[0] / len;
-    let y = vec[1] / len;
-    let z = vec[2] / len;
+    let len = d.sqrt();
+    let inv = 1.0 / len;
+    let x = vec[0] * inv;
+    let y = vec[1] * inv;
+    let z = vec[2] * inv;
     const SAFE_THRESHOLD: f32 = 6.1e-3;
     const CRITICAL_THRESHOLD: f32 = 2.5e-4;
     const THRESHOLD_SQUARED: f32 = CRITICAL_THRESHOLD * CRITICAL_THRESHOLD;
@@ -193,6 +202,137 @@ fn arm_mat_from(orientation: &[f32; 9], head: [f32; 3]) -> [f32; 16] {
 
 fn mat3_from_arm_mat(m: &[f32; 16]) -> [f32; 9] {
     [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]
+}
+
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let p0 = b[col * 4] * a[row];
+            let p1 = b[col * 4 + 1] * a[4 + row];
+            let p2 = b[col * 4 + 2] * a[8 + row];
+            let p3 = b[col * 4 + 3] * a[12 + row];
+            out[col * 4 + row] = (p0 + p1) + (p2 + p3);
+        }
+    }
+    out
+}
+
+fn mat4_rigid_inverse(m: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 4 + row] = m[row * 4 + col];
+        }
+    }
+    let t = [m[12], m[13], m[14]];
+    for row in 0..3 {
+        out[12 + row] = -(out[row] * t[0] + out[4 + row] * t[1] + out[8 + row] * t[2]);
+    }
+    out[15] = 1.0;
+    out
+}
+
+fn bone_offset_matrix(bone_mat: &[f32; 9], head: [f32; 3], parent_length: f32) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 4 + row] = bone_mat[col * 3 + row];
+        }
+    }
+    out[12] = head[0];
+    out[13] = head[1] + parent_length;
+    out[14] = head[2];
+    out[15] = 1.0;
+    out
+}
+
+fn bone_arm_mat(
+    bone_mat: &[f32; 9],
+    head: [f32; 3],
+    parent: Option<(&[f32; 16], f32)>,
+) -> [f32; 16] {
+    match parent {
+        Some((parent_mat, parent_length)) => {
+            mat4_mul(parent_mat, &bone_offset_matrix(bone_mat, head, parent_length))
+        }
+        None => arm_mat_from(bone_mat, head),
+    }
+}
+
+struct BoneRest {
+    head: [f32; 3],
+    tail: [f32; 3],
+    roll: f32,
+    length: f32,
+    bone_mat: [f32; 9],
+    arm_mat: [f32; 16],
+}
+
+/// Blender's `armature_finalize_restpose`: edit-bone armature-space geometry to local
+/// bone geometry and rest matrices, through the parent's rest matrix.
+fn finalize_bone_rest(
+    arm_head: [f32; 3],
+    arm_tail: [f32; 3],
+    arm_roll: f32,
+    parent: Option<([f32; 3], [f32; 16], f32)>,
+) -> BoneRest {
+    let (head, tail) = if let Some((parent_tail, parent_mat, _)) = parent {
+        let inverse = mat4_rigid_inverse(&parent_mat);
+        let inv3 = mat3_from_arm_mat(&inverse);
+        let to_local = |point: [f32; 3]| {
+            mat3_apply(
+                &inv3,
+                [
+                    point[0] - parent_tail[0],
+                    point[1] - parent_tail[1],
+                    point[2] - parent_tail[2],
+                ],
+            )
+        };
+        (to_local(arm_head), to_local(arm_tail))
+    } else {
+        (arm_head, arm_tail)
+    };
+    let local_vec = [tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]];
+    let length =
+        (local_vec[0] * local_vec[0] + local_vec[1] * local_vec[1] + local_vec[2] * local_vec[2])
+            .sqrt();
+    let parent_mat = parent.map(|(_, mat, length)| (mat, length));
+    let compose = |bone_mat: &[f32; 9]| {
+        bone_arm_mat(
+            bone_mat,
+            head,
+            parent_mat.as_ref().map(|(mat, length)| (mat, *length)),
+        )
+    };
+    let bone_mat_zero = vec_roll_to_mat3(local_vec, 0.0);
+    let arm_mat_zero = compose(&bone_mat_zero);
+    let arm_vec = [
+        arm_tail[0] - arm_head[0],
+        arm_tail[1] - arm_head[1],
+        arm_tail[2] - arm_head[2],
+    ];
+    let premat = if arm_vec[0] * arm_vec[0] + arm_vec[1] * arm_vec[1] + arm_vec[2] * arm_vec[2]
+        > 1.0e-35_f32
+    {
+        vec_roll_to_mat3(arm_vec, arm_roll)
+    } else {
+        mat3_from_arm_mat(&arm_mat_zero)
+    };
+    let postmat = mat3_from_arm_mat(&arm_mat_zero);
+    let difmat = mat3_mul(&mat3_transpose(&premat), &postmat);
+    let roll = (-difmat[6]).atan2(difmat[8]);
+    let bone_mat = vec_roll_to_mat3(local_vec, roll);
+    let arm_mat = compose(&bone_mat);
+    BoneRest {
+        head,
+        tail,
+        roll,
+        length,
+        bone_mat,
+        arm_mat,
+    }
 }
 
 /// Socket type codes stored in `bNodeSocket.type`.
@@ -252,18 +392,24 @@ fn fit_prefix(value: &str, max: usize) -> &str {
 }
 
 pub(super) fn unique_child_name(base: &str, max: usize, existing: &[String]) -> String {
+    let base = fit_prefix(base, max);
     if !existing.iter().any(|name| name == base) {
         return base.to_owned();
     }
-    let mut index = 1usize;
+    let (stem, mut number) = base
+        .rsplit_once('.')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|(stem, suffix)| suffix.parse::<i32>().ok().map(|n| (stem, i64::from(n))))
+        .unwrap_or((base, 0));
     loop {
-        let suffix = format!(".{index:03}");
-        let prefix = fit_prefix(base, max.saturating_sub(suffix.len()));
+        number += 1;
+        let suffix = format!(".{number:03}");
+        let keep = max.saturating_sub(suffix.len());
+        let prefix = fit_prefix(stem, keep);
         let candidate = format!("{prefix}{suffix}");
         if !existing.iter().any(|name| name == &candidate) {
             return candidate;
         }
-        index += 1;
     }
 }
 
@@ -840,14 +986,27 @@ impl NativeEngine {
                 .map(|item| item.string("name").to_owned())
                 .collect();
             let unique = unique_child_name(&name, MAX_TEXT, &existing);
+            let old_constraints: Vec<Key> = e
+                .value(owner_key)?
+                .list("constraints")
+                .map(|item| Key::data(id_owner, item.old()))
+                .collect();
+            for item in old_constraints {
+                let flag = e.value(item)?.int("flag");
+                e.int(item, "flag", flag & !16)?;
+            }
             let constraint = e.add(id_owner, "bConstraint", 1)?;
             let data = e.add(id_owner, spec.ty, 1)?;
             e.ptr(constraint, "data", data.old)?;
             e.int(constraint, "type", i64::from(spec.id))?;
-            e.int(constraint, "flag", 0)?;
+            e.int(constraint, "flag", 16)?;
             e.int(constraint, "ownspace", 0)?;
             e.int(constraint, "tarspace", 0)?;
-            e.int(constraint, "ui_expand_flag", 0)?;
+            e.int(
+                constraint,
+                "ui_expand_flag",
+                if matches!(spec.id, 12 | 22) { 7 } else { 1 },
+            )?;
             e.floats(constraint, "enforce", &[1.0_f32])?;
             e.floats(constraint, "headtail", &[0.0_f32])?;
             e.string(constraint, "name", &unique)?;
@@ -864,6 +1023,7 @@ impl NativeEngine {
             e.push(owner_key, "constraints", constraint)?;
             Ok(constraint)
         })?;
+        self.doc.stretch_unmeasured |= is_pose && spec.id == 15;
         self.handle(key)
     }
 
@@ -2024,40 +2184,24 @@ impl NativeEngine {
         if length <= 1e-8 {
             return Err(ShimError::value("zero-length bone"));
         }
-        let arm_orientation = vec_roll_to_mat3(arm_vec, arm_roll);
-        let (local_head, local_tail, local_orientation) = if let Some(parent_handle) = parent {
-            let parent_value = self.value(parent_handle)?;
-            let parent_tail = parent_value.floats::<3>("arm_tail");
-            let parent_rot = mat3_from_arm_mat(&parent_value.floats::<16>("arm_mat"));
-            let parent_rot_inv = mat3_transpose(&parent_rot);
-            let to_local = |point: [f32; 3]| {
-                mat3_apply(
-                    &parent_rot_inv,
-                    [
-                        point[0] - parent_tail[0],
-                        point[1] - parent_tail[1],
-                        point[2] - parent_tail[2],
-                    ],
-                )
-            };
-            (
-                to_local(head),
-                to_local(tail),
-                mat3_mul(&parent_rot_inv, &arm_orientation),
-            )
-        } else {
-            (head, tail, arm_orientation)
+        let parent_state = match parent {
+            Some(parent_handle) => {
+                let parent_value = self.value(parent_handle)?;
+                Some((
+                    parent_value.floats::<3>("arm_tail"),
+                    parent_value.floats::<16>("arm_mat"),
+                    parent_value.float("length"),
+                ))
+            }
+            None => None,
         };
-        let local_vec = [
-            local_tail[0] - local_head[0],
-            local_tail[1] - local_head[1],
-            local_tail[2] - local_head[2],
-        ];
-        let local_zero = vec_roll_to_mat3(local_vec, 0.0);
-        let relative = mat3_mul(&mat3_transpose(&local_zero), &local_orientation);
-        let local_roll = relative[6].atan2(relative[8]);
-        let bone_mat = vec_roll_to_mat3(local_vec, local_roll);
-        let arm_mat = arm_mat_from(&arm_orientation, head);
+        let rest = finalize_bone_rest(head, tail, arm_roll, parent_state);
+        let local_head = rest.head;
+        let local_tail = rest.tail;
+        let local_roll = rest.roll;
+        let length = rest.length;
+        let arm_mat = rest.arm_mat;
+        let bone_mat = rest.bone_mat;
         let key = self.edit(move |e| {
             let unique = unique_child_name(&name, MAX_TEXT, &existing_names);
             let bone = e.add(owner, "Bone", 1)?;
@@ -2387,6 +2531,115 @@ impl NativeEngine {
         })
     }
 
+    pub fn copy_armature_bone_mirror_fields(
+        &mut self,
+        from: Handle,
+        to: Handle,
+        color: bool,
+    ) -> Result<()> {
+        self.writable(to)?;
+        self.edit(|edit| {
+            for field in [
+                "bbone_flag",
+                "bbone_prev_type",
+                "bbone_next_type",
+                "bbone_prev_flag",
+                "bbone_next_flag",
+                "bbone_mapping_mode",
+                "inherit_scale_mode",
+            ] {
+                let value = edit.value(from.key)?;
+                if value.field(field).is_some() {
+                    let n = value.int(field);
+                    edit.int(to.key, field, n)?;
+                }
+            }
+            if color {
+                for field in [
+                    "color.palette_index",
+                    "color.custom.flag",
+                    "color.custom.solid",
+                    "color.custom.select",
+                    "color.custom.active",
+                ] {
+                    let value = edit.value(from.key)?;
+                    if value.field(field).is_some() {
+                        let n = value.int(field);
+                        edit.int(to.key, field, n)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Copy the mirrorable end and body values of a bone, negating the X-axis parts.
+    pub fn mirror_edit_bone_extra(
+        &mut self,
+        from: Handle,
+        to: Handle,
+        head: bool,
+        tail: bool,
+        body: bool,
+    ) -> Result<()> {
+        self.writable(to)?;
+        self.edit(|edit| {
+            if tail {
+                for (field, negate) in [
+                    ("curveOutX", true),
+                    ("curveOutZ", false),
+                    ("ease2", false),
+                    ("roll2", true),
+                ] {
+                    let value = edit.value(from.key)?;
+                    if value.field(field).is_some() {
+                        let f = value.float(field);
+                        edit.floats(to.key, field, &[if negate { -f } else { f }])?;
+                    }
+                }
+                let value = edit.value(from.key)?;
+                if value.field("scale_out").is_some() {
+                    let fs = value.floats::<3>("scale_out");
+                    edit.floats(to.key, "scale_out", &fs)?;
+                }
+            }
+            if head {
+                for (field, negate) in [
+                    ("curveInX", true),
+                    ("curveInZ", false),
+                    ("ease1", false),
+                    ("roll1", true),
+                ] {
+                    let value = edit.value(from.key)?;
+                    if value.field(field).is_some() {
+                        let f = value.float(field);
+                        edit.floats(to.key, field, &[if negate { -f } else { f }])?;
+                    }
+                }
+                let value = edit.value(from.key)?;
+                if value.field("scale_in").is_some() {
+                    let fs = value.floats::<3>("scale_in");
+                    edit.floats(to.key, "scale_in", &fs)?;
+                }
+            }
+            if body {
+                for field in ["dist", "weight", "xwidth", "zwidth"] {
+                    let value = edit.value(from.key)?;
+                    if value.field(field).is_some() {
+                        let f = value.float(field);
+                        edit.floats(to.key, field, &[f])?;
+                    }
+                }
+                let value = edit.value(from.key)?;
+                if value.field("segments").is_some() {
+                    let n = value.int("segments");
+                    edit.int(to.key, "segments", n)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_armature_bone_radii(&mut self, bone: Handle, head: f32, tail: f32) -> Result<()> {
         self.writable(bone)?;
         self.edit(|edit| {
@@ -2490,7 +2743,7 @@ impl NativeEngine {
         owner: u64,
         bone_key: Key,
         override_self: Option<([f32; 3], [f32; 3], f32, i64, u64)>,
-        parent_state: Option<([f32; 3], [f32; 9])>,
+        parent_state: Option<([f32; 3], [f32; 16], f32)>,
     ) -> Result<()> {
         let state=Self::write_bone_geometry_node(e,owner,bone_key,override_self,parent_state)?;
         for child in e.value(bone_key)?.list("childbase") {
@@ -2503,8 +2756,8 @@ impl NativeEngine {
     fn write_bone_geometry_node(
         e:&mut Edit<'_>,owner:u64,bone_key:Key,
         override_self:Option<([f32;3],[f32;3],f32,i64,u64)>,
-        parent_state:Option<([f32;3],[f32;9])>,
-    )->Result<([f32;3],[f32;9])> {
+        parent_state:Option<([f32;3],[f32;16],f32)>,
+    )->Result<([f32;3],[f32;16],f32)> {
         let (mut arm_head, arm_tail, arm_roll, flag, parent_old) = match override_self {
             Some(s) => s,
             None => {
@@ -2524,65 +2777,28 @@ impl NativeEngine {
                 let pv = e.value(Key::data(owner, parent_old))?;
                 Some((
                     pv.floats::<3>("arm_tail"),
-                    mat3_from_arm_mat(&pv.floats::<16>("arm_mat")),
+                    pv.floats::<16>("arm_mat"),
+                    pv.float("length"),
                 ))
             }
             None => None,
         };
-        if let Some((ptail, _)) = resolved_parent
+        if let Some((ptail, _, _)) = resolved_parent
             && flag & (1 << 4) != 0
         {
             arm_head = ptail;
         }
-        let arm_vec = [
-            arm_tail[0] - arm_head[0],
-            arm_tail[1] - arm_head[1],
-            arm_tail[2] - arm_head[2],
-        ];
-        let length =
-            (arm_vec[0] * arm_vec[0] + arm_vec[1] * arm_vec[1] + arm_vec[2] * arm_vec[2]).sqrt();
-        let arm_orientation = vec_roll_to_mat3(arm_vec, arm_roll);
-        let (local_head, local_tail, local_orientation) =
-            if let Some((parent_tail, parent_rot)) = resolved_parent {
-                let parent_rot_inv = mat3_transpose(&parent_rot);
-                let to_local = |point: [f32; 3]| {
-                    mat3_apply(
-                        &parent_rot_inv,
-                        [
-                            point[0] - parent_tail[0],
-                            point[1] - parent_tail[1],
-                            point[2] - parent_tail[2],
-                        ],
-                    )
-                };
-                (
-                    to_local(arm_head),
-                    to_local(arm_tail),
-                    mat3_mul(&parent_rot_inv, &arm_orientation),
-                )
-            } else {
-                (arm_head, arm_tail, arm_orientation)
-            };
-        let local_vec = [
-            local_tail[0] - local_head[0],
-            local_tail[1] - local_head[1],
-            local_tail[2] - local_head[2],
-        ];
-        let local_zero = vec_roll_to_mat3(local_vec, 0.0);
-        let relative = mat3_mul(&mat3_transpose(&local_zero), &local_orientation);
-        let local_roll = relative[6].atan2(relative[8]);
-        let bone_mat = vec_roll_to_mat3(local_vec, local_roll);
-        let arm_mat = arm_mat_from(&arm_orientation, arm_head);
-        e.floats(bone_key, "head", &local_head)?;
-        e.floats(bone_key, "tail", &local_tail)?;
-        e.floats(bone_key, "roll", &[local_roll])?;
+        let rest = finalize_bone_rest(arm_head, arm_tail, arm_roll, resolved_parent);
+        e.floats(bone_key, "head", &rest.head)?;
+        e.floats(bone_key, "tail", &rest.tail)?;
+        e.floats(bone_key, "roll", &[rest.roll])?;
         e.floats(bone_key, "arm_head", &arm_head)?;
         e.floats(bone_key, "arm_tail", &arm_tail)?;
         e.floats(bone_key, "arm_roll", &[arm_roll])?;
-        e.floats(bone_key, "length", &[length])?;
-        e.floats(bone_key, "arm_mat", &arm_mat)?;
-        e.floats(bone_key, "bone_mat", &bone_mat)?;
-        Ok((arm_tail,arm_orientation))
+        e.floats(bone_key, "length", &[rest.length])?;
+        e.floats(bone_key, "arm_mat", &rest.arm_mat)?;
+        e.floats(bone_key, "bone_mat", &rest.bone_mat)?;
+        Ok((arm_tail, rest.arm_mat, rest.length))
     }
 
     /// Set posed rest geometry in a single depth-first pass, leaving authored radii intact.
@@ -3092,7 +3308,7 @@ mod tests {
             assert_eq!(value.ty(), "bConstraint");
             assert_eq!(value.string("name"), "Copy Location");
             assert_eq!(value.int("type"), 9);
-            assert_eq!(value.int("flag"), 0);
+            assert_eq!(value.int("flag"), 16, "a new constraint is the active one");
             assert_eq!(value.float("enforce"), 1.0);
             assert_eq!(value.float("headtail"), 0.0);
             let data_old = value.ptr("data");

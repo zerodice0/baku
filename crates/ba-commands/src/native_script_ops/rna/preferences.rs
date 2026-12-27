@@ -141,7 +141,8 @@ fn studio_appearance(run:&Run<'_>)->Rna<HostValue> {
         let mut editors=serde_json::Map::new();
         if let Some(theme)=user.list(root,"themes").next(){
             for (name,field) in [
-                ("top","ttopbar.back"),("status","tstatusbar.back"),("header","tui.panel_header"),
+                ("top","ttopbar.header"),("status","tstatusbar.header"),("header","tui.panel_header"),
+                ("status_text","tstatusbar.text"),
                 ("panel","tui.panel_back"),("border","tui.editor_border"),("text","tui.panel_text"),
                 ("selected","tui.wcol_regular.inner_sel"),("selected_text","tui.wcol_regular.text_sel"),
                 ("option_selected","tui.wcol_option.inner_sel"),

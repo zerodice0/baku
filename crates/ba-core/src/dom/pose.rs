@@ -312,6 +312,22 @@ impl NativeEngine {
         self.ptr(object, "pose")
     }
 
+    /// Set the rotation mode of several pose channels in one edit.
+    pub fn set_pose_rotation_modes(&mut self, channels: &[Handle], modes: &[i64]) -> Result<()> {
+        if channels.len() != modes.len() {
+            return Err(ShimError::value("rotation mode count does not match channels"));
+        }
+        for &channel in channels {
+            self.writable(channel)?;
+        }
+        self.edit(|e| {
+            for (&channel, &mode) in channels.iter().zip(modes) {
+                e.int(channel.key, "rotmode", mode)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn pose_copy_to_clipboard(&mut self, channels: &[Handle]) -> Result<()> {
         let mut values = std::collections::HashMap::with_capacity(channels.len());
         for &channel in channels {
@@ -501,6 +517,67 @@ impl NativeEngine {
         for constraint in self.constraints(destination)? { self.remove_constraint(destination, constraint)?; }
         for constraint in self.constraints(source)? { self.duplicate_rig_constraint(constraint, &[destination], false)?; }
         Ok(())
+    }
+
+    /// Mirror the custom shape placement and swap to the flipped shape object when present.
+    pub fn mirror_duplicated_pose_custom_shape(&mut self, destination: Handle) -> Result<()> {
+        let (has_translation, has_rotation, has_scale, has_custom, mut translation, mut rotation, mut scale, old) = {
+            let value = self.value(destination)?;
+            let has_translation = value.field("custom_translation").is_some();
+            let has_rotation = value.field("custom_rotation_euler").is_some();
+            let has_scale = value.field("custom_scale_xyz").is_some();
+            let has_custom = value.field("custom").is_some();
+            (
+                has_translation,
+                has_rotation,
+                has_scale,
+                has_custom,
+                if has_translation { value.floats::<3>("custom_translation") } else { [0.; 3] },
+                if has_rotation { value.floats::<3>("custom_rotation_euler") } else { [0.; 3] },
+                if has_scale { value.floats::<3>("custom_scale_xyz") } else { [0.; 3] },
+                if has_custom { value.ptr("custom") } else { 0 },
+            )
+        };
+        translation[0] = -translation[0];
+        rotation[1] = -rotation[1];
+        rotation[2] = -rotation[2];
+        let mut custom = old;
+        let mut needs_scale = true;
+        if old != 0 {
+            if let Ok(shape) = self.handle(Key::id(old)) {
+                let name = self.value(shape)?.string("name").to_owned();
+                let flipped = super::apimesh::flip_side(&name);
+                if flipped != name {
+                    if let Some(found) = self
+                        .items(Kind::Object)
+                        .into_iter()
+                        .find(|&h| h.old() != old && self.value(h).is_ok_and(|o| o.string("name") == flipped))
+                    {
+                        custom = found.old();
+                        needs_scale = false;
+                    }
+                }
+            }
+        }
+        if needs_scale {
+            scale[0] = -scale[0];
+        }
+        self.writable(destination)?;
+        self.edit(|e| {
+            if has_translation {
+                e.floats(destination.key, "custom_translation", &translation)?;
+            }
+            if has_rotation {
+                e.floats(destination.key, "custom_rotation_euler", &rotation)?;
+            }
+            if has_scale {
+                e.floats(destination.key, "custom_scale_xyz", &scale)?;
+            }
+            if has_custom && custom != old {
+                e.ptr(destination.key, "custom", custom)?;
+            }
+            Ok(())
+        })
     }
 
     /// Repair internal B-Bone, custom-shape, and constraint references after edit-bone copies.
@@ -819,6 +896,19 @@ mod tests {
         let root = engine.create_bone(armature, "Root", [0., 0., 0.], [0., 0., 1.], None)?;
         engine.create_bone(armature, "Tip", [0., 0., 1.], [0., 0., 2.], Some(root))?;
         Ok((engine, object))
+    }
+
+    #[test]
+    fn set_pose_rotation_modes_updates_every_channel() -> Result<()> {
+        let (mut engine, object) = rig()?;
+        let pose = engine.ensure_object_pose(object)?.unwrap();
+        let channels = engine.collection_items(pose, "bones")?;
+        assert!(engine.set_pose_rotation_modes(&channels, &[1]).is_err());
+        engine.set_pose_rotation_modes(&channels, &[1, 6])?;
+        for (channel, mode) in channels.iter().zip([1, 6]) {
+            assert_eq!(engine.value(*channel)?.int("rotmode"), mode);
+        }
+        Ok(())
     }
 
     #[test]

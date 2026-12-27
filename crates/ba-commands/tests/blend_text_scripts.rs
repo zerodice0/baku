@@ -486,15 +486,16 @@ fn nested_open_runs_text_in_a_confined_vm_and_resumes_the_caller() {
             json!(other.to_string_lossy()),
         );
         let out = s.ok("script.run", json!({"code": code, "root": dir}));
-        assert_eq!(out["result"], json!([17, ["Other"], 8.0, true]), "{out}");
+        assert_eq!(out["result"], json!([17, ["Other"], 8, true]), "{out}");
         assert!(!dir.join("escaped").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
-/// A registered Python text block fails with a clear error naming it; unregistered Python is
-/// ignored, and run_scripts: false opens either file without running anything.
+/// A registered Python text block is reported and left unrun, without aborting the open;
+/// unregistered Python is ignored, and run_scripts: false opens either file without running
+/// anything.
 #[test]
 fn python_text_blocks_never_run() {
     shared_engine(|eng| {
@@ -507,16 +508,12 @@ fn python_text_blocks_never_run() {
             &[
                 (
                     "py_registered",
-                    "import bpy
-bpy.ops.mesh.primitive_cube_add()
-",
+                    "import bpy\nbpy.ops.mesh.primitive_cube_add()\n",
                     true,
                 ),
                 (
                     "py_ignored",
-                    "import bpy
-bpy.ops.mesh.primitive_cube_add()
-",
+                    "import bpy\nbpy.ops.mesh.primitive_cube_add()\n",
                     false,
                 ),
             ],
@@ -529,22 +526,32 @@ bpy.ops.mesh.primitive_cube_add()
         assert!(out.get("scripts_ran").is_none(), "{out}");
         assert!(scene_objects(&mut s).is_empty(), "no Python ran");
 
-        let err = s
+        let out = s
             .open(&file, Some(true))
-            .expect_err("Python is not Psychoscript");
-        assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+            .expect("a registered Python block opens the file without running it");
+        assert_eq!(out["scripts_ran"], json!([]), "{out}");
+        let warnings: Vec<String> = out["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         assert!(
-            err.message.contains("py_registered"),
-            "the error names the text block: {err:?}"
+            warnings.iter().any(|warning| warning.contains("py_registered")),
+            "the open reports py_registered: {warnings:?}"
         );
         assert!(
-            !err.message.contains("py_ignored"),
-            "the unmarked block is not run: {err:?}"
+            !warnings.iter().any(|warning| warning.contains("py_ignored")),
+            "the unmarked block is not reported: {warnings:?}"
         );
-        let details = err.details.as_ref().expect("details");
-        assert_eq!(details["text"], json!("py_registered"), "{err:?}");
-        assert_eq!(details["scripts_ran"], json!([]), "{err:?}");
         assert!(scene_objects(&mut s).is_empty(), "no Python ran");
+        let info = s.ok("session.info", json!({}));
+        assert_eq!(
+            info["filepath"],
+            json!(std::fs::canonicalize(&file).unwrap().to_string_lossy()),
+            "{info}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     });

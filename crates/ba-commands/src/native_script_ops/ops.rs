@@ -1634,7 +1634,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 Ok(if pass_through { "PASS_THROUGH" } else { "FINISHED" })
             })()
             .map_err(|mut error| {
-                error.message = format!("{name}: {}", error.message);
+                if !(error.kind == ba_core::dom::RNA_TYPE
+                    && error.message.starts_with("Converting py args to operator properties::"))
+                {
+                    error.message = format!("{name}: {}", error.message);
+                }
                 error
             });
             let recorded: Result<(), CommandError> = match &step {
@@ -1684,7 +1688,11 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             Ok(status)
         })()
             .map_err(|mut error| {
-                error.message = format!("{name}: {}", error.message);
+                if !(error.kind == ba_core::dom::RNA_TYPE
+                    && error.message.starts_with("Converting py args to operator properties::"))
+                {
+                    error.message = format!("{name}: {}", error.message);
+                }
                 error
             });
         let recorded: Result<(), CommandError> = match &result {

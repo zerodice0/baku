@@ -431,6 +431,79 @@ pub(super) fn put_f32(dst: &mut [u8], offset: usize, value: f32, endian: Endian)
     put_uint(dst, offset, 4, u64::from(value.to_bits()), endian)
 }
 
+#[derive(Clone, Copy)]
+enum BezColumn {
+    Vector(usize, bool),
+    Float(FieldOffset, bool),
+    Byte(FieldOffset, bool),
+}
+
+impl BezColumn {
+    fn from_attr(layout: &BezLayout, attr: &str) -> Result<Self> {
+        use BezColumn::*;
+        let column = match attr {
+            "co" | "co_ui" => Some(Vector(layout.vec.offset + 12, attr == "co_ui")),
+            "handle_left" => Some(Vector(layout.vec.offset, false)),
+            "handle_right" => Some(Vector(layout.vec.offset + 24, false)),
+            "back" => layout.back.map(|f| Float(f, false)),
+            "amplitude" => layout.amplitude.map(|f| Float(f, true)),
+            "period" => layout.period.map(|f| Float(f, false)),
+            "select_left_handle" => layout.f1.map(|f| Byte(f, true)),
+            "select_control_point" => layout.f2.map(|f| Byte(f, true)),
+            "select_right_handle" => layout.f3.map(|f| Byte(f, true)),
+            "handle_left_type" => layout.h1.map(|f| Byte(f, false)),
+            "handle_right_type" => layout.h2.map(|f| Byte(f, false)),
+            "interpolation" => layout.ipo.map(|f| Byte(f, false)),
+            "easing" => layout.easing.map(|f| Byte(f, false)),
+            "type" => layout.key_type.map(|f| Byte(f, false)),
+            _ => None,
+        };
+        column.ok_or_else(|| ShimError::rna_type(format!("elements have no attribute {attr:?}")))
+    }
+
+    fn width(self) -> usize { if matches!(self, Self::Vector(..)) { 2 } else { 1 } }
+
+    fn read(self, row: &[u8], endian: Endian, i: usize) -> f32 {
+        let float = |at| endian.f32(row[at..at + 4].try_into().unwrap());
+        match self {
+            Self::Vector(offset, _) => float(offset + 4 * i),
+            Self::Float(field, _) => float(field.offset),
+            Self::Byte(field, mask) => {
+                let at = field.offset + if endian == Endian::Big { field.size - 1 } else { 0 };
+                f32::from(if mask { row[at] & 1 } else { row[at] })
+            }
+        }
+    }
+
+    fn write(self, row: &mut [u8], endian: Endian, values: &[f32]) -> Result<()> {
+        match self {
+            Self::Vector(offset, handles) => {
+                for (i, &value) in values.iter().enumerate() {
+                    let at = offset + 4 * i;
+                    if handles {
+                        let delta = value - self.read(row, endian, i);
+                        for handle in [at - 12, at + 12] {
+                            let old = endian.f32(row[handle..handle + 4].try_into().unwrap());
+                            put_f32(row, handle, old + delta, endian)?;
+                        }
+                    }
+                    put_f32(row, at, value, endian)?;
+                }
+                Ok(())
+            }
+            Self::Float(field, positive) => {
+                put_f32(row, field.offset, if positive { values[0].max(0.) } else { values[0] }, endian)
+            }
+            Self::Byte(field, mask) => {
+                let at = field.offset + if endian == Endian::Big { field.size - 1 } else { 0 };
+                if mask { row[at] = (row[at] & !1) | u8::from(values[0] != 0.); }
+                else { row[at] = values[0] as i32 as u8; }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn put_optional_uint(
     dst: &mut [u8],
     base: usize,
@@ -2515,6 +2588,42 @@ impl NativeEngine {
             e.int(curve_key, "totvert", total as i64)?;
             if old_bezt != 0 {
                 let _ = e.delete(Key::data(owner, old_bezt));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn fcurve_foreach_key_points(&mut self, curve: Handle, attr: &str, values: &mut [u8], write: bool) -> Result<()> {
+        let count = self.fcurve_keyframe_count(curve)?;
+        let layout = bez_layout(self.document())?;
+        let column = BezColumn::from_attr(&layout, attr)?;
+        let width = column.width();
+        if values.len() != count * width * 4 {
+            return Err(ShimError::value(format!("foreach({attr:?}): expected {} floats, got {}", count * width, values.len() / 4)));
+        }
+        if count == 0 { return Ok(()); }
+        let raw = self.value(curve)?;
+        let endian = self.document().header().endian;
+        let bytes = raw.data("bezt").filter(|b| b.len() >= count * layout.size)
+            .ok_or_else(|| ShimError::invalid("truncated BezTriple array"))?;
+        if !write {
+            for (row, dst) in bytes.chunks_exact(layout.size).zip(values.chunks_exact_mut(width * 4)) {
+                for (i, item) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *item = column.read(row, endian, i).to_le_bytes();
+                }
+            }
+            return Ok(());
+        }
+        let floats = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+        if values.chunks_exact(4).any(|b| !floats(b).is_finite()) {
+            return Err(ShimError::value("non-finite Keyframe value"));
+        }
+        self.writable(curve)?;
+        let key = Key::data(curve.owner(), raw.ptr("bezt"));
+        self.edit(|e| {
+            for (row, src) in e.bytes_mut(key)?.chunks_exact_mut(layout.size).zip(values.chunks_exact(width * 4)) {
+                let pair = [floats(&src[..4]), if width == 2 { floats(&src[4..]) } else { 0. }];
+                column.write(row, endian, &pair[..width])?;
             }
             Ok(())
         })

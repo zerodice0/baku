@@ -379,7 +379,7 @@ pub(crate) fn tool_header(ui: &mut Ui, cx: &mut Cx<'_>) {
 
     const SHOWN: &str = "return C.window.screen.areas[params.area]?.spaces.active?.show_region_tool_header===true";
     let area = cx.area;
-    let shown = cx.client.query(&format!("record:tool-header:{area}"), SHOWN, json!({"area": area}))
+    let shown = cx.client.panel_query(&format!("record:tool-header:{area}"), SHOWN, json!({"area": area}),crate::client::PanelReadScope::SelectionInvariant)
         .and_then(|result| result.as_ref().ok())
         .and_then(Json::as_bool);
     if shown != Some(true) {
@@ -394,6 +394,13 @@ pub(crate) fn tool_header(ui: &mut Ui, cx: &mut Cx<'_>) {
         .layout(egui::Layout::left_to_right(egui::Align::Center)));
     header.set_clip_rect(ui.clip_rect().intersect(bounds));
     scroll_header(&mut header, cx, request, ("tool-header", area));
+}
+
+/// Draw a header with its visible View2D width for expanding spacers.
+pub(crate) fn draw_header(ui: &mut Ui, cx: &mut Cx<'_>, request: Request<'_>, width: f32) {
+    let salt = ui.scope_id().with("header-width");
+    ui.data_mut(|data| data.insert_temp(salt, width));
+    draw(ui, cx, request);
 }
 
 /// One View2D strip, including its visible width for expanding spacers.
@@ -423,9 +430,7 @@ pub(crate) fn scroll_header(ui: &mut Ui, cx: &mut Cx<'_>, request: Request<'_>, 
         let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
             ui.available_rect_before_wrap().min, egui::pos2(f32::INFINITY, viewport.bottom()),
         )));
-        let salt = strip.scope_id().with("header-width");
-        strip.data_mut(|data| data.insert_temp(salt, viewport.width()));
-        draw(&mut strip, cx, request);
+        draw_header(&mut strip, cx, request, viewport.width());
         ui.advance_cursor_after_rect(strip.min_rect());
     });
     ui.data_mut(|data| data.insert_temp(offset, result.state.clamped_offset().x));

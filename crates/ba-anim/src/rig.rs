@@ -554,6 +554,8 @@ pub struct Frame {
     pub skins: Vec<SkinFrame>,
     /// Animated non-transform channels used by the B-Bone evaluator.
     bone_values: Values,
+    /// First-evaluation Stretch To lengths: (bone name, constraint name, length).
+    pub stretch_lengths: Vec<(String, String, f32)>,
     pub warnings: Vec<String>,
 }
 
@@ -691,8 +693,7 @@ impl Rig {
         let data = resolve(owner.follow("data").context("missing armature ID")?)?;
         let armature = data
             .file()
-            .armatures()
-            .find(|a| a.old == data.old())
+            .armature(data.old())
             .context("missing armature data")?;
         let source = ba_blend::pose::pose(owner)?.unwrap_or_default();
         let saved = crate::pose_order::Saved::read(owner, &source, |old| {
@@ -1282,25 +1283,25 @@ impl Rig {
                 .iter()
                 .zip(self.pose.channels())
                 .all(|(now, stored)| same_channel(now, stored));
-        let bones = if self.rest_position {
-            self.pose.armature().bones.iter().map(|bone| Mat4::from_cols_array_2d(&bone.rest)).collect()
+        let (bones, stretch_lengths) = if self.rest_position {
+            (self.pose.armature().bones.iter().map(|bone| Mat4::from_cols_array_2d(&bone.rest)).collect(), Vec::new())
         } else if self.pose.saved_only() {
             let reason = self.saved_pose_reason.as_deref().unwrap_or("unresolved pose");
             ensure!(saved_ready, "saved pose is stale: {reason}");
             warnings.push(format!("using the saved pose: {reason}"));
-            self.pose
+            (self.pose
                 .saved_matrices()
                 .context("missing saved pose")?
-                .to_vec()
+                .to_vec(), Vec::new())
         } else {
             let solved = self.external.sample(frame, &mut objects, geometry, &mut warnings)
                 .and_then(|()| self.pose.evaluate_at(&channels, world, &objects, &rig_values, frame, geometry));
             match solved {
-                Ok(bones) => bones,
+                Ok((bones, writes)) => (bones, writes),
                 Err(error) => match self.pose.saved_matrices() {
                     Some(saved) if saved_ready => {
                         warnings.push(format!("using the saved pose: {error:#}"));
-                        saved.to_vec()
+                        (saved.to_vec(), Vec::new())
                     }
                     _ => return Err(error),
                 },
@@ -1333,6 +1334,7 @@ impl Rig {
             deform_palette:deform,
             skins,
             bone_values: rig_values,
+            stretch_lengths,
             warnings,
         })
     }

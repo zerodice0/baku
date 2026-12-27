@@ -42,7 +42,9 @@ fn thumbnail(brush:Value<'_>) -> Option<ColorImage> {
 impl BrushShelf {
     pub(super) fn visible(&mut self,mode:u32,cx:&mut Cx<'_>)->Option<(&'static Essentials,String)> {
         let bundle=ESSENTIALS.iter().find(|b|b.mode==i64::from(mode))?;
-        let data=cx.client.query(&format!("brush-shelf:{}:{}",cx.area,mode),STATE,json!({"area":cx.area,"slot":bundle.rna})).and_then(|r|r.as_ref().ok())?;
+        let data=cx.client.panel_query(&format!("brush-shelf:{}:{}",cx.area,mode),STATE,
+            json!({"area":cx.area,"slot":bundle.rna}),crate::client::PanelReadScope::SelectionInvariant)
+            .and_then(|r|r.as_ref().ok())?;
         let shown=data[0]==true;
         let default=!matches!(mode,1024|2048) && data[2]==true;
         if !default {self.initialized=None;}

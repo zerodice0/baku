@@ -1124,6 +1124,13 @@ impl Blend<'_> {
         self.get(old).and_then(action)
     }
 
+    /// Decode only the armature at a known datablock address.
+    pub fn armature(&self, old: u64) -> Option<Armature> {
+        let block = self.id_block_meta(old)?;
+        (block.code == *b"AR\0\0").then_some(())?;
+        self.get(old).filter(|v| v.ty() == "bArmature").map(parse_armature)
+    }
+
     /// Iterate action datablocks (`AC`) as owned snapshots, including both
     /// legacy F-Curve lists and layered 4.4+/5.3 slot/channel-bag channels.
     pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {

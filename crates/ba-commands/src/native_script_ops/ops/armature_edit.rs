@@ -39,8 +39,8 @@ pub(super) fn nested(kw: &Map<String, Value>, key: &str) -> Rna<Map<String, Valu
 }
 
 pub(super) fn reject_extra(kw: &Map<String, Value>, allowed: &[&str]) -> Rna<()> {
-    if let Some((key, value)) = kw.iter().find(|(key, _)| !allowed.contains(&key.as_str())) {
-        Err(ShimError::unsupported(format!("'{key}' = {value} is not supported")))
+    if let Some(key) = kw.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Err(ShimError::rna_type(format!("Converting py args to operator properties:: keyword \"{key}\" unrecognized")))
     } else {
         Ok(())
     }
@@ -223,7 +223,9 @@ fn duplicate(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &st
     let macro_args = if op == "duplicate_move" { nested(kw, "ARMATURE_OT_duplicate")? } else { Map::new() };
     reject_extra(&macro_args, &["do_flip_names"])?;
     let flip = boolean(if op == "duplicate_move" { &macro_args } else { kw }, "do_flip_names", false)?;
-    let delta = if op == "duplicate_move" { inverse_object(e, ob)?.transform_vector3(translation(kw)?.as_dvec3()).as_vec3() } else { Vec3::ZERO };
+    let delta = if op == "duplicate_move" {
+        super::transform::translate_edit_options(e,t,ob,&nested(kw,"TRANSFORM_OT_translate")?)?.0.as_vec3()
+    } else { Vec3::ZERO };
     let search = if op == "duplicate_rename" {
         let s = text(kw, "search", "")?;
         if s.is_empty() { return Err(ShimError::value("No search term defined")) }
@@ -318,7 +320,9 @@ fn extrude(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets, op: &str)
     reject_extra(&args, &["forked"])?;
     let mut forked = boolean(if is_macro { &args } else { kw }, "forked", op == "extrude_forked")?;
     let mirror=e.value(arm)?.int("flag")&(1<<8)!=0;
-    let delta = if is_macro { inverse_object(e, ob)?.transform_vector3(translation(kw)?.as_dvec3()).as_vec3() } else { Vec3::ZERO };
+    let delta = if is_macro {
+        super::transform::translate_edit_options(e,t,ob,&nested(kw,"TRANSFORM_OT_translate")?)?.0.as_vec3()
+    } else { Vec3::ZERO };
     let bones = bones(e, arm)?;
     let mut last = None;
     let by_id:HashMap<_,_>=bones.iter().map(|b|(b.id,b)).collect();
@@ -901,64 +905,343 @@ fn transform_joint_radii(e: &mut NativeEngine, bones: &[Bone]) -> Rna<()> {
     Ok(())
 }
 
+fn edit_bone_visible(e: &NativeEngine, bone: Handle) -> Rna<bool> {
+    let flag = e.value(bone)?.int("flag");
+    Ok(flag & HIDDEN == 0 && e.bone_visible_in_collections(bone)?)
+}
+
+fn symmetrized_bone(
+    e: &NativeEngine,
+    order: &[Handle],
+    index: &HashMap<Handle, usize>,
+    names: &HashMap<String, usize>,
+    temp: &[Option<usize>],
+    bone: Handle,
+) -> Rna<Handle> {
+    if let Some(&i) = index.get(&bone) {
+        if let Some(dest) = temp[i] {
+            return Ok(order[dest]);
+        }
+    }
+    let name = e.value(bone)?.string("name").to_owned();
+    let flip = flipped_name(&name, false);
+    if flip != name {
+        if let Some(&i) = names.get(&flip) {
+            return Ok(order[i]);
+        }
+    }
+    Ok(bone)
+}
+
+fn mirror_bone_collection_assignments(
+    e: &mut NativeEngine,
+    arm: Handle,
+    source: Handle,
+    target: Handle,
+) -> Rna<()> {
+    let source_collections = e.bone_collection_items(source, "collections")?;
+    if source_collections.is_empty() {
+        return Ok(());
+    }
+    let mut all = e.bone_collection_items(arm, "collections_all")?;
+    let mut unassign = Vec::new();
+    let mut assign = Vec::new();
+    for collection in source_collections {
+        let name = e.value(collection)?.string("name").to_owned();
+        let flip = flipped_name(&name, false);
+        if flip == name {
+            continue;
+        }
+        let found = all
+            .iter()
+            .copied()
+            .find(|&c| e.value(c).is_ok_and(|v| v.string("name") == flip));
+        let flipped = match found {
+            Some(c) => c,
+            None => {
+                let parent = e.bone_collection_parent(collection)?;
+                let created = e.bone_collection_new(arm, &flip, parent)?;
+                all.push(created);
+                created
+            }
+        };
+        unassign.push(collection);
+        assign.push(flipped);
+    }
+    for collection in unassign {
+        e.bone_collection_assign(collection, target, false)?;
+    }
+    for collection in assign {
+        e.bone_collection_assign(collection, target, true)?;
+    }
+    Ok(())
+}
+
 fn symmetrize(e: &mut NativeEngine, kw: &Map<String, Value>, t: &Targets) -> Rna<&'static str> {
-    let direction = choice(kw, "direction", "NEGATIVE_X", &["NEGATIVE_X", "POSITIVE_X"])?;
+    let direction: i64 = if choice(kw, "direction", "NEGATIVE_X", &["NEGATIVE_X", "POSITIVE_X"])? == "POSITIVE_X" { 1 } else { -1 };
     let color = boolean(kw, "copy_bone_colors", false)?;
     let (object, arm) = object_and_data(e, t)?;
-    let mut bones = bones(e, arm)?;
-    if !bones.iter().any(Bone::selected) { return Ok(FINISHED); }
-    let selected = joint_selection(e, &bones)?;
-    for (b, bits) in bones.iter_mut().zip(selected) { b.flag = bits; }
-    let index: HashMap<_, _> = bones.iter().map(|b| (b.name.as_str(), b)).collect();
-    let reflect = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+    let mut order = e.bones(arm)?;
+    let mut any_selected = false;
+    for &id in &order {
+        let bits = e.value(id)?.int("flag");
+        if bits & BONE != 0 && edit_bone_visible(e, id)? {
+            any_selected = true;
+            break;
+        }
+    }
+    if !any_selected {
+        return Ok(CANCELLED);
+    }
+    let orig_len = order.len();
     let active = e.armature_active_bone(arm)?;
-    let mut copies = HashMap::new();
-    clear_selection(e, &bones)?;
-    if bones.iter().any(|b| b.connected() && b.selected()) { transform_joint_radii(e, &bones)?; }
-    for b in bones.iter().filter(|b| b.visible && b.flag & (HEAD | TAIL) != 0) {
-        if b.head.x.abs() <= 1e-6 && b.tail.x.abs() <= 1e-6 { continue }
-        let name = flipped_name(&b.name, false);
-        if name == b.name { continue }
-        let target = index.get(name.as_str()).copied();
-        // A bone with one joint selected still updates its twin, but makes none.
-        if target.is_none() && !b.selected() { continue; }
-        if let Some(twin) = target.filter(|twin| twin.selected()) {
-            let mut delta = twin.head.x - b.head.x;
-            if delta == 0. { delta = twin.tail.x - b.tail.x; }
-            if delta == 0. || (delta < 0.) == (direction == "NEGATIVE_X") { continue; }
+
+    // ED_armature_edit_sync_selection
+    for &id in order.iter() {
+        let bits = e.value(id)?.int("flag");
+        if bits & LOCKED_SELECTION != 0 {
+            continue;
         }
-        let parent = b.parent.map(|id| {
-            copies.get(&id).copied().or_else(|| {
-                let old = bones.iter().find(|b| b.id == id)?;
-                index.get(flipped_name(&old.name, true).as_str()).map(|p| p.id)
-            }).unwrap_or(id)
-        });
-        let (head, tail) = (reflect(b.head), reflect(b.tail));
-        let dest = if let Some(target) = target {
-            e.set_edit_bone_use_connect(target.id, false)?;
-            e.set_edit_bone_parent(target.id, parent)?;
-            geometry(e, target.id, head, tail, -b.roll)?;
-            e.copy_armature_bone_settings(b.id, target.id, color)?;
-            target.id
-        } else { copy_bone(e, arm, b, &name, parent, head, tail, -b.roll)? };
-        flag(e, dest, SELECT | CONNECTED, (b.flag & SELECT) | if b.connected() && parent.is_some() { CONNECTED } else { 0 })?;
-        if b.connected() && parent.is_some() {
-            let parent = parent.unwrap();
-            e.set_armature_bone_radii(parent, e.value(parent)?.float("rad_head"), b.radius[0])?;
+        let (_, _, _, _, connected, parent) = e.edit_bone_info(id)?;
+        let parent_flag = if connected {
+            parent.map(|p| e.value(p).map(|v| v.int("flag"))).transpose()?
+        } else {
+            None
+        };
+        let next = endpoint_flags(bits, parent_flag);
+        if next != bits {
+            flag(e, id, i64::MAX, next)?;
         }
-        copies.insert(b.id, dest);
     }
-    if let Some(dest) = active
-        .filter(|id| bones.iter().any(|b| b.id == *id && b.selected()))
-        .and_then(|b| copies.get(&b))
-    {
-        e.set_armature_bone_focus(arm, Some(*dest))?;
+
+    let mut index: HashMap<Handle, usize> = order.iter().enumerate().map(|(i, &h)| (h, i)).collect();
+    let mut names: HashMap<String, usize> = HashMap::with_capacity(orig_len);
+    for (i, &id) in order.iter().enumerate() {
+        names.insert(e.value(id)?.string("name").to_owned(), i);
     }
+    let mut temp: Vec<Option<usize>> = vec![None; orig_len];
+
+    // Pick the bones to mirror and remember their existing counterparts.
+    for i in 0..orig_len {
+        let id = order[i];
+        let bits = e.value(id)?.int("flag");
+        if !(bits & BONE != 0 && edit_bone_visible(e, id)?) {
+            continue;
+        }
+        let name = e.value(id)?.string("name").to_owned();
+        let flip = flipped_name(&name, false);
+        if flip == name {
+            flag(e, id, SELECT, 0)?;
+            continue;
+        }
+        let Some(&m) = names.get(&flip) else { continue };
+        let mirror = order[m];
+        let mirror_flag = e.value(mirror)?.int("flag");
+        if mirror_flag & BONE != 0 {
+            let (head, tail, _, _, _, _) = e.edit_bone_info(id)?;
+            let (mhead, mtail, _, _, _, _) = e.edit_bone_info(mirror)?;
+            let mut delta = mhead[0] - head[0];
+            if delta == 0.0 {
+                delta = mtail[0] - tail[0];
+                if delta == 0.0 {
+                    flag(e, id, SELECT, 0)?;
+                    flag(e, mirror, SELECT, 0)?;
+                    continue;
+                }
+            }
+            let sign = if delta < 0.0 { -1 } else { 1 };
+            if sign == direction {
+                flag(e, id, SELECT, 0)?;
+                continue;
+            }
+            flag(e, mirror, SELECT, 0)?;
+        }
+        temp[i] = Some(m);
+    }
+
+    // Duplicate unique selected bones.
+    for i in 0..orig_len {
+        let id = order[i];
+        let bits = e.value(id)?.int("flag");
+        if temp[i].is_some() || bits & BONE == 0 || !edit_bone_visible(e, id)? {
+            continue;
+        }
+        let name = e.value(id)?.string("name").to_owned();
+        let flip = flipped_name(&name, false);
+        if flip == name {
+            continue;
+        }
+        let (head, tail, roll, _, _, parent) = e.edit_bone_info(id)?;
+        let new_id = new_bone(e, arm, &flip, head.into(), tail.into(), parent, roll)?;
+        e.copy_armature_bone_settings(id, new_id, true)?;
+        copy_collections(e, id, new_id)?;
+        flag(e, new_id, i64::MAX, bits)?;
+        let actual = e.value(new_id)?.string("name").to_owned();
+        let new_index = order.len();
+        order.push(new_id);
+        temp.push(Some(i));
+        index.insert(new_id, new_index);
+        names.insert(actual, new_index);
+        temp[i] = Some(new_index);
+    }
+
+    let mut copies: HashMap<Handle, Handle> = HashMap::new();
+
+    // Fix up the mirrored links for every original bone that has a counterpart.
+    for i in 0..orig_len {
+        let Some(dest_index) = temp[i] else { continue };
+        let src = order[i];
+        let dst = order[dest_index];
+        let src_flag = e.value(src)?.int("flag");
+        let dst_flag = e.value(dst)?.int("flag");
+        copies.insert(src, dst);
+
+        let (dst_head, _, _, _, _, _) = e.edit_bone_info(dst)?;
+        let (_, _, _, _, _, src_parent) = e.edit_bone_info(src)?;
+        let (parent, keep_connected) = match src_parent {
+            Some(sp) => {
+                let parent_sym = symmetrized_bone(e, &order, &index, &names, &temp, sp)?;
+                let keep = src_flag & CONNECTED != 0;
+                let keep = if parent_sym == sp && dst_head[0] != 0.0 { false } else { keep };
+                (Some(parent_sym), keep)
+            }
+            None => (None, false),
+        };
+        let new_flag = (dst_flag & SELECT) | (src_flag & !SELECT);
+        let final_flag = if keep_connected { new_flag } else { new_flag & !CONNECTED };
+        let without_connection = final_flag & !CONNECTED;
+        if e.value(dst)?.int("flag") != without_connection {
+            flag(e, dst, i64::MAX, without_connection)?;
+        }
+        e.set_edit_bone_parent(dst, parent)?;
+        if e.value(dst)?.int("flag") != final_flag {
+            flag(e, dst, i64::MAX, final_flag)?;
+        }
+        e.copy_armature_bone_mirror_fields(src, dst, color)?;
+        mirror_bone_collection_assignments(e, arm, src, dst)?;
+    }
+
+    // ED_armature_edit_transform_mirror_update
+    for i in 0..order.len() {
+        let id = order[i];
+        let flag_bits = e.value(id)?.int("flag");
+        if flag_bits & (HEAD | TAIL) == 0 || !edit_bone_visible(e, id)? {
+            continue;
+        }
+        let name = e.value(id)?.string("name").to_owned();
+        let flip = flipped_name(&name, false);
+        if flip == name {
+            continue;
+        }
+        let Some(&fi) = names.get(&flip) else { continue };
+        let flip_id = order[fi];
+        if flip_id == id {
+            continue;
+        }
+        let (src_head, src_tail, src_roll, _, _, _) = e.edit_bone_info(id)?;
+        let (dst_head, dst_tail, _, _, _, dst_parent) = e.edit_bone_info(flip_id)?;
+        let do_tail = flag_bits & TAIL != 0;
+        let do_head = flag_bits & HEAD != 0;
+        let do_body = flag_bits & BONE != 0;
+        let new_roll = -src_roll;
+        let new_tail = if do_tail { Vec3::new(-src_tail[0], src_tail[1], src_tail[2]) } else { Vec3::from(dst_tail) };
+        let new_head = if do_head { Vec3::new(-src_head[0], src_head[1], src_head[2]) } else { Vec3::from(dst_head) };
+        let src_radiant_tail = e.value(id)?.float("rad_tail");
+        let src_radiant_head = e.value(id)?.float("rad_head");
+
+        let dst_flag = e.value(flip_id)?.int("flag");
+        if do_head && dst_flag & CONNECTED != 0 {
+            if let Some(parent) = dst_parent {
+                let (phead, _, proll, _, _, _) = e.edit_bone_info(parent)?;
+                e.set_edit_bone_rest_geometry(parent, phead, new_head.to_array(), proll)?;
+                let prad_head = e.value(parent)?.float("rad_head");
+                e.set_armature_bone_radii(parent, prad_head, src_radiant_head)?;
+            }
+        }
+        e.set_edit_bone_rest_geometry(flip_id, new_head.to_array(), new_tail.to_array(), new_roll)?;
+        let mut rad = [e.value(flip_id)?.float("rad_head"), e.value(flip_id)?.float("rad_tail")];
+        let old_rad = rad;
+        if do_head {
+            rad[0] = src_radiant_head;
+        }
+        if do_tail {
+            rad[1] = src_radiant_tail;
+        }
+        if rad != old_rad {
+            e.set_armature_bone_radii(flip_id, rad[0], rad[1])?;
+        }
+        e.mirror_edit_bone_extra(id, flip_id, do_head, do_tail, do_body)?;
+        if do_tail {
+            let children = e.bone_children(flip_id)?;
+            for child in children {
+                let child_flag = e.value(child)?.int("flag");
+                if child_flag & CONNECTED == 0 {
+                    continue;
+                }
+                let (_, child_tail, child_roll, _, _, _) = e.edit_bone_info(child)?;
+                e.set_edit_bone_rest_geometry(child, new_tail.to_array(), child_tail, child_roll)?;
+                let child_rad_tail = e.value(child)?.float("rad_tail");
+                e.set_armature_bone_radii(child, src_radiant_tail, child_rad_tail)?;
+            }
+        }
+    }
+
+    // Deselect the old bones, then select their mirrored counterparts.
+    for i in 0..orig_len {
+        let id = order[i];
+        if edit_bone_visible(e, id)? {
+            let flag_bits = e.value(id)?.int("flag");
+            if flag_bits & SELECT != 0 {
+                flag(e, id, SELECT, 0)?;
+            }
+        }
+    }
+    for i in 0..orig_len {
+        let Some(dest_index) = temp[i] else { continue };
+        let dest = order[dest_index];
+        if !edit_bone_visible(e, dest)? {
+            continue;
+        }
+        let flag_bits = e.value(dest)?.int("flag");
+        if flag_bits & LOCKED_SELECTION != 0 {
+            continue;
+        }
+        let (_, _, _, _, _, parent) = e.edit_bone_info(dest)?;
+        let connected = flag_bits & CONNECTED != 0;
+        if connected {
+            if let Some(parent) = parent {
+                let pflag = e.value(parent)?.int("flag");
+                if pflag & TAIL == 0 {
+                    flag(e, parent, TAIL, TAIL)?;
+                }
+            }
+        }
+        let next = (flag_bits & !SELECT) | SELECT;
+        if next != flag_bits {
+            flag(e, dest, i64::MAX, next)?;
+        }
+    }
+
+    if let Some(act) = active {
+        if let Some(&ai) = index.get(&act) {
+            if let Some(dest_index) = temp[ai] {
+                e.set_armature_bone_focus(arm, Some(order[dest_index]))?;
+            }
+        }
+    }
+
     e.sync_armature_poses(arm)?;
-    for b in &bones {
-        if let Some(&dest) = copies.get(&b.id) { copy_pose_settings(e, object, b.id, dest)?; }
+    for i in 0..orig_len {
+        let Some(dest_index) = temp[i] else { continue };
+        let src = order[i];
+        let dst = order[dest_index];
+        copy_pose_settings(e, object, src, dst)?;
+        let name = e.value(dst)?.string("name").to_owned();
+        if let Ok(channel) = e.find_pose_bone(object, &name) {
+            e.mirror_duplicated_pose_custom_shape(channel)?;
+        }
     }
-    e.remap_duplicated_bone_links(object,&copies,true)?;
+    e.remap_duplicated_bone_links(object, &copies, true)?;
     Ok(FINISHED)
 }
 

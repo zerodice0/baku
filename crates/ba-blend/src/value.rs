@@ -95,6 +95,57 @@ impl<'a> Value<'a> {
     pub fn bytes(self) -> &'a [u8] {
         self.data
     }
+    pub fn sdna(self) -> u16 {
+        self.sdna
+    }
+    /// Byte offset and pointer kind of a field path resolved once for a loop.
+    pub fn path_offset(&self, path: &str) -> Option<(usize, bool)> {
+        self.path_layout(path).map(|(offset, _, pointer)| (offset, pointer))
+    }
+    /// Byte offset, size and pointer kind of a field path resolved once.
+    pub fn path_layout(&self, path: &str) -> Option<(usize, usize, bool)> {
+        if self.pointer {
+            return None;
+        }
+        let sdna = if self.sdna == Self::UNKNOWN_SDNA {
+            self.file.dna().find(self.ty)?
+        } else {
+            usize::from(self.sdna)
+        };
+        self.file.dna().path_layout(sdna, path)
+    }
+    /// Little-endian pointer at a byte offset inside this value.
+    pub fn ptr_at(self, offset: usize) -> u64 {
+        offset.checked_add(8)
+            .and_then(|end| self.data.get(offset..end))
+            .and_then(Self::address)
+            .unwrap_or_default()
+    }
+    /// Little-endian 32-bit word at a byte offset inside this value.
+    pub fn u32_at(self, offset: usize) -> u32 {
+        self.uint_at(offset, 4) as u32
+    }
+    /// Little-endian unsigned integer of `size` bytes at a byte offset.
+    pub fn uint_at(self, offset: usize, size: usize) -> u64 {
+        if size == 0 || size > 8 {
+            return 0;
+        }
+        let Some(bytes) = offset.checked_add(size).and_then(|end| self.data.get(offset..end)) else {
+            return 0;
+        };
+        let mut raw = [0u8; 8];
+        raw[..size].copy_from_slice(bytes);
+        u64::from_le_bytes(raw)
+    }
+    /// The ID code stored in `id.name`, with the name after it.
+    pub fn id_code_name(self) -> Option<(&'a str, &'a str)> {
+        let full = self.file.dna().id_name_range(usize::from(self.sdna))
+            .filter(|_| !self.pointer)
+            .and_then(|range| self.data.get(range))
+            .map(Self::c_string)
+            .unwrap_or_else(|| self.string(if self.ty == "ID" { "name" } else { "id.name" }));
+        (full.len() >= 2).then(|| (&full[..2], &full[2..]))
+    }
     pub fn header(self) -> Header {
         self.file.header()
     }

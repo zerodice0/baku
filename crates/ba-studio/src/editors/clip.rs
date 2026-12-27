@@ -244,7 +244,7 @@ impl Clip {
         let (mods,cancel,origin,pinch)=ui.input(|i|(i.modifiers,i.key_pressed(egui::Key::Escape),i.pointer.press_origin(),
             i.zoom_delta()));
         let mask=self.meta.mode=="MASK";
-        if mods.is_none(){r.clone().context_menu(|ui|entries(ui,cx,"CLIP_MT_tracking_context_menu"));}
+        if mods.is_none(){r.clone().context_menu(|ui|entries(ui,cx,"CLIP_MT_tracking_context_menu","WINDOW"));}
         if cancel{self.drag=None;self.pan=None;self.marker_drag=None;self.feather_drag=None;self.lasso.clear();self.insertion=None;
             self.plane_drag=None;self.curve_drag=None;}
         if !cancel&&mods.ctrl&&mods.alt&&r.drag_started_by(PointerButton::Secondary)&&let Some(at)=origin{

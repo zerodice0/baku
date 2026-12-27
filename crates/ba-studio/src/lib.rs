@@ -6,6 +6,7 @@ pub(crate) mod layout_data;
 mod native_input;
 mod redraw_trace;
 mod revisions;
+mod studio_data;
 mod theme;
 
 use std::{io::{Read,Write},path::PathBuf};

@@ -272,18 +272,20 @@ struct PreparedSkins {
 
 #[derive(PartialEq, Eq)]
 struct BindingRevision {
+    object: (u64, u64),
     armature: (u64, u64),
     meshes: Vec<(u64, u64, u64, u64)>,
 }
 
 impl BindingRevision {
     fn read(file: &Blend<'_>, arm: &Object, users: &[&Object]) -> Option<Self> {
+        let object = (arm.old, file.id_revision(arm.old)?);
         let armature = (arm.data, file.id_revision(arm.data)?);
         let meshes = users.iter().map(|ob| {
             let data = file.get(ob.data).filter(|m| m.ty() == "Mesh" && m.ptr("key") == 0)?;
             Some((ob.old, file.id_revision(ob.old)?, data.old(), file.id_revision(data.old())?))
         }).collect::<Option<Vec<_>>>()?;
-        Some(Self { armature, meshes })
+        Some(Self { object, armature, meshes })
     }
 }
 
@@ -350,7 +352,7 @@ impl SkinPrograms {
         if let Some(old) = cache.entries.remove(&arm.old) {
             cache.units -= old.units;
         }
-        if cache.units > LIMIT.saturating_sub(units) || cache.entries.len() == 64 {
+        if cache.units > LIMIT.saturating_sub(units) || cache.entries.len() >= 4096 {
             cache.units = 0;
             cache.entries.clear();
         }
@@ -378,7 +380,7 @@ impl SkinPrograms {
 /// Whether a bone of armature object `arm` scales group weights by its envelope.
 fn envelope_multiplies(file: &Blend<'_>, objects: &[Object], arm: u64) -> bool {
     objects.iter().find(|object| object.old == arm)
-        .and_then(|object| file.armatures().find(|armature| armature.old == object.data))
+        .and_then(|object| file.armature(object.data))
         .is_some_and(|armature| armature.bones.iter().any(|b| b.flag & ba_anim::rig::MULT_VG_ENV != 0))
 }
 
@@ -516,7 +518,7 @@ fn evaluate_pose_impl(
         };
         // An unsupported skin must not suppress pose evaluation for
         // bone-parented leaf objects.
-        let units = cost.filter(|_| !users.is_empty() && unique(arm));
+        let units = cost.filter(|_| unique(arm));
         let make = || {
             let skinned = units.and_then(|n| remaining.get().checked_sub(n)).and_then(|left| {
                 let names: Vec<_> = users.iter().map(|o| o.name.as_str()).collect();

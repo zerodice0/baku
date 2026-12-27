@@ -78,6 +78,7 @@ pub(super) struct EditFinish {
     pub mesh_topology: Option<(u64, super::MeshTopologyProof)>,
     pub topology_neutral: bool,
     pub metadata_only: bool,
+    pub pose_driver_only: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -91,6 +92,7 @@ pub(super) struct Edit<'a> {
     mesh_topology: Option<(u64, super::MeshTopologyProof)>,
     topology_neutral: bool,
     metadata_only: bool,
+    pose_driver_only: bool,
     default_materials: Vec<u64>,
     appended_data: Vec<AddedBlockSpec>,
     shared_data_runs: Vec<SharedDataRun>,
@@ -128,6 +130,7 @@ impl<'a> Edit<'a> {
             mesh_topology: None,
             topology_neutral: false,
             metadata_only: false,
+            pose_driver_only: false,
             default_materials: Vec::new(),
             appended_data: Vec::new(),
             shared_data_runs: Vec::new(),
@@ -391,6 +394,10 @@ impl<'a> Edit<'a> {
         self.metadata_only = true;
     }
 
+    pub(super) fn note_pose_driver(&mut self) {
+        self.pose_driver_only = true;
+    }
+
     pub(super) fn note_mesh_row(&mut self, old: u64, kind: super::MeshEditKind, rows: std::ops::Range<usize>) {
         self.mesh_rows.entry((old, kind)).or_default().insert(rows);
     }
@@ -607,6 +614,126 @@ impl<'a> Edit<'a> {
         self.bytes_mut(key)?
             .get_mut(range)
             .ok_or_else(|| ShimError::range("field outside block"))
+    }
+
+    /// Write the low bit of one byte-sized field across DATA blocks of one owner.
+    pub(super) fn flag_column(&mut self, owner: u64, changes: &[(u64, bool)], field: &str) -> Result<()> {
+        let Some(&(first, _)) = changes.first() else { return Ok(()); };
+        let dna = self.file.dna();
+        let first_block = self.block(Key::data(owner, first))?;
+        let layout = dna.field(first_block.sdna, field)
+            .ok_or_else(|| ShimError::missing(format!("unknown SDNA field {field}")))?;
+        if layout.size == 0 || layout.pointer {
+            return Err(ShimError::invalid(format!("invalid flag field {field}")));
+        }
+        let little = self.file.header().endian == Endian::Little;
+        let offset = if little { layout.offset } else { layout.offset + layout.size - 1 };
+        let sdna = first_block.sdna;
+        let len = first_block.len;
+        for &(base, select) in changes {
+            let key = Key::data(owner, base);
+            if let Some(buf) = self.changed.get_mut(&key) {
+                let byte = buf.get_mut(offset)
+                    .ok_or_else(|| ShimError::range("field outside block"))?;
+                *byte = (*byte & !1) | u8::from(select);
+                continue;
+            }
+            if let Some(payload) = self.shared.get_mut(&key) {
+                let mut byte = [0u8; 1];
+                payload.read_at(offset, &mut byte)
+                    .ok_or_else(|| ShimError::range("field outside block"))?;
+                let next = (byte[0] & !1) | u8::from(select);
+                if next != byte[0] {
+                    payload.write_at(offset, &[next])
+                        .ok_or_else(|| ShimError::range("field outside block"))?;
+                }
+                continue;
+            }
+            let block = self.block(key)?;
+            if block.sdna != sdna || block.len != len {
+                return Err(ShimError::invalid("flag column blocks have different layouts"));
+            }
+            let Some(mut payload) = self.file.shared_local_payload(owner, base) else {
+                let dst = self.field(key, field)?;
+                let low = if little { dst.first_mut() } else { dst.last_mut() }
+                    .ok_or_else(|| ShimError::invalid("empty flag field"))?;
+                *low = (*low & !1) | u8::from(select);
+                continue;
+            };
+            let mut byte = [0u8; 1];
+            payload.read_at(offset, &mut byte)
+                .ok_or_else(|| ShimError::range("field outside block"))?;
+            let next = (byte[0] & !1) | u8::from(select);
+            if next != byte[0] {
+                payload.write_at(offset, &[next])
+                    .ok_or_else(|| ShimError::range("field outside block"))?;
+                self.shared.insert(key, payload);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write an integer field across DATA blocks of one owner without per-block lookups.
+    pub(super) fn word_column(&mut self, owner: u64, changes: &[(u64, i64)], field: &str) -> Result<()> {
+        let Some(&(first, _)) = changes.first() else { return Ok(()); };
+        let dna = self.file.dna();
+        let first_block = self.block(Key::data(owner, first))?;
+        let layout = dna.field(first_block.sdna, field)
+            .ok_or_else(|| ShimError::missing(format!("unknown SDNA field {field}")))?;
+        if layout.size == 0 || layout.size > 4 || layout.pointer {
+            return Err(ShimError::invalid(format!("invalid word field {field}")));
+        }
+        let little = self.file.header().endian == Endian::Little;
+        let offset = layout.offset;
+        let size = layout.size;
+        let sdna = first_block.sdna;
+        let len = first_block.len;
+        for &(base, value) in changes {
+            let key = Key::data(owner, base);
+            let mut bytes = [0u8; 4];
+            bytes[..size].copy_from_slice(&(value as u64).to_le_bytes()[..size]);
+            if !little {
+                bytes[..size].reverse();
+            }
+            if let Some(buf) = self.changed.get_mut(&key) {
+                let dst = buf.get_mut(offset..offset + size)
+                    .ok_or_else(|| ShimError::range("field outside block"))?;
+                if dst != &bytes[..size] {
+                    dst.copy_from_slice(&bytes[..size]);
+                }
+                continue;
+            }
+            if let Some(payload) = self.shared.get_mut(&key) {
+                let mut current = [0u8; 4];
+                payload.read_at(offset, &mut current[..size])
+                    .ok_or_else(|| ShimError::range("field outside block"))?;
+                if current[..size] != bytes[..size] {
+                    payload.write_at(offset, &bytes[..size])
+                        .ok_or_else(|| ShimError::range("field outside block"))?;
+                }
+                continue;
+            }
+            let block = self.block(key)?;
+            if block.sdna != sdna || block.len != len {
+                return Err(ShimError::invalid("word column blocks have different layouts"));
+            }
+            let Some(mut payload) = self.file.shared_local_payload(owner, base) else {
+                let dst = self.field(key, field)?;
+                if dst != &bytes[..size] {
+                    dst.copy_from_slice(&bytes[..size]);
+                }
+                continue;
+            };
+            let mut current = [0u8; 4];
+            payload.read_at(offset, &mut current[..size])
+                .ok_or_else(|| ShimError::range("field outside block"))?;
+            if current[..size] != bytes[..size] {
+                payload.write_at(offset, &bytes[..size])
+                    .ok_or_else(|| ShimError::range("field outside block"))?;
+                self.shared.insert(key, payload);
+            }
+        }
+        Ok(())
     }
 
     pub fn ptr(&mut self, key: Key, path: &str, addr: u64) -> Result<()> {
@@ -1020,7 +1147,7 @@ impl<'a> Edit<'a> {
                 }
                 old[cursor..] == bytes[cursor..]
             });
-        let pose_transforms_only = deleted.is_empty() && added.is_empty()
+        let pose_transforms_only = self.pose_driver_only || deleted.is_empty() && added.is_empty()
             && delta.changed_ids.is_empty() && delta.shared_data.is_empty() && delta.shared_data_runs.is_empty()
             && !delta.changed_data.is_empty()
             && delta.changed_data.iter().all(|(owner, old, bytes)| {
@@ -1065,6 +1192,7 @@ impl<'a> Edit<'a> {
             mesh_topology: self.mesh_topology,
             topology_neutral,
             metadata_only: self.metadata_only,
+            pose_driver_only: self.pose_driver_only,
         })
     }
 }

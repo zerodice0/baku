@@ -1,4 +1,4 @@
-use crate::grid::{Grid, fill, update, update_pair};
+use crate::grid::{Grid, fill, fill_cells, update, update_pair, update_cells, update_pair_cells};
 
 struct Level {
     grid: Grid,
@@ -20,21 +20,22 @@ impl Level {
     fn smooth(&mut self, count: usize) {
         for _ in 0..count {
             self.apply();
-            update(&mut self.x, |i, x| {
-                if self.diagonal[i] > 0. { *x += (2. / 3.) * (self.rhs[i] - self.work[i]) / self.diagonal[i]; }
+            let Self { grid, diagonal, rhs, work, x, .. } = self;
+            update_cells(*grid, x, |i, _, value| {
+                if diagonal[i] > 0. { *value += (2. / 3.) * (rhs[i] - work[i]) / diagonal[i]; }
             });
         }
     }
     fn restrict_matrix(&self, coarse: &mut Self) {
         let grid = coarse.grid;
-        update_pair(&mut coarse.diagonal, &mut coarse.plus, |j, diagonal, plus| {
+        update_pair_cells(grid, &mut coarse.diagonal, &mut coarse.plus, |j, c, diagonal, plus| {
             *diagonal = 0.;
             *plus = [0.; 3];
             // Independent coarse rows, with the fine contributions still in grid order.
-            for (i, c) in self.grid.children(grid.coord(j)) {
+            for (i, child) in self.grid.children(c) {
                 *diagonal += self.diagonal[i];
                 for a in 0..3 {
-                    if c[a] % 2 == 0 { *diagonal -= 2. * self.plus[i][a]; }
+                    if child[a] % 2 == 0 { *diagonal -= 2. * self.plus[i][a]; }
                     else { plus[a] += self.plus[i][a]; }
                 }
             }
@@ -50,28 +51,32 @@ fn cycle(levels: &mut [Level]) {
     let coarse = &mut tail[0];
     coarse.x.fill(0.);
     let grid = coarse.grid;
-    fill(&mut coarse.rhs, |j| {
-        fine.grid.children(grid.coord(j))
+    fill_cells(grid, &mut coarse.rhs, |j, c| {
+        fine.grid.children(c)
             .fold(0., |rhs, (i, _)| rhs + (fine.rhs[i] - fine.work[i]))
     });
     cycle(tail);
     let coarse = &tail[0];
-    update(&mut fine.x, |i, x| {
-        if fine.diagonal[i] > 0. {
-            *x += coarse.x[coarse.grid.index(fine.grid.coord(i).map(|v| v / 2))];
+    let Level { grid: fine_grid, diagonal, x, .. } = fine;
+    update_cells(*fine_grid, x, |i, c, x| {
+        if diagonal[i] > 0. {
+            *x += coarse.x[coarse.grid.index(c.map(|v| v / 2))];
         }
     });
     fine.smooth(2);
 }
 
 fn matrix_times(g:Grid,diag:&[f32],plus:&[[f32;3]],x:&[f32],work:&mut[f32]) {
-    fill(work,|i|{
-        let c=g.coord(i);
+    let [nx,ny,nz]=g.dims;
+    let [sx,sy,sz]=g.stride;
+    fill_cells(g,work,|i,c|{
         let mut value=diag[i]*x[i];
-        for a in 0..3 {
-            if let Some(j)=g.adjacent(i,c,a,true) {value-=plus[i][a]*x[j];}
-            if let Some(j)=g.adjacent(i,c,a,false) {value-=plus[j][a]*x[j];}
-        }
+        if c[0]+1<nx {value-=plus[i][0]*x[i+sx];}
+        if c[0]>0 {let j=i-sx;value-=plus[j][0]*x[j];}
+        if c[1]+1<ny {value-=plus[i][1]*x[i+sy];}
+        if c[1]>0 {let j=i-sy;value-=plus[j][1]*x[j];}
+        if c[2]+1<nz {value-=plus[i][2]*x[i+sz];}
+        if c[2]>0 {let j=i-sz;value-=plus[j][2]*x[j];}
         value
     });
 }
@@ -170,28 +175,28 @@ impl Pressure {
         let fine = &mut self.levels[0];
         let g = fine.grid;
         let interface = |inside:usize,outside:usize| phi.map_or(1.,|p|theta(p[inside],p[outside]));
-        update_pair(&mut fine.diagonal, &mut fine.plus, |i, diagonal, plus| {
+        update_pair_cells(g, &mut fine.diagonal, &mut fine.plus, |i, c, diagonal, plus| {
             *diagonal = 0.;
             *plus = [0.; 3];
             if active[i] == 0 { return; }
-            let c = g.coord(i);
             for a in 0..3 {
-                for positive in [false, true] {
-                    let neighbor = g.adjacent(i, c, a, positive);
-                    if let Some(j) = neighbor {
-                        let face = if positive { j } else { i };
-                        let w = faces[face][a];
-                        if w == 0. { continue; }
-                        if active[j] != 0 {
-                            *diagonal += w;
-                            if positive { plus[a] = w; }
-                        } else {
-                            *diagonal += w / interface(i,j);
-                        }
-                    } else if open[2 * a + usize::from(positive)] {
-                        *diagonal += 1.;
+                let stride=g.stride[a];
+                if c[a] > 0 {
+                    let j=i-stride;
+                    let w=faces[i][a];
+                    if w != 0. {
+                        if active[j] != 0 {*diagonal += w;}
+                        else {*diagonal += w / interface(i,j);}
                     }
-                }
+                } else if open[2*a] {*diagonal += 1.;}
+                if c[a]+1 < g.dims[a] {
+                    let j=i+stride;
+                    let w=faces[j][a];
+                    if w != 0. {
+                        if active[j] != 0 {*diagonal += w; plus[a]=w;}
+                        else {*diagonal += w / interface(i,j);}
+                    }
+                } else if open[2*a+1] {*diagonal += 1.;}
             }
         });
         if mic {
@@ -213,9 +218,8 @@ impl Pressure {
         let interface = |inside:usize,outside:usize| phi.map_or(1.,|p|theta(p[inside],p[outside]));
         let diagonal=&self.levels[0].diagonal;
         let mic=self.mic;
-        fill(&mut self.r,|i| {
+        fill_cells(g,&mut self.r,|i,c| {
             if diagonal[i] == 0. { return 0.; }
-            let c = g.coord(i);
             let mut rhs=0.;
             if mic && !g.boundary(c) {
                 let [x,y,z]=g.stride;
@@ -250,8 +254,7 @@ impl Pressure {
             self.solve_multigrid();
         }
         let pressure=&self.p;
-        update(vel,|i,v| {
-            let c = g.coord(i);
+        update_cells(g,vel,|i,c,v| {
             if let Some((valid,outflow))=liquid {
                 if g.boundary(c) || valid[i]==0 || outflow[i]<0. {return;}
             }

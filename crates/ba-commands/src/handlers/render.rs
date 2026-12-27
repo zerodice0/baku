@@ -706,7 +706,7 @@ fn probe_cycles_device(device: &str, gpu: bool) -> Result<String, ShimError> {
         }
     };
     if !supported {
-        return Err(ShimError::unsupported(format!(
+        return Err(ShimError::rna_type(format!(
             "No Cycles {device} GPU devices available on this platform"
         )));
     }
@@ -8844,8 +8844,12 @@ pub fn watch_preview_rgba8(
     let scene_engine = rna_str(eng, "scene.render.engine");
     if let Some(values) = viewport {
         let material = values["material"].as_bool() == Some(true);
+        if values["texture_paint"].as_bool() == Some(true) {
+            return studio_raster_preview(eng, config, samples, [width as u32,height as u32], values, StudioRaster::TexturePaint);
+        }
         if material || scene_engine.as_deref() == Some(STORM) {
-            return studio_raster_preview(eng, config, samples, [width as u32,height as u32], values, !material);
+            let raster=if material {StudioRaster::Material} else {StudioRaster::Storm};
+            return studio_raster_preview(eng, config, samples, [width as u32,height as u32], values, raster);
         }
     }
     let engine=scene_engine
@@ -8952,8 +8956,10 @@ pub fn watch_preview_rgba8(
     raw_out.ok_or_else(|| CommandError::new(ErrorCode::InternalError, "missing preview buffer"))
 }
 
+enum StudioRaster { Material, Storm, TexturePaint }
+
 fn studio_raster_preview(eng:&mut NativeEngine,config:&ba_protocol::BaConfig,samples:u8,
-    size:[u32;2],values:&Value,storm:bool)->Result<(u32,u32,Vec<u8>),CommandError> {
+    size:[u32;2],values:&Value,kind:StudioRaster)->Result<(u32,u32,Vec<u8>),CommandError> {
     use ba_core::preview_raster::{Camera,Projection};
     let (view,lens_ratio,near,far)=views::software_view(values)?;
     let matrix=view.inverse().as_mat4();
@@ -8980,15 +8986,16 @@ fn studio_raster_preview(eng:&mut NativeEngine,config:&ba_protocol::BaConfig,sam
     let gpu=default_raster_gpu(config);
     let mut image=None;
     super::gpu::run_command(super::gpu::settings(config,gpu),|| {
-        image = Some(if storm {
-            if !gpu { return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a GPU").with_hint(GPU_OPT_IN_HINT)); }
-            super::gpu::acquire()?;
-            eng.render_storm(size,Some(camera),space,true,super::jobs::cancel_check()).map_err(render_err)?
-        } else {
-            if gpu {super::gpu::acquire()?;}
-            eng.render_realtime_output(false,size,u32::from(samples),gpu,Some(camera),space,super::jobs::cancel_check())
-                .map_err(render_err)?
-        });
+        if gpu {super::gpu::acquire()?;}
+        let cancelled=super::jobs::cancel_check();
+        image=Some(match (kind,space) {
+            (StudioRaster::Storm,_)=>{
+                if !gpu { return Err(CommandError::new(ErrorCode::InvalidState, "Hydra Storm requires a GPU").with_hint(GPU_OPT_IN_HINT)); }
+                eng.render_storm(size,Some(camera),space,true,cancelled)
+            }
+            (StudioRaster::TexturePaint,Some(space))=>eng.render_paint_view_output(true,size,u32::from(samples),gpu,camera,space,cancelled),
+            (kind,_)=>eng.render_realtime_output(matches!(kind,StudioRaster::TexturePaint),size,u32::from(samples),gpu,Some(camera),space,cancelled),
+        }.map_err(render_err)?);
         Ok(Value::Null)
     })?;
     let mut image=image.ok_or_else(||CommandError::new(ErrorCode::InternalError,"missing viewport raster"))?;
@@ -9350,7 +9357,7 @@ mod tests {
                 if names.contains(&device) {
                     Ok(format!("{{\"compute_device_type\":\"{device}\"}}"))
                 } else {
-                    Err(ShimError::unsupported(format!(
+                    Err(ShimError::rna_type(format!(
                         "No Cycles {device} GPU devices available"
                     )))
                 }

@@ -11,7 +11,7 @@ pub struct ColumnBMesh {
     offsets: BlockPayload,
     corners: BlockPayload,
     links: BlockPayload,
-    uv: Option<BlockPayload>,
+    uv: Option<(String, BlockPayload)>,
     sharp: Option<BlockPayload>,
     material: Option<BlockPayload>,
     has_flat: bool,
@@ -38,7 +38,7 @@ impl ColumnBMesh {
             row.as_chunks::<4>().0.first_chunk::<2>().unwrap().map(|v| u32::from_le_bytes(v) as usize)
         }).collect();
         let rows = self.corners.as_chunks::<4>().0;
-        let uv = self.uv.as_ref().map(|uv| uv.as_chunks::<8>().0);
+        let uv = self.uv.as_ref().map(|(_, uv)| uv.as_chunks::<8>().0);
         let material = self.material.as_ref().map(|m| m.as_chunks::<4>().0);
         let faces = || self.offsets.as_chunks::<4>().0.par_windows(2).enumerate().map(|(i, span)| {
             let start = u32::from_le_bytes(span[0]) as usize;
@@ -53,8 +53,17 @@ impl ColumnBMesh {
             Face { corners, material: material.map_or(0, |m| u32::from_le_bytes(m[i])),
                 smooth: self.sharp.as_ref().is_none_or(|flags| flags[i] == 0) }
         }).collect();
-        let (positions, (edges, faces)) = rayon::join(positions, || rayon::join(edges, faces));
-        Mesh { positions, edges, faces, attrs: Default::default() }
+        let (positions, (edges, faces)): (_, (_, Vec<Face>)) = rayon::join(positions, || rayon::join(edges, faces));
+        let mut attrs = crate::bmesh::attrs::MeshAttrs::default();
+        if let Some((name, _)) = self.uv {
+            use crate::bmesh::attrs::{AttrElem, CornerDomainAttr};
+            attrs.corner_attrs.push(CornerDomainAttr {
+                name, data_type: DT_FLOAT2, default: AttrElem::Float2([0.; 2]),
+                values: faces.par_iter().map(|f| f.corners.iter()
+                    .map(|corner| AttrElem::Float2(corner.uv.to_array())).collect()).collect(),
+            });
+        }
+        Mesh { positions, edges, faces, attrs }
     }
 }
 
@@ -89,7 +98,7 @@ impl NativeEngine {
                     (name, DOMAIN_CORNER, DT_FLOAT2) if uv.is_none() => {
                         let (bytes, slab) = stored.rows(name, DOMAIN_CORNER, DT_FLOAT2, corners, 8)?;
                         if !finite_floats(bytes) { return None; }
-                        uv = Some(slab);
+                        uv = Some((name.to_owned(), slab));
                     }
                     ("sharp_face", DOMAIN_FACE, DT_BOOL) if sharp.is_none() => {
                         let (bytes, slab) = stored.rows("sharp_face", DOMAIN_FACE, DT_BOOL, faces, 1)?;
@@ -137,11 +146,10 @@ impl NativeEngine {
             layer(".corner_vert", DOMAIN_CORNER, DT_INT32, corners, source.corners.clone()),
             layer(".corner_edge", DOMAIN_CORNER, DT_INT32, corners, source.links.clone()),
         ];
-        let uv_name = rewrite_uv_name(me, &inspect, summary.has_uv);
-        if summary.has_uv {
-            let uv = source.uv.clone().unwrap_or_else(|| BlockPayload::zeroed(corners * 8));
-            attrs.push(layer(&uv_name, DOMAIN_CORNER, DT_FLOAT2, corners, uv));
-        }
+        let uv_name = if let Some((name, uv)) = &source.uv {
+            attrs.push(layer(name, DOMAIN_CORNER, DT_FLOAT2, corners, uv.clone()));
+            name.clone()
+        } else { String::new() };
         if summary.has_sharp_face || source.has_flat {
             let sharp = source.sharp.clone().unwrap_or_else(|| BlockPayload::zeroed(faces.next_multiple_of(4)));
             attrs.push(layer("sharp_face", DOMAIN_FACE, DT_BOOL, faces, sharp));

@@ -298,9 +298,7 @@ fn duplicate_move(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Vec<String>
     let nested=|key| k.get(key).map_or(Ok(&empty), |v| v.as_object().ok_or_else(|| ShimError::value(format!("'{key}={v}' expects an object"))));
     let dupe=nested("MESH_OT_duplicate")?;
     let movement=nested("TRANSFORM_OT_translate")?;
-    for (key, value) in dupe {
-        if key != "mode" { return Err(ShimError::unsupported(format!("'MESH_OT_duplicate.{key}={value}' is not supported"))); }
-    }
+    super::mesh_edit::validate_macro_args(&["mode"],dupe)?;
     let mut any=false;
     for o in edit_objects(e,t)? {
         let delta=translate_edit_delta(e,t,o,movement)?.as_vec3();
@@ -341,23 +339,22 @@ fn extrude_shrink_fatten(e: &mut NativeEngine, k: &Kw, t: &Targets, w: &mut Vec<
     let empty=Kw::new();
     let opts=nested(k,"TRANSFORM_OT_shrink_fatten",&empty)?;
     let value=number(opts,"value",0.,f32::MIN.into(),f32::MAX.into())?;
-    for (key,arg) in opts {
-        if key!="value"{
-            return Err(ShimError::unsupported(format!("'TRANSFORM_OT_shrink_fatten.{key}={arg}' is not supported")));
-        }
-    }
-    if value!=0. {
+    if value!=0. && opts.keys().all(|key| key == "value") {
         for o in edit_objects(e,t)? {
             let s=e.mesh_edit_selection(o)?;
-            let Some(first)=s.domain_ids(2).next() else{
-                return Err(ShimError::unsupported(format!("'TRANSFORM_OT_shrink_fatten.value={value}' needs selected faces")));
-            };
             let mesh=e.bmesh_read(o)?;
             let normals=mesh_select::normals(&mesh);
-            let n=normals[first].normalize_or_zero();
-            if s.domain_ids(2).any(|i|normals[i].normalize_or_zero().dot(n)<1.-1e-6) {
-                return Err(ShimError::unsupported(format!("'TRANSFORM_OT_shrink_fatten.value={value}' needs parallel selected face normals")));
-            }
+            let mut selected=s.domain_ids(2);
+            if selected.next().is_some_and(|first| {
+                let n=normals[first].normalize_or_zero();
+                selected.all(|i|normals[i].normalize_or_zero().dot(n)>=1.-1e-6)
+            }) { continue; }
+            let mut topology = k.clone();
+            topology.remove("TRANSFORM_OT_shrink_fatten");
+            let status = run_edit(e,"extrude_region_shrink_fatten",&topology,t,w)?;
+            if status != "FINISHED" {return Ok(status);}
+            let transform = super::transform::OPS.iter().find(|op| op.id == "transform.shrink_fatten").unwrap();
+            return (transform.run)(e,opts,t,w);
         }
     }
     run_edit(e,"extrude_region_shrink_fatten",k,t,w)
@@ -425,12 +422,24 @@ fn vert_connect(e: &mut NativeEngine, k: &Kw, t: &Targets, _: &mut Vec<String>) 
 fn extrude_manifold(e: &mut NativeEngine, k: &Kw, t: &Targets, w: &mut Vec<String>) -> Rna<&'static str> {
     let empty=Kw::new();
     let options=nested(k,"MESH_OT_extrude_region",&empty)?;
-    for (key,value) in options {
-        if !matches!((key.as_str(),value.as_bool()),("use_normal_flip"|"mirror",Some(false))|("use_dissolve_ortho_edges",Some(true))){
-            return Err(ShimError::unsupported(format!("'MESH_OT_extrude_region.{key}={value}' is not supported")));
-        }
-    }
+    super::mesh_edit::validate_macro_args(&["use_normal_flip","use_dissolve_ortho_edges","mirror"],options)?;
     let movement=nested(k,"TRANSFORM_OT_translate",&empty)?;
+    let transform=super::transform::OPS.iter().find(|op|op.id=="transform.translate").unwrap();
+    super::mesh_edit::validate_macro_args(transform.keys,movement)?;
+    let full = |e:&mut NativeEngine,w:&mut Vec<String>| {
+        let mut region=options.clone();
+        region.entry("use_dissolve_ortho_edges").or_insert(json!(true));
+        let kwargs=json!({"MESH_OT_extrude_region":region});
+        let status=run_edit(e,"extrude_region_repeat_step",kwargs.as_object().unwrap(),t,w)?;
+        if status!="FINISHED" {return Ok(status);}
+        let mut movement=movement.clone();
+        movement.entry("use_automerge_and_split").or_insert(json!(true));
+        (transform.run)(e,&movement,t,w)
+    };
+    if flag(options,"use_normal_flip",false)? || !flag(options,"use_dissolve_ortho_edges",true)?
+        || flag(options,"mirror",false)? || movement.keys().any(|key|key!="value") {
+        return full(e,w);
+    }
     let mut nonzero=false;
     for o in edit_objects(e,t)? {
         let delta=translate_edit_delta(e,t,o,movement)?.as_vec3();
@@ -446,7 +455,7 @@ fn extrude_manifold(e: &mut NativeEngine, k: &Kw, t: &Targets, w: &mut Vec<Strin
             if delta.dot(normal)<=1e-6 || state.domain_ids(2).any(|i| {
                 normals[i].normalize_or_zero().dot(normal)<1.-1e-6
             }) {
-                return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.value={delta}' requires outward extrusion of parallel faces")));
+                return full(e,w);
             }
             nonzero=true;
         }
@@ -455,11 +464,6 @@ fn extrude_manifold(e: &mut NativeEngine, k: &Kw, t: &Targets, w: &mut Vec<Strin
         let args=movement.get("value").map_or_else(Kw::new,|v| {
             json!({"TRANSFORM_OT_translate":{"value":v}}).as_object().unwrap().clone()
         });
-        for (key, value) in movement {
-            if key!="value" {
-                return Err(ShimError::unsupported(format!("'TRANSFORM_OT_translate.{key}={value}' is not supported by manifold extrusion")));
-            }
-        }
         return run_edit(e,"extrude_region_repeat_step",&args,t,w);
     }
     topology(e,k,t,|m,s,_| {

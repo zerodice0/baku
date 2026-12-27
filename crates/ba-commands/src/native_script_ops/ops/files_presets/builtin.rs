@@ -111,17 +111,87 @@ fn host_preferences(run: &Run<'_>) -> Rna<()> {
     Ok(())
 }
 
+fn set_filepath_preference(run: &Run<'_>, field: &str, value: &Value) -> Rna<()> {
+    host_preferences(run)?;
+    let string_field = match field {
+        "font_directory" => "fontdir",
+        "texture_directory" => "textudir",
+        "render_output_directory" => "renderdir",
+        "i18n_branches_directory" => "i18ndir",
+        "sound_directory" => "sounddir",
+        "temporary_directory" => "tempdir",
+        "render_cache_directory" => "render_cachedir",
+        "texture_cache_directory" => "texture_cachedir",
+        "animation_player" => "anim_player",
+        "image_editor" | "text_editor" | "text_editor_args" => field,
+        _ => "",
+    };
+    if !string_field.is_empty() {
+        let text = value.as_str().ok_or_else(|| ShimError::rna_type(format!("{field} expects a string")))?;
+        return run.engine.edit_user_preference(|u| {
+            u.set_text(u.root(), string_field, text)?;
+            Ok(())
+        });
+    }
+    let boolean = match field {
+        "show_hidden_files_datablocks" => Some(("uiflag", 16, true)),
+        "use_filter_files" => Some(("uiflag", 3, false)),
+        "show_recent_locations" => Some(("uiflag", 28, true)),
+        "show_system_bookmarks" => Some(("uiflag", 31, true)),
+        "use_relative_paths" => Some(("flag", 20, false)),
+        "use_file_compression" => Some(("flag", 15, false)),
+        "use_load_ui" => Some(("flag", 23, true)),
+        "use_tabs_as_spaces" => Some(("flag", 25, true)),
+        "use_auto_save_temporary_files" => Some(("flag", 0, false)),
+        "use_extension_online_access_handled" => Some(("extension_flag", 0, false)),
+        _ => None,
+    };
+    if let Some((storage, bit, inverted)) = boolean {
+        let on = value.as_bool().ok_or_else(|| ShimError::rna_type(format!("{field} expects a boolean")))?
+            ^ inverted;
+        return run.engine.edit_user_preference(|u| {
+            let mask = 1i64 << bit;
+            let flags = u.int(u.root(), storage).unwrap_or(0);
+            u.set_int(u.root(), storage, (flags & !mask) | if on { mask } else { 0 })?;
+            Ok(())
+        });
+    }
+    let number = |lo, hi| value.as_i64().map(|n| n.clamp(lo, hi))
+        .ok_or_else(|| ShimError::rna_type(format!("{field} expects an integer")));
+    let enum_value = |choices: &[(&str, i64)]| {
+        choices.iter().find_map(|&(name, code)| (value.as_str() == Some(name)).then_some(code))
+            .ok_or_else(|| ShimError::rna_type(format!("invalid enum value for {field}")))
+    };
+    let (storage, number) = match field {
+        "save_version" => ("versions", number(0, 32)?),
+        "auto_save_time" => ("savetime", number(1, 60)?),
+        "recent_files" => (field, number(0, 1000)?),
+        "active_asset_library" => (field, number(i64::from(i32::MIN), i64::from(i32::MAX))?),
+        "file_preview_type" => (field, enum_value(&[("NONE", 0), ("AUTO", 1), ("SCREENSHOT", 2), ("CAMERA", 3)])?),
+        "save_modified_images" => (field, enum_value(&[("ASK", 0), ("ALWAYS_SAVE", 1), ("NEVER_SAVE", 2)])?),
+        "animation_player_preset" => ("anim_player_preset", enum_value(&[
+            ("INTERNAL", 0), ("DJV", 2), ("FRAMECYCLER", 3), ("RV", 4), ("MPLAYER", 5), ("CUSTOM", 50),
+        ])?),
+        "use_scripts_auto_execute" => {
+            return Err(ShimError::read_only("Automatic script execution is controlled by the host"));
+        }
+        "asset_libraries" | "script_directories" => {
+            return Err(ShimError::read_only(format!("bpy_struct: attribute \"{field}\" from \"PreferencesFilePaths\" is read-only")));
+        }
+        _ => return Err(ShimError::missing(format!("'PreferencesFilePaths' object has no attribute '{field}'"))),
+    };
+    run.engine.edit_user_preference(|u| {
+        u.set_int(u.root(), storage, number)?;
+        Ok(())
+    })
+}
+
 fn execute(run: &mut Run<'_>, t: &Targets, list: &[Statement]) -> Rna<()> {
     for statement in list {
         match statement {
             Statement::Set(path, value) => {
                 if let Some(field) = path.strip_prefix("preferences.filepaths.") {
-                    host_preferences(run)?;
-                    let text = value.as_str().ok_or_else(|| ShimError::value(format!("{path} expects a string")))?;
-                    if !matches!(field, "text_editor" | "text_editor_args") {
-                        return Err(ShimError::unsupported(format!("cannot set {path}")));
-                    }
-                    run.engine.edit_user_preference(|u| { u.set_text(u.root(), field, text)?; Ok(()) })?;
+                    set_filepath_preference(run, field, value)?;
                     continue;
                 }
                 let (owner, rest) = owner(run.engine, t, path)?;

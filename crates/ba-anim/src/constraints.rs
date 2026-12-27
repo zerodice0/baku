@@ -565,15 +565,26 @@ pub fn evaluate_bone(
     stretch: Option<&stretch_to::StretchTo>,
     owner_rotation_order: i32,
 ) -> anyhow::Result<Mat4> {
+    Ok(evaluate_bone_tracked(c, owner, target, transform, stretch, owner_rotation_order)?.0)
+}
+
+pub fn evaluate_bone_tracked(
+    c: &Constraint,
+    owner: Mat4,
+    target: Option<Mat4>,
+    transform: Option<&TransformConstraint>,
+    stretch: Option<&stretch_to::StretchTo>,
+    owner_rotation_order: i32,
+) -> anyhow::Result<(Mat4, Option<f32>)> {
     if c.kind == KIND_TRANSFORM {
         let data = transform.context("missing decoded Transformation constraint data")?;
-        return transform_constraint(c, owner, target, data, owner_rotation_order);
+        return Ok((transform_constraint(c, owner, target, data, owner_rotation_order)?, None));
     }
     if c.kind == KIND_STRETCH_TO {
         let data = stretch.context("missing decoded Stretch To constraint data")?;
-        return stretch_to::evaluate_raw(owner, target, data);
+        return stretch_to::evaluate_raw_with_length(owner, target, data);
     }
-    evaluate_unblended(c, owner, target)
+    Ok((evaluate_unblended(c, owner, target)?, None))
 }
 
 const TRANS_LOCATION: i32 = 0;

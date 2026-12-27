@@ -115,6 +115,50 @@ function __adCollection(rows) {
   for (const row of list) if (__adNameKey(row?.name) && !(row.name in list)) __hidden(list,row.name,row);
   return list;
 }
+function __lazyObjects(handles) {
+  const n = handles.length;
+  if (n <= 32) return handles.map(__wrap);
+  const cache = new Array(n);
+  const get = i => {
+    let v = cache[i];
+    if (v === undefined) v = cache[i] = __wrap(handles[i]);
+    return v;
+  };
+  const list = {
+    get length() { return n; },
+    at(i) { i = i < 0 ? n + i : i; return i >= 0 && i < n ? get(i) : undefined; },
+    [Symbol.iterator]: function* () { for (let i = 0; i < n; i++) yield get(i); },
+    map(fn, thisArg) { const out = new Array(n); for (let i = 0; i < n; i++) out[i] = fn.call(thisArg, get(i), i, list); return out; },
+    filter(fn, thisArg) { const out = []; for (let i = 0; i < n; i++) { const v = get(i); if (fn.call(thisArg, v, i, list)) out.push(v); } return out; },
+    forEach(fn, thisArg) { for (let i = 0; i < n; i++) fn.call(thisArg, get(i), i, list); },
+    some(fn, thisArg) { for (let i = 0; i < n; i++) if (fn.call(thisArg, get(i), i, list)) return true; return false; },
+    every(fn, thisArg) { for (let i = 0; i < n; i++) if (!fn.call(thisArg, get(i), i, list)) return false; return true; },
+    find(fn, thisArg) { for (let i = 0; i < n; i++) { const v = get(i); if (fn.call(thisArg, v, i, list)) return v; } return undefined; },
+    findIndex(fn, thisArg) { for (let i = 0; i < n; i++) if (fn.call(thisArg, get(i), i, list)) return i; return -1; },
+    slice(a, b) {
+      const s = Math.max(0, a === undefined ? 0 : (a < 0 ? n + a : a));
+      const e = Math.min(n, b === undefined ? n : (b < 0 ? n + b : b));
+      const out = [];
+      for (let i = s; i < e; i++) out.push(get(i));
+      return out;
+    },
+    includes(x) { for (let i = 0; i < n; i++) if (get(i) === x) return true; return false; },
+    indexOf(x) { for (let i = 0; i < n; i++) if (get(i) === x) return i; return -1; },
+    reduce(fn, init) {
+      let acc = init, start = 0;
+      if (arguments.length < 2) { acc = get(0); start = 1; }
+      for (let i = start; i < n; i++) acc = fn(acc, get(i), i, list);
+      return acc;
+    },
+    join(sep) { let out = ""; sep = sep === undefined ? "," : String(sep); for (let i = 0; i < n; i++) { if (i) out += sep; out += String(get(i)); } return out; },
+    values() { return list[Symbol.iterator](); },
+    entries() { return (function* () { for (let i = 0; i < n; i++) yield [i, get(i)]; })(); },
+    keys() { return (function* () { for (let i = 0; i < n; i++) yield i; })(); },
+    toJSON() { return list.slice(); },
+  };
+  for (let i = 0; i < Math.min(n, 64); i++) Object.defineProperty(list, String(i), { get: () => get(i), enumerable: true });
+  return list;
+}
 function __adIdentifiers(rows) {
   const list=__array_collection(rows), index=new Map();
   for(const row of list) {
@@ -886,10 +930,7 @@ function __adMembers(p,t) {
   if(type==="Curves")__adUnitTestCompare(p,type,"curves",(a,b,threshold)=>__ad("compare_curves",a,b.__h,threshold));
   if(type==="GreasePencil"){
     __adUnitTestCompare(p,type,"grease_pencil",__adCompareGreasePencil);
-    __member(p,"attributes",function(){
-      const rows=__pointGeometryAttributeRows(this);
-      return __adCollection(rows.map(row=>__pointGeometryAttribute(this,row)));
-    });
+    __member(p,"attributes",function(){return __pointGeometryAttributes(this,"AttributeGroupGreasePencil",["LAYER"]);});
     __member(p,"color_attributes",function(){return __adColorAttributes(this);});
   }
   if(["Mesh","Lattice","MetaBall","TextCurve"].includes(type))__method0(p,"update_gpu_tag",function(){});
@@ -2370,7 +2411,7 @@ function __adCtxMembers(p){
   __cmember("engine",function(){return this.scene.render.engine;});
   __method(p,"_studio_animation_context",function(area,member){return __ad("animation_context",area,member).map(__wrap);});
   for(const k of ["selected_objects","selected_editable_objects","selectable_objects","visible_objects","editable_objects"]){
-    __cmember(k,function(){return this.view_layer?__ad("context_objects",this.view_layer,k).map(__wrap):[];});
+    __cmember(k,function(){return this.view_layer?__lazyObjects(__ad("context_objects",this.view_layer,k)):[];});
   }
   __cmember("active_object",function(){return this.view_layer?.objects.active??null;});
   __cmember("object",function(){return this.active_object;});

@@ -17,8 +17,12 @@ macro_rules! scene {
 }
 
 pub(super) const OPS: &[Op] = &[
-    scene!("stroke_material_create", has_active, |engine, _, t, _| {
-        make_stroke_material(engine, active_style(engine,t)?)?;
+    scene!("stroke_material_create", has_layer, |engine, _, t, reports| {
+        let Ok(style) = active_style(engine, t) else {
+            reports.push("No active line style in the current scene".into());
+            return Ok("CANCELLED");
+        };
+        engine.transaction(|engine| make_stroke_material(engine, style))?;
         Ok("FINISHED")
     }),
     scene!("lineset_add", has_layer, |e, _, t, _| {
@@ -127,20 +131,20 @@ pub(super) const OPS: &[Op] = &[
 ];
 
 fn make_stroke_material(engine: &mut NativeEngine, style: Handle) -> Rna<()> {
-    let style = engine.value(style)?;
-    if style.int("use_nodes") != 0 && style.ptr("nodetree") != 0 {
-        return Err(ShimError::unsupported(
-            "Freestyle stroke material creation from a custom line-style node tree",
-        ));
-    }
+    let source = if engine.value(style)?.int("use_nodes") != 0 { engine.node_tree(style)? } else { None };
     let material = engine.create(ba_core::dom::Kind::Material, "stroke_shader")?;
     engine.set_str(material, "blend_method", "HASHED")?;
-    let tree = engine
-        .node_tree(material)?
-        .ok_or_else(|| ShimError::missing("Freestyle stroke material node tree"))?;
-    for node in engine.collection_items(tree, "nodes")? {
-        engine.remove_node(tree, node)?;
-    }
+    let tree = if let Some(source) = source {
+        engine.copy_freestyle_stroke_tree(source, material)?
+    } else {
+        let tree = engine.node_tree(material)?.ok_or_else(|| ShimError::missing("Freestyle stroke material node tree"))?;
+        for node in engine.collection_items(tree, "nodes")? { engine.remove_node(tree, node)?; }
+        tree
+    };
+    let copied_nodes = engine.collection_items(tree, "nodes")?;
+    let style_output = copied_nodes.iter().copied().find(|&node| engine.value(node).is_ok_and(|v|
+        v.string("idname") == "ShaderNodeOutputLineStyle" && v.int("flag") & (1 << 6) != 0
+    ));
     let mut add = |ty: &str, name: &str, xy| -> Rna<Handle> {
         let node = engine.create_node_at(tree, ty, name, xy)?;
         super::super::rna::populate_default_node_sockets(engine, tree, node, ty)?;
@@ -189,6 +193,44 @@ fn make_stroke_material(engine: &mut NativeEngine, style: Handle) -> Rna<()> {
             to,
             socket(engine, to, "inputs", input)?,
         )?;
+    }
+    if let Some(style_output) = style_output {
+        engine.freestyle_stroke_blend(style_output, base_color)?;
+        let links = engine.collection_items(tree, "links")?.into_iter()
+            .map(|link| Ok((link, engine.editor_link_endpoints(link)?))).collect::<Rna<Vec<_>>>()?;
+        for (index, (mix, input)) in [(base_color, 2), (base_color, 0), (base_alpha, 2), (base_alpha, 0)].into_iter().enumerate() {
+            let source = socket(engine, style_output, "inputs", index)?;
+            let dest = socket(engine, mix, "inputs", input)?;
+            if let Some((_, [node, from, ..])) = links.iter().find(|(_, endpoints)| endpoints[3] == source) {
+                engine.create_link(tree, *node, *from, mix, dest)?;
+                continue;
+            }
+            let value = engine.value(source)?.follow("default_value")
+                .ok_or_else(|| ShimError::missing("line style socket default"))?;
+            match index {
+                0 => engine.set_socket_color(dest, value.floats("value"))?,
+                2 => engine.set_socket_color(dest, [value.float("value"), value.float("value"), value.float("value"), 1.])?,
+                _ => engine.set_socket_float(dest, value.float("value"))?,
+            }
+        }
+        let links = engine.collection_items(tree, "links")?.into_iter()
+            .map(|link| Ok((link, engine.editor_link_endpoints(link)?))).collect::<Rna<Vec<_>>>()?;
+        for node in copied_nodes {
+            let raw = engine.value(node)?;
+            if raw.string("idname") != "ShaderNodeUVAlongStroke" { continue; }
+            let [x, y] = raw.floats("location");
+            let map = if raw.int("custom1") & 1 != 0 { "along_stroke_tips" } else { "along_stroke" };
+            let old = socket(engine, node, "outputs", 0)?;
+            let uv = engine.create_node_at(tree, "ShaderNodeUVMap", "UV Map", [x - 200., y])?;
+            super::super::rna::populate_default_node_sockets(engine, tree, uv, "ShaderNodeUVMap")?;
+            engine.set_str(uv, "uv_map", map)?;
+            let new = socket(engine, uv, "outputs", 0)?;
+            for (link, [_, from, to, input]) in &links {
+                if *from != old { continue; }
+                engine.remove_link(tree, *link)?;
+                engine.create_link(tree, uv, new, *to, *input)?;
+            }
+        }
     }
     engine.node_tree_active_set(tree, Some(output))
 }

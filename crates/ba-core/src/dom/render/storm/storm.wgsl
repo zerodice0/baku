@@ -1,19 +1,3 @@
-diagnostic(off, derivative_uniformity);
-
-const PI = 3.141592653589793;
-const EPS = 0.000001;
-
-struct Frame {
-    projection: mat4x4<f32>,
-    inverse: mat4x4<f32>,
-    eye: vec4f,
-    view: vec4f,
-    irradiance: vec4f,
-    dome: vec4f,
-    options: vec4u,
-    clipping: array<vec4f, 6>,
-}
-struct Light { position: vec4f, direction: vec4f, diffuse: vec4f, specular: vec4f }
 struct Material {
     base: vec4f, specular: vec4f, emission: vec4f, pbr: vec4f,
     coat: vec4f, coat_tint: vec4f, tex_color: vec4u, tex_data: vec4u,
@@ -22,8 +6,6 @@ struct Material {
 }
 struct Image { offset: u32, width: u32, height: u32, srgb: u32, levels: u32, format: u32 }
 struct SampleUV { point: vec2f, dx: vec2f, dy: vec2f }
-@group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> lights: array<Light>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 @group(0) @binding(3) var<storage, read> images: array<Image>;
 @group(0) @binding(4) var<storage, read> texels: array<vec4f>;
@@ -44,7 +26,6 @@ struct Varying {
 }
 
 fn sq(x: f32) -> f32 { return x*x; }
-fn unit(v: vec3f) -> vec3f { return v * inverseSqrt(max(dot(v, v), 1e-30)); }
 fn period(x: i32, size: i32) -> i32 { return (x % size + size) % size; }
 fn coord(x: i32, size: i32, extension: u32) -> i32 {
     if extension == 0u { return period(x, size); }

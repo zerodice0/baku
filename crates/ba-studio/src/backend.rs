@@ -151,10 +151,21 @@ impl Daemon {
             }
         }
         let view_op=crate::view3d::perf_operator(params);
-        let started=view_op.map(|_|std::time::Instant::now());
+        let started=crate::view3d::perf_enabled().then(||{
+            if let Some(params)=req["params"].as_object_mut() {params.insert("_studioProfile".into(),true.into());}
+            std::time::Instant::now()
+        });
         let mut receipt = self.exchange("script.run", req, true)?;
-        if let Some((operator,started))=view_op.zip(started) {
-            eprintln!("BA_STUDIO_VIEW_OP id={operator} rev={} us={}",receipt["scene_revision"],started.elapsed().as_micros());
+        if let Some(started)=started {
+            let us=started.elapsed().as_micros();
+            let summary=&receipt["summary"];
+            let timing=&receipt["studio_timing"];
+            if let Some(operator)=view_op {
+                eprintln!("BA_STUDIO_VIEW_OP id={operator} rev={} us={us}",receipt["scene_revision"]);
+            } else if calls.is_none() {
+                eprintln!("BA_STUDIO_READ_RPC us={us} prep_ms={} elapsed_ms={} queue_us={} actor_us={} eval_us={}",
+                    summary["prep_ms"],summary["elapsed_ms"],timing["queue_us"],timing["actor_us"],timing["eval_us"]);
+            }
         }
         self.read_receipt(&mut receipt)?;
         if receipt["result"]["status"].as_array().is_some_and(|status| status.iter().any(|s| s=="CANCELLED"))
