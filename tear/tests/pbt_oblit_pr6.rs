@@ -531,7 +531,7 @@ return params.paths.map((path) => {
         ("C.scene = D.scenes.get('Scene');", "RNA_READ_ONLY"),
         (
             "D.objects.get('Cube')['typo' + params.n] = [params.n, 'text'];",
-            "RNA_INVALID",
+            "RNA_TYPE",
         ),
         ("D.objects.get('Cube').typo = params.n;", "RNA_TYPE"),
         ("C.scene.render.typo = params.n;", "RNA_TYPE"),

@@ -54,14 +54,12 @@
 //!   render, and the full report's `frames` (paths and stats) and `frames_rendered` must list
 //!   exactly the requested frames.
 //!
-//! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
-//!   contact sheet, `session.ping init_gpu`, render.frame's `device: "GPU"`) fails with INVALID_STATE
-//!   and the opt-in hint naming BAKU_GPU=1, the scene (bpy probe) and render settings are
-//!   unchanged, and neither daemon has a GPU device open (Linux: a /dev/nvidia* or /dev/dri/*
-//!   node; macOS: an IOGPUDeviceUserClient for its pid). A daemon whose GPU use can't be
-//!   observed fails the property rather than passing it.
+//! - **M-REN-6** (`render` only) `GpuFree`: Workbench/EEVEE previews, frames and contact sheets
+//!   succeed without a GPU, while explicit GPU initialization or a GPU render fails with
+//!   INVALID_STATE and the opt-in hint. Neither path changes the scene or render settings, or
+//!   opens a GPU device. Failure to observe GPU use also fails the property.
 //!
-//! GPU-free (`render`): Cycles CPU only; everything else is M-REN-6. A render that runs out of GPU
+//! A render that runs out of GPU
 //! memory answers BLENDER_ERROR with `details.gpu_out_of_memory` (the shared card): that step
 //! gets no verdict.
 
@@ -128,31 +126,16 @@ const FEATURES: [&str; 8] = [
     "sss_emission",
     "node_mix",
 ];
-/// Requests a GPU-free daemon must refuse (M-REN-6): command and params.
-const GPU_ONLY: [(&str, &str); 8] = [
-    (
-        "render.frame",
-        r#"{"preset": "workbench", "width": 32, "height": 18}"#,
-    ),
-    (
-        "render.frame",
-        r#"{"preset": "eevee_fast", "width": 32, "height": 18}"#,
-    ),
-    (
-        "render.frame",
-        r#"{"preset": "eevee_full", "width": 32, "height": 18}"#,
-    ),
-    ("render.frame", r#"{"engine": "BLENDER_EEVEE"}"#),
-    ("render.frame", r#"{"engine": "BLENDER_WORKBENCH"}"#),
-    (
-        "render.contact_sheet",
-        r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none", "preset": "eevee_fast"}"#,
-    ),
-    ("session.ping", r#"{"init_gpu": true}"#),
-    (
-        "render.frame",
-        r#"{"engine": "CYCLES", "device": "GPU", "width": 32, "height": 18}"#,
-    ),
+/// Realtime cases render on CPU; explicit GPU requests must be rejected without opening a device.
+const GPU_FREE_REQUESTS: [(&str, &str, Option<&str>); 8] = [
+    ("render.frame", r#"{"preset":"workbench","width":32,"height":18}"#, Some("BLENDER_WORKBENCH")),
+    ("render.frame", r#"{"preset":"eevee_fast","width":32,"height":18}"#, Some("BLENDER_EEVEE")),
+    ("render.frame", r#"{"preset":"eevee_full","width":32,"height":18}"#, Some("BLENDER_EEVEE")),
+    ("render.frame", r#"{"engine":"BLENDER_EEVEE","width":32,"height":18}"#, Some("BLENDER_EEVEE")),
+    ("render.frame", r#"{"engine":"BLENDER_WORKBENCH","width":32,"height":18}"#, Some("BLENDER_WORKBENCH")),
+    ("render.contact_sheet", r#"{"frames":[1,2],"tile_width":32,"tile_height":18,"label_position":"none","preset":"eevee_fast"}"#, Some("BLENDER_EEVEE")),
+    ("session.ping", r#"{"init_gpu":true}"#, None),
+    ("render.frame", r#"{"engine":"CYCLES","device":"GPU","width":32,"height":18}"#, None),
 ];
 
 /// The first GPU device `pid` has open, if any (`ba_test_support::gpu_devices_open`: Linux
@@ -1501,32 +1484,42 @@ impl Render {
         Ok(json!("ok"))
     }
 
-    /// M-REN-6: a GPU-only request to the GPU-free daemon A fails with INVALID_STATE and the
-    /// opt-in hint, leaves the scene and its render settings as they were, and neither daemon
-    /// has a GPU device open afterwards.
+    /// M-REN-6: native realtime produces CPU output; explicit GPU requests fail with the
+    /// opt-in hint. In both cases the scene is unchanged and neither GPU-free daemon opens a GPU.
     fn gpu_free(&self, app: &mut App, ctx: &mut Ctx<M>, req: usize) -> Result<Value, Failure> {
-        let (cmd, params) = GPU_ONLY[req % GPU_ONLY.len()];
+        let (cmd, params, engine) = GPU_FREE_REQUESTS[req % GPU_FREE_REQUESTS.len()];
         let mut params: Value = serde_json::from_str(params).unwrap_or_default();
         ctx.state.renders += 1;
+        let out = app.a.dir().join(format!("gpufree-{}.png", ctx.state.renders));
         if cmd.starts_with("render.") {
-            params["path"] = json!(
-                app.a
-                    .dir()
-                    .join(format!("gpufree-{}.png", ctx.state.renders))
-            );
+            params["path"] = json!(out);
         }
         let c = &mut app.ca;
         let before = (settings(c)?, crate::harness::probe::probe(c)?);
-        let e = c
-            .call(cmd, params.clone())?
-            .expect_err("M-REN-6", ba_protocol::ErrorCode::InvalidState)?;
-        let hint = e.fix_hint.clone().unwrap_or_default();
-        if !hint.contains("BAKU_GPU=1") {
-            return Err(mismatch(
-                format!("M-REN-6@hint@{cmd}"),
-                json!("a hint naming BAKU_GPU=1"),
-                json!(hint),
-            ));
+        let reply = c.call(cmd, params.clone())?;
+        if let Some(engine) = engine {
+            let r = reply.ok()?;
+            if r["engine"] != engine {
+                return Err(mismatch("M-REN-6@engine", json!(engine), r["engine"].clone()));
+            }
+            let image = Img::read(&out)?;
+            check_stats(&r, &image, ctx.bug(BUG_BLANK))?;
+            if cmd == "render.frame" {
+                if r["device"] != "CPU" {
+                    return Err(mismatch("M-REN-6@device", json!("CPU"), r["device"].clone()));
+                }
+                if (image.w, image.h) != (32, 18) {
+                    return Err(mismatch("M-REN-6@frame-size", json!([32, 18]), json!([image.w, image.h])));
+                }
+            } else if r["frames"] != params["frames"] {
+                return Err(mismatch("M-REN-6@sheet-frames", params["frames"].clone(), r["frames"].clone()));
+            }
+        } else {
+            let e = reply.expect_err("M-REN-6", ba_protocol::ErrorCode::InvalidState)?;
+            let hint = e.fix_hint.clone().unwrap_or_default();
+            if !hint.contains("BAKU_GPU=1") {
+                return Err(mismatch(format!("M-REN-6@hint@{cmd}"), json!("a hint naming BAKU_GPU=1"), json!(hint)));
+            }
         }
         if ctx.bug(BUG_LEAK) {
             set(c, "C.scene.render.resolution_percentage", json!(99))?;
@@ -1547,7 +1540,7 @@ impl Render {
                 ));
             }
         }
-        Ok(json!("refused"))
+        Ok(json!(if engine.is_some() { "cpu-rendered" } else { "refused" }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1977,7 +1970,7 @@ impl AppTest for Render {
                     "gpu_free",
                     op(
                         "GpuFree",
-                        vec![("req", g::int(0, GPU_ONLY.len() as i64 - 1))],
+                        vec![("req", g::int(0, GPU_FREE_REQUESTS.len() as i64 - 1))],
                     ),
                 )
                 .weight(2),
