@@ -43,20 +43,21 @@ fn lowpass(g:Grid,field:&mut[f32],half:&mut[f32],periodic:bool) {
     }
 }
 
-struct WaveletTile {samples:Box<[f32]>,offset:Vec3}
+struct WaveletTile {samples:Box<[[f32;3]]>,offset:Vec3}
 static WAVES:LazyLock<WaveletTile>=LazyLock::new(||{
         let mut rng=MantaRandom::new(13_322_223);
-        let mut samples=vec![0.;TILE_CELLS*3].into_boxed_slice();
+        let mut samples=vec![[0.;3];TILE_CELLS].into_boxed_slice();
+        let mut tile=vec![0.;TILE_CELLS];
         let mut coarse=vec![0.;TILE_CELLS];
         let g=Grid::new([TILE;3]).unwrap();
         let mut half=[0.;TILE/2];
-        for tile in samples.chunks_exact_mut(TILE_CELLS) {
-            for x in &mut *tile {
+        for channel in 0..3 {
+            for x in &mut tile {
                 let r=(f64::from(rng.integer())+0.5)/4294967296.;
                 let angle=std::f64::consts::TAU*(f64::from(rng.integer())/4294967296.);
                 *x=((-2.*(1.-r).ln()).sqrt()*angle.cos()) as f32;
             }
-            coarse.copy_from_slice(tile);
+            coarse.copy_from_slice(&tile);
             lowpass(g,&mut coarse,&mut half,true);
             for (x,y) in tile.iter_mut().zip(&coarse) {*x-=y;}
             // Mantaflow's odd-offset tile walks X outermost here, unlike storage.
@@ -65,6 +66,7 @@ static WAVES:LazyLock<WaveletTile>=LazyLock::new(||{
                 tile[g.index([(x+65)&127,(y+65)&127,(z+65)&127])]
             });
             for (x,y) in tile.iter_mut().zip(&coarse) {*x+=y;}
+            for (sample,&value) in samples.iter_mut().zip(&tile) {sample[channel]=value;}
         }
         let mut rng=MantaRandom::new(265);
         let offset=Vec3::new(rng.real(),rng.real(),rng.real()).normalize_or_zero();
@@ -72,6 +74,7 @@ static WAVES:LazyLock<WaveletTile>=LazyLock::new(||{
 });
 
 impl WaveletTile {
+    #[inline(always)]
     fn curl(&self,p:Vec3,scale:Vec3,res:f32,time:f32)->Vec3 {
         let pos=(p/res+self.offset+Vec3::splat(time))*scale;
         let q=pos-Vec3::splat(0.5);
@@ -83,7 +86,6 @@ impl WaveletTile {
         let xs=[-1,0,1].map(|d|((center[0]+d)&127) as usize);
         let ys=[-1,0,1].map(|d|((center[1]+d)&127) as usize*TILE);
         let zs=[-1,0,1].map(|d|((center[2]+d)&127) as usize*TILE*TILE);
-        let [a,b,c]=self.samples.as_chunks::<TILE_CELLS>().0 else {unreachable!()};
         // Only six partial derivatives contribute to the curl. Keep each
         // reduction's original z, y, x order and multiplication grouping.
         let (mut ax,mut ay,mut bx,mut bz,mut cy,mut cz)=(0.,0.,0.,0.,0.,0.);
@@ -97,7 +99,7 @@ impl WaveletTile {
                 let dx=derivative[0][x]*wy*wz;
                 let dy=wx*dy*wz;
                 let dz=wx*wy*dz;
-                let (a,b,c)=(a[i],b[i],c[i]);
+                let [a,b,c]=self.samples[i];
                 ax+=dx*a;
                 ay+=dy*a;
                 bx+=dx*b;
@@ -259,53 +261,93 @@ impl NoiseBuilder {
             1
         });
         self.compute_energy(g,solver,low_valid);
-        let colored=!self.color[0].is_empty();
-        let valid=&self.valid;
-        let [rate,smoke,_,_]=solver.settings.combustion;
-        for i in 0..h.len {
-            if valid[i]==0 {
-                self.density[i]=0.;
-                if fire_storage {self.fuel[i]=0.;self.react[i]=0.;}
-                if colored {for c in &mut self.color {c[i]=0.;}}
-                continue;
-            }
-            let p=h.cell(i)/zoom;
-            if g.scalar(&solver.inflow,p)<0. || g.scalar(&solver.emission,p)!=0. {
-                self.density[i]=zoom*g.scalar(&solver.density_inflow,p);
-                if colored {
-                    for (dst,src) in self.color.iter_mut().zip(&solver.color_inflow) {dst[i]=g.scalar(src,p);}
-                }
-                if fire {
-                    self.fuel[i]=g.scalar(&solver.fuel_inflow,p);
-                    self.react[i]=g.scalar(&solver.react_inflow,p);
-                }
-            }
-            if fire && !h.boundary(h.coord(i)) {
-                let fuel=self.fuel[i];
-                self.fuel[i]=(fuel-rate*dt).max(0.);
-                self.react[i]*=if fuel>1e-6 {self.fuel[i]/fuel}else{0.};
-                let new_smoke=(0.5+(1.-fuel).max(0.)*0.5)*(fuel-self.fuel[i])*0.1*smoke;
-                let density=self.density[i]+new_smoke;
-                self.density[i]=density.clamp(0.,1.);
-                if colored && new_smoke>f32::EPSILON {
-                    for (c,tint) in self.color.iter_mut().zip(solver.settings.flame_color) {
-                        c[i]=(c[i]+tint*new_smoke)*(self.density[i]/density);
+        let (mut has_inflow,mut has_emission)=(false,false);
+        let (mut inflow_lo,mut inflow_hi)=( [usize::MAX;3],[0;3]);
+        let (mut emission_lo,mut emission_hi)=( [usize::MAX;3],[0;3]);
+        for z in 0..g.dims[2] {
+            for y in 0..g.dims[1] {
+                let row=g.index([0,y,z]);
+                for x in 0..g.dims[0] {
+                    let i=row+x;
+                    if solver.inflow[i]<0. {
+                        has_inflow=true;
+                        inflow_lo=[inflow_lo[0].min(x),inflow_lo[1].min(y),inflow_lo[2].min(z)];
+                        inflow_hi=[inflow_hi[0].max(x),inflow_hi[1].max(y),inflow_hi[2].max(z)];
+                    }
+                    if solver.emission[i]!=0. {
+                        has_emission=true;
+                        emission_lo=[emission_lo[0].min(x),emission_lo[1].min(y),emission_lo[2].min(z)];
+                        emission_hi=[emission_hi[0].max(x),emission_hi[1].max(y),emission_hi[2].max(z)];
                     }
                 }
             }
-            if let Some((frames,log))=solver.settings.dissolve {
-                let k=(solver.dt/(dt/solver.settings.time_scale))/frames.max(1.);
-                let old=self.density[i];
-                let factor = if log {
-                    let f = 1. - k;
-                    self.density[i] *= f;
-                    Some(f)
-                } else {
-                    self.density[i] = (old-k).max(0.);
-                    (old > 0.).then(|| self.density[i]/old)
-                };
-                if colored && let Some(f) = factor {
-                    for c in &mut self.color {c[i]*=f;}
+        }
+        let expand=|(lo,hi):([usize;3],[usize;3])| (
+            std::array::from_fn::<_,3,_>(|a|lo[a].saturating_sub(1)*scale),
+            std::array::from_fn::<_,3,_>(|a|(hi[a]+2).saturating_mul(scale).saturating_sub(1)),
+        );
+        let inflow_box=has_inflow.then(||expand((inflow_lo,inflow_hi)));
+        let emission_box=has_emission.then(||expand((emission_lo,emission_hi)));
+        let includes=|(x,y,z):(usize,usize,usize),range:Option<([usize;3],[usize;3])>| range.is_some_and(|(lo,hi)|
+            x>=lo[0] && y>=lo[1] && z>=lo[2] && x<=hi[0] && y<=hi[1] && z<=hi[2]);
+        let colored=!self.color[0].is_empty();
+        let valid=&self.valid;
+        let [rate,smoke,_,_]=solver.settings.combustion;
+        for z in 0..h.dims[2] {
+            for y in 0..h.dims[1] {
+                let row=h.index([0,y,z]);
+                for x in 0..h.dims[0] {
+                    let i=row+x;
+                    if valid[i]==0 {
+                        self.density[i]=0.;
+                        if fire_storage {self.fuel[i]=0.;self.react[i]=0.;}
+                        if colored {for c in &mut self.color {c[i]=0.;}}
+                        continue;
+                    }
+                    let in_inflow=includes((x,y,z),inflow_box);
+                    let in_emission=includes((x,y,z),emission_box);
+                    if in_inflow || in_emission {
+                        let p=Vec3::new(x as f32+0.5,y as f32+0.5,z as f32+0.5)/zoom;
+                        if (in_inflow && g.scalar(&solver.inflow,p)<0.)
+                            || (in_emission && g.scalar(&solver.emission,p)!=0.) {
+                            self.density[i]=zoom*g.scalar(&solver.density_inflow,p);
+                            if colored {
+                                for (dst,src) in self.color.iter_mut().zip(&solver.color_inflow) {dst[i]=g.scalar(src,p);}
+                            }
+                            if fire {
+                                self.fuel[i]=g.scalar(&solver.fuel_inflow,p);
+                                self.react[i]=g.scalar(&solver.react_inflow,p);
+                            }
+                        }
+                    }
+                    if fire && !h.boundary([x,y,z]) {
+                        let fuel=self.fuel[i];
+                        self.fuel[i]=(fuel-rate*dt).max(0.);
+                        self.react[i]*=if fuel>1e-6 {self.fuel[i]/fuel}else{0.};
+                        let new_smoke=(0.5+(1.-fuel).max(0.)*0.5)*(fuel-self.fuel[i])*0.1*smoke;
+                        let density=self.density[i]+new_smoke;
+                        self.density[i]=density.clamp(0.,1.);
+                        if colored && new_smoke>f32::EPSILON {
+                            for (c,tint) in self.color.iter_mut().zip(solver.settings.flame_color) {
+                                c[i]=(c[i]+tint*new_smoke)*(self.density[i]/density);
+                            }
+                        }
+                    }
+                    if let Some((frames,log))=solver.settings.dissolve {
+                        let k=(solver.dt/(dt/solver.settings.time_scale))/frames.max(1.);
+                        let old=self.density[i];
+                        let factor = if log {
+                            let f = 1. - k;
+                            self.density[i] *= f;
+                            Some(f)
+                        } else {
+                            self.density[i] = (old-k).max(0.);
+                            (old > 0.).then(|| self.density[i]/old)
+                        };
+                        if colored && let Some(f) = factor {
+                            for c in &mut self.color {c[i]*=f;}
+                        }
+                    }
                 }
             }
         }
@@ -363,31 +405,43 @@ impl NoiseBuilder {
     }
 
     fn compute_energy(&mut self,g:Grid,solver:&Solver,valid:&[u8]) {
-        fill(&mut self.energy,|i|if valid[i]!=0 {0.5*solver.velocity_center(i).length_squared()}else{0.});
+        fill_cells(g,&mut self.energy,|i,c|if valid[i]!=0 {0.5*g.centered(&solver.velocity,i,c).length_squared()}else{0.});
         self.mask.copy_from_slice(valid);
         self.depth.copy_from_slice(valid);
         for d in 1..=2 {
-            for i in 0..g.len {
-                if self.depth[i]==0 && g.neighbors(i,g.coord(i)).any(|j|self.depth[j]==d) {
-                    self.depth[i]=d+1;
-                    self.mask[i]=1;
+            for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+                let row=g.index([0,y,z]);
+                for x in 0..g.dims[0] {
+                    let i=row+x;
+                    if self.depth[i]==0 && g.neighbors(i,[x,y,z]).any(|j|self.depth[j]==d) {
+                        self.depth[i]=d+1;
+                        self.mask[i]=1;
+                    }
                 }
-            }
+            }}
         }
         self.depth.copy_from_slice(&self.mask);
         for d in 1..=6 {
-            for i in 0..g.len {
-                if self.depth[i]!=0 {continue;}
-                let (e,n)=g.neighbors(i,g.coord(i)).filter(|&j|self.depth[j]==d).fold((0.,0),|(e,n),j|(e+self.energy[j],n+1));
-                if n>0 {self.depth[i]=d+1;self.energy[i]=e/n as f32;}
-            }
+            for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+                let row=g.index([0,y,z]);
+                for x in 0..g.dims[0] {
+                    let i=row+x;
+                    if self.depth[i]!=0 {continue;}
+                    let (e,n)=g.neighbors(i,[x,y,z]).filter(|&j|self.depth[j]==d).fold((0.,0),|(e,n),j|(e+self.energy[j],n+1));
+                    if n>0 {self.depth[i]=d+1;self.energy[i]=e/n as f32;}
+                }
+            }}
         }
         self.filtered.copy_from_slice(&self.energy);
         lowpass(g,&mut self.filtered,&mut self.half,false);
         for (f,&e) in self.filtered.iter_mut().zip(&self.energy) {*f=(e-*f).abs().sqrt();}
-        for i in 0..g.len {
-            let c=g.coord(i);
-            if !g.boundary(c) {self.energy[i]=g.neighbors(i,c).map(|j|self.filtered[j]).sum::<f32>()/6.;}
-        }
+        for z in 0..g.dims[2] {for y in 0..g.dims[1] {
+            let row=g.index([0,y,z]);
+            for x in 0..g.dims[0] {
+                let c=[x,y,z];
+                let i=row+x;
+                if !g.boundary(c) {self.energy[i]=g.neighbors(i,c).map(|j|self.filtered[j]).sum::<f32>()/6.;}
+            }
+        }}
     }
 }
