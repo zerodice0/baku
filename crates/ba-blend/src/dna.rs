@@ -292,6 +292,35 @@ impl Dna {
         Some(usize::from(self.by_type.get(ty).copied().flatten()?.get()) - 1)
     }
 
+    /// Byte offset and pointer kind of a dotted field path resolved once.
+    pub fn path_offset(&self, sdna: usize, path: &str) -> Option<(usize, bool)> {
+        self.path_layout(sdna, path).map(|(offset, _, pointer)| (offset, pointer))
+    }
+
+    /// Byte offset, size and pointer kind of a dotted field path resolved once.
+    pub fn path_layout(&self, mut sdna: usize, path: &str) -> Option<(usize, usize, bool)> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut offset = 0usize;
+        let mut parts = path.split('.').peekable();
+        while let Some(name) = parts.next() {
+            if name.is_empty() {
+                return None;
+            }
+            let field = self.field(sdna, name)?;
+            offset = offset.checked_add(field.offset)?;
+            if parts.peek().is_none() {
+                return Some((offset, field.size, field.pointer));
+            }
+            if field.pointer {
+                return None;
+            }
+            sdna = self.structure_index_for_type(field.ty)?;
+        }
+        None
+    }
+
     /// Field of structure `sdna` named `name`.
     pub fn field(&self, sdna: usize, name: &str) -> Option<&Field> {
         if name.is_empty() {
