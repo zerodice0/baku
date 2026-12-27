@@ -33,32 +33,12 @@ pub(super) const OPS: &[Op] = &[
     op("sequencer.gap_remove", &["all"], gap_remove),
     op("sequencer.swap", &["side"], swap),
     op("sequencer.set_range_to_strips", &["preview"], set_range),
-    op(
-        "sequencer.retiming_key_add",
-        &["timeline_frame"],
-        retime_add,
-    ),
-    op("sequencer.retiming_reset", &[], retime_reset),
-    op(
-        "sequencer.retiming_key_delete",
-        &["timeline_frame"],
-        retime_remove,
-    ),
-    op(
-        "sequencer.retiming_freeze_frame_add",
-        &["timeline_frame", "duration"],
-        retime_freeze,
-    ),
-    op(
-        "sequencer.retiming_transition_add",
-        &["timeline_frame", "duration"],
-        retime_transition,
-    ),
-    op(
-        "sequencer.retiming_segment_speed_set",
-        &["timeline_frame", "speed", "keep_retiming"],
-        retime_speed,
-    ),
+    Op { id: "sequencer.retiming_key_add", keys: &["timeline_frame"], poll: super::sequencer_media::retiming_poll, run: retime_add },
+    Op { id: "sequencer.retiming_reset", keys: &[], poll: super::sequencer_media::retiming_poll, run: retime_reset },
+    Op { id: "sequencer.retiming_key_delete", keys: &["timeline_frame"], poll: super::sequencer_media::retiming_poll, run: retime_remove },
+    Op { id: "sequencer.retiming_freeze_frame_add", keys: &["timeline_frame", "duration"], poll: super::sequencer_media::retiming_poll, run: retime_freeze },
+    Op { id: "sequencer.retiming_transition_add", keys: &["timeline_frame", "duration"], poll: super::sequencer_media::retiming_poll, run: retime_transition },
+    Op { id: "sequencer.retiming_segment_speed_set", keys: &["timeline_frame", "speed", "keep_retiming"], poll: super::sequencer_media::retiming_poll, run: retime_speed },
 ];
 
 type RunOp =

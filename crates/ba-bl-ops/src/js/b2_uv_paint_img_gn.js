@@ -30,12 +30,9 @@ function __bl2_objects_in_mode_unique_data(C) {
   return out;
 }
 
-function __bl2_mesh_flag(attributes, name, count) {
+function __bl2_element_flag(elements, name, count) {
   const values = new Uint8Array(count);
-  const flag = attributes.get(name);
-  if (flag !== null && flag !== undefined) {
-    flag.data.foreach_get("value", values);
-  }
+  elements.foreach_get(name, values);
   return values;
 }
 
@@ -61,15 +58,15 @@ function __bl2_mesh(me) {
   me.polygons.foreach_get("loop_start", pstart);
   const ptotal = new Int32Array(np);
   me.polygons.foreach_get("loop_total", ptotal);
-  const pselect = __bl2_mesh_flag(attributes, ".select_poly", np);
-  const phide = __bl2_mesh_flag(attributes, ".hide_poly", np);
+  const pselect = __bl2_element_flag(me.polygons, "select", np);
+  const phide = __bl2_element_flag(me.polygons, "hide", np);
   const pnormal = new Float32Array(np * 3);
   me.polygons.foreach_get("normal", pnormal);
   const parea = new Float32Array(np);
   me.polygons.foreach_get("area", parea);
   const edge_verts = new Int32Array(ne * 2);
   me.edges.foreach_get("vertices", edge_verts);
-  const eselect = __bl2_mesh_flag(attributes, ".select_edge", ne);
+  const eselect = __bl2_element_flag(me.edges, "select", ne);
   // Seams are a native edit-mesh flag, not an edit-mode attribute.
   const eseam = new Uint8Array(ne);
   me.edges.foreach_get("use_seam", eseam);
@@ -90,8 +87,8 @@ function __bl2_mesh(me) {
     edge_verts: edge_verts,
     eselect: eselect,
     eseam: eseam,
-    uvselect: __bl2_mesh_flag(attributes, ".uv_select_face", np),
-    uvedge: __bl2_mesh_flag(attributes, ".uv_select_edge", nl),
+    uvselect: me.__uv_flags(".uv_select_face"),
+    uvedge: me.__uv_flags(".uv_select_edge"),
     uvpin: null,
     loop_edge: new Int32Array(nl),
     edge_loops: new Array(ne),
@@ -144,7 +141,7 @@ function __bl2_mesh(me) {
       uvs[l] = [flat[l * 2], flat[l * 2 + 1]];
     }
     v.uvs = uvs;
-    v.uvpin = __bl2_mesh_flag(attributes, ".pn." + uv_layer.name, nl);
+    v.uvpin = me.__uv_flags(".pn." + uv_layer.name);
   }
   return v;
 }

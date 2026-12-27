@@ -1,6 +1,6 @@
 use super::*;
 use exr::prelude::{AnyChannel, AnyChannels, AttributeValue, FlatImage, FlatSamples, Layer, Text, WritableImage, f16, read_all_flat_layers_from_file};
-use std::{collections::BTreeMap, fs, io::{BufRead, BufReader, BufWriter, Read, Write}, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}};
 
 fn invalid(error: impl std::fmt::Display) -> ShimError { ShimError::invalid(error.to_string()) }
 
@@ -230,127 +230,8 @@ pub(super) fn merge(run: &mut Run<'_>, k: &Map<String, Value>, _: &Targets, warn
     }
 }
 
-fn write_pfm(path: &Path, width: usize, height: usize, channels: [&FlatSamples; 3]) -> Rna<()> {
-    let mut dst = BufWriter::new(fs::File::create(path).map_err(invalid)?);
-    write!(dst, "PF\n{width} {height}\n-1\n").map_err(invalid)?;
-    let mut row = vec![[0f32; 3]; width];
-    for y in (0..height).rev() {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            *pixel = channels.map(|c| f32::from_bits(c.value_by_flat_index(y * width + x).to_f32().to_bits().to_le()));
-        }
-        dst.write_all(bytemuck::cast_slice(&row)).map_err(invalid)?;
-    }
-    dst.flush().map_err(invalid)
-}
 
-fn read_pfm(path: &Path, width: usize, height: usize) -> Rna<Vec<[f32; 3]>> {
-    let mut src = BufReader::new(fs::File::open(path).map_err(invalid)?);
-    let mut line = String::new();
-    src.read_line(&mut line).map_err(invalid)?;
-    if line.trim() != "PF" { return Err(ShimError::value("OIDN did not return RGB PFM data")); }
-    line.clear();
-    src.read_line(&mut line).map_err(invalid)?;
-    let mut dims = line.split_whitespace().map(|s| s.parse::<usize>().ok());
-    if dims.next().flatten() != Some(width) || dims.next().flatten() != Some(height) { return Err(ShimError::value("OIDN returned a different image size")); }
-    line.clear();
-    src.read_line(&mut line).map_err(invalid)?;
-    let scale: f32 = line.trim().parse().map_err(invalid)?;
-    let mut image = vec![[0_f32; 3]; width * height];
-    for row in image.chunks_exact_mut(width).rev() {
-        src.read_exact(bytemuck::cast_slice_mut(row)).map_err(invalid)?;
-        for value in row.as_flattened_mut() {
-            let bits = value.to_bits();
-            *value = f32::from_bits(if scale < 0. { u32::from_le(bits) } else { u32::from_be(bits) }) * scale.abs();
-        }
-    }
-    Ok(image)
-}
-
-fn denoise_exr(src: &Path, dest: &Path, pass_mode: &str, quality: &str, prefilter: &str, device: &str) -> Rna<()> {
-    let mut image = read_all_flat_layers_from_file(src).map_err(invalid)?;
-    let work = Staging::next(dest)?;
-    let mut channels = BTreeMap::new();
-    for (part, layer) in image.layer_data.iter().enumerate() {
-        for (slot, channel) in layer.channel_data.list.iter().enumerate() {
-            if channels.insert(qualified_name(layer,&channel.name),(part,slot)).is_some() {
-                return Err(ShimError::value("Duplicate EXR channel names across render parts"));
-            }
-        }
-    }
-    let quality = match quality { "FAST" => "fast", "BALANCED" => "balanced", _ => "high" };
-    let execute = |args: &[(&str, &Path)], clean: bool, path: &Path| -> Rna<()> {
-        let mut command = Command::new("oidnDenoise");
-        command.args(["--device",device,"--quality",quality]);
-        for &(option, source) in args { command.arg(option).arg(source); }
-        if clean { command.arg("--clean_aux"); }
-        let result = command.arg("-o").arg(path).output()
-            .map_err(|e| ShimError::unsupported(format!("cannot run oidnDenoise: {e}")))?;
-        if result.status.success() { Ok(()) } else {
-            let message = if result.stderr.is_empty() { &result.stdout } else { &result.stderr };
-            Err(invalid(String::from_utf8_lossy(message)))
-        }
-    };
-    let mut count = 0;
-    for (red, &(part, _)) in &channels {
-        let Some((layer, suffix)) = red.rsplit_once(".Combined") else { continue; };
-        let Some(suffix) = suffix.strip_suffix(".R") else { continue; };
-        let find = |pass: &str, letters: [char;3]| {
-            let get = |letter| channels.get(&format!("{layer}.{pass}{suffix}.{letter}")).copied();
-            let [r,g,b] = letters;
-            Some([get(r)?,get(g)?,get(b)?])
-        };
-        let Some(combined) = find("Combined", ['R','G','B']) else { continue; };
-        let Some(noisy) = find("Noisy Image", ['R','G','B']) else { continue; };
-        let albedo = if pass_mode != "RGB" {
-            Some(find("Denoising Albedo", ['R','G','B']).ok_or_else(|| ShimError::value("Missing Denoising Albedo pass"))?)
-        } else { None };
-        let normal = if pass_mode == "RGB_ALBEDO_NORMAL" {
-            Some(find("Denoising Normal", ['X','Y','Z']).ok_or_else(|| ShimError::value("Missing Denoising Normal pass"))?)
-        } else { None };
-        let reference = &image.layer_data[part];
-        let [width,height] = [reference.size.width(),reference.size.height()];
-        let origin = reference.attributes.layer_position;
-        let size = reference.size;
-        let pfm = [work.0.join("color.pfm"),work.0.join("albedo.pfm"),work.0.join("normal.pfm")];
-        let inputs = [Some(noisy),albedo,normal];
-        let options = ["--hdr","--alb","--nrm"];
-        let mut args = Vec::new();
-        let mut filtered = Vec::new();
-        for (i, input) in inputs.into_iter().enumerate() {
-            let Some(ids) = input else { continue; };
-            if ids.iter().any(|&(part,channel)| {
-                let layer = &image.layer_data[part];
-                layer.size != size || layer.attributes.layer_position != origin || layer.channel_data.list[channel].sample_data.len() != width*height
-            }) {
-                return Err(ShimError::value("Denoising passes must use the same image window"));
-            }
-            write_pfm(&pfm[i],width,height,ids.map(|(p,c)| &image.layer_data[p].channel_data.list[c].sample_data))?;
-            if i > 0 && prefilter == "ACCURATE" {
-                let path = work.0.join(format!("aux-{i}.pfm"));
-                execute(&[(options[i],&pfm[i])],false,&path)?;
-                filtered.push((i,path));
-            }
-        }
-        for (i, input) in inputs.into_iter().enumerate() {
-            if input.is_some() {
-                let path = filtered.iter().find(|(index,_)| *index == i).map_or(&pfm[i],|(_,path)| path);
-                args.push((options[i],path.as_path()));
-            }
-        }
-        let result = work.0.join("denoised.pfm");
-        execute(&args,prefilter != "FAST",&result)?;
-        let filtered = read_pfm(&result,width,height)?;
-        for (component,(part,slot)) in combined.into_iter().enumerate() {
-            let data = &mut image.layer_data[part].channel_data.list[slot].sample_data;
-            *data = cast_like(filtered.iter().map(|pixel| pixel[component]),data);
-        }
-        count += 1;
-    }
-    if count == 0 { return Err(ShimError::value("No paired Combined and Noisy Image color passes found")); }
-    work.write(image,dest)
-}
-
-fn temporal_denoise(paths: &[(PathBuf,PathBuf)], passes: &str, quality: &str, prefilter: &str) -> Rna<()> {
+fn denoise_frames(paths: &[(PathBuf,PathBuf)], passes: &str, quality: &str, prefilter: &str, denoiser: &str, use_gpu: bool) -> Rna<()> {
     let (_,first) = paths.first().ok_or_else(|| ShimError::value("No input file paths specified."))?;
     let worker = ba_core::cycles_live::discover_binary(Path::new("")).map_err(|_| invalid("Failed to create denoiser"))?;
     let staged = paths.iter().map(|(_,dest)| Staging::next(dest)).collect::<Rna<Vec<_>>>()?;
@@ -358,7 +239,7 @@ fn temporal_denoise(paths: &[(PathBuf,PathBuf)], passes: &str, quality: &str, pr
     let outputs: Vec<_> = staged.iter().map(|stage| stage.0.join("denoised.exr")).collect();
     let frames: Vec<_> = paths.iter().zip(&outputs).map(|((source,_),output)| (source,output)).collect();
     let file = fs::File::create(manifest.as_path()).map_err(invalid)?;
-    serde_json::to_writer(file,&serde_json::json!({ "frames":frames,"passes":passes,"quality":quality,"prefilter":prefilter }))
+    serde_json::to_writer(file,&serde_json::json!({ "frames":frames,"passes":passes,"quality":quality,"prefilter":prefilter,"denoiser":denoiser,"use_gpu":use_gpu }))
         .map_err(invalid)?;
     let result = Command::new(worker).arg("--denoise-animation").arg(manifest)
         .stdin(std::process::Stdio::null()).output().map_err(invalid)?;
@@ -405,16 +286,11 @@ pub(super) fn denoise(run: &mut Run<'_>, k: &Map<String, Value>, t: &Targets, wa
     let passes = passes.as_deref().unwrap_or("RGB_ALBEDO_NORMAL");
     let quality = quality.as_deref().unwrap_or("HIGH");
     let prefilter = prefilter.as_deref().unwrap_or("ACCURATE");
-    if setting("cycles.denoiser").as_deref() == Some("OPTIX") {
-        temporal_denoise(&paths,passes,quality,prefilter)?;
-        return Ok("FINISHED");
-    }
-    let gpu = run.engine.get_json(scene,"cycles.denoising_use_gpu").ok().and_then(|v| v.as_bool()).unwrap_or(false);
-    for (src, out) in paths {
-        if let Err(e) = denoise_exr(&src,&out,passes,quality,prefilter,if gpu { "default" } else { "cpu" }) {
-            warnings.push(e.message);
-            return Ok("CANCELLED");
-        }
-    }
+    let mode = setting("cycles.denoiser");
+    let denoiser = mode.as_deref().unwrap_or("OPENIMAGEDENOISE");
+    let use_gpu = run.engine.gpu_enabled() && (denoiser == "OPTIX" ||
+        run.engine.get_json(scene,"cycles.denoising_use_gpu").ok().and_then(|v| v.as_bool()).unwrap_or(false));
+    denoise_frames(&paths, passes, quality, prefilter, denoiser, use_gpu)
+        .map_err(|err| ShimError::new(ba_core::dom::BA_ERR_BLENDER, ba_core::dom::RNA_ERROR, err.message))?;
     Ok("FINISHED")
 }

@@ -654,7 +654,12 @@ pub fn read_with(
                 positions.push(xyz);
             }
             "vt" => uvs.push(numbers::<2>(fields, number)?),
-            "vn" => normals.push(numbers::<3>(fields, number)?),
+            "vn" => {
+                let v = numbers::<3>(fields, number)?;
+                let squared: f32 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                let scale = if squared > 1e-35 { 1.0 / squared.sqrt() } else { 0.0 };
+                normals.push(v.map(|x| x * scale));
+            }
             "o" | "g" if key == "o" && options.split_objects || key == "g" && options.split_groups => {
                 group_name = if key == "g" { rest.to_owned() } else { String::new() };
                 smooth = false;

@@ -4459,15 +4459,6 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
     }
     let wanted = scene::wanted(ctx.engine, &selection)?;
 
-    if animate && !is_gltf && format != Format::Fbx {
-        return Err(unsupported(
-            format!(
-                "The native {} writer exports the current frame only",
-                format.name()
-            ),
-            "Omit export_animations and frame_start/frame_end to export the current frame, or export to .glb, .gltf, .fbx or .obj.",
-        ));
-    }
     if animate && span.0 > span.1 {
         return Err(invalid(
             format!("The scene's frame range {} to {} is empty", span.0, span.1),

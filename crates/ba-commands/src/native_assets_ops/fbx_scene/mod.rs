@@ -392,21 +392,33 @@ impl Import<'_> {
         parent * own
     }
 
+    /// The axis part of the legacy importer's `global_matrix`, which
+    /// `bake_space_transform` moves from object transforms into mesh data.
+    fn bake_turn(&self) -> Option<DMat4> {
+        (self.options.legacy && self.options.bake_space_transform).then(|| {
+            let root = self.scene.metadata.root_rotation;
+            self.correction * DMat4::from_quat(DQuat::from_xyzw(root.x, root.y, root.z, root.w))
+        })
+    }
+
     /// Blender bakes mesh and empty data, but keeps the unit conversion on
     /// lights, cameras and armatures. Adjust both sides of a local transform.
     fn object_bake_basis(&self, node: &ufbx::Node, matrix: DMat4, world: bool) -> DMat4 {
+        let Some(turn) = self.bake_turn() else { return matrix };
         let unit = self.legacy_bake_unit();
-        if unit == 1. { return matrix; }
         let unbaked = |node: &ufbx::Node| {
             !node.is_root && (node.camera.is_some() || node.light.is_some()
                 || node.bone.is_some() || armature::needs_armature(node)
                 || self.map.blender_bones.contains(&id_of(node)))
         };
-        let matrix = if unbaked(node) { self.unbaked_world(matrix) } else { matrix };
-        if !world && node.parent.as_ref().is_some_and(|parent| unbaked(parent)) {
-            DMat4::from_scale(DVec3::splat(unit.recip())) * matrix
-        } else {
-            matrix
+        let matrix = if unbaked(node) { self.unbaked_world(matrix) } else { matrix * turn.transpose() };
+        // A root child's conversion is already part of its world matrix.
+        match node.parent.as_ref() {
+            Some(parent) if !world && unbaked(parent) => {
+                DMat4::from_scale(DVec3::splat(unit.recip())) * matrix
+            }
+            Some(parent) if !world && !parent.is_root => turn * matrix,
+            _ => matrix,
         }
     }
 

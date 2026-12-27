@@ -36,7 +36,7 @@ pub(super) fn target<'a>(e: &NativeEngine, t: &Targets, path: &'a str) -> Rna<Op
     let root_end = path.find(['.', '[']).unwrap_or(path.len());
     let root = &path[..root_end];
     let rest = path[root_end..].strip_prefix('.').unwrap_or(&path[root_end..]);
-    let handle = match root {
+    let handle = if let Some(handle) = t.member(root) { Some(handle) } else { match root {
         "scene" => Some(t.scene(e)?),
         "sequencer_scene" => t.sequencer_scene,
         "object" | "active_object" | "edit_object" => t.active(e),
@@ -52,8 +52,16 @@ pub(super) fn target<'a>(e: &NativeEngine, t: &Targets, path: &'a str) -> Rna<Op
         "active_node" => t.active_node,
         "light" => t.light,
         "id" => t.id,
-        _ => return Err(ShimError::unsupported(format!("unsupported context root '{root}' in '{path}'"))),
-    };
+        "image" => t.image,
+        "mask" => t.mask,
+        "material" => t.material.flatten(),
+        "particle_system" => t.particle_system,
+        "window" => e.screen_window(),
+        "workspace" => e.screen_workspace(t.member("window")),
+        "screen" => e.screen_active(t.member("window")),
+        "window_manager" => e.items(Kind::WindowManager).into_iter().next(),
+        _ => None,
+    }};
     Ok(handle.map(|h| (h, rest)))
 }
 
@@ -180,10 +188,17 @@ fn set_id(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec
 fn toggle(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     if !operator_string(k, "module", "")?.is_empty() { return Ok(PASS); }
     let Some((h, path)) = property(e, t, k)? else { return Ok(PASS); };
-    let value = match e.operator_path_get(h, path)? {
-        Value::Bool(v) => json!(!v),
-        Value::Number(v) if v.is_i64() => json!(1),
-        value => return Err(ShimError::unsupported(format!("cannot toggle '{path}' with value {value}"))),
+    let value = match e.operator_path_get(h, path) {
+        Err(e) if e.code == ba_core::dom::BA_ERR_NOT_FOUND || matches!(e.kind, ba_core::dom::RNA_ERROR | ba_core::dom::RNA_TYPE) => return Ok(PASS),
+        Err(e) => return Err(e),
+        Ok(Value::Bool(v)) => json!(!v),
+        Ok(Value::Number(v)) if v.is_f64() => json!(if v.as_f64() == Some(0.0) { 1.0 } else { 0.0 }),
+        Ok(Value::Number(v)) => json!(i64::from(v.as_i64() == Some(0))),
+        Ok(v) => {
+            let kind = if v.is_string() { "a string" } else { "an RNA property of its declared type" };
+            return Err(ShimError::new(ba_core::dom::BA_ERR_INVALID_ARG, ba_core::dom::RNA_CALL,
+                format!("'{path}' expected {kind}, not bool")));
+        }
     };
     write(e, h, path, value)
 }
@@ -196,25 +211,33 @@ fn toggle_enum(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mu
     write(e, h, path, json!(if current.as_str() == Some(b) { a } else { b }))
 }
 
-fn collection_boolean(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn collection_boolean(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, warnings: &mut Vec<String>) -> Rna<&'static str> {
     let items = operator_string(k, "data_path_iter", "")?;
     let path = operator_string(k, "data_path_item", "")?;
     if items.is_empty() || path.is_empty() { return Err(ShimError::value("'data_path_iter' and 'data_path_item' must name a collection and a boolean property")); }
     let action = choice(k, "type", "TOGGLE", &["TOGGLE", "ENABLE", "DISABLE"])?;
-    let handles = match items {
+    let handles = if let Some(handles) = t.member_list(items) { handles.to_vec() } else { match items {
         "selected_objects" | "selected_editable_objects" => t.selected(e)?,
-        "visible_objects" | "selectable_objects" => return Err(ShimError::unsupported(format!("unsupported collection '{items}'"))),
+        "visible_objects" | "selectable_objects" | "editable_objects" =>
+            e.apidata_context_objects(t.member("view_layer").map(Ok).unwrap_or_else(|| e.view_layer())?, items)?,
         _ => {
             let Some((h, path)) = target(e, t, items)? else { return Ok(PASS); };
             e.collection_items(h, path)?
         }
-    };
+    }};
     let mut eligible = Vec::new();
     let mut any_enabled = false;
     for h in handles {
-        if let Ok(Value::Bool(enabled)) = e.operator_path_get(h, path) {
-            eligible.push(h);
-            any_enabled |= enabled;
+        match e.operator_path_get(h, path) {
+            Ok(Value::Bool(enabled)) => {
+                eligible.push(h);
+                any_enabled |= enabled;
+            }
+            Ok(_) => {
+                warnings.push(format!("Non boolean value found: {items}[ ].{path}"));
+                return Ok(CANCELLED);
+            }
+            Err(_) => {}
         }
     }
     if eligible.is_empty() { return Ok(CANCELLED); }

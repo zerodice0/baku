@@ -291,7 +291,7 @@ impl Uv {
     }
 }
 
-pub(in super::super) fn rip(e:&mut NativeEngine,t:&Targets,mut cursor:Vec2,delta:Vec2, reports: Option<&mut Vec<String>>) -> Rna<&'static str> {
+pub(in super::super) fn rip(e:&mut NativeEngine,t:&Targets,mut cursor:Vec2,reports: Option<&mut Vec<String>>) -> Rna<&'static str> {
     let s=Settings::read(e,t)?;
     if s.sticky==2 {return Err(ShimError::value("Rip is not compatible with vertex sticky selection"));}
     if let Some(p)=event_position(t)? && let Ok((x,y))=axes(e,t) { cursor=Vec2::new(x.view(p[0]),y.view(p[1])); }
@@ -408,11 +408,7 @@ pub(in super::super) fn rip(e:&mut NativeEngine,t:&Targets,mut cursor:Vec2,delta
         }
         return Ok("CANCELLED");
     }
-    for mut m in work {
-        if delta!=Vec2::ZERO {
-            for i in 0..m.uv.len() {if m.visible[m.topology.face[i]] && m.v[i] {m.uv[i]+=delta;} }
-            m.store_uv(e)?;
-        }
+    for m in work {
         m.store(e,s)?;
     }
     Ok("FINISHED")

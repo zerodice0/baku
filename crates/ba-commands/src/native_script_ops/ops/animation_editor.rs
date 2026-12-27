@@ -161,9 +161,9 @@ pub(super) fn graph_selected(e: &NativeEngine, t: &Targets, _: &str) -> bool {
 }
 
 pub(super) fn graph_editable(e: &NativeEngine, t: &Targets, _: &str) -> bool {
-    let Some(space) = editor(e, t, SPACE_GRAPH) else { return false; };
+    let Some((ty, space)) = t.area_space(e).filter(|&(ty, _)| matches!(ty, SPACE_GRAPH | SPACE_ACTION)) else { return false; };
     // Unsupported filters must still report an explicit refusal on execution.
-    editor_curves(e, t, space, SPACE_GRAPH, true).map_or(true, |curves| !curves.is_empty())
+    editor_curve_channels(e, t, space, ty, true, true).map_or(true, |curves| !curves.is_empty())
 }
 
 pub(super) fn nla_area(e: &NativeEngine, t: &Targets, _: &str) -> bool {
@@ -1490,9 +1490,10 @@ fn graph_reveal(e: &mut NativeEngine, kw: &Map<String,Value>, t: &Targets, _: &m
 }
 
 fn graph_euler_filter(e: &mut NativeEngine, _: &Map<String,Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    let space = editor(e,t,SPACE_GRAPH).ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
+    let (ty, space) = t.area_space(e).filter(|&(ty, _)| matches!(ty, SPACE_GRAPH | SPACE_ACTION))
+        .ok_or_else(|| ShimError::missing("expected a Graph Editor"))?;
     let mut groups: Vec<(u64,String,[Option<Handle>;3])> = Vec::new();
-    for curve in editor_curves(e,t,space,SPACE_GRAPH,true)? {
+    for curve in editor_curve_channels(e,t,space,ty,true,true)? {
         let raw = e.value(curve)?;
         let path = raw.string("rna_path");
         let index = raw.int("array_index") as usize;

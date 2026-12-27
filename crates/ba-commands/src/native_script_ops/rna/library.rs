@@ -238,7 +238,7 @@ pub(super) fn library_id(args: Vec<HostValue>) -> Host {
     .unwrap_or_else(|| Err(not_serving("D.libraries")))
 }
 
-fn library_record(args: Vec<HostValue>) -> Host {
+pub(super) fn library_record(args: Vec<HostValue>) -> Host {
     with_run(|run| {
         if run.cancelled() {
             return Err(HostValue::Interrupt);

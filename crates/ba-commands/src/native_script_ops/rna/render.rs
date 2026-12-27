@@ -869,6 +869,7 @@ fn image_pixels_len(args: Vec<HostValue>) -> Host {
             Ok(px) => px.rgba.len(),
             Err(_) => {
                 let v = run.engine.value(handle)?;
+                if v.int("source") == 3 { return Ok(HostValue::Number(0.)); }
                 (v.int("gen_x").max(0) as usize)
                     .saturating_mul(v.int("gen_y").max(0) as usize)
                     .saturating_mul(4)
@@ -1216,7 +1217,7 @@ pub(in crate::native_script_ops) fn image_user_view_pixels(
         None
     };
     let slot = if view==0 { tile.unwrap_or(frame) } else { -((view as i64)<<32 | (tile.unwrap_or(frame)&0xFFFF_FFFF)) };
-    if view==0 && source == 2 && let Some(pixels) = run.engine.image_editor_sequence_get(image, frame) {
+    if view==0 && matches!(source, 2 | 3) && let Some(pixels) = run.engine.image_editor_sequence_get(image, frame) {
         return Ok(pixels);
     }
     if let Some(pixels) = run.engine.apidata_cached_pixels(image, slot, None) {
@@ -1248,9 +1249,8 @@ pub(in crate::native_script_ops) fn image_user_view_pixels(
             let pixels = if source == 3 {
                 let index = u32::try_from(frame.saturating_sub(1))
                     .map_err(|_| ShimError::range("invalid image movie frame"))?;
-                let rgb = ba_edit::codec::movie_frame(&resolved, index).map_err(|err| {
-                    ShimError::unsupported(format!("{}: {err}", resolved.display()))
-                })?;
+                let rgb = ba_edit::codec::movie_frame_clamped(&resolved, index)
+                    .map_err(|err| ShimError::missing(format!("{}: {err}", resolved.display())))?;
                 let (w, h) = rgb.dimensions();
                 let row = w as usize * 3;
                 let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);

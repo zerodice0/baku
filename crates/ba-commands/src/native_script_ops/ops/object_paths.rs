@@ -18,11 +18,17 @@ pub(super) const OPS: &[Op] = &[
         let objects = editable_selection(e, t)?;
         calculate(e, objects, None, false)
     } },
-    Op { id: "object.paths_update_visible", keys: &[], poll: scene, run: |e, _, _, _| {
+    Op { id: "object.paths_update_visible", keys: &[], poll: scene, run: |e, _, t, _| {
         let objects = visible(e)?;
+        let scene = t.scene(e)?;
         for &object in &objects {
-            if e.ptr(object, "pose")?.is_some_and(|pose| e.value(pose).is_ok_and(|p| p.list("chanbase").any(|b| b.ptr("mpath") != 0))) {
-                return Err(ShimError::unsupported("paths_update_visible cannot update pose bone motion paths"));
+            if let Some(pose) = e.ptr(object, "pose")?
+                && e.value(pose)?.list("chanbase").any(|b| b.ptr("mpath") != 0)
+                && let Some(arm) = e.ptr(object, "data")?
+            {
+                let bones = super::pose_edit::pose(e, object, arm)?.into_iter().filter(|b| b.visible)
+                    .map(|b| (b.channel, b.bone, false)).collect::<Vec<_>>();
+                e.pose_motion_paths_update_visible(object, scene, &bones)?;
             }
         }
         calculate(e, objects, None, true)
@@ -56,49 +62,56 @@ fn visible(e: &mut NativeEngine) -> Rna<Vec<Handle>> {
 }
 
 fn calculate(e: &mut NativeEngine, objects: Vec<Handle>, settings: Option<(i32, i32)>, existing: bool) -> Rna<&'static str> {
-    let scene = e.value(e.active_scene()?)?;
+    let scene_id = e.active_scene()?;
+    let scene = e.value(scene_id)?;
     let preview = scene.int("r.flag") & 1 != 0;
     let playback = [scene.int(if preview { "r.psfra" } else { "r.sfra" }) as i32, scene.int(if preview { "r.pefra" } else { "r.efra" }) as i32];
     let mut plans = Vec::with_capacity(objects.len());
     for object in objects {
         let ob = e.value(object)?;
-        if ob.int("avs.path_bakeflag") & 8 != 0 {
-            return Err(ShimError::unsupported("bake_into_camera_space=true: camera-space motion paths are not supported"));
-        }
+        let camera = ob.int("avs.path_bakeflag") & 8 != 0;
         let (display, range) = settings.unwrap_or((ob.int("avs.path_type") as i32, ob.int("avs.path_range") as i32));
-        let (start, end) = if existing {
+        let (start, end, camera) = if existing {
             let Some(path) = e.ptr(object, "motion_path")? else { continue; };
             let path = e.value(path)?;
-            (path.int("start_frame") as i32, path.int("end_frame") as i32)
+            (path.int("start_frame") as i32, path.int("end_frame") as i32, path.int("flag") & 16 != 0)
         } else {
             let [first, last] = match range {
                 0 => playback,
                 1 | 2 => key_range(e, object, range == 1)?.unwrap_or(playback),
                 3 => [ob.int("avs.path_sf") as i32, ob.int("avs.path_ef") as i32],
-                _ => return Err(ShimError::unsupported(format!("range={range}: unrecognized motion path range"))),
+                _ => playback,
             };
             e.set_object_motion_path_settings(object, display, range, first, last)?;
             // The frame range is inclusive and a path needs two frames.
             if first >= last { continue; }
-            (first, last + 1)
+            (first, last + 1, camera)
         };
         if start >= end { continue; }
-        plans.push((object, start, end, Vec::with_capacity((end - start) as usize)));
+        plans.push((object, start, end, camera, Vec::with_capacity((end - start) as usize)));
     }
     let (Some(start), Some(end)) = (plans.iter().map(|p| p.1).min(), plans.iter().map(|p| p.2).max()) else { return Ok("FINISHED"); };
     let saved_frame = e.frame(); let saved_subframe = e.subframe();
     for frame in start..end {
         if !plans.iter().any(|p| (p.1..p.2).contains(&frame)) { continue; }
         e.frame_set(frame)?;
-        for (object, start, end, points) in &mut plans {
+        let camera = if plans.iter().any(|p| p.3 && (p.1..p.2).contains(&frame)) {
+            e.motion_path_camera_matrix(scene_id)?
+        } else { None };
+        for (object, start, end, in_camera, points) in &mut plans {
             if (*start..*end).contains(&frame) {
-                points.push(matrix(e, *object, "matrix_world")?.w_axis.truncate().to_array());
+                let p = matrix(e, *object, "matrix_world")?.w_axis.truncate();
+                let sample = if *in_camera && let Some(camera) = camera {
+                    let clip = camera * p.extend(1.);
+                    clip.truncate() / clip.w.abs().max(0.0001)
+                } else { p };
+                points.push(sample.to_array());
             }
         }
     }
     e.frame_set_subframe(saved_frame, saved_subframe)?;
-    for (object, start, _, data) in plans {
-        e.store_object_motion_path(object, start, &data)?;
+    for (object, start, _, camera, data) in plans {
+        e.store_object_motion_path(object, start, &data, camera)?;
     }
     Ok("FINISHED")
 }

@@ -696,6 +696,57 @@ Frame Time: 0.041667
     assert!(bvh_out.contains("JOINT Spine"));
     assert!(bvh_out.contains("Frames: 3"));
 
+    // Group ranges must stay contiguous and in node order across a save.
+    let bvh_multi = "\
+HIERARCHY
+ROOT Hips
+{
+\tOFFSET 0.0 0.0 0.0
+\tCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+\tJOINT Spine
+\t{
+\t\tOFFSET 0.0 1.0 0.0
+\t\tCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+\t\tJOINT Head
+\t\t{
+\t\t\tOFFSET 0.0 0.8 0.0
+\t\t\tCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+\t\t\tEnd Site
+\t\t\t{
+\t\t\t\tOFFSET 0.0 0.5 0.0
+\t\t\t}
+\t\t}
+\t}
+}
+MOTION
+Frames: 2
+Frame Time: 0.041667
+0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+1 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0
+";
+    let mut grouped = NativeEngine::new().unwrap();
+    let clip = bvh::import_bvh_str(&mut grouped, bvh_multi, "Grouped", 1.0, 1, "-Z", "Y", true, true).unwrap();
+    assert_eq!(clip, "Grouped");
+    let check_groups = |engine: &NativeEngine| {
+        let action = engine.document().actions().next().expect("action");
+        let bag = action.channelbags().next().expect("channel bag");
+        let names: Vec<&str> = bag.groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(names, ["Hips", "Spine", "Head"]);
+        let mut next = 0;
+        for group in &bag.groups {
+            assert_eq!(group.fcurve_range_start, next, "group ranges are contiguous");
+            assert!(group.fcurve_range_length > 0);
+            next += group.fcurve_range_length;
+        }
+        assert_eq!(next as usize, bag.fcurves.len());
+    };
+    check_groups(&grouped);
+    let saved = dir.path().join("grouped.blend");
+    grouped.save(&saved).unwrap();
+    let reopened = NativeEngine::open(&saved).unwrap();
+    check_groups(&reopened);
+
+    // 2. SVG import (path + rect + circle + transform + fill color)!
     // 2. SVG import (path + rect + circle + transform + fill color)!
     let svg_src = r##"<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">

@@ -49,7 +49,10 @@ function __libraryUnpackMethod(opts) {
 }
 
 function __libraryCollection(p, info) {
-  if (info.of === "Library") __lib_install(p);
+  if (info.of === "Library") {
+    __member(p, "new", () => undefined);
+    __lib_install(p);
+  }
   else if (info.of === "Font") __font_install(p);
 }
 

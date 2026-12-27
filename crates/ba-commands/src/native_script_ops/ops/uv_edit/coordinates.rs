@@ -178,7 +178,7 @@ fn merge_shared(m:&mut Uv,s:Settings,limit:f64)->bool {
     changed
 }
 
-pub(super) fn copy_mirrored(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static str> {
+pub(super) fn copy_mirrored(e:&mut NativeEngine,k:&Kw,t:&Targets,reports:&mut Vec<String>)->Rna<&'static str> {
     let axis=choice(k,"mesh_axis","POS_X",&["POS_X","POS_Y","POS_Z","NEG_X","NEG_Y","NEG_Z"])?;
     let back=axis.starts_with("NEG");
     let axis=match axis.as_bytes()[4] { b'X'=>0,b'Y'=>1,_=>2 };
@@ -186,43 +186,58 @@ pub(super) fn copy_mirrored(e:&mut NativeEngine,k:&Kw,t:&Targets)->Rna<&'static 
     let digits=super::super::count(k,"precision",3,1,16)?;
     let scale=10f32.powi(digits as i32);
     let s=Settings::read(e)?;
+    let (mut duplicates,mut affected)=(0,0);
     for mut m in load(e,t,s)? {
         let fully_selected=|m:&Uv,f|m.visible[f] && m.range(f).all(|l|m.selected(f,l,s));
-        let quant=|p:[f32;3]|p.map(|n| (n*scale).round() as i64);
+        let quant=|p:[f32;3]|p.map(|n| {
+            let q=(n*scale).round();
+            if q==0. {0} else {q.to_bits()}
+        });
         let mut vertices=HashMap::new();
+        let mut count=0;
         for (i,&p) in m.mesh.positions.iter().enumerate() {
-            if vertices.insert(quant(p),i as i32).is_some() {
-                return Err(ShimError::unsupported(format!("'precision={digits}' has overlapping mirrored vertices")));
+            let q=quant(p);
+            if vertices.insert(q,i as i32).is_some() {
+                count+=if q[axis]==0 {2}else{1};
             }
         }
-        let mirror:Vec<_>=m.mesh.positions.iter().map(|&p|{let mut q=quant(p);q[axis]=q[axis].saturating_neg();vertices.get(&q).copied()}).collect();
+        duplicates+=count;
+        affected+=usize::from(count!=0);
+        let mut mirror=vec![None;m.mesh.positions.len()];
+        for (&q,&i) in &vertices {
+            let mut other=q;
+            if other[axis]!=0 {other[axis]^=1<<31;}
+            mirror[i as usize]=vertices.get(&other).copied();
+        }
+        let mut faces=Vec::new();
         let mut face_indices=HashMap::new();
         for f in 0..m.visible.len() {
-            if !fully_selected(&m,f) {continue;}
-            let mut verts=m.mesh.corner_verts[m.range(f)].to_vec();verts.sort_unstable();
-            if face_indices.insert(verts,f).is_some() {
-                return Err(ShimError::unsupported("duplicate faces prevent unique mirrored UV mapping"));
+            let mut verts=m.mesh.corner_verts[m.range(f)].to_vec();
+            if verts.iter().any(|&v|mirror[v as usize].is_none()) {continue;}
+            verts.sort_unstable();
+            if let std::collections::hash_map::Entry::Vacant(slot)=face_indices.entry(verts) {
+                slot.insert(f);
+                faces.push(f);
             }
         }
-        let center=|m:&Uv,f| m.range(f).map(|l|m.mesh.positions[m.mesh.corner_verts[l] as usize][axis]).sum::<f32>();
         let mut changed=false;
-        for f in 0..m.visible.len() {
+        for f in faces {
             if !fully_selected(&m,f) {continue;}
-            let sign=center(&m,f);
+            let sign=m.range(f).map(|l|m.mesh.positions[m.mesh.corner_verts[l] as usize][axis]).sum::<f32>();
             if (sign>0. && back) || (sign<0. && !back) {continue;}
-            let Some(mut mirrored)=m.range(f).map(|l|mirror[m.mesh.corner_verts[l] as usize]).collect::<Option<Vec<_>>>() else {continue;};
+            let mut mirrored=m.range(f).map(|l|mirror[m.mesh.corner_verts[l] as usize].unwrap()).collect::<Vec<_>>();
             mirrored.sort_unstable();
             let Some(&src)=face_indices.get(&mirrored) else {continue;};
-            if src==f {continue;}
-            if sign==0. && center(&m,src)==0. {return Err(ShimError::unsupported("two mirrored faces centered on the mirror plane"));}
+            if src==f || !fully_selected(&m,src) {continue;}
             for l in m.range(f) {
                 let v=mirror[m.mesh.corner_verts[l] as usize].unwrap();
                 let mut p=m.coords[m.range(src).find(|&j|m.mesh.corner_verts[j]==v).unwrap()];
-                p[uv_axis]=1.-p[uv_axis];
+                p[uv_axis]=f64::from(-(p[uv_axis] as f32-0.5)+0.5);
                 changed|=p!=m.coords[l];m.coords[l]=p;
             }
         }
         if changed {m.save_uv(e)?;}
     }
+    if duplicates!=0 {reports.push(format!("{duplicates} duplicates found in {affected} mesh(es), mirror may be incomplete"));}
     OK
 }

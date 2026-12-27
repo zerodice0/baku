@@ -88,6 +88,16 @@ mod node_types;
 mod ops;
 #[cfg(feature = "script")]
 mod ui;
+/// Packed node-editor data for Studio, read natively from the document.
+#[cfg(feature = "script")]
+pub fn studio_node_snapshot(
+    engine: &mut ba_core::dom::NativeEngine,
+    window: Option<u64>,
+    area: usize,
+) -> Result<ba_ui_rpc::bku2::studio::Snapshot, String> {
+    studio_nodes::node_snapshot(engine, window, area)
+}
+
 /// Studio's interface records, drawn by the session's warm interface VM.
 #[cfg(feature = "script")]
 pub(crate) fn ui_records(
@@ -113,6 +123,8 @@ mod post;
 mod post_files;
 #[cfg(feature = "script")]
 mod rna;
+#[cfg(feature = "script")]
+mod studio_nodes;
 #[cfg(feature = "script")]
 mod scope;
 #[cfg(feature = "script")]
@@ -522,6 +534,9 @@ pub(crate) fn run_open_text_scripts(
     };
     let mut ran: Vec<String> = Vec::new();
     for block in &blocks {
+        if crate::native_core_ops::session::open::looks_like_python_text(&block.name, &block.source) {
+            continue;
+        }
         if session.cancel.as_ref().is_some_and(|check| check()) {
             let error = CommandError::new(
                 ErrorCode::JobCancelled,

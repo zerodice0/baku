@@ -706,7 +706,7 @@ static OUTLINER_NONANIMATABLE: LazyLock<HashMap<&'static str, Vec<&'static str>>
 static TYPES: LazyLock<MetadataTable> =
     LazyLock::new(|| MetadataTable::packed(include_bytes!("apidata_rna.bin")));
 
-fn metadata_type(name: &str) -> Option<&Value> {
+pub(crate) fn rna_type_metadata(name: &str) -> Option<&'static Value> {
     TYPES.get(name).or_else(|| CYCLES_TYPES.get(name))
 }
 
@@ -734,13 +734,13 @@ pub(in crate::native_script_ops) fn nla_property_default(sdna: &str, path: &str,
 
 pub(in crate::native_script_ops) fn button_property_default(sdna:&str,path:&str)->Option<Value> {
     let name=super::type_name(sdna);
-    let mut ty=metadata_type(&name)?;
+    let mut ty=rna_type_metadata(&name)?;
     loop {
         if let Some(prop)=ty["properties"].get(path) {
             return prop.get("default_array").filter(|array|array.as_array().is_some_and(|v|!v.is_empty()))
                 .or_else(||prop.get("default")).cloned();
         }
-        ty=metadata_type(ty["base"].as_str()?)?;
+        ty=rna_type_metadata(ty["base"].as_str()?)?;
     }
 }
 
@@ -749,7 +749,7 @@ pub(in crate::native_script_ops) fn outliner_properties(ty: &str) -> Option<&'st
 }
 
 pub(in crate::native_script_ops) fn numeric_property_default(ty: &str, path: &str, index: usize) -> Option<f32> {
-    let mut ty = metadata_type(ty)?;
+    let mut ty = rna_type_metadata(ty)?;
     loop {
         if let Some(property) = ty["properties"].get(path) {
             if property["type"].as_str() == Some("ENUM") {
@@ -762,12 +762,16 @@ pub(in crate::native_script_ops) fn numeric_property_default(ty: &str, path: &st
             let value = property.get("default_array").and_then(|v| v.get(index)).or_else(|| property.get("default"))?;
             return value.as_f64().map(|v| v as f32).or_else(|| value.as_bool().map(|v| if v { 1. } else { 0. }));
         }
-        ty = metadata_type(ty["base"].as_str()?)?;
+        ty = rna_type_metadata(ty["base"].as_str()?)?;
     }
 }
 
 static NODES: LazyLock<MetadataTable> =
     LazyLock::new(|| MetadataTable::new(include_str!("apidata_nodes.json")));
+
+pub(crate) fn node_metadata(name: &str) -> Option<&'static Value> {
+    NODES.get(name)
+}
 
 pub(in crate::native_script_ops) fn builtin_keying_set(index: usize) -> Option<&'static str> {
     NODES.get("$keying_sets")?.get(index)?.get(0)?.as_str()
@@ -787,7 +791,7 @@ pub(super) fn metadata(args: Vec<HostValue>) -> Host {
         return Ok(with_run(|run| HostValue::from_json(&serde_json::json!(run.config.filepaths.asset_libraries)))
             .unwrap_or_else(|| HostValue::array(Vec::new())));
     }
-    let find_type = metadata_type;
+    let find_type = rna_type_metadata;
     if table == "property_names" {
         // A typo hint only needs identifiers. Do not marshal enum items,
         // parameter defaults, or complete bl_rna objects to the VM.
@@ -2034,9 +2038,12 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                 let domain = text(&args, 4)?;
                 let ty = GEOMETRY_ATTRIBUTE_TYPES.iter().position(|item| *item == ty)
                     .ok_or_else(|| ShimError::rna_type("unknown geometry attribute type"))? as i16;
-                if !matches!(domain.as_str(), "POINT" | "CURVE") {
-                    return Err(ShimError::rna_type("invalid geometry attribute domain"));
-                }
+                let domain = match domain.as_str() {
+                    "POINT" => 0,
+                    "CURVE" => 4,
+                    "LAYER" => 6,
+                    _ => return Err(ShimError::rna_type("invalid geometry attribute domain")),
+                };
                 let owner = run.engine.value(h)?;
                 let geometry = if owner.ty() == "Curves" {
                     owner.field("geometry").ok_or_else(|| ShimError::invalid("missing Curves geometry"))?
@@ -2045,9 +2052,14 @@ pub(super) fn call(args: Vec<HostValue>) -> Host {
                     .take(geometry.int("attribute_storage.dna_attributes_num").max(0) as usize)
                     .map(|row| row.string("name").to_owned()).collect::<Vec<_>>();
                 let name = super::mesh_edit::unique_attribute_name(&taken, &name);
-                run.engine.point_geometry_attribute_new(h, &name, domain == "CURVE", ty)?;
+                run.engine.point_geometry_attribute_new(h, &name, domain, ty)?;
                 run.touched = true;
                 HostValue::from(name)
+            }
+            "geometry_attribute_remove" => {
+                run.engine.rna_id_geometry_attribute_remove(h, &text(&args, 2)?)?;
+                run.touched = true;
+                HostValue::Undefined
             }
             "geometry_attribute_io" => {
                 let name = text(&args, 2)?;

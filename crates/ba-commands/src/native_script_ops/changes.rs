@@ -3,7 +3,7 @@
 
 use ba_blend::Blend;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// By ID code, name and library: two kinds, or two libraries, may share a name.
 type Records<'a> = BTreeMap<(&'a str, &'a str, u64), u64>;
@@ -29,24 +29,24 @@ fn category(code: &str) -> Option<&'static str> {
 
 fn records<'a>(file: &'a Blend<'_>) -> Records<'a> {
     let mut records = Records::new();
+    let mut lib_offsets: HashMap<u16, Option<usize>> = HashMap::new();
     file.visit_file_owners(|block, _| {
-        if let Some(key) = file.get(block.old).and_then(record_key) {
-            records.insert(key, block.old);
+        let Some(value) = file.get(block.old) else { return; };
+        let Some((code, id_name)) = value.id_code_name() else { return; };
+        if category(code).is_none() {
+            return;
         }
+        let lib_offset = *lib_offsets.entry(value.sdna())
+            .or_insert_with(|| value.path_offset("id.lib").map(|(offset, _)| offset));
+        let lib = lib_offset.map_or_else(|| value.ptr("id.lib"), |offset| value.ptr_at(offset));
+        records.insert((code, id_name, lib), block.old);
     });
     records
 }
 
 fn record_key(value: ba_blend::Value<'_>) -> Option<(&str, &str, u64)> {
-    let name = value.field("id.name")?.string("");
-    let end = name.char_indices().nth(2).map_or(name.len(), |(i, _)| i);
-    let code = &name[..end];
+    let (code, id_name) = value.id_code_name()?;
     category(code)?;
-    let id_name = if value.ty() == "ID" {
-        value.id_name()
-    } else {
-        name.get(2..).unwrap_or_default()
-    };
     Some((code, id_name, value.ptr("id.lib")))
 }
 
@@ -60,10 +60,9 @@ fn touched_records<'a>(
     let mut keys = BTreeSet::new();
     for &owner in touched.keys() {
         for file in [before, after] {
+            let Some(meta) = file.id_block_meta(owner) else { continue; };
             let Some(key) = file.get(owner).and_then(record_key) else { continue; };
-            if !file.id_block_meta(owner).is_some_and(|block| {
-                block.code.starts_with(key.0.as_bytes()) && key.0.len() == 2
-            }) {
+            if !meta.code.starts_with(key.0.as_bytes()) || key.0.len() != 2 {
                 return None;
             }
             keys.insert(key);

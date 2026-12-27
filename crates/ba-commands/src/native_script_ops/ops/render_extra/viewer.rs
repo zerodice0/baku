@@ -15,7 +15,7 @@ pub(super) fn image_poll(e: &NativeEngine, t: &Targets, _: &str) -> bool {
 
 pub(super) fn show(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
     if !t.invoked() {
-        return Ok("CANCELLED");
+        return Ok("PASS_THROUGH");
     }
     let Some(screen) = screen(e, t) else { return Ok("CANCELLED"); };
     Ok(if e.render_view_show(t.member("window"),screen,t.area)? { "FINISHED" } else { "CANCELLED" })

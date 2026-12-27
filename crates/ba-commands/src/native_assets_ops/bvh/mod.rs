@@ -8,7 +8,7 @@ use crate::handlers::assets::{Journal, SessionFiles};
 use crate::native_assets_ops::files::{FileHost, Output};
 #[cfg(feature = "script")]
 use crate::native_script_ops::HostIoCall;
-use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
+use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, file_phase};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot, Mat3, Vec3};
 #[cfg(feature = "script")]
@@ -317,8 +317,26 @@ pub fn import_bvh_str(
     import_clip(engine, text, name, options).map(|mut names| names.remove(0))
 }
 
+fn rotation_mode_code(mode: &str) -> Result<i64, ShimError> {
+    Ok(match mode {
+        "AXIS_ANGLE" => -1,
+        "QUATERNION" => 0,
+        "XYZ" => 1,
+        "XZY" => 2,
+        "YXZ" => 3,
+        "YZX" => 4,
+        "ZXY" => 5,
+        "ZYX" => 6,
+        _ => return Err(ShimError::value(format!("invalid rotation mode '{mode}'"))),
+    })
+}
+
 fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: ImportOptions<'_>) -> Result<Vec<String>, CommandError> {
-    let bvh = parse_bvh(text).map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+    let bvh = {
+        let _phase = file_phase("bvh.parse");
+        parse_bvh(text).map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?
+    };
+    let _prepare_phase = file_phase("bvh.prepare");
     let axis = axis_conversion(options.forward, options.up)
         .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
     let (x, y, z) = DQuat::from_mat4(&axis).to_euler(EulerRot::XYZ);
@@ -359,8 +377,10 @@ fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: Impor
         tails.push(tail);
         local_tails.push(local_tail);
     }
+    drop(_prepare_phase);
 
-    engine.transaction(|engine| {
+    let _transaction_phase = file_phase("bvh.transaction");
+    let result = engine.transaction(|engine| {
         let scene = engine.active_scene()?;
         let integer_fps = engine.get_json(scene, "render.fps")?.as_f64().unwrap_or(24.0);
         let mut rate = integer_fps / engine.get_json(scene, "render.fps_base")?.as_f64().unwrap_or(1.0);
@@ -435,53 +455,77 @@ fn import_clip(engine: &mut NativeEngine, text: &str, name: &str, options: Impor
             engine.action_binding_set(adt, Some(action), false)?;
             engine.action_binding_set(adt, Some(slot), true)?;
             let step = if scaled && dt > 0.0 { integer_fps * dt } else { 1.0 };
-            for (i, (node, &bone)) in bvh.nodes.iter().zip(&bones).enumerate() {
-                let bone_name = engine.value(bone)?.string("name").to_owned();
-                let native = node.rotation_order();
-                let mode = if options.rotate_mode == "NATIVE" { &native } else { options.rotate_mode };
-                engine.set_json(channels[i], "rotation_mode", json!(mode))?;
-                let mut locations = Vec::new();
-                let mut rotations = Vec::new();
-                let mut prev = DVec3::ZERO;
-                let order: String = mode.chars().rev().collect();
-                let euler = export::euler_order(&order);
-                for (frame, row) in bvh.frames.iter().enumerate() {
-                    let time = f64::from(options.frame_start.max(1)) + frame as f64 * step;
-                    let (loc, _, rotation) = node.motion(&row[offsets[i]..], options.scale);
-                    if node.has_location() {
-                        let offset = node.offset.as_vec3() * options.scale;
-                        let delta = rest[i].transpose() * (loc - offset).as_dvec3();
-                        locations.push((time, delta.as_vec3().to_array().to_vec()));
+            let mut modes = Vec::with_capacity(bones.len());
+            {
+                let _phase = file_phase("bvh.modes");
+                for (node, &channel) in bvh.nodes.iter().zip(&channels) {
+                    let native = node.rotation_order();
+                    let mode = if options.rotate_mode == "NATIVE" { &native } else { options.rotate_mode };
+                    modes.push(rotation_mode_code(mode)?);
+                }
+                engine.set_pose_rotation_modes(&channels, &modes)?;
+            }
+            let mut groups = Vec::with_capacity(bones.len());
+            {
+                let _phase = file_phase("bvh.keys");
+                for (i, (node, &bone)) in bvh.nodes.iter().zip(&bones).enumerate() {
+                    let bone_name = engine.value(bone)?.string("name").to_owned();
+                    let native = node.rotation_order();
+                    let mode = if options.rotate_mode == "NATIVE" { &native } else { options.rotate_mode };
+                    let mut locations = Vec::new();
+                    let mut rotations = Vec::new();
+                    let mut prev = DVec3::ZERO;
+                    let order: String = mode.chars().rev().collect();
+                    let euler = export::euler_order(&order);
+                    for (frame, row) in bvh.frames.iter().enumerate() {
+                        let time = f64::from(options.frame_start.max(1)) + frame as f64 * step;
+                        let (loc, _, rotation) = node.motion(&row[offsets[i]..], options.scale);
+                        if node.has_location() {
+                            let offset = node.offset.as_vec3() * options.scale;
+                            let delta = rest[i].transpose() * (loc - offset).as_dvec3();
+                            locations.push((time, delta.as_vec3().to_array().to_vec()));
+                        }
+                        if node.has_rotation() {
+                            let matrix = rest[i].transpose() * rotation * rest[i];
+                            let values = if let Some(euler) = euler {
+                                // Blender Euler modes are extrinsic; Glam takes the reverse
+                                // intrinsic order and returns angles in that order.
+                                prev = export::compatible_euler(matrix, euler, prev);
+                                xyz(&order, prev).to_vec()
+                            } else {
+                                let q = DQuat::from_mat3(&matrix).normalize();
+                                let q = if q.w < 0.0 { -q } else { q };
+                                vec![q.w as f32, q.x as f32, q.y as f32, q.z as f32]
+                            };
+                            rotations.push((time, values));
+                        }
                     }
-                    if node.has_rotation() {
-                        let matrix = rest[i].transpose() * rotation * rest[i];
-                        let values = if let Some(euler) = euler {
-                            // Blender Euler modes are extrinsic; Glam takes the reverse
-                            // intrinsic order and returns angles in that order.
-                            prev = export::compatible_euler(matrix, euler, prev);
-                            xyz(&order, prev).to_vec()
-                        } else {
-                            let q = DQuat::from_mat3(&matrix).normalize();
-                            let q = if q.w < 0.0 { -q } else { q };
-                            vec![q.w as f32, q.x as f32, q.y as f32, q.z as f32]
-                        };
-                        rotations.push((time, values));
+                    let path = format!("pose.bones[{}]", serde_json::to_string(&bone_name).unwrap());
+                    let position_path = format!("{path}.location");
+                    let rotation_path = format!("{path}.{}", if euler.is_none() { "rotation_quaternion" } else { "rotation_euler" });
+                    if !locations.is_empty() || !rotations.is_empty() {
+                        groups.push((node.name.clone(), vec![
+                            (position_path, locations),
+                            (rotation_path, rotations),
+                        ]));
                     }
                 }
-                let path = format!("pose.bones[{}]", serde_json::to_string(&bone_name).unwrap());
-                let position_path = format!("{path}.location");
-                let rotation_path = format!("{path}.{}", if euler.is_none() { "rotation_quaternion" } else { "rotation_euler" });
-                if !locations.is_empty() || !rotations.is_empty() {
-                    engine.action_channelbag_append_linear_group(bag, &node.name,
-                        &[(&position_path, &locations), (&rotation_path, &rotations)])?;
-                }
+            }
+            {
+                let _phase = file_phase("bvh.groups");
+                engine.action_channelbag_append_sampled_groups(bag, &groups, true)?;
             }
             engine.select(&[object], Some(object))?;
             vec![engine.value(object)?.id_name().to_owned()]
         };
-        engine.frame_set_subframe(engine.frame(), engine.subframe())?;
+        {
+            let _phase = file_phase("bvh.frame");
+            engine.frame_set_subframe(engine.frame(), engine.subframe())?;
+        }
         Ok(result)
-    }).map_err(ShimError::command_error)
+    }).map_err(ShimError::command_error)?;
+    drop(_transaction_phase);
+    Ok(result)
 }
 
 fn xyz(order: &str, angles: DVec3) -> [f32; 3] {

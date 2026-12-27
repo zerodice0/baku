@@ -205,6 +205,8 @@ pub(super) struct Run<'a> {
     /// The properties (and elements, -1 for all of one) the program wrote since the frame last
     /// changed: each reads back as written, not as animated.
     pub(super) held: HashSet<(Handle, String, i32)>,
+    /// Written properties that gained a driver, which sets them from the next update on.
+    pub(super) driven_writes: HashSet<(Handle, String)>,
     // Authored Action edits do not change the evaluated curves before the graph consumes their tag.
     pub(super) pending_actions: HashMap<u64, (ba_core::dom::Checkpoint, bool)>,
     /// The document at the last clean baseline (run start or non-copy save/open/reset).

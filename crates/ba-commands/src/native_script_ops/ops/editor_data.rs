@@ -86,78 +86,150 @@ fn image_change_frame(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets,
 }
 
 fn disk_path(e: &NativeEngine, path: &str) -> Rna<PathBuf> {
-    let expanded = crate::expand_path(path, &e.file_path()).map_err(|err| ShimError::unsupported(err.message))?;
+    let expanded = crate::expand_path(path, &e.file_path()).map_err(|err| ShimError::value(err.message))?;
     if expanded.is_empty() || (!cfg!(windows) && expanded.starts_with("//")) {
         return Err(ShimError::value(format!("invalid image filepath '{path}'")));
     }
     Ok(PathBuf::from(expanded))
 }
 
-fn image_pack(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn image_pack(e: &mut NativeEngine, _: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
+    use ba_core::dom::media::image_udim_path;
     let image = context_image(e, t).ok_or_else(|| ShimError::missing("no image in the editor"))?;
     let value = e.value(image)?;
     let source = value.int("source");
     let ephemeral = e.image_is_ephemeral_packed(image);
     let dirty = e.image_is_dirty(image);
-    if !matches!(source, 1 | 4) {
-        return Err(ShimError::unsupported(format!("image source {source} cannot be packed by this operator")));
+    let error = if value.ptr("id.lib") != 0 {
+        Some("Image is not editable")
+    } else if !dirty && source == 4 {
+        Some("Unedited generated images do not support packing")
+    } else if matches!(source, 2 | 3) {
+        Some("Movies or image sequences do not support packing")
+    } else if matches!(value.int("type"), 4 | 5) {
+        Some("Render Result and Viewer Nodes cannot be packed")
+    } else { None };
+    if let Some(message) = error {
+        reports.push(message.to_owned());
+        return Ok(CANCELLED);
     }
-    if e.image_packed_bytes(image)?.is_some() && !ephemeral && !dirty { return Ok(FINISHED); }
-    if source == 4 || ephemeral || dirty {
+    let packed = e.image_pack_entries(image)?;
+    if !packed.is_empty() && !ephemeral && !dirty { return Ok(FINISHED); }
+    if source != 6 && (source == 4 || ephemeral || dirty)
+        && (value.int("flag") & (1 << 14) == 0 || value.int("views_format") != 0)
+    {
         let float = value.int("gen_flag") & 1 != 0;
         let pixels = e.image_pixels(image)?;
         let format = if float || pixels.rgba.iter().any(|&v| !(0. ..=1.).contains(&v)) { "OPEN_EXR" } else { "PNG" };
         e.set_image_pixels_as(image, &pixels, format)?;
-    } else {
-        let path = e.image_filepath(image)?;
-        let full = disk_path(e, &path)?;
-        let bytes = if let Some(jail) = super::super::scope::active_jail().filter(|j| j.root.is_some()) {
-            let s = full.to_str().ok_or_else(|| ShimError::value("image path is not UTF-8"))?;
-            let checked = jail.resolve("image.pack", s, false).map_err(ShimError::unsupported)?;
-            super::super::rna::apidata::read_bounded(&checked)?
-        } else { super::super::rna::apidata::read_bounded(&full)? };
-        e.set_image_packed_bytes(image, &bytes)?;
+        e.image_clear_dirty(image, true);
+        return Ok(FINISHED);
     }
-    e.image_clear_dirty(image, true);
+    let filepath = e.image_filepath(image)?;
+    let mut paths = Vec::new();
+    if value.int("flag") & (1 << 14) != 0 && value.int("views_format") == 0 {
+        paths.extend(value.list("views").map(|view| view.string("filepath")));
+    }
+    if paths.is_empty() { paths.push(&filepath); }
+    let mut tiles: Vec<_> = if source == 6 {
+        value.list("tiles").map(|tile| tile.int("tile_number")).collect()
+    } else { Vec::new() };
+    if tiles.is_empty() { tiles.push(1001); }
+    let jail = super::super::scope::active_jail().filter(|j| j.root.is_some());
+    let mut entries = Vec::with_capacity(paths.len() * tiles.len());
+    for (view, path) in paths.into_iter().enumerate() {
+        for &tile in &tiles {
+            let path = if source == 6 { image_udim_path(path.to_owned(), tile as u32) } else { path.to_owned() };
+            let view = view as i64;
+            let bytes = if let Some(&(_, _, _, bytes)) = packed.iter().find(|&&(v, t, _, _)| v == view && t == tile) {
+                bytes.to_vec()
+            } else {
+                let full = disk_path(e, &path)?;
+                let checked = if let Some(jail) = &jail {
+                    let s = full.to_str().ok_or_else(|| ShimError::value("image path is not UTF-8"))?;
+                    jail.resolve("image.pack", s, false).map_err(ShimError::unsupported)?
+                } else { full };
+                super::super::rna::apidata::read_bounded(&checked)?
+            };
+            entries.push((view, tile, path, bytes));
+        }
+    }
+    e.replace_image_pack_entries(image, &entries)?;
     Ok(FINISHED)
 }
 
-fn image_unpack(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
+fn unpack_tile_pattern(original: &str, target: String, tile: i64) -> String {
+    let (needle, token) = if original.contains("<UVTILE>") {
+        let offset = tile.saturating_sub(1001);
+        (format!("u{}_v{}", offset % 10 + 1, offset / 10 + 1), "<UVTILE>")
+    } else { (tile.to_string(), "<UDIM>") };
+    if let Some((head, tail)) = target.rsplit_once(&needle)
+        && !tail.contains(['/', '\\'])
+    {
+        return format!("{head}{token}{tail}");
+    }
+    target
+}
+
+fn image_unpack(e: &mut NativeEngine, k: &Map<String, Value>, t: &Targets, reports: &mut Vec<String>) -> Rna<&'static str> {
     let method = choice(k, "method", "USE_LOCAL", &["REMOVE", "USE_LOCAL", "WRITE_LOCAL", "USE_ORIGINAL", "WRITE_ORIGINAL"])?;
     let id = operator_string(k, "id", "")?;
-    let image = if id.is_empty() { context_image(e, t).ok_or_else(|| ShimError::missing("no image in the editor"))? } else { e.find(Kind::Image, id)? };
+    let Some(image) = (!id.is_empty()).then(|| e.find(Kind::Image, id).ok()).flatten().or_else(|| context_image(e, t))
+        else { return Ok(CANCELLED); };
     let value = e.value(image)?;
-    if value.list("packedfiles").nth(1).is_some() || value.int("source") == 6 {
-        return Err(ShimError::unsupported(format!("'method'={method} does not support tiles or multiple packed views")));
+    let packs = e.image_pack_entries(image)?;
+    if packs.is_empty() { return Ok(CANCELLED); }
+    if value.ptr("id.lib") != 0 {
+        reports.push("Image is not editable".to_owned());
+        return Ok(CANCELLED);
     }
-    let Some(bytes) = e.image_packed_bytes(image)? else { return Ok(CANCELLED); };
+    if matches!(value.int("source"), 2 | 3) {
+        reports.push("Unpacking movies or image sequences not supported".to_owned());
+        return Ok(CANCELLED);
+    }
     if method == "REMOVE" {
-        e.remove_image_packed_bytes(image)?;
+        e.finish_image_unpack(image, &[], None)?;
         return Ok(FINISHED);
     }
+    let tiled = value.int("source") == 6;
     let current = e.image_filepath(image)?;
-    let value = e.value(image)?;
-    let packed = value.list("packedfiles").next().map_or("", |item| item.string("filepath"));
-    let original = if packed.is_empty() { &current } else { packed };
-    let full_original = disk_path(e, original)?;
-    let filename = full_original.file_name().and_then(|s| s.to_str()).ok_or_else(|| ShimError::value("packed image has no filename"))?;
-    let target = if method.ends_with("LOCAL") { format!("//textures/{filename}") }
-        else { full_original.to_str().ok_or_else(|| ShimError::value("image path is not UTF-8"))?.to_owned() };
-    let expanded = disk_path(e, &target)?;
+    let name = value.id_name();
     let jail = super::super::scope::active_jail().filter(|j| j.root.is_some());
-    let destination = expanded.to_str().ok_or_else(|| ShimError::value("image path is not UTF-8"))?;
-    let checked = jail.as_ref().map(|j| j.resolve("image.unpack", destination, true))
-        .transpose().map_err(ShimError::unsupported)?;
-    let no_write = method.starts_with("USE_") && checked.as_deref().unwrap_or(&expanded).is_file();
-    if !no_write && jail.as_ref().is_none_or(|j| j.root.is_none()) {
-        return Err(ShimError::unsupported(format!("'method'={method} would write '{}'; pass a script root containing the destination", expanded.display())));
+    let mut writes = Vec::new();
+    let mut paths = Vec::with_capacity(packs.len());
+    let mut final_path = None;
+    for &(_, tile, path, bytes) in packs.iter().rev() {
+        let generated;
+        let original = if !path.is_empty() { path }
+            else if !current.is_empty() { &current }
+            else {
+                let extension = ::image::guess_format(bytes).ok().and_then(|f| f.extensions_str().first().copied()).unwrap_or("");
+                let stem: String = name.chars().map(|ch| if ch.is_control() || "/\\:*?\"<>|".contains(ch) { '_' } else { ch }).collect();
+                generated = format!("//{stem}{}{}{}", if tiled { format!(".{tile}") } else { String::new() },
+                    if extension.is_empty() { "" } else { "." }, extension);
+                &generated
+            };
+        let filename = original.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+            .ok_or_else(|| ShimError::value("packed image has no filename"))?;
+        let target = if method.ends_with("LOCAL") { format!("//textures/{filename}") } else { original.to_owned() };
+        let expanded = disk_path(e, &target)?;
+        let destination = expanded.to_str().ok_or_else(|| ShimError::value("image path is not UTF-8"))?;
+        let checked = jail.as_ref().map(|j| j.resolve("image.unpack", destination, true))
+            .transpose().map_err(ShimError::unsupported)?;
+        if !method.starts_with("USE_") || !checked.as_deref().unwrap_or(&expanded).is_file() {
+            let Some(jail) = &jail else {
+                return Err(ShimError::unsupported(format!("'method'={method} would write '{}'; pass a script root containing the destination", expanded.display())));
+            };
+            writes.push((jail, destination.to_owned(), bytes));
+        }
+        paths.push((path.to_owned(), target.clone()));
+        final_path = Some(if tiled { unpack_tile_pattern(&current, target, tile) } else { target });
     }
-    e.set_image_filepath(image, &target)?;
-    e.remove_image_packed_bytes(image)?;
-    if !no_write {
-        jail.unwrap().write("image.unpack", destination, &bytes, &mut |_| Ok(()))
+    for (jail, destination, bytes) in writes {
+        jail.write("image.unpack", &destination, bytes, &mut |_| Ok(()))
             .map_err(|err| ShimError::unsupported(err.message))?;
     }
+    e.finish_image_unpack(image, &paths, final_path.as_deref())?;
     Ok(FINISHED)
 }
 

@@ -450,6 +450,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "ba-track",
+ "ba-ui-rpc",
  "base64 0.22.1",
  "blake3",
  "bytemuck",

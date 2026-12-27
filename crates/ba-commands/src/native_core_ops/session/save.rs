@@ -5,7 +5,7 @@ use super::super::NativeCommandContext;
 use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
 use ba_blend::Compression;
-use ba_core::dom::{NativeEngine, ShimError};
+use ba_core::dom::{NativeEngine, ShimError, file_phase};
 use ba_core::file_source::{self, SpliceFile};
 use ba_protocol::CommandError;
 use serde_json::{Value, json};
@@ -48,6 +48,7 @@ pub(super) fn handle_save(
             format!("file already exists: {}", dest.display()),
         ));
     }
+    let hooks = file_phase("save.hooks");
     // Flush pending background .bsnow writers and embed disk-backed .bsnow and
     // BFLUID01 source metadata (BASIMSRC) plus fake-user materials before
     // encoding the .blend stream (including copy and relative_remap saves).
@@ -64,6 +65,7 @@ pub(super) fn handle_save(
     if ctx.engine.use_autopack() {
         let _ = ctx.engine.pack_all_external().map_err(shim)?;
     }
+    drop(hooks);
 
     // BLO_WRITE_PATH_REMAP_RELATIVE: when saving to a different directory than the
     // currently open file, remap all `//` relative paths (images, volumes, fonts,
@@ -134,6 +136,7 @@ pub(super) fn handle_save(
         result["warnings"] = json!(unsettled);
     }
     source::saved(ctx, save, copy, &mut result);
+    let _reopen = file_phase("save.reopen");
     if bytes.is_some()
         && let Some(problems) = reopen_problems(ctx.engine, &dest)
     {
@@ -151,6 +154,7 @@ fn write_scene(
     recovery_path: Option<&str>,
     behind: bool,
 ) -> Result<Option<u64>, ShimError> {
+    let _plan_phase = file_phase("save.plan");
     let authored = engine.document();
     let recovery = ba_blend::linker::save_recovery_filepath(authored,recovery_path)?;
     let authored = recovery.as_ref().unwrap_or(authored);
@@ -165,6 +169,7 @@ fn write_scene(
     };
     let versions = u32::try_from(versions).unwrap_or(0);
     let plan = unused::write_plan(authored, |id| engine.apidata_session_users(id));
+    drop(_plan_phase);
     let linked = authored.ids("LI").next().is_some() || authored.linked_ids().next().is_some();
     let encode = move |file: &ba_blend::Blend<'_>, out: &mut std::io::BufWriter<SpliceFile<'_>>| -> Result<(), ShimError> {
         if !linked {
@@ -194,6 +199,7 @@ fn write_scene(
         .map_err(ShimError::invalid)?;
         return Ok(None);
     }
+    let _write_phase = file_phase("save.encode");
     write_file(dest, authored, versions, |out| encode(authored, out)).map(Some)
 }
 

@@ -1,5 +1,5 @@
 use super::{
-    CommandError, HostIoCall, Map, Value, filepath, json, run, unsupported,
+    CommandError, HostIoCall, Map, Value, file_browser_key, filepath, json, run, unknown_keyword,
 };
 use ba_protocol::ErrorCode;
 
@@ -59,13 +59,8 @@ pub(crate) fn wm_alembic_import(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             k if IMPORT.contains(&k) => {
                 params.insert(key.clone(), value.clone());
             }
-            k => {
-                return Err(unsupported(
-                    op,
-                    k,
-                    "filepath, directory, files, scale, set_frame_range, validate_meshes, always_add_cache_reader, is_sequence, relative_path",
-                ));
-            }
+            k if file_browser_key(k) => {}
+            k => return Err(unknown_keyword(op, k)),
         }
     }
     if let Some(files) = files.filter(|f| !f.is_empty()) {
@@ -79,7 +74,8 @@ pub(crate) fn wm_alembic_import(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
                 .ok_or_else(|| {
-                    unsupported(op, "files", "each file must have a .abc basename in name")
+                    CommandError::new(ErrorCode::ValidationError,
+                        "wm.alembic_import: each selected file must name a file in the selected directory")
                 })?;
             let path = std::path::Path::new(directory).join(name);
             paths.push(abc_filepath(op, &json!(path), what)?);
@@ -129,13 +125,8 @@ pub(crate) fn wm_alembic_export(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             k if EXPORT.contains(&k) => {
                 params.insert(key.clone(), value.clone());
             }
-            k => {
-                return Err(unsupported(
-                    op,
-                    k,
-                    "filepath, start, end, xsamples, gsamples, selected, visible_objects_only, collection, flatten, uvs, packuv, normals, vcolors, orcos, face_sets, subdiv_schema, apply_subdiv, curves_as_mesh, use_instancing, global_scale, triangulate, quad_method, ngon_method, export_hair, export_particles, export_custom_properties, sh_open, sh_close, evaluation_mode",
-                ));
-            }
+            k if file_browser_key(k) => {}
+            k => return Err(unknown_keyword(op, k)),
         }
     }
     run(call, op, "asset.export", params, what)

@@ -55,8 +55,8 @@ pub(super) const OPS: &[Op] = &[
     op!("sequencer.refresh_all", area_edit, files::refresh),
     op!("sequencer.rename_channel", channel_region, view::rename_channel),
     op!("sequencer.rendersize", has_editor, timeline::rendersize),
-    op!("sequencer.retiming_add_freeze_frame_slide", area_edit, timeline::retime::<false>, "SEQUENCER_OT_retiming_freeze_frame_add", "TRANSFORM_OT_seq_slide"),
-    op!("sequencer.retiming_add_transition_slide", area_edit, timeline::retime::<true>, "SEQUENCER_OT_retiming_transition_add", "TRANSFORM_OT_seq_slide"),
+    op!("sequencer.retiming_add_freeze_frame_slide", retiming_poll, timeline::retime::<false>, "SEQUENCER_OT_retiming_freeze_frame_add", "TRANSFORM_OT_seq_slide"),
+    op!("sequencer.retiming_add_transition_slide", retiming_poll, timeline::retime::<true>, "SEQUENCER_OT_retiming_transition_add", "TRANSFORM_OT_seq_slide"),
     op!("sequencer.retiming_show", area_edit, timeline::retiming_show),
     op!("sequencer.scene_frame_range_update", scene_strip, timeline::deprecated_scene_range),
     op!("sequencer.scene_strip_add", area, timeline::add_scene, "scene", "move_strips_after_add", "frame_start", "channel", "replace_sel", "overlap", "overlap_mode", "skip_locked_or_muted_channels"),
@@ -78,8 +78,8 @@ pub(super) const OPS: &[Op] = &[
     op!("sequencer.strip_modifier_set_active", active_poll, modifiers::set_active, "modifier"),
     op!("sequencer.strip_transform_clear", has_editor, timeline::transform_clear, "property"),
     op!("sequencer.strip_transform_fit", has_editor, timeline::transform_fit, "fit_method"),
-    op!("sequencer.swap_data", active_poll, timeline::swap_data),
-    op!("sequencer.swap_inputs", effect_poll, timeline::swap_inputs),
+    op!("sequencer.swap_data", area, timeline::swap_data),
+    op!("sequencer.swap_inputs", swap_inputs_poll, timeline::swap_inputs),
     op!("sequencer.text_delete", text_editing, text::delete, "type"),
     op!("sequencer.text_deselect_all", text_editing, text::deselect),
     op!("sequencer.text_edit_copy", text_editing, text::copy::<false>),
@@ -153,7 +153,33 @@ fn multicam_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
     active(e,t).ok().flatten().is_some_and(|h|e.value(h).is_ok_and(|s|s.int("type")==30))
 }
 fn scene_strip(e:&NativeEngine,t:&Targets,_:&str)->bool {active(e,t).ok().flatten().is_some_and(|h|e.value(h).is_ok_and(|s|s.int("type")==2))}
-fn effect_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {active(e,t).ok().flatten().is_some_and(|h|e.value(h).is_ok_and(|s|s.int("type")>=8))}
+pub(super) fn retiming_poll(e:&NativeEngine,t:&Targets,_:&str)->bool {
+    let Ok(scene)=scene(e,t) else {return false;};
+    let Ok(editor)=editor(e,t) else {return false;};
+    let Ok(Some(strip))=e.ptr(editor,"active_strip") else {return false;};
+    let (Ok(v),Ok(view))=(e.value(strip),e.value(scene)) else {return false;};
+    matches!(v.int("type"),0|1|2|3|4|6|7) && content_length(v,fps(view))>1
+}
+fn swap_inputs_poll(e:&NativeEngine,t:&Targets,m:&str)->bool {
+    if !area_edit(e,t,m) {return false;}
+    let Ok(Some(strip))=active(e,t) else {return false;};
+    let Ok(v)=e.value(strip) else {return false;};
+    let ty=v.int("type");
+    let count=if ty==16 {
+        usize::from(v.ptr("input1")!=0)+usize::from(v.ptr("input2")!=0)
+    } else {
+        match ty {8..=15|25|42=>2,26|27|29|40=>1,_=>0}
+    };
+    if count!=2 {return false;}
+    if matches!(ty,8|13|25|16) {
+        let (a,b)=(v.ptr("input1"),v.ptr("input2"));
+        if a==0||b==0 {return false;}
+        let (Some(va),Some(vb))=(e.document().get(a),e.document().get(b)) else {return false;};
+        let Ok(view)=scene(e,t).and_then(|s|e.value(s)) else {return false;};
+        if bounds(va,fps(view))!=bounds(vb,fps(view)) {return false;}
+    }
+    true
+}
 fn preview(e:&NativeEngine,t:&Targets,m:&str)->bool {area(e,t,m)&&t.area_space(e).and_then(|(_,h)|e.value(h).ok()).is_some_and(|s|matches!(s.int("view"),2|3))}
 fn preview_only(e:&NativeEngine,t:&Targets)->bool {t.area_space(e).and_then(|(_,h)|e.value(h).ok()).is_some_and(|s|s.int("view")==2)}
 fn sample_poll(e:&NativeEngine,t:&Targets,m:&str)->bool {

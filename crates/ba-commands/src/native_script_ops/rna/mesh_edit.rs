@@ -93,21 +93,26 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                     return Err(ShimError::value("expected a Mesh data-block"));
                 }
                 if action == "from_mesh" {
-                    if mesh.positions.is_empty() && let Some(cage) = run.engine.bmesh_read_columns(source)? {
+                    let fresh = mesh.positions.is_empty() && mesh.attrs.is_empty();
+                    if fresh && let Some(cage) = run.engine.bmesh_read_columns(source)? {
                         *mesh = Default::default();
                         *columns = Some(cage);
                         *last_write = None;
                         return Ok(HostValue::Undefined);
                     }
-                    let input = run.engine.bmesh_read(source)?;
+                    let input = run.engine.bmesh_read_detached(source)?;
                     *last_write = None;
-                    if mesh.positions.is_empty() {
+                    if fresh {
                         *mesh = input;
-                    } else {
-                        if !input.attrs.is_empty() {
-                            return Err(ShimError::unsupported("appending a mesh with custom attributes to a populated BMesh"));
-                        }
+                    } else if !input.positions.is_empty() {
+                        let start = mesh.positions.len();
+                        let copied_shapes = input.attrs.shape_keys.len();
                         mesh.append_geometry(input).map_err(|error| ShimError::invalid(error.to_string()))?;
+                        for layer in mesh.attrs.shape_keys.iter_mut().skip(copied_shapes).filter(|a| !a.is_basis) {
+                            for (delta, &point) in layer.deltas[start..].iter_mut().zip(&mesh.positions[start..]) {
+                                *delta = -point;
+                            }
+                        }
                     }
                 } else {
                     if *last_write != Some((source, run.engine.doc_generation())) {
@@ -116,7 +121,7 @@ fn bmesh(args: Vec<HostValue>) -> Host {
                         } else { false };
                         if !shared {
                             if let Some(cage) = columns.take() { *mesh = cage.into_mesh(); }
-                            run.engine.bmesh_write(source, mesh)?;
+                            run.engine.bmesh_write_detached(source, mesh)?;
                         }
                         *last_write = Some((source, run.engine.doc_generation()));
                     }
@@ -740,13 +745,15 @@ fn uv_flag(args: Vec<HostValue>) -> Host {
         let mesh = run.refs.record(number(&args, 0)?)?;
         let name = text(&args, 1)?;
         if !name.starts_with(".pn.")
-            && !matches!(name.as_str(), ".uv_select_vert" | ".uv_select_edge")
+            && !matches!(name.as_str(), ".uv_select_vert" | ".uv_select_edge" | ".uv_select_face")
         {
             return Err(ShimError::value("invalid UV loop flag"));
         }
-        let index = number(&args, 2)?;
-        let count = run.engine.mesh_collection_len(mesh, "loops")?;
-        if index < 0. || index.fract() != 0. || index >= count as f64 {
+        let faces = name == ".uv_select_face";
+        let whole = args.get(2).is_none();
+        let index = if whole { 0. } else { number(&args, 2)? };
+        let count = run.engine.mesh_collection_len(mesh, if faces { "polygons" } else { "loops" })?;
+        if !whole && (index < 0. || index.fract() != 0. || index >= count as f64) {
             return Err(ShimError::range("UV loop index out of range"));
         }
         let col = format!("attributes.{name}");
@@ -765,13 +772,16 @@ fn uv_flag(args: Vec<HostValue>) -> Host {
                 }
             }
         };
+        if whole {
+            return Ok(HostValue::array(values.into_iter().map(|on| HostValue::Number(f64::from(on)))));
+        }
         let i = index as usize;
         if let Some(HostValue::Bool(on)) = args.get(3) {
             values[i] = i32::from(*on);
             run.engine.mesh_attribute_set(
                 mesh,
                 &name,
-                MeshAttributeDomain::Corner,
+                if faces { MeshAttributeDomain::Face } else { MeshAttributeDomain::Corner },
                 MeshAttributeType::Bool,
                 MeshAttributeValues::Ints(&values),
             )?;

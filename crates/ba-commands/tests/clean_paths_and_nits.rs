@@ -466,6 +466,7 @@ fn sf1_clean_paths_round_trips_preserve_every_id_digest() {
             .expect("save bytes before failing atomic run");
         let before_atomic_ids =
             digest_blend_ids(&before_atomic_bytes).expect("ids before failing atomic run");
+        let before_atomic_paths = read_all_paths(&mut s);
 
         let err = s.call(
             "script.run",
@@ -475,8 +476,8 @@ fn sf1_clean_paths_round_trips_preserve_every_id_digest() {
             }),
         );
         assert!(err.is_err(), "failing atomic script.run must error");
-        #[cfg(unix)]
-        assert_all_paths_cleaned(&read_all_paths(&mut s), "failing atomic rollback");
+        // Nothing is loaded again, so the paths come back exactly as they were.
+        assert_eq!(read_all_paths(&mut s), before_atomic_paths, "failing atomic rollback");
 
         let after_atomic_bytes = s.eng
             .file_save_exact_bytes(&after_path)

@@ -23,7 +23,7 @@ pub(super) const OPS: &[Op] = &[
     op!("unmute", has_editor, edit_flag::<false, false>, "unselected"),
     op!("select_all", has_editor, select_all, "action"),
     op!("select_by_type", has_editor, select_type, "type", "extend", "use_active_channel"),
-    op!("select_grouped", has_active, select_grouped, "type", "extend", "use_active_channel"),
+    op!("select_grouped", has_editor, select_grouped, "type", "extend", "use_active_channel"),
     op!("strip_color_tag_set", has_editor, color_tag, "color"),
     op!("change_effect_type", has_effect, change_effect, "type"),
     op!("reassign_inputs", has_effect, reassign_inputs),

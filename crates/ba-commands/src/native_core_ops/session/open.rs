@@ -68,7 +68,7 @@ fn object_count(engine: &NativeEngine) -> usize {
     engine.document().ids("OB").count()
 }
 
-fn looks_like_python_text(name: &str, body: &str) -> bool {
+pub(crate) fn looks_like_python_text(name: &str, body: &str) -> bool {
     if name.ends_with(".py") {
         return true;
     }

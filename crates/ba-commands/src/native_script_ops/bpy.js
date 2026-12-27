@@ -7,6 +7,7 @@ import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as
 import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from "bl_ops";
 
 function __err(Type, message, code) { const e = new Type(message); e.code = code; return e; }
+function __readOnly(type, name) { const e = new Error('bpy_struct: attribute "' + name + '" from "' + type + '" is read-only'); e.name = "AttributeError"; e.code = "RNA_READ_ONLY"; return e; }
 function __fixed(name) { return function () { throw new TypeError("cannot overwrite member '" + name + "'"); }; }
 function __method(p, name, fn) { Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set: __fixed(name) }); }
 function __method0(p, name, fn) {
@@ -33,15 +34,67 @@ function __unwrap(v) {
   }
   return v;
 }
+function __idpropInvalidType(name) { throw __err(TypeError, "invalid id-property type " + name + " not supported", "RNA_TYPE"); }
+function __idpropNoLength(v) {
+  const type = v?.__rnaTypeName ?? v?.__rna_label ?? v?.__type ?? "object";
+  throw __err(TypeError, "object of type '" + type + "' has no len()", "RNA_TYPE");
+}
+function __idpropCheck(v) {
+  if (v === null || v === undefined) return v;
+  const kind = typeof v;
+  if (kind === "number" || kind === "boolean" || kind === "string") return v;
+  if (kind === "function") return __idpropInvalidType("builtin_function_or_method");
+  if (kind !== "object") return __idpropInvalidType(kind);
+  if (v instanceof Set) return __idpropInvalidType("set");
+  if (v instanceof Map) { const out = {}; for (const [k, item] of v) out[String(k)] = __idpropCheck(item); return out; }
+  if (v.__temporary_mesh || v.__eval) {
+    throw __err(TypeError, "an ID property cannot refer to a temporary or evaluated data-block", "RNA_TYPE");
+  }
+  if (v.__h !== undefined) {
+    if (__AD_ID_TYPES.has(v.__type)) return v;
+    if (v.__rnaTypeName !== undefined || v.__rna_label !== undefined) __idpropNoLength(v);
+    return v;
+  }
+  if (v.__rnaTypeName !== undefined) __idpropNoLength(v);
+  if (ArrayBuffer.isView(v)) return __idpropCheck(Array.from(v));
+  if (typeof v.toFlat === "function") return __idpropCheck(v.toFlat());
+  if (typeof v.toArray === "function") return __idpropCheck(v.toArray());
+  if (Array.isArray(v)) {
+    const items = v.map(__idpropCheck);
+    if (items.length === 0) return items;
+    let bools = true, numbers = true, strings = true, objects = true, pointers = true;
+    for (const item of items) {
+      if (item === null || item === undefined) { bools = numbers = strings = objects = pointers = false; }
+      else if (typeof item === "boolean") { numbers = strings = objects = pointers = false; }
+      else if (typeof item === "number") { bools = strings = objects = pointers = false; }
+      else if (typeof item === "string") { bools = numbers = objects = pointers = false; }
+      else if (item.__h === undefined) { bools = numbers = strings = pointers = false; }
+      else { bools = numbers = strings = objects = false; }
+    }
+    if (bools || numbers || strings) return items;
+    if (!(objects || pointers)) {
+      throw __err(TypeError, "only floats, ints, booleans and dicts are allowed in ID property arrays", "RNA_TYPE");
+    }
+    return items;
+  }
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) {
+    return __idpropInvalidType((v.constructor?.name ?? "object").toLowerCase());
+  }
+  const out = {};
+  for (const k of Object.keys(v)) out[k] = __idpropCheck(v[k]);
+  return out;
+}
 function __idprop_set(h, key, v) {
   if (typeof v === "number" && __host.intProperty(h, key, v) !== undefined) return;
   if (v?.__temporary_mesh || v?.__eval) {
     throw __err(TypeError, "an ID property cannot refer to a temporary or evaluated data-block", "RNA_TYPE");
   }
+  const checked = __idpropCheck(v);
   if (v !== null && typeof v === "object" && __WC[v.__h] === v) {
     __host.ps(h, key, undefined, v.__h);
   } else {
-    __host.ps(h, key, v?.__h === undefined ? __unwrap(v) : v);
+    __host.ps(h, key, checked);
   }
 }
 function __idprop_get(h, key) {
@@ -530,8 +583,11 @@ function __mesh_elem(h, name, i) {
     __apiMeshElement(proto, name);
     __MESH_ROWS.set(name, proto);
   }
+  if (!Object.hasOwn(proto, "index")) {
+    const type = proto.__rnaTypeName;
+    __member(proto, "index", function () { return __mesh_ref.get(this).i; }, function () { throw __readOnly(type, "index"); });
+  }
   const row = Object.create(proto);
-  row.index = i;
   __mesh_ref.set(row, { h, i });
   return row;
 }
@@ -911,6 +967,7 @@ function __curves_attr_view(cv, attr_name, domain, width, prop_name) {
 function __pointGeometryAttributeRows(owner) {
   return __host.apidata("geometry_attributes",owner.__h);
 }
+const __pointAttributeNames = new WeakMap();
 function __pointGeometryAttribute(owner, [name, domain, data_type, size]) {
   const width = __meshAttributeWidths[data_type] ?? 1;
   const vector = ["FLOAT2", "FLOAT_VECTOR", "FLOAT4"].includes(data_type);
@@ -952,7 +1009,9 @@ function __pointGeometryAttribute(owner, [name, domain, data_type, size]) {
       v => io(i, true, __unwrap(v)));
     return item;
   });
-  return __attributeRecord({name, domain, data_type, data}, owner, name, data_type);
+  const attribute = __attributeRecord({name, domain, data_type, data}, owner, name, data_type);
+  __pointAttributeNames.set(attribute, name);
+  return attribute;
 }
 function __pointGeometryAttributes(owner, type, domains) {
   const list = {}, rows = () => __pointGeometryAttributeRows(owner);
@@ -969,7 +1028,18 @@ function __pointGeometryAttributes(owner, type, domains) {
       __attr_choice("attributes", "type", type, __attributeTypes), __attr_choice("attributes", "domain", domain, domains));
     return list.get(n);
   });
-  return __indexed_view(list, () => rows().length, i => item(rows()[i]));
+  __method(list, "remove", function (attribute) {
+    const name = __pointAttributeNames.get(attribute) ?? __pointAttributeNames.get(attribute?.attribute);
+    if (name === undefined) throw __err(TypeError, `${type}.remove(): expected an Attribute`, "RNA_TYPE");
+    if (name === "position" && owner.__type !== "GreasePencil") {
+      const error = __err(Error, "Error: Attribute is required and cannot be removed\n", "RNA_ERROR");
+      error.name = "RuntimeError";
+      throw error;
+    }
+    __host.apidata("geometry_attribute_remove",owner.__h,name);
+  });
+  return __indexed_view(list, () => rows().length, i => item(rows()[i]),
+    k => item(rows().find(row => row[0] === k)));
 }
 function __curves_members(p) {
   __member(p, "attributes", function () { return __pointGeometryAttributes(this, "AttributeGroupCurves", ["POINT", "CURVE"]); });
@@ -1372,6 +1442,7 @@ __method(__DP, "orphans_purge", function (opts) {
   return __host.purge(do_local, do_linked, do_rec);
 });
 __adData(__DP);
+__member(__DP, "_studio_file_generation", () => __host.apidata("file_generation"));
 function __dataGet(k) {
   if (k === "then" || k === "toJSON") return undefined;
   const r = __host.get(__DH, k);

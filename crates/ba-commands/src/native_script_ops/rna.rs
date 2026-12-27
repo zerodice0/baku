@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 pub(super) mod apidata;
 mod preferences;
 mod project;
-mod animation;
+pub(crate) mod animation;
 mod apimesh;
 mod geometry;
 mod grease_pencil;
@@ -43,9 +43,15 @@ fn thrown_message(error: &ShimError) -> std::borrow::Cow<'_, str> {
 
 /// A failed engine call as the Error the program catches, with the failure's code.
 pub(super) fn thrown(error: &ShimError) -> HostValue {
-    HostValue::Error(Box::new(
-        HostError::new(thrown_message(error).into_owned()).with_field("code", error.kind),
-    ))
+    let message = thrown_message(error).into_owned();
+    let value = match error.kind {
+        ba_core::dom::RNA_TYPE => HostError::named("TypeError", message),
+        ba_core::dom::RNA_CALL => HostError::new(message).with_field("name", "RuntimeError"),
+        ba_core::dom::RNA_INDEX => HostError::new(message).with_field("name", "IndexError"),
+        ba_core::dom::RNA_READ_ONLY => HostError::new(message).with_field("name", "AttributeError"),
+        _ => HostError::new(message),
+    };
+    HostValue::Error(Box::new(value.with_field("code", error.kind)))
 }
 
 pub(super) fn not_serving(name: &str) -> HostValue {
@@ -488,6 +494,7 @@ fn constraint_type_name(sdna: &str) -> &str {
         "bLocateLikeConstraint" => "CopyLocationConstraint",
         "bSizeLikeConstraint" => "CopyScaleConstraint",
         "bLockTrackConstraint" => "LockedTrackConstraint",
+        "bDampTrackConstraint" => "DampedTrackConstraint",
         "bDistLimitConstraint" => "LimitDistanceConstraint",
         "bMinMaxConstraint" => "FloorConstraint",
         "bTransLikeConstraint" => "CopyTransformsConstraint",
@@ -533,10 +540,17 @@ fn at(run: &Run<'_>, reference: &RnaRef, key: &str, mut error: ShimError) -> Shi
         return error;
     }
     // The engine names the property alone for these: say what was wrong with the write.
-    let reason = if error.message == key || error.message.ends_with(&format!(".{key}")) {
+    let property_only = error.message == key || error.message.ends_with(&format!(".{key}"));
+    if property_only && error.kind == ba_core::dom::RNA_READ_ONLY {
+        error.message = format!(
+            "bpy_struct: attribute \"{key}\" from \"{}\" is read-only",
+            typed_name(run, reference)
+        );
+        return error;
+    }
+    let reason = if property_only {
         match error.kind {
             ba_core::dom::RNA_RANGE => "the value is outside the property's range".to_owned(),
-            ba_core::dom::RNA_READ_ONLY => "the property is read-only".to_owned(),
             ba_core::dom::RNA_VALUE => "the value is not one the property takes".to_owned(),
             _ => error.message,
         }
@@ -962,8 +976,15 @@ fn may_be_animated(run: &Run<'_>, handle: Handle, reading: bool) -> bool {
 /// its value at the current frame, as Blender's last evaluation left it in the data-block.
 /// What the program wrote since the frame last changed is still what it wrote.
 fn animated(run: &Run<'_>, handle: Handle, key: &str, authored: Value) -> Value {
-    if run.apidata_graphs.is_active() {
+    // A graph copy already stores what its evaluation wrote, except custom properties.
+    if run.apidata_graphs.is_active() && !key.starts_with('[') {
         return authored;
+    }
+    // `enabled` is the inverse view of the flag that `mute` animates.
+    if key == "enabled" && let Some(on) = authored.as_bool()
+        && run.engine.value(handle).is_ok_and(|value| value.ty() == "bConstraint")
+    {
+        return json!(animated(run, handle, "mute", json!(!on)) != json!(true));
     }
     let scalar = |value: &Value| matches!(value, Value::Number(_) | Value::Bool(_));
     let len = match &authored {
@@ -1451,9 +1472,7 @@ fn create(args: Vec<HostValue>) -> Host {
             RnaRef::Ids(Kind::LineStyle) => run.engine.create(Kind::LineStyle, &text(&args, 1)?)?,
             RnaRef::Ids(Kind::Texture) => particles::create_texture(run, &args)?,
             RnaRef::Ids(Kind::Library) => {
-                return Err(ShimError::unsupported(
-                    "libraries are made by D.libraries.load(path, {...})",
-                ));
+                return Err(ShimError::rna_type("bpy_prop_collection: attribute \"new\" not found"));
             }
             RnaRef::Ids(Kind::Light) => {
                 // A light of a type that is none leaves no light behind.
@@ -1519,19 +1538,18 @@ fn create(args: Vec<HostValue>) -> Host {
             }
             RnaRef::Ids(Kind::Image) => {
                 let name = text(&args, 1)?;
-                if args
-                    .iter()
-                    .skip(5)
-                    .any(|arg| !matches!(arg, HostValue::Undefined))
-                {
-                    return Err(ShimError::unsupported(
-                        "D.images.new(name, width, height, options): too many arguments",
-                    ));
+                let count = args.iter().rposition(|arg| !matches!(arg, HostValue::Undefined)).unwrap_or(0);
+                if count > 8 {
+                    return Err(ShimError::rna_type(format!("BlendDataImages.new(): takes at most 8 arguments, got {count}")));
+                }
+                if count > 4 {
+                    return Err(ShimError::rna_type("BlendDataImages.new(): required parameter \"alpha\" to be a keyword argument!"));
                 }
                 let mut alpha = false;
                 let mut float_buffer = false;
                 let mut color = [0.0_f32, 0.0, 0.0, 1.0];
                 let mut is_data = false;
+                let mut stereo3d = false;
                 let mut tiled = false;
                 match args.get(4) {
                     None | Some(HostValue::Undefined | HostValue::Null) => {}
@@ -1556,6 +1574,10 @@ fn create(args: Vec<HostValue>) -> Host {
                                 "is_data" => match v {
                                     HostValue::Bool(b) => is_data = *b,
                                     _ => return Err(ShimError::value("is_data expects a boolean")),
+                                },
+                                "stereo3d" => match v {
+                                    HostValue::Bool(value) => stereo3d = *value,
+                                    _ => return Err(ShimError::rna_type("stereo3d expects a boolean")),
                                 },
                                 "tiled" => match v {
                                     HostValue::Bool(value) => tiled = *value,
@@ -1588,9 +1610,7 @@ fn create(args: Vec<HostValue>) -> Host {
                         }
                     }
                     Some(_) => {
-                        return Err(ShimError::unsupported(
-                            "D.images.new(name, width, height, options): options must be an object",
-                        ));
+                        return Err(ShimError::rna_type("BlendDataImages.new(): required parameter \"alpha\" to be a keyword argument!"));
                     }
                 }
                 if !alpha && args.get(4).and_then(|o| o.get("color")).is_none() {
@@ -1625,6 +1645,9 @@ fn create(args: Vec<HostValue>) -> Host {
                         engine.set_json(image, "colorspace_settings.name", json!("Non-Color"))?;
                     }
                     if tiled { engine.apidata_image_make_tiled(image)?; }
+                    if stereo3d {
+                        engine.image_editor_set_views(image, &[("left".into(), String::new()), ("right".into(), String::new())], false)?;
+                    }
                     Ok(image)
                 })?
             }
@@ -3016,9 +3039,7 @@ fn caller_media_candidate(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<std:
         ));
     }
     if raw_path.is_empty() {
-        return Err(ShimError::unsupported(format!(
-            "Cannot read '': empty {what} filepath"
-        )));
+        return Err(missing_media(raw_path));
     }
     let blend = run.engine.file_path();
     let expanded = crate::expand_path(raw_path, &blend)
@@ -3040,7 +3061,8 @@ fn media_file(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
 }
 
 fn missing_media(raw_path: &str) -> ShimError {
-    ShimError::unsupported(format!("Cannot read '{raw_path}': no such file"))
+    ShimError::new(ba_core::dom::BA_ERR_NOT_FOUND, ba_core::dom::RNA_CALL,
+        format!("Error: Cannot read '{raw_path}': No such file or directory\n"))
 }
 
 fn basename_or(path: &str, fallback: &str) -> String {
@@ -3376,12 +3398,14 @@ pub(super) fn python_call(run: &mut Run<'_>, name: &str, args: Vec<HostValue>) -
         "imgsave" => apidata::python_image_save,
         "xr" => xr::call,
         "lib" => library::library, "libid" => library::library_id, "libwrite" => library::library_write,
+        "librecord" => library::library_record,
         "assetmark" => mark_asset, "assetclear" => clear_asset,
         // Explicitly expose the supported operations, not the whole dispatcher.
         "apidatameta" if args.first().and_then(HostValue::as_str) == Some("type") =>
             apidata::metadata,
         "apidata" if args.first().and_then(HostValue::as_str).is_some_and(|op|
-            matches!(op, "graph_ensure" | "graph_update" | "asset_generate_preview" | "user_clear" | "id_type")) =>
+            matches!(op, "graph_ensure" | "graph_update" | "asset_generate_preview" | "user_clear" | "id_type"
+                | "text_pos" | "text_select" | "text_write" | "text_region" | "text_modified")) =>
             apidata::call,
         _ => [animation::PLAIN, mesh_edit::PLAIN, modifiers::PLAIN, geometry::PLAIN, apimesh::PLAIN, render::PLAIN]
             .into_iter().flatten().find_map(|(id, body)| (*id == name).then_some(*body))

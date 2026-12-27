@@ -196,6 +196,18 @@ impl AutoKey {
     }
 
     pub(in crate::native_script_ops::ops) fn apply(&self,e:&mut NativeEngine,object:Handle,h:Handle)->Rna<()> {
+        self.apply_paths(e,object,h,&["location"])
+    }
+
+    pub(in crate::native_script_ops::ops) fn apply_pose_transform(
+        &self,e:&mut NativeEngine,object:Handle,channel:Handle,default_paths:&[&str],
+    )->Rna<()> {
+        self.apply_paths(e,object,channel,default_paths)
+    }
+
+    pub(in crate::native_script_ops::ops) fn insert_needed(&self)->bool { self.flags&2!=0 }
+
+    fn apply_paths(&self,e:&mut NativeEngine,object:Handle,h:Handle,default_paths:&[&str])->Rna<()> {
         if self.mode&1==0 {return Ok(());}
         let scene=e.value(self.scene)?;
         let frame=scene.int("r.cfra") as f32+scene.float("r.subframe");
@@ -212,17 +224,17 @@ impl AutoKey {
             }
             super::super::super::rna::apidata::builtin_keying_set((self.active.unsigned_abs()-1) as usize)
                 .ok_or_else(||ShimError::value("invalid active keying set"))?
-        }else if self.flags&1!=0 {"Available"}else{"BUILTIN_KSI_Location"};
+        }else if self.flags&1!=0 {"Available"}else{""};
         let pose=object!=h;
         let escaped=if pose {format!("pose.bones[{}].",json!(e.value(h)?.string("name")))}else{String::new()};
         if replace||builtin=="Available" {
             let curves=e.pose_action_curves(object)?;
-            let paths=auto_key_paths(e,h,builtin,pose)?;
+            let paths=if builtin.is_empty() {Vec::new()} else {auto_key_paths(e,h,builtin,pose)?};
             for curve in curves {
                 let raw=e.value(curve)?;
                 let path=raw.string("rna_path");
                 let Some(property)=path.strip_prefix(&escaped) else {continue;};
-                if builtin!="Available"&&!paths.iter().any(|p|p==property) {continue;}
+                if builtin!="Available"&&if builtin.is_empty() {!default_paths.contains(&property)} else {!paths.iter().any(|p|p==property)} {continue;}
                 if pose&&property.contains("pose.bones[") {continue;}
                 if replace&&(raw.ptr("bezt")==0||!e.fcurve_keyframe_points_get_co(curve)?.chunks_exact(2)
                     .any(|p|(p[0]-action_frame).abs()<0.0001)) {continue;}
@@ -230,9 +242,11 @@ impl AutoKey {
                 let property=property.to_owned();
                 e.keyframe_insert(h,&property,index,Some(frame as f64))?;
             }
+        }else if builtin.is_empty() {
+            for path in default_paths { e.keyframe_insert(h,path,-1,Some(f64::from(frame)))?; }
         }else{
             for path in auto_key_paths(e,h,builtin,pose)? {
-                e.keyframe_insert(h,&path,-1,Some(frame as f64))?;
+                e.keyframe_insert(h,&path,-1,Some(f64::from(frame)))?;
             }
         }
         Ok(())

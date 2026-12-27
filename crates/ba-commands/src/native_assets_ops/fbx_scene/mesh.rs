@@ -5,7 +5,7 @@ use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain as Domain, MeshAttributeType as Type, MeshAttributeValues as Values,
     Result as DomResult, ShimError, mesh::MeshGeometry,
 };
-use glam::DVec3;
+use glam::{DMat4, DVec3};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -137,8 +137,9 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
     }
 
     let scaled_offset = import.options.decal_offset;
+    let turn = import.bake_turn().unwrap_or(DMat4::IDENTITY);
     let mut positions: Vec<[f32; 3]> =
-        source.vertices.iter().map(|&v| vector(v).as_vec3().to_array()).collect();
+        source.vertices.iter().map(|&v| turn.transform_point3(vector(v)).as_vec3().to_array()).collect();
     if scaled_offset != 0.
         && import.options.alpha_decals
         && source.materials.iter().any(|m| is_transparent(m))
@@ -147,7 +148,7 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
         let mut normals = vec![DVec3::ZERO; positions.len()];
         for c in corners() {
             let normal = source.vertex_normal.values[source.vertex_normal.indices[c] as usize];
-            normals[vertices[c] as usize] += vector(normal);
+            normals[vertices[c] as usize] += turn.transform_vector3(vector(normal));
         }
         for (position, normal) in positions.iter_mut().zip(normals) {
             let offset = normal.normalize_or_zero().as_vec3() * scaled_offset;
@@ -249,7 +250,7 @@ fn geometry(import: &mut Import, data: Handle, source: &ufbx::Mesh) -> DomResult
         } else {
             let values: Vec<_> = corners().map(|c| {
                 let normal = source.vertex_normal.values[source.vertex_normal.indices[c] as usize];
-                vector(normal).as_vec3().to_array()
+                turn.transform_vector3(vector(normal)).as_vec3().to_array()
             }).collect();
             import.engine.api_mesh_set_custom_normals(data, &values, false)?;
         }
@@ -275,6 +276,10 @@ fn unique_names<'a>(names: impl Iterator<Item = &'a str>, fallback: &str) -> Vec
 }
 
 fn shape_keys(import: &mut Import, data: Handle, object: Handle, source: &ufbx::Mesh) -> DomResult<()> {
+    // Blender adds the file's raw offsets to the baked basis, undoing neither
+    // the unit scale nor the axis conversion for them.
+    let turn = import.bake_turn().unwrap_or(DMat4::IDENTITY);
+    let raw = import.legacy_bake_unit().recip() as f32;
     let mut positions = None;
     let mut key = None;
     for deformer in &source.blend_deformers {
@@ -287,11 +292,11 @@ fn shape_keys(import: &mut Import, data: Handle, object: Handle, source: &ufbx::
             }
             let block = import.engine.shape_key_add(object, name_or(&shape.element.name, "Key"), false)?;
             let mut points = positions.get_or_insert_with(|| {
-                source.vertices.iter().map(|&v| vector(v).as_vec3().to_array()).collect::<Vec<_>>()
+                source.vertices.iter().map(|&v| turn.transform_point3(vector(v)).as_vec3().to_array()).collect::<Vec<_>>()
             }).clone();
             for (&vertex, &delta) in shape.offset_vertices.iter().zip(shape.position_offsets.iter()) {
                 if let Some(point) = points.get_mut(vertex as usize) {
-                    let delta = vector(delta).as_vec3();
+                    let delta = vector(delta).as_vec3() * raw;
                     *point = [point[0] + delta.x, point[1] + delta.y, point[2] + delta.z];
                 }
             }
@@ -448,7 +453,6 @@ fn skin(import: &mut Import, object: Handle, source: &ufbx::Mesh, node: &ufbx::N
         let to_node = import.map.armature_node.get(&armature).copied().unwrap_or(identity);
         let to_pose = import.map.armature_pose.get(&armature).copied().unwrap_or(identity);
         let matrix = to_node * import.geometry_world(node);
-        import.apply_matrix(object, matrix)?;
         // The mesh may be bound in a pose other than its node's.
         let bind = if import.options.legacy {
             // The Python importer binds every object using this Geometry
@@ -465,6 +469,16 @@ fn skin(import: &mut Import, object: Handle, source: &ufbx::Mesh, node: &ufbx::N
         } else {
             None
         }.unwrap_or_else(|| import.bind_matrix(node));
+        // Baked data needs the conversion removed from the object; the bind
+        // matrix shares it, so the parent inverse is the same. A skinned mesh's
+        // bind removes the armature's unit conversion twice.
+        let baked = if import.options.legacy && import.options.bake_space_transform {
+            let unit = import.legacy_bake_unit();
+            matrix * glam::DMat4::from_scale(DVec3::splat(unit * unit))
+        } else {
+            matrix
+        };
+        import.apply_matrix(object, baked)?;
         let parent_inverse = to_pose * (bind * inverse(matrix));
         import.engine.set_vec(object, "matrix_parent_inverse", &parent_inverse.as_mat4().to_cols_array())?;
     }

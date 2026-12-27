@@ -7,7 +7,7 @@ pub(super) fn disable_theme(_: &mut Run<'_>, _: &Map<String, Value>, _: &Targets
 }
 
 pub(super) fn uninstall_system(_: &mut Run<'_>, _: &Map<String, Value>, _: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
-    Err(ShimError::unsupported("System extensions are read-only and cannot be uninstalled"))
+    Err(ShimError::read_only("System extensions are read-only and cannot be uninstalled"))
 }
 
 pub(super) fn addon<const OP: usize>(run: &mut Run<'_>, k: &Map<String,Value>, _: &Targets, _: &mut Vec<String>) -> Rna<&'static str> {
@@ -136,9 +136,8 @@ pub(super) fn asset_library<const ADD:bool>(run:&mut Run<'_>,k:&Map<String,Value
     let url=arg(k,"remote_url","")?;
     let explicit_name=arg(k,"name","")?;
     if ADD && t.invoked() && (remote || directory.is_empty()) { return Ok("INTERFACE"); }
-    if ADD && remote && flag(k,"use_auth_token",false)? {
-        return Err(ShimError::unsupported("authenticated remote asset libraries need token storage in UserDef"));
-    }
+    let use_token = ADD && remote && flag(k,"use_auth_token",false)?;
+    let token = if use_token { arg(k,"auth_token","")? } else { "" };
     run.engine.edit_user_preferences(|u| {
         let root=u.root();
         if ADD {
@@ -150,7 +149,13 @@ pub(super) fn asset_library<const ADD:bool>(run:&mut Run<'_>,k:&Map<String,Value
             u.set_text(entry,"dirpath",directory)?;
             u.set_text(entry,"resolved_dirpath",directory)?;
             u.set_text(entry,"remote_url",url)?;
-            u.set_int(entry,"flag",if remote { 5 } else { 1 })?;
+            u.set_int(entry,"flag",1 | (i64::from(remote) << 2) | (i64::from(use_token) << 3))?;
+            if !token.is_empty() {
+                let mut bytes = token.as_bytes().to_vec();
+                bytes.push(0);
+                let payload = u.add_bytes(&bytes)?;
+                u.set_int(entry,"auth_token",payload as i64)?;
+            }
             u.set_int(entry,"import_method",3)?;
             let bytes=u.field_mut(entry,"uuid")?;
             getrandom::fill(bytes).map_err(|e|ShimError::invalid(e.to_string()))?;

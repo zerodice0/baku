@@ -275,14 +275,8 @@ pub(super) fn pose(e: &mut NativeEngine, t: &Targets, object: Handle, options: &
         }
         _ => mode,
     };
-    let settings = e.value(t.scene(e)?)?.follow("toolsettings");
-    let auto_key = settings.map_or(0, |s| s.int("autokey_mode"));
-    let key_flags = settings.map_or(0, |s| s.int("keying_flag"));
-    if auto_key & 1 != 0 && (auto_key & 4 != 0 || key_flags & ((1 << 6) | 1) != 0) {
-        return Err(ShimError::unsupported("pose transform auto-key requires normal insertion without keying-set or available-only filtering"));
-    }
-    let key_changed = key_flags & 2 != 0;
-    let should_key = auto_key & 1 != 0;
+    let auto_key = super::super::screen_view::snap::AutoKey::new(e,t.scene(e)?)?;
+    let key_changed = auto_key.insert_needed();
     e.transaction(|e| {
         for (object, world, frame_object, rows) in objects {
             let pose_flags = e.value(object)?.follow("pose").map_or(0, |p| p.int("flag"));
@@ -369,27 +363,25 @@ pub(super) fn pose(e: &mut NativeEngine, t: &Targets, object: Handle, options: &
                 }
                 _ => (),
             }
-            if should_key && !ik_bones.contains(&h) {
-                for (path, changed) in ["location", rotation.property(), "scale"].into_iter().zip(changed) {
-                    if changed || !key_changed { e.keyframe_insert(h, path, -1, None)?; }
+            if !ik_bones.contains(&h) {
+                let mut paths = ["location", rotation.property(), "scale"];
+                let mut count = 0;
+                for (path, changed) in paths.into_iter().zip(changed) {
+                    if changed || !key_changed { paths[count] = path; count += 1; }
                 }
+                auto_key.apply_pose_transform(e,object,h,&paths[..count])?;
             }
             }
             apply_mirror(e, object, &mirror)?;
             for (h, rotation, scale) in ik {
                 write_rotation_matrix(e, h, rotation)?;
                 if let Some(scale) = scale { e.set_vec(h, "scale", &scale.to_array())?; }
-                if should_key {
-                    e.keyframe_insert(h, Rotation::read(e, h)?.property(), -1, None)?;
-                    if scale.is_some() { e.keyframe_insert(h, "scale", -1, None)?; }
-                }
+                let paths = [Rotation::read(e, h)?.property(), "scale"];
+                auto_key.apply_pose_transform(e,object,h,&paths[..1+usize::from(scale.is_some())])?;
             }
-            if should_key {
-                for pair in &mirror {
-                    for path in ["location", Rotation::read(e, pair.target)?.property(), "scale"] {
-                        e.keyframe_insert(pair.target, path, -1, None)?;
-                    }
-                }
+            for pair in &mirror {
+                let paths = ["location", Rotation::read(e, pair.target)?.property(), "scale"];
+                auto_key.apply_pose_transform(e,object,pair.target,&paths)?;
             }
         }
         FINISHED
