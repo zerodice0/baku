@@ -92,7 +92,7 @@ check_required_lib() {
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
-    edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
+    edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$ ^sws_getContext$ ^sws_freeContext$ ^sws_getCoefficients$ ^sws_setColorspaceDetails$ ^sws_scale$' ;;
     *)                req='' ;;
   esac
   if [ ! -e "${path}" ]; then
@@ -477,10 +477,14 @@ out=$1
 v=${RELEASE_VERSION:?set RELEASE_VERSION}
 native=${BAKU_NATIVE_DIR:?set BAKU_NATIVE_DIR}
 if [ -d "$native/lib/cycles" ]; then
+  datafiles="$native/share/baku"
   native="$native/lib"
+else
+  datafiles="$(dirname "$native")/share/baku"
 fi
 [ -d "$native/cycles" ] || die "no cycles/ in $native (set BAKU_NATIVE_DIR to the ci-build-native.sh prefix)"
 [ -d "$native/edit" ] || die "no edit/ in $native (set BAKU_NATIVE_DIR to the ci-build-native.sh prefix)"
+[ -s "$datafiles/assets/blender_assets.cats.txt" ] || die "no Essentials in $datafiles (refresh the ci-build-native.sh prefix)"
 
 env_platform=${PLATFORM:?set PLATFORM}
 case "$env_platform" in
@@ -507,9 +511,10 @@ target="${CARGO_TARGET_DIR:-$root/target}/release"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 pkg="$stage/$name"
-mkdir -p "$pkg/bin" "$pkg/lib"
+mkdir -p "$pkg/bin" "$pkg/lib" "$pkg/share"
 cp "$target/ba" "$target/ba-daemon" "$pkg/bin/"
 cp -a "$native/." "$pkg/lib/"
+cp -R "$datafiles" "$pkg/share/baku"
 if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
   [ -f "$BAKU_BLOOD_CYCLES_WORKER" ] && [ -x "$BAKU_BLOOD_CYCLES_WORKER" ] && is_binary "$BAKU_BLOOD_CYCLES_WORKER" ||
     die "BAKU_BLOOD_CYCLES_WORKER is missing or not an executable binary: $BAKU_BLOOD_CYCLES_WORKER"

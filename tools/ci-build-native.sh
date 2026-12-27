@@ -6,8 +6,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 [[ $# == 1 && -n $1 ]] || { echo "usage: $0 <prefix>" >&2; exit 2; }
 mkdir -p "$1"
 prefix=$(cd "$1" && pwd)
-if [[ -e $prefix/lib || -L $prefix/lib ]]; then
-  echo "Expected a fresh $prefix/lib" >&2
+if [[ -e $prefix/lib || -L $prefix/lib || -e $prefix/share || -L $prefix/share ]]; then
+  echo "Expected a fresh native prefix: $prefix" >&2
   exit 1
 fi
 if [[ -n ${BA_CI_SRC:-} ]]; then
@@ -19,7 +19,8 @@ root=${BLENDER_SRC_ROOT:-$HOME/src/cycles-sdk}
 export BA_CYCLES_WORKER_OUT=$root/worker
 platform=linux_x64
 if [[ $(uname -s) == Darwin ]]; then platform=macos_arm64; fi
-libs=${BLENDER_LIBDIR:-${BLENDER_DIR:-$root/blender}/lib/$platform}
+src=${BLENDER_DIR:-$root/blender}
+libs=${BLENDER_LIBDIR:-$src/lib/$platform}
 stage=$(mktemp -d "$prefix/.native.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
@@ -27,12 +28,13 @@ trap 'rm -rf "$stage"' EXIT
 (cd "$here/.." && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
 "$here/build-cycles-sdk.sh"
 "$here/build-cycles-worker.sh" --full
-cp -R "$BA_CYCLES_WORKER_OUT/package" "$stage/cycles"
-BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$stage/edit"
+mkdir "$stage/lib"
+cp -R "$BA_CYCLES_WORKER_OUT/package" "$stage/lib/cycles"
+BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$stage/lib/edit"
+cmake "-DBLENDER_ASSETS=$src/assets" "-DDESTINATION=$stage/share/baku/assets" -P "$here/stage-blender-assets.cmake"
 links=$(find "$stage" -type l -print)
 [[ -z $links ]] || { echo "Unexpected symlinks: $links" >&2; exit 1; }
 # The worker builder verified this exact closure, including the OIDN plugin.
-diff -qr "$BA_CYCLES_WORKER_OUT/package" "$stage/cycles"
-env -i "$stage/cycles/ba-cycles-worker" --version --features
-chmod 755 "$stage"
-mv "$stage" "$prefix/lib"
+diff -qr "$BA_CYCLES_WORKER_OUT/package" "$stage/lib/cycles"
+env -i "$stage/lib/cycles/ba-cycles-worker" --version --features
+mv "$stage/lib" "$stage/share" "$prefix/"

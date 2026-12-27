@@ -5,12 +5,12 @@ param([string] $Package)
 
 function Get-EditForwarders([string] $Bin) {
     $providers = @{}
-    foreach ($module in 'avcodec-62', 'avformat-62', 'avutil-60') {
+    foreach ($module in 'avcodec-62', 'avformat-62', 'avutil-60', 'swscale-9') {
         $path = Join-Path $Bin "$module.dll"
         $exports = & dumpbin.exe /nologo /exports $path
         if ($LASTEXITCODE) { throw "Could not read $path" }
         foreach ($line in $exports) {
-            if ($line -match '^\s+\d+\s+[\da-f]+\s+[\da-f]+\s+(av[a-z_0-9]+)\s*$') {
+            if ($line -match '^\s+\d+\s+[\da-f]+\s+[\da-f]+\s+((?:av|sws_)[a-zA-Z_0-9]+)\s*$') {
                 $providers[$Matches[1]] = $module
             }
         }
@@ -22,7 +22,7 @@ function Get-EditForwarders([string] $Bin) {
         if ($line -eq 'api! {') { $inside = $true; continue }
         if (!$inside) { continue }
         if ($line -eq '}') { break }
-        if ($line -notmatch '^\s+(av[a-z_0-9]+)\(') { throw "Unexpected edit codec declaration: $line" }
+        if ($line -notmatch '^\s+((?:av|sws_)[a-zA-Z_0-9]+)\(') { throw "Unexpected edit codec declaration: $line" }
         $name = $Matches[1]
         if (!$providers[$name]) { throw "Missing FFmpeg edit export: $name" }
         $symbols[$name] = "$($providers[$name]).$name"
