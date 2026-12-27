@@ -3,14 +3,14 @@ use crate::dom::geom::TriBvh;
 use ba_blend::hair::particle_cloth_rest::{HairKey, Strand};
 use glam::{Mat4, Vec3};
 
-fn triangle_weights([a, b, c]: [Vec3; 3], p: Vec3, n: Vec3) -> [f32; 4] {
+pub(in crate::dom) fn triangle_weights([a, b, c]: [Vec3; 3], p: Vec3, n: Vec3) -> [f32; 4] {
     let total = (b-a).cross(c-a).dot(n);
     let u = (b-p).cross(c-p).dot(n) / total;
     let v = (c-p).cross(a-p).dot(n) / total;
     [u, v, 1.-u-v, 0.]
 }
 
-fn quad_weights(v: [Vec3;4], p: Vec3) -> [f32;4] {
+pub(in crate::dom) fn quad_weights(v: [Vec3;4], p: Vec3) -> [f32;4] {
     let directions = v.map(|x| x-p);
     let lengths = directions.map(Vec3::length);
     let epsilon = 16. * f32::EPSILON * directions.iter().map(|d| d.abs().max_element()).fold(0., f32::max);

@@ -137,6 +137,14 @@ fn rdps(points: Vec<Point>, epsilon: f32, cyclic: bool) -> Vec<Point> {
         .filter_map(|(p, keep)| keep.then_some(p))
         .collect()
 }
+pub(super) fn nurbs_vector_controls(points:&[Vec3],mode:u8,cyclic:bool)->Vec<(usize,[Vec3;3])> {
+    if points.is_empty() || (mode>1 && points.len()==1) { return Vec::new(); }
+    nurbs_to_bezier(points,0,mode,cyclic).into_iter().map(|p| {
+        let Origin::Direct(i)=p.origin else { unreachable!() };
+        (i,[p.handles[0],p.position,p.handles[1]])
+    }).collect()
+}
+
 fn nurbs_to_bezier(given: &[Vec3], start: usize, mode: u8, cyclic: bool) -> Vec<Point> {
     let count = given.len();
     let direct = mode <= 1;
@@ -247,6 +255,32 @@ impl NativeEngine {
         k: &serde_json::Map<String, Json>,
         fit: bool,
     ) -> Result<()> {
+        self.gp_change_curve_type_at(drawing,k,fit,None)
+    }
+
+    pub(super) fn gp_change_curve_type_at(
+        &mut self,
+        drawing:Handle,
+        k:&serde_json::Map<String,Json>,
+        fit:bool,
+        curve:Option<usize>,
+    )->Result<()>{
+        let indices=curve.as_ref().map(std::slice::from_ref);
+        self.gp_change_curve_types(drawing,k,fit,indices)
+    }
+
+    pub fn gp_resample_cut_curves(&mut self,drawing:Handle,curves:&[usize])->Result<()>{
+        if curves.is_empty(){return Ok(());}
+        self.gp_change_curve_types(drawing,&serde_json::Map::new(),true,Some(curves))
+    }
+
+    fn gp_change_curve_types(
+        &mut self,
+        drawing:Handle,
+        k:&serde_json::Map<String,Json>,
+        fit:bool,
+        selected_curves:Option<&[usize]>,
+    )->Result<()>{
         let d = self.value(drawing)?;
         let offsets = gp::offsets(d).ok_or_else(|| ShimError::range("invalid drawing offsets"))?;
         let dest = enum_in(
@@ -290,7 +324,7 @@ impl NativeEngine {
             let knot_mode = int("knots_mode", i, 0).clamp(0, 4) as u8;
             let cyclic = int("cyclic", i, 0) != 0;
             let sel = attr(".selection");
-            let selected = (a..b).any(|p| gp_point_selection(sel, i, p));
+            let selected = selected_curves.map_or_else(||(a..b).any(|p| gp_point_selection(sel, i, p)),|curves|curves.binary_search(&i).is_ok());
             let target = if selected { dest } else { src };
             changed |= target != src;
             let coords = &positions[a..b];

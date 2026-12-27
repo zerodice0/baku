@@ -1693,7 +1693,7 @@ mod tests {
             to_socket_name: String::new(),
             from_socket_identifier: String::new(),
             to_socket_identifier: String::new(),
-            flag: 0,
+            flag: 1 << 1, // NODE_LINK_VALID
             multi_input_index: order,
             muted: false,
         }

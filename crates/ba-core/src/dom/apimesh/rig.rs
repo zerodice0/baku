@@ -132,8 +132,9 @@ impl NativeEngine {
             .iter()
             .position(|b| b.name == v.string("name"))
             .ok_or_else(|| ShimError::missing("pose bone"))?;
-        let frame = crate::blend_bridge::rigs::evaluate_rig(
+        let frame = crate::blend_bridge::rigs::evaluate_rig_with_path(
             self.document(),
+            self.doc.path.parent().unwrap_or_else(|| std::path::Path::new(".")),
             &rig,
             h.owner(),
             self.frame() as f32 + self.subframe(),
@@ -413,6 +414,38 @@ impl NativeEngine {
         )
         .map_err(invalid)
     }
+    pub(in crate::dom) fn armature_enter_edit_mode(&mut self, object: Handle) -> Result<()> {
+        self.writable(object)?;
+        let ob = self.value(object)?;
+        let saved = Rig::read(self.document(), ob.id_name(), &[]).ok().and_then(|rig| {
+            let frame = crate::blend_bridge::rigs::evaluate_rig_with_path(
+                self.document(), self.doc.path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+                &rig, object.old(), self.frame() as f32 + self.subframe(),
+            ).ok()?;
+            let bones = &rig.pose().armature().bones;
+            let index: std::collections::HashMap<_, _> =
+                bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+            Some(ob.follow("pose").into_iter().flat_map(|p| p.list("chanbase")).filter_map(|channel| {
+                let i = *index.get(channel.string("name"))?;
+                let matrix = *frame.bones.get(i)?;
+                let chan = matrix * Mat4::from_cols_array_2d(&bones[i].rest).inverse();
+                let tail = matrix.transform_point3(Vec3::Y * bones[i].length);
+                Some((Key::data(object.old(), channel.old()), matrix, chan, tail))
+            }).collect::<Vec<_>>())
+        });
+        self.edit(|edit| {
+            if let Some(saved) = saved {
+                for (channel, pose, local, tail) in saved {
+                    edit.floats(channel, "pose_mat", &pose.to_cols_array())?;
+                    edit.floats(channel, "chan_mat", &local.to_cols_array())?;
+                    edit.floats(channel, "pose_head", &pose.w_axis.truncate().to_array())?;
+                    edit.floats(channel, "pose_tail", &tail.to_array())?;
+                }
+            }
+            edit.int(object.key, "mode", 1)
+        })
+    }
+
     pub fn api_pose_member(&self, h: Handle, name: &str) -> Result<Json> {
         if name == "matrix_basis" {
             let pose = self.value(h)?;
@@ -456,6 +489,21 @@ impl NativeEngine {
             }
             return Ok(json!(false));
         }
+        // The armature's edit bones can move without evaluating its pose channels.
+        if self.document().get(h.owner()).is_some_and(|o| o.int("mode") & 1 != 0) {
+            let pose = self.value(h)?;
+            let head = Vec3::from_array(pose.floats("pose_head"));
+            let tail = Vec3::from_array(pose.floats("pose_tail"));
+            return Ok(match name {
+                "head" => json!(head.to_array()),
+                "tail" => json!(tail.to_array()),
+                "vector" => json!((tail - head).to_array()),
+                "length" => json!(head.distance(tail)),
+                "matrix" => json!(Mat4::from_cols_array(&pose.floats("pose_mat")).transpose().to_cols_array_2d()),
+                "matrix_channel" => json!(Mat4::from_cols_array(&pose.floats("chan_mat")).transpose().to_cols_array_2d()),
+                _ => return Err(ShimError::invalid("unknown pose bone property")),
+            });
+        }
         let (rig, frame, i) = self.api_pose_rig(h)?;
         let bone = &rig.pose().armature().bones[i];
         let m = frame.bones[i];
@@ -475,20 +523,27 @@ impl NativeEngine {
             _ => return Err(ShimError::invalid("unknown pose bone property")),
         })
     }
-    pub fn api_pose_matrix_set(&mut self, h: Handle, m: Mat4) -> Result<()> {
+    fn pose_matrix_basis_for(&self, h: Handle, m: Mat4) -> Result<Mat4> {
         let (rig, frame, i) = self.api_pose_rig(h)?;
         let arm = rig.pose().armature();
         let b = &arm.bones[i];
         let rest = |j: usize| Mat4::from_cols_array_2d(&arm.bones[j].rest);
-        let local = convert_bone_space(
+        convert_bone_space(
             b,
             m,
             rest(i),
             b.parent.map(|j| (frame.bones[j], rest(j))),
             true,
         )
-        .map_err(invalid)?;
+        .map_err(invalid)
+    }
+    pub fn api_pose_matrix_set(&mut self, h: Handle, m: Mat4) -> Result<()> {
+        let local = self.pose_matrix_basis_for(h, m)?;
         self.api_pose_basis_set(h, local)
+    }
+    /// Convert a point from evaluated armature space into a pose channel's location space.
+    pub fn api_pose_local_location(&self, h: Handle, point: Vec3) -> Result<Vec3> {
+        Ok(self.pose_matrix_basis_for(h, Mat4::from_translation(point))?.w_axis.truncate())
     }
     /// Bake final evaluated armature-space matrices into the selected local channels.
     pub fn api_pose_visual_apply(&mut self, object: Handle, selected: &[Handle]) -> Result<()> {

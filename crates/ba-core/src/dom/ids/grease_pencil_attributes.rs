@@ -3,6 +3,7 @@ use super::super::super::{
 };
 use ba_blend::{
     Value,
+    codec::BlockPayload,
     grease_pencil::{self as gp, AttrType, Attribute},
 };
 use serde_json::{Value as Json, json};
@@ -27,6 +28,7 @@ pub(super) fn get(attr: Attribute<'_>, index: usize) -> Result<Json> {
             .map(|&b| json!(i32::from_le_bytes(b)))
             .collect(),
         9 => bytes.iter().map(|&x| json!(f32::from(x) / 255.0)).collect(),
+        12 => return Ok(json!(String::from_utf8_lossy(&bytes[..usize::from(bytes[255])]))),
         _ if attr.kind.floats() => bytes
             .as_chunks::<4>()
             .0
@@ -49,6 +51,15 @@ pub(super) fn get(attr: Attribute<'_>, index: usize) -> Result<Json> {
 
 pub(super) fn encode(kind: AttrType, value: &Json) -> Result<Vec<u8>> {
     let bad = || ShimError::value(format!("expected {} attribute value", kind.name()));
+    if kind.0==12 {
+        let text=value.as_str().ok_or_else(bad)?;
+        let mut n=text.len().min(255);
+        while !text.is_char_boundary(n) {n-=1;}
+        let mut bytes=vec![0;256];
+        bytes[..n].copy_from_slice(&text.as_bytes()[..n]);
+        bytes[255]=n as u8;
+        return Ok(bytes);
+    }
     let n = kind.components();
     let scalars = if n == 1 {
         std::slice::from_ref(value)
@@ -167,7 +178,7 @@ pub(super) fn store(
         }
         return replace(e, target, path, name, count, bytes, a.record.ptr("data"));
     }
-    let array = array(e, target.owner, count, bytes)?;
+    let array = array(e, target.owner, kind, count, bytes)?;
     records(e, target, path, None, Some((name, kind, domain, array.old)))
 }
 
@@ -183,7 +194,7 @@ pub(super) fn store_columns(
         let mut name = name.as_bytes().to_vec();
         name.push(0);
         let name = e.raw(target.owner, &name)?;
-        let value = array(e, target.owner, *n, data)?;
+        let value=array(e,target.owner,*kind,*n,data)?;
         field(e, table, "Attribute", i, "name", name.old)?;
         field(e, table, "Attribute", i, "data_type", u64::from(kind.0))?;
         field(e, table, "Attribute", i, "domain", u64::from(*domain))?;
@@ -195,6 +206,41 @@ pub(super) fn store_columns(
     Ok(())
 }
 
+/// Install a resized attribute column, retaining the source pages for undo and other drawings.
+pub(super) fn store_appended(
+    e: &mut Edit<'_>, target: Key, path: &str, row: Option<(usize, Attribute<'_>)>,
+    name: &str, kind: AttrType, domain: u8, count: usize, payload: BlockPayload,
+) -> Result<()> {
+    let (sdna, rows) = if kind.0 == 12 {
+        (e.file.dna().find("MStringProperty").ok_or_else(|| ShimError::missing("MStringProperty SDNA"))?, count)
+    } else {
+        (0, 1)
+    };
+    let data = e.add_shared_data(target.owner, sdna, rows, payload)?;
+    if let Some((index, attr)) = row {
+        if !attr.single()
+            && let Some(array) = attr.data().filter(|a| a.ty() == "AttributeArray" && a.ptr("sharing_info") == 0)
+        {
+            let key = Key::data(target.owner, array.old());
+            e.ptr(key, "data", data.old)?;
+            e.int(key, "size", count as i64)?;
+            let old = array.ptr("data");
+            if old != 0 { e.delete(Key::data(target.owner, old))?; }
+            return Ok(());
+        }
+        let array = e.add(target.owner, "AttributeArray", 1)?;
+        e.ptr(array, "data", data.old)?;
+        e.int(array, "size", count as i64)?;
+        let table = Key::data(target.owner, e.value(target)?.ptr(&format!("{path}.dna_attributes")));
+        field(e, table, "Attribute", index, "storage_type", 0)?;
+        return field(e, table, "Attribute", index, "data", array.old);
+    }
+    let array = e.add(target.owner, "AttributeArray", 1)?;
+    e.ptr(array, "data", data.old)?;
+    e.int(array, "size", count as i64)?;
+    records(e, target, path, None, Some((name, kind, domain, array.old)))
+}
+
 pub(super) fn store_on_domain(
     e: &mut Edit<'_>,
     target: Key,
@@ -204,22 +250,27 @@ pub(super) fn store_on_domain(
     domain: u8,
     bytes: &[u8],
 ) -> Result<()> {
-    let v = e.value(target)?;
-    let Some(index) = gp::attributes(v, path).position(|a| a.name == name) else {
-        return store(e, target, path, name, kind, domain, bytes.len(), bytes);
+    let count=bytes.len()/kind.size().ok_or_else(||ShimError::value("invalid attribute type"))?;
+    let v=e.value(target)?;
+    let Some(index)=gp::attributes(v,path).position(|a|a.name==name) else {
+        return store(e,target,path,name,kind,domain,count,bytes);
     };
-    let table = Key::data(target.owner, v.ptr(&format!("{path}.dna_attributes")));
-    let new = array(e, target.owner, bytes.len(), bytes)?;
+    let table=Key::data(target.owner,v.ptr(&format!("{path}.dna_attributes")));
+    let new=array(e,target.owner,kind,count,bytes)?;
     field(e, table, "Attribute", index, "storage_type", 0)?;
     field(e, table, "Attribute", index, "domain", u64::from(domain))?;
     field(e, table, "Attribute", index, "data_type", u64::from(kind.0))?;
     field(e, table, "Attribute", index, "data", new.old)
 }
 
-fn array(e: &mut Edit<'_>, owner: u64, count: usize, data: &[u8]) -> Result<Key> {
-    let raw = if data.is_empty() {
+fn array(e:&mut Edit<'_>,owner:u64,kind:AttrType,count:usize,data:&[u8])->Result<Key> {
+    let raw=if data.is_empty() {
         0
-    } else {
+    }else if kind.0==12 {
+        let key=e.add(owner,"MStringProperty",data.len()/256)?;
+        e.bytes_mut(key)?.copy_from_slice(data);
+        key.old
+    }else{
         e.raw(owner, data)?.old
     };
     let arr = e.add(owner, "AttributeArray", 1)?;
@@ -268,7 +319,7 @@ pub(super) fn append_initialized(
         }
         bytes[i * width..(i + 1) * width].copy_from_slice(&encode(kind, v)?);
     }
-    let addr = array(e, target.owner, count, &bytes)?.old;
+    let addr=array(e,target.owner,kind,count,&bytes)?.old;
     records(e, target, path, None, Some((name, kind, domain, addr)))
 }
 
@@ -307,49 +358,34 @@ pub(super) fn set(
     if index >= count {
         return Err(ShimError::range("Grease Pencil attribute index"));
     }
-    let (kind, data_old, storage, single, old_element, shared) = {
-        let a = gp::attr(e.value(target)?, path, name).ok_or_else(|| ShimError::missing(name))?;
-        let data = a
-            .data()
-            .ok_or_else(|| ShimError::missing("attribute array"))?;
-        let el = a
-            .element(index)
-            .ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?;
-        let address = data.ptr("data");
-        // Blender can deduplicate data blocks across attributes. A sharing-info handle
-        // identifies native data; keep it copy-on-write even if there is only one user here.
-        (
-            a.kind,
-            address,
-            data.old(),
-            a.single(),
-            el.to_vec(),
-            data.ptr("sharing_info") != 0,
-        )
-    };
-    let bytes = encode(kind, value)?;
-    if bytes == old_element {
-        return Ok(());
-    }
+    let v = e.value(target)?;
+    let (row, a) = gp::attributes(v, path).enumerate().find(|(_, a)| a.name == name)
+        .ok_or_else(|| ShimError::missing(name))?;
+    let data = a.data().ok_or_else(|| ShimError::missing("attribute array"))?;
+    let bytes = encode(a.kind, value)?;
     let width = bytes.len();
-    if !single && !shared {
-        let start = index * width;
-        let dst = e.bytes_mut(Key::data(target.owner, data_old))?;
-        dst.get_mut(start..start + width)
-            .ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?
-            .copy_from_slice(&bytes);
-        return Ok(());
+    let address = data.ptr("data");
+    if !a.single() {
+        let key = Key::data(target.owner, address);
+        if data.ptr("sharing_info") == 0 {
+            return e.patch_data(key, index * width, &bytes);
+        }
+        let mut payload = e.file.shared_local_payload(target.owner, address)
+            .ok_or_else(|| ShimError::missing("attribute data"))?;
+        let mut old = [0; 256];
+        let old = &mut old[..width];
+        payload.read_at(index * width, old)
+            .ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?;
+        if *old == bytes[..] { return Ok(()); }
+        payload.write_at(index * width, &bytes)
+            .ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?;
+        return store_appended(e, target, path, Some((row, a)), name, a.kind, a.domain, count, payload);
     }
-    let mut all = if single {
-        old_element.repeat(count)
-    } else {
-        e.bytes(Key::data(target.owner, data_old))?
-            .get(..count * width)
-            .ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?
-            .to_vec()
-    };
+    let old = a.element(0).ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?;
+    if old == bytes.as_slice() { return Ok(()); }
+    let mut all = old.repeat(count);
     all[index * width..(index + 1) * width].copy_from_slice(&bytes);
-    replace(e, target, path, name, count, &all, storage)
+    replace(e, target, path, name, count, &all, data.old())
 }
 
 fn replace(
@@ -361,16 +397,16 @@ fn replace(
     bytes: &[u8],
     _old_data_record: u64,
 ) -> Result<()> {
-    let i = gp::attributes(e.value(target)?, path)
-        .position(|a| a.name == name)
-        .ok_or_else(|| ShimError::missing(name))?;
+    let (i,kind)=gp::attributes(e.value(target)?,path).enumerate()
+        .find_map(|(i,a)|(a.name==name).then_some((i,a.kind)))
+        .ok_or_else(||ShimError::missing(name))?;
     let table_ptr = format!("{path}.dna_attributes");
     let old = u64::from_le_bytes(
         e.field(target, &table_ptr)?
             .try_into()
             .map_err(|_| ShimError::range("attribute pointer width"))?,
     );
-    let new = array(e, target.owner, count, bytes)?;
+    let new=array(e,target.owner,kind,count,bytes)?;
     let table = Key::data(target.owner, old);
     field(e, table, "Attribute", i, "storage_type", 0)?;
     field(e, table, "Attribute", i, "data", new.old)
@@ -474,7 +510,7 @@ pub(super) fn copy_map(
                 .and_then(|b| b.get(..size * n))
                 .ok_or_else(|| ShimError::range("truncated Grease Pencil attribute"))?
         };
-        let arr = array(e, target.owner, count, bytes)?;
+        let arr=array(e,target.owner,attr.kind,count,bytes)?;
         if attr.single() {
             e.int(arr, "is_single", 1)?;
         }
@@ -493,6 +529,7 @@ pub(super) fn zero(kind: AttrType) -> Json {
     match kind.0 {
         0 => json!(false),
         11 => json!([1, 0, 0, 0]),
+        12 => json!(""),
         8 => json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
         _ if kind.components() > 1 => json!(vec![0; kind.components()]),
         _ => json!(0),

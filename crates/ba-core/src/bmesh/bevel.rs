@@ -72,6 +72,7 @@ struct Profile {
     segments: usize,
     curve: f32,
     clamp: bool,
+    loop_slide: bool,
 }
 
 impl Profile {
@@ -135,16 +136,11 @@ impl Mesh {
         &self,
         sel: &Selection,
         profile: &Profile,
+        settings: &Value,
         edit_tags: Option<&mut [Vec<usize>; 3]>,
     ) -> Option<Self> {
         use ba_blend::mesh::Mesh as PolygonMesh;
 
-        // The modifier kernel carries UVs, but not arbitrary paint layers,
-        // shape keys or vertex weights. Keep the attribute-aware editor path
-        // for these until the shared bevel pool can interpolate them too.
-        if !self.attrs.is_empty() {
-            return None;
-        }
         let edge_indices: BTreeMap<_, _> = self.edges.iter().enumerate()
             .map(|(i, &[a, b])| (key(a, b), i as i32)).collect();
         let mut mesh = PolygonMesh {
@@ -167,10 +163,46 @@ impl Mesh {
         if uvs.iter().any(|&uv| uv != [0.; 2]) {
             mesh.uvs = uvs.into();
         }
+        // Seams and sharp edges steer the bevel and take its marks.
+        let mut source = std::borrow::Cow::Borrowed(&self.attrs);
+        for (name, wanted) in [("uv_seam", "mark_seam"), ("sharp_edge", "mark_sharp")] {
+            if let Some(attr) = self.attrs.edge_attrs.iter().find(|a| a.name == name) {
+                let marked: Vec<_> = self.edges.iter()
+                    .map(|&[a, b]| attr.values.get(&key(a, b)) == Some(&attrs::AttrElem::Bool(true)))
+                    .collect();
+                if name == "sharp_edge" {
+                    mesh.sharp_edge = marked;
+                } else {
+                    mesh.layers.push(ba_blend::mesh::AttributeLayer::from_bools(name, ba_blend::mesh::MeshDomain::Edge, &marked));
+                }
+            } else if flag(settings, wanted, false) {
+                source.to_mut().edge_attrs.push(attrs::EdgeDomainAttr {
+                    name: name.into(),
+                    data_type: 0,
+                    default: attrs::AttrElem::Bool(false),
+                    values: BTreeMap::new(),
+                });
+            }
+        }
+        let mut attrs = MeshAttrs::default();
         let output = crate::blend_bridge::bevel_edit_mesh(
             &mesh, sel.ids.iter().copied(), sel.domain == Domain::Vert,
-            profile.width, profile.segments, profile.curve, profile.clamp, edit_tags,
+            profile.width, profile.segments, profile.curve, profile.clamp, profile.loop_slide, settings, edit_tags,
+            Some((source.as_ref(), &mut attrs)),
         )?;
+        if flag(settings, "harden_normals", false)
+            && let Some(ba_blend::mesh::CustomNormals::Float(ba_blend::mesh::MeshDomain::Corner, normals)) = &output.custom_normals
+        {
+            attrs.corner_attrs.retain(|a| a.name != "custom_normal");
+            attrs.corner_attrs.push(attrs::CornerDomainAttr {
+                name: "custom_normal".into(),
+                data_type: 7,
+                default: attrs::AttrElem::Float3([0.; 3]),
+                values: output.face_offsets.windows(2)
+                    .map(|w| normals[w[0] as usize..w[1] as usize].iter().map(|&n| attrs::AttrElem::Float3(n)).collect())
+                    .collect(),
+            });
+        }
         Some(Self {
             positions: output.positions.into_iter().map(Vec3::from_array).collect(),
             edges: output.edges.into_iter().map(|e| e.map(|v| v as usize)).collect(),
@@ -182,7 +214,7 @@ impl Mesh {
                 material: output.material_indices.get(i).copied().unwrap_or_default() as u32,
                 smooth: !output.sharp_face.get(i).copied().unwrap_or_default(),
             }).collect(),
-            attrs: MeshAttrs::default(),
+            attrs,
         })
     }
 
@@ -194,6 +226,7 @@ impl Mesh {
             segments: count(op, "segments", 1, 1000)?,
             clamp: flag(op, "clamp_overlap", false),
             curve: number(op, "profile", 0.),
+            loop_slide: flag(op, "loop_slide", false),
         };
         ensure!(profile.width.is_finite() && profile.width >= 0., "invalid bevel offset");
         ensure!((0. ..=1.).contains(&profile.curve), "invalid bevel profile");
@@ -212,29 +245,21 @@ impl Mesh {
         let mut tags = std::array::from_fn(|_| Vec::new());
         if profile.width != 0. && !ids.is_empty() {
             let sel = Selection { domain, ids };
-            let output = self.blender_bevel(&sel, &profile, Some(&mut tags))
+            let output = self.blender_bevel(&sel, &profile, op, Some(&mut tags))
                 .context("the Blender bevel kernel cannot represent this mesh or its attributes")?;
             *self = output;
         }
         Ok(tags)
     }
 
-    /// Bevel a complete neighborhood without renumbering its original vertices
-    /// or rebuilding edges; the flat caller reconciles those against the mesh.
-    pub(crate) fn bevel_patch(&mut self, op: &Value) -> Result<()> {
-        let domain = if op["affect"] == "VERTICES" { Domain::Vert } else { Domain::Edge };
-        let sel = self.select(op, domain)?;
-        self.check_growth("bevel", op, &sel)?;
-        self.bevel(op, &sel)
-    }
-
     pub(super) fn bevel(&mut self, op: &Value, sel: &Selection) -> Result<()> {
         let mut profile = Profile {
             arcs: BTreeMap::new(),
             width: number(op, "offset", 0.0),
-            segments: count(op, "segments", 2, 32)?,
+            segments: count(op, "segments", 2, 1000)?,
             clamp: flag(op, "clamp_overlap", false),
             curve: number(op, "profile", 0.5),
+            loop_slide: flag(op, "loop_slide", false),
         };
         ensure!(
             profile.width.is_finite() && profile.width >= 0.,
@@ -244,6 +269,22 @@ impl Mesh {
             return Ok(());
         }
         let vertex = sel.domain == Domain::Vert;
+        if flag(op,"edit_bevel",false) {
+            let mut tags=Default::default();
+            let mut output=self.blender_bevel(sel,&profile,op,Some(&mut tags))
+                .context("the Blender bevel kernel cannot represent this mesh or its attributes")?;
+            let mut selection=EditSelection::from_mesh(&output);
+            for flags in &mut selection.flags { flags.fill(0); }
+            for &face in &tags[2] { selection.flags[2][face] = 1; }
+            selection.reconcile(&output, 4);
+            if vertex {
+                for &v in &tags[0] { selection.flags[0][v] = 1; }
+                for &edge in &tags[1] { selection.flags[1][edge] = 1; }
+            }
+            selection.attach(&mut output);
+            *self=output;
+            return Ok(());
+        }
         let mut selected = BTreeSet::new();
         let mut boundary_selected = BTreeSet::new();
         let mut incidence = BTreeMap::<Edge, usize>::new();
@@ -271,7 +312,20 @@ impl Mesh {
         if !vertex && selected.is_empty() {
             return Ok(());
         }
-        if boundary_selected.is_empty() && let Some(mesh) = self.blender_bevel(sel, &profile, None) {
+        let selection = self.attrs.point_attrs.iter().any(|a| a.name == ".select_vert")
+            || self.attrs.edge_attrs.iter().any(|a| a.name == ".select_edge")
+            || self.attrs.face_attrs.iter().any(|a| a.name == ".select_poly");
+        let mut tags: [Vec<usize>; 3] = Default::default();
+        if boundary_selected.is_empty()
+            && let Some(mut mesh) = self.blender_bevel(sel, &profile, op, selection.then_some(&mut tags))
+        {
+            if selection {
+                let mut selection = EditSelection::from_mesh(&mesh);
+                for (domain, indexes) in tags.into_iter().enumerate() {
+                    for i in indexes { selection.flags[domain][i] = 1; }
+                }
+                selection.attach(&mut mesh);
+            }
             *self = mesh;
             return Ok(());
         }

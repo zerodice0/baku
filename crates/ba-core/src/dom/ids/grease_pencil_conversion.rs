@@ -2,7 +2,7 @@ use super::*;
 use crate::dom::mesh::MeshGeometry;
 use crate::dom::render::grease_pencil::evaluated_drawing;
 use glam::Vec3;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 fn mesh_edges(positions: &[[f32; 3]], edges: &[[i32; 2]]) -> Vec<(Vec<usize>, bool)> {
     let mut adjacent = vec![Vec::<(usize, usize)>::new(); positions.len()];
@@ -225,40 +225,35 @@ impl NativeEngine {
                 let id = self.create(Kind::GreasePencil, &name)?;
                 self.gp_set(id, "stroke_depth_order", &json!("3D"))?;
                 self.gp_conversion_material(id, "Stroke", [0., 0., 0., 1.], [0.; 4])?;
-                let mut slots = HashMap::new();
+                // One fill material per distinct colour and name over every slot, after the stroke.
+                let mut remap = Vec::with_capacity(materials.len().max(1));
+                if faces {
+                    let mut fills: Vec<([f32; 4], String)> = Vec::new();
+                    for material in materials.iter().copied().chain(materials.is_empty().then_some(None)) {
+                        let record = material.and_then(|m| self.value(m).ok()).map_or_else(
+                            || ([1.; 4], "Empty Fill".to_owned()),
+                            |v| ([v.float("r"), v.float("g"), v.float("b"), v.float("a")], v.id_name().to_owned()),
+                        );
+                        remap.push(fills.iter().position(|fill| *fill == record).unwrap_or_else(|| {
+                            fills.push(record);
+                            fills.len() - 1
+                        }));
+                    }
+                    for (rgba, label) in fills {
+                        self.gp_conversion_material(id, &label, [0.; 4], rgba)?;
+                    }
+                }
+                if mesh.edges.is_empty() {
+                    return Ok(id);
+                }
+                let line_layer = self.gp_add_node(id, "Lines", false, None, true)?;
                 let f = self.frame();
                 if faces && mesh.face_offsets.len() > 1 {
                     let mut positions = Vec::with_capacity(mesh.corner_verts.len());
                     let mut indices = Vec::with_capacity(mesh.face_offsets.len() - 1);
                     for (i, w) in mesh.face_offsets.windows(2).enumerate() {
-                        let j = mesh.material_indices.get(i).copied().unwrap_or(0) as usize;
-                        let n = if let Some(n) = slots.get(&j) {
-                            *n
-                        } else {
-                            let (label, rgba) = materials
-                                .get(j)
-                                .and_then(|m| *m)
-                                .and_then(|m| self.value(m).ok())
-                                .map_or_else(
-                                    || ("Fill".into(), [0.8, 0.8, 0.8, 1.]),
-                                    |v| {
-                                        (
-                                            v.id_name().to_owned(),
-                                            [
-                                                v.float("r"),
-                                                v.float("g"),
-                                                v.float("b"),
-                                                v.float("a"),
-                                            ],
-                                        )
-                                    },
-                                );
-                            let n = slots.len() + 1;
-                            self.gp_conversion_material(id, &label, [0.; 4], rgba)?;
-                            slots.insert(j, n);
-                            n
-                        };
-                        indices.push(n);
+                        let slot = mesh.material_indices.get(i).map_or(0, |&m| m.max(0) as usize);
+                        indices.push(remap.get(slot).copied().unwrap_or(0) + 1);
                         positions.extend(
                             mesh.corner_verts[w[0] as usize..w[1] as usize]
                                 .iter()
@@ -328,9 +323,8 @@ impl NativeEngine {
                     looped.push(cyclic);
                 }
                 let cols = json!({"position":["FLOAT_VECTOR","POINT",positions],"radius":["FLOAT","POINT",vec![thickness/4000.;positions.len()]],"curve_type":["INT8","CURVE",vec![1;looped.len()]],"cyclic":["BOOLEAN","CURVE",looped]});
-                let l = self.gp_add_node(id, "Lines", false, None, true)?;
-                self.gp_edit_frame(l, "new", f, 0, false)?;
-                let d = self.gp_frame_drawing(l, f)?.unwrap();
+                self.gp_edit_frame(line_layer, "new", f, 0, false)?;
+                let d = self.gp_frame_drawing(line_layer, f)?.unwrap();
                 self.gp_define_drawing(d, &offsets, cols.as_object().unwrap(), 1.)?;
                 self.edit(|e| {
                     import_mesh_data(
@@ -358,8 +352,7 @@ impl NativeEngine {
         stroke: [f32; 4],
         fill: [f32; 4],
     ) -> Result<()> {
-        let m = self.create(Kind::Material, label)?;
-        self.gp_material_init(m)?;
+        let m = self.create_gp_material(label)?;
         let style = self.gp_ptr_get(m, "grease_pencil")?.unwrap();
         self.gp_set(style, "color", &json!(stroke))?;
         self.gp_set(style, "fill_color", &json!(fill))?;

@@ -3,6 +3,10 @@ use ba_blend::mesh::{CustomNormals, MeshDomain};
 use glam::{Mat3, Vec2};
 use parry3d::{bounding_volume::Aabb,math::Vector as BvhVector,partitioning::{Bvh,BvhBuildStrategy}};
 
+pub(in crate::blend_bridge::eval) const EDIT_BASIS:[&str;3]=[
+    ".ba_curve_edit_basis_x",".ba_curve_edit_basis_y",".ba_curve_edit_basis_z",
+];
+
 pub(in crate::blend_bridge::eval) fn read_controls(
     data: ba_blend::Value<'_>, budget: &mut usize,
 ) -> Result<Geo> {
@@ -30,9 +34,11 @@ pub(in crate::blend_bridge::eval) fn read_controls(
         attrs.push(Attr { name:attr.name,domain,data,storage:if attr.single {Storage::Single} else {Storage::Array} });
     }
     let materials = data.pointers("mat").take(data.int("totcol").clamp(0,32767) as usize).collect();
+    let mut layout=mesh_nodes::CurveLayout {ends:raw.ends,cyclic:cyclic.unwrap_or_else(||vec![false;count]),..Default::default()};
+    super::simzone_layers::read_custom_knots(data,&mut layout,budget)?;
     Ok(Geo {
         positions:raw.positions,attrs,materials,complete:raw.complete,
-        curves:Some(mesh_nodes::CurveLayout {ends:raw.ends,cyclic:cyclic.unwrap_or_else(||vec![false;count])}),
+        curves:Some(layout),
         ..Geo::default()
     })
 }
@@ -241,6 +247,8 @@ pub(super) fn deform(curves: &mut Geo, rest: &BlendMesh, deformed: &BlendMesh, r
             if let Data::Vector(values) = &mut attr.data {
                 if matches!(attr.name.as_str(),"handle_left"|"handle_right") {
                     for p in &mut values[range.clone()] { *p = matrix.transform_point3(Vec3::from_array(*p)).to_array(); }
+                } else if EDIT_BASIS.contains(&attr.name.as_str()) {
+                    for v in &mut values[range.clone()] { *v=matrix.transform_vector3(Vec3::from_array(*v)).to_array(); }
                 } else if attr.name == "custom_normal" {
                     for n in &mut values[range.clone()] { *n = matrix.transform_vector3(Vec3::from_array(*n)).normalize_or_zero().to_array(); }
                 }

@@ -60,8 +60,8 @@ fn oriented(e: &Edge, rev: bool) -> [Knot; 2] {
     })
 }
 
-pub(super) fn chain(edges: &[&Edge], join: bool, same_object: bool) -> Vec<Chain> {
-    chain_edges(edges, join, same_object, false)
+pub(super) fn chain_lineart(edges: &[&Edge], same_object: bool) -> Vec<Chain> {
+    chain_edges(edges, true, same_object, false, [true, false])
 }
 
 fn chain_edges(
@@ -69,6 +69,7 @@ fn chain_edges(
     join: bool,
     same_object: bool,
     parameter_editor: bool,
+    directions: [bool; 2],
 ) -> Vec<Chain> {
     let mut paths = Vec::new();
     if !join {
@@ -94,7 +95,7 @@ fn chain_edges(
         used[seed] = true;
         let mut points = VecDeque::from(oriented(e, false));
         let mut cyclic = false;
-        for backward in [false, true] {
+        for backward in directions {
             let mut current = seed;
             let mut rev = backward;
             loop {
@@ -400,7 +401,7 @@ fn len(chain: &Chain) -> f32 {
 pub(super) fn ordered(edges: &[&Edge], style: Value<'_>) -> Vec<Chain> {
     let flags = style.int("flag");
     let join = flags & (1 << 6) == 0;
-    let mut chains = chain_edges(edges, join, flags & 2 != 0, style.int("chaining") != 2);
+    let mut chains = chain_edges(edges, join, flags & 2 != 0, style.int("chaining") != 2, [false, true]);
     if join && style.int("chaining") == 2 {
         let rounds = style.int("rounds").clamp(1, 1000) as usize;
         for chain in &mut chains {
@@ -880,6 +881,7 @@ pub(super) struct Sample {
     pub rgba: [f32; 4],
     pub left: f32,
     pub right: f32,
+    pub arc: f32,
 }
 impl Sample {
     pub fn lerp(self, b: Self, t: f32) -> Self {
@@ -888,6 +890,7 @@ impl Sample {
             rgba: std::array::from_fn(|i| self.rgba[i] + (b.rgba[i] - self.rgba[i]) * t),
             left: self.left + (b.left - self.left) * t,
             right: self.right + (b.right - self.right) * t,
+            arc: self.arc + (b.arc - self.arc) * t,
         }
     }
 }
@@ -896,6 +899,7 @@ pub(super) struct Styled {
     pub points: Vec<Sample>,
     pub caps: i64,
     pub cyclic: bool,
+    pub length: f32,
 }
 
 fn blend(a: f32, b: f32, amount: f32, mode: i64) -> f32 {
@@ -1207,6 +1211,7 @@ pub(super) fn shade(
             rgba: [rgb[0], rgb[1], rgb[2], alpha.clamp(0., 1.)],
             left: (left * width + asym).max(0.),
             right: ((1. - left) * width - asym).max(0.),
+            arc: arc[i],
         });
     }
     let pattern = if style.int("flag") & 4 != 0 {
@@ -1220,6 +1225,7 @@ pub(super) fn shade(
                 points: samples,
                 cyclic: chain.cyclic,
                 caps: cap,
+                length: total,
             }];
         }
         let mut start = 0;
@@ -1231,6 +1237,7 @@ pub(super) fn shade(
                         points: samples[start..=i].to_vec(),
                         cyclic: false,
                         caps: 1,
+                        length: total,
                     });
                 }
                 start = i + 1;
@@ -1265,6 +1272,7 @@ pub(super) fn shade(
                 points: std::mem::take(&mut run),
                 cyclic: false,
                 caps: 1,
+                length: total,
             });
         }
     };
@@ -1296,6 +1304,7 @@ pub(super) fn shade(
             points: run,
             cyclic: false,
             caps: 1,
+            length: total,
         });
     }
     out

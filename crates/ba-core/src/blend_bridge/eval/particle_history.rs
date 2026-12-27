@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, mesh::Mesh, scene::Object};
 use ba_scene_graph::{Entity, Id, Scene};
 use glam::Mat4;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::{Arc, OnceLock}};
 
 fn id(old: u64) -> Id {
     let mut id = [0; 16];
@@ -32,23 +32,38 @@ pub(super) struct History<'a> {
     file: &'a Blend<'a>,
     dir: &'a Path,
     raw: Vec<Object>,
+    still: bool,
+    still_state: OnceLock<Arc<FrameState>>,
     work: usize,
+    cache_root: Arc<Path>,
 }
 
-pub(super) struct Frame {
+struct FrameState {
     objects: Vec<Object>,
     transforms: HashMap<u64, Mat4>,
     posed: rigs::Sample,
+}
+
+pub(super) struct Frame {
+    state: Arc<FrameState>,
     time: f32,
+    cache_root: Arc<Path>,
 }
 
 impl<'a> History<'a> {
     pub(super) fn new(file: &'a Blend<'a>, dir: &'a Path) -> Self {
+        let raw: Vec<_> = file.objects().collect();
+        let still = raw.iter().all(|object| {
+            !moving(file, object) && object.ty != ba_blend::scene::ObjectType::Armature
+        });
         Self {
             file,
             dir,
-            raw: file.objects().collect(),
+            raw,
+            still,
+            still_state: OnceLock::new(),
             work: 0,
+            cache_root: Arc::from(dir),
         }
     }
 
@@ -58,6 +73,19 @@ impl<'a> History<'a> {
             self.work <= 10_000_000,
             "particle animation sampling budget exceeded"
         );
+        self.sample_unbounded(time, pose)
+    }
+
+    pub(super) fn sample_unbounded(&self, time: f32, pose: bool) -> Result<Frame> {
+        let state = if self.still && !pose {
+            Arc::clone(self.still_state.get_or_init(|| Arc::new(self.sample_state(time, false))))
+        } else {
+            Arc::new(self.sample_state(time, pose))
+        };
+        Ok(Frame { state, time, cache_root: Arc::clone(&self.cache_root) })
+    }
+
+    fn sample_state(&self, time: f32, pose: bool) -> FrameState {
         let mut objects = self.raw.clone();
         let influences = animation::sample(self.file, &mut objects, time);
         let posed = if pose
@@ -93,30 +121,41 @@ impl<'a> History<'a> {
                     .map(|e| (o.old, matrix(e.transform)))
             })
             .collect();
-        Ok(Frame {
-            objects,
-            transforms,
-            posed,
-            time,
-        })
+        FrameState { objects, transforms, posed }
     }
 }
 
 impl Frame {
+    pub(super) fn objects(&self) -> impl Iterator<Item = &Object> {
+        self.state.objects.iter()
+    }
     pub(super) fn world(&self, file: &Blend<'_>, old: u64) -> Mat4 {
-        self.transforms
-            .get(&old)
+        self.state.transforms.get(&old)
             .copied()
             .unwrap_or_else(|| world(file, old))
     }
+    pub(super) fn cloth_rest(&self, file: &Blend<'_>, old: u64, stop: u64, index: usize) -> Result<Option<Vec<[f32; 3]>>> {
+        let state = &self.state;
+        let object = state.objects.iter().find(|o| o.old == old).context("missing cloth object")?;
+        let nodes = super::super::NodesContext::new(
+            &state.objects, &state.posed.skins, &state.transforms, &state.posed.poses,
+        ).with_simzone_dir(&self.cache_root).with_paint(self.time, None);
+        super::super::cloth_orco(file, object, stop, index, &nodes)
+    }
+
     pub(super) fn cage(&self, file: &Blend<'_>, old: u64, stop: u64, stack: bool) -> Result<Mesh> {
-        let object = self
-            .objects
+        self.cage_with_budget(file, old, stop, stack, &mut 2_000_000)
+    }
+    pub(super) fn cage_with_budget(
+        &self, file: &Blend<'_>, old: u64, stop: u64, stack: bool, remaining: &mut usize,
+    ) -> Result<Mesh> {
+        let state = &self.state;
+        let object = state.objects
             .iter()
             .find(|o| o.old == old)
             .context("missing particle sampling object")?;
         let mut source = file.mesh(object.data)?;
-        if !self.posed.skins.contains_key(&old)
+        if !state.posed.skins.contains_key(&old)
             && file.get(source.old).is_some_and(|m| m.ptr("key") != 0)
         {
             source.positions = shapes::positions_for_object(file, old, &source, self.time)?;
@@ -127,18 +166,18 @@ impl Frame {
             return Ok(source);
         }
         let nodes = super::super::NodesContext::new(
-            &self.objects,
-            &self.posed.skins,
-            &self.transforms,
-            &self.posed.poses,
-        );
+            &state.objects,
+            &state.posed.skins,
+            &state.transforms,
+            &state.posed.poses,
+        ).with_simzone_dir(&self.cache_root).with_paint(self.time, None);
         let (mesh, _) = super::super::hair_emitter_pair(
             file,
             &source,
             object,
             stop,
             stack,
-            &mut 2_000_000,
+            remaining,
             &nodes,
         )?;
         Ok(mesh)

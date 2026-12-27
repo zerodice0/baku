@@ -1,6 +1,6 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, edit::CacheOp};
 use ba_blend::Blend;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) mod grease_pencil;
 pub use grease_pencil::GpSelectionEdit;
@@ -177,6 +177,21 @@ fn collection_child_links(e: &Edit<'_>, parent: Key, child: u64) -> Result<Vec<K
     Ok(out)
 }
 
+fn object_collection_records<'a>(file: &'a ba_blend::Blend<'_>, object: u64, refs: impl Iterator<Item = ba_blend::codec::PointerBlock> + 'a) -> impl Iterator<Item = (Key, Key)> + 'a {
+    let sdna = file.dna().find("CollectionObject");
+    refs.filter_map(move |hit| {
+        if hit.meta.code != *b"DATA" || Some(hit.meta.sdna) != sdna { return None; }
+        let owner = file.get(hit.owner)?;
+        let collection = match file.id_block_meta(hit.owner)?.code {
+            code if code == *b"GR\0\0" => Key::id(hit.owner),
+            code if code == *b"SC\0\0" => Key::data(hit.owner, owner.ptr("master_collection")),
+            _ => return None,
+        };
+        let link = owner.local_get(hit.meta.old)?;
+        (link.ptr("ob") == object).then_some((collection, Key::data(hit.owner, hit.meta.old)))
+    })
+}
+
 fn collection_object_links(e: &Edit<'_>, collection: Key, object: u64) -> Result<Vec<Key>> {
     let data = e.collection_data(collection)?;
     Ok(data
@@ -325,8 +340,8 @@ fn scene_collections(
             continue;
         }
         collections.insert(key.old);
-        let data = e.collection_data(key)?;
-        for &(_, child) in &data.children {
+        for link in value.list("children") {
+            let child = link.ptr("collection");
             if child != 0 && !removed_collections.contains(&child) {
                 stack.push(Key::id(child));
             }
@@ -452,6 +467,16 @@ fn coll_info_objects(info: &CollInfo, out: &mut HashSet<u64>) {
 }
 
 
+fn add_collection_object(e: &mut Edit<'_>, collection: Key, object: u64) -> Result<()> {
+    let link = e.add(collection.owner, "CollectionObject", 1)?;
+    e.ptr(link, "ob", object)?;
+    int_if(e, link, "CollectionObject", "sort_index", -1)?;
+    int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
+    e.push(collection, "gobject", link)?;
+    e.note_collection_link_added(collection, link.old(), object);
+    Ok(())
+}
+
 fn remove_bases_from_scene(
     e: &mut Edit<'_>,
     scene: &SceneInfo,
@@ -559,12 +584,11 @@ fn scan_pointer_struct(
 
 // View3D camera and lock targets are weak UI references, including the
 // separate View3D record used by Local View.
-fn clear_view3d_object_links(e: &mut Edit<'_>, target: u64) -> Result<()> {
-    let file = e.file;
-    let Some(view3d) = file.dna().find("View3D") else {
+fn clear_view3d_object_links(e: &mut Edit<'_>, target: u64, refs: impl Iterator<Item = ba_blend::codec::PointerBlock>) -> Result<()> {
+    let Some(view3d) = e.file.dna().find("View3D") else {
         return Ok(());
     };
-    for reference in file.pointer_blocks(target) {
+    for reference in refs {
         let block = reference.meta;
         if block.sdna != view3d || block.code != *b"DATA" {
             continue;
@@ -681,7 +705,7 @@ fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<St
     None
 }
 
-fn set_object_defaults(e: &mut Edit<'_>, key: Key, empty: bool) -> Result<()> {
+fn set_object_defaults(e: &mut Edit<'_>, key: Key, object_type: i64) -> Result<()> {
     const IDENT4: [f32; 16] = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
@@ -692,10 +716,9 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key, empty: bool) -> Result<()> {
     }
     floats_if(e, key, "Object", "dsize", &[0.0, 0.0, 0.0])?;
     floats_if(e, key, "Object", "dscale", &[1.0, 1.0, 1.0])?;
-    if empty {
+    if object_type == 0 {
         floats_if(e, key, "Object", "ima_ofs", &[-0.5, -0.5])?;
     }
-    floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
     e.floats(key, "quat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "dquat", &[1.0, 0.0, 0.0, 0.0])?;
     e.floats(key, "rotAxis", &[0.0, 1.0, 0.0])?;
@@ -703,19 +726,29 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key, empty: bool) -> Result<()> {
     e.floats(key, "parentinv", &IDENT4)?;
     e.floats(key, "constinv", &IDENT4)?;
     e.int(key, "rotmode", 1)?;
+    int_if(e, key, "Object", "protectflag", 1 << 10)?;
+    int_if(e, key, "Object", "flag", 1 << 11)?; // OB_FLAG_USE_SIMULATION_CACHE
+    floats_if(e, key, "Object", "shadow_terminator_geometry_offset", &[0.1])?;
+    floats_if(e, key, "Object", "parent_bone_head_tail_factor", &[1.0])?;
     e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
     e.floats(key, "empty_drawsize", &[1.0])?;
     floats_if(e, key, "Object", "dupfacesca", &[1.0])?;
     e.int(key, "empty_drawtype", 2)?; // OB_EMPTY_PLAINAXES
     int_if(e, key, "Object", "dt", 5)?;
     int_if(e, key, "Object", "duplicator_visibility_flag", 3)?;
-    e.int(key, "trackflag", 1)?;
-    e.int(key, "upflag", 2)?;
+    let optical = matches!(object_type, 10 | 11 | 12);
+    e.int(key, "trackflag", if optical { 5 } else { 1 })?;
+    e.int(key, "upflag", if optical { 1 } else { 2 })?;
+    if object_type == 10 {
+        let restrict = if has_field(e, "Object", "visibility_flag") { "visibility_flag" } else { "restrictflag" };
+        int_if(e, key, "Object", restrict, (1 << 3) | (1 << 10))?;
+    }
+    if object_type == 30 { int_if(e, key, "Object", "dtx", 1 << 10)?; }
     e.int(key, "lay", 1)?;
     Ok(())
 }
 
-pub(super) fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
+pub(super) fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<Key> {
     let owner = scene.owner;
     let master = e.add(owner, "Collection", 1)?;
     e.string(master, "id.name", "GRScene Collection")?;
@@ -729,13 +762,38 @@ pub(super) fn init_scene(e: &mut Edit<'_>, scene: Key) -> Result<()> {
     view_layers::init_empty(e, scene, master)?;
 
     let tools = e.add(owner, "ToolSettings", 1)?;
+    for (field, value) in [
+        ("object_flag", 1), ("selectmode", 1), ("uv_flag", 1), ("uv_selectmode", 1),
+        ("uvcalc_iterations", 10), ("gpencil_v3d_align", 1), ("gpencil_v2d_align", 1),
+        ("annotate_v3d_align", 33), ("annotate_thickness", 3), ("autokey_mode", 2),
+        ("transform_pivot_point", 3), ("snap_node_mode", 128), ("snap_mode", 256),
+        ("snap_uv_mode", 256), ("snap_anim_mode", 1), ("snap_playhead_mode", 24),
+        ("snap_flag", 768), ("snap_flag_seq", 1), ("snap_flag_anim", 1),
+        ("snap_transform_mode_flag", 1), ("snap_face_nearest_steps", 1), ("auto_normalize", 1),
+        ("multipaint", 1), ("weightuser", 1), ("snap_mode_tools", 2111), ("plane_axis", 2),
+        ("snap_step_seconds", 1), ("snap_step_frames", 2), ("playhead_snap_distance", 20),
+        ("fix_to_cam_flag", 7),
+    ] {
+        int_if(e, tools, "ToolSettings", field, value)?;
+    }
+    for (field, value) in [
+        ("vgroup_weight", 1.0), ("doublimit", 0.001), ("uvcalc_margin", 0.001),
+        ("uvcalc_weight_factor", 1.0), ("proportional_size", 1.0), ("select_thresh", 0.01),
+        ("snap_angle_increment_2d", 5.0_f32.to_radians()),
+        ("snap_angle_increment_2d_precision", 1.0_f32.to_radians()),
+        ("snap_angle_increment_3d", 5.0_f32.to_radians()),
+        ("snap_angle_increment_3d_precision", 1.0_f32.to_radians()),
+    ] {
+        floats_if(e, tools, "ToolSettings", field, &[value])?;
+    }
+    e.string(tools, "uvcalc_weight_group", "uv_importance")?;
     e.ptr(scene, "toolsettings", tools.old())?;
-    Ok(())
+    Ok(tools)
 }
 
-fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()> {
+fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str, material_nodes: bool) -> Result<()> {
     match kind {
-        Kind::Object => set_object_defaults(e, key, true)?,
+        Kind::Object => set_object_defaults(e, key, 0)?,
         Kind::ParticleSettings => super::nested::particles::defaults(e, key)?,
         Kind::Texture => super::nested::particles::texture_defaults(e, key)?,
         Kind::GreasePencil => grease_pencil::defaults(e, key)?,
@@ -772,10 +830,16 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             int_if(e, key, "Material", "blend_flag", 1 << 6)?;
             e.int(key, "flag", 0)?;
             if e.file.dna().find("bNodeTree").is_some() {
-                let tree = super::shader_slots::write_default_shader_tree(e, key.old())?;
+                let tree = if material_nodes {
+                    super::shader_slots::write_default_shader_tree(e, key.old())?
+                } else {
+                    super::shader_slots::write_empty_shader_tree(e, key.old())?
+                };
                 e.ptr(key, "nodetree", tree.old)?;
                 int_if(e, key, "Material", "use_nodes", 1)?;
-                e.note_default_material(key.old());
+                if material_nodes {
+                    e.note_default_material(key.old());
+                }
             }
         }
         Kind::ShaderNodeTree => {
@@ -1101,17 +1165,46 @@ impl NativeEngine {
         let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
             let unique = super::unique_name(e.file, kind, name)?;
             let key = e.add_id(kind, &unique)?;
-            set_defaults(e, kind, key, &unique)?;
+            set_defaults(e, kind, key, &unique, true)?;
             if kind == Kind::Mesh {
                 e.note_mesh_topology(key.old, super::MeshTopologyProof::Typed);
             }
             Ok(key)
         })?;
         let handle = self.handle(key)?;
-        if kind == Kind::World && self.document().dna().find("bNodeTree").is_some() {
-            self.enable_world_nodes(handle)?;
+        if self.document().dna().find("bNodeTree").is_some() {
+            match kind {
+                Kind::World => self.enable_world_nodes(handle)?,
+                Kind::Light => self.initialize_light_nodes(handle)?,
+                _ => {}
+            }
         }
         Ok(handle)
+    }
+
+    /// A material with an empty node tree, as `BKE_material_add` makes it.
+    pub fn create_bare_material(&mut self, name: &str) -> Result<Handle> {
+        let key = self.edit(|e| {
+            let unique = super::unique_name(e.file, Kind::Material, name)?;
+            let key = e.add_id(Kind::Material, &unique)?;
+            set_defaults(e, Kind::Material, key, &unique, false)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    pub fn create_gp_material(&mut self, name: &str) -> Result<Handle> {
+        self.transaction(|this| {
+            let key = this.edit(|e| {
+                let unique = super::unique_name(e.file, Kind::Material, name)?;
+                let key = e.add_id(Kind::Material, &unique)?;
+                set_defaults(e, Kind::Material, key, &unique, false)?;
+                Ok(key)
+            })?;
+            let material = this.handle(key)?;
+            this.gp_material_init(material)?;
+            Ok(material)
+        })
     }
 
     pub fn create_unlinked_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
@@ -1130,7 +1223,7 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
-            set_object_defaults(e, object, object_type == 0)?;
+            set_object_defaults(e, object, object_type)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
@@ -1151,12 +1244,33 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// The collection new objects are linked to: the view layer's active one,
+    /// or the scene's master collection when that is not editable.
+    pub fn active_collection(&mut self) -> Result<Handle> {
+        let scene = self.active_scene()?;
+        let master = self
+            .ptr(scene, "master_collection")?
+            .ok_or_else(|| ShimError::missing("active scene has no master collection"))?;
+        Ok(match self.apidata_layer_collection(self.view_layer()?)? {
+            Some(layer) => self.ptr(layer, "collection")?.filter(|&collection| {
+                self.value(collection).is_ok_and(|c| c.ptr("id.lib") == 0 && c.ptr("id.override_library") == 0)
+            }).unwrap_or(master),
+            None => master,
+        })
+    }
+
     pub fn create_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
         let scene = self.active_scene()?;
         let master = self
             .ptr(scene, "master_collection")?
             .ok_or_else(|| ShimError::missing("active scene has no master collection"))?;
         self.writable(scene)?;
+        let master = match self.apidata_layer_collection(self.view_layer()?)? {
+            Some(layer) => self.ptr(layer, "collection")?.filter(|&collection| {
+                self.value(collection).is_ok_and(|c| c.ptr("id.lib") == 0 && c.ptr("id.override_library") == 0)
+            }).unwrap_or(master),
+            None => master,
+        };
         self.writable(master)?;
         let (object_type, data_old) = if let Some(data) = data {
             let value = self.value(data)?;
@@ -1174,7 +1288,7 @@ impl NativeEngine {
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
             e.note_object_created(object.old());
-            set_object_defaults(e, object, object_type == 0)?;
+            set_object_defaults(e, object, object_type)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
@@ -1348,6 +1462,16 @@ impl NativeEngine {
         Ok(true)
     }
 
+    /// Direct memberships of one object, including scene master collections.
+    pub fn object_collections(&self, object: Handle) -> Result<Vec<Handle>> {
+        object_target(self, object)?;
+        let mut seen = HashSet::new();
+        self.doc.cache.object_collection_links(self.document(), object.old()).into_iter()
+            .filter(|(collection, _)| seen.insert(*collection))
+            .map(|(collection, _)| self.handle(collection))
+            .collect()
+    }
+
     pub fn link_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
         let collection = collection_target(self, collection)?;
         self.writable(collection)?;
@@ -1355,16 +1479,12 @@ impl NativeEngine {
         let collection_key = collection.key;
         let typed = self.doc.mesh_topology.as_ref()
             .is_some_and(|edits| edits.new_objects.contains(&object_old));
+        self.materialize_pending_link()?;
+        if self.collection_contains_object(collection, object)? {
+            return Err(fail("object is already linked to the collection"));
+        }
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
-            if !collection_object_links(e, collection_key, object_old)?.is_empty() {
-                return Err(fail("object is already linked to the collection"));
-            }
-            let link = e.add(collection_key.owner, "CollectionObject", 1)?;
-            e.ptr(link, "ob", object_old)?;
-            int_if(e, link, "CollectionObject", "sort_index", -1)?;
-            int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
-            e.push(collection_key, "gobject", link)?;
-            e.note_collection_link_added(collection_key, link.old(), object_old);
+            add_collection_object(e, collection_key, object_old)?;
 
             let empty_removed: HashSet<u64> = HashSet::new();
             let objects = HashSet::from([object_old]);
@@ -1381,6 +1501,101 @@ impl NativeEngine {
             }
             if typed {
                 e.note_topology_neutral();
+            }
+            Ok(())
+        })
+    }
+
+    /// Link the selected objects and optionally remove their local memberships in one scene.
+    pub fn link_or_move_collection_objects(
+        &mut self, destination: Handle, objects: &[Handle], from: Option<Handle>,
+    ) -> Result<()> {
+        self.materialize_pending_link()?;
+        let destination = collection_target(self, destination)?;
+        self.writable(destination)?;
+        let root = from.map(|from| collection_target(self, from)).transpose()?;
+        let mut visited = HashSet::new();
+        let mut removals = HashMap::new();
+        let mut changes = Vec::new();
+        for &object in objects {
+            if !visited.insert(object) || self.object_collection_dependency_cycle(object, destination)? {
+                continue;
+            }
+            let old = object_target(self, object)?;
+            let links = self.doc.cache.object_collection_links(self.document(), old);
+            let add = !links.iter().any(|&(collection, _)| collection == destination.key);
+            let mut remove = Vec::new();
+            let mut retain = Vec::new();
+            for (collection, link) in links {
+                let remove_here = if let Some(root) = root.filter(|_| collection != destination.key) {
+                    if let Some(&remove) = removals.get(&collection) {
+                        remove
+                    } else {
+                        let handle = self.handle(collection)?;
+                        let record = self.value(handle)?;
+                        let remove = record.ptr("id.lib") == 0 && record.ptr("id.override_library") == 0
+                            && self.object_collection_contains_collection(root, handle)?;
+                        if remove { self.writable(handle)?; }
+                        removals.insert(collection, remove);
+                        remove
+                    }
+                } else { false };
+                if remove_here { remove.push((collection, link)); }
+                else { retain.push(collection); }
+            }
+            if add || !remove.is_empty() { changes.push((object.key, add, remove, retain)); }
+        }
+        if changes.is_empty() { return Ok(()); }
+        self.edit(|e| {
+            for (object, add, remove, _) in &changes {
+                if *add { add_collection_object(e, destination.key, object.old())?; }
+                for &(collection, old) in remove {
+                    let key = Key::data(collection.owner, old);
+                    e.unlink(collection, "gobject", key)?;
+                    e.delete(key)?;
+                    e.note_collection_link_removed(collection, old, object.old());
+                }
+            }
+            for scene in scene_infos(e)? {
+                for &(object, add, _, _) in &changes {
+                    if add {
+                        super::nested::rigid::linked_object(e, scene.scene, destination.key, object)?;
+                    }
+                }
+                let Some(master) = scene.master else { continue; };
+                for &layer in &scene.view_layers {
+                    let mut included = HashSet::new();
+                    let mut stack: Vec<_> = e.value(layer)?.list("layer_collections").collect();
+                    if stack.is_empty() {
+                        included = scene_collections(e, master, &HashSet::new())?;
+                    } else {
+                        let mut seen = HashSet::new();
+                        while let Some(node) = stack.pop() {
+                            if node.int("flag") & (1 << 4) != 0 || !seen.insert(node.old()) { continue; }
+                            included.insert(node.ptr("collection"));
+                            stack.extend(node.list("layer_collections"));
+                        }
+                    }
+                    let mut added = HashSet::new();
+                    let mut removed = HashSet::new();
+                    let destination_included = included.contains(&destination.old());
+                    for (object, add, remove, retain) in &changes {
+                        if *add && destination_included {
+                            added.insert(object.old());
+                        } else if remove.iter().any(|(key, _)| included.contains(&key.old()))
+                            && !retain.iter().any(|key| included.contains(&key.old()))
+                        {
+                            removed.insert(object.old());
+                        }
+                    }
+                    if !removed.is_empty() {
+                        let info = SceneInfo { scene: scene.scene, master: scene.master, view_layers: vec![layer] };
+                        remove_bases_from_scene(e, &info, &removed)?;
+                    }
+                    if !added.is_empty() {
+                        add_bases_to_views(e, scene.scene.owner, &[layer], &added, false)?;
+                    }
+                }
             }
             Ok(())
         })
@@ -1414,16 +1629,17 @@ impl NativeEngine {
         if self.try_unlink_created_in_transaction(collection_key, object_old)? {
             return Ok(());
         }
+        self.materialize_pending_link()?;
+        let memberships = self.doc.cache.object_collection_links(self.document(), object_old);
+        if !memberships.iter().any(|&(key, _)| key == collection_key) {
+            return Err(fail("object is not linked to the collection"));
+        }
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
-            let links = collection_object_links(e, collection_key, object_old)?;
-            if links.is_empty() {
-                return Err(fail("object is not linked to the collection"));
-            }
-            let skip_links: HashSet<Key> = links.iter().copied().collect();
-            for link in &links {
-                e.unlink(collection_key, "gobject", *link)?;
-                e.delete(*link)?;
-                e.note_collection_link_removed(collection_key, link.old(), object_old);
+            for &(_, old) in memberships.iter().filter(|&&(key, _)| key == collection_key) {
+                let link = Key::data(collection_key.owner, old);
+                e.unlink(collection_key, "gobject", link)?;
+                e.delete(link)?;
+                e.note_collection_link_removed(collection_key, old, object_old);
             }
             let empty_removed: HashSet<u64> = HashSet::new();
             let objects = HashSet::from([object_old]);
@@ -1431,32 +1647,62 @@ impl NativeEngine {
                 let Some(master) = scene.master else {
                     continue;
                 };
-                let still_reachable = match e.object_collections(object_old) {
-                    Some(collections) => {
-                        if collections
-                            .iter()
-                            .all(|collection| *collection == collection_key.old)
-                        {
-                            false
-                        } else {
-                            let reachable = scene_collections(e, master, &empty_removed)?;
-                            collections.iter().any(|collection| {
-                                *collection != collection_key.old
-                                    && reachable.contains(collection)
-                            })
-                        }
-                    }
-                    None => {
-                        let (_, reachable) =
-                            scene_reachable(e, master, &skip_links, &empty_removed)?;
-                        reachable.contains(&object_old)
-                    }
+                let still_reachable = if memberships.iter().all(|&(key, _)| key == collection_key) {
+                    false
+                } else {
+                    let reachable = scene_collections(e, master, &empty_removed)?;
+                    memberships.iter().any(|&(key, _)| key != collection_key && reachable.contains(&key.old))
                 };
                 if !still_reachable {
                     let _ = remove_bases_from_scene(e, &scene, &objects)?;
                 }
             }
             Ok(())
+        })
+    }
+
+    pub fn light_linking_drop(&mut self,collection:Handle,receiver:Handle,target:Handle,location:&str)->Result<()> {
+        let collection=collection_target(self,collection)?;
+        self.writable(collection)?;
+        let (list,field,first,last)=match self.kind(receiver)? {
+            Kind::Collection=>("children","collection","children.first","children.last"),
+            Kind::Object=>("gobject","ob","gobject.first","gobject.last"),
+            _=>return Err(ShimError::rna_type("expected a light linking receiver")),
+        };
+        self.transaction(|e|{
+            if !e.value(collection)?.list(list).any(|v|v.ptr(field)==receiver.old()) {
+                if list=="children" {e.link_child(collection,receiver)?;}
+                else {e.link_object(collection,receiver)?;}
+            }
+            e.edit(|e|{
+                let raw=e.value(collection.key)?;
+                let item=raw.list(list).find(|row|row.ptr(field)==receiver.old())
+                    .ok_or_else(||ShimError::missing("light linking receiver"))?;
+                let anchor=if location!="INTO" {
+                    raw.list(list).find(|row|row.ptr(field)==target.old())
+                        .map(|r|Key::data(collection.owner(),r.old()))
+                }else{None};
+                let before=location=="BEFORE";
+                let prepend=anchor.is_none()&&location!="INTO"&&list=="gobject";
+                let item_key=Key::data(collection.owner(),item.old());
+                let needs_move=if let Some(anchor)=anchor {
+                    item.old()!=anchor.old()&&if before {item.ptr("next")!=anchor.old()}else{item.ptr("prev")!=anchor.old()}
+                }else if prepend {item.ptr("prev")!=0}else{item.ptr("next")!=0};
+                if item.int("light_linking.link_state")!=0 {e.int(item_key,"light_linking.link_state",0)?;}
+                if !needs_move {return Ok(());}
+                e.unlink(collection.key,list,item_key)?;
+                let Some(anchor)=anchor else {
+                    return if prepend {e.prepend(collection.key,list,item_key)}else{e.push(collection.key,list,item_key)};
+                };
+                let other=e.value(anchor)?.ptr(if before {"prev"}else{"next"});
+                let (prev,next)=if before {(other,anchor.old())}else{(anchor.old(),other)};
+                let side=if before {"next"}else{"prev"};
+                if other!=0 { e.ptr(Key::data(collection.owner(),other),side,item_key.old())?; }
+                else { e.ptr(collection.key,if before {first}else{last},item_key.old())?; }
+                e.ptr(anchor,if before {"prev"}else{"next"},item_key.old())?;
+                e.ptr(item_key,"prev",prev)?;
+                e.ptr(item_key,"next",next)
+            })
         })
     }
 
@@ -1582,12 +1828,168 @@ impl NativeEngine {
         self.remove_id(handle, false).map(|_| ())
     }
 
+    /// Unlink multiple objects in a single edit, updating each affected view once.
+    pub fn remove_objects_unlinking(&mut self, objects: &[Handle]) -> Result<usize> {
+        for &object in objects { self.writable(object)?; }
+        self.unlink_object_batch(objects, None).map(|(cleared, _)| cleared)
+    }
+
+    /// Object Delete skips protected IDs without rolling back deletions of their neighbors.
+    pub fn delete_objects_in_scene(
+        &mut self, objects: &[Handle], scene: Option<Handle>, warnings: &mut Vec<String>,
+    ) -> Result<usize> {
+        let file = self.document();
+        let mut allowed = Vec::with_capacity(objects.len());
+        for &object in objects {
+            let row = self.value(object)?;
+            let old = object_target(self, object)?;
+            let name = row.id_name();
+            if row.int("id.tag") & 2 != 0 {
+                warnings.push(format!("Cannot delete indirectly linked object '{name}'"));
+                continue;
+            }
+            let mut indirect = false;
+            let mut protected = false;
+            let mut memberships = 0;
+            for (collection, _) in object_collection_records(file, old, file.pointer_blocks(old)) {
+                if let Ok(value) = collection.value(file) {
+                    memberships += 1;
+                    protected |= value.follow("id.override_library").is_some_and(|info| info.ptr("reference") != 0)
+                        || value.int("id.flag") & (1 << 12) != 0;
+                    indirect |= value.ptr("id.lib") != 0;
+                }
+            }
+            if protected {
+                warnings.push(format!("Cannot delete object '{name}' as it is used by override collections"));
+                continue;
+            }
+            let users = row.int("id.us") - i64::from(row.int("id.flag") & (1 << 9) != 0);
+            if users.max(memberships) <= 1 && row.int("id.tag") & (1 << 4) == 0 {
+                indirect |= file.pointer_blocks(old).any(|hit| hit.owner != old
+                    && file.get(hit.owner).is_some_and(|owner| owner.ptr("id.lib") != 0));
+                if indirect {
+                    let scene_name = self.value(scene.unwrap_or(self.active_scene()?))?.id_name();
+                    warnings.push(format!("Cannot delete object '{name}' from scene '{scene_name}', indirectly used objects need at least one user"));
+                    continue;
+                }
+            }
+            allowed.push(object);
+        }
+        self.unlink_object_batch(&allowed, scene).map(|(_, changed)| changed)
+    }
+
+    fn unlink_object_batch(&mut self, objects: &[Handle], scene: Option<Handle>) -> Result<(usize, usize)> {
+        if objects.is_empty() { return Ok((0, 0)); }
+        if let Some(scene) = scene { self.writable(scene)?; }
+        let mut unique = HashSet::with_capacity(objects.len());
+        for &object in objects { unique.insert(object_target(self, object)?); }
+        self.edit(|e| {
+            let refs = e.file.id_referrers_to(&unique);
+            let mut skip = HashSet::new();
+            let mut doomed = Vec::with_capacity(unique.len());
+            let mut changed = 0;
+            let mut affected = std::collections::BTreeMap::<u64, HashSet<u64>>::new();
+            let mut reachable = HashMap::<u64, HashSet<u64>>::new();
+            let base = e.file.dna().find("Base");
+            let mut local_collections = None;
+            let mut memberships = Vec::new();
+            let empty = HashSet::new();
+            for &old in &unique {
+                let hits = refs.get(&old).map_or(&[][..], Vec::as_slice);
+                memberships.clear();
+                memberships.extend(object_collection_records(e.file, old, hits.iter().copied()));
+                let row = e.value(Key::id(old))?;
+                let users = row.int("id.us") - i64::from(row.int("id.flag") & 512 != 0);
+                let local = if let Some(scene) = scene && users.max(memberships.len() as i64) > 1 {
+                    if local_collections.is_none() {
+                        let scene = scene_info(e.value(scene.key)?);
+                        local_collections = Some(scene.master.map(|master| scene_collections(e, master, &empty))
+                            .transpose()?.unwrap_or_default());
+                    }
+                    local_collections.as_ref()
+                } else { None };
+                if local.is_none() {
+                    let object = Key::id(old);
+                    let data = Key::id(e.value(object)?.ptr("data"));
+                    if let Ok(value) = e.value(data) && value.field("id.us").is_some() && value.ptr("id.lib") == 0 {
+                        let next = value.int("id.us").saturating_sub(1).max(i64::from(value.int("id.flag") & 512 != 0));
+                        e.int(data, "id.us", next)?;
+                    }
+                    clear_view3d_object_links(e, old, hits.iter().copied())?;
+                    e.note_object_deleted(old);
+                    doomed.push(old);
+                }
+                let mut unlinked = 0i64;
+                for &(collection, link) in &memberships {
+                    if local.is_none_or(|local| local.contains(&collection.old)
+                        && e.value(collection).is_ok_and(|value| value.ptr("id.lib") == 0 && value.ptr("id.override_library") == 0))
+                        && skip.insert((link.owner, link.old))
+                    {
+                        unlinked += 1;
+                        e.unlink(collection, "gobject", link)?;
+                        e.delete(link)?;
+                        e.note_collection_link_removed(collection, link.old(), old);
+                    }
+                }
+                changed += 1;
+                if local.is_some() {
+                    if unlinked == 0 { continue; }
+                    e.int(Key::id(old), "id.us", row.int("id.us").saturating_sub(unlinked).max(0))?;
+                }
+                for hit in hits {
+                    if hit.meta.code != *b"DATA" || Some(hit.meta.sdna) != base
+                        || e.file.id_block_meta(hit.owner).is_none_or(|block| block.code != *b"SC\0\0")
+                    { continue; }
+                    if local.is_some() {
+                        let collections = match reachable.entry(hit.owner) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let scene = scene_info(e.value(Key::id(hit.owner))?);
+                                entry.insert(scene.master.map(|master| scene_collections(e, master, &empty))
+                                    .transpose()?.unwrap_or_default())
+                            }
+                        };
+                        if memberships.iter().any(|(collection, link)| !skip.contains(&(link.owner, link.old))
+                            && collections.contains(&collection.old))
+                        { continue; }
+                    }
+                    affected.entry(hit.owner).or_default().insert(old);
+                }
+            }
+            for (scene, removed) in affected {
+                let record = e.value(Key::id(scene))?;
+                for base in remove_bases_from_scene(e, &scene_info(record), &removed)? {
+                    skip.insert((base.owner, base.old));
+                }
+            }
+            let mut cleared = 0;
+            if doomed.len() != unique.len() {
+                unique.clear();
+                unique.extend(doomed.iter().copied());
+            }
+            for object in doomed {
+                let hits = refs.get(&object).map_or(&[][..], Vec::as_slice);
+                cleared += unlink::rewrite_pointers_from(e, object, 0, hits.iter().copied(), |owner, block, _|
+                    !unique.contains(&owner) && !skip.contains(&(owner, block)))?;
+                e.delete(Key::id(object))?;
+            }
+            Ok((cleared, changed))
+        })
+    }
+
     fn remove_id(&mut self, handle: Handle, do_unlink: bool) -> Result<usize> {
-        self.writable(handle)?;
+        self.remove_id_impl(handle, do_unlink, false)
+    }
+
+    pub(super) fn remove_id_impl(&mut self, handle: Handle, do_unlink: bool, linked: bool) -> Result<usize> {
+        if !linked { self.writable(handle)?; }
         let kind = {
             let value = self.value(handle)?;
             Kind::from_type(value.ty())
         };
+        if kind == Kind::Object && do_unlink && !linked {
+            return self.remove_objects_unlinking(std::slice::from_ref(&handle));
+        }
         if handle.key.owner != handle.key.old {
             return Err(ShimError::unsupported(format!(
                 "cannot remove embedded {} data",
@@ -1667,9 +2069,9 @@ impl NativeEngine {
                     let mut cleared = 0;
                     for owner in owners {
                         let object = engine.handle(Key::id(owner))?;
-                        cleared += engine.remove_id(object, true)?;
+                        cleared += engine.remove_id_impl(object, true, linked)?;
                     }
-                    Ok(cleared + engine.remove_id(handle, true)?)
+                    Ok(cleared + engine.remove_id_impl(handle, true, linked)?)
                 });
             }
         }
@@ -1758,7 +2160,8 @@ impl NativeEngine {
                             skip_entries.insert((base.owner, base.old));
                         }
                     }
-                    clear_view3d_object_links(e, old)?;
+                    let file = e.file;
+                    clear_view3d_object_links(e, old, file.pointer_blocks(old))?;
                     e.note_object_deleted(old);
                 }
                 Kind::Collection => {

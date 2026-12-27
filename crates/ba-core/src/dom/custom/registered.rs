@@ -114,6 +114,155 @@ impl Writer<'_, '_> {
     }
 }
 
+pub enum ListEntryEdit {
+    Insert(usize),
+    Remove(usize),
+    Move {from:usize,to:usize},
+}
+
+impl NativeEngine {
+    pub fn ui_list_property_len(&self,handle:Handle,name:&str)->Result<Option<usize>> {
+        Ok(self.ui_list_property(handle,name)?.map(|p|p.int("len").max(0) as usize))
+    }
+
+    fn ui_list_member(&self,handle:Handle,name:&str,ty:u8)->Result<Option<ba_blend::Value<'_>>> {
+        let raw=self.value(handle)?;
+        if raw.ty()=="IDProperty"&&raw.int("type")==i64::from(IDP_GROUP) {
+            return Ok(read_only_find_child(raw,name)?.filter(|p|p.int("type")==i64::from(ty)));
+        }
+        for field in ["id.system_properties","system_properties","system_idproperties","id.properties","prop"] {
+            if let Some(group)=raw.follow(field)
+                &&let Some(prop)=read_only_find_child(group,name)?.filter(|p|p.int("type")==i64::from(ty))
+            {
+                return Ok(Some(prop));
+            }
+        }
+        Ok(None)
+    }
+
+    fn ui_list_property(&self,handle:Handle,name:&str)->Result<Option<ba_blend::Value<'_>>> {
+        self.ui_list_member(handle,name,IDP_IDPARRAY)
+    }
+
+    pub fn ui_list_group(&self,handle:Handle,name:&str)->Result<Option<Handle>> {
+        self.ui_list_member(handle,name,IDP_GROUP)?
+            .map(|group|self.handle(Key::data(handle.owner(),group.old()))).transpose()
+    }
+
+    pub fn ui_list_group_index(&self,group:Handle,name:&str)->Result<Option<i64>> {
+        if self.value(group)?.ty()!="IDProperty" {return Ok(None);}
+        Ok(self.ui_list_member(group,name,IDP_INT)?.map(|row|row.int("data.val")))
+    }
+
+    pub fn ui_list_set_group_index(&mut self,group:Handle,name:&str,index:i64)->Result<()> {
+        self.writable(group)?;
+        let row=self.ui_list_member(group,name,IDP_INT)?.ok_or_else(||ShimError::missing("UI list active index"))?;
+        let key=Key::data(group.owner(),row.old());
+        self.edit(|e|e.int(key,"data.val",index))
+    }
+
+    pub fn ui_list_edit_property(&mut self,handle:Handle,name:&str,op:ListEntryEdit,initialize:bool)->Result<()> {
+        use super::{free_meta, read_meta_at};
+        self.writable(handle)?;
+        self.transaction(|engine| {
+            if engine.ui_list_property(handle,name)?.is_none() {
+                if !initialize || !matches!(op,ListEntryEdit::Insert(0)) {return Err(ShimError::missing("UI list collection"));}
+                let raw=engine.value(handle)?;
+                let nested=raw.ty()=="IDProperty"&&raw.int("type")==i64::from(IDP_GROUP);
+                let first=RegisteredProperty::Collection(vec![Vec::new()]);
+                if !nested&&raw.field("id.system_properties").is_some() {
+                    if let Some(root)=raw.follow("id.system_properties")
+                        &&read_only_find_child(root,name)?.is_some()
+                    {
+                        return Err(ShimError::rna_type("UI list path does not name a collection"));
+                    }
+                    return engine.system_idprops_set(handle,&[(name,first)]);
+                }
+                let group=if nested {raw}
+                    else if let Some(group)=super::system_property_path(raw).and_then(|path|raw.follow(path)) {group}
+                    else {return Err(ShimError::missing("UI list collection owner"));};
+                if read_only_find_child(group,name)?.is_some() {
+                    return Err(ShimError::rna_type("UI list path does not name a collection"));
+                }
+                let owner=handle.owner();
+                let parent=Key::data(owner,group.old());
+                let len=group.int("len");
+                return engine.edit(|edit|{
+                    let layout=Layout::load(edit.file.dna())?;
+                    let (flag_offset,_)=field_span(edit.file.dna(),"IDProperty","flag")?;
+                    let (group_last_offset,_)=field_span(edit.file.dna(),"IDProperty","data.group.last")?;
+                    let row=edit.add(owner,"IDProperty",1)?;
+                    Writer {edit,owner,layout,flag_offset,group_last_offset}.property(row,name,&first,0)?;
+                    edit.push(parent,"data.group",row)?;
+                    edit.int(parent,"len",len+1)
+                });
+            }
+            let source=engine.ui_list_property(handle,name)?.ok_or_else(||ShimError::missing("UI list collection"))?;
+            let owner=handle.owner();
+            let prop=Key::data(owner,source.old());
+            let old_array=source.ptr("data.pointer");
+            let len=source.int("len").max(0) as usize;
+            let (new_len,from,to)= match op {
+                ListEntryEdit::Insert(at) if at<=len=>(len.checked_add(1).ok_or_else(||ShimError::range("UI list length"))?,None,at),
+                ListEntryEdit::Remove(at) if at<len=>(len-1,Some(at),usize::MAX),
+                ListEntryEdit::Move {from,to} if from<len&&to<len=>{
+                    if from==to {return Ok(());}
+                    (len,Some(from),to)
+                }
+                _=>return Err(ShimError::range("UI list index")),
+            };
+            let len_i32=i32::try_from(new_len).map_err(|_|ShimError::range("UI list length"))?;
+            let layout=Layout::load(engine.document().dna())?;
+            let header=engine.document().header();
+            let data_key=Key::data(owner,old_array);
+            engine.edit(|e|{
+                if let ListEntryEdit::Move {from,to}=op {
+                    let bytes=e.bytes_mut(data_key)?;
+                    let lo=from.min(to)*layout.elem_size;
+                    let hi=(from.max(to)+1)*layout.elem_size;
+                    let rows=bytes.get_mut(lo..hi).ok_or_else(||ShimError::invalid("truncated UI list array"))?;
+                    if from<to {rows.rotate_left(layout.elem_size);}else{rows.rotate_right(layout.elem_size);}
+                    return Ok(());
+                }
+                let deleted=matches!(op,ListEntryEdit::Remove(_));
+                let bytes=if len==0 {Vec::new()}else{e.bytes(data_key)?.to_vec()};
+                let row=|i|bytes.get(i*layout.elem_size..(i+1)*layout.elem_size)
+                    .ok_or_else(||ShimError::invalid("truncated UI list array"));
+                if deleted {
+                    let from=from.expect("removed row");
+                    let meta=read_meta_at(&bytes,&layout,header,from*layout.elem_size)?;
+                    free_meta(e,&layout,header,owner,row(from)?,&meta,true,1)?;
+                }
+                let next=if new_len==0 {0}else{
+                    let next=e.add(owner,"IDProperty",new_len)?;
+                    let (flag_offset,_)=field_span(e.file.dna(),"IDProperty","flag")?;
+                    let mut remaining=(0..len).filter(|i|Some(*i)!=from);
+                    let out=e.bytes_mut(next)?;
+                    for (i,dest) in out.chunks_exact_mut(layout.elem_size).enumerate() {
+                        if i==to {
+                            if let Some(from)=from {dest.copy_from_slice(row(from)?);}
+                            else{
+                                dest[layout.type_off]=IDP_GROUP;
+                                dest[flag_offset..][..2].copy_from_slice(
+                                    &match header.endian {
+                                        ba_blend::Endian::Little=>(IDP_FLAG_STATIC_TYPE as i16).to_le_bytes(),
+                                        ba_blend::Endian::Big=>(IDP_FLAG_STATIC_TYPE as i16).to_be_bytes(),
+                                    });
+                            }
+                        }else if let Some(i)=remaining.next() {dest.copy_from_slice(row(i)?);}
+                    }
+                    next.old
+                };
+                e.ptr(prop,"data.pointer",next)?;
+                e.int(prop,"len",i64::from(len_i32))?;
+                e.int(prop,"totallen",i64::from(len_i32))?;
+                if old_array!=0 {e.delete(data_key)?;}
+                Ok(())
+            })
+        })
+    }
+}
+
 impl NativeEngine {
     /// Read a registered property without exposing it as a user custom property.
     pub fn system_idprop_get(&self, handle: Handle, key: &str) -> Result<Option<JsonValue>> {

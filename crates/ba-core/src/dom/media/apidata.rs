@@ -6,12 +6,22 @@ use std::{
 };
 
 type CachedPixels = (Handle, u64, i64, Option<PathBuf>, Arc<ImagePixels>);
+struct CachedPaintRows {
+    image: Handle,
+    tile: Option<i64>,
+    before: u64,
+    revision: u64,
+    bounds: [usize; 4],
+    rows: ba_imaging::png_rows::PaintRows,
+}
 
 /// The last requested buffer stays resident for pixel-wise reads. Availability survives
 /// replacing that working buffer, as the document can regenerate its managed image buffers.
 #[derive(Default)]
 pub(in crate::dom) struct ApiImageBuffers {
     last: Option<CachedPixels>,
+    paint_rows: Option<CachedPaintRows>,
+    render_result: Option<(Handle, Arc<ImagePixels>)>,
     available: HashMap<Handle, bool>,
 }
 
@@ -34,6 +44,64 @@ pub(super) fn png_resolution(mut bytes: &[u8]) -> Option<[f32; 2]> {
     }
     None
 }
+pub(super) fn jpeg_resolution(bytes:&[u8]) -> Option<[f32;2]> {
+    let mut rest=bytes.strip_prefix(b"\xFF\xD8")?;
+    loop {
+        rest=rest.strip_prefix(b"\xFF")?;
+        let (&marker,tail)=rest.split_first()?;
+        rest=tail;
+        if marker==0xFF { continue; }
+        if matches!(marker,0xD9|0xDA) { return None; }
+        let length=usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+        if length<2 { return None; }
+        let body=rest.get(2..length)?;
+        if marker==0xE0 && let Some(jfif)=body.strip_prefix(b"JFIF\0").filter(|p|p.len()>=7) {
+            let scale=match jfif[2] {1=>1./0.0254,2=>100.,_=>return None};
+            return Some([3,5].map(|i|f32::from(u16::from_be_bytes([jfif[i],jfif[i+1]]))*scale))
+                .filter(|v|v.iter().all(|&v|v>0.));
+        }
+        rest=rest.get(length..)?;
+    }
+}
+
+pub(super) fn tiff_resolution(bytes:&[u8]) -> Option<[f32;2]> {
+    let little=match bytes.get(..4)? { b"II*\0"=>true,b"MM\0*"=>false,_=>return None };
+    let u16_at=|i:usize| {
+        let a=bytes.get(i..i.checked_add(2)?)?.try_into().ok()?;
+        Some(if little{u16::from_le_bytes(a)}else{u16::from_be_bytes(a)})
+    };
+    let u32_at=|i:usize| {
+        let a=bytes.get(i..i.checked_add(4)?)?.try_into().ok()?;
+        Some(if little{u32::from_le_bytes(a)}else{u32::from_be_bytes(a)})
+    };
+    let dir=u32_at(4)? as usize;
+    let n=usize::from(u16_at(dir)?);
+    let mut resolution=[0.;2];
+    let mut unit=2;
+    for row in 0..n {
+        let at=dir.checked_add(2+row*12)?;
+        if u32_at(at+4)?!=1 { continue; }
+        match (u16_at(at)?,u16_at(at+2)?) {
+            (tag @ (282|283),5)=>{
+                let p=u32_at(at+8)? as usize;
+                resolution[usize::from(tag-282)]=u32_at(p)? as f32/u32_at(p.checked_add(4)?)? as f32;
+            }
+            (296,3)=>unit=u16_at(at+8)?,
+            _=>{}
+        }
+    }
+    let scale=match unit {2=>1./0.0254,3=>100.,_=>return None};
+    resolution.iter().all(|&v|v.is_finite()&&v>0.).then(||resolution.map(|v|v*scale))
+}
+
+pub(super) fn exr_resolution(bytes:&[u8]) -> Option<[f32;2]> {
+    let metadata=exr::meta::MetaData::read_from_buffered(bytes,false).ok()?;
+    let header=metadata.headers.first()?;
+    let x=header.own_attributes.horizontal_density.unwrap_or(72.)/0.0254;
+    let y=x*header.shared_attributes.pixel_aspect;
+    (x>0. && y>0. && x.is_finite() && y.is_finite()).then_some([x,y])
+}
+
 fn srgb(x: f32) -> f32 {
     if x < 0.04045 {
         x / 12.92
@@ -268,10 +336,88 @@ impl NativeEngine {
             .apidata_buffers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if source.is_none() && let Some((image, pixels)) = &state.render_result && *image == h {
+            return Some(Arc::clone(pixels));
+        }
         let (handle, rev, f, path, pixels) = state.last.as_ref()?;
         (*handle == h && *rev == self.authored_rev() && *f == frame && path.as_deref() == source)
             .then(|| Arc::clone(pixels))
     }
+    pub(in crate::dom) fn apidata_store_render_pixels(&self, image: Handle, pixels: Arc<ImagePixels>) {
+        let mut state = self.doc.apidata_buffers.lock().unwrap_or_else(|e| e.into_inner());
+        state.available.insert(image, true);
+        state.render_result = Some((image, pixels));
+    }
+
+    pub(super) fn retain_image_user_pixels(&self, image: Handle, previous_rev: u64) {
+        let mut state = self.doc.apidata_buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((handle, rev, _, _, _)) = &mut state.last
+            && *handle == image && *rev == previous_rev
+        {
+            *rev = self.authored_rev();
+        }
+    }
+
+    /// Remove the cache's reference before editing an owned image buffer. The
+    /// authored image remains unchanged and can be decoded again if editing fails.
+    pub fn apidata_take_pixels(&self, pixels: Arc<ImagePixels>) -> ImagePixels {
+        let mut state = self.doc.apidata_buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if state.last.as_ref().is_some_and(|(_, _, _, _, entry)| Arc::ptr_eq(entry, &pixels)) {
+            state.last = None;
+        }
+        drop(state);
+        Arc::unwrap_or_clone(pixels)
+    }
+
+    /// A generated solid canvas can synthesize untouched compressed row bands
+    /// directly. A packed payload, even on a generated image, takes precedence.
+    pub fn apidata_is_unpainted_solid(&self, image: Handle, number: Option<i64>) -> Result<bool> {
+        let v = self.value(image)?;
+        let tile = if let Some(n) = number {
+            if v.list("packedfiles").any(|p| p.int("tile_number") == n && p.int("view") == 0) {
+                return Ok(false);
+            }
+            let Some(tile) = v.list("tiles").find(|t| t.int("tile_number") == n) else { return Ok(false); };
+            if tile.int("gen_flag") & 2 == 0 { return Ok(false); }
+            tile
+        } else {
+            if v.int("source") != 4 || v.ptr("packedfile") != 0 || v.ptr("packedfiles.first") != 0 {
+                return Ok(false);
+            }
+            v.follow("tiles.first").filter(|t| t.int("gen_x") > 0).unwrap_or(v)
+        };
+        Ok(tile.int("gen_type") == 0)
+    }
+
+    pub fn apidata_store_paint_rows(
+        &mut self, image: Handle, tile: Option<i64>, pixels: ImagePixels,
+        changed: &[bool], bounds: [usize; 4], solid: Option<[f32; 4]>,
+    ) -> Result<()> {
+        let before = self.authored_rev();
+        let previous = {
+            let mut state = self.doc.apidata_buffers.lock().unwrap_or_else(|e| e.into_inner());
+            state.paint_rows.take().and_then(|cache| {
+                (cache.image == image && cache.tile == tile && cache.revision == before).then_some(cache.rows)
+            })
+        };
+        let (rows, encoded) = ba_imaging::png_rows::PaintRows::update(
+            [pixels.width, pixels.height], &pixels.rgba, changed, solid, previous,
+        ).map_err(ShimError::value)?;
+        self.image_editor_store_pixels(image, tile, &encoded)?;
+        self.apidata_remember_pixels(image, tile.unwrap_or(0), None, pixels);
+        let mut state = self.doc.apidata_buffers.lock().unwrap_or_else(|e| e.into_inner());
+        state.paint_rows = Some(CachedPaintRows { image, tile, before, revision: self.authored_rev(), bounds, rows });
+        Ok(())
+    }
+
+    /// Bounds in bottom-origin canvas pixels, available only for the exact
+    /// preceding texture revision. Readers that missed an edit get a full image.
+    pub fn apidata_paint_bounds(&self, image: Handle, tile: Option<i64>) -> Option<(u64, [usize; 4])> {
+        let state = self.doc.apidata_buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let p = state.paint_rows.as_ref()?;
+        (p.image == image && p.tile == tile && p.revision == self.authored_rev()).then_some((p.before,p.bounds))
+    }
+
     pub fn apidata_remember_pixels(
         &self,
         h: Handle,
@@ -315,6 +461,10 @@ impl NativeEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         state.available.insert(h, false);
+        if state.paint_rows.as_ref().is_some_and(|x| x.image == h) { state.paint_rows = None; }
+        if state.render_result.as_ref().is_some_and(|x| x.0 == h) {
+            state.render_result = None;
+        }
         if state.last.as_ref().is_some_and(|x| x.0 == h) {
             state.last = None;
         }
@@ -325,6 +475,7 @@ impl NativeEngine {
     }
     pub fn apidata_image_buffers_free(&mut self, h: Handle) -> Result<()> {
         self.writable(h)?;
+        if self.value(h)?.int("source")==1 {self.image_editor_clear_file_passes(h);}
         if self.image_is_ephemeral_packed(h) {
             let v = self.value(h)?;
             let rows: Vec<_> = v
@@ -408,7 +559,17 @@ impl NativeEngine {
         h: Handle,
         number: Option<i64>,
     ) -> Result<Option<ImagePixels>> {
+        self.apidata_inline_view(h,number,0)
+    }
+
+    pub fn apidata_inline_view(&self,h:Handle,number:Option<i64>,view:usize) -> Result<Option<ImagePixels>> {
         let v = self.value(h)?;
+        if view!=0 {
+            let number=number.or_else(||v.follow("tiles.first").map(|tile|tile.int("tile_number"))).unwrap_or(1001);
+            let data=v.list("packedfiles").find(|p|p.int("view")==view as i64 && (v.int("source")!=6 || p.int("tile_number")==number))
+                .and_then(|p|p.follow("packedfile")).and_then(|p|p.data("data")?.get(..usize::try_from(p.int("size")).ok()?));
+            return data.map(ImagePixels::from_encoded).transpose();
+        }
         if v.int("source") == 6 {
             let tile = if let Some(n) = number {
                 v.list("tiles").find(|tile| tile.int("tile_number") == n)
@@ -437,8 +598,8 @@ impl NativeEngine {
             }
             return Ok(None);
         }
-        if let Some(bytes) = self.image_packed_bytes(h)? {
-            return ImagePixels::from_encoded(&bytes).map(Some);
+        if let Some(bytes) = self.image_packed_slice(h)? {
+            return ImagePixels::from_encoded(bytes).map(Some);
         }
         if v.int("source") == 4
             || (v.int("source") == 6

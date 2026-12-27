@@ -48,7 +48,7 @@ pub(in crate::blend_bridge) fn mirror_axis_matrix(
     affine(itmp * flip * tmp)
 }
 
-pub(super) fn bounds_size(mesh: &BlendMesh) -> Option<Vec3> {
+pub(in crate::blend_bridge) fn bounds_size(mesh: &BlendMesh) -> Option<Vec3> {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     for point in &mesh.positions {

@@ -119,7 +119,8 @@ fn snapshot(geo: &Geo, materials: &HashMap<u64, String>) -> Result<Json> {
             continue;
         }
         if let Some(volume) = &g.volume {
-            let grids = volume.grids()?.grids.iter().map(|(name, grid)| {
+            let mut budget = usize::MAX;
+            let grids = volume.grids(&mut budget)?.grids.iter().map(|(name, grid)| {
                 (name.clone(), json!(["FLOAT", matrix_json(grid.transform)]))
             }).collect::<serde_json::Map<_, _>>();
             out.insert("volume".into(), json!({ "grids": grids }));
@@ -482,12 +483,10 @@ fn parity_evaluated_volume_and_hair_sidecars() {
     let instanced = get("volume_instances");
     let hair = get("deformed_native");
     let copies = get("strand_instances");
+    let archive = get("archive_grid_probe");
     let (_, warnings) = bridge::lower_existing_blend_cached(&file,std::path::Path::new(""),namespace,document,Some(&cache)).unwrap();
-    assert!(!warnings.iter().any(|w|[only.name.as_str(),mixed.name.as_str(),instanced.name.as_str(),hair.name.as_str(),copies.name.as_str()].iter().any(|name|w.contains(name))),
-        "{warnings:?}");
-    assert!(warnings.iter().any(|w|w.contains("archive_grid_probe")
-        && w.contains("Read archived density") && w.contains("imported_openvdb")
-        && w.contains("cannot read OpenVDB grids")),"{warnings:?}");
+    assert!(!warnings.iter().any(|w|[&only,&mixed,&instanced,&hair,&copies,&archive].iter()
+        .any(|object|w.contains(object.name.as_str()))), "{warnings:?}");
     let pure_payload = {
         let guard = cache.0.lock().unwrap();
         let saved = guard.last.as_ref().unwrap();
@@ -495,6 +494,8 @@ fn parity_evaluated_volume_and_hair_sidecars() {
         assert!(only.volume_only);
         assert!(only.rows[0].payload.starts_with(b"BAGRD001"));
         assert_eq!(saved.meshes[&key(b"evaluated",mixed.old)].mesh.indices.len(),12);
+        assert!(saved.meshes.get(&key(b"evaluated",archive.old))
+            .is_none_or(|part|part.mesh.positions.is_empty()&&part.mesh.indices.is_empty()));
         let instance = &saved.evaluated_volumes[&key(b"evaluated",instanced.old)];
         assert_eq!(instance.rows.len(),2);
         assert_eq!(instance.rows[1].local_transform.w_axis.x,3.0);
@@ -762,7 +763,7 @@ fn parity_curves_and_hair_grooming() {
     assert_vec3_near(strand.positions[0],[0.25,0.25,5.0],1e-4,"deform root");
     assert_vec3_near(strand.positions[1],[0.25,0.25,6.0],1e-4,"deform tip");
     let circle = gn_curves::poly(gn_primitives::circle_coords(6,0.02).collect(),true);
-    let proxy = gn_curves::sweep(&strand,&strand,Some(&circle),&[1.,0.25],false,&mut 1000).unwrap();
+    let proxy = gn_curves::sweep(&strand,&strand,&circle,&[1.,0.25],false,&mut 1000).unwrap();
     assert_eq!(proxy.positions.len(),12);
     assert_eq!(proxy.face_count(),6);
 
@@ -822,8 +823,30 @@ fn parity_volumes_and_sdf_grids() {
     let _ = gn_volume::sdf_grid_mean(&s1, 1, 1);
     let _ = gn_volume::sdf_grid_median(&s1, 1, 1);
     let _ = gn_volume::sdf_grid_smooth(&s1, 1, 0);
-    let pts = gn_volume::grid_to_points(&s1, ".anon.", &mut budget).unwrap();
+    let pts = gn_grid_ops::grid_to_points(&s1, None, ".anon.", &mut budget).unwrap();
     assert!(pts.cloud && !pts.positions.is_empty());
+}
+
+#[test]
+fn gn_grid_points_order_tiles_before_leaf_voxels() {
+    let budget = &mut 100_000;
+    let mut grid = gn_grid_ops::allocate(Mat4::IDENTITY, 0.0, [-1, 0, 0], [8, 7, 7], budget).unwrap();
+    grid.active.fill(true);
+    grid.values.fill(4.0);
+    let Value::Grid(Some(mut grid)) = gn_grid_ops::prune(Value::Grid(Some(Rc::new(grid))), 1, Scalar::Float(0.0), budget).unwrap()
+        else { panic!("expected float grid") };
+    let pts = gn_grid_ops::grid_to_points(&grid, None, "", budget).unwrap();
+    assert_eq!(pts.positions.len(), 129);
+    assert_eq!(pts.positions[..3], [[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 1.0]]);
+    assert_eq!(pts.positions[65], [8.0, 0.0, 0.0]);
+    let Data::Int(extents) = &pts.attr("Extent").unwrap().data else { panic!("expected extents"); };
+    assert_eq!(extents[0], 8);
+    assert!(extents[1..].iter().all(|&v| v == 1));
+    Rc::make_mut(&mut grid).tiles.clear();
+    let voxels = gn_grid_ops::grid_to_points(&grid, None, "", budget).unwrap();
+    assert_eq!(voxels.positions.len(), 640);
+    assert_eq!(voxels.positions[64], [0.0, 0.0, 0.0]);
+    assert_eq!(voxels.positions[576], [8.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -924,7 +947,7 @@ fn perf_smoke_large_sdf_and_curves() {
     assert!(mesh.positions.len()>1000);
     let guides = Geo {
         positions: vec![[0.,0.,0.],[0.,0.2,1.],[1.,0.,0.],[1.,-0.2,1.]],
-        curves: Some(CurveLayout { ends: vec![2,4], cyclic: vec![false;2] }),
+        curves: Some(CurveLayout { ends: vec![2,4], cyclic: vec![false;2], ..Default::default() }),
         ..Geo::default()
     };
     let points = Geo {

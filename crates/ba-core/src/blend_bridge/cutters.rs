@@ -38,7 +38,7 @@ pub(super) struct ResolvedCutter {
 /// evaluated parent matrices.
 #[allow(dead_code)]
 pub(super) fn collection(file: &Blend<'_>, old: u64, skip: u64) -> Result<Vec<Object>> {
-    let resolved = collection_resolved(file, None, old, skip, &|_, obj| {
+    let resolved = collection_resolved(file, None, old, skip, true, &|_, obj| {
         Mat4::from_cols_array_2d(&obj.matrix_world)
     })?;
     Ok(resolved.into_iter().map(|c| c.object).collect())
@@ -90,14 +90,14 @@ fn resolve_id<'a>(
     Ok((file_idx, old, doc, value))
 }
 
-/// Resolve a Collection pointer (local or linked) to mesh cutter objects,
-/// recursively traversing nested child collections and expanding
-/// collection-instancing empties (`OB_DUPLICOLLECTION`).
+/// Resolve nested collections to mesh cutters. An exact modifier's collection
+/// iterator visits object members, not their evaluated collection instances.
 pub(super) fn collection_resolved<'a>(
     root: &'a Blend<'a>,
     linked: Option<&'a LinkedFiles<'a>>,
     old: u64,
     skip: u64,
+    expand_instances: bool,
     world_of: &dyn Fn(usize, &Object) -> Mat4,
 ) -> Result<Vec<ResolvedCutter>> {
     ensure!(old != 0, "missing boolean collection");
@@ -112,6 +112,7 @@ pub(super) fn collection_resolved<'a>(
         old,
         skip,
         None,
+        expand_instances,
         world_of,
         &mut seen_direct_collections,
         &mut seen_direct_objects,
@@ -129,6 +130,7 @@ fn collect_recursive<'a>(
     start_old: u64,
     skip: u64,
     instance_xform: Option<Mat4>,
+    expand_instances: bool,
     world_of: &dyn Fn(usize, &Object) -> Mat4,
     seen_collections: &mut HashSet<(usize, u64)>,
     seen_objects: &mut HashSet<(usize, u64)>,
@@ -190,7 +192,7 @@ fn collect_recursive<'a>(
                     collection.id_name()
                 )
             })?;
-            if object.ty == ObjectType::Empty
+            if expand_instances && object.ty == ObjectType::Empty
                 && object.transflag & OB_DUPLICOLLECTION != 0
                 && object.instance_collection != 0
             {
@@ -228,6 +230,7 @@ fn collect_recursive<'a>(
                     inst_old,
                     skip,
                     Some(next_xform),
+                    expand_instances,
                     world_of,
                     &mut inst_seen_cols,
                     &mut inst_seen_objs,

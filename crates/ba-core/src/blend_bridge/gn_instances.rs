@@ -265,37 +265,37 @@ fn copy_slice(dst: &mut Data, at: usize, src: &Data) {
     }
 }
 
-fn fill_slice(dst: &mut Data, at: usize, value: &Data) {
+fn fill_slice(dst: &mut Data, range: std::ops::Range<usize>, value: &Data) {
     match dst {
         Data::Bool(d) => {
             let v = match value {
                 Data::Bool(v) => v.first().copied().unwrap_or(false),
                 _ => false,
             };
-            d[at..].fill(v);
+            d[range].fill(v);
         }
         Data::Int(d) => {
             let v = match value {
                 Data::Int(v) => v.first().copied().unwrap_or(0),
                 _ => 0,
             };
-            d[at..].fill(v);
+            d[range].fill(v);
         }
         Data::Float(d) => {
             let v = match value {
                 Data::Float(v) => v.first().copied().unwrap_or(0.0),
                 _ => 0.0,
             };
-            d[at..].fill(v);
+            d[range].fill(v);
         }
         Data::Vector(d) => {
             let v = match value {
                 Data::Vector(v) => v.first().copied().unwrap_or([0.0; 3]),
                 _ => [0.0; 3],
             };
-            d[at..].fill(v);
+            d[range].fill(v);
         }
-        Data::Matrix(d) => d[at..].fill(match value {
+        Data::Matrix(d) => d[range].fill(match value {
             Data::Matrix(v) => v.first().copied().unwrap_or_default(),
             _ => Mat4::IDENTITY,
         }),
@@ -358,8 +358,14 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
         instances
     };
     let mut curve_component = None;
+    let mut used = vec![false; instances.references.len()];
     for &handle in &instances.handles {
-        let Some(Some(geo)) = instances.references.get(handle as usize) else { continue; };
+        if let Some(value) = used.get_mut(handle as usize) { *value = true; }
+    }
+    for reference in instances.references.iter().zip(&used).filter_map(|(geo, used)| {
+        used.then_some(geo.as_ref()).flatten()
+    }) {
+        let geo = reference.as_ref();
         if !geo.positions.is_empty() {
             let component = (geo.curves.is_some(), geo.cloud);
             ensure!(curve_component.is_none_or(|old| old == component), "mixed geometry instance realization requires component separation");
@@ -387,10 +393,9 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
     // Unique referenced meshes by pointer, in reference order.
     let mut unique: Vec<Rc<Geo>> = Vec::new();
     let mut ref_to_unique: Vec<Option<usize>> = Vec::with_capacity(instances.references.len());
-    let used: std::collections::HashSet<i32> = instances.handles.iter().copied().collect();
-    for (index, reference) in instances.references.iter().enumerate() {
+    for (reference, used) in instances.references.iter().zip(used) {
         match reference {
-            Some(geo) if used.contains(&(index as i32)) => {
+            Some(geo) if used => {
                 if let Some(idx) = unique.iter().position(|u| Rc::ptr_eq(u, geo)) {
                     ref_to_unique.push(Some(idx));
                 } else {
@@ -403,7 +408,6 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
     }
     struct Task {
         mesh: usize,
-        transform: Mat4,
         instance: usize,
         id: u32,
     }
@@ -490,7 +494,6 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
         };
         tasks.push(Task {
             mesh: idx,
-            transform: instances.transforms[i],
             instance: i,
             id,
         });
@@ -577,6 +580,9 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
     }
     for (attr_i, (name, domain, kind)) in ordered.iter().enumerate() {
         let total = dst_domain_size[idx(*domain)];
+        // Bezier handles are positions: they follow the transform of their instance.
+        let handles = *domain == Domain::Point && curve_component.is_some_and(|c| c.0)
+            && matches!(name.as_str(), "handle_left" | "handle_right");
         // Try the single-value output path.
         let mut all_single = true;
         let mut first: Option<Data> = None;
@@ -607,7 +613,7 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
                 first = Some(value);
             }
         }
-        if all_single && all_equal {
+        if all_single && all_equal && !handles {
             let v = first.unwrap_or_else(|| zeros(*kind, 1));
             out_attrs.push(Attr {
                 name: name.clone(),
@@ -623,25 +629,18 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
             let mesh = &unique[task.mesh];
             let len = domain_size(mesh, *domain);
             match &mesh_fields[task.mesh][attr_i] {
-                Some(field) => {
-                    let src = if field.data.len() == len {
-                        field.data.clone()
-                    } else if field.data.len() == 1 {
-                        fill_data(*kind, &field.data, len)
-                    } else {
-                        // A single storage attribute usually carries the full domain.
-                        fill_data(*kind, &scalar_of(&field.data, 0), len)
-                    };
-                    copy_slice(&mut data, at, &src);
-                }
+                Some(field) if field.data.len() == len => copy_slice(&mut data, at, &field.data),
+                Some(field) => fill_slice(&mut data, at..at + len, &field.data),
                 None => {
-                    let value = match fallback(task.instance, name, *kind) {
-                        Some(v) => v,
-                        None => zeros(*kind, 1),
-                    };
-                    let mut slice = zeros(*kind, len);
-                    fill_slice(&mut slice, 0, &value);
-                    copy_slice(&mut data, at, &slice);
+                    if let Some(value) = fallback(task.instance, name, *kind) {
+                        fill_slice(&mut data, at..at + len, &value);
+                    }
+                }
+            }
+            if handles && let Data::Vector(values) = &mut data {
+                let transform = instances.transforms[task.instance];
+                for v in &mut values[at..at + len] {
+                    *v = transform.transform_point3(Vec3::from_array(*v)).to_array();
                 }
             }
             at += len;
@@ -721,21 +720,21 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
     let mut corner_edges: Vec<i32> = Vec::with_capacity(dst_domain_size[3]);
     let mut face_offsets: Vec<i32> = Vec::new();
     let mut corners_total = 0i32;
-    let mut curves = curve_component.is_some_and(|c|c.0).then(|| super::mesh_nodes::CurveLayout {
-        ends: Vec::new(),
-        cyclic: Vec::new(),
-    });
+    let mut curves = curve_component.is_some_and(|c|c.0).then(super::mesh_nodes::CurveLayout::default);
     for task in &tasks {
         let mesh = &unique[task.mesh];
         let vert_off = positions.len() as i32;
         let edge_off = edges.len() as i32;
         if let Some(output) = &mut curves {
             let layout = mesh.curves.as_ref().context("missing curve layout")?;
+            let offset=output.ends.len();
+            output.knots.extend(layout.knots.iter().map(|(&i,k)|(offset+i,k.clone())));
             output.ends.extend(layout.ends.iter().map(|&end| end + positions.len()));
             output.cyclic.extend_from_slice(&layout.cyclic);
         }
+        let transform = instances.transforms[task.instance];
         for &p in &mesh.positions {
-            let v = task.transform.transform_point3(Vec3::from_array(p));
+            let v = transform.transform_point3(Vec3::from_array(p));
             positions.push(v.to_array());
         }
         for &e in &mesh.edges {
@@ -769,10 +768,10 @@ pub(super) fn realize_with_ids(instances:&Instances,budget:&mut usize,ids:Option
     }
     let geo = Geo {
         positions,
-        edges,
-        corner_verts,
-        corner_edges,
-        face_offsets,
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
+        face_offsets: face_offsets.into(),
         attrs: out_attrs,
         active_uv: tasks.iter().find_map(|task| unique[task.mesh].active_uv.clone()),
         unmodeled,

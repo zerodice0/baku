@@ -87,7 +87,8 @@ fn id(v: Value<'_>) -> Option<Value<'_>> {
     if v.ty() == "ID" {
         Some(v)
     } else {
-        v.field("id")
+        // Only the embedded struct: `bNode.id` and similar are pointers to another ID.
+        v.field("id").filter(|id| id.ty() == "ID" && id.bytes().len() > size_of::<u64>())
     }
 }
 
@@ -130,12 +131,16 @@ pub(super) fn defaults(e: &mut Edit<'_>, kind: Kind, k: Key) -> Result<()> {
             e.int(k, "size", 70)?;
             e.floats(k, "alpha", &[1.])?;
             e.int(k, "ob_mode", 2)?;
+            e.int(k, "id.flag", 1 << 9)?;
+            e.int(k, "id.us", 1)?;
         }
         Kind::Annotation => {
             int_if(e, k, kind.sdna(), "flag", 1 << 7)?;
         }
         Kind::Palette => {
             e.int(k, "active_color", -1)?;
+            e.int(k, "id.flag", 1 << 9)?;
+            e.int(k, "id.us", 1)?;
         }
         _ => {}
     }
@@ -192,17 +197,19 @@ impl NativeEngine {
             }),
             "is_embedded_data" => json!(id.int("flag") & (1 << 10) != 0 || h.owner() != h.old()),
             "is_library_indirect" => {
-                json!(lib.is_some() && (tag & 2 != 0 || id.int("flag") & (1 << 11) != 0))
+                json!(lib.is_some() && self.library_id_is_indirect(h))
             }
             "is_missing" => json!(tag & 8 != 0),
             "is_linked_packed" => json!(id.int("flag") & (1 << 15) != 0),
             "is_runtime_data" => json!(tag & (4 | (15 << 20)) != 0),
-            "use_extra_user" => json!(tag & 16 != 0),
-            "deep_hash" => json!(
-                id.field("deep_hash.data")
-                    .map(|a| a.bytes().to_vec())
-                    .unwrap_or_default()
+            // Blender gives these IDs a real user on load.
+            // A lone EXTRAUSER_SET bit (never written by Blender) records an explicit clear.
+            "use_extra_user" => json!(
+                tag & 16 != 0
+                    || (tag & 32 == 0 && matches!(v.ty(), "Scene" | "wmWindowManager" | "WorkSpace" | "Library"))
             ),
+            "tag" => json!(tag & i64::from(i32::MIN) != 0),
+            "deep_hash" => json!(id.field("deep_hash.data").map_or(&[0; 16][..], |a| a.bytes())),
             "library_weak_reference" => return Ok(None),
             _ => return Ok(None),
         }))
@@ -220,37 +227,44 @@ impl NativeEngine {
     pub fn apidata_id_tag(&mut self, h: Handle, prop: &str, enable: bool) -> Result<()> {
         let v = self.value(h)?;
         let record = id(v).ok_or_else(|| ShimError::invalid("expected ID"))?;
-        if prop == "is_runtime_data" {
-            self.writable(h)?;
-        }
         let path = if v.ty() == "ID" { "tag" } else { "id.tag" };
-        let bit = match prop {
+        let bit: i32 = match prop {
             "use_extra_user" => 16,
             "is_runtime_data" => 4,
+            "tag" => i32::MIN,
             _ => return Err(ShimError::missing(prop)),
         };
         let before = record.int("tag") as i32;
+        let implicit_user = matches!(v.ty(), "Scene" | "wmWindowManager" | "WorkSpace");
+        if prop == "is_runtime_data" {
+            self.writable(h)?;
+            if before & (15 << 20) != 0 {
+                return Err(ShimError::read_only(prop));
+            }
+        }
         let mut count_override = None;
         let after = if prop == "use_extra_user" {
             let users = self.doc.id_users(h.old());
             let fake = i64::from(record.int("flag") & (1 << 9) != 0);
+            // Drop the explicit-clear marker before reading EXTRAUSER_SET.
+            let tagged = if before & 16 == 0 { before & !32 } else { before };
             if enable {
                 if users <= fake {
                     count_override = Some(fake + 1);
-                    before | 16 | 32
+                    tagged | 16 | 32
                 } else {
-                    before | 16
+                    tagged | 16
                 }
             } else {
-                if before & 32 != 0 && users <= fake + 1 {
+                if tagged & 32 != 0 && users <= fake + 1 {
                     count_override = Some(fake.min(users));
                 }
-                before & !(16 | 32)
+                (tagged & !(16 | 32)) | if implicit_user { 32 } else { 0 }
             }
         } else if enable {
-            before | bit as i32
+            before | bit
         } else {
-            before & !(bit as i32)
+            before & !bit
         };
         if before != after {
             self.edit(|e| e.int(h.key, path, after.into()))?;
@@ -282,6 +296,16 @@ impl NativeEngine {
     /// Extra users held by this session but not represented by an authored ID pointer.
     pub fn apidata_session_users(&self, old: u64) -> usize {
         self.doc.apidata_cleared_users.get(&old).map_or(0, |&n| n.saturating_neg().max(0) as usize)
+    }
+
+    /// The "real user" Blender gives an image or sound it opens: without any pointer
+    /// to it the datablock is still written by the session's saves.
+    pub fn apidata_user_real(&mut self, h: Handle) -> Result<()> {
+        self.value(h)?;
+        if self.doc.id_users_computed(h.old()) == 0 {
+            std::sync::Arc::make_mut(&mut self.doc.apidata_cleared_users).insert(h.old(), -1);
+        }
+        Ok(())
     }
 
     pub fn apidata_user_clear(&mut self, h: Handle) -> Result<()> {
@@ -356,8 +380,8 @@ impl NativeEngine {
             return Ok(());
         }
         let replacements = HashMap::from([(from.old(), to.old())]);
-        if let Some(bytes) = ba_blend::linker::remap_local_ids(self.document(), &replacements)? {
-            self.replace_bytes(bytes)?;
+        if let Some(blend) = ba_blend::linker::remap_local_document(self.document(), &replacements, false)? {
+            self.replace_blend(blend, None)?;
         }
         Ok(())
     }
@@ -415,10 +439,15 @@ impl NativeEngine {
         let restore = record.int("restore_mode");
         let mode = i64::from(mode);
         let next = if old == mode { if back { restore } else { 0 } } else { mode };
+        let enters_vertex_paint = next == 4 && record.int("type") == 1;
+        if old == 2 && next != 2 { self.finish_sculpt_mode(object)?; }
         self.edit(|e| {
             e.int(object.key, "mode", next)?;
             e.int(object.key, "restore_mode", old)
-        })
+        })?;
+        if enters_vertex_paint { self.mesh_ensure_active_color(object)?; }
+        if next == 2 && old != 2 { self.prepare_sculpt_surface(object); }
+        Ok(())
     }
 
     pub fn apidata_brush_mode(&mut self, h: Handle, mode: &str) -> Result<()> {
@@ -451,7 +480,7 @@ impl NativeEngine {
                 e.int(h.key, "start_frame", 1)?;
                 e.floats(h.key, "aspx", &[1.])?;
                 e.floats(h.key, "aspy", &[1.])?;
-                Ok(())
+                super::super::tracking_data::initialize(e, h.key)
             })?;
             Ok(h)
         })
@@ -483,6 +512,9 @@ impl NativeEngine {
         match key {
             "version" => json!([v / 100, v % 100, val("subversion")]),
             "use_autopack" => json!(self.use_autopack()),
+            key if key.starts_with("colorspace.") => crate::dom::properties::colorspace::blend_colorspace(
+                self, &key["colorspace.".len()..], global.map_or("", |g| g.string("colorspace_scene_linear_name")),
+            ),
             _ => Json::Null,
         }
     }

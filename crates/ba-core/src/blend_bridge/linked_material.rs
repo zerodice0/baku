@@ -41,7 +41,7 @@ impl Library {
             if !path.starts_with(&root) || !path.is_file() {
                 return None;
             }
-            let input = std::fs::File::open(&path).ok()?;
+            let input = crate::blend_bridge::external_open(&path).ok()?;
             (
                 Blend::from_reader(input, usize::MAX)
                     .ok()?
@@ -124,6 +124,7 @@ impl Sources {
         let mut flat = groups::Flat {
             tree: tree.clone(),
             original: HashMap::new(),
+            zone_inputs: groups::paired_inputs(file, tree),
         };
         let mut expanded = false;
         for (&lib_id, lib) in &self.libs {
@@ -151,6 +152,7 @@ impl Sources {
                 self.owners
                     .extend(pass.original.keys().map(|&id| (id, lib_id)));
                 flat.original.extend(pass.original);
+                flat.zone_inputs.extend(pass.zone_inputs);
                 flat.tree = pass.tree;
                 expanded = true;
             }
@@ -174,6 +176,7 @@ impl Sources {
                 self.owners.remove(id);
             }
             flat.original.extend(pass.original);
+            flat.zone_inputs.extend(pass.zone_inputs);
             flat.tree = pass.tree;
         }
         Some(flat)

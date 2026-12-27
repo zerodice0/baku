@@ -40,6 +40,122 @@ impl EditSelection {
         self.history.clear();
     }
 
+    /// `EDBM_selectmode_convert` between two single select modes, which
+    /// `select_mode` with `use_expand` applies before the new mode flushes.
+    pub fn convert_mode(&mut self, mesh: &Mesh, from: u8, to: u8) {
+        let index: rustc_hash::FxHashMap<_, _> =
+            mesh.edges.iter().enumerate().map(|(i, &[a, b])| (key(a, b), i)).collect();
+        let face_edges = |f: usize| mesh.faces[f].pairs().filter_map(|(a, b)| index.get(&key(a.vertex, b.vertex)).copied());
+        if to > from {
+            // Tag on the incoming selection, then select: no feedback between elements.
+            if to == 2 {
+                let tagged: Vec<usize> = mesh.edges.iter().enumerate()
+                    .filter_map(|(i, e)| (self.hidden[1][i] == 0 && e.iter().any(|&v| self.flags[0][v] != 0)).then_some(i))
+                    .collect();
+                for i in tagged {
+                    self.flags[1][i] = 1;
+                    for v in mesh.edges[i] {
+                        self.flags[0][v] = 1;
+                    }
+                }
+                return;
+            }
+            let tagged: Vec<usize> = (0..mesh.faces.len())
+                .filter(|&f| {
+                    self.hidden[2][f] == 0
+                        && if from == 1 {
+                            mesh.faces[f].corners.iter().any(|c| self.flags[0][c.vertex] != 0)
+                        } else {
+                            face_edges(f).any(|e| self.flags[1][e] != 0)
+                        }
+                })
+                .collect();
+            for f in tagged {
+                self.flags[2][f] = 1;
+                for c in &mesh.faces[f].corners {
+                    self.flags[0][c.vertex] = 1;
+                }
+                for e in face_edges(f) {
+                    self.flags[1][e] = 1;
+                }
+            }
+            return;
+        }
+        if to == from {
+            return;
+        }
+        if from == 2 {
+            // Verts keep their selection only when every visible edge has it.
+            let mut partial = vec![false; mesh.positions.len()];
+            for (i, e) in mesh.edges.iter().enumerate() {
+                if self.hidden[1][i] == 0 && self.flags[1][i] == 0 {
+                    for &v in e {
+                        partial[v] = true;
+                    }
+                }
+            }
+            for (flag, off) in self.flags[0].iter_mut().zip(partial) {
+                if off {
+                    *flag = 0;
+                }
+            }
+        } else if to == 2 {
+            let mut partial = vec![false; mesh.edges.len()];
+            for f in 0..mesh.faces.len() {
+                if self.hidden[2][f] == 0 && self.flags[2][f] == 0 {
+                    for e in face_edges(f) {
+                        partial[e] = true;
+                    }
+                }
+            }
+            let mut lost = vec![false; mesh.positions.len()];
+            for (i, e) in mesh.edges.iter().enumerate() {
+                if partial[i] {
+                    self.flags[1][i] = 0;
+                    for &v in e {
+                        lost[v] = true;
+                    }
+                }
+            }
+            for (i, e) in mesh.edges.iter().enumerate() {
+                if self.flags[1][i] != 0 {
+                    for &v in e {
+                        lost[v] = false;
+                    }
+                }
+            }
+            for (flag, off) in self.flags[0].iter_mut().zip(lost) {
+                if off {
+                    *flag = 0;
+                }
+            }
+        } else {
+            let mut partial = vec![false; mesh.positions.len()];
+            for (f, face) in mesh.faces.iter().enumerate() {
+                if self.hidden[2][f] == 0 && self.flags[2][f] == 0 {
+                    for c in &face.corners {
+                        partial[c.vertex] = true;
+                    }
+                }
+            }
+            for (flag, off) in self.flags[0].iter_mut().zip(partial) {
+                if off {
+                    *flag = 0;
+                }
+            }
+        }
+        for (i, e) in mesh.edges.iter().enumerate() {
+            if e.iter().any(|&v| self.flags[0][v] == 0) {
+                self.flags[1][i] = 0;
+            }
+        }
+        for (f, face) in mesh.faces.iter().enumerate() {
+            if face.corners.iter().any(|c| self.flags[0][c.vertex] == 0) {
+                self.flags[2][f] = 0;
+            }
+        }
+    }
+
     /// Expand or contract one ring, using the input selection throughout.
     pub fn step_region(&mut self, mesh: &Mesh, mode: u8, face_step: bool, expand: bool) {
         let links = Neighbors::new(mesh);
@@ -135,7 +251,7 @@ impl EditSelection {
         self.reconcile(mesh, mode | 4);
     }
 
-    pub fn region_boundary(&mut self, mesh: &Mesh, mode: u8) -> bool {
+    pub fn region_boundary(&mut self, mesh: &Mesh) -> bool {
         if self.domain_ids(2).next().is_none() { return false; }
         let links = Neighbors::new(mesh);
         for (i, faces) in links.edge_faces.iter().enumerate() {
@@ -149,7 +265,6 @@ impl EditSelection {
         if changed {
             // The resulting edges supply vertex selection even if only vertices remain enabled.
             self.reconcile(mesh, 2);
-            if mode == 1 { self.reconcile(mesh, 1); }
             // The operator selects a loop, not its enclosed polygon(s).
             self.flags[2].fill(0);
         }

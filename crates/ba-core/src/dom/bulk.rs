@@ -11,13 +11,20 @@
 
 use super::edit::{Edit, Key};
 use super::MeshEditKind;
-use super::{Handle, NativeEngine, Result, ShimError};
+use super::{Handle, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Endian, Value, codec::{BlockPayload, SharedDataRun}};
 use std::collections::HashSet;
 
 mod attributes;
 pub use attributes::{MeshAttributeColumn, MeshAttributeInfo};
+mod resolved;
+pub use resolved::MeshFloatColumn;
 mod paint;
+mod sculpt_curve;
+pub use sculpt_curve::PaintCurveRow;
+mod sculpt_paint;
+mod sculpt_positions;
+pub(super) use sculpt_positions::SculptSurfaceCache;
 mod groups;
 
 const CD_MDEFORMVERT: i64 = 2;
@@ -35,6 +42,7 @@ const DT_INT32_2D: i64 = 4;
 const DT_FLOAT: i64 = 5;
 const DT_FLOAT2: i64 = 6;
 const DT_FLOAT3: i64 = 7;
+const DT_FLOAT4X4: i64 = 8;
 const DT_BYTE_COLOR: i64 = 9;
 const DT_FLOAT_COLOR: i64 = 10;
 const DT_QUATERNION: i64 = 11;
@@ -62,7 +70,7 @@ fn attr_layout(data_type: i64) -> Option<AttrLayout> {
         DT_FLOAT => (Scalar::Float, 1, 4),
         DT_FLOAT2 => (Scalar::Float, 2, 8),
         DT_FLOAT3 => (Scalar::Float, 3, 12),
-        8 => (Scalar::Float, 16, 64),
+        DT_FLOAT4X4 => (Scalar::Float, 16, 64),
         DT_BYTE_COLOR => (Scalar::Float, 4, 4),
         DT_FLOAT_COLOR | DT_QUATERNION => (Scalar::Float, 4, 16),
         13 => (Scalar::Float, 4, 16),
@@ -225,6 +233,47 @@ struct AttrInfo {
     storage_type: i64,
     size: usize,
     single: bool,
+}
+
+/// `(name, data_type, bytes)` of every point-domain attribute, single values expanded.
+fn raw_point_columns(mesh: Value<'_>, verts: usize) -> Result<Vec<(String, i64, Vec<u8>)>> {
+    let counts = mesh_counts(mesh)?;
+    collect_attrs(mesh, &counts)?
+        .into_iter()
+        .filter(|attr| attr.domain == DOMAIN_POINT && pointcloud_attribute_name(&attr.name).is_some())
+        .map(|attr| {
+            let stride = ba_blend::mesh::attribute_stride(attr.data_type as i16)
+                .ok_or_else(|| ShimError::value(format!("unknown point attribute type for '{}'", attr.name)))?;
+            let values = local_payload(mesh, attr.values_old)?;
+            let size = if attr.single { stride } else { verts * stride };
+            let values = values.get(..size).ok_or_else(|| ShimError::invalid("truncated point attribute data"))?;
+            let bytes = if attr.single { values.repeat(verts) } else { values.to_vec() };
+            let name = if attr.name == ".select_vert" { ".selection".to_owned() } else { attr.name };
+            Ok((name, attr.data_type, bytes))
+        })
+        .collect()
+}
+
+fn pointcloud_attribute_name(name: &str) -> Option<&str> {
+    match name {
+        "position" | ".select_edge" | ".select_poly" => None,
+        ".select_vert" => Some(".selection"),
+        _ => Some(name),
+    }
+}
+
+fn layer_bytes(layer: &ba_blend::mesh::AttributeLayer, endian: Endian, single: bool) -> Vec<u8> {
+    use ba_blend::mesh::*;
+    let mut data = if single { layer.element(0).unwrap_or_default().to_vec() } else { layer.data.to_vec() };
+    if endian == Endian::Big {
+        let component = match layer.data_type {
+            ATTR_BOOL | ATTR_INT8 | ATTR_BYTE_COLOR | ATTR_STRING => 1,
+            ATTR_INT16_2D => 2,
+            _ => 4,
+        };
+        for value in data.chunks_exact_mut(component) { value.reverse(); }
+    }
+    data
 }
 
 fn collect_attrs(mesh: Value<'_>, counts: &MeshCounts) -> Result<Vec<AttrInfo>> {
@@ -398,7 +447,7 @@ fn read_attr_floats(
         let item = if attr.single { 0 } else { i };
         let base = item * layout.stride;
         match attr.data_type {
-            DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
+            DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT4X4 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
                 for c in 0..width {
                     out.push(draw_f32(endian, bytes, base + c * 4));
                 }
@@ -1645,6 +1694,8 @@ fn read_ints(
 enum Encoding {
     F32,
     I32,
+    I16,
+    I8,
     U8Bool,
     SrgbRgba8,
     LinearRgba8,
@@ -1653,7 +1704,8 @@ enum Encoding {
 fn encoding_size(encoding: Encoding) -> usize {
     match encoding {
         Encoding::F32 | Encoding::I32 => 4,
-        Encoding::U8Bool | Encoding::SrgbRgba8 | Encoding::LinearRgba8 => 1,
+        Encoding::I16 => 2,
+        Encoding::I8 | Encoding::U8Bool | Encoding::SrgbRgba8 | Encoding::LinearRgba8 => 1,
     }
 }
 
@@ -1663,9 +1715,10 @@ struct AttrTarget {
     storage_type: i64,
     data_ptr: u64,
     kind: Option<MeshEditKind>,
+    unvalidated_scalar: bool,
 }
 
-fn position_payload(mesh: Value<'_>) -> Option<BlockPayload> {
+pub(crate) fn position_payload(mesh: Value<'_>) -> Option<BlockPayload> {
     if mesh.header().endian != Endian::Little {
         return None;
     }
@@ -1688,7 +1741,16 @@ fn position_payload(mesh: Value<'_>) -> Option<BlockPayload> {
 }
 
 pub(super) fn validated_position_rows(mesh: Value<'_>, rows: std::ops::Range<usize>) -> bool {
-    position_payload(mesh).and_then(|column| column.slice(rows.start.checked_mul(12)?..rows.end.checked_mul(12)?))
+    position_payload(mesh).is_some_and(|column| valid_position_span(&column, rows))
+}
+
+pub(super) fn validated_position_ranges(mesh: Value<'_>, ranges: &super::MeshRowRanges) -> bool {
+    position_payload(mesh).is_some_and(|column| ranges.spans().all(|span| valid_position_span(&column, span)))
+}
+
+fn valid_position_span(column: &BlockPayload, rows: std::ops::Range<usize>) -> bool {
+    rows.start.checked_mul(12).zip(rows.end.checked_mul(12))
+        .and_then(|(start, end)| column.slice(start..end))
         .is_some_and(|column| column.chunks().all(|chunk| {
             let (words, trailing) = chunk.as_chunks::<4>();
             trailing.is_empty() && words.iter().all(|&word| {
@@ -1750,33 +1812,127 @@ impl PositionBoundsCache {
             extend(&mut bounds, rows);
             return Some(bounds);
         }
-        let mut prior = self.previous.take().filter(|(old, _)| old.len() == payload.len());
-        let mut groups = prior.as_mut().map(|(_, groups)| std::mem::take(groups))
-            .unwrap_or_else(|| vec![EMPTY; payload.len().div_ceil(GROUP)]);
-        let mut total = EMPTY;
+        fn combine(a: PositionBounds, b: PositionBounds) -> PositionBounds {
+            (std::array::from_fn(|i| a.0[i].min(b.0[i])),
+             std::array::from_fn(|i| a.1[i].max(b.1[i])))
+        }
+        let count = payload.len().div_ceil(GROUP);
+        let leaves = count.checked_next_power_of_two()?;
         let mut bytes = [0; GROUP];
-        for (i, group) in groups.iter_mut().enumerate() {
-            let start = i * GROUP;
+        let mut leaf = |group: usize| {
+            let start = group * GROUP;
             let end = (start + GROUP).min(payload.len());
-            let current = payload.slice(start..end)?;
-            let same = prior.as_ref().and_then(|(old, _)| old.slice(start..end)).is_some_and(|old| {
-                let mut old = old.chunks();
-                current.chunks().all(|current| old.next().is_some_and(|old| std::ptr::eq(old, current)))
-                    && old.next().is_none()
-            });
-            if !same {
-                let raw = &mut bytes[..end - start];
-                current.read_at(0, raw)?;
-                *group = EMPTY;
-                extend(group, raw);
-            }
-            for axis in 0..3 {
-                total.0[axis] = total.0[axis].min(group.0[axis]);
-                total.1[axis] = total.1[axis].max(group.1[axis]);
+            let raw = &mut bytes[..end - start];
+            payload.read_at(start, raw)?;
+            let mut bounds = EMPTY;
+            extend(&mut bounds, raw);
+            Some(bounds)
+        };
+        let (old, mut tree) = self.previous.take().unzip();
+        let mut tree = tree.take().filter(|tree| tree.len() == 2 * leaves)
+            .unwrap_or_else(|| vec![EMPTY; 2 * leaves]);
+        let reused = old.as_ref().and_then(|old| {
+            let mut last = None;
+            payload.visit_dirty_pages(old, |page| {
+                for group in page.start / GROUP..=(page.end - 1) / GROUP {
+                    if last == Some(group) { continue; }
+                    let Some(bounds) = leaf(group) else { return false; };
+                    last = Some(group);
+                    let mut i = leaves + group;
+                    tree[i] = bounds;
+                    while i > 1 {
+                        i /= 2;
+                        tree[i] = combine(tree[2 * i], tree[2 * i + 1]);
+                    }
+                }
+                true
+            })
+        });
+        match reused {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                tree[leaves + count..].fill(EMPTY);
+                for group in 0..count {
+                    tree[leaves + group] = leaf(group)?;
+                }
+                for i in (1..leaves).rev() {
+                    tree[i] = combine(tree[2 * i], tree[2 * i + 1]);
+                }
             }
         }
-        self.previous = Some((payload, groups));
-        Some(total)
+        let bounds = tree[1];
+        self.previous = Some((payload, tree));
+        Some(bounds)
+    }
+}
+
+/// Borrowed position and topology columns for edit-mode face selection.
+#[derive(Clone, Copy)]
+pub enum EditFaceGeometry<'a> {
+    Decoded(&'a ba_blend::mesh::Mesh),
+    Packed {
+        positions: &'a [[u8; 12]],
+        edges: &'a [[u8; 8]],
+        face_offsets: &'a [[u8; 4]],
+        corner_verts: &'a [[u8; 4]],
+        corner_edges: &'a [[u8; 4]],
+    },
+}
+
+impl EditFaceGeometry<'_> {
+    #[inline]
+    pub fn face_count(&self) -> usize {
+        match self {
+            Self::Decoded(mesh) => mesh.face_offsets.len(),
+            Self::Packed { face_offsets, .. } => face_offsets.len(),
+        }.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn face(&self, i: usize) -> Option<std::ops::Range<usize>> {
+        let (start, end, corner_count) = match self {
+            Self::Decoded(mesh) => (*mesh.face_offsets.get(i)?, *mesh.face_offsets.get(i + 1)?, mesh.corner_verts.len()),
+            Self::Packed { face_offsets, corner_verts, .. } => (
+                i32::from_le_bytes(*face_offsets.get(i)?),
+                i32::from_le_bytes(*face_offsets.get(i + 1)?), corner_verts.len()),
+        };
+        let (start, end) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
+        (start <= end && end <= corner_count).then_some(start..end)
+    }
+
+    #[inline]
+    pub fn position(&self, i: usize) -> Option<[f32; 3]> {
+        match self {
+            Self::Decoded(mesh) => mesh.positions.get(i).copied(),
+            Self::Packed { positions, .. } => Some(positions.get(i)?.as_chunks::<4>().0
+                .first_chunk::<3>().unwrap().map(f32::from_le_bytes)),
+        }
+    }
+
+    #[inline]
+    pub fn corner_vertex(&self, i: usize) -> usize {
+        (match self {
+            Self::Decoded(mesh) => mesh.corner_verts[i],
+            Self::Packed { corner_verts, .. } => i32::from_le_bytes(corner_verts[i]),
+        }) as usize
+    }
+
+    #[inline]
+    pub fn corner_edge(&self, i: usize) -> usize {
+        (match self {
+            Self::Decoded(mesh) => mesh.corner_edges[i],
+            Self::Packed { corner_edges, .. } => i32::from_le_bytes(corner_edges[i]),
+        }) as usize
+    }
+
+    #[inline]
+    pub fn edge(&self, i: usize) -> [usize; 2] {
+        match self {
+            Self::Decoded(mesh) => mesh.edges[i],
+            Self::Packed { edges, .. } => edges[i].as_chunks::<4>().0
+                .first_chunk::<2>().unwrap().map(i32::from_le_bytes),
+        }.map(|v| v as usize)
     }
 }
 
@@ -1883,6 +2039,23 @@ impl AuthoredMeshColumns {
             }
         }
         Some(bytes)
+    }
+
+    /// View the little-endian topology without materializing a mesh.
+    pub fn edit_face_geometry(&self) -> Option<EditFaceGeometry<'_>> {
+        let span = |i: usize| -> Option<&[u8]> {
+            let Some(payload) = &self.columns[i] else { return Some(&[]); };
+            let mut parts = payload.chunks();
+            let first = parts.next()?;
+            parts.next().is_none().then_some(first)
+        };
+        Some(EditFaceGeometry::Packed {
+            positions: span(0)?.as_chunks::<12>().0,
+            edges: span(1)?.as_chunks::<8>().0,
+            face_offsets: span(2)?.as_chunks::<4>().0,
+            corner_verts: span(3)?.as_chunks::<4>().0,
+            corner_edges: span(4)?.as_chunks::<4>().0,
+        })
     }
 
     pub fn lengths(&self) -> [usize; 4] { self.lengths }
@@ -2013,10 +2186,12 @@ fn existing_attr_plan_color(
         )));
     }
     let encoding = match attr.data_type {
-        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
+        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT4X4 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
             Encoding::F32
         }
         DT_INT32 | DT_INT32_2D => Encoding::I32,
+        DT_INT16_2D => Encoding::I16,
+        DT_INT8 => Encoding::I8,
         DT_BOOL => Encoding::U8Bool,
         DT_BYTE_COLOR => {
             if byte_color_linear_to_srgb {
@@ -2049,6 +2224,9 @@ fn existing_attr_plan_color(
                 storage_type: attr.storage_type,
                 data_ptr: attr.data_ptr,
                 kind: mesh_row_kind(&attr.name, attr.domain, attr.data_type),
+                unvalidated_scalar: attr.data_type == DT_FLOAT
+                    && !attr.name.starts_with('.')
+                    && !matches!(attr.name.as_str(), "crease_vert" | "crease_edge" | "bevel_weight_vert" | "bevel_weight_edge"),
             }),
         },
     })
@@ -2077,8 +2255,19 @@ fn generic_attribute_plan(
 
 fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> Result<TargetPlan> {
     let counts = mesh_counts(mesh)?;
-    let attrs = collect_attrs(mesh, &counts)?;
     let endian = mesh.header().endian;
+    // The RNA element view already supplies the literal attribute name and field.
+    // Resolve that record before allocating the general column candidate list.
+    if let Some(name) = collection.strip_prefix("attributes.")
+        && matches!(attribute, "value" | "vector" | "color" | "color_srgb")
+        && let Some((index, value)) = mesh.array("attribute_storage.dna_attributes")
+            .take(mesh.int("attribute_storage.dna_attributes_num").max(0) as usize)
+            .enumerate().find(|(_, value)| value.string("name") == name)
+        && let Some(attr) = attr_info(mesh, &counts, index, value)?
+    {
+        return existing_attr_plan_color(&attr, None, endian, false, !color_srgb_requested(collection, attribute));
+    }
+    let attrs = collect_attrs(mesh, &counts)?;
     if let Some(uv) = uv_request(collection, attribute)? {
         let name = uv
             .layer
@@ -2564,13 +2753,23 @@ impl<'a> ColumnInput<'a> {
             let ty = if plan.scalar == Scalar::Float { "floats" } else { "integers" };
             return Err(ShimError::value(format!("expected {expected} {ty}, got {len}")));
         }
-        let finite = match self {
+        // Authored custom scalar attributes are editable even before Mesh.validate repairs them.
+        let unvalidated = matches!(&plan.location,
+            Location::Existing { attr: Some(attr), .. } if attr.unvalidated_scalar);
+        if !unvalidated && !match self {
             Self::Floats(values) => finite_column(values, |&v| v),
             Self::LeFloats(bytes) => finite_column(bytes.as_chunks::<4>().0, |&v| f32::from_le_bytes(v)),
             _ => true,
-        };
-        if !finite {
+        } {
             return Err(ShimError::value("non-finite float in buffer"));
+        }
+        let bounds = match plan.encoding {
+            Encoding::I8 => Some(i32::from(i8::MIN)..=i32::from(i8::MAX)),
+            Encoding::I16 => Some(i32::from(i16::MIN)..=i32::from(i16::MAX)),
+            _ => None,
+        };
+        if let Some(bounds) = bounds && (0..len).any(|i| !bounds.contains(&self.int(i))) {
+            return Err(ShimError::rna_type("couldn't access the py sequence"));
         }
         Ok(())
     }
@@ -2587,6 +2786,14 @@ impl<'a> ColumnInput<'a> {
                 for (c, slot) in dst.chunks_exact_mut(4).enumerate() {
                     put_i32(plan.endian, slot, self.int(first + c));
                 }
+            }
+            Encoding::I16 => {
+                for (c, slot) in dst.chunks_exact_mut(2).enumerate() {
+                    put_i16(plan.endian, slot, self.int(first + c) as i16);
+                }
+            }
+            Encoding::I8 => {
+                dst[0] = self.int(first) as u8;
             }
             Encoding::U8Bool => {
                 dst[0] = u8::from((self.int(first) != 0) ^ plan.invert_bool);
@@ -2916,6 +3123,19 @@ fn read_plan_row(mesh: Value<'_>, plan: &TargetPlan, index: usize, row: &mut [u8
         .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))
 }
 
+fn zero_mesh_flag(mesh:Value<'_>,collection:&str,field:&str,name:&str,domain:i64)->Result<bool> {
+    let counts=mesh_counts(mesh)?;
+    Ok(mesh_flag_column(collection,field,&counts).is_some()&&
+        (name!="uv_seam"||find_attr(&collect_attrs(mesh,&counts)?,
+            ".uv_seam",Some(domain),Some(DT_BOOL)).is_none()))
+}
+
+fn filter_selected(selected:Vec<i32>,hidden:Option<Vec<i32>>)->Vec<usize> {
+    selected.into_iter().enumerate().filter_map(|(i,s)| {
+        (s!=0&&hidden.as_ref().is_none_or(|h|h[i]==0)).then_some(i)
+    }).collect()
+}
+
 fn check_mesh_row(index: usize, count: usize) -> Result<()> {
     if index >= count {
         return Err(ShimError::range("mesh element index out of range"));
@@ -2962,7 +3182,11 @@ fn apply_plan(
                 if let Some(kind) = attr.and_then(|target| target.kind)
                     && (!plan.single || kind == MeshEditKind::Shading)
                 {
-                    e.note_mesh_row(mesh_old, kind, 0..plan.count);
+                    if kind == MeshEditKind::Positions {
+                        e.note_position_column(key, plan.count);
+                    } else {
+                        e.note_mesh_row(mesh_old, kind, 0..plan.count);
+                    }
                 }
             } else {
                 let bytes = e.bytes_mut(key)?;
@@ -3206,6 +3430,49 @@ impl DeformLayout {
         *recent = Some((bits, payload.clone()));
         Ok(payload)
     }
+}
+
+pub(super) fn mesh_validation_weight_rows(mesh:Value<'_>,points:usize)->Result<Vec<(usize,Vec<(u32,f32)>)>> {
+    let Some((_,records))=deform_payload(mesh)? else {return Ok(Vec::new());};
+    let layout=DeformLayout::new(mesh.file())?;
+    let groups=mesh.list("vertex_group_names").count();
+    let mut key=vec![0;layout.vert_size];
+    let mut repairs=Vec::new();
+    for vertex in 0..points {
+        let (old,count)=layout.vertex(&records,vertex,&mut key)?;
+        if count==0 {continue;}
+        let values=layout.weights(mesh,old,count)?.chunks_exact(layout.weight_size).map(|value|layout.weight(value));
+        if values.clone().any(|(group,weight)|group as usize>=groups || !(0.0..=1.0).contains(&weight)) {
+            repairs.push((vertex,values.filter(|(group,_)|(*group as usize)<groups)
+                .map(|(group,weight)|(group,if weight.is_finite(){weight.clamp(0.,1.)}else{0.})).collect()));
+        }
+    }
+    Ok(repairs)
+}
+
+pub(super) fn apply_validated_mesh_weights(e:&mut Edit<'_>,owner:u64,repairs:&[(usize,Vec<(u32,f32)>)])->Result<()> {
+    let (Some(first),Some(last))=(repairs.first(),repairs.last()) else {return Ok(());};
+    let mesh=e.value(Key::id(owner))?;
+    let Some((layer,mut records))=deform_payload(mesh)? else {return Err(ShimError::invalid("missing deform layer"));};
+    let layout=DeformLayout::new(e.file)?;
+    let mut row=vec![0;layout.vert_size];
+    let mut pointers_changed=false;
+    for (vertex,weights) in repairs {
+        let (old,count)=layout.vertex(&records,*vertex,&mut row)?;
+        let bytes=layout.encode(weights)?;
+        if weights.len()==count {
+            e.set_shared_data(Key::data(owner,old),bytes)?;
+        } else {
+            let next=if weights.is_empty() {0}else{e.add_shared_data(owner,layout.weight_sdna,weights.len(),bytes)?.old};
+            e.delete(Key::data(owner,old))?;
+            layout.write_vertex(&mut row,next,weights.len())?;
+            records.write_at(*vertex*layout.vert_size,&row).ok_or_else(||ShimError::invalid("truncated deform layer"))?;
+            pointers_changed=true;
+        }
+    }
+    if pointers_changed{e.set_shared_data(Key::data(owner,layer.data_old),records)?;}
+    e.note_mesh_row(owner,MeshEditKind::Weights,first.0..last.0+1);
+    Ok(())
 }
 
 fn rebuild_weights(
@@ -3660,24 +3927,31 @@ impl MeshAttributeDomain {
 pub enum MeshAttributeType {
     Bool,
     Int,
+    Int8,
+    Int16_2D,
+    Int32_2D,
     Float,
     Float2,
     FloatVector,
+    Float4x4,
     FloatColor,
     ByteColor,
     Quaternion,
 }
 
 impl MeshAttributeType {
-    /// From Blender's name: `BOOLEAN`, `INT`, `FLOAT`, `FLOAT2`, `FLOAT_VECTOR`,
-    /// `FLOAT_COLOR`, `BYTE_COLOR` or `QUATERNION`.
+    /// From Blender's RNA attribute type identifier.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "BOOLEAN" => Self::Bool,
             "INT" => Self::Int,
+            "INT8" => Self::Int8,
+            "INT16_2D" => Self::Int16_2D,
+            "INT32_2D" => Self::Int32_2D,
             "FLOAT" => Self::Float,
             "FLOAT2" => Self::Float2,
             "FLOAT_VECTOR" => Self::FloatVector,
+            "FLOAT4X4" => Self::Float4x4,
             "FLOAT_COLOR" => Self::FloatColor,
             "BYTE_COLOR" => Self::ByteColor,
             "QUATERNION" => Self::Quaternion,
@@ -3688,10 +3962,11 @@ impl MeshAttributeType {
     /// Values per element in a buffer of this type.
     pub fn width(self) -> usize {
         match self {
-            Self::Bool | Self::Int | Self::Float => 1,
-            Self::Float2 => 2,
+            Self::Bool | Self::Int | Self::Int8 | Self::Float => 1,
+            Self::Float2 | Self::Int16_2D | Self::Int32_2D => 2,
             Self::FloatVector => 3,
             Self::FloatColor | Self::ByteColor | Self::Quaternion => 4,
+            Self::Float4x4 => 16,
         }
     }
 
@@ -3699,9 +3974,13 @@ impl MeshAttributeType {
         match self {
             Self::Bool => DT_BOOL,
             Self::Int => DT_INT32,
+            Self::Int8 => DT_INT8,
+            Self::Int16_2D => DT_INT16_2D,
+            Self::Int32_2D => DT_INT32_2D,
             Self::Float => DT_FLOAT,
             Self::Float2 => DT_FLOAT2,
             Self::FloatVector => DT_FLOAT3,
+            Self::Float4x4 => DT_FLOAT4X4,
             Self::FloatColor => DT_FLOAT_COLOR,
             Self::ByteColor => DT_BYTE_COLOR,
             Self::Quaternion => DT_QUATERNION,
@@ -3714,7 +3993,7 @@ impl MeshAttributeType {
 pub enum MeshAttributeValues<'a> {
     /// For the float types, and for a byte colour given as linear RGBA.
     Floats(&'a [f32]),
-    /// For `Int` and `Bool` (nonzero is true).
+    /// For integer attributes and `Bool` (nonzero is true).
     Ints(&'a [i32]),
     /// For `ByteColor`: sRGB RGBA bytes, stored as they are.
     Bytes(&'a [u8]),
@@ -3776,7 +4055,24 @@ fn encode_attribute(
             sized(values.len())?;
             Ok(values.iter().map(|&value| u8::from(value != 0)).collect())
         }
-        (MeshAttributeType::Int, MeshAttributeValues::Ints(values)) => {
+        (MeshAttributeType::Int8, MeshAttributeValues::Ints(values)) => {
+            sized(values.len())?;
+            values.iter().map(|&value| {
+                i8::try_from(value).map(|v| v as u8)
+                    .map_err(|_| ShimError::value("attribute value is outside the signed 8-bit range"))
+            }).collect()
+        }
+        (MeshAttributeType::Int16_2D, MeshAttributeValues::Ints(values)) => {
+            sized(values.len())?;
+            let mut bytes = vec![0u8; values.len() * 2];
+            for (dst, &value) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(values) {
+                let value = i16::try_from(value)
+                    .map_err(|_| ShimError::value("attribute value is outside the signed 16-bit range"))?;
+                put_i16(endian, dst, value);
+            }
+            Ok(bytes)
+        }
+        (MeshAttributeType::Int | MeshAttributeType::Int32_2D, MeshAttributeValues::Ints(values)) => {
             sized(values.len())?;
             let mut bytes = vec![0u8; values.len() * 4];
             for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
@@ -3809,6 +4105,7 @@ fn encode_attribute(
             MeshAttributeType::Float
             | MeshAttributeType::Float2
             | MeshAttributeType::FloatVector
+            | MeshAttributeType::Float4x4
             | MeshAttributeType::FloatColor
             | MeshAttributeType::Quaternion,
             MeshAttributeValues::Floats(values),
@@ -3875,9 +4172,10 @@ fn store_attribute(
     slot: Option<&AttrSlot>,
     name: &str,
     domain: MeshAttributeDomain,
-    ty: MeshAttributeType,
+    data_type: i64,
     count: usize,
     payload: &[u8],
+    single: bool,
 ) -> Result<()> {
     let mesh_key = Key::id(mesh_old);
     let (attrs_old, attrs_num) = {
@@ -3903,34 +4201,19 @@ fn store_attribute(
     let domain_off = sized_field(dna, "Attribute", "domain", 1)?;
     let storage_off = sized_field(dna, "Attribute", "storage_type", 1)?;
     let data_off = sized_field(dna, "Attribute", "data", pointer)?;
-    let (arr_size, _) = struct_layout_of(dna, "AttributeArray", "data")?;
-    let arr_data_off = sized_field(dna, "AttributeArray", "data", pointer)?;
-    let arr_size_off = sized_field(dna, "AttributeArray", "size", 8)?;
-    let arr_single_off = sized_field(dna, "AttributeArray", "is_single", 1)?;
-
     let values_old = if payload.is_empty() {
         0
+    } else if data_type == i64::from(ba_blend::mesh::ATTR_STRING) {
+        let values = e.add(mesh_old, "MStringProperty", count)?;
+        e.bytes_mut(values)?.copy_from_slice(payload);
+        values.old
     } else {
         e.raw(mesh_old, payload)?.old
     };
-    let arr_key = e.add(mesh_old, "AttributeArray", 1)?;
-    {
-        let bytes = e.bytes_mut(arr_key)?;
-        if bytes.len() < arr_size {
-            return Err(ShimError::value("truncated AttributeArray"));
-        }
-        put_ptr(
-            header.endian,
-            header.pointer_size,
-            &mut bytes[arr_data_off..],
-            values_old,
-        )?;
-        put_i64(
-            header.endian,
-            &mut bytes[arr_size_off..],
-            i64::try_from(count).map_err(|_| ShimError::range("attribute too large"))?,
-        );
-        bytes[arr_single_off] = 0;
+    let arr_key = e.add(mesh_old, if single { "AttributeSingle" } else { "AttributeArray" }, 1)?;
+    e.ptr(arr_key, "data", values_old)?;
+    if !single {
+        e.int(arr_key, "size", i64::try_from(count).map_err(|_| ShimError::range("attribute too large"))?)?;
     }
     let mut name_bytes = name.as_bytes().to_vec();
     name_bytes.push(0);
@@ -3995,11 +4278,11 @@ fn store_attribute(
         put_i16(
             header.endian,
             &mut record[data_type_off..],
-            i16::try_from(ty.code())
+            i16::try_from(data_type)
                 .map_err(|_| ShimError::range("attribute data type out of range"))?,
         );
         record[domain_off] = domain.code() as u8;
-        record[storage_off] = 0;
+        record[storage_off] = u8::from(single);
         put_ptr(
             header.endian,
             header.pointer_size,
@@ -4017,11 +4300,7 @@ fn store_attribute(
         domain,
         MeshAttributeDomain::Point | MeshAttributeDomain::Corner
     );
-    if on_surface
-        && matches!(
-            ty,
-            MeshAttributeType::FloatColor | MeshAttributeType::ByteColor
-        )
+    if on_surface && matches!(data_type, DT_FLOAT_COLOR | DT_BYTE_COLOR)
     {
         name_unset_pointers(
             e,
@@ -4030,7 +4309,7 @@ fn store_attribute(
             &name_bytes,
         )?;
     }
-    if domain == MeshAttributeDomain::Corner && ty == MeshAttributeType::Float2 {
+    if domain == MeshAttributeDomain::Corner && data_type == DT_FLOAT2 {
         name_unset_pointers(
             e,
             mesh_old,
@@ -4142,6 +4421,254 @@ impl NativeEngine {
         Ok(true)
     }
 
+    /// Keep visible rows from one mesh domain, resolving the hide column once.
+    pub fn mesh_retain_visible_rows(&self, h: Handle, collection: &str, rows: &mut Vec<usize>) -> Result<()> {
+        if rows.is_empty() { return Ok(()); }
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let plan = resolve_write_target(mesh, collection, "hide").ok();
+        if plan.as_ref().is_some_and(|plan| matches!(plan.location, Location::Create { .. })) { return Ok(()); }
+        if let Some(plan) = plan.filter(|plan| plan.encoding == Encoding::U8Bool && plan.width == 1) {
+            let mut write = 0;
+            for read in 0..rows.len() {
+                let row = rows[read];
+                let mut byte = [0];
+                check_mesh_row(row, plan.count)?;
+                read_plan_row(mesh, &plan, row, &mut byte)?;
+                if (byte[0] != 0) == plan.invert_bool {
+                    rows[write] = row;
+                    write += 1;
+                }
+            }
+            rows.truncate(write);
+        } else {
+            let hidden = read_ints(mesh, object, collection, "hide", 1)?;
+            if let Some(&row) = rows.iter().max() { check_mesh_row(row, hidden.len())?; }
+            rows.retain(|&row| hidden[row] == 0);
+        }
+        Ok(())
+    }
+
+    /// A uniform selection can replace an unhidden domain without enumerating its rows.
+    pub(super) fn mesh_set_unhidden_selection(&mut self,h:Handle,column:&str,on:bool)->Result<bool> {
+        let (mesh,_)=self.mesh_and_object(h)?;
+        if mesh.field("attribute_storage").is_none() {return Ok(false);}
+        let counts=mesh_counts(mesh)?;
+        let Some((name,domain,count))=mesh_flag_column(column,"select",&counts) else{return Ok(false);};
+        let Some((hidden,_,_))=mesh_flag_column(column,"hide",&counts) else{return Ok(false);};
+        let attrs=collect_attrs(mesh,&counts)?;
+        if attr_name_exists(&attrs,hidden) {return Ok(false);}
+        let existing=find_attr(&attrs,name,Some(domain),Some(DT_BOOL));
+        if existing.is_none()&&attr_name_exists(&attrs,name) {return Ok(false);}
+        if count==0 || !on && existing.is_none() {return Ok(true);}
+        let old=mesh.old();
+        let revision=self.mesh_revision(old);
+        if on {
+            let domain=match domain {
+                DOMAIN_POINT=>MeshAttributeDomain::Point,
+                DOMAIN_EDGE=>MeshAttributeDomain::Edge,
+                DOMAIN_FACE=>MeshAttributeDomain::Face,
+                _=>unreachable!(),
+            };
+            self.mesh_attribute_set_encoded(h,name,domain,DT_BOOL,false,|n,_|Ok(vec![1;n]))?;
+        } else {
+            self.mesh_attribute_remove(h,name)?;
+        }
+        self.carry_live_mesh(old,revision,false);
+        Ok(true)
+    }
+
+    pub(super) fn mesh_set_selection_bytes(&mut self,h:Handle,domain:usize,flags:Vec<u8>,existed:bool)->Result<()> {
+        let (name,kind)=[
+            (".select_vert",MeshAttributeDomain::Point),
+            (".select_edge",MeshAttributeDomain::Edge),
+            (".select_poly",MeshAttributeDomain::Face),
+        ][domain];
+        if flags.iter().any(|&v|v!=0) {
+            self.mesh_attribute_set_encoded(h,name,kind,DT_BOOL,false,|_,_|Ok(flags))?;
+        } else if existed {
+            self.mesh_attribute_remove(h,name)?;
+        }
+        Ok(())
+    }
+
+    /// One byte per edit element, with its selected bit followed by its hidden bit.
+    pub fn mesh_edit_draw_flags(&self,h:Handle)->Result<[Vec<u8>;3]> {
+        let (mesh,_)=self.mesh_and_object(h)?;
+        let counts=mesh_counts(mesh)?;
+        let attrs=collect_attrs(mesh,&counts)?;
+        let mut result:[Vec<u8>;3]=std::array::from_fn(|_|Vec::new());
+        for (collection,out) in ["vertices","edges","polygons"].into_iter().zip(&mut result) {
+            for (attribute,bit) in [("select",1),("hide",2)] {
+                let (name,domain,count)=mesh_flag_column(collection,attribute,&counts).unwrap();
+                if attribute=="select" {out.resize(count,0);}
+                let Some(attr)=find_attr(&attrs,name,Some(domain),Some(DT_BOOL)) else {continue;};
+                if attr.size!=count {
+                    return Err(ShimError::value(format!("{name}: attribute has {} items, expected {count}",attr.size)));
+                }
+                if count==0 {continue;}
+                let bytes=local_payload(mesh,attr.values_old)?;
+                if attr.single {
+                    let flag=bytes.first().ok_or_else(||ShimError::value(format!("truncated attribute '{name}'")))?;
+                    if *flag!=0 {for out in &mut *out {*out|=bit;}}
+                }else{
+                    let flags=bytes.get(..count).ok_or_else(||ShimError::value(format!("truncated attribute '{name}'")))?;
+                    for (out,&flag) in out.iter_mut().zip(flags) {*out|=u8::from(flag!=0)*bit;}
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Selected indices of one geometry domain without expanding the flag column to integers.
+    pub fn mesh_selected_rows(&self,h:Handle,collection:&str,visible:bool)->Result<Vec<usize>> {
+        let (mesh,object)=self.mesh_and_object(h)?;
+        let domain=["vertices","edges","polygons"].iter().position(|&c|c==collection);
+        if let Some(selected)=domain.and_then(|domain|self.live_selected(mesh.old(),domain)) {
+            let mut rows = selected.iter().map(|&row| row as usize).collect();
+            if visible { self.mesh_retain_visible_rows(h, collection, &mut rows)?; }
+            return Ok(rows);
+        }
+        let plan=resolve_write_target(mesh,collection,"select")?;
+        if matches!(plan.location,Location::Create {..}) {return Ok(Vec::new());}
+        let Location::Existing {old,offset:0,stride:1,..}=plan.location else {
+            return Ok(filter_selected(read_ints(mesh,object,collection,"select",1)?, visible
+                .then(||read_ints(mesh,object,collection,"hide",1)).transpose()?));
+        };
+        if plan.single||!matches!(plan.encoding,Encoding::U8Bool) {
+            return Ok(filter_selected(read_ints(mesh,object,collection,"select",1)?,visible
+                .then(||read_ints(mesh,object,collection,"hide",1)).transpose()?));
+        }
+        let selected=mesh.file().shared_local_payload(mesh.old(),old).and_then(|p|p.slice(0..plan.count))
+            .ok_or_else(||ShimError::value("mesh selection extends past data block"))?;
+        let hidden=visible.then(||resolve_write_target(mesh,collection,"hide")).transpose()?
+            .filter(|p|matches!(p.location,Location::Existing {..}));
+        let mut rows=Vec::new();
+        for i in selected.nonzero_bytes() {
+            if let Some(hide)=&hidden {
+                let mut flag=[0];
+                read_plan_row(mesh,hide,i,&mut flag)?;
+                if flag[0]!=0 {continue;}
+            }
+            rows.push(i);
+        }
+        Ok(rows)
+    }
+
+    /// Set selected flag rows in one journal entry. Unchanged rows retain their original pages.
+    pub fn mesh_set_flag_rows(&mut self,h:Handle,collection:&str,field:&str,rows:&[usize],on:bool)->Result<bool> {
+        if rows.is_empty() {return Ok(false);}
+        let mesh_old=self.mesh_and_object(h)?.0.old();
+        let revision=self.mesh_revision(mesh_old);
+        let topology = if matches!(field, "use_seam" | "use_edge_sharp") {
+            self.topology_rewrite_basis()
+        } else { None };
+        let changed=self.write_flag_rows(h,collection,field,rows,on)?;
+        if changed && topology.is_some() {
+            let mesh = self.handle(Key::id(mesh_old))?;
+            self.finish_topology_rewrite(topology, mesh, super::MeshTopologyProof::Local);
+        }
+        self.carry_live_mesh(mesh_old,revision,field!="select");
+        Ok(changed)
+    }
+
+    fn write_flag_rows(&mut self,h:Handle,collection:&str,field:&str,rows:&[usize],on:bool)->Result<bool> {
+        let (mesh,object)=self.mesh_and_object(h)?;
+        let plan=resolve_write_target(mesh,collection,field)?;
+        let owner=mesh.old();
+        check_mesh_row(*rows.iter().max().unwrap(),plan.count)?;
+        self.writable(h)?;
+        self.writable(self.handle(Key::id(owner))?)?;
+        self.check_driven(h,&format!("{collection}.{field}"))?;
+        let byte=u8::from(on^plan.invert_bool);
+        if rows.len().saturating_mul(32)<=plan.count&&matches!(plan.encoding,Encoding::U8Bool) {
+            // The edit-mode flags are editor metadata when no graph consumer can
+            // observe them. Retain the already evaluated geometry in that case.
+            let metadata = field == "select"
+                && object.is_some_and(|o| o.int("mode") == 1 && o.ptr("modifiers.first") == 0)
+                && self.doc.eval_cache.mesh_mode_is_metadata(self.doc.plan_rev);
+            if let Location::Existing {old,offset:0,stride:1,attr}=plan.location
+                && !plan.single&&mesh.local_block_meta(old).is_some_and(|b|b.sdna==0&&b.len>=plan.count)
+            {
+                let key=Key::data(owner,old);
+                let current=mesh.file().shared_local_payload(owner,old)
+                    .ok_or_else(||ShimError::value("mesh flag data block is missing"))?;
+                return self.edit(|e| {
+                    let mut changed=false;
+                    for &i in rows {
+                        let mut row=[0];
+                        current.read_at(i,&mut row).unwrap();
+                        if (row[0]!=0)==(byte!=0) {continue;}
+                        e.patch_data(key,i,&[byte])?;
+                        if let Some(kind)=attr.and_then(|a|a.kind) {e.note_mesh_row(owner,kind,i..i+1);}
+                        changed=true;
+                    }
+                    if changed&&let Some(a)=attr.filter(|a|a.storage_type==0) {
+                        clear_array_sharing(e,owner,a.data_ptr)?;
+                    }
+                    if changed && metadata { e.note_metadata_only(); }
+                    Ok(changed)
+                });
+            }
+            if let Location::Create {ref name,domain,..}=plan.location
+                && zero_mesh_flag(mesh,collection,field,name,domain)?
+            {
+                if byte==0 {return Ok(false);}
+                let mut flags=BlockPayload::zeroed(plan.count.next_multiple_of(4));
+                for &i in rows {flags.write_at(i,&[byte]).unwrap();}
+                self.edit(|e| {
+                    create_attribute(e,owner,&plan,|e|e.add_shared_data(owner,0,1,flags))?;
+                    if metadata { e.note_metadata_only(); }
+                    Ok(())
+                })?;
+                return Ok(true);
+            }
+        }
+        let mut column=read_ints(mesh,object,collection,field,1)?;
+        let mut changed=false;
+        for &i in rows {
+            changed|=(column[i]!=0)!=on;
+            column[i]=i32::from(on);
+        }
+        if changed {self.foreach_set_ints(h,collection,field,&column)?;}
+        Ok(changed)
+    }
+
+    /// Gather selected coordinates without resolving storage for each vertex.
+    pub fn mesh_vertex_positions_at(&self, h: Handle, rows: &[usize]) -> Result<Vec<f32>> {
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let mut coordinates = Vec::with_capacity(rows.len() * 3);
+        if let Some(column) = position_payload(mesh) {
+            let mut chunks = column.chunks();
+            let first = chunks.next().unwrap_or_default();
+            let count = column.len() / 12;
+            if rows.len() == count && rows.iter().copied().eq(0..count) {
+                coordinates.extend(std::iter::once(first).chain(chunks).flat_map(|chunk|
+                    chunk.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes)));
+                return Ok(coordinates);
+            }
+            for &row in rows {
+                check_mesh_row(row, count)?;
+                let at = row * 12;
+                let mut bytes = [0; 12];
+                let src = if first.len() == column.len() {
+                    &first[at..at + 12]
+                } else {
+                    column.read_at(at, &mut bytes)
+                        .ok_or_else(|| ShimError::range("vertex coordinate row"))?;
+                    &bytes
+                };
+                coordinates.extend(src.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes));
+            }
+            return Ok(coordinates);
+        }
+        let column = read_floats(mesh, object, "vertices", "co", 3)?;
+        for &row in rows {
+            check_mesh_row(row, column.len() / 3)?;
+            coordinates.extend_from_slice(&column[row * 3..][..3]);
+        }
+        Ok(coordinates)
+    }
+
     /// Read one fixed-width float row without decoding the rest of its column.
     pub fn mesh_float_row(
         &self, h: Handle, collection: &str, attribute: &str, index: usize, out: &mut [f32],
@@ -4179,6 +4706,29 @@ impl NativeEngine {
         copy_from_row(&column, index, out)
     }
 
+    /// The `rows` whose stored integer or boolean value is not `value`.
+    pub fn mesh_int_rows_unlike(
+        &self, h: Handle, collection: &str, attribute: &str, rows: &[usize], value: i32,
+    ) -> Result<Vec<usize>> {
+        let (mesh, object) = self.mesh_and_object(h)?;
+        let stored = resolve_write_target(mesh, collection, attribute)
+            .is_ok_and(|plan| matches!(plan.location, Location::Existing { .. }));
+        // A column that is not stored is read once, not once per row.
+        let column = if stored { None } else { Some(read_ints(mesh, object, collection, attribute, 1)?) };
+        let mut unlike = Vec::new();
+        for &row in rows {
+            let mut held = [0];
+            match &column {
+                Some(column) => copy_from_row(column, row, &mut held)?,
+                None => self.mesh_int_row(h, collection, attribute, row, &mut held)?,
+            }
+            if held[0] != value {
+                unlike.push(row);
+            }
+        }
+        Ok(unlike)
+    }
+
     /// Read one fixed-width integer row without decoding the rest of its column.
     pub fn mesh_int_row(
         &self, h: Handle, collection: &str, attribute: &str, index: usize, out: &mut [i32],
@@ -4199,6 +4749,8 @@ impl NativeEngine {
                 for (c, value) in out.iter_mut().enumerate() {
                     *value = match plan.encoding {
                         Encoding::I32 => draw_i32(plan.endian, &raw, c * 4),
+                        Encoding::I16 => i32::from(draw_i16(plan.endian, &raw, c * 2)),
+                        Encoding::I8 => i32::from(raw[c] as i8),
                         Encoding::U8Bool => i32::from((raw[c] != 0) ^ plan.invert_bool),
                         _ => unreachable!("integer row"),
                     };
@@ -4214,6 +4766,44 @@ impl NativeEngine {
         }
         let column = read_ints(mesh, object, collection, attribute, out.len())?;
         copy_from_row(&column, index, out)
+    }
+
+    /// Initial UVs when a new layer has no active layer to copy.
+    pub fn mesh_initial_uvs(&self, h: Handle) -> Result<Vec<f32>> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let counts = mesh_counts(mesh)?;
+        let offsets = read_face_offsets(mesh, counts.faces)?;
+        let in_edit = self.active_object().and_then(|object| self.value(object).ok())
+            .is_some_and(|object| object.int("mode") & 1 != 0)
+            && self.document().ids("OB").any(|object| {
+                object.int("mode") & 1 != 0 && object.ptr("data") == mesh.old()
+            });
+        let selected = in_edit.then(|| read_ints(mesh, None, "polygons", "select", 1)).transpose()?;
+        let mut uv = vec![0.0; counts.corners.checked_mul(2)
+            .ok_or_else(|| ShimError::range("UV map too large"))?];
+        for (face, pair) in offsets.windows(2).enumerate() {
+            if selected.as_ref().is_some_and(|flags| flags[face] == 0) {
+                continue;
+            }
+            let start = pair[0].max(0) as usize * 2;
+            let end = pair[1].max(0) as usize * 2;
+            let row = uv.get_mut(start..end).ok_or_else(|| ShimError::invalid("invalid mesh face offsets"))?;
+            match row.len() {
+                6 => row.copy_from_slice(&[0., 0., 1., 0., 1., 1.]),
+                8 => row.copy_from_slice(&[0., 0., 1., 0., 1., 1., 0., 1.]),
+                len if len > 8 => {
+                    let step = (1.0 / (len / 2) as f32) * std::f32::consts::TAU;
+                    let mut angle = 0.0_f32;
+                    for corner in row.chunks_exact_mut(2) {
+                        corner[0] = 0.5 * angle.sin() + 0.5;
+                        corner[1] = 0.5 * angle.cos() + 0.5;
+                        angle += step;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(uv)
     }
 
     pub fn mesh_face_vertices(&self, h: Handle, face: usize) -> Result<Vec<i32>> {
@@ -4258,6 +4848,35 @@ impl NativeEngine {
             }
         }
         Ok(resolve_write_target(mesh, collection, attribute)?.scalar == Scalar::Int)
+    }
+
+    /// A full face selection does not need an array of row numbers or integers.
+    pub fn mesh_set_full_selection_shading(&mut self, h: Handle, smooth: bool) -> Result<bool> {
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let counts = mesh_counts(mesh)?;
+        if counts.faces == 0 || mesh.field("attribute_storage").is_none() { return Ok(false); }
+        let attrs = collect_attrs(mesh, &counts)?;
+        let Some(selected) = find_attr(&attrs, ".select_poly", Some(DOMAIN_FACE), Some(DT_BOOL)) else {
+            return Ok(false);
+        };
+        let flag_column = |attr: &AttrInfo| {
+            let count = if attr.single { 1 } else { counts.faces };
+            mesh.file().shared_local_payload(mesh.old(), attr.values_old)?.slice(0..count)
+        };
+        let Some(flags) = flag_column(&selected) else { return Ok(false); };
+        if flags.chunks().any(|bytes| bytes.contains(&0)) { return Ok(false); }
+        let old = mesh.old();
+        let unchanged = match find_attr(&attrs, "sharp_face", Some(DOMAIN_FACE), Some(DT_BOOL)) {
+            Some(sharp) => flag_column(&sharp).is_some_and(|p| p.chunks().all(|bytes| {
+                if smooth { bytes.iter().all(|&v| v == 0) } else { !bytes.contains(&0) }
+            })),
+            None => smooth && !attr_name_exists(&attrs, "sharp_face"),
+        };
+        if unchanged { return Ok(true); }
+        let rev = self.mesh_revision(old);
+        self.mesh_set_smooth_by_handle(h, smooth)?;
+        self.carry_live_mesh(old, rev, true);
+        Ok(true)
     }
 
     /// Assign one smooth/flat shading flag to all polygons.
@@ -4348,6 +4967,62 @@ impl NativeEngine {
         self.set_mesh_column(h, collection, attribute, input, None)
     }
 
+    pub fn mesh_set_uv_rows(&mut self, h: Handle, layer: &str, rows: &[(usize, [f32; 2])]) -> Result<()> {
+        if rows.is_empty() { return Ok(()); }
+        let attribute = format!("{layer}.uv");
+        let (mesh, _) = self.mesh_and_object(h)?;
+        let mesh_old = mesh.old();
+        let plan = resolve_write_target(mesh, "uv_layers", &attribute)?;
+        self.writable(h)?;
+        self.writable(self.handle(Key::id(mesh_old))?)?;
+        self.check_driven(h, &format!("uv_layers.{attribute}"))?;
+        for &(row, values) in rows {
+            check_mesh_row(row, plan.count)?;
+            ColumnInput::Floats(&values).validate(&plan, 1)?;
+        }
+        let Location::Existing { old, offset, stride, attr } = plan.location else {
+            return self.mesh_set_uv_rows_promote(h, &attribute, rows);
+        };
+        if plan.single && plan.count > 1 {
+            return self.mesh_set_uv_rows_promote(h, &attribute, rows);
+        }
+        let width = plan.width * encoding_size(plan.encoding);
+        self.edit(|e| {
+            let key = Key::data(mesh_old, old);
+            let block = e.file.local_block_meta(mesh_old, old)
+                .ok_or_else(|| ShimError::removed("mesh data block missing"))?;
+            let raw = block.sdna == 0;
+            let mut changed = usize::MAX..0;
+            for &(row, values) in rows {
+                let at = stride.checked_mul(row).and_then(|n| n.checked_add(offset))
+                    .ok_or_else(|| ShimError::range("mesh row offset overflow"))?;
+                let mut encoded = [0; 8];
+                ColumnInput::Floats(&values).encode_row(&plan, 0, &mut encoded[..width]);
+                if raw { e.patch_data(key, at, &encoded[..width])?; }
+                else {
+                    e.bytes_mut(key)?.get_mut(at..at + width)
+                        .ok_or_else(|| ShimError::value("mesh buffer extends past data block"))?
+                        .copy_from_slice(&encoded[..width]);
+                }
+                changed.start = changed.start.min(row);
+                changed.end = changed.end.max(row + 1);
+            }
+            if raw && let Some(kind) = attr.and_then(|target| target.kind) {
+                e.note_mesh_row(mesh_old, kind, changed);
+            }
+            if let Some(attr) = attr.filter(|target| target.storage_type == 0) {
+                clear_array_sharing(e, mesh_old, attr.data_ptr)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn mesh_set_uv_rows_promote(&mut self, h: Handle, attribute: &str, rows: &[(usize, [f32; 2])]) -> Result<()> {
+        let mut coords = self.foreach_get_floats(h, "uv_layers", attribute, 2)?;
+        for &(i, v) in rows { coords[2 * i..2 * i + 2].copy_from_slice(&v); }
+        self.foreach_set_floats(h, "uv_layers", attribute, &coords)
+    }
+
     pub fn mesh_set_float_row(
         &mut self, h: Handle, collection: &str, attribute: &str, index: usize, values: &[f32],
     ) -> Result<()> {
@@ -4390,6 +5065,16 @@ impl NativeEngine {
         input.validate(&plan, 1)?;
         if matches!(plan.location, Location::Existing { .. }) {
             return apply_row(self, mesh_old, plan, row, input);
+        }
+        if matches!(plan.encoding,Encoding::U8Bool)
+            && let Location::Create {ref name,domain,..}=plan.location
+            && zero_mesh_flag(mesh,collection,attribute,name,domain)?
+        {
+            let mut flags=BlockPayload::zeroed(plan.count.next_multiple_of(4));
+            let mut bytes=[0];
+            input.encode_row(&plan,0,&mut bytes);
+            if bytes[0]!=0 {flags.write_at(row,&bytes).unwrap();}
+            return self.edit(|e|create_attribute(e,mesh_old,&plan,|e|e.add_shared_data(mesh_old,0,1,flags)));
         }
         // The legacy representation can supply values even when no modern
         // attribute exists. Preserve those values when creating the column.
@@ -4438,6 +5123,68 @@ impl NativeEngine {
                 fixed.1, fixed.0
             )));
         }
+        self.mesh_attribute_set_encoded(h,name,domain,ty.code(),false,|count,endian|encode_attribute(ty,values,count,endian))
+    }
+
+    /// Write one typed attribute of a Curves geometry, on curves or on points.
+    pub fn curves_attribute_typed(
+        &mut self,
+        curves: Handle,
+        name: &str,
+        curve: bool,
+        ty: MeshAttributeType,
+        values: MeshAttributeValues<'_>,
+    ) -> Result<()> {
+        let count = if curve { self.curves_curve_count(curves)? } else { self.curves_point_count(curves)? };
+        let bytes = encode_attribute(ty, values, count, self.document().header().endian)?;
+        self.curves_attribute_write(curves, name, ty.code() as u64, if curve { 4 } else { 0 }, count, bytes)
+    }
+
+    /// Replace a point cloud's attributes with `count` points of typed columns.
+    pub fn pointcloud_set_columns(
+        &mut self,
+        h: Handle,
+        count: usize,
+        columns: &[(&str, MeshAttributeType, MeshAttributeValues<'_>)],
+    ) -> Result<()> {
+        let (_, endian) = self.pointcloud_old(h)?;
+        let mut encoded = Vec::with_capacity(columns.len());
+        for &(name, ty, values) in columns {
+            encoded.push((name.to_owned(), ty.code(), encode_attribute(ty, values, count, endian)?));
+        }
+        self.pointcloud_replace_attributes(h, count, encoded, None)
+    }
+
+    /// Store an evaluated generic layer as the attribute of its name.
+    pub(super) fn mesh_layer_set(&mut self, h: Handle, layer: &ba_blend::mesh::AttributeLayer) -> Result<()> {
+        let domain = MeshAttributeDomain::from_name(layer.domain.as_str())
+            .ok_or_else(|| ShimError::value("invalid attribute domain"))?;
+        let single = layer.single && !layer.is_empty();
+        self.mesh_attribute_set_encoded(h, &layer.name, domain, i64::from(layer.data_type), single, |count, endian| {
+            if layer.len() != count {
+                return Err(ShimError::value(format!("attribute '{}' does not fit its domain", layer.name)));
+            }
+            Ok(layer_bytes(layer, endian, single))
+        })
+    }
+
+    /// Replace the compressed corner normal column without rewriting mesh topology.
+    pub fn mesh_set_packed_corner_normals(&mut self,h:Handle,rows:&[[i16;2]])->Result<()> {
+        self.mesh_attribute_set_encoded(h,"custom_normal",MeshAttributeDomain::Corner,DT_INT16_2D,false,|count,endian| {
+            if rows.len()!=count {return Err(ShimError::value("invalid custom normal count"));}
+            let mut data=vec![0;count*4];
+            for (dst,&[a,b]) in data.chunks_exact_mut(4).zip(rows) {
+                put_i16(endian,dst,a);
+                put_i16(endian,&mut dst[2..],b);
+            }
+            Ok(data)
+        })
+    }
+
+    fn mesh_attribute_set_encoded(
+        &mut self,h:Handle,name:&str,domain:MeshAttributeDomain,data_type:i64,single:bool,
+        encode:impl FnOnce(usize,Endian)->Result<Vec<u8>>,
+    )->Result<()> {
         let (mesh_old, count, endian, slot) = {
             let (mesh, _) = self.mesh_and_object(h)?;
             if mesh.field("attribute_storage").is_none() {
@@ -4481,7 +5228,7 @@ impl NativeEngine {
                 slot,
             )
         };
-        let payload = encode_attribute(ty, values, count, endian)?;
+        let payload = encode(count, endian)?;
         let mesh_handle = self.handle(Key::id(mesh_old))?;
         self.writable(h)?;
         self.writable(mesh_handle)?;
@@ -4492,11 +5239,44 @@ impl NativeEngine {
                 slot.as_ref(),
                 name,
                 domain,
-                ty,
+                data_type,
                 count,
                 &payload,
+                single,
             )
         })
+    }
+
+    /// Append a zero-initialized attribute. The name must be unused.
+    pub fn mesh_attribute_add_raw(
+        &mut self,
+        h: Handle,
+        name: &str,
+        domain: MeshAttributeDomain,
+        data_type: &str,
+    ) -> Result<()> {
+        let (code, stride) = match data_type {
+            "INT8" => (DT_INT8, 1),
+            "INT16_2D" => (DT_INT16_2D, 4),
+            "INT32_2D" => (DT_INT32_2D, 8),
+            "FLOAT4" => (13, 16),
+            "FLOAT4X4" => (8, 64),
+            "STRING" => (12, 256),
+            _ => return Err(ShimError::value(format!("unknown attribute type {data_type}"))),
+        };
+        let (mesh_old, count) = {
+            let (mesh, _) = self.mesh_and_object(h)?;
+            if mesh.field("attribute_storage").is_none() {
+                return Err(ShimError::unsupported(
+                    "mesh predates attribute storage: save it with a current Blender first",
+                ));
+            }
+            (mesh.old(), domain.count(&mesh_counts(mesh)?))
+        };
+        let payload = vec![0u8; count.checked_mul(stride).ok_or_else(|| ShimError::range("attribute too large"))?];
+        let mesh_handle = self.handle(Key::id(mesh_old))?;
+        self.writable(mesh_handle)?;
+        self.edit(|e| store_attribute(e, mesh_old, None, name, domain, code, count, &payload, false))
     }
 
     /// Removes the named attribute from a mesh, matching Blender 5.3's
@@ -4729,6 +5509,85 @@ impl NativeEngine {
             .collect())
     }
 
+    /// `BKE_mesh_to_pointcloud`: a new PointCloud with the points of `mesh` and every point
+    /// attribute. An unmodified source has its columns in SDNA instead of evaluated layers.
+    pub fn pointcloud_from_mesh_points(
+        &mut self,
+        name: &str,
+        mesh: &ba_blend::mesh::Mesh,
+        authored: Option<Handle>,
+        materials: &[Option<Handle>],
+    ) -> Result<Handle> {
+        let count = mesh.positions.len();
+        if count > i32::MAX as usize {
+            return Err(ShimError::range("point cloud exceeds Blender point limit"));
+        }
+        self.transaction(|engine| {
+            let cloud = engine.create(Kind::PointCloud, name)?;
+            let (_, endian) = engine.pointcloud_old(cloud)?;
+            let mut columns = vec![(
+                "position".to_owned(),
+                DT_FLOAT3,
+                encode_attribute(
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(mesh.positions.as_flattened()),
+                    count,
+                    endian,
+                )?,
+            )];
+            // The Mesh attribute provider exposes vertex groups as sparse
+            // point-domain floats before the stored attributes.
+            let source_groups;
+            let group_names = if let Some(source) = authored && mesh.vertex_groups.is_empty() {
+                source_groups = engine.mesh_vertex_group_names(source)?;
+                &source_groups
+            } else {
+                &mesh.vertex_groups
+            };
+            let mut weights = vec![0.0; if group_names.is_empty() { 0 } else { count }];
+            for (index, name) in group_names.iter().enumerate() {
+                if let Some(source) = authored && mesh.vertex_groups.is_empty() {
+                    weights = engine.vertex_group_weights(source, name, count)?;
+                } else {
+                    weights.fill(0.0);
+                    for (dest, row) in weights.iter_mut().zip(&mesh.weights) {
+                        if let Some((_, weight)) = row.iter().find(|(group, _)| *group as usize == index) {
+                            *dest = *weight;
+                        }
+                    }
+                }
+                columns.push((name.clone(), DT_FLOAT, encode_attribute(
+                    MeshAttributeType::Float, MeshAttributeValues::Floats(&weights), count, endian)?));
+            }
+            if let Some(source) = authored {
+                let (source, _) = engine.mesh_and_object(source)?;
+                columns.extend(raw_point_columns(source, count)?);
+            } else {
+                use ba_blend::mesh::MeshDomain;
+                for layer in mesh.layers.iter().filter(|layer| layer.domain == MeshDomain::Point) {
+                    let Some(name) = pointcloud_attribute_name(&layer.name) else { continue; };
+                    if layer.len() != count {
+                        return Err(ShimError::value(format!("point attribute '{name}' does not fit its domain")));
+                    }
+                    columns.push((name.to_owned(), i64::from(layer.data_type), layer_bytes(layer, endian, false)));
+                }
+                for layer in mesh.float2_attributes.iter().filter(|layer| layer.domain == MeshDomain::Point) {
+                    if columns.iter().any(|(name, _, _)| name == &layer.name) { continue; }
+                    columns.push((layer.name.clone(), DT_FLOAT2, encode_attribute(
+                        MeshAttributeType::Float2, MeshAttributeValues::Floats(layer.values.as_flattened()), count, endian)?));
+                }
+                for layer in mesh.colors.iter().filter(|layer| layer.domain == MeshDomain::Point) {
+                    if columns.iter().any(|(name, _, _)| name == &layer.name) { continue; }
+                    columns.push((layer.name.clone(), DT_FLOAT_COLOR, encode_attribute(
+                        MeshAttributeType::FloatColor, MeshAttributeValues::Floats(layer.values.as_flattened()), count, endian)?));
+                }
+            }
+            engine.pointcloud_replace_attributes(cloud, count, columns, None)?;
+            engine.set_mesh_materials(cloud, materials)?;
+            Ok(cloud)
+        })
+    }
+
     /// Replace all points and POINT attributes on a native `PointCloud` datablock
     /// (or `POINTCLOUD` object), preserving material slots and object transforms.
     pub fn pointcloud_upload(
@@ -4768,16 +5627,12 @@ impl NativeEngine {
                 )));
             }
         }
-        let (pc_old, endian) = self.pointcloud_old(h)?;
-        let pc_handle = self.handle(Key::id(pc_old))?;
-        self.writable(h)?;
-        self.writable(pc_handle)?;
-
-        let mut encoded: Vec<(String, MeshAttributeType, Vec<u8>)> = Vec::new();
+        let (_, endian) = self.pointcloud_old(h)?;
+        let mut encoded: Vec<(String, i64, Vec<u8>)> = Vec::new();
         if count > 0 {
             encoded.push((
                 "position".to_owned(),
-                MeshAttributeType::FloatVector,
+                DT_FLOAT3,
                 encode_attribute(
                     MeshAttributeType::FloatVector,
                     MeshAttributeValues::Floats(positions.as_flattened()),
@@ -4788,7 +5643,7 @@ impl NativeEngine {
             if !velocities.is_empty() {
                 encoded.push((
                     "velocity".to_owned(),
-                    MeshAttributeType::FloatVector,
+                    DT_FLOAT3,
                     encode_attribute(
                         MeshAttributeType::FloatVector,
                         MeshAttributeValues::Floats(velocities.as_flattened()),
@@ -4800,7 +5655,7 @@ impl NativeEngine {
             if let Some(axes) = drop_axes {
                 encoded.push((
                     "drop_axes".to_owned(),
-                    MeshAttributeType::FloatVector,
+                    DT_FLOAT3,
                     encode_attribute(
                         MeshAttributeType::FloatVector,
                         MeshAttributeValues::Floats(axes.as_flattened()),
@@ -4815,7 +5670,7 @@ impl NativeEngine {
                 }
                 encoded.push((
                     name.to_owned(),
-                    MeshAttributeType::Float,
+                    DT_FLOAT,
                     encode_attribute(
                         MeshAttributeType::Float,
                         MeshAttributeValues::Floats(values),
@@ -4826,8 +5681,61 @@ impl NativeEngine {
             }
         }
 
+        self.pointcloud_replace_attributes(h, count, encoded, None)
+    }
+
+    pub(crate) fn pointcloud_upload_gaussians(
+        &mut self,
+        h: Handle,
+        positions: Vec<[f32; 3]>,
+        base: Vec<[f32; 4]>,
+        scales: Vec<[f32; 3]>,
+        rotations: Vec<[f32; 4]>,
+        harmonics: Vec<Vec<[f32; 3]>>,
+        mut custom: Vec<(String,i64,Vec<u8>)>,
+    ) -> Result<()> {
+        fn encode<const N: usize>(values: Vec<[f32; N]>, endian: Endian) -> Vec<u8> {
+            values.into_iter().flatten().flat_map(|value| match endian {
+                Endian::Little => value.to_le_bytes(),
+                Endian::Big => value.to_be_bytes(),
+            }).collect()
+        }
+        let (_, endian) = self.pointcloud_old(h)?;
+        let count = positions.len();
+        let mut encoded = Vec::with_capacity(4 + harmonics.len() + custom.len());
+        encoded.push(("position".into(), DT_FLOAT3, encode(positions, endian)));
+        encoded.push(("radiance:base".into(), 13, encode(base, endian)));
+        encoded.push(("scale".into(), DT_FLOAT3, encode(scales, endian)));
+        encoded.push(("rotation".into(), DT_QUATERNION, encode(rotations, endian)));
+        encoded.extend(harmonics.into_iter().enumerate().map(|(i, column)| {
+            (format!("radiance:sh_{i}"), DT_FLOAT3, encode(column, endian))
+        }));
+        if endian==Endian::Big {
+            for (_,_,data) in &mut custom {
+                for value in data.chunks_exact_mut(4) {value.reverse();}
+            }
+        }
+        encoded.append(&mut custom);
+        self.pointcloud_replace_attributes(h, count, encoded, Some(1))
+    }
+
+    fn pointcloud_replace_attributes(
+        &mut self,
+        h: Handle,
+        count: usize,
+        encoded: Vec<(String, i64, Vec<u8>)>,
+        kind: Option<i64>,
+    ) -> Result<()> {
+        let (pc_old, _) = self.pointcloud_old(h)?;
+        let pc_handle = self.handle(Key::id(pc_old))?;
+        self.writable(h)?;
+        self.writable(pc_handle)?;
+
         self.edit(move |e| {
             let pc_key = Key::id(pc_old);
+            if let Some(kind) = kind {
+                e.int(pc_key, "type", kind)?;
+            }
             // Collect existing attribute blocks so replacing points never leaks or
             // leaves stale-length attributes behind.
             let mut old_blocks = Vec::new();
@@ -4888,13 +5796,12 @@ impl NativeEngine {
                 let arr_size_off = sized_field(dna, "AttributeArray", "size", 8)?;
                 let arr_single_off = sized_field(dna, "AttributeArray", "is_single", 1)?;
 
-                let mut entries: Vec<(u64, MeshAttributeType, u64)> =
-                    Vec::with_capacity(encoded.len());
-                for (name, ty, payload) in &encoded {
+                let mut entries = Vec::with_capacity(encoded.len());
+                for (name, ty, payload) in encoded {
                     let values_old = if payload.is_empty() {
                         0
                     } else {
-                        e.raw(pc_old, payload)?.old
+                        e.add_owned_raw_data(pc_old, payload)?.old
                     };
                     let arr_key = e.add(pc_old, "AttributeArray", 1)?;
                     {
@@ -4911,10 +5818,8 @@ impl NativeEngine {
                         );
                         bytes[arr_single_off] = 0;
                     }
-                    let mut name_bytes = name.as_bytes().to_vec();
-                    name_bytes.push(0);
-                    let name_key = e.raw(pc_old, &name_bytes)?;
-                    entries.push((name_key.old, *ty, arr_key.old));
+                    let name_key = e.c_string(pc_old, &name)?;
+                    entries.push((name_key.old, ty, arr_key.old));
                 }
                 let table = e.add(pc_old, "Attribute", entries.len())?;
                 {
@@ -4934,7 +5839,7 @@ impl NativeEngine {
                         put_i16(
                             header.endian,
                             &mut record[data_type_off..],
-                            i16::try_from(ty.code())
+                            i16::try_from(ty)
                                 .map_err(|_| ShimError::range("attribute data type out of range"))?,
                         );
                         record[domain_off] = MeshAttributeDomain::Point.code() as u8;
@@ -5020,60 +5925,72 @@ impl NativeEngine {
     }
 
     /// Renumber vertex weights after a local topology edit: retained records keep
-    /// their weight blocks and each appended vertex gets a copy of its source's.
-    /// `removed` is sorted; `copies` are the source indices of appended vertices.
-    pub(super) fn splice_mesh_weights(&mut self, mesh: Handle, removed: &[i32], copies: &[usize]) -> Result<()> {
+    /// their weight blocks, `replaced` rows get new ones and `appended` vertices follow.
+    /// `removed` is sorted; it and `replaced` number vertices as before the edit.
+    pub(super) fn splice_mesh_weights(
+        &mut self, mesh: Handle, removed: &[i32], replaced: &[(usize, Vec<(u32, f32)>)],
+        appended: &[Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if removed.is_empty() && replaced.is_empty() && appended.is_empty() {
+            return Ok(());
+        }
         let mesh_old = mesh.old();
         let value = self.value(mesh)?;
-        let Some((layer, records)) = deform_payload(value)? else {
+        let Some((layer, mut records)) = deform_payload(value)? else {
             return Ok(());
         };
         let layout = DeformLayout::new(value.file())?;
         let size = layout.vert_size;
         let mut record = vec![0; size];
         let mut cleanup = vec![layer.data_old];
-        for &vertex in removed {
-            layout.vertex(&records, vertex as usize, &mut record)?;
+        for vertex in removed.iter().map(|&v| v as usize).chain(replaced.iter().map(|&(v, _)| v)) {
+            layout.vertex(&records, vertex, &mut record)?;
             let old = draw_ptr(layout.endian, layout.pointer, &record, layout.dw)?;
             if old != 0 {
                 cleanup.push(old);
             }
         }
-        let sources = copies.iter().map(|&vertex| {
-            let (old, count) = layout.vertex(&records, vertex, &mut record)?;
-            let weights = if count == 0 {
-                None
-            } else {
-                Some(BlockPayload::from(layout.weights(value, old, count)?.to_vec()))
-            };
-            Ok((count, weights))
-        }).collect::<Result<Vec<_>>>()?;
         self.edit(|e| {
             let first = e.next_address();
-            let mut appended = vec![0; copies.len() * size];
             let mut blocks = Vec::new();
-            for (row, (count, weights)) in appended.chunks_exact_mut(size).zip(sources) {
-                if let Some(weights) = weights {
-                    layout.write_vertex(row, first + blocks.len() as u64 * 8, count)?;
-                    blocks.push((count, weights));
+            let mut write = |row: &mut [u8], weights: &[(u32, f32)]| -> Result<()> {
+                if weights.is_empty() {
+                    return layout.write_vertex(row, 0, 0);
                 }
+                layout.write_vertex(row, first + blocks.len() as u64 * 8, weights.len())?;
+                blocks.push((weights.len(), layout.encode(weights)?));
+                Ok(())
+            };
+            for (vertex, weights) in replaced {
+                layout.vertex(&records, *vertex, &mut record)?;
+                write(&mut record, weights)?;
+                records.write_at(vertex * size, &record)
+                    .ok_or_else(|| ShimError::value("truncated vertex weights"))?;
+            }
+            let mut tail = vec![0; appended.len() * size];
+            for (row, weights) in tail.chunks_exact_mut(size).zip(appended) {
+                write(row, weights)?;
             }
             e.append_data_batch(mesh_old, layout.weight_sdna, blocks.into_iter())?;
             let old_count = records.len() / size;
-            let mut vertices = Vec::with_capacity((old_count - removed.len() + copies.len()) * size);
-            let mut start = 0;
-            for end in removed.iter().map(|&i| i as usize).chain([old_count]) {
-                let kept = records.slice(start * size..end * size)
-                    .ok_or_else(|| ShimError::value("truncated vertex weights"))?;
-                for chunk in kept.chunks() {
-                    vertices.extend_from_slice(chunk);
+            let count = old_count - removed.len() + appended.len();
+            let mut vertices = records.clone();
+            if !removed.is_empty() || vertices.append_padded(&tail).is_none() {
+                let mut bytes = Vec::with_capacity(count * size);
+                let mut start = 0;
+                for end in removed.iter().map(|&i| i as usize).chain([old_count]) {
+                    let kept = records.slice(start * size..end * size)
+                        .ok_or_else(|| ShimError::value("truncated vertex weights"))?;
+                    for chunk in kept.chunks() {
+                        bytes.extend_from_slice(chunk);
+                    }
+                    start = end + 1;
                 }
-                start = end + 1;
+                bytes.extend_from_slice(&tail);
+                vertices = bytes.into();
             }
-            vertices.extend_from_slice(&appended);
-            let count = vertices.len() / size;
             let dvert = if count == 0 { 0 } else {
-                e.add_shared_data(mesh_old, layout.vert_sdna, count, vertices.into())?.old
+                e.add_shared_data(mesh_old, layout.vert_sdna, count, vertices)?.old
             };
             set_deform_layer(e, mesh_old, dvert, &cleanup, Some(layer))
         })
@@ -5115,8 +6032,36 @@ impl NativeEngine {
         read_group_weights(mesh, object, group, counts.verts, counts.verts)
     }
 
-    /// Assign/replace weights, creating the group when missing. Returns how
-    /// many of the given vertices hold the group afterwards.
+    /// Commit the groups and weight rows from armature skinning in one edit.
+    pub(super) fn commit_armature_weights(
+        &mut self, object: Handle, new_groups: &[String], weights: Option<&[Vec<(u32, f32)>]>,
+    ) -> Result<()> {
+        if new_groups.is_empty() && weights.is_none() { return Ok(()); }
+        let (mesh, ob) = self.mesh_and_object(object)?;
+        let mesh_old = mesh.old();
+        let (names, placement, _) = group_names(mesh, ob);
+        let (owner, list, active) = match placement {
+            Placement::MeshNames => (mesh_old, "vertex_group_names", "vertex_group_active_index"),
+            Placement::MeshDefbase => (mesh_old, "defbase", "vertex_group_active_index"),
+            Placement::ObjectDefbase => (object.old(), "defbase", "actdef"),
+        };
+        let active_index = (names.len() + new_groups.len()) as i64;
+        let nverts = mesh_counts(mesh)?.verts;
+        let weight_data = weights.map(|rows| dvert_cleanup_and_layer(mesh, nverts).map(|data| (rows, data))).transpose()?;
+        self.writable(object)?;
+        self.writable(self.handle(Key::id(mesh_old))?)?;
+        self.edit(|e| {
+            for name in new_groups { add_group(e, owner, list, name)?; }
+            if !new_groups.is_empty() && e.value(Key::id(owner))?.field(active).is_some() {
+                e.int(Key::id(owner), active, active_index)?;
+            }
+            if let Some((rows, (cleanup, layer))) = weight_data {
+                rebuild_weights(e, mesh_old, rows, &cleanup, layer)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Assign weights for multiple vertex groups in ONE `Edit` pass (replace mode).
     /// Used by skinned asset importers to bind dozens of bones without O(B * V) rewrites.
     pub fn vertex_groups_assign_batch(
@@ -6078,9 +7023,10 @@ mod tests {
             None,
             "weight",
             MeshAttributeDomain::Point,
-            MeshAttributeType::Float,
+            MeshAttributeType::Float.code(),
             3,
             &[0; 12],
+            false,
         )
         .unwrap_err();
         assert!(error.message.contains("no table"), "{}", error.message);

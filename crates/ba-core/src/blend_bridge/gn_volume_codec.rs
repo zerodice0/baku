@@ -1,6 +1,6 @@
 //! Sparse transport for calculated float grids. The Cycles worker materializes these
 //! rows as OpenVDB. Bake also retains non-background values of inactive SDF voxels.
-use super::{gn_volume::{FloatGrid,VolumeGeo}, *};
+use super::{gn_volume::{FloatGrid,VolumeGeo,VoxelTile}, *};
 
 const MAGIC: &[u8;8] = b"BAGRD001";
 const MIN_HEADER: usize = 4 + 4 + 3*4 + 3*4 + 4 + 16*4 + 2*4;
@@ -32,13 +32,18 @@ pub(in crate::blend_bridge) fn encode(volume: &VolumeGeo, inactive: bool, limit:
         ensure!(g.background.is_finite() && g.values.len()==len && g.active.len()==len,"invalid grid samples");
         let on = g.active.iter().filter(|&&a|a).count();
         let off = if inactive { g.active.iter().zip(&g.values).filter(|&(&a,&v)| !a && v!=g.background).count() } else { 0 };
+        let tiles = if inactive { g.tiles.as_slice() } else { &[] };
+        let tile_bytes = if tiles.is_empty() { 0 } else {
+            tiles.len().checked_mul(16).and_then(|n| n.checked_add(4)).context("grid tile asset length overflow")?
+        };
         let exact = MIN_HEADER.checked_add(name.len()).and_then(|s| (on+off).checked_mul(8).and_then(|n|s.checked_add(n)))
-            .context("grid asset length overflow")?;
+            .and_then(|n|n.checked_add(tile_bytes)).context("grid asset length overflow")?;
         ensure!(exact <= limit.saturating_sub(bytes.len()),"grid asset exceeds byte budget");
         bytes.try_reserve(exact)?;
         bytes.extend(u32::try_from(name.len())?.to_le_bytes());
         bytes.extend(name.as_bytes());
-        bytes.extend(u32::from(g.is_sdf).to_le_bytes());
+        let flags = u32::from(g.is_sdf) | (u32::from(!tiles.is_empty()) << 1);
+        bytes.extend(flags.to_le_bytes());
         for n in g.origin_ijk { bytes.extend(n.to_le_bytes()); }
         for n in g.dims { bytes.extend((n as u32).to_le_bytes()); }
         bytes.extend(g.background.to_le_bytes());
@@ -51,6 +56,13 @@ pub(in crate::blend_bridge) fn encode(volume: &VolumeGeo, inactive: bool, limit:
                 ensure!(v.is_finite(),"nonfinite grid sample");
                 bytes.extend((i as u32).to_le_bytes());
                 bytes.extend(v.to_le_bytes());
+            }
+        }
+        if !tiles.is_empty() {
+            bytes.extend(u32::try_from(tiles.len())?.to_le_bytes());
+            for tile in tiles {
+                for x in tile.origin { bytes.extend(x.to_le_bytes()); }
+                bytes.extend(tile.extent.to_le_bytes());
             }
         }
     }
@@ -98,6 +110,14 @@ pub(in crate::blend_bridge::eval) fn render_outputs(
             };
             output.push(EvaluatedVolume {
                 payload,local_transform:transform,material:geo.materials.first().copied().unwrap_or(0),
+                clipping: match volume {
+                    VolumeComponent::Grids(grids) => grids.render_clipping,
+                    VolumeComponent::Archive { .. } => 0.,
+                },
+                velocity_per_second: match volume {
+                    VolumeComponent::Grids(grids) => grids.render_velocity_scale,
+                    VolumeComponent::Archive { .. } => None,
+                },
             });
         }
         for component in &geo.components {
@@ -151,7 +171,7 @@ pub(super) fn decode(bytes: &[u8], budget: &mut usize) -> Result<VolumeGeo> {
         let name=std::str::from_utf8(r.take(n)?)?;
         ensure!(!name.is_empty() && !name.contains('\0') && names.insert(name),"invalid grid name");
         let flags=r.u32()?;
-        ensure!(flags<=1,"unsupported generated grid flags");
+        ensure!(flags<=3,"unsupported generated grid flags");
         let origin_ijk=[r.u32()? as i32,r.u32()? as i32,r.u32()? as i32];
         let dims=[r.u32()? as usize,r.u32()? as usize,r.u32()? as usize];
         let len=size(dims,origin_ijk)?;
@@ -176,7 +196,38 @@ pub(super) fn decode(bytes: &[u8], budget: &mut usize) -> Result<VolumeGeo> {
                 prev=Some(i);
             }
         }
-        out.grids.push((name.to_owned(),Rc::new(FloatGrid { dims,origin_ijk,transform,background,is_sdf:flags==1,values,active })));
+        let mut grid = FloatGrid { dims,origin_ijk,transform,background,is_sdf:flags&1!=0,values,active,tiles:Vec::new() };
+        if flags & 2 != 0 {
+            let count = r.u32()? as usize;
+            ensure!(count<=on.len()/4096 && count<=r.0.len()/16, "invalid generated grid tile count");
+            let mut seen = HashSet::with_capacity(count);
+            let mut covered = 0usize;
+            grid.tiles.reserve(count);
+            for _ in 0..count {
+                let origin = [r.u32()? as i32,r.u32()? as i32,r.u32()? as i32];
+                let extent = r.u32()? as i32;
+                ensure!(matches!(extent,8|128|4096) && origin.iter().all(|i|i.rem_euclid(extent)==0), "invalid generated grid tile");
+                let tile = VoxelTile { origin, extent };
+                let start = super::gn_poisson::voxel_index(&grid, tile.origin).context("grid tile outside bounds")?;
+                ensure!(super::gn_poisson::voxel_index(&grid, tile.end()).is_some() && seen.insert(tile),
+                    "invalid generated grid tile bounds");
+                covered = covered.checked_add((extent as usize).pow(3)).context("grid tile size overflow")?;
+                ensure!(covered<=on.len()/8, "invalid generated grid tile coverage");
+                let value = grid.values[start];
+                ensure!(tile.coords().all(|p| {
+                    let i = super::gn_poisson::voxel_index(&grid,p).unwrap();
+                    grid.active[i] && grid.values[i] == value
+                }), "nonuniform generated grid tile");
+                grid.tiles.push(tile);
+            }
+            for tile in &grid.tiles {
+                for extent in [128,4096].into_iter().filter(|&extent|extent>tile.extent) {
+                    let origin = tile.origin.map(|i| i.div_euclid(extent)*extent);
+                    ensure!(!seen.contains(&VoxelTile { origin,extent }), "overlapping generated grid tiles");
+                }
+            }
+        }
+        out.grids.push((name.to_owned(), Rc::new(grid)));
     }
     ensure!(r.0.is_empty(),"unexpected trailing generated grid data");
     Ok(out)
@@ -187,10 +238,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openvdb_density_keeps_grid_origin_scale_and_inactive_rows() -> Result<()> {
+        use ba_fluid_gpu::vdb_writer::{DenseGrid, VdbCompression, VdbOptions, write_dense_vdb};
+        let archive = write_dense_vdb(
+            [4, 1, 1], 0.25, &[DenseGrid::Scalar("density", &[0., 1., 0., 2.])],
+            VdbOptions { half: true, compression: VdbCompression::Zip },
+        )?;
+        let volume = gn_volume::read_archive(&archive, Some("density"), &mut 3)?;
+        let grid = volume.get("density").context("density grid lost")?;
+        assert_eq!(grid.dims, [3, 1, 1]);
+        assert_eq!(grid.origin_ijk, [1, 0, 0]);
+        assert_eq!(grid.index_to_world(Vec3::X), Vec3::X * 0.25);
+        assert_eq!(grid.values, [1., 0., 2.]);
+        assert_eq!(grid.active, [true, false, true]);
+        assert!(gn_volume::read_archive(&archive, None, &mut 2).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn sparse_grid_round_trip_keeps_inactive_sdf_and_checks_bounds() {
         let g=FloatGrid {
             dims:[3,1,1],origin_ijk:[-1,4,0],transform:Mat4::from_translation(Vec3::Y),
-            background:3.0,is_sdf:true,values:vec![-3.0,0.0,3.0],active:vec![false,true,false],
+            background:3.0,is_sdf:true,values:vec![-3.0,0.0,3.0],active:vec![false,true,false],tiles:Vec::new(),
         };
         let volume=VolumeGeo::single("surface",g);
         let bake=encode(&volume,true,1000).unwrap();

@@ -76,7 +76,8 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("Strip", "blend_type") => Enum("blend_mode", BLENDS),
         ("Strip", "effect_fader") => Number("effect_fader", 0.0, 1.0),
         ("Strip", "use_default_fade") => Bit("flag", 1 << 22),
-        ("Strip", "use_proxy") => Bit("flag", 1 << 15),
+        // Sound, movie clip and mask strips have no proxy.
+        ("Strip", "use_proxy") if !matches!(v.int("type"), 4 | 6 | 7) => Bit("flag", 1 << 15),
         ("Strip", "mute") => Bit("flag", 1 << 5),
         ("Strip", "lock") => Bit("flag", 1 << 14),
         ("Strip", "select") => Bit("flag", 1),
@@ -106,6 +107,11 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         }
         ("Strip", "multicam_source") if v.int("type") == 30 => Int("multicam_source", 0, 128),
         ("Strip", "alpha_mode") => Enum("alpha_mode", &[("STRAIGHT", 0), ("PREMUL", 1)]),
+        // Image (0) and movie (3) strips load views.
+        ("Strip", "use_multiview") if matches!(v.int("type"), 0 | 3) => Bit("flag", 1 << 29),
+        ("Strip", "views_format") if matches!(v.int("type"), 0 | 3) => {
+            Enum("views_format", &[("INDIVIDUAL", 0), ("STEREO_3D", 1)])
+        }
         ("StripTransform", "offset_x") => Number("xofs", -M, M),
         ("StripTransform", "offset_y") => Number("yofs", -M, M),
         ("StripTransform", "scale_x") => Number("scale_x", 0.0, M),
@@ -404,48 +410,12 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, key: &str, value: &Value
                 .map(|(_, s)| name(s))
                 .collect::<HashSet<_>>();
             let new = vse::unique_name(string()?, &used)?;
-            let old = name(v);
-            let prefix = |s: &str| {
-                format!(
-                    "sequence_editor.strips_all[{}]",
-                    serde_json::to_string(s).unwrap()
-                )
-            };
-            let (before, after) = (prefix(old), prefix(&new));
-            let action = doc
-                .blend()
-                .get(h.owner())
-                .and_then(|s| s.follow("adt"))
-                .and_then(|a| a.follow("action"));
+            let before=vse::animation_strip_path(name(v));
+            let after=vse::animation_strip_path(&new);
+            let scene=doc.blend().get(h.owner()).ok_or_else(||ShimError::missing("strip scene"))?;
             engine.edit(|e| {
                 e.string(h.key, "name", &format!("SQ{new}"))?;
-                if let Some(action) = action {
-                    let layered = action
-                        .pointers("strip_keyframe_data_array")
-                        .filter_map(|p| action.get(p))
-                        .flat_map(|strip| strip.pointers("channelbag_array"))
-                        .filter_map(|p| action.get(p))
-                        .flat_map(|bag| bag.pointers("fcurve_array"))
-                        .filter_map(|p| action.get(p));
-                    let mut seen = HashSet::new();
-                    for c in action
-                        .list("curves")
-                        .chain(layered)
-                        .filter(|c| seen.insert(c.old()))
-                    {
-                        if let Some(tail) = c.string("rna_path").strip_prefix(&before) {
-                            let mut bytes = format!("{after}{tail}").into_bytes();
-                            bytes.push(0);
-                            let owner = action.old();
-                            let raw = e.raw(owner, &bytes)?;
-                            e.ptr(Key::data(owner, c.old()), "rna_path", raw.old)?;
-                            if c.ptr("rna_path") != 0 {
-                                e.delete(Key::data(owner, c.ptr("rna_path")))?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
+                super::super::animation::vse_rename_curves(e,scene,&before,&after)
             })?;
         }
         (
@@ -530,11 +500,19 @@ pub(super) fn set(engine: &mut NativeEngine, h: Handle, key: &str, value: &Value
                 } else {
                     (1..requested).rev().find(|&channel| !occupied[channel])
                 };
-                free.ok_or_else(|| ShimError::unsupported("no free channel in that direction; move the strip in time first"))?
+                free
             } else {
-                requested
+                Some(requested)
             };
-            engine.edit(|e| e.int(h.key, "channel", channel as i64))?;
+            let delta = if channel.is_none() {
+                let others = parent.list("seqbase").filter(|other| {
+                    other.old() != v.old() && other.int("channel") == requested as i64
+                        && other.ptr("input1") != v.old() && other.ptr("input2") != v.old()
+                }).map(|other| bounds(other, rate));
+                super::super::nested::vse::nearest_disjoint_offset([left, right], others)
+            } else { 0 };
+            engine.edit(|e| e.int(h.key, "channel", channel.unwrap_or(requested) as i64))?;
+            if delta != 0 { engine.vse_slide_strip(h, delta, 0, 0)?; }
         }
         ("Strip", "blend_alpha") => {
             let n = (num()?.clamp(0.0, 1.0) * 100.0) as f32;

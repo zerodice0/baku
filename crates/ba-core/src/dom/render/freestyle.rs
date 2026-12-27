@@ -1,12 +1,12 @@
 //! Freestyle view-map evaluation and the shared Line Art stroke generator.
-//! This module never runs file-carried Python or calls a renderer subprocess.
+//! Stroke meshes are rendered in a separate transparent scene without running file-carried Python.
 mod freestyle_curvature;
 mod freestyle_noise;
-mod freestyle_raster;
 mod freestyle_stroke;
 #[cfg(test)]
 mod freestyle_tests;
 mod line_art;
+mod stroke_mesh;
 mod view_map;
 
 use super::{
@@ -59,7 +59,11 @@ impl FreestyleLayer {
                 .collect();
         }
         for (dst, src) in image.linear.iter_mut().zip(self.pixels) {
-            freestyle_raster::over(dst, src);
+            if src[3] > 0. {
+                for i in 0..4 {
+                    dst[i] = src[i] + dst[i] * (1. - src[3]);
+                }
+            }
         }
         image.rgba.clear();
     }
@@ -542,18 +546,6 @@ fn buffer_size(size: [u32; 2]) -> Result<usize> {
 }
 
 fn style_warnings(style: Value<'_>, surface: &str, warnings: &mut Vec<String>) {
-    if style.int("use_nodes") != 0
-        || style.ptr("nodetree") != 0
-        || style.pointers("mtex").any(|ptr| ptr != 0)
-        || style
-            .field("mtex")
-            .is_some_and(|v| (0..18).any(|i| v.at(i).is_some_and(|p| p.ptr("") != 0)))
-    {
-        warnings.push(format!(
-            "Object '{surface}': Freestyle texture/shader nodes on style '{}' are not evaluated",
-            style.id_name()
-        ));
-    }
     for (list, available) in [
         ("geometry_modifiers", 0x0057dfe0u64),
         ("color_modifiers", 0x00b8001e),
@@ -642,7 +634,14 @@ fn render_view_map(
 }
 
 impl NativeEngine {
-    pub fn freestyle_layer(&self, size: [u32; 2]) -> Result<Option<FreestyleLayer>> {
+    #[cfg(test)]
+    fn freestyle_layer(&self, size: [u32; 2]) -> Result<Option<FreestyleLayer>> {
+        self.freestyle_layer_for_render(size,None,0,"CPU")
+    }
+
+    pub fn freestyle_layer_for_render(&self, size: [u32; 2], engine: Option<&str>, samples: u32,
+        device: &str,
+    ) -> Result<Option<FreestyleLayer>> {
         let scene = self.value(self.active_scene()?)?;
         if scene.int("r.mode") & (1 << 25) == 0 {
             return Ok(None);
@@ -727,12 +726,6 @@ impl NativeEngine {
             marks |= selector & 16 != 0
                 || s.data.int("edge_types") & (view_map::MARK as i64) != 0
                 || selector & 2 == 0;
-            if s.data
-                .follow("linestyle")
-                .is_some_and(|style| style.int("flag") & 4 != 0)
-            {
-                extra |= view_map::PROJECTED_SPLITS;
-            }
         }
         let flags = config.int("flags");
         if flags & 1 != 0 {
@@ -794,8 +787,15 @@ impl NativeEngine {
             thickness_scale,
             frame_height: size[1] as f32,
         };
-        let mut pixels = vec![[0.; 4]; n];
+        let is_cycles = engine.unwrap_or_else(|| scene.string("r.engine")).eq_ignore_ascii_case("CYCLES");
+        let mut target = ba_scene_graph::Scene::default();
+        crate::blend_bridge::freestyle_graph::render_settings(sidecar.blend(),&mut target)?;
+        let document = self.file_path();
+        let dir = std::path::Path::new(&document).parent().unwrap_or(std::path::Path::new("."));
+        let mut strokes = stroke_mesh::StrokeMeshes::default();
         let mut randomness = freestyle_stroke::Randomness::default();
+        let mut shaders = HashMap::new();
+        let mut slots = Vec::new();
         for set in sets {
             let selected = map
                 .edges
@@ -823,20 +823,42 @@ impl NativeEngine {
             {
                 style_warnings(style, &map.objects[i].0, &mut warnings);
             }
+            if selected.is_empty() {
+                continue;
+            }
+            let (slot,textured) = *match shaders.entry(style.old()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (material,textured) = crate::blend_bridge::freestyle_graph::material(
+                        sidecar.blend(),style,&mut target,dir,is_cycles,&mut warnings,
+                    )?;
+                    let slot = u32::try_from(slots.len()).map_err(|e| ShimError::invalid(e.to_string()))?;
+                    let mut id = [0x72;16];
+                    id[..4].copy_from_slice(&slot.to_le_bytes());
+                    slots.push(id);
+                    target.materials.insert(id,material);
+                    entry.insert((slot,textured))
+                }
+            };
+            let spacing = style.float("texstep");
             let geometry = freestyle_stroke::geometry(style);
             for chain in freestyle_stroke::ordered(&selected, style) {
                 for stroke in
                     freestyle_stroke::shade(chain, style, &geometry, &input, &mut randomness)
                 {
-                    freestyle_raster::draw(&mut pixels, size, stroke);
+                    strokes.push(stroke,slot,textured,spacing,size[1]);
                 }
             }
         }
-        Ok(Some(FreestyleLayer {
-            pixels,
-            separate,
-            warnings,
-        }))
+        let pixels = if strokes.pack(&mut target,size,slots)? {
+            let samples = if samples != 0 { samples } else if is_cycles {
+                self.render_cycles_samples(self.active_scene()?)?
+            } else { scene.int("eevee.taa_render_samples").max(1) as u32 };
+            stroke_mesh::render(self,target,size,samples,is_cycles,device,&sidecar,scene)?
+        } else {
+            vec![[0.;4]; n]
+        };
+        Ok(Some(FreestyleLayer { pixels,separate,warnings }))
     }
 }
 

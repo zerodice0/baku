@@ -16,15 +16,17 @@ fn shade(mut n: Vec3, s: &Settings) -> [u8; 4] {
 }
 
 pub(super) struct Triangle {
-    min: [usize; 2],
-    max: [usize; 2],
-    dx: Vec3,
-    dy: Vec3,
-    base: Vec3,
-    depth: Vec3,
+    pub(super) min: [usize; 2],
+    pub(super) max: [usize; 2],
+    pub(super) dx: Vec3,
+    pub(super) dy: Vec3,
+    pub(super) base: Vec3,
+    pub(super) depth: Vec3,
     threshold: Vec3,
     flat: [u8; 4],
-    normals: Option<[Vec3; 3]>,
+    pub(super) normals: [Vec3; 3],
+    pub(super) smooth: bool,
+    pub(super) material: u32,
 }
 impl Triangle {
     pub(super) fn new(
@@ -34,6 +36,7 @@ impl Triangle {
         wire: [bool; 3],
         smooth: bool,
         s: &Settings,
+        material: u32,
     ) -> Option<Self> {
         let area = (p[1] - p[0]).perp_dot(p[2] - p[0]);
         if !area.is_finite() || area.abs() < 1e-8 {
@@ -63,7 +66,9 @@ impl Triangle {
             depth: Vec3::from_array(z),
             threshold,
             flat: shade(n[0], s),
-            normals: smooth.then_some(n),
+            normals: n,
+            smooth,
+            material,
         })
     }
 }
@@ -99,7 +104,8 @@ impl Band<'_> {
                     self.rgba[i] = if s.preset == Preset::Wireframe && bary.cmplt(t.threshold).any()
                     {
                         ink
-                    } else if let Some([a, b, c]) = t.normals {
+                    } else if t.smooth {
+                        let [a, b, c] = t.normals;
                         shade(a * bary.x + b * bary.y + c * bary.z, s)
                     } else {
                         t.flat

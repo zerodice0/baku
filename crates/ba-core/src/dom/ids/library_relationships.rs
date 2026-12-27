@@ -67,6 +67,86 @@ fn remap_local(edit: &mut Edit<'_>, replacements: &HashMap<u64,u64>) -> Result<(
 }
 
 impl NativeEngine {
+    pub(in crate::dom) fn outliner_remap_duplicates(&mut self, ids: &HashMap<Handle, Handle>) -> Result<()> {
+        let owners: HashSet<_> = ids.values().map(|h| h.old()).collect();
+        let map: HashMap<_, _> = ids.iter().map(|(source, copy)| (source.old(), copy.old())).collect();
+        self.edit(|edit| {
+            let file = edit.file;
+            let h = file.header();
+            for (&old, &new) in &map {
+                rewrite_pointers(edit, old, new, |owner, _, ty| {
+                    owners.contains(&owner) && !ty.starts_with("IDOverrideLibrary")
+                        && !matches!(ty, "CollectionChild" | "CollectionObject")
+                })?;
+            }
+            for &id in &owners {
+                let Some(v) = file.get(id) else { continue; };
+                if v.ty() == "Collection" {
+                    let collection = Key::id(id);
+                    let flag = v.int("flag");
+                    let flags_without_cache = flag & !((1 << 4) | (1 << 6));
+                    if flag != flags_without_cache { edit.int(collection, "flag", flags_without_cache)?; }
+                    for link in v.list("gobject") {
+                        let old = link.ptr("ob");
+                        let new = map.get(&old).copied().unwrap_or(old);
+                        if new == 0 { continue; }
+                        if new != old {
+                            edit.ptr(Key::data(id, link.old()), "ob", new)?;
+                            edit.note_collection_link_removed(collection, link.old(), old);
+                        }
+                        edit.note_collection_link_added(collection, link.old(), new);
+                    }
+                    for link in v.list("children") {
+                        let old = link.ptr("collection");
+                        let new = map.get(&old).copied().unwrap_or(old);
+                        if new == 0 { continue; }
+                        if new != old {
+                            edit.ptr(Key::data(id, link.old()), "collection", new)?;
+                            edit.note_collection_child_removed(collection, link.old(), old);
+                        }
+                        edit.note_collection_child_added(collection, link.old(), new);
+                    }
+                }
+                let changes: Vec<_> = material_refs(v).enumerate().filter_map(|(index, material)| {
+                    map.get(&material).map(|&new| (index, new))
+                }).collect();
+                if changes.is_empty() { continue; }
+                let bytes = edit.bytes_mut(Key::data(id, v.ptr("mat")))?;
+                for (index, new) in changes {
+                    let at = index * h.pointer_size;
+                    write_uint_slice(h.endian, &mut bytes[at..at + h.pointer_size], new)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::dom) fn outliner_duplicate_material_refs(&self, owner: Handle) -> Result<Vec<Handle>> {
+        material_refs(self.value(owner)?).filter(|&old| old != 0).map(|old| self.handle(Key::id(old))).collect()
+    }
+
+    pub(in crate::dom) fn outliner_duplicate_actions(
+        &mut self, owner: Handle, linked: bool, map: &mut HashMap<Handle, Handle>,
+    ) -> Result<()> {
+        let value = self.value(owner)?;
+        let mut copies = Vec::new();
+        for target in std::iter::once(value).chain(value.follow("nodetree")) {
+            let Some(adt) = target.follow("adt") else { continue; };
+            for field in ["action", "tmpact"] {
+                if let Some(action) = adt.follow(field).filter(|action| linked || action.ptr("id.lib") == 0) {
+                    let act = self.handle(Key::id(action.old()))?;
+                    copies.push((Key::data(owner.old(), adt.old()), field, act));
+                }
+            }
+        }
+        for (adt, field, source) in copies {
+            let clone = self.copy_id(source)?;
+            self.edit(|e| e.ptr(adt, field, clone.old()))?;
+            map.insert(source, clone);
+        }
+        Ok(())
+    }
+
     pub fn make_object_local(&mut self, selected: &[Handle], collection: Handle, mode: &str) -> Result<()> {
         let all = mode == "ALL";
         let obdata = all || mode != "SELECT_OBJECT";
@@ -218,7 +298,7 @@ impl NativeEngine {
         let value = self.value(object)?;
         let Some(override_id) = value.follow("id.override_library").filter(|_| value.ptr("id.lib") == 0) else { return Ok(()); };
         let reference = self.handle(Key::id(override_id.ptr("reference")))?;
-        if self.value(reference)?.ty() != "Object" { return Err(ShimError::unsupported("the library override reference object is unavailable")); }
+        if self.value(reference)?.ty() != value.ty() { return Err(ShimError::unsupported("the library override reference is unavailable")); }
         let over = self.handle(Key::data(object.old(),override_id.old()))?;
         let flag = override_id.int("flag");
         let mut keep = HashSet::from([override_id.old()]);
@@ -248,6 +328,267 @@ impl NativeEngine {
         Ok(())
     }
 
+    pub fn outliner_override_troubleshoot(
+        &mut self, selected: &[Handle], delete: bool, enforce: bool, mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.transaction(|engine| {
+            if !delete { engine.repair_override_roots()?; }
+            let roots: std::collections::BTreeSet<_> = selected.iter().filter_map(|&id| {
+                let v = engine.value(id).ok()?;
+                if v.ptr("id.lib") != 0 { return None; }
+                let over = v.follow("id.override_library")?;
+                if over.ptr("reference") == 0 { return None; }
+                Some(match over.ptr("hierarchy_root") { 0 => id.old(), root => root })
+            }).collect();
+            for root in roots {
+                let handle = engine.handle(Key::id(root))?;
+                if delete {
+                    engine.delete_override_hierarchy(handle)?;
+                } else {
+                    let reference = engine.value(handle)?.follow("id.override_library")
+                        .and_then(|meta| meta.follow("reference"));
+                    if let Some(reference) = reference.filter(|v| v.ty() == "ID") {
+                        let library = engine.handle(Key::id(reference.ptr("lib")))?;
+                        engine.library_reload(library, &mut read)?;
+                    }
+                    engine.resync_override_hierarchy(handle, enforce)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn repair_override_roots(&mut self) -> Result<()> {
+        let file = self.document();
+        let overrides: HashMap<_, _> = all_ids(file).filter(|id| id.ptr("id.lib") == 0)
+            .filter_map(|id| id.follow("id.override_library").filter(|over| over.ptr("reference") != 0)
+                .map(|over| (id.old(), over))).collect();
+        let reference_library = |over: Value<'_>| over.follow("reference").map(|v| {
+            if v.ty() == "ID" { v.ptr("lib") } else { v.ptr("id.lib") }
+        }).unwrap_or(0);
+        let valid = |old: u64, over: Value<'_>| -> Option<u64> {
+            let root = over.ptr("hierarchy_root");
+            if over.int("flag") & 1 != 0 { return Some(old); }
+            let root_over = overrides.get(&root)?;
+            (root_over.ptr("hierarchy_root") == root && reference_library(*root_over) == reference_library(over)).then_some(root)
+        };
+        let referrers = file.id_referrers();
+        let mut changes = Vec::new();
+        for (&old, &over) in &overrides {
+            if valid(old, over) == Some(over.ptr("hierarchy_root")) { continue; }
+            let library = reference_library(over);
+            let mut pending = std::collections::VecDeque::from([old]);
+            let mut seen = HashSet::from([old]);
+            let mut root = None;
+            let mut candidate = old;
+            while let Some(id) = pending.pop_front() {
+                let meta = overrides[&id];
+                if let Some(known) = valid(id, meta) {
+                    if root.is_none_or(|r| known < r) { root = Some(known); }
+                    continue;
+                }
+                // Use ownership links, not override metadata or dependency back-references.
+                let parents = referrers.of(id).into_iter().filter(|hit| {
+                    hit.owner != id && file.dna().structure(hit.meta.sdna)
+                        .is_some_and(|s| matches!(s.name.as_str(), "CollectionObject" | "CollectionChild"))
+                }).filter_map(|hit| {
+                    let parent = overrides.get(&hit.owner)?;
+                    (reference_library(*parent) == library && parent.int("flag") & 1 == 0).then_some(hit.owner)
+                }).collect::<Vec<_>>();
+                if parents.is_empty() && (candidate == old || id < candidate) { candidate = id; }
+                pending.extend(parents.into_iter().filter(|&parent| seen.insert(parent)));
+            }
+            changes.push((Key::data(old, over.old()), root.unwrap_or(candidate)));
+        }
+        if changes.is_empty() { return Ok(()); }
+        drop(overrides);
+        drop(referrers);
+        self.edit(|edit| {
+            for (key, root) in changes { edit.ptr(key, "hierarchy_root", root)?; }
+            Ok(())
+        })
+    }
+
+    fn override_hierarchy(&self, root: Handle) -> Vec<(u64, u64, u64, i64)> {
+        all_ids(self.document()).filter(|id| id.ptr("id.lib") == 0).filter_map(|id| {
+            let over = id.follow("id.override_library")?;
+            if id.old() != root.old() && over.ptr("hierarchy_root") != root.old() { return None; }
+            let reference = over.ptr("reference");
+            (reference != 0).then_some((id.old(), reference, over.old(), over.int("flag")))
+        }).collect()
+    }
+
+    fn delete_override_hierarchy(&mut self, root: Handle) -> Result<()> {
+        let ids = self.override_hierarchy(root);
+        let replacements = ids.iter().filter_map(|&(id, reference, _, _)| self.document().get(reference)
+            .map(|_| (id, reference))).collect::<HashMap<_, _>>();
+        if ids.len() != replacements.len() {
+            return Err(ShimError::missing("cannot delete an override hierarchy with an unavailable linked reference"));
+        }
+        self.edit(|edit| {
+            remap_local(edit, &replacements)?;
+            for (id, _, _, _) in ids {
+                if edit.file.get(id).is_some_and(|v| v.ty() == "Object") { edit.note_object_deleted(id); }
+                edit.delete(Key::id(id))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Resynchronize every hierarchy that overrides data from these libraries.
+    /// A reference missing from its library is still a placeholder; its
+    /// overrides keep their current data.
+    pub(in crate::dom) fn resync_library_overrides(&mut self, libraries: &HashSet<u64>) -> Result<()> {
+        let roots: std::collections::BTreeSet<_> = all_ids(self.document()).filter_map(|id| {
+            let over = id.follow("id.override_library")?;
+            let reference = over.follow("reference")?;
+            if reference.ty() == "ID" || !libraries.contains(&reference.ptr("id.lib")) { return None; }
+            Some(match over.ptr("hierarchy_root") { 0 => id.old(), root => root })
+        }).collect();
+        for address in roots {
+            self.resync_override_hierarchy(self.handle(Key::id(address))?, false)?;
+        }
+        Ok(())
+    }
+
+    fn resync_override_hierarchy(&mut self, root: Handle, enforce: bool) -> Result<()> {
+        #[derive(Debug)]
+        enum Replay {
+            Value(String, serde_json::Value),
+            Pointer(String, Option<Handle>),
+            Members(String, Vec<Handle>),
+        }
+        let originals = self.override_hierarchy(root);
+        let over = self.value(root)?.follow("id.override_library")
+            .ok_or_else(|| ShimError::missing("missing override hierarchy root"))?;
+        let reference = over.ptr("reference");
+        let standalone = over.int("flag") & 1 != 0;
+        let file = self.document();
+        let library = file.get(reference).map(|v| v.ptr("id.lib"))
+            .filter(|&lib| lib != 0).ok_or_else(|| ShimError::missing("unavailable override hierarchy reference"))?;
+        let path = self.library_path(self.handle(Key::id(library))?)?;
+        let mut original_ids: HashMap<_, _> = originals.iter().map(|&(local, source, _, _)| (source, local)).collect();
+        let mut keys = Vec::new();
+        for &(local, source, _, _) in &originals {
+            let Some((a, b)) = file.get(source).zip(file.get(local)) else { continue; };
+            let (a, b) = (a.ptr("key"), b.ptr("key"));
+            if a != 0 && b != 0 && file.get(b).is_some_and(|k| k.int("id.flag") & (1 << 12) != 0) {
+                original_ids.insert(a, b);
+                keys.push((a, b));
+            }
+        }
+        let (fresh, replacement_ids) = ba_blend::linker::resident_override_hierarchy(
+            file, reference, &path, &original_ids, standalone,
+        )?;
+        if let Some(file) = fresh { self.replace_blend(file, None)?; }
+        let unchanged = ba_blend::linker::unchanged_override_members(self.document(), &replacement_ids)?;
+        let mut mapped = HashMap::new();
+        let mut replay = Vec::new();
+        for (old, reference, over, flags) in originals {
+            if !replacement_ids.contains_key(&reference) {
+                // Preserve edited IDs that dropped out of the hierarchy, but do not retain
+                // obsolete system-generated dependencies.
+                if flags & SYSTEM_OVERRIDE == 0 {
+                    self.edit(|edit| {
+                        let key = Key::data(old, over);
+                        edit.ptr(key, "hierarchy_root", old)?;
+                        edit.int(key, "flag", flags | 1)
+                    })?;
+                } else {
+                    mapped.insert(old, reference);
+                }
+                continue;
+            }
+            if unchanged.contains(&old) && !enforce { continue; }
+            let target = self.handle(Key::id(old))?;
+            let source = self.handle(Key::id(reference))?;
+            let mut keep = HashSet::from([over]);
+            let mut values = Vec::new();
+            let mut discard = Vec::new();
+            let record = self.value(target)?;
+            keep.extend([record.ptr("id.asset_data"), record.ptr("id.library_weak_reference")]);
+            for prop in record.follow("id.override_library").into_iter().flat_map(|o| o.list("properties")) {
+                let path = prop.string("rna_path");
+                let pointer = prop.int("rna_prop_type") == 5;
+                if enforce && (pointer || record.ty() == "Collection" && matches!(path, "objects" | "children")) {
+                    discard.push(prop.old());
+                    continue;
+                }
+                if pointer {
+                    values.push(Replay::Pointer(path.to_owned(), self.operator_path_pointer(target, path)?));
+                } else if let Ok(value) = self.operator_path_get(target, path) {
+                    values.push(Replay::Value(path.to_owned(), value));
+                } else if record.ty() == "Collection" && matches!(path, "objects" | "children") {
+                    values.push(Replay::Members(path.to_owned(), self.collection_items(target, path)?));
+                } else if !prop.list("operations").all(|op| op.int("operation") == 0) {
+                    return Err(ShimError::unsupported(format!("cannot resync the overridden property '{path}'")));
+                }
+                keep.extend([prop.old(), prop.ptr("rna_path")]);
+                for op in prop.list("operations") {
+                    keep.insert(op.old());
+                    keep.extend(["subitem_reference_name", "subitem_local_name", "label", "tooltip"].map(|field| op.ptr(field)));
+                }
+            }
+            if unchanged.contains(&old) && discard.is_empty() { continue; }
+            let over = self.handle(Key::data(old, over))?;
+            for prop in discard {
+                self.library_override_remove_property(over, self.handle(Key::data(old, prop))?)?;
+            }
+            self.copy_override_reference(source, target, &keep, &replacement_ids)?;
+            replay.push((target, values));
+        }
+        for (source, local) in keys {
+            if replacement_ids.contains_key(&source) && !unchanged.contains(&local) {
+                let source = self.handle(Key::id(source))?;
+                let local = self.handle(Key::id(local))?;
+                self.copy_override_reference(source, local, &HashSet::new(), &replacement_ids)?;
+            }
+        }
+        if !mapped.is_empty() || replacement_ids.keys().any(|address| !original_ids.contains_key(address)) {
+            self.edit(|edit| {
+                for (&reference, &id) in &replacement_ids {
+                    if original_ids.contains_key(&reference) { continue; }
+                    let Some(over) = edit.file.get(id).and_then(|v| v.follow("id.override_library")) else { continue; };
+                    edit.int(Key::data(id, over.old()), "flag", over.int("flag") | SYSTEM_OVERRIDE)?;
+                }
+                if !mapped.is_empty() {
+                    remap_local(edit, &mapped)?;
+                    for &obsolete in mapped.keys() {
+                        if edit.file.get(obsolete).is_some_and(|v| v.ty() == "Object") { edit.note_object_deleted(obsolete); }
+                        edit.delete(Key::id(obsolete))?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        for (target, values) in replay {
+            let target_for = |engine: &NativeEngine, h: Handle| match mapped.get(&h.old()) {
+                Some(&new) => engine.handle(Key::id(new)),
+                None => Ok(h),
+            };
+            for value in values {
+                match value {
+                    Replay::Value(path, value) => { self.operator_path_set(target, &path, value)?; }
+                    Replay::Pointer(path, pointer) => {
+                        let pointer = pointer.map(|h| target_for(self, h)).transpose()?;
+                        self.outliner_override_rebind(target, &path, pointer)?;
+                    }
+                    Replay::Members(path, previous) => {
+                        let mut current: HashSet<_> = self.collection_items(target, &path)?.into_iter().collect();
+                        for member in previous {
+                            let member = target_for(self, member)?;
+                            if current.insert(member) {
+                                if path == "objects" { self.link_object(target, member)?; }
+                                else { self.link_child(target, member)?; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn clear_object_library_override(&mut self, object: Handle) -> Result<()> {
         let value = self.value(object)?;
         let Some(override_id) = value.follow("id.override_library").filter(|_| value.ptr("id.lib") == 0) else { return Ok(()); };
@@ -259,12 +600,13 @@ impl NativeEngine {
             (id.old() != object.old() && over.ptr("hierarchy_root") == root).then_some(id.old())
         }).any(|old| !pointer_uses(&edit,old,|owner,_,ty| owner == object.old() && !ty.starts_with("IDOverrideLibrary")).is_empty());
         if branch { return self.reset_object_library_override(object,true); }
-        if edit.file.get(reference).is_none_or(|record| record.ty() != "Object") {
-            return Err(ShimError::unsupported("the library override reference object is unavailable"));
+        if edit.file.get(reference).is_none_or(|record| record.ty() != value.ty()) {
+            return Err(ShimError::unsupported("the library override reference is unavailable"));
         }
+        let is_object = value.ty() == "Object";
         self.edit(|edit| {
             remap_local(edit,&HashMap::from([(object.old(),reference)]))?;
-            edit.note_object_deleted(object.old());
+            if is_object { edit.note_object_deleted(object.old()); }
             edit.delete(object.key)
         })
     }

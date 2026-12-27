@@ -1,9 +1,16 @@
 use super::*;
 use rayon::prelude::*;
 
+#[path = "gn_gabor.rs"]
+mod gabor;
+#[path = "gn_radial.rs"]
+pub(crate) mod radial;
+
 pub(in crate::blend_bridge::eval) enum Texture {
     Wave { vector: Rc<Field>, params: [Rc<Field>; 6], mode: [i32; 4], color: bool },
     Voronoi { vector: Rc<Field>, params: [Rc<Field>; 8], default: gn_textures::VoronoiParams, output: VoronoiOutput },
+    Gabor { vector: Rc<Field>, params: [Rc<Field>; 4], three: bool, output: gabor::Output },
+    Radial { vector: Rc<Field>, sides: Rc<Field>, roundness: Rc<Field>, normalize: bool, output: radial::Output },
     ColorMix { a: Rc<Field>, b: Rc<Field>, factor: Rc<Field>, blend: i32, clamp_factor: bool, clamp_result: bool },
 }
 
@@ -14,6 +21,7 @@ impl Texture {
     pub(super) fn kind(&self) -> Kind {
         match self {
             Self::Wave { color: true, .. } | Self::ColorMix { .. }
+            | Self::Radial { output: radial::Output::Coordinates, .. }
             | Self::Voronoi { output: VoronoiOutput::Position | VoronoiOutput::Color, .. } => Kind::Vector,
             _ => Kind::Float,
         }
@@ -23,6 +31,8 @@ impl Texture {
         match self {
             Self::Wave { vector, params, .. } => std::iter::once(vector).chain(params).collect(),
             Self::Voronoi { vector, params, .. } => std::iter::once(vector).chain(params).collect(),
+            Self::Gabor { vector, params, .. } => std::iter::once(vector).chain(params).collect(),
+            Self::Radial { vector, sides, roundness, .. } => vec![vector, sides, roundness],
             Self::ColorMix { a, b, factor, .. } => vec![a, b, factor],
         }
     }
@@ -68,6 +78,43 @@ impl FieldEval<'_> {
                     VoronoiOutput::Distance => Data::Float(parallel(count, |i| at(i).distance)),
                     VoronoiOutput::Radius => Data::Float(parallel(count, |i| at(i).radius)),
                     VoronoiOutput::W => Data::Float(parallel(count, |i| at(i).position[if default.dim == 1 { 0 } else { 3 }])),
+                }
+            }
+            Texture::Gabor { vector, params: [scale, frequency, anisotropy, orientation], three, output } => {
+                self.hold(count.saturating_mul(if *three { 216 } else { 72 }))?;
+                let (vector, scale, frequency, anisotropy, orientation) = (
+                    self.eval(vector)?, self.eval(scale)?, self.eval(frequency)?, self.eval(anisotropy)?, self.eval(orientation)?,
+                );
+                let (vector, scale, frequency, anisotropy) = (vectors(&vector)?, floats(&scale)?, floats(&frequency)?, floats(&anisotropy)?);
+                if *three {
+                    let direction = vectors(&orientation)?;
+                    Data::Float(parallel(count, |i| gabor::noise_3d(
+                        Vec3::from_array(vector[i]) * scale[i], frequency[i], anisotropy[i],
+                        Vec3::from_array(direction[i]), *output,
+                    )))
+                } else {
+                    let angle = floats(&orientation)?;
+                    Data::Float(parallel(count, |i| gabor::noise_2d(
+                        glam::Vec2::new(vector[i][0], vector[i][1]) * scale[i],
+                        frequency[i], anisotropy[i], angle[i], *output,
+                    )))
+                }
+            }
+            Texture::Radial { vector, sides, roundness, normalize, output } => {
+                let (vector, sides) = (self.eval(vector)?, self.eval(sides)?);
+                let (vector, sides) = (vectors(&vector)?, floats(&sides)?);
+                if matches!(output, radial::Output::Id) {
+                    Data::Float(parallel(count, |i| radial::id(vector[i], sides[i])))
+                } else {
+                    let roundness = self.eval(roundness)?;
+                    let roundness = floats(&roundness)?;
+                    let at = |i| radial::evaluate(vector[i], sides[i], roundness[i], *normalize);
+                    match output {
+                        radial::Output::Coordinates => Data::Vector(parallel(count, |i| { let [x, y, ..] = at(i); [x, y, 0.] })),
+                        radial::Output::Width => Data::Float(parallel(count, |i| at(i)[2])),
+                        radial::Output::Rotation => Data::Float(parallel(count, |i| at(i)[3])),
+                        radial::Output::Id => unreachable!(),
+                    }
                 }
             }
             Texture::ColorMix { a, b, factor, blend, clamp_factor, clamp_result } => {
@@ -119,6 +166,33 @@ impl Interp<'_, '_> {
                              scalar(self,"Exponent",0.5)?, scalar(self,"Randomness",1.)?],
                 }
             }
+            "ShaderNodeTexGabor" => {
+                let three = self.storage_int(node, "NodeTexGabor", "type")? == 1;
+                let output = if named(out, "Phase") { gabor::Output::Phase }
+                    else if named(out, "Intensity") { gabor::Output::Intensity }
+                    else { gabor::Output::Value };
+                let orientation = if three {
+                    self.field(frame, index, &["Orientation 3D"])?
+                } else {
+                    scalar(self, "Orientation 2D", std::f32::consts::FRAC_PI_4)?
+                };
+                Texture::Gabor {
+                    vector: self.field_or(frame, index, "Vector", Field::Position)?,
+                    params: [scalar(self, "Scale", 5.)?, scalar(self, "Frequency", 2.)?,
+                             scalar(self, "Anisotropy", 1.)?, orientation],
+                    three, output,
+                }
+            }
+            "ShaderNodeRadialTiling" => Texture::Radial {
+                vector: self.field(frame, index, &["Vector"])?,
+                sides: scalar(self, "Sides", 5.)?,
+                roundness: scalar(self, "Roundness", 0.)?,
+                normalize: self.storage_int(node, "NodeRadialTiling", "normalize")? != 0,
+                output: if named(out, "Segment Coordinates") { radial::Output::Coordinates }
+                    else if named(out, "Segment ID") { radial::Output::Id }
+                    else if named(out, "Segment Width") { radial::Output::Width }
+                    else { radial::Output::Rotation },
+            },
             _ => unreachable!("procedural texture dispatch"),
         };
         let colored = matches!(texture, Texture::Wave { color: true, .. } | Texture::Voronoi { output: VoronoiOutput::Color, .. });

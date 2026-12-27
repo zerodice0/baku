@@ -180,11 +180,28 @@ impl RnaRef {
             },
             Self::Record(h) => {
                 let record = engine.value(*h)?;
+                if matches!((record.ty(), key), ("Object" | "World", "lightgroup")) {
+                    return Ok(Json(engine.get_json(*h, key)?));
+                }
                 // These collection properties are not SDNA pointers; defer
                 // reading their members until iteration, indexing or length.
                 if matches!((record.ty(), key),
                     ("Scene" | "ViewLayer" | "Collection" | "Group", "objects")
-                    | ("Collection" | "Group", "all_objects"))
+                    | ("Collection" | "Group", "all_objects")
+                    | ("bNodeTree", "interface.root_panel.interface_items")
+                    | ("bNodeTreeInterfacePanel", "interface_items")
+                    | ("CurveProfile", "points")
+                    | ("Bone", "children")
+                    | ("MovieClip", "tracking.objects" | "tracking.tracks" | "tracking.plane_tracks" |
+                        "tracking.reconstruction.cameras" | "tracking.stabilization.tracks" |
+                        "tracking.stabilization.rotation_tracks")
+                    | ("MovieTrackingObject", "tracks" | "plane_tracks" | "reconstruction.cameras")
+                    | ("MovieTrackingTrack" | "MovieTrackingPlaneTrack", "markers")
+                    | ("bScreen", "areas")
+                    | ("ScrArea", "spaces" | "regions")
+                    | ("SpaceNode", "path")
+                    | ("View3D", "region_quadviews")
+                    | ("SpaceConsole", "history" | "scrollback"))
                 {
                     return Ok(Ref(Self::Children(*h, key.to_owned())));
                 }
@@ -198,6 +215,8 @@ impl RnaRef {
             }
             Self::Children(owner, name) if name == "render.views" && key == "active_index" =>
                 Ok(Json(engine.get_json(*owner, "render.views.active_index")?)),
+            Self::Children(owner, name) if name == "spaces" && key == "active" =>
+                Ok(ptr(engine.ptr(*owner, "spaces.active")?)),
             _ => Err(ShimError::invalid("expected an RNA record")),
         }
     }

@@ -302,6 +302,73 @@ fn set_directory(e: &mut Edit<'_>, owner: u64, old: u64, value: &Json) -> Result
 }
 
 impl NativeEngine {
+    pub fn simzone_archive_paths(&self, object: Handle, modifier: Handle, id: i32) -> Result<Option<(bool, Option<PathBuf>, String)>> {
+        let raw = self.value(modifier)?;
+        if raw.ty() != "NodesModifierData" { return Ok(None); }
+        let Some(row) = raw.array("bakes").take(count_bakes(raw)).find(|r| r.int("id") == i64::from(id)) else { return Ok(None); };
+        let path = self.file_path();
+        let root = Path::new(&path);
+        let base = root.parent().unwrap_or(Path::new("."));
+        let original = blend_bridge::simzone_disk_dir(raw, row, base);
+        let local = if let Some(stem) = root.file_stem().and_then(|s| s.to_str()) {
+            format!("//blendcache_{stem}/{}_{}/{id}", escape(&self.value(object)?.id_name()), escape(raw.string("modifier.name")))
+        } else {
+            String::new()
+        };
+        Ok(Some((row.ptr("packed") != 0, original, local)))
+    }
+
+    pub fn simzone_archive_read(&self, modifier: Handle, id: i32) -> Result<[Vec<(String, Vec<u8>)>; 2]> {
+        let raw = self.value(modifier)?;
+        let row = raw.array("bakes").take(count_bakes(raw)).find(|r| r.int("id") == i64::from(id))
+            .and_then(|r| r.follow("packed")).ok_or_else(|| bad("missing packed bake"))?;
+        let mut files: [Vec<(String, Vec<u8>)>; 2] = std::array::from_fn(|_| Vec::new());
+        let mut size = 0usize;
+        for (index, (field, count)) in [("meta_files", "meta_files_num"), ("blob_files", "blob_files_num")].into_iter().enumerate() {
+            for entry in row.array(field).take(row.int(count).clamp(0, MAX_NODES as i64) as usize) {
+                let packed = entry.follow("packed_file").ok_or_else(|| bad("missing packed bake file"))?;
+                let n = usize::try_from(packed.int("size")).map_err(|_| bad("invalid bake file size"))?;
+                size = size.saturating_add(n);
+                if size > MAX_ARCHIVE { return Err(bad("geometry bake archive size limit")); }
+                let bytes = if n == 0 { &[] } else { packed.data("data").and_then(|v| v.get(..n)).ok_or_else(|| bad("truncated packed bake file"))? };
+                files[index].push((entry.string("name").to_owned(), bytes.to_vec()));
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn simzone_archive_pack(&mut self, modifier: Handle, id: i32, [meta, blobs]: [Vec<(String, Vec<u8>)>; 2]) -> Result<()> {
+        let size = meta.iter().chain(&blobs).map(|(_, b)| b.len()).sum::<usize>();
+        if size > MAX_ARCHIVE { return Err(bad("geometry bake archive size limit")); }
+        let target = SimzoneTarget { modifier, id, first: self.frame(), last: self.frame(), simulation: false, disk: None, packed: false };
+        self.simzone_install(&[SimzoneBake { target, meta, blobs, size }])?;
+        self.simzone_modifier_option(modifier, &format!("bakes.{id}.bake_target"), &json!("PACKED"))?;
+        self.simzone_forget(self.handle(Key::id(modifier.owner()))?);
+        Ok(())
+    }
+
+    pub fn simzone_archive_unpack(&mut self, modifier: Handle, id: i32, custom: Option<&str>) -> Result<()> {
+        self.writable(modifier)?;
+        self.edit(|edit| {
+            let raw = edit.value(modifier.key)?;
+            let (i, row) = raw.array("bakes").take(count_bakes(raw)).enumerate().find(|(_, r)| r.int("id") == i64::from(id))
+                .ok_or_else(|| bad("missing modifier bake row"))?;
+            let owner = modifier.owner();
+            let array = Key::data(owner, raw.ptr("bakes"));
+            if let Some(packed) = row.follow("packed") { remove_packed(edit, owner, packed)?; }
+            write_row(edit, array, i, "NodesModifierBake", "packed", 0)?;
+            write_row(edit, array, i, "NodesModifierBake", "bake_target", 2)?;
+            if let Some(directory) = custom {
+                let ptr = set_directory(edit, owner, row.ptr("directory"), &json!(directory))?;
+                write_row(edit, array, i, "NodesModifierBake", "directory", ptr as i64)?;
+                write_row(edit, array, i, "NodesModifierBake", "flag", row.int("flag") | 2)?;
+            }
+            Ok(())
+        })?;
+        self.simzone_forget(self.handle(Key::id(modifier.owner()))?);
+        Ok(())
+    }
+
     pub(crate) fn simzone_modifier_option(
         &mut self,
         modifier: Handle,

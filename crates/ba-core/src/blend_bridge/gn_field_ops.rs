@@ -25,13 +25,15 @@ pub(in crate::blend_bridge::eval) enum DomainOp {
     OnDomain,
     AtIndex(Rc<Field>),
     Accumulate(Accumulation, Rc<Field>),
+    /// A per-group statistic named by the node output.
+    Statistic(Rc<str>, Rc<Field>),
 }
 
 impl DomainOp {
     pub(super) fn children<'a>(&'a self, value: &'a Rc<Field>) -> Vec<&'a Rc<Field>> {
         match self {
             Self::OnDomain => vec![value],
-            Self::AtIndex(index) | Self::Accumulate(_, index) => vec![value, index],
+            Self::AtIndex(index) | Self::Accumulate(_, index) | Self::Statistic(_, index) => vec![value, index],
         }
     }
 }
@@ -61,6 +63,61 @@ fn accumulate<T: Copy + Default>(
         *total = add(before, value);
         if matches!(mode, Accumulation::Trailing) { before } else { *total }
     }).collect()
+}
+
+/// The statistic of each group, repeated on the group's elements. Integer
+/// statistics use integer arithmetic, as Blender's templates do.
+fn group_statistic(values: &Data, groups: &[i32], output: &str) -> Result<Data> {
+    let mut rows = HashMap::<i32, Vec<usize>>::new();
+    for (i, &group) in groups.iter().enumerate() {
+        rows.entry(group).or_default().push(i);
+    }
+    let floats = |of: &dyn Fn(usize) -> f32| -> Result<Vec<f32>> {
+        let mut out = vec![0.0; groups.len()];
+        for members in rows.values() {
+            let result = statistic(output, members.iter().map(|&i| of(i)).collect())?;
+            for &i in members {
+                out[i] = result;
+            }
+        }
+        Ok(out)
+    };
+    Ok(match values {
+        Data::Float(v) => Data::Float(floats(&|i| v[i])?),
+        Data::Vector(v) => {
+            let parts = [floats(&|i| v[i][0])?, floats(&|i| v[i][1])?, floats(&|i| v[i][2])?];
+            Data::Vector((0..groups.len()).map(|i| [parts[0][i], parts[1][i], parts[2][i]]).collect())
+        }
+        Data::Int(v) => {
+            let mut out = vec![0; groups.len()];
+            for members in rows.values() {
+                let mut samples: Vec<i32> = members.iter().map(|&i| v[i]).collect();
+                let n = samples.len() as i32;
+                let sum = samples.iter().fold(0i32, |a, &b| a.wrapping_add(b));
+                let spread = || {
+                    let mean = sum / n;
+                    samples.iter().fold(0i32, |a, &b| a.wrapping_add((mean - b).wrapping_mul(mean - b))) / n
+                };
+                let result = match output {
+                    "Min" => samples.iter().copied().min().unwrap_or(0),
+                    "Max" => samples.iter().copied().max().unwrap_or(0),
+                    "Mean" => sum / n,
+                    "Variance" => spread(),
+                    "Standard Deviation" => f64::from(spread()).sqrt() as i32,
+                    _ => {
+                        samples.sort_unstable();
+                        let half = samples.len() / 2;
+                        if samples.len() % 2 == 0 { (samples[half - 1] + samples[half]) / 2 } else { samples[half] }
+                    }
+                };
+                for &i in members {
+                    out[i] = result;
+                }
+            }
+            Data::Int(out)
+        }
+        _ => bail!("unsupported statistic type"),
+    })
 }
 
 pub(in crate::blend_bridge::eval) enum MatrixField {
@@ -118,8 +175,12 @@ impl VectorRotation {
 }
 
 /// Blender chooses the XYZ Euler solution with the least total rotation.
-pub(super) fn rotation_angles(q: Quat) -> [f32; 3] {
-    let m = glam::Mat3::from_quat(q);
+pub(in crate::blend_bridge::eval) fn rotation_angles(q: Quat) -> [f32; 3] {
+    euler_of_matrix(glam::Mat3::from_quat(q))
+}
+
+/// `mat3_normalized_to_eul`: the XYZ Euler solution with the smaller angles.
+pub(super) fn euler_of_matrix(m: glam::Mat3) -> [f32; 3] {
     let cy = m.x_axis.x.hypot(m.x_axis.y);
     let y = (-m.x_axis.z).atan2(cy);
     if cy <= 16.0 * f32::EPSILON {
@@ -186,7 +247,10 @@ impl FieldEval<'_> {
         (!self.geo.instance_proxy).then_some(self.domain)
     }
 
-    pub(super) fn domain_field(&mut self, target: Option<Domain>, value: &Rc<Field>, op: &DomainOp) -> Result<Data> {
+    pub(super) fn domain_field(&mut self, target: Option<Domain>, curves: bool, value: &Rc<Field>, op: &DomainOp) -> Result<Data> {
+        if curves && self.geo.curves.is_none() {
+            return Ok(Data::zeros(value.kind(), self.len()));
+        }
         let same = target == self.field_domain();
         let domain = match target {
             Some(domain) if !self.geo.instance_proxy => domain,
@@ -195,14 +259,14 @@ impl FieldEval<'_> {
         };
         let (values, groups) = if same {
             let values = self.eval(value)?;
-            let groups = if let DomainOp::Accumulate(_, group) = op { Some(self.eval(group)?) } else { None };
+            let groups = if let DomainOp::Accumulate(_, group) | DomainOp::Statistic(_, group) = op { Some(self.eval(group)?) } else { None };
             (values, groups)
         } else {
             ensure!(self.domain_depth < 64, "geometry field domain nesting limit");
             let mut src = FieldEval::new(self.geo, domain, self.budget);
             src.domain_depth = self.domain_depth + 1;
             let values = src.eval(value)?;
-            let groups = if let DomainOp::Accumulate(_, group) = op { Some(src.eval(group)?) } else { None };
+            let groups = if let DomainOp::Accumulate(_, group) | DomainOp::Statistic(_, group) = op { Some(src.eval(group)?) } else { None };
             drop(src);
             self.hold(values.len())?;
             if let Some(groups) = &groups { self.hold(groups.len())?; }
@@ -210,6 +274,12 @@ impl FieldEval<'_> {
         };
         match op {
             DomainOp::OnDomain => self.adapt_field(&values, domain),
+            DomainOp::Statistic(output, _) => {
+                let groups = integers(groups.as_deref().context("missing statistic groups")?)?;
+                self.hold(groups.len())?;
+                let result = group_statistic(&values, groups, output)?;
+                if domain == self.domain { Ok(result) } else { self.adapt_field(&result, domain) }
+            }
             DomainOp::AtIndex(index) => {
                 let indices = self.eval(index)?;
                 let indices = integers(&indices)?;
@@ -418,10 +488,14 @@ impl Interp<'_, '_> {
     pub(super) fn domain_node(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
         let node = &frame.tree.nodes[index];
         let accumulate = node.idname == "GeometryNodeAccumulateField";
-        let raw_domain = if accumulate { self.storage_int(node, "NodeAccumulateField", "domain")? } else { i64::from(node.custom1) };
+        let statistic = matches!(node.idname.as_str(),
+            "GeometryNodeFieldMinAndMax" | "GeometryNodeFieldAverage" | "GeometryNodeFieldVariance");
+        let raw_domain = if accumulate { self.storage_int(node, "NodeAccumulateField", "domain")? }
+            else if statistic { i64::from(node.custom2) } else { i64::from(node.custom1) };
+        let curves = raw_domain == 4;
         let domain = match raw_domain {
             4 => Some(Domain::Face),
-            5 => None,
+            5 | 6 => None,
             _ => Some(attribute_domain(raw_domain)?),
         };
         let op = if accumulate {
@@ -429,24 +503,27 @@ impl Interp<'_, '_> {
             DomainOp::Accumulate(mode, convert(self.field(frame, index, &["Group Index"])?, Kind::Int))
         } else if node.idname == "GeometryNodeFieldAtIndex" {
             DomainOp::AtIndex(convert(self.field(frame, index, &["Index"])?, Kind::Int))
+        } else if statistic {
+            DomainOp::Statistic(out.identifier.as_str().into(),
+                convert(self.field(frame, index, &["Group Index", "Group ID"])?, Kind::Int))
         } else {
             DomainOp::OnDomain
         };
         if out.type_code == 2 {
             let input = find_input(node, &["Value"])?;
             let (rgb, alpha) = simzone_values::color_fields(self.input(frame, index, input)?)?;
-            let rgb = Rc::new(Field::DomainField { domain, value: rgb, op: op.clone() });
-            let alpha = Rc::new(Field::DomainField { domain, value: alpha, op });
+            let rgb = Rc::new(Field::DomainField { domain, curves, value: rgb, op: op.clone() });
+            let alpha = Rc::new(Field::DomainField { domain, curves, value: alpha, op });
             return Ok(Value::Field(Rc::new(Field::Color(rgb, alpha))));
         }
         if out.type_code == 14 {
             let value = rotation_expmap_field(self.input(frame, index, find_input(node, &["Value"])?)?)?;
-            let field = Rc::new(Field::DomainField { domain, value, op });
+            let field = Rc::new(Field::DomainField { domain, curves, value, op });
             return Ok(Value::Field(Rc::new(Field::RotationMap(RotationMap::FromExpMap, field))));
         }
         let kind = socket_kind(out).context("unsupported domain field type")?;
         let value = convert(self.field(frame, index, &["Value"])?, kind);
-        Ok(Value::Field(Rc::new(Field::DomainField { domain, value, op })))
+        Ok(Value::Field(Rc::new(Field::DomainField { domain, curves, value, op })))
     }
 
     #[inline(never)]

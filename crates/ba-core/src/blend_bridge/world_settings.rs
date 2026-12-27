@@ -26,7 +26,7 @@ pub(crate) fn with_denoise_use_gpu_override<T>(
 
 // Add-on settings reside in ID.system_properties (or ID.properties) in 5.x.
 // Value::list() detects malformed cyclic IDProperty lists.
-fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
+pub(in crate::blend_bridge) fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
     ["id.system_properties", "id.properties"]
         .into_iter()
         .filter_map(|field| id.follow(field))
@@ -37,10 +37,13 @@ fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
         })
 }
 
-fn property(group: Option<Value<'_>>, name: &str) -> Option<f32> {
-    let p = group?
-        .list("data.group")
-        .find(|p| p.ty() == "IDProperty" && p.string("name") == name)?;
+fn property_value<'a>(group: Option<Value<'a>>, name: &str) -> Option<Value<'a>> {
+    group?.list("data.group")
+        .find(|p| p.ty() == "IDProperty" && p.string("name") == name)
+}
+
+pub(in crate::blend_bridge) fn property(group: Option<Value<'_>>, name: &str) -> Option<f32> {
+    let p = property_value(group, name)?;
     let v = match p.int("type") {
         1 | 10 => p.int("data.val") as f32,
         2 => p.float("data.val"),
@@ -91,7 +94,6 @@ impl Default for SceneColorSettings {
 
 /// Extract full Blender 5.3 color-management settings from the active scene.
 pub fn extract_color_settings(file: &Blend<'_>) -> SceneColorSettings {
-    let mut out = SceneColorSettings::default();
     let Some(source) = file
         .ids("GLOB")
         .next()
@@ -99,8 +101,13 @@ pub fn extract_color_settings(file: &Blend<'_>) -> SceneColorSettings {
         .filter(|v| v.ty() == "Scene")
         .or_else(|| file.ids("SC").next())
     else {
-        return out;
+        return SceneColorSettings::default();
     };
+    extract_scene_color_settings(source)
+}
+
+pub fn extract_scene_color_settings(source: ba_blend::Value<'_>) -> SceneColorSettings {
+    let mut out = SceneColorSettings::default();
     let display = source
         .field("display_settings")
         .map(|d| d.string("display_device"))
@@ -146,7 +153,7 @@ pub fn extract_color_settings(file: &Blend<'_>) -> SceneColorSettings {
             }
         }
         if out.use_curve_mapping {
-            out.view_curves_baview01 = super::world_view::bake_bytes(file);
+            out.view_curves_baview01 = super::world_view::bake_scene_bytes(source);
         }
     }
     out
@@ -288,6 +295,10 @@ pub(in crate::blend_bridge) fn integrator_profile(
 }
 
 pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Result<()> {
+    apply_for_render(file, scene, None)
+}
+
+pub(in crate::blend_bridge) fn apply_for_render(file: &Blend<'_>, scene: &mut Scene, alphamode: Option<i64>) -> Result<()> {
     if scene.provenance.contains("\ncycles-v1 ") {
         return Ok(());
     }
@@ -328,6 +339,10 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
     );
 
     let cycles = group(source, "cycles");
+    scene.render.seed = property_value(cycles, "seed")
+        .filter(|p| p.int("type") == 1)
+        .and_then(|p| u32::try_from(p.int("data.val")).ok())
+        .unwrap_or(0);
     let world_cycles = world.and_then(|w| group(w, "cycles"));
     let world_ao = world.map(|w| {
         (
@@ -339,7 +354,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         &|name| property(cycles, name),
         &|name| property(world_cycles, name),
         world_ao,
-        source.int("r.alphamode"),
+        alphamode.unwrap_or_else(|| source.int("r.alphamode")),
     );
     write!(
         scene.provenance,
@@ -462,12 +477,16 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         .map(|f| f.float(""))
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(10.5);
+    let stereo = cam_data
+        .filter(|&camera| source.int("r.views_format") == 0 && super::super::spherical_stereo(camera))
+        .zip(crate::dom::render::active_render_view(Some(source)));
     let need_v2 = canon(pixel_aspect_x) != 1.0
         || canon(pixel_aspect_y) != 1.0
         || !world_use_shadows
         || world_use_caustics
         || world_max_bounces != 1024
-        || cam_is_pano;
+        || cam_is_pano
+        || stereo.is_some();
     let display_device = if display == "sRGB" { "" } else { display };
     let defaults = !need_v2
         && flags == 0
@@ -487,7 +506,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         && display_device.is_empty();
     if !defaults {
         let mut data = b"BACYC001".to_vec();
-        data.extend((if need_v2 { 2u32 } else { 1u32 }).to_le_bytes());
+        data.extend((if stereo.is_some() { 3u32 } else if need_v2 { 2 } else { 1 }).to_le_bytes());
         data.extend(flags.to_le_bytes());
         data.extend(canon(adaptive_threshold).to_le_bytes());
         data.extend(adaptive_min_samples.to_le_bytes());
@@ -514,6 +533,19 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
             data.push(pano_type);
             data.extend(canon(fisheye_fov).to_le_bytes());
             data.extend(canon(fisheye_lens).to_le_bytes());
+        }
+        if let Some((camera, eye)) = stereo {
+            data.push(match eye { "left" => 1, "right" => 2, _ => 0 });
+            data.push(u8::from(camera.int("stereo.flag") & 2 != 0));
+            let convergence = if camera.int("stereo.convergence_mode") == 1 {
+                f32::MAX
+            } else {
+                camera.float("stereo.convergence_distance")
+            };
+            for value in [camera.float("stereo.interocular_distance"), convergence,
+                camera.float("stereo.pole_merge_angle_from"), camera.float("stereo.pole_merge_angle_to")] {
+                data.extend(canon(value).to_le_bytes());
+            }
         }
         let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
         scene.assets.0.insert(hash[..16].try_into().unwrap(), data);

@@ -3,6 +3,7 @@
 use super::{CageRender, RenderMesh, modifier_visible};
 use ba_blend::{Blend, mesh::{CustomNormals, Mesh}, scene::Object};
 use ba_scene_graph::{Id, MeshArray};
+use glam::Mat4;
 use std::{
     collections::HashMap,
     mem::{size_of, size_of_val},
@@ -21,6 +22,7 @@ pub(in crate::blend_bridge) fn independent(file: &Blend<'_>, m: &ba_blend::scene
             && matches!(v.int("fit_type"), 0 | 1),
         "BEVEL" => v.ptr("custom_profile") == 0,
         "DISPLACE" => v.ptr("texture") == 0,
+        "SIMPLE_DEFORM" => v.ptr("origin") == 0,
         "WELD" => true,
         _ => false,
     })
@@ -41,10 +43,57 @@ pub(in crate::blend_bridge) fn hash_stack(file: &Blend<'_>, object: &Object, has
 }
 
 fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher, extended: bool) -> bool {
+    hash_stack_with_worlds(file, object, hash, extended, None)
+}
+
+type Worlds = HashMap<u64, Mat4>;
+
+/// A direct local Boolean operand with no evaluated mesh dependencies. Other
+/// operands can observe shape keys, external files, other stacks or a
+/// collection's instance tree and cannot use this revision key.
+fn boolean_input(
+    file: &Blend<'_>, modifier: ba_blend::Value<'_>, owner: &Object,
+    worlds: &Worlds, hash: &mut blake3::Hasher,
+) -> Option<()> {
+    if !matches!(modifier.int("solver"), 1 | 2) || modifier.int("flag") & 2 == 0 {
+        return None;
+    }
+    let ptr = modifier.ptr("object");
+    let raw = file.get(ptr).filter(|v| v.ty() == "Object" && v.ptr("id.lib") == 0)?;
+    let operand = file.object(ptr)?;
+    if operand.old == owner.old || operand.ty != super::super::ObjectType::Mesh
+        || raw.ptr("modifiers.first") != 0
+    {
+        return None;
+    }
+    let data = file.get(operand.data)
+        .filter(|v| v.ty() == "Mesh" && v.ptr("id.lib") == 0 && v.ptr("key") == 0)?;
+    hash.update(&data.old().to_le_bytes());
+    hash.update(&file.id_revision(data.old())?.to_le_bytes());
+    hash.update(&file.get(owner.old)?.int("totcol").to_le_bytes());
+    hash.update(&operand.material_slots.len().to_le_bytes());
+    for slot in &operand.material_slots {
+        hash.update(&slot.material.to_le_bytes());
+    }
+    // Use the same sampled matrices as operand decoding, including any
+    // constraints, drivers and parents, rather than hashing Object fields.
+    for old in [owner.old, operand.old] {
+        for v in worlds.get(&old)?.to_cols_array() {
+            hash.update(&v.to_bits().to_le_bytes());
+        }
+    }
+    Some(())
+}
+
+fn hash_stack_with_worlds(
+    file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher,
+    extended: bool, worlds: Option<&Worlds>,
+) -> bool {
     hash.update(&(object.material_slots.len() as u64).to_le_bytes());
     for m in object.modifiers.iter().filter(|m| modifier_visible(file, m)) {
         if !(local_kind(&m.kind) || m.kind == "MIRROR"
-            || (extended || m.kind == "BEVEL") && independent(file, m))
+            || (extended || m.kind == "BEVEL") && independent(file, m)
+            || m.kind == "BOOLEAN" && worlds.is_some())
         {
             // External cache modifiers cannot use a local stack key. Scene
             // reuse checks ExternalCacheInputs and explicit updates reread them.
@@ -56,6 +105,11 @@ fn hash_stack_impl(file: &Blend<'_>, object: &Object, hash: &mut blake3::Hasher,
         let settings = &record.bytes()[2 * file.header().pointer_size..];
         hash.update(&(settings.len() as u64).to_le_bytes());
         hash.update(settings);
+        if m.kind == "BOOLEAN"
+            && worlds.and_then(|worlds| boolean_input(file, record, object, worlds, hash)).is_none()
+        {
+            return false;
+        }
         if m.kind == "BEVEL" {
             let Some(owner) = file.get(object.old) else { return false; };
             hash.update(&owner.int("totcol").to_le_bytes());
@@ -119,6 +173,12 @@ pub(in crate::blend_bridge) fn diagnostic_content_key(content: Key, object: &Obj
 pub(in crate::blend_bridge) fn key(
     file: &Blend<'_>, mesh: Option<&Mesh>, object: &Object, slots: &[Id],
 ) -> Option<Key> {
+    key_with_worlds(file, mesh, object, slots, None)
+}
+
+pub(in crate::blend_bridge) fn key_with_worlds(
+    file: &Blend<'_>, mesh: Option<&Mesh>, object: &Object, slots: &[Id], worlds: Option<&Worlds>,
+) -> Option<Key> {
     if object.hide_viewport && object.hide_render
         || mesh.is_some_and(|mesh| mesh.old != object.data)
         || !object.modifiers.iter().any(|m| modifier_visible(file, m))
@@ -133,9 +193,18 @@ pub(in crate::blend_bridge) fn key(
     hash.update(&object.old.to_le_bytes());
     hash.update(&mesh_old.to_le_bytes());
     hash.update(&file.id_revision(mesh_old)?.to_le_bytes());
-    let mode = if mode_independent(file, object) { 2 }
+    let mode_independent = object.modifiers.iter().all(|m| {
+        row_modifier(file, m, false)
+            || m.kind == "BOOLEAN" && file.get(m.old).is_some_and(|raw| {
+                // The sampled viewport Object normalizes show_render.
+                // The DNA mode bits still describe both visibility settings.
+                let mode = raw.int("mode");
+                (mode & 1 != 0) == (mode & 2 != 0)
+            })
+    });
+    let mode = if mode_independent { 2 }
         else { u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render) };
-    hash.update(&[mode]);
+    hash.update(&[mode,u8::from(super::paint_provenance(file,object))]);
     hash.update(&super::super::simplify_subdiv_cap(file).unwrap_or(u32::MAX).to_le_bytes());
     hash.update(&(slots.len() as u64).to_le_bytes());
     for slot in slots {
@@ -154,7 +223,7 @@ pub(in crate::blend_bridge) fn key(
             hash.update(&value.to_bits().to_le_bytes());
         }
     }
-    hash_stack_impl(file, object, &mut hash, true).then(|| *hash.finalize().as_bytes())
+    hash_stack_with_worlds(file, object, &mut hash, true, worlds).then(|| *hash.finalize().as_bytes())
 }
 
 /// Keys under different Blender IDs may still describe the same local stack.
@@ -164,7 +233,7 @@ pub(in crate::blend_bridge) fn content_key(file: &Blend<'_>, mesh: &Mesh, object
     hash.update(b"local mesh contents");
     let mode = if mode_independent(file, object) { 2 }
         else { u8::from(file.evaluation() == ba_blend::scene::InstanceMode::Render) };
-    hash.update(&[mode]);
+    hash.update(&[mode,u8::from(super::paint_provenance(file,object))]);
     hash.update(&super::super::simplify_subdiv_cap(file).unwrap_or(u32::MAX).to_le_bytes());
     hash.update(&slots.len().to_le_bytes());
     for modifier in object.modifiers.iter().filter(|m| modifier_visible(file, m)) {
@@ -255,6 +324,7 @@ fn hash_render_input(hash: &mut blake3::Hasher, mesh: &Mesh) {
 
 pub(in crate::blend_bridge) fn preview_key(mesh: &Mesh) -> Key {
     let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(mesh.custom_normals.is_some())]);
     hash.update(&mesh.positions.len().to_le_bytes());
     slice(&mut hash, &mesh.face_offsets);
     slice(&mut hash, &mesh.corner_verts);
@@ -338,14 +408,33 @@ const MAX_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Default)]
 pub(in crate::blend_bridge) struct GeometryCache {
     cache: Mutex<Cache>,
+    pub(super) exact_overlap: crate::bmesh::ExactOverlapCache,
+    pub(super) manifold_input: super::boolean::manifold::ImportCache,
+    replay_frames: Mutex<HashMap<u64,(String,i32)>>,
     // Only independent stacks take these locks; they cannot reenter through
     // another object's dependency. Unrelated meshes normally build in parallel.
     flights: [Mutex<()>; 32],
 }
 
 impl GeometryCache {
+    pub(in crate::blend_bridge) fn fluid_replay_frame(&self,domain:ba_blend::Value<'_>)->Option<i32> {
+        let frames=self.replay_frames.lock().unwrap_or_else(|e|e.into_inner());
+        let (path,frame)=frames.get(&domain.old())?;
+        (path==domain.string("cache_directory")).then_some(*frame)
+    }
+    pub(in crate::blend_bridge) fn remember_fluid_frame(&self,domain:ba_blend::Value<'_>,frame:i32) {
+        let mut frames=self.replay_frames.lock().unwrap_or_else(|e|e.into_inner());
+        let path=domain.string("cache_directory");
+        if let Some((old,previous))=frames.get_mut(&domain.old()) && old==path {
+            *previous=frame;
+        } else {
+            frames.insert(domain.old(),(path.into(),frame));
+        }
+    }
     pub(in crate::blend_bridge) fn reclaim(&self) {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Cache::default();
+        self.exact_overlap.clear();
+        self.manifold_input.clear();
     }
 
     pub(in crate::blend_bridge) fn isolated_failure(&self, owner: u64, key: Key) -> Option<Arc<[String]>> {

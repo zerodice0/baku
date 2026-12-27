@@ -42,7 +42,8 @@ def alpha(scene, name):
 
 
 def freestyle():
-    scene = fresh(320, 240, 8, 1)
+    # Converged samples, so the masks hold the pixel filter rather than its noise.
+    scene = fresh(320, 240, 8, 512)
     scene.render.use_freestyle = True
     fs = bpy.context.view_layer.freestyle_settings
     fs.as_render_pass = True

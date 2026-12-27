@@ -44,6 +44,14 @@ fn family(idname: &str, key: &str) -> Option<Family> {
             "items", "items_num", Some("active_index"), default_next,
             "GeometryNodeClosureToListItem", Some("socket_type"),
         ),
+        ("GeometryNodeFieldToList", "list_items") => (
+            "items", "items_num", Some("active_index"), default_next,
+            "GeometryNodeFieldToListItem", Some("socket_type"),
+        ),
+        ("ShaderNodeRaycast", "sample_attribute_items") => (
+            "sample_attribute_items", "sample_attribute_items_num", Some("active_index"), default_next,
+            "NodeRaycastSampleAttributeItem", Some("data_type"),
+        ),
         ("GeometryNodeFieldToGrid", "grid_items") => (
             "items", "items_num", Some("active_index"), default_next,
             "GeometryNodeFieldToGridItem", Some("data_type"),
@@ -258,7 +266,8 @@ fn capture_socket(code: i64) -> Option<(&'static str, &'static str)> {
 
 fn item_value(spec: &Family, ty: &str, tree: &str) -> Result<i64> {
     let code = match spec.code {
-        Some("data_type") if spec.row == "NodeGeometryAttributeCaptureItem" => capture_type(ty).map(|(code, _)| code),
+        Some("data_type") if matches!(spec.row, "NodeGeometryAttributeCaptureItem" | "NodeRaycastSampleAttributeItem") =>
+            capture_type(ty).map(|(code, _)| code),
         Some("type") => match ty {
             "FLOAT" | "SCALAR" => Some(0),
             "VECTOR" => Some(1),
@@ -273,6 +282,8 @@ fn item_value(spec: &Family, ty: &str, tree: &str) -> Result<i64> {
         "NodeFunctionFormatStringItem" => matches!(code, 0 | 6 | 7),
         "NodeCompositorFileOutputItem" => matches!(code, 0..=2),
         "GeometryNodeFieldToGridItem" => matches!(code, 0 | 1 | 4 | 6),
+        "GeometryNodeFieldToListItem" => matches!(code, 0 | 1 | 2 | 4 | 6 | 7 | 14 | 15 | 16),
+        "NodeRaycastSampleAttributeItem" => matches!(code, 10 | 47 | 48),
         "NodeCombineBundleItem"
         | "NodeSeparateBundleItem"
         | "NodeClosureInputItem"
@@ -308,7 +319,7 @@ fn item_name<'a>(
     code: i64,
 ) -> String {
     let names = siblings.map(|r| r.string("name")).collect::<Vec<_>>();
-    let label = if spec.row == "NodeGeometryAttributeCaptureItem" {
+    let label = if matches!(spec.row, "NodeGeometryAttributeCaptureItem" | "NodeRaycastSampleAttributeItem") {
         capture_socket(code).and_then(|(_, socket)| {
             SOCKET_NAMES
                 .iter()
@@ -457,7 +468,7 @@ fn row_json(row: Record<'_>, spec: &Family) -> Value {
         );
     }
     match spec.code {
-        Some("data_type") if spec.row == "NodeGeometryAttributeCaptureItem" => {
+        Some("data_type") if matches!(spec.row, "NodeGeometryAttributeCaptureItem" | "NodeRaycastSampleAttributeItem") => {
             item["data_type"] = json!(capture_socket(row.int("data_type")).map_or("", |(ty, _)| ty))
         }
         Some("type") => item["type"] = json!(if row.int("type") == 1 { "VECTOR" } else { "SCALAR" }),
@@ -555,9 +566,10 @@ pub(in crate::dom) fn expand_layout(
     let v = e.value(node)?;
     let name = v.string("idname");
     match name {
-        "GeometryNodeClosureToList" | "GeometryNodeFieldToGrid" | "GeometryNodeViewer" | "GeometryNodeRasterizePoints" => {
+        "GeometryNodeClosureToList" | "GeometryNodeFieldToList" | "GeometryNodeFieldToGrid" | "GeometryNodeViewer" | "GeometryNodeRasterizePoints" => {
             let (key, input, output) = match name {
                 "GeometryNodeClosureToList" => ("list_items", None, Some("List")),
+                "GeometryNodeFieldToList" => ("list_items", Some("Field"), Some("List")),
                 "GeometryNodeFieldToGrid" => ("grid_items", Some("Field"), Some("Grid")),
                 "GeometryNodeViewer" => ("viewer_items", Some("Item"), None),
                 _ => ("rasterize_items", Some("Item"), Some("Item")),
@@ -570,6 +582,26 @@ pub(in crate::dom) fn expand_layout(
                     insert_before(sockets,"__extend__",mirrored_items(storage,&spec,prefix,is_input)?);
                 }
             }
+        }
+        "ShaderNodeRaycast" => {
+            let (spec, storage) = family_data(v, "sample_attribute_items")?;
+            inputs.retain(|s| !s.identifier.starts_with("Value_"));
+            outputs.retain(|s| !s.identifier.starts_with("Attribute_"));
+            let mut ins = Vec::new();
+            let mut outs = Vec::new();
+            for row in rows(storage, &spec) {
+                let id = row.int("identifier");
+                let name = row.string("name");
+                let (_, ty) = capture_socket(row.int("data_type"))
+                    .ok_or_else(|| ShimError::value("unsupported Raycast attribute socket type"))?;
+                ins.push(simple_socket("NodeSocketString", &format!("Value_{id}"), name, true)?);
+                outs.push(simple_socket(ty, &format!("Attribute_{id}"), name, false)?);
+                if ty == "NodeSocketColor" {
+                    outs.push(simple_socket("NodeSocketFloat", &format!("Attribute_{id}_Alpha"), &format!("{name} Alpha"), false)?);
+                }
+            }
+            insert_before(inputs, "__extend__", ins);
+            insert_before(outputs, "__extend__", outs);
         }
         "GeometryNodeCombineList" => {
             let (spec, storage) = family_data(v,"combine_list_items")?;
@@ -904,7 +936,7 @@ impl NativeEngine {
             }
             if let (Some(row),Some(code)) = (row,spec.code) {
                 let raw = row.int(code);
-                ty = if spec.row == "NodeGeometryAttributeCaptureItem" {
+                ty = if matches!(spec.row, "NodeGeometryAttributeCaptureItem" | "NodeRaycastSampleAttributeItem") {
                     capture_socket(raw).map(|(ty,_)| ty)
                 } else {
                     usize::try_from(raw).ok().and_then(|i| SOCKET_NAMES.get(i).copied())

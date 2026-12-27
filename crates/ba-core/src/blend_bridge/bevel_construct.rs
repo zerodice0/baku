@@ -278,13 +278,21 @@ impl Params {
         material_slots: usize,
     ) -> Option<(Self, ExtraParams)> {
         let flags = raw.int("flags") as u16;
+        let cutoff = match raw.int("vmesh_method") {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        // BM_mesh_bevel disables the miters with the cutoff method.
         let miter_outer = match raw.int("miter_outer") {
+            0..=2 if cutoff => Miter::Sharp,
             0 => Miter::Sharp,
             1 => Miter::Patch,
             2 => Miter::Arc,
             _ => return None,
         };
         let miter_inner = match raw.int("miter_inner") {
+            0 | 2 if cutoff => Miter::Sharp,
             0 => Miter::Sharp,
             2 => Miter::Arc,
             _ => return None,
@@ -303,9 +311,7 @@ impl Params {
         let face_str_mode = raw.int("face_str_mode");
         if !matches!(affect_type, 0 | 1)
             || !matches!(profile_type, 0 | 1)
-            || raw.int("vmesh_method") != 0
             || !(0..=3).contains(&face_str_mode)
-            || raw.int("edge_flags") != 0
         {
             return None;
         }
@@ -375,6 +381,8 @@ impl Params {
                     0 => OffsetType::Offset,
                     1 => OffsetType::Width,
                     2 => OffsetType::Depth,
+                    3 => OffsetType::Percent,
+                    4 => OffsetType::Absolute,
                     _ => return None,
                 },
                 seg,
@@ -400,8 +408,224 @@ impl Params {
                 },
                 invert_vgroup: flags & (1 << 2) != 0,
                 vert_weights: None,
+                mark_seam: raw.int("edge_flags") & 1 != 0,
+                mark_sharp: raw.int("edge_flags") & 2 != 0,
+                cutoff,
             },
         ))
+    }
+}
+
+/// Little-endian element of a generic attribute as a BMesh loop value.
+fn decode_element(data_type: i16, bytes: &[u8]) -> Option<crate::bmesh::attrs::AttrElem> {
+    use crate::bmesh::attrs::AttrElem;
+    let word = |i: usize| [bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]];
+    let float = |i: usize| f32::from_le_bytes(word(i));
+    let int = |i: usize| i32::from_le_bytes(word(i));
+    Some(match data_type {
+        0 => AttrElem::Bool(bytes[0] != 0),
+        1 => AttrElem::Int8(bytes[0] as i8),
+        2 => AttrElem::Int16_2([
+            i16::from_le_bytes([bytes[0], bytes[1]]), i16::from_le_bytes([bytes[2], bytes[3]])]),
+        3 => AttrElem::Int(int(0)),
+        4 => AttrElem::Int2([int(0), int(1)]),
+        5 => AttrElem::Float(float(0)),
+        6 => AttrElem::Float2([float(0), float(1)]),
+        7 => AttrElem::Float3([float(0), float(1), float(2)]),
+        8 => AttrElem::Float4x4(std::array::from_fn(float)),
+        9 => AttrElem::ColorByte(word(0)),
+        10 | 11 | 13 => AttrElem::ColorFloat(std::array::from_fn(float)),
+        _ => return None,
+    })
+}
+
+fn encode_element(value: &crate::bmesh::attrs::AttrElem, out: &mut Vec<u8>) {
+    use crate::bmesh::attrs::AttrElem;
+    match *value {
+        AttrElem::Bool(v) => out.push(u8::from(v)),
+        AttrElem::Int8(v) => out.push(v as u8),
+        AttrElem::Int16_2(v) => out.extend(v.iter().flat_map(|v| v.to_le_bytes())),
+        AttrElem::Int(v) => out.extend(v.to_le_bytes()),
+        AttrElem::Int2(v) => out.extend(v.iter().flat_map(|v| v.to_le_bytes())),
+        AttrElem::Float(v) => out.extend(v.to_le_bytes()),
+        AttrElem::Float2(v) => out.extend(v.iter().flat_map(|v| v.to_le_bytes())),
+        AttrElem::Float3(v) => out.extend(v.iter().flat_map(|v| v.to_le_bytes())),
+        AttrElem::Float4x4(v) => out.extend(v.iter().flat_map(|v| v.to_le_bytes())),
+        AttrElem::ColorByte(v) => out.extend(v),
+        AttrElem::ColorFloat(v) => out.extend(v.iter().flat_map(|v| v.to_le_bytes())),
+    }
+}
+
+/// The loop layers BMesh interpolates besides UVs: split custom normals (when
+/// any corner stores a direction), generic corner attributes and corner colours.
+fn corner_layers(mesh: &Mesh) -> Option<crate::bmesh::MeshAttrs> {
+    use crate::bmesh::attrs::{AttrElem, CornerDomainAttr};
+    use ba_blend::mesh::{CustomNormals, MeshDomain};
+    fn layer(mesh: &Mesh, name: &str, default: AttrElem, at: impl Fn(usize) -> AttrElem)
+    -> CornerDomainAttr {
+        let values = mesh.face_offsets.windows(2)
+            .map(|span| (span[0] as usize..span[1] as usize).map(&at).collect())
+            .collect();
+        CornerDomainAttr { name: name.into(), data_type: 0, default, values }
+    }
+    let corners = mesh.corner_verts.len();
+    let mut layers = Vec::new();
+    // Evaluation resolves authored fan-space pairs into vectors; BMesh
+    // interpolates the pairs.
+    if mesh.layer("custom_normal").is_none() {
+        let encoded = match &mesh.custom_normals {
+            Some(CustomNormals::Float(MeshDomain::Corner, values))
+                if values.len() == corners && mesh.corner_edges.len() == corners =>
+            {
+                mesh.encode_corner_normals(values, false).ok().map(|(pairs, _)| pairs)
+            }
+            _ => None,
+        };
+        let pairs = match &mesh.custom_normals {
+            Some(CustomNormals::Encoded(MeshDomain::Corner, pairs)) => Some(pairs.as_slice()),
+            _ => encoded.as_deref(),
+        };
+        if let Some(pairs) = pairs && pairs.len() == corners {
+            layers.push(layer(mesh, "custom_normal", AttrElem::Int16_2([0, 0]), |i| AttrElem::Int16_2(pairs[i])));
+        }
+    }
+    for generic in &mesh.layers {
+        if generic.domain != MeshDomain::Corner || generic.len() != corners || corners == 0 {
+            continue;
+        }
+        let Some(first) = generic.element(0).and_then(|bytes| decode_element(generic.data_type, bytes))
+        else { continue };
+        layers.push(layer(mesh, &generic.name, first.zero_like(), |i| generic.element(i)
+            .and_then(|bytes| decode_element(generic.data_type, bytes))
+            .unwrap_or_else(|| first.zero_like())));
+    }
+    for color in &mesh.colors {
+        if color.domain == MeshDomain::Corner && color.values.len() == corners
+            && !layers.iter().any(|layer| layer.name == color.name)
+        {
+            let default = AttrElem::ColorFloat([0., 0., 0., 1.]);
+            layers.push(layer(mesh, &color.name, default, |i| AttrElem::ColorFloat(color.values[i])));
+        }
+    }
+    (!layers.is_empty()).then(|| crate::bmesh::MeshAttrs { corner_attrs: layers, ..Default::default() })
+}
+
+impl Bevel {
+    /// Writes the interpolated loop layers and the per-element data, which new
+    /// vertices, edges and faces copy from the element they were made from.
+    fn carry_layers(&self, out: &mut Mesh, source: &Mesh, layers: Option<&crate::bmesh::MeshAttrs>) {
+        use crate::bmesh::attrs::AttrElem;
+        use ba_blend::mesh::{AttributeLayer, ColorAttribute, CustomNormals, MeshDomain};
+        let vert_sources = || self.bm.verts.items.iter().zip(&self.bm.verts.alive)
+            .filter_map(|(v, &alive)| alive.then_some(v.src as usize));
+        let edges = || self.bm.edges.items.iter().zip(&self.bm.edges.alive)
+            .filter_map(|(e, &alive)| alive.then_some(e));
+        let face_sources = || self.bm.faces.items.iter().zip(&self.bm.faces.alive)
+            .filter_map(|(f, &alive)| alive.then_some(f.src as usize));
+        if source.weights.len() == source.positions.len()
+            && source.weights.iter().any(|w| !w.is_empty())
+        {
+            out.vertex_groups.clone_from(&source.vertex_groups);
+            out.weights = vert_sources()
+                .map(|i| source.weights.get(i).cloned().unwrap_or_default())
+                .collect();
+        }
+        let vert_map: Vec<usize> = vert_sources().collect();
+        let edge_map: Vec<usize> = edges().map(|e| e.src as usize).collect();
+        let face_map: Vec<usize> = face_sources().collect();
+        if source.crease_edges.len() == source.edges.len() && !source.crease_edges.is_empty() {
+            out.crease_edges = edge_map.iter()
+                .map(|&i| source.crease_edges.get(i).copied().unwrap_or(0.0)).collect();
+        }
+        if source.crease_vertices.len() == source.positions.len() && !source.crease_vertices.is_empty() {
+            out.crease_vertices = vert_map.iter()
+                .map(|&i| source.crease_vertices.get(i).copied().unwrap_or(0.0)).collect();
+        }
+        for attribute in &source.float2_attributes {
+            let map = match attribute.domain {
+                MeshDomain::Point => &vert_map,
+                MeshDomain::Edge => &edge_map,
+                MeshDomain::Face => &face_map,
+                // Corner Float2 columns are already represented by the
+                // interpolated named UV layers.
+                _ => continue,
+            };
+            out.float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                name: attribute.name.clone(),
+                domain: attribute.domain,
+                values: map.iter().map(|&i| attribute.values.get(i).copied().unwrap_or_default()).collect(),
+            });
+        }
+        let data = layers.map(|attrs| self.bm.custom_data(out, source, attrs));
+        let corner_layer = |name: &str| data.as_ref()
+            .and_then(|data| data.corner_attrs.iter().find(|layer| layer.name == name))
+            .map(|layer| layer.values.iter().flatten());
+        if let Some(values) = corner_layer("custom_normal") {
+            let pairs = values.map(|value| match value {
+                AttrElem::Int16_2(pair) => *pair,
+                _ => [0, 0],
+            });
+            out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs.collect()));
+        }
+        out.layers = source.layers.iter().filter_map(|layer| {
+            let is_selected = |original, src| original && matches!(layer.element(src), Some(&[1]));
+            let selected: Vec<bool>;
+            match layer.name.as_str() {
+                ".select_vert" => selected = self.bm.verts.items.iter().zip(&self.bm.verts.alive)
+                    .filter_map(|(v, &alive)| alive.then(|| is_selected(v.original, v.src as usize)))
+                    .collect(),
+                ".select_edge" => selected = edges().map(|e| is_selected(e.original, e.src as usize)).collect(),
+                ".select_poly" => selected = self.bm.faces.items.iter().zip(&self.bm.faces.alive)
+                    .filter_map(|(f, &alive)| alive.then(|| is_selected(f.original, f.src as usize)))
+                    .collect(),
+                _ => return Some(match layer.domain {
+                    MeshDomain::Point => layer.gather_with(&vert_map, true),
+                    MeshDomain::Edge => layer.gather_with(&edge_map, true),
+                    MeshDomain::Face => layer.gather_with(&face_map, true),
+                    MeshDomain::Corner => {
+                        let mut bytes = Vec::with_capacity(out.corner_verts.len() * layer.stride());
+                        for value in corner_layer(&layer.name)? { encode_element(value, &mut bytes); }
+                        AttributeLayer { name: layer.name.clone(), domain: layer.domain,
+                            data_type: layer.data_type, single: false, data: bytes.into() }
+                    }
+                    _ => layer.clone(),
+                }),
+            }
+            selected.contains(&true).then(|| AttributeLayer::from_bools(&layer.name, layer.domain, &selected))
+        }).collect();
+        // Seam marks live on the BMesh edges, where Mark Seams extends them.
+        let seam = out.layers.iter().position(|l| l.name == "uv_seam" && l.domain == MeshDomain::Edge);
+        if seam.is_some() || edges().any(|e| e.seam) {
+            let values: Vec<bool> = edges().map(|e| e.seam).collect();
+            let layer = AttributeLayer::from_bools("uv_seam", MeshDomain::Edge, &values);
+            match seam {
+                Some(i) => out.layers[i] = layer,
+                None => out.layers.push(layer),
+            }
+        }
+        for color in &source.colors {
+            let pick = |i: usize| color.values.get(i).copied().unwrap_or([0., 0., 0., 1.]);
+            let values: Vec<[f32; 4]> = match color.domain {
+                MeshDomain::Point => vert_sources().map(pick).collect(),
+                MeshDomain::Face => face_sources().map(pick).collect(),
+                MeshDomain::Corner => match corner_layer(&color.name) {
+                    Some(values) => values.map(|value| match value {
+                        AttrElem::ColorFloat(rgba) => *rgba,
+                        AttrElem::ColorByte([r, g, b, a]) => {
+                            let linear = |v: u8| {
+                                let v = f32::from(v) / 255.0;
+                                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                            };
+                            [linear(*r), linear(*g), linear(*b), f32::from(*a) / 255.0]
+                        }
+                        _ => [0., 0., 0., 1.],
+                    }).collect(),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            out.colors.push(ColorAttribute { name: color.name.clone(), domain: color.domain, values });
+        }
     }
 }
 
@@ -672,6 +896,7 @@ impl Bevel {
         let mut nsel = 0;
         let mut tot_edges = 0;
         let mut first_bme = NIL;
+        let mut wires = Vec::new();
         for &bme in &disk {
             let face_count = self.bm.edge_face_count(bme);
             if self.bm.edges.items[bme as usize].tag {
@@ -683,24 +908,22 @@ impl Bevel {
             if face_count == 1 {
                 first_bme = bme;
             }
-            if face_count > 0 {
+            if face_count > 0 || self.extra.affect_vertices {
                 tot_edges += 1;
-            } else {
-                // Wire edges need bevel_reattach_wires.
-                return Err(());
+            }
+            if face_count == 0 {
+                wires.push(bme);
+                if !self.extra.affect_vertices { tag.insert(bme, true); }
             }
         }
         if first_bme == NIL {
             first_bme = self.bm.verts.items[v as usize].e;
         }
-        if nsel == 0 && !self.extra.affect_vertices {
+        if (nsel == 0 && !self.extra.affect_vertices) || tot_edges < 2 {
             self.bm.verts.items[v as usize].tag = false;
             return Ok(None);
         }
         let ntot = tot_edges;
-        if ntot < 2 {
-            return Err(());
-        }
         let mut edges = vec![NIL; ntot];
         let mut i = 0;
         loop {
@@ -800,35 +1023,85 @@ impl Bevel {
                 }
             }
         }
+        // Vertex bevels scale the offset by the vertex weight and measure
+        // Width/Depth against the vertex's averaged edge direction.
+        let affect_vertices = self.extra.affect_vertices;
+        let vertex_offset = if affect_vertices && let Some(gn) = &self.gn {
+            gn.offsets[0][v as usize]
+        } else {
+            self.p.offset * self.extra.vert_weights.as_ref()
+                .and_then(|w| w.get(v as usize).copied()).unwrap_or(1.)
+        };
+        let away = |s: &Self, bme: u32| {
+            let [a, b] = s.ends(bme);
+            let mut dir = sub(s.co(v), s.co(if a == v { b } else { a }));
+            normalize(&mut dir);
+            dir
+        };
+        let vertex_axis = if affect_vertices
+            && matches!(self.p.offset_type, OffsetType::Width | OffsetType::Depth)
+        {
+            (first..first + ntot).fold([0.; 3], |sum, at| {
+                let dir = away(self, self.eh[at].e);
+                [sum[0] + dir[0], sum[1] + dir[1], sum[2] + dir[2]]
+            })
+        } else {
+            [0.; 3]
+        };
+        let tiny_if_parallel = |z: f32, offset: f32| if z < EPSILON { 0.01 * offset } else { offset / z };
         for i in 0..ntot {
             let at = first + i;
             self.eh[at].next = first + (i + 1) % ntot;
             self.eh[at].prev = first + (i + ntot - 1) % ntot;
             let e = self.eh[at].clone();
-            let mut spec = 0.;
-            if e.is_bev {
-                spec = match self.p.offset_type {
-                    OffsetType::Offset => self.p.offset,
+            let (mut spec_l, mut spec_r) = (0., 0.);
+            if e.is_bev && let Some(gn) = &self.gn {
+                let at = e.e as usize;
+                (spec_l, spec_r) = if e.is_rev {
+                    (gn.offsets[2][at], gn.offsets[3][at])
+                } else {
+                    (gn.offsets[1][at], gn.offsets[0][at])
+                };
+            } else if e.is_bev {
+                (spec_l, spec_r) = match self.p.offset_type {
+                    OffsetType::Offset => (self.p.offset, self.p.offset),
                     OffsetType::Width => {
                         let z = (2. * (self.edge_face_angle(&e) / 2.).sin()).abs();
-                        if z < EPSILON {
-                            0.01 * self.p.offset
-                        } else {
-                            self.p.offset / z
-                        }
+                        let s = tiny_if_parallel(z, self.p.offset);
+                        (s, s)
                     }
                     OffsetType::Depth => {
                         let z = (self.edge_face_angle(&e) / 2.).cos().abs();
-                        if z < EPSILON {
-                            0.01 * self.p.offset
-                        } else {
-                            self.p.offset / z
-                        }
+                        let s = tiny_if_parallel(z, self.p.offset);
+                        (s, s)
                     }
+                    OffsetType::Percent => {
+                        let length = |j: usize| self.edge_length(self.eh[first + j].e) * self.p.offset / 100.;
+                        (length((i + ntot - 1) % ntot), length((i + 1) % ntot))
+                    }
+                    OffsetType::Absolute => (self.p.offset, self.p.offset),
                 };
                 if self.p.limit == Limit::Weight {
-                    spec *= self.bm.edges.items[e.e as usize].weight;
+                    let weight = self.bm.edges.items[e.e as usize].weight;
+                    spec_l *= weight;
+                    spec_r *= weight;
                 }
+            } else if affect_vertices {
+                let angle = || {
+                    let dir = away(self, e.e);
+                    let mut axis = vertex_axis;
+                    if normalize(&mut axis) == 0. {
+                        return 0.;
+                    }
+                    (axis[0] * dir[0] + axis[1] * dir[1] + axis[2] * dir[2]).clamp(-1., 1.).acos()
+                };
+                spec_l = match self.p.offset_type {
+                    OffsetType::Offset | OffsetType::Absolute => vertex_offset,
+                    OffsetType::Width => tiny_if_parallel((2. * angle().sin()).abs(), self.p.offset),
+                    OffsetType::Depth => tiny_if_parallel(angle().cos().abs(), self.p.offset),
+                    OffsetType::Percent => self.edge_length(e.e) * vertex_offset / 100.,
+                };
+                if self.gn.is_none() { spec_r = spec_l; }
             }
             let is_seam = if e.fprev != NIL && e.fnext != NIL {
                 !self.contig_ldata_across_edge(e.e, e.fprev, e.fnext)
@@ -836,10 +1109,10 @@ impl Bevel {
                 true
             };
             let eh = &mut self.eh[at];
-            eh.offset_l_spec = spec;
-            eh.offset_r_spec = spec;
-            eh.offset_l = spec;
-            eh.offset_r = spec;
+            eh.offset_l_spec = spec_l;
+            eh.offset_r_spec = spec_r;
+            eh.offset_l = spec_l;
+            eh.offset_r = spec_r;
             eh.is_seam = is_seam;
         }
         let bv = self.bvs.len();
@@ -849,6 +1122,7 @@ impl Bevel {
             selcount: nsel,
             any_seam: false,
             edges: first,
+            wires,
             vmesh: VMesh {
                 mesh: Vec::new(),
                 boundstart: NONE,
@@ -891,7 +1165,22 @@ impl Bevel {
         let va = if eah.is_rev { a1 } else { a2 };
         let l = &self.bm.loops.items;
         let (kc, vd, ec_edge);
-        if let Some((ebother, bvc)) = self.find_other_end_edge_half(eb) {
+        let other_end = self.find_other_end_edge_half(eb);
+        if self.p.offset_type.along_edges() {
+            return match other_end {
+                Some((ebother, _)) if eah.is_bev && self.eh[self.eh[ebother].prev].is_bev => {
+                    if self.p.offset_type == OffsetType::Percent {
+                        50.
+                    } else {
+                        // Blender's approximation; exact is hard to compute.
+                        let length = self.edge_length(ebh.e);
+                        if self.p.offset > length / 2. { length / 2. } else { length }
+                    }
+                }
+                _ => no_collide_offset,
+            };
+        }
+        if let Some((ebother, bvc)) = other_end {
             let ec = &self.eh[self.eh[ebother].prev];
             vc = self.bvs[bvc].v;
             kc = ec.offset_l_spec;
@@ -1032,6 +1321,131 @@ impl Bevel {
         }
     }
 
+    /// next_edgehalf_bev: the beveled half-edge continuing a chain, either the
+    /// other end of the same edge or the most parallel one across `bv`.
+    fn next_edgehalf_bev(&self, start: EH, toward_bv: bool, bv: &mut usize) -> Option<EH> {
+        if !toward_bv {
+            let (other, other_bv) = self.find_other_end_edge_half(start)?;
+            *bv = other_bv;
+            return (other != NONE).then_some(other);
+        }
+        let vert = &self.bvs[*bv];
+        if vert.selcount == 1 {
+            return None;
+        }
+        if vert.selcount == 2 {
+            let mut next = self.eh[start].next;
+            while !self.eh[next].is_bev {
+                next = self.eh[next].next;
+            }
+            return Some(next);
+        }
+        let direction = |eh: EH, into: bool| {
+            let [v1, v2] = self.ends(self.eh[eh].e);
+            let other = if v1 == vert.v { v2 } else { v1 };
+            let (from, to) = if into { (other, vert.v) } else { (vert.v, other) };
+            normalized(sub(self.co(to), self.co(from)))
+        };
+        let incoming = direction(start, true);
+        let (mut best, mut second) = (0.0f32, 0.0f32);
+        let mut chosen = None;
+        let mut next = self.eh[start].next;
+        while next != start {
+            if self.eh[next].is_bev {
+                let value = dot(direction(next, false), incoming);
+                if value > best {
+                    second = best;
+                    best = value;
+                    chosen = Some(next);
+                } else if value > second {
+                    second = value;
+                }
+            }
+            next = self.eh[next].next;
+        }
+        // Too close to call: end the chain.
+        if (best - second).abs() <= 1.0 - (10.0 * PI / 180.0).cos() {
+            return None;
+        }
+        chosen
+    }
+
+    /// regularize_profile_orientation: an asymmetric custom profile keeps one
+    /// orientation along every chain of beveled edges.
+    fn regularize_profile_orientations(&mut self) {
+        let mut visited = vec![false; self.eh.len()];
+        for e in 0..self.bm.edges.len() as u32 {
+            if !self.bm.edges.alive[e as usize] || !self.bm.edges.items[e as usize].tag {
+                continue;
+            }
+            let [v1, _] = self.ends(e);
+            let Some(&bv) = self.vert_hash.get(&v1) else { continue };
+            let start = self.find_edge_half(bv, e);
+            if start == NONE || !self.eh[start].is_bev || visited[start] {
+                continue;
+            }
+            let (left, right) = (self.eh[start].leftv, self.eh[start].rightv);
+            if left == NONE || right == NONE {
+                continue;
+            }
+            let right_highest = self.bnd[left].co[2] < self.bnd[right].co[2];
+            self.bnd[left].is_profile_start = right_highest;
+            visited[start] = true;
+            for first in [true, false] {
+                let mut toward_bv = first;
+                let mut at = bv;
+                let mut half = self.next_edgehalf_bev(start, toward_bv, &mut at);
+                while let Some(current) = half
+                    && !visited[current]
+                {
+                    let left = self.eh[current].leftv;
+                    if left != NONE {
+                        self.bnd[left].is_profile_start =
+                            if first { toward_bv ^ right_highest } else { !toward_bv ^ right_highest };
+                    }
+                    toward_bv = !toward_bv;
+                    visited[current] = true;
+                    half = self.next_edgehalf_bev(current, toward_bv, &mut at);
+                }
+            }
+        }
+    }
+
+    fn reattach_wires(&mut self, v: u32, bv: usize) {
+        let ring = &self.bvs[bv].vmesh;
+        for &wire in &self.bvs[bv].wires {
+            let [a,b] = self.bm.edges.items[wire as usize].v;
+            let target = if a == v { b } else { a };
+            let other = self.vert_hash.get(&target).map(|&i| &self.bvs[i].vmesh);
+            let target_position = self.bm.verts.items[target as usize].co;
+            let mut best = (f32::MAX, NIL, NIL);
+            let mut from = ring.boundstart;
+            for _ in 0..ring.count {
+                let x = &self.bnd[from];
+                let mut to = other.map_or(NONE, |vm| vm.boundstart);
+                for _ in 0..other.map_or(1, |vm| vm.count) {
+                    let (y, pos) = if to == NONE { (target, target_position) } else {
+                        let b = &self.bnd[to];
+                        to = b.next;
+                        (b.v, b.co)
+                    };
+                    let d = sub(x.co, pos);
+                    let cost = dot(d, d);
+                    if cost < best.0 { best = (cost, x.v, y); }
+                }
+                from = x.next;
+            }
+            let (_, a, b) = best;
+            if a != NIL && a != b && self.bm.edge_exists(a,b) == NIL {
+                let source = &self.bm.edges.items[wire as usize];
+                let flags = (source.smooth, source.seam, source.weight, source.src);
+                let e = self.bm.edge_create(a,b);
+                let dest = &mut self.bm.edges.items[e as usize];
+                (dest.smooth, dest.seam, dest.weight, dest.src) = flags;
+            }
+        }
+    }
+
     /// BM_mesh_bevel on tagged edges and verts.
     fn run(&mut self) -> Result<(), ()> {
         self.set_profile_spacing();
@@ -1059,6 +1473,9 @@ impl Bevel {
         if self.offset_adjust && !self.extra.affect_vertices {
             self.adjust_offsets();
         }
+        if self.extra.custom_profile.is_some() && !(self.gn.is_some() && self.extra.affect_vertices) {
+            self.regularize_profile_orientations();
+        }
         let bvs = self.tagged_bevverts();
         for &(_, bv) in &bvs {
             // A vertex mesh is a grid of (seg / 2 + 1) by (seg + 1) points
@@ -1069,28 +1486,41 @@ impl Bevel {
                 .and_then(|ring| ring.checked_mul(vm.count))
                 .ok_or(())?;
             self.spend(grid)?;
+            let first_face = self.bm.faces.len();
             self.build_vmesh(bv);
+            if self.gn.is_some() {
+                for face in &mut self.bm.faces.items[first_face..] { face.fkind = 3; }
+            }
         }
         for e in 0..self.bm.edges.len() as u32 {
             if self.bm.edges.alive[e as usize] && self.bm.edges.items[e as usize].tag {
                 self.bevel_build_edge_polygons(e);
             }
         }
+        for &(_, bv) in &bvs {
+            self.extend_edge_data(bv);
+        }
         let mut rebuilt = Vec::new();
         let mut is_rebuilt = vec![false; self.bm.faces.len()];
-        for &(v, _) in &bvs {
+        for &(v, bv) in &bvs {
             let faces: Vec<u32> = self
                 .bm
                 .loops_of_vert(v)
                 .into_iter()
                 .map(|l| self.bm.loops.items[l as usize].f)
                 .collect();
+            let mut faces = faces;
+            if self.gn.is_some() { faces.sort_unstable(); }
             for f in faces {
-                if !is_rebuilt[f as usize] && self.bev_rebuild_polygon(f) {
+                if !is_rebuilt[f as usize]
+                    && (self.gn.is_none() || self.bm.faces.items[f as usize].original)
+                    && self.bev_rebuild_polygon(f)
+                {
                     is_rebuilt[f as usize] = true;
                     rebuilt.push(f);
                 }
             }
+            if self.gn.is_none() { self.reattach_wires(v, bv); }
         }
         for f in rebuilt {
             self.bm.face_kill(f);
@@ -1162,7 +1592,7 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra_and_strength(
     paid: usize,
     remaining: &mut usize,
 ) -> Option<(Mesh, Option<Vec<i32>>)> {
-    apply_kernel(mesh, params, extra, edge_weights, selected, prior_strength, paid, remaining, None)
+    apply_kernel(mesh, params, extra, edge_weights, selected, prior_strength, paid, remaining, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1176,6 +1606,8 @@ pub(super) fn apply_kernel(
     paid: usize,
     remaining: &mut usize,
     edit_tags: Option<&mut [Vec<usize>; 3]>,
+    edit_attrs: Option<(&crate::bmesh::MeshAttrs, &mut crate::bmesh::MeshAttrs)>,
+    gn: Option<GeometryBevel>,
 ) -> Option<(Mesh, Option<Vec<i32>>)> {
     let p = params.clone();
     let extra = extra.clone();
@@ -1183,10 +1615,11 @@ pub(super) fn apply_kernel(
         || mesh.edges.is_empty()
         || p.seg == 0
         || p.seg > 1000
-        || !(p.offset > 0. && p.offset.is_finite())
+        || (gn.is_none() && !(p.offset > 0. && p.offset.is_finite()))
         || !(extra.custom_profile.is_some() || (0.0..=1.0).contains(&p.profile))
         || p.miter_inner == Miter::Patch
-        || !mesh.colors.is_empty()
+        // Edit-mode colours travel as attribute domains, not on the mesh.
+        || (edit_attrs.is_some() && !mesh.colors.is_empty())
         || !p.spread.is_finite()
         || matches!(p.limit, Limit::Angle(angle) if !angle.is_finite())
         || edge_weights.is_some_and(|w| w.iter().any(|x| !x.is_finite()))
@@ -1206,7 +1639,7 @@ pub(super) fn apply_kernel(
     }
     let mut pro_super_r = if p.profile <= 0.0 {
         PRO_SQUARE_IN_R
-    } else if p.profile >= 0.9999 {
+    } else if p.profile >= 0.95 {
         PRO_SQUARE_R
     } else {
         let r = -(2f32.ln()) / p.profile.sqrt().ln();
@@ -1230,14 +1663,7 @@ pub(super) fn apply_kernel(
         .filter(|(_, layer)| layer.values.len() == mesh.corner_verts.len())
         .map(|(i, _)| i)
         .collect();
-    if layers.len() != mesh.uv_maps.len()
-        || mesh.float2_attributes.len() != mesh.uv_maps.len()
-        || mesh
-            .float2_attributes
-            .iter()
-            .zip(&mesh.uv_maps)
-            .any(|(a, b)| a.name != b.name)
-    {
+    if layers.len() != mesh.uv_maps.len() {
         return None;
     }
     let mut values: Vec<&[[f32; 2]]> = layers.iter().map(|&i| &*mesh.uv_maps[i].values).collect();
@@ -1250,6 +1676,11 @@ pub(super) fn apply_kernel(
     }
     let vert_normals = weighted_geometry::vertex_normals(mesh)?;
     let mut bm = BMesh::from_mesh(mesh, &vert_normals, &values)?;
+    bm.geometry_order = gn.is_some();
+    // Edit-mode bevel passes its own attribute domains.
+    let layer_attrs = if edit_attrs.is_none() { corner_layers(mesh) } else { None };
+    if let Some((attrs, _)) = &edit_attrs { bm.attach_edit_data(attrs); }
+    if let Some(attrs) = &layer_attrs { bm.attach_edit_data(attrs); }
     if let Some(weights) = edge_weights {
         if weights.len() != mesh.edges.len() {
             return None;
@@ -1264,12 +1695,13 @@ pub(super) fn apply_kernel(
     };
     if extra.affect_vertices {
         for v in 0..bm.verts.len() {
-            let tagged = match p.limit {
-                Limit::Weight => extra
-                    .vert_weights
-                    .as_ref()
-                    .is_some_and(|w| w[v] > 0.0),
-                Limit::None | Limit::Angle(_) => true,
+            let tagged = if let Some(gn) = &gn {
+                gn.selection[v]
+            } else {
+                match p.limit {
+                    Limit::Weight => extra.vert_weights.as_ref().is_some_and(|w| w[v] > 0.0),
+                    Limit::None | Limit::Angle(_) => true,
+                }
             };
             if tagged {
                 bm.verts.items[v].tag = true;
@@ -1281,13 +1713,17 @@ pub(super) fn apply_kernel(
             if loops.len() != 2 {
                 continue;
             }
-            let tagged = match p.limit {
-                Limit::Angle(_) => {
-                    let no = |l: u32| bm.faces.items[bm.loops.items[l as usize].f as usize].no;
-                    dot(no(loops[0]), no(loops[1])) < threshold
+            let tagged = if let Some(gn) = &gn {
+                gn.selection[e]
+            } else {
+                match p.limit {
+                    Limit::Angle(_) => {
+                        let no = |l: u32| bm.faces.items[bm.loops.items[l as usize].f as usize].no;
+                        dot(no(loops[0]), no(loops[1])) < threshold
+                    }
+                    Limit::Weight => edge_weights.is_some() && bm.edges.items[e].weight != 0.,
+                    Limit::None => true,
                 }
-                Limit::Weight => edge_weights.is_some() && bm.edges.items[e].weight != 0.,
-                Limit::None => true,
             };
             if tagged {
                 bm.edges.items[e].tag = true;
@@ -1324,10 +1760,16 @@ pub(super) fn apply_kernel(
             return None;
         }
     }
+    if gn.is_some() && !bm.verts.items.iter().any(|v| v.tag) { return None; }
     let uv_layers = bm.uv.len();
+    let gn_miter_any = gn.as_ref().is_some_and(|gn| gn.miter.contains(&true));
+    let gn_miter_all = gn_miter_any && gn.as_ref().is_some_and(|gn| !gn.miter.contains(&false));
     let mut bevel = Bevel {
         bm,
-        offset_adjust: true,
+        offset_adjust: gn.is_none() && !p.offset_type.along_edges(),
+        gn,
+        gn_miter_any,
+        gn_miter_all,
         pro_super_r,
         p,
         extra,
@@ -1336,6 +1778,7 @@ pub(super) fn apply_kernel(
         bvs: Vec::new(),
         vert_hash: HashMap::new(),
         spacing: ProfileSpacing::default(),
+        spacing_miter: ProfileSpacing::default(),
         face_component: Vec::new(),
         uv_faces: HashMap::new(),
         uv_vert_maps: vec![HashMap::new(); uv_layers],
@@ -1347,8 +1790,10 @@ pub(super) fn apply_kernel(
     // The work stays charged when the bevel declines.
     *remaining = bevel.remaining;
     done.ok()?;
-    let had_custom_normals = mesh.custom_normals.as_ref().is_some_and(|c| {
-        !matches!(c, ba_blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|p| *p == [0, 0]))
+    // Blender sharpens the reconstructed faces' boundary only when the mesh has
+    // no `custom_normal` layer at all.
+    let had_custom_normals = mesh.custom_normals.is_some() || edit_attrs.as_ref().is_some_and(|(src, _)| {
+        src.corner_attrs.iter().any(|a| a.name == "custom_normal" && a.data_type == 2)
     });
     bevel.harden_normals(had_custom_normals);
     let face_str_mode = bevel.extra.face_str_mode;
@@ -1382,8 +1827,7 @@ pub(super) fn apply_kernel(
             .collect::<Vec<i32>>()
     });
     if let Some([verts, edges, faces]) = edit_tags {
-        let mut edge_tags = vec![false; bevel.bm.edges.len()];
-        let mut vert_tags = vec![false; bevel.bm.verts.len()];
+        let mut edge_tags: Vec<_> = bevel.bm.edges.items.iter().map(|edge| edge.profile_out).collect();
         for (index, (slot, face)) in bevel.bm.faces.items.iter().enumerate()
             .filter(|&(slot, _)| bevel.bm.faces.alive[slot]).enumerate()
         {
@@ -1392,19 +1836,46 @@ pub(super) fn apply_kernel(
                 for item in bevel.bm.loops_of_face(slot as u32) {
                     let corner = &bevel.bm.loops.items[item as usize];
                     edge_tags[corner.e as usize] = true;
-                    vert_tags[corner.v as usize] = true;
                 }
             }
         }
-        for (out, tagged, alive) in [
-            (verts, vert_tags, &bevel.bm.verts.alive),
-            (edges, edge_tags, &bevel.bm.edges.alive),
-        ] {
-            out.extend(tagged.into_iter().zip(alive).filter(|&(_, &alive)| alive)
-                .enumerate().filter_map(|(i, (tagged, _))| tagged.then_some(i)));
-        }
+        verts.extend(bevel.bm.verts.items.iter().zip(&bevel.bm.verts.alive)
+            .filter(|&(_, &alive)| alive).enumerate().filter_map(|(i, (vert, _))| (!vert.original).then_some(i)));
+        edges.extend(edge_tags.into_iter().zip(&bevel.bm.edges.alive)
+            .filter(|&(_, &alive)| alive).enumerate().filter_map(|(i, (tagged, _))| tagged.then_some(i)));
     }
     let mut out = bevel.bm.to_mesh(mesh, &layers);
+    let mut edit_packed = None;
+    match edit_attrs {
+        Some((src, dst)) => {
+            *dst = bevel.bm.custom_data(&out, mesh, src);
+            if bevel.extra.harden_normals && had_custom_normals {
+                use crate::bmesh::attrs::AttrElem;
+                edit_packed = dst.corner_attrs.iter().find(|a| a.name == "custom_normal" && a.data_type == 2)
+                    .map(|a| a.values.iter().flatten().map(|v| match v {
+                        AttrElem::Int16_2(pair) => *pair,
+                        _ => [0; 2],
+                    }).collect::<Vec<_>>());
+            }
+        }
+        None => bevel.carry_layers(&mut out, mesh, layer_attrs.as_ref()),
+    }
+    if let Some(gn) = &bevel.gn {
+        use ba_blend::mesh::{AttributeLayer, MeshDomain};
+        for (i, name) in gn.outputs.iter().enumerate() {
+            let Some(name) = name else { continue };
+            let (domain, values) = if i < 2 {
+                let kind = if i == 0 { 3 } else { 2 };
+                (MeshDomain::Face, bevel.bm.faces.items.iter().zip(&bevel.bm.faces.alive)
+                    .filter_map(|(face, &alive)| alive.then_some(face.fkind == kind)).collect::<Vec<_>>())
+            } else {
+                let kind = if i == 2 { 1 } else { 2 };
+                (MeshDomain::Edge, bevel.bm.edges.items.iter().zip(&bevel.bm.edges.alive)
+                    .filter_map(|(edge, &alive)| alive.then_some(edge.bevel_kind == kind)).collect::<Vec<_>>())
+            };
+            out.set_layer(AttributeLayer::from_bools(name, domain, &values));
+        }
+    }
     if bevel.extra.harden_normals && bevel.p.offset != 0.0 {
         let mut custom = Vec::with_capacity(out.corner_verts.len());
         for (slot, f) in bevel.bm.faces.items.iter().enumerate() {
@@ -1418,8 +1889,13 @@ pub(super) fn apply_kernel(
                 l = lp.next;
             }
         }
+        let kept = edit_packed.as_deref().or(match &out.custom_normals {
+            Some(ba_blend::mesh::CustomNormals::Encoded(ba_blend::mesh::MeshDomain::Corner, pairs))
+                if pairs.len() == custom.len() => Some(pairs.as_slice()),
+            _ => None,
+        });
         if let Ok(resolved) =
-            super::super::super::geometry::roundtrip_fan_normals(&out, &custom)
+            super::super::super::geometry::roundtrip_fan_normals(&out, &custom, kept)
         {
             out.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
                 ba_blend::mesh::MeshDomain::Corner,

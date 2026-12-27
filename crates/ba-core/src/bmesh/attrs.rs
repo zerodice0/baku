@@ -5,6 +5,10 @@ use super::Edge;
 use glam::{Quat, Vec3};
 use std::collections::BTreeMap;
 
+/// The point, edge and face layer in which a neighbourhood edit records each
+/// element's row. Kernels copy it like any layer; only surviving elements are read back.
+pub(crate) const ROW_TRACE: &str = "\u{1}row";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AttrElem {
     Bool(bool),
@@ -21,6 +25,24 @@ pub enum AttrElem {
 }
 
 impl AttrElem {
+    pub(crate) fn layer_default(data_type: i16) -> Self {
+        match data_type {
+            0 => Self::Bool(false),
+            1 => Self::Int8(0),
+            2 => Self::Int16_2([0;2]),
+            3 => Self::Int(0),
+            4 => Self::Int2([0;2]),
+            6 => Self::Float2([0.;2]),
+            7 => Self::Float3([0.;3]),
+            8 => Self::Float4x4(glam::Mat4::IDENTITY.to_cols_array()),
+            9 => Self::ColorByte([255;4]),
+            10 => Self::ColorFloat([1.;4]),
+            11 => Self::ColorFloat([1.,0.,0.,0.]),
+            13 => Self::ColorFloat([0.;4]),
+            _ => Self::Float(0.),
+        }
+    }
+
     pub fn zero_like(self) -> Self {
         match self {
             Self::Bool(_) => Self::Bool(false),
@@ -69,6 +91,44 @@ impl AttrElem {
             })),
             _ => a,
         }
+    }
+
+    pub(crate) fn has_bmesh_interp(self) -> bool {
+        !matches!(self, Self::Int8(_) | Self::Int16_2(_) | Self::Int2(_) | Self::Float4x4(_))
+    }
+
+    /// BMesh only updates layers with an interpolation callback; the other
+    /// layers keep the value already copied into the destination.
+    pub(crate) fn bmesh_interp(self, sources: impl Iterator<Item=(Self,f32)>) -> Self {
+        macro_rules! blend {
+            ($variant:ident, $dim:literal, $map:expr) => {{
+                let mut acc = [0.; $dim];
+                for (value, weight) in sources {
+                    if let Self::$variant(v) = value {
+                        for i in 0..$dim { acc[i] += v[i] as f32 * weight; }
+                    }
+                }
+                Self::$variant(acc.map($map))
+            }};
+        }
+        match self {
+            Self::Bool(_) => Self::Bool(sources.into_iter().any(|(v,w)| v == Self::Bool(true) && w > 0.)),
+            Self::Int(_) => Self::Int(sources.filter_map(|(v,w)| {
+                if let Self::Int(v) = v { Some(v as f32 * w) } else { None }
+            }).sum::<f32>().round() as i32),
+            Self::Float(_) => Self::Float(sources.filter_map(|(v,w)| {
+                if let Self::Float(v) = v { Some(v * w) } else { None }
+            }).sum()),
+            Self::Float2(_) => blend!(Float2, 2, |v| v),
+            Self::Float3(_) => blend!(Float3, 3, |v| v),
+            Self::ColorFloat(_) => blend!(ColorFloat, 4, |v| v),
+            Self::ColorByte(_) => blend!(ColorByte, 4, |v: f32| v.round().clamp(0.,255.) as u8),
+            _ => self,
+        }
+    }
+
+    fn edge_cut(a: Self, b: Self, t: f32, copied: Self) -> Self {
+        copied.bmesh_interp([(a,1. - t),(b,t)].into_iter())
     }
 
     pub fn bary(items: &[(Self, f32)], is_normal: bool) -> Option<Self> {
@@ -246,6 +306,24 @@ pub struct MeshAttrs {
     pub corner_attrs: Vec<CornerDomainAttr>,
 }
 
+pub(crate) fn bmesh_blend_weights<'a>(
+    sources: impl IntoIterator<Item=(&'a [(u32,f32)],f32)>,
+) -> Vec<(u32,f32)> {
+    let mut row = Vec::<(u32,f32)>::new();
+    for (weights, scale) in sources {
+        for &(group, weight) in weights {
+            let weight = scale * weight;
+            if weight == 0. { continue; }
+            if let Some((_, sum)) = row.iter_mut().find(|(g,_)| *g == group) { *sum += weight; }
+            else { row.push((group,weight)); }
+        }
+    }
+    // Blender inserts newly encountered groups at the head of its list.
+    row.reverse();
+    for (_, weight) in &mut row { *weight = weight.min(1.); }
+    row
+}
+
 pub fn blend_weights(sources: &[(usize, f32)], all: &[Vec<(u32, f32)>]) -> Vec<(u32, f32)> {
     let wsum: f32 = sources.iter().map(|&(_, w)| w).sum();
     if wsum <= 1e-12 {
@@ -316,8 +394,17 @@ impl MeshAttrs {
     }
 
     pub fn push_vert_lerp(&mut self, a: usize, b: usize, t: f32) {
+        self.push_vert_interpolated(a, b, t, false);
+    }
+
+    pub(super) fn push_vert_interpolated(&mut self, a: usize, b: usize, t: f32, split: bool) {
         if !self.vertex_weights.is_empty() || !self.vertex_group_names.is_empty() {
-            let row = blend_weights(&[(a, 1.0 - t), (b, t)], &self.vertex_weights);
+            let sources = [(a, 1.0 - t), (b, t)];
+            let row = if split {
+                bmesh_blend_weights(sources.iter().filter_map(|&(v,w)| Some((self.vertex_weights.get(v)?.as_slice(),w))))
+            } else {
+                blend_weights(&sources, &self.vertex_weights)
+            };
             self.vertex_weights.push(row);
         }
         for sk in &mut self.shape_keys {
@@ -329,7 +416,37 @@ impl MeshAttrs {
             let is_normal = attr.name == "custom_normal";
             let va = attr.values.get(a).copied().unwrap_or(AttrElem::Float(0.0));
             let vb = attr.values.get(b).copied().unwrap_or(va);
-            attr.values.push(AttrElem::lerp(va, vb, t, is_normal));
+            let v = if split { AttrElem::edge_cut(va,vb,t,va) } else { AttrElem::lerp(va,vb,t,is_normal) };
+            attr.values.push(v);
+        }
+    }
+
+    pub(super) fn push_interp_vert(
+        &mut self, sources: &[(usize,f32)], positions: &[Vec3], position: Vec3, target: Option<usize>,
+    ) {
+        if !self.vertex_weights.is_empty() || !self.vertex_group_names.is_empty() {
+            let row = bmesh_blend_weights(sources.iter().filter_map(|&(v,w)| Some((self.vertex_weights.get(v)?.as_slice(),w))));
+            self.vertex_weights.push(row);
+        }
+        for layer in &mut self.shape_keys {
+            let delta = if layer.is_basis { Vec3::ZERO } else {
+                sources.iter().map(|&(i,w)| {
+                    (positions[i] + layer.deltas.get(i).copied().unwrap_or_default()) * w
+                }).sum::<Vec3>() - position
+            };
+            layer.deltas.push(delta);
+        }
+        for layer in &mut self.point_attrs {
+            let default = AttrElem::layer_default(layer.data_type);
+            let start = target.and_then(|i| layer.values.get(i).copied()).unwrap_or(default);
+            // A region may move a surviving point. Its row identity is not
+            // a user attribute and must not follow the interpolation.
+            let value = if layer.name == ROW_TRACE { start } else {
+                start.bmesh_interp(sources.iter().map(|&(i,w)| {
+                    (layer.values.get(i).copied().unwrap_or(default),w)
+                }))
+            };
+            layer.values.push(value);
         }
     }
 
@@ -373,7 +490,7 @@ impl MeshAttrs {
         }
         for layer in &mut self.point_attrs {
             let value = layer.values.pop().unwrap();
-            layer.values[target] = value;
+            if layer.name != ROW_TRACE { layer.values[target] = value; }
         }
     }
 
@@ -414,11 +531,16 @@ impl MeshAttrs {
     pub fn remap_edges(&mut self, map: &[usize]) {
         for attr in &mut self.edge_attrs {
             let old = std::mem::take(&mut attr.values);
+            let trace = attr.name == ROW_TRACE;
             for ([a, b], v) in old {
                 let na = map[a];
                 let nb = map[b];
                 if na != nb && na != usize::MAX && nb != usize::MAX {
-                    attr.values.entry([na.min(nb), na.max(nb)]).or_insert(v);
+                    let slot = attr.values.entry([na.min(nb), na.max(nb)]).or_insert(v);
+                    // Merged edges keep the first of them in the edge list.
+                    if trace && let (AttrElem::Int(held), AttrElem::Int(row)) = (slot, v) {
+                        *held = (*held).min(row);
+                    }
                 }
             }
         }
@@ -432,6 +554,18 @@ impl MeshAttrs {
                     attr.values.insert(k, val);
                 }
             }
+        }
+    }
+
+    pub fn offset_untransformed_shape_keys(&mut self, vertex: usize, base_offset: Vec3) {
+        for key in &mut self.shape_keys {
+            if !key.is_basis { key.deltas[vertex] += base_offset; }
+        }
+    }
+
+    pub(super) fn clear_skin_roots(&mut self, verts: impl Iterator<Item = usize>) {
+        if let Some(skin) = self.point_attrs.iter_mut().find(|a| a.name == "skin_modifier_root") {
+            for v in verts { skin.values[v] = AttrElem::Bool(false); }
         }
     }
 
@@ -479,6 +613,9 @@ impl MeshAttrs {
         self.face_attrs
             .iter()
             .map(|a| {
+                if a.name == ROW_TRACE {
+                    return AttrElem::Int(-1);
+                }
                 a.values
                     .first()
                     .copied()
@@ -522,6 +659,14 @@ impl MeshAttrs {
                 AttrElem::lerp(va, vb, t, layer.name == "custom_normal")
             })
             .collect()
+    }
+
+    pub(super) fn edge_cut_corner(&self, near: &[AttrElem], far: &[AttrElem], t: f32, forward: bool) -> Vec<AttrElem> {
+        self.corner_attrs.iter().enumerate().map(|(i, layer)| {
+            let a = near.get(i).copied().unwrap_or(layer.default);
+            let b = far.get(i).copied().unwrap_or(a);
+            AttrElem::edge_cut(a,b,t,if forward {a} else {b})
+        }).collect()
     }
 
     pub fn bary_corner(&self, items: &[(&[AttrElem], f32)]) -> Vec<AttrElem> {

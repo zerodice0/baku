@@ -1,5 +1,6 @@
-use super::{Edit, Handle, Key, NativeEngine, Result, ShimError};
-use crate::blend_bridge::particles::{Alive, Particle, Simulation, from_cache};
+use super::{Edit, Handle, Key, NativeEngine, Result, ShimError, point_cache_disk::{self, DiskOutput}};
+use crate::blend_bridge::particles::{Alive, Particle, Simulation, emitter_mesh, from_cache, from_cache_indexed};
+use ba_blend::hair::particle_birth::{distribution_count, psys_frand, roots};
 use serde_json::{Value, json};
 
 const EMBEDDED_LIMIT: usize = 128 * 1024 * 1024;
@@ -10,13 +11,12 @@ pub(super) mod hair_bake;
 const BAKED: i64 = 1;
 const OUTDATED: i64 = 2;
 const VALID: i64 = 4;
-const DISK_OR_EXTERNAL: i64 = (1 << 6) | (1 << 9);
 const CHANNEL_SIZES: [usize; 8] = [4, 12, 12, 16, 12, 4, 12, 20];
 
 fn err(error: impl std::fmt::Display) -> ShimError {
     ShimError::unsupported(error.to_string())
 }
-fn ptr_channel(e: &mut Edit<'_>, key: Key, index: usize, old: u64) -> Result<()> {
+pub(super) fn ptr_channel(e: &mut Edit<'_>, key: Key, index: usize, old: u64) -> Result<()> {
     let header = e.file.header();
     let width = header.pointer_size;
     let bytes = match header.endian {
@@ -73,14 +73,134 @@ impl NativeEngine {
         system: Handle,
         frame: Option<f32>,
     ) -> Result<(Value, Vec<String>)> {
-        self.particle_frame_data_with_keys(system, frame, false)
+        self.particle_data(system, frame, false)
     }
 
-    pub fn particle_frame_data_with_keys(
+    /// Packed rows for live emitters. The VM can read individual elements without
+    /// constructing per-particle objects for everything else in the system.
+    pub fn particle_rna_live_buffer(&self, system: Handle) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+        let ps = self.value(system)?;
+        let Some(part) = ps.follow("part") else { return Ok(None); };
+        if part.int("type") != 0 || part.int("phystype") == 2 || part.ptr("adt") != 0 {
+            return Ok(None);
+        }
+        let scene = self.value(self.active_scene()?)?;
+        let frame = scene.int("r.cfra") as f32 + scene.float("r.subframe");
+        let dir = self.doc.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        if let Some(cache) = crate::blend_bridge::particles::cache_storage(ps) {
+            let file = self.document();
+            let object = file.object(system.owner()).ok_or_else(|| ShimError::missing("particle emitter"))?;
+            match from_cache_indexed(ps, part, cache, frame, (&object, dir)) {
+                Ok(Some(cached)) => {
+                    let mesh = file.mesh(object.data).map_err(err)?;
+                    let rows = with_cached_emission(file, dir, &object, ps, &mesh, frame, cached);
+                    let bytes = crate::blend_bridge::particles::playback::pack_rows(
+                        &rows, &[], ps.int("seed"), part.int("disp") as f32 / 100.,
+                    );
+                    return Ok(Some((bytes, Vec::new())));
+                }
+                // The general RNA path reports missing authoritative caches.
+                Err(_) => return Ok(None),
+                // A saved, unbaked cache only owns the samples it contains.
+                Ok(None) => {}
+            }
+        }
+        let dir = dir.to_owned();
+        let revision = self.authored_rev();
+        let (rows, notes) = self.doc.eval_cache.particle_playback()
+            .frame(revision, || self.document_arc(), dir, system.owner(), system.old(), frame)
+            .map_err(err)?;
+        let name = self.document().get(system.owner()).map_or("", |object| object.id_name());
+        Ok(Some((rows, notes.into_iter().map(|note| format!("Object '{name}': {note}")).collect())))
+    }
+
+    /// The frame as `ParticleSystem.particles` shows it: every particle of the system, with
+    /// the previous state and the display flags, and the rest keys of hair.
+    pub fn particle_rna_data(
         &self,
         system: Handle,
         frame: Option<f32>,
-        include_hair_keys: bool,
+    ) -> Result<(Value, Vec<String>)> {
+        self.particle_data(system, frame, true)
+    }
+
+    /// `uv_on_emitter` or, with `color`, `mcol_on_emitter` for every particle: the corner
+    /// layer over the emitter face each was born on.
+    pub fn particle_emitter_values(
+        &self,
+        system: Handle,
+        color: bool,
+        layer: Option<usize>,
+    ) -> Result<Vec<[f32; 3]>> {
+        let ps = self.value(system)?;
+        let part = ps
+            .follow("part")
+            .ok_or_else(|| ShimError::missing("particle settings"))?;
+        let file = self.document();
+        let object = file
+            .object(system.owner())
+            .ok_or_else(|| ShimError::missing("particle emitter"))?;
+        let cage = file.mesh(object.data).map_err(err)?;
+        let evaluated = object
+            .modifiers
+            .iter()
+            .position(|m| m.kind == "PARTICLE_SYSTEM" && file.get(m.old).is_some_and(|v| v.ptr("psys") == system.old()))
+            .and_then(|i| emitter_mesh(file, &object, part, &cage, i, &mut Vec::new()));
+        let mesh = evaluated.as_ref().unwrap_or(&cage);
+        let count = distribution_count(part)
+            .ok_or_else(|| ShimError::value("particle count exceeds the evaluation limit"))?;
+        let roots = roots(mesh, ps, part, count)
+            .ok_or_else(|| ShimError::value("particle emission distribution is not evaluated"))?;
+        let corners: Vec<[f32; 3]> = if color {
+            let attribute = mesh
+                .colors
+                .get(layer.unwrap_or(0))
+                .ok_or_else(|| ShimError::value("Mesh has no VCol data"))?;
+            // Blender interpolates the legacy byte colors.
+            let byte = |v: f32| (ba_blend::mesh::linear_to_srgb(v.clamp(0., 1.)) * 255.).round();
+            (0..mesh.corner_verts.len())
+                .map(|corner| {
+                    let i = match attribute.domain {
+                        ba_blend::mesh::MeshDomain::Point => mesh.corner_verts[corner] as usize,
+                        _ => corner,
+                    };
+                    attribute.values.get(i).map_or([0.; 3], |c| [byte(c[0]), byte(c[1]), byte(c[2])])
+                })
+                .collect()
+        } else {
+            let uvs = match layer {
+                Some(n) => mesh.uv_maps.get(n).map(|m| &m.values[..]),
+                None => (!mesh.uvs.is_empty()).then_some(&mesh.uvs[..]),
+            }
+            .ok_or_else(|| ShimError::value("Mesh has no UV data"))?;
+            uvs.iter().map(|&[u, v]| [u, v, 0.]).collect()
+        };
+        let faces = matches!(part.int("from"), 1 | 2);
+        let mut values = vec![[0.; 3]; count];
+        for root in roots.iter().filter(|_| faces) {
+            let mut sum = [0.; 3];
+            for (&corner, &weight) in root.corners.iter().zip(&root.weights) {
+                if let Some(value) = corners.get(corner as usize) {
+                    for (s, v) in sum.iter_mut().zip(value) {
+                        *s += v * weight;
+                    }
+                }
+            }
+            if color {
+                sum = sum.map(|v: f32| v.trunc() / 255.);
+            }
+            if let Some(slot) = values.get_mut(root.birth_index) {
+                *slot = sum;
+            }
+        }
+        Ok(values)
+    }
+
+    fn particle_data(
+        &self,
+        system: Handle,
+        frame: Option<f32>,
+        rna: bool,
     ) -> Result<(Value, Vec<String>)> {
         let ps = self.value(system)?;
         if ps.ty() != "ParticleSystem" {
@@ -98,20 +218,40 @@ impl NativeEngine {
         let part = ps
             .follow("part")
             .ok_or_else(|| ShimError::missing("particle settings"))?;
-        let mesh = file.mesh(object.data).map_err(err)?;
         let frame = frame.unwrap_or_else(|| {
             self.active_scene()
                 .ok()
                 .and_then(|h| self.value(h).ok())
                 .map_or(1., |s| s.float("r.subframe") + s.int("r.cfra") as f32)
         });
+        if (4..=12).contains(&part.int("type")) {
+            let end=self.value(self.active_scene()?)?.int("r.efra") as f32;
+            let particles=self.fluid_display_particles(system,frame.floor() as i32,object.scale)?
+                .into_iter().map(|p| {
+                    let mut row=json!({"location":p.position,"velocity":p.velocity,"rotation":[1.,0.,0.,0.],
+                        "angular_velocity":[0.,0.,0.],"birth_time":1.,"die_time":end+1.,"lifetime":end,
+                        "size":p.size,"alive_state":"ALIVE","is_exist":true,"is_visible":true});
+                    if rna {
+                        row["prev_location"]=json!([0.,0.,0.]);
+                        row["prev_velocity"]=json!([0.,0.,0.]);
+                        row["prev_angular_velocity"]=json!([0.,0.,0.]);
+                        row["prev_rotation"]=json!([0.,0.,0.,0.]);
+                        row["particle_keys"]=json!([]);
+                    }
+                    row
+                }).collect::<Vec<_>>();
+            return Ok((json!({"particles":particles}),Vec::new()));
+        }
+        let mesh = file.mesh(object.data).map_err(err)?;
         if part.int("type") == 2 {
-            let modifier = object
-                .modifiers
-                .iter()
-                .filter_map(|m| file.get(m.old))
-                .find(|m| m.ptr("psys") == system.old())
+            let (index, modifier) = object.modifiers.iter().enumerate()
+                .filter_map(|(i,m)| ps.local_get(m.old).map(|value|(i,value)))
+                .find(|(_,m)| m.ptr("psys") == system.old())
                 .ok_or_else(|| ShimError::missing("particle system modifier"))?;
+            let mesh=if index!=0 || file.get(object.data).is_some_and(|v|v.ptr("key")!=0) {
+                crate::blend_bridge::hair_edit_emitter(file,mesh,object.old,modifier.old(),part.int("use_modifier_stack")!=0,Some(frame),dir)
+                    .map_err(err)?
+            } else {mesh};
             let world = glam::Mat4::from_cols_array_2d(&object.matrix_world);
             let rotation = glam::Mat3::from_mat4(world).to_cols_array_2d();
             let mut warnings = Vec::new();
@@ -126,14 +266,20 @@ impl NativeEngine {
             };
             let sampler: Option<ba_blend::hair::HairTexSampler<'_>> =
                 mapping.has_hair().then_some(&sample);
+            let revision = self.doc.local_edits.is_none().then_some(self.doc.plan_rev);
+            let positions = self.doc.eval_cache.hair_positions(
+                file, dir, &object, ps, part, &mesh, frame, &mut warnings, revision,
+            ).map_err(err)?;
+            let hair_frame = ba_blend::hair::HairFrame {
+                frame,
+                world_to_local: world.inverse().to_cols_array_2d(),
+                positions: positions.as_deref(),
+            };
             let strands = ba_blend::hair::particle_rna_strands(
                 modifier,
                 &mesh,
                 &rotation,
-                ba_blend::hair::HairFrame {
-                    frame,
-                    world_to_local: world.inverse().to_cols_array_2d(),
-                },
+                hair_frame,
                 sampler,
             )
             .ok_or_else(|| {
@@ -141,7 +287,7 @@ impl NativeEngine {
                     "Object '{}': {}",
                     object.name,
                     if ps.int("flag") & 4 != 0 {
-                        "hair dynamics require an embedded cloth bake"
+                        "hair cloth topology or cache could not be evaluated"
                     } else {
                         "particle hair emission or path settings are not evaluated"
                     }
@@ -151,41 +297,65 @@ impl NativeEngine {
             for point in &mut positions {
                 *point = world.transform_point3((*point).into()).to_array();
             }
-            let parent_count = usize::try_from(if ps.ptr("particles") != 0 {
+            let parent_count = usize::try_from(if ps.ptr("particles") != 0 || ps.int("flag") & (1<<11) != 0 {
                 ps.int("totpart")
             } else {
                 part.int("totpart")
             })
             .map_err(err)?;
             let mut parents = Vec::with_capacity(parent_count);
-            let rest_keys = if include_hair_keys {
+            let mut rest_keys = if rna {
                 use ba_blend::hair::particle_cloth_rest::{rest_keys, root_transforms};
-                let rest = rest_keys(&mesh, ps, part);
-                rest.and_then(|keys| {
-                    let frames = root_transforms(&mesh, &keys, part.int("from") == 0)?;
-                    Some(keys.into_iter().zip(frames).map(|(strand, (axes, origin))| {
-                        (strand.particle, (strand.keys, glam::Mat3::from_cols_array_2d(&axes), glam::Vec3::from(origin)))
-                    }).collect::<std::collections::HashMap<_, _>>())
+                let global = ps.int("flag") & 2 != 0;
+                rest_keys(&mesh,ps,part).and_then(|keys| {
+                    let frames = if global {Vec::new()} else {root_transforms(&mesh,&keys,part.int("from")==0)?};
+                    let inverse = if global {world.inverse()} else {glam::Mat4::IDENTITY};
+                    let coordinates = ba_blend::hair::cloth_key_coordinates(ps, hair_frame, &keys);
+                    let mut co = coordinates.as_deref().unwrap_or_default().iter();
+                    let mut result = (0..parent_count).map(|_|None).collect::<Vec<_>>();
+                    for (i,strand) in keys.into_iter().enumerate() {
+                        let matrix = if global {inverse} else {
+                            let (axes,origin)=frames[i];
+                            glam::Mat4::from_cols(
+                                glam::Vec3::from(axes[0]).extend(0.),glam::Vec3::from(axes[1]).extend(0.),
+                                glam::Vec3::from(axes[2]).extend(0.),glam::Vec3::from(origin).extend(1.),
+                            )
+                        };
+                        if let Some(row) = result.get_mut(strand.particle) {
+                            *row = Some(strand.keys.into_iter().map(|key| json!({
+                                "time": key.time, "weight": key.weight, "co_local": key.co,
+                                "co": co.next().copied().unwrap_or_else(|| matrix.transform_point3(glam::Vec3::from(key.co)).to_array()),
+                            })).collect::<Vec<_>>());
+                        }
+                    }
+                    Some(result)
                 })
             } else {
                 None
+            };
+            // Hair paths are rebuilt from the keys, but RNA reads ParticleData::state.
+            let states = if rna {
+                ps.array("particles").take(parent_count).map(|p| p.floats::<3>("state.co")).collect()
+            } else {
+                Vec::new()
             };
             let mut indices = Vec::with_capacity(strands.dupli.len());
             for (i, info) in strands.dupli.iter().enumerate() {
                 indices.push(info.particle_index);
                 if info.particle_index < parent_count {
                     let last = strands.offsets[i + 1] as usize - 1;
+                    let location = states.get(info.particle_index).copied().unwrap_or(positions[last]);
                     let mut particle = json!({
-                        "location": positions[last], "velocity": [0., 0., 0.], "angular_velocity": [0., 0., 0.],
+                        "location": location, "velocity": [0., 0., 0.], "angular_velocity": [0., 0., 0.],
                         "rotation": [1.,0.,0.,0.], "size": info.size, "alive_state": "DEAD",
                         "birth_time": part.float("sta"), "die_time": part.float("sta") + part.float("lifetime"),
                         "lifetime": part.float("lifetime")
                     });
-                    if let Some((keys, axes, origin)) = rest_keys.as_ref().and_then(|keys| keys.get(&info.particle_index)) {
-                        particle["hair_keys"] = Value::Array(keys.iter().map(|key| json!({
-                            "time": key.time, "weight": key.weight, "co_local": key.co,
-                            "co": (*axes * glam::Vec3::from(key.co) + *origin).to_array(),
-                        })).collect());
+                    if let Some(keys) = rest_keys.as_mut().and_then(|keys| keys.get_mut(info.particle_index)).and_then(Option::take) {
+                        particle["hair_keys"] = Value::Array(keys);
+                    }
+                    if rna {
+                        rna_state(&mut particle, part, ps.int("seed"), info.particle_index, None);
                     }
                     parents.push(particle);
                 }
@@ -199,7 +369,12 @@ impl NativeEngine {
         if let Some(cache) = crate::blend_bridge::particles::cache_storage(ps) {
             match from_cache(ps, part, cache, frame, (&object, dir)) {
                 Ok(Some(rows)) => {
-                    let mut data = json_frame(&rows);
+                    let mut data = if rna {
+                        rna_cached_frame(file, dir, &object, ps, part, &mesh, cache, frame)
+                            .unwrap_or_else(|| rna_frame(part, ps.int("seed"), &rows, &[]))
+                    } else {
+                        json_frame(&rows)
+                    };
                     crate::blend_bridge::particles::paths::add_paths(
                         &mut data,
                         ps,
@@ -224,8 +399,17 @@ impl NativeEngine {
             }
         }
         let mut sim = Simulation::new(file, dir, &object, ps, &mesh).map_err(err)?;
+        // `prev_*` is the state the last substep started from.
+        let previous = match sim.substep_before(frame) {
+            Some(before) if rna => sim.advance(before).map_err(err)?.to_vec(),
+            _ => Vec::new(),
+        };
         let rows = sim.advance(frame).map_err(err)?;
-        let mut data = json_frame(rows);
+        let mut data = if rna {
+            rna_frame(part, ps.int("seed"), rows, &previous)
+        } else {
+            json_frame(rows)
+        };
         let mut path_warnings = Vec::new();
         if part.int("phystype") == 2 && part.int("ren_as") == 6 {
             let rows = sim.rows();
@@ -240,6 +424,15 @@ impl NativeEngine {
                 &mut path_warnings,
             )
             .map_err(err)?;
+        }
+        if rna && part.int("phystype") == 2
+            && let Some(rows) = data["particles"].as_array_mut()
+        {
+            // Keyed tracks drive paths and instances, not Particle.state.
+            sim.visit_keyed_emission(frame, |i, source| {
+                rows[i]["location"] = json!(source.position.to_array());
+                rows[i]["velocity"] = json!(source.velocity.to_array());
+            }).map_err(err)?;
         }
         let warnings = warnings
             .into_iter()
@@ -256,19 +449,20 @@ impl NativeEngine {
         range: Option<[i64; 3]>,
         cancelled: impl FnMut() -> bool,
     ) -> Result<(usize, Vec<String>)> {
-        self.write_particle_cache(system, range, true, cancelled)
+        self.write_particle_cache(system, range, true, cancelled, None)
     }
 
-    pub fn calculate_particle_system(&mut self, system: Handle) -> Result<(usize, Vec<String>)> {
-        self.write_particle_cache(system, None, false, || false)
+    pub fn calculate_particle_system(&mut self, system: Handle, cancelled: impl FnMut() -> bool) -> Result<(usize, Vec<String>)> {
+        self.write_particle_cache(system, None, false, cancelled, None)
     }
 
-    fn write_particle_cache(
+    pub(super) fn write_particle_cache(
         &mut self,
         system: Handle,
         range: Option<[i64; 3]>,
         baked: bool,
         mut cancelled: impl FnMut() -> bool,
+        mut write: Option<&mut DiskOutput<'_>>,
     ) -> Result<(usize, Vec<String>)> {
         self.writable(system)?;
         let ps = self.value(system)?;
@@ -286,11 +480,12 @@ impl NativeEngine {
         let pc = ps
             .follow("pointcache")
             .ok_or_else(|| ShimError::missing("particle point cache"))?;
-        if pc.int("flag") & DISK_OR_EXTERNAL != 0 {
-            return Err(err(
-                "external particle point caches cannot be overwritten by an embedded bake",
-            ));
-        }
+        let cfg = pc.int("flag");
+        if cfg & (1 << 9) != 0 { return Ok((0, Vec::new())); }
+        let disk = if cfg & (1 << 6) != 0 {
+            if write.is_none() { return Err(err("particle disk bake requires an output context")); }
+            Some(self.disk_point_cache(self.handle(Key::data(owner, pc.old()))?)?)
+        } else { None };
         if item.int("type") == 2 && ps.int("flag") & 4 == 0 {
             return Err(err("static hair has no simulation cache"));
         }
@@ -341,8 +536,18 @@ impl NativeEngine {
             )
             .map_err(err)?;
             let cache = Key::data(owner, pc.old());
-            let cfg = pc.int("flag");
             let clmd = ps.ptr("clmd");
+            let frame_count = cloth.frames.len();
+            let Some(&(last, _)) = cloth.frames.last() else { return Ok((0, Vec::new())); };
+            if let (Some(disk), Some(write)) = (&disk, write.as_deref_mut()) {
+                let mut buffer = Vec::new();
+                for (frame, points) in &cloth.frames {
+                    let channels = [0, 1, 2].map(|i| points.iter().flat_map(|p|
+                        p[i].to_array().into_iter().flat_map(f32::to_le_bytes)).collect::<Vec<_>>());
+                    point_cache_disk::frame(&mut buffer, 2, points.len(), 0x16, channels.iter().map(Vec::as_slice));
+                    write(&disk.path(*frame), &buffer)?;
+                }
+            }
             self.edit(|e| {
                 hair_bake::store(
                     e,
@@ -352,6 +557,7 @@ impl NativeEngine {
                     cfg,
                     [start, end, last, step],
                     baked,
+                    disk.as_ref().map(|disk| disk.index),
                     &cloth,
                 )
             })?;
@@ -372,11 +578,11 @@ impl NativeEngine {
             .map_or(0, |s| s.int("id") as i16);
         let channel_count = if boids.is_some() { 8 } else { 7 };
         let sizes = &CHANNEL_SIZES[..channel_count];
-        if frame_count
+        if disk.is_none() && (frame_count
             .saturating_mul(particle_count.max(1))
             .saturating_mul(sizes.iter().sum())
             > EMBEDDED_LIMIT
-            || frame_count > 10_000
+            || frame_count > 10_000)
         {
             return Err(ShimError::range(
                 "particle bake exceeds embedded cache budget",
@@ -384,14 +590,16 @@ impl NativeEngine {
         }
         let cache = Key::data(owner, pc.old());
         let mesh = file.mesh(object.data).map_err(err)?;
-        let endian = file.header().endian;
+        let endian = if disk.is_some() { ba_blend::Endian::Little } else { file.header().endian };
         let mut sim = Simulation::new(file, dir, &object, ps, &mesh).map_err(err)?;
-        let mut frames = Vec::with_capacity(frame_count);
-        for frame in (start..=last).step_by(step as usize) {
-            if cancelled() {
-                return Err(ShimError::invalid("particle bake cancelled"));
-            }
+        let mut frames = if disk.is_some() { Vec::new() } else { Vec::with_capacity(frame_count) };
+        let mut flushed = None;
+        let mut buffer = Vec::new();
+        let mut written = 0;
+        for frame in start..=last {
+            if cancelled() { break; }
             let particles = sim.advance(frame as f32).map_err(err)?;
+            if frame != last && (frame - start) % step != 0 { continue; }
             let mut channels = sizes
                 .iter()
                 .map(|&size| Vec::with_capacity(particles.len() * size))
@@ -434,14 +642,31 @@ impl NativeEngine {
                     });
                 }
             }
-            frames.push((frame, particles.len(), channels));
+            if let (Some(disk), Some(write)) = (&disk, write.as_deref_mut()) {
+                if written == 0 && baked {
+                    point_cache_disk::frame(&mut buffer, 1, particles.len(), 1 << 6, [channels[6].as_slice()]);
+                    write(&disk.path(0), &buffer)?;
+                }
+                point_cache_disk::frame(&mut buffer, 1, particles.len(), (1 << channel_count) - 1,
+                    channels.iter().map(Vec::as_slice));
+                write(&disk.path(frame), &buffer)?;
+                flushed = Some((frame, particles.len()));
+                written += 1;
+            } else {
+                frames.push((frame, particles.len(), channels));
+            }
         }
         let notices = sim
             .notices
             .into_iter()
             .map(|note| format!("Object '{}': {note}", object.name))
             .collect();
-        let cfg = pc.int("flag");
+        if let (Some(disk), Some((last,count))) = (disk, flushed) {
+            self.point_cache_stamp_disk(cache, cfg, baked, disk.index, last as i32, count)?;
+            return Ok((written, notices));
+        }
+        let Some(&(last, _, _)) = frames.last() else { return Ok((0, notices)); };
+        let frame_count = frames.len();
         self.edit(|e| {
             remove_frames(e, cache)?;
             for (frame, count, channels) in frames {
@@ -493,22 +718,8 @@ impl NativeEngine {
             .value(system)?
             .follow("pointcache")
             .ok_or_else(|| ShimError::missing("particle point cache"))?;
-        let flag = pc.int("flag");
-        if flag & DISK_OR_EXTERNAL != 0 {
-            return Err(err("external particle caches require bake.clear"));
-        }
-        if flag & BAKED == 0 && pc.ptr("mem_cache.first") == 0 {
-            return Ok(false);
-        }
-        let cache = Key::data(system.owner(), pc.old());
-        self.edit(|e| {
-            remove_frames(e, cache)?;
-            e.int(cache, "flag", (flag & !(BAKED | VALID)) | OUTDATED)?;
-            e.int(cache, "simframe", 0)?;
-            e.int(cache, "last_exact", 0)?;
-            e.int(cache, "last_valid", 0)
-        })?;
-        Ok(true)
+        let cache = self.handle(Key::data(system.owner(), pc.old()))?;
+        self.point_cache_free(cache)
     }
 }
 
@@ -519,6 +730,88 @@ mod tests;
 fn self_lifetime(p: &Particle) -> f32 {
     (p.death - p.birth).max(0.)
 }
+/// A cache holds only the particles born by its frame (and a few before their birth); the
+/// rest of the system is as emission left it.
+#[allow(clippy::too_many_arguments)]
+fn rna_cached_frame(
+    file: &ba_blend::Blend<'_>,
+    dir: &std::path::Path,
+    object: &ba_blend::scene::Object,
+    system: ba_blend::Value<'_>,
+    part: ba_blend::Value<'_>,
+    mesh: &ba_blend::mesh::Mesh,
+    cache: ba_blend::Value<'_>,
+    frame: f32,
+) -> Option<Value> {
+    let cached = from_cache_indexed(system, part, cache, frame, (object, dir)).ok().flatten()?;
+    let rows = with_cached_emission(file, dir, object, system, mesh, frame, cached);
+    Some(rna_frame(part, system.int("seed"), &rows, &[]))
+}
+
+fn with_cached_emission(
+    file: &ba_blend::Blend<'_>,
+    dir: &std::path::Path,
+    object: &ba_blend::scene::Object,
+    system: ba_blend::Value<'_>,
+    mesh: &ba_blend::mesh::Mesh,
+    frame: f32,
+    cached: Vec<(usize, Particle)>,
+) -> Vec<Particle> {
+    let Ok(simulation) = Simulation::new(file, dir, object, system, mesh) else {
+        return cached.into_iter().map(|(_, particle)| particle).collect();
+    };
+    let mut rows = simulation.rows().to_vec();
+    let mut cached = cached.into_iter().peekable();
+    for row in &mut rows {
+        let index = row.index as usize;
+        while cached.next_if(|(i, _)| *i < index).is_some() {}
+        if let Some((_, value)) = cached.next_if(|(i, _)| *i == index) {
+            *row = value;
+        } else {
+            row.alive = if frame < row.birth {
+                Alive::Unborn
+            } else if frame >= row.death {
+                Alive::Dead
+            } else {
+                Alive::Alive
+            };
+        }
+    }
+    rows
+}
+
+/// The members a particle has beside its simulated state.
+fn rna_state(
+    particle: &mut Value,
+    part: ba_blend::Value<'_>,
+    seed: i64,
+    index: usize,
+    previous: Option<&Particle>,
+) {
+    let shown = psys_frand(seed, index as u32) <= part.int("disp") as f32 / 100.;
+    particle["is_exist"] = Value::Bool(true);
+    particle["is_visible"] = Value::Bool(shown);
+    let (location, velocity, angular, rotation) = previous.map_or(([0.; 3], [0.; 3], [0.; 3], [0.; 4]), |p| {
+        let q = p.rotation;
+        (p.position.to_array(), p.velocity.to_array(), p.angular.to_array(), [q.w, q.x, q.y, q.z])
+    });
+    particle["prev_location"] = json!(location);
+    particle["prev_velocity"] = json!(velocity);
+    particle["prev_angular_velocity"] = json!(angular);
+    particle["prev_rotation"] = json!(rotation);
+    particle["particle_keys"] = json!([]);
+}
+
+fn rna_frame(part: ba_blend::Value<'_>, seed: i64, rows: &[Particle], previous: &[Particle]) -> Value {
+    let mut data = json_frame(rows);
+    if let Some(particles) = data["particles"].as_array_mut() {
+        for (i, (particle, row)) in particles.iter_mut().zip(rows).enumerate() {
+            rna_state(particle, part, seed, row.index as usize, previous.get(i));
+        }
+    }
+    data
+}
+
 fn json_frame(data: &[Particle]) -> Value {
     let particles = data.iter().map(|p| {
         let q = p.rotation;

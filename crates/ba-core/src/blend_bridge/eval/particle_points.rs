@@ -70,6 +70,42 @@ pub(super) fn material(
         })
 }
 
+pub(in crate::blend_bridge) fn stage_cloud(
+    scene: &mut Scene,
+    owner: Id,
+    material: Id,
+    visibility: u8,
+    world_space: bool,
+    count: usize,
+    points: impl Iterator<Item = ([f32; 3], f32)>,
+    velocity: Option<impl Iterator<Item = [f32; 3]>>,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    ensure!(count <= i32::MAX as usize, "point cloud exceeds Cycles limit");
+    let mut bytes = Vec::with_capacity(48 + count * if velocity.is_some() { 28 } else { 16 });
+    bytes.extend_from_slice(b"BAPCLD01");
+    bytes.extend_from_slice(&owner);
+    bytes.extend_from_slice(&material);
+    bytes.extend_from_slice(&[
+        visibility,
+        u8::from(world_space) | (u8::from(velocity.is_some()) << 1),
+        0,
+        0,
+    ]);
+    bytes.extend_from_slice(&(count as u32).to_le_bytes());
+    for ([x, y, z], radius) in points {
+        bytes.extend([x, y, z, radius].into_iter().flat_map(super::geometry::color_bytes));
+    }
+    if let Some(velocity) = velocity {
+        bytes.extend(velocity.flatten().flat_map(super::geometry::color_bytes));
+    }
+    let digest = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+    scene.assets.0.entry(digest[..16].try_into().unwrap()).or_insert(bytes);
+    Ok(())
+}
+
 pub(super) fn render(
     file: &ba_blend::Blend<'_>,
     scene: &mut Scene,
@@ -88,24 +124,18 @@ pub(super) fn render(
     }
     let material = material(scene, owner, settings, key);
     if settings.int("ren_as") == 1 {
-        let count = particles.iter().filter(|p| visible(p)).count();
-        ensure!(count <= i32::MAX as usize, "particle point cloud exceeds Cycles limit");
+        let visible_particles = || particles.iter().filter(|p| visible(p));
+        let count = visible_particles().count();
         super::charge(remaining, count)?;
-        let mut bytes = Vec::with_capacity(48 + count * 16);
-        bytes.extend_from_slice(b"BAPCLD01");
-        bytes.extend_from_slice(&owner_id);
-        bytes.extend_from_slice(&material);
+        let timestep = settings.float("timetweak") * 0.04;
+        let fps = scene.fps[0] as f32 / scene.fps[1].max(1) as f32;
+        let velocity = visible_particles().all(|p| (p.velocity * (timestep * fps)).is_finite())
+            .then(|| visible_particles().map(|p| (p.velocity * (timestep * fps)).to_array()));
         let visibility = 0x80 | (super::super::visibility(owner) as u8 & 0x3f);
-        bytes.extend_from_slice(&[visibility, 1, 0, 0]); // Positions are in world space.
-        bytes.extend_from_slice(&(count as u32).to_le_bytes());
-        for p in particles.iter().filter(|p| visible(p)) {
-            for value in [p.position.x,p.position.y,p.position.z,p.size] {
-                bytes.extend_from_slice(&super::geometry::color_bytes(value));
-            }
-        }
-        let digest = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-        scene.assets.0.entry(digest[..16].try_into().unwrap()).or_insert(bytes);
-        return Ok(());
+        return stage_cloud(
+            scene, owner_id, material, visibility, true, count,
+            visible_particles().map(|p| (p.position.to_array(), p.size)), velocity,
+        );
     }
     let carrier = super::super::key(scope, b"particle-line", 0);
     let name = scene.resources.string(&format!("{} particles", owner.name))?;

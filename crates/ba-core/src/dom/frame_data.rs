@@ -54,7 +54,7 @@ pub fn binding<'a>(object: Value<'a>) -> Option<&'a [u8]> {
 }
 
 pub fn has_bindings(blend: &Blend<'_>) -> bool {
-    blend.ids("OB").any(|object| binding(object).is_some())
+    blend.any_id("OB", |object| binding(object).is_some())
 }
 
 impl Document {

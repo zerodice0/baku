@@ -1,6 +1,7 @@
 //! Render passes, view layers and compositor nodes.
 
 use super::{Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value, json};
+use crate::dom::shader_nodes::{add_linear_curve_mapping, duplicate_curve_mapping, remove_curve_mapping};
 
 pub(super) mod compositor;
 
@@ -30,7 +31,12 @@ pub(in crate::dom) fn image_format_enum(
                 ("OPEN_EXR_MULTILAYER", 28),
                 ("JPEG2000", 30),
                 ("WEBP", 35),
+                ("AVIF", 37),
             ],
+        ),
+        "views_format" => (
+            "r.im_format.views_format",
+            &[("INDIVIDUAL", 0), ("STEREO_3D", 1), ("MULTIVIEW", 2)],
         ),
         "color_mode" => (
             "r.im_format.planes",
@@ -39,6 +45,18 @@ pub(in crate::dom) fn image_format_enum(
         "color_depth" => (
             "r.im_format.depth",
             &[("8", 2), ("10", 4), ("12", 8), ("16", 16), ("32", 64)],
+        ),
+        "stereo_3d_format.display_mode" => (
+            "r.im_format.stereo3d_format.display_mode",
+            &[("ANAGLYPH",0),("INTERLACE",1),("TIMESEQUENTIAL",2),("SIDEBYSIDE",3),("TOPBOTTOM",4)],
+        ),
+        "stereo_3d_format.anaglyph_type" => (
+            "r.im_format.stereo3d_format.anaglyph_type",
+            &[("RED_CYAN",0),("GREEN_MAGENTA",1),("YELLOW_BLUE",2)],
+        ),
+        "stereo_3d_format.interlace_type" => (
+            "r.im_format.stereo3d_format.interlace_type",
+            &[("ROW_INTERLEAVED",0),("COLUMN_INTERLEAVED",1),("CHECKERBOARD_INTERLEAVED",2)],
         ),
         "exr_codec" => (
             "r.im_format.exr_codec",
@@ -97,7 +115,10 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "render.use_border") => Bit("r.mode", 1 << 9),
         ("Scene", "render.use_crop_to_border") => Bit("r.mode", 1 << 11),
         ("Scene", "render.use_motion_blur") => Bit("r.mode", 1 << 14),
-        ("Scene", "render.motion_blur_shutter") => Number("r.blurfac", 0.0, MAX),
+        ("Scene", "render.motion_blur_shutter") => {
+            let field = if record.field("r.motion_blur_shutter").is_some() { "r.motion_blur_shutter" } else { "r.blurfac" };
+            Number(field, 0.0, MAX)
+        }
         ("Scene", "render.motion_blur_position") => Enum(
             "r.motion_blur_position",
             &[("CENTER", 0), ("START", 1), ("END", 2)],
@@ -121,6 +142,17 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "render.frame_map_new") => Int("r.images", 1, 900),
         ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.image_settings.color_management") => Enum(
+            "r.im_format.color_management", &[("FOLLOW_SCENE", 0), ("OVERRIDE", 1)],
+        ),
+        ("Scene", "render.image_settings.stereo_3d_format.use_interlace_swap") =>
+            Bit("r.im_format.stereo3d_format.flag", 1),
+        ("Scene", "render.image_settings.stereo_3d_format.use_sidebyside_crosseyed") =>
+            Bit("r.im_format.stereo3d_format.flag", 2),
+        ("Scene", "render.image_settings.stereo_3d_format.use_squeezed_frame") =>
+            Bit("r.im_format.stereo3d_format.flag", 4),
+        ("Scene", "render.image_settings.exr_codec") =>
+            MaskedEnum("r.im_format.exr_codec", 0x0f, image_format_enum("exr_codec")?.1),
         ("Scene", name) if name.starts_with("render.image_settings.") => {
             let (field, values) = image_format_enum(name.strip_prefix("render.image_settings.")?)?;
             if field == "r.im_format.media_type" && record.field(field).is_none() {
@@ -200,8 +232,29 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
     })
 }
 
+const SHADING_TYPES: &[(&str, i64)] = &[("WIREFRAME", 2), ("SOLID", 3), ("MATERIAL", 4), ("RENDERED", 6)];
+
+fn pass_list(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "active_aov_index" => Some(("aovs", "active_aov")),
+        "active_lightgroup_index" => Some(("lightgroups", "active_lightgroup")),
+        _ => None,
+    }
+}
+
 pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Value>> {
     let v = e.value(h)?;
+    if v.ty() == "ViewLayer" && let Some((list, active)) = pass_list(path) {
+        let old = v.ptr(active);
+        let index = if old == 0 { None } else { v.list(list).position(|item| item.old() == old) };
+        return Ok(Some(json!(index.map_or(-1, |i| i as i64))));
+    }
+    if (v.ty(), path) == ("Scene", "display.shading.type") {
+        let raw = v.int("display.shading.type");
+        let shading = if raw == 4 && v.string("r.engine") == "BLENDER_WORKBENCH" { 3 } else { raw };
+        let name = SHADING_TYPES.iter().find(|&&(_, val)| val == shading).map_or("SOLID", |&(key, _)| key);
+        return Ok(Some(json!(name)));
+    }
     if v.ty() == "LayerCollection" && path == "name" {
         return Ok(Some(json!(
             v.follow("collection").map_or("", |c| c.id_name())
@@ -223,17 +276,37 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
             v.follow("storage").map_or("", |s| s.string("name"))
         )));
     }
+    if v.ty() == "Scene" && path == "render.image_settings.has_linear_colorspace" {
+        return Ok(Some(json!(matches!(v.int("r.im_format.imtype"), 21 | 23 | 26 | 27 | 28))));
+    }
     if v.ty() == "Scene" && path == "use_nodes" {
-        let use_nodes = v.field("use_nodes").is_none() || v.int("use_nodes") != 0;
-        return Ok(Some(json!(
-            v.ptr("compositing_node_group") != 0 || (use_nodes && v.ptr("nodetree") != 0)
-        )));
+        return Ok(Some(json!(true)));
     }
     compositor::get(e, v, path)
 }
 
 pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) -> Result<bool> {
     let v = e.value(h)?;
+    if v.ty() == "ViewLayer" && let Some((list, active)) = pass_list(path) {
+        let index = value.as_i64().ok_or_else(|| ShimError::value("expected an index"))?;
+        let count = v.list(list).count();
+        let target = v.list(list).nth(index.clamp(0, count.saturating_sub(1) as i64) as usize).map_or(0, |item| item.old());
+        e.edit(|edit| edit.ptr(h.key, active, target))?;
+        return Ok(true);
+    }
+    if (v.ty(), path) == ("Scene", "display.shading.type") {
+        let name = value.as_str().ok_or_else(|| ShimError::rna_type("expected a shading mode"))?;
+        let mode = SHADING_TYPES.iter().find(|&&(key, _)| key == name).map(|&(_, val)| val)
+            .ok_or_else(|| ShimError::rna_type("unknown shading mode"))?;
+        let old = v.int("display.shading.type");
+        e.edit(|edit| {
+            if mode == 6 && old != mode {
+                edit.int(h.key, "display.shading.prev_type", old)?;
+            }
+            edit.int(h.key, "display.shading.type", mode)
+        })?;
+        return Ok(true);
+    }
     if v.ty() == "LayerCollection" && path == "name" {
         return Err(ShimError::read_only("LayerCollection.name"));
     }
@@ -261,6 +334,70 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
             edit.string(group, "name", name)
         })?;
         return Ok(true);
+    }
+    if v.ty() == "Scene" {
+        let curve = match path {
+            "view_settings.use_curve_mapping" =>
+                Some(("view_settings.flag", "view_settings.curve_mapping")),
+            "render.image_settings.view_settings.use_curve_mapping" =>
+                Some(("r.im_format.view_settings.flag", "r.im_format.view_settings.curve_mapping")),
+            _ => None,
+        };
+        if let Some((flag_field, mapping_field)) = curve {
+            let enable = value.as_bool().ok_or_else(|| ShimError::value("expected a boolean"))?;
+            let flag = (v.int(flag_field) & !1) | i64::from(enable);
+            let allocate = enable && v.ptr(mapping_field) == 0;
+            e.edit(|edit| {
+                if allocate {
+                    let mapping = add_linear_curve_mapping(edit, h.owner(), 4, 0.0, 1.0)?;
+                    edit.ptr(h.key, mapping_field, mapping.old())?;
+                }
+                edit.int(h.key, flag_field, flag)
+            })?;
+            return Ok(true);
+        }
+        if path == "render.image_settings.color_management" {
+            let field = "r.im_format.color_management";
+            let mode = match value.as_str() {
+                Some("FOLLOW_SCENE") => 0,
+                Some("OVERRIDE") => 1,
+                _ => return Err(ShimError::rna_type("expected FOLLOW_SCENE or OVERRIDE")),
+            };
+            if mode == v.int(field) {
+                return Ok(true);
+            }
+            let colorspace = (mode == 1).then(|| super::colorspace::scene_linear(e));
+            e.edit(|edit| {
+                edit.int(h.key, field, mode)?;
+                if let Some((name, interop_id)) = colorspace {
+                    let scene = edit.value(h.key)?;
+                    for (src, dst) in [
+                        ("display_settings", "r.im_format.display_settings"),
+                        ("view_settings", "r.im_format.view_settings"),
+                    ] {
+                        let data = scene.field(src).ok_or_else(|| ShimError::missing(src))?;
+                        edit.field(h.key, dst)?.copy_from_slice(data.bytes());
+                    }
+                    let field = "r.im_format.view_settings.curve_mapping";
+                    let source = scene.follow("view_settings.curve_mapping");
+                    let old = scene.ptr(field);
+                    let copy = source
+                        .map(|m| duplicate_curve_mapping(edit, h.owner(), m))
+                        .transpose()?;
+                    edit.ptr(h.key, field, copy.map_or(0, Key::old))?;
+                    if old != 0 && source.is_none_or(|m| m.old() != old) {
+                        remove_curve_mapping(edit, Key::data(h.owner(), old))?;
+                    }
+                    edit.string(h.key, "r.im_format.linear_colorspace_settings.name", &name)?;
+                    let interop = "r.im_format.linear_colorspace_settings.interop_id";
+                    if scene.field(interop).is_some() {
+                        edit.string(h.key, interop, &interop_id)?;
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(true);
+        }
     }
     if v.ty() == "Scene" && v.field("r.im_format.media_type").is_some() {
         match path {
@@ -375,17 +512,10 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) ->
         return Ok(true);
     }
     if v.ty() == "Scene" && path == "use_nodes" {
-        let enabled = value
+        // Deprecated in 5.x: always reads true and assignments have no effect.
+        value
             .as_bool()
             .ok_or_else(|| ShimError::value("expected boolean"))?;
-        if enabled {
-            e.enable_scene_compositor(h)?;
-        } else {
-            if v.field("use_nodes").is_some() {
-                e.edit(|edit| edit.int(h.key, "use_nodes", 0))?;
-            }
-            e.set_bool(h, "render.use_compositing", false)?;
-        }
         return Ok(true);
     }
     compositor::set(e, h, path, value)

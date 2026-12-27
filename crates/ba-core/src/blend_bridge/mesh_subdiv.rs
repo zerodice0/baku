@@ -762,11 +762,11 @@ pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo
     let subdiv = Subdiv { geo, sources };
     let mut out = Geo {
         positions: subdiv.sources.iter().map(|&s| subdiv.position(s)).collect(),
-        edges,
-        corner_verts,
-        corner_edges,
+        edges: edges.into(),
+        corner_verts: corner_verts.into(),
+        corner_edges: corner_edges.into(),
         face_offsets: if total_faces == 0 {
-            Vec::new()
+            Default::default()
         } else {
             (0..=total_faces as i32).map(|i| i * 4).collect()
         },

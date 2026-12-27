@@ -11,11 +11,13 @@
 //! report crossings.
 
 use super::math::{V3, add, cross, distance, dot, lerp, normalize, scale, sub};
+use rayon::prelude::*;
 
 mod boxes;
 pub use boxes::BoxBvh;
 
 const LEAF_SIZE: usize = 4;
+const PARALLEL_BUILD_SIZE: usize = 16_384;
 
 /// Ray directions for the containment vote: unrelated to each other and to the axes.
 const DIRECTIONS: [V3; 7] = [
@@ -371,6 +373,64 @@ fn ray_plane(origin: V3, dir: V3, tri: &[V3; 3]) -> Option<(f64, f64, f64)> {
     Some((t * aims / places, u, v))
 }
 
+fn sweep_triangle(origin: V3, dir: V3, tri: [V3; 3], radius: f64, limit: f64) -> Option<f64> {
+    let mut normal = unit_normal(&tri);
+    let mut slope = dot(normal, dir);
+    if slope > 0.0 {
+        normal = scale(normal, -1.0);
+        slope = -slope;
+    }
+    let plane = dot(sub(origin, tri[0]), normal);
+    if slope.abs() < 1e-14 {
+        if plane.abs() >= radius { return None; }
+    } else {
+        let t = ((radius - plane) / slope).max(0.0);
+        if (-radius - plane) / slope < 0.0 || t > limit { return None; }
+        let contact = sub(add(origin, scale(dir, t)), scale(normal, radius));
+        let a = sub(tri[1], tri[0]);
+        let b = sub(tri[2], tri[0]);
+        let c = sub(contact, tri[0]);
+        let aa = dot(a, a);
+        let ab = dot(a, b);
+        let bb = dot(b, b);
+        let ca = dot(c, a);
+        let cb = dot(c, b);
+        let u = ca * bb - cb * ab;
+        let v = cb * aa - ca * ab;
+        if u >= 0.0 && v >= 0.0 && u + v <= aa * bb - ab * ab { return Some(t); }
+    }
+
+    let rr = radius * radius;
+    let roots = |a: f64, h: f64, c: f64, best: f64| {
+        let d = h * h - a * c;
+        if a == 0.0 || d < 0.0 { return None; }
+        let d = d.sqrt();
+        [(-h - d) / a, (-h + d) / a].into_iter().find(|&t| t > 0.0 && t <= best)
+    };
+    let mut best = limit;
+    let mut found = false;
+    let vv = dot(dir, dir);
+    for (i, vertex) in tri.into_iter().enumerate() {
+        let p = sub(origin, vertex);
+        if let Some(t) = roots(vv, dot(dir, p), dot(p, p) - rr, best) {
+            (best, found) = (t, true);
+        }
+        let edge = sub(tri[(i + 1) % 3], vertex);
+        let ee = dot(edge, edge);
+        if ee == 0.0 { continue; }
+        let ve = dot(dir, edge);
+        let pe = dot(p, edge);
+        let u = sub(dir, scale(edge, ve / ee));
+        let w = sub(p, scale(edge, pe / ee));
+        if let Some(t) = roots(dot(u, u), dot(u, w), dot(w, w) - rr, best)
+            && (0.0..=ee).contains(&(pe + t * ve))
+        {
+            (best, found) = (t, true);
+        }
+    }
+    found.then_some(best)
+}
+
 fn plain_ray_plane(origin: V3, dir: V3, tri: &[V3; 3]) -> Option<(f64, f64, f64)> {
     let (e1, e2) = (sub(tri[1], tri[0]), sub(tri[2], tri[0]));
     let h = cross(dir, e2);
@@ -547,37 +607,51 @@ impl TriBvh {
     /// index out of range, a non-finite corner or no area are left out; hits still name
     /// triangles by their index in `triangles`.
     pub fn build(positions: &[V3], triangles: &[[u32; 3]]) -> Self {
-        let mut kept: Vec<(u32, [V3; 3])> = Vec::with_capacity(triangles.len());
-        for (i, triangle) in triangles.iter().enumerate() {
-            let corners = triangle.map(|v| positions.get(v as usize).copied());
-            let [Some(a), Some(b), Some(c)] = corners else {
-                continue;
+        Self::build_from(|v| positions.get(v).copied(), triangles)
+    }
+
+    /// Build from a mesh's native coordinates without materializing a double-precision vertex column.
+    pub fn build_f32(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> Self {
+        Self::build_from(|v| positions.get(v).map(|p| p.map(f64::from)), triangles)
+    }
+
+    fn build_from(point: impl Fn(usize) -> Option<V3> + Sync, triangles: &[[u32; 3]]) -> Self {
+        let keep = |(i, triangle): (usize, &[u32; 3])| {
+            let [Some(a), Some(b), Some(c)] = triangle.map(|v| point(v as usize)) else {
+                return None;
             };
-            let finite = [a, b, c].iter().flatten().all(|x| x.is_finite());
-            if finite && has_area(&[a, b, c]) {
-                kept.push((i as u32, [a, b, c]));
-            }
-        }
-        let centroids: Vec<V3> = kept
-            .iter()
-            .map(|(_, t)| scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0))
-            .collect();
+            let tri = [a, b, c];
+            (tri.iter().flatten().all(|x| x.is_finite()) && has_area(&tri)).then_some((i as u32, tri))
+        };
+        let parallel = triangles.len() >= PARALLEL_BUILD_SIZE;
+        let kept: Vec<_> = if parallel {
+            triangles.par_iter().with_min_len(PARALLEL_BUILD_SIZE).enumerate().filter_map(keep).collect()
+        } else {
+            triangles.iter().enumerate().filter_map(keep).collect()
+        };
+        let centroid = |&(_, [a, b, c]): &(u32, [V3; 3])| scale(add(add(a, b), c), 1.0 / 3.0);
+        let centroids: Vec<_> = if parallel {
+            kept.par_iter().with_min_len(PARALLEL_BUILD_SIZE).map(centroid).collect()
+        } else {
+            kept.iter().map(centroid).collect()
+        };
         let mut order: Vec<u32> = (0..kept.len() as u32).collect();
-        let mut nodes = Vec::new();
+        let mut nodes = vec![Node {
+            min: [0.; 3], max: [0.; 3], first: 0, second: 0, leaf: true,
+        }; build_node_count(kept.len())];
         if !kept.is_empty() {
-            split(&mut nodes, &mut order, 0, kept.len(), &kept, &centroids);
+            split(&mut nodes, &mut order, 0, 0, &kept, &centroids);
         }
-        let ids: Vec<u32> = order.iter().map(|&i| kept[i as usize].0).collect();
+        let (ids, tris): (Vec<_>, Vec<_>) = if parallel {
+            order.par_iter().with_min_len(PARALLEL_BUILD_SIZE).map(|&i| kept[i as usize]).unzip()
+        } else {
+            order.iter().map(|&i| kept[i as usize]).unzip()
+        };
         let mut slots = vec![u32::MAX; triangles.len()];
         for (slot, &id) in ids.iter().enumerate() {
             slots[id as usize] = slot as u32;
         }
-        Self {
-            tris: order.iter().map(|&i| kept[i as usize].1).collect(),
-            ids,
-            slots,
-            nodes,
-        }
+        Self { tris, ids, slots, nodes }
     }
 
     /// The same hierarchy with every coordinate multiplied by `k`.
@@ -615,6 +689,51 @@ impl TriBvh {
     /// The bounding box of the kept triangles.
     pub fn bounds(&self) -> Option<(V3, V3)> {
         self.nodes.first().map(|root| (root.min, root.max))
+    }
+
+    /// Preorder nodes with the escape index for a stackless traversal, then
+    /// the optional range in [`Self::leaf_triangles`] for leaves.
+    pub(crate) fn visit_linear_nodes(&self, mut visit: impl FnMut(V3,V3,u32,Option<std::ops::Range<u32>>)) {
+        fn walk(bvh: &TriBvh,index: u32,escape: u32,visit: &mut impl FnMut(V3,V3,u32,Option<std::ops::Range<u32>>)) {
+            let node = bvh.nodes[index as usize];
+            visit(node.min,node.max,escape,node.leaf.then_some(node.first..node.second));
+            if !node.leaf {
+                walk(bvh,node.first,node.second,visit);
+                walk(bvh,node.second,escape,visit);
+            }
+        }
+        if !self.nodes.is_empty() { walk(self,0,self.nodes.len() as u32,&mut visit); }
+    }
+
+    pub(crate) fn leaf_triangles(&self) -> &[[V3;3]] { &self.tris }
+
+    /// Visit the triangles in nodes not rejected by a conservative bounds test.
+    pub fn visit_bounds(
+        &self, mut accepts: impl FnMut(V3,V3)->bool, mut visit: impl FnMut(u32,&[V3;3]),
+    ) {
+        if self.nodes.is_empty() {return;}
+        fn walk(
+            bvh:&TriBvh,index:usize,
+            accepts:&mut impl FnMut(V3,V3)->bool,visit:&mut impl FnMut(u32,&[V3;3]),
+        ) {
+            let n=bvh.nodes[index];
+            if !accepts(n.min,n.max) {return;}
+            if n.leaf {
+                for slot in n.first as usize..n.second as usize {visit(bvh.ids[slot],&bvh.tris[slot]);}
+            }else{
+                walk(bvh,n.first as usize,accepts,visit);
+                walk(bvh,n.second as usize,accepts,visit);
+            }
+        }
+        walk(self,0,&mut accepts,&mut visit);
+    }
+
+    /// Visits triangles that meet a ball in the hierarchy's coordinate space.
+    pub fn visit_radius(&self, point:V3, radius:f64, mut visit:impl FnMut(u32,&[V3;3])) {
+        let r2=radius*radius;
+        self.visit_bounds(|a,b|point_box_dist2(point,a,b)<=r2,|i,tri|{
+            if dist2(point,closest_point_on_triangle(point,*tri))<=r2 {visit(i,tri);}
+        });
     }
 
     /// The corners of input triangle `i`; `None` when it was left out.
@@ -688,17 +807,26 @@ impl TriBvh {
         &self,
         origin: V3,
         dir: V3,
-        limit: &dyn Fn() -> f64,
-        visit: &mut dyn FnMut(usize),
+        radius: f64,
+        limit: &impl Fn() -> f64,
+        visit: &mut impl FnMut(usize),
     ) {
         let Some(root) = self.nodes.first() else {
             return;
         };
-        let Some(enter) = ray_box(origin, dir, limit(), root.min, root.max) else {
+        let bounds = |min: V3, max: V3| {
+            ray_box(origin, dir, limit(), min.map(|v| v - radius), max.map(|v| v + radius))
+        };
+        let Some(enter) = bounds(root.min, root.max) else {
             return;
         };
-        let mut stack = vec![(0u32, enter)];
-        while let Some((index, enter)) = stack.pop() {
+        // The builder halves each range and gives each node a u32 index, so no
+        // ray can have more than 32 pending nodes.
+        let mut stack = [(0u32, enter); u32::BITS as usize];
+        let mut depth = 1;
+        while depth != 0 {
+            depth -= 1;
+            let (index, enter) = stack[depth];
             if enter > limit() {
                 continue;
             }
@@ -709,16 +837,17 @@ impl TriBvh {
             }
             let mut children = [node.first, node.second].map(|child| {
                 let (min, max) = self.node_box(child);
-                (child, ray_box(origin, dir, limit(), min, max))
+                (child, bounds(min, max))
             });
             if children[0].1 < children[1].1 {
                 children.swap(0, 1);
             }
-            stack.extend(
-                children
-                    .into_iter()
-                    .filter_map(|(child, enter)| Some((child, enter?))),
-            );
+            for (child, enter) in children {
+                if let Some(enter) = enter {
+                    stack[depth] = (child, enter);
+                    depth += 1;
+                }
+            }
         }
     }
 
@@ -734,12 +863,26 @@ impl TriBvh {
     /// The first triangle the ray `origin + t * dir` meets with `0 <= t <= t_max`. Both
     /// faces are hit; of several triangles at the same `t` the lowest index is reported.
     pub fn raycast(&self, origin: V3, dir: V3, t_max: f64) -> Option<RayHit> {
+        self.raycast_where(origin,dir,t_max,|_|true)
+    }
+
+    pub fn raycast_where(
+        &self,origin:V3,dir:V3,t_max:f64,accept:impl Fn(u32)->bool,
+    )->Option<RayHit> {
+        self.raycast_with(origin, dir, t_max, 0.0,
+            |tri| ray_triangle(origin, dir, tri).map(|(t, _, _)| t), accept)
+    }
+
+    pub(crate) fn raycast_with(
+        &self, origin: V3, dir: V3, t_max: f64, slack: f64,
+        intersect: impl Fn([V3; 3]) -> Option<f64>, accept: impl Fn(u32) -> bool,
+    ) -> Option<RayHit> {
         let best = std::cell::Cell::new((t_max, usize::MAX));
-        self.along_ray(origin, dir, &|| best.get().0, &mut |slot| {
-            if let Some((t, _, _)) = ray_triangle(origin, dir, self.tris[slot]) {
+        self.along_ray(origin, dir, slack, &|| best.get().0, &mut |slot| {
+            if let Some(t) = intersect(self.tris[slot]) {
                 let (limit, held) = best.get();
                 let first = held == usize::MAX || self.ids[slot] < self.ids[held];
-                if t < limit || (t == limit && first) {
+                if (t < limit || (t == limit && first)) && accept(self.ids[slot]) {
                     best.set((t, slot));
                 }
             }
@@ -748,11 +891,53 @@ impl TriBvh {
         (slot != usize::MAX).then(|| self.ray_hit(origin, dir, slot, t))
     }
 
+    /// Earliest contact of a sphere swept along the ray; `point` is its center at contact.
+    pub(crate) fn raycast_sphere(&self, origin: V3, dir: V3, radius: f64, t_max: f64) -> Option<RayHit> {
+        let best = std::cell::Cell::new((t_max, usize::MAX));
+        self.along_ray(origin, dir, radius, &|| best.get().0, &mut |slot| {
+            let (limit, held) = best.get();
+            if let Some(t) = sweep_triangle(origin, dir, self.tris[slot], radius, limit)
+                && (t < limit || held == usize::MAX || self.ids[slot] < self.ids[held])
+            {
+                best.set((t, slot));
+            }
+        });
+        let (t, slot) = best.get();
+        (slot != usize::MAX).then(|| self.ray_hit(origin, dir, slot, t))
+    }
+
+    /// Whether the open ray segment meets a front-facing triangle.
+    pub(in crate::dom) fn raycast_front(&self, origin: V3, dir: V3, t_max: f64) -> bool {
+        let hit = std::cell::Cell::new(false);
+        self.along_ray(origin, dir, 0.0, &|| if hit.get() { 0. } else { t_max }, &mut |slot| {
+            if !hit.get()
+                && ray_triangle(origin, dir, self.tris[slot]).is_some_and(|(t, _, _)| t < t_max)
+                && unit_normal(&self.tris[slot]).iter().zip(dir).map(|(a, b)| a * b).sum::<f64>() < -1e-5
+            {
+                hit.set(true);
+            }
+        });
+        hit.get()
+    }
+
+    /// Test eligible triangles without collecting or sorting intersections.
+    pub(crate) fn any_hit_where(&self, origin: V3, dir: V3, t_max: f64, visible: impl Fn(u32) -> bool) -> bool {
+        let hit = std::cell::Cell::new(false);
+        self.along_ray(origin,dir,0.,&|| if hit.get() { 0. } else { t_max },&mut |slot| {
+            if !hit.get() && visible(self.ids[slot])
+                && ray_triangle(origin,dir,self.tris[slot]).is_some_and(|(t,_,_)| t < t_max)
+            {
+                hit.set(true);
+            }
+        });
+        hit.get()
+    }
+
     /// Every triangle the ray meets with `0 <= t <= t_max`, nearest first. A ray through a
     /// shared edge or corner reports each triangle it touches.
     pub fn raycast_all(&self, origin: V3, dir: V3, t_max: f64) -> Vec<RayHit> {
         let mut hits = Vec::new();
-        self.along_ray(origin, dir, &|| t_max, &mut |slot| {
+        self.along_ray(origin, dir, 0.0, &|| t_max, &mut |slot| {
             if let Some((t, _, _)) = ray_triangle(origin, dir, self.tris[slot])
                 && t <= t_max
             {
@@ -773,7 +958,7 @@ impl TriBvh {
         // that is of a magnitude of one.
         let k = rescale(magnitude(&[origin, min, max])).unwrap_or(1.0);
         let start = BORDER * (1.0 + distance(min, max) * k) / k;
-        self.along_ray(origin, dir, &|| f64::INFINITY, &mut |slot| {
+        self.along_ray(origin, dir, 0.0, &|| f64::INFINITY, &mut |slot| {
             let Some((t, u, v)) = ray_plane(origin, dir, &self.tris[slot]) else {
                 clean = false;
                 return;
@@ -821,56 +1006,70 @@ impl TriBvh {
     }
 }
 
+fn build_node_count(n: usize) -> usize {
+    if n <= LEAF_SIZE { return usize::from(n != 0); }
+    // At the last complete level, balanced groups contain at most twice the
+    // leaf capacity. Each group above that capacity produces two leaves.
+    let groups = 1 << ((n - 1) / LEAF_SIZE).ilog2();
+    let leaves = groups + (n - groups * LEAF_SIZE).min(groups);
+    2 * leaves - 1
+}
+
 fn split(
-    nodes: &mut Vec<Node>,
+    nodes: &mut [Node],
     order: &mut [u32],
-    start: usize,
-    end: usize,
+    head: usize,
+    first_tri: usize,
     kept: &[(u32, [V3; 3])],
     centroids: &[V3],
-) -> u32 {
-    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    let (mut lo, mut hi) = (min, max);
-    for &i in &order[start..end] {
-        let (tri_min, tri_max) = tri_bounds(&kept[i as usize].1);
+) {
+    let len = order.len();
+    if len <= LEAF_SIZE {
+        let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for &i in order.iter() {
+            let (lo, hi) = tri_bounds(&kept[i as usize].1);
+            for axis in 0..3 {
+                min[axis] = min[axis].min(lo[axis]);
+                max[axis] = max[axis].max(hi[axis]);
+            }
+        }
+        nodes[0] = Node { min, max, first: first_tri as u32, second: (first_tri + len) as u32, leaf: true };
+        return;
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for &i in order.iter() {
         let centroid = centroids[i as usize];
         for axis in 0..3 {
-            min[axis] = min[axis].min(tri_min[axis]);
-            max[axis] = max[axis].max(tri_max[axis]);
             lo[axis] = lo[axis].min(centroid[axis]);
             hi[axis] = hi[axis].max(centroid[axis]);
         }
     }
-    let index = nodes.len();
-    nodes.push(Node {
-        min,
-        max,
-        first: start as u32,
-        second: end as u32,
-        leaf: true,
+    let extent = sub(hi, lo);
+    let axis = (0..3).max_by(|&a, &b| extent[a].total_cmp(&extent[b])).unwrap_or(0);
+    let mid = len / 2;
+    order.select_nth_unstable_by(mid, |a, b| {
+        centroids[*a as usize][axis].total_cmp(&centroids[*b as usize][axis]).then(a.cmp(b))
     });
-    if end - start > LEAF_SIZE {
-        let extent = sub(hi, lo);
-        let axis = (0..3)
-            .max_by(|&a, &b| extent[a].total_cmp(&extent[b]))
-            .unwrap_or(0);
-        let mid = start + (end - start) / 2;
-        order[start..end].select_nth_unstable_by(mid - start, |a, b| {
-            centroids[*a as usize][axis]
-                .total_cmp(&centroids[*b as usize][axis])
-                .then(a.cmp(b))
-        });
-        let first = split(nodes, order, start, mid, kept, centroids);
-        let second = split(nodes, order, mid, end, kept, centroids);
-        nodes[index] = Node {
-            min,
-            max,
-            first,
-            second,
-            leaf: false,
-        };
+    let (first, second) = order.split_at_mut(mid);
+    let (node, children) = nodes.split_first_mut().unwrap();
+    let (left, right) = children.split_at_mut(build_node_count(mid));
+    let first_node = head + 1;
+    let second_node = first_node + left.len();
+    let mut l = || split(left, first, first_node, first_tri, kept, centroids);
+    let mut r = || split(right, second, second_node, first_tri + mid, kept, centroids);
+    if len >= PARALLEL_BUILD_SIZE {
+        rayon::join(l, r);
+    } else {
+        l();
+        r();
     }
-    index as u32
+    *node = Node {
+        min: std::array::from_fn(|i| left[0].min[i].min(right[0].min[i])),
+        max: std::array::from_fn(|i| left[0].max[i].max(right[0].max[i])),
+        first: first_node as u32,
+        second: second_node as u32,
+        leaf: false,
+    };
 }
 
 /// Which of two nodes to open: the one that is not a leaf, or the larger.
@@ -1064,6 +1263,24 @@ mod tests {
 
     fn flag(value: bool) -> f64 {
         f64::from(u8::from(value))
+    }
+
+    #[test]
+    fn parallel_partition_keeps_triangle_ids_across_incomplete_leaf_levels() {
+        let n = PARALLEL_BUILD_SIZE + 13;
+        let mut positions = Vec::with_capacity(n * 3);
+        let triangles: Vec<_> = (0..n).map(|i| {
+            let x = (2 * i) as f32;
+            positions.extend([[x, 0., 0.], [x + 1., 0., 0.], [x, 1., 0.]]);
+            let v = (3 * i) as u32;
+            if i == 7 { [v; 3] } else { [v, v + 1, v + 2] }
+        }).collect();
+        let tree = TriBvh::build_f32(&positions, &triangles);
+        for i in [0, n / 2 - 1, n / 2, n - 2, n - 1] {
+            let ray = [(2 * i) as f64 + 0.25, 0.25, 1.];
+            assert_eq!(tree.raycast(ray, [0., 0., -1.], 2.).unwrap().triangle, i as u32);
+        }
+        assert!(tree.raycast([14.25, 0.25, 1.], [0., 0., -1.], 2.).is_none());
     }
 
     // The queries are tested against authored geometry where the command module uses them.

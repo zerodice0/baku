@@ -23,6 +23,31 @@ pub struct Multires {
     pub grids: Option<DisplacementGrids>,
 }
 
+pub(crate) struct SculptGridView {
+    pub mesh: Mesh,
+    pub side: usize,
+    pub vertices: Vec<usize>,
+    pub displacement: Option<SculptDisplacementFrame>,
+}
+
+pub(crate) struct SculptDisplacementFrame {
+    positions: Vec<[f32; 3]>,
+    tangents: Option<LimitTangents>,
+}
+
+impl SculptDisplacementFrame {
+    pub(crate) fn sample(&self, chart: &[usize], side: usize, i: usize, target: [f32; 3]) -> [f32; 3] {
+        let (x, y, normal, _) = chart_frame(&self.positions, chart, side - 1, i % side, i / side, self.tangents.as_ref());
+        inverse_frame((x, y, normal), Vec3::from(target) - Vec3::from(self.positions[chart[i]])).to_array()
+    }
+}
+
+#[derive(Default)]
+struct SculptGridPreparation {
+    vertices: Vec<usize>,
+    displacement: Option<SculptDisplacementFrame>,
+}
+
 impl Multires {
     /// Decode a `MULTIRES` modifier summary. Returns `Ok(None)` for other
     /// modifier kinds. A missing `CD_MDISPS` layer is valid and preserves
@@ -48,8 +73,7 @@ impl Multires {
             flags & (1 << 3) == 0,
             "unsupported multires custom normal flag"
         );
-        let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
-        let grids = if settings.active_level(render) == 0 {
+        let grids = if settings.total_level == 0 {
             None
         } else {
             file.multires_displacements(mesh)?
@@ -82,6 +106,19 @@ impl Multires {
         level: u32,
         remaining: &mut usize,
     ) -> anyhow::Result<Mesh> {
+        self.evaluate_level_internal(source,level,remaining,None)
+    }
+
+    pub(crate) fn sculpt_grid_view(&self,source:&Mesh,level:u32,remaining:&mut usize)->anyhow::Result<SculptGridView> {
+        let side=DisplacementGrids::side_for_level(level).context("invalid sculpt subdivision level")?;
+        let mut grid = SculptGridPreparation::default();
+        let mesh = self.evaluate_level_internal(source, level, remaining, Some(&mut grid))?;
+        Ok(SculptGridView { mesh, side, vertices: grid.vertices, displacement: grid.displacement })
+    }
+
+    fn evaluate_level_internal(
+        &self, source: &Mesh, level: u32, remaining: &mut usize, mut grid: Option<&mut SculptGridPreparation>,
+    )->anyhow::Result<Mesh> {
         if level == 0 {
             super::charge(
                 remaining,
@@ -90,19 +127,20 @@ impl Multires {
             return Ok(source.clone());
         }
         anyhow::ensure!(!source.corner_verts.is_empty(), "empty multires cage");
-        let quality = self.settings.quality.clamp(1, 10);
-        let steps = [Step::SubdivisionUv(
-            Modifier::Subsurf(Subsurf {
-                levels: level,
-                simple: self.settings.simple,
-            }),
-            quality,
-            self.settings.uv_smooth.clamp(0, 5) as u8,
-        )];
-        subdivision::begin_limit_tangents();
-        let evaluated = evaluate(source, &steps, remaining);
-        let tangents = subdivision::take_limit_tangents();
-        let mut output = evaluated?;
+        let (mut output, tangents) = subdivision_frame(source, self.settings, level, remaining)?;
+        if let Some(grid) = grid.as_deref_mut() {
+            let vertices = &mut grid.vertices;
+            let last=1usize<<(level-1);
+            let n=last+1;
+            let (quads,tail)=output.corner_verts.as_chunks::<4>();
+            anyhow::ensure!(tail.is_empty() && quads.len()==source.corner_verts.len()*last*last,
+                "multires sculpt grid layout mismatch");
+            vertices.resize(source.corner_verts.len()*n*n,0);
+            for (block,out) in quads.chunks_exact(last*last).zip(vertices.chunks_exact_mut(n*n)) {
+                chart_indices(out,block,level,last);
+            }
+        }
+        let limit_positions = grid.as_ref().filter(|_| level == self.settings.total_level).map(|_| output.positions.clone());
         if let Some(grids) = &self.grids
             && grids.grids.iter().any(Option::is_some)
         {
@@ -115,12 +153,448 @@ impl Multires {
                 tangents.as_ref(),
             )?;
         }
+        if let (Some(grid), Some(positions)) = (grid, limit_positions) {
+            grid.displacement = Some(SculptDisplacementFrame { positions, tangents });
+        }
         subdivision::restore_loop_order(source, level, &mut output);
         if level == 1 {
             rebuild_level_one_edges(source, &mut output);
         }
         Ok(output)
     }
+}
+
+fn subdivision_frame(source: &Mesh, settings: MultiresSettings, level: u32, remaining: &mut usize) -> anyhow::Result<(Mesh, Option<LimitTangents>)> {
+    let steps = [Step::SubdivisionUv(
+        Modifier::Subsurf(Subsurf { levels: level, simple: settings.simple }),
+        settings.quality.clamp(1, 10),
+        settings.uv_smooth.clamp(0, 5) as u8,
+    )];
+    subdivision::begin_limit_tangents();
+    let output = evaluate(source, &steps, remaining);
+    let tangents = subdivision::take_limit_tangents();
+    Ok((output?, tangents))
+}
+
+fn chart_indices(indices: &mut [usize], quads: &[[i32; 4]], level: u32, last: usize) {
+    let n = last + 1;
+    let offset = |c: usize| (usize::from(c == 1 || c == 2), usize::from(c >= 2));
+    for (ordinal, quad) in quads.iter().enumerate() {
+        let (mut start, mut u, mut v) = (0, 0, 0);
+        for depth in (0..level - 1).rev() {
+            start = (start + ((ordinal >> (2 * depth)) & 3)) & 3;
+            let (du, dv) = offset(start);
+            u = 2 * u + du;
+            v = 2 * v + dv;
+        }
+        for (k, &id) in quad.iter().enumerate() {
+            let (du, dv) = offset((start + k) & 3);
+            // (0,0) is the face center, then axes toward the following and preceding edges.
+            indices[(last - u - du) * n + last - v - dv] = id as usize;
+        }
+    }
+}
+
+fn chart_frame(
+    positions: &[[f32; 3]], indices: &[usize], last: usize, x: usize, y: usize, tangents: Option<&LimitTangents>,
+) -> (Vec3, Vec3, Vec3, bool) {
+    let n = last + 1;
+    let vertex = indices[y * n + x] as u32;
+    let point = |x: usize, y: usize| Vec3::from(positions[indices[y * n + x]]);
+    let lookup = |x: usize, y: usize| tangents.and_then(|t| t.lookup(vertex, indices[y * n + x] as u32));
+    let limit_x = if x < last { lookup(x + 1, y) } else { lookup(x - 1, y).map(|v| -v) };
+    let limit_y = if y < last { lookup(x, y + 1) } else { lookup(x, y - 1).map(|v| -v) };
+    let dx = limit_x.unwrap_or_else(|| point((x + 1).min(last), y) - point(x.saturating_sub(1), y)).normalize_or_zero();
+    let dy = limit_y.unwrap_or_else(|| point(x, (y + 1).min(last)) - point(x, y.saturating_sub(1))).normalize_or_zero();
+    (dx, dy, dy.cross(dx).normalize_or_zero(), limit_x.is_some() && limit_y.is_some())
+}
+
+pub(crate) fn reshape_grids(
+    source: &Mesh, settings: MultiresSettings, grids: Option<DisplacementGrids>, level: u32, target: &[[f32; 3]],
+) -> anyhow::Result<Option<DisplacementGrids>> {
+    let total = settings.total_level;
+    let Some(n) = DisplacementGrids::side_for_level(total) else { return Ok(None); };
+    let Some(low) = DisplacementGrids::side_for_level(level).filter(|&low| low <= n) else { return Ok(None); };
+    let mut budget = 64_000_000;
+    let (surface, tangents) = subdivision_frame(source, settings, total, &mut budget)?;
+    if total == level {
+        if target.len() != surface.positions.len() { return Ok(None); }
+        return write_object_grids(source, settings, &surface, tangents.as_ref(), |_, _, _, vertex, basis| {
+            inverse_frame(basis, Vec3::from(target[vertex]) - Vec3::from(surface.positions[vertex]))
+        }).map(Some);
+    }
+    let (mut coarse, coarse_tangents) = subdivision_frame(source, settings, level, &mut budget)?;
+    if target.len() != coarse.positions.len() { return Ok(None); }
+    if let Some(grids) = grids.as_ref().filter(|g| g.grids.iter().any(Option::is_some)) {
+        apply_displacements(source, &mut coarse, grids, total, level, coarse_tangents.as_ref())?;
+    }
+    // The second limit evaluation uses the coarse displaced surface as a control
+    // cage. Transport the original high-level detail in its local tangent frame.
+    coarse.weights.clear();
+    coarse.colors.clear();
+    coarse.uvs = Default::default();
+    coarse.uv_maps.clear();
+    coarse.float2_attributes.clear();
+    let extra = total - level;
+    let (original, original_tangents) = subdivision_frame(&coarse, settings, extra, &mut budget)?;
+    coarse.positions.copy_from_slice(target);
+    let (edited, edited_tangents) = subdivision_frame(&coarse, settings, extra, &mut budget)?;
+    let step = (n - 1) / (low - 1);
+    let half = step / 2;
+    let patch = half * half;
+    let refined = original.corner_verts.as_chunks::<4>().0;
+    let coarse_quads = (low - 1) * (low - 1);
+    anyhow::ensure!(refined.len() == source.corner_verts.len() * coarse_quads * 4 * patch,
+        "Multires refined chart topology mismatch");
+    let mut map = vec![0; n * n];
+    let mut local = vec![0; (half + 1) * (half + 1)];
+    let mut write_map = |corner: usize, map: &mut [usize]| {
+        for cy in 0..low - 1 {
+            for cx in 0..low - 1 {
+                let (ordinal, start) = coarse_quad(level, low - 1 - cy - 1, low - 1 - cx - 1);
+                let face = (corner * coarse_quads + ordinal) * 4;
+                for k in 0..4 {
+                    let part = (face + ((k + 4 - start) & 3)) * patch;
+                    chart_indices(&mut local, &refined[part..part + patch], extra, half);
+                    for j in 0..=half {
+                        for i in 0..=half {
+                            let (x, y) = match k {
+                                0 => (half + i, half + j),
+                                1 => (half + j, half - i),
+                                2 => (half - i, half - j),
+                                _ => (half - j, half + i),
+                            };
+                            map[(cy * step + y) * n + cx * step + x] = local[j * (half + 1) + i];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut mapped_corner = None;
+    write_object_grids(source, settings, &surface, tangents.as_ref(), |corner, x, y, vertex, basis| {
+        if mapped_corner != Some(corner) {
+            write_map(corner, &mut map);
+            mapped_corner = Some(corner);
+        }
+        let frame = |positions: &[[f32; 3]], tangents: Option<&LimitTangents>| {
+            let (x, y, normal, _) = chart_frame(positions, &map, n - 1, x, y, tangents);
+            (x, y, normal)
+        };
+        let refined_vertex = map[y * n + x];
+        let base = Vec3::from(surface.positions[vertex]);
+        let (dx, dy, normal) = basis;
+        let [a, b, c] = grids.as_ref().map_or([0.0; 3], |g| g.sample(corner, x, y));
+        let point = base + dx * a + dy * b + normal * c;
+        let detail = inverse_frame(frame(&original.positions, original_tangents.as_ref()), point - Vec3::from(original.positions[refined_vertex]));
+        let (dx, dy, normal) = frame(&edited.positions, edited_tangents.as_ref());
+        let next = Vec3::from(edited.positions[refined_vertex]) + dx * detail.x + dy * detail.y + normal * detail.z;
+        inverse_frame(basis, next - base)
+    }).map(Some)
+}
+
+fn coarse_quad(level: u32, u: usize, v: usize) -> (usize, usize) {
+    let (mut ordinal, mut start) = (0, 0);
+    for depth in (0..level - 1).rev() {
+        let (a, b) = ((u >> depth) & 1, (v >> depth) & 1);
+        let next = if b == 0 { a } else { 3 - a };
+        ordinal = 4 * ordinal + ((next + 4 - start) & 3);
+        start = next;
+    }
+    (ordinal, start)
+}
+
+pub(crate) fn rebuild_grids(
+    mut source: Mesh, mut settings: MultiresSettings, existing: Option<DisplacementGrids>, once: bool,
+) -> anyhow::Result<Option<(Mesh, DisplacementGrids, u32, [Vec<usize>; 4])>> {
+    let mut coordinates = if settings.total_level == 0 {
+        None
+    } else {
+        let level = settings.total_level;
+        let mut budget = 64_000_000;
+        let (mut surface, tangents) = subdivision_frame(&source, settings, level, &mut budget)?;
+        if let Some(grids) = existing.as_ref().filter(|g| g.grids.iter().any(Option::is_some)) {
+            apply_displacements(&source, &mut surface, grids, level, level, tangents.as_ref())?;
+        }
+        let n = DisplacementGrids::side_for_level(level).context("invalid Multires rebuild level")?;
+        let length = (n - 1) * (n - 1);
+        let (quads, tail) = surface.corner_verts.as_chunks::<4>();
+        anyhow::ensure!(tail.is_empty() && quads.len() == source.corner_verts.len() * length, "multires chart topology mismatch");
+        let mut map = vec![0; n * n];
+        Some(quads.chunks_exact(length).map(|block| {
+            chart_indices(&mut map, block, level, n - 1);
+            map.iter().map(|&i| surface.positions[i]).collect()
+        }).collect::<Vec<Vec<[f32; 3]>>>())
+    };
+    let mut added = 0;
+    let mut domain_maps: Option<[Vec<usize>; 4]> = None;
+    while DisplacementGrids::side_for_level(settings.total_level + 1).is_some() {
+        let Some((base, corner_faces, mut maps)) = unsubdivide(&source) else { break; };
+        if let Some(previous) = &domain_maps {
+            for (map, previous) in maps.iter_mut().zip(previous) {
+                for i in map { *i = previous[*i]; }
+            }
+        }
+        domain_maps = Some(maps);
+        let n = DisplacementGrids::side_for_level(settings.total_level + 1).context("invalid Multires rebuild level")?;
+        anyhow::ensure!(corner_faces.len().saturating_mul(n * n) <= (256 << 20) / 12, "Multires displacement grids exceed the mesh edit limit");
+        let coordinates_before = coordinates.take();
+        let charts = corner_faces.into_iter().map(|(face, rotation)| {
+            let old = &source.corner_verts[face * 4..][..4];
+            let vertices: [[f32; 3]; 4] = std::array::from_fn(|i| source.positions[old[(i + rotation) & 3] as usize]);
+            let Some(previous) = &coordinates_before else { return vec![vertices[2], vertices[1], vertices[3], vertices[0]]; };
+            let half = (n - 1) / 2;
+            let old_n = half + 1;
+            let mut grid = vec![[0.0; 3]; n * n];
+            let boundaries = [[n - 1, n - 1], [n - 1, 0], [0, 0], [0, n - 1]];
+            for i in 0..4 {
+                let old_chart = &previous[4 * face + ((i + rotation) & 3)];
+                let [x, y] = boundaries[i];
+                let [dx, dy] = [(x as isize - half as isize).signum(), (y as isize - half as isize).signum()];
+                for v in 0..old_n { for u in 0..old_n {
+                    let (u, v) = (u as isize, v as isize);
+                    let (a, b) = if i % 2 == 0 { (u, v) } else { (v, u) };
+                    let px = (half as isize + dx * a) as usize;
+                    let py = (half as isize + dy * b) as usize;
+                    grid[py * n + px] = old_chart[v as usize * old_n + u as usize];
+                } }
+            }
+            grid
+        }).collect();
+        coordinates = Some(charts);
+        source = base;
+        settings.total_level += 1;
+        added += 1;
+        if once { break; }
+    }
+    if added == 0 { return Ok(None); }
+    let positions = coordinates.context("missing rebuilt Multires grids")?;
+    let mut budget = 64_000_000;
+    let (surface, tangents) = subdivision_frame(&source, settings, settings.total_level, &mut budget)?;
+    let n = DisplacementGrids::side_for_level(settings.total_level).context("invalid Multires rebuild level")?;
+    let grids = write_object_grids(&source, settings, &surface, tangents.as_ref(), |corner, x, y, vertex, basis| {
+        inverse_frame(basis, Vec3::from(positions[corner][y * n + x]) - Vec3::from(surface.positions[vertex]))
+    })?;
+    Ok(Some((source, grids, added, domain_maps.context("missing Multires domain remap")?)))
+}
+
+// Color the quads of a subdivided mesh with coarse vertices, edge midpoints, and
+// face centers. Shared edges fix a neighbor's rotation; a disconnected island
+// has four possible seeds, preferring a valence-three extraordinary vertex.
+fn unsubdivide(mesh: &Mesh) -> Option<(Mesh, Vec<(usize, usize)>, [Vec<usize>; 4])> {
+    let (faces, tail) = mesh.corner_verts.as_chunks::<4>();
+    if faces.is_empty() || !tail.is_empty() || mesh.face_offsets.iter().enumerate().any(|(i, &offset)| offset as usize != i * 4) {
+        return None;
+    }
+    let n = mesh.positions.len();
+    let edge = |a: i32, b: i32| (a.min(b), a.max(b));
+    let mut incidence = HashMap::<_, [usize; 2]>::new();
+    let mut valence = vec![0usize; n];
+    let mut boundary = vec![false; n];
+    for (i, face) in faces.iter().enumerate() {
+        for c in 0..4 {
+            let a = face[c];
+            let b = face[(c + 1) & 3];
+            if a < 0 || b < 0 || a as usize >= n || b as usize >= n || a == b { return None; }
+            let uses = incidence.entry(edge(a, b)).or_insert([usize::MAX; 2]);
+            if uses[0] == usize::MAX {
+                uses[0] = i;
+                valence[a as usize] += 1;
+                valence[b as usize] += 1;
+            } else if uses[1] == usize::MAX {
+                uses[1] = i;
+            } else { return None; }
+        }
+    }
+    if mesh.edges.len() != incidence.len() || valence.contains(&0) { return None; }
+    for (&(a, b), uses) in &incidence {
+        if uses[1] == usize::MAX { boundary[a as usize] = true; boundary[b as usize] = true; }
+    }
+    let mut adjacent = vec![[usize::MAX; 4]; faces.len()];
+    for (i, face) in faces.iter().enumerate() {
+        for c in 0..4 {
+            let [a, b] = incidence[&edge(face[c], face[(c + 1) & 3])];
+            adjacent[i][c] = if a == i { b } else { a };
+        }
+    }
+    let mut labels = vec![0u8; n];
+    let mut rotations = vec![usize::MAX; faces.len()];
+    let mut marked = vec![false; faces.len()];
+    let mut component = Vec::new();
+    let mut queue = Vec::new();
+    for start in 0..faces.len() {
+        if marked[start] { continue; }
+        component.clear();
+        component.push(start);
+        marked[start] = true;
+        let mut j = 0;
+        while j < component.len() {
+            let f = component[j];
+            j += 1;
+            for &next in &adjacent[f] {
+                if next < faces.len() && !marked[next] { marked[next] = true; component.push(next); }
+            }
+        }
+        let pole = component.iter().find_map(|&f| faces[f].iter().position(|&v| !boundary[v as usize] && valence[v as usize] == 3).map(|c| (f,c)));
+        let seeds = pole.into_iter().chain((0..4).map(|rot| (start, rot)));
+        let mut success = false;
+        for (seed, rotation) in seeds {
+            queue.clear();
+            queue.push(seed);
+            rotations[seed] = rotation;
+            let mut j = 0;
+            let mut valid = true;
+            while j < queue.len() && valid {
+                let f = queue[j];
+                j += 1;
+                let rotation = rotations[f];
+                for (offset, category) in [1, 2, 3, 2].into_iter().enumerate() {
+                    let v = faces[f][(rotation + offset) & 3] as usize;
+                    if labels[v] != 0 && labels[v] != category || category == 3 && boundary[v] {
+                        valid = false;
+                        break;
+                    }
+                    labels[v] = category;
+                }
+                if !valid { break; }
+                for &next in &adjacent[f] {
+                    if next == usize::MAX || rotations[next] != usize::MAX { continue; }
+                    let turn = (0..4).find(|rot| [1,2,3,2].into_iter().enumerate().all(|(offset, category)| {
+                        let v = faces[next][(rot + offset) & 3] as usize;
+                        (labels[v] == 0 || labels[v] == category) && (category != 3 || !boundary[v])
+                    }));
+                    let Some(turn) = turn else { valid = false; break; };
+                    rotations[next] = turn;
+                    queue.push(next);
+                }
+            }
+            if valid && queue.len() == component.len() {
+                success = true;
+                break;
+            }
+            for &f in &component {
+                rotations[f] = usize::MAX;
+                for &v in &faces[f] { labels[v as usize] = 0; }
+            }
+        }
+        if !success { return None; }
+    }
+    let mut vertices = vec![-1; n];
+    let mut point_map = Vec::new();
+    for (i, _) in labels.iter().enumerate().filter(|&(_, &l)| l == 1) {
+        vertices[i] = point_map.len() as i32;
+        point_map.push(i);
+    }
+    let mut by_center = HashMap::<i32, usize>::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (f, face) in faces.iter().enumerate() {
+        let center = face[(rotations[f] + 2) & 3];
+        let group = *by_center.entry(center).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
+        groups[group].push(f);
+    }
+    let mut base = Mesh { old: mesh.old, name: mesh.name.clone(), positions: point_map.iter().map(|&i| mesh.positions[i]).collect(),
+        face_offsets: vec![0], vertex_groups: mesh.vertex_groups.clone(), ..Default::default() };
+    if mesh.weights.len() == n { base.weights = point_map.iter().map(|&i| mesh.weights[i].clone()).collect(); }
+    if mesh.crease_vertices.len() == n { base.crease_vertices = point_map.iter().map(|&i| mesh.crease_vertices[i]).collect(); }
+    let mut corners = Vec::with_capacity(faces.len());
+    let mut face_map = Vec::with_capacity(groups.len());
+    let mut corner_map = Vec::with_capacity(faces.len());
+    let mut edge_map = Vec::new();
+    let mut edge_ids = HashMap::new();
+    let mut by_incoming = HashMap::new();
+    let authored_edges: HashMap<_, _> = mesh.edges.iter().enumerate().map(|(i, &[a,b])| (edge(a,b), i)).collect();
+    for group in groups {
+        if group.len() < 3 { return None; }
+        by_incoming.clear();
+        for &f in &group {
+            let key = faces[f][(rotations[f] + 3) & 3];
+            if by_incoming.insert(key, f).is_some() { return None; }
+        }
+        let first = group[0];
+        let mut f = first;
+        for i in 0..group.len() {
+            let r = rotations[f];
+            let point = faces[f][r];
+            let midpoint = faces[f][(r + 1) & 3];
+            let next = *by_incoming.get(&midpoint)?;
+            if next == first && i + 1 != group.len() { return None; }
+            let (a, b) = (vertices[point as usize], vertices[faces[next][rotations[next]] as usize]);
+            let id = *edge_ids.entry(edge(a, b)).or_insert_with(|| {
+                let id = base.edges.len() as i32;
+                base.edges.push([a,b]);
+                edge_map.push(authored_edges[&edge(point, midpoint)]);
+                id
+            });
+            base.corner_verts.push(a);
+            base.corner_edges.push(id);
+            corner_map.push(f * 4 + r);
+            corners.push((f,r));
+            f = next;
+        }
+        if f != first { return None; }
+        face_map.push(first);
+        base.face_offsets.push(base.corner_verts.len() as i32);
+    }
+    let map = |domain| match domain {
+        ba_blend::mesh::MeshDomain::Point => &point_map,
+        ba_blend::mesh::MeshDomain::Edge => &edge_map,
+        ba_blend::mesh::MeshDomain::Face => &face_map,
+        ba_blend::mesh::MeshDomain::Corner | ba_blend::mesh::MeshDomain::Other => &corner_map,
+    };
+    base.uvs = remap(&mesh.uvs, &corner_map).into();
+    base.sharp_edge = remap(&mesh.sharp_edge, &edge_map);
+    base.crease_edges = remap(&mesh.crease_edges, &edge_map);
+    base.sharp_face = remap(&mesh.sharp_face, &face_map);
+    base.material_indices = remap(&mesh.material_indices, &face_map);
+    base.float2_attributes = mesh.float2_attributes.iter().cloned().map(|mut layer| {
+        layer.values = remap(&layer.values, map(layer.domain)).into();
+        layer
+    }).collect();
+    base.uv_maps = mesh.uv_maps.iter().cloned().map(|mut layer| {
+        layer.values = remap(&layer.values, &corner_map).into();
+        layer
+    }).collect();
+    base.colors = mesh.colors.iter().cloned().map(|mut layer| {
+        layer.values = remap(&layer.values, map(layer.domain));
+        layer
+    }).collect();
+    Some((base, corners, [point_map, edge_map, face_map, corner_map]))
+}
+
+fn remap<T: Copy>(values: &[T], map: &[usize]) -> Vec<T> {
+    if values.is_empty() { Vec::new() } else { map.iter().map(|&i| values[i]).collect() }
+}
+
+fn inverse_frame((x, y, n): (Vec3, Vec3, Vec3), delta: Vec3) -> Vec3 {
+    let det = x.dot(y.cross(n));
+    if det.abs() <= f32::EPSILON { return Vec3::ZERO; }
+    Vec3::new(delta.dot(y.cross(n)), delta.dot(n.cross(x)), delta.dot(x.cross(y))) / det
+}
+
+fn write_object_grids(
+    source: &Mesh, settings: MultiresSettings, surface: &Mesh, tangents: Option<&LimitTangents>,
+    mut sample: impl FnMut(usize, usize, usize, usize, (Vec3, Vec3, Vec3)) -> Vec3,
+) -> anyhow::Result<DisplacementGrids> {
+    let level = settings.total_level;
+    let n = DisplacementGrids::side_for_level(level).context("invalid Multires level")?;
+    let length = (n - 1) * (n - 1);
+    anyhow::ensure!(source.corner_verts.len().saturating_mul(n * n) <= (256 << 20) / 12, "Multires displacement grids exceed the mesh edit limit");
+    let (quads, tail) = surface.corner_verts.as_chunks::<4>();
+    anyhow::ensure!(tail.is_empty() && quads.len() == source.corner_verts.len() * length, "multires chart topology mismatch");
+    let mut map = vec![0; n * n];
+    let mut grids = Vec::with_capacity(source.corner_verts.len());
+    for (corner, block) in quads.chunks_exact(length).enumerate() {
+        chart_indices(&mut map, block, level, n - 1);
+        let mut grid = Vec::with_capacity(n * n);
+        for y in 0..n { for x in 0..n {
+            let (dx,dy,normal,_) = chart_frame(&surface.positions, &map, n - 1, x, y, tangents);
+            let value = sample(corner, x, y, map[y * n + x], (dx,dy,normal));
+            anyhow::ensure!(value.is_finite(), "non-finite Multires displacement");
+            grid.push(value.to_array());
+        } }
+        grids.push(Some(grid));
+    }
+    Ok(DisplacementGrids { grid_size: n, grids })
 }
 
 // Each source loop owns a contiguous block of final quads. Their base-4
@@ -177,54 +651,13 @@ fn apply_displacements(
     // Tangential and analytic-frame offsets, then the normals and heights
     // of charts without limit tangents, then the weight.
     let mut sums = vec![(Vec3::ZERO, Vec3::ZERO, 0f32, 0f32); output.positions.len()];
-    let offset = |c: usize| (usize::from(c == 1 || c == 2), usize::from(c >= 2));
     for (corner, block) in quads.chunks_exact(last * last).enumerate() {
-        for (ordinal, quad) in block.iter().enumerate() {
-            let (mut start, mut u, mut v) = (0, 0, 0);
-            for depth in (0..level - 1).rev() {
-                start = (start + ((ordinal >> (2 * depth)) & 3)) & 3;
-                let (du, dv) = offset(start);
-                u = 2 * u + du;
-                v = 2 * v + dv;
-            }
-            for (k, &id) in quad.iter().enumerate() {
-                let (du, dv) = offset((start + k) & 3);
-                // Grid (0,0) is the face center; X points toward the
-                // outgoing edge, Y toward the preceding edge.
-                indices[(last - u - du) * n + last - v - dv] = id as usize;
-            }
-        }
-        let point = |x: usize, y: usize| Vec3::from(output.positions[indices[y * n + x]]);
+        chart_indices(&mut indices, block, level, last);
         for y in 0..n {
             for x in 0..n {
                 let id = indices[y * n + x];
                 let [a, b, c] = grids.sample(corner, x * step, y * step);
-                let old_dx = point((x + 1).min(last), y) - point(x.saturating_sub(1), y);
-                let old_dy = point(x, (y + 1).min(last)) - point(x, y.saturating_sub(1));
-                let vertex = id as u32;
-                let limit_x = tangents.and_then(|t| {
-                    if x + 1 < n {
-                        t.lookup(vertex, indices[y * n + x + 1] as u32)
-                    } else if x > 0 {
-                        t.lookup(vertex, indices[y * n + x - 1] as u32).map(|v| -v)
-                    } else {
-                        None
-                    }
-                });
-                let limit_y = tangents.and_then(|t| {
-                    if y + 1 < n {
-                        t.lookup(vertex, indices[(y + 1) * n + x] as u32)
-                    } else if y > 0 {
-                        t.lookup(vertex, indices[(y - 1) * n + x] as u32)
-                            .map(|v| -v)
-                    } else {
-                        None
-                    }
-                });
-                let analytic = limit_x.is_some() && limit_y.is_some();
-                let dx = limit_x.unwrap_or(old_dx).normalize_or_zero();
-                let dy = limit_y.unwrap_or(old_dy).normalize_or_zero();
-                let normal = dy.cross(dx).normalize_or_zero();
+                let (dx, dy, normal, analytic) = chart_frame(&output.positions, &indices, last, x, y, tangents);
                 let weight = if x == 0 && y == 0 {
                     center_weight(
                         corner_index.get(corner).copied().unwrap_or(0) as usize,
@@ -331,6 +764,13 @@ fn rebuild_level_one_edges(source: &Mesh, output: &mut Mesh) {
         }
         output.sharp_edge = sharp;
     }
+    if output.layers.iter().any(|layer| layer.domain == ba_blend::mesh::MeshDomain::Edge) {
+        let identity: Vec<usize> = (0..output.positions.len()).collect();
+        let map = super::layer_maps::edges_by_points(&output.edges, &edges, &identity);
+        for layer in output.layers.iter_mut().filter(|layer| layer.domain == ba_blend::mesh::MeshDomain::Edge) {
+            *layer = layer.gather(&map);
+        }
+    }
     output.edges = edges;
     output.corner_edges = corner_edges;
 }
@@ -403,6 +843,40 @@ mod tests {
                 .any(|p| (p[0] - 0.5).abs() < 1e-5 && (p[1] - 0.5).abs() < 1e-5)
         );
         assert!(out.positions.iter().all(|p| p[2].abs() < 1e-6));
+    }
+
+    #[test]
+    fn sparse_sculpt_displacements_round_trip_across_chart_seams() {
+        let mut source = quad_mesh();
+        source.positions[2][2] = 0.24;
+        let mut stage = Multires {
+            settings: settings(2, 2),
+            grids: Some(DisplacementGrids {
+                grid_size: 3,
+                grids: (0..4).map(|_| Some(vec![[0.01, -0.02, 0.07]; 9])).collect(),
+            }),
+        };
+        let view = stage.sculpt_grid_view(&source, 2, &mut 20_000).unwrap();
+        let vertex = view.vertices[0];
+        assert_eq!(view.vertices.iter().filter(|&&v| v == vertex).count(), 4);
+        let mut expected = view.mesh.positions;
+        let sample = expected[vertex];
+        expected[vertex] = [sample[0] + 0.013, sample[1] - 0.017, sample[2] + 0.042];
+
+        let frame = view.displacement.unwrap();
+        let stored = stage.grids.as_mut().unwrap();
+        for (chart, values) in view.vertices.chunks_exact(9).zip(&mut stored.grids) {
+            for (i, value) in values.as_mut().unwrap().iter_mut().enumerate() {
+                if chart[i] == vertex {
+                    *value = frame.sample(chart, 3, i, expected[vertex]);
+                }
+            }
+        }
+
+        let rebuilt = stage.evaluate_level(&source, 2, &mut 20_000).unwrap();
+        for (actual, expected) in rebuilt.positions.into_iter().zip(expected) {
+            assert!(Vec3::from(actual).distance(Vec3::from(expected)) < 2e-6);
+        }
     }
 
     #[test]

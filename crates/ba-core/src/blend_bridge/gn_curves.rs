@@ -10,115 +10,112 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::{Quat, Vec3};
 use std::ops::Range;
 
-/// Build reusable Bfont curve references and a transform for each character.
-pub(super) fn string_to_curves(
-    text: &str,
-    size: f32,
-    align: [i32; 2],
-    spacing: [f32; 3],
+pub(super) fn text_instances(
+    text: ba_blend::font::NodeTextLayout,
+    pivot: i32,
+    attr_names: [Option<String>; 3],
     budget: &mut usize,
 ) -> Result<super::super::mesh_nodes::Instances> {
     use super::super::mesh_nodes::Instances;
     use glam::Mat4;
-    use std::collections::HashMap;
+    use std::{collections::HashMap, rc::Rc};
 
-    let [horizontal, vertical] = align;
-    let [character, word, line] = spacing;
-    let size = size.max(0.0);
-    let normalized;
-    let text = if text.contains('\r') {
-        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        &normalized
-    } else {
-        text
-    };
-    let line_count = text.split('\n').count();
-    let height = (line_count - 1) as f32 * line;
-    let vertical_shift = match vertical {
-        0 => 0.0,
-        1 => -0.8,
-        2 => (1.0 + height) * 0.5 - 0.8,
-        3 => height,
-        4 => height + 0.2,
-        _ => anyhow::bail!("unsupported text vertical alignment"),
-    };
-    ensure!(
-        (0..=2).contains(&horizontal),
-        "unsupported text horizontal alignment"
-    );
-    let tracking = if character < 1.0 {
-        character - 1.0
-    } else {
-        (character - 1.0) * 0.5
-    };
+    let n = text.placements.len();
+    charge(budget, n)?;
     let mut instances = Instances {
-        handles: Vec::new(),
-        transforms: Vec::new(),
         references: Vec::new(),
+        handles: Vec::with_capacity(n),
+        transforms: Vec::with_capacity(n),
         attrs: Vec::new(),
     };
-    let mut glyphs = HashMap::new();
-    for (line_index, chars) in text.split_inclusive('\n').enumerate() {
-        let y = (vertical_shift - line_index as f32 * line) * size;
-        let start = instances.transforms.len();
-        let mut x = 0.0;
-        let mut line_width = 0.0;
-        for ch in chars.chars() {
-            charge(budget, 1)?;
-            let (handle, advance) = if let Some(&glyph) = glyphs.get(&ch) {
-                glyph
+    let mut handles = HashMap::new();
+    let mut empty = None;
+    let [line_name, word_name, pivot_name] = attr_names;
+    let mut lines = line_name.as_ref().map(|_| Vec::with_capacity(n));
+    let mut words = word_name.as_ref().map(|_| Vec::with_capacity(n));
+    let mut pivots = pivot_name.as_ref().map(|_| Vec::with_capacity(n));
+    let scale = |[x, y]: [f32; 2]| [x * text.size, y * text.size, 0.0];
+    for placement in text.placements {
+        let ch = placement.character;
+        let (handle, origin) = if let Some(&entry) = handles.get(&ch) {
+            entry
+        } else {
+            let glyph = &text.glyphs[&ch];
+            let point_count = glyph.contours.iter().map(Vec::len).sum::<usize>();
+            let entry = if point_count == 0 {
+                let handle = if let Some(handle) = empty { handle } else {
+                    let handle = i32::try_from(instances.references.len())?;
+                    instances.references.push(None);
+                    empty = Some(handle);
+                    handle
+                };
+                (handle, [0.0; 3])
             } else {
-                let (advance, contours) = if ch == '\n' {
-                    (0.0, Vec::new())
-                } else {
-                    ba_blend::font::builtin_glyph_outline(ch)
-                        .with_context(|| format!("unsupported Bfont glyph {ch:?}"))?
-                };
-                let mut layout = CurveLayout {
-                    ends: Vec::new(),
-                    cyclic: Vec::new(),
-                };
-                let mut positions = Vec::new();
-                for contour in contours {
-                    charge(budget, contour.len())?;
-                    positions.extend(contour.into_iter().map(|[a, b]| [a * size, b * size, 0.0]));
-                    layout.ends.push(positions.len());
-                    layout.cyclic.push(true);
+                charge(budget, point_count)?;
+                let mut curves = CurveLayout::default();
+                let mut points = Vec::with_capacity(point_count);
+                let mut left = Vec::with_capacity(point_count);
+                let mut right = Vec::with_capacity(point_count);
+                let mut left_type = Vec::with_capacity(point_count);
+                let mut right_type = Vec::with_capacity(point_count);
+                for contour in &glyph.contours {
+                    for i in 0..contour.len() {
+                        let p = contour[i];
+                        let position = Vec3::from_array(scale(p.position));
+                        let prev = contour[(i + contour.len() - 1) % contour.len()].position;
+                        let next = contour[(i + 1) % contour.len()].position;
+                        let handle = |vector, v, adjacent| if vector {
+                            position.lerp(Vec3::from_array(scale(adjacent)), 1.0 / 3.0).to_array()
+                        } else { scale(v) };
+                        points.push(position.to_array());
+                        left.push(handle(p.vector_left, p.handle_left, prev));
+                        right.push(handle(p.vector_right, p.handle_right, next));
+                        left_type.push(2 * i32::from(p.vector_left));
+                        right_type.push(2 * i32::from(p.vector_right));
+                    }
+                    curves.ends.push(points.len());
+                    curves.cyclic.push(true);
                 }
-                let reference = (!positions.is_empty()).then(|| {
-                    let mut geo = Geo {
-                        positions,
-                        curves: Some(layout),
-                        complete: true,
-                        ..Geo::default()
-                    };
-                    set_poly_type(&mut geo);
-                    std::rc::Rc::new(geo)
-                });
+                let origin = if pivots.is_some() {
+                    let (min, max) = points.iter().map(|&p| Vec3::from_array(p))
+                        .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                            |(a, b), p| (a.min(p), b.max(p)));
+                    let mid = (min + max) * 0.5;
+                    let x = match pivot { 1 | 4 => min.x, 3 | 6 => max.x, _ => mid.x };
+                    let y = match pivot { 1..=3 => max.y, 4..=6 => min.y, _ => mid.y };
+                    [x, y, 0.0]
+                } else { [0.0; 3] };
+                let count = curves.ends.len();
+                let mut geo = Geo { positions: points, curves: Some(curves), complete: true, ..Geo::default() };
+                for (name, data) in [
+                    ("handle_left", Data::Vector(left)), ("handle_right", Data::Vector(right)),
+                    ("handle_type_left", Data::Int(left_type)), ("handle_type_right", Data::Int(right_type)),
+                ] {
+                    geo.set_attr(name, Domain::Point, data, Storage::Array);
+                }
+                geo.set_attr("curve_type", Domain::Face, Data::Int(vec![2; count]), Storage::Single);
+                geo.set_attr("resolution", Domain::Face, Data::Int(vec![12; count]), Storage::Single);
                 let handle = i32::try_from(instances.references.len())?;
-                instances.references.push(reference);
-                let entry = (handle, advance);
-                glyphs.insert(ch, entry);
-                entry
+                instances.references.push(Some(Rc::new(geo)));
+                (handle, origin)
             };
-            instances.handles.push(handle);
-            instances
-                .transforms
-                .push(Mat4::from_translation(Vec3::new(x * size, y, 0.0)));
-            if ch != '\n' {
-                let width = advance * if ch == ' ' { word } else { 1.0 };
-                line_width = x + width;
-                x = line_width
-                    + if tracking < 0.0 {
-                        tracking * advance
-                    } else {
-                        tracking
-                    };
-            }
-        }
-        let shift = -line_width * size * horizontal as f32 * 0.5;
-        for transform in &mut instances.transforms[start..] {
-            transform.w_axis.x += shift;
+            handles.insert(ch, entry);
+            entry
+        };
+        instances.handles.push(handle);
+        let [x, y] = placement.position;
+        instances.transforms.push(Mat4::from_translation(Vec3::new(x, y, 0.0)));
+        if let Some(values) = &mut lines { values.push(placement.line); }
+        if let Some(values) = &mut words { values.push(placement.word); }
+        if let Some(values) = &mut pivots { values.push(origin); }
+    }
+    for (name, data) in [
+        (line_name, lines.map(Data::Int)),
+        (word_name, words.map(Data::Int)),
+        (pivot_name, pivots.map(Data::Vector)),
+    ] {
+        if let (Some(name), Some(data)) = (name, data) {
+            instances.attrs.push(Attr { name, domain: Domain::Point, data, storage: Storage::Array });
         }
     }
     Ok(instances)
@@ -155,6 +152,7 @@ pub(super) fn poly(points: Vec<[f32; 3]>, cyclic: bool) -> Geo {
         curves: Some(CurveLayout {
             ends: vec![n],
             cyclic: vec![cyclic],
+            ..Default::default()
         }),
         complete: true,
         ..Geo::default()
@@ -169,14 +167,7 @@ pub(super) fn mesh_to_curve(
     faces: bool,
     budget: &mut usize,
 ) -> Result<Geo> {
-    let mut out = Geo {
-        complete: geo.complete,
-        ..Geo::default()
-    };
-    let mut curves = CurveLayout {
-        ends: Vec::new(),
-        cyclic: Vec::new(),
-    };
+    let mut curves = CurveLayout::default();
     let mut vertices = Vec::new();
     if faces {
         for (f, &selected) in selection.iter().enumerate() {
@@ -253,8 +244,16 @@ pub(super) fn mesh_to_curve(
         }
     }
     charge(budget, vertices.len())?;
-    out.positions = vertices.iter().map(|&v| geo.positions[v]).collect();
-    out.curves = Some(curves);
+    curves_from_vertices(geo, curves, &vertices)
+}
+
+pub(super) fn curves_from_vertices(geo: &Geo, curves: CurveLayout, vertices: &[usize]) -> Result<Geo> {
+    let mut out = Geo {
+        positions: vertices.iter().map(|&v| geo.positions[v]).collect(),
+        curves: Some(curves),
+        complete: geo.complete,
+        ..Geo::default()
+    };
     set_poly_type(&mut out);
     for a in &geo.attrs {
         if matches!(
@@ -265,9 +264,9 @@ pub(super) fn mesh_to_curve(
             continue;
         }
         let data = if a.domain == Domain::Point {
-            a.data.gather(&vertices)
+            a.data.gather(vertices)
         } else {
-            geo.read_attr(a, Domain::Point)?.0.gather(&vertices)
+            geo.read_attr(a, Domain::Point)?.0.gather(vertices)
         };
         out.set_attr(&a.name, Domain::Point, data, Storage::Array);
     }
@@ -365,10 +364,7 @@ pub(super) fn rebuild(
         materials: geo.materials.clone(),
         ..Geo::default()
     };
-    let mut curves = CurveLayout {
-        ends: Vec::new(),
-        cyclic: Vec::new(),
-    };
+    let mut curves = CurveLayout::default();
     let mut samples = Vec::new();
     let mut resampled = Vec::with_capacity(layout(geo)?.ends.len());
     for (i, (range, cyclic)) in splines(layout(geo)?).enumerate() {
@@ -451,6 +447,9 @@ pub(super) fn rebuild(
         }
         if !matches!(mode, Some(Rebuild::Fillet { .. })) {
             result.positions.extend(samples[first_sample..].iter().map(|s| s.vector(&geo.positions)));
+        }
+        if mode.is_none() && let Some(knots)=layout(geo)?.knots.get(&i) {
+            curves.knots.insert(i,knots.clone());
         }
         curves.ends.push(samples.len());
         curves.cyclic.push(cyclic);
@@ -571,36 +570,39 @@ fn curve_internal(name: &str) -> bool {
 
 pub(super) const SWEEP_SCALE: &str = ".anon.curve_to_mesh.scale";
 
+pub(super) fn wire(source: &Geo, budget: &mut usize) -> Result<Geo> {
+    let mut out = super::simzone_splines::evaluated(source, budget)?.into_owned();
+    let curves = out.curves.take().context("expected curves")?;
+    let point_to_curve = out.attrs.iter().any(|a| !curve_internal(&a.name) && a.domain == Domain::Face)
+        .then(|| splines(&curves).enumerate().flat_map(|(i, (range, _))| std::iter::repeat_n(i, range.len())).collect::<Vec<_>>());
+    out.attrs.retain_mut(|a| {
+        if curve_internal(&a.name) { return false; }
+        if a.domain == Domain::Face {
+            a.data = a.data.gather(point_to_curve.as_ref().expect("face attribute gather map"));
+            a.domain = Domain::Point;
+        }
+        true
+    });
+    for (range, cyclic) in splines(&curves) {
+        if range.len() < 2 { continue; }
+        out.edges.extend((range.start..range.end - 1).map(|i| [i as i32, (i + 1) as i32]));
+        if cyclic {
+            out.edges.push([(range.end - 1) as i32, range.start as i32]);
+        }
+    }
+    charge(budget, out.size())?;
+    Ok(out)
+}
+
 pub(super) fn sweep(
     source: &Geo,
     curve: &Geo,
-    profile: Option<&Geo>,
+    profile: &Geo,
     scales: &[f32],
     caps: bool,
     budget: &mut usize,
 ) -> Result<Geo> {
     let curves = layout(curve)?;
-    let Some(profile) = profile else {
-        let mut out = curve.clone();
-        out.attrs.retain_mut(|a| {
-            if curve_internal(&a.name) { return false; }
-            if a.domain == Domain::Face {
-                a.domain = Domain::Point;
-                a.data = curve.adapt(&a.data,Domain::Face,Domain::Point).expect("curve domain adapter");
-            }
-            true
-        });
-        out.curves = None;
-        for (range, cyclic) in splines(curves) {
-            out.edges
-                .extend((range.start..range.end - 1).map(|i| [i as i32, (i + 1) as i32]));
-            if cyclic {
-                out.edges.push([(range.end - 1) as i32, range.start as i32]);
-            }
-        }
-        charge(budget, out.size())?;
-        return Ok(out);
-    };
     let profiles = layout(profile)?;
     let mut out = Geo {
         complete: curve.complete && profile.complete,
@@ -738,9 +740,14 @@ mod tests {
     #[test]
     fn parity_geometry_builtin_string_to_curves_realizes_wire() {
         let budget = &mut 10_000;
-        let text = string_to_curves("AB O", 1.0, [0, 0], [1.0; 3], budget).unwrap();
-        let curves = super::super::super::gn_instances::realize_instances(&text, budget).unwrap();
-        let wire = sweep(&curves, &curves, None, &[], false, budget).unwrap();
+        let layout = ba_blend::font::node_text_layout("AB O", None, None, false,
+            ba_blend::font::NodeTextSettings {
+                size: 1.0, alignment: [0, 0], spacing: [1.0; 3], text_box: [0.0; 2], overflow: 0,
+            }).unwrap();
+        let text = Geo { instances: Some(text_instances(layout, 0, [None, None, None], budget).unwrap()),
+            complete: true, ..Geo::default() };
+        let curves = super::super::super::gn_instances::realize_instances(text.instances.as_ref().unwrap(), budget).unwrap();
+        let wire = wire(&curves, budget).unwrap();
         assert_eq!(
             (wire.positions.len(), wire.edges.len(), wire.face_count()),
             (213, 213, 0)
@@ -748,7 +755,7 @@ mod tests {
         let head = Vec3::from_array(wire.positions[0]);
         assert!(head.distance(Vec3::new(0.362, 0.686, 0.0)) < 1e-4);
         let tail = Vec3::from_array(*wire.positions.last().unwrap());
-        assert!(tail.distance(Vec3::new(1.6563114, 0.304584, 0.0)) < 1e-4);
+        assert!(tail.distance(Vec3::new(1.6563114, 0.304584, 0.0)) < 1e-4, "{tail}");
     }
     #[test]
     fn parity_geometry_sweep_two_points_and_closed_profile() {
@@ -762,7 +769,7 @@ mod tests {
             ],
             true,
         );
-        let mesh = sweep(&path, &path, Some(&profile), &[1.0; 2], false, &mut 1000).unwrap();
+        let mesh = sweep(&path, &path, &profile, &[1.0; 2], false, &mut 1000).unwrap();
         assert_eq!(
             (mesh.positions.len(), mesh.edges.len(), mesh.face_count()),
             (8, 12, 4)

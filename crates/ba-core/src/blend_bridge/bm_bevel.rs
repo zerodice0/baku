@@ -9,10 +9,12 @@ use std::f32::consts::PI;
 
 #[path = "bevel_bmesh.rs"]
 mod bmesh;
+pub(crate) use bmesh::ops::{BmEditOp, BmEdited, ConnectInput, SkinOptions, bm_edit, skin_mesh, subdivide_wire};
 #[path = "bevel_construct.rs"]
 mod construct;
 #[path = "bevel_polygons.rs"]
 mod polygons;
+pub(crate) use polygons::interp_weights_poly;
 #[path = "bevel_profile.rs"]
 mod profile;
 #[path = "bevel_vmesh.rs"]
@@ -47,34 +49,80 @@ pub(crate) fn bevel_edit_mesh(
     segments: usize,
     profile: f32,
     clamp: bool,
+    loop_slide: bool,
+    settings: &serde_json::Value,
     edit_tags: Option<&mut [Vec<usize>; 3]>,
+    edit_attrs: Option<(&crate::bmesh::MeshAttrs, &mut crate::bmesh::MeshAttrs)>,
 ) -> Option<Mesh> {
+    // BM_mesh_bevel disables the miters with the cutoff method.
+    let cutoff=settings["vmesh_method"]=="CUTOFF";
+    let miter=|key:&str| match settings[key].as_str() {
+        _ if cutoff=>Miter::Sharp,
+        Some("ARC")=>Miter::Arc, Some("PATCH")=>Miter::Patch, _=>Miter::Sharp,
+    };
+    let face_str_mode=match settings["face_strength_mode"].as_str() {
+        Some("NEW")=>1, Some("AFFECTED")=>2, Some("ALL")=>3, _=>0,
+    };
     let params = Params {
         offset,
-        offset_type: OffsetType::Offset,
+        offset_type: match settings["offset_type"].as_str() {
+            Some("WIDTH")=>OffsetType::Width, Some("DEPTH")=>OffsetType::Depth,
+            Some("PERCENT")=>OffsetType::Percent, Some("ABSOLUTE")=>OffsetType::Absolute,
+            _=>OffsetType::Offset,
+        },
         seg: segments,
         profile,
         limit: Limit::Weight,
         limit_offset: clamp,
-        loop_slide: false,
-        mat_nr: -1,
-        miter_outer: Miter::Sharp,
-        miter_inner: Miter::Sharp,
-        spread: 0.,
+        loop_slide,
+        mat_nr: settings["material"].as_i64().unwrap_or(-1) as i32,
+        miter_outer: miter("miter_outer"),
+        miter_inner: miter("miter_inner"),
+        spread: settings["spread"].as_f64().unwrap_or(0.1) as f32,
     };
     let mut weights = vec![0.; if vertex_only { mesh.positions.len() } else { mesh.edges.len() }];
     for index in selected {
         weights[index] = 1.;
     }
-    let (extra, edge_weights) = if vertex_only {
-        (ExtraParams { affect_vertices: true, vert_weights: Some(weights), ..ExtraParams::default() }, None)
-    } else {
-        (ExtraParams::default(), Some(weights))
+    // The tool settings' default custom profile is the straight line preset.
+    let custom_profile=(settings["profile_type"]=="CUSTOM").then(||{
+        let line=|n:usize|->(Vec<f64>,Vec<f64>) {
+            (0..=n).map(|i|{let t=i as f64/n as f64;(1.-t,t)}).unzip()
+        };
+        if segments<=1 {
+            CustomSpacing {xvals:Vec::new(),yvals:Vec::new(),xvals_2:Vec::new(),yvals_2:Vec::new()}
+        }else{
+            let (xvals,yvals)=line(segments);
+            let (xvals_2,yvals_2)=line(segments.next_power_of_two().max(4));
+            CustomSpacing {xvals,yvals,xvals_2,yvals_2}
+        }
+    });
+    let mut extra=ExtraParams {
+        affect_vertices:vertex_only,face_str_mode,custom_profile,cutoff,
+        harden_normals:settings["harden_normals"]==true,
+        mark_seam:settings["mark_seam"]==true,
+        mark_sharp:settings["mark_sharp"]==true,
+        ..ExtraParams::default()
     };
+    let edge_weights=if vertex_only {extra.vert_weights=Some(weights);None}else{Some(weights)};
     let mut remaining = usize::MAX;
-    construct::apply_kernel(
-        mesh, &params, &extra, edge_weights.as_deref(), None, None, 0, &mut remaining, edit_tags,
-    ).map(|(mesh, _)| mesh)
+    let mut edit_attrs=edit_attrs;
+    const STRENGTH:&str="__mod_weightednormals_faceweight";
+    use crate::bmesh::attrs::{AttrElem,DomainAttr};
+    let prior=edit_attrs.as_ref().and_then(|(src,_)|src.face_attrs.iter().find(|a|a.name==STRENGTH))
+        .map(|a|a.values.iter().map(|v|match *v {AttrElem::Int(i)=>i,_=>0}).collect::<Vec<_>>());
+    let (output,strength)=construct::apply_kernel(
+        mesh, &params, &extra, edge_weights.as_deref(), None, prior.as_deref(), 0, &mut remaining,
+        edit_tags, edit_attrs.as_mut().map(|(src,dst)|(*src,&mut **dst)), None,
+    )?;
+    if let Some((_,attrs))=edit_attrs {
+        if let Some(strength)=strength {
+            let values=strength.into_iter().map(AttrElem::Int).collect();
+            if let Some(attr)=attrs.face_attrs.iter_mut().find(|a|a.name==STRENGTH) {attr.values=values;}
+            else {attrs.face_attrs.push(DomainAttr{name:STRENGTH.into(),data_type:3,values});}
+        }
+    }
+    Some(output)
 }
 
 type EH = usize;
@@ -85,6 +133,17 @@ pub(super) enum OffsetType {
     Offset,
     Width,
     Depth,
+    /// Percent of the adjacent edge lengths.
+    Percent,
+    /// Distance along the adjacent edges.
+    Absolute,
+}
+
+impl OffsetType {
+    /// Offsets measured along the adjacent edges instead of across faces.
+    pub fn along_edges(self) -> bool {
+        matches!(self, Self::Percent | Self::Absolute)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -137,6 +196,10 @@ pub(super) struct ExtraParams {
     pub vgroup_name: String,
     pub invert_vgroup: bool,
     pub vert_weights: Option<Vec<f32>>,
+    pub mark_seam: bool,
+    pub mark_sharp: bool,
+    /// The Cutoff vertex mesh method instead of Grid Fill.
+    pub cutoff: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +215,52 @@ pub(super) struct Params {
     pub miter_outer: Miter,
     pub miter_inner: Miter,
     pub spread: f32,
+}
+
+pub(super) struct GeometryBevel {
+    pub selection: Vec<bool>,
+    pub offsets: [Vec<f32>; 4],
+    pub miter: Vec<bool>,
+    pub spread: Vec<f32>,
+    pub outputs: [Option<String>; 4],
+}
+
+pub(super) fn geometry_bevel(
+    mesh: &Mesh, fields: GeometryBevel, vertices: bool, segments: usize, shape: f32,
+    profile: &[[f32; 3]], budget: &mut usize,
+) -> Option<Mesh> {
+    if segments == 0 || segments > 1000 || !fields.selection.contains(&true)
+        || fields.offsets.iter().flatten().all(|&offset| offset <= 0.0)
+    {
+        return None;
+    }
+    let custom_profile = (profile.len() >= 2).then(|| {
+        if segments <= 1 {
+            return CustomSpacing { xvals: Vec::new(), yvals: Vec::new(), xvals_2: Vec::new(), yvals_2: Vec::new() };
+        }
+        let sample = |segments: usize| {
+            let count = profile.len() - 1;
+            (0..=segments).map(|i| {
+                let t = i as f32 * count as f32 / segments as f32;
+                let lo = (t as usize).min(count - 1);
+                let f = t - lo as f32;
+                let [x0, y0, _] = profile[lo];
+                let [x1, y1, _] = profile[lo + 1];
+                (((1.0 - f) * x0 + f * x1) as f64, ((1.0 - f) * y0 + f * y1) as f64)
+            }).unzip()
+        };
+        let (xvals, yvals) = sample(segments);
+        let (xvals_2, yvals_2) = sample(segments.next_power_of_two().max(4));
+        CustomSpacing { xvals, yvals, xvals_2, yvals_2 }
+    });
+    let extra = ExtraParams { affect_vertices: vertices, custom_profile, ..Default::default() };
+    let params = Params {
+        offset: 0.0, offset_type: OffsetType::Offset, seg: segments, profile: shape,
+        limit: Limit::None, limit_offset: false, loop_slide: false, mat_nr: -1,
+        miter_outer: Miter::Sharp, miter_inner: Miter::Sharp, spread: 0.0,
+    };
+    construct::apply_kernel(mesh, &params, &extra, None, None, None, 0, budget, None, None, Some(fields))
+        .map(|(mesh, _)| mesh)
 }
 
 #[derive(Clone, Default)]
@@ -186,6 +295,8 @@ struct Profile {
     prof_co: Vec<V3>,
     prof_co_2: Vec<V3>,
     special_params: bool,
+    /// Distance between the mapped profile corners; cutoff faces only.
+    height: f32,
 }
 
 #[derive(Clone, Default)]
@@ -206,6 +317,11 @@ struct BoundVert {
     visited: bool,
     is_arc_start: bool,
     is_patch_start: bool,
+    /// Which side of a custom profile is its start.
+    is_profile_start: bool,
+    /// Boundary arcs after this vertex that continue a seam / sharp edge.
+    seam_len: usize,
+    sharp_len: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -214,6 +330,7 @@ enum MeshKind {
     Poly,
     Adj,
     TriFan,
+    Cutoff,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -246,6 +363,7 @@ struct BevVert {
     any_seam: bool,
     // Index of the first EdgeHalf; the rest follow in CCW order.
     edges: EH,
+    wires: Vec<u32>,
     vmesh: VMesh,
 }
 
@@ -268,6 +386,9 @@ struct ProfileSpacing {
 
 struct Bevel {
     bm: BMesh,
+    gn: Option<GeometryBevel>,
+    gn_miter_all: bool,
+    gn_miter_any: bool,
     p: Params,
     extra: ExtraParams,
     pro_super_r: f32,
@@ -277,6 +398,8 @@ struct Bevel {
     bvs: Vec<BevVert>,
     vert_hash: HashMap<u32, usize>,
     spacing: ProfileSpacing,
+    /// Superellipse spacing for the miter profiles of a custom-profile bevel.
+    spacing_miter: ProfileSpacing,
     face_component: Vec<u32>,
     uv_faces: HashMap<u32, u32>,
     uv_vert_maps: Vec<HashMap<u32, Vec<Vec<u32>>>>,
@@ -570,13 +693,79 @@ impl Bevel {
         Self::add_new_bound_vert(&mut self.bnd, &mut self.bvs[bv].vmesh, co)
     }
 
-    fn slide_dist(&self, e: EH, v: u32, mut d: f32) -> V3 {
-        let mut dir = sub(self.co(v), self.other_co(e, v));
+    fn slide_dist(&self, e: EH, v: u32, d: f32) -> V3 {
+        self.slide_along(self.co(v), self.other_co(e, v), d)
+    }
+
+    fn slide_along(&self, from: V3, to: V3, mut d: f32) -> V3 {
+        let mut dir = sub(from, to);
         let len = normalize(&mut dir);
         if d > len {
             d = len - (50.0 * EPSILON_D) as f32;
         }
-        madd(self.co(v), dir, -d)
+        madd(from, dir, -d)
+    }
+
+    fn other_end(&self, edge: u32, v: u32) -> u32 {
+        let [a, b] = self.ends(edge);
+        if a == v { b } else { a }
+    }
+
+    /// `edge_edge_angle_less_than_180` for two edges sharing a vertex.
+    fn angle_less_than_180(&self, e1: u32, e2: u32, f: u32) -> bool {
+        let [a, b] = self.ends(e1);
+        let [c, d] = self.ends(e2);
+        let v = if a == c || a == d { a } else if b == c || b == d { b } else { return false };
+        let dir1 = sub(self.co(self.other_end(e1, v)), self.co(v));
+        let dir2 = sub(self.co(self.other_end(e2, v)), self.co(v));
+        dot(cross(dir1, dir2), self.fno(f)) > 0.
+    }
+
+    /// `offset_meet_lines_percent_or_absolute`: the offset lines of e1 and e2
+    /// run between points slid along the neighbouring legs.
+    fn leg_offset_lines(&self, e1: EH, e2: EH, v: u32) -> [V3; 4] {
+        let (bme1, bme2) = (self.eh[e1].e, self.eh[e2].e);
+        let (v1, v2) = (self.other_end(bme1, v), self.other_end(bme2, v));
+        let fallback = [self.co(v), self.co(v1), self.co(v), self.co(v2)];
+        let (f1, f2) = (self.eh[e1].fnext, self.eh[e2].fprev);
+        if f1 == NIL || f2 == NIL {
+            return fallback;
+        }
+        let loops = |f, v| self.bm.face_vert_share_loop(f, v);
+        let [l0, l3, l4, l5] = [loops(f1, v1), loops(f2, v2), loops(f1, v), loops(f2, v)];
+        if [l0, l3, l4, l5].contains(&NIL) {
+            return fallback;
+        }
+        let l = &self.bm.loops.items;
+        let e0 = l[l0 as usize].e;
+        let e3 = l[l[l3 as usize].prev as usize].e;
+        let e4 = l[l[l4 as usize].prev as usize].e;
+        let e5 = l[l5 as usize].e;
+        // All the legs must be visible from their opposite legs.
+        if !self.angle_less_than_180(e0, bme1, f1)
+            || !self.angle_less_than_180(bme1, e4, f1)
+            || !self.angle_less_than_180(bme2, e3, f2)
+            || !self.angle_less_than_180(e5, bme2, f1)
+        {
+            return fallback;
+        }
+        let distance = |edge: u32| match self.p.offset_type {
+            OffsetType::Percent => self.p.offset * dist(self.co(self.ends(edge)[0]), self.co(self.ends(edge)[1])) / 100.,
+            _ => self.p.offset,
+        };
+        let weight = |edge: u32| {
+            if self.p.limit == Limit::Weight { self.bm.edges.items[edge as usize].weight } else { 1. }
+        };
+        let (w1, w2) = (weight(bme1), weight(bme2));
+        let slide = |edge: u32, from: u32, d: f32| {
+            self.slide_along(self.co(from), self.co(self.other_end(edge, from)), d)
+        };
+        [
+            slide(e4, v, distance(e4) * w1),
+            slide(e0, v1, distance(e0) * w1),
+            slide(e5, v, distance(e5) * w2),
+            slide(e3, v2, distance(e3) * w2),
+        ]
     }
 
     fn is_outside_edge(&self, e: EH, co: V3) -> Option<u32> {
@@ -710,12 +899,15 @@ impl Bevel {
             norm_v1 = n1;
             norm_v2 = n2;
         }
-        let norm_perp1 = normalized(cross(dir1, norm_v1));
-        let norm_perp2 = normalized(cross(dir2, norm_v2));
-        let off1a = madd(vco, norm_perp1, off_r);
-        let off1b = add(off1a, dir1);
-        let off2a = madd(vco, norm_perp2, off_l);
-        let off2b = add(off2a, dir2);
+        let [off1a, off1b, off2a, off2b] = if self.p.offset_type.along_edges() {
+            self.leg_offset_lines(e1, e2, v)
+        } else {
+            let norm_perp1 = normalized(cross(dir1, norm_v1));
+            let norm_perp2 = normalized(cross(dir2, norm_v2));
+            let off1a = madd(vco, norm_perp1, off_r);
+            let off2a = madd(vco, norm_perp2, off_l);
+            [off1a, add(off1a, dir1), off2a, add(off2a, dir2)]
+        };
         let (kind, mut meetco, isect2) = isect_line_line(off1a, off1b, off2a, off2b);
         if kind == 0 {
             return off1a;
@@ -795,7 +987,18 @@ impl Bevel {
     fn offset_on_edge_between(&self, e1: EH, e2: EH, emid: EH, v: u32) -> (bool, V3, f32) {
         let (ok1, meet1, ang1) = self.offset_meet_edge(e1, emid, v);
         let (ok2, meet2, ang2) = self.offset_meet_edge(emid, e2, v);
-        if ok1 && ok2 {
+        if self.p.offset_type.along_edges() {
+            let (from, to) = (self.co(v), self.other_co(emid, v));
+            let meet = if self.p.offset_type == OffsetType::Percent {
+                let weight = |e: EH| self.bm.edges.items[self.eh[e].e as usize].weight;
+                let wt = if self.p.limit == Limit::Weight { 0.5 * (weight(e1) + weight(e2)) } else { 1. };
+                madd(from, sub(to, from), wt * self.p.offset / 100.)
+            } else {
+                madd(from, normalized(sub(to, from)), self.p.offset)
+            };
+            let ratio = if ang1 == 0. { 1. } else { ang2.sin() / ang1.sin() };
+            (true, meet, ratio)
+        } else if ok1 && ok2 {
             let r = if ang1 == 0. {
                 1.
             } else {
@@ -865,6 +1068,104 @@ impl Bevel {
                 break;
             }
         }
+        if self.extra.mark_seam {
+            self.check_edge_data_seam_sharp_edges(bv, false);
+        }
+        if self.extra.mark_sharp {
+            self.check_edge_data_seam_sharp_edges(bv, true);
+        }
+    }
+
+    /// Records how many boundary arcs each seam (or sharp) edge must be
+    /// extended over to reach the next one around the vertex.
+    fn check_edge_data_seam_sharp_edges(&mut self, bv: usize, sharp: bool) {
+        let marked = |s: &Self, e: EH| {
+            let edge = &s.bm.edges.items[s.eh[e].e as usize];
+            if sharp { !edge.smooth } else { edge.seam }
+        };
+        let mut e = self.bvs[bv].edges;
+        for _ in 0..self.bvs[bv].edgecount {
+            if marked(self, e) {
+                break;
+            }
+            e = self.eh[e].next;
+        }
+        if !marked(self, e) {
+            return;
+        }
+        let first = e;
+        loop {
+            let mut count = 0;
+            let mut next = self.eh[e].next;
+            while !marked(self, next) && next != first {
+                count += usize::from(self.eh[next].is_bev);
+                next = self.eh[next].next;
+            }
+            if next == e || (next == first && !marked(self, first)) {
+                break;
+            }
+            let right = self.eh[e].rightv;
+            if right != NONE {
+                if sharp {
+                    self.bnd[right].sharp_len = count;
+                } else {
+                    self.bnd[right].seam_len = count;
+                }
+            }
+            e = next;
+            if e == first {
+                break;
+            }
+        }
+    }
+
+    /// bevel_extend_edge_data: carries seam / sharp marks around the outer
+    /// ring of one vertex mesh.
+    fn extend_edge_data(&mut self, bv: usize) {
+        let vm = &self.bvs[bv].vmesh;
+        if vm.kind == MeshKind::TriFan || self.bvs[bv].selcount < 2 {
+            return;
+        }
+        let (count, seg, boundstart) = (vm.count, vm.seg, vm.boundstart);
+        for sharp in [false, true] {
+            let (mut current, mut start) = (boundstart, boundstart);
+            // A chain that skips its start would never come back to it.
+            for _ in 0..2 * count {
+                let length = if sharp { self.bnd[current].sharp_len } else { self.bnd[current].seam_len };
+                if length > 0 {
+                    if self.bnd[boundstart].seam_len == 0 && start == boundstart {
+                        start = current;
+                    }
+                    let from = self.bnd[current].index;
+                    for i in from..from + length {
+                        let mut a = self.vm_vert(bv, i % count, 0, 0);
+                        for k in 1..=seg {
+                            let b = if k == seg {
+                                self.vm_vert(bv, (i + 1) % count, 0, 0)
+                            } else {
+                                self.vm_vert(bv, i % count, 0, k)
+                            };
+                            let edge = self.bm.edge_exists(a, b);
+                            if edge != NIL {
+                                let edge = &mut self.bm.edges.items[edge as usize];
+                                if sharp {
+                                    edge.smooth = false;
+                                } else {
+                                    edge.seam = true;
+                                }
+                            }
+                            a = b;
+                        }
+                        current = self.bnd[current].next;
+                    }
+                } else {
+                    current = self.bnd[current].next;
+                }
+                if current == start {
+                    break;
+                }
+            }
+        }
     }
 
     fn place(&mut self, bv: usize, construct: bool, existing: BV, co: V3) -> BV {
@@ -917,8 +1218,13 @@ impl Bevel {
                 self.set_bound_vert_seams(bv);
             }
         } else {
+            let leg_slide = self.p.offset_type.along_edges();
             let prev = self.eh[e].prev;
-            let co = self.offset_meet(prev, e, v, self.eh[e].fprev, false, NONE);
+            let co = if leg_slide {
+                self.slide_dist(prev, v, self.eh[e].offset_l)
+            } else {
+                self.offset_meet(prev, e, v, self.eh[e].fprev, false, NONE)
+            };
             let b = self.place(bv, construct, self.eh[e].leftv, co);
             if construct {
                 self.bnd[b].efirst = prev;
@@ -930,7 +1236,11 @@ impl Bevel {
             }
             e = self.eh[e].next;
             let prev = self.eh[e].prev;
-            let co = self.offset_meet(prev, e, v, self.eh[e].fprev, false, NONE);
+            let co = if leg_slide {
+                self.slide_dist(e, v, self.eh[prev].offset_r)
+            } else {
+                self.offset_meet(prev, e, v, self.eh[e].fprev, false, NONE)
+            };
             let b = self.place(bv, construct, self.eh[e].leftv, co);
             if construct {
                 self.bnd[b].efirst = prev;
@@ -940,7 +1250,7 @@ impl Bevel {
                 self.eh[prev].rightv = b;
             }
             let mut d = self.eh[efirst].offset_l_spec;
-            if self.p.profile < 0.25 {
+            if self.extra.custom_profile.is_some() || self.p.profile < 0.25 {
                 d *= 2f32.sqrt();
             }
             e = self.eh[e].next;
@@ -974,9 +1284,22 @@ impl Bevel {
         }
     }
 
+    fn miter_corner(&self, e: EH, v: u32) -> Option<usize> {
+        let face = self.eh[e].fnext;
+        if face == NIL { return None; }
+        let f = &self.bm.faces.items[face as usize];
+        let mut corner = f.l_first;
+        for _ in 0..f.len {
+            let lp = &self.bm.loops.items[corner as usize];
+            if lp.v == v { return Some(corner as usize); }
+            corner = lp.next;
+        }
+        None
+    }
+
     fn adjust_miter_coords(&mut self, bv: usize, emiter: EH) {
         let v1 = self.eh[emiter].rightv;
-        let v3 = if self.p.miter_outer == Miter::Patch {
+        let v3 = if self.bnd[v1].is_patch_start {
             self.bnd[self.bnd[v1].next].next
         } else {
             self.bnd[v1].next
@@ -989,15 +1312,16 @@ impl Bevel {
         }
         let v = self.bvs[bv].v;
         let edge_dir = normalized(sub(self.co(v), self.other_co(emiter, v)));
-        let d = self.p.offset / (self.p.seg as f32 / 2.);
+        let d = if self.gn.is_some() { self.eh[emiter].offset_l } else { self.p.offset }
+            / (self.p.seg as f32 / 2.);
         let line_p = madd(co2, edge_dir, d);
         let co1 = isect_line_plane(co2, line_p, self.bnd[v1prev].co, edge_dir).unwrap_or(line_p);
         self.bnd[v1].co = co1;
         let emiter_other = self.bnd[v3].elast;
         let edge_dir = normalized(sub(self.co(v), self.other_co(emiter_other, v)));
         let line_p = madd(co2, edge_dir, d);
-        // A failed second intersection leaves co3 unset in Blender.
-        let co3 = isect_line_plane(co2, line_p, self.bnd[v3next].co, edge_dir).unwrap_or([0.; 3]);
+        let co3 = isect_line_plane(co2, line_p, self.bnd[v3next].co, edge_dir)
+            .unwrap_or(if self.gn.is_some() { line_p } else { [0.; 3] });
         self.bnd[v3].co = co3;
     }
 
@@ -1011,11 +1335,14 @@ impl Bevel {
                 let e = self.bnd[v].efirst;
                 if e != emiter {
                     let co = self.bnd[v].co;
+                    let spread = self.gn.as_ref().map_or(self.p.spread, |gn| {
+                        self.miter_corner(e, bmv).map_or(0., |corner| gn.spread[corner])
+                    });
                     let dir = normalized(sub(self.other_co(e, bmv), self.co(bmv)));
-                    self.bnd[v].co = madd(co, dir, self.p.spread);
+                    self.bnd[v].co = madd(co, dir, spread);
                     let e = self.bnd[v3].elast;
                     let dir = normalized(sub(self.other_co(e, bmv), self.co(bmv)));
-                    self.bnd[v3].co = madd(co, dir, self.p.spread);
+                    self.bnd[v3].co = madd(co, dir, spread);
                 }
                 v = self.bnd[v3].next;
             } else {
@@ -1031,21 +1358,11 @@ impl Bevel {
     /// edge at distance `offset` (scaled by per-vertex weight when present).
     fn build_boundary_vertex_only(&mut self, bv: usize, construct: bool) {
         let v = self.bvs[bv].v;
-        let vco = self.co(v);
-        let weight = self
-            .extra
-            .vert_weights
-            .as_ref()
-            .and_then(|w| w.get(v as usize).copied())
-            .unwrap_or(1.0);
-        let offset = self.p.offset * weight;
         let first = self.bvs[bv].edges;
         let count = self.bvs[bv].edgecount;
         for i in 0..count {
             let e = first + i;
-            let other = self.other_co(e, v);
-            let dir = normalized(sub(other, vco));
-            let co = madd(vco, dir, offset);
+            let co = self.slide_dist(e, v, self.eh[e].offset_l);
             if construct {
                 let bndv = self.new_bound_vert(bv, co);
                 self.bnd[bndv].efirst = e;
@@ -1134,6 +1451,8 @@ impl Bevel {
             // An on-edge placement that is not a compromise still moves co.
             let co = if in_plane == 0 && not_in_plane == 0 {
                 self.offset_meet(e, e2, v, fnext, false, NONE)
+            } else if self.gn.is_some() {
+                self.offset_meet(e, e2, v, NIL, true, NONE)
             } else if not_in_plane > 0 {
                 if self.p.loop_slide
                     && not_in_plane == 1
@@ -1162,10 +1481,16 @@ impl Bevel {
                 self.offset_meet(e, e2, v, fnext, false, NONE)
             };
             let ang_kind = self.edges_angle_kind(e, e2, v);
-            let special =
-                (miter_outer != Miter::Sharp && emiter == NONE && ang_kind == AngleKind::Larger)
-                    || (miter_inner != Miter::Sharp && ang_kind == AngleKind::Smaller);
-            let patch = ang_kind == AngleKind::Larger && miter_outer == Miter::Patch;
+            let (outer, inner, patch) = if let Some(gn) = &self.gn {
+                let any = self.gn_miter_all || (self.gn_miter_any
+                    && self.miter_corner(e, v).is_some_and(|corner| gn.miter[corner]));
+                (any, any, true)
+            } else {
+                (miter_outer != Miter::Sharp, miter_inner != Miter::Sharp, miter_outer == Miter::Patch)
+            };
+            let outer = outer && emiter == NONE && ang_kind == AngleKind::Larger;
+            let special = outer || (inner && ang_kind == AngleKind::Smaller);
+            let patch = outer && patch;
             if construct {
                 let bndv = self.new_bound_vert(bv, co);
                 self.bnd[bndv].efirst = e;
@@ -1272,7 +1597,7 @@ impl Bevel {
                 break;
             }
         }
-        if miter_inner != Miter::Sharp {
+        if miter_inner != Miter::Sharp || self.gn_miter_any {
             self.adjust_miter_inner_coords(bv, emiter);
         }
         if emiter != NONE {
@@ -1281,11 +1606,14 @@ impl Bevel {
         if construct {
             self.set_bound_vert_seams(bv);
             let seg = self.eh[efirst].seg;
+            let cutoff = self.extra.cutoff;
             let vm = &mut self.bvs[bv].vmesh;
             vm.kind = if vm.count == 2 {
                 MeshKind::None
             } else if seg == 1 {
                 MeshKind::Poly
+            } else if cutoff {
+                MeshKind::Cutoff
             } else {
                 MeshKind::Adj
             };

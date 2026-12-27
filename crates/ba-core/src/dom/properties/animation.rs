@@ -167,7 +167,7 @@ pub(super) fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Bone", "select") => Bit("flag", 1 << 0),
         ("Bone", "select_head") => Bit("flag", 1 << 1),
         ("Bone", "select_tail") => Bit("flag", 1 << 2),
-        ("Bone", "hide") => Bit("flag", 1 << 6),
+        ("Bone", "hide") => Bit("flag", 1 << 10),
         ("Bone", "hide_edit") => Bit("flag", 1 << 10),
         ("Bone", "use_connect") => Bit("flag", 1 << 4),
         ("Bone", "use_deform") => InvBit("flag", 1 << 12),
@@ -644,6 +644,10 @@ pub(super) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Option<Valu
 
 pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, value: &Value) -> Result<bool> {
     let v = e.value(h)?;
+    if matches!(v.ty(), "Bone" | "bPoseChannel") && path == "name" {
+        e.set_armature_bone_name(h, value.as_str().ok_or_else(|| ShimError::value("expected a bone name"))?)?;
+        return Ok(true);
+    }
     if v.ty() == "Bone" && matches!(path, "head" | "tail" | "roll") {
         return Err(ShimError::read_only(path));
     }

@@ -1,7 +1,7 @@
 //! End-to-end `ba-core` parity tests for varying-topology `MESH_SEQUENCE_CACHE`
 //! (Alembic Ogawa `.abc` and OpenUSD `.usda` / `.usdc`), including forward and
 //! backward seeks, empty frames, `CacheFile` timing controls, `is_sequence`,
-//! archive-cache invalidation, and `BAMOT001` velocity-based motion blur.
+//! archive-cache invalidation, and renderer-ready evaluated velocity.
 
 use ba_core::dom::{Kind, NativeEngine, ResetSpec, mesh::MeshGeometry};
 use serde_json::json;
@@ -65,87 +65,22 @@ fn setup_cached_scene(
     NativeEngine::open(&blend_path).expect("reopen")
 }
 
-struct DecodedMotionRecord {
-    name: String,
-    times: Vec<f32>,
-    vertices: usize,
-    /// `positions[step][vertex]`
-    positions: Vec<Vec<[f32; 3]>>,
+fn render_velocity(eng: &NativeEngine) -> Vec<[f32; 3]> {
+    velocity_column(eng).expect("evaluated mesh velocity")
 }
 
-fn decode_bamot(eng: &NativeEngine) -> Vec<DecodedMotionRecord> {
-    let snap = eng.snapshot();
-    let scene = ba_core::scene::rebuild(&snap).expect("rebuild");
-    let mut out = Vec::new();
-    for data in scene.assets.0.values() {
-        if !data.starts_with(b"BAMOT001") {
-            continue;
-        }
-        let mut pos = 8;
-        let _frame = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        let _sub = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        let n_samples = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let mut times = Vec::with_capacity(n_samples);
-        for _ in 0..n_samples {
-            times.push(f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()));
-            pos += 4;
-        }
-        let n_recs = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        for _ in 0..n_recs {
-            let nlen = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            let name = String::from_utf8(data[pos..pos + nlen].to_vec()).unwrap();
-            pos += nlen;
-            let flags = data[pos];
-            pos += 1;
-            let stride = data[pos] as usize;
-            pos += 1;
-            pos += 12 * 4; // center affine
-            let rec_times: Vec<f32> = times.iter().copied().step_by(stride).collect();
-            let steps = rec_times.len();
-            if flags & 1 != 0 {
-                pos += steps * 12 * 4;
-            }
-            if flags & 2 != 0 {
-                let vertices = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                let mut positions = Vec::with_capacity(steps);
-                for _ in 0..steps {
-                    let mut step_pts = Vec::with_capacity(vertices);
-                    for _ in 0..vertices {
-                        let x = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-                        let y = f32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-                        let z = f32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
-                        pos += 12;
-                        step_pts.push([x, y, z]);
-                    }
-                    positions.push(step_pts);
-                }
-                if flags & 4 != 0 {
-                    let shaded = if flags & 8 != 0 {
-                        let c =
-                            u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                        pos += 4;
-                        c
-                    } else {
-                        vertices
-                    };
-                    pos += steps * shaded * 12;
-                }
-                out.push(DecodedMotionRecord {
-                    name,
-                    times: rec_times,
-                    vertices,
-                    positions,
-                });
-            }
-        }
-    }
-    out
+fn velocity_column(eng: &NativeEngine) -> Option<Vec<[f32; 3]>> {
+    let mut scene = ba_core::scene::rebuild(&eng.snapshot()).expect("rebuild");
+    let label = scene.resources.string(".ba_pv.velocity").unwrap();
+    let (mesh, attr) = scene.meshes.values().find_map(|mesh| {
+        mesh.attrs.iter().find(|a| a.name == label).map(|a| (mesh, a))
+    })?;
+    assert_eq!(attr.domain, 1);
+    assert_eq!(attr.count as usize, mesh.positions.len());
+    let bytes = scene.resources.bytes(attr.data).unwrap();
+    Some(bytes.chunks_exact(16).map(|row| {
+        std::array::from_fn(|i| f32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap()))
+    }).collect())
 }
 
 #[test]
@@ -280,7 +215,7 @@ fn depsgraph_update_rereads_archive_with_unchanged_stamp() {
 }
 
 #[test]
-fn velocity_motion_blur_emits_bamot001_without_actions() {
+fn velocity_reaches_render_mesh_after_subdivision() {
     for (filename, bytes, obj_path) in [
         ("frac.abc", ABC_FRAC, "/Frac/Frac"),
         ("frac.usdc", USDC_FRAC, "/root/Frac/Frac"),
@@ -293,22 +228,9 @@ fn velocity_motion_blur_emits_bamot001_without_actions() {
             .expect("enable motion blur");
         // Frame 2 has 8 verts and velocity = (0, 4, 1) in units/second.
         eng.frame_set(2).unwrap();
-        let recs = decode_bamot(&eng);
-        let rec = recs
-            .iter()
-            .find(|r| r.name == "FracObj")
-            .unwrap_or_else(|| panic!("{filename}: missing BAMOT001 record for FracObj"));
-        assert_eq!(rec.vertices, 8, "{filename} motion verts");
-        assert!(rec.times.len() >= 3, "{filename} motion steps");
-        let zero = rec.times.iter().position(|&t| t == 0.0).expect("t=0");
-        let center = &rec.positions[zero];
-        for (si, &dt) in rec.times.iter().enumerate() {
-            let p = rec.positions[si][0];
-            let c = center[0];
-            assert!((p[0] - c[0]).abs() < 1e-5, "{filename} x at dt={dt}");
-            assert!((p[1] - (c[1] + 4.0 * dt)).abs() < 1e-5, "{filename} y at dt={dt}");
-            assert!((p[2] - (c[2] + 1.0 * dt)).abs() < 1e-5, "{filename} z at dt={dt}");
-        }
+        let base = render_velocity(&eng);
+        assert_eq!(base.len(), 8, "{filename}");
+        assert_eq!(base[0], [0., 4., 1.], "{filename}");
 
         // Switch velocity_unit = FRAME (24 fps) and velocity_scale = 2.0 -> 48x!
         let cf = eng.find(Kind::CacheFile, "FracCache").unwrap();
@@ -317,25 +239,29 @@ fn velocity_motion_blur_emits_bamot001_without_actions() {
         let mod_h = eng.modifiers(ob).unwrap()[0];
         eng.set_json(mod_h, "velocity_scale", json!(2.0)).unwrap();
         eng.frame_set(2).unwrap();
-        let recs2 = decode_bamot(&eng);
-        let rec2 = recs2.iter().find(|r| r.name == "FracObj").expect("rec2");
-        let dt_last = *rec2.times.last().unwrap();
-        let p_last = rec2.positions.last().unwrap()[0];
-        let p_zero = rec2.positions[rec2.times.iter().position(|&t| t == 0.0).unwrap()][0];
-        assert!(
-            (p_last[1] - (p_zero[1] + 192.0 * dt_last)).abs() < 1e-3,
-            "{filename} FRAME*2 y: got {}, want {}",
-            p_last[1],
-            p_zero[1] + 192.0 * dt_last
-        );
+        assert_eq!(render_velocity(&eng)[0], [0., 192., 48.], "{filename}");
 
-        // velocity_scale = 0.0 disables velocity motion blur.
+        eng.create_modifier(ob, "SUBSURF", "After cache").unwrap();
+        eng.frame_set(2).unwrap();
+        let subdivided = render_velocity(&eng);
+        assert!(subdivided.len() > base.len(), "{filename}: topology did not change");
+        assert!(subdivided.iter().all(|v| v.iter().zip([0., 192., 48.])
+            .all(|(actual, expected)| (actual - expected).abs() < 1e-4)),
+            "{filename}: velocity lost during subdivision");
+
+        // A zero scale drops Alembic's velocity, as Blender does, and zeroes USD's. Neither
+        // may import moving neighbors.
         eng.set_json(mod_h, "velocity_scale", json!(0.0)).unwrap();
         eng.frame_set(2).unwrap();
-        assert!(
-            decode_bamot(&eng).iter().all(|r| r.name != "FracObj"),
-            "{filename}: velocity_scale=0 should not emit motion record"
-        );
+        match velocity_column(&eng) {
+            None => assert_eq!(filename, "frac.abc"),
+            Some(values) => {
+                assert_eq!(filename, "frac.usdc");
+                assert!(values.iter().all(|&v| v == [0.; 3]));
+            }
+        }
+        let scene = ba_core::scene::rebuild(&eng.snapshot()).expect("rebuild");
+        assert!(!scene.assets.0.values().any(|data| data.starts_with(b"BAMOT001")), "{filename}");
     }
 }
 #[test]

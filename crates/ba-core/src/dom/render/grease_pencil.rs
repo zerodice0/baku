@@ -1,12 +1,12 @@
 //! Rasterize Grease Pencil in camera space and merge its premultiplied layer buffers
 //! before display color management. The Cycles graph never contains ink geometry.
 use super::{Camera, NativeEngine, Projection, RenderOutput, Result, Snapshot, snapshot_camera};
-use crate::blend_bridge::BlendSidecar;
+use crate::blend_bridge::{BlendSidecar, grease_nodes};
 use crate::dom::grease_pencil_splines::Spline;
 use crate::preview_raster::Frame;
 use ba_blend::{Blend, Value, grease_pencil as gp};
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 #[path = "grease_pencil_build.rs"]
 mod build;
@@ -32,9 +32,10 @@ mod modifiers;
 mod stamps;
 #[path = "grease_pencil_time.rs"]
 mod time;
+pub(crate) use time::{evaluated_keys,node_input_frame,node_input_modifier_layers};
 #[path = "grease_pencil_topology.rs"]
 mod topology;
-pub(in crate::dom) use evaluated::drawing as evaluated_drawing;
+pub(in crate::dom) use evaluated::{drawing as evaluated_drawing,layer_drawings as evaluated_layer_drawings};
 
 #[derive(Clone)]
 pub(in crate::dom) struct Point {
@@ -171,7 +172,7 @@ impl Default for Pixel {
     }
 }
 struct InkLayer<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     opacity: f32,
     mode: i64,
     masks: Vec<(&'a str, bool)>,
@@ -328,29 +329,86 @@ impl DrawingCache {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DrawingColumn<'a> {
+    Authored(gp::Attribute<'a>),
+    Evaluated(grease_nodes::InkColumn<'a>),
+}
+
+impl DrawingColumn<'_> {
+    fn int(self, index: usize) -> Option<i32> {
+        match self { Self::Authored(a) => a.int(index), Self::Evaluated(a) => a.int(index) }
+    }
+
+    fn float<const N: usize>(self, index: usize) -> Option<[f32; N]> {
+        match self { Self::Authored(a) => a.float(index), Self::Evaluated(a) => a.float(index) }
+    }
+}
+
 fn strokes(v: Value<'_>, layer: Option<Value<'_>>, groups: usize) -> Option<Drawing> {
     let mut weight_vertices = layer.into_iter().flat_map(|data| data.array("data"));
-    let offset = gp::offsets(v)?;
-    if offset.len() == 1 {
-        return Some(Drawing::default());
-    }
-    let attr = |name| gp::attr(v, gp::GEOMETRY, name);
+    let offsets = gp::offsets(v)?;
+    if offsets.len() == 1 { return Some(Drawing::default()); }
+    let attr = |name: &'static str| gp::attr(v, gp::GEOMETRY, name);
     let position = attr("position")?;
+    let color = [attr("vertex_color"), attr("fill_color")];
+    let cyclic = attr("cyclic");
+    let curves = decode_strokes(&offsets[1..], |name| attr(name).map(DrawingColumn::Authored),
+        |k| position.float(k).unwrap_or_default(),
+        |fill, k| color[usize::from(fill)].and_then(|a| a.color(k)),
+        |k| cyclic.and_then(|a| a.int(k)).is_some_and(|v| v != 0),
+        |curve, _| Spline::read(v, curve, &offsets),
+        |_| weight_vertices.next().map(|v| {
+            let mut a: Vec<_> = v.array("dw")
+                .take(v.int("totweight").clamp(0, groups as i64) as usize)
+                .filter_map(|w| {
+                    let i = usize::try_from(w.int("def_nr")).ok()?;
+                    let x = w.float("weight");
+                    (i < groups && x.is_finite() && x > 0.).then_some((i, x))
+                }).collect();
+            a.sort_unstable_by_key(|x| x.0);
+            a
+        }).unwrap_or_default()
+    );
+    Some(Drawing { curves, has_weights: layer.is_some() })
+}
+
+fn evaluated_strokes(drawing: grease_nodes::InkDrawingView<'_>) -> Vec<Stroke> {
+    let weights = drawing.column("nurbs_weight");
+    decode_strokes(drawing.ends(), |name| drawing.column(name).map(DrawingColumn::Evaluated),
+        |i| drawing.positions()[i], |fill, i| drawing.color(fill, i), |i| drawing.cyclic(i),
+        |i, range| Spline::read_columns(i, range,
+            |name, j, default| {
+                if name == "cyclic" { i32::from(drawing.cyclic(j)) }
+                else { drawing.column(name).and_then(|a| a.int(j)).unwrap_or(default) }
+            },
+            |name, j| drawing.column(name)?.float(j),
+            weights.map(|a| move |j| a.float::<1>(j).map_or(1., |w| w[0])),
+            |_, _| drawing.knots(i).map(<[f32]>::to_vec),
+        ),
+        |_| Vec::new(),
+    )
+}
+
+fn decode_strokes<'a>(
+    ends: &[usize], attr: impl Fn(&'static str) -> Option<DrawingColumn<'a>>,
+    position: impl Fn(usize) -> [f32; 3], color: impl Fn(bool, usize) -> Option<[f32; 4]>,
+    cyclic: impl Fn(usize) -> bool,
+    spline: impl Fn(usize, std::ops::Range<usize>) -> Spline,
+    mut weights: impl FnMut(usize) -> Vec<(usize, f32)>,
+) -> Vec<Stroke> {
     let radius = attr("radius");
     let opacity = attr("opacity");
     let rotation = attr("rotation");
-    let color = attr("vertex_color");
-    let cyclic = attr("cyclic");
     let material = attr("material_index");
     let fill_id = attr("fill_id");
     let fill_opacity = attr("fill_opacity");
-    let fill_color = attr("fill_color");
     let hide = attr("hide_stroke");
     let guides = attr(".is_fill_guide");
     let softness = attr("softness");
     let aspect = attr("aspect_ratio");
-    let start = attr("start_cap");
-    let end = attr("end_cap");
+    let start_cap = attr("start_cap");
+    let end_cap = attr("end_cap");
     let miter = attr("miter_angle");
     let time = attr("delta_time");
     let init_time = attr("init_time");
@@ -359,66 +417,43 @@ fn strokes(v: Value<'_>, layer: Option<Value<'_>>, groups: usize) -> Option<Draw
     let uv_translation = attr("uv_translation");
     let u_scale = attr("u_scale");
     let u_translation = attr("u_translation");
-    let i =
-        |a: Option<gp::Attribute<'_>>, idx, default| a.and_then(|a| a.int(idx)).unwrap_or(default);
-    let f = |a: Option<gp::Attribute<'_>>, idx, default| {
+    let i = |a: Option<DrawingColumn<'_>>, idx, default| a.and_then(|a| a.int(idx)).unwrap_or(default);
+    let f = |a: Option<DrawingColumn<'_>>, idx, default| {
         a.and_then(|a| a.float::<1>(idx)).map_or(default, |x| x[0])
     };
-    Some(Drawing {
-        has_weights: layer.is_some(),
-        curves: offset
-            .windows(2)
-            .enumerate()
-            .map(|(j, w)| {
+    let mut start = 0;
+    ends.iter().enumerate().filter_map(|(j, &end)| {
+                let range = std::mem::replace(&mut start, end)..end;
+                if range.is_empty() { return None; }
                 let material_index = i(material, j, 0);
-                let points = (w[0]..w[1])
-                    .map(|k| Point {
-                        xyz: Vec3::from_array(position.float(k).unwrap_or([0.; 3])),
-                        radius: f(radius, k, 0.01),
-                        opacity: f(opacity, k, 1.),
-                        color: Vec4::from_array(color.and_then(|a| a.color(k)).unwrap_or([0.; 4])),
-                        rotation: f(rotation, k, 0.),
-                        miter: f(miter, k, 0.),
-                        u: 0.,
-                        time: f(time, k, 0.),
-                        origin: evaluated::Origin::None,
-                        weights: weight_vertices
-                            .next()
-                            .map(|v| {
-                                let mut a: Vec<_> = v
-                                    .array("dw")
-                                    .take(v.int("totweight").clamp(0, groups as i64) as usize)
-                                    .filter_map(|w| {
-                                        let i = usize::try_from(w.int("def_nr")).ok()?;
-                                        let x = w.float("weight");
-                                        (i < groups && x.is_finite() && x > 0.)
-                                            .then_some((i, x))
-                                    })
-                                    .collect();
-                                a.sort_unstable_by_key(|x| x.0);
-                                a
-                            })
-                            .unwrap_or_default(),
-                    })
-                    .collect();
-                Stroke {
+                let points = range.clone().map(|k| Point {
+                    xyz: Vec3::from_array(position(k)),
+                    radius: f(radius, k, 0.01),
+                    opacity: f(opacity, k, 1.),
+                    color: Vec4::from_array(color(false, k).unwrap_or([0.; 4])),
+                    rotation: f(rotation, k, 0.),
+                    miter: f(miter, k, 0.),
+                    u: 0.,
+                    time: f(time, k, 0.),
+                    origin: evaluated::Origin::None,
+                    weights: weights(k),
+                }).collect();
+                Some(Stroke {
                     points,
                     material_index,
                     fill_id: if i(guides, j, 0) == 0 { i(fill_id, j, 0) } else { 0 },
-                    spline: Spline::read(v, j, &offset),
-                    cyclic: i(cyclic, j, 0) != 0,
+                    spline: spline(j, range),
+                    cyclic: cyclic(j),
                     hidden: i(hide, j, 0) != 0 && i(guides, j, 0) == 0,
                     shape: 0,
                     placement: stamps::Placement::Points,
                     random: stamps::Random::default(),
-                    cap: [i(start, j, 0) == 0, i(end, j, 0) == 0],
+                    cap: [i(start_cap, j, 0) == 0, i(end_cap, j, 0) == 0],
                     softness: f(softness, j, 0.),
                     aspect: f(aspect, j, 1.),
                     fill: Vec4::W,
                     line: Vec4::W,
-                    fill_vertex: Vec4::from_array(
-                        fill_color.and_then(|a| a.color(j)).unwrap_or([0.; 4]),
-                    ),
+                    fill_vertex: Vec4::from_array(color(true, j).unwrap_or([0.; 4])),
                     fill_opacity: f(fill_opacity, j, 1.),
                     hide_material: false,
                     hold: [false; 2],
@@ -440,10 +475,8 @@ fn strokes(v: Value<'_>, layer: Option<Value<'_>>, groups: usize) -> Option<Draw
                     overlap: false,
                     init_time: f(init_time, j, 0.),
                     source_curve: j,
-                }
-            })
-            .collect(),
-    })
+                })
+    }).collect()
 }
 fn evaluated_polyline(stroke: &mut Stroke) {
     let mut out = Vec::new();
@@ -513,6 +546,28 @@ fn modifier_warning(warnings: &mut Vec<String>, object: Value<'_>, m: Value<'_>,
         ),
     );
 }
+type InkTextures = [Option<Arc<material::Texture>>; 2];
+
+fn ink_materials<'a>(
+    file: &'a Blend<'a>, material_ids: &[u64],
+    textures: &mut HashMap<u64, InkTextures>, images: &mut HashMap<u64, Option<Arc<material::ImageTexture>>>,
+    path: &std::path::Path,
+) -> (Vec<Option<Value<'a>>>, Vec<InkTextures>) {
+    let mats: Vec<_> = material_ids.iter().map(|&old| file.get(old).and_then(|m| m.follow("gp_style"))).collect();
+    let sampled = mats.iter().map(|m| m.map_or_else(Default::default, |m| {
+        textures.entry(m.old()).or_insert_with(|| [
+            material::Texture::read(m, false, path, images),
+            material::Texture::read(m, true, path, images),
+        ]).clone()
+    })).collect();
+    (mats, sampled)
+}
+
+enum InkLayerSource<'a, 'g> {
+    Authored(usize, Value<'a>),
+    Evaluated(grease_nodes::InkLayerView<'g>),
+}
+
 fn collect<'a>(
     engine: &NativeEngine,
     side: &'a BlendSidecar,
@@ -529,7 +584,10 @@ fn collect<'a>(
         .ok()
         .and_then(|h| engine.value(h).ok());
     let frame = snapshot.root_record().frame;
-    let mut poses = deform::PoseCache::new(file, frame as f32 + snapshot.root_record().subframe);
+    let outline_view = scene.and_then(|scene| entity_matrix(side, snapshot, scene.ptr("camera")))
+        .map(|camera| camera.inverse()).filter(|m| m.is_finite());
+    let dir = engine.doc.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut poses = deform::PoseCache::new(file, dir, frame as f32 + snapshot.root_record().subframe);
     let mut output = Vec::new();
     let mut images = HashMap::new();
     let mut texture_slots = HashMap::new();
@@ -558,25 +616,7 @@ fn collect<'a>(
             / 3.)
             .sqrt();
         let material_ids = crate::dom::shader_slots::object_materials_value(file, object);
-        let mats: Vec<_> = material_ids.iter()
-            .map(|&old| file.get(old).and_then(|m| m.follow("gp_style")))
-            .collect();
-        let textures = mats
-            .iter()
-            .map(|m| {
-                m.map_or([None, None], |m| {
-                    texture_slots
-                        .entry(m.old())
-                        .or_insert_with(|| {
-                            [
-                                material::Texture::read(m, false, &engine.doc.path, &mut images),
-                                material::Texture::read(m, true, &engine.doc.path, &mut images),
-                            ]
-                        })
-                        .clone()
-                })
-            })
-            .collect::<Vec<_>>();
+        let (mats, textures) = ink_materials(file, &material_ids, &mut texture_slots, &mut images, &engine.doc.path);
         for (mat, textures) in mats.iter().zip(&textures) {
             if let Some(mat) = mat {
                 for (i, style, kind, field, label) in [
@@ -604,15 +644,24 @@ fn collect<'a>(
                 }
             }
         }
+        let modifier_mode = if preview { 1 } else { 2 };
+        let evaluated = match grease_nodes::evaluated_ink(file, object.old(), frame, modifier_mode,
+            |id| entity_matrix(side, snapshot, id)) {
+            Ok(evaluated) => evaluated,
+            Err(error) => {
+                push_warning(warnings, object, &format!("Geometry Nodes: {error:#}"));
+                None
+            }
+        };
         let mods: Vec<_> = object
             .list("modifiers")
-            .filter(|m| m.int("modifier.mode") & if preview { 1 } else { 2 } != 0)
+            .filter(|m| m.int("modifier.mode") & modifier_mode != 0)
             .take(gp::MAX_RECORDS)
             .collect();
         let mut ink = InkObject {
             layers: Vec::new(),
             effects: fx::read(object, model, project, preview, scene, side, snapshot),
-            order3d: data.int("flag") & 4 != 0,
+            order3d: evaluated.as_ref().map_or_else(|| data.int("flag") & 4 != 0, |g| g.order_3d()),
             in_front: preview && object.int("dtx") & 64 != 0,
             depth: -project.view.transform_point3(model.w_axis.truncate()).z,
             normal: Vec3::ZERO,
@@ -622,11 +671,25 @@ fn collect<'a>(
         let inverse_model = if lit { model.inverse() } else { Mat4::IDENTITY };
         let tint = gp::attr(data, gp::LAYER_ATTRIBUTES, "tint_color");
         let offset = gp::attr(data, gp::LAYER_ATTRIBUTES, "radius_offset");
-        for (layer_index, layer) in gp::nodes(root)
-            .into_iter()
-            .filter(|l| l.ty() == gp::LAYER)
-            .enumerate()
-        {
+        let authored = if evaluated.is_none() { gp::nodes(root) } else { Vec::new() };
+        let authored = authored.into_iter().filter(|l| l.ty() == gp::LAYER).enumerate()
+            .map(|(i, layer)| InkLayerSource::Authored(i, layer));
+        let generated = evaluated.iter().flat_map(|g| g.layers()).map(InkLayerSource::Evaluated);
+        for source in authored.chain(generated) {
+            let (name, opacity, blend_mode, layer, world, mut strokes) = match source {
+                InkLayerSource::Evaluated(row) => {
+                    let source = row.source.and_then(|id| file.get(id));
+                    if source.is_some_and(|l| !layer_name.is_empty() && !l.string("viewlayername").is_empty()
+                        && l.string("viewlayername") != layer_name) { continue; }
+                    let Some(drawing) = row.drawing else { continue; };
+                    let (mats, textures) = ink_materials(file, drawing.materials(), &mut texture_slots, &mut images, &engine.doc.path);
+                    let mut strokes = evaluated_strokes(drawing);
+                    for stroke in &mut strokes {
+                        stroke.set_material(stroke.material_index, &mats, &textures);
+                    }
+                    (Cow::Owned(row.name.to_owned()), row.opacity, i64::from(row.blend_mode), source, model * row.transform, strokes)
+                }
+                InkLayerSource::Authored(layer_index, layer) => {
             if layer.int("base.flag") & 1 != 0 {
                 continue;
             }
@@ -763,38 +826,19 @@ fn collect<'a>(
                 }
             }
             let world = parent * local;
-            if !world.is_finite() {
-                push_warning(
-                    warnings,
-                    object,
-                    &format!(
-                        "non-finite transform on layer '{}'",
-                        layer.string("base.name")
-                    ),
-                );
-                continue;
-            }
-            let masks = if layer.int("base.flag") & 128 != 0 {
-                Vec::new()
-            } else {
-                layer
-                    .list("masks")
-                    .filter(|m| m.int("flag") & 1 == 0)
-                    .take(gp::MAX_RECORDS)
-                    .map(|m| (m.string("layer_name"), m.int("flag") & 2 != 0))
-                    .collect()
-            };
             let tint = Vec4::from_array(tint.and_then(|a| a.float(layer_index)).unwrap_or([0.; 4]));
             let radius_offset = offset
                 .and_then(|a| a.float::<1>(layer_index))
                 .map_or(0., |a| a[0]);
+            let has_outline = outline_view.is_some() && mods.iter().any(|m|
+                m.ty() == "GreasePencilOutlineModifierData" && modifiers::allow_layer(*m, layer, data, layer_index));
             for s in &mut strokes {
                 for p in &mut s.points {
                     p.radius += radius_offset;
                     p.color = modifiers::blend_vertex(p.color, tint);
                 }
                 s.fill_vertex = modifiers::blend_vertex(s.fill_vertex, tint);
-                if matches!(s.spline, Spline::Bezier { .. } | Spline::Nurbs { .. }) {
+                if !has_outline && matches!(s.spline, Spline::Bezier { .. } | Spline::Nurbs { .. }) {
                     evaluated_polyline(s);
                 }
             }
@@ -807,6 +851,7 @@ fn collect<'a>(
                 &timeline,
                 object,
                 model,
+                outline_view.map(|camera| camera * world),
                 |old| entity_matrix(side, snapshot, old),
                 &mut poses,
                 &groups,
@@ -816,10 +861,23 @@ fn collect<'a>(
                 &textures,
                 &mut lineart,
                 &mut strokes,
+                |_,_|{},
                 |m, detail| modifier_warning(warnings, object, m, detail),
             );
+                    (Cow::Borrowed(layer.string("base.name")), layer.float("opacity"), layer.int("blend_mode"), Some(layer), world, strokes)
+                }
+            };
+            if !world.is_finite() {
+                push_warning(warnings, object, &format!("non-finite transform on layer '{name}'"));
+                continue;
+            }
+            let masks = layer.filter(|layer| layer.int("base.flag") & 128 == 0)
+                .into_iter().flat_map(|layer| layer.list("masks"))
+                .filter(|mask| mask.int("flag") & 1 == 0)
+                .take(gp::MAX_RECORDS)
+                .map(|mask| (mask.string("layer_name"), mask.int("flag") & 2 != 0)).collect();
             let mut groups = HashMap::<i32, Vec<usize>>::new();
-            let use_lights = lit && layer.int("base.flag") & 16 != 0;
+            let use_lights = lit && layer.is_none_or(|l| l.int("base.flag") & 16 != 0);
             for (i, s) in strokes.iter_mut().enumerate() {
                 if s.fill_id != 0 {
                     groups.entry(s.fill_id).or_default().push(i);
@@ -845,7 +903,7 @@ fn collect<'a>(
                                 object,
                                 &format!(
                                     "fill tessellation on layer '{}', fill {}",
-                                    layer.string("base.name"),
+                                    name,
                                     s.fill_id
                                 ),
                             );
@@ -878,7 +936,7 @@ fn collect<'a>(
                             object,
                             &format!(
                                 "dot placement on layer '{}' exceeds the drawing budget",
-                                layer.string("base.name")
+                                name
                             ),
                         );
                     }
@@ -908,9 +966,9 @@ fn collect<'a>(
                 }
             }
             ink.layers.push(InkLayer {
-                name: layer.string("base.name"),
-                opacity: layer.float("opacity").clamp(0., 1.),
-                mode: layer.int("blend_mode"),
+                name,
+                opacity: opacity.clamp(0., 1.),
+                mode: blend_mode,
                 masks,
                 strokes,
                 fills,
@@ -1573,7 +1631,7 @@ fn overlay(
                         .masks
                         .iter()
                         .filter_map(|&(name, invert)| {
-                            let index = o.layers.iter().position(|l| l.name == name)?;
+                            let index = o.layers.iter().position(|l| l.name.as_ref() == name)?;
                             (index != own).then_some((index, invert))
                         })
                         .collect();
@@ -1748,15 +1806,24 @@ impl NativeEngine {
         }
         let (snapshot, side) = self.preview_snapshot_and_sidecar();
         let camera = snapshot_camera(&snapshot, out.width, out.height)?;
-        let layer = self.value(self.view_layer()?)?;
-        overlay(
-            self,
-            &side,
-            &snapshot,
+        composite_linear(self, &side, &snapshot, camera, false, out, warnings)
+    }
+}
+
+pub(super) fn composite_linear(
+    engine: &NativeEngine, side: &BlendSidecar, snapshot: &Snapshot, camera: Camera,
+    viewport: bool, out: &mut RenderOutput, warnings: &mut Vec<String>,
+) -> Result<()> {
+    if !engine.has_grease_pencil_render() { return Ok(()); }
+    let layer = engine.value(engine.view_layer()?)?;
+    overlay(
+            engine,
+            side,
+            snapshot,
             camera,
             [out.width as usize, out.height as usize],
             layer.string("name"),
-            false,
+            viewport,
             &mut out.depth,
             warnings,
             |i, write| {
@@ -1769,9 +1836,8 @@ impl NativeEngine {
                 }
             },
         )?;
-        out.rgba.clear();
-        Ok(())
-    }
+    out.rgba.clear();
+    Ok(())
 }
 /// Report unsupported source features without touching the original records.
 pub(crate) fn warnings(

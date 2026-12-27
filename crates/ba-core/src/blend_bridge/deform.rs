@@ -52,6 +52,11 @@ pub(super) fn apply_wave(
     if mesh.positions.is_empty() {
         return Some(mesh.clone());
     }
+    let texture = if wave.height != 0. && raw.ptr("texture") != 0 {
+        Some(super::displace_image::MappedTexture::new(file, raw, mesh, owner_old, nodes)?)
+    } else {
+        None
+    };
     let ctime = super::nodes_mesh::saved_frame(file).ok()?;
     let minfac = 1.0 / (wave.width * wave.narrow * wave.width * wave.narrow).exp();
     let mut lifefac = wave.height;
@@ -96,11 +101,7 @@ pub(super) fn apply_wave(
         }
     }
     let normals = if wave.flag & WAVE_NORM != 0 {
-        Some(vertex_normals(
-            &mesh.positions,
-            &mesh.corner_verts,
-            &mesh.face_offsets,
-        )?)
+        Some(super::weighted_geometry::vertex_normals(mesh)?)
     } else {
         None
     };
@@ -146,6 +147,9 @@ pub(super) fn apply_wave(
             if falloff_fac != 0.0 && amplit > -wave.width && amplit < wave.width {
                 let scaled = amplit * wave.narrow;
                 let mut value = 1.0 / (scaled * scaled).exp() - minfac;
+                if let Some(texture) = &texture {
+                    value *= texture.at(index, (*position).into()).0;
+                }
                 value *= weight * falloff_fac;
                 let delta = lifefac * value;
                 if let Some(normals) = normals.as_ref() {
@@ -179,8 +183,14 @@ pub(super) fn apply_wave(
 /// Apply a supported first modifier to an authored mesh.
 ///
 /// Supported modifiers are Edge Split (angle and/or sharp edges) and Simple
-/// Deform (twist, bend, taper, stretch) with no origin object or vertex group.
-pub(super) fn apply(file: &Blend<'_>, modifier: u64, mesh: &Mesh) -> Option<Mesh> {
+/// Deform (twist, bend, taper, stretch).
+pub(super) fn apply(
+    file: &Blend<'_>,
+    modifier: u64,
+    mesh: &Mesh,
+    owner_old: u64,
+    nodes: &super::nodes_mesh::NodesContext,
+) -> Option<Mesh> {
     let value = file.get(modifier)?;
     match value.ty() {
         "EdgeSplitModifierData" => {
@@ -189,7 +199,42 @@ pub(super) fn apply(file: &Blend<'_>, modifier: u64, mesh: &Mesh) -> Option<Mesh
         }
         "SimpleDeformModifierData" => {
             let settings = decode_simple_deform(value)?;
-            deform(mesh, &settings)
+            let origin = value.ptr("origin");
+            // The deformation runs in the origin object's space.
+            let space = if origin != 0 && origin != owner_old {
+                let world = |old| {
+                    nodes
+                        .worlds
+                        .get(&old)
+                        .copied()
+                        .or_else(|| file.object_world(old).map(|m| glam::Mat4::from_cols_array_2d(&m)))
+                };
+                let to_origin = world(origin)?.inverse() * world(owner_old)?;
+                Some((to_origin, to_origin.inverse()))
+            } else {
+                None
+            };
+            let name = value.string("vgroup_name");
+            let group = if name.is_empty() {
+                None
+            } else {
+                mesh.vertex_groups.iter().position(|g| g == name).and_then(|i| u32::try_from(i).ok())
+            };
+            let invert = value.int("flag") & 1 != 0;
+            // `BKE_defvert_array_find_weight_safe`.
+            let weight = |index: usize| match group {
+                None => 1.0,
+                Some(_) if mesh.weights.is_empty() => f32::from(u8::from(invert)),
+                Some(group) => {
+                    let w = mesh
+                        .weights
+                        .get(index)
+                        .and_then(|list| list.iter().find(|g| g.0 == group))
+                        .map_or(0.0, |g| g.1);
+                    if invert { 1.0 - w } else { w }
+                }
+            };
+            deform_with(mesh, &settings, space, weight)
         }
         _ => None,
     }
@@ -232,9 +277,6 @@ struct SimpleDeform {
 
 fn decode_simple_deform(v: Value<'_>) -> Option<SimpleDeform> {
     if v.ty() != "SimpleDeformModifierData" {
-        return None;
-    }
-    if v.ptr("origin") != 0 || !v.string("vgroup_name").is_empty() || v.int("flag") != 0 {
         return None;
     }
     let mode = v.int("mode");
@@ -701,6 +743,7 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
         uv_maps,
         float2_attributes,
         material_indices: mesh.material_indices.clone(),
+        evaluated_material_slots: mesh.evaluated_material_slots.clone(),
         sharp_face: mesh.sharp_face.clone(),
         sharp_edge: new_sharp,
         crease_edges: if mesh.crease_edges.is_empty() { Vec::new() } else {
@@ -714,6 +757,11 @@ pub(super) fn split_edges(settings: &EdgeSplit, mesh: &Mesh) -> Option<Mesh> {
         custom_normals,
         normals,
         colors,
+        layers: mesh.layers.iter().map(|layer| match layer.domain {
+            MeshDomain::Point => layer.gather(&vertices_orig),
+            MeshDomain::Edge => layer.gather(&edge_source),
+            _ => layer.clone(),
+        }).collect(),
     })
 }
 
@@ -826,7 +874,17 @@ fn remap_custom_normals(
     }
 }
 
+#[cfg(test)]
 fn deform(mesh: &Mesh, settings: &SimpleDeform) -> Option<Mesh> {
+    deform_with(mesh, settings, None, |_| 1.0)
+}
+
+fn deform_with(
+    mesh: &Mesh,
+    settings: &SimpleDeform,
+    space: Option<(glam::Mat4, glam::Mat4)>,
+    weight: impl Fn(usize) -> f32,
+) -> Option<Mesh> {
     if mesh.positions.is_empty() {
         return Some(mesh.clone());
     }
@@ -856,8 +914,12 @@ fn deform(mesh: &Mesh, settings: &SimpleDeform) -> Option<Mesh> {
     };
     let mut lower = f32::MAX;
     let mut upper = -f32::MAX;
+    let local = |position: [f32; 3]| match space {
+        Some((to, _)) => to.transform_point3(position.into()).to_array(),
+        None => position,
+    };
     for position in &mesh.positions {
-        let value = position[limit_axis];
+        let value = local(*position)[limit_axis];
         lower = lower.min(value);
         upper = upper.max(value);
     }
@@ -879,8 +941,14 @@ fn deform(mesh: &Mesh, settings: &SimpleDeform) -> Option<Mesh> {
     };
     let limits = [lower_limit, upper_limit];
     let mut positions = Vec::with_capacity(mesh.positions.len());
-    for position in &mesh.positions {
-        let mut co = *position;
+    for (index, position) in mesh.positions.iter().enumerate() {
+        let weight = weight(index);
+        if weight == 0.0 {
+            positions.push(*position);
+            continue;
+        }
+        let start = local(*position);
+        let mut co = start;
         let mut dcut = [0f32; 3];
         if lock_axis & 1 != 0 {
             axis_limit(0, [0., 0.], &mut co, &mut dcut);
@@ -905,6 +973,12 @@ fn deform(mesh: &Mesh, settings: &SimpleDeform) -> Option<Mesh> {
         out[map[0]] = mapped[0];
         out[map[1]] = mapped[1];
         out[map[2]] = mapped[2];
+        if weight != 1.0 {
+            out = std::array::from_fn(|i| (1.0 - weight) * start[i] + weight * out[i]);
+        }
+        if let Some((_, back)) = space {
+            out = back.transform_point3(out.into()).to_array();
+        }
         if out.iter().any(|value| !value.is_finite()) {
             return None;
         }
@@ -1390,7 +1464,9 @@ mod tests {
             .find(|object| object.name == "Copies")
             .unwrap();
         let mesh = file.mesh(object.data).unwrap();
-        assert!(apply(&file, object.modifiers[0].old, &mesh).is_none());
-        assert!(apply(&file, 0, &mesh).is_none());
+        let (skins, worlds, poses) = Default::default();
+        let nodes = crate::blend_bridge::eval::nodes_mesh::NodesContext::new(&[], &skins, &worlds, &poses);
+        assert!(apply(&file, object.modifiers[0].old, &mesh, object.old, &nodes).is_none());
+        assert!(apply(&file, 0, &mesh, object.old, &nodes).is_none());
     }
 }

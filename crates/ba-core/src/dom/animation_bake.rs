@@ -8,6 +8,26 @@ use std::collections::BTreeMap;
 mod world_clipboard;
 pub(in crate::dom) use world_clipboard::WorldClipboard;
 
+/// Blender's bake adds points and sets only their coordinates and LINEAR interpolation: the
+/// handles stay at the origin.
+fn reset_baked_keys(e: &mut Edit<'_>, curves: &[Handle]) -> Result<()> {
+    let layout = bez_layout(e.file)?;
+    let endian = e.file.header().endian;
+    for curve in curves {
+        let raw = e.value(curve.key)?;
+        let total = raw.int("totvert").max(0) as usize;
+        let points = Key::data(curve.owner(), raw.ptr("bezt"));
+        if total == 0 { continue; }
+        for row in e.bytes_mut(points)?.chunks_exact_mut(layout.size).take(total) {
+            for axis in [0, 1, 6, 7] {
+                put_f32(row, layout.vec.offset + axis * 4, 0., endian)?;
+            }
+            put_optional_uint(row, 0, layout.ipo, 1, endian)?;
+        }
+    }
+    Ok(())
+}
+
 fn from_json(value: serde_json::Value) -> Result<Mat4> {
     let m: [f32; 16] = serde_json::from_value(value)?;
     Ok(Mat4::from_cols_array(&m))
@@ -153,6 +173,10 @@ impl NativeEngine {
     }
 
     pub fn native_absolute_keying_set(&mut self, scene: Handle, name: &str) -> Result<Option<bool>> {
+        self.native_apply_absolute_keying_set(scene, name, true)
+    }
+
+    pub fn native_apply_absolute_keying_set(&mut self, scene: Handle, name: &str, insert: bool) -> Result<Option<bool>> {
         let raw = self.value(scene)?;
         let active = raw.int("active_keyingset");
         let set = if name == "__ACTIVE__" {
@@ -162,14 +186,14 @@ impl NativeEngine {
             raw.list("keyingsets").find(|set| set.string("idname") == name)
         };
         let Some(set) = set else { return Ok(None); };
-        if set.int("flag") & 2 == 0 || set.int("keyingflag") != 0 {
+        if set.int("flag") & 2 == 0 || insert && set.int("keyingflag") != 0 {
             return Err(ShimError::unsupported(format!("type={name:?}: non-absolute or configured keying set")));
         }
         let mut paths = Vec::new();
         for path in set.list("paths") {
             let id = path.ptr("id");
             if id == 0 { continue; }
-            if path.int("keyingflag") != 0 {
+            if insert && path.int("keyingflag") != 0 {
                 return Err(ShimError::unsupported(format!("type={name:?}: configured keying set path")));
             }
             let index = if path.int("flag") & 1 != 0 { -1 } else { path.int("array_index") as i32 };
@@ -186,7 +210,11 @@ impl NativeEngine {
         let frame = Some(f64::from(self.frame()) + f64::from(self.subframe()));
         let mut changed = false;
         for (id, path, index, group) in &paths {
-            changed |= self.keyframe_insert_in_group(*id, path, *index, frame, group.as_deref(), true)?;
+            changed |= if insert {
+                self.keyframe_insert_in_group(*id, path, *index, frame, group.as_deref(), true)?
+            } else {
+                self.keyframe_delete(*id, path, *index, frame)?
+            };
         }
         Ok(Some(changed))
     }
@@ -220,6 +248,7 @@ impl NativeEngine {
             ));
         }
         let original = (self.frame(), self.subframe());
+        let mut seek = visual || bake_pose;
         let mut plan = Vec::new();
         for &object in objects {
             let raw = self.value(object)?;
@@ -270,7 +299,8 @@ impl NativeEngine {
                 None
             };
             if !subjects.is_empty() {
-                plan.push((object, subjects, rig));
+                seek |= raw.follow("adt").is_some_and(|ad| ad.ptr("drivers.first") != 0);
+                plan.push((object, subjects, rig, ba_blend::rig::anim_data(raw)));
             }
         }
         if plan.is_empty() || channels == 0 {
@@ -279,9 +309,14 @@ impl NativeEngine {
         let actions = self.document().actions().collect::<Vec<_>>();
         let result: Result<()> = (|| {
             for frame in (start..=end).step_by(step as usize) {
-                self.frame_set(frame)?;
-                self.flush_deferred_eval()?;
-                for (object, subjects, rig) in &mut plan {
+                // Raw object channels below use the Action/NLA sampler with an
+                // explicit time. Only visual, pose and driven property reads
+                // need the full scene to advance to the frame.
+                if seek {
+                    self.frame_set(frame)?;
+                    self.flush_deferred_eval()?;
+                }
+                for (object, subjects, rig, data) in &mut plan {
                     let pose = if visual && subjects.iter().any(|s| s.bone.is_some()) {
                         self.evaluated_bone_matrices(*object)?
                             .bones
@@ -291,10 +326,11 @@ impl NativeEngine {
                     } else {
                         Vec::new()
                     };
-                    let object_raw = self.value(*object)?;
-                    let parent = self.ptr(*object, "parent")?;
-                    let parent_inv = object_raw.floats::<16>("parentinv");
-                    let data = ba_blend::rig::anim_data(object_raw);
+                    let parent = if visual && !clear_parents {
+                        self.ptr(*object, "parent")?
+                    } else {
+                        None
+                    };
                     let mut raw_channels = Vec::with_capacity(subjects.len());
                     let mut base = ba_anim::action::Values::new();
                     for subject in subjects.iter() {
@@ -346,7 +382,7 @@ impl NativeEngine {
                     } else if let Some(data) = data {
                         let mut warnings = Vec::new();
                         let values = ba_anim::action::evaluate_with_warnings(
-                            &data,
+                            data,
                             &actions,
                             frame as f32,
                             &base,
@@ -372,7 +408,8 @@ impl NativeEngine {
                                 )
                             } else {
                                 let world = from_json(self.get_json(*object, "matrix_world")?)?;
-                                if let Some(parent) = parent.filter(|_| !clear_parents) {
+                                if let Some(parent) = parent {
+                                    let parent_inv = self.value(*object)?.floats::<16>("parentinv");
                                     let parent = from_json(self.get_json(parent, "matrix_world")?)?;
                                     let parent_inv = if parent_inv == [0.; 16] {
                                         Mat4::IDENTITY
@@ -415,11 +452,11 @@ impl NativeEngine {
             }
             Ok(())
         })();
-        let restore = self.frame_set_subframe(original.0, original.1);
+        let restore = if seek { self.frame_set_subframe(original.0, original.1) } else { Ok(()) };
         result?;
         restore?;
         let mut baked = false;
-        for (object, subjects, _) in plan {
+        for (object, subjects, _, _) in plan {
             if subjects.iter().all(|s| s.channels.is_empty()) {
                 continue;
             }
@@ -471,6 +508,8 @@ impl NativeEngine {
                 let strip = first(layer, "strips")?;
                 let bag = first(strip, "channelbags")?;
                 self.group_new_action_curves(bag, &groups)?;
+                let curves = self.collection_items(bag, "fcurves")?;
+                self.edit(|e| reset_baked_keys(e, &curves))?;
             }
         }
         Ok(baked)

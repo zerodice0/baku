@@ -96,7 +96,9 @@ pub(super) fn fill(curves: &Geo, groups: &[i32], ngons: bool, non_zero: bool, bu
             out.face_offsets.push(i32::try_from(out.corner_verts.len())?);
         }
     }
-    (out.edges,out.corner_edges) = gn_volume::build_edges_from_faces(&out.corner_verts,&out.face_offsets);
+    let (edges, corner_edges) = gn_volume::build_edges_from_faces(&out.corner_verts, &out.face_offsets);
+    out.edges = edges.into();
+    out.corner_edges = corner_edges.into();
     out.check()?;
     Ok(out)
 }

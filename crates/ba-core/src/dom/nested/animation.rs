@@ -281,6 +281,15 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
             )?;
             e.floats(key, "volume", &[1.])?;
         }
+        28 => {
+            e.int(key, "flag", 1)?;
+            floats_if(e, key, ty, "invmat", &IDENTITY4)?;
+        }
+        31 => {
+            let attribute = e.c_string(key.owner, "position")?;
+            e.ptr(key, "attribute_name", attribute.old)?;
+            e.int(key, "flags", (1 << 1) | (1 << 2) | (1 << 3))?;
+        }
         _ => {}
     }
     Ok(())
@@ -288,7 +297,18 @@ pub(super) fn init(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()> {
 
 pub(in crate::dom) fn delete_constraint_children(e: &mut Edit<'_>, data: Key) -> Result<()> {
     let raw = e.value(data)?;
-    if raw.ty() == "bArmatureConstraint" {
+    let reference = match raw.ty() {
+        "bActionConstraint" => raw.ptr("act"),
+        "bTransformCacheConstraint" => raw.ptr("cache_file"),
+        _ => 0,
+    };
+    if reference != 0 {
+        let id = Key::id(reference);
+        let users = e.value(id)?.int("id.us");
+        if users > 0 { e.int(id, "id.us", users - 1)?; }
+    }
+    let raw = e.value(data)?;
+    if matches!(raw.ty(), "bArmatureConstraint" | "bPythonConstraint") {
         let children: Vec<_> = raw
             .list("targets")
             .map(|t| Key::data(data.owner, t.old()))
@@ -299,6 +319,8 @@ pub(in crate::dom) fn delete_constraint_children(e: &mut Edit<'_>, data: Key) ->
     } else if raw.ty() == "bSplineIKConstraint" && raw.ptr("points") != 0 {
         let points = Key::data(data.owner, raw.ptr("points"));
         e.delete(points)?;
+    } else if raw.ty() == "bGeometryAttributeConstraint" && raw.ptr("attribute_name") != 0 {
+        e.delete(Key::data(data.owner, raw.ptr("attribute_name")))?;
     }
     Ok(())
 }

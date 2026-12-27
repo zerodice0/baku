@@ -37,6 +37,8 @@ fn principled_hair(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> {
         .input("Offset", "offset")
         .input("Random Color", "random_color")
         .input("Random Roughness", "random_roughness")
+        // Cycles prefers the strand attribute, then falls back to the socket default on meshes.
+        .input("Random", "random")
         .out("BSDF", "BSDF");
     for (identifier, label, key) in [
         ("R lobe", "Reflection", "R"),
@@ -45,10 +47,6 @@ fn principled_hair(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> {
     ] {
         let known = n.inputs.iter().any(|s| s.identifier == identifier);
         def = def.input(if known { identifier } else { label }, key);
-    }
-    // Left alone, Cycles draws the random value of each strand itself.
-    if n.input("Random").is_some_and(|s| s.linked) {
-        def = def.input("Random", "random");
     }
     Some(def)
 }
@@ -247,59 +245,37 @@ pub(super) fn attach(graph: &mut MaterialGraph, id: u32, bytes: &mut [u8]) -> Op
     Some(hash)
 }
 
-pub(super) fn displacement(surface: &mut MaterialGraph, displacement: MaterialGraph) -> Option<()> {
+pub(super) fn extend(surface: &mut MaterialGraph, other: MaterialGraph) -> Option<()> {
     let offset = *surface.nodes.keys().next_back().unwrap_or(&0);
-    let offset = offset.checked_add(0)?;
-    let mut links = displacement.links;
+    let mut links = other.links;
     for link in &mut links {
         link.src = link.src.checked_add(offset)?;
         if link.dst != 0 {
             link.dst = link.dst.checked_add(offset)?;
         }
     }
-    for (id, node) in displacement.nodes {
+    for (id, node) in other.nodes {
         let id = id.checked_add(offset)?;
         surface.nodes.insert(id, node);
     }
     surface.links.extend(links);
-    surface.encode().ok().map(|_| ())
+    Some(())
 }
 
-// The compact output has one closure socket. Preserve separate surface and
-// volume DAGs using an Add at their common root, split again by the worker.
-pub(super) fn combine(surface: &mut MaterialGraph, mut volume: MaterialGraph) {
-    let offset = surface.nodes.len() as u32;
-    let root = offset + volume.nodes.len() as u32 + 1;
-    for l in &mut surface.links {
-        if l.dst == 0 {
-            l.dst = root;
-            l.inlet = "closure1";
-        }
+pub(super) fn add_volume(graph: &mut MaterialGraph, volume: MaterialGraph) -> Option<()> {
+    let boundary = graph.links.iter().position(|l| l.dst == 0 && l.inlet == "volume");
+    let first_new_link = graph.links.len();
+    extend(graph, volume)?;
+    if let Some(boundary) = boundary {
+        let new_boundary = first_new_link + graph.links[first_new_link..].iter()
+            .position(|l| l.dst == 0 && l.inlet == "volume")?;
+        let root = graph.nodes.last_key_value()?.0.checked_add(1)?;
+        graph.links[boundary].dst = root;
+        graph.links[boundary].inlet = "closure1";
+        graph.links[new_boundary].dst = root;
+        graph.links[new_boundary].inlet = "closure2";
+        graph.nodes.insert(root, Node { ty: "add_closure", params: Default::default() });
+        graph.links.push(Link { src: root, out: "closure", dst: 0, inlet: "volume" });
     }
-    for l in &mut volume.links {
-        l.src += offset;
-        if l.dst == 0 {
-            l.dst = root;
-            l.inlet = "closure2";
-        } else {
-            l.dst += offset;
-        }
-    }
-    surface
-        .nodes
-        .extend(volume.nodes.into_iter().map(|(i, n)| (offset + i, n)));
-    surface.nodes.insert(
-        root,
-        Node {
-            ty: "add_closure",
-            params: Default::default(),
-        },
-    );
-    surface.links.extend(volume.links);
-    surface.links.push(Link {
-        src: root,
-        out: "closure",
-        dst: 0,
-        inlet: "surface",
-    });
+    Some(())
 }

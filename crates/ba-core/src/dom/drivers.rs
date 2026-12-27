@@ -175,7 +175,7 @@ impl<'a> Lexer<'a> {
             let text =
                 std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
             if !is_float && text.starts_with('0') && text.bytes().any(|b| b != b'0') {
-                return Err("octal literals are not supported");
+                return Err("leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers");
             }
             let value = text.parse::<f64>().unwrap_or(f64::INFINITY);
             return Ok(Token::Number(value));
@@ -670,6 +670,69 @@ fn write_target_bytes(
         .get_mut(start..end)
         .ok_or_else(|| ShimError::range("driver target outside storage"))?;
     dst.copy_from_slice(bytes);
+    Ok(())
+}
+
+pub(super) fn write_target_id(
+    edit: &mut Edit<'_>, variable: Key, index: usize, address: u64,
+) -> Result<()> {
+    let bytes = pointer_bytes(edit.file.header(), address)?;
+    write_target_bytes(edit, variable, index, "id", &bytes)
+}
+
+pub(super) fn write_target_bone(
+    edit: &mut Edit<'_>, variable: Key, index: usize, bone: &str,
+) -> Result<()> {
+    if bone.contains('\0') || bone.len() >= 64 {
+        return Err(ShimError::value("invalid driver target bone name"));
+    }
+    let mut buf = [0u8; 64];
+    buf[..bone.len()].copy_from_slice(bone.as_bytes());
+    write_target_bytes(edit, variable, index, "pchan_name", &buf)
+}
+
+pub(super) fn write_target_path(
+    edit: &mut Edit<'_>, variable: Key, index: usize, old: u64, path: &str,
+) -> Result<()> {
+    let new = if path.is_empty() { 0 } else {
+        let mut bytes = path.as_bytes().to_vec();
+        bytes.push(0);
+        edit.raw(variable.owner, &bytes)?.old
+    };
+    let bytes = pointer_bytes(edit.file.header(), new)?;
+    write_target_bytes(edit, variable, index, "rna_path", &bytes)?;
+    if old != 0 && old != new {
+        let _ = edit.delete(Key::data(variable.owner, old));
+    }
+    Ok(())
+}
+
+pub(super) fn rename_driver_targets(
+    edit: &mut Edit<'_>, target_id: u64, before: &str, after: &str,
+) -> Result<()> {
+    let file = edit.file;
+    for block in file.blocks().iter().filter(|b| b.old != 0 && b.code[2..] == [0, 0]) {
+        let Some(id) = file.get(block.old).filter(|id| id.ptr("id.lib") == 0) else { continue; };
+        for (meta, _) in file.owned_data(block.old) {
+            if !file.dna().structure(meta.sdna).is_some_and(|s| s.name == "AnimData") { continue; }
+            let Some(adt) = id.get(meta.old) else { continue; };
+            for driver in adt.list("drivers").filter_map(|curve| curve.follow("driver")) {
+                for variable in driver.list("variables") {
+                    let Some(targets) = variable.field("targets") else { continue; };
+                    for (index, target) in (0..DRIVER_TARGETS.min(variable.int("num_targets").max(0) as usize))
+                        .filter_map(|index| targets.at(index).map(|target| (index, target)))
+                    {
+                        if target.ptr("id") == target_id
+                            && let Some(tail) = target.string("rna_path").strip_prefix(before)
+                        {
+                            write_target_path(edit, Key::data(block.old, variable.old()), index,
+                                target.ptr("rna_path"), &format!("{after}{tail}"))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1501,6 +1564,22 @@ impl NativeEngine {
         Ok(())
     }
 
+    pub fn editor_driver_update_dependencies(&mut self, curve: Handle) -> Result<()> {
+        self.writable(curve)?;
+        let channel = self.driver_channel_key(curve)?;
+        let driver_flags = channel.value(self.document())?.int("flag");
+        let curve_flags = self.value(curve)?.int("flag");
+        // Touch the channel even when already valid so evaluation rebuilds its dependencies.
+        self.edit(|e| {
+            if curve_flags & i64::from(FCURVE_DISABLED) != 0 {
+                e.int(curve.key, "flag", curve_flags & !i64::from(FCURVE_DISABLED))?;
+            }
+            e.int(channel, "flag", driver_flags & !1)
+        })?;
+        self.doc.driver_state.clear_fault(channel.owner, channel.old);
+        Ok(())
+    }
+
     pub fn driver_is_valid(&self, curve: Handle) -> Result<bool> {
         let channel = self.driver_channel_key(curve)?.value(self.document())?;
         if channel.int("flag") & ((1 << 5) | 1) != 0 || self.doc.driver_state.is_faulted(channel.old()) {
@@ -1618,14 +1697,9 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        if bone.contains('\0') || bone.len() >= 64 {
-            return Err(ShimError::value("invalid driver target bone name"));
-        }
         self.writable(variable)?;
         let var_key = self.driver_variable_key(variable)?;
-        let mut buf = [0u8; 64];
-        buf[..bone.len()].copy_from_slice(bone.as_bytes());
-        self.edit(move |e| write_target_bytes(e, var_key, target_index, "pchan_name", &buf))
+        self.edit(move |e| write_target_bone(e, var_key, target_index, bone))
     }
 
     /// Add a variable to a driver and return its DriverVar handle.
@@ -2144,13 +2218,11 @@ impl NativeEngine {
         {
             return Err(ShimError::value("invalid driver target data path"));
         }
-        let owner_old = variable.owner();
         self.edit(move |e| {
             let header = e.file.header();
             if let Some(id) = id {
                 let address = id.map_or(0, Handle::old);
-                let bytes = pointer_bytes(header, address)?;
-                write_target_bytes(e, var_key, target_index, "id", &bytes)?;
+                write_target_id(e, var_key, target_index, address)?;
                 if let Some(idtype) = target_idtype {
                     let bytes = int32_bytes(header, idtype);
                     write_target_bytes(e, var_key, target_index, "idtype", &bytes)?;
@@ -2163,18 +2235,7 @@ impl NativeEngine {
                         .and_then(|targets| targets.at(target_index))
                         .map_or(0, |target| target.ptr("rna_path"))
                 };
-                let new_path = if path.is_empty() {
-                    0
-                } else {
-                    let mut raw = path.as_bytes().to_vec();
-                    raw.push(0);
-                    e.raw(owner_old, &raw)?.old
-                };
-                let bytes = pointer_bytes(header, new_path)?;
-                write_target_bytes(e, var_key, target_index, "rna_path", &bytes)?;
-                if old_path != 0 && old_path != new_path {
-                    let _ = e.delete(Key::data(owner_old, old_path));
-                }
+                write_target_path(e, var_key, target_index, old_path, path)?;
             }
             let current = e.value(var_key)?.int("num_targets").max(0) as usize;
             if target_index >= current {
@@ -2404,11 +2465,42 @@ impl NativeEngine {
             dir,
             self.doc.file.namespace(),
             object.old(),
+            self.scene_time(),
             &|owner, path, index| held.iter().any(|write| {
                 write.held && write.target_key == Key::id(owner) && write.data_path == path
                     && (write.index == -1 || write.index == index)
             }),
         )
+    }
+
+    fn scene_time(&self) -> f32 {
+        self.frame() as f32 + self.subframe()
+    }
+
+    /// `matrix_world` as `previous` evaluates it at the current frame, for an Action edited
+    /// since then without a new evaluation. `None` once the object itself has changed.
+    pub fn object_world_matrix_before(
+        &self, previous: &super::Checkpoint, object: Handle,
+    ) -> Result<Option<[f32; 16]>> {
+        let current = self.value(object)?;
+        let Some(old) = previous.document().get(object.old()) else { return Ok(None); };
+        let same = old.ptr("parent") == current.ptr("parent")
+            && ["loc", "rot", "quat", "size", "dloc", "drot", "dscale"].iter().all(|&name| {
+                old.field(name).map(|field| field.bytes()) == current.field(name).map(|field| field.bytes())
+            });
+        if !same {
+            return Ok(None);
+        }
+        let dir = self.doc.path.parent().filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        Ok(crate::blend_bridge::rna_world_with_holds(
+            previous.document(),
+            dir,
+            self.doc.file.namespace(),
+            object.old(),
+            self.scene_time(),
+            &|_, _, _| false,
+        ).map(|matrix| matrix.to_cols_array()))
     }
 
     /// Preserve an authored override until the scene evaluates another frame.

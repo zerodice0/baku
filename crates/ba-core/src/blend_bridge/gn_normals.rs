@@ -8,10 +8,10 @@ fn normal_topology(geo: &Geo) -> BlendMesh {
     }).unwrap_or_default();
     BlendMesh {
         positions: geo.positions.clone(),
-        edges: geo.edges.clone(),
-        corner_verts: geo.corner_verts.clone(),
-        corner_edges: geo.corner_edges.clone(),
-        face_offsets: geo.face_offsets.clone(),
+        edges: geo.edges.to_vec(),
+        corner_verts: geo.corner_verts.to_vec(),
+        corner_edges: geo.corner_edges.to_vec(),
+        face_offsets: geo.face_offsets.to_vec(),
         sharp_edge: sharp("sharp_edge"), sharp_face: sharp("sharp_face"),
         ..BlendMesh::default()
     }
@@ -58,7 +58,7 @@ pub(in crate::blend_bridge::eval) fn custom_values(geo: &Geo, domain: Domain) ->
     Ok(vectors(&adapted)?.iter().copied().map(mesh_nodes::normalize).collect())
 }
 
-pub(super) fn auto_corners(geo: &Geo) -> Result<Vec<[f32; 3]>> {
+pub(in crate::blend_bridge::eval) fn auto_corners(geo: &Geo) -> Result<Vec<[f32; 3]>> {
     Ok(normal_topology(geo).auto_corner_normals()?)
 }
 

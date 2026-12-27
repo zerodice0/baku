@@ -80,6 +80,73 @@ pub(super) fn write_curve_points(
     Ok(())
 }
 
+pub(super) fn add_linear_curve_mapping(
+    e: &mut Edit<'_>,
+    owner: u64,
+    channels: usize,
+    min: f32,
+    max: f32,
+) -> Result<Key> {
+    let mapping = e.add(owner, "CurveMapping", 1)?;
+    e.int(mapping, "flag", 17)?; // CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE
+    if channels == 4 {
+        e.int(mapping, "cur", 3)?;
+    }
+    for (field, value) in [
+        ("curr.xmin", min), ("curr.xmax", max), ("curr.ymin", min), ("curr.ymax", max),
+        ("clipr.xmin", min), ("clipr.xmax", max), ("clipr.ymin", min), ("clipr.ymax", max),
+    ] {
+        e.floats(mapping, field, &[value])?;
+    }
+    e.floats(mapping, "black", &[0.0; 3])?;
+    e.floats(mapping, "white", &[1.0; 3])?;
+    e.floats(mapping, "bwmul", &[1.0; 3])?;
+    let points = [(min, min, 0), (max, max, 0)];
+    write_curve_points(e, mapping, "", &[points; 4][..channels], None)?;
+    Ok(mapping)
+}
+
+pub(super) fn duplicate_curve_mapping(
+    e: &mut Edit<'_>,
+    owner: u64,
+    source: ba_blend::Value<'_>,
+) -> Result<Key> {
+    let mapping = e.add(owner, "CurveMapping", 1)?;
+    e.bytes_mut(mapping)?.copy_from_slice(source.bytes());
+    let endian = e.file.header().endian;
+    let maps = source.field("cm").ok_or_else(|| ShimError::missing("CurveMapping.cm"))?;
+    for curve in (0..4).filter_map(|i| maps.at(i)) {
+        let copy = if let Some(points) = curve.data("curve") {
+            let data = e.add(owner, "CurveMapPoint", curve.int("totpoint").max(0) as usize)?;
+            let dst = e.bytes_mut(data)?;
+            let src = points.get(..dst.len()).ok_or_else(|| ShimError::range("truncated curve points"))?;
+            dst.copy_from_slice(src);
+            data.old()
+        } else {
+            0
+        };
+        for (field, target) in [("curve", copy), ("table", 0), ("premultable", 0)] {
+            let field = curve.field(field).ok_or_else(|| ShimError::missing(field))?;
+            let start = field.offset() - source.offset();
+            let len = field.bytes().len();
+            super::edit::write_uint(endian, &mut e.bytes_mut(mapping)?[start..start + len], target)?;
+        }
+    }
+    Ok(mapping)
+}
+
+pub(super) fn remove_curve_mapping(e: &mut Edit<'_>, key: Key) -> Result<()> {
+    let source = e.value(key)?;
+    let maps = source.field("cm").ok_or_else(|| ShimError::missing("CurveMapping.cm"))?;
+    for curve in (0..4).filter_map(|i| maps.at(i)) {
+        let points = curve.ptr("curve");
+        if points != 0 {
+            e.delete(Key::data(key.owner, points))?;
+        }
+    }
+    e.delete(key)
+}
+
 fn curve_mapping<'a>(
     record: ba_blend::Value<'a>,
     inline_field: Option<&str>,
@@ -393,26 +460,8 @@ impl NativeEngine {
         let node_key = node.key;
         self.writable(node)?;
         self.edit(move |e| {
-            let cm_struct = e.add(owner, "CurveMapping", 1)?;
-            e.int(cm_struct, "flag", 17)?; // CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE
-            if cm_count == 4 {
-                e.int(cm_struct, "cur", 3)?;
-            }
-            e.floats(cm_struct, "curr.xmin", &[min_v])?;
-            e.floats(cm_struct, "curr.xmax", &[max_v])?;
-            e.floats(cm_struct, "curr.ymin", &[min_v])?;
-            e.floats(cm_struct, "curr.ymax", &[max_v])?;
-            e.floats(cm_struct, "clipr.xmin", &[min_v])?;
-            e.floats(cm_struct, "clipr.xmax", &[max_v])?;
-            e.floats(cm_struct, "clipr.ymin", &[min_v])?;
-            e.floats(cm_struct, "clipr.ymax", &[max_v])?;
-            e.floats(cm_struct, "black", &[0.0, 0.0, 0.0])?;
-            e.floats(cm_struct, "white", &[1.0, 1.0, 1.0])?;
-            e.floats(cm_struct, "bwmul", &[1.0, 1.0, 1.0])?;
-            let points = [(min_v, min_v, 0), (max_v, max_v, 0)];
-            write_curve_points(e, cm_struct, "", &[[points[0], points[1]]; 4][..cm_count], None)?;
-            e.ptr(node_key, "storage", cm_struct.old)?;
-            Ok(())
+            let mapping = add_linear_curve_mapping(e, owner, cm_count, min_v, max_v)?;
+            e.ptr(node_key, "storage", mapping.old)
         })
     }
 
@@ -558,6 +607,28 @@ impl NativeEngine {
         })
     }
 
+    /// `CurveMapping.evaluate` of the curve map at `channel`.
+    pub fn evaluate_curve_mapping(&self, node: Handle, field: Option<&str>, channel: usize, x: f32) -> Result<f32> {
+        let record = self.value(node)?;
+        let mapping = curve_mapping(record, field).ok_or_else(|| ShimError::missing("CurveMapping"))?;
+        let curve = ba_blend::hair::curve::read_channel(mapping, channel)
+            .ok_or_else(|| ShimError::value("the curve has no points to evaluate"))?;
+        Ok(curve.eval(x))
+    }
+
+    /// `CurveMapping.reset_view`: show the clipping rectangle.
+    pub fn reset_curve_mapping_view(&mut self, node: Handle, field: Option<&str>) -> Result<()> {
+        let (key, prefix) = self.curve_mapping_write_target(node, field)?;
+        self.edit(|e| {
+            for side in ["xmin", "xmax", "ymin", "ymax"] {
+                let source = e.value(key)?.field(&format!("{prefix}clipr.{side}"))
+                    .ok_or_else(|| ShimError::missing("CurveMapping clip rectangle"))?.bytes().to_vec();
+                e.field(key, &format!("{prefix}curr.{side}"))?.copy_from_slice(&source);
+            }
+            Ok(())
+        })
+    }
+
     fn curve_mapping_write_target(&self, node: Handle, field: Option<&str>) -> Result<(Key, String)> {
         let record = self.value(node)?;
         let mapping = curve_mapping(record, field).ok_or_else(|| ShimError::missing("CurveMapping"))?;
@@ -680,14 +751,14 @@ impl NativeEngine {
         })
     }
 
-    /// Evaluated material IDs by name, with the same ordering as material_frame_id.
-    pub fn material_frame_ids(&self) -> Result<std::collections::HashMap<String, Id>> {
-        Ok(self.doc.evaluation()?.evaluated().material_ids())
+    /// Evaluated material IDs by authored address. Linked materials may share a name.
+    pub fn material_frame_ids(&self) -> Result<std::collections::HashMap<u64, Id>> {
+        Ok(self.doc.evaluation()?.evaluated().material_ids_by_old())
     }
 
     /// The material's id in the evaluated frame, where it is drawn.
     pub fn material_frame_id(&self, material: Handle) -> Result<Option<Id>> {
-        let name = self.value(material)?.id_name().to_owned();
-        Ok(self.doc.evaluation()?.evaluated().material_id(&name))
+        let old = self.value(material)?.old();
+        Ok(self.doc.evaluation()?.evaluated().material_id_by_old(old))
     }
 }

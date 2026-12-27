@@ -83,16 +83,16 @@ fn is_vdb_extension(path: &Path) -> bool {
 
 /// Read a regular OpenVDB file. Anything missing, unreadable or without the
 /// OpenVDB magic number is not a volume grid.
-fn read_vdb(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    if !path.is_file() {
-        return None;
-    }
+pub(in crate::blend_bridge) fn read_vdb(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let path = crate::blend_bridge::external_path(path).ok()?;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() { return None; }
+    let mut file = std::fs::File::open(path.as_ref()).ok()?;
     let mut bytes = Vec::new();
-    let mut file = std::fs::File::open(path).ok()?;
     if limit == usize::MAX {
         file.read_to_end(&mut bytes).ok()?;
     } else {
-        if file.metadata().ok()?.len() > limit as u64 {
+        if meta.len() > limit as u64 {
             return None;
         }
         file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
@@ -196,15 +196,28 @@ fn sequence_filepath(filepath: &str, frame: u32) -> Option<String> {
     ))
 }
 
-pub(in crate::blend_bridge) fn volume_bytes(
+pub(crate) fn volume_bytes(
     base: &Path,
     vol: Value<'_>,
     scene_frame: i32,
     limit: usize,
 ) -> Option<Vec<u8>> {
-    let bytes = if vol.ptr("packedfile") != 0 {
-        packed(vol, limit)?
-    } else {
+    if vol.ptr("packedfile") != 0 {
+        let bytes = packed(vol, limit)?;
+        return (bytes.len() >= 8 && bytes.starts_with(b" BDV")).then_some(bytes);
+    }
+    volume_file_bytes(base, vol, scene_frame, limit)
+}
+
+/// The file behind a Volume. Modifiers and geometry nodes read it alone, as Blender does:
+/// a packed copy is not loaded back.
+pub(crate) fn volume_file_bytes(
+    base: &Path,
+    vol: Value<'_>,
+    scene_frame: i32,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let bytes = {
         let filepath = vol.string("filepath");
         let resolved = if vol.int("is_sequence") != 0 {
             let file_frame = sequence_frame(
@@ -224,6 +237,31 @@ pub(in crate::blend_bridge) fn volume_bytes(
         return None;
     }
     Some(bytes)
+}
+
+pub(crate) fn volume_bounds(base: &Path, volume: Value<'_>, frame: i32) -> Option<([f32; 3], [f32; 3])> {
+    use std::{io::Write,process::{Command,Stdio}};
+
+    let worker = crate::cycles_live::discover_worker(&[]).ok()?;
+    let bytes = volume_bytes(base, volume, frame, usize::MAX)?;
+    let mut child = Command::new(worker).arg("--inspect-vdb-bounds").stdin(Stdio::piped())
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let written = stdin.write_all(&bytes);
+    drop(stdin);
+    drop(bytes);
+    let output = child.wait_with_output().ok()?;
+    written.ok()?;
+    if !output.status.success() {return None;}
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let mut coordinates = text.lines().find_map(|line|line.strip_prefix("BAVDBBOUNDS OK "))?.split_ascii_whitespace();
+    let mut bounds = [[0.0_f32; 3]; 2];
+    for value in bounds.iter_mut().flatten() {
+        *value = coordinates.next()?.parse().ok()?;
+        if !value.is_finite() {return None;}
+    }
+    let [min,max]=bounds;
+    (coordinates.next().is_none()&&(0..3).all(|i|min[i]<=max[i])).then_some((min,max))
 }
 
 struct GridData {
@@ -344,6 +382,8 @@ pub(in crate::blend_bridge) struct EvaluatedVolume {
     pub payload: std::sync::Arc<[u8]>,
     pub local_transform: glam::Mat4,
     pub material: u64,
+    pub clipping: f32,
+    pub velocity_per_second: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -416,8 +456,9 @@ pub(in crate::blend_bridge) fn stage_evaluated(
             bound
         } else { continue; };
         let data = GridData {
-            bytes: Vec::new(), object_space: true, precision: 1, clipping: 0.0, step_size: 0.0,
-            velocity_scale: 1.0, velocity_unit: 0, velocity_grid: "velocity".into(),
+            bytes: Vec::new(), object_space: true, precision: 1, clipping: volume.clipping, step_size: 0.0,
+            velocity_scale: volume.velocity_per_second.unwrap_or(1.0),
+            velocity_unit: u32::from(volume.velocity_per_second.is_some()), velocity_grid: "velocity".into(),
         };
         let transform = (world*volume.local_transform).to_cols_array_2d();
         let pose = std::array::from_fn(|i|transform[i%4][i/4]);

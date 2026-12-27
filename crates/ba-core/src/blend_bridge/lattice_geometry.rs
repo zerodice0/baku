@@ -99,10 +99,10 @@ pub(in crate::blend_bridge) fn posed(
     owner: &Object,
     old: u64,
     mesh: &Mesh,
-    positions: &mut Vec<[f32; 3]>,
+    positions: &[[f32; 3]],
     (rig, pose): (u64, &Pose),
     world: impl Fn(u64) -> Option<Mat4>,
-) -> Option<()> {
+) -> Option<Vec<[f32; 3]>> {
     let value = file.get(old).filter(|v| v.ty() == "LatticeModifierData")?;
     let lattice_object = value.follow("object").filter(|v| v.ty() == "Object")?;
     if lattice_object.int("type") != OB_LATTICE || armature_of(lattice_object) != Some(rig) {
@@ -172,17 +172,7 @@ pub(in crate::blend_bridge) fn posed(
     };
     let resolve=|target,subtarget:&str| posed_hook_target(rig,pose,target,subtarget);
     let hooks = Hooks { resolve:&resolve, world:lattice_world };
-    *positions = deform(
-        file,
-        owner,
-        value,
-        lattice_object,
-        mesh,
-        positions,
-        lattice_world,
-        Some(&hooks),
-    )?;
-    Some(())
+    deform(file, owner, value, lattice_object, mesh, positions, lattice_world, Some(&hooks))
 }
 
 fn posed_hook_target(rig:u64,pose:&Pose,target:u64,bone:&str)->Option<Mat4> {

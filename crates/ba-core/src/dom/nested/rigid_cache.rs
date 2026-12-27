@@ -1,5 +1,5 @@
 //! Rigid-body point cache serialization and metadata. This module does not open cache files.
-use super::{Key, NativeEngine, Result, ShimError};
+use super::{Handle, Key, NativeEngine, Result, ShimError};
 use ba_blend::Value;
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{BTreeMap, HashSet};
@@ -133,15 +133,17 @@ impl NativeEngine {
         let cache = self
             .ptr(world, "point_cache")?
             .ok_or_else(|| ShimError::missing("no rigid-body point cache"))?;
+        self.rigid_store_cache_for(cache, body_order, frames, samples, true, false)
+    }
+
+    pub(crate) fn rigid_store_cache_for(
+        &mut self, cache: Handle, body_order: &[Option<String>], frames: &[i32],
+        samples: &BTreeMap<String, Vec<[[f64; 4]; 4]>>, bake: bool, preserve_range: bool,
+    ) -> Result<()> {
         self.writable(cache)?;
         let raw = self.value(cache)?;
-        if body_order.is_empty()
-            || body_order.len() > 4096
-            || frames.is_empty()
-            || frames.len() > 16384
-            || frames[0] < 1
+        if body_order.is_empty() || frames.is_empty()
             || frames.windows(2).any(|pair| pair[0] >= pair[1])
-            || frames.len().saturating_mul(body_order.len()) > 2_000_000
         {
             return Err(ShimError::range(
                 "Invalid frame range or body count for an embedded rigid-body point cache",
@@ -165,8 +167,9 @@ impl NativeEngine {
             })
             .collect::<Result<Vec<_>>>()?;
         let old = owned_frames(raw);
+        let flags = (raw.int("flag") & !(1 | 2 | 8 | (1 << 8))) | 4 | i64::from(bake);
         self.edit(|e| {
-            let owner = scene.old();
+            let owner = cache.owner();
             let header = e.file.header();
             if header.pointer_size != 8 || header.endian != ba_blend::Endian::Little {
                 return Err(ShimError::unsupported(
@@ -205,9 +208,11 @@ impl NativeEngine {
             }
             let first = i64::from(frames[0]);
             let last = i64::from(*frames.last().unwrap());
-            e.int(cache.key, "flag", 1 | 4)?;
-            e.int(cache.key, "startframe", first)?;
-            e.int(cache.key, "endframe", last)?;
+            e.int(cache.key, "flag", flags)?;
+            if !preserve_range {
+                e.int(cache.key, "startframe", first)?;
+                e.int(cache.key, "endframe", last)?;
+            }
             e.int(cache.key, "step", 1)?;
             e.int(cache.key, "last_exact", last)?;
             e.int(cache.key, "simframe", last)?;

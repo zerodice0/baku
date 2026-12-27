@@ -37,7 +37,9 @@ pub(super) struct Point {
 impl Point {
     pub fn lerp(self, other: Self, t: f32) -> Self {
         Self {
-            world: self.world.lerp(other.world, t),
+            // Keep constant coordinates exact so rays on a projected edge do not
+            // alternate between the inside and outside of an occluding triangle.
+            world: self.world + (other.world - self.world) * t,
             image: self.image + (other.image - self.image) * f64::from(t),
             depth: self.depth + (other.depth - self.depth) * t,
             crease: self.crease + (other.crease - self.crease) * t,
@@ -241,7 +243,7 @@ impl Projector {
         edge.points = [start, end].map(|t| self.slice([a, b], t));
         edge.points.iter().all(|p| p.image.is_finite())
     }
-    fn qi(&self, p: Point, tree: &TriBvh, materials: &[(u8, u8)]) -> (u32, u8) {
+    fn qi(&self, p: Point, tree: &TriBvh, materials: &[(u8, u8)], sharp: Option<&Edge>) -> (u32, u8) {
         let backward = -self.toward(p.world);
         let world = p.world.as_dvec3();
         let dir = backward.as_dvec3();
@@ -266,6 +268,17 @@ impl Projector {
             dir.to_array(),
             (f64::from(distance) - clip - epsilon).max(0.),
         ) {
+            if let Some(edge) = sharp {
+                let a = edge.points[0].world.as_dvec3();
+                let tangent = (edge.points[1].world.as_dvec3() - a).normalize_or_zero();
+                let normal = DVec3::from_array(hit.normal);
+                if normal.dot(dir).abs() <= 0.0001 || (normal.dot(tangent).abs() <= 1e-6
+                    && normal.dot(DVec3::from_array(hit.point) - a).abs() <= epsilon) {
+                    continue;
+                }
+                level += 1;
+                continue;
+            }
             let (increment, bits) = materials
                 .get(hit.triangle as usize)
                 .copied()
@@ -434,10 +447,19 @@ fn features(
             opts.sphere_radius,
         ));
     }
-    let mut ordered = adjacent.into_iter().collect::<Vec<_>>();
-    if !opts.lineart {
-        ordered.sort_unstable_by_key(|(_, (_, order, _))| *order);
+    if opts.lineart {
+        // Blender emits a paired triangle edge at the second triangle corner
+        // that references it. This order also sets the seed of a closed stroke.
+        for (i, &[a,b,c]) in s.triangles.iter().enumerate() {
+            for (j, (a,b)) in [(a,b),(b,c),(c,a)].into_iter().enumerate() {
+                if let Some((_,order,_)) = adjacent.get_mut(&id(a,b)) {
+                    *order = i * 3 + j;
+                }
+            }
+        }
     }
+    let mut ordered = adjacent.into_iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|(_, (_, order, _))| *order);
     for ((a, b), (mut faces, _, reverse)) in ordered {
         let (mut a, mut b) = (a as usize, b as usize);
         if !opts.lineart && reverse {
@@ -776,7 +798,7 @@ pub(super) fn build(
     }
     let mut out = Vec::new();
     raw.retain_mut(|edge| p.clip(edge, opts.cull, if opts.lineart { 0. } else { 32. }));
-    if opts.extra & PROJECTED_SPLITS != 0 {
+    if !opts.lineart || opts.extra & PROJECTED_SPLITS != 0 {
         raw = split_projected(raw, p);
     }
     for e in raw {
@@ -790,7 +812,8 @@ pub(super) fn build(
         let mut receivers = HashMap::new();
         let mut classify = |t| {
             let point = p.slice(e.points, t);
-            let (qi, mask) = p.qi(point, &tree, &materials);
+            let sharp_freestyle = !opts.lineart && e.points.iter().all(|point| point.vertex.is_some());
+            let (qi, mask) = p.qi(point, &tree, &materials, sharp_freestyle.then_some(&e));
             let mut nature = e.nature;
             let mut backdrop = None;
             if ((!opts.lineart && opts.extra & (CONTOUR | EXTERNAL) != 0)
@@ -864,12 +887,14 @@ pub(super) fn build(
             }
             (qi, nature, mask, shadowed, backdrop, shadow_selected)
         };
-        // Visibility may change inside an original edge. Bracket transitions in
-        // image space and refine them to subpixel precision using the same BVH.
-        let samples = (length * 1.5).ceil().clamp(1., 32768.) as usize;
+        // Freestyle tests the center of each sharp ViewEdge after projected intersections.
+        // Line Art instead resolves visibility boundaries along the entire segment.
+        let samples = if !opts.lineart { 1 } else { (length * 1.5).ceil().clamp(1., 32768.) as usize };
         let mut start = 0.;
         let step = 1. / samples as f32;
-        let mut previous = classify(step * 0.5);
+        let mut previous = classify(if opts.lineart || !p.perspective { step * 0.5 } else {
+            e.points[1].depth / (e.points[0].depth + e.points[1].depth)
+        });
         for i in 1..samples {
             let x = (i as f32 + 0.5) * step;
             let next = classify(x);

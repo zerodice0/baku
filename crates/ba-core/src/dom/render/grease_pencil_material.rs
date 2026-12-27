@@ -165,7 +165,7 @@ pub(in crate::dom) fn read_image(
             )));
         }
     };
-    let file = std::fs::File::open(
+    let file = crate::blend_bridge::external_open(
         media::resolve_document_image(document, path)?
             .ok_or_else(|| ShimError::missing(format!("image '{n}' file '{path}'")))?,
     )?;

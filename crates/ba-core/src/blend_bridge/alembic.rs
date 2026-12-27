@@ -8,7 +8,8 @@ use ba_blend::{
     },
 };
 use glam::Mat4;
-use std::{collections::HashMap, path::Path};
+use rustc_hash::FxHashMap;
+use std::path::Path;
 
 /// Blender's Alembic mesh reader stores normalized RGB as byte colors in sRGB space.
 fn mesh_color_linear(x: f32) -> f32 {
@@ -35,11 +36,15 @@ pub fn mesh_color_bytes(rgba: [f32; 4]) -> [u8; 4] {
 pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute>, Vec<String>) {
     let mut mesh = Mesh {
         positions: sample.positions,
-        corner_verts: sample.indices.into_iter().map(|i| i as i32).collect(),
+        corner_verts: bytemuck::allocation::cast_vec(sample.indices),
         face_offsets: Vec::with_capacity(sample.counts.len() + 1),
         ..Default::default()
     };
-    let mut edge_map = HashMap::new();
+    let corner_count = mesh.corner_verts.len();
+    let capacity = (corner_count / 2).min(mesh.positions.len().saturating_mul(3));
+    mesh.edges.reserve(capacity);
+    mesh.corner_edges.reserve(corner_count);
+    let mut edge_map = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
     mesh.face_offsets.push(0);
     let mut start = 0;
     for count in sample.counts {
@@ -62,15 +67,16 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
             && let Values::Floats(values) = normals.values
             && !values.is_empty()
         {
-            let values = values.as_chunks::<3>().0;
             let domain = domain(normals.scope);
             if matches!(
                 domain,
                 MeshDomain::Point | MeshDomain::Corner | MeshDomain::Face
             ) && normals.scope != Scope::Constant
             {
-                mesh.custom_normals = Some(CustomNormals::Float(domain, values.to_vec()));
-            } else if let Some(&normal) = values.first() {
+                let values = bytemuck::allocation::try_cast_vec(values)
+                    .unwrap_or_else(|(_, values)| values.as_chunks::<3>().0.to_vec());
+                mesh.custom_normals = Some(CustomNormals::Float(domain, values));
+            } else if let Some(&normal) = values.as_chunks::<3>().0.first() {
                 mesh.custom_normals = Some(CustomNormals::Float(
                     MeshDomain::Corner,
                     vec![normal; mesh.corner_verts.len()],
@@ -85,7 +91,8 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
         {
             let uv_data = values.as_chunks::<2>().0;
             let data = match uv.scope {
-                Scope::FaceVarying => uv_data.to_vec(),
+                Scope::FaceVarying => bytemuck::allocation::try_cast_vec(values)
+                    .unwrap_or_else(|(_, values)| values.as_chunks::<2>().0.to_vec()),
                 Scope::Vertex | Scope::Varying => mesh
                     .corner_verts
                     .iter()
@@ -124,7 +131,7 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
         }
     }
     let mut generic = Vec::new();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     if let Some(subd) = sample.subdivision {
         let weight = |sharp: f32| (sharp * 0.1).max(0.).sqrt().min(1.);
         if !subd.edges.is_empty() {
@@ -180,11 +187,10 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
             MeshDomain::Corner => mesh.corner_verts.len(),
             _ => 0,
         };
+        // Blender's reader takes UV maps, colors and velocities; it skips
+        // every other geometry parameter.
         let values = match (extent, values) {
-            (1, Values::Floats(v)) => AttributeValues::Float(v),
-            (1, Values::Integers(v)) => AttributeValues::Int(v),
-            (1, Values::Booleans(v)) => AttributeValues::Bool(v),
-            (2, Values::Floats(v)) => {
+            (2, Values::Floats(v)) if domain == MeshDomain::Corner && interpretation == "vector" => {
                 let rows = v.as_chunks::<2>().0;
                 let data = if single {
                     vec![rows[0]; count].into()
@@ -196,9 +202,7 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
                     domain,
                     values: data,
                 };
-                if domain == MeshDomain::Corner && interpretation == "vector" {
-                    mesh.uv_maps.push(layer.clone());
-                }
+                mesh.uv_maps.push(layer.clone());
                 mesh.float2_attributes.push(layer);
                 continue;
             }
@@ -239,11 +243,10 @@ pub fn mesh_from_sample(sample: ba_alembic::Mesh) -> (Mesh, Vec<GenericAttribute
                 });
                 continue;
             }
-            (3, Values::Floats(v)) => AttributeValues::Vector(v.as_chunks::<3>().0.to_vec()),
-            _ => {
-                warnings.push(format!("unsupported Blender mesh attribute '{name}'"));
-                continue;
+            (3, Values::Floats(v)) if name == "velocity" && domain == MeshDomain::Point => {
+                AttributeValues::Vector(v.as_chunks::<3>().0.to_vec())
             }
+            _ => continue,
         };
         generic.push(GenericAttribute {
             name,
@@ -301,43 +304,84 @@ pub(super) fn transform_cache(
     };
     let path = resolve_cache_file_path(&path, dir)
         .with_context(|| format!("missing cache file '{path}'"))?;
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let usd = matches!(extension.as_str(), "usd" | "usda" | "usdc" | "usdz");
     ensure!(
-        path.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("abc")),
+        usd || extension == "abc",
         "unsupported Transform Cache format '{}'",
         path.display()
     );
-    let bytes = ba_alembic::read_file(&path)?;
-    let archive = Archive::parse(&bytes)?;
     let object_path = c_string(data, "object_path");
     ensure!(
         !object_path.is_empty(),
         "Transform Cache object_path is empty"
     );
-    let sample = archive.transform(
+    if usd {
+        // USD samples are keyed by time code, which is the frame.
+        let time = if sequence { time } else { time * saved_fps(file) };
+        let matrix = usd_transform(&path, &object_path, time, f64::from(cache.float("scale")))?;
+        return Ok(parent.unwrap_or(Mat4::IDENTITY) * matrix);
+    }
+    let sample = with_cache_archive(cache, dir, &path, |archive| Ok(archive.transform(
         &object_path,
-        if sequence { f64::MIN } else { time },
+        time,
         object.int("type") == 11,
-        parent.is_none(),
         f64::from(cache.float("scale")),
-    )?;
+    )?))?;
     let mat = sample.matrix.as_mat4();
-    Ok(if sample.inherits {
-        parent.unwrap_or(Mat4::IDENTITY) * mat
-    } else {
-        mat
-    })
+    // Blender composes with the parent even when the sample does not inherit.
+    Ok(parent.unwrap_or(Mat4::IDENTITY) * mat)
+}
+
+fn usd_transform(path: &Path, object_path: &str, time: f64, scale: f64) -> anyhow::Result<Mat4> {
+    use super::eval::cache_geometry::read_external_cache;
+    use anyhow::Context;
+    let bytes = read_external_cache(path).context("could not read USD cache")?;
+    let root = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .context("missing USD cache directory")?;
+    let load = |relative: &str| -> Result<Vec<u8>, String> {
+        let child = root.join(relative).canonicalize().map_err(|e| e.to_string())?;
+        if !child.starts_with(&root) {
+            return Err(format!("USD cache reference '{relative}' escapes the cache directory"));
+        }
+        read_external_cache(&child).ok_or_else(|| format!("cannot read USD cache reference '{relative}'"))
+    };
+    ba_blend::mesh::usd::read_composed_transform(bytes, path, &load, object_path, time, scale)
+        .map(|m| m.as_mat4())
+        .map_err(anyhow::Error::msg)
+}
+
+pub(super) fn has_visible_layers(cache: Value<'_>) -> bool {
+    cache.list("layers").any(|layer| layer.int("flag") & 1 == 0)
+}
+
+fn with_cache_archive<T>(
+    cache: Value<'_>, base: &Path, path: &Path, sample: impl FnOnce(&Archive<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use super::eval::cache_geometry::{c_string, resolve_cache_file_path, mapped_ogawa};
+    if !has_visible_layers(cache) {
+        let bytes = ba_alembic::read_file(path)?;
+        return sample(&Archive::parse(&bytes)?);
+    }
+    let archive = mapped_ogawa(path)?;
+    let mut layers = Vec::new();
+    for layer in cache.list("layers").filter(|layer| layer.int("flag") & 1 == 0) {
+        let Some(path) = resolve_cache_file_path(&c_string(layer, "filepath"), base) else { continue; };
+        layers.push(mapped_ogawa(&path)?);
+    }
+    let layers = layers.iter().map(|mapped| mapped.as_slice()).collect::<Vec<_>>();
+    sample(&Archive::layered(archive.as_slice(), &layers)?)
 }
 
 fn geometry(
-    path: &Path,
+    archive: &Archive<'_>,
     object_path: &str,
     time: f64,
     read_flag: i64,
     velocity: Option<(&str, f32)>,
 ) -> anyhow::Result<ba_alembic::GeometrySample> {
-    let bytes = ba_alembic::read_file(path)?;
-    let archive = Archive::parse(&bytes)?;
     Ok(archive.geometry(
         archive.object(object_path)?,
         time,
@@ -382,15 +426,14 @@ pub fn cached_geometry(
         } else {
             1.
         };
-    let velocity = (!name.is_empty()).then_some((name.as_str(), scale));
-    geometry(
-        &path,
+    let velocity = (!name.is_empty() && scale != 0.).then_some((name.as_str(), scale));
+    with_cache_archive(cache, dir, &path, |archive| geometry(
+        archive,
         &c_string(modifier, "object_path"),
-        if sequence { f64::MIN } else { time },
+        time,
         modifier.int("read_flag"),
         velocity,
-    )
-    .map(Some)
+    )).map(Some)
 }
 pub fn radii(a: Option<&Attribute>, positions: usize, counts: &[u32]) -> Vec<f32> {
     let Some(a) = a else {
@@ -419,15 +462,27 @@ pub fn radii(a: Option<&Attribute>, positions: usize, counts: &[u32]) -> Vec<f32
     }
 }
 pub(super) fn stage_geometry(
+    cache: Value<'_>,
+    directory: &Path,
     path: &Path,
     object_path: &str,
     time: f64,
-    read_flag: i64,
-    velocity: Option<(&str, f32)>,
+    opts: &ba_blend::mesh::cache::MeshSeqReadOptions<'_>,
     render: bool,
 ) -> anyhow::Result<(Mesh, Vec<GenericAttribute>, Vec<String>)> {
     use anyhow::Context;
-    let sample = geometry(path, object_path, time, read_flag, velocity)?;
+    // Blender reads no velocity without a name or with a zero scale.
+    let velocity = (opts.read_velocity && !opts.velocity_name.is_empty() && opts.velocity_factor != 0.)
+        .then_some((opts.velocity_name, opts.velocity_factor));
+    let wants_layer = |name: &str| {
+        (opts.read_uv || opts.read_color || opts.read_attributes)
+            && opts.attribute_names.is_none_or(|names| names.contains(&name))
+    };
+    let sample = with_cache_archive(cache, directory, path, |archive| {
+        Ok(archive.geometry_with_mesh_layers(
+            archive.object(object_path)?, time, opts.interpolate, velocity, false, wants_layer,
+        )?)
+    })?;
     let mut mesh = match sample.geometry {
         Geometry::Mesh(mesh) => mesh,
         Geometry::Points(p) => {
@@ -470,15 +525,15 @@ pub(super) fn stage_geometry(
         }
         Geometry::Camera(_) => anyhow::bail!("a camera is not a geometry cache"),
     };
-    if read_flag & 4 == 0 {
+    if !opts.read_uv {
         mesh.uv = None;
         mesh.attributes.retain(|a| a.extent != 2);
     }
-    if read_flag & 8 == 0 {
+    if !opts.read_color {
         mesh.attributes
             .retain(|a| !matches!(a.interpretation.as_str(), "rgb" | "rgba"));
     }
-    if read_flag & 32 == 0 {
+    if !opts.read_attributes {
         mesh.attributes.retain(|a| {
             matches!(a.interpretation.as_str(), "rgb" | "rgba")
                 || a.extent == 2

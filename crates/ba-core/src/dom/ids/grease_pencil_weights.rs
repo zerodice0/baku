@@ -17,6 +17,13 @@ pub(super) fn read(
     count: usize,
     groups: usize,
 ) -> Vec<Vec<(usize, f32)>> {
+    read_range(v, mesh, 0..count, groups)
+}
+
+pub(super) fn read_range(
+    v: Value<'_>, mesh: bool, points: std::ops::Range<usize>, groups: usize,
+) -> Vec<Vec<(usize, f32)>> {
+    let count = points.len();
     let mut weights = Vec::with_capacity(count);
     if let Some(data) = v.field(if mesh { "vdata" } else { "geometry.point_data" })
         && let Some(layer) = data
@@ -24,7 +31,9 @@ pub(super) fn read(
             .take(data.int("totlayer").max(0) as usize)
             .find(|l| l.int("type") == 2)
     {
-        weights.extend(layer.array("data").take(count).map(|entry| {
+        let address = layer.ptr("data");
+        weights.extend(points.map(|i| {
+            let Some(entry) = layer.owned_at(address, i) else { return Vec::new(); };
             entry
                 .array("dw")
                 .take(entry.int("totweight").max(0) as usize)

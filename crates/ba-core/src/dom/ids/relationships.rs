@@ -115,6 +115,13 @@ impl NativeEngine {
         Ok(self.value(id)?.ptr("id.lib") != 0 || self.doc.id_users(id.old()) > 1)
     }
 
+    /// Copy an ID and the actions bound to its own or its embedded node tree's animation.
+    pub fn copy_id_with_actions(&mut self, source: Handle) -> Result<Handle> {
+        let copy = self.copy_id(source)?;
+        self.single_user_copy_actions(copy)?;
+        Ok(copy)
+    }
+
     fn single_user_copy_actions(&mut self, owner: Handle) -> Result<()> {
         let data = self.value(owner)?;
         if let Some(adt) = data.follow("adt") {
@@ -142,13 +149,9 @@ impl NativeEngine {
     }
 
     fn copy_objects_for_scene(&mut self, scene: Handle, objects: &[Handle]) -> Result<HashMap<u64, u64>> {
-        let mut candidates = HashSet::new();
-        for other in self.items(Kind::Scene).into_iter().filter(|&other| other != scene) {
-            candidates.extend(self.paths_scene_objects(other)?.into_iter().map(Handle::old));
-        }
         let mut replacements = HashMap::new();
         for &object in objects {
-            if candidates.contains(&object.old()) && self.value(object)?.ptr("id.lib") == 0 {
+            if self.scene_base_users(object).any(|owner| owner != scene.old()) && self.value(object)?.ptr("id.lib") == 0 {
                 let copy = self.copy_id(object)?;
                 self.single_user_copy_actions(copy)?;
                 replacements.insert(object.old(), copy.old());
@@ -184,14 +187,141 @@ impl NativeEngine {
         Ok(replacements)
     }
 
+    pub fn vse_scene_copy(&mut self, source: Handle, full: bool) -> Result<Handle> {
+        self.vse_scene_copy_ids(source, full).map(|(copy, _)| copy)
+    }
+
+    pub(in crate::dom) fn vse_scene_copy_ids(&mut self, source: Handle, full: bool) -> Result<(Handle, HashMap<u64,u64>)> {
+        let scene = self.value(source)?;
+        if scene.ty() != "Scene" {
+            return Err(ShimError::value("expected a scene to duplicate"));
+        }
+
+        fn actions(value: ba_blend::Value<'_>, pending: &mut Vec<u64>) {
+            if let Some(adt) = value.follow("adt") {
+                pending.extend([adt.ptr("action"), adt.ptr("tmpact")]);
+                let mut strips = adt.list("nla_tracks").flat_map(|track| track.list("strips")).collect::<Vec<_>>();
+                while let Some(strip) = strips.pop() {
+                    pending.push(strip.ptr("act"));
+                    strips.extend(strip.list("strips"));
+                }
+            }
+            if let Some(tree) = value.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree") {
+                if tree.old() != value.old() {
+                    actions(tree, pending);
+                }
+            }
+        }
+        fn children(value: ba_blend::Value<'_>, pending: &mut Vec<u64>) {
+            pending.extend(value.list("children").map(|link| link.ptr("collection")));
+            pending.extend(value.list("gobject").map(|link| link.ptr("ob")));
+        }
+
+        let master = scene.ptr("master_collection");
+        let mut pending = scene.list("compositor_effects").map(|effect| effect.ptr("node_group")).collect::<Vec<_>>();
+        actions(scene, &mut pending);
+        if full {
+            pending.extend([scene.ptr("world"), scene.ptr("gpd")]);
+            if let Some(world) = scene.follow("rigidbody_world") {
+                pending.extend([world.ptr("group"), world.ptr("constraints")]);
+            }
+            if let Some(root) = scene.follow("master_collection") {
+                children(root, &mut pending);
+            }
+            for layer in scene.list("view_layers") {
+                pending.extend(layer.list("freestyle_config.linesets").map(|set| set.ptr("linestyle")));
+            }
+        }
+        let mut duplicates = Vec::new();
+        let mut seen = HashSet::from([0, master, source.old()]);
+        while let Some(old) = pending.pop() {
+            if !seen.insert(old) { continue; }
+            let Some(value) = self.document().get(old) else { continue; };
+            let kind = Kind::from_type(value.ty());
+            if kind.code().is_empty() || value.ptr("id.lib") != 0 {
+                continue;
+            }
+            duplicates.push(self.handle(Key::id(old))?);
+            actions(value, &mut pending);
+            match kind {
+                Kind::Collection => children(value, &mut pending),
+                Kind::Object => {
+                    // Blender's default duplication preferences copy object data and
+                    // animation, but share materials, textures and external media.
+                    if let Some(data) = value.follow("data") && matches!(Kind::from_type(data.ty()),
+                        Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Lattice | Kind::MetaBall |
+                        Kind::Light | Kind::Armature | Kind::Camera | Kind::Speaker |
+                        Kind::LightProbe | Kind::GreasePencil | Kind::PointCloud)
+                    {
+                        pending.push(data.old());
+                    }
+                    pending.push(value.ptr("instance_collection"));
+                    if let Some(linking) = value.follow("light_linking") {
+                        pending.extend([linking.ptr("receiver_collection"), linking.ptr("blocker_collection")]);
+                    }
+                    pending.extend(value.list("particlesystem").map(|ps| ps.ptr("part")));
+                }
+                Kind::Mesh | Kind::Curve | Kind::Lattice => pending.push(value.ptr("key")),
+                _ => {}
+            }
+        }
+        let copy = self.copy_id(source)?;
+        let new_master = self.value(copy)?.ptr("master_collection");
+        let mut ids = HashMap::from([(source.old(), copy.old())]);
+        for original in duplicates {
+            ids.insert(original.old(), self.copy_id(original)?.old());
+        }
+        let copied = ids.values().copied().collect::<HashSet<_>>();
+        self.edit(|edit| {
+            for (&old, &new) in &ids {
+                rewrite_pointers(edit, old, new, |owner, _, ty| {
+                    copied.contains(&owner) && !ty.starts_with("IDOverrideLibrary")
+                })?;
+            }
+            if full {
+                for &old in ids.keys() {
+                    let Some(collection) = edit.file.get(ids[&old]).filter(|v| v.ty() == "Collection") else { continue; };
+                    for parent in collection.list("parents") {
+                        let key = Key::data(collection.old(), parent.old());
+                        let target = parent.ptr("collection");
+                        if target == master {
+                            edit.ptr(key, "collection", new_master)?;
+                        } else if !ids.contains_key(&target) {
+                            edit.unlink(Key::id(collection.old()), "parents", key)?;
+                            edit.delete(key)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((copy, ids))
+    }
+
+    fn scene_base_users(&self, object: Handle) -> impl Iterator<Item = u64> + '_ {
+        self.document().ids("SC").filter_map(move |scene| {
+            let found = scene.list("view_layers").any(|layer| {
+                let key = Key::data(scene.old(), layer.old());
+                super::super::view_data(Some(&self.doc.cache), key, layer)
+                    .contains_object(object.old())
+            });
+            found.then_some(scene.old())
+        })
+    }
+
     pub fn make_single_user(&mut self, scene: Handle, selected: Option<&[Handle]>, args: SingleUserOptions) -> Result<()> {
         if !(args.objects || args.data || args.materials || args.animation || args.data_animation) {
             return Ok(());
         }
-        let targets: HashSet<_> = selected.into_iter().flatten().copied().collect();
         let mut copied_owners = HashSet::new();
-        let mut objects = self.paths_scene_objects(scene)?;
-        if selected.is_some() { objects.retain(|object| targets.contains(object)); }
+        let mut objects = if let Some(selected) = selected {
+            let mut unique = HashSet::with_capacity(selected.len());
+            selected.iter().copied().filter(|&object|
+                unique.insert(object) && self.scene_base_users(object).any(|owner| owner == scene.old())
+            ).collect()
+        } else {
+            self.paths_scene_objects(scene)?
+        };
         if args.objects {
             let replacements = self.copy_objects_for_scene(scene, &objects)?;
             copied_owners.extend(replacements.values().copied());
@@ -204,6 +334,20 @@ impl NativeEngine {
         objects.retain(|&object| self.value(object).is_ok_and(|v| v.ptr("id.lib") == 0));
         if args.data {
             let mut mesh_replacements = HashMap::new();
+            // Object.data is a real user. Count those links once; only IDs with
+            // fewer than two known users need a full reference count.
+            let mut object_users = HashMap::new();
+            for &object in &objects {
+                let address = self.value(object)?.ptr("data");
+                if address != 0 {
+                    object_users.insert(address, 0_i64);
+                }
+            }
+            for object in self.document().ids("OB") {
+                if let Some(count) = object_users.get_mut(&object.ptr("data")) {
+                    *count += 1;
+                }
+            }
             for &object in &objects {
                 let address = self.value(object)?.ptr("data");
                 if address == 0 { continue; }
@@ -211,10 +355,17 @@ impl NativeEngine {
                 if self.value(data)?.ty() == "ID" {
                     return Err(ShimError::unsupported("obdata: linked object data has not been loaded"));
                 }
-                if !self.single_data_needs_copy(data)? { continue; }
+                let object_count = object_users.get_mut(&address).unwrap();
+                let cleared = self.doc.apidata_cleared_users.get(&address).copied().unwrap_or(0);
+                if *object_count <= cleared.max(0).saturating_add(1)
+                    && !self.single_data_needs_copy(data)?
+                {
+                    continue;
+                }
                 let copy = self.copy_id(data)?;
                 self.single_user_copy_actions(copy)?;
                 self.set_ptr(object, "data", Some(copy))?;
+                *object_count -= 1;
                 copied_owners.insert(copy.old());
                 if self.kind(data)? == Kind::Mesh {
                     mesh_replacements.insert(data.old(), copy.old());

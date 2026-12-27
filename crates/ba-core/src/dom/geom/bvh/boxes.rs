@@ -85,6 +85,29 @@ impl BoxBvh {
         }
     }
 
+    /// Squared distance to the nearest leaf box, or `limit` outside the search radius.
+    pub fn nearest_distance_squared(&self, point: V3, limit: f64) -> f64 {
+        if self.nodes.is_empty() {return limit;}
+        let distance=|index:usize|{
+            let (lo,hi)=self.nodes[index].bounds;
+            (0..3).map(|axis|(lo[axis]-point[axis]).max(point[axis]-hi[axis]).max(0.).powi(2)).sum()
+        };
+        fn search(nodes:&[Node],index:usize,distance:&impl Fn(usize)->f64,best:&mut f64) {
+            if *best<=distance(index) {return;}
+            let node=&nodes[index];
+            if node.left==NONE {
+                *best=distance(index);
+            } else {
+                let (a,b)=if distance(node.left)<=distance(node.right) {(node.left,node.right)}else{(node.right,node.left)};
+                search(nodes,a,distance,best);
+                search(nodes,b,distance,best);
+            }
+        }
+        let mut best=limit;
+        search(&self.nodes,0,&distance,&mut best);
+        best
+    }
+
     /// Append candidate leaf indices in their original order.
     pub fn ray_candidates(&self, origin: V3, direction: V3, limit: f64, out: &mut Vec<usize>) {
         let start = out.len();

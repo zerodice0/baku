@@ -93,7 +93,9 @@ impl NativeEngine {
         } else if let Some(local) = paint.local_get(address) {
             Some(self.handle(Key::data(h.owner(), local.old()))?)
         } else {
-            Some(self.handle(Key::id(address))?)
+            // A brush used as an asset is not written with the file: the paint keeps its
+            // address and the asset reference.
+            self.handle(Key::id(address)).ok()
         }))
     }
 
@@ -155,14 +157,49 @@ impl NativeEngine {
         })
     }
 
-    pub fn apidata_text_editor_set_text(&mut self, space: Handle, text: Handle) -> Result<()> {
-        if self.value(space)?.ty() != "SpaceText" || self.value(text)?.ty() != "Text" {
-            return Err(ShimError::value("expected a text editor and Text data-block"));
+    pub fn apidata_text_editor_set_text(&mut self, space: Handle, text: impl Into<Option<Handle>>) -> Result<()> {
+        let text = text.into();
+        if self.value(space)?.ty() != "SpaceText" {
+            return Err(ShimError::rna_type("expected a Text Editor space"));
         }
+        let users = if let Some(text) = text {
+            let id = self.value(text)?;
+            if id.ty() != "Text" {
+                return Err(ShimError::rna_type("text expects a Text data-block"));
+            }
+            let minimum = 1 + i64::from(id.int("id.flag") & 512 != 0);
+            (id.int("id.us") < minimum).then_some((text.key, minimum))
+        } else { None };
         self.edit(|e| {
-            e.ptr(space.key, "text", text.old())?;
+            if let Some((key, minimum)) = users { e.int(key, "id.us", minimum)?; }
+            e.ptr(space.key, "text", text.map_or(0, Handle::old))?;
             e.int(space.key, "left", 0)?;
             e.int(space.key, "top", 0)
+        })
+    }
+
+    pub fn apidata_text_search_open(&mut self, area: Handle) -> Result<()> {
+        let record = self.value(area)?;
+        if record.ty() != "ScrArea" { return Err(ShimError::value("expected a Text Editor area")); }
+        let region = record.list("regionbase").find(|r| r.int("regiontype") == 4)
+            .map(|region| (region.int("flag"), Key::data(area.owner(),region.old())));
+        if let Some((flags, key)) = region {
+            if flags & 1 == 0 { return Ok(()); }
+            return self.edit(|edit| edit.int(key,"flag",flags & !1));
+        }
+        let Some(header) = record.list("regionbase").find(|r| r.int("regiontype") == 1) else { return Ok(()); };
+        let next = header.ptr("next");
+        let header = Key::data(area.owner(),header.old());
+        self.edit(|edit| {
+            let panel = edit.add(area.owner(),"ARegion",1)?;
+            edit.int(panel,"regiontype",4)?;
+            edit.int(panel,"alignment",3)?;
+            edit.ptr(panel,"prev",header.old())?;
+            edit.ptr(panel,"next",next)?;
+            edit.ptr(header,"next",panel.old())?;
+            if next == 0 { edit.ptr(area.key,"regionbase.last",panel.old())?; }
+            else { edit.ptr(Key::data(area.owner(),next),"prev",panel.old())?; }
+            Ok(())
         })
     }
 
@@ -608,6 +645,133 @@ impl NativeEngine {
         })
     }
 
+    /// Give `weight` in `group` to the selected lattice points, creating deform rows as needed.
+    pub fn lattice_assign_selected_weights(&mut self, lattice: Handle, group: u32, weight: f32) -> Result<()> {
+        self.writable(lattice)?;
+        let data=self.value(lattice)?;
+        let data=data.follow("editlatt").and_then(|edit|edit.follow("latt")).unwrap_or(data);
+        let key=if data.old()==lattice.old(){lattice.key}else{Key::data(lattice.owner(),data.old())};
+        let n=(data.int("pntsu")*data.int("pntsv")*data.int("pntsw")).max(0) as usize;
+        let selected:Vec<usize>=data.array("def").take(n).enumerate()
+            .filter(|(_,p)|p.int("f1")&1!=0&&p.int("hide")==0).map(|(i,_)|i).collect();
+        if selected.is_empty(){return Ok(());}
+        let address=data.ptr("dvert");
+        let rows:Vec<(usize,u64,usize,Option<usize>)>=selected.into_iter().map(|i|{
+            let Some(row)=(address!=0).then(||data.array("dvert").nth(i)).flatten() else{return (i,0,0,None);};
+            let count=row.int("totweight").max(0) as usize;
+            let at=row.array("dw").take(count).position(|w|w.int("def_nr")==i64::from(group));
+            (i,row.ptr("dw"),count,at)
+        }).collect();
+        self.edit(|e|{
+            let owner=lattice.owner();
+            let dna=e.file.dna();
+            let schema=dna.find("MDeformWeight").ok_or_else(||ShimError::missing("MDeformWeight layout"))?;
+            let width=dna.structure(schema).ok_or_else(||ShimError::missing("MDeformWeight layout"))?.size;
+            let number=dna.field(schema,"def_nr").ok_or_else(||ShimError::missing("MDeformWeight.def_nr"))?.offset;
+            let value=dna.field(schema,"weight").ok_or_else(||ShimError::missing("MDeformWeight.weight"))?.offset;
+            let little=e.file.header().endian==ba_blend::Endian::Little;
+            let group_bytes=if little{group.to_le_bytes()}else{group.to_be_bytes()};
+            let weight_bytes=if little{weight.to_le_bytes()}else{weight.to_be_bytes()};
+            let dvert=if address!=0{Key::data(owner,address)}else{
+                let rows=e.add(owner,"MDeformVert",n)?;
+                e.ptr(key,"dvert",rows.old)?;
+                rows
+            };
+            use crate::dom::authoring::write_array_elem_uint as put;
+            for (i,old,count,at) in rows {
+                if let Some(at)=at {
+                    let bytes=e.bytes_mut(Key::data(owner,old))?;
+                    let start=at*width+value;
+                    bytes.get_mut(start..start+4).ok_or_else(||ShimError::range("truncated lattice deform weights"))?
+                        .copy_from_slice(&weight_bytes);
+                    continue;
+                }
+                let previous=if count==0{Vec::new()}else{
+                    e.bytes_mut(Key::data(owner,old))?.get(..count*width)
+                        .ok_or_else(||ShimError::range("truncated lattice deform weights"))?.to_vec()
+                };
+                let next=e.add(owner,"MDeformWeight",count+1)?;
+                let bytes=e.bytes_mut(next)?;
+                bytes[..previous.len()].copy_from_slice(&previous);
+                let base=count*width;
+                bytes[base+number..base+number+4].copy_from_slice(&group_bytes);
+                bytes[base+value..base+value+4].copy_from_slice(&weight_bytes);
+                put(e,dvert,"MDeformVert",i,"dw",next.old)?;
+                put(e,dvert,"MDeformVert",i,"totweight",count as u64+1)?;
+                if count>0{e.delete(Key::data(owner,old))?;}
+            }
+            Ok(())
+        })
+    }
+
+    /// Select or deselect the visible lattice points weighted in `group`.
+    pub fn lattice_select_group(&mut self, lattice: Handle, group: usize, on: bool) -> Result<()> {
+        self.writable(lattice)?;
+        let data=self.value(lattice)?;
+        let data=data.follow("editlatt").and_then(|edit|edit.follow("latt")).unwrap_or(data);
+        let n=(data.int("pntsu")*data.int("pntsv")*data.int("pntsw")).max(0) as usize;
+        if data.ptr("dvert")==0{return Ok(());}
+        let marks:Vec<bool>=data.array("def").zip(data.array("dvert")).take(n).map(|(point,row)|
+            point.int("hide")==0&&row.array("dw").take(row.int("totweight").max(0) as usize)
+                .any(|w|w.int("def_nr")==group as i64)).collect();
+        let address=data.ptr("def");
+        self.edit(|edit|{
+            let dna=edit.file.dna();
+            let schema=dna.find("BPoint").ok_or_else(||ShimError::missing("BPoint schema"))?;
+            let size=dna.structure(schema).ok_or_else(||ShimError::missing("BPoint schema"))?.size;
+            let flag=dna.field(schema,"f1").ok_or_else(||ShimError::missing("BPoint.f1"))?;
+            let byte=flag.offset+if edit.file.header().endian==ba_blend::Endian::Little{0}else{flag.size-1};
+            for (row,mark) in edit.bytes_mut(Key::data(lattice.owner(),address))?.chunks_exact_mut(size).zip(marks){
+                if mark { row[byte]=(row[byte]&!1)|u8::from(on); }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn lattice_clear_vertex_weights(
+        &mut self, lattice: Handle, group: Option<usize>, selected_only: bool,
+    ) -> Result<bool> {
+        self.writable(lattice)?;
+        let data=self.value(lattice)?;
+        let data=data.follow("editlatt").and_then(|edit|edit.follow("latt")).unwrap_or(data);
+        let address=data.ptr("dvert");
+        if address==0{return Ok(false);}
+        let n=(data.int("pntsu")*data.int("pntsv")*data.int("pntsw")).max(0) as usize;
+        let mut visited=false;
+        let mut changes=Vec::new();
+        for (i,(point,row)) in data.array("def").zip(data.array("dvert")).take(n).enumerate() {
+            if selected_only&&point.int("f1")&1==0{continue;}
+            visited=true;
+            let count=row.int("totweight").max(0) as usize;
+            if count==0{continue;}
+            let at=group.and_then(|g|row.array("dw").take(count).position(|w|w.int("def_nr")==g as i64));
+            if group.is_none()||at.is_some(){changes.push((i,row.ptr("dw"),count,at));}
+        }
+        if changes.is_empty(){return Ok(visited);}
+        self.edit(|e|{
+            let owner=lattice.owner();
+            let rows=Key::data(owner,address);
+            let width=e.file.dna().find("MDeformWeight").and_then(|id|e.file.dna().structure(id))
+                .ok_or_else(||ShimError::missing("MDeformWeight layout"))?.size;
+            use crate::dom::authoring::write_array_elem_uint as put;
+            for (i,address,count,at) in changes {
+                let key=Key::data(owner,address);
+                let left=if at.is_some(){count-1}else{0};
+                if left==0 {
+                    put(e,rows,"MDeformVert",i,"dw",0)?;
+                    e.delete(key)?;
+                } else if let Some(at)=at.filter(|&j|j!=left){
+                    let bytes=e.bytes_mut(key)?;
+                    if bytes.len()<count*width{return Err(ShimError::range("truncated lattice deform weights"));}
+                    bytes.copy_within(left*width..count*width,at*width);
+                }
+                put(e,rows,"MDeformVert",i,"totweight",left as u64)?;
+            }
+            Ok(())
+        })?;
+        Ok(visited)
+    }
+
     pub fn lattice_write_edit_points(
         &mut self,
         h:Handle,
@@ -684,7 +848,7 @@ impl NativeEngine {
         self.writable(h)?;
         let (t, s) = match ty {
             "BALL" => (0, [1.; 3]),
-            "TUBE" => (4, [1.; 3]),
+            "CAPSULE" => (4, [1.; 3]),
             "PLANE" => (5, [1.; 3]),
             "ELLIPSOID" => (6, [1.2, 0.8, 1.]),
             "CUBE" => (7, [1.; 3]),

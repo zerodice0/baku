@@ -269,6 +269,25 @@ pub(in crate::dom) fn defaults(e: &mut Edit<'_>, part: Key) -> Result<()> {
 }
 
 pub(super) fn attach(e: &mut Edit<'_>, object: Key, modifier: Key, name: &str) -> Result<()> {
+    attach_system(e, object, modifier, name, "ParticleSettings", None)
+}
+
+pub(in crate::dom) fn fluid_channels(kind:i64)->Option<i64> {
+    [1,2,4,8,16,10,6,12,14].get(kind.checked_sub(4)? as usize).copied()
+}
+
+pub(super) fn attach_fluid(e: &mut Edit<'_>, object: Key, modifier: Key, kind: i64) -> Result<()> {
+    let (settings,name)=[
+        ("LiquidParticleSettings","Liquid"),("SprayParticleSettings","Spray"),
+        ("BubbleParticleSettings","Bubbles"),("FoamParticleSettings","Foam"),
+        ("TracerParticleSettings","Tracers"),("SprayFoamParticleSettings","Spray + Foam"),
+        ("SprayBubbleParticleSettings","Spray + Bubbles"),("FoamBubbleParticleSettings","Foam + Bubble Particles"),
+        ("SprayFoamBubbleParticleSettings","Spray + Foam + Bubbles"),
+    ][(kind-4) as usize];
+    attach_system(e, object, modifier, name, settings, Some(kind))
+}
+
+fn attach_system(e: &mut Edit<'_>, object: Key, modifier: Key, name: &str, settings: &str, fluid: Option<i64>) -> Result<()> {
     let existing: Vec<_> = e
         .value(object)?
         .list("particlesystem")
@@ -283,7 +302,7 @@ pub(super) fn attach(e: &mut Edit<'_>, object: Key, modifier: Key, name: &str) -
     let names: Vec<_> = existing.iter().map(|(_, _, name)| name.clone()).collect();
     let name = super::unique_child_name(name, super::MAX_TEXT, &names);
     for (key, flag, _) in existing {
-        if flag & 1 != 0 {
+        if fluid.is_none() && flag & 1 != 0 {
             e.int(key, "flag", flag & !1)?;
         }
     }
@@ -298,12 +317,19 @@ pub(super) fn attach(e: &mut Edit<'_>, object: Key, modifier: Key, name: &str) -
         e.int(cache, field, value)?;
     }
     let kind = Kind::ParticleSettings;
-    let name_part = super::super::unique_name(e.file, kind, "ParticleSettings")?;
+    let name_part = super::super::unique_name(e.file, kind, settings)?;
     let part = e.add_id(kind, &name_part)?;
     defaults(e, part)?;
     e.int(part, "id.us", 1)?;
+    if let Some(fluid)=fluid {
+        for (field, value) in [("type", fluid), ("totpart", 0), ("phystype", 0), ("draw_col", 2)] {
+            e.int(part, field, value)?;
+        }
+        if fluid==6 || fluid==7 {e.int(part,"draw_as",fluid-4)?;}
+        e.floats(part, "draw_size", &[0.01])?;
+    }
     e.string(system, "name", &name)?;
-    e.int(system, "flag", 1)?;
+    e.int(system, "flag", i64::from(fluid.is_none()))?;
     e.ptr(system, "part", part.old)?;
     e.ptr(system, "pointcache", cache.old)?;
     e.push(system, "ptcaches", cache)?;
@@ -477,8 +503,16 @@ impl super::NativeEngine {
             return Err(super::ShimError::invalid("expected particle system"));
         }
         let key = self.edit(|e| {
+            let current = e.value(system.key)?.list("targets")
+                .filter(|v| v.int("flag") & 1 != 0)
+                .map(|v| (v.old(), v.int("flag")))
+                .collect::<Vec<_>>();
+            for (old, flags) in current {
+                e.int(Key::data(system.owner(), old), "flag", flags & !1)?;
+            }
             let target = e.add(system.owner(), "ParticleTarget", 1)?;
             e.int(target, "psys", 1)?;
+            e.int(target, "flag", 1)?;
             e.push(system.key, "targets", target)?;
             Ok(target)
         })?;
@@ -487,22 +521,31 @@ impl super::NativeEngine {
 
     pub fn add_particle_boid_rule(
         &mut self,
-        system: super::Handle,
+        settings: super::Handle,
         name: &str,
     ) -> Result<super::Handle> {
-        let settings = self
-            .ptr(system, "settings")?
-            .ok_or_else(|| super::ShimError::missing("particle settings"))?;
         self.writable(settings)?;
         let boids = self
             .ptr(settings, "boids")?
             .ok_or_else(|| super::ShimError::missing("boid settings"))?;
-        let state = self
-            .collection_items(boids, "states")?
-            .into_iter()
-            .next()
+        let states = self.collection_items(boids, "states")?;
+        let state = states.iter().copied()
+            .find(|&state| self.value(state).is_ok_and(|v| v.int("flag") & 1 != 0))
+            .or_else(|| states.first().copied())
             .ok_or_else(|| super::ShimError::missing("boid state"))?;
-        let key = self.edit(|e| add_boid_rule(e, state.key, name))?;
+        let key = self.edit(|e| {
+            let rule_flag = |v: ba_blend::Value<'_>| if v.ty() == "BoidRule" { "flag" } else { "rule.flag" };
+            let current = e.value(state.key)?.list("rules")
+                .map(|v| (v.old(), rule_flag(v), v.int(rule_flag(v))))
+                .filter(|&(_, _, flags)| flags & 1 != 0)
+                .collect::<Vec<_>>();
+            for (old, field, flags) in current {
+                e.int(Key::data(state.owner(), old), field, flags & !1)?;
+            }
+            let key = add_boid_rule(e, state.key, name)?;
+            e.int(key, if matches!(name, "SEPARATE" | "FLOCK") { "flag" } else { "rule.flag" }, 13)?;
+            Ok(key)
+        })?;
         self.handle(key)
     }
 }

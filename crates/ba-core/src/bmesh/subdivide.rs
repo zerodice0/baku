@@ -1,5 +1,139 @@
 use super::*;
 
+fn interp(a:Vec3,b:Vec3,t:f32) -> Vec3 { a*(1.-t)+b*t }
+
+fn spherical_edge(a:Vec3,b:Vec3,na:Vec3,nb:Vec3,axis:Vec3,t:f32) -> Vec3 {
+    if na.distance_squared(nb)<1e-5 {return interp(a,b,t);}
+    let plane=(na+nb).normalize_or_zero().cross(axis).normalize_or_zero();
+    let u=plane.cross(na);
+    let v=plane.cross(nb);
+    let cross=u.cross(v);
+    let v_plane=v.cross(plane);
+    let plane_u=plane.cross(u);
+    let det=u.x*v_plane.x+v.x*plane_u.x+plane.x*cross.x;
+    let center=if det!=0. {
+        (v_plane*u.dot(a)+plane_u*v.dot(b)+cross*plane.dot(b))*det.recip()
+    } else {(a+b)*0.5};
+    let [u,v]=[a-center,b-center];
+    let (ra,rb)=(u.length(),v.length());
+    if ra==0. || rb==0. {return interp(a,b,t);}
+    let (u,v)=(u*ra.recip(),v*rb.recip());
+    let cosine=u.dot(v);
+    if cosine<(-1.+f32::EPSILON) {return interp(a,b,t);}
+    let [wa,wb]=if cosine.abs()<1.-1e-4 {
+        let angle=cosine.acos();
+        let sin=angle.sin();
+        [((1.-t)*angle).sin()/sin,(t*angle).sin()/sin]
+    } else {
+        [1.-t,t]
+    };
+    center+(u*wa+v*wb)*(ra*(1.-t)+rb*t)
+}
+
+fn smooth_edge(a:Vec3,b:Vec3,na:Vec3,nb:Vec3,t:f32,amount:f32,falloff:&str,even:bool) -> Vec3 {
+    let axis=(a-b).normalize_or_zero();
+    let reflect=|n:Vec3|n-2.*n.dot(axis)*axis;
+    let left=spherical_edge(a,b,na,reflect(na),axis,t);
+    let right=spherical_edge(a,b,reflect(nb),nb,axis,t);
+    let f=1.-2.*(0.5-t).abs();
+    let weight=match falloff {
+        "SMOOTH"=>1.+f*f*(3.-2.*f),
+        "SPHERE"=>1.+(f*(2.-f)).sqrt(),
+        "ROOT"=>1.+f.sqrt(),
+        "SHARP"=>1.+f*f,
+        "INVERSE_SQUARE"=>1.+f*(2.-f),
+        _=>1.,
+    };
+    let shell=if even {na.dot((na+nb).normalize_or_zero()).abs()} else {1.};
+    interp(interp(a,b,t),interp(left,right,t),amount*weight/if shell>1e-8 {shell}else{1.})
+}
+
+fn fractal_offset(seed:u32) -> Vec3 {
+    let draw=|state:&mut u64| {
+        *state=state.wrapping_mul(0x5deece66d).wrapping_add(11)&0xffffffffffff;
+        (*state>>17) as u32
+    };
+    let init=|seed:u32| {
+        let seed=seed.wrapping_add(u32::from(ba_anim::fmodifier::LEGACY_NOISE_HASH[(seed&255) as usize]));
+        (u64::from(seed)<<16)|0x330e
+    };
+    let mut rng=init(seed);
+    for _ in 0..2 {rng=init(draw(&mut rng));}
+    Vec3::from_array(std::array::from_fn(|_|draw(&mut rng) as f32*(200./2147483648.)))
+}
+
+/// The smoothing and fractal displacement of Blender's `alter_co`.
+struct Alter<'a> {
+    smoothness:f32,falloff:&'a str,even:bool,strength:f32,along:f32,offset:Vec3,
+    /// Vertex normals, followed by those of the verts added since.
+    normals:Vec<Vec3>,
+}
+
+impl Alter<'_> {
+    fn fractal(&self,at:Vec3,[na,nb]:[Vec3;2],length:f32) -> Vec3 {
+        let normal=(na+nb)*0.5;
+        let xy=normal.truncate().length_squared();
+        let (u,v)=if xy>f32::EPSILON {
+            let u=Vec3::new(normal.y,-normal.x,0.)/xy.sqrt();
+            (u,normal.cross(u))
+        } else {(if normal.z<0. {-Vec3::X}else{Vec3::X},Vec3::Y)};
+        let [x,y,z]=((at+self.offset)*10.).to_array();
+        let noise=|p|ba_blend::hair::improved_turbulence(1.,p,15,false)-0.5;
+        (normal*noise([x,y,z])+(u*noise([y,x,z])+v*noise([y,z,x]))*(1.-self.along))*(length*self.strength)
+    }
+
+    /// Where the vert cut at `t` between `a` and `b`, flat at `flat`, ends up.
+    fn place(&self,[a,b]:[usize;2],[pa,pb]:[Vec3;2],t:f32,flat:Vec3) -> Vec3 {
+        let ends=[self.normals[a],self.normals[b]];
+        let mut p=flat;
+        if self.smoothness!=0. {
+            p=smooth_edge(pa,pb,ends[0],ends[1],t,self.smoothness,self.falloff,self.even);
+        }
+        if self.strength!=0. {p+=self.fractal(flat,ends,pa.distance(pb));}
+        p
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn subdivide_keeps_the_old_edge_slot_and_appends_each_cut() -> Result<()> {
+    let mut mesh=Mesh {
+        positions:[Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::Z].into(),
+        edges:vec![[1,0],[0,2],[2,3]],
+        ..Default::default()
+    };
+    mesh.subdivide(&serde_json::json!({"cuts":2,"edit_subdivide":true}), &[0,2].into())?;
+    assert_eq!(mesh.edges, [[5,0],[0,2],[7,3],[1,4],[4,5],[2,6],[6,7]]);
+    assert!(mesh.positions[4].x>mesh.positions[5].x);
+    Ok(())
+}
+
+fn split_subdivide_face(faces:&mut Vec<Vec<usize>>, a:usize, b:usize, mid:&[usize]) -> bool {
+    let Some((index,i,j))=faces.iter().enumerate().filter_map(|(index,face)| {
+        let i=face.iter().position(|&v|v==a)?;
+        let j=face.iter().position(|&v|v==b)?;
+        let distance=i.abs_diff(j);
+        (distance>1&&distance+1<face.len()).then_some((index,i,j))
+    }).min_by_key(|&(index,_,_)| faces[index].len()) else {return false;};
+    let face=&mut faces[index];
+    let ring=|from,to| {
+        let len=(to+face.len()-from)%face.len();
+        (0..=len).map(|k|face[(from+k)%face.len()]).collect::<Vec<_>>()
+    };
+    let mut forward=ring(i,j);
+    let mut backward=ring(j,i);
+    // BMesh keeps the forward arc in the old face slot, even if the old
+    // first loop lies in the new face. The anchor determines only rotation.
+    let (f1,f2)=super::edit_topology::face_split_first_loops(face.len(), i, j);
+    forward.extend(mid.iter().rev().copied());
+    backward.extend_from_slice(mid);
+    forward.rotate_left(f1);
+    backward.rotate_left(f2);
+    *face=forward;
+    faces.push(backward);
+    true
+}
+
 impl Mesh {
     pub(super) fn subdivide(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
         self.subdivide_directed(op,ids,None)
@@ -14,7 +148,7 @@ impl Mesh {
         directions: Option<&BTreeMap<Edge, Edge>>,
         mut tags: Option<&mut super::stock::SubdivisionTags>,
     ) -> Result<()> {
-        let n = count(op, "cuts", 1, 64)? + 1;
+        let n = count(op, "cuts", 1, 1_000_000)? + 1;
         let slide = number(op,"slide",0.);
         ensure!(slide.is_finite() && (-1. ..=1.).contains(&slide),"invalid edge slide fraction");
         ensure!(slide==0. || (n==2 && directions.is_some()),"edge slide currently requires one cut");
@@ -30,38 +164,96 @@ impl Mesh {
             start + (n - 1) * ids.len() <= LIMIT,
             "subdivision budget exceeded"
         );
+        let smoothness=number(op,"smoothness",0.);
+        let smooth_falloff=op["smooth_falloff"].as_str().unwrap_or("LINEAR");
+        let smooth_even=flag(op,"use_smooth_even",false);
+        let strength=number(op,"fractal",0.);
+        let along=number(op,"fractal_along_normal",0.);
+        let offset=if strength!=0. {fractal_offset(seed(op)?)} else {Vec3::ZERO};
+        let mut alter=(smoothness!=0. || strength!=0.).then(||Alter {
+            smoothness,falloff:smooth_falloff,even:smooth_even,strength,along,offset,normals:self.normals(),
+        });
         let mut splits = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
-        let old_edges = std::mem::take(&mut self.edges);
-        self.edges.reserve_exact(old_edges.len() + (n - 1) * ids.len());
-        let mut selected = ids.iter().copied().peekable();
+        // Each incident split accumulates its displacement in the shape keys,
+        // but only the last temporary coordinate becomes the base position.
+        let keyed=!self.attrs.shape_keys.is_empty();
+        let edit=flag(op,"edit_subdivide",false);
+        let mut moved=FxHashMap::<usize,Vec3>::default();
+        let edge_count = self.edges.len();
+        self.edges.reserve_exact((n - 1) * ids.len());
         let mut chain = Vec::with_capacity(n + 1);
-        for (i, [a, b]) in old_edges.into_iter().enumerate() {
-            if selected.next_if_eq(&i).is_none() {
-                self.edges.push([a, b]);
-                continue;
-            }
+        for i in ids.iter().copied().take_while(|&i|i<edge_count) {
+            let [a,b]=self.edges[i];
             let first = self.positions.len() as u32;
             chain.clear();
             chain.push(a);
             for j in 1..n {
                 let t = factor(a,b,j);
-                let p = self.positions[a].lerp(self.positions[b], t);
-                chain.push(self.add_lerp(a, b, t, p));
+                let source = if edit { [*chain.last().unwrap(), b] } else { [a, b] };
+                let local = if edit && slide == 0. { 1. / (n + 1 - j) as f32 } else { t };
+                chain.push(self.add_altered([a,b],t,alter.as_mut(),(source,local,edit)));
             }
             chain.push(b);
+            if strength!=0. && let Some(alter)=&alter {
+                let length=self.positions[a].distance(self.positions[b]);
+                for v in [a,b] {
+                    let offset=alter.fractal(self.positions[v],[alter.normals[a],alter.normals[b]],length);
+                    moved.insert(v,offset);
+                    if keyed {self.attrs.offset_untransformed_shape_keys(v,offset);}
+                }
+            }
             self.attrs.propagate_edge_split(key(a, b), &chain);
             if let Some(tags) = &mut tags {
                 tags.split_edges.extend(chain.windows(2).map(|w| key(w[0], w[1])));
             }
-            self.edges.extend(chain.windows(2).map(|w| [w[0], w[1]]));
+            // BM_edge_split retains the segment to v2 in the original slot.
+            self.edges[i]=[chain[n-1],b];
+            self.edges.extend(chain[..n].windows(2).map(|w| [w[0], w[1]]));
             // New vertices for one edge occupy a contiguous run.
             splits.insert(packed_edge(key(a, b)), (first << 1) | u32::from(a < b));
         }
 
+        for (v,last) in moved {
+            let shift=if keyed {last*2.} else {last};
+            self.positions[v]+=shift;
+            if keyed {self.attrs.offset_untransformed_shape_keys(v,-shift);}
+        }
         if let Some(tags) = &mut tags {
             tags.split_vert_end = self.positions.len();
         }
         let old_faces = std::mem::take(&mut self.faces);
+        // `quad_4edge_subdivide` joins the first edge's cuts to the opposite ones and
+        // cuts each join; Blender takes the faces from a stack, last first.
+        let mut inner = FxHashMap::<usize, Vec<usize>>::default();
+        if flag(op, "use_grid_fill", true) {
+            let cut_vert = |a: usize, b: usize, j: usize| {
+                splits.get(&packed_edge(key(a, b))).map(|&split| {
+                    let forward = (a < b) == (split & 1 != 0);
+                    (split >> 1) as usize + if forward { j - 1 } else { n - j - 1 }
+                })
+            };
+            for (fi, f) in old_faces.iter().enumerate().rev() {
+                let [c0, c1, c2, c3] = match f.corners[..] {
+                    [a, b, c, d] => [a.vertex, b.vertex, c.vertex, d.vertex],
+                    _ => continue,
+                };
+                if [(c0, c1), (c1, c2), (c2, c3), (c3, c0)].iter().any(|&(a, b)| !splits.contains_key(&packed_edge(key(a, b)))) {
+                    continue;
+                }
+                ensure!(self.positions.len() + n * n <= LIMIT, "grid budget exceeded");
+                let mut verts = Vec::with_capacity((n - 1) * (n - 1));
+                for i in 1..n {
+                    let (Some(a), Some(b)) = (cut_vert(c0, c1, i), cut_vert(c3, c2, i)) else { continue };
+                    for k in 1..n {
+                        let t = k as f32 / n as f32;
+                        let source = if edit && k > 1 { [*verts.last().unwrap(), b] } else { [a,b] };
+                        let local = if edit { 1. / (n + 1 - k) as f32 } else { t };
+                        verts.push(self.add_altered([a,b], t, alter.as_mut(), (source,local,edit)));
+                    }
+                }
+                inner.insert(fi, verts);
+            }
+        }
         let old_attrs = attrs::MeshAttrs {
             face_attrs: self.attrs.face_attrs.iter_mut().map(|a| attrs::DomainAttr {
                 name: String::new(), data_type: a.data_type, values: std::mem::take(&mut a.values),
@@ -71,8 +263,10 @@ impl Mesh {
             }).collect(),
             ..Default::default()
         };
+        let mut old_face_slots=edit.then(||vec![0..0;old_faces.len()]);
         let mut cuts = Vec::new();
-        for (fi, f) in old_faces.into_iter().enumerate() {
+        let mut faces=old_faces.into_iter().enumerate();
+        while let Some((fi,f))=if edit {faces.next_back()}else{faces.next()} {
             let sides = f.corners.len();
             let f_attr = old_attrs.capture_face(fi);
             let c_attrs = old_attrs.capture_face_corners(fi, sides);
@@ -89,14 +283,23 @@ impl Mesh {
                     cuts.push((ci, ring.len() - 1));
                     let first = (split >> 1) as usize;
                     let forward = (a.vertex < b.vertex) == (split & 1 != 0);
+                    let new_start = ring.len();
+                    let (from, to) = if !edit || forward { (ci, ni) } else { (ni, ci) };
+                    let (from_corner, to_corner) = (f.corners[from], f.corners[to]);
                     for j in 1..n {
-                        let t = factor(a.vertex,b.vertex,j);
-                        let vertex = first + if forward { j - 1 } else { n - j - 1 };
-                        ring.push(Corner {
-                            vertex,
-                            uv: a.uv.lerp(b.uv, t),
-                        });
-                        ring_ca.push(self.attrs.lerp_corner(&c_attrs[ci], &c_attrs[ni], t));
+                        let t = factor(from_corner.vertex,to_corner.vertex,j);
+                        let local = if edit && slide == 0. { 1. / (n + 1 - j) as f32 } else { t };
+                        let source = if edit && j > 1 { ring.last().unwrap().uv } else { from_corner.uv };
+                        let attrs = if edit && j > 1 { ring_ca.last().unwrap() } else { &c_attrs[from] };
+                        let vertex = first + if edit || forward { j - 1 } else { n - j - 1 };
+                        let uv = if edit { source * (1. - local) + to_corner.uv * local } else { source.lerp(to_corner.uv, local) };
+                        ring.push(Corner { vertex, uv });
+                        ring_ca.push(if edit { self.attrs.edge_cut_corner(attrs,&c_attrs[to],local,forward) }
+                            else { self.attrs.lerp_corner(attrs,&c_attrs[to],local) });
+                    }
+                    if edit && !forward {
+                        ring[new_start..].reverse();
+                        ring_ca[new_start..].reverse();
                     }
                 }
             }
@@ -105,7 +308,9 @@ impl Mesh {
             if cut == 0 {
                 self.faces.push(f);
                 self.attrs.push_face(&f_attr, &c_attrs);
-            } else if sides == 4 && cut == 2 && cuts[1].0 - cuts[0].0 == 2 {
+            } else if edit && let Some(inside)=inner.get(&fi) {
+                self.subdivide_edit_quad(&f,&f_attr,ring,ring_ca,n,inside);
+            } else if !edit && sides == 4 && cut == 2 && cuts[1].0 - cuts[0].0 == 2 {
                 ensure!(self.faces.len() + n <= LIMIT, "strip budget exceeded");
                 let first = cuts[0].1;
                 let second = cuts[1].1;
@@ -119,7 +324,11 @@ impl Mesh {
                     self.positions.len() + n * n <= LIMIT && self.faces.len() + n * n <= LIMIT,
                     "grid budget exceeded"
                 );
-                self.grid(&f, &f_attr, &ring, &ring_ca, n);
+                self.grid(&f, &f_attr, &ring, &ring_ca, n, inner.get(&fi).map(Vec::as_slice), alter.as_mut());
+            } else if edit {
+                let corner=op["quadcorner"].as_str().unwrap_or("STRAIGHT_CUT");
+                let triangulate=!flag(op,"ring_only",false);
+                self.subdivide_edit_face(&f,&f_attr,ring,ring_ca,&cuts,n-1,corner,triangulate);
             } else if flag(op, "ring_only", false)
                 || (cut == 1 && flag(op, "keep_single_edge_face", true))
             {
@@ -156,24 +365,206 @@ impl Mesh {
                     );
                 }
             }
-            if cut != 0 && let Some(tags) = &mut tags {
-                tags.face_groups.push(start_face..self.faces.len());
+            let group=start_face..self.faces.len();
+            if let Some(slots)=&mut old_face_slots {slots[fi]=group;}
+            else if cut!=0 && let Some(tags)=&mut tags {tags.face_groups.push(group);}
+        }
+        if let Some(slots)=old_face_slots {
+            let mut dest=vec![0;self.faces.len()];
+            for (i,g) in slots.iter().enumerate() {dest[g.start]=i;}
+            let mut next=slots.len();
+            for g in slots.into_iter().rev() {
+                for src in g.start+1..g.end {dest[src]=next;next+=1;}
+            }
+            for i in 0..dest.len() {
+                while dest[i]!=i {
+                    let j=dest[i];
+                    self.faces.swap(i,j);
+                    for a in &mut self.attrs.face_attrs {a.values.swap(i,j);}
+                    for a in &mut self.attrs.corner_attrs {a.values.swap(i,j);}
+                    dest.swap(i,j);
+                }
             }
         }
-        let smoothness = number(op, "smoothness", 0.);
-        if smoothness != 0. {
-            self.rebuild(&FxHashSet::default());
-            self.relax(&(start..self.positions.len()).collect(), smoothness, 1);
-        }
-        let strength = number(op, "fractal", 0.);
-        if strength != 0. {
-            let normals = self.normals();
-            let seed = seed(op)?;
-            for (p, &normal) in self.positions.iter_mut().zip(&normals).skip(start) {
-                *p += normal * (strength * deform::noise(*p, seed));
-            }
+        if edit && let Some(crease) = self.attrs.point_attrs.iter_mut()
+            .find(|attr| attr.name == "crease_vert"
+                && matches!(attr.values.first(), Some(attrs::AttrElem::Float(_))))
+        {
+            crease.values[start..].fill(attrs::AttrElem::Float(0.));
         }
         Ok(())
+    }
+
+    fn subdivide_edit_quad(
+        &mut self, face:&Face, attrs:&[attrs::AttrElem], mut ring:Vec<Corner>,
+        mut rows:Vec<Vec<attrs::AttrElem>>, n:usize, inner:&[usize],
+    ) {
+        let mut pieces=vec![(0..ring.len()).collect::<Vec<_>>()];
+        let mut lines=Vec::with_capacity(n+1);
+        lines.push((0..=n).map(|j|(4*n-j)%(4*n)).collect::<Vec<_>>());
+        for i in 1..n {
+            let (a,b)=(i,3*n-i);
+            let first=ring.len();
+            for j in 1..n {
+                let t=j as f32/n as f32;
+                ring.push(Corner {vertex:inner[(i-1)*(n-1)+j-1],uv:ring[a].uv.lerp(ring[b].uv,t)});
+                rows.push(self.attrs.lerp_corner(&rows[a],&rows[b],t));
+            }
+            let line:Vec<_>=std::iter::once(a).chain(first..ring.len()).chain([b]).collect();
+            if split_subdivide_face(&mut pieces,a,b,&line[1..n]) {
+                self.edges.push([ring[line[n-1]].vertex,ring[b].vertex]);
+                self.edges.extend(line[..n].windows(2).map(|p|[ring[p[0]].vertex,ring[p[1]].vertex]));
+            }
+            lines.push(line);
+        }
+        lines.push((n..=2*n).collect());
+        for pair in lines.windows(2) {
+            for j in 1..n {
+                let (a,b)=(pair[1][j],pair[0][j]);
+                if split_subdivide_face(&mut pieces,a,b,&[]) {self.edges.push([ring[a].vertex,ring[b].vertex]);}
+            }
+        }
+        // The transverse cut has two radial loops. Its interior vertices
+        // inherit non-interpolating layers from opposite ends on the two sides.
+        let discrete: Vec<_> = self.attrs.corner_attrs.iter().enumerate()
+            .filter_map(|(i, a)| (!a.default.has_bmesh_interp()).then_some(i)).collect();
+        let line_of = (!discrete.is_empty()).then(|| {
+            let mut ids = vec![0;ring.len()];
+            for (i,line) in lines.iter().enumerate() {
+                for &v in line { ids[v]=i; }
+            }
+            ids
+        });
+        for piece in pieces {
+            self.faces.push(face.child(piece.iter().map(|&i|ring[i]).collect::<Vec<_>>()));
+            let low = line_of.as_ref().map(|ids|piece.iter().map(|&i|ids[i]).min().unwrap());
+            self.attrs.push_face(attrs,&piece.into_iter().map(|i| {
+                let mut row = rows[i].clone();
+                if i >= 4*n && let Some(low) = low {
+                    let line = (i-4*n)/(n-1)+1;
+                    if line == low {
+                        for &layer in &discrete { row[layer]=rows[3*n-line][layer]; }
+                    }
+                }
+                row
+            }).collect::<Vec<_>>());
+        }
+    }
+
+    /// Add the vert cut at `t` along `[a, b]`, smoothed and displaced by `alter`.
+    fn add_altered(&mut self,[a,b]:[usize;2],t:f32,alter:Option<&mut Alter>,
+                   ([from,to],factor,split):([usize;2],f32,bool)) -> usize {
+        let ends=[self.positions[a],self.positions[b]];
+        let flat=ends[0].lerp(ends[1],t);
+        let i = self.positions.len();
+        let Some(alter)=alter else {
+            self.positions.push(flat);
+            self.attrs.push_vert_interpolated(from,to,factor,split);
+            return i;
+        };
+        let p=alter.place([a,b],ends,t,flat);
+        // With shape keys Blender applies the displacement to the position twice.
+        let position=if self.attrs.shape_keys.is_empty() {p} else {p+(p-flat)};
+        self.positions.push(position);
+        self.attrs.push_vert_interpolated(from,to,factor,split);
+        if !self.attrs.shape_keys.is_empty() {
+            let source_base=self.positions[from].lerp(self.positions[to],factor);
+            self.attrs.offset_untransformed_shape_keys(i,source_base-position+(p-flat));
+        }
+        alter.normals.resize(i,Vec3::ZERO);
+        alter.normals.push(alter.normals[a].lerp(alter.normals[b],t).normalize_or_zero());
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide_edit_face(
+        &mut self,face:&Face,attrs:&[attrs::AttrElem],mut ring:Vec<Corner>,
+        mut rows:Vec<Vec<attrs::AttrElem>>,cuts:&[(usize,usize)],n:usize,corner:&str,triangulate:bool,
+    ) {
+        let sides=face.corners.len();
+        let mut pieces=vec![(0..ring.len()).collect::<Vec<_>>()];
+        // Blender's patterns index the ring starting at the first inserted vertex.
+        let start=if cuts.len()==2&&sides==4&&cuts[0].0==0&&cuts[1].0==3 {cuts[1].1}
+            else if cuts.len()==3&&sides==4 {
+                cuts.iter().find(|(edge,_)|!cuts.iter().any(|(other,_)|(*other+1)%4==*edge))
+                    .map_or(cuts[0].1,|&(_,index)|index)
+            }else{cuts[0].1};
+        let ring_len=ring.len();
+        let at=|i:usize|(start+1+i)%ring_len;
+        let mut join=Vec::new();
+        let mut connect=|a:usize,b:usize| {
+            if split_subdivide_face(&mut pieces,a,b,&[]) {join.push([a,b]);}
+        };
+        match (sides,cuts.len(),corner,triangulate) {
+            (4,2,_,_) if cuts[1].0-cuts[0].0==2=>{
+                for i in 0..n {connect(cuts[0].1+1+i,cuts[1].1+n-i);}
+            }
+            (4,2,"FAN",_)=>{
+                for i in 0..n {
+                    connect(at(i),at(2*n+2));
+                    connect(at(2*n-i),at(2*n+2));
+                }
+            }
+            (4,2,"PATH",_)=>{
+                for i in 0..n {connect(at(i),at(2*n-i));}
+                connect(at(2*n+3),at(2*n+1));
+            }
+            (4,2,"INNERVERT",_)=>{
+                let mut previous=at(n);
+                for i in (0..n).rev() {
+                    let a=at(i);
+                    let b=at(2*n-i);
+                    let v=self.add_lerp(ring[a].vertex,ring[b].vertex,0.5,
+                        (self.positions[ring[a].vertex]+self.positions[ring[b].vertex])*0.5);
+                    let id=ring.len();
+                    ring.push(Corner {vertex:v,uv:ring[a].uv.lerp(ring[b].uv,0.5)});
+                    rows.push(self.attrs.lerp_corner(&rows[a],&rows[b],0.5));
+                    // The new mid-edge corner is shared by both sides of the split.
+                    if split_subdivide_face(&mut pieces,a,b,&[id]) {join.extend([[id,b],[a,id]]);}
+                    if i!=n-1 && split_subdivide_face(&mut pieces,previous,id,&[]) {join.push([previous,id]);}
+                    previous=id;
+                }
+                if split_subdivide_face(&mut pieces,previous,at(2*n+2),&[]) {join.push([previous,at(2*n+2)]);}
+            }
+            (3,1,_,true)=>{
+                for i in 0..n {connect(at(i),at(n+1));}
+            }
+            (4,1,_,true)=>{
+                let mut extra=2;
+                for i in 0..n {
+                    if n%2==0&&i==n/2 {extra-=1;}
+                    connect(at(i),at(n+extra));
+                    if n%2!=0&&i==n/2 {extra-=1;connect(at(i),at(n+extra));}
+                }
+            }
+            (4,3,_,_)=>{
+                let mut extra=0;
+                for i in 0..n {
+                    if i==n/2 {
+                        if n%2!=0 {connect(at(n-i-1+extra),at(i+n+1));}
+                        extra=2*n+2;
+                    }
+                    connect(at(n-i-1+extra),at(i+n+1));
+                }
+                for i in 0..=n/2 {connect(at(i),at(3*n+1-i));}
+            }
+            (_,2,_,_)=>{
+                let a=cuts[0].1;
+                let b=cuts[1].1;
+                if (self.positions[ring[a].vertex]-self.positions[ring[a+1].vertex]).normalize_or_zero().dot(
+                    (self.positions[ring[b].vertex]-self.positions[ring[b+1].vertex]).normalize_or_zero()).abs()<=0.99995
+                    || (cuts[0].0+1)%sides!=cuts[1].0&&(cuts[1].0+1)%sides!=cuts[0].0
+                {
+                    for i in 0..n {connect(a+1+i,b+n-i);}
+                }
+            }
+            _=>{}
+        }
+        self.edges.extend(join.into_iter().map(|[a,b]|[ring[a].vertex,ring[b].vertex]));
+        for piece in pieces {
+            self.faces.push(face.child(piece.iter().map(|&i|ring[i]).collect::<Vec<_>>()));
+            self.attrs.push_face(attrs,&piece.into_iter().map(|i|rows[i].clone()).collect::<Vec<_>>());
+        }
     }
 
     fn grid(
@@ -183,6 +574,9 @@ impl Mesh {
         ring: &[Corner],
         ring_ca: &[Vec<attrs::AttrElem>],
         n: usize,
+        // A quad's inner verts, a column per first-edge cut, from that edge outwards.
+        inner: Option<&[usize]>,
+        mut alter: Option<&mut Alter>,
     ) {
         let tri = f.corners.len() == 3;
         let mut last = ring[..=n].to_vec();
@@ -203,9 +597,18 @@ impl Mesh {
                     row_ca.push(ring_ca[3 * n - i].clone());
                     continue;
                 }
+                if let Some(inner) = inner {
+                    let (bottom, top, t) = (i, 3 * n - i, j as f32 / n as f32);
+                    row.push(Corner {
+                        vertex: inner[(i - 1) * (n - 1) + j - 1],
+                        uv: ring[bottom].uv.lerp(ring[top].uv, t),
+                    });
+                    row_ca.push(self.attrs.lerp_corner(&ring_ca[bottom], &ring_ca[top], t));
+                    continue;
+                }
                 let t = i as f32 / width as f32;
-                let p = self.positions[left.vertex].lerp(self.positions[right.vertex], t);
-                let vertex = self.add_lerp(left.vertex, right.vertex, t, p);
+                let ends = [left.vertex, right.vertex];
+                let vertex = self.add_altered(ends, t, alter.as_deref_mut(), (ends,t,false));
                 row.push(Corner {
                     vertex,
                     uv: left.uv.lerp(right.uv, t),

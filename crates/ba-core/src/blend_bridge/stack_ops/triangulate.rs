@@ -1,9 +1,9 @@
 use super::{Remap, original_cage};
-use crate::blend_bridge::eval::{charge, nodes_mesh::NodesContext};
+use crate::blend_bridge::eval::{charge, layer_maps, nodes_mesh::NodesContext};
 use anyhow::{Context, Result, ensure};
 use ba_blend::{
     Blend,
-    mesh::Mesh,
+    mesh::{AttributeLayer, CustomNormals, Mesh, MeshDomain},
     scene::{ModifierSummary, Object},
 };
 use glam::Vec3;
@@ -49,8 +49,11 @@ pub(in crate::blend_bridge::eval) fn construct(
     )?;
     let mut remap = Remap {
         point: (0..mesh.positions.len()).collect(),
+        bmesh: true,
         ..Default::default()
     };
+    // Pieces of a split face are left unselected.
+    let mut split = Vec::with_capacity(mesh.face_count());
     let mut out = Mesh {
         positions: mesh.positions.clone(),
         edges: mesh.edges.clone(),
@@ -58,12 +61,18 @@ pub(in crate::blend_bridge::eval) fn construct(
         ..Default::default()
     };
     let mut tess = Vec::new();
+    // As `BM_face_triangulate` leaves them: the original face keeps the last
+    // triangle, the others follow all original faces.
+    let mut appended = Vec::new();
+    let key = |a: i32, b: i32| (a.min(b), a.max(b));
+    let mut seen: rustc_hash::FxHashSet<_> = mesh.edges.iter().map(|&[a, b]| key(a, b)).collect();
     for (f, w) in mesh.face_offsets.windows(2).enumerate() {
         let (start, end) = (w[0] as usize, w[1] as usize);
         let vs = &mesh.corner_verts[start..end];
         let n = end - start;
         let point = |i: usize| mesh.positions[vs[i] as usize];
         if n < min {
+            split.push(false);
             remap.face(&mut out, f, (start..end).map(|c| (mesh.corner_verts[c], c)));
             continue;
         }
@@ -76,13 +85,73 @@ pub(in crate::blend_bridge::eval) fn construct(
                 beautify(&mut tess, point, budget)?;
             }
         }
-        for &t in &tess {
-            remap.face(&mut out, f, t.map(|i| (vs[i], start + i)));
+        for t in &tess {
+            for k in 0..3 {
+                let (a, b) = (vs[t[(k + 2) % 3]], vs[t[k]]);
+                if seen.insert(key(a, b)) {
+                    out.edges.push([a, b]);
+                }
+            }
         }
+        let Some((&last, rest)) = tess.split_last() else { continue };
+        split.push(true);
+        remap.face(&mut out, f, last.map(|i| (vs[i], start + i)));
+        appended.extend(rest.iter().map(|&t| (f, start, t)));
     }
+    for (f, start, t) in appended {
+        remap.face(&mut out, f, t.map(|i| (mesh.corner_verts[start + i], start + i)));
+    }
+    split.resize(out.face_count(), true);
     remap.edges(&mesh, &mut out)?;
     remap.attributes(&mesh, &mut out);
-    if !keep_normals {
+    if let Some(selected) = out.layers.iter_mut().find(|layer| layer.name == ".select_poly") {
+        let values: Vec<bool> = selected.bools().iter().zip(&split).map(|(&on, &split)| on && !split).collect();
+        *selected = AttributeLayer::from_bools(&selected.name, selected.domain, &values);
+    }
+    layer_maps::bmesh_round_trip(&mut out, true);
+    if keep_normals {
+        let decoded;
+        let normals = match &mesh.custom_normals {
+            Some(CustomNormals::Float(MeshDomain::Corner, normals)) => {
+                remap.corner.iter().map(|&c| normals[c]).collect::<Vec<_>>()
+            }
+            Some(CustomNormals::Float(MeshDomain::Point, normals)) => {
+                out.corner_verts.iter().map(|&v| normals[v as usize]).collect()
+            }
+            Some(CustomNormals::Float(MeshDomain::Face, normals)) => {
+                remap.face.iter().zip(out.face_offsets.windows(2))
+                    .flat_map(|(&f, w)| std::iter::repeat_n(normals[f], (w[1] - w[0]) as usize))
+                    .collect()
+            }
+            _ => {
+                let source = if matches!(&mesh.custom_normals,
+                    Some(CustomNormals::Encoded(MeshDomain::Corner, pairs))
+                        if pairs.iter().any(|&pair| pair != [0; 2]))
+                {
+                    let mut unpack = (*mesh).clone();
+                    unpack.decode_corner_normals()?;
+                    decoded = unpack;
+                    &decoded
+                } else {
+                    &mesh
+                };
+                let automatic;
+                let normals = if let Some(CustomNormals::Float(MeshDomain::Corner, normals)) =
+                    &source.custom_normals
+                {
+                    normals
+                } else {
+                    automatic = source.auto_corner_normals()?;
+                    &automatic
+                };
+                remap.corner.iter().map(|&c| normals[c]).collect()
+            }
+        };
+        let (pairs, sharp) = out.encode_evaluated_corner_normals(&normals)?;
+        out.set_layer(AttributeLayer::from_short_pairs("custom_normal", MeshDomain::Corner, &pairs));
+        out.custom_normals = Some(CustomNormals::Encoded(MeshDomain::Corner, pairs));
+        out.sharp_edge = sharp;
+    } else {
         out.custom_normals = None;
     }
     Ok(out)

@@ -403,7 +403,7 @@ impl Interp<'_, '_> {
                 }
                 let mut geo = Geo {
                     positions: order.iter().map(|&i| points.positions[i]).collect(),
-                    curves: Some(CurveLayout { cyclic: vec![false; ends.len()], ends }),
+                    curves: Some(CurveLayout { cyclic: vec![false; ends.len()], ends, ..Default::default() }),
                     attrs: points.attrs.iter().filter(|a| a.name != "curve_type")
                         .map(|a| mesh_nodes::Attr { data: a.data.gather(&order), ..a.clone() }).collect(),
                     complete: points.complete, ..Geo::default()
@@ -590,7 +590,17 @@ impl Interp<'_, '_> {
                 "GeometryNodeReverseCurve" => {
                     let mut points: Vec<_> = (0..curves.positions.len()).collect();
                     for (i, &selected) in selection.iter().enumerate() {
-                        if selected { let r = spline_range(layout, i); points[r.clone()].reverse(); result.positions[r].reverse(); }
+                        if selected {
+                            let r=spline_range(layout,i);
+                            points[r.clone()].reverse();
+                            result.positions[r].reverse();
+                            if let Some(knots)=result.curves.as_mut().unwrap().knots.get_mut(&i) {
+                                let knots=Rc::make_mut(knots);
+                                let last=*knots.last().unwrap();
+                                knots.reverse();
+                                for k in knots {*k=last-*k;}
+                            }
+                        }
                     }
                     for attr in &mut result.attrs {
                         if attr.domain != Domain::Point { continue; }

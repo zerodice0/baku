@@ -1,5 +1,5 @@
 use super::{Field, Handle, Key, NativeEngine, Record, Result, ShimError, Value, json, number};
-use crate::dom::animation::author::MODIFIER_TYPES;
+use crate::dom::animation::author::{MODIFIER_TYPES, recalculate_editor_handles};
 
 const MAX: f64 = f32::MAX as f64;
 const BLEND: &[(&str, i64)] = &[
@@ -266,6 +266,19 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, arg: &Value) -> R
             }
             let v = e.value(h)?;
             let data = v.follow("data");
+            let curve = v.ptr("curve");
+            let cycle = (v.int("type") == 4 && curve != 0).then(|| Key::data(h.owner(), curve));
+            if let Some(curve) = cycle
+                && let Some(bit) = match path { "mute" => Some(8), "use_restricted_range" => Some(16), "use_influence" => Some(32), _ => None }
+            {
+                let flags = v.int("flag");
+                let next = if boolean()? { flags | bit } else { flags & !bit };
+                return e.edit(|e| {
+                    e.int(h.key, "flag", next)?;
+                    recalculate_editor_handles(e, curve)?;
+                    Ok(true)
+                });
+            }
             if (!matches!(path, "frame_start" | "frame_end")
                 || data.is_some_and(|d| d.ty() == "FMod_Stepped"))
                 && (mapping(v, path).is_none() || matches!(path, "frame_start" | "frame_end"))
@@ -277,28 +290,32 @@ pub(super) fn set(e: &mut NativeEngine, h: Handle, path: &str, arg: &Value) -> R
                     Field::Bit(f, _) => d.int(f),
                     _ => 0,
                 };
-                e.edit(|e| match field {
-                    Field::Number(f, min, max) => {
-                        e.floats(key, f, &[number(arg)?.clamp(min, max) as f32])
-                    }
-                    Field::Int(f, min, max) => e.int(
-                        key,
-                        f,
-                        arg.as_i64()
-                            .ok_or_else(|| ShimError::value("expected an integer"))?
-                            .clamp(min, max),
-                    ),
-                    Field::Bit(f, bit) => {
-                        e.int(key, f, if boolean()? { bits | bit } else { bits & !bit })
-                    }
-                    Field::Enum(f, names) => {
-                        let val = arg
-                            .as_str()
-                            .and_then(|name| names.iter().find(|x| x.0 == name))
-                            .ok_or_else(|| ShimError::value(format!("invalid {path}")))?;
-                        e.int(key, f, val.1)
-                    }
-                    _ => unreachable!(),
+                e.edit(|e| {
+                    match field {
+                        Field::Number(f, min, max) => {
+                            e.floats(key, f, &[number(arg)?.clamp(min, max) as f32])
+                        }
+                        Field::Int(f, min, max) => e.int(
+                            key,
+                            f,
+                            arg.as_i64()
+                                .ok_or_else(|| ShimError::value("expected an integer"))?
+                                .clamp(min, max),
+                        ),
+                        Field::Bit(f, bit) => {
+                            e.int(key, f, if boolean()? { bits | bit } else { bits & !bit })
+                        }
+                        Field::Enum(f, names) => {
+                            let val = arg
+                                .as_str()
+                                .and_then(|name| names.iter().find(|x| x.0 == name))
+                                .ok_or_else(|| ShimError::value(format!("invalid {path}")))?;
+                            e.int(key, f, val.1)
+                        }
+                        _ => unreachable!(),
+                    }?;
+                    if let Some(curve) = cycle { recalculate_editor_handles(e, curve)?; }
+                    Ok(())
                 })?;
             } else if matches!(path, "frame_start" | "frame_end" | "blend_in" | "blend_out") {
                 let (start, end) = (v.float("sfra"), v.float("efra"));

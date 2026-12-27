@@ -248,8 +248,8 @@ impl NativeEngine {
                 std::slice::from_ref(&data.action)
             } else {
                 addresses = {
-                    let mut ids: Vec<_> = std::iter::once(data.action)
-                        .chain(data.tracks.iter().flat_map(|track| track.strips.iter().map(|strip| strip.action)))
+                    let mut ids: Vec<_> = [data.action, data.temporary_action].into_iter()
+                        .chain(data.strips().map(|strip| strip.action))
                         .collect();
                     ids.sort_unstable();
                     ids.dedup();

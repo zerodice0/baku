@@ -1,4 +1,4 @@
-use super::{mesh_nodes::{Attr, CurveLayout, Instances}, simzone_components::{Component, select_component}, *};
+use super::{mesh_nodes::{Attr, CurveLayout, HIDDEN_LAYER, Instances}, simzone_components::{Component, select_component}, *};
 
 pub(super) fn disjoint_root(parents: &mut [usize], mut i: usize) -> usize {
     while parents[i] != i {
@@ -96,7 +96,9 @@ impl Interp<'_, '_> {
         };
         let keep = |a: &Attr| {
             let name = [".ba_uv.", ".ba_f2.", ".ba_col_rgb.", ".ba_col_a."].iter()
-                .find_map(|prefix| a.name.strip_prefix(prefix)).unwrap_or(&a.name);
+                .find_map(|prefix| a.name.strip_prefix(prefix))
+                .or_else(|| a.name.strip_prefix(HIDDEN_LAYER)?.split_once('\u{1}').map(|(name, _)| name))
+                .unwrap_or(&a.name);
             !matches(name)
         };
         out.attrs.retain(keep);
@@ -283,7 +285,7 @@ impl Interp<'_, '_> {
                     faces.push(layout.ends.partition_point(|&end| end <= i));
                     ends.push(points.len());
                 }
-                out.curves = Some(CurveLayout { cyclic: vec![false; ends.len()], ends });
+                out.curves = Some(CurveLayout { cyclic: vec![false; ends.len()], ends, ..Default::default() });
             }
             (Domain::Edge, _) => {
                 for e in from {
@@ -302,7 +304,8 @@ impl Interp<'_, '_> {
                     ends.push(points.len());
                     cyclic.push(layout.cyclic[i]);
                 }
-                out.curves = Some(CurveLayout { ends, cyclic });
+                let knots=faces.iter().enumerate().filter_map(|(dst,src)|Some((dst,layout.knots.get(src)?.clone()))).collect();
+                out.curves = Some(CurveLayout { ends, cyclic, knots });
             }
             (Domain::Face, None) => {
                 out.face_offsets.push(0);

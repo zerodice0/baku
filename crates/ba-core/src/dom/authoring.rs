@@ -344,12 +344,12 @@ impl NativeEngine {
         let obj_v = self.value(h)?;
         let (target_owner, target_key, list_field, act_field) = if obj_v.ty() == "Object" {
             self.writable(h)?;
-            if obj_v.int("type") != 1 {
-                return Err(ShimError::invalid("only mesh objects hold vertex groups"));
+            if !matches!(obj_v.int("type"),1|22|30) {
+                return Err(ShimError::invalid("object type does not support vertex groups"));
             }
             let defbase_nonempty = obj_v.list("defbase").next().is_some();
             if !defbase_nonempty
-                && let Some(mesh_v) = obj_v.follow("data").filter(|d| d.ty() == "Mesh")
+                && let Some(mesh_v) = obj_v.follow("data").filter(|d| matches!(d.ty(),"Mesh"|"Lattice"|"GreasePencil"))
                 && mesh_v.field("vertex_group_names").is_some()
             {
                 let mesh_h = self.handle(Key::id(mesh_v.old()))?;
@@ -407,7 +407,7 @@ impl NativeEngine {
             return Ok(-1);
         }
         let raw = if v.list("defbase").next().is_none()
-            && let Some(mesh_v) = v.follow("data").filter(|d| d.ty() == "Mesh")
+            && let Some(mesh_v) = v.follow("data").filter(|d| matches!(d.ty(),"Mesh"|"Lattice"|"GreasePencil"))
             && mesh_v.field("vertex_group_active_index").is_some()
         {
             mesh_v.int("vertex_group_active_index")
@@ -433,7 +433,7 @@ impl NativeEngine {
         }
         let one_based = i64::from(index) + 1;
         let mesh_key = if v.list("defbase").next().is_none()
-            && let Some(mesh_v) = v.follow("data").filter(|d| d.ty() == "Mesh")
+            && let Some(mesh_v) = v.follow("data").filter(|d| matches!(d.ty(),"Mesh"|"Lattice"|"GreasePencil"))
             && mesh_v.field("vertex_group_active_index").is_some()
         {
             let mh = self.handle(Key::id(mesh_v.old()))?;
@@ -651,22 +651,33 @@ impl NativeEngine {
         })
     }
 
-    fn mesh_shape_key_mix(&self, object: Handle, mesh: Handle) -> Result<Vec<[f32; 3]>> {
+    pub(super) fn mesh_shape_key_mix(&self, object: Handle, mesh: Handle) -> Result<Vec<[f32; 3]>> {
         let mut shape = ba_blend::shape::shape_keys(self.value(mesh)?)?
             .ok_or_else(|| ShimError::missing("mesh has no shape keys"))?;
-        if !shape.relative {
-            return Err(ShimError::unsupported("mixing absolute shape keys is not supported"));
-        }
         let ob = self.value(object)?;
         let active = (ob.int("shapenr") - 1).max(0) as usize;
         if ob.int("shapeflag") & 1 != 0 && let Some(block) = shape.blocks.get_mut(active) {
             return Ok(std::mem::take(&mut block.positions));
         }
-        let Some(basis) = shape.blocks.first() else { return Ok(self.mesh_read(mesh)?.positions); };
+        let Some(basis) = shape.blocks.get(shape.basis) else { return Ok(self.mesh_read(mesh)?.positions); };
+        if !shape.relative {
+            let coefficients=ba_anim::shape::coefficients(&shape,&[],shape.time)?;
+            let mut points=vec![[0.;3];basis.positions.len()];
+            for (block,weight) in shape.blocks.iter().zip(coefficients) {
+                if weight==0. {continue;}
+                if block.positions.len()!=points.len(){
+                    return Err(ShimError::value("absolute shape key vertex count mismatch"));
+                }
+                for (point,row) in points.iter_mut().zip(&block.positions) {
+                    for axis in 0..3 {point[axis]+=row[axis]*weight;}
+                }
+            }
+            return Ok(points);
+        }
         let mut points = basis.positions.clone();
         let group_names = self.mesh_vertex_group_names(object)?;
-        for block in shape.blocks.iter().skip(1) {
-            if block.muted || block.value == 0.0 { continue; }
+        for (index,block) in shape.blocks.iter().enumerate() {
+            if index==shape.basis || block.muted || block.value == 0.0 { continue; }
             let reference = shape.blocks.get(block.relative).unwrap_or(basis);
             if points.len() != block.positions.len() || points.len() != reference.positions.len() { continue; }
             let weights = (!block.vertex_group.is_empty() && group_names.contains(&block.vertex_group))
@@ -753,6 +764,7 @@ impl NativeEngine {
         let key = self.handle(Key::id(blocks[0].owner()))?;
         self.writable(key)?;
         self.writable(object)?;
+        let active = self.value(object)?.int("shapenr");
         let remap = |i| {
             if i == from { to }
             else if from < to && i > from && i <= to { i - 1 }
@@ -760,10 +772,16 @@ impl NativeEngine {
             else { i }
         };
         self.edit(|e| {
-            for item in &blocks[1..] {
-                let relative = e.value(item.key)?.int("relative").max(0) as usize;
+            for (i, item) in blocks.iter().enumerate() {
+                let value = e.value(item.key)?;
+                let relative = value.int("relative").max(0) as usize;
+                let next = remap(i);
+                if next != i {
+                    let pos = e.value(blocks[next].key)?.float("pos");
+                    e.floats(item.key, "pos", &[pos])?;
+                }
                 if relative != remap(relative) { e.int(item.key, "relative", remap(relative) as i64)?; }
-                e.unlink(key.key, "block", item.key)?;
+                if i != 0 { e.unlink(key.key, "block", item.key)?; }
             }
             for i in 1..blocks.len() {
                 let source = if i == to { from }
@@ -772,14 +790,16 @@ impl NativeEngine {
                     else { i };
                 e.push(key.key, "block", blocks[source].key)?;
             }
-            e.int(object.key, "shapenr", to as i64 + 1)
+            if active > 0 {
+                e.int(object.key, "shapenr", remap((active - 1) as usize) as i64 + 1)?;
+            }
+            Ok(())
         })
     }
 
     pub fn move_mesh_shape_key_to_basis(&mut self, object: Handle, block: Handle) -> Result<()> {
         let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh data"))?;
         let key = self.ptr(mesh, "shape_keys")?.ok_or_else(|| ShimError::missing("mesh shape keys"))?;
-        if self.value(key)?.int("type") == 0 { return Err(ShimError::unsupported("moving the basis of absolute shape keys")); }
         let blocks = self.collection_items(key, "key_blocks")?;
         let pos = blocks.iter().position(|&h| h == block).ok_or_else(|| ShimError::missing("shape key"))?;
         if pos == 0 { return Ok(()); }
@@ -794,6 +814,11 @@ impl NativeEngine {
                 let relative = e.value(item.key)?.int("relative") as usize;
                 let relative = if i == 0 || i == pos || relative == pos { 0 } else if relative < pos { relative + 1 } else { relative };
                 e.int(item.key, "relative", relative as i64)?;
+                if i <= pos {
+                    let next = if i == pos { 0 } else { i + 1 };
+                    let frame = e.value(blocks[next].key)?.float("pos");
+                    e.floats(item.key, "pos", &[frame])?;
+                }
                 if i != pos { e.push(key.key, "block", item.key)?; }
             }
             e.ptr(key.key, "refkey", block.old())?;
@@ -813,6 +838,25 @@ impl NativeEngine {
         self.shape_key_remove(object, block)?;
         if blocks.len() > 1 { self.edit(|e| e.int(object.key, "shapenr", (index - 1).max(1)))?; }
         Ok(())
+    }
+
+    pub fn key_block_copy_join_settings(&mut self, source: Handle, target: Handle, relative: usize) -> Result<()> {
+        if self.value(source)?.ty() != "KeyBlock" || self.value(target)?.ty() != "KeyBlock" {
+            return Err(ShimError::value("expected shape key blocks"));
+        }
+        self.writable(target)?;
+        self.edit(|edit| {
+            let source = edit.value(source.key)?;
+            let values = ["pos", "curval", "slidermin", "slidermax"].map(|field| source.float(field) as f32);
+            let interpolation = source.int("type");
+            let group = source.string("vgroup").to_owned();
+            for (field, value) in ["pos", "curval", "slidermin", "slidermax"].into_iter().zip(values) {
+                edit.floats(target.key, field, &[value])?;
+            }
+            edit.int(target.key, "type", interpolation)?;
+            edit.int(target.key, "relative", relative as i64)?;
+            edit.string(target.key, "vgroup", &group)
+        })
     }
 
     pub fn key_block_points(&self, kb: Handle) -> Result<Vec<[f32; 3]>> {
@@ -1067,29 +1111,38 @@ impl NativeEngine {
         elem_count: usize,
         raw_bytes: Vec<u8>,
     ) -> Result<()> {
-        self.writable(curves)?;
-        let cv_key = curves.key;
-        let owner = curves.old();
+        self.point_geometry_attribute_write(curves, attr_name, dtype, dom_id, elem_count, raw_bytes)
+    }
+
+    pub(super) fn point_geometry_attribute_write(
+        &mut self,
+        owner_id: Handle,
+        attr_name: &str,
+        dtype: u64,
+        dom_id: u64,
+        elem_count: usize,
+        raw_bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.writable(owner_id)?;
+        let cv_key = owner_id.key;
+        let owner = owner_id.old();
         let name_owned = attr_name.to_owned();
+        let (table_field, count_field) = match self.value(owner_id)?.ty() {
+            "Curves" => ("geometry.attribute_storage.dna_attributes", "geometry.attribute_storage.dna_attributes_num"),
+            "PointCloud" => ("attribute_storage.dna_attributes", "attribute_storage.dna_attributes_num"),
+            _ => return Err(ShimError::value("expected Curves or PointCloud")),
+        };
 
         self.edit(move |e| {
             let (existing_idx, old_ptr, old_num, existing_arr, existing_layout, single) = {
                 let cv = e.value(cv_key)?;
-                let num = usize::try_from(
-                    cv.int("geometry.attribute_storage.dna_attributes_num")
-                        .max(0),
-                )
-                .unwrap_or(0);
-                let ptr = cv.ptr("geometry.attribute_storage.dna_attributes");
+                let num = usize::try_from(cv.int(count_field).max(0)).unwrap_or(0);
+                let ptr = cv.ptr(table_field);
                 let mut found = None;
                 let mut arr_ptr = 0;
                 let mut layout = None;
                 let mut single = false;
-                for (i, a) in cv
-                    .array("geometry.attribute_storage.dna_attributes")
-                    .take(num)
-                    .enumerate()
-                {
+                for (i, a) in cv.array(table_field).take(num).enumerate() {
                     if a.string("name") == name_owned {
                         found = Some(i);
                         arr_ptr = a.ptr("data");
@@ -1122,6 +1175,10 @@ impl NativeEngine {
             }
             let data_k = if raw_bytes.is_empty() {
                 0
+            } else if dtype == ba_blend::mesh::ATTR_STRING as u64 {
+                let data = e.add(owner, "MStringProperty", elem_count)?;
+                e.bytes_mut(data)?.copy_from_slice(&raw_bytes);
+                data.old
             } else {
                 e.raw(owner, &raw_bytes)?.old
             };
@@ -1173,16 +1230,11 @@ impl NativeEngine {
             write_array_elem_uint(e, new_attrs, "Attribute", old_num, "domain", dom_id)?;
             write_array_elem_uint(e, new_attrs, "Attribute", old_num, "storage_type", 0)?;
             write_array_elem_uint(e, new_attrs, "Attribute", old_num, "data", arr_k.old)?;
-            e.ptr(
-                cv_key,
-                "geometry.attribute_storage.dna_attributes",
-                new_attrs.old,
-            )?;
-            e.int(
-                cv_key,
-                "geometry.attribute_storage.dna_attributes_num",
-                (old_num + 1) as i64,
-            )?;
+            e.ptr(cv_key, table_field, new_attrs.old)?;
+            e.int(cv_key, count_field, (old_num + 1) as i64)?;
+            if old_ptr != 0 {
+                e.delete(Key::data(owner, old_ptr))?;
+            }
             Ok(())
         })
     }
@@ -1259,49 +1311,6 @@ impl NativeEngine {
         self.create_input_socket(out, "NodeSocketShader", "Volume", "Volume")?;
         self.create_link(tree, bg, bg_out, out, surf)?;
         Ok(())
-    }
-
-    pub fn enable_scene_compositor(&mut self, scene: Handle) -> Result<()> {
-        if self.kind(scene)? != Kind::Scene {
-            return Err(ShimError::value("expected a Scene"));
-        }
-        self.writable(scene)?;
-        let record = self.value(scene)?;
-        let modern = record.field("compositing_node_group").is_some();
-        let has_tree = record.ptr(if modern { "compositing_node_group" } else { "nodetree" }) != 0;
-        self.transaction(|engine| {
-            if !has_tree {
-                let tree = if modern {
-                    engine.create_node_group("Compositing Nodetree", "CompositorNodeTree")?
-                } else {
-                    engine.ensure_node_tree(scene, "Compositing Nodetree")?
-                };
-                let rl = engine.create_node_at(tree, "CompositorNodeRLayers", "Render Layers", [-200.0, 200.0])?;
-                engine.set_ptr(rl, "scene", Some(scene))?;
-                engine.refresh_compositor_render_layer(rl)?;
-                let image = engine.find_socket(rl, "Image")?;
-                let out = if modern {
-                    let (id, ..) = engine.tree_interface_new_socket(tree, "Image", "OUTPUT", "NodeSocketColor", "")?;
-                    let output = engine.create_node_at(tree, "NodeGroupOutput", "Group Output", [200.0, 200.0])?;
-                    engine.create_input_socket(output, "NodeSocketColor", &id, "Image")?;
-                    engine.set_bool(output, "is_active_output", true)?;
-                    output
-                } else {
-                    let output = engine.create_node_at(tree, "CompositorNodeComposite", "Composite", [200.0, 200.0])?;
-                    engine.create_input_socket(output, "NodeSocketColor", "Image", "Image")?;
-                    output
-                };
-                let target = engine.find_socket(out, "Image")?;
-                engine.create_link(tree, rl, image, out, target)?;
-                if modern {
-                    engine.set_ptr(scene, "compositing_node_group", Some(tree))?;
-                }
-            }
-            if engine.value(scene)?.field("use_nodes").is_some() {
-                engine.edit(|e| e.int(scene.key, "use_nodes", 1))?;
-            }
-            engine.set_bool(scene, "render.use_compositing", true)
-        })
     }
 
     pub fn node_tree_active_get(&self, tree: Handle) -> Result<Option<Handle>> {
@@ -1391,6 +1400,21 @@ impl NativeEngine {
 
     // ---- Object bounds, dimensions and local ray_cast ----
 
+    pub(super) fn deferred_subsurf(object: ba_blend::Value<'_>) -> Option<u64> {
+        let edit_mode = object.int("mode") & 1 != 0;
+        let last = object.list("modifiers").filter(|modifier| {
+            let mode = modifier.int("modifier.mode");
+            mode & 1 != 0 && (!edit_mode || mode & 4 != 0)
+                && match modifier.ty() {
+                    "BevelModifierData" => modifier.float("value") != 0.0,
+                    "CollisionModifierData" | "ParticleSystemModifierData" => false,
+                    "FluidModifierData" => modifier.ptr("domain") != 0,
+                    _ => true,
+                }
+        }).last()?;
+        (last.ty() == "SubsurfModifierData" && last.int("levels") > 0).then(|| last.old())
+    }
+
     fn object_local_bounds(&self, object: Handle, evaluated: bool) -> Result<([f32; 3], [f32; 3])> {
         fn bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
             if points.is_empty() {
@@ -1412,6 +1436,26 @@ impl NativeEngine {
             return Err(ShimError::invalid("expected an Object"));
         }
         let data = ob.follow("data");
+        if ob.int("type") == 13 {
+            return Ok(([-1.0; 3], [1.0; 3]));
+        }
+        if let Some(lattice) = data.filter(|d| d.ty() == "Lattice") {
+            let lattice = lattice.follow("editlatt").and_then(|edit| edit.follow("latt")).unwrap_or(lattice);
+            let mut points = lattice.array("def").map(|p| p.floats::<3>("vec"));
+            return Ok(points.next().map_or(([0.0; 3], [0.0; 3]), |first| {
+                points.fold((first, first), |(mut lo, mut hi), point| {
+                    for axis in 0..3 {
+                        lo[axis] = lo[axis].min(point[axis]);
+                        hi[axis] = hi[axis].max(point[axis]);
+                    }
+                    (lo, hi)
+                })
+            }));
+        }
+        if let Some(volume)=data.filter(|d|d.ty()=="Volume") {
+            let base=self.doc.path.parent().unwrap_or_else(||std::path::Path::new("."));
+            return Ok(crate::blend_bridge::volume_bounds(base,volume,self.frame()).unwrap_or(([0.0;3],[0.0;3])));
+        }
         let authored_bounds = || data.filter(|mesh| mesh.ty() == "Mesh").map(|mesh| {
             let mut cache = self.doc.cache.position_bounds.lock().unwrap_or_else(|error| error.into_inner());
             cache.bounds(mesh)
@@ -1424,6 +1468,18 @@ impl NativeEngine {
             {
                 return bounds;
             }
+            if ob.int("type") == 1 {
+                // Blender can postpone tessellating the final Subsurf until
+                // a mesh consumer requests it. RNA bounds and the lattice
+                // operator read the evaluated cage before that request.
+                if let Some(last) = Self::deferred_subsurf(ob) {
+                    let cage = crate::blend_bridge::mesh_before_modifier(self.document(), ob.old(), last)?;
+                    return Ok(bounds(&cage.positions));
+                }
+                if let Some(mesh) = self.object_polygon_columns(object, true, &mut Vec::new(), None)? {
+                    return Ok(bounds(&mesh.mesh.positions));
+                }
+            }
             if let Ok(mesh) = self.evaluated_mesh_named(ob.id_name()) {
                 return Ok(bounds(&mesh.positions));
             }
@@ -1433,7 +1489,7 @@ impl NativeEngine {
                 return bounds;
             }
             if let Some(mesh) = crate::blend_bridge::conversion_mesh(
-                self.document(), data.old(), ob.int("type"),
+                self.document(), if ob.int("type")==4 {ob.old()}else{data.old()}, ob.int("type"),self.doc.path.parent(),
             ) {
                 return Ok(bounds(&mesh.positions));
             }
@@ -1577,40 +1633,59 @@ impl NativeEngine {
     }
 
     pub(super) fn copy_id_into(&mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>) -> Result<Handle> {
-        self.copy_id_blocks(source, target, None)
+        self.copy_id_blocks(source, target, None, None, None)
+    }
+
+    pub(super) fn copy_override_reference(
+        &mut self, source: Handle, target: Handle, keep: &HashSet<u64>, overrides: &HashMap<u64, u64>,
+    ) -> Result<Handle> {
+        self.copy_id_blocks(source, Some((target, keep)), None, None, Some(overrides))
     }
 
     /// Copy an ID without the listed DATA blocks (sorted by address), for a
     /// caller that replaces the data they hold before anything reads the copy.
     pub(super) fn copy_id_without(&mut self, source: Handle, omit: &[u64]) -> Result<Handle> {
-        self.copy_id_blocks(source, None, Some(omit))
+        self.copy_id_blocks(source, None, Some(omit), None, None)
+    }
+
+    pub fn copy_evaluated_id(&mut self, source: Handle, evaluated: &NativeEngine) -> Result<Handle> {
+        self.copy_id_blocks(source, None, None, Some(evaluated), None)
     }
 
     fn copy_id_blocks(
         &mut self, source: Handle, target: Option<(Handle, &HashSet<u64>)>, omit: Option<&[u64]>,
+        evaluated: Option<&NativeEngine>,
+        overrides: Option<&HashMap<u64, u64>>,
     ) -> Result<Handle> {
-        let src_val = self.value(source)?;
+        let src_val = evaluated.unwrap_or(self).value(source)?;
         if src_val.field("id.name").is_none() || source.key.old != source.key.owner {
             return Err(ShimError::invalid("copy() requires a top-level ID data-block"));
         }
-        let kind = self.kind(source)?;
+        let kind = Kind::from_type(src_val.ty());
         if kind.code().is_empty() {
             return Err(ShimError::unsupported("cannot copy this ID type"));
         }
         let base_name = src_val.id_name().to_owned();
         let src_old = source.old();
+        let src_flag = src_val.int("id.flag");
+        let src_key_ptr = if matches!(src_val.ty(), "Mesh" | "Curve" | "Lattice") {
+            src_val.ptr("key")
+        } else {
+            0
+        };
 
         if let Some((target, _)) = target {
             self.writable(target)?;
-            if self.kind(target)? != kind || target == source || kind != Kind::Object {
-                return Err(ShimError::invalid("replacement needs a distinct object of the same ID type"));
+            if self.kind(target)? != kind || target == source {
+                return Err(ShimError::invalid("replacement needs a distinct data-block of the same ID type"));
             }
         }
         let new_key = self.edit(move |e| {
             let file = e.file;
-            let id_block = file.id_block_meta(src_old)
+            let source_file = evaluated.map_or(file, NativeEngine::document);
+            let id_block = source_file.id_block_meta(src_old)
                 .ok_or_else(|| ShimError::removed("source ID block missing"))?;
-            let src_id_bytes = file.id_payload(src_old)
+            let src_id_bytes = source_file.id_payload(src_old)
                 .ok_or_else(|| ShimError::removed("source ID payload missing"))?;
             let (new_id, name, old_header) = if let Some((dest, _)) = target {
                 (dest.key, String::new(), Some(e.field(dest.key, "id")?.to_vec()))
@@ -1638,7 +1713,7 @@ impl NativeEngine {
                 next_omitted = at + 1;
                 false
             };
-            for (b, payload) in file.shared_owned_data(src_old, kept) {
+            for (b, payload) in source_file.shared_owned_data(src_old, kept) {
                 let dk = if b.sdna == 0 && b.len.is_multiple_of(4) {
                     e.add_shared_data(new_id.old, 0, 1, payload)?
                 } else if b.sdna == 0 {
@@ -1660,6 +1735,8 @@ impl NativeEngine {
                 cloned_data.push((dk, b));
             }
 
+            let translate = |value: u64| remap.get(&value)
+                .or_else(|| overrides.and_then(|ids| ids.get(&value))).copied();
             let ptr_size = e.file.header().pointer_size;
             let endian = e.file.header().endian;
             let mut pointer_layouts = HashMap::new();
@@ -1685,7 +1762,7 @@ impl NativeEngine {
                         if is_ptr_array && old_ptr != 0 {
                             ptr_array_blocks.insert(old_ptr);
                         }
-                        if let Some(&mapped) = remap.get(&old_ptr) {
+                        if let Some(mapped) = translate(old_ptr) {
                             write_uint_slice(endian, slice, mapped)?;
                         }
                     }
@@ -1708,7 +1785,7 @@ impl NativeEngine {
                             if is_ptr_array && old_ptr != 0 {
                                 ptr_array_blocks.insert(old_ptr);
                             }
-                            if let Some(&mapped) = remap.get(&old_ptr) {
+                            if let Some(mapped) = translate(old_ptr) {
                                 write_uint_slice(endian, &mut e.bytes_mut(dk)?[off..off + ptr_size], mapped)?;
                             }
                         }
@@ -1721,7 +1798,7 @@ impl NativeEngine {
                     if input.len().is_multiple_of(ptr_size)
                         && input.chunks_exact(ptr_size).any(|chunk| {
                             let ptr = read_uint_slice(endian, chunk);
-                            ptr != 0 && ptr != src_old && remap.contains_key(&ptr)
+                            ptr != 0 && ptr != src_old && translate(ptr).is_some()
                         })
                     {
                         let buf = e.bytes_mut(dk)?;
@@ -1729,7 +1806,7 @@ impl NativeEngine {
                             let old_ptr = read_uint_slice(endian, chunk);
                             if old_ptr != 0
                                 && old_ptr != src_old
-                                && let Some(&mapped) = remap.get(&old_ptr)
+                                && let Some(mapped) = translate(old_ptr)
                             {
                                 write_uint_slice(endian, chunk, mapped)?;
                             }
@@ -1759,7 +1836,6 @@ impl NativeEngine {
             e.ptr(new_id, "id.next", 0)?;
             e.ptr(new_id, "id.prev", 0)?;
             e.ptr(new_id, "id.lib", 0)?;
-            let src_flag = e.value(Key::id(src_old)).map_or(0, |v| v.int("id.flag"));
             e.int(new_id, "id.flag", src_flag & !(1 << 9))?;
             if let Some(id_sdna) = e.file.dna().find("ID") {
                 if e.file.dna().field(id_sdna, "newid").is_some() {
@@ -1773,7 +1849,11 @@ impl NativeEngine {
                 }
             }
             e.int(new_id, "id.us", 0)?;
-            if kind == Kind::Mesh
+            if evaluated.is_some() && src_key_ptr != 0 {
+                // Evaluated geometry need not have the shape key's topology.
+                e.ptr(new_id, "key", 0)?;
+            }
+            if evaluated.is_none() && kind == Kind::Mesh
                 && file.get(src_old).is_some_and(|raw| raw.ptr("key") == 0 && raw.ptr("id.lib") == 0)
             {
                 e.note_mesh_copy(new_id.old, src_old);
@@ -1783,12 +1863,7 @@ impl NativeEngine {
         })?;
         // Clone owned shape-key (Key) datablock on Mesh/Curve/Lattice so the copy
         // never aliases the source's Key (matching Blender's ID.copy()).
-        let src_key_ptr = self
-            .value(source)
-            .ok()
-            .filter(|v| v.field("key").is_some() && matches!(v.ty(), "Mesh" | "Curve" | "Lattice"))
-            .map_or(0, |v| v.ptr("key"));
-        if src_key_ptr != 0
+        if overrides.is_none() && evaluated.is_none() && src_key_ptr != 0
             && let Ok(src_key_h) = self.handle(Key::id(src_key_ptr))
         {
             let cloned_key = self.copy_id(src_key_h)?;

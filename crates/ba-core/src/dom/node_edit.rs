@@ -1,10 +1,20 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use super::authoring::{read_uint_slice, walk_pointer_offsets};
 use super::nested::unique_child_name;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 #[path = "node_edit_clipboard.rs"]
 mod clipboard;
+mod osl;
+mod editor_state;
+mod graph_ops;
+mod inline;
+mod runtime;
+mod viewer_path;
+pub(super) use runtime::NodeEditorRuntime;
+pub use runtime::{NodeExecution, NodeProfile};
+pub(crate) use runtime::{captures_geometry_profile, record_geometry_node};
 pub(super) use clipboard::NodeClipboard;
 
 const SELECTED: i64 = 1;
@@ -14,14 +24,69 @@ const SOCKET_HIDDEN: i64 = 1 << 1;
 const SOCKET_LINKED: i64 = 1 << 2;
 const SOCKET_UNAVAILABLE: i64 = 1 << 3;
 
-// Generated from registered node classes created in Blender 5.3.0, per tree type.
-static META: LazyLock<HashMap<(&'static str, &'static str), (&'static str, bool)>> = LazyLock::new(|| {
-    include_str!("nested/node_editor53.tsv").lines().map(|line| {
+// Registered Blender 5.3 node classes in each tree, in registration order.
+static META: LazyLock<HashMap<(&'static str, &'static str), (&'static str, bool, usize)>> = LazyLock::new(|| {
+    include_str!("nested/node_editor53.tsv").lines().enumerate().map(|(rank, line)| {
         let mut fields = line.split('\t');
         let (kind, id, name, mute) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
-        ((kind, id), (name, mute == "1"))
+        ((kind, id), (name, mute == "1", rank))
     }).collect()
 });
+
+fn link_socket_mode(node: &str, output: bool, socket: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let (property, value) = match (node, output, socket) {
+        ("GeometryNodeAttributeDomainSize", true, "Point Count" | "Edge Count" | "Face Count" | "Face Corner Count") => ("component", "MESH"),
+        ("GeometryNodeAttributeDomainSize", true, "Spline Count") => ("component", "CURVE"),
+        ("GeometryNodeAttributeDomainSize", true, "Instance Count") => ("component", "INSTANCES"),
+        ("GeometryNodeAttributeDomainSize", true, "Layer Count") => ("component", "GREASEPENCIL"),
+        ("GeometryNodeMeshBoolean", false, "Self Intersection" | "Hole Tolerant") |
+        ("GeometryNodeMeshBoolean", true, "Intersecting Edges") => ("solver", "EXACT"),
+        ("GeometryNodeCurveArc", false, "Start" | "Middle" | "End" | "Offset Angle") |
+        ("GeometryNodeCurveArc", true, "Center" | "Normal" | "Radius") => ("mode", "POINTS"),
+        ("GeometryNodeCurveArc", false, "Radius" | "Start Angle" | "Sweep Angle") => ("mode", "RADIUS"),
+        ("GeometryNodeCurvePrimitiveCircle", false, "Point 1" | "Point 2" | "Point 3") |
+        ("GeometryNodeCurvePrimitiveCircle", true, "Center") => ("mode", "POINTS"),
+        ("GeometryNodeCurvePrimitiveCircle", false, "Radius") => ("mode", "RADIUS"),
+        ("GeometryNodeCurvePrimitiveLine", false, "End") => ("mode", "POINTS"),
+        ("GeometryNodeCurvePrimitiveLine", false, "Direction" | "Length") => ("mode", "DIRECTION"),
+        ("GeometryNodeSampleCurve", false, "Curve Index") => return Some(("use_all_curves", None)),
+        ("GeometryNodeSampleCurve", false, "Factor") |
+        ("GeometryNodeTrimCurve", false, "Start" | "End") => ("mode", "FACTOR"),
+        ("GeometryNodeSampleCurve" | "GeometryNodeCurveToPoints", false, "Length") |
+        ("GeometryNodeTrimCurve", false, "Start_001" | "End_001") => ("mode", "LENGTH"),
+        ("GeometryNodeCurveToPoints", false, "Count") => ("mode", "COUNT"),
+        ("GeometryNodeDistributePointsInGrid", false, "Density" | "Seed") => ("mode", "DENSITY_RANDOM"),
+        ("GeometryNodeDistributePointsInGrid", false, "Spacing" | "Threshold") => ("mode", "DENSITY_GRID"),
+        ("GeometryNodeDistributePointsOnFaces", false, "Distance Min" | "Density Max" | "Density Factor") => ("distribute_method", "POISSON"),
+        ("GeometryNodeDistributePointsOnFaces", false, "Density") => ("distribute_method", "RANDOM"),
+        ("GeometryNodeExtrudeMesh", false, "Individual") => ("mode", "FACES"),
+        ("ShaderNodeBsdfHairPrincipled", false, "Color") => ("parametrization", "COLOR"),
+        ("ShaderNodeBsdfHairPrincipled", false, "Melanin" | "Melanin Redness" | "Tint" | "Random Color") => ("parametrization", "MELANIN"),
+        ("ShaderNodeBsdfHairPrincipled", false, "Absorption Coefficient") => ("parametrization", "ABSORPTION"),
+        ("ShaderNodeBsdfHairPrincipled", false, "Aspect Ratio") => ("model", "HUANG"),
+        ("ShaderNodeBsdfHairPrincipled", false, "Radial Roughness" | "Coat") => ("model", "CHIANG"),
+        ("ShaderNodeBsdfMetallic", false, "Base Color" | "Edge Tint") => ("fresnel_type", "F82"),
+        ("ShaderNodeBsdfMetallic", false, "IOR" | "Extinction") => ("fresnel_type", "PHYSICAL_CONDUCTOR"),
+        ("ShaderNodeBsdfPrincipled", false, "Subsurface IOR") => ("subsurface_method", "RANDOM_WALK_SKIN"),
+        ("ShaderNodeBsdfPrincipled", false, "Subsurface Anisotropy") => ("subsurface_method", "RANDOM_WALK"),
+        ("ShaderNodeLightEvaluation", false, "Roughness") => ("mode", "GLOSSY"),
+        ("ShaderNodeTexNoise" | "ShaderNodeTexWhiteNoise", false, "W") => ("noise_dimensions", "1D"),
+        ("ShaderNodeTexNoise", false, "Offset" | "Gain") => ("noise_type", "RIDGED_MULTIFRACTAL"),
+        ("ShaderNodeTexVoronoi", _, "W") => ("voronoi_dimensions", "1D"),
+        ("ShaderNodeTexVoronoi", false, "Detail" | "Roughness" | "Lacunarity") => ("feature", "F1"),
+        ("ShaderNodeTexVoronoi", false, "Smoothness") => ("feature", "SMOOTH_F1"),
+        ("ShaderNodeTexVoronoi", false, "Exponent") => ("distance", "MINKOWSKI"),
+        ("ShaderNodeTexVoronoi", true, "Radius") => ("feature", "N_SPHERE_RADIUS"),
+        ("ShaderNodeVectorRotate", false, "Axis") => ("rotation_type", "AXIS_ANGLE"),
+        ("ShaderNodeVectorRotate", false, "Rotation") => ("rotation_type", "EULER_XYZ"),
+        ("ShaderNodeVolumeCoefficients" | "ShaderNodeVolumeScatter", false, "Anisotropy") => ("phase", "HENYEY_GREENSTEIN"),
+        ("ShaderNodeVolumeCoefficients" | "ShaderNodeVolumeScatter", false, "IOR" | "Backscatter") => ("phase", "FOURNIER_FORAND"),
+        ("ShaderNodeVolumeCoefficients" | "ShaderNodeVolumeScatter", false, "Alpha") => ("phase", "DRAINE"),
+        ("ShaderNodeVolumeCoefficients" | "ShaderNodeVolumeScatter", false, "Diameter") => ("phase", "MIE"),
+        _ => return None,
+    };
+    Some((property, Some(value)))
+}
 
 fn socket_used_by_menu(engine: &NativeEngine, node: Handle, socket: &str, links: &[Link]) -> Result<bool> {
     let expected = match (engine.value(node)?.string("idname"),socket) {
@@ -44,9 +109,108 @@ struct Link {
     muted: bool,
 }
 
+pub use crate::blend_bridge::eval::GeometryComponents;
 impl NativeEngine {
+    pub fn evaluated_viewer_geometry(&self, object: Handle, request: Value) -> Result<Value> {
+        let path = self.file_path();
+        let directory = std::path::Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        self.kind(object)?;
+        Ok(crate::blend_bridge::eval::geometry_viewer(self.document(), self.doc_generation(), directory,
+            object.old(), serde_json::from_value(request)?)?)
+    }
+
+    /// The non-mesh components of an object's evaluated geometry set.
+    pub fn evaluated_geometry_components(&self, object: Handle) -> Result<Option<GeometryComponents>> {
+        let path = self.file_path();
+        let directory = std::path::Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        self.kind(object)?;
+        Ok(crate::blend_bridge::read_geometry_components(self.document(), directory, object.old())?)
+    }
+
+    pub fn evaluate_legacy_texture(&self, texture: Handle, coordinates: [f32; 3]) -> Result<[f32; 4]> {
+        let file_path = self.file_path();
+        let dir = std::path::Path::new(&file_path).parent().filter(|p| !p.as_os_str().is_empty());
+        crate::blend_bridge::particles::evaluate_texture(self.value(texture)?, dir, coordinates)
+            .ok_or_else(|| ShimError::unsupported("legacy texture graph cannot be evaluated"))
+    }
+
+    pub fn texture_preview_rgba(&self, tree: Handle, node: Option<Handle>, size: usize) -> Result<Vec<f32>> {
+        let raw = self.value(tree)?;
+        let raw = if raw.ty() == "Tex" { raw.follow("nodetree").ok_or_else(|| ShimError::missing("texture node tree"))? } else { raw };
+        if raw.string("idname") != "TextureNodeTree" {
+            return Err(ShimError::rna_type("expected a TextureNodeTree"));
+        }
+        if let Some(node) = node { self.value(node)?; }
+        let file_path = self.file_path();
+        let dir = std::path::Path::new(&file_path).parent().filter(|p| !p.as_os_str().is_empty());
+        crate::blend_bridge::particles::preview_texture_graph(raw,dir,node.map(Handle::old),size)
+            .ok_or_else(|| ShimError::unsupported("texture preview input cannot be evaluated"))
+    }
+
+    pub fn editor_node_registered(tree_type: &str, idname: &str) -> bool {
+        META.contains_key(&(tree_type, idname))
+    }
+
+    pub fn editor_link_search_rank(tree_type: &str, node: &str) -> usize {
+        META.get(&(tree_type, node)).map_or(usize::MAX, |&(_, _, rank)| rank)
+    }
+
+    pub fn editor_link_search_declarations(tree_type: &str, outputs: bool, other_type: i64) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+        let mut candidates = Vec::new();
+        for (&(tree, node), &(name, _, _)) in META.iter() {
+            if tree != tree_type || name.ends_with("(Legacy)") || matches!(node,
+                "NodeReroute" | "NodeFrame" | "NodeGroupInput" | "NodeGroupOutput") { continue; }
+            let Some(ports) = super::generated_rna::stock_node_sockets(tree_type, node) else { continue; };
+            let mut seen = HashSet::new();
+            for port in &ports[outputs as usize] {
+                let ty = i64::from(port.code);
+                let (from, to) = if outputs { (ty, other_type) } else { (other_type, ty) };
+                if !seen.insert(port.name.as_str())
+                    || port.flag & SOCKET_UNAVAILABLE != 0 && link_socket_mode(node, outputs, &port.identifier).is_none()
+                    || !Self::editor_link_search_compatible(tree_type, from, to) { continue; }
+                candidates.push((node, name, port.name.as_str(), port.identifier.as_str()));
+            }
+        }
+        candidates
+    }
+
+    pub fn editor_declared_main_socket(node: &str, identifier: &str) -> bool {
+        match node {
+            "FunctionNodeMatchString" => identifier == "String",
+            "FunctionNodeProjectPoint" | "FunctionNodeRotateVector" | "FunctionNodeTransformPoint" => identifier == "Vector",
+            "GeometryNodeBlurAttribute" | "ShaderNodeFloatCurve" => identifier == "Value",
+            "GeometryNodeGridAdvect" | "GeometryNodeSetGridBackground" | "GeometryNodeSetGridTransform" => identifier == "Grid",
+            "GeometryNodePointsToVolume" => identifier == "Points",
+            "GeometryNodeTransform" => identifier == "Geometry",
+            "GeometryNodeTriangulate" => identifier == "Mesh",
+            "GeometryNodeVolumeToMesh" => identifier == "Volume",
+            "ShaderNodeMix" => matches!(identifier, "A_Float" | "A_Vector" | "A_Color" | "A_Rotation"),
+            _ => false,
+        }
+    }
+
+    pub fn editor_link_search_compatible(tree: &str, from: i64, to: i64) -> bool {
+        if from == to || tree == "TextureNodeTree" { return true; }
+        if tree == "ShaderNodeTree" {
+            return from != 3 && ![from, to].iter().any(|n| matches!(n, 7 | 15 | 17 | 18));
+        }
+        let numeric = |n| matches!(n, 0 | 1 | 2 | 4 | 6) || (tree == "CompositorNodeTree" && n == 24);
+        (numeric(from) && numeric(to)) || matches!((from, to), (0 | 1 | 16, 14) | (14, 1 | 16))
+    }
+
     pub fn blender_editor_node(tree_type: &str, idname: &str) -> Option<(&'static str, bool)> {
-        META.get(&(tree_type, idname)).copied()
+        META.get(&(tree_type, idname)).map(|&(name, mute, _)| (name, mute))
+    }
+
+    pub fn editor_make_search_socket_available(&mut self, node: Handle, output: bool, identifier: &str) -> Result<bool> {
+        let Some((property, value)) = link_socket_mode(self.value(node)?.string("idname"), output, identifier) else {
+            return Ok(false);
+        };
+        if let Some(value) = value { self.set_json(node, property, serde_json::json!(value))?; }
+        else { self.set_bool(node, property, false)?; }
+        Ok(true)
     }
 
     pub fn editor_set_sequencer_modifier_trait(&mut self, tree: Handle) -> Result<()> {
@@ -228,13 +392,17 @@ impl NativeEngine {
         Ok(copies)
     }
 
-    /// Wrap selected geometry nodes in an editable group, preserving the links that
-    /// cross its boundary. Frames and animated trees need additional remapping.
-    pub fn editor_group_geometry_nodes(&mut self, tree: Handle, existing: Option<Handle>) -> Result<Option<Handle>> {
+    /// Wrap selected nodes in an editable group, preserving links across its boundary.
+    pub fn editor_group_nodes(&mut self, tree: Handle, existing: Option<Handle>) -> Result<Option<Handle>> {
         let raw = self.value(tree)?;
-        if raw.string("idname") != "GeometryNodeTree" {
-            return Err(ShimError::unsupported("group_make currently requires a GeometryNodeTree"));
-        }
+        let kind = raw.string("idname").to_owned();
+        let wrapper_type = match kind.as_str() {
+            "GeometryNodeTree" => "GeometryNodeGroup",
+            "ShaderNodeTree" => "ShaderNodeGroup",
+            "CompositorNodeTree" => "CompositorNodeGroup",
+            "TextureNodeTree" => "TextureNodeGroup",
+            _ => return Err(ShimError::unsupported("unsupported node grouping tree")),
+        };
         let destination = existing.map(|wrapper| self.ptr(wrapper,"node_tree")).transpose()?.flatten();
         if existing.is_some() && destination.is_none() { return Ok(None); }
         let mut selected = self.node_editor_selected(tree, false)?;
@@ -286,7 +454,7 @@ impl NativeEngine {
         let first_name = first.string("name").to_owned();
         let label = first.string("label");
         let group_name = if !single { "NodeGroup" } else if !label.is_empty() { label } else {
-            Self::blender_editor_node("GeometryNodeTree", first.string("idname")).map_or(first_name.as_str(), |(name, _)| name)
+            Self::blender_editor_node(&kind, first.string("idname")).map_or(first_name.as_str(), |(name, _)| name)
         }.to_owned();
         let width = first.float("width");
         let mut port_sockets = Vec::new();
@@ -306,7 +474,7 @@ impl NativeEngine {
             port_sockets.extend(outputs.into_iter().map(|h| (node, h, true)));
         }
         self.transaction(|e| {
-            let group = if let Some(group) = destination { group } else { e.create_node_group(&group_name, "GeometryNodeTree")? };
+            let group = if let Some(group) = destination { group } else { e.create_node_group(&group_name, &kind)? };
             let map = e.edit(|edit| {
                 let mut copy = NodeCopy::new(tree.owner(), group.owner());
                 for node in &selected { copy.add(edit, node.old(), false)?; }
@@ -358,11 +526,20 @@ impl NativeEngine {
                 if r.int("flag") & (1 << 11) != 0 && outside {
                     return Err(ShimError::unsupported(format!("moving multi-input socket {:?} across a group boundary", r.string("identifier"))));
                 }
-                let kind = group_socket_type(r.string("idname")).to_owned();
+                let socket_type = group_socket_type(r.string("idname")).to_owned();
                 let name = r.string("name").to_owned();
-                let created = e.geometry_interface_new(group, None, &name, "", Some((&kind, output)), false)?;
-                e.editor_copy_socket_default(socket, created)?;
-                let id = e.get_json(created, "identifier")?.as_str().unwrap_or_default().to_owned();
+                let id = if kind == "GeometryNodeTree" {
+                    let item = e.geometry_interface_new(group,None,&name,"",Some((&socket_type,output)),false)?;
+                    e.editor_copy_socket_default(socket,item)?;
+                    e.get_json(item,"identifier")?.as_str().unwrap_or_default().to_owned()
+                } else {
+                    let id = e.tree_interface_new_socket(group,&name,if output {"OUTPUT"} else {"INPUT"},&socket_type,"")?.0;
+                    let item = e.geometry_interface_items(group)?.into_iter()
+                        .find(|&h| e.value(h).is_ok_and(|v| v.string("identifier") == id))
+                        .ok_or_else(|| ShimError::missing("new group interface socket"))?;
+                    e.editor_copy_socket_default(socket,item)?;
+                    id
+                };
                 ports.insert(socket, (id, node, output));
             }
             let out_location = [right - shift[0] + 60., grid(center[1] - shift[1])];
@@ -401,7 +578,7 @@ impl NativeEngine {
             let wrapper = if let Some(wrapper) = existing {
                 wrapper
             } else {
-                let wrapper = e.create_node_at(tree, "GeometryNodeGroup", if single { &first_name } else { "Group" }, if single { center } else { shift })?;
+                let wrapper = e.create_node_at(tree, wrapper_type, if single { &first_name } else { "Group" }, if single { center } else { shift })?;
                 if single { e.set_json(wrapper, "width", serde_json::json!(width.max(140.)))?; }
                 e.set_ptr(wrapper, "node_tree", Some(group))?;
                 wrapper
@@ -591,22 +768,75 @@ impl NativeEngine {
         })
     }
 
-    pub fn editor_enter_node_group(&mut self, space: Handle, wrapper: Handle) -> Result<()> {
-        let group = self.ptr(wrapper, "node_tree")?.ok_or_else(|| ShimError::missing("node has no group"))?;
-        self.writable(space)?;
-        let name = self.value(wrapper)?.string("name").to_owned();
-        let group_name = self.value(group)?.id_name().to_owned();
-        if self.value(space)?.ty() != "SpaceNode" {
-            return Err(ShimError::value("expected a node editor space"));
+    pub fn editor_transfer_search_default(&mut self, source: Handle, node: Handle, output: Handle) -> Result<()> {
+        let input = self.value(source)?;
+        let target = self.value(output)?;
+        let node_record = self.value(node)?;
+        if input.int("flag") & (1 << 11) != 0 { return Ok(()); }
+        let Some(data) = input.follow("default_value") else { return Ok(()); };
+        let node_type = node_record.string("idname");
+        let source_type = input.int("type");
+        let target_type = target.int("type");
+        let number = match source_type {
+            0 => Some(data.float("value")),
+            4 | 6 => Some(data.int("value") as f32),
+            _ => None,
+        };
+        match node_type {
+            "ShaderNodeValue" if let Some(value) = number =>
+                self.set_json(output, "default_value", serde_json::json!(value))?,
+            "ShaderNodeRGB" | "CompositorNodeRGB" if source_type == target_type =>
+                self.set_json(output, "default_value", serde_json::json!(data.floats::<4>("value")))?,
+            "ShaderNodeCombineXYZ" if source_type == 1 => {
+                let xyz = data.floats::<3>("value");
+                for (input, value) in self.inputs(node)?.into_iter().zip(xyz) {
+                    self.set_json(input, "default_value", serde_json::json!(value))?;
+                }
+            }
+            "FunctionNodeInputBool" | "FunctionNodeInputInt" if let Some(value) = number => {
+                let storage = node_record.ptr("storage");
+                if storage == 0 { return Ok(()); }
+                let (field, value) = if target_type == 4 { ("boolean", i64::from(value > 0.)) }
+                    else { ("integer", value as i32 as i64) };
+                self.edit(|edit| edit.int(Key::data(node.owner(), storage), field, value))?;
+            }
+            "FunctionNodeInputVector" | "FunctionNodeInputColor" | "FunctionNodeInputRotation" | "FunctionNodeInputMenu" |
+            "FunctionNodeInputString" if source_type == target_type => {
+                let storage = node_record.ptr("storage");
+                if storage == 0 { return Ok(()); }
+                let key = Key::data(node.owner(), storage);
+                let source_data = Key::data(source.owner(), data.old());
+                self.edit(|edit| {
+                    let from = edit.value(source_data)?;
+                    match from.ty() {
+                        "bNodeSocketValueVector" => edit.floats(key, "vector", &from.floats::<3>("value")),
+                        "bNodeSocketValueRGBA" => edit.floats(key, "color", &from.floats::<4>("value")),
+                        "bNodeSocketValueRotation" => edit.floats(key, "rotation_euler", &from.floats::<3>("value_euler")),
+                        "bNodeSocketValueMenu" => edit.int(key, "value", from.int("value")),
+                        "bNodeSocketValueString" => {
+                            let old = edit.value(key)?.ptr("string");
+                            let value = from.string("value").to_owned();
+                            let row = edit.c_string(node.owner(), &value)?;
+                            edit.ptr(key, "string", row.old)?;
+                            if old != 0 { edit.delete(Key::data(node.owner(), old))?; }
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    }
+                })?;
+            }
+            "GeometryNodeInputObject" | "GeometryNodeInputCollection" | "GeometryNodeInputMaterial" |
+            "GeometryNodeInputImage" | "GeometryNodeInputFont" if source_type == target_type => {
+                let value = data.ptr("value");
+                let key = Key::data(source.owner(), data.old());
+                self.edit(|edit| {
+                    edit.ptr(node.key, "id", value)?;
+                    edit.ptr(key, "value", 0)
+                })?;
+            }
+            _ => (),
         }
-        self.edit(|e| {
-            let path = e.add(space.owner(), "bNodeTreePath", 1)?;
-            e.ptr(path, "nodetree", group.old())?;
-            e.string(path, "node_name", &name)?;
-            e.string(path, "display_name", &group_name)?;
-            e.push(space.key, "treepath", path)?;
-            e.ptr(space.key, "edittree", group.old())
-        })
+        Ok(())
     }
 
     fn editor_copy_socket_default(&mut self, source: Handle, interface: Handle) -> Result<()> {

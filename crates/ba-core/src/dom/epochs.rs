@@ -156,6 +156,7 @@ impl NativeEngine {
         let mut doc = doc;
         doc.graph = self.store.head();
         self.doc = doc;
+        self.xr_refresh_settings();
         Ok(())
     }
 }

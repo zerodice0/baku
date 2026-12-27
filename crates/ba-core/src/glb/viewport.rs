@@ -40,12 +40,18 @@ pub(super) fn append(
         // Tessellate a shared datablock only once. A second object may
         // override individual slots, so the binding is per object.
         let geometry = key(namespace, b"viewport surface", o.old);
-        let mesh = surfaces.entry(o.data).or_insert_with(|| {
+        let text_path=if o.ty==ObjectType::Font {file.get(o.data).map_or(0,|cu|cu.ptr("textoncurve"))}else{0};
+        let data=if text_path==0 {o.data}else{o.old};
+        let mesh = surfaces.entry(data).or_insert_with(|| {
             if budget == 0 {
                 return None;
             }
             let mesh = match o.ty {
-                ObjectType::Font => ba_blend::font::tessellate(file, o.data),
+                ObjectType::Font => {
+                    let scale=objects.iter().find(|target|target.old==text_path).and_then(|target|
+                        ba_blend::font::text_path_scale(Some(&o.matrix_world),&target.matrix_world));
+                    ba_blend::font::tessellate(file,o.old,path.parent(),scale)
+                }
                 ObjectType::Curve => ba_blend::curves::tessellate(file, o.data),
                 _ => ba_blend::metaballs::tessellate(file, o.data),
             }?;

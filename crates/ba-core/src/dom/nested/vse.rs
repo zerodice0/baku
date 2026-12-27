@@ -7,7 +7,10 @@ use std::collections::HashSet;
 mod clipboard;
 pub(in crate::dom) use clipboard::VseClipboard;
 mod curves;
+#[path = "../sequencer_modifiers.rs"]
+mod sequencer_modifiers;
 mod mask;
+pub(in crate::dom) use mask::SplineClipboard;
 
 pub(crate) const TYPES: &[(&str, i64)] = &[
     ("IMAGE", 0),
@@ -100,9 +103,9 @@ pub fn fps(scene: Value<'_>) -> f64 {
 }
 pub fn rate(strip: Value<'_>, fps: f64) -> f64 {
     let mut rate = f64::from(strip.float("speed_factor"));
-    let media = f64::from(strip.float("media_playback_rate"));
+    let media = strip.float("media_playback_rate");
     if strip.int("flag") & (1 << 17) != 0 && media > 0.0 {
-        rate *= media / fps;
+        rate *= f64::from(media / fps as f32);
     }
     if rate.is_finite() && rate > 0.0 {
         rate
@@ -120,21 +123,49 @@ pub fn content_length(strip: Value<'_>, fps: f64) -> i32 {
     }
     (strip.int("len") as f64 / rate) as i32
 }
+pub fn nearest_disjoint_offset(range: [i32; 2], blockers: impl Iterator<Item = [i32; 2]>) -> i32 {
+    // An obstacle forbids this interval of integer translations, inclusive.
+    let [l, r] = range.map(i64::from);
+    let mut blocked: Vec<_> = blockers.map(|[a, b]| [i64::from(a) - r + 1, i64::from(b) - l - 1]).collect();
+    blocked.sort_unstable();
+    let mut merged: Option<[i64; 2]> = None;
+    for interval in blocked {
+        if let Some(current) = &mut merged {
+            if interval[0] <= current[1] + 1 {
+                current[1] = current[1].max(interval[1]);
+                continue;
+            }
+            if current[0] <= 0 && current[1] >= 0 { break; }
+        }
+        if interval[0] > 0 { return 0; }
+        merged = Some(interval);
+    }
+    let Some([a, b]) = merged.filter(|[a, b]| *a <= 0 && *b >= 0) else { return 0; };
+    let (left, right) = (a - 1, b + 1);
+    (if -left < right { left } else { right }).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 pub fn bounds(strip: Value<'_>, fps: f64) -> [i32; 2] {
     bounds_inner(strip, fps, 0)
 }
 fn bounds_inner(strip: Value<'_>, fps: f64, depth: u8) -> [i32; 2] {
-    if depth < 64
-        && let Some(a) = strip.follow("input1")
-    {
-        let [l, r] = bounds_inner(a, fps, depth + 1);
-        if let Some(b) = strip.follow("input2") {
-            let [s, t] = bounds_inner(b, fps, depth + 1);
-            return [l.max(s), r.min(t)];
+    let a = strip.ptr("input1");
+    let b = strip.ptr("input2");
+    if a != 0 || b != 0 {
+        if depth < 64 {
+            if let Some(a) = (a != 0).then(|| strip.get(a)).flatten() {
+                let [l, r] = bounds_inner(a, fps, depth + 1);
+                if let Some(b) = (b != 0).then(|| strip.get(b)).flatten() {
+                    let [s, t] = bounds_inner(b, fps, depth + 1);
+                    let (left, right) = (l.max(s), r.min(t));
+                    return [left.min(right), left.max(right)];
+                }
+                return [l, r];
+            }
+            if a == 0 && let Some(b) = strip.get(b) {
+                return bounds_inner(b, fps, depth + 1);
+            }
         }
-        return [l, r];
-    }
-    if strip.ptr("input1") != 0 || strip.ptr("input2") != 0 {
         return [strip.int("startdisp") as i32, strip.int("enddisp") as i32];
     }
     let start = strip.float("start");
@@ -142,6 +173,17 @@ fn bounds_inner(strip: Value<'_>, fps: f64, depth: u8) -> [i32; 2] {
         (start + strip.float("startofs")) as i32,
         (start + content_length(strip, fps) as f32 - strip.float("endofs")) as i32,
     ]
+}
+
+fn default_effect_label(ty: i64) -> Option<&'static str> {
+    Some(match ty {
+        8 => "Crossfade", 9 => "Add", 10 => "Subtract", 11 => "Alpha Over",
+        12 => "Alpha Under", 13 => "Gamma Crossfade", 14 => "Multiply",
+        16 => "Compositor", 25 => "Wipe", 26 => "Glow", 28 => "Color", 29 => "Speed",
+        30 => "Multicam", 31 => "Adjustment", 40 => "Gaussian Blur", 41 => "Text",
+        42 => "Color Mix",
+        _ => return None,
+    })
 }
 
 pub(crate) fn input_count(ty: i64) -> usize {
@@ -439,11 +481,11 @@ impl NativeEngine {
             })
             .transpose()?;
         let len = match ty {
-            0 | 1 | 28 | 30 | 31 | 41 => 1,
+            0 | 28 | 30 | 31 | 41 => 1,
             2 => {
                 let s = source
-                    .filter(|s| s.ty() == "Scene" && s.old() != parent.owner())
-                    .ok_or_else(|| ShimError::value("scene strips require a different Scene"))?;
+                    .filter(|s| s.ty() == "Scene")
+                    .ok_or_else(|| ShimError::value("scene strip source must be a Scene"))?;
                 (s.int("r.efra") - s.int("r.sfra") + 1).clamp(1, 2_097_148) as i32
             }
             6 | 7 => {
@@ -453,7 +495,7 @@ impl NativeEngine {
                 if ty == 6 {
                     s.int("len")
                 } else {
-                    s.int("sfra").abs_diff(s.int("efra")) as i64 + 1
+                    s.int("efra") - s.int("sfra")
                 }
                 .clamp(1, 2_097_148) as i32
             }
@@ -482,7 +524,8 @@ impl NativeEngine {
             let [l, r] = bounds(a, scene_fps);
             if let Some(b) = inputs[1] {
                 let [s, t] = bounds(b, scene_fps);
-                [l.max(s), r.min(t)]
+                let (left,right)=(l.max(s),r.min(t));
+                [left.min(right),left.max(right)]
             } else {
                 [l, r]
             }
@@ -678,7 +721,10 @@ impl NativeEngine {
             .filter(|(_, s)| removed.contains(&s.old()))
             .collect::<Vec<_>>();
         let owner = parent.owner();
+        let prefixes=doomed.iter().map(|(_,s)|animation_strip_path(name(*s))).collect::<HashSet<_>>();
+        let scene=Key::id(owner).value(doc.blend())?;
         self.edit(|e| {
+            super::super::animation::vse_remove_curves(e,scene,&prefixes)?;
             if removed.contains(&ed.ptr("act_strip")) {
                 e.ptr(strip_key(owner, ed), "act_strip", 0)?;
             }
@@ -705,6 +751,11 @@ impl NativeEngine {
                 }
             }
             for (_, s) in all.iter().filter(|(_, s)| !removed.contains(&s.old())) {
+                for c in s.list("connections").filter(|c|removed.contains(&c.ptr("strip_ref"))) {
+                    let entry=strip_key(owner,c);
+                    e.unlink(strip_key(owner,*s),"connections",entry)?;
+                    e.delete(entry)?;
+                }
                 for md in s.list("modifiers") {
                     let field = if md.field("modifier").is_some() {
                         "modifier.mask_strip"
@@ -846,19 +897,37 @@ impl NativeEngine {
             .filter(|&ty|ty>=8).ok_or_else(||ShimError::value(format!("invalid effect 'type'={kind:?}")))?;
         let old=v.int("type");
         if old==ty{return Ok(());}
-        if old<8||input_count(old)!=input_count(ty) {
+        let have = if old == 16 { ["input1", "input2"].into_iter().filter(|f| v.ptr(f) != 0).count() } else { input_count(old) };
+        if old<8||ty != 16 && have != input_count(ty) {
             return Err(ShimError::unsupported(format!("'type'={kind:?} has a different number of effect inputs")));
         }
         let old_data=v.ptr("effectdata");
         let raw=v.follow("effectdata").map_or(0,|data|data.ptr("text_ptr"));
         let refs=v.follow("effectdata").map(|data|[data.ptr("text_font"),data.ptr("node_group")]).unwrap_or([0;2]);
+        let label = name(v);
+        let base = label.rsplit_once('.').filter(|(_, n)| !n.is_empty() && n.bytes().all(|x| x.is_ascii_digit()))
+            .map_or(label, |(base, _)| base);
+        let doc = self.doc.clone();
+        let scene = doc.blend().get(strip.owner()).ok_or_else(|| ShimError::missing("strip scene"))?;
+        let rename = if default_effect_label(old) == Some(base) {
+            let editor = scene.follow("ed").ok_or_else(|| ShimError::missing("sequence editor"))?;
+            let used = tree(editor).into_iter().filter(|(_, s)| s.old() != strip.old()).map(|(_, s)| name(s)).collect();
+            let label_new = unique_name(default_effect_label(ty).unwrap_or("Effect"), &used)?;
+            Some((animation_strip_path(label), label_new))
+        } else { None };
         self.edit(|e|{
             e.int(strip.key,"type",ty)?;
             if raw!=0{e.delete(Key::data(strip.owner(),raw))?;}
             for id in refs.into_iter().filter(|&id|id!=0){adjust_user(e,id,-1)?;}
             if old_data!=0{e.ptr(strip.key,"effectdata",0)?;e.delete(Key::data(strip.owner(),old_data))?;}
-            effect(e,strip.key,ty)
-        })
+            effect(e,strip.key,ty)?;
+            if let Some((before, after)) = rename {
+                e.string(strip.key, "name", &format!("SQ{after}"))?;
+                crate::dom::animation::vse_rename_curves(e, scene, &before, &animation_strip_path(&after))?;
+            }
+            Ok(())
+        })?;
+        self.vse_refresh_ranges(strip.owner())
     }
 
     pub fn vse_effect_reassign(&mut self, strip: Handle, selection: &[Handle]) -> Result<bool> {
@@ -961,7 +1030,7 @@ impl NativeEngine {
                 }
                 10 => e.floats(key, "ratio", &[1.0])?,
                 11 => {
-                    for (f, n) in [("delay", 0.3), ("feedback", 0.5), ("mix", 0.5)] {
+                    for (f, n) in [("delay", 1.0), ("feedback", 0.5), ("mix", 0.5)] {
                         e.floats(key, f, &[n])?;
                     }
                 }
@@ -1084,6 +1153,10 @@ fn id_references(s: Value<'_>) -> impl Iterator<Item = u64> {
     .filter(|&p| p != 0)
 }
 
+pub(in crate::dom) fn animation_strip_path(label: &str) -> String {
+    format!("sequence_editor.strips_all[{}]", serde_json::to_string(label).unwrap())
+}
+
 pub(crate) fn animation_path(owner: Value<'_>, child: Value<'_>) -> Option<String> {
     if owner.ty() != "Scene"
         || !matches!(
@@ -1102,12 +1175,7 @@ pub(crate) fn animation_path(owner: Value<'_>, child: Value<'_>) -> Option<Strin
     {
         return None;
     }
-    let base = |s| {
-        format!(
-            "sequence_editor.strips_all[{}]",
-            serde_json::to_string(name(s)).unwrap()
-        )
-    };
+    let base = |s| animation_strip_path(name(s));
     if record_type(child) == "Strip" {
         return Some(base(child));
     }
@@ -1155,74 +1223,55 @@ fn copy_data(e: &mut Edit<'_>, owner: u64, value: Value<'_>, list: bool) -> Resu
     Ok(key)
 }
 
-fn retiming_index(key: Value<'_>) -> f64 {
+pub(in crate::dom) fn retiming_start(strip: Value<'_>, fps: f64) -> f64 {
+    let sound_offset=strip.follow("sound").filter(|_|strip.int("type")==4).map_or(0.,|sound|{
+        let offset=sound.field("offset_time").and_then(|p|p.bytes().try_into().ok()).map(f64::from_le_bytes).unwrap_or(0.);
+        ((offset+f64::from(strip.float("sound_offset")))*fps).round()
+    });
+    f64::from(strip.float("start"))+sound_offset
+}
+
+pub(in crate::dom) fn retiming_index(key: Value<'_>) -> f64 {
     key.field("strip_frame_index")
         .and_then(|p| p.bytes().try_into().ok())
         .map(f64::from_le_bytes)
         .unwrap_or(0.0)
 }
 
-fn retiming_value(strip: Value<'_>, frame: f64) -> Option<f64> {
-    let count = strip.int("retiming_keys_num");
-    if !(2..=16384).contains(&count) {
-        return None;
+fn time_key(key:Value<'_>)->ba_edit::vse_time::Key {
+    ba_edit::vse_time::Key{
+        frame:retiming_index(key),factor:f64::from(key.float("retiming_factor")),flags:key.int("flag"),
     }
-    let mut keys = strip.array("retiming_keys").take(count as usize).peekable();
-    let xy = |key: Value<'_>| [retiming_index(key), f64::from(key.float("retiming_factor"))];
-    let mut previous: Option<[f64; 2]> = None;
-    let mut start = keys.next()?;
-    while let Some(end) = keys.next() {
-        let [x, y] = xy(start);
-        let [r, v] = xy(end);
-        if r > frame {
-            let step = (v - y) / (r - x).max(f64::EPSILON);
-            let linear = y + step * (frame - x).max(0.0);
-            if start.int("flag") & 1 != 0
-                && let Some([p, u]) = previous
-                && let Some(&next) = keys.peek()
-            {
-                let [q, w] = xy(next);
-                let left = (y - u) / (x - p).max(f64::EPSILON);
-                let right = (w - v) / (q - r).max(f64::EPSILON);
-                if (left - right).abs() * (strip.int("len") as f64) < 0.01 {
-                    return Some((y + left * (frame - x)).min(1.0));
-                }
-                // Intersect normals at the two transition endpoints, then sample their
-                // tangent circular arc. Degenerate or broken data keeps the linear segment.
-                let dy = (r - x + left * (y - v)) / (right - left);
-                let cx = x - left * dy;
-                let cy = y + dy;
-                let rad2 = (x - cx).mul_add(x - cx, (y - cy) * (y - cy));
-                let h2 = rad2 - (frame - cx) * (frame - cx);
-                if h2.is_finite() && h2 >= 0.0 {
-                    return Some((cy + h2.sqrt().copysign(y - cy)).min(1.0));
-                }
-            }
-            return Some(linear.min(1.0));
-        }
-        previous = Some([x, y]);
-        start = end;
-    }
-    Some(xy(start)[1].min(1.0))
 }
 
-pub fn source_frame(strip: Value<'_>, fps: f64, timeline: f64) -> f64 {
-    let start = f64::from(strip.float("start"));
-    let len = strip.int("len").max(1) as f64;
-    let delta = if strip.int("flag") & (1 << 7) != 0 {
-        start + f64::from(content_length(strip, fps)) - 1.0 - timeline
-    } else {
-        timeline - start
-    };
-    let index = delta.max(0.0) * rate(strip, fps);
-    let mut t = retiming_value(strip, index)
-        .map_or(index, |f| f * len)
-        .clamp(0.0, len - 1.0);
-    let strobe = f64::from(strip.float("strobe"));
-    if strobe > 1.0 {
-        t -= t % strobe;
+fn retiming_value(strip:Value<'_>,frame:f64)->Option<f64> {
+    let count=strip.int("retiming_keys_num");
+    if !(2..=16384).contains(&count){return None;}
+    let mut keys=strip.array("retiming_keys").take(count as usize).map(time_key).peekable();
+    let mut start=keys.next()?;
+    let mut previous=None;
+    while let Some(end)=keys.next() {
+        let next=keys.peek().copied();
+        if end.frame>frame||next.is_none() {
+            return Some(ba_edit::vse_time::segment(previous,start,end,next,strip.int("len") as f64,frame));
+        }
+        previous=Some(start);
+        start=end;
     }
-    t + strip.int("anim_startofs") as f64
+    Some(start.factor.min(1.))
+}
+
+fn timing(strip:Value<'_>,fps:f64)->ba_edit::vse_time::Timing {
+    let reverse=strip.int("flag")&(1<<7)!=0;
+    ba_edit::vse_time::Timing{
+        start:f64::from(strip.float("start")),length:strip.int("len").max(1) as f64,
+        rate:rate(strip,fps),trim:strip.int("anim_startofs") as f64,strobe:f64::from(strip.float("strobe")),
+        reverse,playback_length:if reverse{f64::from(content_length(strip,fps))}else{0.},
+    }
+}
+
+pub fn source_frame(strip:Value<'_>,fps:f64,timeline:f64)->f64 {
+    timing(strip,fps).frame(timeline,|frame|retiming_value(strip,frame))
 }
 
 impl NativeEngine {
@@ -1301,30 +1350,59 @@ impl NativeEngine {
     }
 
     pub fn vse_duplicate(&mut self, h: Handle) -> Result<Handle> {
-        self.vse_duplicate_inner(h, false)
+        self.vse_duplicate_inner(&[h], false, true).map(|v|v[0])
     }
 
     pub fn vse_duplicate_for_split(&mut self, h: Handle) -> Result<Handle> {
-        self.vse_duplicate_inner(h, true)
+        self.vse_duplicate_split_group(&[h]).map(|v|v[0])
     }
 
-    fn vse_duplicate_inner(&mut self, h: Handle, split: bool) -> Result<Handle> {
-        self.writable(h)?;
-        let parent = self.vse_parent(h)?;
+    pub fn vse_duplicate_split_group(&mut self, strips: &[Handle]) -> Result<Vec<Handle>> {
+        self.vse_duplicate_inner(strips, true, true)
+    }
+
+    pub fn vse_duplicate_strips(&mut self, strips: &[Handle], linked: bool) -> Result<Vec<Handle>> {
+        self.vse_duplicate_inner(strips, false, linked)
+    }
+
+    fn vse_duplicate_inner(&mut self, strips: &[Handle], split: bool, linked: bool) -> Result<Vec<Handle>> {
+        let Some(&first) = strips.first() else { return Ok(Vec::new()); };
+        let parent = self.vse_parent(first)?;
+        for &h in strips {
+            self.writable(h)?;
+            if self.vse_parent(h)? != parent {return Err(ShimError::value("duplicate strips must share a strip list"));}
+        }
+        let owner = first.owner();
+        let mut datablocks = std::collections::HashMap::new();
+        if !linked {
+            let old = self.doc.clone();
+            let mut pending = strips.iter().filter_map(|h|h.key.value(old.blend()).ok()).collect::<Vec<_>>();
+            while let Some(s) = pending.pop() {
+                pending.extend(s.list("seqbase"));
+                for field in ["scene","clip","mask"] {
+                    let id = s.ptr(field);
+                    if id == 0 || datablocks.contains_key(&id) { continue; }
+                    let source = self.handle(Key::id(id))?;
+                    if field == "scene" {
+                        let (copy, map) = self.vse_scene_copy_ids(source,true)?;
+                        for (a,b) in map { datablocks.entry(a).or_insert(b); }
+                        datablocks.insert(id,copy.old());
+                    } else {
+                        datablocks.insert(id,self.copy_id(source)?.old());
+                    }
+                }
+            }
+        }
         let doc = self.doc.clone();
-        let source = h.key.value(doc.blend())?;
-        let owner = h.owner();
-        let ed = doc
-            .blend()
-            .get(owner)
-            .and_then(|s| s.follow("ed"))
-            .ok_or_else(|| ShimError::missing("sequence editor"))?;
+        let scene = doc.blend().get(owner).ok_or_else(|| ShimError::missing("scene"))?;
+        let ed = scene.follow("ed").ok_or_else(|| ShimError::missing("sequence editor"))?;
         let mut used = tree(ed)
             .iter()
             .map(|(_, s)| name(*s).to_owned())
             .collect::<HashSet<_>>();
         let dest = self.edit(|e| {
             let mut remap = std::collections::HashMap::new();
+            let mut path_map = std::collections::HashMap::new();
             let mut pending = Vec::new();
             fn duplicate(
                 e: &mut Edit<'_>,
@@ -1332,6 +1410,7 @@ impl NativeEngine {
                 parent: Key,
                 used: &mut HashSet<String>,
                 remap: &mut std::collections::HashMap<u64, Key>,
+                path_map: &mut std::collections::HashMap<String, String>,
                 pending: &mut Vec<(Key, u64, &'static str)>,
                 depth: u8,
             ) -> Result<Key> {
@@ -1341,6 +1420,7 @@ impl NativeEngine {
                 let key = copy_data(e, parent.owner, s, true)?;
                 remap.insert(s.old(), key);
                 let label = unique_name(name(s), &used.iter().map(String::as_str).collect())?;
+                path_map.insert(animation_strip_path(name(s)), animation_strip_path(&label));
                 used.insert(label.clone());
                 e.string(key, "name", &format!("SQ{label}"))?;
                 e.ptr(key, "runtime", 0)?;
@@ -1417,31 +1497,46 @@ impl NativeEngine {
                     adjust_user(e, id, 1)?;
                 }
                 for child in s.list("seqbase") {
-                    duplicate(e, child, key, used, remap, pending, depth + 1)?;
+                    duplicate(e, child, key, used, remap, path_map, pending, depth + 1)?;
                 }
                 Ok(key)
             }
             if split {
-                e.unlink(parent.key, "seqbase", h.key)?;
-                e.push(parent.key, "seqbase", h.key)?;
+                for &h in strips {
+                    e.unlink(parent.key, "seqbase", h.key)?;
+                    e.push(parent.key, "seqbase", h.key)?;
+                }
             }
-            let root = duplicate(
-                e,
-                source,
-                parent.key,
-                &mut used,
-                &mut remap,
-                &mut pending,
-                0,
-            )?;
+            let mut roots = Vec::with_capacity(strips.len());
+            for &h in strips {
+                roots.push(duplicate(e,h.key.value(doc.blend())?,parent.key,&mut used,
+                    &mut remap,&mut path_map,&mut pending,0)?);
+            }
             for (from, old, field) in pending {
                 if let Some(target) = remap.get(&old) {
                     e.ptr(from, field, target.old)?;
                 }
             }
-            Ok(root)
+            for (&source,&target) in &remap {
+                let s = Key::data(owner,source).value(e.file)?;
+                if !split {
+                    for link in s.list("connections") {
+                        if let Some(to) = remap.get(&link.ptr("strip_ref")) {
+                            let copy = e.add(owner,e.file.dna().vse_disk_type("StripConnection"),1)?;
+                            e.ptr(copy,"strip_ref",to.old)?;
+                            e.push(target,"connections",copy)?;
+                        }
+                    }
+                }
+                for field in ["scene","scene_camera","clip","mask"] {
+                    let old = s.ptr(field);
+                    if let Some(&new) = datablocks.get(&old) { e.ptr(target,field,new)?; }
+                }
+            }
+            crate::dom::animation::vse_duplicate_curves(e, scene, &path_map)?;
+            Ok(roots)
         })?;
-        self.handle(dest)
+        dest.into_iter().map(|h|self.handle(h)).collect()
     }
 
     pub fn vse_parent(&self, strip: Handle) -> Result<Handle> {
@@ -1466,7 +1561,8 @@ impl NativeEngine {
             "retiming_keys"=> {
                 let fps=s.file().get(strip.owner()).map_or(24.0,fps);
                 let rate=rate(s,fps);
-                s.array("retiming_keys").take(s.int("retiming_keys_num").clamp(0,16384) as usize).map(|k|json!({"timeline_frame":(f64::from(s.float("start"))+retiming_index(k)/rate).round() as i32,"retiming_factor":k.float("retiming_factor"),"flag":k.int("flag")})).collect()
+                let start=retiming_start(s,fps);
+                s.array("retiming_keys").take(s.int("retiming_keys_num").clamp(0,16384) as usize).map(|k|json!({"timeline_frame":(start+retiming_index(k)/rate).round() as i32,"retiming_factor":k.float("retiming_factor"),"flag":k.int("flag")})).collect()
             }
             _=>return Err(ShimError::missing("unknown strip array")),
         })
@@ -1481,7 +1577,8 @@ impl NativeEngine {
         let fps = s.file().get(h.owner()).map_or(24.0, fps);
         let rate = rate(s, fps);
         let len = s.int("len").max(1) as f64;
-        let at = (f64::from(frame) - f64::from(s.float("start"))) * rate;
+        let origin = retiming_start(s,fps);
+        let at = (f64::from(frame) - origin) * rate;
         let old = s.ptr("retiming_keys");
         let mut keys = s
             .array("retiming_keys")
@@ -1503,8 +1600,102 @@ impl NativeEngine {
             keys.extend([(0.0, 0.0, 0, 0.0, 0.0), (len, 1.0, 0, 0.0, 0.0)]);
         }
         let index = keys.partition_point(|k| k.0 < at - 0.001);
+        let mut start=s.float("start");
         match action {
             "reset" => keys.clear(),
+            "realize" => {
+                for boundary in bounds(s,fps) {
+                    let at=(f64::from(boundary)-origin)*rate;
+                    let i=keys.partition_point(|k|k.0<at-0.001);
+                    if i>0&&i<keys.len()&&at<keys[i].0-0.001 {
+                        let [a,b]=[keys[i-1],keys[i]];
+                        if (a.2&1)==0 {
+                            let fac=a.1+(b.1-a.1)*((at-a.0)/(b.0-a.0)) as f32;
+                            keys.insert(i,(at,fac,0,0.,0.));
+                        }
+                    }
+                }
+            }
+            "slide_selected" => {
+                let [left,right]=bounds(s,fps);
+                type Row = (f64, f32, i64, f64, f32);
+                let step = |a: Row, b: Row| f64::from(b.1 - a.1) / (b.0 - a.0).max(f64::EPSILON);
+                let rebuild = |keys: &mut [Row], first: usize, mid: f64, half: f64| {
+                    if first == 0 || first + 2 >= keys.len() || keys[first].2 & 1 == 0 { return; }
+                    let prev = keys[first - 1];
+                    let next = keys[first + 2];
+                    let original = (mid, keys[first].4, 0, 0., 0.);
+                    let half = half.min(mid - prev.0 - rate).min(next.0 - mid - rate).max(0.);
+                    keys[first].0 = mid - half;
+                    keys[first].1 = original.1 - (half * step(prev, original)) as f32;
+                    keys[first].3 = mid;
+                    keys[first + 1].0 = mid + half;
+                    keys[first + 1].1 = original.1 + (half * step(original, next)) as f32;
+                };
+                let repair_neighbors = |keys: &mut [Row], i: usize| {
+                    for first in [i.checked_sub(2), Some(i + 1)].into_iter().flatten() {
+                        if first > 0 && first + 2 < keys.len() && keys[first].2 & 1 != 0 {
+                            let (start, _, _, mid, _) = keys[first];
+                            rebuild(keys, first, mid, mid - start);
+                        }
+                    }
+                };
+                let initially=keys.clone();
+                for i in 0..keys.len() {
+                    if initially[i].2&16==0 {continue;}
+                    let old_frame=(origin+initially[i].0/rate).round() as i32;
+                    let target=old_frame.saturating_add(frame);
+                    let at=f64::from(target)-origin-f64::from(start-s.float("start"));
+                    let current = (origin + f64::from(start - s.float("start")) + keys[i].0 / rate).round() as i32;
+                    let delta = f64::from(target.saturating_sub(current)) * rate;
+                    let flags=keys[i].2;
+                    if flags&3!=0 {
+                        let first=i-usize::from(flags&2!=0);
+                        if first==0||first+2>=keys.len(){continue;}
+                        let whole=keys[first].2&keys[first+1].2&16!=0;
+                        if whole&&i!=first {continue;}
+                        let [prev,a,b,next]=[keys[first-1],keys[first],keys[first+1],keys[first+2]];
+                        let prev_step=step(prev,a);
+                        let next_step=step(b,next);
+                        if whole {
+                            let delta = delta.clamp(prev.0 - a.0 + rate, (next.0 - b.0 - rate).max(prev.0 - a.0 + rate));
+                            rebuild(&mut keys, first, a.3 + delta, a.3 - a.0);
+                        } else {
+                            let half=(at*rate-a.3).abs().min(a.3-prev.0-1.).min(next.0-a.3-1.).max(1.);
+                            keys[first].0=a.3-half;
+                            keys[first+1].0=a.3+half;
+                            let dx=keys[first].0-a.0;
+                            keys[first].1+=(dx*prev_step) as f32;
+                            keys[first+1].1-=(dx*next_step) as f32;
+                        }
+                    } else if old_frame==right {
+                        for key in &mut keys[i..] {
+                            key.0+=delta;
+                            if key.2&1!=0{key.3+=delta;}
+                        }
+                    } else if old_frame==left||initially[i].0==0. {
+                        start+= (delta/rate) as f32;
+                        for key in &mut keys[i+1..] {
+                            key.0-=delta;
+                            if key.2&1!=0{key.3-=delta;}
+                        }
+                    } else {
+                        keys[i].0+=delta;
+                        repair_neighbors(&mut keys, i);
+                    }
+                }
+            }
+            "freeze" if index == 0 && at.abs() < 0.001 && keys.len() >= 2 && amount > 0. => {
+                let first = keys[0];
+                let out = amount * rate;
+                if out >= keys[1].0 || first.2 & 15 != 0 {
+                    return Err(ShimError::value("freeze does not fit between retiming keys"));
+                }
+                keys[0].2 = 4;
+                keys.insert(1, (out, first.1, 8, 0., 0.));
+            }
+            // A frame at either end of the content already has its key.
+            "add" if (0.0..=len).contains(&at) && (at <= 0.0 || index >= keys.len()) => {}
             "add" | "freeze" | "transition" if at > 0.0 && index > 0 && index < keys.len() => {
                 if keys.len() >= 16382 {
                     return Err(ShimError::range("too many retiming keys"));
@@ -1516,12 +1707,13 @@ impl NativeEngine {
                     keys.insert(index, (at, fac, 0, 0.0, 0.0));
                 }
                 if action == "freeze" {
-                    let time = amount.max(1.0) * rate;
+                    let time = amount * rate;
+                    let next = keys.get(index + 1).map_or(f64::INFINITY, |k| k.0);
+                    if time <= 0. || at + time >= next || keys[index].2 & 15 != 0 {
+                        return Err(ShimError::value("freeze does not fit between retiming keys"));
+                    }
                     keys[index].2 = 4;
                     let fac = keys[index].1;
-                    for k in &mut keys[index + 1..] {
-                        k.0 += time;
-                    }
                     keys.insert(index + 1, (at + time, fac, 8, 0.0, 0.0));
                 } else if action == "transition" {
                     if (a.2 | keys[index].2) & 15 != 0 {
@@ -1530,7 +1722,7 @@ impl NativeEngine {
                         ));
                     }
                     let cap = (at - a.0).min(keys.get(index + 1).map_or(0.0, |k| k.0 - at));
-                    let dist = (amount * rate).min(cap - rate);
+                    let dist = amount.min(cap - 0.001);
                     if dist > 0.0 {
                         let c = keys[index + 1];
                         keys[index] = (
@@ -1579,7 +1771,7 @@ impl NativeEngine {
             }
             "move" if index > 0 && index < keys.len() && amount.is_finite() => {
                 let next = keys.get(index + 1).map_or(2_097_148.0, |k| k.0 - 1.0);
-                keys[index].0 = ((amount - f64::from(s.float("start"))) * rate)
+                keys[index].0 = ((amount - origin) * rate)
                     .clamp(keys[index - 1].0 + 1.0, next.max(keys[index - 1].0 + 1.0));
             }
             _ => {
@@ -1588,7 +1780,9 @@ impl NativeEngine {
                 ));
             }
         }
+        let original_start=s.float("start");
         self.edit(|e| {
+            if start!=original_start {e.floats(h.key,"start",&[start])?;}
             if old != 0 {
                 e.delete(Key::data(h.owner(), old))?;
             }

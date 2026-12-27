@@ -3,7 +3,15 @@ use serde_json::{Value as Json, json};
 
 #[path = "animation_editor_keys.rs"]
 mod editor_keys;
-pub use editor_keys::KeySegmentEdit;
+#[path = "animation_editor_discrete.rs"]
+mod discrete;
+#[path = "animation_editor_context.rs"]
+mod editor_context;
+pub use editor_context::AnimationEditorRequest;
+#[path = "animation_editor_buffers.rs"]
+mod editor_buffers;
+pub(in crate::dom) use editor_buffers::{DriverCopy, DriverReference, ModifierCopy, VariableCopy};
+pub use editor_keys::{KeySegmentEdit, KeyValueEdit};
 #[path = "animation_editor_rotation.rs"]
 mod editor_rotation;
 #[path = "animation_editor_filters.rs"]
@@ -11,12 +19,72 @@ mod editor_filters;
 pub use editor_filters::KeyFilter;
 #[path = "animation_editor_nla.rs"]
 mod editor_nla;
+pub use editor_nla::NlaEditTime;
 #[path = "animation_editor_slots.rs"]
 mod editor_slots;
 #[path = "animation_editor_clipboard.rs"]
 mod editor_clipboard;
 pub(crate) use editor_clipboard::KeyframeClipboard;
 pub use editor_clipboard::{KeyframePaste, KeyframeMerge, KeyframeOffset, KeyframeValueOffset};
+
+pub(super) fn cycle_kind(curve: Value<'_>) -> u8 {
+    let Some(modifier) = curve.list("modifiers").next() else { return 0; };
+    if modifier.int("type") != 4 || modifier.int("flag") & 0b11_1001 != 0 { return 0; }
+    let Some(data) = modifier.follow("data") else { return 0; };
+    if data.int("before_cycles") != 0 || data.int("after_cycles") != 0 { return 0; }
+    match (data.int("before_mode"), data.int("after_mode")) {
+        (1, 1) => 1,
+        (1 | 2, 1 | 2) => 2,
+        _ => 0,
+    }
+}
+
+pub(in crate::dom) fn recalculate_editor_handles(e: &mut Edit<'_>, curve: Key) -> Result<()> {
+    let raw = e.value(curve)?;
+    let total = raw.int("totvert").max(0) as usize;
+    if total < 2 {
+        return Ok(());
+    }
+    let layout = bez_layout(e.file)?;
+    let endian = e.file.header().endian;
+    let mut keys = Vec::with_capacity(total);
+    for row in raw.data("bezt").unwrap_or_default().chunks_exact(layout.size).take(total) {
+        let read = |axis| {
+            let offset = layout.vec.offset + axis * 4usize;
+            endian.f32(row[offset..offset + 4].try_into().unwrap())
+        };
+        let flag = |field: Option<FieldOffset>, default| {
+            field.map_or(default, |f| row[f.offset + if endian == Endian::Big { f.size - 1 } else { 0 }])
+        };
+        let mut key = KeyData::new(read(3), read(4));
+        key.handle_left = [read(0), read(1)];
+        key.handle_right = [read(6), read(7)];
+        key.handle_left_type = flag(layout.h1, 0);
+        key.handle_right_type = flag(layout.h2, 0);
+        key.f1 = flag(layout.f1, 1);
+        keys.push(key);
+    }
+    // Handle times stay at least 0.001 away from their key, so aligned pairs keep a direction.
+    for key in &mut keys {
+        key.handle_left[0] = key.handle_left[0].min((key.frame - 0.001).next_down());
+        key.handle_right[0] = key.handle_right[0].max((key.frame + 0.001).next_up());
+    }
+    let storage = Key::data(curve.owner, raw.ptr("bezt"));
+    let handles = super::fcurve_handles(
+        &keys, raw.int("auto_smoothing") != 0, cycle_kind(raw) != 0, raw.int("extend") == 0,
+    );
+    if keys.iter().zip(&handles).all(|(k, h)| [k.handle_left, k.handle_right] == *h) {
+        return Ok(());
+    }
+    let buffer = e.bytes_mut(storage)?;
+    for (i, [left, right]) in handles.into_iter().enumerate() {
+        let offset = i * layout.size + layout.vec.offset;
+        for (at, x) in [(0, left[0]), (1, left[1]), (6, right[0]), (7, right[1])] {
+            put_f32(buffer, offset + at * 4, x, endian)?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) const MODIFIER_TYPES: &[(&str, i64, &str, &str)] = &[
     ("GENERATOR", 1, "FMod_Generator", "Generator"),
@@ -38,7 +106,7 @@ fn records(v: Value<'_>, name: &str) -> Vec<u64> {
     v.list(name).map(Value::old).collect()
 }
 
-fn write_list(e: &mut Edit<'_>, owner: Key, name: &str, items: &[u64]) -> Result<()> {
+pub(in crate::dom) fn write_list(e: &mut Edit<'_>, owner: Key, name: &str, items: &[u64]) -> Result<()> {
     e.ptr(
         owner,
         &format!("{name}.first"),
@@ -72,7 +140,7 @@ fn float(v: &Json) -> Result<f32> {
         .ok_or_else(|| ShimError::value("expected a finite number"))
 }
 
-fn write_coefficients(e: &mut Edit<'_>, key: Key, old: u64, values: &[f32]) -> Result<()> {
+pub(in crate::dom) fn write_coefficients(e: &mut Edit<'_>, key: Key, old: u64, values: &[f32]) -> Result<()> {
     let endian = e.file.header().endian;
     let mut bytes = vec![0; values.len() * 4];
     for (i, &x) in values.iter().enumerate() {
@@ -139,7 +207,7 @@ impl NativeEngine {
         let decoded = ba_blend::rig::driver_curve(self.value(curve)?)
             .ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
         if decoded.flag & (1 << 6) == 0 {
-            for (index, m) in decoded.modifiers.iter().enumerate() {
+            for m in &decoded.modifiers {
                 if m.flag & 9 != 0 {
                     continue;
                 }
@@ -147,9 +215,6 @@ impl NativeEngine {
                 match &m.data {
                     ModifierData::Unsupported(kind) => {
                         return Err(ShimError::unsupported(format!("F-Curve modifier {kind}")));
-                    }
-                    ModifierData::Cycles(_) if index != 0 => {
-                        return Err(ShimError::unsupported("Cycles must be first in the stack"));
                     }
                     _ => {}
                 }
@@ -167,7 +232,15 @@ impl NativeEngine {
         let &(_, id, ty, label) = MODIFIER_TYPES
             .iter()
             .find(|item| item.0 == kind)
-            .ok_or_else(|| ShimError::unsupported(format!("F-Curve modifier '{kind}'")))?;
+            .ok_or_else(|| {
+                if kind == "NULL" {
+                    ShimError::unsupported("F-Curve modifier 'NULL'")
+                } else {
+                    ShimError::rna_type(format!(
+                        "FCurveModifiers.new(): error with argument 1, \"type\" -  enum {kind:?} not found in ('NULL', 'GENERATOR', 'FNGENERATOR', 'ENVELOPE', 'CYCLES', 'NOISE', 'LIMITS', 'STEPPED', 'SMOOTH')"
+                    ))
+                }
+            })?;
         let is_curve = v.ty() == "FCurve";
         let first = v.list("modifiers").next().is_none();
         let name = available_name(label, v.list("modifiers").map(|m| m.string("name")));
@@ -184,7 +257,7 @@ impl NativeEngine {
             e.int(
                 m,
                 "flag",
-                if id == 4 && !first { 1 } else { 0 } | if first { 4 } else { 0 },
+                if matches!(id, 4 | 10) && !first { 1 } else { 0 } | if first { 4 } else { 0 },
             )?;
             e.floats(m, "influence", &[1.0])?;
             e.string(m, "name", &name)?;
@@ -226,6 +299,10 @@ impl NativeEngine {
             e.push(parent.key, "modifiers", m)?;
             Ok(m)
         })?;
+        // The new blocks are readable once the edit above has been applied.
+        if is_curve && id == 4 && first {
+            self.edit(|e| recalculate_editor_handles(e, parent.key))?;
+        }
         self.handle(key)
     }
 
@@ -259,6 +336,8 @@ impl NativeEngine {
 
     pub fn fmodifier_remove(&mut self, parent: Handle, item: Handle) -> Result<()> {
         let v = self.value(parent)?;
+        let is_curve = v.ty() == "FCurve";
+        let cycle = if is_curve { cycle_kind(v) } else { 0 };
         let mut order = records(v, "modifiers");
         let index = order
             .iter()
@@ -266,16 +345,23 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::value("modifier is not in this stack"))?;
         order.remove(index);
         self.writable(parent)?;
-        self.edit(|e| {
+        self.transaction(|engine| {
+        engine.edit(|e| {
             e.unlink(parent.key, "modifiers", item.key)?;
             if let Some(&first) = order.first() {
                 let first = Key::data(parent.owner(), first);
-                if read_edit_int(e, first, "type")? == 4 {
+                if matches!(read_edit_int(e, first, "type")?, 4 | 10) {
                     let flag = read_edit_int(e, first, "flag")?;
                     e.int(first, "flag", flag & !1)?;
                 }
             }
             delete_modifier(e, item.key)
+        })?;
+        // The new stack is readable once the edit above has been applied.
+        if is_curve && cycle_kind(engine.value(parent)?) != cycle {
+            engine.editor_recalculate_handles(parent)?;
+        }
+        Ok(())
         })
     }
 
@@ -808,7 +894,9 @@ impl NativeEngine {
 
     pub fn action_strip_new(&mut self, layer: Handle, kind: &str) -> Result<Handle> {
         if kind != "KEYFRAME" {
-            return Err(ShimError::unsupported(format!("Action strip type {kind}")));
+            return Err(ShimError::rna_type(format!(
+                "ActionStrips.new(): error with keyword argument \"type\" -  enum {kind:?} not found in ('KEYFRAME')"
+            )));
         }
         let v = self.value(layer)?;
         require(v, "ActionLayer")?;
@@ -1335,7 +1423,7 @@ impl NativeEngine {
         let v = self.value(adt)?;
         require(v, "AnimData")?;
         let mut order = records(v, "nla_tracks");
-        let at = if let Some(previous) = previous {
+        let mut at = if let Some(previous) = previous {
             order
                 .iter()
                 .position(|&old| previous.owner() == adt.owner() && old == previous.old())
@@ -1346,6 +1434,12 @@ impl NativeEngine {
         } else {
             order.len()
         };
+        const LOCAL_OVERRIDE_TRACK: i64 = 1 << 16;
+        if self.document().get(adt.owner()).is_some_and(|id| id.ptr("id.override_library") != 0) {
+            if let Some(first_local) = v.list("nla_tracks").position(|track| track.int("flag") & LOCAL_OVERRIDE_TRACK != 0) {
+                at = at.max(first_local);
+            }
+        }
         let name = available_name("NlaTrack", v.list("nla_tracks").map(|t| t.string("name")));
         self.writable(adt)?;
         let track = self.edit(|e| {
@@ -1358,7 +1452,8 @@ impl NativeEngine {
                     e.int(key, "flag", flag & !1)?;
                 }
             }
-            e.int(t, "flag", 3)?;
+            e.int(t, "flag", 3 | LOCAL_OVERRIDE_TRACK)?;
+            e.int(t, "index", at as i64)?;
             order.insert(at, t.old);
             write_list(e, adt.key, "nla_tracks", &order)?;
             Ok(t)
@@ -1427,6 +1522,25 @@ impl NativeEngine {
         })
     }
 
+    /// The track and clip a new Speaker starts with (`BKE_nla_add_soundstrip`): ten frames from
+    /// `start`, as a speaker without a sound gives.
+    pub fn nla_sound_track_new(&mut self, adt: Handle, start: f32) -> Result<()> {
+        let track = self.nla_track_new(adt, None)?;
+        self.edit(|e| {
+            e.string(track.key, "name", "SoundTrack")?;
+            let strip = e.add(track.owner(), "NlaStrip", 1)?;
+            e.string(strip, "name", "NLA Strip")?;
+            // Selected, a sound clip, extrapolating nothing.
+            e.int(strip, "flag", 2)?;
+            e.int(strip, "type", 3)?;
+            e.int(strip, "extendmode", 2)?;
+            for (field, value) in [("start", start), ("end", start + 10.0), ("repeat", 1.0), ("scale", 1.0)] {
+                e.floats(strip, field, &[value])?;
+            }
+            write_list(e, track.key, "strips", &[strip.old])
+        })
+    }
+
     pub fn nla_strip_new(
         &mut self,
         track: Handle,
@@ -1447,12 +1561,20 @@ impl NativeEngine {
         require(v, "NlaTrack")?;
         let a = self.value(action)?;
         require(a, "bAction")?;
-        let owner = self
+        let id = self
             .document()
             .get(track.owner())
             .ok_or_else(|| ShimError::missing("missing NLA owner"))?;
-        let adt = owner
-            .follow("adt")
+        // The track belongs to the ID or to its embedded node tree.
+        let (owner, adt) = [Some(id), id.follow("nodetree")]
+            .into_iter()
+            .flatten()
+            .find_map(|owner| {
+                let adt = owner.follow("adt")?;
+                adt.list("nla_tracks")
+                    .any(|t| t.old() == track.old())
+                    .then_some((owner, adt))
+            })
             .ok_or_else(|| ShimError::missing("missing NLA animation data"))?;
         let slot = if start.is_none() {
             let (_, field) = animation_binding_fields(adt)?;
@@ -1754,14 +1876,16 @@ impl NativeEngine {
             let on = arg
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected a boolean"))?;
-            if on {
-                return Err(ShimError::unsupported("automatic NLA strip blending"));
-            }
-            let flag = v.int("flag") & !(1 << 10);
+            let mut row = NlaBlendRow::read(v);
+            row.flags = (row.flags & !NLA_AUTO_BLEND) | if on { NLA_AUTO_BLEND } else { 0 };
             self.edit(|e| {
-                e.int(strip.key, "flag", flag)?;
-                e.floats(strip.key, "blendin", &[0.0])?;
-                e.floats(strip.key, "blendout", &[0.0])
+                e.int(strip.key, "flag", row.flags)?;
+                if on {
+                    update_nla_blends(e, strip.owner(), row)
+                } else {
+                    e.floats(strip.key, "blendin", &[0.0])?;
+                    e.floats(strip.key, "blendout", &[0.0])
+                }
             })?;
             return Ok(true);
         }
@@ -1836,15 +1960,144 @@ impl NativeEngine {
             }
             _ => {}
         }
+        let mut row = NlaBlendRow::read(v);
+        for (field, value) in std::iter::once((field, x)).chain(extra) {
+            match field {
+                "start" => row.start = value,
+                "end" => row.end = value,
+                _ => {}
+            }
+        }
         self.edit(|e| {
             e.floats(strip.key, field, &[x])?;
             if let Some((field, value)) = extra {
                 e.floats(strip.key, field, &[value])?;
             }
+            if !matches!(field, "blendin" | "blendout") {
+                if row.flags & NLA_AUTO_BLEND != 0 {
+                    update_nla_blends(e, strip.owner(), row)?;
+                } else {
+                    row.write_blend(e, strip.owner(), row.blend)?;
+                }
+            }
             Ok(())
         })?;
         Ok(true)
     }
+}
+
+const NLA_AUTO_BLEND: i64 = 1 << 10;
+
+#[derive(Clone, Copy)]
+struct NlaBlendRow {
+    old: u64,
+    start: f32,
+    end: f32,
+    blend: [f32; 2],
+    flags: i64,
+    transition: bool,
+}
+
+impl NlaBlendRow {
+    fn read(row: Value<'_>) -> Self {
+        Self {
+            old: row.old(),
+            start: row.float("start"),
+            end: row.float("end"),
+            blend: [row.float("blendin"), row.float("blendout")],
+            flags: row.int("flag"),
+            transition: row.int("type") == 1,
+        }
+    }
+
+    fn write_blend(self, e: &mut Edit<'_>, owner: u64, mut blend: [f32; 2]) -> Result<()> {
+        let len = (self.end - self.start).max(0.);
+        blend[0] = blend[0].clamp(0., (len - blend[1]).max(0.));
+        blend[1] = blend[1].clamp(0., len - blend[0]);
+        let key = Key::data(owner, self.old);
+        for (i, field) in ["blendin", "blendout"].into_iter().enumerate() {
+            if blend[i] != self.blend[i] { e.floats(key, field, &[blend[i]])?; }
+        }
+        Ok(())
+    }
+}
+
+fn nla_connected(end: f32, start: f32) -> bool {
+    (end - start).abs() < f32::EPSILON
+}
+
+fn nla_overlaps(strip: NlaBlendRow, rows: &[NlaBlendRow]) -> [Option<f32>; 2] {
+    let mut ends = [None; 2];
+    for (i, row) in rows.iter().enumerate() {
+        if row.start <= strip.start && row.end >= strip.end { return [None; 2]; }
+        if row.end < strip.start { continue; }
+        if row.start > strip.end { break; }
+        if row.end > strip.start && row.end < strip.end
+            && rows.get(i + 1).is_none_or(|next| !nla_connected(row.end, next.start))
+        {
+            ends[0] = Some(row.end);
+        }
+        if row.start < strip.end && row.start > strip.start
+            && (i == 0 || !nla_connected(rows[i - 1].end, row.start))
+        {
+            ends[1] = Some(row.start);
+        }
+    }
+    ends
+}
+
+fn update_nla_blends(e: &mut Edit<'_>, owner: u64, changed: NlaBlendRow) -> Result<()> {
+    let Some(ad) = e.value(Key::id(owner))?.follow("adt") else { return Ok(()); };
+    let mut tracks: Vec<_> = ad.list("nla_tracks").map(|track| {
+        let rows = track.list("strips").map(|strip| {
+            if strip.old() == changed.old { changed } else { NlaBlendRow::read(strip) }
+        }).collect::<Vec<_>>();
+        (track.old(), rows)
+    }).collect();
+    let multi_track = tracks.len() > 1;
+    for i in 0..tracks.len() {
+        let (track, rows) = &mut tracks[i];
+        let mut removed = false;
+        let mut j = 0;
+        while j < rows.len() {
+            let row = rows[j];
+            if row.transition {
+                let start = j.checked_sub(1).map(|p| rows[p].end);
+                let end = rows.get(j + 1).map(|s| s.start);
+                if let (Some(start), Some(end)) = (start, end) && start < end {
+                    let key = Key::data(owner, row.old);
+                    if start != row.start { e.floats(key, "start", &[start])?; }
+                    if end != row.end { e.floats(key, "end", &[end])?; }
+                    rows[j].start = start;
+                    rows[j].end = end;
+                } else {
+                    delete_strip(e, Key::data(owner, row.old))?;
+                    rows.remove(j);
+                    removed = true;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+        if removed {
+            let order: Vec<_> = rows.iter().map(|row| row.old).collect();
+            write_list(e, Key::data(owner, *track), "strips", &order)?;
+        }
+        let rows = &tracks[i].1;
+        for (j, &row) in rows.iter().enumerate() {
+            let mut blend = row.blend;
+            if multi_track && row.flags & NLA_AUTO_BLEND != 0 {
+                let prev = i.checked_sub(1).map_or([None; 2], |k| nla_overlaps(row, &tracks[k].1));
+                let next = tracks.get(i + 1).map_or([None; 2], |(_, rows)| nla_overlaps(row, rows));
+                blend[0] = if j > 0 && nla_connected(rows[j - 1].end, row.start) { 0. }
+                    else { prev[0].or(next[0]).map_or(0., |end| end - row.start) };
+                blend[1] = if rows.get(j + 1).is_some_and(|next| nla_connected(row.end, next.start)) { 0. }
+                    else { prev[1].or(next[1]).map_or(0., |start| row.end - start) };
+            }
+            row.write_blend(e, owner, blend)?;
+        }
+    }
+    Ok(())
 }
 
 fn bone_collection_list(file: &Blend<'_>) -> &'static str {
@@ -2179,7 +2432,9 @@ impl NativeEngine {
                     .get(bone.owner())
                     .is_some_and(|ob| ob.ptr("data") == collection.owner()) =>
             {
-                b.ptr("bone")
+                // In Blender 5.3 the saved pose channel has no Bone pointer.
+                // Resolve its name in the owning armature, not in the scene.
+                self.find_bone(self.handle(Key::id(collection.owner()))?, b.string("name"))?.old()
             }
             _ => {
                 return Err(ShimError::value(
@@ -2296,7 +2551,7 @@ fn replace_keys(e: &mut Edit<'_>, curve: Key, keys: &[KeyData]) -> Result<()> {
     let data = if keys.is_empty() {
         0
     } else {
-        create_bezts(e, curve.owner, keys, None)?.old
+        create_bezts(e, curve.owner, keys)?.old
     };
     e.ptr(curve, "bezt", data)?;
     e.ptr(curve, "fpt", 0)?;
@@ -2307,40 +2562,6 @@ fn replace_keys(e: &mut Edit<'_>, curve: Key, keys: &[KeyData]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn smooth_vector_boundary(key: &KeyData, neighbor: &KeyData, right: bool) -> Option<f32> {
-    let (other_kind, handle) = if right { (neighbor.handle_left_type, neighbor.handle_left) }
-        else { (neighbor.handle_right_type, neighbor.handle_right) };
-    if matches!(other_kind, 1 | 2 | 4) { return None; }
-    let dx = (key.frame - neighbor.frame).abs();
-    if dx == 0. { return None; }
-    let length = (handle[0] - neighbor.frame).abs();
-    let fit = (dx / (length + dx / 3.)).min(1.);
-    let curvature = 3. - 3. * length * fit / dx;
-    let dy = neighbor.value + (handle[1] - neighbor.value) * fit - key.value;
-    Some(key.value + dy / curvature)
-}
-
-fn align_editor_handles(key: &KeyData, left: &mut [f32; 2], right: &mut [f32; 2]) {
-    let point = [key.frame, key.value];
-    let length = |p: [f32; 2]| {
-        let length = (p[0] - point[0]).hypot(p[1] - point[1]);
-        if length == 0. { 1. } else { length }
-    };
-    let ratio = length(*left) / length(*right);
-    let align = |target: &mut [f32; 2], other: [f32; 2], scale: f32| {
-        for axis in 0..2 {
-            target[axis] = point[axis] + scale * (point[axis] - other[axis]);
-        }
-    };
-    if key.f1 & 1 != 0 {
-        if key.handle_right_type == 3 { align(right, *left, ratio.recip()); }
-        if key.handle_left_type == 3 { align(left, *right, ratio); }
-    } else {
-        if key.handle_left_type == 3 { align(left, *right, ratio); }
-        if key.handle_right_type == 3 { align(right, *left, ratio.recip()); }
-    }
 }
 
 impl NativeEngine {
@@ -2586,13 +2807,47 @@ impl NativeEngine {
         })
     }
 
-    pub fn fcurve_edit_selected(&mut self, curve: Handle, duplicate: bool) -> Result<bool> {
+    pub fn fcurves_edit_selected(&mut self, curves: &[Handle], duplicate: bool) -> Result<bool> {
+        let mut owners = std::collections::HashMap::new();
+        let mut changed = false;
+        for &curve in curves {
+            changed |= self.fcurve_edit_selected(curve, duplicate, |e, curve| {
+                let owner = curve.owner();
+                let bags = match owners.entry(owner) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let root = e.handle(Key::id(owner))?;
+                        let mut bags = std::collections::HashMap::new();
+                        if e.value(root)?.ty() == "bAction" {
+                            for bag in e.collection_items(root, "channelbags")? {
+                                for channel in e.collection_items(bag, "fcurves")? {
+                                    bags.entry(channel).or_insert(bag);
+                                }
+                            }
+                        }
+                        entry.insert(bags)
+                    }
+                };
+                if let Some(&bag) = bags.get(&curve) {
+                    e.action_channelbag_fcurve_remove(bag, curve)
+                } else {
+                    e.fcurve_remove_disposable(curve)
+                }
+            })?;
+        }
+        Ok(changed)
+    }
+
+    fn fcurve_edit_selected(
+        &mut self, curve: Handle, duplicate: bool,
+        remove: impl FnOnce(&mut Self, Handle) -> Result<()>,
+    ) -> Result<bool> {
         let raw = self.value(curve)?;
         let total = raw.int("totvert").max(0) as usize;
         let selected = raw.array("bezt").take(total).filter(|v| v.int("f2") & 1 != 0).count();
         if selected == 0 { return Ok(false); }
         if !duplicate && selected == total && raw.ptr("driver") == 0 && raw.ptr("modifiers.first") == 0 {
-            self.fcurve_remove_disposable(curve)?;
+            remove(self, curve)?;
             return Ok(true);
         }
         let rows = raw.ptr("bezt");
@@ -2825,64 +3080,26 @@ impl NativeEngine {
     }
 
     fn editor_recalculate_handles(&mut self, curve: Handle) -> Result<()> {
-        let raw = self.value(curve)?;
-        let total = raw.int("totvert").max(0) as usize;
-        if total < 2 || !raw.array("bezt").take(total).any(|k| k.int("h1") != 0 || k.int("h2") != 0) {
-            return Ok(());
-        }
-        if raw.list("modifiers").next().is_some() {
-            return Err(ShimError::unsupported("recalculating handles of modified F-Curves"));
-        }
-        let data = ba_blend::rig::driver_curve(raw).ok_or_else(|| ShimError::invalid("invalid F-Curve"))?;
-        let keys: Vec<_> = decoded_keys(Some(raw), &data).collect();
-        let storage = Key::data(curve.owner(), raw.ptr("bezt"));
-        let smoothing = raw.int("auto_smoothing") != 0;
-        self.edit(|e| {
-            let l = bez_layout(e.file)?;
-            let endian = e.file.header().endian;
-            let buffer = e.bytes_mut(storage)?;
-            let slopes = super::cont_accel_slopes(&keys);
-            for (i, key) in keys.iter().enumerate() {
-                let (mut left, mut right) = super::compute_key_handles(&keys, i, slopes[i]);
-                if smoothing {
-                    if key.handle_left_type == 2 && let Some(prev) = i.checked_sub(1).and_then(|i| keys.get(i))
-                        && let Some(value) = smooth_vector_boundary(key, prev, false)
-                    {
-                        left[1] = value;
-                        if i + 1 == keys.len() && key.handle_right_type == 2 { right[1] = 2. * key.value - value; }
-                    }
-                    if key.handle_right_type == 2 && let Some(next) = keys.get(i + 1)
-                        && let Some(value) = smooth_vector_boundary(key, next, true)
-                    {
-                        right[1] = value;
-                        if i == 0 && key.handle_left_type == 2 { left[1] = 2. * key.value - value; }
-                    }
-                } else {
-                    // Without smoothing, automatic handles use Blender's 2.5614 tangent length.
-                    let l = i.checked_sub(1).and_then(|i| keys.get(i));
-                    let r = keys.get(i + 1);
-                    if matches!(key.handle_left_type, 1 | 4) {
-                        let len = key.frame - left[0];
-                        let cap = r.map_or(len, |n| (n.frame-key.frame)*5./3.);
-                        left[0] = key.frame - len.min(cap) * (3./2.5614);
-                        if l.is_some() && r.is_some() { left[1] = key.value + (left[1]-key.value) * (3./2.5614); }
-                    }
-                    if matches!(key.handle_right_type, 1 | 4) {
-                        let len = right[0] - key.frame;
-                        let cap = l.map_or(len, |p| (key.frame-p.frame)*5./3.);
-                        right[0] = key.frame + len.min(cap) * (3./2.5614);
-                        if l.is_some() && r.is_some() { right[1] = key.value + (right[1]-key.value) * (3./2.5614); }
-                    }
-                }
-                if key.handle_left_type != 0 && key.handle_right_type != 0
-                    && (key.handle_left_type == 3 || key.handle_right_type == 3)
-                {
-                    align_editor_handles(key, &mut left, &mut right);
-                }
-                let offset = i * l.size + l.vec.offset;
-                for (at, x) in [left[0], left[1], right[0], right[1]].into_iter().enumerate() {
-                    put_f32(buffer, offset + if at < 2 { at * 4 } else { (at + 4) * 4 }, x, endian)?;
-                }
+        self.edit(|e| recalculate_editor_handles(e, curve.key))
+    }
+
+    pub fn fcurve_editor_set_extrapolation(&mut self, curve: Handle, linear: bool) -> Result<()> {
+        self.writable(curve)?;
+        // The handle pass reads the stored setting, so it needs its own edit.
+        self.transaction(|engine| {
+            engine.edit(|e| e.int(curve.key, "extend", i64::from(linear)))?;
+            engine.editor_recalculate_handles(curve)
+        })
+    }
+
+    pub(in crate::dom) fn replace_pose_asset_keys(&mut self, curves: &[(Handle, f32)]) -> Result<()> {
+        for &(curve, _) in curves { self.writable(curve)?; }
+        self.edit(|edit| {
+            for &(curve, value) in curves {
+                let mut key = KeyData::new(1., value);
+                key.handle_left_type = 1;
+                key.handle_right_type = 1;
+                replace_keys(edit, curve.key, &[key])?;
             }
             Ok(())
         })
@@ -3276,7 +3493,7 @@ impl NativeEngine {
     }
 }
 
-fn available_name<'a>(requested: &str, used: impl Iterator<Item = &'a str>) -> String {
+pub(in crate::dom) fn available_name<'a>(requested: &str, used: impl Iterator<Item = &'a str>) -> String {
     let used: HashSet<_> = used.collect();
     let truncate = |s: &str, max: usize| {
         let mut n = s.len().min(max);

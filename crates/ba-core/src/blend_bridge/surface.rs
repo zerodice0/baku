@@ -1,5 +1,7 @@
 //! Lower only the active surface DAG. Bind by the actual socket address,
 //! not the (often repeated) UI label. Preserve authoring nodes in SDNA.
+#[path = "eevee_shader.rs"]
+mod eevee_shader;
 #[path = "hair_shape.rs"]
 pub(super) mod hair_shape;
 #[path = "light_settings.rs"]
@@ -18,17 +20,28 @@ mod shader_closure;
 pub(super) mod shader_hair;
 #[path = "shader_normals.rs"]
 mod shader_normals;
+#[path = "shader_inline.rs"]
+pub(crate) mod shader_inline;
 #[path = "sky.rs"]
 mod sky;
 #[path = "spectral.rs"]
 pub(super) mod spectral;
 #[path = "volume_grid.rs"]
 pub(super) mod volume_grid;
-pub(super) use volume_grid::volume_bytes;
+pub(super) use volume_grid::volume_file_bytes;
+pub(crate) use volume_grid::volume_bounds;
 #[path = "world_settings.rs"]
 pub(super) mod world_settings;
 #[path = "world_view.rs"]
 mod world_view;
+
+#[path = "eevee_variant.rs"]
+pub(crate) mod eevee_variant;
+
+pub fn paint_cavity_curve(map:ba_blend::Value<'_>) -> Option<impl Fn(f32)->f32+use<>> {
+    let channel=world_view::channel(map,0)?;
+    Some(move|v|channel.eval(v))
+}
 
 use super::{
     closures, coordinates, groups, operations,
@@ -57,11 +70,18 @@ fn rgb([r, g, b, _]: [f32; 4]) -> Value {
     Value::F3([r, g, b])
 }
 
-fn output<'a>(tree: &'a NodeTree, ty: &str) -> Option<&'a BlenderNode> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Cycles = 2,
+    Eevee = 1,
+}
+
+fn output<'a>(tree: &'a NodeTree, ty: &str, target: Target) -> Option<&'a BlenderNode> {
+    let target = target as i16;
     tree.nodes
         .iter()
-        .filter(|n| n.idname == ty && matches!(n.custom1, 0 | 2))
-        .max_by_key(|n| (n.custom1, n.flag & 0x40))
+        .filter(|n| n.idname == ty && (n.custom1 == 0 || n.custom1 == target))
+        .min_by_key(|n| (n.custom1 != target, n.flag & 0x40 == 0))
 }
 
 // Resolve the source's active socket bank before converting to the destination.
@@ -222,7 +242,7 @@ fn texture_definition(
 ) -> Definition {
     let space = match space {
         "" => "sRGB",
-        "Non-Color" | "Non-Colour" | "Non-Color Data" => "Non-Color",
+        "Non-Color" | "Non-Colour" | "Non-Color Data" | "Generic Data" | "Non-Colour Data" | "Raw" | "Utility - Raw" => "Non-Color",
         "Linear" => "Linear Rec.709",
         other => other,
     };
@@ -292,6 +312,8 @@ fn describe(
         dir,
         &linked_material::Sources::default(),
         None,
+        crate::dom::render::active_render_view(super::source_scene(file)),
+        Target::Cycles,
     )
 }
 
@@ -302,11 +324,16 @@ fn describe_with_sources(
     dir: &Path,
     libraries: &linked_material::Sources,
     worlds: Option<&std::collections::HashMap<u64, glam::Mat4>>,
+    view: Option<&str>,
+    target: Target,
 ) -> Result<Option<Definition>> {
+    if target == Target::Eevee && let Some(def) = eevee_shader::describe(n) {
+        return Ok(Some(def));
+    }
     if n.idname == "ShaderNodeGeometry" {
         let mut node = n.clone();
         node.idname = "ShaderNodeNewGeometry".into();
-        return describe_with_sources(file, &node, scene, dir, libraries, worlds);
+        return describe_with_sources(file, &node, scene, dir, libraries, worlds, view, target);
     }
     Ok(match n.idname.as_str() {
         "ShaderNodeTexSky" => sky::environment(file, n, scene),
@@ -314,6 +341,61 @@ fn describe_with_sources(
             world_view::shader(file, n)
         }
         "ShaderNodeBlackbody" | "ShaderNodeWavelength" => spectral::constant(n),
+        "FunctionNodeBooleanMath" => shader_inline::BOOL_OPS.get(n.custom1 as usize).map(|&op|
+            Definition::new("boolean_math").param("math_type", Value::Enum(op.into()))
+                .at(0,"boolean1").at(1,"boolean2").output_at(0,"boolean")),
+        "FunctionNodeIntegerMath" => shader_inline::INT_OPS.get(n.custom1 as usize).map(|&op|
+            Definition::new("integer_math").param("math_type", Value::Enum(op.into()))
+                .at(0,"value1").at(1,"value2").at(2,"value3").output_at(0,"value")),
+        "FunctionNodeGetVectorComponent" => Some(Definition::new("get_vector_component")
+            .input("Vector","vector").input("Index","index").output_at(0,"value")),
+        "GeometryNodeInputSceneTime" => Some(Definition::new("scene_time")
+            .out("Frame","frame").out("Seconds","seconds")),
+        "ShaderNodeVectorRotate" => shader_inline::ROTATE_TYPES.get(n.custom1 as usize).map(|&op|
+            Definition::new("vector_rotate").param("rotate_type",Value::Enum(op.into()))
+                .param("invert",Value::Bool(n.custom2 != 0))
+                .input("Vector","vector").input("Center","center").input("Axis","axis")
+                .input("Angle","angle").input("Rotation","rotation").output_at(0,"vector")),
+        "ShaderNodeRadialTiling" => Some(Definition::new("radial_tiling")
+            .param("use_normalize",Value::Bool(file.get(n.old).and_then(|v| v.follow("storage"))
+                .is_some_and(|v| v.int("normalize") != 0)))
+            .input("Vector","vector").input("Sides","r_gon_sides").input("Roundness","r_gon_roundness")
+            .output_at(0,"segment_coordinates").output_at(1,"segment_id")
+            .output_at(2,"max_unit_parameter").output_at(3,"x_axis_A_angle_bisector")),
+        "ShaderNodePointInfo" => Some(Definition::new("point_info")
+            .out("Position", "position").out("Radius", "radius").out("Random", "random")),
+        "ShaderNodeVolumeInfo" => Some(Definition::new("volume_info")
+            .out("Color", "color").out("Density", "density").out("Flame", "flame").out("Temperature", "temperature")),
+        "ShaderNodeWireframe" => Some(Definition::new("wireframe")
+            .param("use_pixel_size", Value::Bool(n.custom1 != 0)).input("Size", "size").output_at(0, "fac")),
+        "ShaderNodeBsdfRayPortal" => Some(Definition::new("ray_portal_bsdf")
+            .input("Color", "color").input("Position", "position").input("Direction", "direction").out("BSDF", "BSDF")),
+        "ShaderNodeRaycast" => Some(Definition::new("raycast")
+            .param("only_local", Value::Bool(n.custom1 != 0))
+            .input("Position", "position").input("Direction", "direction").input("Length", "length")
+            .out("Is Hit", "is_hit").out("Self Hit", "is_self_hit").out("Hit Distance", "hit_distance")
+            .out("Hit Position", "hit_position").out("Hit Normal", "hit_normal")),
+        "ShaderNodeTangent" => {
+            let storage = file.get(n.old).and_then(|node| node.follow("storage"));
+            let direction = if storage.is_some_and(|s| s.int("direction_type") == 1) { "uv_map" } else { "radial" };
+            let axis = match storage.map_or(0, |s| s.int("axis")) { 1 => "y", 2 => "z", _ => "x" };
+            let mut node = Definition::new("tangent").param("direction_type", Value::Enum(direction.into()))
+                .param("axis", Value::Enum(axis.into())).out("Tangent", "tangent");
+            let uv = storage.map_or("", |s| s.string("uv_map"));
+            if direction == "uv_map" && !uv.is_empty() {
+                node = node.param("attribute", Value::Str(shader_attributes::uv_label(uv)));
+            }
+            Some(node)
+        }
+        "ShaderNodeVolumeCoefficients" => {
+            let phase = ["Henyey-Greenstein", "Fournier-Forand", "Draine", "Rayleigh", "Mie"];
+            let phase = phase.get(n.custom1 as usize).copied().unwrap_or(phase[0]);
+            Some(Definition::new("volume_coefficients").param("phase", Value::Enum(phase.into()))
+                .input("Absorption Coefficients", "absorption_coeffs").input("Scatter Coefficients", "scatter_coeffs")
+                .input("Emission Coefficients", "emission_coeffs").input("Anisotropy", "anisotropy")
+                .input("IOR", "IOR").input("Backscatter", "backscatter").input("Alpha", "alpha")
+                .input("Diameter", "diameter").out("Volume", "volume"))
+        }
         "ShaderNodeVertexColor" => {
             let name = file
                 .get(n.old)
@@ -328,6 +410,7 @@ fn describe_with_sources(
             Some(
                 Definition::new("attribute")
                     .param("attribute", Value::Str(attr.into()))
+                    .param("missing_alpha", Value::F32(0.))
                     .out("Color", "color")
                     .out("Alpha", "alpha"),
             )
@@ -379,7 +462,7 @@ fn describe_with_sources(
                 };
                 hash
             } else {
-                match super::image::texture(source, base, old, &mut scene.assets) {
+                match super::image::texture_for_view(source, base, old, view, &mut scene.assets) {
                     Ok(hash) => hash,
                     Err(_) => super::image::missing(&mut scene.assets)?,
                 }
@@ -420,9 +503,23 @@ fn describe_with_sources(
                 .param("value", Value::F32(s.float()))
                 .output_at(0, "value")
         }),
+        "FunctionNodeInputBool" | "FunctionNodeInputInt" => {
+            let raw = file.get(n.old).and_then(|node| node.follow("storage"));
+            let value = if n.idname == "FunctionNodeInputBool" {
+                u8::from(raw.is_some_and(|storage| storage.int("boolean") != 0)) as f32
+            } else {
+                raw.map_or(0, |storage| storage.int("integer")) as f32
+            };
+            Some(Definition::new("value").param("value", Value::F32(value)).output_at(0, "value"))
+        }
+        "FunctionNodeInputVector" => {
+            let vector = file.get(n.old).and_then(|node| node.follow("storage"))
+                .map_or([0.; 3], |storage| storage.floats("vector"));
+            Some(Definition::new("color").param("value", Value::F3(vector)).output_at(0, "color"))
+        }
         _ => shader_closure::describe(file, n)
             .or_else(|| closures::describe(file, n))
-            .or_else(|| coordinates::describe(file, n, worlds))
+            .or_else(|| coordinates::describe(file, n, worlds, target == Target::Eevee))
             .or_else(|| operations::describe(file, n))
             .or_else(|| textures::describe(file, n)),
     })
@@ -466,6 +563,7 @@ fn warn_unsupported(
 struct Sources<'a> {
     nodes: HashMap<u64, &'a BlenderNode>,
     links: HashMap<(u64, u64), &'a ba_blend::material::Link>,
+    target: Target,
 }
 impl<'a> Sources<'a> {
     fn upstream(
@@ -473,20 +571,27 @@ impl<'a> Sources<'a> {
         mut node: &'a BlenderNode,
         mut input: &'a Socket,
     ) -> Option<(&'a BlenderNode, &'a Socket)> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = None;
         loop {
-            if !seen.insert((node.old, input.old)) {
+            if input.flag & (1 << 3) != 0 {
+                return None;
+            }
+            if let Some(visited) = &mut seen
+                && !std::collections::HashSet::insert(visited, (node.old, input.old))
+            {
                 return None;
             }
             let link = self.links.get(&(node.old, input.old))?;
             node = *self.nodes.get(&link.from_node)?;
-            let socket = node.outputs.iter().find(|s| s.old == link.from_socket)?;
+            let socket = node.outputs.iter().find(|s| s.old == link.from_socket && s.flag & (1 << 3) == 0)?;
             if node.idname == "NodeReroute" {
+                seen.get_or_insert_with(std::collections::HashSet::new);
                 input = node.inputs.first()?;
                 if !self.links.contains_key(&(node.old, input.old)) {
                     return Some((node, input));
                 }
             } else if node.flag & (1 << 9) != 0 {
+                seen.get_or_insert_with(std::collections::HashSet::new);
                 let mut best = None;
                 for s in &node.inputs {
                     // SOCK_UNAVAIL and legacy SOCK_NO_INTERNAL_LINK.
@@ -503,7 +608,14 @@ impl<'a> Sources<'a> {
                 }
                 input = best?.2;
             } else {
-                return Some((node, socket));
+                let id = node.idname.as_str();
+                // Blender only creates input/output mappings for nodes
+                // exported by the current renderer.
+                let omitted = match self.target {
+                    Target::Cycles => eevee_shader::eevee_only(id) || id == "ShaderNodeUVAlongStroke",
+                    Target::Eevee => id == "ShaderNodeScript",
+                };
+                return (!omitted).then_some((node, socket));
             }
         }
     }
@@ -534,8 +646,10 @@ fn default_value(
     socket: &Socket,
     kind: LinkKind,
 ) -> Option<Value> {
-    if matches!(inlet, "normal" | "coat_normal" | "tangent")
-        || (inlet == "vector" && ty.ends_with("_texture"))
+    if (inlet == "normal" && ty != "normal")
+        || matches!(inlet, "coat_normal" | "clear_coat_normal" | "tangent" | "light_index")
+        || (inlet == "vector" && ty.ends_with("_texture") && ty != "white_noise_texture")
+        || (inlet == "position" && matches!(ty, "ray_portal_bsdf" | "raycast" | "light_evaluation" | "shadow_raycast"))
     {
         // Leave implicit Geometry.Normal and generated/UV coordinates to Cycles.
         return None;
@@ -550,7 +664,7 @@ fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
     for i in 0..graph.links.len() {
         let link = &graph.links[i];
         let closure_input = if link.dst == 0 {
-            link.inlet == "surface"
+            matches!(link.inlet, "surface" | "volume")
         } else {
             graph.nodes[&link.dst].input_kind(link.inlet) == Some(LinkKind::Closure)
         };
@@ -592,14 +706,21 @@ fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
 /// Motion vectors sample the adjacent frames, independently of beauty shutter blur.
 pub(crate) fn stage_vector_motion(file: &Blend<'_>, scene: &mut Scene, base: &Path) -> Result<()> {
     scene.render.shutter = [-1., 1.];
-    motion_samples::import(file, scene, base)
+    scene.provenance.push_str("\nba-motion-vector-pass");
+    scene.assets.0.retain(|_, bytes| !bytes.starts_with(b"BAMOT001"));
+    motion_samples::import(file, scene, base, None)
 }
 
-pub(super) fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
+pub(super) fn settings(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    dir: &Path,
+    caches: Option<&std::collections::HashMap<u64, super::eval::cache_geometry::StagedCache>>,
+) -> Result<()> {
     if !scene.provenance.contains("\ncycles-v1 ") {
         world_settings::apply(file, scene)?;
         light_settings::apply(file, scene);
-        motion_samples::import(file, scene, dir)?;
+        motion_samples::import(file, scene, dir, caches)?;
         hair_shape::stage(file, scene);
         shader_normals::stage(file, scene);
         world_view::stage(file, scene);
@@ -645,11 +766,12 @@ pub(super) fn graph_method(
         None,
         &context,
         &mut Vec::new(),
+        Target::Cycles,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn graph_with_context(
+pub(super) fn graph_with_context(
     file: &Blend<'_>,
     tree: &NodeTree,
     scene: &mut Scene,
@@ -659,33 +781,52 @@ fn graph_with_context(
     worlds: Option<&std::collections::HashMap<u64, glam::Mat4>>,
     context: &str,
     warnings: &mut Vec<String>,
+    target: Target,
 ) -> Result<Option<MaterialGraph>> {
-    if output_type == "ShaderNodeOutputWorld" {
-        settings(file, scene, dir)?;
+    if output_type == "ShaderNodeOutputWorld" && target == Target::Cycles {
+        settings(file, scene, dir, None)?;
     }
-    let Some(active) = output(tree, output_type) else {
+    let Some(active) = output(tree, output_type, target) else {
         return Ok(None);
     };
     let mut libraries = linked_material::Sources::for_tree(file, dir, tree);
     let flat = libraries.flatten(file, tree, active.old);
     let no_libraries = linked_material::Sources::default();
     let tree = flat.as_ref().map_or(tree, |f| &f.tree);
+    let structural = if shader_inline::needed(tree) {
+        let local;
+        let zones = if let Some(flat) = &flat { &flat.zone_inputs } else {
+            local = groups::paired_inputs(file, tree);
+            &local
+        };
+        let storage = |old| {
+            let id = flat.as_ref().and_then(|f| f.original.get(&old)).copied().unwrap_or(old);
+            let source = libraries.owner(id).map_or(file,|(source,_)| source);
+            source.get(id)?.follow("storage")
+        };
+        Some(shader_inline::expand(tree, active.old, zones, &storage).with_context(|| format!("{context}: inlining shader"))?)
+    } else {
+        None
+    };
+    let tree = structural.as_ref().map_or(tree, |pass| &pass.tree);
+    let source_id = |old| structural.as_ref().and_then(|pass| pass.original.get(&old)).copied().unwrap_or(old);
     let mut staged = Vec::new();
+    let view = crate::dom::render::active_render_view(super::source_scene(file));
     let definition = |node: &BlenderNode, scene: &mut Scene| {
         let original;
         let mut owner = (file, dir, &libraries);
-        let node = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
-            if let Some((source, base)) = libraries.owner(node.old) {
-                owner = (source, base, &no_libraries);
-            }
-            original = BlenderNode {
-                old,
-                ..node.clone()
-            };
+        let source_id = source_id(node.old);
+        let authored_id = flat.as_ref().and_then(|f| f.original.get(&source_id)).copied().unwrap_or(source_id);
+        if let Some((source, base)) = libraries.owner(source_id) {
+            owner = (source, base, &no_libraries);
+        }
+        let node = if node.old == authored_id { node } else {
+            original = BlenderNode { old: authored_id, ..node.clone() };
             &original
-        } else {
-            node
         };
+        if let Some(definition) = super::freestyle_graph::attribute(node) {
+            return Ok(Some(definition));
+        }
         if node.idname == "ShaderNodeUVMap"
             && let Some(uv) = shader_attributes::named_uv(owner.0, node)
         {
@@ -700,55 +841,27 @@ fn graph_with_context(
         if node.idname == "ShaderNodeOutputAOV" {
             return Ok(shader_attributes::aov_output(owner.0, node));
         }
-        describe_with_sources(owner.0, node, scene, owner.1, owner.2, worlds)
+        describe_with_sources(owner.0, node, scene, owner.1, owner.2, worlds, view, target)
     };
     let sources = Sources {
+        target,
         nodes: tree.nodes.iter().map(|n| (n.old, n)).collect(),
         links: tree
             .links
             .iter()
-            .filter(|l| !l.muted)
+            .filter(|l| !l.muted && l.flag & (1 << 1) != 0)
             .map(|l| ((l.to_node, l.to_socket), l))
             .collect(),
     };
-    let Some(active) = output(tree, output_type) else {
+    let Some(active) = output(tree, output_type, target) else {
         return Ok(None);
     };
     let root = |name: &str| active.input(name).and_then(|s| sources.upstream(active, s));
     let is_volume = |node: &BlenderNode| {
         matches!(
             node.idname.as_str(),
-            "ShaderNodeVolumePrincipled" | "ShaderNodeVolumeAbsorption" | "ShaderNodeVolumeScatter"
+            "ShaderNodeVolumePrincipled" | "ShaderNodeVolumeAbsorption" | "ShaderNodeVolumeScatter" | "ShaderNodeVolumeCoefficients"
         )
-    };
-    let volume_tree = |node: &BlenderNode| -> bool {
-        let mut stack = vec![node];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(node) = stack.pop() {
-            if !seen.insert(node.old) {
-                continue;
-            }
-            if is_volume(node) {
-                continue;
-            }
-            if !matches!(
-                node.idname.as_str(),
-                "ShaderNodeAddShader" | "ShaderNodeMixShader"
-            ) {
-                return false;
-            }
-            let mut linked = false;
-            for socket in node.inputs.iter().filter(|s| s.type_code == 3) {
-                if let Some((source, _)) = sources.upstream(node, socket) {
-                    linked = true;
-                    stack.push(source);
-                }
-            }
-            if !linked {
-                return false;
-            }
-        }
-        true
     };
     let surface_root = root("Surface");
     let volume_root = root("Volume");
@@ -757,11 +870,6 @@ fn graph_with_context(
         && is_volume(node)
     {
         warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Surface");
-    }
-    if let Some((node, _)) = volume_root
-        && !volume_tree(node)
-    {
-        warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Volume");
     }
     let force_osl_runtime = std::env::var_os("BAKU_FORCE_OSL")
         .is_some_and(|v| v == "1" || v == "true" || v == "TRUE");
@@ -772,17 +880,14 @@ fn graph_with_context(
      -> Option<super::osl::LoweredScript> {
         let original;
         let mut owner = (file, dir);
-        let target = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
-            if let Some((source, base)) = libraries.owner(node.old) {
-                owner = (source, base);
-            }
-            original = BlenderNode {
-                old,
-                ..node.clone()
-            };
+        let source_id = source_id(node.old);
+        let authored_id = flat.as_ref().and_then(|f| f.original.get(&source_id)).copied().unwrap_or(source_id);
+        if let Some((source, base)) = libraries.owner(source_id) {
+            owner = (source, base);
+        }
+        let target = if node.old == authored_id { node } else {
+            original = BlenderNode { old: authored_id, ..node.clone() };
             &original
-        } else {
-            node
         };
         let linked: std::collections::HashSet<u64> = node
             .inputs
@@ -826,7 +931,7 @@ fn graph_with_context(
         let mut next_id = 1u32;
         // Keep definitions, not just node IDs: one node can feed several
         // distinct outputs to different sockets in the same DAG.
-        let mut ids: HashMap<(u64, bool), usize> = HashMap::new();
+        let mut ids: HashMap<(u64, Option<&'static str>), usize> = HashMap::new();
         let mut pending: Vec<(u32, &BlenderNode, Definition)> = Vec::new();
         let mut script_outputs: HashMap<u64, HashMap<String, (u32, &'static str)>> = HashMap::new();
         let mut script_sinks: Vec<(&BlenderNode, u64, u32, &'static str, LinkKind)> = Vec::new();
@@ -866,9 +971,9 @@ fn graph_with_context(
             };
             pair
         } else {
-            let pointiness = socket.is_some_and(|socket| shader_attributes::pointiness_socket(root, &socket.identifier));
-            let def = if pointiness {
-                Some(shader_attributes::curvature())
+            let auxiliary = socket.and_then(|socket| shader_attributes::geometry_output(root, &socket.identifier));
+            let def = if let Some(out) = auxiliary {
+                Some(shader_attributes::geometry_attribute(out))
             } else {
                 definition(root, scene)?
             };
@@ -900,7 +1005,7 @@ fn graph_with_context(
             };
             let id = next_id;
             next_id += 1;
-            ids.insert((root.old, pointiness), 0);
+            ids.insert((root.old, auxiliary), 0);
             pending.push((id, root, def));
             (id, out.unwrap_or_default())
         };
@@ -921,7 +1026,7 @@ fn graph_with_context(
                     params: std::mem::take(&mut def.node.params),
                 };
                 for (port, inlet) in inputs {
-                    let Some(input) = port.resolve(&node.inputs) else {
+                    let Some(input) = port.resolve(&node.inputs).filter(|s| s.flag & (1 << 3) == 0) else {
                         continue;
                     };
                     let Some(kind) = record.input_kind(inlet) else {
@@ -1002,17 +1107,17 @@ fn graph_with_context(
                         };
                         pair
                     } else {
-                        let pointiness =
-                            shader_attributes::pointiness_socket(source, &socket.identifier);
-                        if let Some(&pidx) = ids.get(&(source.old, pointiness)) {
+                        let auxiliary =
+                            shader_attributes::geometry_output(source, &socket.identifier);
+                        if let Some(&pidx) = ids.get(&(source.old, auxiliary)) {
                             let (src_id, _, ref pdef) = pending[pidx];
                             let Some(out) = pdef.outlet(source, socket) else {
                                 continue;
                             };
                             (src_id, out)
                         } else {
-                            let definition = if pointiness {
-                                Some(shader_attributes::curvature())
+                            let definition = if let Some(out) = auxiliary {
+                                Some(shader_attributes::geometry_attribute(out))
                             } else {
                                 definition(source, scene)?
                             };
@@ -1041,7 +1146,7 @@ fn graph_with_context(
                             next_id += 1;
                             let pidx = pending.len();
                             pending.push((src, source, def));
-                            ids.insert((source.old, pointiness), pidx);
+                            ids.insert((source.old, auxiliary), pidx);
                             (src, out)
                         }
                     };
@@ -1116,17 +1221,17 @@ fn graph_with_context(
                     };
                     pair
                 } else {
-                    let pointiness =
-                        shader_attributes::pointiness_socket(source, &socket.identifier);
-                    if let Some(&pidx) = ids.get(&(source.old, pointiness)) {
+                    let auxiliary =
+                        shader_attributes::geometry_output(source, &socket.identifier);
+                    if let Some(&pidx) = ids.get(&(source.old, auxiliary)) {
                         let (src_id, _, ref pdef) = pending[pidx];
                         let Some(out) = pdef.outlet(source, socket) else {
                             continue;
                         };
                         (src_id, out)
                     } else {
-                        let definition = if pointiness {
-                            Some(shader_attributes::curvature())
+                        let definition = if let Some(out) = auxiliary {
+                            Some(shader_attributes::geometry_attribute(out))
                         } else {
                             definition(source, scene)?
                         };
@@ -1148,7 +1253,7 @@ fn graph_with_context(
                         next_id += 1;
                         let pidx = pending.len();
                         pending.push((src, source, def));
-                        ids.insert((source.old, pointiness), pidx);
+                        ids.insert((source.old, auxiliary), pidx);
                         (src, out)
                     }
                 };
@@ -1257,12 +1362,7 @@ fn graph_with_context(
         "bump",
         false,
     )?;
-    let volume = match volume_root {
-        Some((node, socket)) if volume_tree(node) => {
-            lower(Some((node, Some(socket))), "surface", "bump", true)?
-        }
-        _ => None,
-    };
+    let volume = lower(volume_root.map(|(node, socket)| (node, Some(socket))), "volume", "bump", true)?;
     let displacement = if output_type == "ShaderNodeOutputMaterial" {
         lower(
             root("Displacement").map(|(node, socket)| (node, Some(socket))),
@@ -1274,14 +1374,9 @@ fn graph_with_context(
         None
     };
     let mut result = match (surface, volume) {
-        (Some(surface), Some(volume)) => {
-            let mut combined = surface.clone();
-            shader_closure::combine(&mut combined, volume);
-            if combined.encode().is_ok() {
-                combined
-            } else {
-                surface
-            }
+        (Some(mut surface), Some(volume)) => {
+            shader_closure::extend(&mut surface, volume).context("shader node ID overflow")?;
+            surface
         }
         (Some(graph), None) | (None, Some(graph)) => graph,
         (None, None)
@@ -1318,7 +1413,7 @@ fn graph_with_context(
     };
     if let Some(displacement) = displacement {
         let mut candidate = result.clone();
-        if shader_closure::displacement(&mut candidate, displacement).is_some() {
+        if shader_closure::extend(&mut candidate, displacement).is_some() && candidate.encode().is_ok() {
             result = candidate;
         }
     }
@@ -1373,7 +1468,7 @@ pub(super) fn light_graph_with_warnings(
     warnings: &mut Vec<String>,
 ) -> Result<Option<MaterialGraph>> {
     if !scene.provenance.contains("\ncycles-v1 ") {
-        settings(file, scene, dir)?;
+        settings(file, scene, dir, None)?;
     }
     let context = format!("Light '{}'", tree.name);
     graph_with_context(
@@ -1386,6 +1481,7 @@ pub(super) fn light_graph_with_warnings(
         None,
         &context,
         warnings,
+        Target::Cycles,
     )
 }
 
@@ -1421,7 +1517,7 @@ pub(super) fn material_with_context(
 ) -> Result<MaterialGraph> {
     // Files without a world node tree still have saved scene settings.
     if scene.materials.is_empty() {
-        settings(blend, scene, base)?;
+        settings(blend, scene, base, None)?;
     }
     material_graph_with_context(blend, m, scene, base, worlds, defer_stage, warnings)
 }
@@ -1507,6 +1603,7 @@ pub(super) fn material_graph_with_context(
                 worlds,
                 &context,
                 warnings,
+                Target::Cycles,
             )?
         }
         && (versioned || graph != unlit())
@@ -1561,7 +1658,7 @@ pub fn add_medium(
         }
     });
     let volume = medium(assets, color, tint, density, anisotropy, None)?;
-    shader_closure::combine(graph, volume);
+    shader_closure::add_volume(graph, volume).context("shader node ID overflow")?;
     Ok(())
 }
 
@@ -1709,7 +1806,7 @@ fn medium(
         src: 1,
         out: "emission",
         dst: 0,
-        inlet: "surface",
+        inlet: "volume",
     });
     shader_closure::attach(&mut volume, 1, &mut bytes)
         .ok_or_else(|| anyhow::anyhow!("invalid medium"))?;
@@ -1765,6 +1862,7 @@ pub(super) fn world_with_warnings(
             None,
             &context,
             warnings,
+            Target::Cycles,
         )? {
             scene.world.shader = scene.resources.material(&graph)?;
             return Ok(());

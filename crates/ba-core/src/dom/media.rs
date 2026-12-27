@@ -5,6 +5,9 @@
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value};
 mod apidata;
+mod editor;
+pub use editor::{EditorImageSample,EditorRenderPass,RenderChannel};
+pub(super) use editor::{EditorTextureSlot, UvSyncSelection};
 pub(super) use apidata::ApiImageBuffers;
 use std::{
     collections::BTreeSet,
@@ -20,6 +23,7 @@ pub struct ImagePixels {
     pub height: u32,
     pub rgba: Vec<f32>,
     pub depth: u32,
+    pub scalar: bool,
     pub resolution: [f32;2],
 }
 
@@ -44,6 +48,7 @@ impl ImagePixels {
             height,
             rgba,
             depth:32,
+            scalar:false,
             resolution:[2834.6458;2],
         })
     }
@@ -65,12 +70,15 @@ impl ImagePixels {
         let width = self.width as usize;
         let row = width * 4;
         let mut out = Vec::with_capacity(self.rgba.len());
-        for y in (0..self.height as usize).rev() {
-            for pixel in self.rgba[y * row..(y + 1) * row].as_chunks::<4>().0 {
-                for &v in pixel {
-                    out.push(channel_to_u8(v));
-                }
-            }
+        if self.rgba.len() >= 1 << 20 {
+            use rayon::prelude::*;
+            out.resize(self.rgba.len(), 0);
+            out.par_chunks_exact_mut(row).zip(self.rgba.par_chunks_exact(row).rev())
+                .for_each(|(dst, src)| {
+                    for (d, &s) in dst.iter_mut().zip(src) { *d = channel_to_u8(s); }
+                });
+        } else {
+            out.extend(self.rgba.chunks_exact(row).rev().flatten().copied().map(channel_to_u8));
         }
         out
     }
@@ -122,6 +130,16 @@ pub fn decode_bounded_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
     decode_image_pixels_with_limits(bytes, image::Limits::default())
 }
 pub(super) fn decode_image_pixels_with_limits(bytes:&[u8], limits:image::Limits)->Result<ImagePixels> {
+    if bytes.starts_with(&ba_imaging::exr_io::EXR_MAGIC) {
+        return decode_image_pixels_inner(bytes, limits.clone()).or_else(|error| {
+            let Some(restored) = ba_imaging::exr_io::recover_scanline_offsets(bytes) else { return Err(error); };
+            decode_image_pixels_inner(&restored, limits)
+        });
+    }
+    decode_image_pixels_inner(bytes, limits)
+}
+
+fn decode_image_pixels_inner(bytes: &[u8], limits: image::Limits) -> Result<ImagePixels> {
     if bytes.is_empty() {
         return Err(ShimError::invalid("image data is empty"));
     }
@@ -144,6 +162,11 @@ pub(super) fn decode_image_pixels_with_limits(bytes:&[u8], limits:image::Limits)
         )));
     }
     use image::ImageDecoder;
+    if format == image::ImageFormat::OpenExr
+        && let Some(pixels) = decode_streamed_scanline_exr(bytes, &limits)?
+    {
+        return Ok(pixels);
+    }
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let budget = limits.max_alloc;
     reader.limits(limits);
@@ -157,21 +180,109 @@ pub(super) fn decode_image_pixels_with_limits(bytes:&[u8], limits:image::Limits)
     }
     let color=decoder.color_type();
     let img=image::DynamicImage::from_decoder(decoder).map_err(|error|ShimError::invalid(format!("cannot decode image: {error}")))?;
-    let mut raw=img.into_rgba32f().into_raw();
-    let row=width as usize*4;
-    for y in 0..height as usize/2{
-        let opposite=(height as usize-1-y)*row;
-        let (a,b)=raw.split_at_mut(opposite);
-        a[y*row..(y+1)*row].swap_with_slice(&mut b[..row]);
-    }
+    let raw = match img {
+        image::DynamicImage::ImageRgba8(raw) if raw.len() >= 1 << 20 => {
+            rgba8_flipped::<4>(raw.as_raw(), width as usize, height as usize)
+        }
+        image::DynamicImage::ImageRgb8(raw) if raw.len() >= 1 << 20 => {
+            rgba8_flipped::<3>(raw.as_raw(), width as usize, height as usize)
+        }
+        img => {
+            let mut raw=img.into_rgba32f().into_raw();
+            let row=width as usize*4;
+            for y in 0..height as usize/2{
+                let opposite=(height as usize-1-y)*row;
+                let (a,b)=raw.split_at_mut(opposite);
+                a[y*row..(y+1)*row].swap_with_slice(&mut b[..row]);
+            }
+            raw
+        }
+    };
     let mut pixels=ImagePixels::new(width,height,raw)?;
     let channels=u32::from(color.channel_count());
     let floats=u32::from(color.bytes_per_pixel())>channels;
     pixels.depth=channels*if floats{32}else{8};
-    if format==image::ImageFormat::Png {
-        pixels.resolution=apidata::png_resolution(bytes).unwrap_or(pixels.resolution);
-    }
+    pixels.scalar=channels==1;
+    pixels.resolution=match format {
+        image::ImageFormat::Png=>apidata::png_resolution(bytes),
+        image::ImageFormat::Jpeg=>apidata::jpeg_resolution(bytes),
+        image::ImageFormat::Tiff=>apidata::tiff_resolution(bytes),
+        image::ImageFormat::OpenExr=>apidata::exr_resolution(bytes),
+        _=>None,
+    }.unwrap_or(pixels.resolution);
     Ok(pixels)
+}
+
+fn rgba8_flipped<const N: usize>(source: &[u8], width: usize, height: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    let mut out = vec![0.; width * height * 4];
+    out.par_chunks_exact_mut(width * 4).zip(source.par_chunks_exact(width * N).rev())
+        .for_each(|(out, src)| {
+            for (out, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<N>().0) {
+                *out = [
+                    f32::from(src[0]) / 255.,
+                    f32::from(src[1]) / 255.,
+                    f32::from(src[2]) / 255.,
+                    if N == 4 { f32::from(src[3]) / 255. } else { 1. },
+                ];
+            }
+        });
+    out
+}
+
+/// Blender's in-memory scanline writer leaves the offset table empty. The
+/// chunks themselves are complete, so decode them in file order without seeking.
+fn decode_streamed_scanline_exr(bytes: &[u8], limits: &image::Limits) -> Result<Option<ImagePixels>> {
+    use exr::block::reader::ChunksReader;
+    use exr::image::read::image::{LayersReader, ReadLayers};
+    use exr::meta::BlockDescription;
+    use exr::prelude::{ReadChannels, Vec2};
+
+    let error = |error: exr::error::Error| ShimError::invalid(format!("cannot decode image: {error}"));
+    let mut cursor = Cursor::new(bytes);
+    let meta = exr::meta::MetaData::read_from_buffered(&mut cursor, false).map_err(error)?;
+    let [header] = meta.headers.as_slice() else { return Ok(None); };
+    if header.deep || !matches!(header.blocks, BlockDescription::ScanLines) {
+        return Ok(None);
+    }
+    let Some(table_len) = header.chunk_count.checked_mul(size_of::<u64>()) else { return Ok(None); };
+    let Some(start) = usize::try_from(cursor.position()).ok() else { return Ok(None); };
+    let Some(table) = bytes.get(start..start.saturating_add(table_len)) else { return Ok(None); };
+    if table.is_empty() || table.iter().any(|&b| b != 0) {
+        return Ok(None);
+    }
+    let window = header.shared_attributes.display_window;
+    let [width, height] = [window.size.width(), window.size.height()].map(|n| u32::try_from(n)
+        .map_err(|_| ShimError::range("EXR dimensions exceed the supported integer range")));
+    let (width, height) = (width?, height?);
+    let count = rgba_len(width, height)?;
+    if limits.max_image_width.is_some_and(|max| width > max)
+        || limits.max_image_height.is_some_and(|max| height > max)
+        || limits.max_alloc.is_some_and(|max| count as u64 > max / size_of::<f32>() as u64)
+    {
+        return Err(ShimError::range("decoded EXR image exceeds the allocation limit"));
+    }
+    let has_alpha = header.channels.find_index_of_channel(&"A".into()).is_some();
+    let offset = header.own_attributes.layer_position - window.position;
+    let reader = exr::block::read(Cursor::new(bytes), false).map_err(error)?;
+    let spec = exr::prelude::read().no_deep_data().largest_resolution_level().rgba_channels(
+        |_, _| vec![0.; count],
+        |pixels: &mut Vec<f32>, pos: Vec2<usize>, (r, g, b, a): (f32, f32, f32, f32)| {
+            let Vec2(x, y) = pos.to_i32() + offset;
+            if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
+                let i = ((height as usize - 1 - y as usize) * width as usize + x as usize) * 4;
+                pixels[i..i + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        },
+    ).first_valid_layer();
+    let mut layers = spec.create_layers_reader(reader.headers()).map_err(error)?;
+    reader.all_chunks(false).map_err(error)?
+        .decompress_parallel(false, |meta, block| layers.read_block(&meta.headers, block))
+        .map_err(error)?;
+    let mut pixels = ImagePixels::new(width, height, layers.into_layers().channel_data.pixels)?;
+    pixels.depth = if has_alpha { 128 } else { 96 };
+    pixels.resolution = apidata::exr_resolution(bytes).unwrap_or(pixels.resolution);
+    Ok(Some(pixels))
 }
 
 /// Encode bottom-row-first RGBA f32 pixels with the image crate.
@@ -300,7 +411,7 @@ pub(super) fn write_path_in_edit(e: &mut Edit<'_>, key: Key, owner: u64, ty: &st
     Ok(())
 }
 
-fn read_packed_file(owner: Value<'_>, packed_old: u64) -> Result<Option<Vec<u8>>> {
+fn read_packed_file(owner: Value<'_>, packed_old: u64) -> Result<Option<(Value<'_>, &[u8])>> {
     if packed_old == 0 {
         return Ok(None);
     }
@@ -320,7 +431,7 @@ fn read_packed_file(owner: Value<'_>, packed_old: u64) -> Result<Option<Vec<u8>>
     let size =
         usize::try_from(size).map_err(|_| ShimError::range("PackedFile size out of range"))?;
     if size == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((packed, &[])));
     }
     let data = packed
         .data("data")
@@ -328,7 +439,7 @@ fn read_packed_file(owner: Value<'_>, packed_old: u64) -> Result<Option<Vec<u8>>
     let bytes = data
         .get(..size)
         .ok_or_else(|| ShimError::invalid("PackedFile data is shorter than its size"))?;
-    Ok(Some(bytes.to_vec()))
+    Ok(Some((packed, bytes)))
 }
 
 fn set_text_lines_in(e: &mut Edit<'_>, key: Key, lines: &[Vec<u8>]) -> Result<()> {
@@ -450,7 +561,7 @@ fn remove_image_packs(e: &mut Edit<'_>, key: Key, tile: Option<i64>) -> Result<(
     Ok(())
 }
 
-fn set_image_packed_bytes_in(
+pub(super) fn set_image_packed_bytes_in(
     e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, tile: Option<i64>,
 ) -> Result<()> {
     if path.as_bytes().contains(&0) {
@@ -716,6 +827,39 @@ impl NativeEngine {
         lower.ends_with(".exr") || lower.ends_with(".hdr")
     }
 
+    pub fn editor_image_set_views(
+        &mut self, image: Handle, format: i64, stereo: [i64; 4], views: &[(String, String)],
+    ) -> Result<()> {
+        self.writable(image)?;
+        let record = self.value(image)?;
+        let obsolete = record.list("views").map(|v| Key::data(image.owner(), v.old())).collect::<Vec<_>>();
+        let stereo_old = record.ptr("stereo3d_format");
+        let flag = record.int("flag");
+        self.edit(|e| {
+            for key in obsolete {
+                e.unlink(image.key, "views", key)?;
+                e.delete(key)?;
+            }
+            e.int(image.key, "flag", flag | (1 << 14))?;
+            e.int(image.key, "views_format", format)?;
+            if format == 1 {
+                let key = if stereo_old == 0 { e.add(image.owner(), "Stereo3dFormat", 1)? }
+                    else { Key::data(image.owner(), stereo_old) };
+                for (field, value) in ["flag", "display_mode", "anaglyph_type", "interlace_type"].into_iter().zip(stereo) {
+                    e.int(key, field, value)?;
+                }
+                e.ptr(image.key, "stereo3d_format", key.old)?;
+            }
+            for (name, path) in views {
+                let key = e.add(image.owner(), "ImageView", 1)?;
+                e.string(key, "name", name)?;
+                e.string(key, "filepath", path)?;
+                e.push(image.key, "views", key)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_image_external_meta(
         &mut self,
         image: Handle,
@@ -859,6 +1003,30 @@ impl NativeEngine {
     }
 
     pub fn image_packed_bytes(&self, image: Handle) -> Result<Option<Vec<u8>>> {
+        Ok(self.image_packed_file(image)?.map(|(_, bytes)| bytes.to_vec()))
+    }
+
+    pub(super) fn image_packed_slice(&self, image: Handle) -> Result<Option<&[u8]>> {
+        Ok(self.image_packed_file(image)?.map(|(_, bytes)| bytes))
+    }
+
+    /// Own the payload backing, not a copy of the packed bytes, for deferred decoding.
+    pub fn image_shared_packed_bytes(&self, image: Handle) -> Result<Option<(ba_blend::codec::BlockPayload, usize)>> {
+        let Some((packed, bytes)) = self.image_packed_file(image)? else { return Ok(None); };
+        let payload = if bytes.is_empty() {
+            Vec::new().into()
+        } else {
+            let owner = self.value(image)?.old();
+            if let Some(payload) = packed.file().shared_local_payload(owner, packed.ptr("data")) {
+                payload
+            } else {
+                bytes.to_vec().into()
+            }
+        };
+        Ok(Some((payload, bytes.len())))
+    }
+
+    fn image_packed_file(&self, image: Handle) -> Result<Option<(Value<'_>, &[u8])>> {
         let value = self.value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
@@ -937,7 +1105,159 @@ impl NativeEngine {
         self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path, None))
     }
 
+    pub(crate) fn image_tile_pixels_for_view_with(
+        &self, image: Handle, tile: u32, view: Option<&str>, resolve: impl Fn(&str) -> Result<Option<PathBuf>>,
+    ) -> Result<ImagePixels> {
+        let record = self.value(image)?;
+        let view = view.unwrap_or("left");
+        let selected = if record.int("flag") & (1<<14) != 0 && record.int("views_format") == 0 {
+            record.list("views").enumerate().find(|(_,v)| v.string("name") == view)
+        } else { None };
+        let index = selected.map_or(0,|(index,_)| index as i64);
+        let image_pixels = if let Some(packed) = record.list("packedfiles")
+            .find(|p| p.int("view") == index && p.int("tile_number") == i64::from(tile))
+            .and_then(|p| p.follow("packedfile"))
+            && let Some(bytes) = packed.data("data").and_then(|data| data.get(..packed.int("size") as usize))
+        {
+            decode_image_pixels(bytes)?
+        } else {
+            let path = selected.map(|(_,v)| v.string("filepath")).filter(|path| !path.is_empty());
+            let path = path.map_or_else(|| self.image_filepath(image),|path| Ok(path.to_owned()))?;
+            let path = image_udim_path(path,tile);
+            let resolved = resolve(&path)?.ok_or_else(|| ShimError::missing(format!("missing image tile {tile} at {path}")))?;
+            decode_image_pixels(&std::fs::read(resolved)?)?
+        };
+        if record.int("flag") & (1<<14) != 0 && record.int("views_format") == 1
+            && let Some(format) = record.follow("stereo3d_format")
+        {
+            let is_float = image_pixels.depth > 32;
+            split_stereo_image(image_pixels,format,view,is_float)
+        } else { Ok(image_pixels) }
+    }
+
+    pub fn image_pixels_for_view(&self, image: Handle, view: Option<&str>) -> Result<ImagePixels> {
+        self.image_pixels_for_view_with(image, view, |name| resolve_document_image(&self.doc.path, name))
+    }
+
+    /// Allow the caller to authorize the resolved view's external input before any read.
+    pub fn image_pixels_for_view_with(
+        &self, image: Handle, view: Option<&str>, resolve: impl Fn(&str) -> Result<Option<PathBuf>>,
+    ) -> Result<ImagePixels> {
+        let record = self.value(image)?;
+        if record.int("flag") & (1 << 14) == 0 { return self.image_pixels_with(image, &resolve); }
+        let view = view.unwrap_or("left");
+        if record.int("views_format") == 1 {
+            let pixels = self.image_pixels_with(image, &resolve)?;
+            let Some(format) = record.follow("stereo3d_format") else { return Ok(pixels); };
+            return split_stereo_image(pixels, format, view, self.image_is_float(image));
+        }
+        let views = record.list("views");
+        if let Some((index, selected)) = views.enumerate().find(|(_, v)| v.string("name") == view) {
+            if let Some(packed) = record.list("packedfiles").find(|p| p.int("view") == index as i64)
+                .and_then(|p| p.follow("packedfile"))
+                && let Some(bytes) = packed.data("data").and_then(|b| b.get(..packed.int("size") as usize))
+            {
+                return decode_image_pixels(bytes);
+            }
+            if let Some(path) = resolve(selected.string("filepath"))? {
+                return decode_image_pixels(&std::fs::read(path)?);
+            }
+            return Err(ShimError::missing(format!("Image '{}' has no pixels for view '{view}'", record.id_name())));
+        }
+        self.image_pixels_with(image, &resolve)
+    }
+}
+
+pub fn image_udim_path(mut path: String, tile: u32) -> String {
+    let offset = tile.saturating_sub(1001);
+    if path.contains("<UDIM>") || path.contains("<UVTILE>") {
+        return path.replace("<UDIM>",&tile.to_string()).replace("<UVTILE>",&format!("u{}_v{}",offset%10+1,offset/10+1));
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let begin = path.len()-name.len();
+    let end = begin+name.rfind('.').unwrap_or(name.len());
+    if end >= begin+4
+        && (end == begin+4 || !path.as_bytes()[end-5].is_ascii_digit())
+        && path.get(end-4..end).and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (1001..=2000).contains(&n))
+    {
+        path.replace_range(end-4..end,&tile.to_string());
+    }
+    path
+}
+
+pub(crate) fn split_stereo_image(
+    mut image_data: ImagePixels, format: ba_blend::Value<'_>, view: &str, is_float: bool,
+) -> Result<ImagePixels> {
+            let right = (view == "right") as usize;
+            let mode = format.int("display_mode");
+            let flags = format.int("flag");
+            let (w, h) = (image_data.width as usize, image_data.height as usize);
+            match mode {
+                0 => {
+                    let eyes = match format.int("anaglyph_type") { 1 => [1, 0, 1], 2 => [0, 0, 1], _ => [0, 1, 1] };
+                    for pixel in image_data.rgba.as_chunks_mut::<4>().0 {
+                        for c in 0..3 { if eyes[c] != right { pixel[c] = 0.; } }
+                    }
+                }
+                1 => {
+                    let interlace = format.int("interlace_type");
+                    let eye = right ^ (flags & 1) as usize ^ (!is_float) as usize;
+                    for (i, pixel) in image_data.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let parity = match interlace { 0 => i / w, 1 => i % w, _ => i % w + i / w };
+                        if parity & 1 != eye { *pixel = [0.; 4]; }
+                    }
+                }
+                2 => image_data.rgba.fill(0.),
+                3 | 4 => {
+                    let horizontal = mode == 3;
+                    let half = if horizontal { (flags & 2 != 0) as usize ^ right } else { 1 - right };
+                    let squeezed = flags & 4 != 0;
+                    if squeezed {
+                        let mut resampled = Vec::with_capacity(image_data.rgba.len());
+                        for y in 0..h {
+                            for x in 0..w {
+                                let i = if horizontal { x + half * w } else { y + half * h };
+                                let limit = if horizontal { w } else { h };
+                                let pos = (i as f32 * 0.5 - 0.25).clamp(0., (limit - 1) as f32);
+                                let a = pos as usize;
+                                let b = (a + 1).min(limit - 1);
+                                let offset = |k| (if horizontal { y * w + k } else { k * w + x }) * 4;
+                                let blend = pos.fract();
+                                for c in 0..4 {
+                                    resampled.push(image_data.rgba[offset(a) + c] * (1. - blend) + image_data.rgba[offset(b) + c] * blend);
+                                }
+                            }
+                        }
+                        image_data.rgba = resampled;
+                    } else if horizontal && w >= 2 {
+                        let width = w / 2;
+                        for y in 0..h {
+                            let start = (y * w + width * half) * 4;
+                            image_data.rgba.copy_within(start..start + 4 * width, y * 4 * width);
+                        }
+                        image_data.width = width as u32;
+                        image_data.rgba.truncate(width * h * 4);
+                    } else if !horizontal && h >= 2 {
+                        let height = h / 2;
+                        let count = height * w * 4;
+                        image_data.rgba.copy_within(half * count..(half + 1) * count, 0);
+                        image_data.height = height as u32;
+                        image_data.rgba.truncate(count);
+                    } else { return Err(ShimError::value("stereo image is too small to contain both eyes")); }
+                }
+                _ => return Err(ShimError::value("unknown stereo display format")),
+            }
+    Ok(image_data)
+}
+
+impl NativeEngine {
     pub fn image_pixels(&self, image: Handle) -> Result<ImagePixels> {
+        self.image_pixels_with(image, &|name| resolve_document_image(&self.doc.path, name))
+    }
+
+    fn image_pixels_with(
+        &self, image: Handle, resolve: &impl Fn(&str) -> Result<Option<PathBuf>>,
+    ) -> Result<ImagePixels> {
         let value = self.value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
@@ -953,9 +1273,7 @@ impl NativeEngine {
         if let Some(pixels) = self.apidata_inline_image(image)? {
             return Ok(pixels);
         }
-        if !path.is_empty()
-            && let Some(file) = resolve_document_image(&self.doc.path, &path)?
-        {
+        if !path.is_empty() && let Some(file) = resolve(&path)? {
             let bytes = std::fs::read(file)?;
             return decode_image_pixels(&bytes);
         }
@@ -1072,6 +1390,28 @@ mod tests {
                 "pixel mismatch: {left} vs {right}"
             );
         }
+    }
+
+    #[test]
+    fn streamed_scanline_exr_preserves_float_rgba_and_row_order() {
+        use exr::{meta::MetaData, prelude::*};
+        let mut bytes = Cursor::new(Vec::new());
+        let layer = Layer::new(
+            (3, 2),
+            LayerAttributes::default(),
+            Encoding { blocks: Blocks::ScanLines, compression: Compression::Uncompressed, line_order: LineOrder::Increasing },
+            SpecificChannels::rgba(|Vec2(x, y)| (x as f32 * 0.4, y as f32 * 0.8, 1.25f32, 0.3f32 + y as f32 * 0.2)),
+        );
+        Image::from_layer(layer).write().to_buffered(&mut bytes).unwrap();
+        bytes.set_position(0);
+        let meta = MetaData::read_from_buffered(&mut bytes, false).unwrap();
+        let start = bytes.position() as usize;
+        let mut bytes = bytes.into_inner();
+        bytes[start..start + meta.headers[0].chunk_count * 8].fill(0);
+        let decoded = ImagePixels::from_encoded(&bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.depth), (3, 2, 128));
+        assert_eq!(&decoded.rgba[0..4], &[0., 0.8, 1.25, 0.5]);
+        assert_eq!(&decoded.rgba[20..24], &[0.8, 0., 1.25, 0.3]);
     }
 
     #[test]

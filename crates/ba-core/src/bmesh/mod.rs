@@ -7,10 +7,46 @@ use serde_json::Value;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod attrs;
+/// Blender's polyfill beautify on the ear-clipped triangles of one face.
+pub fn beautify_triangles(
+    tris: &mut [[usize; 3]],
+    position: impl Fn(usize) -> glam::Vec3,
+    normal: glam::Vec3,
+) {
+    topology::improve(tris, position, normal);
+}
+
 mod bevel;
+mod bridge_edit;
+mod bullet_hull;
+pub(crate) use bullet_hull::hull_faces;
+mod circularize;
+pub use circularize::CircularizeOptions;
 mod deform;
+mod edge_loop_edit;
 mod edit_topology;
-mod local_edit;
+pub use edge_loop_edit::{
+    AnnotationFit, CurveOptions, Elevation, curve_selected_loops, fit_annotation,
+    relax_selected_edges, space_selected_edges,
+};
+mod editor_topology;
+mod face_edgenet;
+mod grid_fill_edit;
+mod heap;
+mod weld_normals;
+pub(crate) mod winding;
+pub(crate) use heap::Heap;
+mod sculpt_trim;
+mod intersect_edit;
+mod intersect_exact;
+pub(crate) use intersect_exact::{ExactBoolean,ExactOverlapCache};
+pub use intersect_edit::{FloatIntersection, IntersectionSeparation};
+pub(crate) use intersect_edit::{FloatMeshInput, FloatMeshOutput};
+mod knife_edit;
+pub use knife_edit::KnifeGesture;
+mod mirror_edit;
+mod rip_edit;
+mod ring_subdivide;
 mod planar_dissolve;
 mod region;
 mod script_faces;
@@ -29,8 +65,8 @@ pub mod uv;
 pub use attrs::MeshAttrs;
 pub use script_faces::JoinTriangleLimits;
 pub use script_wireframe::WireframeOptions;
-pub use local_edit::EditCage;
 pub use selection::EditSelection;
+pub(crate) use selection::{LoopTopology, walk_loops};
 
 pub type Edge = [usize; 2];
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +92,18 @@ pub struct Mesh {
 
 fn key(a: usize, b: usize) -> Edge {
     [a.min(b), a.max(b)]
+}
+
+/// The two orthonormal projection axes perpendicular to a unit normal.
+pub(crate) fn ortho_basis(n: Vec3) -> [Vec3; 2] {
+    let f = n.x * n.x + n.y * n.y;
+    if f > f32::EPSILON {
+        let d = 1. / f.sqrt();
+        let x = Vec3::new(n.y * d, -n.x * d, 0.);
+        [x, Vec3::new(-n.z * x.y, n.z * x.x, n.x * x.y - n.y * x.x)]
+    } else {
+        [Vec3::new(if n.z < 0. { -1. } else { 1. }, 0., 0.), Vec3::Y]
+    }
 }
 
 // BMesh index limits keep each endpoint within 32 bits.
@@ -399,14 +447,14 @@ impl Mesh {
             | "flip_normals" | "dissolve_faces" | "solidify" => Domain::Face,
             "bevel" if op["affect"] == "VERTICES" => Domain::Vert,
             "subdivide" | "bevel" | "dissolve_edges" | "bridge_loops" | "fill"
-            | "grid_fill" | "loop_cut" => Domain::Edge,
+            | "grid_fill" | "loop_cut" | "triangle_fill" => Domain::Edge,
             "delete" => match op["type"].as_str().unwrap_or("VERT") {
                 "VERT" => Domain::Vert,
                 "EDGE" | "EDGE_FACE" | "ONLY_EDGE" => Domain::Edge,
                 "FACE" | "ONLY_FACE" => Domain::Face,
                 kind => bail!("unsupported delete type '{kind}'"),
             },
-            "merge_by_distance" | "weld_verts" | "merge" | "contextual_create" | "bisect" | "dissolve_verts"
+            "merge_by_distance" | "weld_verts" | "merge" | "bisect" | "dissolve_verts"
             | "dissolve_limited" | "dissolve_degenerate" | "spin" | "symmetrize"
             | "smooth" | "noise_displace" | "scale_verts" | "transform" | "gaussian_deform" => Domain::Vert,
             _ => bail!("unknown bmesh op {name}"),
@@ -430,20 +478,36 @@ impl Mesh {
                 }
             }
             "recalc_normals" => {
-                self.orient(&sel.ids)?;
+                // The edit operator follows Blender's outermost-face rule and loop order.
+                if flag(op, "bmesh", false) {
+                    let faces: Vec<usize> = sel.ids.iter().copied().collect();
+                    self.apply_bm(crate::blend_bridge::BmEditOp::RecalcNormals { faces: &faces })?;
+                } else {
+                    self.orient(&sel.ids)?;
+                }
                 if flag(op, "inside", false) {
                     self.flip_faces(&sel.ids);
                 }
             }
             "flip_normals" => self.flip_faces(&sel.ids),
-            "merge_by_distance" => self.weld(
-                &sel.ids,
-                number(op, "distance", 0.0001),
-                flag(op, "use_centroid", false),
-            )?,
+            "merge_by_distance" => {
+                let anchors: Option<BTreeSet<usize>> = flag(op, "use_unselected", false)
+                    .then(|| (0..self.positions.len()).filter(|v| !sel.ids.contains(v)).collect());
+                // Custom normals travel through the weld as object space vectors.
+                let sharpen = flag(op, "sharp_from_normals", false) && self.normals_to_vectors()?.is_some();
+                self.weld(
+                    &sel.ids,
+                    number(op, "distance", 0.0001),
+                    flag(op, "use_centroid", false),
+                    anchors.as_ref(),
+                )?;
+                if sharpen {
+                    self.normals_from_vectors(true)?;
+                }
+            }
             "weld_verts" => self.weld_explicit(op)?,
             "merge" => self.merge_selected(op, &sel.ids)?,
-            "contextual_create" => self.contextual_create(&sel.ids)?,
+            "triangle_fill" => self.triangle_fill_edit(flag(op, "use_beauty", true), &sel.ids)?,
             "delete" => self.delete_selected(op, &sel)?,
             "dissolve_edges" | "dissolve_faces" | "dissolve_limited" | "dissolve_verts" => {
                 self.dissolve(op, &sel)?;
@@ -499,7 +563,7 @@ impl Mesh {
             if n < 3 {
                 continue;
             }
-            let fnorm = face.area(&self.positions).normalize_or_zero();
+            let fnorm = winding::face_normal(n, face.corners.iter().map(|corner| self.positions[corner.vertex]));
             if fnorm == Vec3::ZERO {
                 continue;
             }
@@ -509,11 +573,13 @@ impl Mesh {
                 let next = self.positions[face.corners[(i + 1) % n].vertex];
                 let e1 = (prev - curr).normalize_or_zero();
                 let e2 = (next - curr).normalize_or_zero();
-                let angle = e1.dot(e2).clamp(-1.0, 1.0).acos();
+                let angle = crate::blend_bridge::corner_angle(e1.dot(e2));
                 normals[face.corners[i].vertex] += fnorm * angle;
             }
         }
-        normals.iter_mut().for_each(|v| *v = v.normalize_or_zero());
+        for (normal, position) in normals.iter_mut().zip(&self.positions) {
+            *normal = normal.try_normalize().unwrap_or_else(|| position.normalize_or_zero());
+        }
         normals
     }
 }

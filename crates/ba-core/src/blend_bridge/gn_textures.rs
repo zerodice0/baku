@@ -91,18 +91,17 @@ fn voronoi_metric(dim: usize, a: [f32; 4], b: [f32; 4], metric: i32, exponent: f
         }
         // MINKOWSKI
         _ => {
-            let exp = exponent.max(1e-6);
             let mut s = 0.0f32;
             for i in 0..dim {
-                s += (b[i] - a[i]).abs().powf(exp);
+                s += (b[i] - a[i]).abs().powf(exponent);
             }
-            s.powf(1.0 / exp)
+            s.powf(1.0 / exponent)
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::blend_bridge::eval) struct VoronoiOut {
+pub(crate) struct VoronoiOut {
     pub distance: f32,
     pub color: [f32; 4],
     pub position: [f32; 4],
@@ -110,7 +109,7 @@ pub(in crate::blend_bridge::eval) struct VoronoiOut {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::blend_bridge::eval) struct VoronoiParams {
+pub(crate) struct VoronoiParams {
     pub dim: usize,
     pub feature: i32,
     pub metric: i32,
@@ -403,7 +402,7 @@ fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
 }
 
 /// Evaluate Blender's fractal Voronoi texture at `coord` (already scaled by `scale`).
-pub(in crate::blend_bridge::eval) fn eval_voronoi(
+pub(crate) fn eval_voronoi(
     coord: [f32; 4],
     scale: f32,
     detail: f32,
@@ -415,10 +414,9 @@ pub(in crate::blend_bridge::eval) fn eval_voronoi(
     for v in p.iter_mut().take(params.dim) {
         *v *= scale;
     }
-    let detail = detail.clamp(0.0, 15.0);
-    let roughness = roughness.max(0.0);
-    let lac = lacunarity.max(0.0);
-    let octaves = if params.feature == 4 || roughness == 0.0 { 0 } else { detail.ceil() as usize };
+    let detail = detail.min(15.0);
+    let single = params.feature == 4 || roughness == 0. || detail == 0.;
+    let octaves = if single { 0 } else { detail.ceil() as i32 };
     let mut amp = 1.0f32;
     let mut max_amp = 0.0f32;
     let mut scale_acc = 1.0f32;
@@ -435,29 +433,34 @@ pub(in crate::blend_bridge::eval) fn eval_voronoi(
             *v *= scale_acc;
         }
         let oct = voronoi_single(q, params);
-        let is_last = i == octaves && detail.fract() > 0.0;
-        let remainder = if is_last && i > 0 { detail.fract() } else { 1.0 };
-        let w = amp * remainder;
-        let mix = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
-        if params.feature == 3 {
-            edge_normalizer = mix(edge_normalizer, max_cell_distance / scale_acc, w);
-            out_d = mix(out_d, (oct.distance / scale_acc).min(out_d), w);
-        } else {
-            out_d += oct.distance * w;
-            for k in 0..3 {
-                out_c[k] += oct.color[k] * w;
-            }
-            for k in 0..params.dim {
-                out_p[k] = mix(out_p[k], oct.position[k] / scale_acc, w);
-            }
+        if single {
+            out_d = oct.distance;
+            out_c.copy_from_slice(&oct.color[..3]);
+            out_p = oct.position;
             out_r = oct.radius;
-            max_amp += w;
-        }
-        scale_acc *= lac;
-        amp *= roughness;
-        if amp <= 1e-6 {
+            max_amp = 1.;
             break;
         }
+        let partial = i as f32 > detail;
+        let fraction = detail - detail.floor();
+        let mix = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+        let complete = |before, after| if partial { mix(before, after, fraction) } else { after };
+        if params.feature == 3 {
+            edge_normalizer = complete(edge_normalizer, mix(edge_normalizer, max_cell_distance / scale_acc, amp));
+            let distance = mix(out_d, (oct.distance / scale_acc).min(out_d), amp);
+            out_d = if partial { mix(out_d, out_d.min(distance), fraction) } else { distance };
+        } else {
+            out_d = complete(out_d, out_d + oct.distance * amp);
+            for (color, sample) in out_c.iter_mut().zip(oct.color) {
+                *color = complete(*color, *color + sample * amp);
+            }
+            for (position, sample) in out_p.iter_mut().zip(oct.position).take(params.dim) {
+                *position = complete(*position, mix(*position, sample / scale_acc, amp));
+            }
+            max_amp = complete(max_amp, max_amp + amp);
+        }
+        scale_acc *= lacunarity;
+        amp *= roughness;
     }
     if params.normalize && params.feature == 3 {
         out_d /= edge_normalizer;
@@ -480,7 +483,7 @@ pub(in crate::blend_bridge::eval) fn eval_voronoi(
 
 /// Evaluate Blender's `ShaderNodeTexWave` at `p`.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::blend_bridge::eval) fn eval_wave(
+pub(crate) fn eval_wave(
     p: [f32; 3],
     scale: f32,
     distortion: f32,
@@ -550,7 +553,7 @@ pub(in crate::blend_bridge::eval) fn eval_wave(
     }
 }
 
-fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
@@ -567,7 +570,7 @@ fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
     [h, s, max]
 }
 
-fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
     let c = v * s;
     let hp = (h.rem_euclid(1.0)) * 6.0;
     let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
@@ -589,7 +592,7 @@ fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 }
 
 /// Blender's `ramp_blend` (`ShaderNodeMix` with `data_type = RGBA`).
-pub(in crate::blend_bridge::eval) fn mix_color(
+pub(crate) fn mix_color(
     blend_type: i32,
     fac: f32,
     a: [f32; 4],

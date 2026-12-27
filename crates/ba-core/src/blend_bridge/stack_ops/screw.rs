@@ -211,6 +211,7 @@ pub(super) fn apply(
     }
     super::stack_geometry::edges(&mut out)?;
     remap.attributes(&mesh, &mut out);
+    out.material_indices.resize(out.face_count(), 0);
     if remap.face.contains(&NEW) {
         out.sharp_face.resize(out.face_count(), false);
         for (f, src) in remap.face.iter().enumerate() {
@@ -262,7 +263,7 @@ pub(super) fn apply(
     if !pairs.is_empty() {
         let (data, slots) = weld::materials(file, object, &mesh)?;
         return weld::with_normals(&out, |out| {
-            gn_merge::weld_mesh_pairs(file, out, &data, &slots, false, &pairs)
+            gn_merge::weld_mesh_pairs(file, out, &data, &slots, false, &pairs, false)
         });
     }
     Ok(out)

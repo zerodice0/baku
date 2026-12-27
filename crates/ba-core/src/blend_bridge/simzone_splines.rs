@@ -236,6 +236,7 @@ pub(super) fn evaluated_attributes<'a>(
     let mut out = Geo {
         complete: geo.complete,
         materials: geo.materials.clone(),
+        groups: geo.groups.clone(),
         ..Geo::default()
     };
     let mut offsets = Vec::with_capacity(curves.ends.len());
@@ -302,7 +303,7 @@ pub(super) fn evaluated_attributes<'a>(
                 }
             }
             3 => {
-                let order = int(geo, "nurbs_order", spline, 4).clamp(0, 16) as usize;
+                let order = int(geo, "nurbs_order", spline, 4).clamp(0, i8::MAX as i32) as usize;
                 let mode = int(geo, "knots_mode", spline, 0);
                 let nurbs_weights = geo.attr("nurbs_weight").and_then(|a| match &a.data {
                     Data::Float(v) => Some(v),
@@ -315,6 +316,7 @@ pub(super) fn evaluated_attributes<'a>(
                     mode,
                     resolution,
                     nurbs_weights.map(Vec::as_slice),
+                    curves.knots.get(&spline).map(Rc::as_ref),
                     |row| push(row.iter().map(|&(i, w)| pos(i) * w).sum(), row),
                 )? {
                     for i in r {
@@ -334,7 +336,38 @@ pub(super) fn evaluated_attributes<'a>(
     out.curves = Some(mesh_nodes::CurveLayout {
         ends: offsets,
         cyclic: curves.cyclic.clone(),
+        knots:curves.knots.iter().filter(|&(i,_)|!selected_at(*i)).map(|(&i,k)|(i,k.clone())).collect(),
     });
+    if !geo.weights.is_empty() {
+        let mut sums = vec![0.; geo.groups.len()];
+        let mut used = vec![false; geo.groups.len()];
+        let mut touched = Vec::new();
+        out.weights.reserve(samples.len());
+        for sample in &samples {
+            let row = &weights[sample.start..sample.start + sample.count];
+            if let [(i, _)] = row {
+                out.weights.push(geo.weights[*i].clone());
+                continue;
+            }
+            for &(point, factor) in row {
+                for &(group, weight) in &geo.weights[point] {
+                    let g = group as usize;
+                    if !used[g] {
+                        used[g] = true;
+                        touched.push(group);
+                    }
+                    sums[g] += factor * weight;
+                }
+            }
+            touched.sort_unstable();
+            out.weights.push(touched.drain(..).filter_map(|group| {
+                let g = group as usize;
+                used[g] = false;
+                let weight = std::mem::take(&mut sums[g]).clamp(0., 1.);
+                (weight > 0.).then_some((group, weight))
+            }).collect());
+        }
+    }
     let keep = |ty| (0..curves.ends.len()).any(|i| !selected_at(i) && int(geo, "curve_type", i, 0) == ty);
     for attr in &geo.attrs {
         let type_specific = match attr.name.as_str() {
@@ -547,7 +580,8 @@ pub(super) fn trim(
     let positions = interpolate_samples(&Data::Vector(geo.positions.clone()), &samples, &weights);
     let Data::Vector(positions) = positions else { unreachable!() };
     out.positions = positions;
-    out.curves = Some(mesh_nodes::CurveLayout { ends, cyclic: cyclic_out });
+    let knots=layout.knots.iter().filter(|&(i,_)|!selected(*i)).map(|(&i,k)|(i,k.clone())).collect();
+    out.curves = Some(mesh_nodes::CurveLayout { ends, cyclic: cyclic_out, knots });
     for attr in &geo.attrs {
         let data = if attr.domain == Domain::Face {
             attr.data.clone()
@@ -605,6 +639,8 @@ pub(super) fn subdivide(geo: &Geo, cuts: &[i32], budget: &mut usize) -> Result<G
     for (i, &cyclic) in curves.cyclic.iter().enumerate() {
         let r = spline_range(curves, i);
         let ty = int(geo, "curve_type", i, 0);
+        ensure!(!curves.knots.contains_key(&i) || cuts[r.clone()].iter().all(|&c|c<=0),
+            "subdivision of custom-knot NURBS");
         let wrap = |j| if j == r.end { r.start } else { j };
         for a in r.clone() {
             let b = wrap(a + 1);
@@ -634,7 +670,7 @@ pub(super) fn subdivide(geo: &Geo, cuts: &[i32], budget: &mut usize) -> Result<G
         }
         ends.push(samples.len());
     }
-    out.curves = Some(mesh_nodes::CurveLayout { ends, cyclic: curves.cyclic.clone() });
+    out.curves = Some(mesh_nodes::CurveLayout { ends, cyclic: curves.cyclic.clone(), knots:curves.knots.clone() });
     for attr in &geo.attrs {
         let data = if attr.domain == Domain::Face { attr.data.clone() } else { interpolate_samples(&attr.data, &samples, &weights) };
         out.set_attr(&attr.name,attr.domain,data,attr.storage);
@@ -690,12 +726,10 @@ fn nurbs(
     mode: i32,
     resolution: usize,
     weights: Option<&[f32]>,
+    custom:Option<&[f32]>,
     mut sample: impl FnMut(&[(usize, f32)]) -> Result<()>,
 ) -> Result<bool> {
-    ensure!(
-        (0..=3).contains(&mode),
-        "unsupported NURBS knot mode {mode}"
-    );
+    ensure!((0..=4).contains(&mode),"unsupported NURBS knot mode {mode}");
     let n = r.len();
     let bezier = matches!(mode, 2 | 3);
     let endpoint = matches!(mode, 1 | 3);
@@ -706,7 +740,13 @@ fn nurbs(
     let degree = order - 1;
     let repeat = if bezier { degree } else { 1 };
     let total = n + order + if cyclic { degree } else { 0 };
-    let mut knots = vec![0.0; total];
+    let mut knots=if mode==4 {
+        let values=custom.filter(|k|k.len()==n+order).context("missing custom NURBS knots")?;
+        let mut values=values.to_vec();
+        if cyclic {ba_blend::grease_pencil::extend_cyclic_knots(&mut values,order);}
+        values
+    }else{vec![0.;total]};
+    if mode!=4 {
     let tail = if cyclic {
         2 * order - 1
     } else if endpoint {
@@ -732,11 +772,12 @@ fn nurbs(
     for i in 0..tail {
         knots[total - tail + i] = current + knots[i] - knots[0];
     }
+    }
+    let mut left = [0.0; i8::MAX as usize];
+    let mut right = [0.0; i8::MAX as usize];
+    let mut w = [0.0; i8::MAX as usize];
+    let mut row = [(0, 0.0); i8::MAX as usize];
     let mut emit = |span: usize, t: f32| -> Result<()> {
-        let mut left = [0.0; 16];
-        let mut right = [0.0; 16];
-        let mut w = [0.0; 16];
-        let mut row = [(0, 0.0); 16];
         w[0] = 1.0;
         for j in 1..=degree {
             left[j] = t - knots[span + 1 - j];

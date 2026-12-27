@@ -16,7 +16,9 @@ pub(super) mod author;
 pub(super) mod bake;
 mod bvh;
 mod apimesh;
-mod pose_action;
+pub(super) mod pose_action;
+mod handles;
+use handles::fcurve_handles;
 
 const DEFAULT_FRAME_START: f32 = -1_048_574.0;
 const DEFAULT_FRAME_END: f32 = 1_048_574.0;
@@ -245,7 +247,7 @@ fn read_addr(e: &mut Edit<'_>, key: Key, field: &str) -> Result<u64> {
 
 /// Read a raw pointer array belonging to a file value (an ID or one of its
 /// owned records). The array itself is an untyped DATA block.
-fn value_addr_array(file: &Blend<'_>, value: Value<'_>, field: &str, num_field: &str) -> Vec<u64> {
+pub(super) fn value_addr_array(file: &Blend<'_>, value: Value<'_>, field: &str, num_field: &str) -> Vec<u64> {
     let count = value.int(num_field);
     if count <= 0 {
         return Vec::new();
@@ -261,7 +263,7 @@ fn value_addr_array(file: &Blend<'_>, value: Value<'_>, field: &str, num_field: 
         .collect()
 }
 
-fn write_ptr_array(
+pub(super) fn write_ptr_array(
     e: &mut Edit<'_>,
     namespace_owner: u64,
     key: Key,
@@ -291,7 +293,7 @@ fn write_ptr_array(
 
 /// Write an inline character array or allocate a separate raw C string when
 /// the SDNA field is a pointer. Returns the allocated address (or 0 inline).
-fn write_text_field(
+pub(super) fn write_text_field(
     e: &mut Edit<'_>,
     namespace_owner: u64,
     key: Key,
@@ -331,7 +333,7 @@ fn write_text_field(
     Ok(0)
 }
 
-fn fcurve_path_field(file: &Blend<'_>) -> Result<&'static str> {
+pub(super) fn fcurve_path_field(file: &Blend<'_>) -> Result<&'static str> {
     if has_field(file, "FCurve", "rna_path") {
         Ok("rna_path")
     } else if has_field(file, "FCurve", "rna_path_ptr") {
@@ -446,193 +448,13 @@ fn is_auto_handle(ty: u8) -> bool {
     matches!(ty, 1 | 4)
 }
 
-/// A clamped extremum fixes the derivative and closes the preceding spline.
-#[derive(Default)]
-struct ContAccel {
-    slopes: Vec<Option<f32>>,
-    rows: Vec<[f64; 3]>,
-    first: usize,
+fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Result<Key> {
+    create_bezts_for(e, namespace_owner, keys, true, false, true)
 }
 
-impl ContAccel {
-    fn extend(&mut self, keys: &[KeyData]) {
-        let previous = self.slopes.len();
-        self.slopes.resize(keys.len(), None);
-        for last in previous.saturating_sub(1).max(1)..keys.len().saturating_sub(1) {
-            let [left, k, right] = &keys[last - 1..=last + 1] else { unreachable!() };
-            if k.handle_left_type == 4 && k.handle_right_type == 4
-                && ((k.value >= left.value && k.value >= right.value)
-                    || (k.value <= left.value && k.value <= right.value))
-            {
-                self.slopes[last] = Some(0.);
-                self.close(keys, last);
-            }
-        }
-    }
-
-    fn close(&mut self, keys: &[KeyData], last: usize) {
-        if last > self.first + 1 {
-            solve_cont_accel(
-                &keys[self.first..=last], &mut self.slopes[self.first + 1..last], &mut self.rows,
-            );
-        }
-        self.first = last;
-    }
-
-    fn finish(mut self, keys: &[KeyData]) -> Vec<Option<f32>> {
-        if keys.len() >= 2 {
-            self.close(keys, keys.len() - 1);
-        }
-        self.slopes
-    }
-}
-
-fn cont_accel_slopes(keys: &[KeyData]) -> Vec<Option<f32>> {
-    let mut state = ContAccel::default();
-    state.extend(keys);
-    state.finish(keys)
-}
-
-fn solve_cont_accel(keys: &[KeyData], slopes: &mut [Option<f32>], rows: &mut Vec<[f64; 3]>) {
-    let m = slopes.len();
-    rows.clear();
-    for r in 0..m {
-        let i = r + 1;
-        let h0 = f64::from(keys[i].frame - keys[i - 1].frame);
-        let h1 = f64::from(keys[i + 1].frame - keys[i].frame);
-        if h0 <= 0.0 || h1 <= 0.0 { return; }
-        let s0 = f64::from(keys[i].value - keys[i - 1].value) / h0;
-        let s1 = f64::from(keys[i + 1].value - keys[i].value) / h1;
-        let mut row = [
-            2.0 * (h0 + h1),
-            if r + 1 < m { h0 } else { 0.0 },
-            3.0 * (h1 * s0 + h0 * s1),
-        ];
-        if let Some(&[diag, upper, rhs]) = rows.last() {
-            let w = h1 / diag;
-            row[0] -= w * upper;
-            row[2] -= w * rhs;
-        }
-        rows.push(row);
-    }
-    let [diag, _, rhs] = rows[m - 1];
-    let mut x = rhs / diag;
-    let assign = |out: &mut Option<f32>, x: f64| {
-        let x = x as f32;
-        *out = x.is_finite().then_some(x);
-    };
-    assign(&mut slopes[m - 1], x);
-    for r in (0..m - 1).rev() {
-        let [diag, upper, rhs] = rows[r];
-        x = (rhs - upper * x) / diag;
-        assign(&mut slopes[r], x);
-    }
-}
-
-fn compute_key_handles(keys: &[KeyData], index: usize, accel: Option<f32>) -> ([f32; 2], [f32; 2]) {
-    let key = &keys[index];
-    let current = [key.frame, key.value];
-    let mut left = key.handle_left;
-    let mut right = key.handle_right;
-    let prev = index.checked_sub(1).and_then(|j| keys.get(j));
-    let next = keys.get(index + 1);
-    if prev.is_none() && next.is_none() {
-        return (left, right);
-    }
-    let p1 = prev.map_or_else(
-        || {
-            let n = next.expect("neighbor");
-            [2.0 * current[0] - n.frame, 2.0 * current[1] - n.value]
-        },
-        |p| [p.frame, p.value],
-    );
-    let p3 = next.map_or_else(
-        || {
-            let p = prev.expect("neighbor");
-            [2.0 * current[0] - p.frame, 2.0 * current[1] - p.value]
-        },
-        |n| [n.frame, n.value],
-    );
-    let dvec_a = [current[0] - p1[0], current[1] - p1[1]];
-    let dvec_b = [p3[0] - current[0], p3[1] - current[1]];
-    let len_a = if dvec_a[0] == 0.0 { 1.0 } else { dvec_a[0] };
-    let len_b = if dvec_b[0] == 0.0 { 1.0 } else { dvec_b[0] };
-    let tvec = [
-        dvec_b[0] / len_b + dvec_a[0] / len_a,
-        dvec_b[1] / len_b + dvec_a[1] / len_a,
-    ];
-    if is_auto_handle(key.handle_left_type) || is_auto_handle(key.handle_right_type) {
-        // Solve Blender's CONT_ACCEL (C2 cubic spline) slopes across auto-handle runs.
-        let slope = accel.unwrap_or(tvec[1] * 0.5);
-        let hx_left = len_a / 3.0;
-        let hx_right = len_b / 3.0;
-        if is_auto_handle(key.handle_left_type) {
-            left = [current[0] - hx_left, current[1] - slope * hx_left];
-        }
-        if is_auto_handle(key.handle_right_type) {
-            right = [current[0] + hx_right, current[1] + slope * hx_right];
-        }
-        if let (Some(prev), Some(next)) = (prev, next) {
-            let ydiff1 = prev.value - current[1];
-            let ydiff2 = next.value - current[1];
-            let mut left_violate = false;
-            let mut right_violate = false;
-            if key.handle_left_type == 4 {
-                if (ydiff1 <= 0.0 && ydiff2 <= 0.0) || (ydiff1 >= 0.0 && ydiff2 >= 0.0) {
-                    left[1] = current[1];
-                } else if ydiff1 <= 0.0 {
-                    if prev.value > left[1] {
-                        left[1] = prev.value;
-                        left_violate = true;
-                    }
-                } else if prev.value < left[1] {
-                    left[1] = prev.value;
-                    left_violate = true;
-                }
-            }
-            if key.handle_right_type == 4 {
-                if (ydiff1 <= 0.0 && ydiff2 <= 0.0) || (ydiff1 >= 0.0 && ydiff2 >= 0.0) {
-                    right[1] = current[1];
-                } else if ydiff1 <= 0.0 {
-                    if next.value < right[1] {
-                        right[1] = next.value;
-                        right_violate = true;
-                    }
-                } else if next.value > right[1] {
-                    right[1] = next.value;
-                    right_violate = true;
-                }
-            }
-            if left_violate || right_violate {
-                let h1_x = left[0] - current[0];
-                let h2_x = current[0] - right[0];
-                if left_violate && h1_x != 0.0 {
-                    right[1] = current[1] + ((current[1] - left[1]) / h1_x) * h2_x;
-                } else if right_violate && h2_x != 0.0 {
-                    left[1] = current[1] + ((current[1] - right[1]) / h2_x) * h1_x;
-                }
-            }
-        }
-    }
-    if key.handle_left_type == 2 {
-        left = [current[0] - dvec_a[0] / 3.0, current[1] - dvec_a[1] / 3.0];
-    }
-    if key.handle_right_type == 2 {
-        right = [current[0] + dvec_b[0] / 3.0, current[1] + dvec_b[1] / 3.0];
-    }
-    if prev.is_none() || next.is_none() {
-        if is_auto_handle(key.handle_left_type) {
-            left[1] = current[1];
-        }
-        if is_auto_handle(key.handle_right_type) {
-            right[1] = current[1];
-        }
-    }
-    (left, right)
-}
-
-fn create_bezts(
-    e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData], slopes: Option<Vec<Option<f32>>>,
+/// `create_bezts` for a curve whose handle settings differ from a new curve's.
+fn create_bezts_for(
+    e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData], smoothing: bool, cycle: bool, constant: bool,
 ) -> Result<Key> {
     if keys.is_empty() {
         return Err(ShimError::range("invalid keyframe count"));
@@ -650,7 +472,7 @@ fn create_bezts(
     let endian = e.file.header().endian;
     let block = e.add(namespace_owner, "BezTriple", keys.len())?;
     let bytes = e.bytes_mut(block)?;
-    let slopes = slopes.unwrap_or_else(|| cont_accel_slopes(keys));
+    let handles = fcurve_handles(keys, smoothing, cycle, constant);
     for (i, key) in keys.iter().enumerate() {
         let base = i
             .checked_mul(layout.size)
@@ -662,10 +484,10 @@ fn create_bezts(
             |q| key.frame - q.frame,
         );
         let dx1 = next.map_or(dx0, |q| q.frame - key.frame);
-        if dx0 <= 0.0 || dx1 <= 0.0 {
+        if dx0 < 0.0 || dx1 < 0.0 {
             return Err(ShimError::range("unordered keyframes"));
         }
-        let (left, right) = compute_key_handles(keys, i, slopes[i]);
+        let [left, right] = handles[i];
         let coords = [
             left[0], left[1], 0.0, key.frame, key.value, 0.0, right[0], right[1], 0.0,
         ];
@@ -719,16 +541,10 @@ pub(super) struct PendingKeyframes {
     index: i32,
     owner: AnimOwner,
     container: Container,
-    curves: Vec<(usize, ContAccel)>,
+    curves: Vec<usize>,
     covers_sample: bool,
     calls: usize,
     last_frame: f32,
-}
-
-impl PendingKeyframes {
-    fn blocks_per_call(&self) -> usize {
-        self.curves.len() + usize::from(self.container.layered)
-    }
 }
 
 fn render_curve_flags(path: &str) -> i64 {
@@ -749,7 +565,7 @@ fn create_fcurve(
     keys: &[KeyData],
 ) -> Result<NewCurve> {
     let path_field = fcurve_path_field(e.file)?;
-    let bezt_old = if keys.is_empty() { 0 } else { create_bezts(e, namespace_owner, keys, None)?.old };
+    let bezt_old = if keys.is_empty() { 0 } else { create_bezts(e, namespace_owner, keys)?.old };
     let curve = e.add(namespace_owner, "FCurve", 1)?;
     let path_old = write_text_field(e, namespace_owner, curve, "FCurve", path_field, path)?;
     e.ptr(curve, "bezt", bezt_old)?;
@@ -769,14 +585,13 @@ fn create_fcurve(
 }
 
 fn update_fcurve(e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec) -> Result<()> {
-    write_fcurve_keys(e, namespace_owner, curve, None)
-}
-
-fn write_fcurve_keys(
-    e: &mut Edit<'_>, namespace_owner: u64, curve: &mut CurveSpec, slopes: Option<Vec<Option<f32>>>,
-) -> Result<()> {
-    let bezt = create_bezts(e, namespace_owner, &curve.keys, slopes)?;
     let key = Key::data(namespace_owner, curve.addr);
+    // Staged records read as before this edit, which leaves the handle settings alone.
+    let raw = e.value(key)?;
+    let bezt = create_bezts_for(
+        e, namespace_owner, &curve.keys,
+        raw.int("auto_smoothing") != 0, author::cycle_kind(raw) != 0, raw.int("extend") == 0,
+    )?;
     e.ptr(key, "bezt", bezt.old)?;
     e.int(key, "totvert", curve.keys.len() as i64)?;
     if curve.bezt_old != 0 {
@@ -793,7 +608,12 @@ fn insert_key(keys: &mut Vec<KeyData>, key: KeyData) {
     }
     let index = keys.partition_point(|k| k.frame != key.frame && k.frame.total_cmp(&key.frame).is_lt());
     if let Some(existing) = keys.get_mut(index).filter(|k| k.frame == key.frame) {
+        // `replace_bezt_keyframe_ypos`: the handles move with the value and take its selection.
+        let dy = key.value - existing.value;
+        existing.handle_left[1] += dy;
+        existing.handle_right[1] += dy;
         existing.value = key.value;
+        (existing.f1, existing.f2, existing.f3) = (key.f1, key.f2, key.f3);
         if key.interpolation == 0 {
             existing.interpolation = 0;
         }
@@ -1126,7 +946,7 @@ fn extend_channel_group(
     for (index, &old) in groups.iter().enumerate() {
         let key = Key::data(bag.owner, old);
         let group = e.value(key)?;
-        let len = group.int("fcurve_range_length");
+        let len=read_edit_int(e,key,"fcurve_range_length")?;
         at += len;
         if group.string("name") == name {
             matched = Some(index);
@@ -1495,58 +1315,24 @@ impl NativeEngine {
             target = tree;
             namespace_owner = tree_namespace;
             if !action_path.starts_with("nodes[") {
-                let parsed = ba_blend::material::NodeTree::from_value(tree);
+                let node_path = |node: Value<'_>| {
+                    let name = node.string("name");
+                    format!("nodes[\"{}\"]", escape_rna_name(if name.is_empty() { node.string("label") } else { name }))
+                };
                 if ty == "bNodeSocket" {
-                    let found = parsed.nodes.iter().find_map(|node| {
-                        if let Some(index) = node
-                            .inputs
-                            .iter()
-                            .position(|socket| socket.old == value.old())
-                        {
-                            Some((node, "inputs", index))
-                        } else {
-                            node.outputs
-                                .iter()
-                                .position(|socket| socket.old == value.old())
-                                .map(|index| (node, "outputs", index))
-                        }
+                    let found = tree.list("nodes").filter(|node| node.ty() == "bNode").find_map(|node| {
+                        ["inputs", "outputs"].into_iter().find(|section| {
+                            node.list(section).any(|socket| socket.old() == value.old())
+                        }).map(|section| (node, section))
                     });
-                    if let Some((node, section, index)) = found {
-                        let node_name = if node.name.is_empty() {
-                            &node.label
-                        } else {
-                            &node.name
-                        };
-                        let socket = if section == "inputs" {
-                            &node.inputs[index]
-                        } else {
-                            &node.outputs[index]
-                        };
-                        let socket_name = if socket.identifier.is_empty() {
-                            &socket.name
-                        } else {
-                            &socket.identifier
-                        };
-                        action_path = join_rna_path(
-                            &format!(
-                                "nodes[\"{}\"].{}[\"{}\"]",
-                                escape_rna_name(node_name),
-                                section,
-                                escape_rna_name(socket_name)
-                            ),
-                            path,
-                        );
+                    if let Some((node, section)) = found {
+                        let identifier = value.string("identifier");
+                        let socket = if identifier.is_empty() { value.string("name") } else { identifier };
+                        let prefix = format!("{}.{section}[\"{}\"]", node_path(node), escape_rna_name(socket));
+                        action_path = join_rna_path(&prefix, path);
                     }
-                } else if ty == "bNode"
-                    && let Some(node) = parsed.nodes.iter().find(|node| node.old == value.old())
-                {
-                    let node_name = if node.name.is_empty() {
-                        &node.label
-                    } else {
-                        &node.name
-                    };
-                    action_path =
-                        join_rna_path(&format!("nodes[\"{}\"]", escape_rna_name(node_name)), path);
+                } else if ty == "bNode" {
+                    action_path = join_rna_path(&node_path(value), path);
                 }
             }
         }
@@ -1723,7 +1509,7 @@ impl NativeEngine {
 
     /// Split a path relative to `h` into the record it addresses and the
     /// property path on that record.
-    pub(super) fn resolve_record(&self, h: Handle, path: &str) -> Result<(Handle, String)> {
+    pub fn resolve_record(&self, h: Handle, path: &str) -> Result<(Handle, String)> {
         let steps = parse_rna_steps(path)?;
         let (record, rest) = self.relative_resolve_base(h, &steps)?;
         let mut leaf = String::new();
@@ -1945,7 +1731,7 @@ impl NativeEngine {
     pub fn flush_pending_keyframes(&mut self) -> Result<()> {
         let Some(batch) = self.pending_keyframes.take() else { return Ok(()); };
         if batch.calls == 0 { return Ok(()); }
-        let skipped = (batch.calls - 1).checked_mul(batch.blocks_per_call())
+        let skipped = (batch.calls - 1).checked_mul(batch.curves.len())
             .ok_or_else(|| ShimError::range("address space exhausted"))?;
         let PendingKeyframes { owner, mut container, curves, .. } = *batch;
         self.edit(move |e| {
@@ -1953,19 +1739,18 @@ impl NativeEngine {
             // Reuse the normal binding/slot rules on the last insert. Only the
             // old and final payloads need to exist: intermediate ones are gone.
             let mut bound = prepared_container(e, &owner)?;
-            for (i, spline) in curves {
+            for i in curves {
                 let curve = &mut bound.curves[i];
                 curve.keys = std::mem::take(&mut container.curves[i].keys);
-                let slopes = spline.finish(&curve.keys);
-                write_fcurve_keys(e, bound.namespace_owner, curve, Some(slopes))?;
+                update_fcurve(e, bound.namespace_owner, curve)?;
             }
-            finalize_container(e, &bound)
+            Ok(())
         })
     }
 
     pub fn append_keyframe_buffered(
         &mut self, h: Handle, path: &str, index: i32, frame: Option<f64>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let at = self.frame_f32(frame)?;
         let transform = matches!(path, "location" | "rotation_euler" | "rotation_quaternion" | "scale");
         if let Some(batch) = &self.pending_keyframes
@@ -1974,7 +1759,7 @@ impl NativeEngine {
             self.flush_pending_keyframes()?;
         }
         if !transform || self.value(h)?.ty() != "Object" {
-            return self.keyframe_insert(h, path, index, frame);
+            return self.keyframe_insert_in_group(h, path, index, frame, None, false);
         }
         if self.pending_keyframes.is_none() {
             self.writable(h)?;
@@ -1985,21 +1770,19 @@ impl NativeEngine {
             self.pending_keyframes = self.start_keyframe_run(h, path, index, at, &values)?.map(Box::new);
         }
         let Some(batch) = self.pending_keyframes.as_mut() else {
-            return self.keyframe_insert(h, path, index, frame);
+            return self.keyframe_insert_in_group(h, path, index, frame, None, false);
         };
         let calls = batch.calls + 1;
-        let used = calls.checked_mul(batch.blocks_per_call()).and_then(|n| u64::try_from(n).ok())
+        let used = calls.checked_mul(batch.curves.len()).and_then(|n| u64::try_from(n).ok())
             .and_then(|n| n.checked_mul(8)).and_then(|n| self.doc.next_addr.checked_add(n));
         if used.is_none() { return Err(ShimError::range("address space exhausted")); }
-        for ((i, spline), (_, value)) in batch.curves.iter_mut().zip(values) {
-            let keys = &mut batch.container.curves[*i].keys;
-            keys.push(KeyData::new(at, value));
-            spline.extend(keys);
+        for (&i, (_, value)) in batch.curves.iter().zip(values) {
+            batch.container.curves[i].keys.push(KeyData::new(at, value));
         }
         batch.calls = calls;
         batch.last_frame = at;
         self.acknowledge_animated_write(h, path, index);
-        Ok(())
+        Ok(true)
     }
 
     fn start_keyframe_run(
@@ -2008,7 +1791,11 @@ impl NativeEngine {
         let target = self.value(handle)?;
         if target.ptr("adt") == 0 { return Ok(None); }
         let owner = self.animation_owner(handle, path)?;
-        if owner.action_old == 0 { return Ok(None); }
+        if owner.action_old == 0 || target.follow("adt").is_some_and(|ad| {
+            ad.int("flag") & 12 == 4 || ad.ptr("nla_tracks.first") != 0 && ad.int("flag") & 2 == 0
+        }) {
+            return Ok(None);
+        }
         let file = self.document();
         // A pointer-form slot name can leave an additional C-string block on
         // every insert; only buffer schemas with an inline identifier.
@@ -2026,7 +1813,7 @@ impl NativeEngine {
                 c.path == owner.action_path && curve_matches(c.array_index, component)
             }) else { return Ok(None); };
             let curve = &container.curves[i];
-            if curves.iter().any(|(previous, _)| *previous == i)
+            if curves.contains(&i)
                 || container.alias_curves.contains(&curve.addr)
                 || curve.keys.last().is_none_or(|k| k.frame >= frame)
                 || !curve.keys.windows(2).all(|keys| keys[0].frame < keys[1].frame)
@@ -2036,9 +1823,7 @@ impl NativeEngine {
             {
                 return Ok(None);
             }
-            let mut spline = ContAccel::default();
-            spline.extend(&curve.keys);
-            curves.push((i, spline));
+            curves.push(i);
         }
         let covers_sample = single_sample_source && curves.len() == container.curves.len()
             && target.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") == 0)
@@ -2072,8 +1857,10 @@ impl NativeEngine {
             if !matches!(index, -1 | 0) { return Err(ShimError::range("NLA control is scalar")); }
             return self.nla_control_key(h, path, frame).map(|_| true);
         }
-        let mut targets = self.read_property_components(h, path, index)?;
         let owner = self.animation_owner(h, path)?;
+        let mut targets = self.keyframe_components(h, path, index, frame, &owner)?;
+        if targets.is_empty() { return Ok(false); }
+        let frame = self.keyframe_action_time(&owner, frame)?;
         let mut edited = false;
         if editor && owner.action_old != 0 {
             let action = self.handle(Key::id(owner.action_old))?;
@@ -2123,7 +1910,9 @@ impl NativeEngine {
                 )?;
                 container.curves[at..].rotate_right(count);
             }
-            finalize_container(e, &container)?;
+            if first_new != container.curves.len() {
+                finalize_container(e, &container)?;
+            }
             Ok(())
         })?;
         if self.doc.dirty && let Some(edits) = edits {
@@ -2356,6 +2145,60 @@ impl NativeEngine {
             Ok(())
         })
     }
+    /// Append F-curves to a channelbag in one edit, as `fcurves.new` followed by
+    /// `keyframe_points.foreach_set` of `co` and `interpolation`: each row is
+    /// `(data_path, array_index, group, interpolation, [frame, value])`. Bezier
+    /// keys get automatic handles; call `fcurve_update` on those afterwards.
+    pub fn action_channelbag_fcurves_bake(
+        &mut self,
+        bag: Handle,
+        curves: &[(String, i32, String, u8, Vec<[f32; 2]>)],
+    ) -> Result<Vec<Handle>> {
+        if self.value(bag)?.ty() != "ActionChannelBag" {
+            return Err(ShimError::invalid("expected an ActionChannelBag"));
+        }
+        if curves.iter().any(|curve| {
+            curve.0.is_empty() || curve.0.contains('\0') || curve.2.contains('\0')
+                || curve.4.iter().flatten().any(|v| !v.is_finite())
+        }) {
+            return Err(ShimError::value("invalid F-Curve data"));
+        }
+        self.writable(bag)?;
+        let keys = self.edit(|e| {
+            let mut all = bag.key.value(e.file).map_or_else(
+                |_| Vec::new(),
+                |value| value_addr_array(e.file, value, "fcurve_array", "fcurve_array_num"),
+            );
+            let mut created = Vec::with_capacity(curves.len());
+            for (path, index, group, interpolation, points) in curves {
+                // Constant keys keep no handles; the rest take automatic ones.
+                let auto = *interpolation != 0;
+                let data: Vec<KeyData> = points
+                    .iter()
+                    .map(|&[frame, value]| KeyData {
+                        interpolation: *interpolation,
+                        handle_left: if auto { [frame - 1.0, value] } else { [0.0, 0.0] },
+                        handle_right: if auto { [frame + 1.0, value] } else { [0.0, 0.0] },
+                        handle_left_type: u8::from(auto),
+                        handle_right_type: u8::from(auto),
+                        ..KeyData::new(frame, value)
+                    })
+                    .collect();
+                let curve = create_fcurve(e, bag.owner(), path, *index, &data)?.key;
+                if group.is_empty() {
+                    all.push(curve.old);
+                } else {
+                    let name = &group[..group.floor_char_boundary(group.len().min(63))];
+                    let at = extend_channel_group(e, bag.key, all.len(), std::iter::once(curve.old), name)?;
+                    all.insert(at, curve.old);
+                }
+                created.push(curve);
+            }
+            write_ptr_array(e, bag.owner(), bag.key, "fcurve_array", "fcurve_array_num", &all)?;
+            Ok(created)
+        })?;
+        keys.into_iter().map(|key| self.handle(key)).collect()
+    }
     /// Insert cubic Hermite vector keys with derivatives per frame.
     pub fn cubic_vector_keys(
         &mut self,
@@ -2430,6 +2273,45 @@ impl NativeEngine {
             Ok(())
         })
     }
+    pub fn set_animation_property_default_provider(&mut self, provider: fn(&str, &str, usize) -> Option<f32>) {
+        self.animation_property_default = Some(provider);
+    }
+
+    fn keyframe_components(&self, h: Handle, path: &str, index: i32, frame: f32, owner: &AnimOwner) -> Result<Vec<(i32, f32)>> {
+        if owner.adt_old != 0 && owner.action_old != 0 {
+            let ad = self.value(self.handle(Key::data(owner.namespace_owner, owner.adt_old))?)?;
+            if ad.ptr("nla_tracks.first") != 0 && ad.int("flag") & 2 == 0 {
+                let values = self.property_values(h, path)?;
+                if values.is_empty() { return Err(ShimError::missing(format!("property {path:?}"))); }
+                if values.iter().any(|v| !v.is_finite()) { return Err(ShimError::value(format!("non-finite property {path:?}"))); }
+                if index < -1 || index >= values.len() as i32 { return Err(ShimError::range(format!("invalid array index {index}"))); }
+                let target = std::cell::OnceCell::new();
+                let default = |i| {
+                    let provide = self.animation_property_default?;
+                    let (ty, property) = target.get_or_init(|| {
+                        let (record, property) = self.resolve_record(h, path).ok()?;
+                        Some((self.value(record).ok()?.ty(), property))
+                    }).as_ref()?;
+                    provide(ty, property, i)
+                };
+                if let Some(remapped) = ba_anim::action::remap_nla_keyframe_values(ad, frame, &owner.action_path, index, &values, default)
+                    .map_err(ShimError::value)?
+                {
+                    return Ok(remapped);
+                }
+                return Ok(values.into_iter().enumerate().filter(|(i, _)| index == -1 || *i as i32 == index)
+                    .map(|(i, value)| (i as i32, value)).collect());
+            }
+        }
+        self.read_property_components(h, path, index)
+    }
+
+    fn keyframe_action_time(&self, owner: &AnimOwner, frame: f32) -> Result<f32> {
+        if owner.adt_old == 0 { return Ok(frame); }
+        let ad = self.handle(Key::data(owner.namespace_owner, owner.adt_old))?;
+        Ok(self.nla_edit_time(ad)?.map_or(frame, |mapping| mapping.action(frame)))
+    }
+
     pub fn keyframe_delete(
         &mut self,
         h: Handle,
@@ -2447,6 +2329,7 @@ impl NativeEngine {
         self.check_driven(h, path)?;
         let frame = self.frame_f32(frame)?;
         let owner = self.animation_owner(h, path)?;
+        let frame = self.keyframe_action_time(&owner, frame)?;
         let action_path = owner.action_path.clone();
         self.edit(move |e| {
             let Some((mut container, _)) = existing_container(e.file, &owner)? else {
@@ -2734,50 +2617,26 @@ impl NativeEngine {
             return Ok(());
         }
         let bezt_key = Key::data(owner, bezt_old);
-        self.edit(move |e| {
+        self.transaction(|engine| {
+        engine.edit(move |e| {
             let layout = bez_layout(e.file)?;
             let endian = e.file.header().endian;
-            let dst = e.bytes_mut(bezt_key)?;
-            let read_f32 = |buf: &[u8], off: usize| -> Result<f32> {
-                let chunk = buf
-                    .get(off..off + 4)
-                    .ok_or_else(|| ShimError::invalid("truncated BezTriple"))?;
-                let raw: [u8; 4] = chunk.try_into().unwrap();
-                Ok(f32::from_bits(endian.u32(raw)))
-            };
-            let mut rows: Vec<(f32, Vec<u8>)> = Vec::with_capacity(total);
-            for i in 0..total {
-                let start = i * layout.size;
-                let row = dst[start..start + layout.size].to_vec();
-                let frame = read_f32(&row, layout.vec.offset + 12)?;
-                rows.push((frame, row));
-            }
-            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (i, (_, row)) in rows.iter().enumerate() {
-                let start = i * layout.size;
-                dst[start..start + layout.size].copy_from_slice(row);
-            }
-            let mut keys = Vec::with_capacity(total);
-            for i in 0..total {
-                let base = i * layout.size + layout.vec.offset;
-                let hl = [read_f32(dst, base)?, read_f32(dst, base + 4)?];
-                let frame = read_f32(dst, base + 12)?;
-                let value = read_f32(dst, base + 16)?;
-                let hr = [read_f32(dst, base + 24)?, read_f32(dst, base + 28)?];
-                let mut kd = KeyData::new(frame, value);
-                kd.handle_left = hl;
-                kd.handle_right = hr;
-                keys.push(kd);
-            }
-            for (i, slope) in cont_accel_slopes(&keys).into_iter().enumerate() {
-                let (left, right) = compute_key_handles(&keys, i, slope);
-                let base = i * layout.size + layout.vec.offset;
-                put_f32(dst, base, left[0], endian)?;
-                put_f32(dst, base + 4, left[1], endian)?;
-                put_f32(dst, base + 24, right[0], endian)?;
-                put_f32(dst, base + 28, right[1], endian)?;
+            let time = layout.vec.offset + 12;
+            let bytes = e.bytes_mut(bezt_key)?;
+            let mut rows: Vec<_> = bytes.chunks_exact(layout.size).take(total).map(<[u8]>::to_vec).collect();
+            rows.sort_by(|a, b| {
+                let frame = |row: &[u8]| {
+                    f32::from_bits(endian.u32([row[time], row[time + 1], row[time + 2], row[time + 3]]))
+                };
+                frame(a).total_cmp(&frame(b))
+            });
+            for (row, sorted) in bytes.chunks_exact_mut(layout.size).zip(rows) {
+                row.copy_from_slice(&sorted);
             }
             Ok(())
+        })?;
+        // The handle pass reads the sorted keys, so it needs its own edit.
+        engine.edit(|e| author::recalculate_editor_handles(e, curve.key))
         })?;
         // Blender tags the Action, not just the edited F-Curve, for animation evaluation.
         Ok(())
@@ -3015,6 +2874,60 @@ fn attach_adt(
     Ok(())
 }
 
+// Resolve an existing binding through the Action's RNA pointers, not a decode
+// of every user's keys. Most authored slot handles are in allocation order;
+// keep the verified lookup and the same handle lookup for reordered arrays.
+fn action_item<'a>(
+    owner: Value<'a>, array: &str, count: &str, field: &str, handle: i32,
+) -> Option<Value<'a>> {
+    let len = owner.int(count).max(0) as usize;
+    let item = |old| owner.get(old).filter(|item| item.int(field) == i64::from(handle));
+    let first = owner.get(owner.pointers(array).next()?)?;
+    if let Ok(index) = usize::try_from(i64::from(handle) - first.int(field))
+        && index < len
+        && let Some(found) = owner.pointers(array).nth(index).and_then(item)
+    {
+        return Some(found);
+    }
+    owner.pointers(array).take(len).find_map(item)
+}
+
+fn bound_layered_container(
+    file: &Blend<'_>, action: Value<'_>, owner: &AnimOwner,
+) -> Option<(Container, u64)> {
+    if !owner.bind_datablock || owner.slot_handle <= 0 || action.int("layer_array_num") != 1
+        || action.ptr("curves.first") != 0
+    {
+        return None;
+    }
+    let slot = action_item(action, "slot_array", "slot_array_num", "handle", owner.slot_handle)?;
+    let layer = action.get(action.pointers("layer_array").next()?)?;
+    if layer.int("strip_array_num") != 1 { return None; }
+    let strip = action.get(layer.pointers("strip_array").next()?)?;
+    let index = usize::try_from(strip.int("data_index")).ok()?;
+    if strip.int("strip_type") != 0 || index >= action.int("strip_keyframe_data_array_num") as usize {
+        return None;
+    }
+    let data = action.get(action.pointers("strip_keyframe_data_array").nth(index)?)?;
+    let bag = action_item(data, "channelbag_array", "channelbag_array_num", "slot_handle", owner.slot_handle)?;
+    let path = fcurve_path_field(file).ok()?;
+    let count = usize::try_from(bag.int("fcurve_array_num")).ok()?;
+    let mut curves = Vec::with_capacity(count);
+    for old in bag.pointers("fcurve_array").take(count) {
+        let curve = ba_blend::rig::driver_curve(action.get(old)?)?;
+        curves.push(curve_spec_from_file(action, &curve, path));
+    }
+    if curves.len() != count { return None; }
+    let container = Container {
+        namespace_owner: action.old(),
+        owner_key: Key::data(action.old(), bag.old()),
+        layered: true,
+        curves,
+        alias_curves: HashSet::new(),
+    };
+    Some((container, slot.old()))
+}
+
 fn prepared_container(e: &mut Edit<'_>, owner: &AnimOwner) -> Result<Container> {
     let file = e.file;
     let supported = layered_supported(file);
@@ -3028,6 +2941,28 @@ fn prepared_container(e: &mut Edit<'_>, owner: &AnimOwner) -> Result<Container> 
                 owner.action_old
             )));
         };
+        if supported && let Some((container, slot)) = bound_layered_container(file, action_value, owner) {
+            let action = Key::id(owner.action_old);
+            if action_value.field("idroot").is_some() && action_value.int("idroot") == 0 {
+                e.int(action, "idroot", i64::from(owner.idtype))?;
+            }
+            if action_value.field("last_slot_handle").is_some()
+                && action_value.int("last_slot_handle") < i64::from(owner.slot_handle)
+            {
+                e.int(action, "last_slot_handle", i64::from(owner.slot_handle))?;
+            }
+            let adt = Key::data(owner.namespace_owner, owner.adt_old);
+            let slot = e.value(Key::data(owner.action_old, slot))?;
+            if let Some(field) = ["last_slot_identifier", "slot_name"].into_iter()
+                .find(|field| has_field(file, "AnimData", field))
+            {
+                let identifier = slot.string(slot_name_field(file));
+                if e.value(adt)?.string(field) != identifier {
+                    write_text_field(e, owner.namespace_owner, adt, "AnimData", field, identifier)?;
+                }
+            }
+            return Ok(container);
+        }
         let parsed = e.read_action(action_value)
             .ok_or_else(|| ShimError::invalid("invalid action block"))?;
         let use_layered = !parsed.layers.is_empty() || (parsed.fcurves.is_empty() && supported);
@@ -3223,6 +3158,488 @@ fn prepare_layered(e: &mut Edit<'_>, owner: &AnimOwner, plan: LayeredPlan) -> Re
         curves,
         alias_curves: plan.alias_curves,
     })
+}
+
+/// The prefix includes the escaped name and closing collection bracket.
+pub(super) fn vse_curve_prefix(path: &str) -> Option<&str> {
+    const PREFIX: &str = "sequence_editor.strips_all[\"";
+    let prefix = if path.starts_with(PREFIX) { PREFIX } else { "sequence_editor.sequences_all[\"" };
+    let rest = path.strip_prefix(prefix)?;
+    let mut escaped = false;
+    for (i, byte) in rest.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return (rest.as_bytes().get(i + 1) == Some(&b']'))
+                .then(|| &path[..prefix.len() + i + 2]);
+        }
+    }
+    None
+}
+
+type VseCurveList = (Key, bool, Vec<u64>);
+
+fn vse_slot_curves(action: Value<'_>, slot: i64, lists: &mut Vec<VseCurveList>) {
+    if action.ptr("id.lib") != 0 { return; }
+    let owner = action.old();
+    let legacy: Vec<_> = action.list("curves").map(|fc| fc.old()).collect();
+    if !legacy.is_empty() {
+        lists.push((Key::id(owner), false, legacy));
+    }
+    let mut seen = HashSet::new();
+    for data in action.pointers("strip_keyframe_data_array").filter_map(|p| action.local_get(p)) {
+        for bag in data.pointers("channelbag_array").filter_map(|p| action.local_get(p)) {
+            if bag.int("slot_handle") == slot && seen.insert(bag.old()) {
+                lists.push((Key::data(owner, bag.old()), true,
+                    value_addr_array(action.file(), bag, "fcurve_array", "fcurve_array_num")));
+            }
+        }
+    }
+}
+
+fn vse_bound_curves(scene: Value<'_>) -> impl Iterator<Item = VseCurveList> {
+    let mut lists = Vec::new();
+    if let Some(adt) = scene.follow("adt") && let Some(action) = adt.follow("action") {
+        vse_slot_curves(action, adt.int("slot_handle"), &mut lists);
+    }
+    lists.into_iter()
+}
+
+pub(super) fn vse_remove_curves(e:&mut Edit<'_>,scene:Value<'_>,prefixes:&HashSet<String>)->Result<()>{
+    if scene.ptr("adt")==0 || prefixes.is_empty(){return Ok(());}
+    let path_field=fcurve_path_field(e.file)?;
+    let mut remove=std::collections::BTreeMap::new();
+    for (list,layered,mut curves) in vse_bound_curves(scene) {
+        let action=Key::id(list.owner).value(e.file)?;
+        let mut indices=Vec::new();
+        for (i,&old) in curves.iter().enumerate() {
+            let Some(curve)=action.local_get(old) else{continue;};
+            if !vse_curve_prefix(curve.string(path_field)).is_some_and(|p|prefixes.contains(p)){continue;}
+            let entry=remove.entry((list.owner,old)).or_insert((false,curve.ptr("bezt"),curve.ptr(path_field)));
+            entry.0|=!layered;
+            if layered{indices.push(i);}
+        }
+        if !indices.is_empty(){
+            for i in indices.into_iter().rev(){
+                update_channel_bag_groups(e,list,list.owner,i)?;
+                curves.remove(i);
+            }
+            write_ptr_array(e,list.owner,list,"fcurve_array","fcurve_array_num",&curves)?;
+        }
+    }
+    for ((owner,curve),(legacy,bezt,path)) in remove {
+        delete_curve_blocks(e,owner,!legacy,false,curve,bezt,path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn vse_rename_curves(e:&mut Edit<'_>,scene:Value<'_>,before:&str,after:&str)->Result<()>{
+    if before == after { return Ok(()); }
+    super::drivers::rename_driver_targets(e, scene.old(), before, after)?;
+    let Some(adt) = scene.follow("adt") else { return Ok(()); };
+    let field=fcurve_path_field(e.file)?;
+    let mut seen=HashSet::new();
+    let mut rename=|e:&mut Edit<'_>,owner,curve:Value<'_>|->Result<()> {
+        if !seen.insert((owner,curve.old())){return Ok(());}
+        let Some(tail)=curve.string(field).strip_prefix(before)else{return Ok(());};
+        let old=curve.ptr(field);
+        write_text_field(e,owner,Key::data(owner,curve.old()),"FCurve",field,&format!("{after}{tail}"))?;
+        if old!=0{e.delete(Key::data(owner,old))?;}
+        Ok(())
+    };
+    let mut lists = Vec::new();
+    for (action, slot) in [("action", "slot_handle"), ("tmpact", "tmp_slot_handle")] {
+        if let Some(action) = adt.follow(action) {
+            vse_slot_curves(action, adt.int(slot), &mut lists);
+        }
+    }
+    let mut nla: Vec<_> = adt.list("nla_tracks").flat_map(|track| track.list("strips")).collect();
+    while let Some(strip) = nla.pop() {
+        if let Some(action) = strip.follow("act") {
+            vse_slot_curves(action, strip.int("action_slot_handle"), &mut lists);
+        }
+        nla.extend(strip.list("strips"));
+    }
+    for (list,_,curves) in lists {
+        let action=Key::id(list.owner).value(e.file)?;
+        for curve in curves.into_iter().filter_map(|id|action.local_get(id)){rename(e,list.owner,curve)?;}
+    }
+    for curve in adt.list("drivers"){rename(e,scene.old(),curve)?;}
+    Ok(())
+}
+
+pub(super) fn vse_shift_curve_times(
+    e: &mut Edit<'_>, scene: Value<'_>, offsets: &std::collections::HashMap<String, f32>,
+) -> Result<()> {
+    if offsets.is_empty() { return Ok(()); }
+    let path_field = fcurve_path_field(e.file)?;
+    let mut seen = HashSet::new();
+    for (list, _, curves) in vse_bound_curves(scene) {
+        let action = Key::id(list.owner).value(e.file)?;
+        for old in curves {
+            if !seen.insert((list.owner, old)) { continue; }
+            let Some(curve) = action.local_get(old) else { continue; };
+            let Some(offset) = vse_curve_prefix(curve.string(path_field)).and_then(|p| offsets.get(p)) else { continue; };
+            shift_curve_time(e, Key::data(list.owner, old), curve.int("totvert").max(0) as usize, *offset)?;
+        }
+    }
+    Ok(())
+}
+
+fn shift_curve_time(e: &mut Edit<'_>, curve: Key, count: usize, offset: f32) -> Result<()> {
+    if offset == 0. { return Ok(()); }
+    let endian = e.file.header().endian;
+    for (field, ty, xs) in [("bezt", "BezTriple", &[0, 12, 24][..]), ("fpt", "FPoint", &[0][..])] {
+        let key = Key::data(curve.owner, read_edit_ptr(e, curve, field)?);
+        if key.old == 0 { continue; }
+        let dna = e.file.dna();
+        let sdna = dna.find(ty).ok_or_else(|| ShimError::missing(ty))?;
+        let size = dna.structure(sdna).ok_or_else(|| ShimError::missing(ty))?.size;
+        let vec = dna.field(sdna, "vec").ok_or_else(|| ShimError::missing("point coordinates"))?.offset;
+        for point in e.bytes_mut(key)?.chunks_exact_mut(size).take(count) {
+            for &x in xs {
+                let i = vec + x;
+                let coord = point.get(i..i+4).ok_or_else(|| ShimError::invalid("truncated animation point"))?;
+                let time = endian.f32(coord.try_into().unwrap()) + offset;
+                put_f32(point, i, time, endian)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clone_curve_record(e: &mut Edit<'_>, owner: u64, src: Value<'_>) -> Result<Key> {
+    let block = src.block(src.old()).ok_or_else(|| ShimError::missing("animation payload"))?;
+    let key = e.add(owner, src.ty(), block.count)?;
+    let target = e.bytes_mut(key)?;
+    let source = src.file().payload(block);
+    if target.len() != source.len() { return Err(ShimError::invalid("invalid animation block size")); }
+    target.copy_from_slice(source);
+    Ok(key)
+}
+
+fn copy_curve_points(e:&mut Edit<'_>,dest:Key,src:Value<'_>,replace:bool,flip:bool)->Result<()>{
+    for field in ["bezt","fpt"] {
+        let old=if replace{read_edit_ptr(e,dest,field)?}else{0};
+        let new=if let Some(block)=src.follow(field){
+            let new=clone_curve_record(e,dest.owner,block)?;
+            if flip&&field=="bezt"{
+                let dna=e.file.dna();
+                let sdna=dna.find("BezTriple").ok_or_else(||ShimError::missing("BezTriple"))?;
+                let size=dna.structure(sdna).ok_or_else(||ShimError::missing("BezTriple layout"))?.size;
+                let vec=dna.field(sdna,"vec").ok_or_else(||ShimError::missing("BezTriple.vec"))?.offset;
+                let endian=e.file.header().endian;
+                for bytes in e.bytes_mut(new)?.chunks_exact_mut(size).take(src.int("totvert").max(0) as usize){
+                    for y in [vec+4,vec+16,vec+28]{
+                        let value=endian.f32(bytes[y..y+4].try_into().unwrap());
+                        put_f32(bytes,y,-value,endian)?;
+                    }
+                }
+            }
+            new.old
+        }else{0};
+        e.ptr(dest,field,new)?;
+        if old!=0{e.delete(Key::data(dest.owner,old))?;}
+    }
+    e.int(dest,"totvert",src.int("totvert"))?;
+    Ok(())
+}
+
+fn copy_curve(
+    e:&mut Edit<'_>,owner:u64,src:Value<'_>,path:&str,flip:bool,
+    retarget:impl Fn(u64,&str)->(u64, Option<String>),
+)->Result<Key>{
+        let path_field=fcurve_path_field(e.file)?;
+        let dest = clone_curve_record(e, owner, src)?;
+        for field in ["next", "prev", "grp", "runtime", "modifiers.first", "modifiers.last"] {
+            if src.field(field).is_some() { e.ptr(dest, field, 0)?; }
+        }
+        write_text_field(e, owner, dest, "FCurve", path_field, path)?;
+        copy_curve_points(e,dest,src,false,flip)?;
+        for modifier in src.list("modifiers") {
+            let copy = clone_curve_record(e, owner, modifier)?;
+            for field in ["next", "prev"] { e.ptr(copy, field, 0)?; }
+            e.ptr(copy, "curve", dest.old)?;
+            if let Some(data) = modifier.follow("data") {
+                let new = clone_curve_record(e, owner, data)?;
+                if let Some(field) = match data.ty() {
+                    "FMod_Generator" => Some("coefficients"),
+                    "FMod_Envelope" => Some("data"),
+                    _ => None,
+                } && let Some(bytes) = data.data(field) {
+                    let payload = if let Some(typed) = data.follow(field) {
+                        clone_curve_record(e, owner, typed)?
+                    } else {
+                        e.raw(owner, bytes)?
+                    };
+                    e.ptr(new, field, payload.old)?;
+                }
+                e.ptr(copy, "data", new.old)?;
+            }
+            e.push(dest, "modifiers", copy)?;
+        }
+        if let Some(driver) = src.follow("driver") {
+            let new = clone_curve_record(e, owner, driver)?;
+            for field in ["variables.first", "variables.last", "expr_comp", "expr_simple"] {
+                if driver.field(field).is_some() { e.ptr(new, field, 0)?; }
+            }
+            let dna = e.file.dna();
+            let member = |ty, field| dna.find(ty).and_then(|t| dna.field(t, field)).map(|f| f.offset);
+            let targets = member("DriverVar", "targets").ok_or_else(|| ShimError::missing("driver targets"))?;
+            let target_path = member("DriverTarget", "rna_path").ok_or_else(|| ShimError::missing("driver target path"))?;
+            let target_id = member("DriverTarget", "id").ok_or_else(|| ShimError::missing("driver target ID"))?;
+            let stride = dna.find("DriverTarget").and_then(|t| dna.structure(t))
+                .ok_or_else(|| ShimError::missing("driver target type"))?.size;
+            let header = e.file.header();
+            for var in driver.list("variables") {
+                let copy = clone_curve_record(e, owner, var)?;
+                for field in ["next", "prev"] { e.ptr(copy, field, 0)?; }
+                for i in 0..8 {
+                    let Some(target) = var.field("targets").and_then(|t| t.at(i)) else { break; };
+                    let original = target.string("rna_path");
+                    let (id, path) = retarget(target.ptr("id"), original);
+                    let start = targets + i * stride + target_id;
+                    encode_ptr(id, header.endian, &mut e.bytes_mut(copy)?[start..start + header.pointer_size]);
+                    if target.ptr("rna_path") == 0 { continue; }
+                    let value = path.as_deref().unwrap_or(original);
+                    let mut bytes = value.as_bytes().to_vec();
+                    bytes.push(0);
+                    let new_path = e.raw(owner, &bytes)?;
+                    let start = targets + i * stride + target_path;
+                    encode_ptr(new_path.old, header.endian, &mut e.bytes_mut(copy)?[start..start + header.pointer_size]);
+                }
+                e.push(new, "variables", copy)?;
+            }
+            e.ptr(dest, "driver", new.old)?;
+        }
+        Ok(dest)
+}
+
+/// Driver target paths on `id`, in any local data-block or its embedded node tree, that `rename`
+/// changes: the variable record, the target slot and the new path.
+pub(super) fn renamed_driver_targets(
+    file:&Blend<'_>,id:u64,rename:impl Fn(&str)->Option<String>,
+)->Vec<(Key,usize,String)>{
+    let mut out=Vec::new();
+    let codes=super::library::LINKABLE.iter().map(|(code,_)|*code).chain(["KE","LS"]);
+    let mut seen=HashSet::new();
+    for code in codes{
+        for owner in file.ids(code){
+            if !seen.insert(owner.old())||owner.ptr("id.lib")!=0{continue;}
+            for holder in std::iter::once(owner).chain(owner.follow("nodetree")){
+                let Some(animation)=holder.follow("adt") else{continue;};
+                for curve in animation.list("drivers"){
+                    let Some(driver)=curve.follow("driver") else{continue;};
+                    for var in driver.list("variables"){
+                        for slot in 0..8{
+                            let Some(target)=var.field("targets").and_then(|t|t.at(slot)) else{break;};
+                            if target.ptr("id")==id&&target.ptr("rna_path")!=0
+                                &&let Some(path)=rename(target.string("rna_path"))
+                            {
+                                out.push((Key::data(owner.old(),var.old()),slot,path));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn write_driver_target_path(e:&mut Edit<'_>,var:Key,slot:usize,path:&str)->Result<()>{
+    let dna=e.file.dna();
+    let member=|ty,field|dna.find(ty).and_then(|t|dna.field(t,field)).map(|f|f.offset);
+    let target_path=member("DriverTarget","rna_path").ok_or_else(||ShimError::missing("driver target path"))?;
+    let stride=dna.find("DriverTarget").and_then(|t|dna.structure(t))
+        .ok_or_else(||ShimError::missing("driver target type"))?.size;
+    let header=e.file.header();
+    let start=slot*stride+target_path;
+    let range=start..start+header.pointer_size;
+    let old=decode_ptr(&e.field(var,"targets")?[range.clone()],header.endian,header.pointer_size).unwrap_or(0);
+    let mut bytes=path.as_bytes().to_vec();
+    bytes.push(0);
+    let new=e.raw(var.owner,&bytes)?;
+    encode_ptr(new.old,header.endian,&mut e.field(var,"targets")?[range]);
+    if old!=0{e.delete(Key::data(var.owner,old))?;}
+    Ok(())
+}
+
+pub(super) fn mirror_action_slot(
+    e:&mut Edit<'_>,action:Value<'_>,slot:i64,source:&str,destination:&str,
+)->Result<()>{
+    if action.ptr("id.lib")!=0||source==destination{return Ok(());}
+    let Some(bag)=action.pointers("strip_keyframe_data_array").filter_map(|p|action.local_get(p))
+        .flat_map(|data|data.pointers("channelbag_array").filter_map(|p|action.local_get(p)))
+        .find(|bag|bag.int("slot_handle")==slot)else{return Ok(());};
+    let key=Key::data(action.old(),bag.old());
+    let path_field=fcurve_path_field(e.file)?;
+    let mut curves=value_addr_array(e.file,bag,"fcurve_array","fcurve_array_num");
+    let copies=curves.iter().filter_map(|&old|{
+        let curve=action.local_get(old)?;
+        let (bone,suffix)=super::apimesh::animation::pose_path(curve.string(path_field))?;
+        (bone==source).then_some((curve,suffix))
+    }).collect::<Vec<_>>();
+    if copies.is_empty(){return Ok(());}
+    let mut grouped=Vec::new();
+    let dest=serde_json::to_string(destination).map_err(|err|ShimError::value(err.to_string()))?;
+    for (from,suffix) in copies{
+        let path=format!("pose.bones[{dest}]{suffix}");
+        let array=from.int("array_index");
+        let flip=(suffix.ends_with("location")&&array==0)||
+            ((suffix.ends_with("rotation_quaternion")||suffix.ends_with("rotation_axis_angle"))&&matches!(array,2|3))||
+            (suffix.ends_with("rotation_euler")&&matches!(array,1|2));
+        let found=curves.iter().enumerate().find_map(|(i,&id)|{
+            let f=action.local_get(id)?;
+            (f.string(path_field)==path&&f.int("array_index")==array).then_some((i,f))
+        });
+        if let Some((i,to))=found{
+            let curve=Key::data(action.old(),to.old());
+            copy_curve_points(e,curve,from,true,flip)?;
+            if to.follow("grp").is_none_or(|g|g.string("name")!=destination){
+                update_channel_bag_groups(e,key,action.old(),i)?;
+                grouped.push(curves.remove(i));
+            }
+        }else{
+            grouped.push(copy_curve(e,action.old(),from,&path,flip,|id,_|(id,None))?.old);
+        }
+    }
+    if !grouped.is_empty(){
+        let at=extend_channel_group(e,key,curves.len(),grouped.iter().copied(),destination)?;
+        curves.splice(at..at,grouped);
+        write_ptr_array(e,key.owner,key,"fcurve_array","fcurve_array_num",&curves)?;
+    }
+    Ok(())
+}
+
+pub(super) fn vse_duplicate_curves(
+    e:&mut Edit<'_>,scene:Value<'_>,paths:&std::collections::HashMap<String,String>,
+)->Result<()>{
+    if paths.is_empty(){return Ok(());}
+    let path_field=fcurve_path_field(e.file)?;
+    let new_path=|path:&str|{
+        let prefix=vse_curve_prefix(path)?;
+        paths.get(prefix).map(|new|format!("{new}{}",&path[prefix.len()..]))
+    };
+    let retarget=|owner,path:&str|(owner, (owner==scene.old()).then(||new_path(path)).flatten());
+    let mut mirrored = std::collections::HashMap::new();
+    for (list, layered, mut curves) in vse_bound_curves(scene) {
+        let action = Key::id(list.owner).value(e.file)?;
+        let mut copies = Vec::new();
+        for &old in &curves {
+            let Some(src) = action.local_get(old) else { continue; };
+            let Some(path) = new_path(src.string(path_field)) else { continue; };
+            let copy = if let Some(&copy) = mirrored.get(&(list.owner, old)) { copy } else {
+                let copy = copy_curve(e,list.owner,src,&path,false,retarget)?;
+                mirrored.insert((list.owner, old), copy);
+                copy
+            };
+            if layered { copies.push(copy.old); } else { e.push(list, "curves", copy)?; }
+        }
+        if !copies.is_empty() {
+            curves.extend(copies);
+            write_ptr_array(e, list.owner, list, "fcurve_array", "fcurve_array_num", &curves)?;
+        }
+    }
+    if let Some(adt) = scene.follow("adt") {
+        let key = Key::data(scene.old(), adt.old());
+        for src in adt.list("drivers") {
+            if let Some(path) = new_path(src.string(path_field)) {
+                let copy = copy_curve(e,scene.old(),src,&path,false,retarget)?;
+                e.push(key, "drivers", copy)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn vse_animation_prefix(label: &str) -> String {
+    format!("sequence_editor.strips_all[\"{}\"]", escape_rna_name(label))
+}
+
+fn vse_canonical_prefix(prefix: &str) -> String {
+    prefix.replacen("sequence_editor.sequences_all[", "sequence_editor.strips_all[", 1)
+}
+
+pub(super) fn vse_clipboard_curves<'a>(
+    scene: Value<'a>, prefixes: &HashSet<String>,
+) -> Result<Vec<(Value<'a>, bool)>> {
+    let path_field = fcurve_path_field(scene.file())?;
+    let matches = |curve: Value<'_>| vse_curve_prefix(curve.string(path_field))
+        .is_some_and(|p| prefixes.contains(p) || prefixes.contains(&vse_canonical_prefix(p)));
+    let mut curves = Vec::new();
+    let mut seen = HashSet::new();
+    for (list, _, ids) in vse_bound_curves(scene) {
+        let Some(action) = scene.get(list.owner) else { continue; };
+        for id in ids {
+            if seen.insert((list.owner, id)) && let Some(curve) = action.local_get(id) && matches(curve) {
+                curves.push((curve, false));
+            }
+        }
+    }
+    if let Some(adt) = scene.follow("adt") {
+        curves.extend(adt.list("drivers").filter(|&curve| matches(curve)).map(|curve| (curve, true)));
+    }
+    Ok(curves)
+}
+
+pub(super) fn vse_paste_curves(
+    e: &mut Edit<'_>, source: Value<'_>, destination: Value<'_>, shift: f32,
+    paths: &std::collections::HashMap<String, String>,
+    ids: &std::collections::HashMap<u64, Handle>,
+) -> Result<()> {
+    let prefixes = paths.keys().cloned().collect();
+    let curves = vse_clipboard_curves(source, &prefixes)?;
+    if curves.is_empty() { return Ok(()); }
+    let path_field = fcurve_path_field(source.file())?;
+    let new_path = |path:&str| {
+        let prefix = vse_curve_prefix(path)?;
+        let new = paths.get(prefix).or_else(|| paths.get(&vse_canonical_prefix(prefix)))?;
+        Some(format!("{new}{}", &path[prefix.len()..]))
+    };
+    let retarget = |id, path: &str| {
+        if id == source.old() { (destination.old(), new_path(path)) }
+        else { (ids.get(&id).map_or(0, |h| h.old()), None) }
+    };
+    let adt = destination.follow("adt");
+    let owner = AnimOwner {
+        namespace_owner: destination.old(),
+        target_key: Key::id(destination.old()),
+        code: "SC",
+        idtype: u16::from_le_bytes(*b"SC"),
+        owner_name: destination.id_name().to_owned(),
+        adt_old: adt.map_or(0, |a| a.old()),
+        action_old: adt.map_or(0, |a| a.ptr("action")),
+        slot_handle: adt.map_or(0, |a| a.int("slot_handle") as i32),
+        action_path: String::new(),
+        bind_datablock: true,
+    };
+    let mut container = curves.iter().any(|(_, driver)| !driver)
+        .then(|| prepared_container(e, &owner)).transpose()?;
+    let adt = read_edit_ptr(e, owner.target_key, "adt")?;
+    let adt = if adt != 0 { Key::data(owner.namespace_owner, adt) } else {
+        attach_adt(e, &owner, 0, 0)?;
+        Key::data(owner.namespace_owner, read_edit_ptr(e, owner.target_key, "adt")?)
+    };
+    for (src, driver) in curves {
+        let Some(path) = new_path(src.string(path_field)) else { continue; };
+        if driver {
+            let curve = copy_curve(e, owner.namespace_owner, src, &path, false, retarget)?;
+            e.push(adt, "drivers", curve)?;
+        } else if let Some(container) = &mut container {
+            let curve = copy_curve(e, container.namespace_owner, src, &path, false, retarget)?;
+            shift_curve_time(e, curve, src.int("totvert").max(0) as usize, shift)?;
+            if !container.layered { e.push(container.owner_key, "curves", curve)?; }
+            container.curves.push(CurveSpec {
+                addr: curve.old, path_old: 0, bezt_old: 0, path,
+                array_index: src.int("array_index") as i32, keys: Vec::new(),
+            });
+        }
+    }
+    if let Some(container) = container { finalize_container(e, &container)?; }
+    Ok(())
 }
 
 fn existing_container(file: &Blend<'_>, owner: &AnimOwner) -> Result<Option<(Container, bool)>> {

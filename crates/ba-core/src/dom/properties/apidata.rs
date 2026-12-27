@@ -2,7 +2,7 @@ use super::{Field, Record};
 use crate::dom::{Handle, NativeEngine, Result, ShimError};
 use ba_blend::{
     Value,
-    hair::apidata::{blender_noise, cell_color, signed_noise, voronoi_metric},
+    hair::apidata::{blender_noise, distorted_noise, Musgrave, random_texture_value, signed_noise, voronoi_metric, voronoi_texture},
 };
 use std::f32::consts::TAU;
 
@@ -22,7 +22,7 @@ pub(crate) const TEXTURES: &[(&str, i64)] = &[
 ];
 pub(crate) const META: &[(&str, i64)] = &[
     ("BALL", 0),
-    ("TUBE", 4),
+    ("CAPSULE", 4),
     ("PLANE", 5),
     ("ELLIPSOID", 6),
     ("CUBE", 7),
@@ -179,6 +179,8 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
             ],
         ),
         ("MetaElem", "type") => Enum("type", META),
+        ("MetaElem", "co") => Field::FloatVector(&["x", "y", "z"]),
+        ("MetaElem", "rotation") => Vector("quat", 4),
         ("MetaElem", "radius") => Number("rad", 0., f32::MAX as f64),
         ("MetaElem", "stiffness") => Number("s", 0., 10.),
         ("MetaElem", "size_x") => Number("expx", 0., 20.),
@@ -203,7 +205,8 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("Speaker", "pitch") => Number("pitch", 0.1, 10.),
         ("Speaker", "distance_max") => Number("distance_max", 0., f32::MAX as f64),
         ("Speaker", "distance_reference") => Number("distance_reference", 0., f32::MAX as f64),
-        ("Brush", "size") => Int("size", 1, 5000),
+        ("Brush", "size") => Int("size", 1, 10000),
+        ("Brush", "unprojected_size") => Number("unprojected_size", 0.001, f32::MAX as f64),
         ("Brush", "strength") => Number("alpha", 0., 10.),
         ("Brush", "use_paint_sculpt") => Bit("ob_mode", 2),
         ("bNodeLink", "is_valid") => Bit("flag", 2),
@@ -217,6 +220,9 @@ pub(super) fn mapping(v: Record<'_>, key: &str) -> Option<Field> {
         ("bNodeSocket", "label") => Text("label"),
         ("bNodeSocket", "description") => Text("description"),
         ("bNodeSocket", "link_limit") => Int("limit", 1, 4095),
+        ("CurveProfile", "use_clip") => Bit("flag", 1),
+        ("CurveProfile", "use_sample_straight_edges") => Bit("flag", 4),
+        ("CurveProfile", "use_sample_even_lengths") => Bit("flag", 8),
         _ => return None,
     };
     Some(f)
@@ -261,70 +267,6 @@ fn turbulence(p: [f32; 3], size: f32, basis: i64, oct: u32, hard: bool) -> f32 {
     }
     sum * ((1u32 << oct) as f32 / ((1u32 << (oct + 1)) - 1) as f32)
 }
-fn musgrave(v: Value<'_>, mut p: [f32; 3], basis: i64, sub: i64) -> f32 {
-    let oct = v.float("mg_octaves").clamp(0., 30.);
-    let lac = v.float("mg_lacunarity");
-    let step = lac.powf(-v.float("mg_H"));
-    let ofs = v.float("mg_offset");
-    let gain = v.float("mg_gain");
-    let sample = |p| signed_noise(p, basis);
-    let mut pwr = 1.;
-    let mut weight = 1.;
-    let mut signal = 0.;
-    let mut value = match sub {
-        0 => 1.,
-        1 => {
-            signal = (ofs - sample(p).abs()).powi(2);
-            signal
-        }
-        2 | 4 => ofs + sample(p),
-        _ => 0.,
-    };
-    let start = usize::from(matches!(sub, 1 | 2 | 4));
-    if sub == 2 {
-        weight = gain * value;
-    }
-    if start > 0 {
-        p = p.map(|v| v * lac);
-        pwr *= step;
-    }
-    for _ in start..oct as usize {
-        let s = sample(p);
-        match sub {
-            0 => value *= 1. + pwr * s,
-            1 => {
-                weight = (signal * gain).clamp(0., 1.);
-                signal = (ofs - s.abs()).powi(2) * weight;
-                value += signal * pwr;
-            }
-            2 => {
-                if weight <= 0.001 {
-                    break;
-                }
-                weight = weight.min(1.);
-                signal = (ofs + s) * pwr;
-                value += weight * signal;
-                weight *= gain * signal;
-            }
-            4 => value += (ofs + s) * pwr * value,
-            _ => value += pwr * s,
-        }
-        pwr *= step;
-        p = p.map(|x| x * lac);
-    }
-    let rem = oct.fract();
-    if rem != 0. && sub != 1 {
-        let s = sample(p);
-        match sub {
-            0 => value *= 1. + rem * pwr * s,
-            2 => value += rem * ((s + ofs) * pwr),
-            4 => value += rem * ((s + ofs) * pwr * value),
-            _ => value += rem * s * pwr,
-        }
-    }
-    value * v.float("ns_outscale")
-}
-
 impl NativeEngine {
     pub fn apidata_texture_eval(
         &self,
@@ -456,15 +398,7 @@ impl NativeEngine {
                 let n = noise([x, y, z + of], 0);
                 (if sub == 2 { 1. - n } else { n }).max(0.)
             }
-            7 => {
-                let mut val = 1.;
-                let mut div = 1.;
-                for i in 0..=d.min(14) {
-                    val *= ((random >> (29 - 2 * i)) & 3) as f32;
-                    div *= 3.;
-                }
-                val / div
-            }
+            7 => random_texture_value(random, i64::from(d)),
             8 => {
                 let Some(im) = image else {
                     return Ok([0.; 4]);
@@ -498,48 +432,14 @@ impl NativeEngine {
                     1.
                 }
             }
-            11 => musgrave(v, sc(p), basis, sub),
+            11 => v.float("ns_outscale") * Musgrave::read(v).sample(sc(p),v.float("mg_H"),v.float("mg_lacunarity"),v.float("mg_octaves")),
             12 => {
-                let near = voronoi_metric(sc(p), v.int("vn_distm"), v.float("vn_mexp"));
-                let w = ["vn_w1", "vn_w2", "vn_w3", "vn_w4"].map(|k| v.float(k));
-                let total = w.iter().map(|f| f.abs()).sum::<f32>();
-                let sc = if total > 0. {
-                    v.float("ns_outscale") / total
-                } else {
-                    0.
-                };
-                let n = sc
-                    * near
-                        .iter()
-                        .zip(w)
-                        .map(|((d, _), w)| d * w)
-                        .sum::<f32>()
-                        .abs();
-                let c = v.int("vn_coltype");
-                if c != 0 {
-                    let mut out = [0.; 3];
-                    for ((_, pos), w) in near.into_iter().zip(w) {
-                        for (x, y) in out.iter_mut().zip(cell_color(pos)) {
-                            *x += w.abs() * y;
-                        }
-                    }
-                    let sep = ((near[1].0 - near[0].0) * 10.).min(1.);
-                    rgb = Some(out.map(|x| {
-                        x * match c {
-                            2 => sep * sc,
-                            3 => sep * n,
-                            _ => sc,
-                        }
-                    }));
-                }
-                n
+                let weights = ["vn_w1","vn_w2","vn_w3","vn_w4"].map(|k| v.float(k));
+                let (intensity,color) = voronoi_texture(sc(p),v.int("vn_distm"),v.float("vn_mexp"),weights,v.float("ns_outscale"),v.int("vn_coltype"));
+                rgb = color;
+                intensity
             }
-            13 => {
-                let p = sc(p);
-                let d = v.float("dist_amount");
-                let a = [13.5, 0., -13.5].map(|o| signed_noise(p.map(|x| x + o), basis) * d);
-                signed_noise(std::array::from_fn(|i| p[i] + a[i]), basis2)
-            }
+            13 => distorted_noise(sc(p),v.float("dist_amount"),basis,basis2),
             _ => {
                 return Err(ShimError::unsupported(format!(
                     "{}: texture type {t}",

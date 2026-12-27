@@ -127,12 +127,15 @@ fn select_features(
 }
 
 fn check_freestyle(
-    engine: &NativeEngine,
+    engine: &mut NativeEngine,
     name: &str,
     stock: &[u8],
     cutoff: u8,
     max_mean: f64,
 ) -> Result<()> {
+    // The scene renders its strokes itself; the stock masks hold 512 samples.
+    let scene = engine.active_scene()?;
+    engine.set_json(scene, "cycles.samples", serde_json::json!(512))?;
     let layer = engine.freestyle_layer(SIZE)?.expect("Freestyle pass");
     assert!(
         layer.separate && layer.warnings.is_empty(),
@@ -197,7 +200,7 @@ fn parity_freestyle_reference_fixture() -> Result<()> {
             }
             Ok(())
         })?;
-        check_freestyle(&engine, name, stock, 128, 3.)?;
+        check_freestyle(&mut engine, name, stock, 128, 3.)?;
     }
     Ok(())
 }
@@ -276,8 +279,54 @@ fn parity_freestyle_modifier_matrix() -> Result<()> {
             }
             Ok(())
         })?;
-        check_freestyle(&engine, case, stock, 13, max_mean)?;
+        check_freestyle(&mut engine, case, stock, 13, max_mean)?;
     }
+    Ok(())
+}
+
+#[test]
+fn freestyle_line_style_uses_stroke_and_tip_uv_per_sample() -> Result<()> {
+    use crate::blend_bridge::freestyle_graph;
+    use freestyle_stroke::{Sample, Styled};
+    use glam::Vec2;
+    use serde_json::json;
+
+    let bytes = ResetSpec { factory:true,..Default::default() }.encode()?;
+    let mut engine = NativeEngine::from_bytes(&bytes)?;
+    let style = engine.create(Kind::LineStyle, "Stroke Shader")?;
+    engine.set_json(style,"use_nodes",json!(true))?;
+    let tree = engine.node_tree(style)?.ok_or_else(|| ShimError::missing("line style tree"))?;
+    let uv = engine.find_node(tree,"UV Along Stroke")?;
+    let image = engine.find_node(tree,"Image Texture")?;
+    let output = engine.find_node(tree,"Line Style Output")?;
+    let tip = engine.create_node(tree,"ShaderNodeUVAlongStroke","Tip UV")?;
+    engine.set_json(tip,"use_tips",json!(true))?;
+    let split = engine.create_node(tree,"ShaderNodeSeparateXYZ","Tip progress")?;
+    engine.populate_stock_node_sockets(tree,tip)?;
+    engine.populate_stock_node_sockets(tree,split)?;
+    engine.remove_node(tree,image)?;
+    let inputs = engine.inputs(output)?;
+    assert_eq!(engine.get_json(output,"is_active_output")?,json!(true));
+    engine.create_link(tree,uv,engine.outputs(uv)?[0],output,inputs[0])?;
+    engine.create_link(tree,tip,engine.outputs(tip)?[0],split,engine.inputs(split)?[0])?;
+    engine.create_link(tree,split,engine.outputs(split)?[0],output,inputs[3])?;
+
+    let mut target = ba_scene_graph::Scene::default();
+    let id = [7;16];
+    let (graph,textured) = freestyle_graph::material(engine.document(),engine.value(style)?,&mut target,
+        std::path::Path::new("."),false,&mut Vec::new())?;
+    target.materials.insert(id,graph);
+    let mut strokes = stroke_mesh::StrokeMeshes::default();
+    let a = Sample { xy:Vec2::new(1.,2.),rgba:[0.,0.,0.,0.],left:1.,right:1.,arc:0. };
+    let b = Sample { xy:Vec2::new(7.,2.),arc:6.,..a };
+    strokes.push(Styled { points:vec![a,b],caps:1,cyclic:false,length:6. },0,textured,1.,4);
+    assert!(strokes.pack(&mut target,[8,4],vec![id])?);
+    let (_,sidecar) = engine.preview_snapshot_and_sidecar();
+    let pixels = stroke_mesh::render(&engine,target,[8,4],64,false,"CPU",&sidecar,
+        engine.value(engine.active_scene()?)?)?;
+    let (a,b) = (pixels[2*8+2],pixels[2*8+4]);
+    assert!(a[3] > 0. && a[3] < b[3],"{a:?} {b:?}");
+    assert!(a[0]/a[3] < b[0]/b[3],"{a:?} {b:?}");
     Ok(())
 }
 

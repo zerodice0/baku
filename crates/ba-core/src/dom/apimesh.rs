@@ -2,7 +2,7 @@ use super::{
     Handle, MeshAttributeDomain as Domain, MeshAttributeType as Type, MeshAttributeValues,
     NativeEngine, Result, ShimError, edit::Key,
 };
-use crate::bmesh::attrs::{AttrElem, CornerDomainAttr};
+use crate::bmesh::attrs::AttrElem;
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain, face_normal};
 use bevy_mikktspace::{Geometry, TangentSpace};
 use glam::{Mat4, Vec3};
@@ -28,6 +28,12 @@ fn faces(mesh: &Mesh) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         .map(|p| p[0] as usize..p[1] as usize)
 }
 
+/// One face of `count` corners as Blender tessellates it, as local corner
+/// triples in `out`; `false` when the polygon exceeds the tessellation work limit.
+pub fn api_face_triangles(count: usize, point: &dyn Fn(usize) -> [f32; 3], out: &mut Vec<[usize; 3]>) -> bool {
+    crate::blend_bridge::apimesh_corner_tris(count, point, out)
+}
+
 pub fn api_mesh_triangles(mesh: &Mesh) -> Result<Vec<([usize; 3], usize)>> {
     let mut output = Vec::with_capacity(
         mesh.corner_verts
@@ -46,6 +52,15 @@ pub fn api_mesh_triangles(mesh: &Mesh) -> Result<Vec<([usize; 3], usize)>> {
     Ok(output)
 }
 
+fn decoded_corner_normals(mesh: &Mesh) -> Result<Vec<[f32; 3]>> {
+    if let Some(CustomNormals::Encoded(MeshDomain::Corner, pairs)) = &mesh.custom_normals
+        && let Some(values) = mesh.decode_corner_normal_pairs(pairs).map_err(invalid)?
+    {
+        return Ok(values);
+    }
+    mesh.auto_corner_normals().map_err(invalid)
+}
+
 pub fn api_mesh_normals(mesh: &Mesh, domain: &str) -> Result<Vec<[f32; 3]>> {
     let normalized = |n: Vec3| n.normalize_or_zero().to_array();
     match domain {
@@ -62,7 +77,7 @@ pub fn api_mesh_normals(mesh: &Mesh, domain: &str) -> Result<Vec<[f32; 3]>> {
             Some(CustomNormals::Encoded(MeshDomain::Corner, _)) => {
                 let custom = CustomNormals::Float(
                     MeshDomain::Corner,
-                    mesh.auto_corner_normals().map_err(invalid)?,
+                    decoded_corner_normals(mesh)?,
                 );
                 ba_blend::mesh::vertex_normals(
                     &mesh.positions,
@@ -90,7 +105,7 @@ pub fn api_mesh_normals(mesh: &Mesh, domain: &str) -> Result<Vec<[f32; 3]>> {
                 .map(|r| normalized(values[r].iter().copied().map(Vec3::from_array).sum()))
                 .collect()),
             Some(CustomNormals::Encoded(MeshDomain::Corner, _)) => {
-                let corners = mesh.auto_corner_normals().map_err(invalid)?;
+                let corners = decoded_corner_normals(mesh)?;
                 Ok(faces(mesh)
                     .map(|r| normalized(corners[r].iter().copied().map(Vec3::from_array).sum()))
                     .collect())
@@ -115,7 +130,7 @@ pub fn api_mesh_normals(mesh: &Mesh, domain: &str) -> Result<Vec<[f32; 3]>> {
             }
             _ => match &mesh.custom_normals {
                 Some(CustomNormals::Float(MeshDomain::Corner, values)) => Ok(values.clone()),
-                _ => mesh.auto_corner_normals().map_err(invalid),
+                _ => decoded_corner_normals(mesh),
             },
         },
         _ => Err(ShimError::value("invalid mesh normals domain")),
@@ -222,9 +237,10 @@ pub fn corner_tangents(
             "Tangent space can only be computed for tris/quads",
         ));
     }
+    // Corners MikkTSpace gives no tangent space keep Blender's default.
     let mut data = MeshTangents {
         positions, face_offsets, corners, uv, normals,
-        values: vec![[0.; 4]; corners.len()],
+        values: vec![[1., 0., 0., -1.]; corners.len()],
     };
     bevy_mikktspace::generate_tangents(&mut data)
         .map_err(|_| ShimError::invalid("MikkTSpace tangent computation failed"))?;
@@ -739,44 +755,15 @@ impl NativeEngine {
         values: &[[f32; 3]],
         from_vertices: bool,
     ) -> Result<()> {
+        let phase = super::file_phase("mesh.normals");
         let source = self.mesh_read(h)?;
         let (normals, sharp) = source
             .encode_corner_normals(values, from_vertices)
             .map_err(invalid)?;
-        let mut mesh = self.bmesh_read(h)?;
-        for domain in [&mut mesh.attrs.point_attrs, &mut mesh.attrs.face_attrs] {
-            domain.retain(|a| a.name != "custom_normal");
-        }
-        mesh.attrs
-            .corner_attrs
-            .retain(|a| a.name != "custom_normal");
-        mesh.attrs.corner_attrs.push(CornerDomainAttr {
-            name: "custom_normal".into(),
-            data_type: 2,
-            default: AttrElem::Int2([0; 2]),
-            values: faces(&source)
-                .map(|r| {
-                    normals[r]
-                        .iter()
-                        .map(|v| AttrElem::Int2(v.map(i32::from)))
-                        .collect()
-                })
-                .collect(),
-        });
+        drop(phase);
+        let values: Vec<_> = sharp.into_iter().map(i32::from).collect();
         self.transaction(|e| {
-            e.bmesh_write(h, &mesh)?;
-            let current = e.mesh_read(h)?;
-            let by_edge: HashMap<_, _> = source
-                .edges
-                .iter()
-                .zip(sharp)
-                .map(|(&[a, b], v)| ([a.min(b), a.max(b)], i32::from(v)))
-                .collect();
-            let values: Vec<_> = current
-                .edges
-                .iter()
-                .map(|&[a, b]| by_edge[&[a.min(b), a.max(b)]])
-                .collect();
+            e.mesh_set_packed_corner_normals(h, &normals)?;
             e.mesh_attribute_set(
                 h,
                 "sharp_edge",

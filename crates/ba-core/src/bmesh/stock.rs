@@ -15,10 +15,27 @@ pub(super) struct SubdivisionTags {
 }
 
 pub(super) struct BisectTags {
-    pub edges: BTreeSet<usize>,
-    pub faces: BTreeSet<usize>,
+    pub edges: Vec<bool>,
+    pub faces: Vec<bool>,
     pub geom: Elements,
     pub cut: Elements,
+}
+
+pub(super) fn selection_mask(size: usize, ids: impl IntoIterator<Item = usize>) -> Vec<bool> {
+    let mut mask = vec![false; size];
+    for id in ids { mask[id] = true; }
+    mask
+}
+
+impl BisectTags {
+    pub(super) fn from_edit(state: &EditSelection) -> Self {
+        Self {
+            edges: selection_mask(state.flags[1].len(), state.domain_ids(1)),
+            faces: selection_mask(state.flags[2].len(), state.domain_ids(2)),
+            geom: Default::default(),
+            cut: Default::default(),
+        }
+    }
 }
 
 fn selection(indices: Option<&[i32]>, n: usize) -> Result<BTreeSet<usize>> {
@@ -50,12 +67,73 @@ impl Mesh {
         (missing == 0).then_some(result)
     }
 
+    pub fn append_vert(&mut self, point: Vec3) -> Result<usize> {
+        ensure!(point.is_finite() && self.positions.len() < LIMIT, "invalid BMesh position");
+        let index = self.positions.len();
+        self.attrs.push_vert_default();
+        self.positions.push(point);
+        Ok(index)
+    }
+
+    pub fn append_edge(&mut self, [a,b]: Edge) -> Result<usize> {
+        ensure!(a < self.positions.len() && b < self.positions.len() && a != b, "invalid BMesh edge");
+        let pair = key(a,b);
+        ensure!(self.edges.len() < LIMIT * 3 && !self.edges.iter().any(|&[a,b]| key(a,b)==pair), "BMesh edge already exists or exceeds budget");
+        let index = self.edges.len();
+        self.edges.push([a,b]);
+        Ok(index)
+    }
+
+    pub fn append_face(&mut self, vertices: &[usize]) -> Result<usize> {
+        ensure!(vertices.len() >= 3 && self.faces.len() < LIMIT, "invalid BMesh face");
+        let mut distinct = FxHashSet::with_capacity_and_hasher(vertices.len(),Default::default());
+        ensure!(vertices.iter().all(|&i| i < self.positions.len() && distinct.insert(i)), "invalid or repeated BMesh face vertex");
+        let boundary: FxHashSet<_> = vertices.iter().copied().zip(vertices.iter().copied().cycle().skip(1))
+            .map(|(a,b)|key(a,b)).collect();
+        ensure!(!self.faces.iter().any(|f| f.corners.len()==vertices.len()
+            && f.pairs().all(|(a,b)|boundary.contains(&key(a.vertex,b.vertex)))), "BMesh face already exists");
+        let mut missing = boundary;
+        for &[a,b] in &self.edges { missing.remove(&key(a,b)); }
+        ensure!(self.edges.len()+missing.len() <= LIMIT*3, "BMesh face boundary exceeds edge budget");
+        let face = Face::new(vertices.iter().copied());
+        self.edges.extend(face.pairs().filter_map(|(a,b)| missing.contains(&key(a.vertex,b.vertex)).then_some([a.vertex,b.vertex])));
+        self.attrs.push_face(&self.attrs.default_face(), &vec![self.attrs.default_corner();vertices.len()]);
+        let index = self.faces.len();
+        self.faces.push(face);
+        Ok(index)
+    }
+
     pub fn stock_operator(&mut self, name: &str, op: &Value, indices: [Option<&[i32]>; 3]) -> Result<Outputs> {
         let verts = || selection(indices[0], self.positions.len());
         let edges = || selection(indices[1], self.edges.len());
         let faces = || selection(indices[2], self.faces.len());
         let blank = || std::array::from_fn(|_| Vec::new());
         match name {
+            "create_cube" => {
+                let mut half = number(op, "size", 0.) * 0.5;
+                if half == 0. { half = 0.5; }
+                let matrix = match op.get("matrix") {
+                    Some(rows) => {
+                        let rows: [[f32; 4]; 4] = serde_json::from_value(rows.clone())?;
+                        glam::Mat4::from_cols_array_2d(&rows).transpose()
+                    }
+                    None => glam::Mat4::IDENTITY,
+                };
+                let mut input = Mesh::default();
+                for x in [-half, half] {
+                    for y in [-half, half] {
+                        for z in [-half, half] {
+                            input.positions.push(matrix.transform_point3(Vec3::new(x, y, z)));
+                        }
+                    }
+                }
+                input.faces.extend([[0, 1, 3, 2], [2, 3, 7, 6], [6, 7, 5, 4], [4, 5, 1, 0], [2, 6, 4, 0], [7, 3, 1, 5]].map(Face::new));
+                let start = self.positions.len();
+                self.append_geometry(input)?;
+                let mut result = blank();
+                result[0].extend(start..self.positions.len());
+                Ok(vec![("verts", result)])
+            }
             "translate" => {
                 let verts = verts()?;
                 let mut delta = vector(op, "vec", Vec3::ZERO)?;
@@ -76,6 +154,14 @@ impl Mesh {
                 }
                 Ok(Vec::new())
             }
+            "spin" => {
+                let mut vertices = verts()?;
+                let edges = edges()?;
+                let faces = faces()?;
+                vertices.extend(edges.iter().flat_map(|&i| self.edges[i]));
+                vertices.extend(faces.iter().flat_map(|&i| self.faces[i].corners.iter().map(|c| c.vertex)));
+                Ok(vec![("geom_last", self.spin(op, &vertices, None, Some((&edges, &faces)))?)])
+            }
             "recalc_face_normals" => {
                 let faces = faces()?;
                 if !faces.is_empty() { self.orient(&faces)?; }
@@ -88,7 +174,7 @@ impl Mesh {
                 } else {
                     let verts = verts()?;
                     if verts.len() > 1 && distance >= 0. {
-                        self.weld(&verts, distance, false)?;
+                        self.weld(&verts, distance, false, None)?;
                     }
                 }
                 Ok(Vec::new())
@@ -147,10 +233,6 @@ impl Mesh {
                 let old = if stock_faces { FxHashSet::default() } else { self.face_edges() };
                 let mut tops = Vec::new();
                 self.region_faces(op, &sel, (!inset).then_some(&mut tops), stock_faces.then_some(keep_originals))?;
-                if !inset && flag(op, "use_normal_flip", false) {
-                    let top_ids: FxHashSet<_> = tops.iter().copied().collect();
-                    self.flip_faces(&(start..self.faces.len()).filter(|i| !top_ids.contains(i)).collect());
-                }
                 if stock_faces && !keep_originals {
                     self.retain_faces(|i| !sel.ids.contains(&i));
                     for i in &mut tops { *i -= sel.ids.len(); }
@@ -243,10 +325,15 @@ impl Mesh {
                 if indices[0].is_some() {
                     ids.extend(edges.iter().flat_map(|&i| self.edges[i]));
                 }
-                let mut tags = BisectTags { edges, faces, geom: blank(), cut: blank() };
+                let mut tags = BisectTags {
+                    edges: selection_mask(self.edges.len(), edges),
+                    faces: selection_mask(self.faces.len(), faces),
+                    geom: blank(),
+                    cut: blank(),
+                };
                 if !ids.is_empty() {
                     let mut staged = self.clone();
-                    staged.bisect_tagged(op, &ids, Some(&mut tags))?;
+                    staged.bisect_tagged(op, &selection_mask(self.positions.len(), ids), Some(&mut tags))?;
                     staged.validate()?;
                     *self = staged;
                 }

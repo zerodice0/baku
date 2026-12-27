@@ -6,6 +6,7 @@ use super::{
     texture::{Texture, ValueAt},
     world,
 };
+use crate::blend_bridge::rigid::fluid_field;
 use ba_blend::{Blend, Value, hair::particle_birth::turbulence, mesh::Mesh, scene::Object};
 use glam::{Mat4, Quat, Vec3};
 
@@ -16,8 +17,17 @@ pub(super) struct Field<'a> {
     weight: f32,
     rng: Option<Rng>,
     frame: Mat4,
+    motion: Vec3,
     geometry: Geometry<'a>,
     texture: Option<Texture>,
+    fluid: Option<Box<Fluid<'a>>>,
+}
+
+struct Fluid<'a> {
+    source: fluid_field::Source<'a>,
+    world: Mat4,
+    grid: Option<fluid_field::Grid>,
+    frame: Option<i32>,
 }
 
 enum Source<'a> {
@@ -75,6 +85,7 @@ pub(super) struct Sample {
     pub size: f32,
     pub charge: f32,
     pub timestep: f32,
+    pub velocity_to_seconds: f32,
     pub rotation: Option<Quat>,
 }
 
@@ -91,17 +102,20 @@ impl<'a> Field<'a> {
         if kind == 13 && spec.ptr("f_source") == 0 {
             return None; // Blender's FLUID_FLOW field does nothing without a domain.
         }
-        if !matches!(kind, 1..=12) {
-            notices.push(format!(
-                "particle force field '{}' ({}) is not evaluated",
-                object.name,
-                match kind {
-                    13 => "FLUID_FLOW",
-                    _ => "unknown type",
-                }
-            ));
+        if !matches!(kind, 1..=13) {
+            notices.push(format!("force field '{}' (type {kind}) is not evaluated", object.name));
             return None;
         }
+        let fluid = if kind == 13 {
+            let source = match fluid_field::Source::new(spec, dir) {
+                Ok(source) => source?,
+                Err(error) => {
+                    notices.push(format!("force field '{}': {error}", object.name));
+                    return None;
+                }
+            };
+            Some(Box::new(Fluid { world: world(file, source.object.old()), source, grid: None, frame: None }))
+        } else { None };
         let shape = spec.int("shape");
         let geometry = if kind == 5 {
             let curve = file.get(object.data)?;
@@ -173,8 +187,10 @@ impl<'a> Field<'a> {
             weight,
             rng: (spec.float("f_noise") > 0.).then(|| Rng::new(0)),
             frame: world(file, object.old),
+            motion: Vec3::ZERO,
             geometry,
             texture,
+            fluid,
         })
     }
 
@@ -212,7 +228,9 @@ impl<'a> Field<'a> {
             weight,
             rng: (spec.float("f_noise") > 0.).then(|| Rng::new(0)),
             frame: Mat4::IDENTITY,
+            motion: Vec3::ZERO,
             texture: None,
+            fluid: None,
             geometry: Geometry::Particles {
                 source,
                 count,
@@ -224,6 +242,15 @@ impl<'a> Field<'a> {
     pub(super) fn object(&self) -> u64 {
         self.old
     }
+
+    pub(super) fn kind(&self) -> i64 {
+        self.spec.int("forcefield")
+    }
+
+    pub(super) fn wind_factor(&self) -> f32 { self.spec.float("f_wind_factor") }
+
+    pub(super) fn uses_visibility(&self) -> bool { self.spec.int("flag") & (1 << 13) != 0 }
+
 
     pub(super) fn is_guide(&self) -> bool {
         matches!(self.geometry, Geometry::Guide(_))
@@ -255,7 +282,12 @@ impl<'a> Field<'a> {
     }
 
     pub(super) fn transform(&mut self, world: Mat4) {
+        self.motion = world.w_axis.truncate()-self.frame.w_axis.truncate();
         self.frame = world;
+    }
+
+    pub(super) fn surface_motion(&self) -> Vec3 {
+        if matches!(self.geometry, Geometry::Surface(_)) { self.motion } else { Vec3::ZERO }
     }
 
     pub(super) fn peer(&self) -> Option<Target<'a>> {
@@ -268,7 +300,23 @@ impl<'a> Field<'a> {
         }
     }
 
+    pub(super) fn fluid_domain(&self) -> Option<u64> { self.fluid.as_ref().map(|f| f.source.object.old()) }
+
+    pub(super) fn fluid_world(&mut self, world: Mat4) {
+        if let Some(fluid) = &mut self.fluid && fluid.world != world {
+            fluid.world = world;
+            fluid.frame = None;
+        }
+    }
+
     pub(super) fn prepare(&mut self, frame: f32) {
+        if let Some(fluid) = &mut self.fluid {
+            let frame = (frame.ceil() as i32).saturating_sub(1);
+            if fluid.frame != Some(frame) {
+                fluid.grid = fluid.source.frame(frame, fluid.world, self.spec.int("flag") & (1 << 17) != 0);
+                fluid.frame = Some(frame);
+            }
+        }
         if let Some(rng) = &mut self.rng {
             rng.seed((self.spec.int("seed") as u32).wrapping_add(frame.ceil().abs() as u32));
         }
@@ -402,6 +450,7 @@ impl<'a> Field<'a> {
                 axis,
                 angular,
                 self.texture.as_ref(),
+                self.fluid.as_ref().and_then(|fluid| fluid.grid.as_ref()),
                 frame,
                 source_size,
             )
@@ -613,6 +662,7 @@ fn apply_at(
     center_axis: Vec3,
     angular: &mut Vec3,
     texture: Option<&Texture>,
+    fluid: Option<&fluid_field::Grid>,
     world: Mat4,
     source_size: f32,
 ) -> Vec3 {
@@ -650,6 +700,7 @@ fn apply_at(
     }
     let shape = pd.int("shape");
     let velocity = s.velocity;
+    let speed_scale = s.velocity_to_seconds;
     let normal = delta.normalize_or_zero();
     let force = match kind {
         1 => {
@@ -667,7 +718,7 @@ fn apply_at(
         2 if shape == 0 => axis.cross(delta).normalize_or_zero() * (strength * dist * w),
         2 => {
             let spin = center_axis.cross(offset) * (strength * w);
-            center_axis.cross(spin) * (strength * w) + spin - velocity
+            center_axis.cross(spin) * (strength * w) + spin - velocity*speed_scale
         }
         3 => {
             let magnetic = if matches!(shape, 0 | 4) {
@@ -675,12 +726,12 @@ fn apply_at(
             } else {
                 axis
             };
-            velocity.cross(magnetic * (strength * w))
+            velocity.cross(magnetic * (strength * w))*speed_scale
         }
         4 => axis * (strength * w),
         7 => {
             -normal * ((dist - pd.float("f_size")) * strength * w)
-                - velocity * (damping * 2. * strength.abs().sqrt())
+                - velocity * (damping * 2. * strength.abs().sqrt() * speed_scale)
         }
         8 => delta * (s.charge * strength * w),
         9 if dist > f32::EPSILON => {
@@ -702,7 +753,14 @@ fn apply_at(
                 * (strength * w)
                 - Vec3::splat(strength * w)
         }
-        12 => -velocity * ((strength.min(2.) * velocity.length() + damping.min(2.)) * w),
+        12 => -velocity * ((strength.min(2.) * velocity.length()*speed_scale + damping.min(2.)) * w * speed_scale),
+        13 => {
+            let Some((flow, density)) = fluid.and_then(|grid| grid.sample(s.position, flags & (1 << 17) != 0)) else {
+                return Vec3::ZERO;
+            };
+            w *= strength * density;
+            flow * w
+        }
         _ => Vec3::ZERO,
     };
     let flow = pd.float("f_flow") * w;
@@ -714,8 +772,8 @@ fn apply_at(
     if flags & (1 << 14) == 0 {
         Vec3::ZERO
     } else if matches!(kind, 7 | 12) {
-        force
+        force / speed_scale
     } else {
-        force - velocity * flow
+        force / speed_scale - velocity * flow
     }
 }

@@ -1,5 +1,6 @@
 use super::{Corner, EditSelection, Mesh, attrs::AttrElem, key};
 use glam::{Vec2, Vec3};
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Mesh {
@@ -43,12 +44,11 @@ impl Mesh {
         true
     }
 
-    /// `mesh.poke` appends the new triangles in loop order and removes the original polygons.
+    /// Fan each selected face, reusing the previous face's newly freed slot.
     pub fn poke_selected_faces(&mut self, state: &EditSelection, center_mode: &str, offset: f32, relative: bool) -> bool {
-        let ids: BTreeSet<_> = state.domain_ids(2).collect();
-        if ids.is_empty() { return false; }
-        let previous_faces = self.faces.len();
-        for &i in &ids {
+        let face_rows = self.attrs.face_attrs.iter().position(|a| a.name == super::attrs::ROW_TRACE);
+        let mut vacant=None;
+        for i in state.domain_ids(2) {
             let face = self.faces[i].clone();
             let len = face.corners.len();
             let mut weights = vec![1.; len];
@@ -100,12 +100,23 @@ impl Mesh {
             }).collect();
             for j in 0..len {
                 let next = (j + 1) % len;
-                self.edges.push([face.corners[j].vertex, added]);
+                if j==0 {self.edges.push([added,face.corners[0].vertex]);}
+                if next!=0 {self.edges.push([face.corners[next].vertex,added]);}
                 self.faces.push(face.child([face.corners[j], face.corners[next], Corner { vertex: added, uv }]));
                 self.attrs.push_face(&data, &[corners[j].clone(), corners[next].clone(), mean.clone()]);
+                if let Some(slot)=vacant.take() {
+                    self.faces.swap_remove(slot);
+                    for layer in &mut self.attrs.face_attrs {layer.values.swap_remove(slot);}
+                    for layer in &mut self.attrs.corner_attrs {layer.values.swap_remove(slot);}
+                    if let Some(rows) = face_rows {
+                        self.attrs.face_attrs[rows].values[slot] = AttrElem::Int(slot as i32);
+                    }
+                }
             }
+            vacant=Some(i);
         }
-        self.retain_faces(|i| i >= previous_faces || !ids.contains(&i));
+        let Some(vacant)=vacant else{return false;};
+        self.retain_faces(|i|i!=vacant);
         let mut after = EditSelection::from_mesh(self);
         after.reconcile(self, 4);
         after.attach(self);
@@ -141,13 +152,9 @@ impl Mesh {
             !removed_vertices[i] && (!verts || state.flags[0][i] == 0 || state.hidden[0][i] != 0)
         ).collect();
         self.remove_unused(keep);
-        // Surviving isolated points are deselected by the delete-loose selection flush.
-        let loose=self.loose();
-        if let Some(sel)=self.attrs.point_attrs.iter_mut().find(|a|a.name==".select_vert") {
-            for (i,on) in loose.into_iter().enumerate() {
-                if on {sel.values[i]=AttrElem::Bool(false);}
-            }
-        }
+        self.attrs.point_attrs.retain(|a|a.name!=".select_vert");
+        self.attrs.edge_attrs.retain(|a|a.name!=".select_edge");
+        self.attrs.face_attrs.retain(|a|a.name!=".select_poly");
     }
 
     pub fn flip_selected_quad_diagonals(&mut self, state: &EditSelection) {
@@ -178,159 +185,116 @@ impl Mesh {
         for attr in &mut self.attrs.corner_attrs { reorder(&mut attr.values, faces); }
     }
 
-    pub fn collapse_selected_edges(&mut self, state: &EditSelection) -> bool {
-        fn root(map: &mut [usize], mut i: usize) -> usize {
-            while map[i] != i { map[i]=map[map[i]]; i=map[i]; }
-            i
-        }
-        let mut map: Vec<_> = (0..self.positions.len()).collect();
-        let mut any=false;
-        for i in state.domain_ids(1) {
-            let [a,b]=self.edges[i];
-            let (a,b)=(root(&mut map,a),root(&mut map,b));
-            map[a.max(b)]=a.min(b);
-            any=true;
-        }
-        if !any { return false; }
-        for i in 0..map.len() { map[i]=root(&mut map,i); }
-        let mut components=vec![Vec::new();map.len()];
-        for i in state.domain_ids(1) {
-            let [a,b]=self.edges[i];
-            components[map[a]].extend([a,b]);
-        }
-        for (i,group) in components.into_iter().enumerate().filter(|(_,g)|g.len()>1) {
-            self.positions[i]=group.iter().map(|&v|self.positions[v]).sum::<Vec3>() / group.len() as f32;
-            self.attrs.blend_vert_into(i,&group.into_iter().map(|v|(v,1.)).collect::<Vec<_>>());
-        }
-        let collapsed: BTreeSet<_>=state.domain_ids(1).map(|i|key(self.edges[i][0],self.edges[i][1])).collect();
-        let mut uv: Vec<Vec<_>>=self.faces.iter().map(|f|f.corners.iter().map(|c|c.uv).collect()).collect();
-        collapse_uvs(&self.faces,&mut uv,&collapsed);
+    /// Collapse every corner layer that interpolates: UVs and colors.
+    pub(super) fn collapse_corner_data(&mut self, collapsed: &BTreeSet<[usize;2]>) {
+        let mut uv: Vec<Vec<_>>=self.faces.iter().map(|f|f.corners.iter().map(|c|[c.uv.x,c.uv.y,0.,0.]).collect()).collect();
+        collapse_layer(&self.faces,&mut uv,collapsed);
         for (f,uv) in self.faces.iter_mut().zip(uv) {
-            for (c,p) in f.corners.iter_mut().zip(uv) {c.uv=p;}
+            for (c,p) in f.corners.iter_mut().zip(uv) {c.uv=Vec2::new(p[0],p[1]);}
         }
         for layer in &mut self.attrs.corner_attrs {
-            if !matches!(layer.default,AttrElem::Float2(_)){continue}
-            let mut uv:Vec<Vec<_>>=layer.values.iter().map(|f|f.iter().map(|v|match v {
-                AttrElem::Float2(p)=>Vec2::from_array(*p),_=>Vec2::ZERO
-            }).collect()).collect();
-            collapse_uvs(&self.faces,&mut uv,&collapsed);
-            for (f,uv) in layer.values.iter_mut().zip(uv) {
-                for (c,p) in f.iter_mut().zip(uv) {*c=AttrElem::Float2(p.to_array());}
+            let wide=|value:&AttrElem|match *value {
+                AttrElem::Float2([x,y])=>[x,y,0.,0.],
+                AttrElem::ColorFloat(v)=>v,
+                AttrElem::ColorByte(v)=>v.map(f32::from),
+                _=>[0.;4],
+            };
+            if !matches!(layer.default,AttrElem::Float2(_)|AttrElem::ColorFloat(_)|AttrElem::ColorByte(_)) {continue}
+            let mut values:Vec<Vec<_>>=layer.values.iter().map(|f|f.iter().map(wide).collect()).collect();
+            collapse_layer(&self.faces,&mut values,collapsed);
+            for (f,row) in layer.values.iter_mut().zip(values) {
+                for (c,p) in f.iter_mut().zip(row) {
+                    *c=match layer.default {
+                        AttrElem::Float2(_)=>AttrElem::Float2([p[0],p[1]]),
+                        AttrElem::ColorFloat(_)=>AttrElem::ColorFloat(p),
+                        _=>AttrElem::ColorByte(p.map(|v|v as u8)),
+                    };
+                }
             }
         }
-        let keep=map.iter().enumerate().map(|(i,&v)|i==v).collect();
-        self.weld_map_with_wires(&map,keep,true);
-        true
     }
 
-    pub fn rotate_selected_edges(&mut self, state: &EditSelection, ccw: bool) -> anyhow::Result<bool> {
+    /// `mesh.edge_collapse`: `bmo_collapse` with `uvs`.
+    pub fn collapse_selected_edges(&mut self, state: &EditSelection) -> anyhow::Result<bool> {
+        let edges: Vec<usize>=state.domain_ids(1).collect();
+        if edges.is_empty() { return Ok(false); }
+        let collapsed: BTreeSet<_>=edges.iter().map(|&i|key(self.edges[i][0],self.edges[i][1])).collect();
+        self.collapse_corner_data(&collapsed);
+        let mut map: Vec<_> = (0..self.positions.len()).collect();
+        self.collapse_islands(&edges,&mut map)?;
+        let keep=map.iter().enumerate().map(|(i,&v)|i==v).collect();
+        self.weld_map_with_wires(&map,keep,true);
+        Ok(true)
+    }
+
+    /// `mesh.edge_rotate`: rotate the selected edges whose two faces are
+    /// equally selected. `false` when there is none to try.
+    pub fn rotate_selected_edges(&mut self, state: &EditSelection, ccw: bool, mode: u8) -> anyhow::Result<bool> {
         let uses=self.uses();
-        let mut deleted_faces=BTreeSet::new();
-        let mut deleted_edges=BTreeSet::new();
-        let mut new_edges=BTreeSet::new();
-        for i in state.domain_ids(1) {
+        let tagged:Vec<usize>=state.domain_ids(1).filter(|&i| {
             let [a,b]=self.edges[i];
-            let old=key(a,b);
-            let Some(&[(first,x),(second,y)])=uses.get(&old).map(Vec::as_slice) else {continue};
-            if deleted_faces.contains(&first) || deleted_faces.contains(&second) {
-                anyhow::bail!("'use_ccw={ccw}' is not supported for adjacent selected rotations sharing a face");
-            }
-            let af=self.faces[first].clone();
-            let bf=self.faces[second].clone();
-            let (an,bn)=(af.corners.len(),bf.corners.len());
-            if af.corners[x].vertex==bf.corners[y].vertex {continue;}
-            // Follow the outer boundary, skipping the old diagonal.
-            let mut boundary:Vec<_>=(1..an).map(|j|(first,(x+j)%an)).collect();
-            boundary.push((second,(y+1)%bn));
-            boundary.extend((2..bn).map(|j|(second,(y+j)%bn)));
-            let (start,end)=if ccw {(1,an)}else{(an-2,an+bn-3)};
-            let at=|j:usize| {let (f,c)=boundary[j]; self.faces[f].corners[c].vertex};
-            let (va,vb)=(at(start),at(end));
-            let diagonal=key(va,vb);
-            if va==vb || uses.contains_key(&diagonal) || self.edges.iter().any(|&[a,b]|key(a,b)==diagonal) {continue}
-            let mut a=(start..=end).collect::<Vec<_>>();
-            let mut b=(end..boundary.len()).chain(0..=start).collect::<Vec<_>>();
-            a.rotate_left(1);
-            if !ccw { b.rotate_right(1); }
-            let parts=if ccw {[b,a]}else{[a,b]};
-            let (ad,bd)=(self.attrs.capture_face(first),self.attrs.capture_face(second));
-            let (ac,bc)=(self.attrs.capture_face_corners(first,an),self.attrs.capture_face_corners(second,bn));
-            for (part,base,data) in [(&parts[0],&bf,&bd),(&parts[1],&af,&ad)] {
-                let mut corners=Vec::new();
-                let mut rows=Vec::new();
-                for &j in part {
-                    let (f,c)=boundary[j];
-                    if f==first {corners.push(af.corners[c]); rows.push(ac[c].clone());}
-                    else {corners.push(bf.corners[c]); rows.push(bc[c].clone());}
-                }
-                self.faces.push(base.child(corners));
-                self.attrs.push_face(data,&rows);
-            }
-            self.edges.push([vb,va]);
-            for attr in &mut self.attrs.edge_attrs {
-                if let Some(&v)=attr.values.get(&old) {attr.values.insert(diagonal,v);}
-            }
-            deleted_faces.extend([first,second]);
-            deleted_edges.insert(old);
-            new_edges.insert(diagonal);
+            matches!(uses.get(&key(a,b)).map(Vec::as_slice),Some(&[(f,_),(g,_)]) if (state.flags[2][f]!=0)==(state.flags[2][g]!=0))
+        }).collect();
+        if tagged.is_empty() {return Ok(false);}
+        // The edges to rotate are deselected first, one by one, as
+        // `BM_edge_select_set` does: a vertex goes with its last selected edge,
+        // or in vertex mode with any.
+        let mut before=state.clone();
+        let mut selected_uses=vec![0u32;self.positions.len()];
+        for (i,&[a,b]) in self.edges.iter().enumerate() {
+            if before.flags[1][i]!=0 {selected_uses[a]+=1;selected_uses[b]+=1;}
         }
-        if new_edges.is_empty() {return Ok(false)}
-        self.retain_faces(|i|!deleted_faces.contains(&i));
-        self.retain_edges(|_,edge|!deleted_edges.contains(&edge));
+        let mut old_keys=Vec::with_capacity(tagged.len());
+        for &i in &tagged {
+            let [a,b]=self.edges[i];
+            old_keys.push(key(a,b));
+            if before.hidden[1][i]!=0 {continue;}
+            if std::mem::take(&mut before.flags[1][i])!=0 {selected_uses[a]-=1;selected_uses[b]-=1;}
+            for v in [a,b] {
+                if mode&1!=0||selected_uses[v]==0 {before.flags[0][v]=0;}
+            }
+        }
+        before.attach(self);
+        let result=self.apply_bm(crate::blend_bridge::BmEditOp::RotateEdges { edges: &tagged, ccw })?;
         let mut after=EditSelection::from_mesh(self);
-        after.reconcile(self,2);
+        // A rotated edge is unhidden and selected; one that refused is selected again.
+        for &i in &result.edges {
+            after.hidden[1][i]=0;
+        }
+        let mut chosen=result.edges.clone();
+        if chosen.len()<tagged.len() {
+            let failed:FxHashSet<_>=old_keys.into_iter().collect();
+            chosen.extend(self.edges.iter().enumerate()
+                .filter_map(|(i,&[a,b])| failed.contains(&key(a,b)).then_some(i)));
+        }
+        for i in chosen {
+            if after.hidden[1][i]!=0 {continue;}
+            after.flags[1][i]=1;
+            for v in self.edges[i] {
+                if after.hidden[0][v]==0 {after.flags[0][v]=1;}
+            }
+        }
+        after.flush_up(self,mode);
         after.attach(self);
         Ok(true)
     }
 
-    pub fn connect_selected_vertices(&mut self, state: &EditSelection) -> anyhow::Result<bool> {
-        let usage=self.uses();
-        let original=self.faces.len();
-        let mut changed=false;
-        let mut edges:BTreeSet<_>=self.edges.iter().map(|&[a,b]|key(a,b)).collect();
-        let mut added=BTreeSet::new();
-        for i in 0..original {
-            if state.hidden[2][i]!=0 {continue}
-            let face=self.faces[i].clone();
-            let n=face.corners.len();
-            let selected:Vec<_>=face.corners.iter().enumerate().filter_map(|(j,c)|
-                (state.flags[0][c.vertex]!=0 && state.hidden[0][c.vertex]==0).then_some(j)).collect();
-            if selected.len()<2 || selected.len()==n {continue}
-            let mut polygon:Vec<_>=(0..n).collect();
-            let data=self.attrs.capture_face(i);
-            let rows=self.attrs.capture_face_corners(i,n);
-            for (&a,&b) in selected.iter().zip(selected.iter().cycle().skip(1)) {
-                let diagonal=key(face.corners[a].vertex,face.corners[b].vertex);
-                if edges.contains(&diagonal) || usage.contains_key(&diagonal) {continue}
-                let (Some(a),Some(b))=(polygon.iter().position(|&j|j==a),polygon.iter().position(|&j|j==b))else{continue};
-                let (a,b)=(a.min(b),a.max(b));
-                if b-a<=1 || b-a==polygon.len()-1 {continue}
-                let new=polygon[a..=b].to_vec();
-                polygon.drain(a+1..b);
-                self.faces.push(face.child(new.iter().map(|&j|face.corners[j]).collect::<Vec<_>>()));
-                self.attrs.push_face(&data,&new.iter().map(|&j|rows[j].clone()).collect::<Vec<_>>());
-                self.edges.push(diagonal);
-                edges.insert(diagonal); added.insert(diagonal);
-                changed=true;
-            }
-            if polygon.len()!=n {
-                self.faces[i]=face.child(polygon.iter().map(|&j|face.corners[j]).collect::<Vec<_>>());
-                for (a,attr) in self.attrs.corner_attrs.iter_mut().enumerate() {
-                    attr.values[i]=polygon.iter().map(|&j|rows[j][a]).collect();
-                }
-            }
-        }
-        if changed {
-            let mut after=EditSelection::from_mesh(self);
-            for (i,&[a,b]) in self.edges.iter().enumerate() {if added.contains(&key(a,b)) {after.flags[1][i]=1;}}
-            after.reconcile(self,1);
-            after.attach(self);
-        }
-        Ok(changed)
-    }
 
     /// Cut face fans at selected edges, or separate every incident face at selected vertices.
-    pub fn split_edit_fans(&mut self, state: &EditSelection, vertices: bool) -> bool {
+    pub fn split_edit_fans(&mut self, state: &EditSelection, vertices: bool) -> anyhow::Result<bool> {
+        let [points, edges] = [self.positions.len(), self.edges.len()];
+        let repack = self.normals_to_vectors()?.is_some();
+        self.apply_bm(crate::blend_bridge::BmEditOp::SplitEdges { selection: state, vertices })?;
+        if repack { self.normals_from_vectors(false)?; }
+        Ok(self.positions.len() != points || self.edges.len() != edges)
+    }
+
+    pub(super) fn split_edit_fans_with_sources(
+        &mut self,
+        state: &EditSelection,
+        vertices: bool,
+        mut sources: Option<&mut Vec<usize>>,
+    ) -> bool {
         let uses = self.uses();
         let edge_ids: BTreeMap<_, _> = self.edges.iter().enumerate()
             .map(|(i, &[a,b])| (key(a,b),i)).collect();
@@ -380,7 +344,10 @@ impl Mesh {
         for (v,groups) in fans.into_iter().enumerate() {
             if state.flags[0][v]==0 || state.hidden[0][v]!=0 {continue;}
             if let Some((_,other))=groups.split_last() {
-                for &r in other {mapped[r]=self.add_copy(v,self.positions[v]);}
+                for &r in other {
+                    mapped[r] = self.add_copy(v, self.positions[v]);
+                    if let Some(sources) = &mut sources { sources.push(v); }
+                }
             }
         }
         if self.positions.len()==n {return false;}
@@ -419,34 +386,39 @@ impl Mesh {
     pub fn edit_edge_uses(&self) -> BTreeMap<[usize; 2], Vec<(usize, usize)>> { self.uses() }
 }
 
-fn collapse_uvs(faces: &[super::Face], uv: &mut [Vec<Vec2>], collapsed: &BTreeSet<[usize;2]>) {
-    let mut graph=BTreeMap::<(usize,[u32;2]),Vec<(usize,[u32;2])>>::new();
-    for (face,uv) in faces.iter().zip(uv.iter()) {
+/// `bmo_collapse_uvs`: the corners of one layer that hold the same value along
+/// collapsed edges move to the center of their bounds.
+fn collapse_layer(faces: &[super::Face], values: &mut [Vec<[f32; 4]>], collapsed: &BTreeSet<[usize;2]>) {
+    let mut graph=BTreeMap::<(usize,[u32;4]),Vec<(usize,[u32;4])>>::new();
+    for (face,row) in faces.iter().zip(values.iter()) {
         for (i,(a,b)) in face.pairs().enumerate() {
             if !collapsed.contains(&key(a.vertex,b.vertex)){continue}
-            let x=(a.vertex,uv[i].to_array().map(f32::to_bits));
-            let y=(b.vertex,uv[(i+1)%uv.len()].to_array().map(f32::to_bits));
+            let x=(a.vertex,row[i].map(f32::to_bits));
+            let y=(b.vertex,row[(i+1)%row.len()].map(f32::to_bits));
             graph.entry(x).or_default().push(y);
             graph.entry(y).or_default().push(x);
         }
     }
-    let mut positions=BTreeMap::new();
+    let mut merged=BTreeMap::new();
     while let Some((seed,neighbors))=graph.pop_first() {
         let mut group=vec![seed];
         let mut stack=neighbors;
-        let (mut lo,mut hi)=(Vec2::from_array(seed.1.map(f32::from_bits)),Vec2::from_array(seed.1.map(f32::from_bits)));
+        let mut lo=seed.1.map(f32::from_bits);
+        let mut hi=lo;
         while let Some(v)=stack.pop() {
             if let Some(neighbors)=graph.remove(&v) {
                 group.push(v); stack.extend(neighbors);
-                let p=Vec2::from_array(v.1.map(f32::from_bits));
-                lo=lo.min(p);hi=hi.max(p);
+                let p=v.1.map(f32::from_bits);
+                lo=std::array::from_fn(|i|lo[i].min(p[i]));
+                hi=std::array::from_fn(|i|hi[i].max(p[i]));
             }
         }
-        for key in group {positions.insert(key,(lo+hi)*0.5);}
+        let center: [f32;4]=std::array::from_fn(|i|lo[i]*0.5+hi[i]*0.5);
+        for key in group {merged.insert(key,center);}
     }
-    for (face,uv) in faces.iter().zip(uv) {
-        for (c,p) in face.corners.iter().zip(uv) {
-            if let Some(&dest)=positions.get(&(c.vertex,p.to_array().map(f32::to_bits))) {*p=dest;}
+    for (face,row) in faces.iter().zip(values) {
+        for (c,p) in face.corners.iter().zip(row) {
+            if let Some(&dest)=merged.get(&(c.vertex,p.map(f32::to_bits))) {*p=dest;}
         }
     }
 }

@@ -189,13 +189,25 @@ pub(in crate::blend_bridge) fn constraint_on_mesh(
         return Ok(out);
     }
     let normal = smooth_normal(&mesh, &tris[hit.tri], hit.bary).context("invalid Shrinkwrap normal")?;
-    let normal = to_target.transpose().transform_vector3(normal).normalize_or_zero();
+    // `BLI_space_transform_invert_normal` into owner space, then the owner's
+    // 3x3 back to world.
+    let local = (to_target * owner).transpose().transform_vector3(normal).normalize_or_zero();
+    let normal = owner.transform_vector3(local).normalize_or_zero();
     let settings = ba_blend::pose::Constraint {
         kind: ba_blend::pose::DAMPED_TRACK,
         track_axis: data.track_axis,
         ..Default::default()
     };
     ba_anim::constraints::evaluate_unblended(&settings, out, Some(Mat4::from_translation(out.w_axis.truncate() + normal)))
+}
+
+pub(in crate::blend_bridge) fn tracking_depth_hit(mesh: &Mesh, matrix: Mat4, from: Vec3, to: Vec3) -> Option<Vec3> {
+    let inverse = matrix.inverse();
+    let from = inverse.transform_point3(from);
+    let direction = (inverse.transform_point3(to) - from).try_normalize()?;
+    let tris = collect_tris(mesh)?;
+    let hit = ray_hit(from, direction, mesh, &tris, f32::MAX, 0);
+    (hit.dist < f32::MAX).then(|| matrix.transform_point3(hit.point))
 }
 
 fn ray_hit(query: Vec3, dir: Vec3, mesh: &Mesh, tris: &[Tri], limit: f32, flags: i64) -> Hit {
@@ -245,9 +257,8 @@ fn decode(v: Value<'_>, source: &Mesh) -> Option<(u64, Settings)> {
         return None;
     }
     let shrink_type = v.int("shrinkType");
-    if !matches!(shrink_type, NEAREST_SURFACE | NEAREST_VERTEX | TARGET_PROJECT)
-        || v.ptr("auxTarget") != 0
-    {
+    // The auxiliary target only takes part in the Project mode.
+    if !matches!(shrink_type, NEAREST_SURFACE | NEAREST_VERTEX | TARGET_PROJECT) {
         return None;
     }
     let mode = v.int("shrinkMode");
@@ -1080,7 +1091,9 @@ fn tri_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 }
 
 fn smooth_normal(target: &Mesh, tri: &Tri, bary: [f32; 3]) -> Option<Vec3> {
-    if target.sharp_face.get(tri.face) == Some(&true) {
+    // `BKE_shrinkwrap_compute_smooth_normal` interpolates when there is no
+    // sharp_face layer or the hit face is flagged in it, else the face normal.
+    if target.sharp_face.get(tri.face) == Some(&false) {
         let start = usize::try_from(*target.face_offsets.get(tri.face)?).ok()?;
         let end = usize::try_from(*target.face_offsets.get(tri.face + 1)?).ok()?;
         let verts = target.corner_verts.get(start..end)?;

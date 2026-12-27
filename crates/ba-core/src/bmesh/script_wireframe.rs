@@ -1,7 +1,7 @@
 use super::{Corner, EditSelection, Face, Mesh, attrs::{AttrElem,EdgeDomainAttr}, key, LIMIT};
 use anyhow::{ensure, Result};
 use glam::Vec3;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap,FxHashSet};
 use std::collections::BTreeMap;
 
 pub struct WireframeOptions {
@@ -18,37 +18,77 @@ impl Mesh {
     pub fn wire_edit_faces(&mut self,s:&EditSelection,options:WireframeOptions)->Result<bool> {
         let chosen:Vec<_>=s.domain_ids(2).collect();
         if chosen.is_empty() {return Ok(false);}
-        let mut faces=vec![false;self.faces.len()];
-        let mut verts=vec![false;self.positions.len()];
+        let mut verts=FxHashSet::default();
+        let mut edge_ids=FxHashMap::default();
         let mut n=0usize;
         for &f in &chosen {
-            faces[f]=true;
-            for c in &self.faces[f].corners {verts[c.vertex]=true;n+=1;}
+            for (a,b) in self.faces[f].pairs() {
+                verts.insert(a.vertex);
+                edge_ids.insert(key(a.vertex,b.vertex),0);
+                n+=1;
+            }
         }
-        ensure!(!self.faces.iter().enumerate().any(|(i,f)|!faces[i]&&f.corners.iter().any(|c|verts[c.vertex])),
-            "'use_replace={}' requires selected face components disconnected from unselected faces",options.replace);
         ensure!(self.positions.len()+n*4<=LIMIT && self.faces.len()+n*4<=LIMIT,"wireframe exceeds mesh budget");
-        let ids:Vec<_>=verts.iter().enumerate().filter_map(|(v,&on)|on.then_some(v)).collect();
-        let mut point=vec![0;self.positions.len()];
-        for (i,&v) in ids.iter().enumerate(){point[v]=i as i32;}
+        let mut ids:Vec<_>=verts.into_iter().collect();
+        ids.sort_unstable();
+        let point:FxHashMap<_,_>=ids.iter().enumerate().map(|(i,&v)|(v,i as i32)).collect();
         let mut source=ba_blend::mesh::Mesh {
             positions:ids.iter().map(|&i|self.positions[i].to_array()).collect(),
             face_offsets:vec![0],..Default::default()
         };
+        let mut relative=if options.relative {vec![0.;ids.len()]}else{Vec::new()};
+        let mut degrees=if options.relative {vec![0;ids.len()]}else{Vec::new()};
+        for &[a,b] in &self.edges {
+            if let Some(id)=edge_ids.get_mut(&key(a,b)) {
+                *id=source.edges.len() as i32;
+                source.edges.push([point[&a],point[&b]]);
+            }
+            if options.relative {
+                let (a_id,b_id)=(point.get(&a),point.get(&b));
+                let length=if a_id.is_some()&&b_id.is_some(){self.positions[a].distance(self.positions[b])}else{0.};
+                for &v in a_id.into_iter().chain(b_id) {
+                    degrees[v as usize]+=1;
+                    relative[v as usize]+=length;
+                }
+            }
+        }
+        for (f,n) in relative.iter_mut().zip(degrees) {*f/=n.max(1) as f32;}
         let mut corner=Vec::with_capacity(n);
         for &f in &chosen {
-            for (c,v) in self.faces[f].corners.iter().enumerate(){source.corner_verts.push(point[v.vertex]);corner.push(c);}
+            for (c,(a,b)) in self.faces[f].pairs().enumerate(){
+                source.corner_verts.push(point[&a.vertex]);
+                source.corner_edges.push(edge_ids[&key(a.vertex,b.vertex)]);
+                corner.push(c);
+            }
             source.face_offsets.push(source.corner_verts.len() as i32);
         }
-        if options.relative {
-            let uses=self.uses();
-            ensure!(self.edges.iter().all(|&[a,b]|!verts[a]&&!verts[b]||uses.contains_key(&key(a,b))),
-                "'use_relative_offset=true' with loose wires attached to the selected faces");
+        let mut normals=vec![Vec3::ZERO;ids.len()];
+        for face in &self.faces {
+            let mut normal=None;
+            let n=face.corners.len();
+            for (i,c) in face.corners.iter().enumerate() {
+                let Some(&slot)=point.get(&c.vertex) else{continue;};
+                let normal=*normal.get_or_insert_with(||face.area(&self.positions).normalize_or_zero());
+                if normal==Vec3::ZERO {break;}
+                let co=self.positions[c.vertex];
+                let prev=self.positions[face.corners[(i+n-1)%n].vertex]-co;
+                let next=self.positions[face.corners[(i+1)%n].vertex]-co;
+                let angle=prev.normalize_or_zero().dot(next.normalize_or_zero()).clamp(-1.,1.).acos();
+                normals[slot as usize]+=normal*angle;
+            }
+        }
+        for (i,normal) in normals.iter_mut().enumerate() {
+            *normal=normal.try_normalize().unwrap_or_else(||self.positions[ids[i]].normalize_or_zero());
         }
         let w=crate::blend_bridge::edit_wireframe(&source,options.thickness,options.offset,
-            options.boundary,options.even,options.relative,options.crease)?;
+            options.boundary,options.even,options.crease,&normals,options.relative.then_some(relative.as_slice()))?;
         let start=self.positions.len();
-        for (&src,&co) in w.points.iter().zip(&w.mesh.positions){self.add_copy(ids[src],Vec3::from(co));}
+        for (&src, &co) in w.points.iter().zip(&w.mesh.positions) {
+            let src = ids[src];
+            let co = Vec3::from(co);
+            let point = self.add_copy(src, co);
+            self.attrs.offset_untransformed_shape_keys(point, self.positions[src] - co);
+        }
         let first_face=self.faces.len();
         for (f,span) in w.mesh.face_offsets.windows(2).enumerate(){
             let src=chosen[w.faces[f]];
@@ -66,7 +106,7 @@ impl Mesh {
         self.edges.extend(w.mesh.edges.iter().map(|e|e.map(|v|start+v as usize)));
         if let Some(data)=w.mesh.colors.iter().find(|a|a.name==".ba_pf.crease_edge") {
             let index=self.attrs.edge_attrs.iter().position(|a|a.name=="crease_edge").unwrap_or_else(||{
-                self.attrs.edge_attrs.push(EdgeDomainAttr{name:"crease_edge".into(),data_type:10,default:AttrElem::Float(0.),values:BTreeMap::new()});
+                self.attrs.edge_attrs.push(EdgeDomainAttr{name:"crease_edge".into(),data_type:5,default:AttrElem::Float(0.),values:BTreeMap::new()});
                 self.attrs.edge_attrs.len()-1
             });
             let layer=&mut self.attrs.edge_attrs[index];
@@ -80,13 +120,20 @@ impl Mesh {
         out.reconcile(self,4);
         out.attach(self);
         if options.replace {
-            self.retain_faces(|i|!faces.get(i).copied().unwrap_or(false));
-            self.retain_edges(|_,[a,b]|!verts.get(a).copied().unwrap_or(false)&&!verts.get(b).copied().unwrap_or(false));
-            verts.resize(self.positions.len(),false);
-            for on in &mut verts {*on=!*on;}
-            self.remove_unused(verts);
+            let mut kill=vec![false;self.positions.len()];
+            for v in ids {kill[v]=true;}
+            for face in &self.faces[..first_face] {
+                if face.corners.iter().any(|c|point.contains_key(&c.vertex))
+                    &&face.corners.iter().any(|c|!point.contains_key(&c.vertex)) {
+                    for c in &face.corners {kill[c.vertex]=false;}
+                }
+            }
+            let keep:Vec<_>=self.faces.iter().map(|f|f.corners.iter().all(|c|!kill[c.vertex])).collect();
+            self.retain_faces(|i|keep[i]);
+            self.retain_edges(|_,[a,b]|!kill[a]&&!kill[b]);
+            for on in &mut kill {*on=!*on;}
+            self.remove_unused(kill);
         }
-        self.rebuild(&FxHashSet::default());
         Ok(true)
     }
 }

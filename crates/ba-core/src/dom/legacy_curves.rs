@@ -108,16 +108,7 @@ fn write_body(e: &mut Edit<'_>, key: Key, body: &str) -> Result<()> {
     let old = e.value(key).ok();
     let old_string = old.map_or(0, |v| v.ptr("str"));
     let old_info = old.map_or(0, |v| v.ptr("strinfo"));
-    let schema = e
-        .file
-        .dna()
-        .find("Curve")
-        .ok_or_else(|| ShimError::missing("Curve schema"))?;
-    let char_len = if e.file.dna().field(schema, "len_char32").is_some() {
-        "len_char32"
-    } else {
-        "len_wchar"
-    };
+    let char_len = char_len_field(e)?;
     let mut bytes = body.as_bytes().to_vec();
     bytes.push(0);
     let count = body.chars().count();
@@ -134,6 +125,32 @@ fn write_body(e: &mut Edit<'_>, key: Key, body: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn char_len_field(e: &Edit<'_>) -> Result<&'static str> {
+    let schema = e
+        .file
+        .dna()
+        .find("Curve")
+        .ok_or_else(|| ShimError::missing("Curve schema"))?;
+    Ok(if e.file.dna().field(schema, "len_char32").is_some() {
+        "len_char32"
+    } else {
+        "len_wchar"
+    })
+}
+
+impl NativeEngine {
+    /// Count only the first `count` characters as text, as Blender does for the newline
+    /// `text.to_3d_object` keeps on a split line.
+    pub fn legacy_font_truncate(&mut self, font: Handle, count: usize) -> Result<()> {
+        self.writable(font)?;
+        self.edit(|e| {
+            let field = char_len_field(e)?;
+            e.int(font.key, field, count as i64)?;
+            e.int(font.key, "pos", count as i64)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -171,9 +188,7 @@ impl NativeEngine {
             .map(|ch| style_of(ch, formats.next())).collect();
         let cursor = (v.int("pos").max(0) as usize).min(chars.len());
         let start = (v.int("selstart").saturating_sub(1).max(0) as usize).min(chars.len());
-        let end = (v.int("selend").max(0) as usize).min(chars.len());
-        let anchor = if v.int("selstart")==0 || v.int("selend")==0 { cursor }
-            else if cursor == start { end } else { start };
+        let anchor = if v.int("selstart")<=0 {cursor}else{start};
         Ok(LegacyFontEdit { chars, current: style_of('\0',v.field("curinfo")),cursor,anchor })
     }
 
@@ -190,8 +205,8 @@ impl NativeEngine {
                 e.int(font.key,"selstart",0)?;
                 e.int(font.key,"selend",0)?;
             } else {
-                e.int(font.key,"selstart",range.start as i64+1)?;
-                e.int(font.key,"selend",range.end as i64)?;
+                e.int(font.key,"selstart",value.anchor as i64+1)?;
+                e.int(font.key,"selend",value.cursor as i64)?;
             }
             e.int(font.key,"curinfo.flag",value.current.style)?;
             e.int(font.key,"curinfo.mat_nr",value.current.material)?;
@@ -610,7 +625,8 @@ pub(super) fn recalc_handles(e: &mut Edit<'_>, spline: Key) -> Result<()> {
             (
                 0,
                 match settings[0] {
-                    1 => Some(center - tangent * a.min(5. * b)),
+                    // Opposed neighbours cancel out: the auto handles stay.
+                    1 => (tangent != Vec3::ZERO).then(|| center - tangent * a.min(5. * b)),
                     2 => Some(center - left / 3.),
                     _ => None,
                 },
@@ -618,7 +634,7 @@ pub(super) fn recalc_handles(e: &mut Edit<'_>, spline: Key) -> Result<()> {
             (
                 2,
                 match settings[1] {
-                    1 => Some(center + tangent * b.min(5. * a)),
+                    1 => (tangent != Vec3::ZERO).then(|| center + tangent * b.min(5. * a)),
                     2 => Some(center + right / 3.),
                     _ => None,
                 },
@@ -796,6 +812,7 @@ impl LegacyEditPoint {
     }
 }
 
+#[derive(Clone)]
 pub struct LegacyEditSpline {
     pub kind: i64,
     pub size: [usize; 2],
@@ -827,6 +844,86 @@ pub fn fit_draw_stroke(
 }
 
 impl NativeEngine {
+    /// Convert the legacy spline component of an unfilled curve to native Curves.
+    pub fn legacy_curves_component(&mut self, curve: Handle, name: &str) -> Result<Option<Handle>> {
+        use super::{MeshAttributeType as Ty, MeshAttributeValues as Values};
+        let normal_mode = u8::from(self.value(curve)?.int("twist_mode") != 3);
+        let materials = self.material_slots(curve)?;
+        let splines = self.collection_items(curve, "splines")?;
+        let mut sizes = Vec::with_capacity(splines.len());
+        let mut types = Vec::with_capacity(splines.len());
+        let mut cyclic = Vec::with_capacity(splines.len());
+        let mut resolution = Vec::with_capacity(splines.len());
+        let mut orders = Vec::with_capacity(splines.len());
+        let mut knots_modes = Vec::with_capacity(splines.len());
+        let mut knots = Vec::new();
+        let (mut positions, mut radii, mut tilts, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut left, mut right, mut left_type, mut right_type) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let handle_type = |value| match value { 4 => 1, 5 => 3, 0..=3 => value as u8, _ => 1 };
+        for spline in splines {
+            let data = self.legacy_edit_spline(spline)?;
+            let count = data.size[0].min(data.points.len());
+            if count == 0 { continue; }
+            let kind = match data.kind { 1 => 2, 4 => 3, _ => 1 };
+            let flags = data.flags[0];
+            let knots_mode = if flags & 8 != 0 { 4 } else { ((flags >> 1) & 3) as u8 };
+            sizes.push(count as i32);
+            types.push(kind);
+            cyclic.push((flags & 1) as u8);
+            resolution.push(if kind == 1 { 12 } else { data.resolution[0] as i32 });
+            orders.push(if kind == 3 { data.order[0] as u8 } else { 4 });
+            knots_modes.push(if kind == 3 { knots_mode } else { 0 });
+            if kind == 3 && knots_mode == 4 {
+                let row = self.value(spline)?;
+                let bytes = row.local_payload(row.ptr("knotsu")).unwrap_or_default();
+                let len = count + data.order[0] as usize * if flags & 1 != 0 { 2 } else { 1 } - usize::from(flags & 1 != 0);
+                let endian = row.header().endian;
+                knots.extend(bytes.as_chunks::<4>().0.iter().take(len).map(|&v| match endian {
+                    Endian::Little => f32::from_le_bytes(v),
+                    Endian::Big => f32::from_be_bytes(v),
+                }));
+            }
+            for p in data.points.into_iter().take(count) {
+                positions.extend(p.co.to_array());
+                radii.push(p.radius);
+                tilts.push(p.tilt);
+                weights.push(if kind == 3 { p.nurbs_weight } else { 1.0 });
+                left.extend(if kind == 2 { p.handles[0].to_array() } else { [0.0; 3] });
+                right.extend(if kind == 2 { p.handles[1].to_array() } else { [0.0; 3] });
+                left_type.push(if kind == 2 { handle_type(p.handle_types[0]) } else { 0 });
+                right_type.push(if kind == 2 { handle_type(p.handle_types[1]) } else { 0 });
+            }
+        }
+        if sizes.is_empty() { return Ok(None); }
+        let bezier = types.contains(&2);
+        let nurbs = types.contains(&3);
+        self.transaction(|e| {
+            let output = e.create(Kind::Curves, name)?;
+            e.curves_add(output, &sizes)?;
+            e.curves_attribute_set_i8(output, "curve_type", true, types)?;
+            e.curves_bool_attribute_set(output, "cyclic", true, cyclic)?;
+            for (name, ty, values) in [("position", Ty::FloatVector, &positions), ("radius", Ty::Float, &radii), ("tilt", Ty::Float, &tilts)] {
+                e.curves_attribute_typed(output, name, false, ty, Values::Floats(values))?;
+            }
+            if bezier || nurbs { e.curves_set_resolution(output, &resolution)?; }
+            if bezier {
+                e.curves_attribute_typed(output, "handle_left", false, Ty::FloatVector, Values::Floats(&left))?;
+                e.curves_attribute_typed(output, "handle_right", false, Ty::FloatVector, Values::Floats(&right))?;
+                e.curves_attribute_set_i8(output, "handle_type_left", false, left_type)?;
+                e.curves_attribute_set_i8(output, "handle_type_right", false, right_type)?;
+            }
+            if nurbs {
+                e.curves_attribute_typed(output, "nurbs_weight", false, Ty::Float, Values::Floats(&weights))?;
+                e.curves_attribute_set_i8(output, "nurbs_order", true, orders)?;
+                e.curves_attribute_set_i8(output, "knots_mode", true, knots_modes)?;
+                if !knots.is_empty() { e.curves_set_custom_knots(output, &knots)?; }
+            }
+            e.curves_attribute_set_i8(output, "normal_mode", true, vec![normal_mode; sizes.len()])?;
+            if !materials.is_empty() { e.set_mesh_materials(output, &materials)?; }
+            Ok(Some(output))
+        })
+    }
+
     /// Append the stroke, deselect the old splines and set the active point.
     pub fn legacy_draw_spline(&mut self, curve: Handle, value: &LegacyEditSpline) -> Result<()> {
         let mut updates = Vec::new();
@@ -958,7 +1055,7 @@ impl NativeEngine {
         let loc=saved_field(value,"loc","texspace_location");
         let size=saved_field(value,"size","texspace_size");
         let flags=value.int(flag)&!1;
-        let mesh=if object_type(value)==FONT { ba_blend::font::tessellate(&self.document(),curve.old()) }
+        let mesh=if object_type(value)==FONT { ba_blend::font::tessellate(self.document(),curve.old(),self.doc.path.parent(),None) }
             else { ba_blend::curves::tessellate(&self.document(),curve.old()) };
         let mesh=mesh.ok_or_else(||ShimError::unsupported("the curve display geometry could not be evaluated"))?;
         let mut bounds=mesh.positions.iter().map(|p|Vec3::from(*p));
@@ -1109,7 +1206,8 @@ impl NativeEngine {
         let (ru, rv) = (value.int("resolu"), value.int("resolv"));
         let (count, dimensions, orders, flags, bezier) = match &geometry {
             LegacySplineGeometry::Bezier { points, cyclic } => (
-                points.len(), [points.len(), 0], [0; 2], [u8::from(*cyclic), 0], true,
+                // Blender creates every spline with order 4, which a Bezier one ignores.
+                points.len(), [points.len(), 0], [4; 2], [u8::from(*cyclic), 0], true,
             ),
             LegacySplineGeometry::Nurbs { points, dimensions, orders, flags, .. } => (
                 points.len(), dimensions.map(usize::from), *orders, *flags, false,
@@ -1181,6 +1279,28 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// Store the exact parameter vector of an imported legacy NURBS curve.
+    pub fn legacy_spline_custom_knots(&mut self, spline: Handle, knots: &[f32]) -> Result<()> {
+        let value = self.value(spline)?;
+        let expected = value.int("pntsu") + value.int("orderu");
+        if value.ty() != "Nurb" || value.int("type") != NURBS || knots.len() as i64 != expected
+            || knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|k| k[0] > k[1])
+        {
+            return Err(ShimError::value("invalid custom NURBS knots"));
+        }
+        let old = value.ptr("knotsu");
+        let flags = value.int("flagu");
+        self.edit(|e| {
+            let endian = e.file.header().endian;
+            let data: Vec<_> = knots.iter().flat_map(|&v| floats_bytes(v, endian)).collect();
+            let new = e.raw(spline.owner(), &data)?;
+            e.ptr(spline.key, "knotsu", new.old)?;
+            e.int(spline.key, "flagu", flags | 8)?;
+            if old != 0 { e.delete(Key::data(spline.owner(), old))?; }
+            Ok(())
+        })
+    }
+
     pub fn legacy_curve_new(&mut self, name: &str, kind: &str) -> Result<Handle> {
         let kind = match kind {
             "CURVE" => 2,
@@ -1229,12 +1349,74 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    /// `ed_dissolve_bez_segment`: before the `len` points from `first` are
+    /// removed, refit the handles of their two neighbours to the removed shape.
+    pub fn legacy_curve_fit_removed_span(&self,curve:Handle,spline:&mut LegacyEditSpline,first:usize,len:usize)->Result<()> {
+        let count=spline.points.len();
+        if spline.kind!=BEZIER || count<3 || len==0 || len>=count
+            || spline.flags[0]&1==0 && (first==0||first+len>=count) {return Ok(());}
+        let prev=(first+count-1)%count;
+        let next=(first+len)%count;
+        let [a,c]=[spline.points[prev],spline.points[next]];
+        let steps=(self.value(curve)?.int("resolu")-1).max(1) as usize;
+        let mut samples=Vec::with_capacity(steps*(len+1)+1);
+        for segment in 0..=len {
+            let p=spline.points[(prev+segment)%count];
+            let q=spline.points[(prev+segment+1)%count];
+            for j in 0..steps {
+                let t=j as f32/steps as f32;
+                let x=p.co.lerp(p.handles[1],t);
+                let y=p.handles[1].lerp(q.handles[0],t);
+                let z=q.handles[0].lerp(q.co,t);
+                samples.push(x.lerp(y,t).lerp(y.lerp(z,t),t).to_array());
+            }
+        }
+        samples.push(c.co.to_array());
+        let tangents=[a.co-a.handles[1],c.handles[0]-c.co].map(|v|v.normalize_or_zero().to_array());
+        let (handles,_)=crate::grease_pencil_curve_fit::fit_between(&samples,tangents)
+            .ok_or_else(||ShimError::invalid("could not fit merged Bézier segment"))?;
+        for (p,side,handle) in [(prev,1,handles[0]),(next,0,handles[1])] {
+            let p=&mut spline.points[p];
+            p.handles[side]=Vec3::from_array(handle);
+            p.handle_types[side]=match p.handle_types[side]{0|3=>p.handle_types[side],2=>0,_=>3};
+        }
+        Ok(())
+    }
+
     pub fn legacy_spline_remove(&mut self, curve: Handle, spline: Handle) -> Result<()> {
         self.writable(curve)?;
         if !self.collection_items(curve, "splines")?.contains(&spline) {
             return Err(ShimError::value("spline does not belong to this curve"));
         }
         self.edit(|e| delete_spline(e, curve.key, spline.key))
+    }
+
+    /// Append a copy of `source`'s record, without points, keeping settings the edit model omits.
+    pub fn legacy_spline_fork(&mut self, curve: Handle, source: Handle) -> Result<Handle> {
+        self.writable(curve)?;
+        let key = self.edit(|e| {
+            let bytes = e.bytes(source.key)?.to_vec();
+            let key = e.add(curve.old(), "Nurb", 1)?;
+            e.bytes_mut(key)?.copy_from_slice(&bytes);
+            for field in ["next", "prev", "bp", "bezt", "knotsu", "knotsv"] {
+                e.ptr(key, field, 0)?;
+            }
+            e.push(curve.key, "nurb", key)?;
+            Ok(key)
+        })?;
+        self.handle(key)
+    }
+
+    /// Put these splines of `curve` last, in this order.
+    pub fn legacy_splines_reorder(&mut self, curve: Handle, order: &[Handle]) -> Result<()> {
+        self.writable(curve)?;
+        self.edit(|e| {
+            for spline in order {
+                e.unlink(curve.key, "nurb", spline.key)?;
+                e.push(curve.key, "nurb", spline.key)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn legacy_spline_clear(&mut self, curve: Handle) -> Result<()> {

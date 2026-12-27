@@ -16,9 +16,9 @@ pub(super) fn ground(p: Vec3, colliders: &[Collider<'_>]) -> Surface {
     let ray = |a: Vec3, b: Vec3| {
         colliders
             .iter()
-            .filter_map(|c| c.ray_surface(a, b, 0.))
+            .filter_map(|c| c.ground_ray(a, b))
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(t, n, _, id)| (id, a.lerp(b, t), n))
+            .map(|(_, at, n, id)| (id, at, n))
     };
     ray(p, p - z)
         .or_else(|| ray(p + z, p - z * 2.))
@@ -100,8 +100,8 @@ pub(super) fn prepare(
     (false, enforce_minimum)
 }
 
-fn project(v: Vec3, axis: Vec3) -> Vec3 {
-    axis.try_normalize().map_or(Vec3::ZERO, |n| n * v.dot(n))
+pub(super) fn project(v: Vec3, axis: Vec3) -> Vec3 {
+    if axis == Vec3::ZERO { Vec3::ZERO } else { axis * (v.dot(axis) / axis.length_squared()) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,7 +114,6 @@ pub(super) fn finish(
     fields: &[Field<'_>],
     down: Vec3,
     dt: f32,
-    damping: f32,
 ) {
     let options = b.int("options");
     let height = p.size * b.float("height");
@@ -191,8 +190,5 @@ pub(super) fn finish(
             CLIMB => p.boid_mode = FALL,
             _ => {}
         }
-    }
-    if matches!(p.boid_mode, LAND | CLIMB) {
-        p.velocity *= 1. - 0.2 * damping;
     }
 }

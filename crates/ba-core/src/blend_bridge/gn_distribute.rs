@@ -4,7 +4,8 @@
 
 use super::mesh_nodes::{self, Attr, Data, Domain, Geo, Kind, Storage};
 use super::node_noise;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 
 pub(super) struct Rng {
     x: u64,
@@ -21,10 +22,19 @@ impl Rng {
         self.x = (0x5DEECE66Du64.wrapping_mul(self.x).wrapping_add(0xB)) & 0x0000_FFFF_FFFF_FFFF;
     }
 
-    pub(super) fn skip(&mut self, n: usize) {
-        for _ in 0..n {
-            self.step();
+    pub(super) fn skip(&mut self, mut n: usize) {
+        if n < 16 {
+            for _ in 0..n { self.step(); }
+            return;
         }
+        let (mut factor, mut offset) = (0x5DEECE66Du64, 0xBu64);
+        while n != 0 {
+            if n & 1 != 0 { self.x = self.x.wrapping_mul(factor).wrapping_add(offset); }
+            offset = offset.wrapping_mul(factor.wrapping_add(1));
+            factor = factor.wrapping_mul(factor);
+            n >>= 1;
+        }
+        self.x &= 0x0000_FFFF_FFFF_FFFF;
     }
 
     pub(super) fn get_float(&mut self) -> f32 {
@@ -116,43 +126,6 @@ fn mix3_vec(w: [f32; 3], v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [f32; 3] {
     out
 }
 
-fn mix3_data(w: [f32; 3], v0: &Data, i0: usize, i1: usize, i2: usize) -> Data {
-    let g = |data: &Data, idx: usize| -> Data {
-        match data {
-            Data::Bool(v) => Data::Bool(vec![v[idx]]),
-            Data::Int(v) => Data::Int(vec![v[idx]]),
-            Data::Float(v) => Data::Float(vec![v[idx]]),
-            Data::Vector(v) => Data::Vector(vec![v[idx]]),
-            Data::Matrix(v) => Data::Matrix(vec![v[idx]]),
-        }
-    };
-    let a = g(v0, i0);
-    let b = g(v0, i1);
-    let c = g(v0, i2);
-    match (&a, &b, &c) {
-        (Data::Bool(a), Data::Bool(b), Data::Bool(c)) => {
-            let x = f32::from(u8::from(a[0]));
-            let y = f32::from(u8::from(b[0]));
-            let z = f32::from(u8::from(c[0]));
-            Data::Bool(vec![w[0] * x + w[1] * y + w[2] * z >= 0.5])
-        }
-        (Data::Int(a), Data::Int(b), Data::Int(c)) => {
-            let x = w[0] * a[0] as f32 + w[1] * b[0] as f32 + w[2] * c[0] as f32;
-            Data::Int(vec![round_i32(x)])
-        }
-        (Data::Float(a), Data::Float(b), Data::Float(c)) => {
-            Data::Float(vec![w[0] * a[0] + w[1] * b[0] + w[2] * c[0]])
-        }
-        (Data::Vector(a), Data::Vector(b), Data::Vector(c)) => {
-            Data::Vector(vec![mix3_vec(w, a[0], b[0], c[0])])
-        }
-        (Data::Matrix(a), Data::Matrix(b), Data::Matrix(c)) => {
-            Data::Matrix(vec![super::mesh_nodes::mix_matrices([a[0], b[0], c[0]].into_iter().zip(w))])
-        }
-        _ => unreachable!(),
-    }
-}
-
 fn round_i32(x: f32) -> i32 {
     // C++ `std::round`: halfway cases away from zero.
     if x >= 0.0 {
@@ -163,9 +136,12 @@ fn round_i32(x: f32) -> i32 {
 }
 
 pub(super) struct PointSample {
-    pub positions: Vec<[f32; 3]>,
-    pub bary: Vec<[f32; 3]>,
-    pub tri: Vec<usize>,
+    positions: Vec<[f32; 3]>,
+    ids: Vec<i32>,
+    bary: Vec<[f32; 3]>,
+    tri: Vec<usize>,
+    triangles: Vec<[usize; 3]>,
+    faces: Vec<usize>,
 }
 
 /// `calc_tri_point_offsets`, `sample_bary_coords`, Poisson elimination.
@@ -175,9 +151,11 @@ pub(super) fn sample_points(
     constant_density: Option<f32>,
     seed: i32,
     poisson: Option<(f32, &[f32])>,
+    normals: bool,
 ) -> Result<Option<PointSample>> {
-    let tris = corner_tris(geo)?;
-    let mut counts = Vec::with_capacity(tris.len());
+    let (tris, tri_faces) = corner_tris_with_faces(geo)?;
+    let mut offsets = Vec::with_capacity(tris.len()+1);
+    offsets.push(0usize);
     let seed_u = seed as u32;
     for (tri_i, tri) in tris.iter().enumerate() {
         let density = match (densities, constant_density) {
@@ -192,55 +170,69 @@ pub(super) fn sample_points(
         );
         let tri_seed = node_noise::hash2(tri_i as u32, seed_u);
         let mut rng = Rng::new(tri_seed);
-        counts.push(rng.round_probabilistic(area * density));
+        let n = rng.round_probabilistic(area * density).max(0) as usize;
+        offsets.push(offsets.last().unwrap().checked_add(n).context("point count overflow")?);
     }
-    let total: usize = counts.iter().map(|&c| c.max(0) as usize).sum();
+    let total = *offsets.last().unwrap();
     if total == 0 {
         return Ok(None);
     }
-    let mut positions = Vec::with_capacity(total);
-    let mut bary = Vec::with_capacity(total);
-    let mut tri_indices = Vec::with_capacity(total);
-    for (tri_i, tri) in tris.iter().enumerate() {
-        let count = counts[tri_i].max(0) as usize;
-        if count == 0 {
-            continue;
-        }
-        let v0 = geo.positions[geo.corner_verts[tri[0]] as usize];
-        let v1 = geo.positions[geo.corner_verts[tri[1]] as usize];
-        let v2 = geo.positions[geo.corner_verts[tri[2]] as usize];
-        let tri_seed = node_noise::hash2(tri_i as u32, seed_u);
-        let mut rng = Rng::new(tri_seed);
-        rng.skip(1);
-        for _ in 0..count {
-            let b = rng.barycentric();
-            positions.push(mix3_vec(b, v0, v1, v2));
-            bary.push(b);
-            tri_indices.push(tri_i);
-        }
-    }
-    if let Some((min_dist, density_factors)) = poisson
-        && min_dist > 0.0
-    {
-        let radius_sq = min_dist * min_dist;
-        let mut mask = vec![false; positions.len()];
-        for i in 0..positions.len() {
-            if mask[i] {
-                continue;
+    let mut positions = vec![[0.0; 3]; total];
+    let keep_rows = normals || poisson.is_some()
+        || geo.attrs.iter().any(|attr| transfer_name(attr).is_some() && attr.storage != Storage::Single);
+    let mut ids = vec![0; total];
+    let mut bary = if keep_rows { vec![[0.0; 3]; total] } else { Vec::new() };
+    let mut tri_indices = if keep_rows { vec![0usize; total] } else { Vec::new() };
+    let mesh_positions = geo.positions.as_slice();
+    let corners = geo.corner_verts.as_slice();
+    let fill = |first: usize, pos: &mut [[f32; 3]], ids: &mut [i32], mut rows: Option<(&mut [[f32; 3]], &mut [usize])>| {
+        let mut tri_i = offsets.partition_point(|&o| o <= first) - 1;
+        let mut at = first;
+        let end = first + pos.len();
+        while at < end {
+            let next = offsets[tri_i + 1].min(end);
+            let [v0,v1,v2] = tris[tri_i].map(|c| mesh_positions[corners[c] as usize]);
+            let mut rng = Rng::new(node_noise::hash2(tri_i as u32, seed_u));
+            rng.skip(1 + 2 * (at - offsets[tri_i]));
+            for i in at-first..next-first {
+                let b = rng.barycentric();
+                pos[i] = mix3_vec(b, v0, v1, v2);
+                ids[i] = node_noise::hash2(node_noise::hash_float3(b), tri_i as u32) as i32;
+                if let Some((bary, indices)) = &mut rows {
+                    bary[i] = b;
+                    indices[i] = tri_i;
+                }
             }
-            let p = positions[i];
-            for (j, q) in positions.iter().enumerate() {
-                let dx = p[0] - q[0];
-                let dy = p[1] - q[1];
-                let dz = p[2] - q[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if j != i && d2 <= radius_sq {
-                    mask[j] = true;
+            at = next;
+            tri_i += 1;
+        }
+    };
+    const BLOCK: usize = 4096;
+    if total >= 16 * BLOCK {
+        // Chunk scheduling does not alter the triangle's RNG stream.
+        let outputs = positions.par_chunks_mut(BLOCK).zip(ids.par_chunks_mut(BLOCK));
+        if keep_rows {
+            outputs.zip(bary.par_chunks_mut(BLOCK).zip(tri_indices.par_chunks_mut(BLOCK)))
+                .enumerate().for_each(|(i, ((pos, ids), rows))| fill(i * BLOCK, pos, ids, Some(rows)));
+        } else {
+            outputs.enumerate().for_each(|(i, (pos, ids))| fill(i * BLOCK, pos, ids, None));
+        }
+    } else {
+        let rows = keep_rows.then_some((bary.as_mut_slice(), tri_indices.as_mut_slice()));
+        fill(0, &mut positions, &mut ids, rows);
+    }
+    if let Some((min_dist, density_factors)) = poisson {
+        let mut elim = vec![false; positions.len()];
+        if min_dist > 0.0 && let Some(tree) = super::nodes_mesh::PointTree::build(&positions) {
+            let radius_sq = min_dist * min_dist;
+            for (i, &point) in positions.iter().enumerate() {
+                if !elim[i] {
+                    tree.for_each_in_radius(point, radius_sq, |j| {
+                        if i != j { elim[j] = true; }
+                    });
                 }
             }
         }
-        // Keep the mask for the density pass; moved below.
-        let mut elim = mask;
         for i in 0..positions.len() {
             if elim[i] {
                 continue;
@@ -258,15 +250,10 @@ pub(super) fn sample_points(
         }
         for i in (0..positions.len()).rev() {
             if elim[i] {
-                let last = positions.len() - 1;
-                positions.swap(i, last);
-                positions.pop();
-                let last = bary.len() - 1;
-                bary.swap(i, last);
-                bary.pop();
-                let last = tri_indices.len() - 1;
-                tri_indices.swap(i, last);
-                tri_indices.pop();
+                positions.swap_remove(i);
+                ids.swap_remove(i);
+                bary.swap_remove(i);
+                tri_indices.swap_remove(i);
             }
         }
         if positions.is_empty() {
@@ -275,8 +262,11 @@ pub(super) fn sample_points(
     }
     Ok(Some(PointSample {
         positions,
+        ids,
         bary,
         tri: tri_indices,
+        triangles: tris,
+        faces: tri_faces,
     }))
 }
 
@@ -293,13 +283,27 @@ fn is_mesh_builtin(name: &str) -> bool {
     )
 }
 
-fn is_pointcloud_builtin(name: &str) -> bool {
-    matches!(name, "position" | "radius")
+fn transfer_name(attr: &Attr) -> Option<&str> {
+    let name = attr.name.as_str();
+    if attr.domain == Domain::Edge || is_mesh_builtin(name)
+        || matches!(name, ".select_vert" | "id")
+    {
+        return None;
+    }
+    Some(if name == ".select_poly" { ".selection" } else { name })
 }
 
 pub(super) fn normal_domain(geo: &Geo) -> Result<u8> {
     if geo.face_count() == 0 {
         return Ok(0);
+    }
+    if let Some(attr) = geo.attr("custom_normal") {
+        match attr.domain {
+            Domain::Point => return Ok(0),
+            Domain::Face => return Ok(1),
+            Domain::Corner => return Ok(2),
+            Domain::Edge => {}
+        }
     }
     let all = |name: &str, domain: Domain, count: usize| -> Result<bool> {
         match geo.attr(name) {
@@ -347,18 +351,12 @@ pub(super) fn normal_domain(geo: &Geo) -> Result<u8> {
     }
 }
 
-pub(super) struct DistributeOutput {
-    pub geo: Geo,
-}
-
 pub(super) fn build_cloud(
-    mesh: &Geo,
-    sample: &PointSample,
-    seed: i32,
-    normal_attr: Option<&str>,
-) -> Result<DistributeOutput> {
+    mesh: &Geo, sample: PointSample, normal: Option<String>, rotation: Option<String>, legacy: bool,
+) -> Result<Geo> {
     let n = sample.positions.len();
-    let (tris, tri_faces) = corner_tris_with_faces(mesh)?;
+    let tris = &sample.triangles;
+    let tri_faces = &sample.faces;
     let mut attrs = Vec::new();
     attrs.push(Attr {
         name: "radius".into(),
@@ -367,21 +365,7 @@ pub(super) fn build_cloud(
         storage: Storage::Single,
     });
     for attr in &mesh.attrs {
-        if attr.domain == Domain::Edge {
-            continue;
-        }
-        let name = attr.name.as_str();
-        if is_mesh_builtin(name) && !is_pointcloud_builtin(name) {
-            continue;
-        }
-        if name == "position" || name == ".select_vert" {
-            continue;
-        }
-        let dst_name = if name == ".select_poly" {
-            ".selection"
-        } else {
-            name
-        };
+        let Some(dst_name) = transfer_name(attr) else { continue };
         if attr.storage == Storage::Single {
             let value = match attr.data.kind() {
                 Kind::Bool => Data::Bool(vec![
@@ -428,62 +412,28 @@ pub(super) fn build_cloud(
             });
             continue;
         }
-        let kind = attr.data.kind();
-        let mut out: Vec<Data> = Vec::with_capacity(n);
-        for i in 0..n {
-            let tri = tris[sample.tri[i]];
-            let (i0, i1, i2) = match attr.domain {
-                Domain::Point => (
-                    mesh.corner_verts[tri[0]] as usize,
-                    mesh.corner_verts[tri[1]] as usize,
-                    mesh.corner_verts[tri[2]] as usize,
-                ),
-                Domain::Corner => (tri[0], tri[1], tri[2]),
-                Domain::Face => {
-                    let f = tri_faces[sample.tri[i]];
-                    (f, f, f)
-                }
-                Domain::Edge => bail!("edge attribute sampled"),
+        let domain = attr.domain;
+        let corners = mesh.corner_verts.as_slice();
+        let rows = || (0..n).into_par_iter().with_min_len(16_384).map(|i| {
+            let triangle = sample.tri[i];
+            let tri = tris[triangle];
+            let ids = match domain {
+                Domain::Point => tri.map(|j| corners[j] as usize),
+                Domain::Corner => tri,
+                Domain::Face => [tri_faces[triangle]; 3],
+                Domain::Edge => unreachable!(),
             };
-            out.push(mix3_data(sample.bary[i], &attr.data, i0, i1, i2));
-        }
-        let data = match kind {
-            Kind::Bool => Data::Bool(
-                out.iter()
-                    .map(|d| match d {
-                        Data::Bool(v) => v[0],
-                        _ => false,
-                    })
-                    .collect(),
-            ),
-            Kind::Int => Data::Int(
-                out.iter()
-                    .map(|d| match d {
-                        Data::Int(v) => v[0],
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Kind::Float => Data::Float(
-                out.iter()
-                    .map(|d| match d {
-                        Data::Float(v) => v[0],
-                        _ => 0.0,
-                    })
-                    .collect(),
-            ),
-            Kind::Vector => Data::Vector(
-                out.iter()
-                    .map(|d| match d {
-                        Data::Vector(v) => v[0],
-                        _ => [0.0; 3],
-                    })
-                    .collect(),
-            ),
-            Kind::Matrix => Data::Matrix(out.iter().map(|d| match d {
-                Data::Matrix(v) => v[0],
-                _ => glam::Mat4::IDENTITY,
-            }).collect()),
+            (sample.bary[i], ids)
+        });
+        let data = match &attr.data {
+            Data::Bool(v) => Data::Bool(rows().map(|(w, [a,b,c])|
+                w[0]*f32::from(u8::from(v[a])) + w[1]*f32::from(u8::from(v[b])) + w[2]*f32::from(u8::from(v[c])) >= 0.5).collect()),
+            Data::Int(v) => Data::Int(rows().map(|(w, [a,b,c])|
+                round_i32(w[0]*v[a] as f32 + w[1]*v[b] as f32 + w[2]*v[c] as f32)).collect()),
+            Data::Float(v) => Data::Float(rows().map(|(w, [a,b,c])| w[0]*v[a] + w[1]*v[b] + w[2]*v[c]).collect()),
+            Data::Vector(v) => Data::Vector(rows().map(|(w, [a,b,c])| mix3_vec(w, v[a], v[b], v[c])).collect()),
+            Data::Matrix(v) => Data::Matrix(rows().map(|(w, [a,b,c])|
+                mesh_nodes::mix_matrices([v[a],v[b],v[c]].into_iter().zip(w))).collect()),
         };
         attrs.push(Attr {
             name: dst_name.to_owned(),
@@ -492,70 +442,55 @@ pub(super) fn build_cloud(
             storage: Storage::Array,
         });
     }
-    // id attribute
-    let ids: Vec<i32> = (0..n)
-        .map(|i| {
-            let tri_i = sample.tri[i];
-            let h = node_noise::hash_float3(sample.bary[i]);
-            node_noise::hash2(h, tri_i as u32) as i32
-        })
-        .collect();
-    if let Some(existing) = attrs.iter_mut().find(|a| a.name == "id") {
-        existing.data = Data::Int(ids);
-        existing.storage = Storage::Array;
-    } else {
-        attrs.push(Attr {
-            name: "id".into(),
-            domain: Domain::Point,
-            data: Data::Int(ids),
-            storage: Storage::Array,
-        });
-    }
-    // Normal output
-    if let Some(normal_name) = normal_attr {
-        let domain = normal_domain(mesh)?;
-        let normals = match domain {
-            0 => {
-                let vert_normals = mesh.vert_normals();
-                sample
-                    .bary
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &b)| {
-                        let tri = tris[sample.tri[i]];
-                        let v0 = vert_normals[mesh.corner_verts[tri[0]] as usize];
-                        let v1 = vert_normals[mesh.corner_verts[tri[1]] as usize];
-                        let v2 = vert_normals[mesh.corner_verts[tri[2]] as usize];
-                        mesh_nodes::normalize(mix3_vec(b, v0, v1, v2))
-                    })
-                    .collect::<Vec<_>>()
-            }
-            1 => {
-                let face_normals = mesh.face_normals();
-                sample
-                    .tri
-                    .iter()
-                    .map(|&tri_i| face_normals[tri_faces[tri_i]])
-                    .collect::<Vec<_>>()
-            }
-            _ => bail!("unsupported mesh normal domain"),
+    attrs.push(Attr {
+        name: "id".into(),
+        domain: Domain::Point,
+        data: Data::Int(sample.ids),
+        storage: Storage::Array,
+    });
+    if normal.is_some() || rotation.is_some() {
+        use super::nodes_mesh::{gn_field_ops::rotation_angles, gn_normals};
+        use glam::Vec3;
+        let normals = if legacy {
+            sample.tri.iter().map(|&tri_i| {
+                let [a, b, c] = tris[tri_i].map(|corner| Vec3::from_array(mesh.positions[mesh.corner_verts[corner] as usize]));
+                (b - a).cross(c - a).normalize_or_zero().to_array()
+            }).collect::<Vec<_>>()
+        } else {
+            let domain = normal_domain(mesh)?;
+            let custom = mesh.attr("custom_normal").is_some();
+            let values = match (domain, custom) {
+                (0, false) => mesh.vert_normals(),
+                (1, false) => mesh.face_normals(),
+                (0, true) => gn_normals::custom_values(mesh, Domain::Point)?,
+                (1, true) => gn_normals::custom_values(mesh, Domain::Face)?,
+                (_, true) => gn_normals::custom_values(mesh, Domain::Corner)?,
+                (_, false) => gn_normals::auto_corners(mesh)?,
+            };
+            sample.tri.iter().zip(&sample.bary).map(|(&tri_i, &b)| {
+                if domain == 1 { return values[tri_faces[tri_i]]; }
+                let row = |corner| values[if domain == 0 { mesh.corner_verts[corner] as usize } else { corner }];
+                let [v0, v1, v2] = tris[tri_i].map(row);
+                mesh_nodes::normalize(mix3_vec(b, v0, v1, v2))
+            }).collect()
         };
-        attrs.push(Attr {
-            name: normal_name.to_owned(),
-            domain: Domain::Point,
-            data: Data::Vector(normals),
-            storage: Storage::Array,
-        });
+        if let Some(name) = rotation {
+            // Blender tracks -Z with +Y as the up axis.
+            let rotations = normals.iter().map(|&n| rotation_angles(
+                super::particle_geometry::vec_to_quat(Vec3::from_array(n), 5, 1).normalize(),
+            )).collect();
+            attrs.push(Attr { name, domain: Domain::Point, data: Data::Vector(rotations), storage: Storage::Array });
+        }
+        if let Some(name) = normal {
+            attrs.push(Attr { name, domain: Domain::Point, data: Data::Vector(normals), storage: Storage::Array });
+        }
     }
-    let _ = seed;
-    Ok(DistributeOutput {
-        geo: Geo {
-            positions: sample.positions.clone(),
-            cloud: true,
-            attrs,
-            complete: true,
-            ..Geo::default()
-        },
+    Ok(Geo {
+        positions: sample.positions,
+        cloud: true,
+        attrs,
+        complete: true,
+        ..Geo::default()
     })
 }
 

@@ -15,13 +15,52 @@ impl Handle {
         self.key.old
     }
 
-    /// An address-derived token that fits exactly in a JavaScript number.
-    pub fn session_uid(self) -> u64 {
+    pub fn owner(self) -> u64 {
+        self.key.owner
+    }
+
+    /// Names an owned record (window, area, region, node) to a client within one document.
+    /// Data-blocks use [`NativeEngine::id_session_uid`]. Fits exactly in a JavaScript number.
+    pub fn token(self) -> u64 {
         const MASK: u64 = (1 << 52) - 1;
         ((self.key.old ^ (self.key.old >> 52)) & MASK) + 1
     }
-    pub fn owner(self) -> u64 {
-        self.key.owner
+}
+
+/// Session identifiers belong to live ID handles, not to their serialized addresses.
+#[derive(Default)]
+pub(super) struct IdUids {
+    by_uid: HashMap<u64, Handle>,
+    by_handle: HashMap<Handle, u64>,
+}
+
+impl NativeEngine {
+    pub fn id_session_uid(&self, handle: Handle) -> Result<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.value(handle)?.field("id.name").is_none() {
+            return Err(ShimError::rna_type("session_uid requires an ID data-block"));
+        }
+        let mut ids = self.doc.id_uids.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(&uid) = ids.by_handle.get(&handle) {
+            return Ok(uid);
+        }
+        let uid = NEXT.fetch_add(1, Ordering::Relaxed);
+        if uid >= 1 << 53 {
+            return Err(ShimError::range("session identifier space exhausted"));
+        }
+        ids.by_handle.insert(handle, uid);
+        ids.by_uid.insert(uid, handle);
+        Ok(uid)
+    }
+
+    pub fn id_from_session_uid(&self, kind: Kind, uid: u64) -> Option<Handle> {
+        let id = self.id_session_handle(uid)?;
+        (self.kind(id).ok()? == kind).then_some(id)
+    }
+
+    pub(super) fn id_session_handle(&self, uid: u64) -> Option<Handle> {
+        self.doc.id_uids.lock().unwrap_or_else(|error| error.into_inner()).by_uid.get(&uid).copied()
     }
 }
 
@@ -33,6 +72,10 @@ macro_rules! kinds {
         impl Kind {
             pub fn code(self)->&'static str { match self {$(Self::$variant=>$code,)+ Self::Other=>""}}
             pub fn sdna(self)->&'static str { match self {$(Self::$variant=>$ty,)+ Self::Other=>""}}
+            pub fn from_id_code(code: &[u8])->Self {
+                $(if !$code.is_empty() && code == $code.as_bytes() { return Self::$variant; })+
+                Self::Other
+            }
             pub fn from_type(ty:&str)->Self{
                 match ty {
                     $($ty=>Self::$variant,)+

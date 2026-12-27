@@ -243,7 +243,24 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         if let Some(tree) = sc.follow("nodetree").filter(|t| t.ty() == "bNodeTree") {
             count_node_tree(tree, &known, &mut counts);
         }
+        if let Some(settings) = sc.follow("toolsettings") {
+            for slot in ["imapaint", "vpaint", "wpaint", "sculpt", "gp_paint",
+                "gp_vertexpaint", "gp_sculptpaint", "gp_weightpaint", "curves_sculpt"] {
+                if let Some(tool) = settings.field(slot).and_then(|field| {
+                    if slot == "imapaint" { Some(field) } else { field.follow("") }
+                }) {
+                    bump(&mut counts, &known, tool.ptr("paint.palette"));
+                }
+            }
+            for field in ["imapaint.stencil", "imapaint.clone", "imapaint.canvas"] {
+                bump(&mut counts, &known, settings.ptr(field));
+            }
+        }
         for vl in sc.list("view_layers") {
+            for lineset in vl.list("freestyle_config.linesets") {
+                bump(&mut counts, &known, lineset.ptr("linestyle"));
+                bump(&mut counts, &known, lineset.ptr("group"));
+            }
             if vl.field("mat_override").is_some() {
                 bump(&mut counts, &known, vl.ptr("mat_override"));
             }
@@ -262,6 +279,10 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
             }
             count_anim_data(v, &known, &mut counts);
         }
+    }
+
+    for brush in file.ids("BR") {
+        bump(&mut counts, &known, brush.ptr("paint_curve"));
     }
 
     // Top-level NodeTrees.
@@ -329,6 +350,12 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         }
     }
 
+    for workspace in file.ids("WS") {
+        for layout in workspace.list("layouts") {
+            bump(&mut counts, &known, layout.ptr("screen"));
+        }
+    }
+
     // Fake-user flags and Library reference counts across all ID blocks.
     for (&old, &code) in &id_codes {
         let Some(v) = file.get(old) else {
@@ -361,7 +388,7 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         } else if fake != 0 {
             *counts.entry(old).or_insert(0) += fake;
         }
-        if code == *b"SC" {
+        if matches!(&code, b"SC" | b"WM" | b"WS") {
             let entry = counts.entry(old).or_insert(0);
             if *entry == 0 {
                 *entry = 1;

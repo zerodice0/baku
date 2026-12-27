@@ -123,7 +123,7 @@ pub(super) fn interpolate(guides: &Geo, points: &Geo, guide_groups: &[i32], guid
         }
     }
     let count = ends.len();
-    result.curves = Some(CurveLayout { ends, cyclic: vec![false;count] });
+    result.curves = Some(CurveLayout { ends, cyclic: vec![false;count], ..Default::default() });
     for (attr,data) in attrs {
         if attr.name == "cyclic" && let Data::Bool(values) = data {
             result.curves.as_mut().unwrap().cyclic = values;

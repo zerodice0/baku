@@ -19,6 +19,7 @@ pub(super) const LINKABLE: &[(&str, &str)] = &[
     ("CV", "hair_curves"),
     ("MB", "metaballs"),
     ("LA", "lights"),
+    ("LP", "lightprobes"),
     ("CA", "cameras"),
     ("TE", "textures"),
     ("IM", "images"),
@@ -30,11 +31,11 @@ pub(super) const LINKABLE: &[(&str, &str)] = &[
     ("MA", "materials"),
     ("WO", "worlds"),
     ("GR", "collections"),
-    ("SN", "screens"),
+    ("SR", "screens"),
     ("WS", "workspaces"),
     ("PL", "palettes"),
     ("PA", "particles"),
-    ("PC", "particle_settings"),
+    ("PC", "paint_curves"),
     ("PT", "pointclouds"),
     ("CF", "cache_files"),
     ("TX", "texts"),
@@ -197,6 +198,7 @@ fn payload_object(payload: &str) -> Result<Map<String, Json>> {
 fn list_library(
     engine: &NativeEngine, payload: &Map<String, Json>,
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+    project: &mut linker::ProjectionReader<'_>,
 ) -> Result<String> {
     let raw_path = payload.get("path").and_then(Json::as_str).unwrap_or("");
     let path = absolute_path(&engine.file_path(), raw_path);
@@ -215,16 +217,32 @@ fn list_library(
         }
     }
 
-    let bytes = read(&path)?;
-    let file = parse_library(&bytes, &path)?;
+    let bytes;
+    let file = if let Some(file) = project(&path, linker::Projection::Metadata)? { file } else {
+        bytes = read(&path)?;
+        parse_library(&bytes, &path)?
+    };
     let version = file.header().version;
+    let rna_listing = payload.get("rna_listing") == Some(&Json::Bool(true));
     let mut datablocks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if payload.get("include_empty") == Some(&Json::Bool(true)) {
+        for &(code, name) in LINKABLE {
+            if only_types.is_empty() || only_types.contains(code) {
+                datablocks.insert(name.to_owned(), Vec::new());
+            }
+        }
+    }
     let mut assets = Vec::new();
     let mut total = 0usize;
     let mut asset_total = 0usize;
 
     for entry in linker::inspect(&file, false) {
         let code = entry.code.trim_end_matches('\0');
+        // Blender's RNA reader matches the serialized block code. Screens have
+        // SR IDs, but normal Blender saves them as SN blocks.
+        if rna_listing && code == "SR" && file.block(entry.old).is_some_and(|b| b.code == *b"SN\0\0") {
+            continue;
+        }
         let Some(plural) = plural_for_code(code) else {
             continue;
         };
@@ -240,11 +258,18 @@ fn list_library(
             .push(entry.name.clone());
         total += 1;
         if entry.asset {
-            assets.push(asset_json(plural, &entry.name, &entry));
+            let mut asset=asset_json(plural,&entry.name,&entry);
+            if let Some(id)=file.get(entry.old){
+                if code=="NT"{asset["bl_idname"]=json!(id.string("idname"));}
+                if let Some(meta)=id.follow("id.asset_data").filter(|meta|meta.int("flag")&1!=0) {
+                    asset["preferred_import_method"]=json!(meta.int("preferred_import_method"));
+                }
+            }
+            assets.push(asset);
             asset_total += 1;
         }
     }
-    if payload.get("include_empty") == Some(&Json::Bool(true)) {
+    if rna_listing {
         for &(code, plural) in LINKABLE {
             if only_types.is_empty() || only_types.contains(code) {
                 datablocks.entry(plural.to_owned()).or_default();
@@ -270,6 +295,41 @@ fn list_library(
     .to_string())
 }
 
+fn library_previews(
+    engine: &NativeEngine, payload: &Map<String, Json>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<String> {
+    let path = payload.get("path").and_then(Json::as_str).ok_or_else(|| ShimError::value("expected a library path"))?;
+    let requests = payload.get("requests").and_then(Json::as_array).filter(|r| r.len() <= 128)
+        .ok_or_else(|| ShimError::value("expected at most 128 preview requests"))?;
+    let path = absolute_path(&engine.file_path(), path);
+    let bytes = read(&path)?;
+    let file = parse_library(&bytes, &path)?;
+    let mut remaining_pixels = 1024 * 1024;
+    let mut previews = Vec::with_capacity(requests.len());
+    for request in requests {
+        let kind = request.get("type").and_then(Json::as_str).ok_or_else(|| ShimError::value("expected a data-block type"))?;
+        let code = code_for_plural(kind).ok_or_else(|| unknown_type(kind))?;
+        let name = request.get("name").and_then(Json::as_str).ok_or_else(|| ShimError::value("expected a data-block name"))?;
+        let scale = match request.get("scale").and_then(Json::as_str) {
+            Some("icon") => 0,
+            Some("image") => 1,
+            _ => return Err(ShimError::value("expected icon or image preview scale")),
+        };
+        let result = file.find_id(code, name).and_then(|id| id.follow("preview")).and_then(|p| {
+            let size = |field| usize::try_from(p.field(field)?.at(scale)?.int("")).ok();
+            let (w,h) = (size("w")?,size("h")?);
+            let count = w.checked_mul(h).filter(|&n| n > 0 && n <= remaining_pixels)?;
+            let rect = p.field("rect")?.at(scale)?.ptr("");
+            let pixels = file.payload(file.block(rect)?).get(..count * 4)?;
+            remaining_pixels -= count;
+            Some(json!([[w,h],pixels.chunks_exact(4).map(|p| i32::from_le_bytes(p.try_into().unwrap())).collect::<Vec<_>>()]))
+        });
+        previews.push(result);
+    }
+    Ok(serde_json::to_string(&previews)?)
+}
+
 #[derive(Clone)]
 struct Request {
     plural: String,
@@ -290,17 +350,6 @@ enum Resolution {
 struct Root {
     old: u64,
     code: &'static str,
-}
-
-fn local_appended(file: &Blend<'_>, doc: &str, path: &str, code: &str, name: &str) -> Option<u64> {
-    file.ids(code).find_map(|v| {
-        let link = v.follow("id.library_weak_reference")?;
-        let original = link.string("library_id_name");
-        (v.ptr("id.lib") == 0 && v.ptr("id.override_library") == 0
-            && original.get(..2) == Some(code) && original.get(2..) == Some(name)
-            && stored_library_path(doc, link.string("library_filepath")) == path)
-            .then_some(v.old())
-    })
 }
 
 fn scene_membership(file: &Blend<'_>) -> (HashSet<u64>, HashSet<u64>) {
@@ -355,9 +404,30 @@ fn scene_membership_in(file: &Blend<'_>, scene: Option<u64>) -> (HashSet<u64>, H
     (objects, collections)
 }
 
+fn empty_library(source: &Blend<'_>) -> Result<Vec<u8>> {
+    let h = source.header();
+    let mut empty = h.encode()?;
+    for block in source.blocks().iter().filter(|b| matches!(&b.code, b"GLOB" | b"DNA1" | b"ENDB")) {
+        empty.extend(block.encode(h)?);
+        if block.code != *b"GLOB" {
+            empty.extend_from_slice(source.payload(block));
+            continue;
+        }
+        let at = empty.len();
+        empty.extend_from_slice(source.payload(block));
+        for name in ["curscreen", "curscene", "cur_view_layer"] {
+            if let Some(field) = source.dna().field(block.sdna, name) {
+                empty[at + field.offset..at + field.offset + field.size].fill(0);
+            }
+        }
+    }
+    Ok(empty)
+}
+
 fn load_library(
     engine: &mut NativeEngine, payload: &Map<String, Json>,
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+    project: &mut linker::ProjectionReader<'_>,
 ) -> Result<String> {
     let raw_path = payload.get("path").and_then(Json::as_str).unwrap_or("");
     let document_path = engine.file_path();
@@ -387,7 +457,8 @@ fn load_library(
             )));
         }
     }
-    let link = payload.get("link").and_then(Json::as_bool).unwrap_or(false);
+    let pack = payload.get("pack").and_then(Json::as_bool).unwrap_or(false);
+    let link = pack || payload.get("link").and_then(Json::as_bool).unwrap_or(false);
     let legacy_override = payload.get("override").and_then(Json::as_bool).unwrap_or(false);
     let make_override = legacy_override
         || payload.get("create_liboverrides").and_then(Json::as_bool).unwrap_or(false);
@@ -405,6 +476,9 @@ fn load_library(
         .get("reuse_local")
         .and_then(Json::as_bool)
         .unwrap_or(false);
+    if make_override && pack {
+        return Err(ShimError::invalid("create_liboverrides must be false if pack is true"));
+    }
     if make_override && !link {
         return Err(ShimError::invalid(
             "override needs link: an appended data-block is local already",
@@ -442,7 +516,15 @@ fn load_library(
         return Err(ShimError::invalid("No data-block names to load"));
     }
 
-    let source = Blend::from_owned(read(&path)?).map_err(|_| io_library_error(&path))?;
+    let projected = if pack { None } else {
+        let selection: Vec<_> = requests.iter().map(|request| (request.code, request.name.as_str())).collect();
+        project(&path, linker::Projection::Names(&selection))?
+    };
+    let (source, source_hash) = if let Some(file) = projected { (file, None) } else {
+        let bytes = read(&path)?;
+        let hash = pack.then(|| linker::packed_source_hash(&bytes));
+        (Blend::from_owned(bytes).map_err(|_| io_library_error(&path))?, hash)
+    };
     let mut index: HashMap<(&'static str, String), (u64, bool, bool)> = HashMap::new();
     for entry in linker::inspect(&source, false) {
         let raw_code = entry.code.trim_end_matches('\0');
@@ -461,19 +543,11 @@ fn load_library(
     let mut roots: Vec<Root> = Vec::new();
     let mut root_index: HashMap<u64, usize> = HashMap::new();
     for request in &mut requests {
+        if link && request.code == "WS" { continue; }
         let Some(&(old, has_asset, _)) = index.get(&(request.code, request.name.clone())) else {
             continue;
         };
         if assets_only && !has_asset {
-            continue;
-        }
-        if reuse_local
-            && !link
-            && !make_override
-            && let Some(existing) = local_appended(engine.document(), &document_path, &path, request.code, &request.name)
-        {
-            request.resolution = Resolution::Reused;
-            request.root = Some(existing);
             continue;
         }
         if make_override && payload.get("reuse_liboverrides") == Some(&Json::Bool(true)) {
@@ -524,19 +598,22 @@ fn load_library(
         } else if link {
             Mode::Link
         } else {
-            Mode::Append
+            Mode::AppendWith {
+                recursive: payload.get("recursive").and_then(Json::as_bool).unwrap_or(false),
+                set_fake: payload.get("set_fake") == Some(&Json::Bool(true)),
+                clear_asset_data: payload.get("clear_asset_data") == Some(&Json::Bool(true)),
+                reuse_local,
+            }
         };
         let stored_path = storage_path(&document_path, &path, relative);
-        let (blend, merged_roots) = linker::merge_document(
-            engine.document(),
-            &source,
-            &path,
-            &stored_path,
-            &unordered_roots,
-            mode,
-            Some(&base),
-            |path| read(path).map_err(|e| std::io::Error::other(e.message).into()),
-        )?;
+        let reader = |path: &str| read(path).map_err(|e| std::io::Error::other(e.message).into());
+        let (blend, merged_roots) = if let Some(hash) = source_hash {
+            linker::merge_packed_document(engine.document(), &source, &path, &stored_path,
+                &unordered_roots, Some(&base), hash, reader)?
+        } else {
+            linker::merge_projected_document(engine.document(), &source, &path, &stored_path,
+                &unordered_roots, mode, Some(&base), reader, project)?
+        };
         let linked_kinds: Vec<(u64, &'static str)> = merged_roots
             .iter()
             .enumerate()
@@ -592,14 +669,6 @@ fn load_library(
                             selected.push(object);
                         }
                         _ => {}
-                    }
-                    if !link && payload.get("set_fake") == Some(&Json::Bool(true)) && !matches!(*code, "OB" | "GR") {
-                        staged.set_json(handle, "use_fake_user", json!(true))?;
-                    }
-                    if !link && payload.get("clear_asset_data") == Some(&Json::Bool(true))
-                        && staged.value(handle)?.ptr("id.asset_data") != 0
-                    {
-                        staged.edit(|e| e.ptr(Key::id(*old), "id.asset_data", 0))?;
                     }
                 }
                 if payload.get("autoselect") == Some(&Json::Bool(true)) && !selected.is_empty() {
@@ -1328,8 +1397,8 @@ impl NativeEngine {
         self.transaction(|engine| {
             if !copies.is_empty() {
                 let replacements = copies.iter().map(|&(old, kept, _)| (old, kept)).collect();
-                if let Some(bytes) = linker::remap_local_ids(engine.document(), &replacements)? {
-                    engine.replace_bytes(bytes)?;
+                if let Some(file) = linker::remap_local_document(engine.document(), &replacements, false)? {
+                    engine.replace_blend(file, None)?;
                 }
                 for (old, _, _) in copies {
                     engine.remove(engine.handle(Key::id(old))?)?;
@@ -1344,58 +1413,6 @@ impl NativeEngine {
                 } else {
                     engine.idprop_remove(handle, &name)?;
                 }
-            }
-            Ok(())
-        })
-    }
-
-    fn reapply_override_values(&mut self, library: Handle) -> Result<()> {
-        let mut changes = Vec::new();
-        let file = self.document();
-        for ty in LINKABLE.iter().map(|&(code, _)| code) {
-            for value in file.ids(ty) {
-                let Some(over) = value.follow("id.override_library") else { continue };
-                let Some(reference) = over.follow("reference") else { continue };
-                if reference.ptr("id.lib") != library.old() {
-                    continue;
-                }
-                let preserved: HashSet<_> = over.list("properties").map(|v| v.string("rna_path")).collect();
-                if value.ty() == "Object" {
-                    let field = if value.field("visibility_flag").is_some() { "visibility_flag" } else { "restrictflag" };
-                    let mask = [("hide_viewport", 1), ("hide_render", 4)]
-                        .into_iter().filter(|(path, _)| !preserved.contains(path))
-                        .fold(0, |bits, (_, mask)| bits | mask);
-                    if let (Some(a), Some(b)) = (value.field(field), reference.field(field)) {
-                        let mut bytes = a.bytes().to_vec();
-                        if let (Some(dst), Some(src)) = (bytes.first_mut(), b.bytes().first()) {
-                            *dst = (*dst & !mask) | (*src & mask);
-                        }
-                        if bytes.as_slice() != a.bytes() {
-                            changes.push((Key::id(value.old()), field, bytes));
-                        }
-                    }
-                }
-                for entry in override_values(value.ty()) {
-                    if preserved.contains(entry.path) {
-                        continue;
-                    }
-                    for field in entry.fields {
-                        let key = editable_field(value, field);
-                        if let (Some(dst), Some(src)) = (value.field(key), reference.field(editable_field(reference, field)))
-                            && dst.bytes().len() == src.bytes().len() && dst.bytes() != src.bytes()
-                        {
-                            changes.push((Key::id(value.old()), key, src.bytes().to_vec()));
-                        }
-                    }
-                }
-            }
-        }
-        if changes.is_empty() {
-            return Ok(());
-        }
-        self.edit(|e| {
-            for (key, field, bytes) in changes {
-                e.field(key, field)?.copy_from_slice(&bytes);
             }
             Ok(())
         })
@@ -1605,17 +1622,34 @@ impl NativeEngine {
     }
 
     pub fn library_json(&mut self, op: &str, payload: &str) -> Result<String> {
-        self.library_json_with_reader(op, payload, read_library)
+        self.library_json_with_projection(op, payload, read_library, |path, selected| {
+            let path = Path::new(path);
+            if !std::fs::metadata(path)?.is_file() {
+                return Err(ba_blend::Error::Invalid("library must be a regular file"));
+            }
+            let file = std::fs::File::open(path)?;
+            if !file.metadata()?.is_file() { return Err(ba_blend::Error::Invalid("library must be a regular file")); }
+            linker::read_selected(file, selected)
+        })
     }
 
     pub fn library_json_with_reader(
         &mut self, op: &str, payload: &str,
+        read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<String> {
+        self.library_json_with_projection(op, payload, read, |_, _| Ok(None))
+    }
+
+    pub fn library_json_with_projection(
+        &mut self, op: &str, payload: &str,
         mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+        mut project: impl FnMut(&str, linker::Projection<'_>) -> ba_blend::Result<Option<Blend<'static>>>,
     ) -> Result<String> {
         let payload = payload_object(payload)?;
         match op {
-            "list" => list_library(self, &payload, &mut read),
-            "load" => load_library(self, &payload, &mut read),
+            "list" => list_library(self, &payload, &mut read, &mut project),
+            "previews" => library_previews(self, &payload, &mut read),
+            "load" => load_library(self, &payload, &mut read, &mut project),
             "reopen_losses" => reopen_losses(self, &payload),
             other => Err(ShimError::invalid(format!("Unknown library op: {other}"))),
         }
@@ -1669,6 +1703,36 @@ impl NativeEngine {
         Ok(stored_library_path(&self.file_path(), v.string(field)))
     }
 
+    pub fn library_refresh_renamed_asset(
+        &mut self, kind: Kind, original: &str, renamed: &str, source: &str, dest: &str,
+    ) -> Result<()> {
+        let main = self.file_path();
+        let field = if self.document().dna().find("Library").is_some_and(|idx| self.document().dna().field(idx, "filepath").is_some()) {
+            "filepath"
+        } else { "name" };
+        let libraries: Vec<_> = self.document().ids("LI")
+            .filter(|v| stored_library_path(&main, v.string(field)) == source)
+            .map(|v| (v.old(), v.string(field).starts_with("//"))).collect();
+        if libraries.is_empty() { return Ok(()); }
+        let code = kind.code();
+        let raw_name = format!("{code}{original}");
+        let new_name = format!("{code}{renamed}");
+        self.edit(|edit| {
+            for (address, relative) in libraries {
+                let key = Key::id(address);
+                if dest != source { edit.string(key, field, &storage_path(&main, dest, relative))?; }
+                let file = edit.file;
+                for id in file.ids(code).chain(file.ids("ID")) {
+                    let (lib, name) = if id.ty() == "ID" { ("lib", "name") } else { ("id.lib", "id.name") };
+                    if id.ptr(lib) == address && id.string(name) == raw_name {
+                        edit.string(Key::id(id.old()), name, &new_name)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn library_reload(
         &mut self, library: Handle, mut read: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<()> {
@@ -1684,14 +1748,133 @@ impl NativeEngine {
         let base = if document.is_empty() { absolute_path("", "untitled.blend") } else { document };
         self.transaction(|engine| {
             engine.record_override_operations(false)?;
-            let output = linker::reload(engine.document(), &source, &base, &record,
+            let output = linker::reload_document(engine.document(), &source, &base, &record,
                 &path, |path| read(path).map_err(|e| std::io::Error::other(e.message).into()))?;
-            engine.replace_bytes(output)?;
+            engine.replace_blend(output, None)?;
             if record.packed.is_some() {
                 engine.library_set_packed(library, Some(&bytes))?;
             }
-            engine.reapply_override_values(library)
+            engine.resync_library_overrides(&HashSet::from([library.old()]))
         })
+    }
+
+    pub fn outliner_remove_library(&mut self, library: Handle) -> Result<()> {
+        if self.kind(library)? != Kind::Library { return Err(ShimError::value("expected a Library")); }
+        let ids = self.document().linked_ids_from(library.old()).map(|item| item.old).collect::<Vec<_>>();
+        self.transaction(|engine| {
+            for address in ids {
+                if let Ok(id) = engine.handle(Key::id(address)) {
+                    engine.outliner_delete_id(id)?;
+                }
+            }
+            engine.remove_unlinking(library)?;
+            Ok(())
+        })
+    }
+
+    pub fn library_find_session_uid(&self, uid: u64, code: Option<&str>) -> Option<Handle> {
+        let handle = self.id_session_handle(uid)?;
+        self.value(handle).ok()?;
+        let block = self.document().id_block_meta(handle.old())?;
+        let matches = |code: &str| {
+            let mut expected = [0; 4];
+            let Some(prefix) = expected.get_mut(..code.len()) else { return false; };
+            prefix.copy_from_slice(code.as_bytes());
+            block.code == expected
+        };
+        code.map_or_else(|| LINKABLE.iter().any(|(code, _)| matches(code)), matches).then_some(handle)
+    }
+
+    pub fn library_linked_can_relocate(&self, id: Handle) -> bool {
+        self.document().linked_ids().any(|linked| linked.old == id.old())
+            && !self.document().id_referrers().of(id.old()).iter().any(|hit| {
+                self.document().get(hit.owner).is_some_and(|v| v.ptr("id.lib") != 0 || v.ptr("lib") != 0)
+            })
+    }
+
+    fn library_relocate_sources(
+        &mut self,
+        mut requests: Vec<(u64, String, String)>,
+        paths: &[String],
+        relative: bool,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        let document = self.file_path();
+        let base = if document.is_empty() { absolute_path("", "untitled.blend") } else { document.clone() };
+        let mut replacements = HashMap::new();
+        for raw in paths {
+            if requests.is_empty() { break; }
+            let path = absolute_path(&document, raw);
+            if path == absolute_path("", &base) { return Err(ShimError::value("Cannot relocate library to current blend file")); }
+            let bytes = read(&path)?;
+            let source = parse_library(&bytes, &path)?;
+            let mut matched = Vec::new();
+            requests.retain(|(old, code, name)| {
+                if let Some(id) = source.find_id(code, name).filter(|v| v.ptr("id.lib") == 0 && v.ty() != "ID") {
+                    matched.push((*old, id.old()));
+                    false
+                } else { true }
+            });
+            if matched.is_empty() { continue; }
+            let roots = matched.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+            let stored = storage_path(&document, &path, relative);
+            let (file, result) = linker::merge_document(self.document(), &source, &path, &stored, &roots,
+                linker::Mode::Link, Some(&base), |p| read(p).map_err(|e| std::io::Error::other(e.message).into()))?;
+            self.replace_blend(file, None)?;
+            for ((old, _), new) in matched.into_iter().zip(result) {
+                if old != new { replacements.insert(old, new); }
+            }
+        }
+        if replacements.is_empty() { return Ok(0); }
+        self.record_override_operations(false)?;
+        if let Some(file) = linker::remap_local_document(self.document(), &replacements, true)? {
+            self.replace_blend(file, None)?;
+        }
+        let libraries = replacements.values().filter_map(|&id| self.document().get(id))
+            .map(|id| id.ptr("id.lib")).filter(|&old| old != 0).collect();
+        self.resync_library_overrides(&libraries)?;
+        let unused: Vec<_> = replacements.keys().copied().filter(|&old| self.doc.id_users_computed(old) == 0
+            && !self.document().id_referrers().of(old).iter().any(|hit| {
+                self.document().get(hit.owner).is_some_and(|v| v.ptr("id.lib") != 0 || v.ptr("lib") != 0)
+            })).collect();
+        self.edit(|edit| {
+            for id in unused { edit.delete(Key::id(id))?; }
+            Ok(())
+        })?;
+        Ok(replacements.len())
+    }
+
+    pub fn library_relocate(
+        &mut self, library: Handle, paths: &[String], relative: bool, mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        let old_path = self.library_path(library)?;
+        if paths.first().is_some_and(|path| absolute_path(&self.file_path(), path) == old_path) {
+            self.library_reload(library, read)?;
+            return Ok(1);
+        }
+        let requests = self.document().linked_ids_from(library.old())
+            .filter(|id| id.code != "KE").map(|id| (id.old, id.code, id.name)).collect();
+        self.transaction(|engine| {
+            let changed = engine.library_relocate_sources(requests, paths, relative, &mut read)?;
+            if changed != 0 && engine.document().linked_ids_from(library.old()).next().is_none() {
+                engine.remove_unlinking(library)?;
+            }
+            Ok(changed)
+        })
+    }
+
+    pub fn library_relocate_id(
+        &mut self, id: Handle, code: &str, name: &str, path: &str, relative: bool,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        let old = self.document().linked_ids().find(|row| row.old == id.old())
+            .ok_or_else(|| ShimError::value("No valid existing linked ID given to relocate"))?;
+        if old.code != code { return Err(ShimError::value("Replacement ID has a different type")); }
+        if old.name == name && self.library_path(self.handle(Key::id(old.library))?)? == absolute_path(&self.file_path(), path) {
+            return Err(ShimError::value("Selected ID is the same as the relocated ID, use Reload instead"));
+        }
+        self.library_relocate_sources(vec![(id.old(), code.to_owned(), name.to_owned())], &[path.to_owned()], relative, &mut read)
+            .map(|count| count != 0)
     }
 
     pub fn library_set_path(&mut self, library: Handle, absolute: &str) -> Result<()> {
@@ -1739,6 +1922,117 @@ impl NativeEngine {
         })
     }
 
+    pub fn library_override_property_status(&self,id:Handle,path:&str,index:i32)->Result<(bool,bool)> {
+        let raw=self.value(id)?;
+        let Some(over)=raw.follow("id.override_library").filter(|v|raw.ptr("id.lib")==0&&v.ptr("reference")!=0) else {
+            return Ok((false,false));
+        };
+        let overrideable=over.int("flag")&2==0
+            && (self.operator_path_is_pointer(id,path)||self.operator_path_get(id,path).is_ok());
+        let overridden=over.list("properties").find(|p|p.string("rna_path")==path).is_some_and(|prop|
+            prop.list("operations").any(|op|{
+                let at=op.int("subitem_local_index");
+                at<0||index<0||at==i64::from(index)
+            }));
+        Ok((overrideable,overridden))
+    }
+
+    pub fn library_override_edit_property(&mut self,id:Handle,path:&str,index:i32,add:bool)->Result<bool> {
+        let (can_add,can_remove)=self.library_override_property_status(id,path,index)?;
+        if add&&!can_add||!add&&!can_remove {return Ok(false);}
+        self.writable(id)?;
+        let over=self.value(id)?.follow("id.override_library").ok_or_else(||ShimError::missing("library override"))?;
+        let over_key=Key::data(id.old(),over.old());
+        let prop=over.list("properties").find(|p|p.string("rna_path")==path);
+        if add {
+            let local=if self.operator_path_is_pointer(id,path) {None}else{Some(self.operator_path_get(id,path)?)};
+            let index=if let Some(v)=&local {
+                if let Some(a)=v.as_array() {
+                    if index>=0&&index as usize>=a.len() {return Err(ShimError::range("override component index"));}
+                    index
+                }else{-1}
+            }else{-1};
+            let leaf=local.as_ref().and_then(|v|v.as_array().and_then(|a|a.first()).or(Some(v)));
+            let ty=match leaf {
+                None=>5,
+                Some(Json::Bool(_))=>0,
+                Some(Json::Number(n)) if n.is_f64()=>2,
+                Some(Json::Number(_))=>1,
+                Some(Json::String(_)) if self.operator_path_enum(id,path).is_ok()=>4,
+                Some(Json::String(_))=>3,
+                _=>return Err(ShimError::unsupported("overriding this property type")),
+            };
+            let prop_key=prop.map(|p|Key::data(id.old(),p.old()));
+            let existing=prop.and_then(|p|p.list("operations").find(|op|op.int("subitem_local_index")==i64::from(index)))
+                .map(|v|Key::data(id.old(),v.old()));
+            self.edit(|edit| {
+                let prop=if let Some(key)=prop_key {key}else{
+                    let raw=edit.raw(id.old(),&[path.as_bytes(),&[0]].concat())?;
+                    let key=edit.add(id.old(),"IDOverrideLibraryProperty",1)?;
+                    edit.ptr(key,"rna_path",raw.old)?;
+                    edit.int(key,"rna_prop_type",ty)?;
+                    edit.push(over_key,"properties",key)?;
+                    key
+                };
+                let op=if let Some(key)=existing {key}else{
+                    let key=edit.add(id.old(),"IDOverrideLibraryPropertyOperation",1)?;
+                    edit.int(key,"subitem_reference_index",i64::from(index))?;
+                    edit.int(key,"subitem_local_index",i64::from(index))?;
+                    edit.push(prop,"operations",key)?;
+                    key
+                };
+                edit.int(op,"operation",IDOVERRIDE_LIBRARY_OP_REPLACE)
+            })?;
+            return Ok(true);
+        }
+        let prop=prop.ok_or_else(||ShimError::missing("override property"))?;
+        let item=self.handle(Key::data(id.old(),prop.old()))?;
+        if index<0 {return self.outliner_override_remove(id,item,None);}
+        let exact=prop.list("operations").find(|op|op.int("subitem_local_index")==i64::from(index));
+        if let Some(op)=exact {
+            let operation=self.handle(Key::data(id.old(),op.old()))?;
+            return self.outliner_override_remove(id,item,Some(operation));
+        }
+        let generic=prop.list("operations").find(|op|op.int("subitem_local_index")<0)
+            .ok_or_else(||ShimError::missing("override operation"))?;
+        let operation=generic.int("operation");
+        let flag=generic.int("flag");
+        let reference=self.handle(Key::id(over.ptr("reference")))?;
+        let expected=self.operator_path_get(reference,path)?;
+        let Some(component)=expected.as_array().and_then(|a|a.get(index as usize)) else {
+            return self.outliner_override_remove(id,item,None);
+        };
+        let mut value=self.operator_path_get(id,path)?;
+        let Some(array)=value.as_array_mut() else {return Ok(false);};
+        if index as usize>=array.len() {return Err(ShimError::range("override component index"));}
+        array[index as usize]=component.clone();
+        let len=array.len();
+        let old=Key::data(id.old(),generic.old());
+        self.operator_path_set(id,path,value)?;
+        self.edit(|edit| {
+            edit.unlink(item.key,"operations",old)?;
+            for field in ["subitem_reference_name","subitem_local_name","label","tooltip"] {
+                let ptr=edit.value(old)?.ptr(field);
+                if ptr!=0 {edit.delete(Key::data(id.old(),ptr))?;}
+            }
+            edit.delete(old)?;
+            for i in (0..len).filter(|&i|i!=index as usize) {
+                let new=edit.add(id.old(),"IDOverrideLibraryPropertyOperation",1)?;
+                edit.int(new,"operation",operation)?;
+                edit.int(new,"flag",flag)?;
+                edit.int(new,"subitem_reference_index",i as i64)?;
+                edit.int(new,"subitem_local_index",i as i64)?;
+                edit.push(item.key,"operations",new)?;
+            }
+            Ok(())
+        })?;
+        if self.value(item)?.ptr("operations.first")==0 {
+            let override_handle=self.handle(over_key)?;
+            self.library_override_remove_property(override_handle,item)?;
+        }
+        Ok(true)
+    }
+
     pub fn library_override_remove_property(&mut self, over: Handle, item: Handle) -> Result<()> {
         self.writable(over)?;
         let record = self.value(over)?;
@@ -1762,6 +2056,52 @@ impl NativeEngine {
         })
     }
 
+    pub fn outliner_override_for_reference(&self, source: Handle) -> Option<Handle> {
+        let kind = self.kind(source).ok()?;
+        self.document().ids(kind.code()).find(|id| id.ptr("id.lib") == 0
+            && id.follow("id.override_library").is_some_and(|ov| ov.ptr("reference") == source.old()))
+            .and_then(|id| self.handle(Key::id(id.old())).ok())
+    }
+
+    pub fn outliner_override_remove(&mut self, id: Handle, item: Handle, operation: Option<Handle>) -> Result<bool> {
+        let Some(over) = self.value(id)?.follow("id.override_library") else { return Ok(false); };
+        let Ok(prop) = self.value(item) else { return Ok(false); };
+        let path = prop.string("rna_path").to_owned();
+        let reference = self.handle(Key::id(over.ptr("reference")))?;
+        let over = self.handle(Key::data(id.old(), over.old()))?;
+        let index = if let Some(operation) = operation {
+            let op = self.value(operation)?;
+            if matches!(op.int("operation"), 201 | 202) { return Ok(false); }
+            op.int("subitem_reference_index")
+        } else { -1 };
+        if prop.int("rna_prop_type") == 5 {
+            let target = self.operator_path_pointer(reference, &path)?;
+            self.outliner_override_rebind(id, &path, target)?;
+        } else {
+            let mut value = self.operator_path_get(reference, &path)?;
+            if index >= 0 && let Some(member) = value.as_array_mut().and_then(|values| values.get_mut(index as usize)) {
+                let mut local = self.operator_path_get(id, &path)?;
+                if let Some(local) = local.as_array_mut().and_then(|values| values.get_mut(index as usize)) {
+                    std::mem::swap(local, member);
+                }
+                value = local;
+            }
+            self.operator_path_set(id, &path, value)?;
+        }
+        if let Some(op) = operation && self.value(item)?.list("operations").count() > 1 {
+            let v = self.value(op)?;
+            let owned = ["subitem_reference_name", "subitem_local_name", "label", "tooltip"].map(|field| v.ptr(field));
+            self.edit(|e| {
+                e.unlink(item.key, "operations", op.key)?;
+                for old in owned.into_iter().filter(|&old| old != 0) { e.delete(Key::data(id.old(), old))?; }
+                e.delete(op.key)
+            })?;
+        } else {
+            self.library_override_remove_property(over, item)?;
+        }
+        Ok(true)
+    }
+
     pub fn library_override_editable(&mut self, local: Handle) -> Result<()> {
         self.writable(local)?;
         let record = self.value(local)?.follow("id.override_library")
@@ -1769,6 +2109,24 @@ impl NativeEngine {
         let key = Key::data(local.old(), record.old());
         let flag = record.int("flag") & !2;
         self.edit(|e| e.int(key, "flag", flag))
+    }
+
+    /// Copy linked datablocks into Blender 5.3 ID archives. `path` and all delegated
+    /// dependency paths are absolute; the returned handles follow `roots` order.
+    pub fn load_packed_ids(
+        &mut self, source: &Blend<'_>, path: &str, roots: &[u64],
+        mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<Vec<Handle>> {
+        if roots.is_empty() { return Ok(Vec::new()); }
+        let document = self.file_path();
+        let (blend, roots) = linker::merge_document(self.document(), source, path, path,
+            roots, Mode::Pack, (!document.is_empty()).then_some(document.as_str()),
+            |path| read(path).map_err(|e| std::io::Error::other(e.message).into()))?;
+        if !blend.same_bytes(self.document()) {
+            self.replace_blend(blend, None)?;
+            self.doc.validate_library_geometry = true;
+        }
+        roots.into_iter().map(|id| self.handle(Key::id(id))).collect()
     }
 
     pub fn library_derive(
@@ -1828,33 +2186,41 @@ impl NativeEngine {
         let document = self.file_path();
         let path = stored_library_path(&document, &record.path);
         let base = if document.is_empty() { absolute_path("", "untitled.blend") } else { document };
-        let bytes = if let Some(bytes) = record.packed_bytes(self.document()) {
-            std::borrow::Cow::Borrowed(bytes)
-        } else {
-            std::borrow::Cow::Owned(read(&path)?)
-        };
-        let source = parse_library(&bytes, &path)?;
-        let root = source.ids(code).find(|v| v.id_name() == name && v.ptr("id.lib") == 0)
-            .ok_or_else(|| ShimError::missing("linked data-block no longer exists in its library"))?;
         let mode = if mode == Mode::Localize && linker::can_localize_in_place(self.document(), id.old())? {
             Mode::LocalizeInPlace
         } else {
             mode
         };
-        let merged = linker::merge_into(self.document(), &source, &path, &record.path,
-            &[root.old()], mode, Some(&base),
-            |path| read(path).map_err(|e| std::io::Error::other(e.message).into()))?;
-        let local = merged.roots[0];
+        let (blend, local) = if record.archive_parent != 0 {
+            linker::derive_archived_id(self.document(), id.old(), &path, mode)?
+        } else {
+            let bytes = if let Some(bytes) = record.packed_bytes(self.document()) {
+                std::borrow::Cow::Borrowed(bytes)
+            } else {
+                std::borrow::Cow::Owned(read(&path)?)
+            };
+            let source = parse_library(&bytes, &path)?;
+            let root = source.ids(code).find(|v| v.id_name() == name && v.ptr("id.lib") == 0)
+                .ok_or_else(|| ShimError::missing("linked data-block no longer exists in its library"))?;
+            let (blend, roots) = linker::merge_document(self.document(), &source, &path, &record.path,
+                &[root.old()], mode, Some(&base),
+                |path| read(path).map_err(|e| std::io::Error::other(e.message).into()))?;
+            (blend, roots[0])
+        };
         self.transaction(|engine| {
-            engine.replace_bytes(merged.bytes)?;
+            engine.replace_blend(blend, None)?;
             let local_id = engine.handle(Key::id(local))?;
             if clear_asset_data && engine.value(local_id)?.ptr("id.asset_data") != 0 {
-                engine.edit(|edit| edit.ptr(local_id.key, "id.asset_data", 0))?;
+                let flag = engine.value(local_id)?.int("id.flag");
+                engine.edit(|edit| {
+                    edit.ptr(local_id.key, "id.asset_data", 0)?;
+                    edit.int(local_id.key, "id.flag", flag & !(1 << 9))
+                })?;
             }
             if remap && local != id.old() {
                 let replacements = HashMap::from([(id.old(), local)]);
-                if let Some(bytes) = linker::remap_local_ids(engine.document(), &replacements)? {
-                    engine.replace_bytes(bytes)?;
+                if let Some(file) = linker::remap_local_document(engine.document(), &replacements, false)? {
+                    engine.replace_blend(file, None)?;
                 }
             }
             engine.handle(Key::id(local))
@@ -1886,6 +2252,84 @@ impl NativeEngine {
                 edit.int(key, "flag", flags)?;
             }
             Ok(())
+        })
+    }
+
+    /// A library is rooted by local ID users. Otherwise the nearest library
+    /// using its IDs is its parent in the dependency hierarchy.
+    pub(super) fn library_parent(&self, library: Handle) -> Result<Option<Handle>> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        let record = self.value(library)?;
+        if record.ty() != "Library" {
+            return Err(ShimError::value("expected a Library"));
+        }
+        let file = self.document();
+        let address = library.old();
+        let archives: HashSet<_> = file.ids("LI").filter(|lib| lib.int("flag") & 1 != 0)
+            .map(|lib| lib.old()).collect();
+        let resolve = |old| self.handle(Key::id(old)).ok();
+        if archives.contains(&address) {
+            return Ok(resolve(record.ptr("archive_parent_library")));
+        }
+
+        let referrers = file.id_referrers();
+        let mut direct = HashSet::new();
+        let mut parents = HashMap::<u64, Vec<u64>>::new();
+        let mut children = HashMap::<u64, Vec<u64>>::new();
+        let mut libraries = HashSet::new();
+        for id in file.linked_ids().filter(|id| !archives.contains(&id.library)) {
+            libraries.insert(id.library);
+            for reference in referrers.of(id.old) {
+                let Some(owner) = file.get(reference.owner) else { continue };
+                if matches!(owner.ty(), "Library" | "wmWindowManager" | "bScreen" | "WorkSpace") {
+                    continue;
+                }
+                let owner_library = owner.field("id").unwrap_or(owner).ptr("lib");
+                if owner_library == 0 {
+                    if id.library == address { return Ok(None); }
+                    direct.insert(id.library);
+                } else if owner_library != id.library && !archives.contains(&owner_library) {
+                    let list = parents.entry(id.library).or_default();
+                    if !list.contains(&owner_library) {
+                        list.push(owner_library);
+                        children.entry(owner_library).or_default().push(id.library);
+                    }
+                }
+            }
+        }
+        let Some(candidates) = parents.get(&address) else { return Ok(None) };
+        let mut distance = HashMap::new();
+        let mut queue = VecDeque::new();
+        for lib in libraries {
+            if direct.contains(&lib) || !parents.contains_key(&lib) {
+                distance.insert(lib, 0usize);
+                queue.push_back(lib);
+            }
+        }
+        while let Some(lib) = queue.pop_front() {
+            let depth = distance[&lib] + 1;
+            for &child in children.get(&lib).into_iter().flatten() {
+                if let std::collections::hash_map::Entry::Vacant(slot) = distance.entry(child) {
+                    slot.insert(depth);
+                    queue.push_back(child);
+                }
+            }
+        }
+        Ok(candidates.iter().filter_map(|&parent| Some((distance.get(&parent)?, parent)))
+            .min_by_key(|&(depth, _)| depth)
+            .and_then(|(_, parent)| resolve(parent)))
+    }
+
+    /// Blender tags a linked ID indirect until local data uses it, and
+    /// `ID.make_local()` leaves such an ID linked.
+    pub fn library_id_is_indirect(&self, id: Handle) -> bool {
+        let file = self.document();
+        !file.id_referrers().of(id.old()).iter().any(|hit| {
+            hit.owner != id.old() && file.get(hit.owner).is_some_and(|v| {
+                !matches!(v.ty(), "wmWindowManager" | "bScreen" | "WorkSpace")
+                    && v.ptr("id.lib") == 0 && v.ptr("lib") == 0
+            })
         })
     }
 
@@ -1935,9 +2379,8 @@ impl NativeEngine {
     pub fn library_encode(
         &self, ids: &[Handle], filepath: &str, path_remap: &str,
         fake_user: bool, compress: bool,
-        mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+        read: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
-        let source = self.document();
         let old: Vec<_> = ids.iter().map(|&h| {
             let v = self.value(h)?;
             if h.key != Key::id(h.old()) || (v.field("id").is_none() && v.ty() != "ID") {
@@ -1948,25 +2391,48 @@ impl NativeEngine {
             }
             Ok(h.old())
         }).collect::<Result<_>>()?;
-        let h = source.header();
-        let mut empty = h.encode()?;
-        for b in source.blocks().iter().filter(|b| matches!(&b.code, b"GLOB" | b"DNA1" | b"ENDB")) {
-            empty.extend(b.encode(h)?);
-            if b.code == *b"GLOB" {
-                let mut payload = source.payload(b).to_vec();
-                for name in ["curscreen", "curscene", "cur_view_layer"] {
-                    if let Some(field) = source.dna().field(b.sdna, name) {
-                        payload[field.offset..field.offset + field.size].fill(0);
+        self.library_encode_from(self.document(), &old, filepath, path_remap, fake_user, compress, read)
+    }
+
+    pub fn brush_asset_encode(&self, brush: Handle, path: &str, name: &str,
+        mut read: impl FnMut(&str)->Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let source=self.document();
+        let raw=self.value(brush)?;
+        let original=raw.follow("id.library_weak_reference").map(|weak|weak.string("library_filepath"));
+        let library=raw.follow("id.lib").or_else(||{
+            source.ids("LI").find(|lib|original==Some(lib.string("filepath")))
+        });
+        let bytes=if let Some(library)=library {
+            let location=stored_library_path(&self.file_path(),library.string("filepath"));
+            let mut edit=Edit::new(source);
+            for block in source.blocks() {
+                if block.code[2]!=0 || block.code[3]!=0 {continue;}
+                let Some(id)=source.get(block.old).filter(|id| id.ptr("id.lib")==library.old()) else{continue;};
+                let key=Key::id(block.old);
+                edit.ptr(key,"id.lib",0)?;
+                if matches!(id.ty(),"Image"|"VFont"|"bSound") {
+                    let stored=id.string("filepath");
+                    if stored.starts_with("//") {
+                        edit.string(key,"filepath",&absolute_path(&location,stored))?;
                     }
                 }
-                empty.extend(payload);
-            } else {
-                empty.extend_from_slice(source.payload(b));
             }
-        }
+            let file=source.with_delta(edit.finish_meta()?.delta)?;
+            self.library_encode_from(&file,&[brush.old()],path,"RELATIVE",true,false,&mut read)?
+        }else{
+            self.library_encode(&[brush],path,"RELATIVE",true,false,&mut read)?
+        };
+        Self::brush_asset_blend_bytes(&bytes,name,path,read)
+    }
+
+    fn library_encode_from(&self, source: &Blend<'_>, old: &[u64], filepath: &str, path_remap: &str,
+        fake_user: bool, compress: bool, mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let empty = empty_library(source)?;
         let document = self.file_path();
         let merged = linker::merge_with(
-            &Blend::parse(&empty)?, source, &document, filepath, &old, Mode::Write,
+            &Blend::parse(&empty)?, source, &document, filepath, old, Mode::Write,
             |path| read(path).map_err(|e| std::io::Error::other(e.message).into()),
         )?;
         let mut file = Blend::from_reader(std::io::Cursor::new(merged.bytes), usize::MAX)?;
@@ -2018,14 +2484,12 @@ impl NativeEngine {
         roots: &[u64],
         mode: Mode,
     ) -> Result<Vec<super::Handle>> {
-        let merged = linker::merge(self.document(), source, path, roots, mode)?;
+        // An overlay on the open file, so a save still shares what the import left alone.
+        let (blend, merged) = linker::merge_document(self.document(), source, path, path, roots, mode, None,
+            |_| Err(ba_blend::Error::Invalid("external library needs a resolver")))?;
         self.transaction(|engine| {
-            engine.replace_bytes(merged.bytes)?;
-            merged
-                .roots
-                .into_iter()
-                .map(|old| engine.handle(Key::id(old)))
-                .collect()
+            if !blend.same_bytes(engine.document()) { engine.replace_blend(blend, None)?; }
+            merged.into_iter().map(|old| engine.handle(Key::id(old))).collect()
         })
     }
 
@@ -2050,21 +2514,21 @@ impl NativeEngine {
             .min_by_key(|v| v.ptr("id.lib") != 0)
             .ok_or_else(|| ShimError::missing(name))?
             .old();
-        let merged = linker::merge_with(
+        let (blend, roots) = linker::merge_document(
             self.document(),
             &source,
             &path,
             &path,
             &[old],
             Mode::Append,
+            None,
             |path| Ok(std::fs::read(path)?),
         )?;
-        let root = *merged
-            .roots
+        let root = *roots
             .first()
             .ok_or_else(|| ShimError::unsupported("library merge omitted the action root"))?;
         let imported = self.transaction(move |engine| {
-            engine.replace_bytes(merged.bytes)?;
+            engine.replace_blend(blend, None)?;
             engine.handle(Key::id(root))
         })?;
         Ok(self.value(imported)?.id_name().to_owned())
@@ -2090,7 +2554,9 @@ impl NativeEngine {
             &[action.old()],
             Mode::Append,
         )?;
-        super::write_file(Path::new(&path), |out| Ok(std::io::Write::write_all(out, &merged.bytes)?))?;
+        crate::file_source::replace_file(Path::new(&path), source, 0, |out| {
+            Ok::<_, ShimError>(std::io::Write::write_all(out, &merged.bytes)?)
+        })?;
         Ok(())
     }
 }
@@ -2735,7 +3201,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = source_scene(&dir)?;
         let mut engine = NativeEngine::new()?;
-        let req = json!({"path": path, "datablocks": {"objects": ["Camera"]}}).to_string();
+        let req = json!({"path": path, "datablocks": {"cameras": ["Camera"]}}).to_string();
         let _: Json = serde_json::from_str(&engine.library_json("load", &req)?)?;
         let reuse: Json = serde_json::from_str(
             &engine.library_json(
@@ -2743,12 +3209,12 @@ mod tests {
                 &json!({
                     "path": path,
                     "reuse_local": true,
-                    "datablocks": {"objects": ["Camera"]},
+                    "datablocks": {"cameras": ["Camera"]},
                 })
                 .to_string(),
             )?,
         )?;
-        assert_eq!(reuse["datablocks"]["objects"], json!(["Camera"]));
+        assert_eq!(reuse["datablocks"]["cameras"], json!(["Camera"]));
         assert_eq!(reuse["loaded_count"], json!(1));
 
         let missing: Json = serde_json::from_str(

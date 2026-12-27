@@ -4,9 +4,11 @@
 //! camera distance, or infinity for background.
 use crate::bmesh::Mesh;
 use anyhow::{Result, ensure};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat2, Mat4, Vec2, Vec3};
 mod clip;
 mod draw;
+mod surfaces;
+pub(crate) use surfaces::{DeviceTriangle, Surface, SurfaceRaster, SurfaceSource};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Projection {
@@ -98,7 +100,7 @@ pub struct Frame {
 struct View {
     world_to_view: Mat4,
     half: Vec2,
-    scale: Vec2,
+    scale: Mat2,
     shift_ndc: Vec2,
     perspective: bool,
     near: f32,
@@ -140,7 +142,8 @@ impl View {
                 && extent.is_finite()
                 && scale.is_finite()
                 && shift_ndc.is_finite()
-                && c.near > 0.
+                && c.near.is_finite()
+                && (c.near > 0. || matches!(c.projection, Projection::Orthographic { .. }))
                 && c.far.is_finite()
                 && c.far > c.near,
             "invalid camera frustum"
@@ -148,7 +151,7 @@ impl View {
         Ok(Self {
             world_to_view,
             half,
-            scale,
+            scale: Mat2::from_diagonal(scale),
             shift_ndc,
             perspective: matches!(c.projection, Projection::Perspective { .. }),
             near: c.near,
@@ -159,7 +162,7 @@ impl View {
         let p = self.world_to_view.transform_point3(p);
         let z = -p.z;
         let w = if self.perspective { z } else { 1. };
-        (p.truncate() * self.scale - self.shift_ndc * w).extend(z)
+        (self.scale * p.truncate() - self.shift_ndc * w).extend(z)
     }
     fn w(&self, p: Vec3) -> f32 {
         if self.perspective { p.z } else { 1. }
@@ -181,20 +184,42 @@ impl Camera {
     }
 }
 fn pixels(w: usize, h: usize) -> Result<usize> {
-    ensure!(
-        w > 0 && h > 0 && w <= 16384 && h <= 16384 && w * h <= 32 * 1024 * 1024,
-        "invalid frame dimensions"
-    );
-    Ok(w * h)
+    ensure!(w > 0 && h > 0, "empty frame");
+    w.checked_mul(h).ok_or_else(|| anyhow::anyhow!("frame dimensions overflow"))
 }
 
 pub fn render(mesh: &Mesh, camera: Camera, settings: Settings) -> Result<Frame> {
-    let Settings { width, height, .. } = settings;
-    let n = pixels(width, height)?;
-    mesh.validate()?;
+    render_clipped(mesh,camera,settings,&[])
+}
+
+pub(crate) fn render_clipped(mesh: &Mesh, camera: Camera, settings: Settings, clipping: &[glam::Vec4]) -> Result<Frame> {
+    let n = pixels(settings.width,settings.height)?;
     let factor = if settings.ssaa { 2 } else { 1 };
-    let view = View::new(camera, width * factor, height * factor)?;
-    let tris = clip::prepare(mesh, &view, &settings)?;
+    let view = View::new(camera,settings.width*factor,settings.height*factor)?;
+    render_prepared(mesh,view,settings,n,clipping)
+}
+
+/// Draw the workbench with the exact projection saved for an editor viewport.
+pub fn render_view(mesh:&Mesh,world_to_view:Mat4,projection:Mat4,settings:Settings) -> Result<Frame> {
+    let n=pixels(settings.width,settings.height)?;
+    let perspective=projection.z_axis.w == -1.;
+    ensure!(perspective || projection.w_axis.w == 1., "invalid viewport projection");
+    let [a,b]=[projection.z_axis.z,projection.w_axis.z];
+    let (near,far,shift_ndc)=if perspective {
+        (b/(a-1.),b/(a+1.),projection.z_axis.truncate().truncate())
+    } else { ((b+1.)/a,(b-1.)/a,-projection.w_axis.truncate().truncate()) };
+    let scale=Mat2::from_cols(projection.x_axis.truncate().truncate(),projection.y_axis.truncate().truncate());
+    let factor=if settings.ssaa {1.} else {0.5};
+    let half=Vec2::new(settings.width as f32,settings.height as f32)*factor;
+    ensure!(world_to_view.is_finite() && scale.is_finite() && shift_ndc.is_finite()
+        && near.is_finite() && far.is_finite() && near < far, "invalid viewport frustum");
+    render_prepared(mesh,View {world_to_view,half,scale,shift_ndc,perspective,near,far},settings,n,&[])
+}
+
+fn render_prepared(mesh:&Mesh,view:View,settings:Settings,n:usize,clipping:&[glam::Vec4]) -> Result<Frame> {
+    let Settings { width, height, .. } = settings;
+    mesh.validate()?;
+    let tris = clip::prepare(mesh,&view,&settings,clipping)?;
     let mut frame = Frame {
         width,
         height,

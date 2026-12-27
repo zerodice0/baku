@@ -3,6 +3,26 @@
 use super::{NativeEngine, Result, ShimError};
 pub(crate) mod grease_pencil;
 pub(crate) use grease_pencil::warnings as grease_pencil_warnings;
+
+pub fn enabled_render_views(scene: ba_blend::Value<'_>) -> impl Iterator<Item = (usize, ba_blend::Value<'_>)> {
+    let enabled = scene.int("r.scemode") & (1 << 21) != 0;
+    let named_cameras = scene.int("r.views_format") == 1;
+    scene.list("r.views").enumerate().filter(move |(_, view)| {
+        enabled && view.int("viewflag") & 1 == 0 &&
+            (named_cameras || matches!(view.string("name"), "left" | "right"))
+    })
+}
+
+pub fn active_render_view(scene: Option<ba_blend::Value<'_>>) -> Option<&str> {
+    let scene = scene?;
+    let index = scene.int("r.actview").max(0) as usize;
+    let mut views = enabled_render_views(scene);
+    let first = views.next()?;
+    if first.0 == index { Some(first.1.string("name")) } else {
+        Some(views.find(|&(i, _)| i == index).unwrap_or(first).1.string("name"))
+    }
+}
+
 use crate::{
     bmesh::{Corner, Face, Mesh},
     cycles_live::{LiveConfig, LiveFrame, LiveRenderer},
@@ -10,8 +30,12 @@ use crate::{
     schema_oracle,
 };
 pub mod freestyle;
+mod operator_state;
+mod realtime;
+pub mod storm;
+pub use crate::eevee::probe::{ProbeEvaluator, ProbeMaterial, ProbeSample};
 use ba_scene_graph::Snapshot;
-use glam::{Vec2, Vec3};
+use glam::{Vec2,Vec3,Vec4};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -76,6 +100,9 @@ pub struct CyclesRenderPass<'a> {
     pub name: &'a str,
     pub channels: &'a str,
 }
+
+pub type RealtimePasses = Vec<(usize, Vec<[f32; 4]>)>;
+pub type RealtimePassSpec<'a> = (&'static str, &'a str);
 
 pub struct CyclesPassFrame {
     pub exr: Vec<u8>,
@@ -238,7 +265,7 @@ fn preview_frame_with_sidecar(
     view_layer: &str,
 ) -> Result<preview_raster::Frame> {
     let camera = snapshot_camera(snapshot, settings.width as u32, settings.height as u32)?;
-    let mut frame = preview_raster::render(&preview_mesh_inner(snapshot, sidecar.map(|(side,_)|side))?, camera, settings)?;
+    let mut frame = preview_raster::render(&preview_mesh_inner(snapshot,sidecar.map(|(side,_)|side),None,None,None,None,None)?,camera,settings)?;
     if let Some((sidecar, engine)) = sidecar {
         grease_pencil::preview(engine, sidecar, snapshot, camera, &mut frame, view_layer)?;
     }
@@ -304,6 +331,8 @@ impl NativeEngine {
     }
     pub fn gpu_release(&mut self) -> Result<()> {
         self.renderer.take();
+        crate::eevee::release_gpu();
+        storm::release_gpu();
         Ok(())
     }
 
@@ -381,7 +410,15 @@ impl NativeEngine {
 
     /// Scene geometry for an interactive viewport, including evaluated polygon boundaries.
     pub fn viewport_geometry(&self) -> Result<(Arc<Snapshot>, crate::blend_bridge::PreviewPolygonMap)> {
-        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
+        let (snapshot, sidecar) = if let Some((preview,generation,_,_,_))=&self.grease_interpolation_preview
+            && self.doc_generation()==*generation
+        {
+            let doc=preview.document.evaluation()?;
+            let sidecar=doc.evaluated.as_ref().unwrap_or(&doc.file);
+            (Arc::clone(&doc.graph),Arc::clone(sidecar))
+        }else{
+            self.preview_snapshot_and_sidecar()
+        };
         let evaluated = sidecar.blend();
         let differs = evaluated.ids("OB").any(|ob| {
             ob.list("modifiers").any(|modifier| {
@@ -409,6 +446,7 @@ impl NativeEngine {
             sidecar.document_id(),
             None,
             None,
+            None,
         )?;
         Ok((snapshot, polygons))
     }
@@ -423,7 +461,7 @@ impl NativeEngine {
     /// triangulation diagonals.
     pub fn preview_mesh_polygons(&self) -> Result<Mesh> {
         let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
-        preview_mesh_inner(&snapshot, Some(&sidecar))
+        preview_mesh_inner(&snapshot,Some(&sidecar),None,None,None,None,None)
     }
 
     /// Fast zero-allocation check for whether the active scene has an enabled
@@ -616,7 +654,7 @@ impl NativeEngine {
         let samples = config.samples.last().copied()
             .ok_or_else(|| ShimError::value("missing sample milestone"))?;
         scene.render.samples = samples;
-        if passes.iter().any(|pass| pass.kind == "vector") {
+        if passes.iter().any(|pass| matches!(pass.kind, "vector" | "denoising_backward_motion" | "denoising_specular_motion")) {
             let source = self.file_path();
             let base = std::path::Path::new(&source).parent().unwrap_or_else(|| std::path::Path::new("."));
             crate::blend_bridge::stage_vector_motion(self.document(), &mut scene, base)?;
@@ -758,7 +796,7 @@ fn affine_columns(affine: &[f32; 12]) -> [Vec3; 3] {
 /// True when a BSG1 material graph contains only Cycles volume closures
 /// (`BACL0001` / `BACL0002` with kind 1..=3: absorption, scatter, principled
 /// volume) and no surface shader, such as a fog/haze domain box.
-fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id) -> bool {
+pub(super) fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id) -> bool {
     if material_id == [0; 16] {
         return false;
     }
@@ -770,7 +808,7 @@ fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id)
         .iter()
         .find(|link| link.dst == 0 && link.inlet == "surface")
     else {
-        return false;
+        return graph.links.iter().any(|link| link.dst == 0 && link.inlet == "volume");
     };
     let mut stack = vec![root_link.src];
     let mut seen = std::collections::HashSet::new();
@@ -783,6 +821,9 @@ fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id)
             return false;
         };
         match node.ty {
+            "absorption_volume" | "scatter_volume" | "principled_volume" | "volume_coefficients" => {
+                saw_volume = true;
+            }
             "add_closure" | "mix_closure" => {
                 let mut pushed = false;
                 for link in &graph.links {
@@ -825,7 +866,7 @@ fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id)
     saw_volume
 }
 
-fn entity_slot_ids(
+pub(crate) fn entity_slot_ids(
     snapshot: &Snapshot,
     entity: &ba_scene_graph::Entity,
     mesh_slots: &[ba_scene_graph::Id],
@@ -850,9 +891,22 @@ fn entity_slot_ids(
     mesh_slots.to_vec()
 }
 
+fn workbench_color(snapshot: &Snapshot, attributes: ba_scene_graph::H) -> Option<(bool,&[[u8;16]])> {
+    let attr = snapshot.attributes(attributes).find(|attr| {
+        attr.format == 8 && matches!(attr.domain,1|4)
+            && snapshot.bytes(attr.name).and_then(|name|name.get(8..)) == Some(b".baku.workbench_color")
+    })?;
+    Some((attr.domain == 1,snapshot.bytes(attr.data)?.as_chunks::<16>().0))
+}
+
 fn preview_mesh_inner(
     snapshot: &Snapshot,
     sidecar: Option<&crate::blend_bridge::BlendSidecar>,
+    mut material_ids: Option<&mut Vec<ba_scene_graph::Id>>,
+    mut groups: Option<&mut Vec<u32>>,
+    mut colors: Option<&mut Vec<[Vec4;3]>>,
+    mut normals: Option<&mut Vec<[Vec3;3]>>,
+    mut sources: Option<&mut Vec<crate::eevee::attributes::FaceSource>>,
 ) -> Result<Mesh> {
     let mut mesh = Mesh::default();
     let mut volume_cache: std::collections::HashMap<ba_scene_graph::Id, bool> =
@@ -862,7 +916,8 @@ fn preview_mesh_inner(
             .entry(mat_id)
             .or_insert_with(|| is_volume_only_material(snapshot, mat_id))
     };
-    for entity in crate::scene::entities(snapshot) {
+    let mut material_slots = rustc_hash::FxHashMap::<ba_scene_graph::Id, u32>::default();
+    for (index, entity) in crate::scene::entities(snapshot).enumerate() {
         // Bit 0 is camera ray visibility. Camera-hidden and indirect_only
         // objects have bit 0 clear even when diffuse/glossy/shadow bits are set.
         if entity.visibility & 1 == 0 || entity.geometry == [0; 16] {
@@ -879,6 +934,25 @@ fn preview_mesh_inner(
         if !slot_volume.is_empty() && slot_volume.iter().all(|&v| v) {
             continue;
         }
+        let mapped_slots = material_ids.as_deref_mut().map(|ids| {
+            if let Some(groups) = groups.as_deref_mut() {
+                let count = slots.len().max(1);
+                let start = ids.len() as u32;
+                groups.resize(groups.len() + count, index as u32 + 1);
+                if slots.is_empty() { ids.push([0; 16]); } else { ids.extend_from_slice(&slots); }
+                return (start..start + count as u32).collect();
+            }
+            slots.iter().map(|&id| {
+                if id == [0; 16] { return 0; }
+                *material_slots.entry(id).or_insert_with(|| {
+                    let next = ids.len() as u32;
+                    ids.push(id);
+                    next
+                })
+            }).collect::<Vec<_>>()
+        });
+        let material_slot = |material: u32| mapped_slots.as_ref()
+            .map_or(material, |slots| slots.get(material as usize).copied().unwrap_or(0));
         let base = mesh.positions.len();
         for index in 0..view.positions.len() {
             let Some(position) = view.position(index) else {
@@ -896,7 +970,10 @@ fn preview_mesh_inner(
             vertex,
             uv: Vec2::ZERO,
         };
+        let uv = material_ids.is_some().then_some(view.uv).flatten();
+        let color = if colors.is_some() { workbench_color(snapshot,view.record.attrs) } else { None };
         if let Some(poly) = sidecar
+            .filter(|_| uv.is_none() && colors.is_none() && normals.is_none())
             .and_then(|sc| sc.polygons(entity.geometry))
             .filter(|p| p.vertex_count == view.positions.len() && p.face_offsets.len() >= 2)
         {
@@ -944,12 +1021,16 @@ fn preview_mesh_inner(
                 let smooth = poly.sharp_face.get(face_idx).is_none_or(|&sharp| !sharp);
                 mesh.faces.push(Face {
                     corners,
-                    material,
+                    material: material_slot(material),
                     smooth,
                 });
             }
             continue;
         }
+        let normal_matrix = if normals.is_some() && view.normals.is_some() {
+            let matrix = glam::Mat3::from_cols(columns[0],columns[1],columns[2]);
+            (matrix.determinant().abs() > 1e-30).then(|| matrix.inverse().transpose())
+        } else { None };
         for tri in 0..view.indices.len() {
             let Some([a, b, c]) = view.triangle(tri) else {
                 return Err(ShimError::value("invalid BSG1 mesh triangle stream"));
@@ -976,9 +1057,45 @@ fn preview_mesh_inner(
                 continue;
             }
             let smooth = view.tri_flags.get(tri).is_none_or(|flag| flag & 1 != 0);
+            let mut corners = [corner(ia), corner(ib), corner(ic)];
+            if let Some(uv) = uv {
+                for (i, corner) in corners.iter_mut().enumerate() {
+                    let source = if reflected && i != 0 { 3 - i } else { i };
+                    let row = &uv[tri*3+source];
+                    corner.uv = Vec2::new(f32::from_le_bytes(row[..4].try_into().expect("UV x")),
+                        f32::from_le_bytes(row[4..].try_into().expect("UV y")));
+                }
+            }
+            if let Some(normals) = normals.as_deref_mut() {
+                normals.push(std::array::from_fn(|i| {
+                    let Some(matrix) = normal_matrix else { return Vec3::ZERO; };
+                    let row = if view.record.flags & 1 != 0 {
+                        tri*3 + if reflected && i != 0 { 3-i } else { i }
+                    } else { indices[i] as usize };
+                    let Some(row) = view.normals.and_then(|data| data.get(row)) else { return Vec3::ZERO; };
+                    let normal = std::array::from_fn(|i| f32::from_le_bytes(row[i*4..][..4].try_into().unwrap()));
+                    (matrix * Vec3::from_array(normal)).normalize_or_zero()
+                }));
+            }
+            if let Some(colors) = colors.as_deref_mut() {
+                colors.push(std::array::from_fn(|i| {
+                    let Some((point,data)) = color else { return Vec4::ZERO; };
+                    let row = if point { indices[i] as usize }
+                        else { tri*3 + if reflected && i != 0 { 3-i } else { i } };
+                    let Some(row) = data.get(row) else { return Vec4::ZERO; };
+                    let words = row.as_chunks::<4>().0;
+                    let [r,g,b] = [0,1,2].map(|c| f32::from_le_bytes(words[c]));
+                    Vec4::new(r,g,b,1.)
+                }));
+            }
+            if let Some(sources) = sources.as_deref_mut() {
+                sources.push(crate::eevee::attributes::FaceSource {
+                    group:(index+1) as u32,triangle:tri as u32,vertices:indices,reflected,
+                });
+            }
             mesh.faces.push(Face {
-                corners: vec![corner(ia), corner(ib), corner(ic)],
-                material,
+                corners: corners.into(),
+                material: material_slot(material),
                 smooth,
             });
         }
@@ -989,7 +1106,7 @@ fn preview_mesh_inner(
 /// Convert the visible BSG1 mesh instances of `snapshot` into a bmesh for
 /// deterministic preview rasterization. Instances are already world-space.
 pub fn preview_mesh(snapshot: &Snapshot) -> Result<Mesh> {
-    preview_mesh_inner(snapshot, None)
+    preview_mesh_inner(snapshot,None,None,None,None,None,None)
 }
 
 fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camera> {

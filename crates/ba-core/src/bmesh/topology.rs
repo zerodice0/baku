@@ -19,6 +19,36 @@ fn face_key(face: &Face) -> FaceKey {
     }
 }
 
+fn quad_triangles(p: impl Fn(usize) -> Vec3, quad: &str) -> [[usize; 3]; 2] {
+    let [a,b,c,d]=[p(0),p(1),p(2),p(3)];
+    let use_primary=match quad {
+        "FIXED"=>true,
+        "ALTERNATE"=>false,
+        "LONG_EDGE"|"LONGEST_DIAGONAL"=>a.distance_squared(c)>b.distance_squared(d),
+        "SHORT_EDGE"|"SHORTEST_DIAGONAL"=>a.distance_squared(c)<b.distance_squared(d),
+        _=>{
+            let on_primary=(b-a).cross(c-a).dot((c-a).cross(d-a));
+            let on_alternate=(c-b).cross(d-b).dot((d-b).cross(a-b));
+            if on_alternate<0. {true}
+            else if on_primary<0. {false}
+            else {
+                let normal=(b-a).cross(c-a)+(c-a).cross(d-a);
+                let n=normal.normalize_or_zero();
+                let project=|v:Vec3|v-n*v.dot(n);
+                let [b,c,d]=[project(b-a),project(c-a),project(d-a)];
+                let [ab,bc,cd,da]=[b.length(),c.distance(b),d.distance(c),d.length()];
+                let ac=c.length();
+                let bd=b.distance(d);
+                let score=|x:Vec3,y:Vec3,perimeter:f32|x.cross(y).length()/perimeter;
+                score(b,c,ab+bc+ac)+score(c,d,ac+cd+da)
+                    >score(c-b,d-b,bc+cd+bd)+score(d-b,-b,bd+da+ab)
+            }
+        }
+    };
+    let a=usize::from(!use_primary);
+    [[a,a+1,a+2],[a,a+2,(a+3)%4]]
+}
+
 impl Mesh {
     pub(super) fn loose(&self) -> Vec<bool> {
         let mut loose = vec![true; self.positions.len()];
@@ -56,7 +86,7 @@ impl Mesh {
         self.remap(&map);
         Some(map)
     }
-    fn remap(&mut self, map: &[usize]) {
+    pub(super) fn remap(&mut self, map: &[usize]) {
         for i in self.edges.iter_mut().flatten() {
             *i = map[*i];
         }
@@ -70,11 +100,13 @@ impl Mesh {
 
     // BMesh remove_doubles preserves the target; the Edit Mode operator can
     // explicitly snap it to the centroid and average its point data.
+    // `anchors` absorb nearby `ids` but are never merged away (`keep_verts`).
     pub(super) fn weld(
         &mut self,
         ids: &BTreeSet<usize>,
         radius: f32,
         use_centroid: bool,
+        anchors: Option<&BTreeSet<usize>>,
     ) -> Result<()> {
         ensure!(radius.is_finite() && radius >= 0., "invalid weld distance");
         let mut cells = FxHashMap::<[i64; 3], usize>::with_capacity_and_hasher(ids.len(), Default::default());
@@ -82,14 +114,19 @@ impl Mesh {
         let mut map = (0..self.positions.len()).collect::<Vec<_>>();
         let mut keep = self.loose();
         let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &i in ids {
+        let is_anchor = |v: usize| anchors.is_some_and(|set| set.contains(&v));
+        for &i in anchors.into_iter().flatten().chain(ids) {
             let p = self.positions[i].as_dvec3();
             let (cell, reach) = if radius == 0. {
                 (self.positions[i].to_array().map(|v| if v == 0. { 0 } else { i64::from(v.to_bits()) }), 0)
             } else {
                 ((p / radius as f64).floor().as_i64vec3().to_array(), 1)
             };
-            let mut target = i;
+            let mut target = usize::MAX;
+            if is_anchor(i) {
+                if let Some(head) = cells.insert(cell, i) { next[i] = head; }
+                continue;
+            }
             for x in -reach..=reach {
                 for y in -reach..=reach {
                     for z in -reach..=reach {
@@ -110,7 +147,7 @@ impl Mesh {
                     }
                 }
             }
-            if target == i {
+            if target == usize::MAX {
                 if let Some(head) = cells.insert(cell, i) { next[i] = head; }
             } else {
                 map[i] = target;
@@ -128,7 +165,7 @@ impl Mesh {
         for (anchor, members) in clusters {
             let inv = 1.0 / members.len() as f32;
             let centroid = members.iter().map(|&v| self.positions[v]).sum::<Vec3>() * inv;
-            let rep = if members.len() == 2 {
+            let rep = if members.len() == 2 || is_anchor(anchor) {
                 anchor
             } else {
                 // On equal distances Blender retains the earlier mesh vertex.
@@ -182,25 +219,34 @@ impl Mesh {
     }
 
     pub(super) fn weld_connected(&mut self, ids: Option<&[i32]>, distance: f32) -> Result<()> {
+        self.weld_connected_keep(ids,None,distance).map(|_|())
+    }
+
+    pub fn weld_connected_keep(&mut self, ids: Option<&[i32]>, protected: Option<&[i32]>, distance: f32) -> Result<bool> {
         let n = self.positions.len();
         let count = ids.map_or(n, <[i32]>::len);
         let selected = || (0..count).map(move |i| ids.map_or(i, |ids| ids[i] as usize));
         ensure!(selected().all(|i| i < n), "BMesh element index out of bounds");
         if count < 2 || distance <= 0. {
-            return Ok(());
+            return Ok(false);
         }
-        let mut pending = vec![false; n];
-        for i in selected() { pending[i] = true; }
+        let mut allowed=vec![false;n];
+        for i in selected() {allowed[i]=true;}
+        let mut pending=allowed.clone();
+        let protect=|i:usize|protected.is_some_and(|flags|flags[i]!=0);
+        if protected.is_some() {
+            for i in selected() {pending[i]=!protect(i);}
+        }
         let mut links = vec![(Vec::new(), Vec::new()); n];
         for &[a, b] in &self.edges {
-            if pending[a] && pending[b] {
+            if allowed[a] && allowed[b] {
                 links[a].0.push(b);
                 links[b].0.push(a);
             }
         }
         for (i, face) in self.faces.iter().enumerate().filter(|(_, face)| face.corners.len() > 3) {
             for c in &face.corners {
-                if pending[c.vertex] { links[c.vertex].1.push(i); }
+                if allowed[c.vertex] { links[c.vertex].1.push(i); }
             }
         }
         let mut map: Vec<_> = (0..n).collect();
@@ -210,7 +256,7 @@ impl Mesh {
         let mut changed = false;
         let distance_squared = distance * distance;
         for root in selected() {
-            if !std::mem::take(&mut pending[root]) { continue; }
+            if !std::mem::take(&mut pending[root])&&!protect(root) {continue;}
             let origin = self.positions[root];
             stack.push(root);
             while let Some(vertex) = stack.pop() {
@@ -232,7 +278,7 @@ impl Mesh {
             }
         }
         if changed { self.weld_map(&map, keep); }
-        Ok(())
+        Ok(changed)
     }
 
     pub(super) fn weld_map(&mut self, map: &[usize], keep: Vec<bool>) {
@@ -249,6 +295,8 @@ impl Mesh {
                 .map(|[a, b]| key(map[a], map[b]))
                 .collect()
         };
+        // `weld_verts` appends the redirected edges after the ones it leaves alone.
+        self.edges.sort_by_key(|&[a,b]| map[a]!=a || map[b]!=b);
         self.remap(map);
         self.edges.retain(|[a, b]| a != b);
         let mut seen = FxHashSet::with_capacity_and_hasher(self.faces.len(), Default::default());
@@ -291,67 +339,99 @@ impl Mesh {
         self.remove_unused(keep);
     }
 
-    pub(super) fn triangulate(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
-        let old_faces = std::mem::take(&mut self.faces);
-        let old_face_attrs: Vec<_> = (0..old_faces.len())
-            .map(|fi| self.attrs.capture_face(fi))
-            .collect();
-        let old_corner_attrs: Vec<_> = old_faces
-            .iter()
-            .enumerate()
-            .map(|(fi, f)| self.attrs.capture_face_corners(fi, f.corners.len()))
-            .collect();
-        self.attrs.clear_faces();
+    pub(crate) fn sculpt_face_triangles(points:&[[f32;3]],ring:&[i32],triangles:&mut Vec<[usize;3]>)->Result<()> {
+        triangles.clear();
+        let p=|j:usize|Vec3::from(points[ring[j] as usize]);
+        match ring.len() {
+            0..=2=>{},
+            3=>triangles.push([0,1,2]),
+            4=>triangles.extend(quad_triangles(p,"BEAUTY")),
+            n=>crate::triangulate::triangles(n,|j|p(j).to_array(),triangles)?,
+        }
+        Ok(())
+    }
 
-        let mut tris = vec![];
-        for (i, ((f, f_attr), c_attrs)) in old_faces
-            .into_iter()
-            .zip(old_face_attrs)
-            .zip(old_corner_attrs)
-            .enumerate()
-        {
-            let c = &f.corners;
-            if !ids.contains(&i) || c.len() == 3 {
-                self.faces.push(f);
-                self.attrs.push_face(&f_attr, &c_attrs);
-                continue;
+    pub(crate) fn triangulate_sculpt(&mut self) -> Result<()> {
+        if self.faces.iter().all(|f|f.corners.len()==3){return Ok(());}
+        self.triangulate(&serde_json::json!({"quad_method":"BEAUTY","ngon_method":"EAR_CLIP"}),
+            &(0..self.faces.len()).collect())
+    }
+
+    pub(super) fn triangulate(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        let repack = flag(op, "edit_triangulate", false) && self.normals_to_vectors()?.is_some();
+        let mut edges:FxHashSet<_>=self.edges.iter().map(|&[a,b]|key(a,b)).collect();
+        self.triangulate_faces(ids.iter().copied(),op["quad_method"].as_str().unwrap_or("BEAUTY"),
+            op["ngon_method"]!="EAR_CLIP",&mut edges, true)?;
+        if repack { self.normals_from_vectors(false)?; }
+        Ok(())
+    }
+
+    pub(super) fn triangulate_faces(
+        &mut self, ids:impl IntoIterator<Item=usize>, quad:&str, beauty:bool, edges:&mut FxHashSet<Edge>,
+        remove_duplicates: bool,
+    )->Result<()> {
+        let triangle_key = |mut verts: [usize; 3]| { verts.sort_unstable(); verts };
+        let mut existing: FxHashSet<_> = if remove_duplicates {
+            self.faces.iter().filter_map(|f| {
+                let [a,b,c] = f.corners[..] else { return None; };
+                Some(triangle_key([a.vertex,b.vertex,c.vertex]))
+            }).collect()
+        } else { FxHashSet::default() };
+        let mut duplicates = FxHashSet::default();
+        let mut tris=Vec::new();
+        for i in ids {
+            let f=&self.faces[i];
+            let c=&f.corners;
+            if c.len()<4 {continue;}
+            let p=|j:usize|self.positions[c[j].vertex];
+            tris.clear();
+            if c.len()==4 {
+                tris.extend(quad_triangles(p,quad));
+            }else{
+                if !crate::blend_bridge::apimesh_corner_tris(c.len(), |j| p(j).to_array(), &mut tris) {
+                    crate::triangulate::triangles(c.len(), |j| p(j).to_array(), &mut tris)?;
+                }
+                if beauty {
+                    let normal = f.area(&self.positions).try_normalize().unwrap_or(Vec3::Z);
+                    let [x,y] = ortho_basis(-normal);
+                    let coords: Vec<_> = (0..c.len()).map(|i| {
+                        let p = p(i);
+                        Vec2::new(x.dot(p),y.dot(p))
+                    }).collect();
+                    uv::beautify_polygon(&coords, &mut tris);
+                }
             }
-            let p = |i: usize| self.positions[c[i].vertex];
-            crate::triangulate::triangles(c.len(), |i| p(i).to_array(), &mut tris)?;
-            if c.len() == 4 {
-                let primary = p(0).distance_squared(p(2));
-                let alternate = p(1).distance_squared(p(3));
-                let alternate = match op["quad_method"].as_str() {
-                    Some("FIXED") => false,
-                    Some("ALTERNATE") => true,
-                    Some("LONG_EDGE") => alternate >= primary,
-                    Some("SHORT_EDGE") => alternate <= primary,
-                    _ => {
-                        let area = f.area(&self.positions);
-                        let convex = (0..4).all(|j| {
-                            (p((j + 1) % 4) - p(j))
-                                .cross(p((j + 2) % 4) - p(j))
-                                .dot(area)
-                                > 0.
-                        });
-                        if convex { alternate <= primary } else { tris[0][2] == 3 }
+            ensure!(self.faces.len()+tris.len()-1<=LIMIT,"triangulation exceeds mesh budget");
+            let face_attrs=self.attrs.capture_face(i);
+            let corner_attrs=self.attrs.capture_face_corners(i,c.len());
+            let face=f.clone();
+            let last=tris.len()-1;
+            for (j,&tri) in tris.iter().enumerate() {
+                let corners=tri.map(|k|face.corners[k]);
+                let verts=corners.map(|c|c.vertex);
+                if remove_duplicates && !existing.insert(triangle_key(verts)) {
+                    // BMesh schedules duplicate triangles for removal after
+                    // putting the last triangle in the source polygon's slot.
+                    duplicates.insert(if j==last { i } else { self.faces.len() });
+                }
+                for (a,b) in [(verts[2],verts[0]),(verts[0],verts[1]),(verts[1],verts[2])] {
+                    if edges.insert(key(a,b)) {self.edges.push([a,b]);}
+                }
+                let corners=face.child(corners);
+                let rows=tri.map(|k|corner_attrs[k].clone());
+                if j==last {
+                    self.faces[i]=corners;
+                    for (layer,row) in self.attrs.corner_attrs.iter_mut().zip(0..) {
+                        layer.values[i]=rows.iter().map(|r|r[row]).collect();
                     }
-                };
-                tris = if alternate {
-                    vec![[0, 1, 3], [1, 2, 3]]
-                } else {
-                    vec![[0, 1, 2], [0, 2, 3]]
-                };
-            }
-            if c.len() > 4 && op["ngon_method"] != "EAR_CLIP" {
-                improve(&mut tris, p, f.area(&self.positions));
-            }
-            for t in &tris {
-                self.faces.push(f.child(t.map(|j| c[j])));
-                let tri_ca: Vec<_> = t.iter().map(|&j| c_attrs[j].clone()).collect();
-                self.attrs.push_face(&f_attr, &tri_ca);
+                }else{
+                    self.faces.push(corners);
+                    self.attrs.push_face(&face_attrs,&rows);
+                }
             }
         }
+        if !duplicates.is_empty() { self.retain_faces(|i| !duplicates.contains(&i)); }
         Ok(())
     }
 
@@ -359,6 +439,10 @@ impl Mesh {
     // connected component, using local coordinates for translated meshes.
     // Reverses all CORNER attributes in lockstep with reversed face corners!
     pub(super) fn orient(&mut self, ids: &BTreeSet<usize>) -> Result<()> {
+        self.orient_islands(ids,true)
+    }
+
+    pub(super) fn orient_islands(&mut self,ids:&BTreeSet<usize>,strict:bool)->Result<()> {
         const MISSING: u32 = u32::MAX;
         const NONMANIFOLD: u32 = u32::MAX - 1;
         let mut first = FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
@@ -421,8 +505,8 @@ impl Mesh {
                 let flip = flips[i] == FLIP;
                 for k in offsets[i]..offsets[i + 1] {
                     let mate = opposite[k];
-                    ensure!(mate != NONMANIFOLD, "nonmanifold edge");
-                    if mate == MISSING {
+                    ensure!(!strict || mate != NONMANIFOLD, "nonmanifold edge");
+                    if mate==MISSING || mate==NONMANIFOLD {
                         closed = false;
                         continue;
                     }
@@ -438,7 +522,12 @@ impl Mesh {
                             component.push(j);
                             flips[j] = if invert { FLIP } else { FORWARD };
                         }
-                        direction => ensure!((direction == FLIP) == invert, "non-orientable surface"),
+                        direction => {
+                            if (direction == FLIP) != invert {
+                                ensure!(!strict,"non-orientable surface");
+                                closed=false;
+                            }
+                        }
                     }
                 }
             }
@@ -467,7 +556,7 @@ impl Mesh {
     }
 }
 
-fn improve(tris: &mut [[usize; 3]], position: impl Fn(usize) -> Vec3, normal: Vec3) {
+pub(super) fn improve(tris: &mut [[usize; 3]], position: impl Fn(usize) -> Vec3, normal: Vec3) {
     let mut edges = BTreeMap::<Edge, (usize, usize)>::new();
     let mut used = vec![false; tris.len()];
     for i in 0..tris.len() {

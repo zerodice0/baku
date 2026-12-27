@@ -122,7 +122,7 @@ pub(super) fn stage(file: &Blend<'_>, dir: &Path, scene: &mut Scene) -> Option<(
                 if points.is_empty() || points.len() != mesh.positions.len() {
                     return None;
                 }
-                mesh.positions.clone_from(points);
+                mesh.positions.clone_from_slice(points);
                 let shaded = geometry::lower(&mesh, vec![[1; 16]]).ok()?;
                 if !shaded.corner_normals && shaded.normals.len() == points.len() {
                     normals.extend(shaded.normals);

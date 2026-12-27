@@ -14,6 +14,8 @@ fn keep_color(node: &Node) -> bool {
             | "GeometryNodeFieldAtIndex"
             | "GeometryNodeFieldOnDomain"
             | "GeometryNodeSampleCurve"
+            | "GeometryNodeSampleIndex"
+            | "GeometryNodeSampleUVSurface"
             | "GeometryNodeSampleNearestSurface"
             | "GeometryNodeRaycast"
             | "GeometryNodeSwitch"
@@ -22,6 +24,7 @@ fn keep_color(node: &Node) -> bool {
             | "GeometryNodeRepeatInput"
             | "GeometryNodeRepeatOutput"
             | "ShaderNodeMix"
+            | "ShaderNodeMixRGB"
             | "NodeGroupOutput"
             | "GeometryNodeGroup"
     )
@@ -53,6 +56,8 @@ pub(super) fn socket_color(
 pub(super) fn link_color(node: &Node, socket: &Socket, value: [f32; 4]) -> Value {
     if socket.type_code == 2 && keep_color(node) {
         Value::Color(value)
+    } else if matches!(socket.type_code, 0 | 4 | 6) {
+        literal(Scalar::Float(super::gn_math::luminance([value[0], value[1], value[2]])))
     } else {
         literal(Scalar::Vector([value[0], value[1], value[2]]))
     }
@@ -79,7 +84,37 @@ pub(super) fn color_attribute(name: &str) -> Field {
     )
 }
 
+pub(super) fn valid_bundle_key(key: &str) -> bool {
+    !key.is_empty() && key.trim() == key && !key.contains(|c| "/*&|\"^~!,{}()+$#@[];:?<>.-%\\=".contains(c))
+}
+
 impl Interp<'_, '_> {
+    pub(super) fn geometry_bundle(&mut self, frame: &Rc<Frame>, index: usize, out: &Socket) -> Result<Value> {
+        let mut geo = self.geo(frame,index,&["Geometry"])?;
+        let node = &frame.tree.nodes[index];
+        let bundle = if node.idname == "GeometryNodeSetGeometryBundle" {
+            let Value::Bundle(bundle) = self.input(frame,index,find_input(node,&["Bundle"])?)? else {
+                bail!("expected bundle input");
+            };
+            bundle
+        } else {
+            if out.identifier == "Bundle" {
+                return Ok(Value::Bundle(geo.as_ref().map(|g| g.bundle.0.clone()).unwrap_or_default()));
+            }
+            if !self.bool_input(frame,index,"Remove")? { return Ok(Value::Geo(geo)); }
+            Rc::default()
+        };
+        if bundle.is_empty() && geo.as_ref().is_none_or(|g| g.bundle.0.is_empty()) {
+            return Ok(Value::Geo(geo));
+        }
+        let geo = geo.get_or_insert_with(|| Rc::new(Geo::default()));
+        if !Rc::ptr_eq(&geo.bundle.0,&bundle) {
+            if Rc::strong_count(geo) > 1 { charge(self.remaining,geo.size())?; }
+            Rc::make_mut(geo).bundle = GeometryBundle(bundle);
+        }
+        Ok(Value::Geo(Some(geo.clone())))
+    }
+
     pub(super) fn store_color(
         &mut self,
         frame: &Rc<Frame>,
@@ -91,82 +126,23 @@ impl Interp<'_, '_> {
             "NodeGeometryStoreNamedAttribute",
             "domain",
         )?;
-        let domain = match raw_domain {
-            4 => Domain::Face,
-            5 => Domain::Point,
-            _ => attribute_domain(raw_domain)?,
-        };
-        let proxy;
-        let source: &Geo = if raw_domain == 5 {
-            let Some(instances) = &geo.instances else {
-                return Ok(Value::Geo(Some(geo.clone())));
-            };
-            proxy = simzone_realize::instance_proxy(instances);
-            &proxy
-        } else {
-            geo
-        };
+        let data_type = self.storage_int(
+            &frame.tree.nodes[index], "NodeGeometryStoreNamedAttribute", "data_type",
+        )?;
         let name = self.text(frame, index, "Name")?;
-        if name.is_empty() {
+        if !procedural_attribute_name(&name) || matches!(name.as_str(),
+            "position" | "material_index" | "sharp_face" | "sharp_edge" | "custom_normal")
+        {
             return Ok(Value::Geo(Some(geo.clone())));
         }
-        ensure!(
-            !name.starts_with('.') && name != "position" && name != "custom_normal",
-            "unsupported color attribute name"
-        );
         let selection = self.field(frame, index, &["Selection"])?;
         let socket = find_input(&frame.tree.nodes[index], &["Value"])?;
         let (rgb, alpha) = color_fields(self.input(frame,index,socket)?)?;
-        let mut eval = if raw_domain == 5 {
-            FieldEval::new(source, domain, self.remaining)
-        } else {
-            FieldEval::shared(geo, domain, self.remaining, &mut self.normals)
-        };
-        let selection = eval.bools(&selection)?;
-        let rgb = eval.eval(&rgb)?;
-        let alpha = eval.eval(&alpha)?;
-        drop(eval);
-        if !selection.contains(&true) {
-            return Ok(Value::Geo(Some(geo.clone())));
-        }
-        let mut result = self.copy(geo)?;
-        for (prefix, data, kind) in [
-            (".ba_col_rgb.", rgb, Kind::Vector),
-            (".ba_col_a.", alpha, Kind::Float),
-        ] {
-            let key = format!("{prefix}{name}");
-            let mut values = match source.attr(&key) {
-                Some(attr) => source.read_attr(attr, domain)?.0,
-                None => Data::zeros(kind, selection.len()),
-            };
-            match (&mut values, &*data) {
-                (Data::Vector(dst), Data::Vector(src)) => dst
-                    .iter_mut()
-                    .zip(src)
-                    .zip(selection.iter())
-                    .filter(|(_, keep)| **keep)
-                    .for_each(|((d, s), _)| *d = *s),
-                (Data::Float(dst), Data::Float(src)) => dst
-                    .iter_mut()
-                    .zip(src)
-                    .zip(selection.iter())
-                    .filter(|(_, keep)| **keep)
-                    .for_each(|((d, s), _)| *d = *s),
-                _ => bail!("invalid color attribute components"),
-            }
-            if raw_domain == 5 {
-                let attrs = &mut result.instances.as_mut().expect("instance component").attrs;
-                if let Some(attr) = attrs.iter_mut().find(|attr| attr.name == key) {
-                    attr.data = values;
-                    attr.storage = Storage::Array;
-                } else {
-                    attrs.push(mesh_nodes::Attr { name: key, domain, data: values, storage: Storage::Array });
-                }
-            } else {
-                result.set_attr(&key, domain, values, Storage::Array);
-            }
-        }
-        Ok(Value::Geo(Some(Rc::new(result))))
+        self.store_named_columns(geo, raw_domain, &selection, &[
+            (format!(".ba_col_rgb.{name}"), rgb),
+            (format!(".ba_col_a.{name}"), alpha),
+            (format!(".ba_col_byte.{name}"), Rc::new(Field::Const(Scalar::Bool(data_type == 17)))),
+        ])
     }
     pub(super) fn freeze_bundle(
         &mut self,
@@ -233,10 +209,16 @@ impl Interp<'_, '_> {
                 Ok(Value::Text(text.to_owned()))
             }
             "FunctionNodeStringLength" => {
-                let text = self.text(frame, index, "String")?;
-                Ok(literal(Scalar::Int(
-                    text.split('\0').next().unwrap_or_default().chars().count() as i32,
-                )))
+                let length = |text: &str| Scalar::Int(text.split('\0').next().unwrap_or_default().chars().count() as i32);
+                let socket = find_input(node, &["String"])?;
+                match self.input(frame, index, socket)? {
+                    Value::Text(text) => Ok(literal(length(&text))),
+                    Value::List(items, _) => Ok(Value::List(Rc::new(items.iter().map(|item| match item {
+                        Value::Text(text) => Ok(literal(length(text))),
+                        _ => bail!("expected a string input"),
+                    }).collect::<Result<_>>()?), 6)),
+                    _ => bail!("expected a string input"),
+                }
             }
             "ShaderNodeRGB" => Ok(color_default(
                 out,
@@ -249,8 +231,9 @@ impl Interp<'_, '_> {
                 for input in node
                     .inputs
                     .iter()
-                    .filter(|s| s.type_code >= 0 && s.flag & SOCK_UNAVAIL == 0)
+                    .filter(|s| s.type_code >= 0 && s.flag & SOCK_UNAVAIL == 0 && valid_bundle_key(&s.name))
                 {
+                    if result.iter().any(|(key,_,_)| *key == input.name) { continue; }
                     let value = self.input(frame, index, input)?;
                     result.push((input.name.clone(), input.idname.clone(), value));
                 }

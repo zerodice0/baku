@@ -58,6 +58,33 @@ pub(crate) fn fit_between(points: &[[f32;3]], tangents: [[f32;3];2]) -> Option<(
     (status==0 && error.is_finite() && l.iter().chain(&r).all(|x|x.is_finite())).then_some(([l,r],error))
 }
 
+pub(crate) fn fit_screen_stroke(original:&[[f32;2]],points:&[[f32;2]],error:f32)->Result<Vec<[[f32;2];3]>> {
+    if points.len()<3 || points.len()>65_536 || original.len()!=points.len() || !original.iter().chain(points).flatten().all(|p|p.is_finite()){
+        return Err(ShimError::range("screen stroke fitting budget or coordinates"));
+    }
+    if points.windows(2).map(|p|(p[1][0]-p[0][0]).hypot(p[1][1]-p[0][1])).sum::<f32>()<1e-8 {
+        return Ok(vec![[points[0];3]]);
+    }
+    let mut corners=NativeBuffer(ptr::null_mut());
+    let mut corners_len=0;
+    let mut output=NativeBuffer(ptr::null_mut());
+    let mut length=0;
+    // The C routine borrows initialized 2D samples and gives us owned buffers.
+    let status=unsafe {
+        let rc=curve_fit_corners_detect_fl(original[1..].as_ptr().cast(),(points.len()-2) as c_uint,2,
+            5.,30.,64,0.6,&mut corners.0,&mut corners_len);
+        if rc!=0 {corners_len=0;}
+        curve_fit_cubic_to_points_fl(points.as_ptr().cast(),points.len() as c_uint,2,error,1,
+            if corners_len==0{ptr::null()}else{corners.0},corners_len,
+            &mut output.0,&mut length,ptr::null_mut(),ptr::null_mut(),ptr::null_mut())
+    };
+    if status!=0 || length==0 || output.0.is_null(){return Err(ShimError::value("could not fit screen stroke"));}
+    // Output is length triples of 2D samples on success.
+    let output=unsafe {std::slice::from_raw_parts(output.0.cast::<[[f32;2];3]>(),length as usize)};
+    if output.iter().flatten().flatten().any(|v|!v.is_finite()){return Err(ShimError::value("non-finite screen stroke fit"));}
+    Ok(output.to_vec())
+}
+
 struct NativeBuffer<T>(*mut T);
 impl<T> Drop for NativeBuffer<T> {
     fn drop(&mut self) {

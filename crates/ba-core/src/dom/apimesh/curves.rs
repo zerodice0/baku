@@ -688,6 +688,25 @@ impl NativeEngine {
         })
     }
 
+    pub fn sculpt_curves_selection(&self, h: Handle) -> Result<(bool, Vec<f32>)> {
+        let cv = self.value(h)?;
+        let points = self.curves_point_count(h)?;
+        let curves = self.curves_curve_count(h)?;
+        let Some(attr) = cv.array(STORAGE).find(|a|a.string("name")==".selection") else {
+            let per_curve = cv.int("selection_domain")==4;
+            return Ok((per_curve, vec![1.; if per_curve { curves } else { points }]));
+        };
+        let layer = Layer::load(attr,points,curves)?;
+        let per_curve = layer.domain==4;
+        let count = if per_curve { curves } else { points };
+        let selection = match layer.ty {
+            0 => (0..count).map(|i| if layer.int(i).unwrap_or_default() != 0 { 1. } else { 0. }).collect(),
+            5 => (0..count).map(|i| layer.float(i).unwrap_or_default()).collect(),
+            _ => return Err(ShimError::invalid("unexpected curves selection storage")),
+        };
+        Ok((per_curve,selection))
+    }
+
     pub fn curves_int_attribute(&self,h:Handle,name:&str,domain:&str,default:u8)->Result<Vec<u8>>{
         let v=self.value(h)?;
         let (p,n)=(self.curves_point_count(h)?,self.curves_curve_count(h)?);
@@ -696,11 +715,30 @@ impl NativeEngine {
         let Some(attr)=v.array(STORAGE).find(|a|a.string("name")==name) else{return Ok(vec![default;length])};
         let layer=Layer::load(attr,p,n)?;
         if layer.domain!=if per_curve{4}else{0}{return Err(ShimError::value(format!("curves attribute {name:?} has an unexpected domain")))}
-        if layer.ty==5&&name==".selection" {
+        if layer.ty==5&&matches!(name,".selection"|".selection_handle_left"|".selection_handle_right") {
             return Ok((0..length).map(|i|u8::from(layer.float(i).unwrap_or(0.)!=0.)).collect());
         }
         if layer.width!=1 {return Err(ShimError::value(format!("curves attribute {name:?} is not a byte array")))}
         Ok((0..length).map(|i|layer.int(i).unwrap_or(default as usize) as u8).collect())
+    }
+
+    pub fn curves_resolution(&self,h:Handle)->Result<Vec<usize>> {
+        let value=self.value(h)?;
+        let (points,curves)=(self.curves_point_count(h)?,self.curves_curve_count(h)?);
+        let Some(attr)=value.array(STORAGE).find(|a|a.string("name")=="resolution")else{return Ok(vec![12;curves]);};
+        let layer=Layer::load(attr,points,curves)?;
+        Ok((0..curves).map(|i|layer.int(i).unwrap_or(12).max(1)).collect())
+    }
+
+    pub fn curves_set_resolution(&mut self,h:Handle,values:&[i32])->Result<()> {
+        let n=self.curves_curve_count(h)?;
+        if values.len()!=n {return Err(ShimError::value("wrong curves resolution length"));}
+        let endian=self.document().header().endian;
+        let bytes=values.iter().flat_map(|&x|match endian {
+            Endian::Little=>x.to_le_bytes(),
+            Endian::Big=>x.to_be_bytes(),
+        }).collect();
+        self.curves_attribute_write(h,"resolution",3,4,n,bytes)
     }
 
     pub fn curves_ensure_resolution(&mut self,h:Handle)->Result<()> {

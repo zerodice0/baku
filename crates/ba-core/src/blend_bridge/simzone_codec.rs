@@ -246,7 +246,7 @@ impl Writer {
                 for attr in &layers.attrs {
                     self.stored_attr(&mut attributes, &layers.attrs, attr, "LAYER");
                 }
-                result["grease_pencil"] = json!({"layers":rows,"opacities":opacities,"blend_modes":blend_modes,"transforms":transforms,"layer_attributes":attributes,"materials":materials});
+                result["grease_pencil"] = json!({"layers":rows,"opacities":opacities,"blend_modes":blend_modes,"transforms":transforms,"layer_attributes":attributes,"materials":materials,"order_3d":layers.order_3d});
             } else if let Some(volume) = &geo.volume {
                 result["volume"] = match volume {
                     gn_volume::VolumeComponent::Archive { bytes,.. } => {
@@ -277,6 +277,12 @@ impl Writer {
                             curves.cyclic.iter().map(|&value| u8::from(value)),
                         );
                     }
+                }
+                if !curves.knots.is_empty() {
+                    component["baku_custom_knots"] = json!(curves.knots.iter().map(|(&curve,knots)| {
+                        let data=self.blob(knots.iter().flat_map(|v|v.to_le_bytes()));
+                        json!({"curve":curve,"count":knots.len(),"data":data})
+                    }).collect::<Vec<_>>());
                 }
                 component["attributes"] = json!(attrs);
                 result["curves"] = component;
@@ -713,6 +719,7 @@ impl Reader<'_, '_> {
                         blend_mode: blend_modes[i],
                         transform: transforms[i],
                         strokes,
+                        source: None,
                     });
                 }
                 let mut attrs = Vec::new();
@@ -722,7 +729,8 @@ impl Reader<'_, '_> {
                 {
                     self.read_attrs(&mut attrs, item, n, Domain::Point)?;
                 }
-                geo.layers = Some(Rc::new(Layers { rows, attrs }));
+                let order_3d = component["order_3d"].as_bool().unwrap_or_default();
+                geo.layers = Some(Rc::new(Layers { rows, attrs, order_3d }));
                 components.push(Rc::new(geo));
                 continue;
             }
@@ -773,7 +781,7 @@ impl Reader<'_, '_> {
             };
             if faces > 0 {
                 geo.face_offsets =
-                    self.array(&component["poly_offsets"], faces + 1, 4, false, i32_from)?;
+                    self.array(&component["poly_offsets"], faces + 1, 4, false, i32_from)?.into();
                 validate_offsets(&geo.face_offsets, corners)?;
             }
             if kind == "curves" {
@@ -786,7 +794,22 @@ impl Reader<'_, '_> {
                 geo.curves = Some(mesh_nodes::CurveLayout {
                     ends: offsets.into_iter().skip(1).map(|v| v as usize).collect(),
                     cyclic: vec![false; curves],
+                    ..Default::default()
                 });
+                if let Some(knots)=component.get("baku_custom_knots") {
+                    let knots=knots.as_array().context("invalid baked custom NURBS knots")?;
+                    ensure!(knots.len()<=curves,"invalid number of baked knot vectors");
+                    let layout=geo.curves.as_mut().expect("curve component");
+                    for row in knots {
+                        let curve=count(row,"curve")?;
+                        ensure!(curve<curves && !layout.knots.contains_key(&curve),"invalid baked knot spline index");
+                        let num=count(row,"count")?;
+                        let values=self.array(&row["data"],num,4,false,f32_from)?;
+                        ensure!(values.iter().all(|v|v.is_finite()) && values.windows(2).all(|w|w[0]<=w[1]),
+                            "invalid baked custom NURBS knots");
+                        layout.knots.insert(curve,Rc::from(values));
+                    }
+                }
             }
             let attrs = component["attributes"]
                 .as_array()
@@ -807,13 +830,13 @@ impl Reader<'_, '_> {
                     ".edge_verts" => {
                         geo.edges = self.array(&attr["data"], edges, 8, false, |b| {
                             [i32_from(b), i32_from(&b[4..])]
-                        })?
+                        })?.into();
                     }
                     ".corner_vert" => {
-                        geo.corner_verts = self.array(&attr["data"], corners, 4, false, i32_from)?
+                        geo.corner_verts = self.array(&attr["data"], corners, 4, false, i32_from)?.into();
                     }
                     ".corner_edge" => {
-                        geo.corner_edges = self.array(&attr["data"], corners, 4, false, i32_from)?
+                        geo.corner_edges = self.array(&attr["data"], corners, 4, false, i32_from)?.into();
                     }
                     "cyclic" if kind == "curves" => {
                         let Data::Bool(cyclic) = self.attr_data(attr, curves)? else {
@@ -1122,14 +1145,15 @@ pub(super) fn packed_sample(
 
 fn read_limited(path: &std::path::Path, size: usize) -> Result<Vec<u8>> {
     use std::io::Read;
-    let info = std::fs::symlink_metadata(path)?;
+    let path = crate::blend_bridge::external_path(path)?;
+    let info = std::fs::symlink_metadata(path.as_ref())?;
     ensure!(
         info.is_file() && info.len() <= size as u64,
         "invalid Blender bake file {}",
         path.display()
     );
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    std::fs::File::open(path.as_ref())?
         .take(size as u64 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= size, "Blender bake size limit");
@@ -1146,7 +1170,7 @@ pub(super) fn disk_sample(
     remaining: &mut usize,
 ) -> Result<Option<Rc<Values>>> {
     let dir = root.join("meta");
-    let iter = match std::fs::read_dir(&dir) {
+    let iter = match crate::blend_bridge::external_read_dir(&dir) {
         Ok(iter) => iter,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),

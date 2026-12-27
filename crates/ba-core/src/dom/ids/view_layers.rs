@@ -62,20 +62,20 @@ pub(super) fn add_bases_to_views(
     Ok(())
 }
 
-fn add_base(
+pub(in crate::dom) fn add_base(
     e: &mut Edit<'_>,
     scene_owner: u64,
     view_layer: Key,
     object: u64,
     flags: i64,
-) -> Result<()> {
+) -> Result<Key> {
     let base = e.add(scene_owner, "Base", 1)?;
     e.ptr(base, "object", object)?;
     e.int(base, "flag", flags)?;
     e.int(base, "flag_from_collection", BASE_FLAG_FROM_COLLECTION)?;
     e.push(view_layer, "object_bases", base)?;
     e.note_view_base_added(view_layer, base.old(), object, flags & BASE_SELECTED != 0);
-    Ok(())
+    Ok(base)
 }
 
 fn add_collection_bases(
@@ -86,8 +86,8 @@ fn add_collection_bases(
 ) -> Result<()> {
     for &object in &info.objects {
         if seen.insert(object) {
-            // A fresh view layer starts with no selected or active object.
-            add_base(e, layer.owner, layer, object, BASE_FLAG)?;
+            let selected = e.value(Key::id(object))?.int("base_flag") & BASE_SELECTED;
+            add_base(e, layer.owner, layer, object, BASE_FLAG | selected)?;
         }
     }
     for child in &info.children {
@@ -155,9 +155,10 @@ impl NativeEngine {
         self.create_view_layer(scene, name, false)
     }
 
-    pub fn add_active_view_layer(&mut self, empty: bool) -> Result<Handle> {
+    pub fn add_active_view_layer(&mut self, kind: &str) -> Result<Handle> {
         let scene = self.active_scene()?;
-        let active = self.value(self.view_layer()?)?;
+        let source = self.view_layer()?;
+        let active = self.value(source)?;
         let name = active.string("name");
         let stem = name.rsplit_once('_')
             .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
@@ -166,8 +167,16 @@ impl NativeEngine {
         let used: HashSet<_> = self.value(scene)?.list("view_layers").map(|v| v.string("name")).collect();
         let name = (1..).map(|i| format!("{prefix}_{i:03}"))
             .find(|name| !used.contains(name.as_str())).unwrap();
+        let selection = if kind == "NEW" { Some(self.selected_objects()?) } else { None };
         self.transaction(|e| {
-            let layer = e.create_view_layer(scene, &name, empty)?;
+            let layer = if kind == "COPY" {
+                e.copy_view_layer(scene, source, &name)?
+            } else {
+                e.create_view_layer(scene, &name, kind == "EMPTY")?
+            };
+            if let Some(selection) = &selection {
+                e.select_in_layer(layer, selection, None)?;
+            }
             e.set_view_layer(layer)?;
             Ok(layer)
         })
@@ -670,6 +679,60 @@ mod tests {
     }
 
     #[test]
+    fn base_visibility_preserves_evaluation_and_is_local_to_the_view_layer() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let scene = engine.active_scene()?;
+        let layer = engine.view_layer()?;
+        let second_layer = engine.new_view_layer(scene, "Second")?;
+        let object = engine.create(Kind::Object, "Member")?;
+        engine.link_object(scene, object)?;
+        engine.set_object_selected(object, true)?;
+        assert!(engine.selected_objects()?.contains(&object));
+        engine.flush_deferred()?;
+        engine.set_vec(object, "location", &[7.0, 0.0, 0.0])?;
+        let graph = engine.doc.flush_document()?.graph.clone();
+        let checkpoint = engine.checkpoint();
+
+        assert!(engine.object_hide_view(layer, None, false, false)?);
+        assert!(engine.object_base_hidden(object, layer, None)?);
+        assert!(!engine.object_base_visible(object, layer, None)?);
+        assert!(engine.object_base_visible(object, second_layer, None)?);
+        assert!(!engine.selected_objects()?.contains(&object));
+        engine.validate_command_edits(&checkpoint)?;
+        assert!(std::sync::Arc::ptr_eq(&graph, &engine.doc.flush_document()?.graph));
+
+        assert!(engine.object_hide_view(layer, None, true, true)?);
+        assert!(engine.object_base_visible(object, layer, None)?);
+        assert!(engine.selected_objects()?.contains(&object));
+        assert!(std::sync::Arc::ptr_eq(&graph, &engine.doc.flush_document()?.graph));
+        engine.restore(&checkpoint)?;
+        assert!(engine.object_base_visible(object, layer, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn local_delete_keeps_parent_evaluation_from_another_scene() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let scene = engine.active_scene()?;
+        let other = engine.create(Kind::Scene, "Other")?;
+        let parent = engine.create(Kind::Object, "Parent")?;
+        let child = engine.create(Kind::Object, "Child")?;
+        engine.link_object(scene, parent)?;
+        engine.link_object(scene, child)?;
+        engine.link_object(other, parent)?;
+        engine.set_vec(parent, "location", &[2.0, 0.0, 0.0])?;
+        engine.set_ptr(child, "parent", Some(parent))?;
+        engine.set_vec(child, "location", &[3.0, 0.0, 0.0])?;
+
+        engine.delete_objects_in_scene(&[parent], Some(scene), &mut Vec::new())?;
+        assert!(!engine.collection_items(engine.view_layer()?, "objects")?.contains(&parent));
+        assert_eq!(engine.ptr(child, "parent")?, Some(parent));
+        assert_eq!(engine.object_world_origin(child)?, [5.0, 0.0, 0.0]);
+        assert_eq!(engine.object_world_origin(parent)?, [2.0, 0.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
     fn view_layers_build_distinct_owned_trees_and_bases() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let scene = engine.create(Kind::Scene, "View Layer Test")?;
@@ -702,6 +765,10 @@ mod tests {
         assert_eq!(child_node.ptr("collection"), child.old());
         let keys = [base.old(), root.old(), child_node.old()];
 
+        engine.set_object_selected_in_layer(object, layer, true)?;
+        assert!(engine.object_selected_in_layer(object, layer)?);
+        assert!(!engine.object_selected_in_layer(object, default_layer)?);
+        assert!(!engine.object_selected_in_layer(object, next)?);
         engine.remove_view_layer(scene, layer)?;
         assert!(engine.value(layer).is_err());
         for old in keys {

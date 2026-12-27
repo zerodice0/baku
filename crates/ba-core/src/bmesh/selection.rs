@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditSelection {
@@ -118,6 +119,27 @@ impl EditSelection {
                     })
                 {
                     faces[i] = 1;
+                }
+            }
+        }
+        self.validate_history();
+    }
+
+    /// `BM_mesh_select_mode_flush`: edges follow their vertices in vertex mode,
+    /// faces their edges in vertex and edge mode, and nothing flushes down.
+    pub fn flush_up(&mut self, mesh: &Mesh, mode: u8) {
+        let [verts, edges, faces] = &mut self.flags;
+        if mode & 1 != 0 {
+            for ((flag, &[a, b]), &hide) in edges.iter_mut().zip(&mesh.edges).zip(&self.hidden[1]) {
+                if hide == 0 { *flag = i32::from(verts[a] != 0 && verts[b] != 0); }
+            }
+        }
+        if mode & 3 != 0 {
+            let on: FxHashSet<_> = mesh.edges.iter().zip(edges.iter())
+                .filter_map(|(&[a, b], &flag)| (flag != 0).then_some(key(a, b))).collect();
+            for ((flag, face), &hide) in faces.iter_mut().zip(&mesh.faces).zip(&self.hidden[2]) {
+                if hide == 0 {
+                    *flag = i32::from(face.pairs().all(|(a, b)| on.contains(&key(a.vertex, b.vertex))));
                 }
             }
         }
@@ -577,68 +599,179 @@ impl EditSelection {
         Ok(())
     }
 
-    pub fn loops(&mut self, mesh: &Mesh, ring: bool, seed: Option<usize>) -> Result<()> {
-        let ids: Vec<_> = if let Some(i) = seed {
-            vec![i]
-        } else {
-            self.domain_ids(1).collect()
-        };
-        ensure!(
-            ids.iter().all(|&i| i < mesh.edges.len()),
-            "edge index out of range"
-        );
-        let pure: Vec<_> = ids
-            .into_iter()
-            .map(|i| {
-                let [a, b] = mesh.edges[i];
-                key(a, b)
-            })
-            .collect();
-        let keys = if ring {
-            mesh.edge_ring(pure)
-        } else {
-            let mut around = vec![Vec::<usize>::new(); mesh.positions.len()];
-            for &[a, b] in &mesh.edges {
-                around[a].push(b);
-                around[b].push(a);
+    /// [`walk_loops`] over this selection's mesh.
+    pub fn loop_members(&self, mesh:&Mesh, seeds:&[usize], ring:bool, faces:bool, delimit:&[&str]) -> Vec<usize> {
+        walk_loops(&MeshLoops::new(self, mesh, !ring && !faces), seeds, ring, faces, delimit)
+    }
+}
+
+/// The adjacency a loop or ring walk reads.
+pub(crate) trait LoopTopology {
+    fn edge_vertices(&self, edge: usize) -> [usize; 2];
+    /// The faces using an edge with the corner at which each does, in face order.
+    fn radial(&self, edge: usize) -> Cow<'_, [(usize, usize)]>;
+    fn face_len(&self, face: usize) -> usize;
+    fn face_edge(&self, face: usize, corner: usize) -> usize;
+    fn face_vertex(&self, face: usize, corner: usize) -> usize;
+    /// The edges at a vertex, in edge order.
+    fn disk(&self, vertex: usize) -> Cow<'_, [usize]>;
+    fn face_material(&self, face: usize) -> u32;
+    /// `uv_seam` for 0, `sharp_edge` for 1.
+    fn marked(&self, edge: usize, mark: usize) -> bool;
+    fn edge_hidden(&self, edge: usize) -> bool;
+    fn face_hidden(&self, face: usize) -> bool;
+}
+
+struct MeshLoops<'a> {
+    mesh: &'a Mesh,
+    hidden: &'a [Vec<i32>; 3],
+    uses: BTreeMap<Edge, Vec<(usize, usize)>>,
+    edge_ids: FxHashMap<Edge, usize>,
+    disk: Vec<Vec<usize>>,
+    marks: [Option<&'a attrs::EdgeDomainAttr>; 2],
+}
+
+impl<'a> MeshLoops<'a> {
+    fn new(selection: &'a EditSelection, mesh: &'a Mesh, disks: bool) -> Self {
+        let mut disk = vec![Vec::new(); if disks { mesh.positions.len() } else { 0 }];
+        if disks {
+            for (i, &[a, b]) in mesh.edges.iter().enumerate() { disk[a].push(i); disk[b].push(i); }
+        }
+        Self {
+            mesh, hidden: &selection.hidden, uses: mesh.uses(), disk,
+            edge_ids: mesh.edges.iter().enumerate().map(|(i, &[a, b])| (key(a, b), i)).collect(),
+            marks: ["uv_seam", "sharp_edge"].map(|name| mesh.attrs.edge_attrs.iter().find(|a| a.name == name)),
+        }
+    }
+}
+
+impl LoopTopology for MeshLoops<'_> {
+    fn edge_vertices(&self, edge: usize) -> [usize; 2] { self.mesh.edges[edge] }
+    fn radial(&self, edge: usize) -> Cow<'_, [(usize, usize)]> {
+        let [a, b] = self.mesh.edges[edge];
+        Cow::Borrowed(self.uses.get(&key(a, b)).map(Vec::as_slice).unwrap_or(&[]))
+    }
+    fn face_len(&self, face: usize) -> usize { self.mesh.faces[face].corners.len() }
+    fn face_edge(&self, face: usize, corner: usize) -> usize {
+        let corners = &self.mesh.faces[face].corners;
+        self.edge_ids[&key(corners[corner].vertex, corners[(corner + 1) % corners.len()].vertex)]
+    }
+    fn face_vertex(&self, face: usize, corner: usize) -> usize { self.mesh.faces[face].corners[corner].vertex }
+    fn disk(&self, vertex: usize) -> Cow<'_, [usize]> { Cow::Borrowed(&self.disk[vertex]) }
+    fn face_material(&self, face: usize) -> u32 { self.mesh.faces[face].material }
+    fn marked(&self, edge: usize, mark: usize) -> bool {
+        let [a, b] = self.mesh.edges[edge];
+        self.marks[mark].is_some_and(|attr| attr.values.get(&key(a, b)) == Some(&attrs::AttrElem::Bool(true)))
+    }
+    fn edge_hidden(&self, edge: usize) -> bool { self.hidden[1][edge] != 0 }
+    fn face_hidden(&self, face: usize) -> bool { self.hidden[2][face] != 0 }
+}
+
+/// Walk each seed in its visible radial fan. A delimiter changes where the
+/// walk stops, not which previously selected elements remain selected.
+pub(crate) fn walk_loops<T: LoopTopology>(
+    topology: &T, seeds: &[usize], ring: bool, faces: bool, delimit: &[&str],
+) -> Vec<usize> {
+    let t = topology;
+    let has = |s| delimit.contains(&s);
+    let check = [has("SEAM"), has("SHARP")];
+    let barrier = |i: usize| (0..2).any(|m| check[m] && t.marked(i, m)) || has("MATERIAL") && match t.radial(i).as_ref() {
+        [(a, _), (b, _)] => t.face_material(*a) != t.face_material(*b),
+        _ => false,
+    };
+    let visible = |i: usize| !t.edge_hidden(i);
+    let side = |f: usize, j: usize| t.face_edge(f, j);
+    let mut out = Vec::new();
+    if ring || faces {
+        let mut seen = FxHashSet::default();
+        let mut pending = Vec::new();
+        for &seed in seeds {
+            if !visible(seed) { continue; }
+            let radial = t.radial(seed);
+            if faces && radial.len() != 2 { continue; }
+            if !faces && seen.insert(seed) { out.push(seed); }
+            if radial.len() > 2 || !faces && barrier(seed) { continue; }
+            pending.extend(radial.iter().copied());
+            while let Some((f, j)) = pending.pop() {
+                let n = t.face_len(f);
+                if t.face_hidden(f) || if faces || has("NGONS") { n != 4 } else { n % 2 != 0 } { continue; }
+                if faces && !seen.insert(f) { continue; }
+                if faces { out.push(f); }
+                let next = side(f, (j + n / 2) % n);
+                let row = t.radial(next);
+                if !visible(next) || row.len() > 2 { continue; }
+                if !faces {
+                    if !seen.insert(next) { continue; }
+                    out.push(next);
+                }
+                if !barrier(next) { pending.extend(row.iter().copied().filter(|&(g, _)| g != f)); }
             }
-            let uses = mesh.uses();
-            let mut marked: BTreeSet<_> = pure.iter().copied().collect();
-            for [a, b] in pure {
-                for (mut p, mut q) in [(a, b), (b, a)] {
-                    while around[q].len() == 4 {
-                        let Some(row) = uses.get(&key(p, q)).filter(|r| r.len() == 2) else {
-                            break;
-                        };
-                        let next = around[q].iter().copied().find(|&v| {
-                            v != p
-                                && !row.iter().any(|&(i, _)| {
-                                    mesh.faces[i]
-                                        .pairs()
-                                        .any(|(a, b)| key(a.vertex, b.vertex) == key(q, v))
-                                })
-                        });
-                        let Some(r) = next else {
-                            break;
-                        };
-                        if !marked.insert(key(q, r)) {
-                            break;
-                        }
-                        (p, q) = (q, r);
+        }
+        return out;
+    }
+    let degree = |v: usize| t.disk(v).iter().filter(|&&i| !t.radial(i).is_empty()).count();
+    let single = |i: usize| match t.radial(i).as_ref() {
+        [(f, j)] => {
+            let n = t.face_len(*f);
+            n > 4 && [(*j + n - 1) % n, (*j + 1) % n].into_iter().any(|k| t.radial(side(*f, k)).len() == 1)
+        }
+        _ => false,
+    };
+    let mut seen = FxHashSet::default();
+    let mut wire = Vec::new();
+    for &seed in seeds {
+        if !visible(seed) || !seen.insert(seed) { continue; }
+        out.push(seed);
+        let radial = t.radial(seed);
+        if radial.is_empty() {
+            wire.extend(t.edge_vertices(seed));
+            while let Some(v) = wire.pop() {
+                for &i in t.disk(v).iter() {
+                    if t.radial(i).is_empty() && visible(i) && seen.insert(i) {
+                        out.push(i);
+                        let [a, b] = t.edge_vertices(i);
+                        wire.push(if a == v { b } else { a });
                     }
                 }
             }
-            marked
-        };
-        for (i, &[a, b]) in mesh.edges.iter().enumerate() {
-            if self.hidden[1][i] == 0 && keys.contains(&key(a, b)) {
-                self.flags[1][i] = 1;
-                self.flags[0][a] = 1;
-                self.flags[0][b] = 1;
+            continue;
+        }
+        if radial.len() > 2 { continue; }
+        let boundary = radial.len() == 1;
+        for mut v in t.edge_vertices(seed) {
+            let mut prev = seed;
+            'track: loop {
+                let count = degree(v);
+                if boundary {
+                    if has("INNER_CORNERS") && count > 3 || has("OUTER_CORNERS") && count == 2 && !single(prev) { break; }
+                } else if !matches!(count, 2 | 4) { break; }
+                let Some(&(mut f, mut j)) = t.radial(prev).first() else { break; };
+                let mut next = prev;
+                let steps = if boundary { count } else { count / 2 };
+                for _ in 0..steps {
+                    let n = t.face_len(f);
+                    next = side(f, if t.face_vertex(f, j) == v { (j + n - 1) % n } else { (j + 1) % n });
+                    match t.radial(next).as_ref() {
+                        [(g, k), (h, l)] => (f, j) = if *g == f { (*h, *l) } else { (*g, *k) },
+                        [_] if boundary => break,
+                        _ => break 'track,
+                    }
+                }
+                if !visible(next) || seen.contains(&next) || boundary && t.radial(next).len() != 1
+                    || boundary && has("NGONS") && single(next) != single(seed)
+                    || (0..2).any(|m| check[m] && if t.marked(prev, m) { !t.marked(next, m) } else {
+                        t.disk(v).iter().any(|&j| visible(j) && !t.radial(j).is_empty() && t.marked(j, m))
+                    })
+                { break; }
+                seen.insert(next);
+                out.push(next);
+                let [a, b] = t.edge_vertices(next);
+                v = if a == v { b } else { a };
+                prev = next;
             }
         }
-        Ok(())
     }
+    out
 }
 
 #[cfg(test)]

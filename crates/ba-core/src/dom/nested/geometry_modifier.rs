@@ -159,7 +159,7 @@ pub(in crate::dom) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Opt
     Ok(value)
 }
 
-fn property_json(p: Record<'_>) -> Option<Value> {
+pub(in crate::dom) fn property_json(p: Record<'_>) -> Option<Value> {
     let val = p.int("data.val");
     Some(match p.int("type") {
         0 => json!(p.string("data.pointer")),
@@ -204,7 +204,7 @@ fn property_json(p: Record<'_>) -> Option<Value> {
     })
 }
 
-fn add_property(e: &mut Edit<'_>, owner: u64, name: &str, ty: i64) -> Result<Key> {
+pub(in crate::dom) fn add_property(e: &mut Edit<'_>, owner: u64, name: &str, ty: i64) -> Result<Key> {
     let key = e.add(owner, "IDProperty", 1)?;
     e.string(key, "name", name)?;
     e.int(key, "type", ty)?;
@@ -219,7 +219,7 @@ fn add_member(e: &mut Edit<'_>, group: Key, name: &str, ty: i64) -> Result<Key> 
     Ok(key)
 }
 
-fn prop_child(
+pub(in crate::dom) fn prop_child(
     e: &mut Edit<'_>,
     group: Key,
     old: Option<Record<'_>>,
@@ -247,7 +247,7 @@ fn prop_string(e: &mut Edit<'_>, key: Key, value: &str) -> Result<()> {
     e.ptr(key, "data.pointer", ptr)
 }
 
-fn prop_array(e: &mut Edit<'_>, key: Key, bytes: &[u8], ints: bool) -> Result<()> {
+pub(in crate::dom) fn prop_array(e: &mut Edit<'_>, key: Key, bytes: &[u8], ints: bool) -> Result<()> {
     let raw = e.raw(key.owner, bytes)?.old;
     e.int(key, "type", 5)?;
     e.int(key, "subtype", if ints { 1 } else { 2 })?;
@@ -256,7 +256,7 @@ fn prop_array(e: &mut Edit<'_>, key: Key, bytes: &[u8], ints: bool) -> Result<()
     e.ptr(key, "data.pointer", raw)
 }
 
-fn write_value(e: &mut Edit<'_>, key: Key, ty: &str, v: &Value, id_ptr: Option<u64>) -> Result<()> {
+pub(in crate::dom) fn write_value(e: &mut Edit<'_>, key: Key, ty: &str, v: &Value, id_ptr: Option<u64>) -> Result<()> {
     let bad = || ShimError::value(format!("invalid modifier value for {ty}"));
     match ty {
         "bNodeSocketValueBoolean" => {

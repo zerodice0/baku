@@ -13,6 +13,7 @@ pub(super) struct Item {
 
 pub(in crate::dom) struct SceneIndex {
     layer: Handle,
+    visibility: Option<([u16;2],u32)>,
     // Keep exactly the evaluated view layer's object order for ray ties.
     pub(super) items: Vec<Item>,
     tree: BoxBvh,
@@ -26,6 +27,7 @@ pub(in crate::dom) struct SceneIndex {
 impl SceneIndex {
     pub(super) fn new(
         layer: Handle,
+        visibility: Option<([u16;2],u32)>,
         items: Vec<Item>,
         root_objects: HashSet<u64>,
         has_instances: bool,
@@ -38,7 +40,7 @@ impl SceneIndex {
         } else {
             HashMap::new()
         };
-        Self { layer, tree, by_object, items, root_objects, has_instances, fallback, incremental }
+        Self { layer, visibility, tree, by_object, items, root_objects, has_instances, fallback, incremental }
     }
 
     pub(super) fn refit(&mut self, old: u64, rows: [f32; 16], bounds: RayBounds) {
@@ -78,8 +80,8 @@ impl SceneCache {
         *self = Self::default();
     }
 
-    pub(super) fn select(&mut self, generation: u64, layer: Handle) {
-        if self.generation != generation || self.scene.as_ref().is_some_and(|scene| scene.layer != layer) {
+    pub(super) fn select(&mut self, generation: u64, layer: Handle, visibility: Option<([u16;2],u32)>) {
+        if self.generation != generation || self.scene.as_ref().is_some_and(|scene| scene.layer != layer || scene.visibility != visibility) {
             *self = Self { generation, ..Self::default() };
         }
     }
