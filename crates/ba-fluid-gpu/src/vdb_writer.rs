@@ -89,51 +89,64 @@ const _: () = assert!(INTERNAL5_MASK_WORDS == 512);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GridKind {
     Float,
+    Int,
     Vec3,
+    Bool,
 }
 
 impl GridKind {
     /// OpenVDB grid type name stored in the grid descriptor.
     fn type_name(self) -> &'static str {
         match self {
-            Self::Float => "Tree_float_5_4_3",
-            Self::Vec3 => "Tree_vec3s_5_4_3",
+            Self::Float=>"Tree_float_5_4_3",
+            Self::Int=>"Tree_int32_5_4_3",
+            Self::Vec3=>"Tree_vec3s_5_4_3",
+            Self::Bool=>"Tree_bool_5_4_3",
         }
     }
 
     /// Number of `f32` components per voxel.
     fn components(self) -> usize {
         match self {
-            Self::Float => 1,
-            Self::Vec3 => 3,
+            Self::Float|Self::Int|Self::Bool=>1,
+            Self::Vec3=>3,
         }
     }
 
-    /// Writes the grid's background value (all zeros).
-    fn write_background(self, writer: &mut ByteWriter) {
-        for _ in 0..self.components() {
-            writer.f32(0.0);
+    fn writes_half_values(self, options: VdbOptions) -> bool {
+        options.half && matches!(self, Self::Float | Self::Vec3)
+    }
+
+    fn write_background(self, writer: &mut ByteWriter, background: [f32; 3]) {
+        if self == Self::Bool {
+            writer.u8(u8::from(background[0] != 0.0));
+        } else {
+            for &value in &background[..self.components()] {
+                writer.f32(value);
+            }
         }
     }
 }
 
 /// The four scalar/vector channels exported to a `.vdb` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Field {
+enum Field<'a> {
     Density,
     Temperature,
     Flame,
     Velocity,
+    Named(&'a str, GridKind, &'static str),
 }
 
-impl Field {
+impl<'a> Field<'a> {
     /// Grid name used by Blender's volume importer.
-    fn name(self) -> &'static str {
+    fn name(self) -> &'a str {
         match self {
             Self::Density => "density",
             Self::Temperature => "temperature",
             Self::Flame => "flame",
             Self::Velocity => "velocity",
+            Self::Named(name, _, _) => name,
         }
     }
 
@@ -144,6 +157,7 @@ impl Field {
     fn grid_class(self) -> &'static str {
         match self {
             Self::Velocity => "unknown",
+            Self::Named(_, _, class) => class,
             _ => "fog volume",
         }
     }
@@ -152,6 +166,7 @@ impl Field {
     fn kind(self) -> GridKind {
         match self {
             Self::Velocity => GridKind::Vec3,
+            Self::Named(_, kind, _) => kind,
             _ => GridKind::Float,
         }
     }
@@ -170,6 +185,7 @@ impl Field {
                     sanitize(velocity[2]),
                 ]
             }
+            Self::Named(..) => unreachable!("named grids supply their own leaf samples"),
         }
     }
 
@@ -237,6 +253,7 @@ impl LeafNodeData {
 struct Internal4Node {
     origin: [i32; 3],
     leaves: Vec<LeafNodeData>,
+    tiles: Vec<TileSample>,
 }
 
 /// One OpenVDB `InternalNode<5>` (32^3 child slots, each slot an `InternalNode<4>`).
@@ -244,15 +261,21 @@ struct Internal4Node {
 struct Internal5Node {
     origin: [i32; 3],
     children: Vec<Internal4Node>,
+    tiles: Vec<TileSample>,
 }
 
 /// A complete sparse tree for one grid.
 #[derive(Debug, Clone)]
 struct GridTree {
     roots: Vec<Internal5Node>,
+    tiles: Vec<TileSample>,
     active_voxels: u64,
     bbox: Option<([i32; 3], [i32; 3])>,
+    background: [f32; 3],
+    transform: Option<[f64; 16]>,
 }
+
+type TileSample = ([i32; 3], [f32; 3]);
 
 /// Writes `frame` as a complete OpenVDB file into memory.
 ///
@@ -268,7 +291,7 @@ struct GridTree {
 pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidResult<Vec<u8>> {
     validate_frame(frame)?;
 
-    let fields: &[Field] = if include_velocity {
+    let fields: &[Field<'_>] = if include_velocity {
         &[
             Field::Density,
             Field::Temperature,
@@ -284,7 +307,251 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
         trees.push(build_tree(frame, field)?);
     }
 
-    let mut writer = ByteWriter::with_capacity(estimate_size(include_velocity, &trees));
+    write_archive(|_|frame,fields,&trees,include_velocity,&uuid_bytes(frame,include_velocity),VdbOptions::default())
+}
+
+/// Dense source columns for an OpenVDB cache. Columns are x-fastest.
+#[derive(Clone, Copy)]
+pub enum DenseGrid<'a> {
+    Scalar(&'static str, &'a [f32]),
+    Int(&'static str,&'a [i32]),
+    Mac(&'static str, &'a [[f32; 3]]),
+    Vector(&'static str, &'a [[f32; 3]]),
+}
+
+#[derive(Clone,Copy,Default)]
+pub enum VdbCompression { #[default] None, Zip, Blosc }
+
+#[derive(Clone,Copy,Default)]
+pub struct VdbOptions {
+    pub compression:VdbCompression,
+    pub half:bool,
+}
+
+impl VdbCompression {
+    fn bits(self)->u32 {match self{Self::None=>0,Self::Zip=>1,Self::Blosc=>4}}
+}
+
+pub fn write_dense_vdb(resolution:[u32;3],voxel_size:f32,grids:&[DenseGrid<'_>],options:VdbOptions)->FluidResult<Vec<u8>> {
+    write_dense_grids(grids.iter().copied().map(|grid|(resolution,voxel_size,grid)),options)
+}
+
+pub fn write_dense_grids<'a>(grids:impl IntoIterator<Item=([u32;3],f32,DenseGrid<'a>)>,options:VdbOptions)->FluidResult<Vec<u8>> {
+    let invalid=||FluidError::InvalidConfig("invalid dense VDB grid dimensions".into());
+    let grids=grids.into_iter();
+    let (capacity,_)=grids.size_hint();
+    let mut layouts=Vec::with_capacity(capacity);
+    let mut fields=Vec::with_capacity(capacity);
+    let mut trees=Vec::with_capacity(capacity);
+    let mut hash=ContentHash::new();
+    for (resolution,voxel_size,grid) in grids {
+        let dims=resolution.map(|n|n as usize);
+        let len=dims[0].checked_mul(dims[1]).and_then(|n|n.checked_mul(dims[2])).ok_or_else(invalid)?;
+        if len==0 || resolution.iter().any(|&n|n>i32::MAX as u32-8) || !voxel_size.is_finite() || voxel_size<=0. {
+            return Err(invalid());
+        }
+        for n in resolution {hash.push_u32(n);}
+        hash.push_u32(voxel_size.to_bits());
+        layouts.push(GasVolumeFrame{
+            frame:0,resolution,domain_min:[-0.5*voxel_size;3],voxel_size,
+            active_bricks:Vec::new(),total_density:0.,max_temp_k:0.,step_ms:0.,
+        });
+        let (name, kind, class, samples) = match grid {
+            DenseGrid::Scalar(name, values) => (name, GridKind::Float, "fog volume", values.len()),
+            DenseGrid::Int(name,values)=>(name,GridKind::Int,"unknown",values.len()),
+            DenseGrid::Mac(name, values) => (name, GridKind::Vec3, "staggered", values.len()),
+            DenseGrid::Vector(name, values) => (name, GridKind::Vec3, "unknown", values.len()),
+        };
+        if samples != len { return Err(invalid()); }
+        for b in name.bytes() { hash.push_u32(u32::from(b)); }
+        fields.push(Field::Named(name, kind, class));
+        let leaves = (0..dims[2]).step_by(8).flat_map(|z| (0..dims[1]).step_by(8).flat_map(move |y| {
+            (0..dims[0]).step_by(8).map(move |x| [x,y,z])
+        })).map(|base| {
+            let mut leaf = LeafNodeData { origin: base.map(|v| v as i32), mask: [0; LEAF_MASK_WORDS], values: Vec::new() };
+            for x in 0..8.min(dims[0]-base[0]) {
+                for y in 0..8.min(dims[1]-base[1]) {
+                    for z in 0..8.min(dims[2]-base[2]) {
+                        let i = base[0]+x+dims[0]*(base[1]+y+dims[1]*(base[2]+z));
+                        let value = match grid {
+                            DenseGrid::Scalar(_, values) => [sanitize(values[i]),0.,0.],
+                            DenseGrid::Int(_,values)=>[f32::from_bits(values[i] as u32),0.,0.],
+                            DenseGrid::Mac(_, values)|DenseGrid::Vector(_,values) => values[i].map(sanitize),
+                        };
+                        let k = kind.components();
+                        if value[..k].iter().all(|&v| if kind == GridKind::Int { v.to_bits() == 0 } else { v == 0. }) {
+                            continue;
+                        }
+                        let slot = x*64+y*8+z;
+                        leaf.mask[slot/64] |= 1 << (slot%64);
+                        hash.push_u32(i as u32);
+                        for v in &value[..k] { hash.push_u32(v.to_bits()); }
+                        leaf.values.extend_from_slice(&value[..k]);
+                    }
+                }
+            }
+            leaf
+        });
+        trees.push(collect_tree(leaves));
+    }
+    let (hi, lo) = hash.finish();
+    let uuid = format!("{:08X}-{:04X}-{:04X}-{:04X}-{:012X}", hi>>32, (hi>>16)&0xffff, hi&0xffff, lo>>48, lo&0x0000_ffff_ffff_ffff);
+    write_archive(|i|&layouts[i],&fields,&trees,true,&uuid,options)
+}
+
+/// Arbitrary named grid samples in x-major index order.
+#[derive(Clone, Copy)]
+pub enum IndexedValues<'a> {
+    Float { background: f32, samples: &'a [f32], level_set: bool },
+    Int { background: i32, samples: &'a [i32] },
+    Vector { background: [f32; 3], samples: &'a [[f32; 3]] },
+    Bool { background: bool, samples: &'a [bool] },
+}
+
+pub struct IndexedGrid<'a> {
+    pub name: &'a str,
+    pub dims: [usize; 3],
+    pub origin: [i32; 3],
+    pub transform: [f64; 16],
+    pub active: &'a [bool],
+    pub tiles: &'a [([i32; 3], i32)],
+    pub values: IndexedValues<'a>,
+}
+
+/// Write evaluated grids with arbitrary transforms, backgrounds and active masks.
+pub fn write_indexed_grids<'a>(grids: impl IntoIterator<Item = IndexedGrid<'a>>) -> FluidResult<Vec<u8>> {
+    let invalid = || FluidError::InvalidConfig("invalid indexed OpenVDB grid".into());
+    let mut layouts = Vec::new();
+    let mut fields = Vec::new();
+    let mut trees = Vec::new();
+    let mut hash = ContentHash::new();
+
+    for IndexedGrid { name, dims, origin, transform, active, tiles, values } in grids {
+        let count = dims.into_iter().try_fold(1usize, usize::checked_mul).ok_or_else(invalid)?;
+        let resolution = dims.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let upper = std::array::from_fn::<_, 3, _>(|axis| i64::from(origin[axis]) + i64::from(resolution[axis]) - 1);
+        if name.contains(['\0', '\u{1e}']) || active.len() != count
+            || !transform.iter().all(|x| x.is_finite()) || transform[15] != 1.0
+            || [3, 7, 11].into_iter().any(|i| transform[i] != 0.0)
+            || upper.iter().any(|&n| n > i64::from(i32::MAX))
+            || resolution.iter().any(|&n| n >= i32::MAX as u32)
+        {
+            return Err(invalid());
+        }
+        let int = |v: i32| [f32::from_bits(v as u32), 0., 0.];
+        let float = |v: f32| [v, 0., 0.];
+        let bools = |v: bool| float(f32::from(u8::from(v)));
+        let (kind, class, background, len) = match values {
+            IndexedValues::Float { background, samples, level_set } => {
+                let class = if level_set { "level set" } else { "fog volume" };
+                (GridKind::Float, class, float(background), samples.len())
+            }
+            IndexedValues::Int { background, samples } => (GridKind::Int, "unknown", int(background), samples.len()),
+            IndexedValues::Vector { background, samples } => (GridKind::Vec3, "unknown", background, samples.len()),
+            IndexedValues::Bool { background, samples } => (GridKind::Bool, "unknown", bools(background), samples.len()),
+        };
+        if len != count || kind != GridKind::Int && !background.iter().all(|v| v.is_finite()) {
+            return Err(invalid());
+        }
+
+        for byte in name.bytes().chain(kind.type_name().bytes()) { hash.push_u32(u32::from(byte)); }
+        for value in transform {
+            let bits = value.to_bits();
+            hash.push_u32(bits as u32);
+            hash.push_u32((bits >> 32) as u32);
+        }
+        for value in background { hash.push_u32(value.to_bits()); }
+        let block = |axis: usize| {
+            (align_down(origin[axis], LEAF_DIM)..=upper[axis] as i32).step_by(LEAF_DIM as usize)
+        };
+        let components = kind.components();
+        let sample = |i: usize| match values {
+            IndexedValues::Float { samples, .. } => float(samples[i]),
+            IndexedValues::Int { samples, .. } => int(samples[i]),
+            IndexedValues::Vector { samples, .. } => samples[i],
+            IndexedValues::Bool { samples, .. } => bools(samples[i]),
+        };
+        let mut tile_rows = BTreeMap::new();
+        for &(pos, span) in tiles {
+            if !matches!(span, LEAF_DIM | INTERNAL4_SPAN | INTERNAL5_SPAN)
+                || pos.into_iter().enumerate().any(|(a, x)| x.rem_euclid(span) != 0
+                    || x < origin[a] || i64::from(x) + i64::from(span) - 1 > upper[a])
+            {
+                return Err(invalid());
+            }
+            let local = std::array::from_fn::<_, 3, _>(|a| (i64::from(pos[a]) - i64::from(origin[a])) as usize);
+            let index = local[0] + dims[0] * (local[1] + dims[1] * local[2]);
+            tile_rows.insert((span, pos), sample(index));
+        }
+        let mut leaves = Vec::new();
+        if count != 0 {
+            for x in block(0) {
+                for y in block(1) {
+                    for z in block(2) {
+                        let base = [x, y, z];
+                        if !tile_rows.is_empty() && [INTERNAL5_SPAN, INTERNAL4_SPAN, LEAF_DIM].into_iter()
+                            .any(|span| tile_rows.contains_key(&(span, base.map(|i| align_down(i, span)))))
+                        {
+                            continue;
+                        }
+                        let mut mask = [0; LEAF_MASK_WORDS];
+                        let mut dense = false;
+                        let mut samples = [[0.0; 3]; LEAF_VOXELS];
+                        for (slot, value) in samples.iter_mut().enumerate() {
+                            let point = [x + (slot >> 6) as i32, y + ((slot >> 3) & 7) as i32, z + (slot & 7) as i32];
+                            let local = std::array::from_fn::<_, 3, _>(|axis| (i64::from(point[axis]) - i64::from(origin[axis])) as usize);
+                            *value = background;
+                            if local.iter().zip(dims).any(|(&v, n)| v >= n) { continue; }
+                            let i = local[0] + dims[0] * (local[1] + dims[1] * local[2]);
+                            *value = sample(i);
+                            if kind != GridKind::Int && !value.iter().all(|v| v.is_finite()) {
+                                return Err(invalid());
+                            }
+                            if active[i] {
+                                mask[slot / 64] |= 1u64 << (slot % 64);
+                            } else if value.map(f32::to_bits) != background.map(f32::to_bits) {
+                                dense = true;
+                            }
+                        }
+                        if !dense && mask.iter().all(|&word| word == 0) { continue; }
+                        let values: Vec<f32> = samples.iter().enumerate()
+                            .filter(|(slot, _)| dense || kind == GridKind::Bool || mask[slot / 64] & (1 << (slot % 64)) != 0)
+                            .flat_map(|(_, value)| value[..components].iter().copied()).collect();
+                        for n in base { hash.push_u32(n as u32); }
+                        for word in mask {
+                            hash.push_u32(word as u32);
+                            hash.push_u32((word >> 32) as u32);
+                        }
+                        for value in &values { hash.push_u32(value.to_bits()); }
+                        leaves.push(LeafNodeData { origin: base, mask, values });
+                    }
+                }
+            }
+        }
+        let mut tree = collect_tree(leaves);
+        for ((span, pos), value) in tile_rows {
+            hash.push_u32(span as u32);
+            for axis in pos { hash.push_u32(axis as u32); }
+            for v in value { hash.push_u32(v.to_bits()); }
+            tree.add_tile(pos, span, value);
+        }
+        tree.background = background;
+        tree.transform = Some(transform);
+        trees.push(tree);
+        fields.push(Field::Named(name, kind, class));
+        layouts.push(GasVolumeFrame {
+            frame: 0, resolution, domain_min: [0.0; 3], voxel_size: 1.0,
+            active_bricks: Vec::new(), total_density: 0.0, max_temp_k: 0.0, step_ms: 0.0,
+        });
+    }
+    let (hi, lo) = hash.finish();
+    let uuid = format!("{:08X}-{:04X}-{:04X}-{:04X}-{:012X}", hi >> 32, (hi >> 16) & 0xffff, hi & 0xffff, lo >> 48, lo & 0x0000_ffff_ffff_ffff);
+    write_archive(|i| &layouts[i], &fields, &trees, true, &uuid, VdbOptions::default())
+}
+
+fn write_archive<'a>(layout:impl Fn(usize)->&'a GasVolumeFrame,fields:&[Field<'_>],trees:&[GridTree],include_velocity:bool,uuid:&str,options:VdbOptions)->FluidResult<Vec<u8>> {
+    let mut writer=ByteWriter::with_capacity(estimate_size(include_velocity,trees));
+    let mut encoder=ValueEncoder::default();
 
     // --- File header -----------------------------------------------------
     writer.u64(VDB_MAGIC);
@@ -292,7 +559,7 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
     writer.u32(VDB_LIBRARY_MAJOR_VERSION);
     writer.u32(VDB_LIBRARY_MINOR_VERSION);
     writer.u8(VDB_HAS_GRID_OFFSETS);
-    writer.raw(uuid_bytes(frame, include_velocity).as_bytes());
+    writer.raw(uuid.as_bytes());
 
     // File-level MetaMap (empty) and the number of non-null grids.
     writer.u32(0);
@@ -301,9 +568,12 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
     // --- Grids: descriptor immediately followed by its grid body ----------
     // OpenVDB's seekable layout intersperses descriptors with grid bodies and
     // uses each descriptor's end offset to find the next descriptor.
-    for (&field, tree) in fields.iter().zip(&trees) {
+    for (i,(&field,tree)) in fields.iter().zip(trees).enumerate() {
+        let frame=layout(i);
         writer.name(field.name());
-        writer.name(field.kind().type_name());
+        let kind=field.kind();
+        let name=kind.type_name();
+        if options.half {writer.name(&format!("{name}_HalfFloat"));}else{writer.name(name);}
         writer.name("");
         let offset_position = writer.len();
         writer.i64(0);
@@ -311,12 +581,17 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
         writer.i64(0);
 
         let grid_position = writer.len();
-        writer.u32(COMPRESS_ACTIVE_MASK);
-        write_grid_metadata(&mut writer, frame, field, tree);
-        write_transform(&mut writer, frame);
-        write_tree_topology(&mut writer, field.kind(), tree)?;
-        let block_position = writer.len();
-        write_tree_buffers(&mut writer, field.kind(), tree);
+        writer.u32(COMPRESS_ACTIVE_MASK|options.compression.bits());
+        write_grid_metadata(&mut writer,frame,field,tree,options);
+        if let Some(transform) = tree.transform {
+            writer.name("AffineMap");
+            for value in transform { writer.f64(value); }
+        } else {
+            write_transform(&mut writer,frame);
+        }
+        write_tree_topology(&mut writer,kind,tree,options)?;
+        let block_position=writer.len();
+        write_tree_buffers(&mut writer,kind,tree,options,&mut encoder);
         let end_position = writer.len();
 
         writer.patch_i64(offset_position, position_i64(grid_position));
@@ -415,13 +690,8 @@ fn validate_frame(frame: &GasVolumeFrame) -> FluidResult<()> {
 }
 
 /// Builds the sparse OpenVDB tree for one channel.
-fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
-    let mut roots: BTreeMap<[i32; 3], BTreeMap<[i32; 3], Vec<LeafNodeData>>> = BTreeMap::new();
-    let mut active_voxels = 0u64;
-    let mut bbox_min = [i32::MAX; 3];
-    let mut bbox_max = [i32::MIN; 3];
-
-    for brick in &frame.active_bricks {
+fn build_tree(frame: &GasVolumeFrame, field: Field<'_>) -> FluidResult<GridTree> {
+    let leaves = frame.active_bricks.iter().map(|brick| {
         let mut origin = [0i32; 3];
         for (&coord, slot) in brick.brick_coord.iter().zip(origin.iter_mut()) {
             let cell = coord.checked_mul(BRICK_DIM).ok_or_else(|| {
@@ -438,9 +708,20 @@ fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
             })?;
         }
 
-        let leaf = build_leaf(field, brick, origin, frame.resolution)?;
+        build_leaf(field, brick, origin, frame.resolution)
+    }).collect::<FluidResult<Vec<_>>>()?;
+    Ok(collect_tree(leaves))
+}
+
+fn collect_tree(leaves: impl IntoIterator<Item = LeafNodeData>) -> GridTree {
+    let mut roots: BTreeMap<[i32; 3], BTreeMap<[i32; 3], Vec<LeafNodeData>>> = BTreeMap::new();
+    let mut active_voxels = 0u64;
+    let mut bbox_min = [i32::MAX; 3];
+    let mut bbox_max = [i32::MIN; 3];
+    for leaf in leaves {
+        let origin = leaf.origin;
         let leaf_active = leaf.active_count();
-        if leaf_active == 0 {
+        if leaf_active == 0 && leaf.values.is_empty() {
             continue;
         }
         active_voxels += u64::from(leaf_active);
@@ -482,23 +763,55 @@ fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
         for (child_origin, mut leaves) in children {
             leaves.sort_by_key(|leaf| leaf.origin);
             child_nodes.push(Internal4Node {
-                origin: child_origin,
-                leaves,
+                origin: child_origin, leaves, tiles: Vec::new(),
             });
         }
         child_nodes.sort_by_key(|node| node.origin);
         root_nodes.push(Internal5Node {
-            origin,
-            children: child_nodes,
+            origin, children: child_nodes, tiles: Vec::new(),
         });
     }
     root_nodes.sort_by_key(|node| node.origin);
 
-    Ok(GridTree {
+    GridTree {
         roots: root_nodes,
+        tiles: Vec::new(),
         active_voxels,
         bbox,
-    })
+        background: [0.0; 3],
+        transform: None,
+    }
+}
+
+impl GridTree {
+    fn add_tile(&mut self, pos: [i32; 3], span: i32, value: [f32; 3]) {
+        self.active_voxels += (span as u64).pow(3);
+        let (lo, hi) = self.bbox.get_or_insert((pos, pos));
+        for a in 0..3 {
+            lo[a] = lo[a].min(pos[a]);
+            hi[a] = hi[a].max(pos[a] + (span - 1));
+        }
+        if span == INTERNAL5_SPAN {
+            self.tiles.push((pos, value));
+            return;
+        }
+        let root = pos.map(|i| align_down(i, INTERNAL5_SPAN));
+        let index = self.roots.binary_search_by_key(&root, |node| node.origin).unwrap_or_else(|i| {
+            self.roots.insert(i, Internal5Node { origin: root, children: Vec::new(), tiles: Vec::new() });
+            i
+        });
+        let node = &mut self.roots[index];
+        if span == INTERNAL4_SPAN {
+            node.tiles.push((pos, value));
+            return;
+        }
+        let child = pos.map(|i| align_down(i, INTERNAL4_SPAN));
+        let index = node.children.binary_search_by_key(&child, |node| node.origin).unwrap_or_else(|i| {
+            node.children.insert(i, Internal4Node { origin: child, leaves: Vec::new(), tiles: Vec::new() });
+            i
+        });
+        node.children[index].tiles.push((pos, value));
+    }
 }
 
 /// Builds one leaf, transposing gas-brick order (`x + 8*y + 64*z`) into
@@ -510,7 +823,7 @@ fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
 /// domain, so density and velocity were written into cells that do not exist in
 /// the simulation (and Blender re-sampled a slightly larger domain).
 fn build_leaf(
-    field: Field,
+    field: Field<'_>,
     brick: &GasBrickData,
     origin: [i32; 3],
     resolution: [u32; 3],
@@ -562,10 +875,11 @@ fn align_down(value: i32, span: i32) -> i32 {
 fn write_grid_metadata(
     writer: &mut ByteWriter,
     frame: &GasVolumeFrame,
-    field: Field,
-    tree: &GridTree,
+    field: Field<'_>,
+    tree:&GridTree,
+    options:VdbOptions,
 ) {
-    let mut entries: Vec<(&str, MetaValue<'_>)> = Vec::with_capacity(9);
+    let mut entries:Vec<(&str,MetaValue<'_>)>=Vec::with_capacity(9);
     entries.push(("class", MetaValue::Str(field.grid_class())));
     entries.push((
         "file_base_resolution",
@@ -579,13 +893,15 @@ fn write_grid_metadata(
         entries.push(("file_bbox_max", MetaValue::Vec3i(maximum)));
         entries.push(("file_bbox_min", MetaValue::Vec3i(minimum)));
     }
-    entries.push(("file_compression", MetaValue::Str("active values")));
+    entries.push(("file_compression",MetaValue::Str(match options.compression{
+        VdbCompression::None=>"active values",VdbCompression::Zip=>"zip + active values",VdbCompression::Blosc=>"blosc + active values",
+    })));
     entries.push((
         "file_voxel_count",
         MetaValue::I64(i64::try_from(tree.active_voxels).unwrap_or(i64::MAX)),
     ));
     entries.push(("file_voxel_size", MetaValue::F32(frame.voxel_size)));
-    entries.push(("is_saved_as_half_float", MetaValue::Bool(false)));
+    entries.push(("is_saved_as_half_float",MetaValue::Bool(options.half)));
     entries.push(("name", MetaValue::Str(field.name())));
 
     write_meta_map(writer, &entries);
@@ -674,25 +990,28 @@ fn write_transform(writer: &mut ByteWriter, frame: &GasVolumeFrame) {
 }
 
 /// Writes the tree topology (`Tree::writeTopology` + `RootNode::writeTopology`).
-fn write_tree_topology(
-    writer: &mut ByteWriter,
-    kind: GridKind,
-    tree: &GridTree,
-) -> FluidResult<()> {
+fn write_tree_topology(writer:&mut ByteWriter,kind:GridKind,tree:&GridTree,options:VdbOptions)->FluidResult<()> {
+    // OpenVDB emits a zero-length compression header for empty full-width
+    // buffers, including integer grids even when the descriptor says HalfFloat.
+    let zero_chunk=options.compression.bits()!=0 && !kind.writes_half_values(options);
     writer.i32(1); // TreeBase: number of buffers (always 1)
-    kind.write_background(writer);
-    writer.u32(0); // RootNode: active tile count
+    kind.write_background(writer, tree.background);
+    writer.u32(u32::try_from(tree.tiles.len()).unwrap_or(u32::MAX));
     writer.u32(u32::try_from(tree.roots.len()).unwrap_or(u32::MAX));
-
+    for &(pos, value) in &tree.tiles {
+        write_coord(writer, pos);
+        kind.write_background(writer, value);
+        writer.u8(1);
+    }
     for root in &tree.roots {
         write_coord(writer, root.origin);
-        write_internal5_topology(writer, root)?;
+        write_internal5_topology(writer,root,kind,zero_chunk)?;
     }
     Ok(())
 }
 
 /// Writes one `InternalNode<5>` topology followed by its `InternalNode<4>` children.
-fn write_internal5_topology(writer: &mut ByteWriter, node: &Internal5Node) -> FluidResult<()> {
+fn write_internal5_topology(writer:&mut ByteWriter,node:&Internal5Node,kind:GridKind,zero_chunk:bool)->FluidResult<()> {
     let mut child_mask = vec![0u64; INTERNAL5_MASK_WORDS];
     for child in &node.children {
         let local = local_slot(
@@ -707,17 +1026,15 @@ fn write_internal5_topology(writer: &mut ByteWriter, node: &Internal5Node) -> Fl
     }
 
     write_mask(writer, &child_mask);
-    writer.zero(INTERNAL5_MASK_WORDS * 8); // value mask: no active tiles
-    writer.u8(0); // NO_MASK_OR_INACTIVE_VALS: all inactive values are background
-
+    write_tile_mask(writer, &node.tiles, node.origin, INTERNAL4_SPAN, INTERNAL5_LOG2_DIM, kind, zero_chunk)?;
     for child in &node.children {
-        write_internal4_topology(writer, child)?;
+        write_internal4_topology(writer,child,kind,zero_chunk)?;
     }
     Ok(())
 }
 
 /// Writes one `InternalNode<4>` topology followed by its leaf children.
-fn write_internal4_topology(writer: &mut ByteWriter, node: &Internal4Node) -> FluidResult<()> {
+fn write_internal4_topology(writer:&mut ByteWriter,node:&Internal4Node,kind:GridKind,zero_chunk:bool)->FluidResult<()> {
     let mut child_mask = vec![0u64; INTERNAL4_MASK_WORDS];
     for leaf in &node.leaves {
         let local = local_slot(node.origin, leaf.origin, LEAF_DIM, 1 << INTERNAL4_LOG2_DIM)?;
@@ -727,32 +1044,114 @@ fn write_internal4_topology(writer: &mut ByteWriter, node: &Internal4Node) -> Fl
     }
 
     write_mask(writer, &child_mask);
-    writer.zero(INTERNAL4_MASK_WORDS * 8); // value mask: no active tiles
-    writer.u8(0); // NO_MASK_OR_INACTIVE_VALS
-
+    write_tile_mask(writer, &node.tiles, node.origin, LEAF_DIM, INTERNAL4_LOG2_DIM, kind, zero_chunk)?;
     for leaf in &node.leaves {
         write_mask(writer, &leaf.mask);
     }
     Ok(())
 }
 
+fn write_tile_mask(
+    writer: &mut ByteWriter, tiles: &[TileSample], origin: [i32; 3], span: i32, bits: u32, kind: GridKind, zero_chunk: bool,
+) -> FluidResult<()> {
+    let words = (1usize << (3 * bits)) / 64;
+    if tiles.is_empty() {
+        writer.zero(words * 8);
+    } else {
+        let mut mask = vec![0u64; words];
+        for &(pos, _) in tiles {
+            let [x, y, z] = local_slot(origin, pos, span, 1 << bits)?;
+            let index = ((x << (2 * bits)) | (y << bits) | z) as usize;
+            mask[index / 64] |= 1u64 << (index % 64);
+        }
+        write_mask(writer, &mask);
+    }
+    writer.u8(0); // All inactive tiles have the background value.
+    if zero_chunk && tiles.is_empty() { writer.i64(0); }
+    // Indexed grids use uncompressed topology; fluid topology has no tiles.
+    for &(_, value) in tiles { kind.write_background(writer, value); }
+    Ok(())
+}
+
 /// Writes all node buffers: `RootNode::writeBuffers` -> leaves -> node buffers.
-fn write_tree_buffers(writer: &mut ByteWriter, kind: GridKind, tree: &GridTree) {
+fn write_tree_buffers(writer:&mut ByteWriter,kind:GridKind,tree:&GridTree,options:VdbOptions,encoder:&mut ValueEncoder) {
     for root in &tree.roots {
         for internal in &root.children {
             for leaf in &internal.leaves {
-                // LeafNode::writeBuffers: value mask, mask metadata byte, values.
                 write_mask(writer, &leaf.mask);
-                writer.u8(0); // NO_MASK_OR_INACTIVE_VALS
-                debug_assert_eq!(
-                    leaf.values.len(),
-                    leaf.active_count() as usize * kind.components(),
-                    "leaf value count must match its active mask"
-                );
-                for &value in &leaf.values {
-                    writer.f32(value);
+                if kind == GridKind::Bool {
+                    // Bool uses two bit masks with the leaf origin between them.
+                    write_coord(writer, leaf.origin);
+                    for row in leaf.values.chunks_exact(64) {
+                        let bits = row.iter().enumerate().fold(0u64, |bits, (i, &value)| {
+                            bits | (u64::from(value != 0.0) << i)
+                        });
+                        writer.u64(bits);
+                    }
+                } else {
+                    // Dense leaf buffers preserve non-background inactive values.
+                    let dense = leaf.values.len() != leaf.active_count() as usize * kind.components();
+                    writer.u8(if dense { 6 } else { 0 });
+                    encoder.write(writer,&leaf.values,kind,options);
                 }
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ValueEncoder {raw:Vec<u8>,packed:Vec<u8>}
+impl ValueEncoder {
+    fn write(&mut self,w:&mut ByteWriter,values:&[f32],kind:GridKind,options:VdbOptions) {
+        let half=kind.writes_half_values(options);
+        if values.is_empty(){
+            if options.compression.bits()!=0 && !half {w.i64(0);}
+            return;
+        }
+        if matches!(options.compression,VdbCompression::None) {
+            if half {
+                for &x in values {w.raw(&half::f16::from_f32(x).to_bits().to_le_bytes());}
+            }else{
+                for &x in values {w.f32(x);}
+            }
+            return;
+        }
+        let raw=&mut self.raw;
+        raw.clear();
+        if half {
+            for &x in values {raw.extend_from_slice(&half::f16::from_f32(x).to_bits().to_le_bytes());}
+        }else{
+            for &x in values {raw.extend_from_slice(&x.to_bits().to_le_bytes());}
+        }
+        let packed=&mut self.packed;
+        let size=match options.compression {
+            VdbCompression::None=>unreachable!(),
+            VdbCompression::Zip=>{
+                packed.resize(zlib_rs::compress_bound(raw.len()),0);
+                let cfg=zlib_rs::DeflateConfig{level:3,..Default::default()};
+                let (out,result)=zlib_rs::compress_slice(packed,raw,cfg);
+                (result==zlib_rs::ReturnCode::Ok).then_some(out.len())
+            }
+            VdbCompression::Blosc=>{
+                if raw.len()<32 {None}else{
+                    packed.resize(24+lz4_flex::block::get_maximum_output_size(raw.len()),0);
+                    lz4_flex::block::compress_into(raw,&mut packed[24..]).ok().map(|n|{
+                        // Blosc 1: one LZ4 block without shuffling or stream splits.
+                        packed[..4].copy_from_slice(&[2,1,0x30,1]);
+                        for (i,x) in [raw.len(),raw.len(),24+n,20,n].into_iter().enumerate() {
+                            packed[4+i*4..8+i*4].copy_from_slice(&(x as u32).to_le_bytes());
+                        }
+                        24+n
+                    })
+                }
+            }
+        };
+        if let Some(n)=size.filter(|&n|n<raw.len()) {
+            w.i64(n as i64);
+            w.raw(&packed[..n]);
+        }else{
+            w.i64(-(raw.len() as i64));
+            w.raw(raw);
         }
     }
 }

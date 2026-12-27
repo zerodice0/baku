@@ -386,6 +386,127 @@ fn unit_normal(v: Vec3) -> Vec3 {
     }
 }
 
+fn polygon_normal(p: &[Vec4], face: &[u32]) -> Vec3 {
+    // Halve both endpoints before subtraction, even at opposite f32 limits.
+    let point = |index: u32| p[index as usize].truncate() * 0.5;
+    let origin = point(face[0]);
+    let extent = face.iter().map(|&j| (point(j) - origin).abs().max_element()).fold(0f32, f32::max);
+    // A common scale keeps cross products finite without changing relative fan areas.
+    let factor = if extent > 1e30 {
+        1e-30
+    } else if extent > 1e8 {
+        1e6 / extent
+    } else if extent > 0. && extent < 1e-8 {
+        1.0 / extent.max(f32::MIN_POSITIVE)
+    } else {
+        1.
+    };
+    unit_normal(face[1..].windows(2).fold(Vec3::ZERO, |acc, edge| {
+        let a = point(edge[0]) - origin;
+        let b = point(edge[1]) - origin;
+        acc + (a * factor).cross(b * factor)
+    }))
+}
+
+fn corner_angle(p: &[Vec4], here: u32, previous: u32, next: u32) -> f32 {
+    let point = |index: u32| p[index as usize].truncate() * 0.5;
+    let u = unit_normal(point(previous) - point(here));
+    let v = unit_normal(point(next) - point(here));
+    let dot = u.dot(v);
+    let m = 1. - (1. - dot.abs().min(1.));
+    let half_chord = if m > 0.9 {
+        // Subtracting the dot from one loses precision for nearly parallel edges.
+        let d = u - v * dot.signum();
+        let max = d.abs().max_element();
+        let len = if max > 0. && max < 1e-8 { (d / max).length() * max } else { d.length() };
+        len * std::f32::consts::FRAC_1_SQRT_2
+    } else {
+        (1. - m).sqrt()
+    };
+    let a = half_chord * (std::f32::consts::FRAC_PI_2 + m * (-0.213_300_99 + m * (0.077_980_48 - m * 0.021_640_95)));
+    if dot < 0. { std::f32::consts::PI - a } else { a }
+}
+
+#[derive(Clone, Copy)]
+struct NormalCorner {
+    face: u32,
+    previous: u32,
+    next: u32,
+}
+
+/// Reverse incidence for a resident topology. CSR rows retain face/corner
+/// order, so a sparse sample uses the same floating-point reduction as a full one.
+pub(crate) struct CpuNormalRows {
+    offsets: Vec<u32>,
+    corners: Vec<NormalCorner>,
+    normals: Vec<Vec3>,
+    faces: Vec<u32>,
+    vertices: Vec<u32>,
+}
+
+impl CpuNormalRows {
+    pub(crate) fn new(topology: &Topology, n: usize) -> Self {
+        let mut offsets = vec![0u32; n + 1];
+        for &v in &topology.indices { offsets[v as usize + 1] += 1; }
+        for i in 1..=n { offsets[i] += offsets[i-1]; }
+        let mut cursor = offsets[..n].to_vec();
+        let mut corners = vec![NormalCorner { face: 0, previous: 0, next: 0 }; topology.indices.len()];
+        for (i, face) in topology.faces().enumerate() {
+            for (c, &v) in face.iter().enumerate() {
+                let index = &mut cursor[v as usize];
+                corners[*index as usize] = NormalCorner {
+                    face: i as u32,
+                    previous: face[(c+face.len()-1) % face.len()],
+                    next: face[(c+1) % face.len()],
+                };
+                *index += 1;
+            }
+        }
+        Self { offsets, corners, normals: vec![Vec3::ZERO; topology.face_count()],
+            faces: Vec::new(), vertices: Vec::new() }
+    }
+
+    fn vertex(&self, p: &[Vec4], v: usize) -> Vec4 {
+        let row = &self.corners[self.offsets[v] as usize..self.offsets[v+1] as usize];
+        let normal = match row {
+            [] => p[v].truncate(),
+            [c] => self.normals[c.face as usize],
+            _ => row.iter().fold(Vec3::ZERO, |acc, c|
+                acc + self.normals[c.face as usize] * corner_angle(p, v as u32, c.previous, c.next)),
+        };
+        unit_normal(normal).extend(0.)
+    }
+
+    pub(crate) fn full(&mut self, topology: &Topology, p: &[Vec4]) -> Vec<Vec4> {
+        for (face, normal) in topology.faces().zip(&mut self.normals) {
+            *normal = polygon_normal(p, face);
+        }
+        (0..p.len()).map(|v| self.vertex(p, v)).collect()
+    }
+
+    pub(crate) fn update(&mut self, topology: &Topology, p: &[Vec4], changed: &[std::ops::Range<usize>], out: &mut [Vec4]) {
+        self.faces.clear();
+        self.vertices.clear();
+        for range in changed {
+            for v in range.clone() {
+                self.vertices.push(v as u32);
+                self.faces.extend(self.corners[self.offsets[v] as usize..self.offsets[v+1] as usize].iter().map(|c| c.face));
+            }
+        }
+        self.faces.sort_unstable();
+        self.faces.dedup();
+        for &f in &self.faces {
+            let f = f as usize;
+            let face = &topology.indices[topology.face_offsets[f] as usize..topology.face_offsets[f+1] as usize];
+            self.normals[f] = polygon_normal(p, face);
+            self.vertices.extend_from_slice(face);
+        }
+        self.vertices.sort_unstable();
+        self.vertices.dedup();
+        for &v in &self.vertices { out[v as usize] = self.vertex(p, v as usize); }
+    }
+}
+
 fn compute_normals(
     e: &Engine,
     positions: &Buf<Vec4>,
@@ -404,29 +525,7 @@ fn compute_normals(
             incidence[id as usize] += 1;
         }
         for face in topology.faces() {
-            // Halve both endpoints before subtraction, even at opposite f32 limits.
-            let point = |index: u32| p[index as usize].truncate() * 0.5;
-            let origin = point(face[0]);
-            // A common scale keeps cross products finite without changing
-            // the relative areas of a polygon's fan triangles.
-            let extent = face
-                .iter()
-                .map(|&j| (point(j) - origin).abs().max_element())
-                .fold(0f32, f32::max);
-            let factor = if extent > 1e30 {
-                1e-30
-            } else if extent > 1e8 {
-                1e6 / extent
-            } else if extent > 0. && extent < 1e-8 {
-                1.0 / extent.max(f32::MIN_POSITIVE)
-            } else {
-                1.
-            };
-            let normal = unit_normal(face[1..].windows(2).fold(Vec3::ZERO, |acc, edge| {
-                let a = point(edge[0]) - origin;
-                let b = point(edge[1]) - origin;
-                acc + (a * factor).cross(b * factor)
-            }));
+            let normal = polygon_normal(p, face);
             for (i, &id) in face.iter().enumerate() {
                 let v = id as usize;
                 // A single face determines its own vertex normal even if the
@@ -435,33 +534,7 @@ fn compute_normals(
                     out[v] = normal.extend(0.);
                     continue;
                 }
-                let direction = |j: usize| unit_normal(point(face[j % face.len()]) - point(id));
-                let u = direction(i + face.len() - 1);
-                let v_next = direction(i + 1);
-                let dot = u.dot(v_next);
-                let m = 1. - (1. - dot.abs().min(1.));
-                // For nearly parallel unit vectors subtracting their dot
-                // from one destroys precision. The half-chord is stable.
-                let half_chord = if m > 0.9 {
-                    let d = u - v_next * dot.signum();
-                    let max = d.abs().max_element();
-                    let len = if max > 0. && max < 1e-8 {
-                        (d / max).length() * max
-                    } else {
-                        d.length()
-                    };
-                    len * std::f32::consts::FRAC_1_SQRT_2
-                } else {
-                    (1. - m).sqrt()
-                };
-                let a = half_chord
-                    * (std::f32::consts::FRAC_PI_2
-                        + m * (-0.213_300_99 + m * (0.077_980_48 - m * 0.021_640_95)));
-                let angle = if dot < 0. {
-                    std::f32::consts::PI - a
-                } else {
-                    a
-                };
+                let angle = corner_angle(p, id, face[(i+face.len()-1) % face.len()], face[(i+1) % face.len()]);
                 out[v] += (normal * angle).extend(0.);
             }
         }
