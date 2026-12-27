@@ -342,7 +342,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "frame_current") => Int("r.cfra", -1048574, 1048574),
         ("Scene", "frame_start") => Int("r.sfra", 0, 1048574),
         ("Scene", "frame_end") => Int("r.efra", 0, 1048574),
-        ("Scene", "frame_step") => Int("r.frame_step", 1, 1048574),
+        ("Scene", "frame_step") => Int("r.frame_step", 0, 1048574),
         ("Scene", "frame_subframe") => Number("r.subframe", 0., 1.),
         ("SpaceIpo" | "SpaceGraph", "mode") => Enum("mode", &[("FCURVES", 0), ("DRIVERS", 1)]),
         ("SpaceIpo" | "SpaceGraph", "show_seconds") => Bit("flag", 1 << 4),
@@ -1994,6 +1994,10 @@ impl NativeEngine {
         self.check_driven_indexed(h, path, None)
     }
 
+    /// Whether an active driver sets any element of `path`.
+    pub fn is_driven(&self, h: Handle, path: &str) -> bool {
+        self.check_driven_indexed(h, path, None).is_err_and(|error| error.kind == super::error::RNA_DRIVEN)
+    }
     pub(super) fn check_driven_indexed(
         &self,
         h: Handle,
@@ -2004,16 +2008,19 @@ impl NativeEngine {
         let Some((adt, full_path)) = self.driven_adt_and_path(h, path)? else {
             return Ok(());
         };
+        let channel = std::cell::LazyCell::new(|| self.channel(h, path).ok());
         for curve in adt.list("drivers") {
             if curve.int("flag") & ((1 << 4) | (1 << 10)) != 0 {
                 continue;
             }
-            let stored = curve_rna_path(curve);
-            if stored != full_path && !self.driver_names(h, path, &stored) {
-                continue;
-            }
             if let Some(index) = index
                 && curve.int("array_index") as i32 != index
+            {
+                continue;
+            }
+            let stored = curve_rna_path(curve);
+            if stored != full_path
+                && !channel.as_ref().is_some_and(|channel| self.names_channel(channel, &stored))
             {
                 continue;
             }
@@ -2940,9 +2947,36 @@ impl NativeEngine {
         value: Value,
         index: Option<i32>,
     ) -> Result<()> {
+        let ty = self.value(h)?.ty();
+        if path != "name" || !(ty == "bConstraint" || ty.ends_with("ModifierData") && ty != "StripModifierData") {
+            return self.set_json_value(h, path, value, index);
+        }
+        // Animation reaches these records by name, so it follows them to the new one.
+        let place = |engine: &Self| {
+            let (id, path) = engine.channel_path(h, path).ok()?;
+            Some((id, path.strip_suffix(".name")?.to_owned()))
+        };
+        let before = place(self);
+        self.set_json_value(h, path, value, index)?;
+        if let (Some((id, before)), Some((_, after))) = (before, place(self))
+            && before != after
+        {
+            self.edit(|e| super::animation::vse_rename_curves(e, id.value(e.file)?, &before, &after))?;
+        }
+        Ok(())
+    }
+
+    fn set_json_value(
+        &mut self,
+        h: Handle,
+        path: &str,
+        value: Value,
+        index: Option<i32>,
+    ) -> Result<()> {
         use Field::*;
         self.writable(h)?;
         self.check_driven_indexed(h, path, index)?;
+        self.doc.stretch_unmeasured |= path == "rest_length";
         use super::render::storm::{ENGINE, Scalar, Setting};
         if path == "render.engine" && value.as_str() == Some(ENGINE) && !self.storm_enabled()? {
             return Err(ShimError::value(path));
@@ -2982,6 +3016,18 @@ impl NativeEngine {
             return Ok(());
         }
         let v = self.value(h)?;
+        if v.ty() == "BoneCollection" && path == "is_visible" && index.is_none() {
+            let visible = value
+                .as_bool()
+                .ok_or_else(|| ShimError::value("expected a boolean"))?;
+            let key = h.key;
+            return self.edit(move |e| {
+                let flags = e.value(key)?.int("flags");
+                e.int(key, "flags", if visible { flags | 1 } else { flags & !1 })?;
+                e.note_metadata_only();
+                Ok(())
+            });
+        }
         if v.ty() == "Brush" && matches!(path, "size" | "unprojected_size") {
             let old_size = v.int("size") as i32;
             let old_unprojected = v.float("unprojected_size");

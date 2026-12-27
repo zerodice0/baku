@@ -17,6 +17,7 @@ struct Library {
 impl Library {
     fn open(file: &Blend<'_>, base: &Path, old: u64) -> Option<Self> {
         let lib = file.libraries().find(|l| l.old == old)?;
+        crate::blend_bridge::note_external_lookup();
         let root = base.canonicalize().ok()?;
         let path = lib.path.strip_prefix("//").map(Path::new).filter(|p| {
             p.components()

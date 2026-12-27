@@ -13,6 +13,8 @@ pub mod dom;
 pub mod file_source;
 pub mod format_string;
 mod eevee;
+
+pub fn warm_realtime_gpu() -> Result<(), String> { eevee::warm_gpu() }
 pub mod spz;
 mod grease_pencil_curve_fit;
 mod grease_pencil_potrace;

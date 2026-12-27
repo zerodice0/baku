@@ -141,12 +141,14 @@ impl NativeEngine {
         let direct = if let Ok(schema) = require_modern_mesh(self.document(), raw) {
             let inspect = inspect_attrs(raw, &schema)?;
             std::array::from_fn(|i| {
-                if !existed[i] || !flags[i].contains(&1) { return None; }
+                if !existed[i] { return None; }
                 let attr = inspect.attrs.iter().find(|a| a.name == SELECT[i] && a.domain == i as i8
                     && a.data_type == DT_BOOL && !a.is_single && a.array_size == flags[i].len() as i64)?;
                 let ptr = attr.values_ptr;
-                (ptr != 0 && inspect.attrs.iter().filter(|a| a.values_ptr == ptr).count() == 1)
-                    .then_some(Key::data(mesh.old(), ptr))
+                if ptr == 0 || inspect.attrs.iter().filter(|a| a.values_ptr == ptr).count() != 1 { return None; }
+                // The block may be padded to four bytes past the last row.
+                let stored = self.document().local_block_meta(mesh.old(), ptr)?.len;
+                Some((Key::data(mesh.old(), ptr), stored))
             })
         } else { [None; 3] };
         let generation=self.doc_generation();
@@ -157,8 +159,10 @@ impl NativeEngine {
             if direct.iter().any(Option::is_some) {
                 e.edit(|edit| {
                     for (out, key) in flags.iter_mut().zip(direct) {
-                        if let Some(key) = key {
-                            edit.set_shared_data(key, out.take().unwrap().into())?;
+                        if let Some((key, stored)) = key {
+                            let mut bytes = out.take().unwrap();
+                            bytes.resize(stored, 0);
+                            edit.set_shared_data(key, bytes.into())?;
                         }
                     }
                     edit.note_topology_neutral();

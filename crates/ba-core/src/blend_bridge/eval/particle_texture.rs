@@ -26,6 +26,7 @@ fn image_bytes<'a>(image: Value<'a>, dir: Option<&Path>) -> Option<Cow<'a, [u8]>
     if name.is_empty() { return None; }
     let relative = name.strip_prefix("//");
     let path = Path::new(relative.unwrap_or(&name));
+    crate::blend_bridge::note_external_lookup();
     let base = if relative.is_some() || !path.is_absolute() { Some(dir?.canonicalize().ok()?) } else { None };
     if relative.is_some() && path.is_absolute() { return None; }
     let file = base.as_ref().map_or_else(|| path.to_path_buf(), |base| base.join(path)).canonicalize().ok()?;

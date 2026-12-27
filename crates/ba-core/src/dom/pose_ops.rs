@@ -119,27 +119,35 @@ impl NativeEngine {
         })
     }
 
-    /// Bake world-space head or tail samples without changing the scene frame or replacing
-    /// unselected cache ranges. All evaluation completes before the first cache write.
+    /// Bake head or tail samples without replacing unselected cache ranges.
     pub fn pose_motion_paths_bake(
         &mut self, object: Handle, scene: Handle, bones: &[(Handle, Handle, bool)],
         settings: Option<(i64, i64, bool)>,
+    ) -> Result<()> {
+        self.pose_motion_paths_sample(object, scene, bones, settings, false)
+    }
+
+    /// Refresh existing visible caches without changing how their ranges were defined.
+    pub fn pose_motion_paths_update_visible(
+        &mut self, object: Handle, scene: Handle, bones: &[(Handle, Handle, bool)],
+    ) -> Result<()> {
+        self.pose_motion_paths_sample(object, scene, bones, None, true)
+    }
+
+    fn pose_motion_paths_sample(
+        &mut self, object: Handle, scene: Handle, bones: &[(Handle, Handle, bool)],
+        settings: Option<(i64, i64, bool)>, existing_only: bool,
     ) -> Result<()> {
         let pose = pose_handle(self, object)?;
         self.writable(pose)?;
         let raw = self.value(pose)?;
         let mut bake = raw.int("avs.path_bakeflag");
-        if bake & BAKE_CAMERA != 0 {
-            return Err(ShimError::unsupported("camera-space motion paths are not supported"));
-        }
+        let camera_space = bake & BAKE_CAMERA != 0;
         let (display, range, heads) = settings.unwrap_or_else(|| {
             (raw.int("avs.path_type"), raw.int("avs.path_range"), bake & BAKE_HEADS != 0)
         });
         bake = if heads { bake | BAKE_HEADS } else { bake & !BAKE_HEADS };
-        let object_data = self.value(object)?;
-        if object_data.follow("adt").is_some_and(|a| a.int("flag") & 4 != 0) {
-            return Err(ShimError::unsupported("motion paths in NLA tweak mode are not supported"));
-        }
+        let mapping = self.ptr(object, "adt")?.map(|ad| self.nla_edit_time(ad)).transpose()?.flatten();
         let scene_frames = scene_range(self, scene)?;
         let action = self.pose_action_curves(object)?;
         let mut keys = Vec::new();
@@ -149,6 +157,7 @@ impl NativeEngine {
             for point in raw.array("bezt") {
                 let [_, _, _, frame, _, _, _, _, _] = point.floats::<9>("vec");
                 let selected = ["f1", "f2", "f3"].iter().any(|f| point.int(f) & 1 != 0);
+                let frame = mapping.map_or(frame, |m| m.scene(frame));
                 keys.push((path, raw.follow("grp").map_or("", |g| g.string("name")), frame, selected));
             }
         }
@@ -163,18 +172,17 @@ impl NativeEngine {
             1 => extents(true).or_else(|| extents(false)).unwrap_or(scene_frames),
             2 => extents(false).unwrap_or(scene_frames),
             3 => [raw.int("avs.path_sf"), raw.int("avs.path_ef")],
-            _ => return Err(ShimError::unsupported("unrecognized motion-path range")),
+            _ => scene_frames,
         };
         let whole_action = raw.int("avs.path_viewflag") & 8 != 0;
         let mut paths = Vec::new();
         for &(bone, rest_bone, selected) in bones {
+            let selected = selected && !existing_only;
             let old = self.ptr(bone, "mpath")?;
             if !selected && old.is_none() { continue; }
             let previous = old.map(|h| self.value(h)).transpose()?;
             let old_flag = previous.map_or(0, |v| v.int("flag"));
-            if old_flag & PATH_CAMERA != 0 {
-                return Err(ShimError::unsupported("camera-space motion paths are not supported"));
-            }
+            let camera = if selected { camera_space } else { old_flag & PATH_CAMERA != 0 };
             let points = if selected {
                 [start, end + 1]
             } else {
@@ -187,6 +195,7 @@ impl NativeEngine {
             let reuse = previous.is_some_and(|p| p.int("length") == points[1] - points[0]
                 && p.int("start_frame") != p.int("end_frame") && p.ptr("points") != 0);
             let flags = if reuse { old_flag } else { (old_flag & !PATH_HEAD) | PATH_LINES | if heads { PATH_HEAD } else { 0 } };
+            let flags = (flags & !PATH_CAMERA) | if camera { PATH_CAMERA } else { 0 };
             let name = self.value(bone)?.string("name").to_owned();
             let prefix = format!("pose.bones[{}]", serde_json::json!(name));
             let frames = keys.iter().filter(|(path, group, _, _)| {
@@ -199,6 +208,17 @@ impl NativeEngine {
         if !paths.is_empty() {
             bake |= HAS_PATHS;
             let frames: BTreeSet<_> = paths.iter().flat_map(|p| p.range[0]..p.range[1]).collect();
+            let any_camera = paths.iter().any(|p| p.flags & PATH_CAMERA != 0);
+            let cameras = if any_camera {
+                let saved = (self.frame(), self.subframe());
+                let mut cameras = HashMap::new();
+                for &frame in &frames {
+                    self.frame_set(frame as i32)?;
+                    if let Some(matrix) = self.motion_path_camera_matrix(scene)? { cameras.insert(frame, matrix); }
+                }
+                self.frame_set_subframe(saved.0, saved.1)?;
+                cameras
+            } else { HashMap::new() };
             let pose_at = self.pose_sampler(object)?;
             for frame in frames {
                 let sample = pose_at(frame as f32)?;
@@ -206,16 +226,23 @@ impl NativeEngine {
                 for path in paths.iter_mut().filter(|p| (p.range[0]..p.range[1]).contains(&frame)) {
                     let bone = bones.get(path.name.as_str()).ok_or_else(|| ShimError::missing("evaluated pose bone"))?;
                     let point = if path.flags & PATH_HEAD != 0 { Vec3::ZERO } else { Vec3::Y * path.len };
-                    path.samples.push(sample.world.transform_point3(bone.transform_point3(point)).to_array());
+                    let point = sample.world.transform_point3(bone.transform_point3(point));
+                    let point = if path.flags & PATH_CAMERA != 0 && let Some(camera) = cameras.get(&frame) {
+                        let clip = camera * point.extend(1.);
+                        clip.truncate() / clip.w.abs().max(0.0001)
+                    } else { point };
+                    path.samples.push(point.to_array());
                 }
             }
         }
         self.edit(move |e| {
-            e.int(pose.key, "avs.path_type", display)?;
-            e.int(pose.key, "avs.path_range", range)?;
-            e.int(pose.key, "avs.path_sf", start)?;
-            e.int(pose.key, "avs.path_ef", end)?;
-            e.int(pose.key, "avs.path_bakeflag", bake)?;
+            if !existing_only {
+                e.int(pose.key, "avs.path_type", display)?;
+                e.int(pose.key, "avs.path_range", range)?;
+                e.int(pose.key, "avs.path_sf", start)?;
+                e.int(pose.key, "avs.path_ef", end)?;
+                e.int(pose.key, "avs.path_bakeflag", bake)?;
+            }
             for path in paths {
                 let owner = path.bone.owner();
                 let key = match path.old {

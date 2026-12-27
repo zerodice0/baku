@@ -2,7 +2,7 @@ use super::{CaptureGeometry, Light, Material, NodeLight, Settings, ShaderSlots, 
 use glam::Mat4;
 use anyhow::{Result, ensure};
 use ba_fluid_gpu::gpu_context::GpuContext;
-use std::{cell::RefCell, sync::{Arc,Weak}};
+use std::{cell::RefCell, sync::{Arc, LazyLock, Mutex, Weak}};
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, util::DeviceExt};
 
 #[path="gpu_shadows.rs"]
@@ -10,22 +10,54 @@ mod shadow;
 #[path="gpu_raster.rs"]
 mod raster;
 
+static KERNEL: LazyLock<Mutex<Option<(Arc<GpuContext>, ComputePipeline)>>> = LazyLock::new(|| Mutex::new(None));
+
+fn film_kernel() -> Result<(Arc<GpuContext>, ComputePipeline)> {
+    let mut slot = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(kernel) = slot.as_ref() { return Ok(kernel.clone()); }
+    let gpu = GpuContext::acquire()?;
+    ensure!(gpu.adapter_info.device_type != wgpu::DeviceType::Cpu, "no hardware wgpu adapter for rendering");
+    if std::env::var_os("BA_EEVEE_TRACE_PHASES").is_some() {
+        let adapter = &gpu.adapter_info;
+        eprintln!("EEVEE film adapter: {} ({:?}, {:?})",adapter.name,adapter.backend,adapter.device_type);
+    }
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Realtime film lighting"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+    });
+    let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("Realtime film lighting"), layout: None, module: &module, entry_point: Some("main"),
+        compilation_options: Default::default(), cache: None,
+    });
+    if let Some(error) = pollster::block_on(scope.pop()) { anyhow::bail!("Realtime film lighting: {error}"); }
+    *slot = Some((gpu.clone(), pipeline.clone()));
+    Ok((gpu, pipeline))
+}
+
+pub(in crate::eevee) fn warm() -> Result<()> {
+    film_kernel()?;
+    Ok(())
+}
+
 thread_local! {
-    static KERNEL: RefCell<Option<(Arc<GpuContext>, ComputePipeline)>> = const { RefCell::new(None) };
     static FILTER: RefCell<Option<(ComputePipeline, ComputePipeline)>> = const { RefCell::new(None) };
     static ANGLES: RefCell<Option<(Weak<ShaderSlots>,Buffer)>> = const { RefCell::new(None) };
     static LTC_TABLE: RefCell<Option<Buffer>> = const { RefCell::new(None) };
     static FILM_STORAGE: RefCell<Option<FilmStorage>> = const { RefCell::new(None) };
 }
 
-pub(in crate::eevee) fn release() {
+pub(in crate::eevee) fn release_transient() {
     FILM_STORAGE.with_borrow_mut(|cache| { cache.take(); });
     ANGLES.with_borrow_mut(|cache| { cache.take(); });
     LTC_TABLE.with_borrow_mut(|cache| { cache.take(); });
     raster::release();
     shadow::release();
     FILTER.with_borrow_mut(|cache| { cache.take(); });
-    KERNEL.with_borrow_mut(|cache| { cache.take(); });
+}
+
+pub(in crate::eevee) fn release() {
+    *KERNEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    release_transient();
 }
 
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
@@ -162,26 +194,7 @@ impl FilmBackend {
     fn for_scene(materials: &[Material],lights: &[Light],shapes: &[NodeLight],settings: Settings,matcap: Option<&Matcap>,
         slots: Option<&Arc<ShaderSlots>>,
     ) -> Result<Option<Self>> {
-        let (context, kernel) = KERNEL.with(|slot| -> Result<_> {
-            if let Some(kernel) = slot.borrow().as_ref() { return Ok(kernel.clone()); }
-            let gpu = GpuContext::acquire()?;
-            ensure!(gpu.adapter_info.device_type != wgpu::DeviceType::Cpu, "no hardware wgpu adapter for rendering");
-            if std::env::var_os("BA_EEVEE_TRACE_PHASES").is_some() {
-                let adapter = &gpu.adapter_info;
-                eprintln!("EEVEE film adapter: {} ({:?}, {:?})",adapter.name,adapter.backend,adapter.device_type);
-            }
-            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Realtime film lighting"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-            });
-            let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Realtime film lighting"), layout: None, module: &module, entry_point: Some("main"),
-                compilation_options: Default::default(), cache: None,
-            });
-            if let Some(error) = pollster::block_on(scope.pop()) { anyhow::bail!("Realtime film lighting: {error}"); }
-            *slot.borrow_mut() = Some((gpu.clone(), pipeline.clone()));
-            Ok((gpu, pipeline))
-        })?;
+        let (context, kernel) = film_kernel()?;
         let lights = context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label:Some("Realtime lights"), usage:Usage::STORAGE,
             contents:bytemuck::cast_slice(&if lights.is_empty() {

@@ -348,7 +348,9 @@ impl NativeEngine {
         self.renderer.as_ref().and_then(LiveRenderer::worker_pid)
     }
     pub fn stop_renderer(&mut self) {
-        let _ = self.gpu_release();
+        self.renderer.take();
+        crate::eevee::release_transient_gpu();
+        storm::release_gpu();
     }
     pub fn render_cancel(&self) {
         self.cancel.cancel();

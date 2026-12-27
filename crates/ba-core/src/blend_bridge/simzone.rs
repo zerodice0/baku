@@ -28,7 +28,13 @@ pub type ExternalReadResolver = Arc<dyn Fn(&Path) -> io::Result<PathBuf> + Send 
 thread_local! {
     static DISK_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static EXTERNAL_RESOLVER: RefCell<Option<ExternalReadResolver>> = const { RefCell::new(None) };
+    static EXTERNAL_TOUCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CAPTURE: RefCell<Option<FrameCapture>> = const { RefCell::new(None) };
+}
+
+/// Counts external input lookups so an evaluation can record whether its snapshot depended on them.
+pub(crate) fn external_touches() -> u64 {
+    EXTERNAL_TOUCHES.with(|count| count.get())
 }
 
 /// Temporarily permit external evaluation inputs only through `resolve`.
@@ -49,7 +55,13 @@ pub(crate) fn external_reads_confined() -> bool {
     EXTERNAL_RESOLVER.with_borrow(Option::is_some)
 }
 
+/// Record a lookup that can fail before a file is opened: the file may appear later.
+pub(crate) fn note_external_lookup() {
+    EXTERNAL_TOUCHES.with(|count| count.set(count.get().wrapping_add(1)));
+}
+
 pub(crate) fn external_path(path: &Path) -> io::Result<Cow<'_, Path>> {
+    note_external_lookup();
     EXTERNAL_RESOLVER.with_borrow(|resolver| match resolver {
         Some(resolve) => resolve(path).map(Cow::Owned),
         None => Ok(Cow::Borrowed(path)),

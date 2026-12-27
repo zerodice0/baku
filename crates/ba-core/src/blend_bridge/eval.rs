@@ -134,7 +134,7 @@ use std::sync::Arc;
 pub(super) use nodes_mesh::NodesContext;
 pub use nodes_mesh::simzone::{ExternalReadResolver, with_external_read_resolver, without_external_reads};
 pub(super) use nodes_mesh::simzone::external_reads_allowed;
-pub(crate) use nodes_mesh::simzone::{external_metadata, external_open, external_path, external_read, external_read_dir, external_reads_confined};
+pub(crate) use nodes_mesh::simzone::{external_metadata, external_open, external_path, external_read, external_read_dir, external_reads_confined, external_touches, note_external_lookup};
 pub(crate) use nodes_mesh::simzone::{Files as SimzoneFiles, capture_simzone_frame, disk_dir as simzone_disk_dir, forget_simzone, simzone_scene_range};
 use selective_bevel::{BevelLimit, bevel_geometry::BevelGeometryOptions};
 

@@ -67,7 +67,7 @@ impl RnaRef {
 
     pub fn len(&self, engine: &NativeEngine) -> Result<usize> {
         match self {
-            Self::Ids(kind) => Ok(Self::id_rows(engine, *kind).count()),
+            Self::Ids(kind) => Ok(engine.document().id_count(kind.code())),
             _ => Ok(self.items(engine)?.len()),
         }
     }
@@ -230,13 +230,21 @@ impl RnaRef {
         let Self::Record(owner) = self else {
             return Err(ShimError::read_only(key));
         };
+        if engine.generated_rna_read_only(*owner, key) {
+            return Err(ShimError::read_only(key));
+        }
         match value {
             RnaValue::Ref(Self::Record(target)) => engine.set_ptr(*owner, key, Some(target)),
             RnaValue::Ref(_) => Err(ShimError::value("expected a record pointer")),
             RnaValue::Value(Value::Null) if engine.ptr(*owner, key).is_ok() => {
                 engine.set_ptr(*owner, key, None)
             }
-            RnaValue::Value(v) => engine.set_json(*owner, key, v),
+            RnaValue::Value(v) => {
+                if engine.generated_rna_read_only(*owner, key) {
+                    return Err(ShimError::read_only(key));
+                }
+                engine.set_json(*owner, key, v)
+            }
         }
     }
     pub fn link(&self, engine: &mut NativeEngine, child: Handle) -> Result<()> {
@@ -259,6 +267,17 @@ impl RnaRef {
 }
 
 impl NativeEngine {
+    /// Motion paths store camera-space samples in NDC, retaining depth.
+    pub fn motion_path_camera_matrix(&self, scene: Handle) -> Result<Option<Mat4>> {
+        let Some(camera) = self.ptr(scene, "camera")? else { return Ok(None); };
+        let raw = self.value(scene)?;
+        let size = [raw.int("r.xsch").max(1) as u32, raw.int("r.ysch").max(1) as u32];
+        let aspect = [raw.float("r.xasp"), raw.float("r.yasp")];
+        let projection = self.camera_projection(camera, size, aspect)?;
+        let world = Mat4::from_cols_array(&self.world_matrix_columns(camera)?);
+        Ok(Some(projection * world.inverse()))
+    }
+
     /// Blender's column-major, OpenGL clip-space camera projection. `size`
     /// is the requested output resolution; pixel aspect is independent.
     pub fn camera_projection(

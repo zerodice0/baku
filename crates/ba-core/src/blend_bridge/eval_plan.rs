@@ -2608,6 +2608,9 @@ pub(super) fn lower_frame_incremental(
                 if let Some(cage) = cage { cage.vertex(raw, idx) }
                 else { parent_vertex(vertices?.as_slice(), idx) }
             };
+            let parentinv = raw.field("parentinv")
+                .map(|_| Mat4::from_cols_array(&raw.floats::<16>("parentinv")))
+                .unwrap_or(Mat4::IDENTITY);
             let parmat = if partype == 5 {
                 let Some(v1) = get_v(raw.int("par1")) else {
                     continue;
@@ -2623,7 +2626,7 @@ pub(super) fn lower_frame_incremental(
                 };
                 triangle_parent_matrix(par_world, [v1, v2, v3])
             };
-            let solved = parmat * parent_local;
+            let solved = parmat * parentinv * parent_local;
             if solved.is_finite()
                 && solved.determinant() != 0.0
                 && let Some(ent) = local_scene.entities.get_mut(&key(b"OB", o.old))

@@ -267,6 +267,10 @@ fn space_get(engine: &NativeEngine, h: Handle, value: Record<'_>, path: &str) ->
         let region = space_region(engine, h, value, region_type)?;
         return Ok(Some(json!(region.is_none_or(|r| r.int("flag") & mask == 0))));
     }
+    if path == "has_ghost_curves" && matches!(value.ty(), "SpaceGraph" | "SpaceIpo") {
+        let list = if value.field("runtime.ghost_curves").is_some() { "runtime.ghost_curves" } else { "ghost_curves" };
+        return Ok(Some(json!(value.list(list).next().is_some())));
+    }
     if path == "show_locked_time" {
         let region_type = if value.ty() == "SpaceClip" { 7 } else { WINDOW_REGION };
         let region = space_region(engine, h, value, region_type)?;

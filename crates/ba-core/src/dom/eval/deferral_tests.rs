@@ -8,7 +8,7 @@ const OBJECTS: [&str; 6] = ["Cube", "Shared A", "Object B", "Shared B", "Object 
 #[test]
 fn isolated_subsurf_keeps_viewport_and_render_levels_distinct() -> Result<()> {
     let bytes = ResetSpec { factory: true, ..Default::default() }.encode()?;
-    for lazy in [false, true] {
+    let check = |lazy| -> Result<()> {
         let mut engine = if lazy {
             let blend = Blend::from_reader(std::io::Cursor::new(&bytes), usize::MAX)?;
             NativeEngine::open_blend(blend, std::path::Path::new("PlainCube.blend"), None, None, true)?
@@ -32,8 +32,14 @@ fn isolated_subsurf_keeps_viewport_and_render_levels_distinct() -> Result<()> {
         let read = graph.object_polygon_columns(cube, true, &mut Vec::new(), None)?.unwrap();
         assert_eq!(read.mesh.face_count(), 24);
         assert_eq!(engine.evaluated_mesh_named("Cube")?.triangles.len(), 192);
-    }
-    Ok(())
+        Ok(())
+    };
+    check(false)?;
+    check(true)?;
+    // A script's file jail confines external reads; no render plan is recorded then.
+    let resolve: crate::blend_bridge::ExternalReadResolver =
+        std::sync::Arc::new(|path: &std::path::Path| Ok(path.to_owned()));
+    crate::blend_bridge::with_external_read_resolver(resolve, || check(false))
 }
 
 fn scene(complex: bool) -> Result<NativeEngine> {

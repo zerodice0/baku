@@ -215,8 +215,9 @@ pub(super) fn solve_with_previous(
         }
     }
     let mut valid = HashMap::<u64, bool>::new();
-    let empty = HashMap::new();
-    for old in order {
+     let empty = HashMap::new();
+     let mut armature_cache = HashMap::<u64, Option<ba_blend::rig::Armature>>::new();
+     for old in order {
         let Some(object) = blend.get(old) else {
             continue;
         };
@@ -294,11 +295,17 @@ pub(super) fn solve_with_previous(
                 } else {
                     1.0
                 };
-            let rest_bone = blend
-                .get(parent)
-                .map(|v| v.ptr("data"))
-                .and_then(|arm_old| blend.armatures().find(|a| a.old == arm_old))
-                .and_then(|arm| arm.bones.into_iter().find(|b| b.name == bone_name));
+             let rest_bone = blend
+                 .get(parent)
+                 .map(|v| v.ptr("data"))
+                 .and_then(|arm_old| {
+                     armature_cache
+                         .entry(arm_old)
+                         .or_insert_with(|| blend.armature(arm_old))
+                         .as_ref()
+                         .and_then(|arm| arm.bone(&bone_name))
+                         .cloned()
+                 });
             let relative = rest_bone.as_ref().is_some_and(|b| b.flag & (1 << 23) != 0);
             let frame = scene.frame as f32 + scene.subframe;
             if let Some(parent_local) = animation::parent_local(blend, object, frame) {

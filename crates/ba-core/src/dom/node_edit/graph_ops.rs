@@ -2,6 +2,40 @@ use super::{Handle, Key, Kind, NativeEngine, NodeCopy, Result, ShimError, find_p
 use std::collections::{HashMap, HashSet};
 
 impl NativeEngine {
+    /// Copy the line style's complete embedded shader tree onto a fresh stroke material.
+    pub fn copy_freestyle_stroke_tree(&mut self, source: Handle, material: Handle) -> Result<Handle> {
+        self.writable(material)?;
+        let replace = self.node_tree(material)?.ok_or_else(|| ShimError::missing("stroke material node tree"))?;
+        for node in self.collection_items(replace, "nodes")? { self.remove_node(replace, node)?; }
+        let tree = self.edit(|edit| {
+            let raw = edit.value(source.key)?;
+            let mut copy = NodeCopy::new(source.owner(), material.owner());
+            let tree = copy.add(edit, source.old(), false)?;
+            for node in raw.list("nodes") {
+                copy.add(edit, node.old(), false)?;
+                if let Ok(id) = edit.value(Key::id(node.ptr("id"))) {
+                    edit.int(Key::id(id.old()), "id.us", id.int("id.us") + 1)?;
+                }
+            }
+            for link in raw.list("links") { copy.add(edit, link.old(), false)?; }
+            copy.fix(edit)?;
+            edit.ptr(tree, "owner_id", material.old())?;
+            edit.ptr(material.key, "nodetree", tree.old)?;
+            edit.delete(replace.key)?;
+            Ok(tree)
+        })?;
+        self.handle(tree)
+    }
+
+    pub fn freestyle_stroke_blend(&mut self, source: Handle, mix: Handle) -> Result<()> {
+        self.writable(mix)?;
+        self.edit(|edit| {
+            let source = edit.value(source.key)?;
+            edit.int(mix.key, "custom1", source.int("custom1"))?;
+            edit.int(mix.key, "custom2", source.int("custom2"))
+        })
+    }
+
     pub fn editor_join_selected_frame(&mut self, tree: Handle, frame: Handle, selected: &[Handle]) -> Result<()> {
         let parents = self.value(tree)?.list("nodes").map(|node| (node.old(), node.ptr("parent")))
             .collect::<HashMap<_, _>>();

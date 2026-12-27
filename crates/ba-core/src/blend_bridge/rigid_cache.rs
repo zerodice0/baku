@@ -105,6 +105,7 @@ fn disk_folder(
     {
         return None;
     }
+    crate::blend_bridge::note_external_lookup();
     let root = document_dir.canonicalize().ok()?;
     let folder = root.join(relative).canonicalize().ok()?;
     (folder.starts_with(root) && folder.is_dir()).then_some(folder)

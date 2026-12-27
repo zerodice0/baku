@@ -350,9 +350,13 @@ pub(crate) struct Playback {
     pub config: Configuration,
     pub root: PathBuf,
     pub frame: i32,
+    legacy_format: bool,
 }
 
 impl Playback {
+    pub(crate) fn volume_format(&self,domain:ba_blend::Value<'_>,noise:bool)->i64 {
+        domain.int(if self.legacy_format && noise {"cache_noise_format"}else{"cache_data_format"})
+    }
     pub fn path(&self, layer: &str, name: &str, format: &str) -> PathBuf {
         frame_path(&self.root,layer,name,self.frame,format)
     }
@@ -366,8 +370,8 @@ impl Playback {
         let fallback=fallback.filter(|&f|replay && i64::from(f)!=frame && frames.contains(&i64::from(f)));
         for frame in std::iter::once(frame as i32).chain(fallback) {
             let path=frame_path(&root,"config","config",frame,"uni");
-            match external_path(&path).and_then(|p|Configuration::read(p.as_ref())) {
-                Ok(config)=>return Ok(Some(Self{config,root,frame})),
+            match external_path(&path).and_then(|p|Configuration::read_with_legacy_format(p.as_ref())) {
+                Ok((config,legacy_format))=>return Ok(Some(Self{config,root,frame,legacy_format})),
                 Err(e) if e.kind()==io::ErrorKind::NotFound=>(),
                 Err(e)=>return Err(e),
             }
@@ -377,7 +381,7 @@ impl Playback {
 
     fn particles(&self,domain:ba_blend::Value<'_>,primary:bool)->io::Result<Vec<ba_manta::Particle>> {
         use cache::vdb::{Archive,PointCache};
-        let format=domain.int("cache_data_format");
+        let format=domain.int(if self.legacy_format && !primary {"cache_particle_format"}else{"cache_data_format"});
         let (layer,archive,positions,velocity,kind)=if primary {
             ("data","fluid_data","pp","pVel",PointCache::Primary{apic:domain.int("simulation_method")==2})
         }else{("particles","fluid_particles","ppSnd","pVelSnd",PointCache::Secondary)};
@@ -402,7 +406,7 @@ impl Playback {
         let dims = self.config.dims.map(|d|d.saturating_mul(scale));
         let count = dims.into_iter().try_fold(1usize,usize::checked_mul)
             .ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"fluid cache grid size overflow"))?;
-        let format = domain.int("cache_data_format");
+        let format=self.volume_format(domain,high);
         let read_file = |name: &str, ext: &str| {
             let path = self.path(layer,name,ext);
             external_path(&path).map(|path|path.into_owned())

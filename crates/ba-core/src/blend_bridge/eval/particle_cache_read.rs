@@ -166,6 +166,7 @@ impl<'a> Disk<'a> {
         // Blender leaves FileGlobal paths empty. In that case identify a local
         // cache by the emitter name and cache index, confined to the scene root.
         if !stored_document && cache.int("flag") & EXTERNAL == 0 {
+            crate::blend_bridge::note_external_lookup();
             let root = dir.canonicalize()?;
             let mut base = crate::blend_bridge::eval::cache_geometry::c_string(cache, "name");
             if base.is_empty() {

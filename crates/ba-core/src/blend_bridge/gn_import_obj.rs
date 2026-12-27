@@ -358,6 +358,7 @@ impl Interp<'_, '_> {
             self.context.and_then(|c| c.simzone_dir).context("relative OBJ path requires a saved scene directory")?.join(path)
         };
         if let Some(geo) = self.obj_imports.get(&path) { return Ok(Value::Geo(Some(geo.clone()))); }
+        crate::blend_bridge::note_external_lookup();
         let canonical = path.canonicalize().with_context(|| format!("cannot open OBJ '{}'", path.display()))?;
         ensure!(self.file.root_bound().is_none_or(|root| canonical.starts_with(root)), "OBJ is outside the authorized file root");
         let file = File::open(&canonical).with_context(|| format!("cannot open OBJ '{}'", path.display()))?;

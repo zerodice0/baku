@@ -346,6 +346,93 @@ pub fn blend_weights(sources: &[(usize, f32)], all: &[Vec<(u32, f32)>]) -> Vec<(
 }
 
 impl MeshAttrs {
+    pub(super) fn append_mesh(&mut self, src: &mut Self, points: usize, faces: &[super::Face],
+                              more_points: &[Vec3], more_faces: &[super::Face]) {
+        fn rename_conflict(name: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+            if !exists(name) {return None;}
+            let (base, first)=name.rsplit_once('.').and_then(|(base,suffix)|
+                suffix.parse::<usize>().ok().map(|i|(base,i.saturating_add(1))))
+                .unwrap_or((name,1));
+            (first..).map(|i| {
+                let suffix=format!(".{i:03}");
+                format!("{}{}",&base[..base.floor_char_boundary(63-suffix.len())],suffix)
+            }).find(|candidate|!exists(candidate))
+        }
+        fn append_domain(dst: &mut Vec<DomainAttr>, src: Vec<DomainAttr>, old: usize, added: usize) {
+            for mut layer in src {
+                let default = AttrElem::layer_default(layer.data_type);
+                if let Some(out) = dst.iter_mut().find(|a| a.name == layer.name && a.data_type == layer.data_type) {
+                    out.values.resize(old, default);
+                    out.values.extend(layer.values);
+                } else {
+                    if let Some(name)=rename_conflict(&layer.name,|name|dst.iter().any(|a|a.name==name)) {
+                        layer.name=name;
+                        layer.values.clear();
+                    } else if old != 0 {
+                        layer.values=std::iter::repeat_n(default,old).chain(layer.values).collect();
+                    }
+                    dst.push(layer);
+                }
+            }
+            for layer in dst {
+                layer.values.resize(old + added, AttrElem::layer_default(layer.data_type));
+            }
+        }
+        append_domain(&mut self.point_attrs, std::mem::take(&mut src.point_attrs), points, more_points.len());
+        append_domain(&mut self.face_attrs, std::mem::take(&mut src.face_attrs), faces.len(), more_faces.len());
+        for mut layer in src.edge_attrs.drain(..) {
+            let mut values=std::mem::take(&mut layer.values);
+            let out=if let Some(index)=self.edge_attrs.iter().position(|a|a.name==layer.name && a.data_type==layer.data_type) {
+                &mut self.edge_attrs[index]
+            } else {
+                if let Some(name)=rename_conflict(&layer.name,|name|self.edge_attrs.iter().any(|a|a.name==name)) {
+                    layer.name=name;
+                    values.clear();
+                }
+                self.edge_attrs.push(layer);
+                self.edge_attrs.last_mut().unwrap()
+            };
+            out.values.extend(values.into_iter().map(|([a,b],value)|([a+points,b+points],value)));
+        }
+        for mut layer in src.corner_attrs.drain(..) {
+            let mut values=std::mem::take(&mut layer.values);
+            let out=if let Some(index)=self.corner_attrs.iter().position(|a|a.name==layer.name && a.data_type==layer.data_type) {
+                &mut self.corner_attrs[index]
+            } else {
+                if let Some(name)=rename_conflict(&layer.name,|name|self.corner_attrs.iter().any(|a|a.name==name)) {
+                    layer.name=name;
+                    values.clear();
+                }
+                self.corner_attrs.push(layer);
+                self.corner_attrs.last_mut().unwrap()
+            };
+            out.values.resize_with(faces.len(), Vec::new);
+            out.values.extend(values);
+        }
+        for layer in &mut self.corner_attrs {
+            layer.values.resize_with(faces.len()+more_faces.len(), Vec::new);
+            for (row, face) in layer.values.iter_mut().zip(faces.iter().chain(more_faces)) {
+                row.resize(face.corners.len(), layer.default);
+            }
+        }
+        if !self.vertex_weights.is_empty() || !src.vertex_weights.is_empty() {
+            if self.vertex_group_names.is_empty() {
+                self.vertex_group_names = std::mem::take(&mut src.vertex_group_names);
+            }
+            self.vertex_weights.resize_with(points, Vec::new);
+            self.vertex_weights.append(&mut src.vertex_weights);
+            self.vertex_weights.resize_with(points + more_points.len(), Vec::new);
+        }
+        // A populated BMesh only imports into its existing shape-key slots.
+        for (i, layer) in self.shape_keys.iter_mut().enumerate() {
+            layer.deltas.resize(points, Vec3::ZERO);
+            if let Some(other) = src.shape_keys.get_mut(i) {
+                layer.deltas.append(&mut other.deltas);
+            }
+            layer.deltas.resize(points + more_points.len(), Vec3::ZERO);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.vertex_group_names.is_empty()
             && self.vertex_weights.is_empty()

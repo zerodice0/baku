@@ -35,6 +35,10 @@ use material::Material;
 
 pub(crate) fn release_gpu() { gpu::release(); }
 
+pub(crate) fn release_transient_gpu() { gpu::release_transient(); }
+
+pub fn warm_gpu() -> Result<(), String> { gpu::warm().map_err(|error| error.to_string()) }
+
 pub(crate) struct Options<'a> {
     pub size: [usize; 2],
     pub samples: u32,

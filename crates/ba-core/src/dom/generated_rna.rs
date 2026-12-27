@@ -872,6 +872,11 @@ impl NativeEngine {
         })
     }
 
+    pub(crate) fn generated_rna_read_only(&self, h: Handle, path: &str) -> bool {
+        let Ok(record) = self.value(h) else { return false };
+        lookup(record, h.owner(), path, true).is_some_and(|binding| binding.spec.r != 0)
+    }
+
     pub(super) fn set_generated_rna(
         &mut self,
         h: Handle,

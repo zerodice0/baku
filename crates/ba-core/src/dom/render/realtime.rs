@@ -452,12 +452,13 @@ impl NativeEngine {
             let view = super::active_render_view(Some(scene));
             let mut selected = rustc_hash::FxHashMap::default();
             let paint = paint_group.and_then(|_| scene.follow("toolsettings")).filter(|settings| settings.int("imapaint.mode") == 1);
+            let missing_texture=Material::workbench([1.,0.,1.], 1., 0., 0.4);
             for (slot,(&group,&id)) in groups.iter().zip(ids).enumerate() {
                 let active_paint = paint_group == Some(group as usize);
                 if !active_paint && (color_type != 3 || !has_uv.get(group as usize).copied().unwrap_or(false)) { continue; }
                 let (image, ext, nearest) = if let Some(settings) = paint.filter(|_| active_paint) {
                     let Some(image) = settings.follow("imapaint.canvas") else {
-                        materials[slot] = Material::workbench([1.,0.,1.], 1., 0., 0.4);
+                        materials[slot] = missing_texture;
                         continue;
                     };
                     (image, 0, settings.int("imapaint.interp") == 1)
@@ -467,8 +468,14 @@ impl NativeEngine {
                         let tree = self.value(material).ok()?.follow("nodetree")?;
                         active_image_node(tree,&mut rustc_hash::FxHashSet::default())
                     });
-                    let Some(node) = node else { continue; };
-                    let Some(image) = node.follow("id").filter(|id| id.ty() == "Image") else { continue; };
+                    let Some(node) = node else {
+                        if active_paint {materials[slot]=missing_texture;}
+                        continue;
+                    };
+                    let Some(image) = node.follow("id").filter(|id| id.ty() == "Image") else {
+                        if active_paint {materials[slot]=missing_texture;}
+                        continue;
+                    };
                     let storage = node.follow("storage");
                     let ext = storage.map_or(1,|s| if node.string("idname") == "ShaderNodeTexEnvironment" { 1 } else { s.int("extension") as usize });
                     let nearest = storage.is_some_and(|s| s.int("interpolation") == 1);

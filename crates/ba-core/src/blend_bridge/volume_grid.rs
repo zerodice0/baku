@@ -112,6 +112,7 @@ fn resolve_vdb_bytes(base: &Path, filepath: &str, limit: usize) -> Option<Vec<u8
         {
             return None;
         }
+        crate::blend_bridge::note_external_lookup();
         let root = base.canonicalize().ok()?;
         let path = root.join(relative).canonicalize().ok()?;
         if !path.starts_with(&root) {

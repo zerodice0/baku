@@ -23,7 +23,7 @@ impl NativeEngine {
     pub(super) fn assign_armature_weights(&mut self, object: Handle, armature: Handle, world: Mat4, heat: bool, mirror: bool, paint: bool, warnings: &mut Vec<String>) -> Result<()> {
         if self.value(armature)?.ptr("pose") == 0 { self.ensure_object_pose(armature)?; }
         let arm_old = self.value(armature)?.ptr("data");
-        let data = self.document().armatures().find(|a| a.old == arm_old).ok_or_else(|| ShimError::missing("armature"))?;
+        let data = self.document().armature(arm_old).ok_or_else(|| ShimError::missing("armature"))?;
         let arm_world = Mat4::from_cols_array(&self.object_world_matrix(armature)?);
         let envelope_scale = arm_world.transform_vector3(Vec3::splat(0.577_350_26)).length();
         let channels: HashMap<_, _> = self.pose_bones(armature)?.into_iter().map(|h| self.value(h).map(|v| (v.string("name"), h))).collect::<Result<_>>()?;

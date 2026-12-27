@@ -518,8 +518,8 @@ impl NativeEngine {
         })
     }
 
-    /// Store an object's sampled world-space translations as a Blender motion path.
-    pub fn store_object_motion_path(&mut self, object: Handle, start: i32, samples: &[[f32; 3]]) -> Result<()> {
+    /// Store an object's sampled world-space or camera-NDC positions as a Blender motion path.
+    pub fn store_object_motion_path(&mut self, object: Handle, start: i32, samples: &[[f32; 3]], camera: bool) -> Result<()> {
         self.writable(object)?;
         let ob = self.value(object)?;
         let flags = ob.int("avs.path_bakeflag");
@@ -527,6 +527,7 @@ impl NativeEngine {
         let existing = current.and_then(|h| self.value(h).ok());
         let previous_points = existing.map_or(0, |p| p.ptr("points"));
         let reuse_points = previous_points != 0 && existing.is_some_and(|p| p.int("length") == samples.len() as i64);
+        let old_flags = existing.map_or(8 | i64::from(flags & 2 != 0), |path| path.int("flag"));
         let (stride, co, _) = field_layout(self.document(), "bMotionPathVert", "co")?;
         let endian = self.document().header().endian;
         let end = i64::from(start) + samples.len() as i64;
@@ -537,11 +538,11 @@ impl NativeEngine {
                 e.ptr(path, "points", points.old)?;
                 if previous_points != 0 { e.delete(Key::data(object.old(), previous_points))?; }
                 e.int(path, "line_thickness", 2)?;
-                e.int(path, "flag", 8 | i64::from(flags & 2 != 0))?;
                 e.floats(path, "color", &[1.0, 0.0, 0.0])?;
                 e.floats(path, "color_post", &[0.1, 1.0, 0.1])?;
                 points
             };
+            e.int(path, "flag", (old_flags & !(1 << 4)) | (i64::from(camera) << 4))?;
             for (bytes, sample) in e.bytes_mut(points)?.chunks_exact_mut(stride).zip(samples) {
                 for (i, &coordinate) in sample.iter().enumerate() { put_f32(bytes, co + 4 * i, coordinate, endian); }
             }

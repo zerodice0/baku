@@ -1129,8 +1129,8 @@ impl NativeEngine {
         let name_owned = attr_name.to_owned();
         let (table_field, count_field) = match self.value(owner_id)?.ty() {
             "Curves" => ("geometry.attribute_storage.dna_attributes", "geometry.attribute_storage.dna_attributes_num"),
-            "PointCloud" => ("attribute_storage.dna_attributes", "attribute_storage.dna_attributes_num"),
-            _ => return Err(ShimError::value("expected Curves or PointCloud")),
+            "PointCloud" | "GreasePencil" => ("attribute_storage.dna_attributes", "attribute_storage.dna_attributes_num"),
+            _ => return Err(ShimError::value("expected Curves, PointCloud or GreasePencil")),
         };
 
         self.edit(move |e| {

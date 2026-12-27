@@ -564,10 +564,23 @@ fn remove_image_packs(e: &mut Edit<'_>, key: Key, tile: Option<i64>) -> Result<(
 pub(super) fn set_image_packed_bytes_in(
     e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, tile: Option<i64>,
 ) -> Result<()> {
+    remove_image_packs(e, key, tile)?;
+    append_image_pack(e, key, bytes, path, 0, tile.unwrap_or(1001))?;
+    if tile.is_none()
+        && has_field(e.file, "Image", "source")
+        && e.value(key)?.int("source") != 6
+    {
+        e.int(key, "source", 1)?;
+    }
+    Ok(())
+}
+
+fn append_image_pack(
+    e: &mut Edit<'_>, key: Key, bytes: &[u8], path: &str, view: i64, tile: i64,
+) -> Result<()> {
     if path.as_bytes().contains(&0) {
         return Err(ShimError::invalid("path contains NUL"));
     }
-    remove_image_packs(e, key, tile)?;
     let owner = key.old;
     let size =
         i64::try_from(bytes.len()).map_err(|_| ShimError::range("packed image is too large"))?;
@@ -588,8 +601,8 @@ pub(super) fn set_image_packed_bytes_in(
     if has_field(e.file, "Image", "packedfiles") {
         let item = e.add(owner, "ImagePackedFile", 1)?;
         e.ptr(item, "packedfile", packed.old)?;
-        e.int(item, "view", 0)?;
-        e.int(item, "tile_number", tile.unwrap_or(1001))?;
+        e.int(item, "view", view)?;
+        e.int(item, "tile_number", tile)?;
         if let Some((_, size, pointer)) = field_info(e.file, "ImagePackedFile", &["filepath"]) {
             let fitted = if pointer {
                 path
@@ -605,12 +618,6 @@ pub(super) fn set_image_packed_bytes_in(
         return Err(ShimError::unsupported(
             "Image has neither packedfiles nor packedfile",
         ));
-    }
-    if tile.is_none()
-        && has_field(e.file, "Image", "source")
-        && e.value(key)?.int("source") != 6
-    {
-        e.int(key, "source", 1)?;
     }
     Ok(())
 }
@@ -1058,6 +1065,75 @@ impl NativeEngine {
             }
         }
         Ok(fallback)
+    }
+
+    /// Packed payloads retain their source path, view and UDIM tile number.
+    pub fn image_pack_entries(&self, image: Handle) -> Result<Vec<(i64, i64, &str, &[u8])>> {
+        let value = self.value(image)?;
+        let mut entries = Vec::new();
+        for item in value.list("packedfiles") {
+            if let Some((_, bytes)) = read_packed_file(item, item.ptr("packedfile"))? {
+                entries.push((item.int("view"), item.int("tile_number"), item.string("filepath"), bytes));
+            }
+        }
+        if entries.is_empty()
+            && let Some((_, bytes)) = read_packed_file(value, value.ptr("packedfile"))?
+        {
+            entries.push((0, 1001, value.string("filepath"), bytes));
+        }
+        Ok(entries)
+    }
+
+    pub fn replace_image_pack_entries(
+        &mut self, image: Handle, entries: &[(i64, i64, String, Vec<u8>)],
+    ) -> Result<()> {
+        self.writable(image)?;
+        let value = self.value(image)?;
+        let generated = value.int("source") == 4;
+        let tiles = value.list("tiles").filter(|tile| tile.int("gen_flag") & 2 != 0)
+            .map(|tile| (Key::data(image.old(), tile.old()), tile.int("gen_flag") & !2))
+            .collect::<Vec<_>>();
+        self.edit(|e| {
+            remove_image_packs(e, image.key, None)?;
+            for (view, tile, path, bytes) in entries {
+                append_image_pack(e, image.key, bytes, path, *view, *tile)?;
+            }
+            if generated {
+                e.int(image.key, "source", 1)?;
+                e.int(image.key, "type", 0)?;
+            }
+            for (tile, flags) in tiles {
+                e.int(tile, "gen_flag", flags)?;
+            }
+            Ok(())
+        })?;
+        self.image_clear_dirty(image, true);
+        self.apidata_image_evict(image);
+        Ok(())
+    }
+
+    pub fn finish_image_unpack(
+        &mut self, image: Handle, paths: &[(String, String)], image_path: Option<&str>,
+    ) -> Result<()> {
+        self.writable(image)?;
+        let value = self.value(image)?;
+        let names = value.list("views")
+            .filter_map(|view| {
+                let (_, path) = paths.iter().find(|(old, _)| old == view.string("filepath"))?;
+                Some((Key::data(image.old(), view.old()), path))
+            }).collect::<Vec<_>>();
+        self.edit(|e| {
+            for (view, path) in names {
+                write_path_in_edit(e, view, image.old(), "ImageView", path)?;
+            }
+            if let Some(path) = image_path {
+                write_path_in_edit(e, image.key, image.old(), "Image", path)?;
+            }
+            remove_image_packs(e, image.key, None)
+        })?;
+        self.image_clear_dirty(image, true);
+        self.apidata_image_evict(image);
+        Ok(())
     }
 
     pub fn remove_image_packed_bytes(&mut self, image: Handle) -> Result<()> {

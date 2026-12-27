@@ -227,18 +227,7 @@ impl NativeEngine {
         let Some(adt) = id.follow("adt") else {
             return Ok(None);
         };
-        let h_base = self.driver_base(h, path);
-        let (record, leaf) = self
-            .resolve_record(h_base, path)
-            .unwrap_or((h_base, path.to_owned()));
-        let owner_handle = self.handle(target.target_key).ok();
-        let matches_target = |stored: &str| -> bool {
-            stored == target.full_path
-                || owner_handle.is_some_and(|owner| {
-                    self.resolve_record(owner, stored)
-                        .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
-                })
-        };
+        let channel = self.channel_at(target, h, path);
         let mut action_vals = Values::new();
         if let Some(data) = ba_anim::action::anim_data(id)
             && (data.action != 0 || !data.tracks.is_empty())
@@ -277,9 +266,9 @@ impl NativeEngine {
         let driver_only = (adt.ptr("drivers.first") != 0)
             .then(|| self.doc.driver_state.sample(id, frame, &action_vals));
         let lookup = |map: &Values, index: i32| -> Option<f32> {
-            if let Some(&v) = map.get(&(target.full_path.clone(), index)).or_else(|| {
+            if let Some(&v) = map.get(&(channel.full_path.clone(), index)).or_else(|| {
                 (len == 1 && index == 0)
-                    .then(|| map.get(&(target.full_path.clone(), -1)))
+                    .then(|| map.get(&(channel.full_path.clone(), -1)))
                     .flatten()
             }) {
                 return v.is_finite().then_some(v);
@@ -287,7 +276,7 @@ impl NativeEngine {
             map.iter()
                 .find(|((stored_path, stored_idx), _)| {
                     (*stored_idx == index || (len == 1 && index == 0 && *stored_idx == -1))
-                        && matches_target(stored_path)
+                        && self.names_channel(&channel, stored_path)
                 })
                 .map(|(_, &v)| v)
                 .filter(|v| v.is_finite())

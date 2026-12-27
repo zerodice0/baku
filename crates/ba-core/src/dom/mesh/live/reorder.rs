@@ -66,6 +66,8 @@ impl NativeEngine {
             let width = attr_elem_size(a.data_type).ok_or_else(columns::truncated)?;
             let count = columns.counts[a.domain as usize];
             let len = count * width;
+            // Byte columns are stored padded to four; the rewrite keeps the block size.
+            let stored = payload.len();
             let payload = payload.slice(0..len).ok_or_else(columns::truncated)?;
             let source = dense::<u8>(&payload).ok_or_else(columns::truncated)?;
             let mut output = if order.is_empty() {
@@ -88,6 +90,7 @@ impl NativeEngine {
                     word.copy_from_slice(&after.to_le_bytes());
                 }
             }
+            output.resize(stored, 0);
             Ok((Key::data(mesh.old(), a.values_ptr), BlockPayload::from(output)))
         }).collect::<Result<Vec<_>>>()?;
         if !new_offsets.is_empty() {

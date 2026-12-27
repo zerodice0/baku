@@ -425,6 +425,19 @@ impl NativeEngine {
         })?;
         Ok(name)
     }
+    pub fn rna_id_geometry_attribute_remove(&mut self, id: Handle, name: &str) -> Result<()> {
+        let path = match self.value(id)?.ty() {
+            "Curves" => gp::GEOMETRY,
+            "PointCloud" | "GreasePencil" => gp::LAYER_ATTRIBUTES,
+            _ => return Err(ShimError::rna_type("expected Curves, PointCloud or GreasePencil")),
+        };
+        if name == "position" && self.value(id)?.ty() != "GreasePencil" {
+            return Err(ShimError::read_only("Attribute is required and cannot be removed"));
+        }
+        self.writable(id)?;
+        self.edit(|e| attrs::remove(e, id.key, path, name))
+    }
+
     pub fn gp_attribute_remove(&mut self, d: Handle, name: &str) -> Result<()> {
         expected(self, d, gp::DRAWING)?;
         if name == "position" {
