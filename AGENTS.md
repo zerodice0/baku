@@ -2,6 +2,7 @@
 
 ## Fork exceptions
 This fork intentionally maintains `ba script`, `ba macro`, the bpy-compatible JavaScript API (including `ba.shape`), and their JSON command surface. Preserve these interfaces alongside Blood when merging upstream changes. The upstream JSON and JavaScript restrictions below do not apply to maintaining these fork interfaces.
+Python is off by default and only runs in a separate, confined process through a locally installed interpreter explicitly selected by the user (`python_interpreter`); Baku never links, loads, or ships libpython, and never auto-runs `.blend` Python.
 
 ## Zero JSON — Forbidden Everywhere
 - **JSON is forbidden in Baku — everywhere.** Do not introduce JSON on the wire, in IPC/RPC protocols, in frame/plate/render/sim caches, in receipts or manifests, in scene/motion/physics/mesh/hair/cloth/snow/fluid data, or in new configs or internal APIs.
