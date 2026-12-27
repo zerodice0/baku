@@ -380,6 +380,7 @@ fn dispatch(
             reply,
             gone: gone.clone(),
             scene_replace: false,
+            studio_attached: false,
         })
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
     }

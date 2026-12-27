@@ -1,0 +1,39 @@
+[package]
+name = "ba-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Desktop editor for a Baku session"
+
+[dependencies]
+image.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+base64.workspace = true
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+winit = { version = "0.30", default-features = false }
+egui_dock = "0.23"
+ba-ui-rpc = { path = "../ba-ui-rpc" }
+ba-anim = { path = "../ba-anim" }
+ba-blend = { path = "../ba-blend" }
+ba-core = { path = "../ba-core", default-features = false }
+ba-edit = { path = "../ba-edit" }
+ba-track = { path = "../ba-track" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ba-protocol = { path = "../ba-protocol" }
+ba-supervisor = { path = "../ba-supervisor" }
+glam = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+ba-scene-graph = { path = "../ba-scene-graph" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.16"

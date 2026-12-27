@@ -28,6 +28,7 @@ pub(super) fn can_open(p: &Value) -> bool {
             k == "path"
                 || (k == "read_only" && v.is_boolean())
                 || (k == "run_scripts" && v == false)
+                || (k == "load_ui" && v == true)
         })
     })
 }
@@ -509,6 +510,9 @@ pub(super) fn reset(dir: &Path, p: &Value) -> Result<Value> {
     let settings = ResetSpec::from_params(p);
     if settings.clear_snapshots {
         return Err(fallback("clear_snapshots requires ba-daemon"));
+    }
+    if settings.factory_startup {
+        return Err(fallback("factory_startup requires ba-daemon"));
     }
     let info = execute(dir, "session.reset", &json!({}))?;
     let mut params = p.clone();

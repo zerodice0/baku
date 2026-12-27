@@ -1,0 +1,85 @@
+# Blender 5.3.1 Essentials NodeTree assets, as listed by the installed Blender asset libraries.
+CompositorNodeTree	Camera & Lens Effects	node.add_group_asset	Bloom			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Bloom
+CompositorNodeTree	Camera & Lens Effects	node.add_group_asset	Chromatic Aberration			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Chromatic Aberration
+CompositorNodeTree	Camera & Lens Effects	node.add_group_asset	Film Grain			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Film Grain
+CompositorNodeTree	Camera & Lens Effects	node.add_group_asset	Sensor Noise			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Sensor Noise
+CompositorNodeTree	Camera & Lens Effects	node.add_group_asset	Vignette			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Vignette
+CompositorNodeTree	Creative	node.add_group_asset	Sepia			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Sepia
+CompositorNodeTree	Creative	node.add_group_asset	Split Toning			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Split Toning
+CompositorNodeTree	Creative	node.add_group_asset	Tune Image			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Tune Image
+CompositorNodeTree	Creative	node.add_group_asset	Unsharp Mask			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Unsharp Mask
+CompositorNodeTree	Utilities	node.add_group_asset	Retime			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Retime
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	3D to Screen Space			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/3D to Screen Space
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Combine Cylindrical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Combine Cylindrical
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Combine Spherical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Combine Spherical
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Project with Depth			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Project with Depth
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Screen to 3D Space			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Screen to 3D Space
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Separate Cylindrical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Separate Cylindrical
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Separate Spherical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Separate Spherical
+CompositorNodeTree	Utilities/Vector	node.add_group_asset	Transform and Project			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/compositing_nodes_essentials.blend/NodeTree/Transform and Project
+GeometryNodeTree	Generate	node.add_group_asset	Array			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Array
+GeometryNodeTree	Generate	node.add_group_asset	Curve to Tube			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Curve to Tube
+GeometryNodeTree	Generate	node.add_group_asset	Scatter on Surface			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Scatter on Surface
+GeometryNodeTree	Geometry	node.add_group_asset	Geometry Input			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Geometry Input
+GeometryNodeTree	Geometry/Operations	node.add_group_asset	Displace Geometry			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Displace Geometry
+GeometryNodeTree	Geometry/Operations	node.add_group_asset	Smooth Geometry			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Smooth Geometry
+GeometryNodeTree	Geometry/Sample	node.add_group_asset	Geometry Principal Components			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/principal_components.blend/NodeTree/Geometry Principal Components
+GeometryNodeTree	Geometry/Selection	node.add_group_asset	Box Selection			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Box Selection
+GeometryNodeTree	Geometry/Selection	node.add_group_asset	Normal Selection			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Normal Selection
+GeometryNodeTree	Geometry/Selection	node.add_group_asset	Sphere Selection			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Sphere Selection
+GeometryNodeTree	Geometry/Write	node.add_group_asset	Capture Rest Geometry			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Capture Rest Geometry
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Blend Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Blend Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Displace Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Displace Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Frizz Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Frizz Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Hair Curves Noise			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Hair Curves Noise
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Roll Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Roll Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Rotate Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Rotate Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Shrinkwrap Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Shrinkwrap Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Smooth Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Smooth Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Straighten Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Straighten Hair Curves
+GeometryNodeTree	Hair/Deformation	node.add_group_asset	Trim Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Trim Hair Curves
+GeometryNodeTree	Hair/Generation	node.add_group_asset	Duplicate Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Duplicate Hair Curves
+GeometryNodeTree	Hair/Generation	node.add_group_asset	Generate Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Generate Hair Curves
+GeometryNodeTree	Hair/Generation	node.add_group_asset	Interpolate Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Interpolate Hair Curves
+GeometryNodeTree	Hair/Guides	node.add_group_asset	Braid Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Braid Hair Curves
+GeometryNodeTree	Hair/Guides	node.add_group_asset	Clump Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Clump Hair Curves
+GeometryNodeTree	Hair/Guides	node.add_group_asset	Create Guide Index Map			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Create Guide Index Map
+GeometryNodeTree	Hair/Guides	node.add_group_asset	Curl Hair Curves			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Curl Hair Curves
+GeometryNodeTree	Hair/Read	node.add_group_asset	Attachment Info			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Attachment Info
+GeometryNodeTree	Hair/Read	node.add_group_asset	Curve Info			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Curve Info
+GeometryNodeTree	Hair/Read	node.add_group_asset	Curve Root			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Curve Root
+GeometryNodeTree	Hair/Read	node.add_group_asset	Curve Segment			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Curve Segment
+GeometryNodeTree	Hair/Read	node.add_group_asset	Curve Tip			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Curve Tip
+GeometryNodeTree	Hair/Utility	node.add_group_asset	Attach Hair Curves to Surface			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Attach Hair Curves to Surface
+GeometryNodeTree	Hair/Utility	node.add_group_asset	Redistribute Curve Points			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Redistribute Curve Points
+GeometryNodeTree	Hair/Utility	node.add_group_asset	Restore Curve Segment Length			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Restore Curve Segment Length
+GeometryNodeTree	Hair/Write	node.add_group_asset	Set Hair Curve Profile			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/procedural_hair_node_assets.blend/NodeTree/Set Hair Curve Profile
+GeometryNodeTree	Instances	node.add_group_asset	Instance on Elements			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Instance on Elements
+GeometryNodeTree	Instances	node.add_group_asset	Randomize Transforms			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Randomize Transforms
+GeometryNodeTree	Mesh/Read	node.add_group_asset	Edge Length			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Edge Length
+GeometryNodeTree	Mesh/Read	node.add_group_asset	Face Corner Angle			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Face Corner Angle
+GeometryNodeTree	Mesh/Read	node.add_group_asset	Is Edge Boundary			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Is Edge Boundary
+GeometryNodeTree	Mesh/Read	node.add_group_asset	Is Edge Loose			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Is Edge Loose
+GeometryNodeTree	Mesh/Read	node.add_group_asset	Is Edge Manifold			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Is Edge Manifold
+GeometryNodeTree	Mesh/Read	node.add_group_asset	Is UV Split			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Is UV Split
+GeometryNodeTree	Normals	node.add_group_asset	Smooth by Angle			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Smooth by Angle
+GeometryNodeTree	Simulation	node.add_group_asset	Cloth Dynamics (Experimental)			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_dynamics_assets.blend/NodeTree/Cloth Dynamics (Experimental)
+GeometryNodeTree	Simulation	node.add_group_asset	Collider			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_dynamics_assets.blend/NodeTree/Collider
+GeometryNodeTree	Simulation	node.add_group_asset	Custom Effector			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_dynamics_assets.blend/NodeTree/Custom Effector
+GeometryNodeTree	Simulation	node.add_group_asset	Custom Force			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_dynamics_assets.blend/NodeTree/Custom Force
+GeometryNodeTree	Simulation	node.add_group_asset	Hair Dynamics			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_dynamics_assets.blend/NodeTree/Hair Dynamics
+GeometryNodeTree	Simulation	node.add_group_asset	Set Effector			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_dynamics_assets.blend/NodeTree/Set Effector
+GeometryNodeTree	Utilities	node.add_group_asset	Random Rotation			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Random Rotation
+GeometryNodeTree	Utilities/Field	node.add_group_asset	Principal Components			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/principal_components.blend/NodeTree/Principal Components
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	3D to Screen Space			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/3D to Screen Space
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Combine Cylindrical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Combine Cylindrical
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Combine Spherical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Combine Spherical
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Project with Depth			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Project with Depth
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Screen to 3D Space			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Screen to 3D Space
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Separate Cylindrical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Separate Cylindrical
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Separate Spherical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Separate Spherical
+GeometryNodeTree	Utilities/Vector	node.add_group_asset	Transform and Project			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/geometry_nodes_essentials.blend/NodeTree/Transform and Project
+ShaderNodeTree	Utilities/Vector	node.add_group_asset	Combine Cylindrical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/shading_nodes_essentials.blend/NodeTree/Combine Cylindrical
+ShaderNodeTree	Utilities/Vector	node.add_group_asset	Combine Spherical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/shading_nodes_essentials.blend/NodeTree/Combine Spherical
+ShaderNodeTree	Utilities/Vector	node.add_group_asset	Separate Cylindrical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/shading_nodes_essentials.blend/NodeTree/Separate Cylindrical
+ShaderNodeTree	Utilities/Vector	node.add_group_asset	Separate Spherical			asset_library_type=ESSENTIALS	relative_asset_identifier=nodes/shading_nodes_essentials.blend/NodeTree/Separate Spherical

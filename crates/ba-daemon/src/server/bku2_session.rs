@@ -60,13 +60,13 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 pub(crate) struct CasBlob {
-    pub bytes: Arc<Vec<u8>>,
+    pub bytes: handlers::playback::BsgColumn,
     #[cfg(unix)]
     region: OnceLock<Arc<ba_scene_graph::lease::Region>>,
 }
 
 impl CasBlob {
-    pub fn new(bytes: Arc<Vec<u8>>) -> Self {
+    fn new(bytes: handlers::playback::BsgColumn) -> Self {
         Self {
             bytes,
             #[cfg(unix)]
@@ -81,7 +81,7 @@ impl CasBlob {
         }
         let created = Arc::new(ba_scene_graph::lease::Region::create(
             self.bytes.len(),
-            |dst| dst.copy_from_slice(&self.bytes),
+            |dst| self.bytes.read_at(0, dst).expect("validated CAS slab extent"),
         )?);
         let _ = self.region.set(Arc::clone(&created));
         Ok(self.region.get().map(Arc::clone).unwrap_or(created))
@@ -95,6 +95,10 @@ pub(crate) struct BlobCas {
 
 impl BlobCas {
     pub fn insert(&self, hash: H, bytes: Arc<Vec<u8>>) {
+        self.insert_column(hash, handlers::playback::BsgColumn::Bytes(bytes));
+    }
+
+    fn insert_column(&self, hash: H, bytes: handlers::playback::BsgColumn) {
         {
             let r = self.blobs.read().unwrap_or_else(|e| e.into_inner());
             if r.contains_key(&hash) {
@@ -220,6 +224,10 @@ struct LiveIkSession {
     by_name: HashMap<String, usize>,
 }
 
+mod native_transform;
+mod sequencer;
+mod viewport;
+
 type CachedBmotEntry = (ClipChunkRef, Arc<Vec<u8>>);
 
 #[derive(Default)]
@@ -240,10 +248,15 @@ pub(crate) struct ActorBku2Cache {
     rigid_meshes: BTreeMap<(String, [u8; 16], usize, usize), handlers::playback::BsgSplitMesh>,
     bmot_chunks: BTreeMap<(String, [u8; 32]), Vec<CachedBmotEntry>>,
     live_ik: Option<LiveIkSession>,
+    viewport: viewport::Cache,
+    viewport_graphs: HashMap<(Handle,Handle),Arc<ba_scene_graph::Snapshot>>,
+    viewport_graph_revision: u64,
+    sequencer: handlers::render::SequencerPlayback,
 }
 
 pub(crate) struct Bku2SceneSample {
     pub rev: u64,
+    viewport: Option<viewport::Sample>,
     pub body: SceneStateBody,
     pub refs: Vec<BlobRef>,
     pub candidate_inlines: Vec<(H, BlobKind, Arc<Vec<u8>>)>,
@@ -275,6 +288,9 @@ pub(crate) enum Bku2ActorReq {
     SampleScene {
         trace_id: u64,
         req_id: u64,
+        viewport: bool,
+        corner_stream: bool,
+        window:Option<u64>,
         reply: Sender<Result<Bku2SceneSample, String>>,
     },
     SampleTimeline {
@@ -339,6 +355,21 @@ pub(crate) enum Bku2ActorReq {
         seq: u64,
         reply: Sender<Result<PreviewRgbaSample, String>>,
     },
+    ViewportRender {
+        request: bku2::viewport::Render,
+        reply: Sender<Result<PreviewRgbaSample, String>>,
+    },
+    NativeTransform {
+        request:bku2::transform::Request,
+        gesture:Arc<Mutex<Option<native_transform::Gesture>>>,
+        connection:Arc<SharedWriter>,
+        reply:Sender<Result<(u64,Vec<u8>),String>>,
+    },
+    Sequencer {
+        request: sequencer::Request,
+        cancelled: Arc<AtomicBool>,
+        reply: Sender<Result<(u64, Vec<u8>), String>>,
+    },
 }
 
 fn ortho_mat3(m: Mat3) -> Mat3 {
@@ -377,11 +408,12 @@ fn push_mesh_blobs(
     inlines: &mut Vec<(H, BlobKind, Arc<Vec<u8>>)>,
     seen: &mut HashSet<H>,
 ) -> BsgMeshRef {
-    let mut reg = |hash: H, kind: BlobKind, data: &Arc<Vec<u8>>| {
+    use handlers::playback::BsgColumn;
+    let mut reg = |hash: H, kind: BlobKind, data: &BsgColumn| {
         if data.is_empty() {
             return;
         }
-        cas.insert(hash, Arc::clone(data));
+        cas.insert_column(hash, data.clone());
         if seen.insert(hash) {
             refs.push(BlobRef {
                 hash,
@@ -389,20 +421,26 @@ fn push_mesh_blobs(
                 len: data.len() as u64,
                 prio: PRIO_BULK,
             });
-            inlines.push((hash, kind, Arc::clone(data)));
+            if data.len() <= DEFAULT_INLINE_LIMIT as usize {
+                let bytes = match data {
+                    BsgColumn::Bytes(bytes) => bytes.clone(),
+                    BsgColumn::Slab(_) => Arc::new(data.to_vec()),
+                };
+                inlines.push((hash, kind, bytes));
+            }
         }
     };
     reg(split.pos_hash, BlobKind::BsgPositions, &split.pos_bytes);
     reg(split.norm_hash, BlobKind::BsgNormals, &split.norm_bytes);
     reg(split.idx_hash, BlobKind::BsgIndices, &split.idx_bytes);
     if let Some(ref uv) = split.uv_bytes {
-        reg(split.uv_hash, BlobKind::BsgUv, uv);
+        reg(split.uv_hash, BlobKind::BsgUv, &BsgColumn::Bytes(uv.clone()));
     }
-    reg(split.edge_hash, BlobKind::BsgEdgeMask, &split.edge_bytes);
+    reg(split.edge_hash, BlobKind::BsgEdgeMask, &BsgColumn::Bytes(split.edge_bytes.clone()));
 
     BsgMeshRef {
         mesh_hash: split.mesh_hash,
-        vertices: split.vertices,
+        vertices: split.vertices | if split.corner_normals { bku2::BSG_CORNER_NORMALS } else { 0 },
         triangles: split.triangles,
         pos_hash: split.pos_hash,
         pos_len: split.pos_bytes.len() as u32,
@@ -1267,13 +1305,17 @@ impl ActorBku2Cache {
         rev: u64,
         trace_id: u64,
         req_id: u64,
+        wants_viewport:bool,
+        corner_stream: bool,
+        window_id:Option<u64>,
     ) -> Result<Bku2SceneSample, String> {
         let mut span = SpanGuard::start(kinds::DAEMON_BSG1_PUBLISH, trace_id, req_id);
 
         // 1. Refresh `MeshRest` + `SkinWeights` ONLY if structural signature of an ARMATURE-skinned mesh changed!
-        let skin_sigs = handlers::playback::skinned_object_signatures(engine);
-        self.skinned_meshes
-            .retain(|name, _| skin_sigs.contains_key(name));
+        let skin_sigs = if wants_viewport { BTreeMap::new() } else { handlers::playback::skinned_object_signatures(engine) };
+        if !wants_viewport {
+            self.skinned_meshes.retain(|name, _| skin_sigs.contains_key(name));
+        }
         let need_rest_eval = skin_sigs.iter().any(|(name, sig)| {
             self.skinned_meshes
                 .get(name)
@@ -1296,21 +1338,39 @@ impl ActorBku2Cache {
             self.rigid_doc_gen = doc_gen;
         }
 
-        // Only flush deferred BSG1 evaluation if the scene contains non-skinned meshes.
+        // Viewport non-mesh geometry also reads the authored frame. The BSG
+        // stream only needs the flush for non-skinned meshes.
         if engine.has_deferred_eval() {
-            let need_bsg_meshes = engine.document().ids("OB").any(|ob| {
-                matches!(
-                    ObjectType::from_raw(ob.int("type") as i16),
-                    ObjectType::Mesh
-                ) && !self.skinned_meshes.contains_key(ob.id_name())
-            });
-            if need_bsg_meshes {
-                let _ = engine.flush_deferred_eval();
+            if wants_viewport {
+                engine.flush_deferred_eval().map_err(|error|error.to_string())?;
+            } else if engine.document().ids("OB").any(|ob| {
+                ObjectType::from_raw(ob.int("type") as i16)==ObjectType::Mesh
+                    && !self.skinned_meshes.contains_key(ob.id_name())
+            }) {
+                let _=engine.flush_deferred_eval();
             }
         }
-        let graph = engine.snapshot();
-        let file = engine.document();
-        let scene_h = engine.active_scene().map_err(|e| e.to_string())?;
+        let window=if let Some(id)=window_id {
+            Some(engine.screen_window_from_token(id).ok_or("The viewport window no longer exists")?)
+        }else if wants_viewport{engine.screen_window()}else{None};
+        let scene_h;
+        let layer_h;
+        let graph=if let Some(window)=window {
+            (scene_h,layer_h)=engine.screen_scene_and_layer(window).map_err(|error|error.to_string())?;
+            if self.viewport_graph_revision!=rev {
+                self.viewport_graph_revision=rev;self.viewport_graphs.clear();
+            }
+            match self.viewport_graphs.entry((scene_h,layer_h)) {
+                std::collections::hash_map::Entry::Occupied(entry)=>entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry)=>entry.insert(
+                    engine.screen_evaluated_view(scene_h,layer_h).map_err(|error|error.to_string())?).clone(),
+            }
+        }else{
+            scene_h=engine.active_scene().map_err(|error|error.to_string())?;
+            layer_h=engine.view_layer().map_err(|error|error.to_string())?;
+            engine.snapshot()
+        };
+        let file=engine.document();
         let scene = engine.value(scene_h).map_err(|e| e.to_string())?;
 
         let frame = scene.int("r.cfra") as i32;
@@ -1328,27 +1388,36 @@ impl ActorBku2Cache {
             .filter(|s| !s.is_empty());
 
         let mut entity_transforms = BTreeMap::<String, Mat4>::new();
+        let mut viewport_meshes = HashMap::new();
         for entity in ba_core::scene::entities(&graph) {
             if let Some(raw) = graph.bytes(entity.name)
                 && let Some(name) = handlers::watch::decode_entity_name(raw)
             {
+                if wants_viewport && entity.geometry != [0; 16] && entity.visibility != 0 {
+                    if let Some(record)=graph.mesh(entity.geometry) {
+                        viewport_meshes.insert(name.clone(),(entity.id,record));
+                    }
+                }
                 entity_transforms.insert(name, handlers::watch::affine_to_mat4(&entity.transform));
             }
         }
 
-        let mut membership =
-            handlers::watch::collection_memberships(file, scene.ptr("master_collection"));
-        let mut entries = Vec::new();
-        for ob in file.ids("OB") {
-            let name = ob.id_name().to_owned();
-            if !membership.contains_key(&name) {
-                continue;
-            }
-            let kind = ObjectType::from_raw(ob.int("type") as i16)
-                .as_str()
-                .to_owned();
-            entries.push((ob.old(), kind, name));
+        fn entry(ob:ba_blend::Value<'_>)->(u64,&'static str,&str){
+            (ob.old(),ObjectType::from_raw(ob.int("type") as i16).as_str(),ob.id_name())
         }
+        let mut membership=if wants_viewport{Default::default()}else{
+            handlers::watch::collection_memberships(file,scene.ptr("master_collection"))
+        };
+        let entries:Vec<_>=if wants_viewport{
+            let layer=engine.value(layer_h).map_err(|error|error.to_string())?;
+            let mut entries:Vec<_>=layer.list("object_bases").filter_map(|base|base.follow("object")).map(entry).collect();
+            if let Some(camera)=scene.follow("camera").filter(|camera|!entries.iter().any(|entry|entry.0==camera.old())){
+                entries.push(entry(camera));
+            }
+            entries
+        }else{
+            file.ids("OB").filter(|ob|membership.contains_key(ob.id_name())).map(entry).collect()
+        };
 
         let mut strings: Vec<String> = Vec::new();
         let mut str_ids: HashMap<String, u32> = HashMap::new();
@@ -1363,8 +1432,8 @@ impl ActorBku2Cache {
             }
         };
 
-        let mut bin_entities = Vec::with_capacity(entries.len());
-        for &(addr, ref kind_str, ref name) in &entries {
+        let mut bin_entities=Vec::new();
+        for &(addr,kind_str,name) in entries.iter().filter(|_|!wants_viewport) {
             let parent_sid = file
                 .get(addr)
                 .and_then(|ob| ob.follow("parent"))
@@ -1393,8 +1462,8 @@ impl ActorBku2Cache {
         let eval_cameras = handlers::watch::evaluated_cameras(&graph);
         let mut active_cam = None;
         let mut cameras = Vec::new();
-        for &(addr, ref kind_str, ref name) in &entries {
-            if kind_str != "CAMERA" {
+        for &(addr,kind_str,name) in &entries {
+            if kind_str!="CAMERA"||wants_viewport&&active_camera_name.as_deref()!=Some(name){
                 continue;
             }
             let Some(ob) = file.get(addr) else { continue };
@@ -1409,7 +1478,7 @@ impl ActorBku2Cache {
                         .map(|m| Mat4::from_cols_array_2d(&m))
                 })
                 .unwrap_or(Mat4::IDENTITY);
-            let eval = eval_cameras.get(name.as_str());
+            let eval=eval_cameras.get(name);
             let lens = eval
                 .map_or_else(|| data.float("lens"), |c| c.lens_mm)
                 .max(1.0);
@@ -1426,7 +1495,7 @@ impl ActorBku2Cache {
             let clip_end = eval
                 .map_or_else(|| data.float("clipend"), |c| c.far)
                 .max(clip_start + 1.0);
-            let is_active = active_camera_name.as_deref() == Some(name.as_str());
+            let is_active=active_camera_name.as_deref()==Some(name);
             let cam = BinCamera {
                 name: intern(name),
                 matrix_world: world.to_cols_array(),
@@ -1443,9 +1512,9 @@ impl ActorBku2Cache {
             cameras.push(cam);
         }
 
-        let has_unskinned_mesh = entries
+        let has_unskinned_mesh = !wants_viewport && entries
             .iter()
-            .any(|(_, k, n)| k == "MESH" && !self.skinned_meshes.contains_key(n));
+            .any(|&(_,kind,name)|kind=="MESH"&&!self.skinned_meshes.contains_key(name));
         let evaluated = if has_unskinned_mesh {
             ba_core::dom::eval::evaluated_meshes(&graph).map_err(|e| e.to_string())?
         } else {
@@ -1461,8 +1530,9 @@ impl ActorBku2Cache {
         let mut refs = Vec::<BlobRef>::new();
         let mut candidate_inlines = Vec::<(H, BlobKind, Arc<Vec<u8>>)>::new();
         let mut seen_blob_hashes = HashSet::<H>::new();
+        if wants_viewport{self.viewport.begin(engine.file_generation(),rev);}
 
-        for &(addr, ref kind_str, ref name) in &entries {
+        for &(addr,kind_str,name) in &entries {
             if kind_str != "MESH" {
                 continue;
             }
@@ -1472,7 +1542,8 @@ impl ActorBku2Cache {
             } else {
                 ob.int("restrictflag")
             };
-            if vis_flag & (1 | 4) != 0 || matches!(ob.int("dt"), 1 | 2) {
+            let hide_bits=if wants_viewport {1} else {1|4};
+            if vis_flag&hide_bits!=0 || matches!(ob.int("dt"),1|2) || wants_viewport && ob.int("mode")&(1|4|8)!=0 {
                 continue;
             }
 
@@ -1483,7 +1554,7 @@ impl ActorBku2Cache {
                     .unwrap_or(1.0)
             });
 
-            if let Some((_, split_mesh, split_skin)) = self.skinned_meshes.get(name) {
+            if let Some((_, split_mesh, split_skin)) = self.skinned_meshes.get(name).filter(|_|!wants_viewport) {
                 let world = entity_transforms
                     .get(name)
                     .copied()
@@ -1535,31 +1606,38 @@ impl ActorBku2Cache {
                 continue;
             }
 
-            let Some(&eval_mesh) = eval_by_name.get(name.as_str()) else {
-                continue;
-            };
-            if eval_mesh.visibility == 0
-                || eval_mesh.positions.is_empty()
-                || eval_mesh.triangles.is_empty()
-            {
-                continue;
-            }
-            let rkey = (
-                name.clone(),
-                eval_mesh.geometry,
-                eval_mesh.positions.len(),
-                eval_mesh.triangles.len(),
-            );
-            let split_mesh = if let Some(cached) = self.rigid_meshes.get(&rkey) {
-                cached.clone()
+            let authored_id=(ob.list("modifiers").next().is_none() && ob.ptr("data")!=0).then(||ob.ptr("data"));
+            let split_mesh = if wants_viewport {
+                let Some((entity,record))=viewport_meshes.get(name) else {continue;};
+                if record.vertices == 0 || record.triangles == 0 {continue;}
+                let key=viewport::SurfaceKey {positions:record.positions,indices:record.indices,normals:record.normals,
+                    tri_flags:record.tri_flags,split_normals:record.flags&1!=0,
+                    corner_stream: corner_stream && record.flags & 1 != 0,
+                    authored:authored_id.and_then(|id|file.id_revision(id).map(|rev|(id,rev)))};
+                let direct = handlers::playback::uses_viewport_columns(&graph, record, key.corner_stream);
+                self.viewport.surface(key, file, record.vertices as usize, direct, |edges| {
+                    // Only the source positions and polygon rings are used for edge masks.
+                    let authored = if edges.is_none() {
+                        authored_id.and_then(|id| {
+                            if direct { engine.prepare_viewport_position_rows(id); }
+                            file.mesh_for_weight_paint(id).ok()
+                        })
+                    } else { None };
+                    handlers::playback::split_viewport_mesh(
+                        &graph, *entity, record, authored.as_ref(), key.corner_stream, edges,
+                    )
+                })?
             } else {
-                let authored = (ob.list("modifiers").next().is_none() && ob.ptr("data") != 0)
-                    .then(|| file.mesh(ob.ptr("data")).ok())
-                    .flatten();
-                let built =
-                    handlers::playback::split_evaluated_mesh(&graph, eval_mesh, authored.as_ref())?;
-                self.rigid_meshes.insert(rkey, built.clone());
-                built
+                let Some(&mesh)=eval_by_name.get(name).filter(|mesh|mesh.visibility!=0
+                    && !mesh.positions.is_empty() && !mesh.triangles.is_empty()) else {continue;};
+                let key=(name.to_owned(),mesh.geometry,mesh.positions.len(),mesh.triangles.len());
+                if let Some(cached)=self.rigid_meshes.get(&key) {cached.clone()}
+                else {
+                    let authored=authored_id.and_then(|id|file.mesh(id).ok());
+                    let built=handlers::playback::split_evaluated_mesh(&graph,mesh,authored.as_ref())?;
+                    self.rigid_meshes.insert(key,built.clone());
+                    built
+                }
             };
 
             if emitted_meshes.insert(split_mesh.mesh_hash) {
@@ -1572,7 +1650,8 @@ impl ActorBku2Cache {
                 );
                 mesh_records.push(mref);
             }
-            let world = handlers::watch::affine_to_mat4(&eval_mesh.transform);
+            let world=if wants_viewport {entity_transforms.get(name).copied().unwrap_or(Mat4::IDENTITY)}
+                else {handlers::watch::affine_to_mat4(&eval_by_name[name].transform)};
             bin_objects.push(BinObject {
                 name: intern(name),
                 matrix: Some(world.to_cols_array()),
@@ -1583,10 +1662,10 @@ impl ActorBku2Cache {
             });
         }
 
-        let blend_path_str = engine.file_path();
-        let blend_path_sid = intern(&blend_path_str);
+        let blend_path_sid=(!wants_viewport).then(||intern(&engine.file_path()));
         // Section bits: 0=entities, 1=frame, 2=start, 3=end, 4=fps, 5=active_camera, 6=cameras, 7=blend_path, 8=subscription
-        let mut sections = 1u32 | 2 | 4 | 8 | 16 | 32 | 128 | 256;
+        let mut sections=2|4|8|16|32|256;
+        if !wants_viewport {sections|=1|128;}
         if !cameras.is_empty() {
             sections |= 64;
         }
@@ -1603,14 +1682,23 @@ impl ActorBku2Cache {
             objects: bin_objects,
             removed: Vec::new(),
             entities: bin_entities,
-            blend_path: Some(blend_path_sid),
-            subscription: Some(rev),
+            blend_path:blend_path_sid,
+            subscription:Some(rev),
             meshes: 0,
         };
 
+        let viewport = if wants_viewport {
+            Some(self.viewport.capture(engine,window,window_id.is_some(),scene_h,layer_h,cas,entries.iter().map(|entry|entry.0),
+                &entity_transforms,frame,&mut refs,&mut seen_blob_hashes)?)
+        } else {
+            None
+        };
         let ov_clip = self.active_clip_override.clone();
-        let (active_clip, clip_chunks, clip_blobs, _) =
-            self.get_or_build_bmot_chunks(engine, cas, ov_clip.as_deref(), trace_id, req_id)?;
+        let (active_clip, clip_chunks, clip_blobs, _) = if wants_viewport {
+            (String::new(), Vec::new(), Vec::new(), false)
+        } else {
+            self.get_or_build_bmot_chunks(engine, cas, ov_clip.as_deref(), trace_id, req_id)?
+        };
         for (h, kind, b) in clip_blobs {
             if seen_blob_hashes.insert(h) {
                 refs.push(BlobRef {
@@ -1622,7 +1710,7 @@ impl ActorBku2Cache {
                 candidate_inlines.push((h, kind, b));
             }
         }
-        let real_scene_actions = collect_real_rig_actions(engine, frame_end.max(1));
+        let real_scene_actions = if wants_viewport { Vec::new() } else { collect_real_rig_actions(engine, frame_end.max(1)) };
         for act in real_scene_actions.iter().take(16) {
             if act.name == active_clip {
                 continue;
@@ -1650,6 +1738,7 @@ impl ActorBku2Cache {
         span.set_args(mesh_records.len() as u32, self.mesh_rest_evals as u32);
         Ok(Bku2SceneSample {
             rev,
+            viewport,
             body: SceneStateBody {
                 delta,
                 mesh_records,
@@ -2914,10 +3003,10 @@ pub(crate) fn handle_actor_req(
         Bku2ActorReq::SampleScene {
             trace_id,
             req_id,
-            reply,
+            viewport,corner_stream,window,reply,
         } => {
             let rev = cur_rev();
-            let res = cache.sample_scene(engine, &shared.bku2_blobs, rev, trace_id, req_id);
+            let res = cache.sample_scene(engine,&shared.bku2_blobs,rev,trace_id,req_id,viewport,corner_stream,window);
             let _ = reply.send(res);
         }
         Bku2ActorReq::SampleTimeline {
@@ -3076,6 +3165,58 @@ pub(crate) fn handle_actor_req(
                 });
             let _ = reply.send(res);
         }
+        Bku2ActorReq::Sequencer { request, cancelled, reply } => {
+            let result = handlers::jobs::with_request_cancel(cancelled, || {
+                if handlers::jobs::is_cancelled() {
+                    return Err("sequencer request cancelled".into());
+                }
+                request.render(&mut cache.sequencer, engine).map(|bytes| (cur_rev(), bytes))
+            });
+            let _ = reply.send(result);
+        }
+        Bku2ActorReq::NativeTransform {request,gesture,connection,reply}=>{
+            let result=(||{
+                if connection.is_closed(){return Err("Transform connection closed".into());}
+                let rev=cur_rev();
+                let before=engine.authored_rev();
+                let mut gesture=gesture.lock().unwrap_or_else(|error|error.into_inner());
+                let result=native_transform::execute(&mut gesture,request,engine,rev)?;
+                let rev=if engine.authored_rev()!=before {
+                    state.record_external_edit();
+                    playback.invalidate();
+                    bump_rev_animator()
+                } else {rev};
+                Ok((rev,result))
+            })();
+            let _=reply.send(result);
+        }
+        Bku2ActorReq::ViewportRender { request, reply } => {
+            let [width, height] = request.size;
+            let params = json!({
+                "width": width, "height": height,
+                "viewport": {
+                    "matrix_world": request.camera_to_world, "fov_v": request.vertical_fov,
+                    "clip_start": request.clip[0], "clip_end": request.clip[1],
+                    "ortho_scale":request.ortho_scale,"material":request.material,"area":request.area,"window":request.window,
+                    "area_token":request.area_token,
+                },
+            });
+            let result=(||{
+                let mut scoped=if let Some(token)=request.window {
+                    let window=engine.screen_window_from_token(token).ok_or("The viewport window no longer exists")?;
+                    if let Some(token)=request.area_token
+                        && engine.screen_active(Some(window)).and_then(|screen|engine.collection_items(screen,"areas").ok())
+                            .is_none_or(|areas|!areas.iter().any(|area|area.token()==token)){
+                        return Err("The viewport area no longer exists".to_owned());
+                    }
+                    engine.screen_render_view(window).map_err(|error|error.to_string())?
+                }else{None};
+                handlers::render::watch_preview_rgba8(scoped.as_mut().unwrap_or(engine),config,4,&params)
+                    .map(|(width,height,rgba)|PreviewRgbaSample{rev:cur_rev(),width,height,rgba})
+                    .map_err(|error|error.to_string())
+            })();
+            let _ = reply.send(result);
+        }
         Bku2ActorReq::CyclesPreview {
             width,
             height,
@@ -3217,6 +3358,7 @@ impl SharedWriter {
     }
 
     fn close(&self) {
+        let _scheduler = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         self.closed.store(true, Ordering::Release);
         self.wake.notify_all();
     }
@@ -3230,15 +3372,25 @@ struct TopicSub {
     last_push: Option<Instant>,
 }
 
+struct ViewportPublished {
+    revision: u64,
+    objects: HashMap<u64, bku2::viewport::Object>,
+    rendered_objects: HashMap<String, BinObject>,
+    meshes: HashMap<H, BsgMeshRef>,
+    references: HashSet<H>,
+}
+
 struct ConnState {
     #[cfg_attr(not(unix), allow(dead_code))]
     peer_caps: u32,
     inline_limit: usize,
     authorized_refs: Mutex<HashSet<H>>,
+    viewport: Mutex<Option<ViewportPublished>>,
+    transform:Arc<Mutex<Option<native_transform::Gesture>>>,
     sent_inline: Mutex<HashSet<H>>,
     cancelled_reqs: Mutex<HashSet<u64>>,
+    sequencer: sequencer::Pending,
     subs: Mutex<BTreeMap<Topic, TopicSub>>,
-    subs_wake: Condvar,
     acked_seq: AtomicU64,
     ephemeral_seq: AtomicU64,
     idempotency: Mutex<Vec<([u8; 16], Reply)>>,
@@ -3253,10 +3405,12 @@ impl ConnState {
             peer_caps,
             inline_limit: (peer_inline_limit.min(DEFAULT_INLINE_LIMIT) as usize).min(65_536),
             authorized_refs: Mutex::new(HashSet::new()),
+            viewport: Mutex::new(None),
+            transform:Arc::new(Mutex::new(None)),
             sent_inline: Mutex::new(HashSet::new()),
             cancelled_reqs: Mutex::new(HashSet::new()),
+            sequencer: sequencer::Pending::default(),
             subs: Mutex::new(BTreeMap::new()),
-            subs_wake: Condvar::new(),
             acked_seq: AtomicU64::new(0),
             ephemeral_seq: AtomicU64::new(1),
             idempotency: Mutex::new(Vec::new()),
@@ -3421,6 +3575,9 @@ pub(crate) fn serve_direct(
                 }
                 Frame::Action(action) => {
                     handlers::session::mark_work();
+                    if conn.peer_caps & bku2::CAP_SEQUENCER != 0 && sequencer::is_media_action(action.op) {
+                        conn.sequencer.replace(&action);
+                    }
                     if act_tx.send(action).is_err() {
                         break;
                     }
@@ -3438,9 +3595,10 @@ pub(crate) fn serve_direct(
             }
         }
 
+        conn.sequencer.close();
         drop(act_tx);
         out.close();
-        conn.subs_wake.notify_all();
+        let _revision = shared.scene_revision.lock().unwrap_or_else(|e| e.into_inner());
         shared.changed.notify_all();
     });
 }
@@ -3492,9 +3650,8 @@ fn writer_loop(
                         }
                         sched = out
                             .wake
-                            .wait_timeout(sched, Duration::from_millis(100))
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
+                            .wait(sched)
+                            .unwrap_or_else(|e| e.into_inner());
                     }
                     Err(_) => return,
                 }
@@ -3503,12 +3660,16 @@ fn writer_loop(
         let Some(chunk) = next_chunk else {
             break;
         };
+        let wire_start = (chunk.header.frame_kind == bku2::FrameKind::Reply && chunk.payload.len() >= 1 << 20)
+            .then(native_transform::modal_clock).flatten();
         #[cfg(unix)]
         let write_res = bku2::write_chunk_unix(&sock, &chunk);
         #[cfg(not(unix))]
         let write_res = chunk.write_to(&mut sock);
+        native_transform::record_time("large-reply-wire", wire_start);
         if write_res.is_err() {
             out.close();
+            ba_protocol::transport::interrupt(&sock,std::net::Shutdown::Both);
             break;
         }
     }
@@ -3552,7 +3713,6 @@ fn handle_control(
             }
             // Push immediate initial snapshot for this topic!
             let _ = push_topic_snapshot(topic, &subject, base_rev, 0, conn, out, shared, tx);
-            conn.subs_wake.notify_all();
         }
         Control::Unsubscribe { topic, .. } => {
             let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3567,10 +3727,12 @@ fn handle_control(
             }
         }
         Control::Cancel { req_id } => {
-            conn.cancelled_reqs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(req_id);
+            if !conn.sequencer.cancel(req_id) && req_id > conn.acked_seq.load(Ordering::Acquire) {
+                conn.cancelled_reqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(req_id);
+            }
             out.cancel_request(req_id);
         }
         Control::Release {
@@ -3681,18 +3843,90 @@ fn handle_get_blobs(
         }
 
         let start = item.offset as usize;
-        let end = start + slice_len as usize;
+        let len = slice_len as usize;
+        let data = match &blob.bytes {
+            handlers::playback::BsgColumn::Bytes(bytes) => bytes[start..start + len].to_vec(),
+            handlers::playback::BsgColumn::Slab(slab) => {
+                let mut data = vec![0; len];
+                slab.read_at(start, &mut data).expect("validated CAS slice");
+                data
+            }
+        };
         let frame = Frame::BlobData(BlobData {
             req_id: req.req_id,
             hash: item.hash,
             offset: item.offset,
             total_len,
             encoding: 0,
-            payload: BlobPayload::Inline(blob.bytes[start..end].to_vec()),
+            payload: BlobPayload::Inline(data),
         });
         let _ = out.enqueue_with_prio(&frame, delivery_prio, Some(req.req_id));
     }
     span.set_bytes(served_bytes);
+}
+
+fn viewport_column_patches(
+    cas: &BlobCas, previous: &ViewportPublished, next: &ViewportPublished, scene: &SceneStateBody,
+) -> Vec<bku2::viewport::ColumnPatch> {
+    use bku2::viewport::{ColumnPatch, COLUMN_PATCH_BUDGET, COLUMN_PATCH_PAGE};
+    let mut budget = COLUMN_PATCH_BUDGET;
+    const _: () = assert!(COLUMN_PATCH_PAGE == ba_scene_graph::COLUMN_PAGE_BYTES);
+    let mut patches = Vec::new();
+    let mut seen = HashSet::new();
+    for new in &scene.delta.objects {
+        let Some(target) = new.hash else { continue };
+        let name = &scene.delta.strings[new.name as usize];
+        let Some(source) = previous.rendered_objects.get(name).and_then(|o| o.hash) else { continue };
+        let (Some(new), Some(old)) = (next.meshes.get(&target), previous.meshes.get(&source)) else { continue };
+        if old.idx_hash != new.idx_hash || old.vertices != new.vertices { continue; }
+        for (base, target, len) in [
+            (old.pos_hash, new.pos_hash, new.pos_len),
+            (old.norm_hash, new.norm_hash, new.norm_len),
+        ] {
+            let len = len as usize;
+            if base == target || budget < COLUMN_PATCH_PAGE + 76
+                || previous.references.contains(&target) || !seen.insert(target)
+            {
+                continue;
+            }
+            let (Some(base_blob), Some(target_blob)) = (cas.get(&base), cas.get(&target)) else { continue; };
+            let (handlers::playback::BsgColumn::Slab(old), handlers::playback::BsgColumn::Slab(new)) =
+                (&base_blob.bytes, &target_blob.bytes) else { continue; };
+            if old.entry.byte_len as usize != len || new.entry.byte_len as usize != len { continue; }
+            let mut pages = Vec::new();
+            let mut available = budget - 68;
+            let complete = new.visit_column_pages(old, |offset, bytes| {
+                let Some(remaining) = available.checked_sub(8 + bytes.len()) else { return false; };
+                available = remaining;
+                pages.push((offset as u32, bytes.to_vec()));
+                true
+            });
+            if std::env::var_os("BA_MESH_PAGE_TRACE").is_some_and(|value| value == "1") {
+                eprintln!("BA_MESH_PAGES transfer len={len} complete={complete:?} pages={}", pages.len());
+            }
+            if complete == Some(true) && !pages.is_empty() {
+                budget = available;
+                patches.push(ColumnPatch { base, target, pages });
+            }
+        }
+    }
+    patches
+}
+
+fn compact_viewport_strings(delta:&mut Delta) {
+    let mut previous=std::mem::take(&mut delta.strings);
+    let mut remapped=HashMap::new();
+    let mut remap=|name:&mut u32| {
+        *name=*remapped.entry(*name).or_insert_with(||{
+            let index=delta.strings.len() as u32;
+            delta.strings.push(std::mem::take(&mut previous[*name as usize]));
+            index
+        });
+    };
+    for object in &mut delta.objects {remap(&mut object.name);}
+    for camera in &mut delta.cameras {remap(&mut camera.name);}
+    if let Some(camera)=&mut delta.camera {remap(&mut camera.name);}
+    for name in &mut delta.removed {remap(name);}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3710,11 +3944,23 @@ fn push_topic_snapshot(
         .unwrap_or(ActorRole::Animator);
 
     match topic {
+        Topic::SceneRevision => {
+            let rev = *shared.scene_revision.lock().unwrap();
+            out.enqueue(&Frame::State(StateFrame {
+                topic, rev, base_rev, acked_seq: 0, trace_id, actor_role: role,
+                superseded: 0, body: Vec::new(), refs: Vec::new(), inline: Vec::new(),
+            }))?;
+            Ok(rev)
+        }
         Topic::Scene => {
+            let scope=bku2::viewport::subject_window(subject).filter(|_|conn.peer_caps&bku2::CAP_VIEWPORT!=0);
             let (reply_tx, reply_rx) = mpsc::channel();
             tx.send(ActorMsg::Bku2(Bku2ActorReq::SampleScene {
                 trace_id,
                 req_id: 0,
+                viewport:scope.is_some(),
+                corner_stream: conn.peer_caps & bku2::CAP_VIEWPORT_CORNER_NORMALS != 0,
+                window:scope.flatten(),
                 reply: reply_tx,
             }))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
@@ -3722,18 +3968,57 @@ fn push_topic_snapshot(
                 .recv()
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
                 .map_err(io::Error::other)?;
-            let body = sample.body.encode()?;
-            let sf = conn.authorize_and_pack_state(
-                Topic::Scene,
-                sample.rev,
-                base_rev,
-                trace_id,
-                role,
-                body,
-                sample.refs,
-                sample.candidate_inlines,
-            );
-            out.enqueue(&Frame::State(sf))?;
+            if let Some(viewport) = sample.viewport {
+                let mut last = conn.viewport.lock().unwrap();
+                if base_rev != 0 && last.as_ref().is_some_and(|p| p.revision >= sample.rev) {
+                    return Ok(sample.rev);
+                }
+                let previous = last.as_ref().filter(|_| base_rev != 0);
+                let mut scene = sample.body;
+                let next = ViewportPublished {
+                    revision: sample.rev,
+                    objects: viewport.objects.into_iter().map(|o| (o.id,o)).collect(),
+                    rendered_objects: scene.delta.objects.iter().map(|o| {
+                        let mut row=o.clone();
+                        row.name=0;
+                        (scene.delta.strings[o.name as usize].clone(),row)
+                    }).collect(),
+                    meshes: scene.mesh_records.iter().map(|m|(m.mesh_hash,m.clone())).collect(),
+                    references: sample.refs.iter().map(|b|b.hash).collect(),
+                };
+                let removed = previous.into_iter().flat_map(|p|p.objects.keys()).filter(|id|!next.objects.contains_key(*id)).copied().collect();
+                let objects = next.objects.values().filter(|o|previous.and_then(|p|p.objects.get(&o.id))!=Some(*o)).cloned().collect();
+                if let Some(previous)=previous {
+                    let strings=&scene.delta.strings;
+                    scene.delta.objects.retain(|object| {
+                        let name=&strings[object.name as usize];
+                        next.rendered_objects.get(name)!=previous.rendered_objects.get(name)
+                    });
+                    for name in previous.rendered_objects.keys().filter(|name|!next.rendered_objects.contains_key(*name)) {
+                        let sid=u32::try_from(scene.delta.strings.len()).map_err(io::Error::other)?;
+                        scene.delta.strings.push(name.clone());
+                        scene.delta.removed.push(sid);
+                    }
+                    scene.mesh_records.retain(|m|!previous.meshes.contains_key(&m.mesh_hash));
+                    compact_viewport_strings(&mut scene.delta);
+                }
+                let refs=sample.refs.into_iter().filter(|b|previous.is_none_or(|p|!p.references.contains(&b.hash))).collect();
+                let column_patches = if conn.peer_caps & bku2::CAP_VIEWPORT_COLUMN_PATCHES != 0 {
+                    previous.map_or_else(Vec::new, |previous| viewport_column_patches(&shared.bku2_blobs, previous, &next, &scene))
+                } else { Vec::new() };
+                let body = bku2::viewport::State { scene, objects, removed, full: previous.is_none(),
+                    cursor: viewport.cursor, select_mode: viewport.select_mode,mode_transfer:viewport.mode_transfer,
+                    areas:viewport.areas,rulers:viewport.rulers, column_patches }.encode()?;
+                let sf = conn.authorize_and_pack_state(Topic::Scene,sample.rev,previous.map_or(0,|p|p.revision),
+                    trace_id,role,body,refs,sample.candidate_inlines);
+                out.enqueue(&Frame::State(sf))?;
+                *last = Some(next);
+            } else {
+                let body = sample.body.encode()?;
+                let sf = conn.authorize_and_pack_state(Topic::Scene, sample.rev, base_rev, trace_id, role,
+                    body, sample.refs, sample.candidate_inlines);
+                out.enqueue(&Frame::State(sf))?;
+            }
             Ok(sample.rev)
         }
         Topic::AnimTimeline => {
@@ -3817,30 +4102,25 @@ fn subscription_push_loop(
     tx: Sender<ActorMsg>,
 ) {
     let mut observed_rev = *shared.scene_revision.lock().unwrap();
-    while !out.closed.load(Ordering::Acquire)
-        && !shared.stopping()
-        && !shared.shutdown.load(Ordering::SeqCst)
-    {
+    let mut next_push: Option<Instant> = None;
+    let stopped = || out.is_closed() || shared.stopping() || shared.shutdown.load(Ordering::SeqCst);
+    while !stopped() {
         let current_rev = {
             let guard = shared.scene_revision.lock().unwrap();
-            let (g, _) = shared
-                .changed
-                .wait_timeout_while(guard, Duration::from_millis(100), |r| *r == observed_rev)
-                .unwrap();
-            *g
+            let unchanged = |r: &mut u64| *r == observed_rev && !stopped();
+            match next_push {
+                Some(at) => *shared.changed.wait_timeout_while(
+                    guard, at.saturating_duration_since(Instant::now()), unchanged,
+                ).unwrap().0,
+                None => *shared.changed.wait_while(guard, unchanged).unwrap(),
+            }
         };
-        if out.closed.load(Ordering::Acquire)
-            || shared.stopping()
-            || shared.shutdown.load(Ordering::SeqCst)
-        {
+        if stopped() {
             break;
         }
-        if current_rev == observed_rev {
-            continue;
-        }
         observed_rev = current_rev;
-
-        let due: Vec<(Topic, String, u64)> = {
+        next_push = None;
+        let due = {
             let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let mut list = Vec::new();
@@ -3848,13 +4128,14 @@ fn subscription_push_loop(
                 if sub.last_rev >= current_rev {
                     continue;
                 }
-                if sub.max_hz > 0
-                    && let Some(prev_t) = sub.last_push
+                if sub.max_hz != 0
+                    && let Some(last) = sub.last_push
+                    && let at = last + Duration::from_micros(1_000_000 / u64::from(sub.max_hz))
+                    && at > now
                 {
-                    let min_dt = Duration::from_micros(1_000_000 / u64::from(sub.max_hz).max(1));
-                    if now.saturating_duration_since(prev_t) < min_dt {
-                        continue;
-                    }
+                    // The final revision in a burst must not need another edit to arrive.
+                    next_push = Some(next_push.map_or(at, |next| at.min(next)));
+                    continue;
                 }
                 let prev_rev = sub.last_rev;
                 sub.last_rev = current_rev;
@@ -3870,7 +4151,7 @@ fn subscription_push_loop(
 }
 
 fn is_coalescible_action(a: &Action) -> bool {
-    if a.coalesce_key == 0 {
+    if a.coalesce_key == 0 || sequencer::is_media_action(a.op) {
         return false;
     }
     if a.op == ActionOp::DragHandle.as_u16()
@@ -3932,12 +4213,18 @@ fn action_worker_loop(
             }
         }
 
+        let modal = current.op == ActionOp::NativeTransform.as_u16();
+        let action_start = modal.then(native_transform::modal_clock).flatten();
         let reply = execute_action(&current, &conn, &out, &shared, &tx, &runtime_root);
+        native_transform::record_time("action", action_start);
         if reply.seq == 0 && current.seq != 0 {
             continue;
         }
         conn.acked_seq.fetch_max(current.seq, Ordering::AcqRel);
-        if out.enqueue(&Frame::Reply(reply)).is_err() {
+        let wrap_start = action_start.map(|_| Instant::now());
+        let queued = out.enqueue(&Frame::Reply(reply));
+        native_transform::record_time("reply-wrap-and-queue", wrap_start);
+        if queued.is_err() {
             break;
         }
     }
@@ -3962,7 +4249,7 @@ fn execute_action(
         return Reply::cancelled(action.seq, action.trace_id, cur_rev());
     }
 
-    if let Some(idem_key) = action.idempotency_key {
+    if !sequencer::is_media_action(action.op) && let Some(idem_key) = action.idempotency_key {
         let guard = conn.idempotency.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, prev_reply)) = guard.iter().find(|(k, _)| *k == idem_key) {
             let mut cached = prev_reply.clone();
@@ -4480,6 +4767,61 @@ fn execute_action(
                 }
             }
         }
+        ActionCall::SequencerPreview(request) => {
+            if conn.peer_caps & bku2::CAP_SEQUENCER == 0 {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "INVALID_ARGS", "Sequencer playback was not negotiated")
+            } else {
+                conn.sequencer.execute(sequencer::Request::Preview(request), action, cur_rev, tx)
+            }
+        }
+        ActionCall::SequencerPcm(request) => {
+            if conn.peer_caps & bku2::CAP_SEQUENCER == 0 {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "INVALID_ARGS", "Sequencer playback was not negotiated")
+            } else {
+                conn.sequencer.execute(sequencer::Request::Pcm(request), action, cur_rev, tx)
+            }
+        }
+        ActionCall::SequencerOverview(request) => {
+            if conn.peer_caps & bku2::CAP_SEQUENCER == 0 {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "INVALID_ARGS", "Sequencer playback was not negotiated")
+            } else {
+                conn.sequencer.execute(sequencer::Request::Overview(request), action, cur_rev, tx)
+            }
+        }
+        ActionCall::NativeTransform(request)=>{
+            if conn.peer_caps&bku2::CAP_NATIVE_TRANSFORM==0 {
+                Reply::err(action.seq,action.trace_id,cur_rev(),"INVALID_ARGS","Native transform support was not negotiated")
+            } else {
+                let (reply,receive)=mpsc::channel();
+                let req=Bku2ActorReq::NativeTransform{request,gesture:Arc::clone(&conn.transform),connection:Arc::clone(out),reply};
+                if tx.send(ActorMsg::Bku2(req)).is_err() {
+                    Reply::err(action.seq,action.trace_id,cur_rev(),"SESSION_STOPPING","actor stopped")
+                } else {
+                    match receive.recv() {
+                        Ok(Ok((rev,bytes)))=>Reply::ok(action.seq,action.trace_id,rev,Some(bytes)),
+                        Ok(Err(error))=>Reply::err(action.seq,action.trace_id,cur_rev(),"TRANSFORM_ERROR",error),
+                        Err(_)=>Reply::err(action.seq,action.trace_id,cur_rev(),"SESSION_STOPPING","actor disconnected"),
+                    }
+                }
+            }
+        }
+        ActionCall::ViewportRender(request) => {
+            let (send, receive) = mpsc::channel();
+            if conn.peer_caps & bku2::CAP_VIEWPORT == 0 {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "INVALID_ARGS", "Viewport support was not negotiated")
+            } else if tx.send(ActorMsg::Bku2(Bku2ActorReq::ViewportRender { request, reply: send })).is_err() {
+                Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor stopped")
+            } else {
+                match receive.recv() {
+                    Ok(Ok(sample)) => match ba_ui_rpc::qoi::encode_rgba8(sample.width, sample.height, &sample.rgba, 0) {
+                        Ok(bytes) => Reply::ok(action.seq, action.trace_id, sample.rev, Some(bytes)),
+                        Err(error) => Reply::err(action.seq, action.trace_id, sample.rev, "RENDER_ERROR", error.to_string()),
+                    },
+                    Ok(Err(error)) => Reply::err(action.seq, action.trace_id, cur_rev(), "RENDER_ERROR", error),
+                    Err(_) => Reply::err(action.seq, action.trace_id, cur_rev(), "SESSION_STOPPING", "actor disconnected"),
+                }
+            }
+        }
         ActionCall::CyclesPreview {
             width,
             height,
@@ -4732,7 +5074,7 @@ fn handle_client_ext_ephemeral(
 }
 
 fn finalize_idempotency(action: &Action, conn: &ConnState, reply: Reply) -> Reply {
-    if let Some(idem_key) = action.idempotency_key {
+    if !sequencer::is_media_action(action.op) && let Some(idem_key) = action.idempotency_key {
         let mut guard = conn.idempotency.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 128 {
             guard.remove(0);
@@ -5089,6 +5431,7 @@ fn dispatch_ext_script(
             reply: reply_tx,
             gone,
             scene_replace: false,
+            studio_attached: false,
         })
         .map_err(|_| "actor stopped".to_owned())?;
     }

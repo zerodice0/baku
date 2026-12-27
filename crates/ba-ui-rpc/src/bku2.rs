@@ -14,7 +14,10 @@
 use crate::binary::{self, AnimTrack, BinVal, Delta};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+
+pub mod sequencer;
+pub mod viewport;
+pub mod transform;
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -56,8 +59,14 @@ pub const CAP_REGION_FD: u32 = 0x01;
 pub const CAP_POOL_SLOT: u32 = 0x02;
 pub const CAP_BMOT_CHUNKS: u32 = 0x04;
 pub const CAP_BSG1_SLABS: u32 = 0x08;
-pub const ALL_REMOTE_CAPS: u32 = CAP_BMOT_CHUNKS | CAP_BSG1_SLABS;
-pub const ALL_LOCAL_CAPS: u32 = CAP_REGION_FD | CAP_POOL_SLOT | CAP_BMOT_CHUNKS | CAP_BSG1_SLABS;
+pub const CAP_VIEWPORT: u32 = 0x10;
+pub const CAP_SEQUENCER: u32 = 0x20;
+pub const CAP_SCENE_REVISION: u32 = 0x1000;
+pub const CAP_NATIVE_TRANSFORM: u32 = 0x2000;
+pub const CAP_VIEWPORT_CORNER_NORMALS: u32 = 0x4000;
+pub const CAP_VIEWPORT_COLUMN_PATCHES: u32 = 0x8000;
+pub const ALL_REMOTE_CAPS: u32 = CAP_BMOT_CHUNKS | CAP_BSG1_SLABS | CAP_VIEWPORT | CAP_SEQUENCER | CAP_SCENE_REVISION | CAP_NATIVE_TRANSFORM | CAP_VIEWPORT_CORNER_NORMALS | CAP_VIEWPORT_COLUMN_PATCHES;
+pub const ALL_LOCAL_CAPS: u32 = CAP_REGION_FD | CAP_POOL_SLOT | ALL_REMOTE_CAPS;
 
 /// Priority constants (`ChunkHeader::prio`).
 pub const PRIO_CONTROL: u8 = 100;
@@ -264,7 +273,7 @@ impl ChunkHeader {
     }
 }
 
-/// Subscription & state topic tags (`1..=8`).
+/// Subscription and state topic tags.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Topic {
@@ -277,6 +286,7 @@ pub enum Topic {
     EditSession = 7,
     Logs = 8,
     ExtState = 9,
+    SceneRevision = 10,
 }
 
 impl Topic {
@@ -295,6 +305,7 @@ impl Topic {
             7 => Some(Self::EditSession),
             8 => Some(Self::Logs),
             9 => Some(Self::ExtState),
+            10 => Some(Self::SceneRevision),
             _ => None,
         }
     }
@@ -338,6 +349,7 @@ pub enum BlobKind {
     MeshPack = 8,
     Texture = 9,
     MediaRange = 10,
+    ViewportColumn = 11,
 }
 
 impl BlobKind {
@@ -357,6 +369,7 @@ impl BlobKind {
             8 => Some(Self::MeshPack),
             9 => Some(Self::Texture),
             10 => Some(Self::MediaRange),
+            11 => Some(Self::ViewportColumn),
             _ => None,
         }
     }
@@ -415,6 +428,11 @@ pub enum ActionOp {
     ExtPanelV2 = 17,
     ExtOverlayV2 = 18,
     ExtV2List = 19,
+    ViewportRender = 20,
+    SequencerPreview = 21,
+    SequencerPcm = 22,
+    SequencerOverview = 23,
+    NativeTransform = 48,
 }
 
 impl ActionOp {
@@ -443,6 +461,11 @@ impl ActionOp {
             17 => Some(Self::ExtPanelV2),
             18 => Some(Self::ExtOverlayV2),
             19 => Some(Self::ExtV2List),
+            20 => Some(Self::ViewportRender),
+            21 => Some(Self::SequencerPreview),
+            22 => Some(Self::SequencerPcm),
+            23 => Some(Self::SequencerOverview),
+            48 => Some(Self::NativeTransform),
             _ => None,
         }
     }
@@ -458,6 +481,7 @@ impl ActionOp {
                 | Self::AnimKeysEdit
                 | Self::ExtStateSet
                 | Self::ExtOpCall
+                | Self::NativeTransform
         )
     }
 }
@@ -813,6 +837,10 @@ pub struct StateFrame {
     pub refs: Vec<BlobRef>,
     pub inline: Vec<InlineBlob>,
 }
+
+/// With `CAP_VIEWPORT_CORNER_NORMALS`, this vertex-count flag means the
+/// normal slab follows the triangle-corner index stream, not the point domain.
+pub const BSG_CORNER_NORMALS: u32 = 1 << 31;
 
 /// Split `BSG1` mesh attribute slab references inside `State(Scene)` body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1313,6 +1341,11 @@ pub enum ActionCall {
         max_spp: u16,
         camera: Option<String>,
     },
+    ViewportRender(viewport::Render),
+    SequencerPreview(sequencer::Preview),
+    SequencerPcm(sequencer::Pcm),
+    SequencerOverview(sequencer::Overview),
+    NativeTransform(transform::Request),
     PerfDump,
     SessionList,
     ExtStateGet {
@@ -1355,6 +1388,11 @@ impl ActionCall {
             Self::AnimKeysEdit { .. } => ActionOp::AnimKeysEdit,
             Self::SceneLint { .. } => ActionOp::SceneLint,
             Self::CyclesPreview { .. } => ActionOp::CyclesPreview,
+            Self::ViewportRender(_) => ActionOp::ViewportRender,
+            Self::SequencerPreview(_) => ActionOp::SequencerPreview,
+            Self::SequencerPcm(_) => ActionOp::SequencerPcm,
+            Self::SequencerOverview(_) => ActionOp::SequencerOverview,
+            Self::NativeTransform(_) => ActionOp::NativeTransform,
             Self::PerfDump => ActionOp::PerfDump,
             Self::SessionList => ActionOp::SessionList,
             Self::ExtStateGet { .. } => ActionOp::ExtStateGet,
@@ -1440,6 +1478,11 @@ impl ActionCall {
                 e.u16(*max_spp);
                 e.option(camera, |e, c| e.str(c))?;
             }
+            Self::ViewportRender(request) => request.encode(&mut e)?,
+            Self::SequencerPreview(request) => request.encode(&mut e)?,
+            Self::SequencerPcm(request) => request.encode(&mut e)?,
+            Self::SequencerOverview(request) => request.encode(&mut e)?,
+            Self::NativeTransform(request) => request.encode(&mut e)?,
             Self::ExtStateGet { entity, slot_id } => {
                 e.str(entity)?;
                 e.str(slot_id)?;
@@ -1553,6 +1596,11 @@ impl ActionCall {
                 max_spp: d.u16()?,
                 camera: d.option(|d| d.str())?,
             },
+            ActionOp::ViewportRender => Self::ViewportRender(viewport::Render::decode(&mut d)?),
+            ActionOp::SequencerPreview => Self::SequencerPreview(sequencer::Preview::decode(&mut d)?),
+            ActionOp::SequencerPcm => Self::SequencerPcm(sequencer::Pcm::decode(&mut d)?),
+            ActionOp::SequencerOverview => Self::SequencerOverview(sequencer::Overview::decode(&mut d)?),
+            ActionOp::NativeTransform => Self::NativeTransform(transform::Request::decode(&mut d)?),
             ActionOp::PerfDump => Self::PerfDump,
             ActionOp::SessionList => Self::SessionList,
             ActionOp::ExtStateGet => Self::ExtStateGet {
@@ -1685,7 +1733,8 @@ impl Frame {
                 | Topic::StudioPanel
                 | Topic::StudioOverlay
                 | Topic::AnimTimeline
-                | Topic::ExtState => PRIO_INTERACTIVE,
+                | Topic::ExtState
+                | Topic::SceneRevision => PRIO_INTERACTIVE,
                 Topic::CyclesLive | Topic::FarmWatch | Topic::EditSession | Topic::Logs => {
                     PRIO_OUTPUT
                 }
@@ -2115,7 +2164,7 @@ struct QueuedTransfer {
     prio: u8,
     lane: Lane,
     stream_id: u32,
-    payload: Arc<Vec<u8>>,
+    payload: Vec<u8>,
     offset: usize,
     #[cfg(unix)]
     scm_fd: Option<OwnedFd>,
@@ -2170,7 +2219,7 @@ impl PriorityScheduler {
         prio: u8,
         req_id: Option<u64>,
     ) -> io::Result<u32> {
-        let payload = Arc::new(frame.encode_payload()?);
+        let payload = frame.encode_payload()?;
         let lane = lane_for_prio(prio);
         let stream_id = self.alloc_stream_id();
         self.lanes[lane.as_u8() as usize].push_back(QueuedTransfer {
@@ -2195,7 +2244,7 @@ impl PriorityScheduler {
         req_id: Option<u64>,
         fd: OwnedFd,
     ) -> io::Result<u32> {
-        let payload = Arc::new(frame.encode_payload()?);
+        let payload = frame.encode_payload()?;
         let lane = lane_for_prio(prio);
         check(
             lane != Lane::Bulk || payload.len() <= BULK_MAX_CHUNK_LEN,
@@ -2257,7 +2306,12 @@ impl PriorityScheduler {
             if scm_fd.is_some() {
                 flags |= CHUNK_FLAG_HAS_SCM_FD;
             }
-            let slice = front.payload[front.offset..end].to_vec();
+            // Complete interactive replies already own their wire buffer.
+            let slice = if front.offset == 0 && end == total {
+                std::mem::take(&mut front.payload)
+            } else {
+                front.payload[front.offset..end].to_vec()
+            };
             let header = ChunkHeader {
                 frame_kind: front.frame_kind,
                 prio: front.prio,

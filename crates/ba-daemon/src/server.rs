@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod bku2_ext;
 pub(crate) mod bku2_session;
 mod session_rpc;
+pub(crate) mod studio;
 
 pub(crate) enum Work {
     Command(Admitted),
@@ -67,7 +68,12 @@ pub(crate) enum ActorMsg {
         /// A scene-replacing open/reset admitted while no job was queued: it runs before any job
         /// queued since, so no job is ever wiped by it.
         scene_replace: bool,
+        studio_attached: bool,
     },
+    StudioCancelFile(String),
+    StudioJobs { cancel: Option<u64>, reply: Sender<Result<Value, CommandError>> },
+    /// Interface records for Studio; no `reply` only starts the interface VM.
+    StudioUi { requests: Vec<Value>, reply: Option<Sender<Result<Value, CommandError>>> },
     /// Authenticated supervisor probe. Only the actor knows whether the
     /// document is clean, and only while admission is closed is that stable.
     ParkClean {
@@ -876,6 +882,7 @@ fn connection_loop(
 
     use std::io::Read;
     let mut first = true;
+    let mut studio = None;
     while !shared.shutdown.load(Ordering::SeqCst) {
         let request = if first {
             first = false;
@@ -945,6 +952,67 @@ fn connection_loop(
             let resp =
                 Response::err(request_id.clone(), error.to_body(), ms(started)).with_build(build());
             if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if req.cmd == "session.studio_attach"
+            || (req.cmd == "session.studio_revision" && studio.is_some())
+        {
+            if studio.is_none() {
+                studio = Some(UiSubscriberGuard::new(&shared));
+                // The first records should not wait for the interface VM to start.
+                let _ = tx.send(ActorMsg::StudioUi { requests: Vec::new(), reply: None });
+            }
+            let rev = *shared.scene_revision.lock().unwrap();
+            let result = Ok(json!({"scene_revision":rev,"session":shared.session_id}));
+            if write_frame(&mut writer, &respond(request_id, result, started)).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if matches!(req.cmd.as_str(), "session.studio_jobs" | "session.studio_cancel_job") && studio.is_some() {
+            let (reply, receipt) = mpsc::channel();
+            let cancel = req.params["id"].as_u64();
+            let actor_stopped = || CommandError::new(ErrorCode::InvalidState, "Session actor stopped");
+            let result = if req.cmd == "session.studio_cancel_job" && cancel.is_none() {
+                Err(CommandError::new(ErrorCode::ValidationError, "Expected job id"))
+            } else {
+                tx.send(ActorMsg::StudioJobs { cancel, reply })
+                    .map_err(|_| actor_stopped())
+                    .and_then(|()| receipt.recv().map_err(|_| actor_stopped())?)
+            };
+            if write_frame(&mut writer, &respond(request_id, result, started)).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if req.cmd == "session.studio_ui" && studio.is_some() {
+            let (reply, receipt) = mpsc::channel();
+            let actor_stopped = || CommandError::new(ErrorCode::InvalidState, "Session actor stopped");
+            let result = match req.params["requests"].as_array() {
+                Some(requests) => tx.send(ActorMsg::StudioUi { requests: requests.clone(), reply: Some(reply) })
+                    .map_err(|_| actor_stopped())
+                    .and_then(|()| receipt.recv().map_err(|_| actor_stopped())?),
+                None => Err(CommandError::new(ErrorCode::ValidationError, "Expected requests")),
+            };
+            if write_frame(&mut writer, &respond(request_id, result, started)).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if req.cmd == "session.studio_cancel_file" && studio.is_some() {
+            let result = match req.params["operator"].as_str() {
+                Some(operator) => tx.send(ActorMsg::StudioCancelFile(operator.to_owned()))
+                    .map(|()| json!({"cancelled":true}))
+                    .map_err(|_| CommandError::new(ErrorCode::InvalidState, "Session actor stopped")),
+                None => Err(CommandError::new(ErrorCode::ValidationError, "Expected operator")),
+            };
+            if write_frame(&mut writer, &respond(request_id, result, started)).is_err() {
                 break;
             }
             continue;
@@ -1128,7 +1196,7 @@ fn connection_loop(
             }
         } else {
             match admit(&req) {
-                Ok(admitted) => Work::Command(admitted.queued()),
+                Ok(admitted) => Work::Command(studio::admit(admitted, studio.is_some())),
                 Err(error) => {
                     let resp = Response::err(request_id, error.to_body(), ms(started));
                     let resp = with_deprecations(resp, &deprecations).with_build(build());
@@ -1141,7 +1209,7 @@ fn connection_loop(
         };
         #[cfg(not(feature = "farm"))]
         let work = match admit(&req) {
-            Ok(admitted) => Work::Command(admitted.queued()),
+            Ok(admitted) => Work::Command(studio::admit(admitted, studio.is_some())),
             Err(error) => {
                 let resp = Response::err(request_id, error.to_body(), ms(started));
                 let resp = with_deprecations(resp, &deprecations).with_build(build());
@@ -1179,6 +1247,7 @@ fn connection_loop(
                         reply: reply_tx,
                         gone: Arc::clone(&gone),
                         scene_replace,
+                        studio_attached: studio.is_some(),
                     })
                     .is_err();
                 if actor_gone && scene_replace {

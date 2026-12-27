@@ -36,6 +36,7 @@ ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-supervisor = { path = "../ba-supervisor" }
+ba-studio = { path = "../ba-studio" }
 ba-mcp = { path = "../ba-mcp" }
 serde = { workspace = true }
 # Preserve image QA floats byte-for-byte across the daemon JSON round trip.
