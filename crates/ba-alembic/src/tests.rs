@@ -14,6 +14,7 @@ fn node(
         hidden: Vec::new(),
         shapes,
         extra_shapes: Vec::new(),
+        ..Default::default()
     }
 }
 fn sampling() -> Sampling {
@@ -133,8 +134,8 @@ fn parity_alembic_stock_hierarchy_topology_and_attributes() -> Result<()> {
         (10, 4.918731689453125, 2., 5, 3),
     ] {
         let t = f64::from(f) / 24.;
-        let p = archive.transform("/Parent", t, false, true, 1.)?;
-        let c = archive.transform("/Parent/Cam/Cam", t, true, false, 1.)?;
+        let p = archive.transform("/Parent", t, false, 1.)?;
+        let c = archive.transform("/Parent/Cam/Cam", t, true, 1.)?;
         assert!(((p.matrix * c.matrix).w_axis.x - camera_x).abs() < 1e-5);
         let Geometry::Camera(cam) = at("/Parent/Cam/Cam", t)? else {
             panic!("camera")

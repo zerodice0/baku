@@ -11,12 +11,14 @@ pub(super) fn storage(system: Value<'_>) -> Option<Value<'_>> {
 }
 
 #[derive(Clone, Copy)]
-pub struct HairFrame {
+pub struct HairFrame<'a> {
     pub frame: f32,
     pub world_to_local: [[f32; 4]; 4],
+    /// Evaluated world positions, including one virtual root per parent.
+    pub positions: Option<&'a [[f32; 3]]>,
 }
 
-impl HairFrame {
+impl HairFrame<'_> {
     pub(super) fn local(self, point: V3) -> V3 {
         std::array::from_fn(|i| {
             self.world_to_local[0][i] * point[0]

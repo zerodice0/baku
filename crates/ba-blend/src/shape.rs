@@ -176,6 +176,16 @@ fn parse_block(block: Value<'_>, elemsize: i64, with_positions: bool) -> Result<
     })
 }
 
+/// Decode one mesh key without allocating the other blocks.
+pub fn positions_at(mesh: Value<'_>, index: usize, count: usize) -> Option<Vec<[f32; 3]>> {
+    let key = mesh.follow("key").filter(|key| key.ty() == "Key")?;
+    let block = key.list("block").nth(index).filter(|b| b.ty() == "KeyBlock")?;
+    if usize::try_from(block.int("totelem")).ok()? != count {
+        return None;
+    }
+    read_positions(block, count, key.int("elemsize")).ok()
+}
+
 fn read_positions(block: Value<'_>, count: usize, elemsize: i64) -> Result<Vec<[f32; 3]>> {
     let mut positions = Vec::new();
     if count == 0 {

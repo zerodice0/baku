@@ -17,11 +17,20 @@ pub struct HairKey {
 
 type Roots = Vec<([V3; 3], V3)>;
 
+/// Vertex order of Blender's legacy particle tessfaces, including the quad sentinel rotation.
+pub fn emitter_face_vertices(mesh: &Mesh) -> Option<Vec<([usize; 4], usize)>> {
+    Some(faces(mesh)?.into_iter().map(|face| (face.v, face.n)).collect())
+}
+
+pub fn emitter_face_corners(mesh:&Mesh)->Option<Vec<(usize,[u32;4],usize)>> {
+    Some(faces(mesh)?.into_iter().map(|face|(face.poly,face.corners,face.n)).collect())
+}
+
 pub fn rest_keys(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<Vec<Strand>> {
-    if system.int("flag") & super::PSYS_GLOBAL_HAIR != 0 {
-        return None;
-    }
     if system.ptr("particles") == 0 {
+        if system.int("flag") & (super::PSYS_GLOBAL_HAIR | (1 << 11)) != 0 {
+            return Some(Vec::new());
+        }
         let count = particle_birth::distribution_count(part)?;
         return particle_birth::grow_hair(mesh, system, part, count).map(|parents| {
             parents
@@ -46,26 +55,25 @@ pub fn rest_keys(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<Vec<
         });
     }
     let from_vert = part.int("from") == 0;
+    let global = system.int("flag") & super::PSYS_GLOBAL_HAIR != 0;
     let face_count = if from_vert { mesh.positions.len() } else { faces(mesh)?.len() };
     let count = usize::try_from(system.int("totpart")).ok()?;
     if count > particle_birth::MAX_PARTICLES {
         return None;
     }
     let mut strands = Vec::with_capacity(count);
-    let mut points = 0usize;
     for (particle, p) in system.array("particles").take(count).enumerate() {
         if p.int("flag") & 1 != 0 {
             continue;
         }
-        let face = usize::try_from(match p.int("num_dmcache") {
+        let face_index = match p.int("num_dmcache") {
             -1 | -2 => p.int("num"),
             n if part.int("use_modifier_stack") != 0 => n,
             _ => p.int("num"),
-        })
-        .ok()?;
+        };
+        let face = if global {usize::try_from(face_index).unwrap_or(usize::MAX)} else {usize::try_from(face_index).ok()?};
         let n = usize::try_from(p.int("totkey")).ok()?;
-        points = points.checked_add(n + 1)?;
-        if face >= face_count || !(2..=4096).contains(&n) || points > 4_000_000 {
+        if (!global && face >= face_count) || n < 2 {
             return None;
         }
         let keys = p
@@ -95,24 +103,37 @@ pub fn rest_keys(mesh: &Mesh, system: Value<'_>, part: Value<'_>) -> Option<Vec<
     Some(strands)
 }
 
-pub fn root_transforms(mesh: &Mesh, strands: &[Strand], from_vert: bool) -> Option<Roots> {
-    let triangles = faces(mesh)?;
-    if from_vert {
-        let normals = super::vertex_normals(mesh, &triangles);
-        return strands.iter().map(|strand| {
-            Some((super::vert_frame(*normals.get(strand.face)?), *mesh.positions.get(strand.face)?))
-        }).collect();
+pub struct EmissionFrames<'a> {
+    mesh: &'a Mesh,
+    faces: Vec<super::Face>,
+    normals: Option<std::borrow::Cow<'a,[V3]>>,
+}
+
+impl<'a> EmissionFrames<'a> {
+    pub fn new(mesh:&'a Mesh, from_vert:bool) -> Option<Self> {
+        let faces=faces(mesh)?;
+        let normals=from_vert.then(||super::vertex_normals(mesh,&faces));
+        Some(Self{mesh,faces,normals})
     }
-    strands
-        .iter()
-        .map(|strand| {
-            Some(emission_mat(
-                &mesh.positions,
-                triangles.get(strand.face)?,
-                &strand.fuv,
-            ))
-        })
-        .collect()
+
+    pub fn frame(&self,element:usize,weights:&[f32;4])->Option<([V3;3],V3,[u32;4])>{
+        if let Some(normals)=&self.normals {
+            Some((super::vert_frame(*normals.get(element)?),*self.mesh.positions.get(element)?,[u32::MAX;4]))
+        } else if let Some(f)=self.faces.get(element) {
+            let (axes,co)=emission_mat(&self.mesh.positions,f,weights);
+            Some((axes,co,f.corners))
+        } else if self.faces.is_empty() && element<self.mesh.edges.len() {
+            Some(([[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],[0.;3],[u32::MAX;4]))
+        } else {None}
+    }
+}
+
+pub fn root_transforms(mesh: &Mesh, strands: &[Strand], from_vert: bool) -> Option<Roots> {
+    let frames=EmissionFrames::new(mesh,from_vert)?;
+    strands.iter().map(|strand|{
+        let (axes,root,_)=frames.frame(strand.face,&strand.fuv)?;
+        Some((axes,root))
+    }).collect()
 }
 
 impl Strand {

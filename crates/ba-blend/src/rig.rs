@@ -87,27 +87,28 @@ fn follow_typed<'a>(v: Value<'a>, field: &str, ty: &str) -> Option<Value<'a>> {
     (target.ty() == ty).then_some(target)
 }
 
-/// Follow a raw pointer array block using its sibling count field. Iteration is
-/// limited by the declared count and the size of the pointer array.
-fn pointer_values<'a>(owner: Value<'a>, field: &str, count_field: &str) -> Vec<Value<'a>> {
-    owner
-        .pointers(field)
-        .take(as_usize(owner, count_field))
-        .filter_map(|old| owner.get(old))
-        .collect()
+fn iter_layered_items<'a>(
+    owner: Value<'a>,
+    array_field: &'static str,
+    count_field: &'static str,
+    list_field: &'static str,
+) -> impl Iterator<Item = Value<'a>> + use<'a> {
+    let array = owner.field(array_field).is_some();
+    array
+        .then(|| owner.pointers(array_field).take(as_usize(owner, count_field)))
+        .into_iter()
+        .flatten()
+        .filter_map(move |old| owner.get(old))
+        .chain((!array).then(|| owner.list(list_field)).into_iter().flatten())
 }
 
 fn layered_items<'a>(
     owner: Value<'a>,
-    array_field: &str,
-    count_field: &str,
-    list_field: &str,
+    array_field: &'static str,
+    count_field: &'static str,
+    list_field: &'static str,
 ) -> Vec<Value<'a>> {
-    if owner.field(array_field).is_some() {
-        pointer_values(owner, array_field, count_field)
-    } else {
-        owner.list(list_field).collect()
-    }
+    iter_layered_items(owner, array_field, count_field, list_field).collect()
 }
 
 /// One armature datablock (`AR`).
@@ -175,6 +176,11 @@ pub struct Bone {
     pub segments: i16,
     /// Blender scale inheritance mode (full, fix shear, aligned, average or none).
     pub inherit_scale_mode: i32,
+    /// Deform envelope: `rad_head`, `rad_tail`, `dist` (falloff) and `weight`.
+    pub head_radius: f32,
+    pub tail_radius: f32,
+    pub envelope_distance: f32,
+    pub envelope_weight: f32,
 }
 
 impl Bone {
@@ -343,7 +349,7 @@ pub struct ActionGroup {
 }
 
 /// Settings of the first cycles F-Modifier on an F-Curve (`FMod_Cycles`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cycles {
     /// Extrapolation before the keyframe range (`eFMod_Cycles_Mode`).
     pub before_mode: i32,
@@ -368,7 +374,7 @@ pub struct Cycles {
 }
 
 /// An F-Curve with its RNA path, array index and keyframes.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FCurve {
     /// Address of the F-Curve block (all array elements share their block).
     pub old: u64,
@@ -402,7 +408,7 @@ impl FCurve {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CurveModifier {
     pub flag: i32,
     pub influence: f32,
@@ -411,7 +417,7 @@ pub struct CurveModifier {
     pub data: ModifierData,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ModifierData {
     #[default]
     None,
@@ -427,7 +433,7 @@ pub enum ModifierData {
 }
 
 /// One keyframe (BezTriple) or sampled point (FPoint).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Keyframe {
     /// Frame/time coordinate.
     pub frame: f32,
@@ -464,6 +470,9 @@ pub struct AnimData {
     pub action: u64,
     /// Active action slot handle (`AnimData.slot_handle`).
     pub slot_handle: i32,
+    /// Action and slot displaced by the strip being tweaked.
+    pub temporary_action: u64,
+    pub temporary_slot: i32,
     /// Influence of the active action (`act_influence`).
     pub influence: f32,
     /// Blend mode of the active action (`act_blendmode`).
@@ -474,6 +483,21 @@ pub struct AnimData {
     pub flags: i32,
     /// NLA tracks in list order.
     pub tracks: Vec<NlaTrack>,
+}
+
+impl AnimData {
+    pub fn strips(&self) -> impl Iterator<Item = &NlaStrip> {
+        let mut roots = self.tracks.iter().flat_map(|track| &track.strips);
+        let mut nested: Vec<std::slice::Iter<'_, NlaStrip>> = Vec::new();
+        std::iter::from_fn(move || loop {
+            let strip = if let Some(children) = nested.last_mut() {
+                if let Some(strip) = children.next() { strip }
+                else { nested.pop(); continue; }
+            } else { roots.next()? };
+            if !strip.strips.is_empty() { nested.push(strip.strips.iter()); }
+            return Some(strip);
+        })
+    }
 }
 
 /// One NLA track (`NlaTrack`) containing its strips in list order.
@@ -521,6 +545,7 @@ pub struct NlaStrip {
     pub fcurves: Arc<[FCurve]>,
     pub modifiers: Arc<[CurveModifier]>,
     pub strip_type: i32,
+    pub strips: Arc<[NlaStrip]>,
 }
 
 fn parse_armature(v: Value<'_>) -> Armature {
@@ -562,6 +587,10 @@ fn parse_armature(v: Value<'_>) -> Armature {
             flag: as_i32(bv, "flag"),
             segments: as_i16(bv, "segments"),
             inherit_scale_mode: as_i32(bv, "inherit_scale_mode"),
+            head_radius: bv.float("rad_head"),
+            tail_radius: bv.float("rad_tail"),
+            envelope_distance: bv.float("dist"),
+            envelope_weight: bv.float("weight"),
         });
     }
     Armature {
@@ -774,8 +803,8 @@ fn parse_slot(v: Value<'_>) -> ActionSlot {
     }
 }
 
-fn parse_nla_strip(v: Value<'_>) -> Option<NlaStrip> {
-    if v.ty() != "NlaStrip" {
+fn parse_nla_strip(v: Value<'_>, seen: &mut std::collections::HashSet<u64>) -> Option<NlaStrip> {
+    if v.ty() != "NlaStrip" || !seen.insert(v.old()) {
         return None;
     }
     Some(NlaStrip {
@@ -800,6 +829,7 @@ fn parse_nla_strip(v: Value<'_>) -> Option<NlaStrip> {
         },
         modifiers: parse_modifiers(v).into(),
         strip_type: as_i32(v, "type"),
+        strips: v.list("strips").filter_map(|strip| parse_nla_strip(strip, seen)).collect::<Vec<_>>().into(),
     })
 }
 
@@ -808,8 +838,9 @@ fn parse_nla_track(v: Value<'_>) -> Option<NlaTrack> {
         return None;
     }
     let mut strips = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for strip in layered_items(v, "strip_array", "strip_array_num", "strips") {
-        if let Some(strip) = parse_nla_strip(strip) {
+        if let Some(strip) = parse_nla_strip(strip, &mut seen) {
             strips.push(strip);
         }
     }
@@ -833,6 +864,8 @@ fn parse_anim_data(v: Value<'_>) -> AnimData {
     AnimData {
         action: field_ptr(v, &["action"]),
         slot_handle: field_i32(v, &["slot_handle", "action_slot_handle"]),
+        temporary_action: v.ptr("tmpact"),
+        temporary_slot: as_i32(v, "tmp_slot_handle"),
         influence: field_f32(v, &["act_influence", "influence"]),
         blend_mode: field_i32(v, &["act_blendmode", "blend_mode", "blendmode"]),
         extend_mode: field_i32(v, &["act_extendmode", "extend_mode", "extendmode"]),
@@ -862,9 +895,11 @@ fn parse_channelbag(
         return None;
     }
     let slot_handle = as_i32(v, "slot_handle");
-    let name = slots
-        .iter()
-        .find(|slot| slot.handle == slot_handle)
+    let fast_slot = slots.first().and_then(|first| {
+        let index = usize::try_from(i64::from(slot_handle) - i64::from(first.handle)).ok()?;
+        slots.get(index).filter(|slot| slot.handle == slot_handle)
+    });
+    let name = fast_slot.or_else(|| slots.iter().find(|slot| slot.handle == slot_handle))
         .map(|slot| slot.name.clone())
         .unwrap_or_default();
     let mut groups = Vec::new();
@@ -905,6 +940,77 @@ fn parse_strip_data(
 /// Read a resolved action without decoding unrelated actions in the file.
 pub fn action(value: Value<'_>) -> Option<Action> {
     (value.ty() == "bAction").then(|| parse_action(value))
+}
+
+/// Visit keyed channels from enabled Action layers and the legacy curve list
+/// without decoding key coordinates, handles, modifiers, or unreferenced strips.
+pub fn visit_keyed_action_channels(
+    action: Value<'_>,
+    mut visit: impl FnMut(Option<i32>, &str, i64, i64),
+) {
+    if action.ty() != "bAction" {
+        return;
+    }
+    let mut data: Vec<_> = iter_layered_items(
+        action, "strip_keyframe_data_array", "strip_keyframe_data_array_num", "strip_keyframe_data",
+    )
+    .map(|record| (record, None))
+    .collect();
+    let mut sources = Vec::new();
+    let mut seen_records = HashSet::new();
+    for layer in iter_layered_items(action, "layer_array", "layer_array_num", "layers") {
+        if !seen_records.insert((layer.old(), layer.offset())) {
+            continue;
+        }
+        let enabled = layer.float("influence") != 0.0;
+        for strip in iter_layered_items(layer, "strip_array", "strip_array_num", "strips") {
+            if !seen_records.insert((strip.old(), strip.offset())) {
+                continue;
+            }
+            let index = as_i32(strip, "data_index") as usize;
+            if let Some((_, status)) = data.get_mut(index) {
+                if status.is_none() {
+                    sources.push(index);
+                }
+                *status = Some(enabled || status.unwrap_or(false));
+            }
+        }
+    }
+    let mut seen_curves = HashSet::new();
+    let mut seen_keys = HashSet::new();
+    let mut scan = |curve: Value<'_>, enabled, slot| {
+        if curve.ty() != "FCurve" || !seen_curves.insert((curve.old(), curve.offset()))
+            || curve.int("totvert") <= 0
+        {
+            return;
+        }
+        let (field, kind) = if curve.ptr("bezt") != 0 {
+            ("bezt", "BezTriple")
+        } else {
+            ("fpt", "FPoint")
+        };
+        if curve.follow(field).is_some_and(|key| key.ty() == kind && seen_keys.insert(key.old()))
+            && enabled
+        {
+            let path = if curve.field("rna_path").is_some() { "rna_path" } else { "rna_path_ptr" };
+            visit(slot, curve.string(path), curve.int("flag"), curve.int("array_index"));
+        }
+    };
+    for index in sources {
+        let (strip_data, enabled) = data[index];
+        for bag in iter_layered_items(strip_data, "channelbag_array", "channelbag_array_num", "channelbags") {
+            if seen_records.insert((bag.old(), bag.offset())) {
+                let slot = Some(as_i32(bag, "slot_handle"));
+                for curve in iter_layered_items(bag, "fcurve_array", "fcurve_array_num", "fcurves") {
+                    scan(curve, enabled == Some(true), slot);
+                }
+            }
+        }
+    }
+    // A layered Action may mirror one of its slots through the legacy list.
+    for curve in action.list("curves") {
+        scan(curve, true, None);
+    }
 }
 
 fn parse_action(v: Value<'_>) -> Action {

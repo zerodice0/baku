@@ -224,7 +224,11 @@ pub fn pose(object: Value<'_>) -> Result<Option<Pose>> {
     let mut channels = Vec::with_capacity(items.len());
     let mut names = HashSet::with_capacity(items.len());
     for item in items {
-        channels.push(parse_channel(item, &mut names)?);
+        let channel = read_channel(item)?;
+        if !names.insert(channel.name.clone()) {
+            return Err(Error::Invalid("duplicate pose channel name"));
+        }
+        channels.push(channel);
     }
     Ok(Some(Pose { channels }))
 }
@@ -240,16 +244,14 @@ pub fn constraints(owner: Value<'_>) -> Result<Vec<Constraint>> {
     }
 }
 
-fn parse_channel(value: Value<'_>, names: &mut HashSet<String>) -> Result<PoseChannel> {
+/// Read one existing channel when the caller already knows its owning pose.
+pub fn read_channel(value: Value<'_>) -> Result<PoseChannel> {
     if value.ty() != "bPoseChannel" {
         return Err(Error::Invalid("not a pose channel"));
     }
     let name = string_field(value, &["name"], "missing pose channel name")?;
     if name.is_empty() {
         return Err(Error::Invalid("empty pose channel name"));
-    }
-    if !names.insert(name.clone()) {
-        return Err(Error::Invalid("duplicate pose channel name"));
     }
     let location = floats_field::<3>(value, &["loc"], "missing pose location")?;
     let rotation_euler = floats_field::<3>(value, &["eul"], "missing pose euler rotation")?;
@@ -324,7 +326,7 @@ fn parse_constraint(value: Value<'_>) -> Result<Constraint> {
         if data_old != 0 {
             let data = value.get(data_old).ok_or(Error::Invalid("missing constraint data"))?;
             out.target = match data.ty() {
-                "bShrinkwrapConstraint" => data.ptr("target"),
+                "bShrinkwrapConstraint" | "bGeometryAttributeConstraint" => data.ptr("target"),
                 _ => data.ptr("tar"),
             };
             out.subtarget = data.string("subtarget").to_owned();

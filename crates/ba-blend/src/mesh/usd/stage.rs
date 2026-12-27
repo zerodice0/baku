@@ -197,12 +197,12 @@ impl Resolver for Assets {
 
 /// Open a composed USD stage while keeping all external reads on the caller's host.
 pub fn with_stage<T: Send>(
-    bytes: Vec<u8>,
+    bytes: impl Into<ar::AssetBuffer>,
     origin: &Path,
     load: &impl Fn(&str) -> ReadResult,
     sample: impl FnOnce(&usd::Stage, &sdf::LayerRegistry) -> Result<T, String> + Send,
 ) -> Result<T, String> {
-    let bytes = ar::SharedBuffer::new(bytes);
+    let bytes = bytes.into().into_shared();
     if bytes.len() > MAX_ASSET_BYTES {
         return Err("USD input exceeds the size limit".into());
     }

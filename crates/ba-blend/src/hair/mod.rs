@@ -4,8 +4,10 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 pub mod curve;
-mod kdtree;
+pub mod kdtree;
+pub use kdtree::KdTree3;
 mod math;
+pub use math::{mat3_to_quat_legacy, mul_qt_v3};
 pub mod apidata;
 mod noise;
 pub use noise::improved_turbulence;
@@ -1310,7 +1312,7 @@ pub fn particle_strands_with_sampler(
     use_simplify: bool,
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
-    frame: Option<HairFrame>,
+    frame: Option<HairFrame<'_>>,
 ) -> Option<StrandSet> {
     eval_particle_strands(
         modifier,
@@ -1324,6 +1326,7 @@ pub fn particle_strands_with_sampler(
         frame,
         false,
         false,
+        false,
     )
 }
 
@@ -1332,7 +1335,7 @@ pub fn particle_rna_strands(
     modifier: Value<'_>,
     mesh: &Mesh,
     rotation: &[[f32; 3]; 3],
-    frame: HairFrame,
+    frame: HairFrame<'_>,
     tex_sampler: Option<HairTexSampler<'_>>,
 ) -> Option<StrandSet> {
     eval_particle_strands(
@@ -1347,6 +1350,7 @@ pub fn particle_rna_strands(
         Some(frame),
         true,
         true,
+        false,
     )
 }
 
@@ -1359,7 +1363,7 @@ pub fn particle_dupli_strands(
     use_simplify: bool,
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
-    frame: Option<HairFrame>,
+    frame: Option<HairFrame<'_>>,
 ) -> Option<StrandSet> {
     eval_particle_strands(
         modifier,
@@ -1373,7 +1377,15 @@ pub fn particle_dupli_strands(
         frame,
         true,
         false,
+        false,
     )
+}
+
+pub fn viewport_particle_dupli_strands(
+    modifier:Value<'_>,mesh:&Mesh,rest_mesh:&Mesh,deformed_only:bool,
+    rotation:&[[f32;3];3],sampler:Option<HairTexSampler<'_>>,frame:Option<HairFrame<'_>>,
+)->Option<StrandSet>{
+    eval_particle_strands(modifier,mesh,rest_mesh,deformed_only,1.,false,rotation,sampler,frame,true,false,true)
 }
 
 fn interpolated_keys(
@@ -1429,6 +1441,56 @@ fn interpolated_keys(
     }
 }
 
+enum ClothPoints<'a> {
+    World(&'a [[f32; 3]]),
+    Embedded(particle_cloth_cache::ClothCache<'a>),
+}
+
+impl ClothPoints<'_> {
+    fn len(&self) -> usize {
+        match self { Self::World(p) => p.len(), Self::Embedded(p) => p.len() }
+    }
+
+    fn position(&self, index: usize) -> Option<[f32; 3]> {
+        match self { Self::World(p) => p.get(index).copied(), Self::Embedded(p) => p.position(index) }
+    }
+}
+
+fn cloth_points<'a>(system: Value<'a>, frame: HairFrame<'a>) -> Option<Option<ClothPoints<'a>>> {
+    if system.int("flag") & (PSYS_GLOBAL_HAIR | PSYS_HAIR_DYNAMICS) != PSYS_HAIR_DYNAMICS {
+        return Some(None);
+    }
+    if let Some(points) = frame.positions {
+        return Some(Some(ClothPoints::World(points)));
+    }
+    let cache = particle_cloth_cache::storage(system);
+    if let Some(cache) = cache.filter(|c| c.ptr("mem_cache.first") != 0 && c.int("flag") & 3 != 2) {
+        return Some(Some(ClothPoints::Embedded(particle_cloth_cache::ClothCache::read(cache, frame.frame)?)));
+    }
+    (frame.frame <= cache.map_or(1., |c| c.int("startframe") as f32)).then_some(None)
+}
+
+/// The simulated, unresampled coordinates of the parent keys in object space.
+pub fn cloth_key_coordinates(
+    system: Value<'_>, frame: HairFrame<'_>, strands: &[particle_cloth_rest::Strand],
+) -> Option<Vec<[f32; 3]>> {
+    let points = cloth_points(system, frame)??;
+    let count = strands.iter().map(|s| s.keys.len()).sum();
+    let virtual_roots = points.len() != count;
+    if virtual_roots && points.len() != count + strands.len() { return None; }
+    let mut index = 0;
+    let mut out = Vec::with_capacity(count);
+    for strand in strands {
+        if virtual_roots { index += 1; }
+        for _ in &strand.keys {
+            let p = points.position(index)?;
+            out.push(if virtual_roots { frame.local(p) } else { p });
+            index += 1;
+        }
+    }
+    Some(out)
+}
+
 fn eval_particle_strands(
     modifier: Value<'_>,
     mesh: &Mesh,
@@ -1438,9 +1500,10 @@ fn eval_particle_strands(
     use_simplify: bool,
     obmat_rot: &[[f32; 3]; 3],
     tex_sampler: Option<HairTexSampler<'_>>,
-    frame: Option<HairFrame>,
+    frame: Option<HairFrame<'_>>,
     for_dupli: bool,
     keep_parents: bool,
+    viewport: bool,
 ) -> Option<StrandSet> {
     let system = modifier.follow("psys")?;
     let part = system.follow("part")?;
@@ -1458,24 +1521,23 @@ fn eval_particle_strands(
     let from_vert = part.int("from") == 0;
     let cloth = if !global && flag & PSYS_HAIR_DYNAMICS != 0 {
         let frame = frame?;
-        let cache = particle_cloth_cache::storage(system)?;
-        if cache.ptr("mem_cache.first") != 0 && cache.int("flag") & 3 != 2 {
-            Some((
-                particle_cloth_cache::ClothCache::read(cache, frame.frame)?,
-                frame,
-            ))
-        } else if frame.frame <= cache.int("startframe") as f32 {
-            None
-        } else {
-            return None;
-        }
+        cloth_points(system, frame)?.map(|points| (points, frame))
     } else {
         None
     };
     if system.ptr("effectors") != 0 || system.ptr("lattice_deform_data") != 0 {
         return None;
     }
-    let s = parse_settings(part, simplify_child, use_simplify, for_dupli)?;
+    let mut s = parse_settings(part, simplify_child, use_simplify, for_dupli)?;
+    if viewport && s.childtype!=0 {s.child_num=s.child_display;}
+    let stored = system.ptr("particles") != 0 || flag & (1 << 11) != 0;
+    let parent_n = usize::try_from(if stored {system.int("totpart")} else {part.int("totpart")}).ok()?;
+    if parent_n == 0 {
+        return Some(StrandSet {
+            positions:Vec::new(),radii:Vec::new(),offsets:vec![0],material_slot:s.mat_slot,
+            emission:Vec::new(),emission_corners:Vec::new(),dupli:Vec::new(),
+        });
+    }
     let faces = faces(mesh)?;
     let pos = &mesh.positions;
     let distribution_mesh = if rest_mesh.positions.len() == pos.len()
@@ -1505,20 +1567,14 @@ fn eval_particle_strands(
         }
     }
     let vertex_normals = from_vert.then(|| vertex_normals(mesh, &faces));
+    let edge_roots=stored && !from_vert && faces.is_empty() && !mesh.edges.is_empty();
     let parent_face = |parent: &ParentData| {
         if from_vert { vertex_faces.get(parent.face) } else { faces.get(parent.face) }
     };
-    let stored = system.ptr("particles") != 0;
-    let parent_n = usize::try_from(if stored {
-        system.int("totpart")
-    } else {
-        part.int("totpart")
-    })
-    .ok()?;
-    if parent_n == 0 || parent_n > particle_birth::MAX_PARTICLES {
+    if parent_n > particle_birth::MAX_PARTICLES {
         return None;
     }
-    let ren_step = usize::try_from(part.int("ren_step")).ok()?;
+    let ren_step = usize::try_from(part.int(if viewport{"draw_step"}else{"ren_step"})).ok()?;
     if ren_step > 20 {
         return None;
     }
@@ -1549,7 +1605,7 @@ fn eval_particle_strands(
     for _ in 0..if stored { parent_n } else { 0 } {
         let pa = arr.next().filter(|p| p.ty() == "ParticleData")?;
         let mapped = pa.int("num_dmcache");
-        let total = if from_vert { pos.len() } else { faces.len() };
+        let total = if from_vert {pos.len()}else if edge_roots {mesh.edges.len()}else{faces.len()};
         let face_i = if deformed_only || matches!(mapped, -1 | -2) {
             pa.int("num")
         } else if part.int("use_modifier_stack") != 0 || (0..total as i64).contains(&mapped) {
@@ -1618,7 +1674,7 @@ fn eval_particle_strands(
     let parents_emission: Vec<([V3; 3], V3)> = parents
         .iter()
         .map(|pa| {
-            if global {
+            if global || edge_roots {
                 (identity, [0.; 3])
             } else if let Some(normals) = &vertex_normals {
                 (vert_frame(normals[pa.face]), pos[pa.face])

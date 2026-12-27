@@ -309,7 +309,10 @@ fn zstd_stream_window_and_checksum() {
         .to_bytes(Compression::Zstd)
         .unwrap();
     assert_ne!(z[4] & 4, 0);
-    *z.last_mut().unwrap() ^= 1;
+    // The stream ends with its seek table: flip the last checksum byte before it.
+    let count = u32::from_le_bytes(z[z.len() - 9..z.len() - 5].try_into().unwrap()) as usize;
+    let last = z.len() - (count * 8 + 17) - 1;
+    z[last] ^= 1;
     assert!(Blend::parse(&z).is_err());
 }
 

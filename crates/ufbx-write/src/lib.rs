@@ -5,6 +5,8 @@
 //! corresponding `ufbxw_*_set_*` function, which copies the data into scene-owned
 //! storage before the Rust slice borrow ends.
 
+pub mod tree;
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;

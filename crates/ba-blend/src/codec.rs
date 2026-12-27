@@ -8,6 +8,7 @@ mod references;
 pub use references::{IdReferrers, PointerBlock};
 use references::References;
 use std::{
+    panic::{RefUnwindSafe, UnwindSafe},
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
@@ -94,7 +95,52 @@ pub struct NameIndex {
     inner: Mutex<NameInner>,
 }
 
-type ByName = CowMap<String, NameEntries>;
+/// The imported names are immutable. Revisions share their compact table and
+/// put only changed names (including deletions) in the persistent map.
+#[derive(Clone)]
+struct ByName {
+    base: Arc<HashMap<String, NameEntries>>,
+    changes: CowMap<String, Option<NameEntries>>,
+    len: usize,
+}
+
+impl ByName {
+    fn get(&self, name: &str) -> Option<&NameEntries> {
+        match self.changes.get(name) {
+            Some(value) => value.as_ref(),
+            None => self.base.get(name),
+        }
+    }
+
+    fn add(&mut self, name: &str, entry: NameEntry) {
+        let entries = match self.get(name) {
+            Some(existing) => {
+                let mut existing = existing.clone();
+                existing.push(entry);
+                existing
+            }
+            None => {
+                self.len += 1;
+                NameEntries::One(entry)
+            }
+        };
+        self.changes.insert(name.to_owned(), Some(entries));
+    }
+
+    fn remove(&mut self, name: &str, old: u64) {
+        let Some(mut entries) = self.get(name).cloned() else { return; };
+        if !entries.remove(old) {
+            self.changes.insert(name.to_owned(), Some(entries));
+        } else {
+            self.len -= 1;
+            if self.base.contains_key(name) {
+                self.changes.insert(name.to_owned(), None);
+            } else {
+                self.changes.remove(name);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct NameEntry {
@@ -156,9 +202,18 @@ impl Clone for NameIndex {
     }
 }
 
+/// The ID code of a block: screens are written in `SN` blocks (`ID_SCRN`) but their IDs are
+/// `SR`, so both index as one collection.
+pub(crate) fn id_code(code: [u8; 4]) -> [u8; 4] {
+    if code == *b"SN\0\0" { *b"SR\0\0" } else { code }
+}
+
 fn code_pair(code: &str) -> Option<[u8; 2]> {
     let bytes = code.as_bytes();
-    (bytes.len() == 2).then(|| [bytes[0], bytes[1]])
+    (bytes.len() == 2).then(|| {
+        let code = id_code([bytes[0], bytes[1], 0, 0]);
+        [code[0], code[1]]
+    })
 }
 
 impl NameIndex {
@@ -170,28 +225,19 @@ impl NameIndex {
 
     fn ensure(inner: &mut NameInner, file: &Blend<'_>, key: [u8; 2]) {
         inner.names.entry(key).or_insert_with(|| {
-            let mut names = ByName::default();
-            if let Ok(code) = std::str::from_utf8(&key) {
-                for value in file.ids(code) {
-                    let identity = IdName::from_value(value);
-                    Self::insert_name(&mut names, &identity, value.old());
+            let mut base = HashMap::<String, NameEntries>::new();
+            file.visit_index_rows([key[0], key[1], 0, 0], |value| {
+                let identity = IdName::from_value(value);
+                for (name, entry) in identity.entries(value.old()) {
+                    use std::collections::hash_map::Entry;
+                    match base.entry(name.to_owned()) {
+                        Entry::Vacant(slot) => { slot.insert(NameEntries::One(entry)); }
+                        Entry::Occupied(mut slot) => slot.get_mut().push(entry),
+                    }
                 }
-            }
-            names
+            });
+            ByName { len: base.len(), base: Arc::new(base), changes: CowMap::default() }
         });
-    }
-
-    fn insert_name(names: &mut ByName, identity: &IdName<'_>, old: u64) {
-        fn insert(names: &mut ByName, name: &str, entry: NameEntry) {
-            match names.entry(name.to_owned()) {
-                im::hashmap::Entry::Vacant(slot) => { slot.insert(NameEntries::One(entry)); }
-                im::hashmap::Entry::Occupied(mut slot) => slot.get_mut().push(entry),
-            }
-        }
-        insert(names, identity.name.as_ref(), NameEntry { old, local: identity.local });
-        if let Some(label) = identity.placeholder_label.as_deref() {
-            insert(names, label, NameEntry { old, local: false });
-        }
     }
 
     fn local_used(names: &ByName, name: &str) -> bool {
@@ -256,7 +302,7 @@ impl NameIndex {
         {
             start = i;
         }
-        let limit = used.len() + 1;
+        let limit = used.len + 1;
         let mut i = start.min(limit).max(1);
         while i <= limit {
             let candidate = candidate(i);
@@ -277,19 +323,17 @@ impl NameIndex {
     fn add(&mut self, key: [u8; 2], identity: &IdName<'_>, old: u64) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(names) = inner.names.get_mut(&key) {
-            Self::insert_name(names, identity, old);
+            for (name, entry) in identity.entries(old) {
+                names.add(name, entry);
+            }
         }
     }
 
     fn remove(&mut self, key: [u8; 2], identity: &IdName<'_>, old: u64) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(names) = inner.names.get_mut(&key) {
-            for name in std::iter::once(identity.name.as_ref())
-                .chain(identity.placeholder_label.as_deref())
-            {
-                if names.get_mut(name).is_some_and(|entries| entries.remove(old)) {
-                    names.remove(name);
-                }
+            for (name, _) in identity.entries(old) {
+                names.remove(name, old);
             }
             if identity.local && identity.name.rsplit_once('.').is_some_and(|(_, suffix)| {
                 suffix.len() >= 3 && suffix.bytes().all(|b| b.is_ascii_digit())
@@ -367,40 +411,96 @@ impl IdIndex {
     }
 }
 
+/// Immutable file bytes held outside the heap, such as a mapped file.
+pub trait Mapped:
+    std::ops::Deref<Target = [u8]> + std::any::Any + Send + Sync + UnwindSafe + RefUnwindSafe
+{
+}
+impl<T> Mapped for T where
+    T: std::ops::Deref<Target = [u8]> + std::any::Any + Send + Sync + UnwindSafe + RefUnwindSafe
+{
+}
+
+/// A decoded compressed stream with the frames it came from.
+struct Framed {
+    raw: Vec<u8>,
+    compressed: Arc<Vec<u8>>,
+    frames: Vec<compression::Frame>,
+}
+
+/// Shared immutable backing bytes. Only `Owned` is ever written to.
+#[derive(Clone)]
+enum Backing {
+    Owned(Arc<Vec<u8>>),
+    Mapped(Arc<dyn Mapped>),
+    Framed(Arc<Framed>),
+}
+
+impl std::ops::Deref for Backing {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Mapped(bytes) => bytes,
+            Self::Framed(framed) => &framed.raw,
+        }
+    }
+}
+
+impl From<Vec<u8>> for Backing {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(Arc::new(bytes))
+    }
+}
+
 enum BlendBytes<'a> {
     Borrowed(&'a [u8]),
-    Shared(Arc<Vec<u8>>),
+    Shared(Backing),
 }
 
 impl<'a> BlendBytes<'a> {
     fn from_cow(cow: Cow<'a, [u8]>) -> Self {
         match cow {
             Cow::Borrowed(b) => Self::Borrowed(b),
-            Cow::Owned(v) => Self::Shared(Arc::new(v)),
+            Cow::Owned(v) => Self::Shared(v.into()),
         }
     }
 
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(b) => b,
-            Self::Shared(v) => v.as_slice(),
+            Self::Shared(v) => v,
         }
     }
 
-    fn to_shared(&self) -> Arc<Vec<u8>> {
+    fn to_shared(&self) -> Backing {
         match self {
-            Self::Borrowed(b) => Arc::new(b.to_vec()),
-            Self::Shared(v) => Arc::clone(v),
+            Self::Borrowed(b) => b.to_vec().into(),
+            Self::Shared(v) => v.clone(),
         }
     }
 
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed(b) => b.to_vec(),
+            Self::Shared(Backing::Owned(bytes)) => Arc::unwrap_or_clone(bytes),
+            Self::Shared(Backing::Framed(framed)) => {
+                Arc::try_unwrap(framed).map_or_else(|shared| shared.raw.clone(), |framed| framed.raw)
+            }
+            Self::Shared(Backing::Mapped(bytes)) => bytes.to_vec(),
+        }
+    }
+
+    /// The bytes as private heap memory. A mapping or a framed stream is left behind, with
+    /// what a save could have reused of it.
     fn make_mut(&mut self) -> &mut Vec<u8> {
-        if let Self::Borrowed(b) = *self {
-            *self = Self::Shared(Arc::new(b.to_vec()));
+        if !matches!(self, Self::Shared(Backing::Owned(_))) {
+            let bytes = std::mem::replace(self, Self::Borrowed(&[])).into_vec();
+            *self = Self::Shared(bytes.into());
         }
         match self {
-            Self::Shared(v) => Arc::make_mut(v),
-            Self::Borrowed(_) => unreachable!(),
+            Self::Shared(Backing::Owned(v)) => Arc::make_mut(v),
+            _ => unreachable!(),
         }
     }
 }
@@ -426,6 +526,11 @@ impl<'a> IdName<'a> {
             placeholder_label: (placeholder && label != name).then_some(Cow::Borrowed(label)),
             local: value.ptr(if placeholder { "lib" } else { "id.lib" }) == 0,
         }
+    }
+
+    fn entries(&self, old: u64) -> impl Iterator<Item = (&str, NameEntry)> {
+        std::iter::once((self.name.as_ref(), NameEntry { old, local: self.local }))
+            .chain(self.placeholder_label.as_deref().map(|label| (label, NameEntry { old, local: false })))
     }
 
     fn into_owned(self) -> IdName<'static> {
@@ -498,7 +603,7 @@ impl From<&Block> for BlockMeta {
 #[derive(Clone)]
 pub struct BlockPayload {
     // A zero-backed payload has a length but needs no allocation for untouched pages.
-    bytes: Option<Arc<Vec<u8>>>,
+    bytes: Option<Backing>,
     range: std::ops::Range<usize>,
     pages: Option<Arc<PayloadPages>>,
 }
@@ -508,31 +613,38 @@ static ZERO_PAYLOAD_PAGE: [u8; PAYLOAD_PAGE] = [0; PAYLOAD_PAGE];
 
 struct PayloadPages {
     root: std::ops::Range<usize>,
+    base_end: usize,
     overrides: OrdMap<usize, Arc<Vec<u8>>>,
     flat: OnceLock<Vec<u8>>,
 }
 
 impl Clone for PayloadPages {
     fn clone(&self) -> Self {
-        Self { root: self.root.clone(), overrides: self.overrides.clone(), flat: OnceLock::new() }
+        Self { root: self.root.clone(), base_end: self.base_end, overrides: self.overrides.clone(), flat: OnceLock::new() }
     }
 }
 
 impl From<Vec<u8>> for BlockPayload {
     fn from(bytes: Vec<u8>) -> Self {
         let range = 0..bytes.len();
-        Self { bytes: Some(Arc::new(bytes)), range, pages: None }
+        Self { bytes: Some(bytes.into()), range, pages: None }
     }
 }
 
 impl BlockPayload {
+    /// Retain immutable external storage as a sparse-write base.
+    pub fn from_mapped(bytes: Arc<dyn Mapped>) -> Self {
+        let range = 0..bytes.len();
+        Self { bytes: Some(Backing::Mapped(bytes)), range, pages: None }
+    }
+
     /// A zero-filled block without allocating unmodified pages.
     pub fn zeroed(len: usize) -> Self {
         let range = 0..len;
         Self {
             bytes: None, range: range.clone(),
             pages: Some(Arc::new(PayloadPages {
-                root: range, overrides: OrdMap::new(), flat: OnceLock::new(),
+                base_end: 0, root: range, overrides: OrdMap::new(), flat: OnceLock::new(),
             })),
         }
     }
@@ -560,6 +672,32 @@ impl BlockPayload {
     /// Contiguous spans in payload order, without flattening edited pages.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.chunks_at(self.range.clone())
+    }
+
+    /// Return set-byte offsets without visiting untouched pages of zero-backed columns.
+    pub fn nonzero_bytes(&self) -> impl Iterator<Item = usize> + '_ {
+        let sparse = self.bytes.is_none().then(|| {
+            self.pages.iter().flat_map(move |pages| {
+                let first = pages.root.start + (self.range.start - pages.root.start) / PAYLOAD_PAGE * PAYLOAD_PAGE;
+                pages.overrides.range(first..self.range.end.max(first))
+            }).map(move |(&at, page)| {
+                let start = at.max(self.range.start);
+                let end = (at + page.len()).min(self.range.end);
+                (start - self.range.start, &page[start - at..end - at])
+            })
+        });
+        let mut start = 0;
+        let dense = self.bytes.is_some().then(|| self.chunks().map(move |span| {
+            let at = start;
+            start += span.len();
+            (at, span)
+        }));
+        sparse.into_iter().flatten().chain(dense.into_iter().flatten()).flat_map(|(at, span)| {
+            span.chunks(8).enumerate().filter(|(_, bytes)| bytes.iter().any(|&b| b != 0))
+                .flat_map(move |(word, bytes)| {
+                    bytes.iter().enumerate().filter_map(move |(i, &b)| (b != 0).then_some(at + 8*word + i))
+                })
+        })
     }
 
     fn chunks_at(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
@@ -594,10 +732,108 @@ impl BlockPayload {
     }
 
     fn base_span(&self, start: usize, end: usize) -> &[u8] {
-        match &self.bytes {
-            Some(bytes) => &bytes[start..end],
-            None => &ZERO_PAYLOAD_PAGE[..(end - start).min(PAYLOAD_PAGE)],
+        let base_end=self.pages.as_ref().map_or(self.range.end,|p|p.base_end);
+        if let Some(bytes)=&self.bytes && start<base_end {
+            &bytes[start..end.min(base_end)]
+        }else{
+            &ZERO_PAYLOAD_PAGE[..(end-start).min(PAYLOAD_PAGE)]
         }
+    }
+
+    /// Extend a DATA column without touching pages before its former logical end.
+    /// The suffix replaces any on-disk alignment padding at that end.
+    pub fn append_column(&mut self, offset: usize, suffix: &[u8], alignment: usize) -> Option<()> {
+        if offset > self.len() { return None; }
+        let written = offset.checked_add(suffix.len())?;
+        let len = written.checked_next_multiple_of(alignment)?;
+        if len > self.len() {
+            if self.pages.as_ref().is_some_and(|pages| pages.root != self.range) {
+                *self = self.to_vec().into();
+            }
+            let old_end = self.range.end;
+            let end = self.range.start.checked_add(len)?;
+            let pages = Arc::make_mut(self.pages.get_or_insert_with(|| Arc::new(PayloadPages {
+                root: self.range.clone(), base_end: old_end, overrides: OrdMap::new(), flat: OnceLock::new(),
+            })));
+            pages.flat.take();
+            let remainder = (old_end - pages.root.start) % PAYLOAD_PAGE;
+            if remainder != 0
+                && let Some(last) = pages.overrides.get_mut(&(old_end - remainder))
+            {
+                Arc::make_mut(last).resize((end - old_end + remainder).min(PAYLOAD_PAGE), 0);
+            }
+            pages.root.end = end;
+            self.range.end = end;
+        }
+        self.write_at(offset, suffix)?;
+        if len > written {
+            self.write_at(written, ZERO_PAYLOAD_PAGE.get(..len - written)?)?;
+        }
+        Some(())
+    }
+
+    /// Append bytes to the root payload or its prefix (without alignment padding),
+    /// preserving all old pages except those touched by the append.
+    pub fn append_padded(&mut self,suffix:&[u8])->Option<()> {
+        let offset=self.len();
+        let logical=offset.checked_add(suffix.len())?;
+        let padded=logical.checked_next_multiple_of(4)?;
+        let end=self.range.start.checked_add(padded)?;
+        let pages=self.pages.get_or_insert_with(||Arc::new(PayloadPages {
+            root:self.range.clone(),base_end:self.range.end,overrides:OrdMap::new(),flat:OnceLock::new(),
+        }));
+        if pages.root.start!=self.range.start||end<pages.root.end {return None;}
+        let pages=Arc::make_mut(pages);
+        if end>pages.root.end&&pages.root.end>pages.root.start {
+            let last=pages.root.start+(pages.root.end-1-pages.root.start)/PAYLOAD_PAGE*PAYLOAD_PAGE;
+            if let Some(page)=pages.overrides.get_mut(&last) {
+                Arc::make_mut(page).resize((end-last).min(PAYLOAD_PAGE),0);
+            }
+        }
+        pages.root.end=end;
+        pages.flat.take();
+        self.range.end=end;
+        self.write_at(offset,suffix)?;
+        self.write_at(logical,&[0;3][..padded-logical])
+    }
+
+    /// Compare revisions sharing a backing by walking only changed page-tree
+    /// branches. The returned ranges are relative to this payload.
+    /// `None` means the two bases do not share this page layout; `false`
+    /// means the visitor stopped at a difference.
+    pub fn visit_dirty_pages(
+        &self, before: &Self, mut visit: impl FnMut(std::ops::Range<usize>) -> bool,
+    ) -> Option<bool> {
+        let shared = match (&self.bytes, &before.bytes) {
+            (Some(a), Some(b)) => std::ptr::eq::<[u8]>(&**a, &**b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !shared || self.range != before.range { return None; }
+        if self.pages.as_ref().map_or(self.range.start, |p| p.root.start)
+            != before.pages.as_ref().map_or(before.range.start, |p| p.root.start)
+            || self.pages.as_ref().map_or(self.range.end, |p| p.base_end)
+                != before.pages.as_ref().map_or(before.range.end, |p| p.base_end)
+        {
+            return None;
+        }
+        let mut compare = |at: usize| {
+            let range = at.max(self.range.start)..at.saturating_add(PAYLOAD_PAGE).min(self.range.end);
+            range.is_empty() || equal_payloads(self.chunks_at(range.clone()), before.chunks_at(range.clone()))
+                || visit(range.start - self.range.start..range.end - self.range.start)
+        };
+        Some(match (&before.pages, &self.pages) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) => {
+                use im::ordmap::DiffItem;
+                a.overrides.diff(&b.overrides).all(|row| compare(match row {
+                    DiffItem::Add(&key, _) | DiffItem::Remove(&key, _) => key,
+                    DiffItem::Update { old: (&key, _), .. } => key,
+                }))
+            }
+            (Some(pages), None) | (None, Some(pages)) => pages.overrides.keys().copied().all(compare),
+        })
     }
 
     /// Read a bounded range without materializing any other bytes.
@@ -643,6 +879,27 @@ impl BlockPayload {
         n != 0
     }
 
+    /// Take ownership of one complete page, including a short final page.
+    pub fn replace_page(&mut self, offset: usize, bytes: Vec<u8>) -> Option<()> {
+        let at = self.range.start.checked_add(offset).filter(|&at| at < self.range.end)?;
+        let root = self.pages.as_ref().map_or(&self.range, |pages| &pages.root);
+        if !(at - root.start).is_multiple_of(PAYLOAD_PAGE)
+            || bytes.len() != (root.end - at).min(PAYLOAD_PAGE)
+            || at + bytes.len() > self.range.end
+        {
+            return None;
+        }
+        let pages = Arc::make_mut(self.pages.get_or_insert_with(|| Arc::new(PayloadPages {
+            root: self.range.clone(),
+            base_end: self.range.end,
+            overrides: OrdMap::new(),
+            flat: OnceLock::new(),
+        })));
+        pages.flat.take();
+        pages.overrides.insert(at, Arc::new(bytes));
+        Some(())
+    }
+
     /// Replace bytes while sharing every unmodified page with existing copies.
     pub fn write_at(&mut self, offset: usize, mut input: &[u8]) -> Option<()> {
         offset.checked_add(input.len()).filter(|&end| end <= self.len())?;
@@ -651,6 +908,7 @@ impl BlockPayload {
         }
         let pages = Arc::make_mut(self.pages.get_or_insert_with(|| Arc::new(PayloadPages {
             root: self.range.clone(),
+            base_end: self.range.end,
             overrides: OrdMap::new(),
             flat: OnceLock::new(),
         })));
@@ -659,11 +917,14 @@ impl BlockPayload {
         while !input.is_empty() {
             let start = pages.root.start + (at - pages.root.start) / PAYLOAD_PAGE * PAYLOAD_PAGE;
             let end = start.saturating_add(PAYLOAD_PAGE).min(pages.root.end);
+            let base_end = end.min(pages.base_end);
             let page = pages.overrides.entry(start).or_insert_with(|| {
-                Arc::new(match &self.bytes {
-                    Some(bytes) => bytes[start..end].to_vec(),
-                    None => vec![0; end - start],
-                })
+                let mut page=match &self.bytes {
+                    Some(bytes) if start<base_end=>bytes[start..end.min(base_end)].to_vec(),
+                    _=>Vec::new(),
+                };
+                page.resize(end-start,0);
+                Arc::new(page)
             });
             let len = input.len().min(end - at);
             Arc::make_mut(page)[at - start..at - start + len].copy_from_slice(&input[..len]);
@@ -681,10 +942,11 @@ impl std::ops::Deref for BlockPayload {
             return &self.bytes.as_ref().unwrap()[self.range.clone()];
         };
         let flat = pages.flat.get_or_init(|| {
-            let mut bytes = match &self.bytes {
-                Some(bytes) => bytes[pages.root.clone()].to_vec(),
-                None => vec![0; pages.root.len()],
+            let mut bytes=match &self.bytes {
+                Some(bytes)=>bytes[pages.root.start..pages.base_end].to_vec(),
+                None=>Vec::new(),
             };
+            bytes.resize(pages.root.len(),0);
             for (&at, page) in &pages.overrides {
                 let start = at - pages.root.start;
                 bytes[start..start + page.len()].copy_from_slice(page);
@@ -768,13 +1030,24 @@ struct EditStep {
 impl EditHistory {
     fn record(&mut self, revision: u64, delta: &BlockDelta) {
         const MAX_BLOCKS_PER_EDIT: usize = 256;
-        const MAX_HISTORY_BLOCKS: usize = 256 * 64;
-        const MAX_EDITS: usize = 512;
         let count = delta.added.len() + delta.deleted_ids.len() + delta.deleted_data.len()
             + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len()
             + delta.shared_data_runs.iter().map(|run| run.rows).sum::<usize>();
         let parent = std::mem::replace(&mut self.revision, revision);
-        if count > MAX_BLOCKS_PER_EDIT || delta.added.iter().any(|block| {
+        if count > MAX_BLOCKS_PER_EDIT {
+            // Bulk selection may change thousands of Base blocks of one
+            // Scene. Preserve the owner without retaining every edited block.
+            if let Some(&(owner, sample, _)) = delta.changed_data.first()
+                && count == delta.changed_data.len()
+                && delta.changed_data.iter().all(|&(id, _, _)| id == owner)
+            {
+                self.push(parent, vec![(owner, Some(sample), true)]);
+            } else {
+                self.reset(revision);
+            }
+            return;
+        }
+        if delta.added.iter().any(|block| {
             block.old == 0 || (block.owner.is_none() && !is_tracked_id(block.code, block.old))
         }) {
             self.reset(revision);
@@ -793,6 +1066,14 @@ impl EditHistory {
             Some(owner) => (owner, Some(block.old), true),
             None => (block.old, None, true),
         }));
+        debug_assert_eq!(blocks.len(), count);
+        self.push(parent, blocks);
+    }
+
+    fn push(&mut self, parent: u64, blocks: Vec<(u64, Option<u64>, bool)>) {
+        const MAX_HISTORY_BLOCKS: usize = 256 * 64;
+        const MAX_EDITS: usize = 512;
+        let count = blocks.len();
         // Many short writes can belong to one command. Retain their touched
         // blocks together without raising the previous worst-case block budget.
         while self.entries.len() == MAX_EDITS || self.block_count + count > MAX_HISTORY_BLOCKS {
@@ -1086,7 +1367,7 @@ impl<'a> Blend<'a> {
         };
         Ok(Blend {
             header: self.header,
-            bytes: BlendBytes::Shared(Arc::new(bytes)),
+            bytes: BlendBytes::Shared(bytes.into()),
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::default(),
@@ -1611,13 +1892,16 @@ impl<'a> Blend<'a> {
         if !inserted.is_empty() || !removed.is_empty() || !renamed.is_empty() {
             let ids = Arc::make_mut(&mut self.ids);
             let names = Arc::make_mut(&mut self.names);
-            let pair = |code: [u8; 4]| [code[0], code[1]];
+            let pair = |code: [u8; 4]| {
+                let code = id_code(code);
+                [code[0], code[1]]
+            };
             for (old, (code, name)) in &removed {
-                ids.remove(*code, *old);
+                ids.remove(id_code(*code), *old);
                 names.remove(pair(*code), name, *old);
             }
             for (old, (code, name)) in &inserted {
-                ids.insert(*code, *old);
+                ids.insert(id_code(*code), *old);
                 names.add(pair(*code), name, *old);
             }
             for (old, (code, name), (new_code, new_name)) in &renamed {
@@ -1635,7 +1919,7 @@ impl<'a> Blend<'a> {
             + previous.overlay.as_ref().map_or(0, |ov| ov.live_added_count)
             + 8;
         Self::from_indexed(
-            Cow::Owned(bytes),
+            BlendBytes::Shared(bytes.into()),
             Some(Arc::clone(&previous.dna)),
             Some(Arc::clone(&previous.names)),
             Some(Arc::clone(&previous.ids)),
@@ -1658,7 +1942,7 @@ impl<'a> Blend<'a> {
     ) -> Result<Self> {
         if previous.is_structural() || previous.layout.unique_data.has_duplicates() {
             return Self::from_indexed(
-                Cow::Owned(bytes),
+                BlendBytes::Shared(bytes.into()),
                 Some(Arc::clone(&previous.dna)),
                 Some(Arc::clone(&previous.names)),
                 None,
@@ -1710,7 +1994,7 @@ impl<'a> Blend<'a> {
             .collect();
         Ok(Self {
             header: previous.header,
-            bytes: BlendBytes::Shared(Arc::new(bytes)),
+            bytes: BlendBytes::Shared(bytes.into()),
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::default(),
@@ -1738,19 +2022,20 @@ impl<'a> Blend<'a> {
     }
 
     fn index(bytes: Cow<'a, [u8]>, pre_dna: Option<Arc<Dna>>) -> Result<Self> {
-        Self::from_indexed(bytes, pre_dna, None, None, false, 16)
+        Self::from_indexed(BlendBytes::from_cow(bytes), pre_dna, None, None, false, 16)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn from_indexed(
-        bytes: Cow<'a, [u8]>,
+        backing: BlendBytes<'a>,
         mut pre_dna: Option<Arc<Dna>>,
         names: Option<Arc<NameIndex>>,
         ids: Option<Arc<IdIndex>>,
         trusted: bool,
         reserve_hint: usize,
     ) -> Result<Self> {
-        let header = Header::parse(&bytes)?;
+        let bytes = backing.as_slice();
+        let header = Header::parse(bytes)?;
         let mut offset = header.len_bytes();
         let mut blocks = Vec::with_capacity(reserve_hint);
         let mut dna: Option<Arc<Dna>> = None;
@@ -1759,7 +2044,7 @@ impl<'a> Blend<'a> {
         let mut owner_indices = Vec::with_capacity(reserve_hint);
         let mut data = Vec::new();
         loop {
-            let block = Block::parse(&bytes, offset, header)?;
+            let block = Block::parse(bytes, offset, header)?;
             offset = block.start + block.len;
             let last = block.code == *b"ENDB";
             if last && (block.len != 0 || offset != bytes.len()) {
@@ -1843,7 +2128,7 @@ impl<'a> Blend<'a> {
         }
         Ok(Self {
             header,
-            bytes: BlendBytes::from_cow(bytes),
+            bytes: backing,
             overlay: None,
             base_revision: next_revision(),
             id_revisions: CowMap::default(),
@@ -2101,7 +2386,7 @@ impl<'a> Blend<'a> {
                 .materialized_layout
                 .take()
                 .expect("as_bytes populated materialized_layout");
-            self.bytes = BlendBytes::Shared(Arc::new(bytes));
+            self.bytes = BlendBytes::Shared(bytes.into());
             self.layout = Arc::clone(&ml.layout);
             self.overlay = None;
             self.serialized_order = OnceLock::new();
@@ -2219,6 +2504,21 @@ impl<'a> Blend<'a> {
         let (blocks, raw_starts) = self.serialized_order();
         let idx = blocks.binary_search_by_key(&real_start, |b| b.start).ok()?;
         Some(raw_starts[idx])
+    }
+
+    /// FileGlobal is metadata, not an ID, and need not have a serialized address.
+    pub(crate) fn replace_file_global(&mut self, payload: Vec<u8>) -> Result<()> {
+        let (index, block) = self.blocks().iter().enumerate().find(|(_, b)| b.code == *b"GLOB")
+            .ok_or(Error::Invalid("missing FileGlobal"))?;
+        if payload.len() != block.len {
+            return Err(Error::Invalid("invalid FileGlobal payload length"));
+        }
+        let start = self.raw_start_at(index, block);
+        let overlay = self.overlay.get_or_insert_with(|| Arc::new(BlockOverlay::default()));
+        let overlay = Arc::make_mut(overlay);
+        overlay.base_overrides.insert(start, payload.into());
+        self.materialized_bytes = OnceLock::new();
+        Ok(())
     }
 
     pub(crate) fn global_raw(&self, old: u64) -> Option<&Block> {
@@ -2547,7 +2847,7 @@ impl<'a> Blend<'a> {
     fn shared_raw_payload(&self, start: usize, len: usize) -> BlockPayload {
         self.overlay_payload(start).cloned().unwrap_or_else(|| match &self.bytes {
             BlendBytes::Shared(bytes) => BlockPayload {
-                bytes: Some(Arc::clone(bytes)),
+                bytes: Some(bytes.clone()),
                 range: start..start + len,
                 pages: None,
             },
@@ -2700,30 +3000,82 @@ impl<'a> Blend<'a> {
         }
         Ok(())
     }
-    fn id_olds(&self, key: [u8; 4]) -> OrdMap<usize, u64> {
-        if let Some(list) = self.ids.get(key) {
-            return list;
-        }
-        let mut list = OrdMap::new();
+    fn visit_id_olds(&self, key: [u8; 4], mut visit: impl FnMut(u64)) {
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
         for block in &self.layout.blocks {
-            if block.code == key
+            if id_code(block.code) == key
                 && !ov.is_some_and(|ov| {
                     is_tracked_id(block.code, block.old) && ov.deleted_ids.contains(&block.old)
                 })
             {
-                list.insert(list.len(), block.old);
+                visit(block.old);
             }
         }
         if let Some(ov) = ov {
             for &slot in &ov.added_id_order {
                 if let Some(entry) = &ov.added[slot]
-                    && entry.block.code == key
+                    && id_code(entry.block.code) == key
                 {
-                    list.insert(list.len(), entry.block.old);
+                    visit(entry.block.old);
                 }
             }
         }
+    }
+
+    /// Build a secondary index without allocating the iteration index just to traverse it once.
+    fn visit_index_rows(&self, key: [u8; 4], mut visit: impl FnMut(Value<'_>)) {
+        if self.overlay.is_none() {
+            for value in self.raw_id_rows(key) {
+                visit(value);
+            }
+            return;
+        }
+        let mut at = |old| {
+            if let Some(value) = self.get(old) {
+                visit(value);
+            }
+        };
+        if let Some(list) = self.ids.get(key) {
+            for (_, old) in list {
+                at(old);
+            }
+        } else {
+            self.visit_id_olds(key, at);
+        }
+    }
+
+    fn raw_id_rows(&self, key: [u8; 4]) -> impl Iterator<Item = Value<'_>> {
+        self.layout.blocks.iter()
+            .filter(move |b| b.old != 0 && id_code(b.code) == key)
+            .filter_map(|block| Value::from_raw(self, block, 0))
+    }
+
+    /// Test ID records without materializing the ordered address index.
+    pub fn any_id(&self, code: &str, mut predicate: impl FnMut(Value<'_>) -> bool) -> bool {
+        let Some([a, b]) = code_pair(code) else { return false; };
+        let key = [a, b, 0, 0];
+        if self.overlay.is_none() {
+            return self.raw_id_rows(key).any(predicate);
+        }
+        if let Some(list) = self.ids.get(key) {
+            return list.into_iter().filter_map(|(_, old)| self.get(old)).any(predicate);
+        }
+        let mut found = false;
+        self.visit_id_olds(key, |old| {
+            if !found {
+                found = self.get(old).is_some_and(&mut predicate);
+            }
+        });
+        found
+    }
+
+    fn id_olds(&self, key: [u8; 4]) -> OrdMap<usize, u64> {
+        let key = id_code(key);
+        if let Some(list) = self.ids.get(key) {
+            return list;
+        }
+        let mut list = OrdMap::new();
+        self.visit_id_olds(key, |old| { list.insert(list.len(), old); });
         self.ids.put(key, list.clone());
         list
     }
@@ -2748,10 +3100,12 @@ impl<'a> Blend<'a> {
             .filter(|(epsilon, _)| *epsilon == threshold)
             .map(|(_, candidates)| candidates.clone());
         let candidates = cached.unwrap_or_else(|| {
-            let candidates: OrdMap<_, _> = self.ids("OB").filter_map(|value| {
-                crate::scene::object_scale(value).iter().any(|axis| axis.abs() <= threshold)
-                    .then_some((value.raw_start(), value.old()))
-            }).collect();
+            let mut candidates = OrdMap::new();
+            self.visit_index_rows(*b"OB\0\0", |value| {
+                if crate::scene::object_scale(value).iter().any(|axis| axis.abs() <= threshold) {
+                    candidates.insert(value.raw_start(), value.old());
+                }
+            });
             self.ids.inner.lock().unwrap_or_else(|e| e.into_inner())
                 .scale_candidates = Some((threshold, candidates.clone()));
             candidates
@@ -2799,6 +3153,12 @@ impl<'a> Blend<'a> {
         let mut inner = self.ids.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.object_users.get_or_insert(built)
             .range((data, 0)..=(data, usize::MAX)).map(|(_, &old)| old).collect()
+    }
+
+    /// Prepare the object name table alongside the active view layer on open.
+    pub fn index_object_names(&self) {
+        let mut names = self.names.inner.lock().unwrap_or_else(|e| e.into_inner());
+        NameIndex::ensure(&mut names, self, *b"OB");
     }
 
     /// Find an exact ID name, preferring a local ID to a linked one and
@@ -2889,6 +3249,14 @@ impl<'a> Blend<'a> {
             // Both blocks point into the same immutable layout and byte buffer.
             return Some(true);
         }
+        if let Some(equal) = match (old, new, &self.bytes) {
+            (Some(old), Some(new), _) => new.visit_dirty_pages(old, |_| false),
+            (_, _, BlendBytes::Shared(_)) => self.shared_raw_payload(b.start, b.len)
+                .visit_dirty_pages(&before.shared_raw_payload(a.start, a.len), |_| false),
+            _ => None,
+        } {
+            return Some(equal);
+        }
         let old = old.into_iter().flat_map(BlockPayload::chunks)
             .chain(old.is_none().then(|| before.payload_raw(a)));
         let new = new.into_iter().flat_map(BlockPayload::chunks)
@@ -2972,7 +3340,10 @@ impl<'a> Blend<'a> {
         let journal = self.edited_blocks_since(other).map(|keys| (self.same_block_order_since(other), keys))
             .or_else(|| other.edited_blocks_since(self).map(|keys| (other.same_block_order_since(self), keys)));
         if let Some((mut same_order, keys)) = journal {
-            for (owner, data, _) in keys {
+            for (owner, data, incomplete) in keys {
+                if incomplete {
+                    same_order = false;
+                }
                 match self.compare_edited_block(other, owner, data) {
                     Some(false) => return false,
                     Some(true) => {}
@@ -3009,6 +3380,14 @@ impl<'a> Blend<'a> {
             let b = other.payload(b);
             std::ptr::eq(a, b) || a == b
         })
+    }
+
+    /// The mapping the unchanged ranges of this stream are slices of, if it is mapped.
+    pub fn mapping(&self) -> Option<&Arc<dyn Mapped>> {
+        match &self.bytes {
+            BlendBytes::Shared(Backing::Mapped(bytes)) => Some(bytes),
+            _ => None,
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -3136,42 +3515,21 @@ impl<'a> Blend<'a> {
         })?;
         emit(bytes(&raw[run]))
     }
-    pub(crate) fn materialize_mut(&mut self) -> &mut [u8] {
-        self.flatten_in_place();
-        self.base_revision = next_revision();
-        self.id_revisions.clear();
-        self.edit_history.reset(self.base_revision);
-        self.materialized_bytes = OnceLock::new();
-        self.bytes.make_mut()
-    }
-
     pub fn into_bytes(mut self, mode: Compression) -> Result<Vec<u8>> {
         if mode != Compression::Raw {
             return self.to_bytes(mode);
         }
         self.flatten_in_place();
-        Ok(match self.bytes {
-            BlendBytes::Borrowed(bytes) => bytes.to_vec(),
-            BlendBytes::Shared(bytes) => Arc::unwrap_or_clone(bytes),
-        })
+        Ok(self.bytes.into_vec())
     }
 
     pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
-        let raw = self.bytes.as_slice();
-        if self.overlay.as_ref().is_none_or(|ov| !ov.structural && ov.base_overrides.is_empty()) {
-            return compression::encode(raw, mode);
-        }
-        if let Some(bytes) = self.materialized_bytes.get() {
-            return compression::encode(bytes, mode);
-        }
-        let capacity = if mode == Compression::Raw {
-            if self.is_structural() {
+        let capacity = match mode {
+            Compression::Raw if self.is_structural() => {
                 self.blocks().last().map_or(self.header.len_bytes(), |b| b.start + b.len)
-            } else {
-                raw.len()
             }
-        } else {
-            0
+            Compression::Raw => self.bytes.as_slice().len(),
+            Compression::Zstd => 0,
         };
         let mut bytes = Vec::with_capacity(capacity);
         self.write(&mut bytes, mode)?;
@@ -3192,13 +3550,28 @@ impl<'a> Blend<'a> {
         out: impl Write,
         splices: impl Iterator<Item = (std::ops::Range<usize>, &'s [u8])>,
     ) -> Result<()> {
+        let reuse = match &self.bytes {
+            BlendBytes::Shared(Backing::Framed(framed)) => Some(compression::Reuse {
+                decoded: &framed.raw,
+                frames: &framed.frames,
+                compressed: &framed.compressed,
+            }),
+            _ => None,
+        };
+        // A large block gets frames of its own, as in Blender's files: the headers around it
+        // stay in small frames, which is all a partial load has to decode.
+        let cuts: Vec<usize> = self.blocks().iter()
+            .filter(|block| block.len > compression::FRAME)
+            .flat_map(|block| [block.start, block.start + block.len])
+            .collect();
         let mut splices = splices.peekable();
         if splices.peek().is_none() {
             if let Some(bytes) = self.materialized_bytes.get() {
-                return compression::write_zstd(bytes.as_slice(), out);
+                return compression::write_zstd_chunks(std::iter::once(bytes.as_slice()), None, &cuts, out);
             }
             if self.overlay.as_ref().is_none_or(|ov| !ov.structural && ov.base_overrides.is_empty()) {
-                return compression::write_zstd(self.bytes.as_slice(), out);
+                let bytes = std::iter::once(self.bytes.as_slice());
+                return compression::write_zstd_chunks(bytes, reuse, &cuts, out);
             }
         }
         let mut chunks = Vec::new();
@@ -3209,7 +3582,7 @@ impl<'a> Blend<'a> {
             Ok(())
         })?;
         if splices.peek().is_none() {
-            return compression::write_zstd_chunks(chunks.iter().map(SerializedChunk::as_ref), out);
+            return compression::write_zstd_chunks(chunks.iter().map(SerializedChunk::as_ref), reuse, &cuts, out);
         }
         let mut filtered = Vec::new();
         let mut offset = 0;
@@ -3236,7 +3609,7 @@ impl<'a> Blend<'a> {
         if splices.next().is_some() {
             return Err(Error::Invalid("blend splice exceeds stream"));
         }
-        compression::write_zstd_chunks(filtered.into_iter(), out)
+        compression::write_zstd_chunks(filtered.into_iter(), reuse, &cuts, out)
     }
 }
 
@@ -3265,6 +3638,47 @@ fn compressed_splices_preserve_bytes_across_overlay_boundaries() -> Result<()> {
     let mut compressed = Vec::new();
     file.write_zstd_spliced(&mut compressed, std::iter::once((at..end, &[8, 9, 10][..])))?;
     assert_eq!(compressed, compression::encode(&expected, Compression::Zstd)?);
+    Ok(())
+}
+
+#[test]
+fn saving_compressed_again_copies_the_unchanged_frames() -> Result<()> {
+    let mut file = Blend::from_raw(crate::writer::Scene::default().encode(Compression::Raw)?)?;
+    let owner = file.ids("SC").next().unwrap().old();
+    let old = file.blocks().iter().map(|b| b.old).max().unwrap() + 8;
+    // Noise does not compress, so every frame stays large.
+    let mut state = 1u64;
+    let noise: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    file.apply_delta_in_place(BlockDelta {
+        added: vec![AddedBlockSpec {
+            owner: Some(owner),
+            code: *b"DATA",
+            old,
+            count: 1,
+            sdna: 0,
+            payload: noise.into(),
+        }],
+        ..Default::default()
+    })?;
+    let compressed = Arc::new(file.to_bytes(Compression::Zstd)?);
+    let opened = Blend::from_compressed(Arc::clone(&compressed))?;
+    assert_eq!(opened.to_bytes(Compression::Zstd)?, *compressed);
+
+    let mut expected = opened.to_bytes(Compression::Raw)?;
+    let at = expected.len() / 2;
+    expected[at..at + 3].copy_from_slice(&[1, 2, 3]);
+    let mut edited = Vec::new();
+    opened.write_zstd_spliced(&mut edited, std::iter::once((at..at + 3, &[1, 2, 3][..])))?;
+    assert_eq!(compression::decode(&edited, usize::MAX)?.as_ref(), expected.as_slice());
+    assert_eq!(edited[..500_000], compressed[..500_000], "the first frame is carried over");
+    assert!(compression::seek_table(&edited).is_some());
     Ok(())
 }
 
@@ -3303,12 +3717,48 @@ impl Blend<'static> {
     /// Stream from a file or buffered source, retaining only the decoded
     /// backing store. The byte budget here applies to raw streams too.
     pub(crate) fn from_writer(bytes: Vec<u8>, dna: Arc<Dna>, block_count: usize) -> Result<Self> {
-        Self::from_indexed(Cow::Owned(bytes), Some(dna), None, None, true, block_count)
+        Self::from_indexed(BlendBytes::Shared(bytes.into()), Some(dna), None, None, true, block_count)
+    }
+
+    /// Index an uncompressed stream held outside the heap, without copying it.
+    pub fn from_mapped(bytes: Arc<dyn Mapped>) -> Result<Self> {
+        Self::from_indexed(BlendBytes::Shared(Backing::Mapped(bytes)), None, None, None, false, 16)
+    }
+
+    /// Decode a compressed stream. When it has a seek table its frames are kept, so that
+    /// saving compressed again copies the frames of unchanged ranges.
+    pub fn from_compressed(compressed: Arc<Vec<u8>>) -> Result<Self> {
+        let raw = compression::decode(&compressed, usize::MAX)?.into_owned();
+        let backing = match compression::seek_table(&compressed) {
+            Some(frames) if frames.last().is_some_and(|frame| frame.end() == raw.len()) => {
+                Backing::Framed(Arc::new(Framed { raw, compressed, frames }))
+            }
+            _ => raw.into(),
+        };
+        Self::from_indexed(BlendBytes::Shared(backing), None, None, None, false, 16)
     }
 
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
         Self::index(Cow::Owned(compression::read(source, limit)?), None)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn extended_column_keeps_prefix_patches_and_replaces_alignment_padding() {
+    let mut original=BlockPayload::from(vec![17;PAYLOAD_PAGE]);
+    original.write_at(PAYLOAD_PAGE-3,&[22]).unwrap();
+    let mut grow=original.slice(0..PAYLOAD_PAGE-2).unwrap();
+    grow.append_padded(&[3,4,5]).unwrap();
+    let mut tail=[0;5];
+    grow.read_at(PAYLOAD_PAGE-3,&mut tail).unwrap();
+    assert_eq!(tail,[22,3,4,5,0]);
+    let snapshot=grow.clone();
+    let mut grow=grow.slice(0..PAYLOAD_PAGE+1).unwrap();
+    grow.append_padded(&[6,7,8,9]).unwrap();
+    assert_eq!(&grow[PAYLOAD_PAGE-3..PAYLOAD_PAGE+5],&[22,3,4,5,6,7,8,9]);
+    assert_eq!(&original[PAYLOAD_PAGE-3..],&[22,17,17]);
+    assert_eq!(&snapshot[PAYLOAD_PAGE-3..PAYLOAD_PAGE+2],&[22,3,4,5,0]);
 }
 
 #[cfg(test)]
@@ -3331,6 +3781,31 @@ fn payload_range_writes_cross_pages_without_changing_existing_copies() {
     assert_eq!(&*slice, &[19, 7, 2, 3, 4, 19]);
     assert_eq!(&edited[PAYLOAD_PAGE - 3..PAYLOAD_PAGE + 3], &sample);
     assert_eq!(&original[PAYLOAD_PAGE - 3..PAYLOAD_PAGE + 3], &[19; 6]);
+}
+
+#[cfg(test)]
+#[test]
+fn dirty_payload_pages_skip_restored_bytes_and_clip_slices() {
+    let mut original = BlockPayload::from(vec![19; 5 * PAYLOAD_PAGE]);
+    original.write_at(2 * PAYLOAD_PAGE, &[40]).unwrap();
+    let mut edited = original.clone();
+    edited.write_at(PAYLOAD_PAGE - 1, &[10, 11]).unwrap();
+    edited.write_at(2 * PAYLOAD_PAGE, &[41]).unwrap();
+    edited.write_at(2 * PAYLOAD_PAGE, &[40]).unwrap();
+    edited.write_at(4 * PAYLOAD_PAGE, &[31, 32, 33]).unwrap();
+    let range = PAYLOAD_PAGE - 2..4 * PAYLOAD_PAGE + 2;
+    let (base, new) = (original.slice(range.clone()).unwrap(), edited.slice(range).unwrap());
+    let mut updated = base.to_vec();
+    let mut visited = Vec::new();
+    assert_eq!(new.visit_dirty_pages(&base, |r| {
+        new.read_at(r.start, &mut updated[r.clone()]).unwrap();
+        visited.push(r);
+        true
+    }), Some(true));
+    assert_eq!(visited, [0..2, 2..PAYLOAD_PAGE + 2, 3 * PAYLOAD_PAGE + 2..3 * PAYLOAD_PAGE + 4]);
+    assert_eq!(updated, &*new);
+    assert_eq!(&updated[..4], &[19, 10, 11, 19]);
+    assert_eq!(&updated[updated.len() - 2..], &[31, 32]);
 }
 
 #[cfg(test)]

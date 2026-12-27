@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 glam = "0.30"
+rustc-hash = "2"

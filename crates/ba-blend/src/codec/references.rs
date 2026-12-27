@@ -1,5 +1,5 @@
 use super::{Blend, Block, BlockDelta, BlockMeta, Dna, Header, OVERLAY_START_BIT, OrdMap};
-use std::{cell::OnceCell, collections::HashMap, sync::Arc};
+use std::{cell::OnceCell, collections::{HashMap, HashSet}, sync::Arc};
 
 /// An SDNA record that contains a pointer to a particular old address.
 #[derive(Clone, Copy)]
@@ -261,7 +261,7 @@ impl IdReferrers<'_, '_> {
         }) {
             return self.file.pointer_blocks(id).collect();
         }
-        self.scanned.get_or_init(|| self.file.scan_referrers()).get(&id).cloned().unwrap_or_default()
+        self.scanned.get_or_init(|| self.file.scan_referrers(|_| true)).get(&id).cloned().unwrap_or_default()
     }
 }
 
@@ -296,8 +296,20 @@ impl Blend<'_> {
         IdReferrers { file: self, indexed: OnceCell::new(), scanned: OnceCell::new() }
     }
 
-    /// Every record pointing anywhere, except weight rows.
-    fn scan_referrers(&self) -> HashMap<u64, Vec<PointerBlock>> {
+    /// Find users of a batch of IDs without retaining the full pointer index.
+    pub fn id_referrers_to(&self, ids: &HashSet<u64>) -> HashMap<u64, Vec<PointerBlock>> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        if self.references.get().is_some() {
+            ids.iter().map(|&id| (id, self.pointer_blocks(id).collect())).collect()
+        } else {
+            self.scan_referrers(|id| ids.contains(&id))
+        }
+    }
+
+    /// Visit selected SDNA pointer targets, skipping weight rows.
+    fn scan_referrers(&self, want: impl Fn(u64) -> bool) -> HashMap<u64, Vec<PointerBlock>> {
         let dna = self.dna();
         let size = self.header.pointer_size;
         // Indexed by SDNA: files with vertex groups have a record per vertex.
@@ -331,7 +343,7 @@ impl Blend<'_> {
                     } else {
                         self.header.endian.u64(raw.try_into().unwrap())
                     };
-                    if target == 0 {
+                    if target == 0 || !want(target) {
                         continue;
                     }
                     let blocks = found.entry(target).or_default();

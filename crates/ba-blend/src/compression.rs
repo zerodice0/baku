@@ -2,6 +2,7 @@
 //! into the backing store, including Blender's concatenated zstd frames.
 use crate::{Error, Result};
 use flate2::read::MultiGzDecoder;
+use rayon::prelude::*;
 use ruzstd::{
     decoding::{FrameDecoder, StreamingDecoder},
     encoding::{CompressionLevel, compress},
@@ -41,65 +42,275 @@ pub(crate) fn encode(input: &[u8], mode: Compression) -> Result<Vec<u8>> {
     }
 }
 
-/// Read discontiguous blocks without changing the zstd frame or its block boundaries.
-pub(crate) fn write_zstd_chunks<'a>(
-    chunks: impl Iterator<Item = &'a [u8]>,
-    out: impl Write,
-) -> Result<()> {
-    struct Chunks<'a, I> {
-        chunks: I,
-        current: &'a [u8],
-    }
+pub(crate) const FRAME: usize = 1 << 20;
+/// Shorter frames are recompressed with their neighbours rather than carried over, so that
+/// repeated saves do not fragment the stream.
+const REUSE_MIN: u32 = 64 << 10;
 
-    impl<'a, I: Iterator<Item = &'a [u8]>> Read for Chunks<'a, I> {
-        fn read(&mut self, mut out: &mut [u8]) -> io::Result<usize> {
-            let len = out.len();
-            while !out.is_empty() {
-                if self.current.is_empty() {
-                    let Some(next) = self.chunks.next() else { break };
-                    self.current = next;
-                }
-                let n = self.current.len().min(out.len());
-                out[..n].copy_from_slice(&self.current[..n]);
-                self.current = &self.current[n..];
-                out = &mut out[n..];
-            }
-            Ok(len - out.len())
-        }
-    }
-
-    write_zstd(Chunks { chunks, current: &[] }, out)
+/// One frame of a seekable stream: where it decodes to and where its compressed bytes lie.
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    at: usize,
+    pub(crate) len: u32,
+    from: usize,
+    size: u32,
 }
 
-pub(crate) fn write_zstd(input: impl Read, out: impl Write) -> Result<()> {
-    // ruzstd's sink currently unwraps write errors. Keep the first error so
-    // failed saves return the actual I/O cause instead of a compressor panic.
-    struct Sink<W> {
-        out: W,
-        error: Option<io::Error>,
+impl Frame {
+    pub(crate) fn end(&self) -> usize {
+        self.at + self.len as usize
     }
-    impl<W: Write> Write for Sink<W> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.error.is_none() {
-                self.error = self.out.write_all(bytes).err();
-            }
-            Ok(bytes.len())
-        }
+}
 
-        fn flush(&mut self) -> io::Result<()> {
-            if self.error.is_none() {
-                self.error = self.out.flush().err();
+/// The frames of a stream that carries a seek table (zstd contrib/seekable_format) covering it.
+pub(crate) fn seek_table(input: &[u8]) -> Option<Vec<Frame>> {
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+    let footer = input.last_chunk::<9>()?;
+    if footer[4..] != [0, 0xb1, 0xea, 0x92, 0x8f] {
+        return None;
+    }
+    let n = word(&footer[..4]) as usize;
+    let start = input.len().checked_sub(n.checked_mul(8)?.checked_add(17)?)?;
+    let table = &input[start..];
+    if table[..4] != [0x5e, 0x2a, 0x4d, 0x18] || word(&table[4..8]) as usize != n * 8 + 9 {
+        return None;
+    }
+    let (mut at, mut from) = (0usize, 0usize);
+    let mut frames = Vec::with_capacity(n);
+    for record in table[8..8 + n * 8].as_chunks::<8>().0 {
+        let (size, len) = (word(&record[..4]), word(&record[4..]));
+        frames.push(Frame { at, len, from, size });
+        at = at.checked_add(len as usize)?;
+        from = from.checked_add(size as usize)?;
+    }
+    (from == start).then_some(frames)
+}
+
+/// A decoded stream, the frames it was decoded from and their compressed bytes.
+pub(crate) struct Reuse<'a> {
+    pub(crate) decoded: &'a [u8],
+    pub(crate) frames: &'a [Frame],
+    pub(crate) compressed: &'a [u8],
+}
+
+enum Job<'a> {
+    Copy { frame: &'a [u8], len: u32 },
+    Compress { pieces: Vec<&'a [u8]>, len: usize },
+}
+
+struct Pieces<'a, I> {
+    chunks: I,
+    current: &'a [u8],
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Read for Pieces<'a, I> {
+    fn read(&mut self, mut out: &mut [u8]) -> io::Result<usize> {
+        let len = out.len();
+        while !out.is_empty() {
+            if self.current.is_empty() {
+                let Some(next) = self.chunks.next() else { break };
+                self.current = next;
             }
-            Ok(())
+            let n = self.current.len().min(out.len());
+            out[..n].copy_from_slice(&self.current[..n]);
+            self.current = &self.current[n..];
+            out = &mut out[n..];
         }
+        Ok(len - out.len())
+    }
+}
+
+/// Compress the jobs that need it on the workers, write every frame in order and record its
+/// sizes for the seek table.
+fn emit(jobs: &[Job<'_>], out: &mut impl Write, table: &mut Vec<(u32, u32)>) -> Result<()> {
+    let compressed = jobs
+        .par_iter()
+        .map(|job| match job {
+            Job::Copy { .. } => Ok(Vec::new()),
+            Job::Compress { pieces, len } => catch_unwind(AssertUnwindSafe(|| {
+                let mut frame = Vec::with_capacity(len / 2 + 64);
+                let input = Pieces { chunks: pieces.iter().copied(), current: &[] };
+                compress(input, &mut frame, CompressionLevel::Fastest);
+                frame
+            }))
+            .map_err(|_| Error::Invalid("zstd compression failed")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (job, compressed) in jobs.iter().zip(&compressed) {
+        let (frame, len) = match job {
+            Job::Copy { frame, len } => (*frame, *len),
+            Job::Compress { len, .. } => (compressed.as_slice(), *len as u32),
+        };
+        out.write_all(frame)?;
+        let size = u32::try_from(frame.len()).map_err(|_| Error::Invalid("oversized zstd frame"))?;
+        table.push((size, len));
+    }
+    Ok(())
+}
+
+/// The skippable frame Blender appends so a reader can seek to any frame.
+fn finish(mut out: impl Write, table: &[(u32, u32)]) -> Result<()> {
+    let count = u32::try_from(table.len()).ok().filter(|&n| n <= (u32::MAX - 9) / 8);
+    let count = count.ok_or(Error::Invalid("too many zstd frames"))?;
+    let mut tail = Vec::with_capacity(table.len() * 8 + 17);
+    tail.extend_from_slice(&[0x5e, 0x2a, 0x4d, 0x18]);
+    tail.extend_from_slice(&(count * 8 + 9).to_le_bytes());
+    for (size, len) in table {
+        tail.extend_from_slice(&size.to_le_bytes());
+        tail.extend_from_slice(&len.to_le_bytes());
+    }
+    tail.extend_from_slice(&count.to_le_bytes());
+    tail.extend_from_slice(&[0, 0xb1, 0xea, 0x92, 0x8f]);
+    out.write_all(&tail)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Cuts spans into frames and writes them as soon as every worker has one.
+struct Framer<'a, W> {
+    out: W,
+    table: Vec<(u32, u32)>,
+    jobs: Vec<Job<'a>>,
+    pieces: Vec<&'a [u8]>,
+    filled: usize,
+    workers: usize,
+    /// Stream offsets where a frame must end, ascending, and the offset written so far.
+    cuts: &'a [usize],
+    position: usize,
+}
+
+impl<'a, W: Write> Framer<'a, W> {
+    fn push(&mut self, mut span: &'a [u8]) -> Result<()> {
+        while !span.is_empty() {
+            while let [first, rest @ ..] = self.cuts
+                && *first <= self.position
+            {
+                self.cuts = rest;
+            }
+            let until_cut = self.cuts.first().map_or(usize::MAX, |&cut| cut - self.position);
+            let len = span.len().min(FRAME - self.filled).min(until_cut);
+            let (head, tail) = span.split_at(len);
+            self.pieces.push(head);
+            self.filled += len;
+            self.position += len;
+            span = tail;
+            if self.filled == FRAME || len == until_cut {
+                self.cut()?;
+            }
+        }
+        Ok(())
     }
 
-    let mut sink = Sink { out, error: None };
-    let result = catch_unwind(AssertUnwindSafe(|| compress(input, &mut sink, CompressionLevel::Fastest)));
-    if let Some(error) = sink.error {
-        return Err(error.into());
+    /// End the current frame.
+    fn cut(&mut self) -> Result<()> {
+        if self.filled != 0 {
+            let job = Job::Compress {
+                pieces: std::mem::take(&mut self.pieces),
+                len: std::mem::take(&mut self.filled),
+            };
+            self.add(job)?;
+        }
+        Ok(())
     }
-    result.map_err(|_| Error::Invalid("zstd compression failed"))
+
+    fn add(&mut self, job: Job<'a>) -> Result<()> {
+        self.jobs.push(job);
+        if self.jobs.len() >= self.workers {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        emit(&self.jobs, &mut self.out, &mut self.table)?;
+        self.jobs.clear();
+        Ok(())
+    }
+}
+
+/// Compress discontiguous spans. Spans of `reuse.decoded` that hold whole frames of it carry
+/// those frames over as they are; the rest is cut at `cuts` and every [`FRAME`] bytes, so a
+/// stream without reuse depends only on its content.
+pub(crate) fn write_zstd_chunks<'a>(
+    chunks: impl Iterator<Item = &'a [u8]>,
+    reuse: Option<Reuse<'a>>,
+    cuts: &'a [usize],
+    out: impl Write,
+) -> Result<()> {
+    let workers = rayon::current_num_threads().max(1);
+    let mut framer = Framer {
+        out, table: Vec::new(), jobs: Vec::new(), pieces: Vec::new(), filled: 0, workers,
+        cuts, position: 0,
+    };
+    for chunk in chunks {
+        let mut rest = chunk;
+        if let Some(reuse) = &reuse
+            && !chunk.is_empty()
+            && let Some(at) = (chunk.as_ptr() as usize).checked_sub(reuse.decoded.as_ptr() as usize)
+            && at.checked_add(chunk.len()).is_some_and(|end| end <= reuse.decoded.len())
+        {
+            let end = at + chunk.len();
+            let mut cursor = at;
+            let first = reuse.frames.partition_point(|frame| frame.at < at);
+            for frame in &reuse.frames[first..] {
+                if frame.end() > end {
+                    break;
+                }
+                if frame.len == 0 || (frame.len < REUSE_MIN && frame.end() != reuse.decoded.len()) {
+                    continue;
+                }
+                let Some(bytes) = reuse.compressed.get(frame.from..frame.from + frame.size as usize) else {
+                    break;
+                };
+                framer.push(&reuse.decoded[cursor..frame.at])?;
+                framer.cut()?;
+                framer.add(Job::Copy { frame: bytes, len: frame.len })?;
+                framer.position += frame.len as usize;
+                cursor = frame.end();
+            }
+            rest = &reuse.decoded[cursor..end];
+        }
+        framer.push(rest)?;
+    }
+    framer.cut()?;
+    // An empty input still yields one valid empty frame.
+    if framer.jobs.is_empty() && framer.table.is_empty() {
+        framer.jobs.push(Job::Compress { pieces: Vec::new(), len: 0 });
+    }
+    framer.flush()?;
+    finish(framer.out, &framer.table)
+}
+
+/// Compress `input` as concatenated zstd frames of fixed size, one per worker at a
+/// time, written in order, followed by their seek table.
+pub(crate) fn write_zstd(mut input: impl Read, mut out: impl Write) -> Result<()> {
+    let workers = rayon::current_num_threads().max(1);
+    let mut blocks = vec![Vec::new(); workers];
+    let mut table = Vec::new();
+    loop {
+        let mut filled = 0;
+        for block in &mut blocks {
+            block.clear();
+            (&mut input).take(FRAME as u64).read_to_end(block)?;
+            if block.is_empty() {
+                break;
+            }
+            filled += 1;
+        }
+        if filled == 0 && !table.is_empty() {
+            break;
+        }
+        // An empty input still yields one valid empty frame.
+        let jobs: Vec<_> = blocks[..filled.max(1)]
+            .iter()
+            .map(|block| Job::Compress { pieces: vec![block.as_slice()], len: block.len() })
+            .collect();
+        emit(&jobs, &mut out, &mut table)?;
+        if filled < workers {
+            break;
+        }
+    }
+    finish(out, &table)
 }
 
 fn append(source: impl Read, out: &mut Vec<u8>, limit: usize) -> Result<()> {

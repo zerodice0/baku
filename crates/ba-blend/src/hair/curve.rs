@@ -100,7 +100,11 @@ impl Curve {
 
 /// Bake the same cubic table Blender builds in BKE_curvemapping_changed.
 pub fn read(map: Value<'_>) -> Option<Curve> {
-    let cm = map.field("cm")?.at(0)?;
+    read_channel(map, 0)
+}
+
+pub fn read_channel(map: Value<'_>, channel: usize) -> Option<Curve> {
+    let cm = map.field("cm")?.at(channel)?;
     let n = usize::try_from(cm.int("totpoint")).ok()?;
     if !(2..=1024).contains(&n) {
         return None;

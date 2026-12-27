@@ -31,17 +31,22 @@ impl Block {
             .get(offset..header_end)
             .ok_or(Error::Invalid("truncated block header"))?;
 
+        Self::parse_header(head, offset, bytes.len(), header)
+    }
+
+    /// Decode a block header without touching its payload.
+    pub(crate) fn parse_header(head: &[u8], offset: usize, file_len: usize, header: Header) -> Result<Self> {
         let code = take_array::<4>(head, 0)?;
         let sdna = nonneg_i32(u32::from_le_bytes(take_array::<4>(head, 4)?))?;
         let old = u64::from_le_bytes(take_array::<8>(head, 8)?);
         let len = nonneg_i64(u64::from_le_bytes(take_array::<8>(head, 16)?))?;
         let count = nonneg_i64(u64::from_le_bytes(take_array::<8>(head, 24)?))?;
 
-        let start = header_end;
+        let start = offset.checked_add(header.block_size()).ok_or(Error::Invalid("block header offset overflow"))?;
         let payload_end = start
             .checked_add(len)
             .ok_or(Error::Invalid("block payload offset overflow"))?;
-        if bytes.get(start..payload_end).is_none() {
+        if payload_end > file_len {
             return Err(Error::Invalid("truncated block payload"));
         }
         Ok(Self {

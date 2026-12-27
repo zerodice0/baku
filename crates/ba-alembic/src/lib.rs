@@ -7,7 +7,7 @@ mod tests;
 mod writer;
 
 pub use ogawa::{Archive, MAX_FILE_BYTES, Object, Property, PropertyKind, metadata, read_file};
-pub use writer::{ExportNode, Sampling, encode};
+pub use writer::{Encoder, ExportNode, Sampling, ShapeStream, UserProperty, UserValue, encode};
 
 use glam::{DMat4, DQuat, DVec3};
 
@@ -98,6 +98,23 @@ impl Values {
     }
     fn reorder(&mut self, extent: usize, counts: &[u32]) {
         fn reverse<T>(v: &mut [T], extent: usize, counts: &[u32]) {
+            if counts.iter().all(|&n| n == 3) {
+                match extent {
+                    1 => {
+                        for face in v.as_chunks_mut::<3>().0 { face.swap(0, 2); }
+                        return;
+                    }
+                    2 => {
+                        for face in v.as_chunks_mut::<2>().0.as_chunks_mut::<3>().0 { face.swap(0, 2); }
+                        return;
+                    }
+                    3 => {
+                        for face in v.as_chunks_mut::<3>().0.as_chunks_mut::<3>().0 { face.swap(0, 2); }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let mut off = 0;
             for &n in counts {
                 let n = n as usize;
@@ -270,17 +287,16 @@ impl<'a> Archive<'a> {
         path: &str,
         time: f64,
         camera: bool,
-        root: bool,
         scale: f64,
     ) -> Result<Transform> {
         let object = self.object(path)?;
-        let transform = if self.schema(object)? == Some(Schema::Xform) {
-            Some(object)
-        } else if let Some((parent, _)) = path.rsplit_once('/') {
-            let parent = self.object(parent)?;
-            (self.schema(parent)? == Some(Schema::Xform)).then_some(parent)
+        let (transform, xform_path) = if self.schema(object)? == Some(Schema::Xform) {
+            (Some(object), path)
+        } else if let Some((parent_path, _)) = path.rsplit_once('/') {
+            let parent = self.object(parent_path)?;
+            ((self.schema(parent)? == Some(Schema::Xform)).then_some(parent), parent_path)
         } else {
-            None
+            (None, path)
         };
         let mut v = if let Some(transform) = transform {
             self.xform(transform, time)?
@@ -295,7 +311,10 @@ impl<'a> Archive<'a> {
         if camera {
             v.matrix *= x_rotation(1.);
         }
-        if root || !v.inherits {
+        // Blender scales transforms that do not inherit one: those at the top
+        // of the archive or marked so. Parenting carries it to the others.
+        let top = xform_path.trim_matches('/').split('/').count() == 1;
+        if top || !v.inherits {
             v.matrix = DMat4::from_scale(DVec3::splat(scale)) * v.matrix;
         }
         Ok(v)
@@ -311,6 +330,19 @@ impl<'a> Archive<'a> {
         time: f64,
         interpolate: bool,
         velocity: Option<(&str, f32)>,
+    ) -> Result<GeometrySample> {
+        self.geometry_with_mesh_layers(object, time, interpolate, velocity, true, |_| true)
+    }
+
+    /// Select the named mesh layers before reading their data samples.
+    pub fn geometry_with_mesh_layers(
+        &self,
+        object: Object<'a>,
+        time: f64,
+        interpolate: bool,
+        velocity: Option<(&str, f32)>,
+        default_velocity: bool,
+        wants_layer: impl Fn(&str) -> bool,
     ) -> Result<GeometrySample> {
         let object = self.resolved(object)?;
         let schema = self
@@ -340,6 +372,17 @@ impl<'a> Archive<'a> {
             });
         }
         let p = required(&props, "P")?;
+        // Blender declares the properties of a curve it could not write and
+        // stores no sample; its reader makes an empty object.
+        if p.samples == 0 {
+            let geometry = match schema {
+                Schema::PolyMesh | Schema::SubD => Geometry::Mesh(Mesh::default()),
+                Schema::Curves => Geometry::Curves(Curves::default()),
+                Schema::Points => Geometry::Points(Points::default()),
+                _ => return Err(Error::Unsupported("object geometry schema")),
+            };
+            return Ok(GeometrySample { geometry, animated: false, warnings });
+        }
         let (lo, hi, alpha) = self.sample_bounds(p, time)?;
         let mut positions = points(self.sample(p, lo)?, p)?;
         if interpolate && lo != hi {
@@ -378,9 +421,25 @@ impl<'a> Archive<'a> {
         let mut attributes = Vec::new();
         if let Some(arb) = find(&props, ".arbGeomParams") {
             for prop in self.compound(arb)? {
+                if matches!(schema, Schema::PolyMesh | Schema::SubD)
+                    && !wants_layer(prop.name)
+                    && !velocity.is_some_and(|(name, _)| name == prop.name)
+                {
+                    continue;
+                }
                 animated |= self.attribute_animated(prop)?;
                 match self.attribute(prop, time) {
-                    Ok(value) => attributes.push(value),
+                    Ok(mut value) => {
+                        // Velocity is converted below, with its scale.
+                        if value.extent == 3
+                            && matches!(value.interpretation.as_str(), "vector" | "point" | "normal")
+                            && value.name != "velocity"
+                            && !velocity.is_some_and(|(name, _)| name == value.name)
+                        {
+                            convert_vectors(&mut value, from_abc_point);
+                        }
+                        attributes.push(value);
+                    }
                     Err(Error::Unsupported(_)) => {
                         warnings.push(format!("unsupported geometry parameter '{}'", prop.name))
                     }
@@ -410,7 +469,9 @@ impl<'a> Archive<'a> {
                 }
                 attributes.push(v);
             }
-        } else if let Some(v) = find(&props, ".velocities") {
+        } else if (default_velocity || !matches!(schema, Schema::PolyMesh | Schema::SubD))
+            && let Some(v) = find(&props, ".velocities")
+        {
             let mut value = self.attribute(v, time)?;
             value.name = "velocity".into();
             value.interpretation = "vector".into();
@@ -425,14 +486,18 @@ impl<'a> Archive<'a> {
                 if indices.iter().any(|&i| i as usize >= positions.len()) {
                     return Err(Error::Invalid("mesh vertex index out of range"));
                 }
-                let mut offset = 0;
-                for &n in &counts {
-                    let end = offset + n as usize;
-                    indices[offset..end].reverse();
-                    offset = end;
+                if counts.iter().all(|&n| n == 3) {
+                    for face in indices.as_chunks_mut::<3>().0 { face.swap(0, 2); }
+                } else {
+                    let mut offset = 0;
+                    for &n in &counts {
+                        let end = offset + n as usize;
+                        indices[offset..end].reverse();
+                        offset = end;
+                    }
                 }
-                let mut uv = find(&props, "uv")
-                    .map(|p| self.attribute(p, time))
+                let uv_prop = find(&props, "uv").filter(|_| wants_layer("UVMap") || wants_layer("uv"));
+                let mut uv = uv_prop.map(|p| self.attribute(p, time))
                     .transpose()?;
                 let mut normals = find(&props, "N")
                     .map(|p| self.attribute(p, time))
@@ -440,7 +505,7 @@ impl<'a> Archive<'a> {
                 if let Some(v) = &mut normals {
                     convert_vectors(v, from_abc_point);
                 }
-                for prop in [find(&props, "uv"), find(&props, "N")]
+                for prop in [uv_prop, find(&props, "N")]
                     .into_iter()
                     .flatten()
                 {
@@ -461,6 +526,8 @@ impl<'a> Archive<'a> {
                     }
                     face_sets.push((child.name.to_owned(), faces));
                 }
+                // Blender ignores velocities that do not match the vertices.
+                attributes.retain(|a| a.name != "velocity" || a.values.len() == positions.len() * 3);
                 for a in attributes
                     .iter_mut()
                     .chain(uv.iter_mut())
@@ -668,17 +735,27 @@ impl<'a> Archive<'a> {
                 .ok_or(Error::Invalid(
                     "expanded geometry parameter exceeds size limit",
                 ))?;
+            let row = |i: u32| {
+                let start = (i as usize)
+                    .checked_mul(stride)
+                    .ok_or(Error::Invalid("geometry parameter index overflow"))?;
+                raw.get(start..start.saturating_add(stride))
+                    .ok_or(Error::Invalid("geometry parameter index out of range"))
+            };
+            if entry.pod == 10 {
+                let mut values = Vec::new();
+                values.try_reserve_exact(bytes / width)
+                    .map_err(|_| Error::Invalid("geometry parameter allocation failed"))?;
+                for i in indices {
+                    values.extend(row(i)?.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes));
+                }
+                return Ok(Attribute { name, scope, interpretation, extent: entry.extent, values: Values::Floats(values) });
+            }
             let mut out = Vec::new();
             out.try_reserve_exact(bytes)
                 .map_err(|_| Error::Invalid("geometry parameter allocation failed"))?;
             for i in indices {
-                let start = (i as usize)
-                    .checked_mul(stride)
-                    .ok_or(Error::Invalid("geometry parameter index overflow"))?;
-                out.extend_from_slice(
-                    raw.get(start..start.saturating_add(stride))
-                        .ok_or(Error::Invalid("geometry parameter index out of range"))?,
-                );
+                out.extend_from_slice(row(i)?);
             }
             expanded = out;
             &expanded[..]

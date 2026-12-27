@@ -15,13 +15,21 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+mod packed;
+mod library_file;
+pub use library_file::{Projection, read_selected};
+
 /// How [`merge`] attaches copied data-blocks to the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Append editable local copies (no `id.lib`).
+    /// Append editable local copies of the complete dependency closure.
     Append,
+    /// Append with the caller's recursive, fake-user and asset metadata options.
+    AppendWith { recursive: bool, set_fake: bool, clear_asset_data: bool, reuse_local: bool },
     /// Link copies to a real `Library` (`LI`) datablock at the given path.
     Link,
+    /// Embed linked IDs in Blender 5.3 archive libraries.
+    Pack,
     /// Link the originals and create local, editable overrides with `IDOverrideLibrary`.
     Override,
     /// Make standalone overrides of the requested IDs, not their dependencies.
@@ -255,6 +263,7 @@ fn plural_for_code(code: &str) -> &'static str {
         "GR" => "collections",
         "IM" => "images",
         "LA" => "lights",
+        "LP" => "lightprobes",
         "LS" => "linestyles",
         "LT" => "lattices",
         "MA" => "materials",
@@ -265,7 +274,7 @@ fn plural_for_code(code: &str) -> &'static str {
         "NT" => "node_groups",
         "OB" => "objects",
         "PA" => "particles",
-        "PC" => "particle_settings",
+        "PC" => "paint_curves",
         "PL" => "palettes",
         "PT" => "pointclouds",
         "SC" => "scenes",
@@ -280,6 +289,13 @@ fn plural_for_code(code: &str) -> &'static str {
         "WS" => "workspaces",
         _ => "",
     }
+}
+
+/// ID types Blender records a weak reference for after appending.
+pub fn append_reusable(code: &str) -> bool {
+    matches!(code, "GD" | "AR" | "CF" | "CA" | "GR" | "CU" | "CV" | "GP" | "IM" | "LT"
+        | "LA" | "LP" | "LS" | "MS" | "MA" | "MB" | "ME" | "MC" | "NT" | "PT" | "SO" | "SK"
+        | "TX" | "TE" | "VF" | "VO" | "WO")
 }
 
 fn id_value<'a>(file: &'a Blend<'a>, block: &Block) -> Option<Value<'a>> {
@@ -349,13 +365,40 @@ pub fn merge_document(
     target_path: Option<&str>,
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<(Blend<'static>, Vec<u64>)> {
+    let digest = if mode == Mode::Pack && !roots.is_empty() { Some(packed::source_hash(&read(source_path)?)) } else { None };
+    merge_document_hashed(target, source, source_path, stored_path, roots, mode, target_path, digest, &mut read, None)
+}
+
+pub fn merge_packed_document(
+    target: &Blend<'_>, source: &Blend<'_>, source_path: &str, stored_path: &str,
+    roots: &[u64], target_path: Option<&str>, source_hash: u128,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<(Blend<'static>, Vec<u64>)> {
+    merge_document_hashed(target, source, source_path, stored_path, roots, Mode::Pack, target_path, Some(source_hash), &mut read, None)
+}
+
+pub fn packed_source_hash(bytes: &[u8]) -> u128 { packed::source_hash(bytes) }
+
+pub type ProjectionReader<'a> = dyn FnMut(&str, Projection<'_>) -> Result<Option<Blend<'static>>> + 'a;
+
+/// Merge a selected input and resolve nested libraries using the same projection.
+pub fn merge_projected_document(
+    target: &Blend<'_>, source: &Blend<'_>, source_path: &str, stored_path: &str,
+    roots: &[u64], mode: Mode, target_path: Option<&str>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>, project: &mut ProjectionReader<'_>,
+) -> Result<(Blend<'static>, Vec<u64>)> {
+    merge_document_hashed(target, source, source_path, stored_path, roots, mode, target_path, None,
+        &mut read, Some(project))
+}
+
+fn merge_document_hashed(
+    target: &Blend<'_>, source: &Blend<'_>, source_path: &str, stored_path: &str,
+    roots: &[u64], mode: Mode, target_path: Option<&str>, digest: Option<u128>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>>, project: Option<&mut ProjectionReader<'_>>,
+) -> Result<(Blend<'static>, Vec<u64>)> {
     let mut out = Output::new(target, target_path);
-    let mut context = Context {
-        read: &mut read,
-        visiting: HashSet::new(),
-        imported: HashMap::new(),
-    };
-    let roots = context.import(&mut out, source, source_path, stored_path, roots, mode, None)?;
+    let mut context = Context { read, project, visiting: HashSet::new(), imported: HashMap::new() };
+    let roots = context.import(&mut out, source, source_path, stored_path, roots, mode, digest, None)?;
     Ok((out.finish()?, roots))
 }
 
@@ -366,8 +409,16 @@ pub fn reload(
     target_path: &str,
     library: &crate::library::Library,
     source_path: &str,
-    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    reload_document(target, source, target_path, library, source_path, read)?.into_bytes(Compression::Raw)
+}
+
+pub fn reload_document(
+    target: &Blend<'_>, source: &Blend<'_>, target_path: &str,
+    library: &crate::library::Library, source_path: &str,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Blend<'static>> {
     let mut out = Output::new(target, Some(target_path));
     let mut old_ids = Vec::new();
     for id in target.linked_ids_from(library.old) {
@@ -393,24 +444,25 @@ pub fn reload(
         if code == "KE" {
             continue;
         }
-        if let Some(id) = source.ids(code).find(|v| v.id_name() == name && v.ptr("id.lib") == 0) {
+        if let Some(id) = source.find_id(code, name).filter(|v| v.ptr("id.lib") == 0 && v.ty() != "ID") {
             roots.push(id.old());
         } else if required.contains(old) {
             return Err(Error::Invalid("reloaded library no longer contains a used datablock"));
         }
     }
     roots.sort_unstable();
-    let mut context = Context { read: &mut read, visiting: HashSet::new(), imported: HashMap::new() };
-    context.import(&mut out, source, source_path, &library.path, &roots, Mode::Link, None)?;
-    out.finish()?.into_bytes(Compression::Raw)
+    let mut context = Context { read: &mut read, project: None, visiting: HashSet::new(), imported: HashMap::new() };
+    context.import(&mut out, source, source_path, &library.path, &roots, Mode::Link, None, None)?;
+    out.finish()
 }
 
-struct Context<'a> {
-    read: &'a mut dyn FnMut(&str) -> Result<Vec<u8>>,
+struct Context<'r, 'p> {
+    read: &'r mut dyn FnMut(&str) -> Result<Vec<u8>>,
+    project: Option<&'r mut ProjectionReader<'p>>,
     visiting: HashSet<String>,
     imported: HashMap<(String, String), u64>,
 }
-impl Context<'_> {
+impl Context<'_, '_> {
     fn import(
         &mut self,
         out: &mut Output<'_>,
@@ -419,6 +471,7 @@ impl Context<'_> {
         path: &str,
         roots: &[u64],
         mode: Mode,
+        digest: Option<u128>,
         packed_source: Option<&[u8]>,
     ) -> Result<Vec<u64>> {
         let target = out.file;
@@ -442,7 +495,8 @@ impl Context<'_> {
         let mut linked = HashMap::new();
         let mut external = std::collections::BTreeMap::<String, Vec<(usize, String)>>::new();
         let libraries: HashMap<_, _> = source.libraries().map(|l| (l.old, l)).collect();
-        let mut packed = HashMap::new();
+        let mut whole_packed = HashMap::new();
+        let mut embedded = std::collections::BTreeMap::new();
         for &i in plan.owners.keys() {
             let id = id_value(source, &source.blocks()[i])
                 .ok_or(Error::Invalid("missing library ID"))?;
@@ -451,13 +505,18 @@ impl Context<'_> {
                 let library = libraries.get(&lib)
                     .ok_or(Error::Invalid("missing library for linked ID"))?;
                 if library.flag & crate::linked::LIBRARY_FLAG_IS_ARCHIVE != 0 {
-                    return Err(Error::Invalid("packed ID archives are not supported by this library importer"));
+                    let parent = libraries.get(&library.archive_parent)
+                        .ok_or(Error::Invalid("packed library archive has no parent"))?;
+                    let hash = packed::stored_hash(id).ok_or(Error::Invalid("missing packed ID deep hash"))?;
+                    let path = crate::linked::resolve_library_path(Some(source_path), &parent.path);
+                    embedded.insert(i, (path, hash));
+                    continue;
                 }
                 let resolved = crate::linked::resolve_library_path(Some(source_path), &library.path);
                 if library.packed.is_some() {
                     let payload = library.packed_bytes(source)
                         .ok_or(Error::Invalid("corrupt packed library"))?;
-                    packed.insert(resolved.clone(), payload);
+                    whole_packed.insert(resolved.clone(), payload);
                 }
                 external
                     .entry(resolved)
@@ -477,9 +536,19 @@ impl Context<'_> {
             if missing.is_empty() {
                 continue;
             }
-            let nested = match packed.get(&resolved) {
-                Some(&data) => Blend::parse(data)?,
-                None => Blend::from_owned((self.read)(&resolved)?)?,
+            let whole_packed_source = whole_packed.get(&resolved).copied();
+            let (nested, nested_hash) = if let Some(data) = whole_packed_source {
+                (Blend::parse(data)?, (mode == Mode::Pack).then(|| packed::source_hash(data)))
+            } else {
+                let projected = if mode != Mode::Pack && let Some(project) = self.project.as_deref_mut() {
+                    let selection: Vec<_> = missing.iter().map(|(_, name)| name.split_at(2)).collect();
+                    project(&resolved, Projection::Names(&selection))?
+                } else { None };
+                if let Some(file) = projected { (file, None) } else {
+                    let data = (self.read)(&resolved)?;
+                    let nested_hash = (mode == Mode::Pack).then(|| packed::source_hash(&data));
+                    (Blend::from_owned(data)?, nested_hash)
+                }
             };
             let targets = missing
                 .iter()
@@ -499,82 +568,82 @@ impl Context<'_> {
                         .ok_or(Error::Invalid("missing nested library dependency"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let nested_mode = if mode == Mode::Append {
-                Mode::Append
-            } else {
-                Mode::Link
+            let nested_mode = match mode {
+                Mode::Append | Mode::AppendWith { recursive: true, .. } | Mode::Pack => mode,
+                _ => Mode::Link,
             };
-            let assigned = self.import(out, &nested, &resolved, &resolved, &targets,
-                nested_mode, packed.get(&resolved).copied())?;
-            for ((i, name), address) in missing.into_iter().zip(assigned) {
-                self.imported.insert((resolved.clone(), name), address);
-                linked.insert(i, address);
+            let append_explicit = matches!(mode, Mode::AppendWith { recursive: false, .. });
+            let mut explicit = Vec::new();
+            let mut indirect = Vec::new();
+            for (request, target) in missing.into_iter().zip(targets) {
+                if append_explicit && roots.contains(&request.0) { explicit.push((request, target)); }
+                else { indirect.push((request, target)); }
+            }
+            for (requests, operation) in [(explicit, mode), (indirect, nested_mode)] {
+                if requests.is_empty() { continue; }
+                let targets: Vec<_> = requests.iter().map(|(_, old)| *old).collect();
+                let assigned = self.import(out, &nested, &resolved, &resolved, &targets,
+                    operation, nested_hash, whole_packed_source)?;
+                for (((i, name), _), address) in requests.into_iter().zip(assigned) {
+                    self.imported.insert((resolved.clone(), name), address);
+                    linked.insert(i, address);
+                }
             }
         }
         let external_ids = linked.clone();
-        let has_local_source = plan.owners.len() != linked.len();
-        let library = if matches!(mode, Mode::Append | Mode::Write) || !has_local_source {
-            0
-        } else {
-            if path.trim().is_empty() || path.contains('\0') {
-                return Err(Error::Invalid("invalid library path"));
+        if mode == Mode::Pack {
+            let mut known = HashMap::new();
+            for (&owner, &dest) in &linked {
+                let hash = out.archive_hashes.get(&dest).ok_or(Error::Invalid("packed dependency has no deep hash"))?;
+                known.insert(source.blocks()[owner].old, *hash);
             }
-            let source_key = crate::linked::normalize_library_path(source_path);
-            let address = if let Some(&lib) = out.libraries.get(&source_key) {
-                lib
-            } else {
-                let addr = out.alloc()?;
-                let sdna = out.ty("Library")?;
-                let mut payload = vec![0; target.dna().structure(sdna).unwrap().size];
-                let stem = Path::new(path)
-                    .file_name()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("Library");
-                let capacity = target.dna().field(out.ty("ID")?, "name")
-                    .ok_or(Error::Invalid("missing ID name"))?.size;
-                let end = stem.floor_char_boundary(stem.len().min(capacity.saturating_sub(3)));
-                let name = out.unique(&format!("LI{}", &stem[..end]))?;
-                write_text_field(target.dna(), sdna, &mut payload, "id.name", &name)?;
-                let field = if target.dna().field(sdna, "filepath").is_some() {
-                    "filepath"
-                } else {
-                    "name"
-                };
-                write_text_field(target.dna(), sdna, &mut payload, field, path)?;
-                write_int_field(
-                    target.dna(),
-                    sdna,
-                    &mut payload,
-                    "id.us",
-                    1,
-                    target.header().endian,
-                )?;
-                if let Some(bytes) = packed_source {
-                    let dna = target.dna();
-                    let h = target.header();
-                    let pf = out.alloc()?;
-                    let raw = out.alloc()?;
-                    let pf_sdna = out.ty("PackedFile")?;
-                    let mut header = vec![0; dna.structure(pf_sdna).unwrap().size];
-                    write_ptr_field(dna, sdna, &mut payload, "packedfile", pf, h)?;
-                    let size = i32::try_from(bytes.len()).map_err(|_| Error::Invalid("packed library is too large"))?;
-                    write_int_field(dna, pf_sdna, &mut header, "size", size as u64, h.endian)?;
-                    write_ptr_field(dna, pf_sdna, &mut header, "data", raw, h)?;
-                    out.emit(*b"LI\0\0", addr, sdna, 1, payload)?;
-                    out.emit(*b"DATA", pf, pf_sdna, 1, header)?;
-                    let mut aligned = bytes.to_vec();
-                    aligned.resize(aligned.len().next_multiple_of(4), 0);
-                    out.emit(*b"DATA", raw, 0, 1, aligned)?;
-                } else {
-                    out.emit(*b"LI\0\0", addr, sdna, 1, payload)?;
-                }
-                out.libraries.insert(source_key, addr);
-                addr
-            };
-            for &i in plan.owners.keys() {
-                if linked.contains_key(&i) {
+            let mut hashes = packed::Hashes::new(source, digest.ok_or(Error::Invalid("missing packed source file hash"))?, known);
+            // Follow each requested root in Blender's foreach-ID order before
+            // assigning hashes to the remaining serialized dependencies.
+            for &owner in &roots { hashes.deep(source.blocks()[owner].old)?; }
+            let parent = if plan.owners.len() > linked.len() + embedded.len() {
+                Some(out.ensure_library(source_path, path, None)?)
+            } else { None };
+            let local: Vec<_> = plan.owners.keys().copied()
+                .filter(|owner| !linked.contains_key(owner) && !embedded.contains_key(owner)).collect();
+            let mut keys = Vec::new();
+            for owner in local {
+                let block = &source.blocks()[owner];
+                let hash = hashes.deep(block.old)?;
+                if plan.name(owner)?.starts_with("KE") {
+                    keys.push((owner, hash));
                     continue;
                 }
+                plan.place_packed(out, owner, parent.ok_or(Error::Invalid("missing archive parent"))?,
+                    path, hash, None, &mut linked)?;
+            }
+            for (key, hash) in keys { plan.place_packed_key(out, key, hash, &mut linked)?; }
+        }
+        let localize_archive = matches!(mode, Mode::Append | Mode::AppendWith { recursive: true, .. });
+        let explicitly_appended: HashSet<_> = if matches!(mode, Mode::AppendWith { recursive: false, .. }) {
+            roots.iter().filter_map(|owner| embedded.get(owner).map(|(path, _)| path.clone())).collect()
+        } else { HashSet::new() };
+        let mut embedded_keys = Vec::new();
+        for (owner, (path, hash)) in embedded {
+            if localize_archive || explicitly_appended.contains(&path) { continue; }
+            if plan.name(owner)?.starts_with("KE") {
+                embedded_keys.push((owner, hash));
+                continue;
+            }
+            let parent = out.ensure_library(&path, &path, None)?;
+            plan.place_packed(out, owner, parent, &path, hash, None, &mut linked)?;
+        }
+        for (key, hash) in embedded_keys { plan.place_packed_key(out, key, hash, &mut linked)?; }
+        if let Mode::AppendWith { reuse_local, .. } = mode {
+            plan.reuse_appended(out, source_path, reuse_local, &mut linked)?;
+        }
+        let has_local_source = plan.owners.keys().any(|i| !linked.contains_key(i) && !plan.archived.contains_key(i));
+        let library = if matches!(mode, Mode::Append | Mode::AppendWith { .. } | Mode::Write | Mode::Pack) || !has_local_source {
+            0
+        } else {
+            let address = out.ensure_library(source_path, path, packed_source)?;
+            for &i in plan.owners.keys() {
+                if linked.contains_key(&i) || plan.archived.contains_key(&i) { continue; }
                 let id = plan.name(i)?;
                 let key = (address, id[..2].to_owned(), id[2..].to_owned());
                 if let Some(&old) = out.linked_ids.get(&key) {
@@ -594,8 +663,11 @@ impl Context<'_> {
         if mode != Mode::Write {
             plan.source_path = source_path;
         }
-        plan.append_identity = mode == Mode::Append && !source_path.is_empty()
+        plan.append_identity = matches!(mode, Mode::Append | Mode::AppendWith { .. }) && !source_path.is_empty()
             && target.dna().find("LibraryWeakReference").is_some();
+        if let Mode::AppendWith { set_fake, clear_asset_data, .. } = mode {
+            plan.append_flags = Some((set_fake, clear_asset_data));
+        }
         let mapped = match mode {
             Mode::Override | Mode::OverrideSingle | Mode::Localize | Mode::LocalizeInPlace => {
                 if matches!(mode, Mode::Override | Mode::OverrideSingle)
@@ -657,6 +729,10 @@ impl Context<'_> {
                     }
                 }
                 let (local_map, local_copied) = plan.allocate(out, 0, local)?;
+                if matches!(mode, Mode::Localize | Mode::LocalizeInPlace) {
+                    // Localized assets gain a fake user; other localized IDs have none.
+                    plan.append_flags = Some((false, false));
+                }
                 let overrides = match mode {
                     Mode::Override => Some((&linked_map, false)),
                     Mode::OverrideSingle => Some((&linked_map, true)),
@@ -679,9 +755,17 @@ struct Output<'a> {
     used: HashSet<u64>,
     names: HashSet<String>,
     libraries: HashMap<String, u64>,
+    archives: HashMap<u64, Vec<u64>>,
+    archive_hashes: HashMap<u64, u128>,
+    packed_ids: HashMap<u128, u64>,
+    packed_keys: HashMap<u64, u64>,
     linked_ids: HashMap<(u64, String, String), u64>,
     replacing: HashMap<(u64, String, String), u64>,
     replace_existing: HashSet<u64>,
+    changed_ids: Vec<(u64, Vec<u8>)>,
+    deleted_data: Vec<(u64, u64)>,
+    appended: Option<HashMap<(String, String), (u64, u64)>>,
+    target_path: Option<String>,
     next: u64,
     added: Vec<AddedBlockSpec>,
     current_owner: Option<u64>,
@@ -698,13 +782,30 @@ impl<'a> Output<'a> {
             .map(|id| id.string("name").to_owned())
             .collect();
         let mut libraries = HashMap::new();
+        let mut archives = HashMap::<u64, Vec<u64>>::new();
+        let mut archived = HashSet::new();
         for library in file.libraries() {
-            libraries
-                .entry(crate::linked::resolve_library_path(target_path, &library.path))
-                .or_insert(library.old);
+            if library.flag & crate::linked::LIBRARY_FLAG_IS_ARCHIVE != 0 {
+                archives.entry(library.archive_parent).or_default().push(library.old);
+                archived.insert(library.old);
+            } else {
+                libraries.entry(crate::linked::resolve_library_path(target_path, &library.path)).or_insert(library.old);
+            }
         }
+        let mut archive_hashes = HashMap::new();
+        let mut packed_ids = HashMap::new();
+        let mut packed_keys = HashMap::new();
         let mut linked_ids = HashMap::new();
         for linked in file.linked_ids() {
+            if archived.contains(&linked.library)
+                && let Some(hash) = file.block(linked.old).and_then(|b| id_value(file, b)).and_then(packed::stored_hash)
+            {
+                archive_hashes.insert(linked.old, hash);
+                packed_ids.entry(hash).or_insert(linked.old);
+                if let Some(value) = file.get(linked.old) && value.ptr("key") != 0 {
+                    packed_keys.insert(linked.old, value.ptr("key"));
+                }
+            }
             linked_ids
                 .entry((linked.library, linked.code, linked.name))
                 .or_insert(linked.old);
@@ -714,14 +815,83 @@ impl<'a> Output<'a> {
             used: file.blocks().iter().map(|b| b.old).collect(),
             names,
             libraries,
+            archives,
+            archive_hashes,
+            packed_ids,
+            packed_keys,
             linked_ids,
             replacing: HashMap::new(),
             replace_existing: HashSet::new(),
+            changed_ids: Vec::new(),
+            deleted_data: Vec::new(),
+            appended: None,
+            target_path: target_path.map(str::to_owned),
             next: 0x10000,
             added: Vec::new(),
             current_owner: None,
         }
     }
+    fn library_payload(&mut self, path: &str) -> Result<(usize, Vec<u8>)> {
+        if path.trim().is_empty() || path.contains('\0') { return Err(Error::Invalid("invalid library path")); }
+        let sdna = self.ty("Library")?;
+        let dna = self.file.dna();
+        let mut data = vec![0; dna.structure(sdna).ok_or(Error::Invalid("missing Library SDNA"))?.size];
+        let stem = Path::new(path).file_name().and_then(|p| p.to_str()).unwrap_or("Library");
+        let capacity = dna.field(self.ty("ID")?, "name").ok_or(Error::Invalid("missing ID name"))?.size;
+        let end = stem.floor_char_boundary(stem.len().min(capacity.saturating_sub(3)));
+        let name = self.unique(&format!("LI{}", &stem[..end]))?;
+        write_text_field(dna, sdna, &mut data, "id.name", &name)?;
+        let field = if dna.field(sdna, "filepath").is_some() { "filepath" } else { "name" };
+        write_text_field(dna, sdna, &mut data, field, path)?;
+        write_int_field(dna, sdna, &mut data, "id.us", 1, self.file.header().endian)?;
+        Ok((sdna, data))
+    }
+
+    fn ensure_library(&mut self, source_path: &str, path: &str, whole_packed: Option<&[u8]>) -> Result<u64> {
+        let key = crate::linked::normalize_library_path(source_path);
+        if let Some(&old) = self.libraries.get(&key) { return Ok(old); }
+        let address = self.alloc()?;
+        let (sdna, mut data) = self.library_payload(path)?;
+        if let Some(bytes) = whole_packed {
+            let dna = self.file.dna();
+            let h = self.file.header();
+            let pf = self.alloc()?;
+            let raw = self.alloc()?;
+            let pf_sdna = self.ty("PackedFile")?;
+            let mut header = vec![0; dna.structure(pf_sdna).ok_or(Error::Invalid("missing PackedFile SDNA"))?.size];
+            write_ptr_field(dna, sdna, &mut data, "packedfile", pf, h)?;
+            let size = i32::try_from(bytes.len()).map_err(|_| Error::Invalid("packed library is too large"))?;
+            write_int_field(dna, pf_sdna, &mut header, "size", size as u64, h.endian)?;
+            write_ptr_field(dna, pf_sdna, &mut header, "data", raw, h)?;
+            self.emit(*b"LI\0\0", address, sdna, 1, data)?;
+            self.emit(*b"DATA", pf, pf_sdna, 1, header)?;
+            let mut aligned = bytes.to_vec();
+            aligned.resize(aligned.len().next_multiple_of(4), 0);
+            self.emit(*b"DATA", raw, 0, 1, aligned)?;
+        } else {
+            self.emit(*b"LI\0\0", address, sdna, 1, data)?;
+        }
+        self.libraries.insert(key, address);
+        Ok(address)
+    }
+
+    fn ensure_archive(&mut self, parent: u64, path: &str, code: &str, name: &str) -> Result<u64> {
+        let code = code.to_owned();
+        let name = name.to_owned();
+        if let Some(old) = self.archives.get(&parent).and_then(|archives| archives.iter().copied().find(|&old|
+            !self.linked_ids.contains_key(&(old, code.clone(), name.clone()))))
+        { return Ok(old); }
+        let address = self.alloc()?;
+        let (sdna, mut data) = self.library_payload(path)?;
+        let h = self.file.header();
+        let dna = self.file.dna();
+        write_int_field(dna, sdna, &mut data, "flag", u64::from(crate::linked::LIBRARY_FLAG_IS_ARCHIVE), h.endian)?;
+        write_ptr_field(dna, sdna, &mut data, "archive_parent_library", parent, h)?;
+        self.emit(*b"LI\0\0", address, sdna, 1, data)?;
+        self.archives.entry(parent).or_default().push(address);
+        Ok(address)
+    }
+
     fn ty(&self, ty: &str) -> Result<usize> {
         self.file
             .dna()
@@ -780,15 +950,49 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<Blend<'static>> {
+    fn appended(&mut self) -> &mut HashMap<(String, String), (u64, u64)> {
+        self.appended.get_or_insert_with(|| {
+            let mut ids = HashMap::new();
+            for block in self.file.blocks().iter().filter(|block| block.code != *b"DATA") {
+                let Some(id) = id_value(self.file, block).filter(|id| id.ptr("lib") == 0 && id.ptr("override_library") == 0) else {
+                    continue;
+                };
+                let Some(weak) = id.follow("library_weak_reference") else { continue; };
+                let path = crate::linked::resolve_library_path(self.target_path.as_deref(), weak.string("library_filepath"));
+                ids.insert((path, weak.string("library_id_name").to_owned()), (block.old, weak.old()));
+            }
+            ids
+        })
+    }
+
+    fn finish(mut self) -> Result<Blend<'static>> {
         let mut file = self.file.clone_shared();
         if !self.replace_existing.is_empty() {
+            let mut added = self.added.iter().peekable();
+            let mut unchanged = HashSet::new();
+            while let Some(id) = added.next() {
+                if id.owner.is_some() { continue; }
+                if self.replace_existing.contains(&id.old)
+                    && !added.peek().is_some_and(|next| next.owner == Some(id.old))
+                    && self.file.owned_data(id.old).next().is_none()
+                    && let Some(old) = self.file.block(id.old)
+                    && (old.code, old.sdna, old.count, self.file.payload(old))
+                        == (id.code, id.sdna, id.count, &*id.payload)
+                {
+                    unchanged.insert(id.old);
+                }
+            }
+            self.added.retain(|id| id.owner.is_some() || !unchanged.contains(&id.old));
+            self.replace_existing.retain(|old| !unchanged.contains(old));
             file.apply_delta_in_place(BlockDelta {
                 deleted_ids: self.replace_existing.into_iter().collect(),
                 ..Default::default()
             })?;
         }
-        file.apply_delta_in_place(BlockDelta { added: self.added, ..Default::default() })?;
+        file.apply_delta_in_place(BlockDelta {
+            added: self.added, changed_ids: self.changed_ids, deleted_data: self.deleted_data,
+            ..Default::default()
+        })?;
         Ok(file)
     }
 }
@@ -797,14 +1001,14 @@ impl<'a> Output<'a> {
 /// Only `**field` denotes a raw pointer table. Pixel and vertex data must
 /// never be scanned as addresses, even if their bit patterns happen to match.
 #[derive(Clone, Copy)]
-struct Pointer {
-    offset: usize,
+pub(crate) struct Pointer {
+    pub(crate) offset: usize,
     array: bool,
     global: bool,
     clear: bool,
 }
 
-fn pointers(dna: &Dna, sdna: usize, base: usize, output: &mut Vec<Pointer>) -> Result<()> {
+pub(crate) fn pointers(dna: &Dna, sdna: usize, base: usize, output: &mut Vec<Pointer>) -> Result<()> {
     enum Step {
         Enter(usize, usize),
         Exit(usize),
@@ -870,6 +1074,8 @@ struct Plan<'a> {
     file: &'a Blend<'a>,
     source_path: &'a str,
     append_identity: bool,
+    append_flags: Option<(bool, bool)>,
+    archived: HashMap<usize, (u64, u64, u128)>,
     // Global ID and per-owner DATA namespaces.
     ids: HashMap<u64, usize>,
     data: HashMap<(usize, u64), usize>,
@@ -900,6 +1106,8 @@ impl<'a> Plan<'a> {
             file,
             source_path: "",
             append_identity: false,
+            append_flags: None,
+            archived: HashMap::new(),
             ids,
             data,
             owners: Default::default(),
@@ -907,6 +1115,47 @@ impl<'a> Plan<'a> {
             layouts: HashMap::new(),
         }
     }
+    fn place_packed(&mut self, out: &mut Output<'_>, owner: usize, parent: u64, path: &str, hash: u128,
+        owner_archive: Option<u64>, aliases: &mut HashMap<usize, u64>,
+    ) -> Result<()> {
+        if owner_archive.is_none() && let Some(&old) = out.packed_ids.get(&hash) {
+            aliases.insert(owner, old);
+            return Ok(());
+        }
+        let name = self.name(owner)?;
+        let (code, name) = name.split_at(2);
+        let archive = match owner_archive {
+            Some(archive) => archive,
+            None => out.ensure_archive(parent, path, code, name)?,
+        };
+        let old = out.alloc()?;
+        self.archived.insert(owner, (archive, old, hash));
+        out.linked_ids.insert((archive, code.to_owned(), name.to_owned()), old);
+        out.archive_hashes.insert(old, hash);
+        out.packed_ids.entry(hash).or_insert(old);
+        Ok(())
+    }
+
+    fn place_packed_key(
+        &mut self, out: &mut Output<'_>, key: usize, hash: u128, aliases: &mut HashMap<usize, u64>,
+    ) -> Result<()> {
+        let source = self.file.get(self.file.blocks()[key].old).ok_or(Error::Invalid("missing packed shape key"))?;
+        let owner = self.id(source.ptr("from"))?;
+        if let Some(&old) = aliases.get(&owner) {
+            let key_old = out.packed_keys.get(&old).copied()
+                .ok_or(Error::Invalid("reused packed ID is missing its shape key"))?;
+            aliases.insert(key, key_old);
+            return Ok(());
+        }
+        let &(archive, owner_old, _) = self.archived.get(&owner)
+            .ok_or(Error::Invalid("packed shape key is missing its geometry owner"))?;
+        let key_old = out.alloc()?;
+        self.archived.insert(key, (archive, key_old, hash));
+        out.packed_keys.insert(owner_old, key_old);
+        out.archive_hashes.insert(key_old, hash);
+        Ok(())
+    }
+
     fn id(&self, old: u64) -> Result<usize> {
         self.ids
             .get(&old)
@@ -919,7 +1168,7 @@ impl<'a> Plan<'a> {
         let name = id.string("name");
         if name.len() <= 2
             || !name.as_bytes()[..2].is_ascii()
-            || (id.ptr("lib") == 0 && name.as_bytes()[..2] != b.code[..2])
+            || (id.ptr("lib") == 0 && name.as_bytes()[..2] != crate::codec::id_code(b.code)[..2])
             || name.starts_with("LI")
         {
             return Err(Error::Invalid("invalid or unresolved library ID"));
@@ -944,6 +1193,12 @@ impl<'a> Plan<'a> {
         .copied()
     }
     fn collect(&mut self, roots: &[usize]) -> Result<()> {
+        self.collect_if(roots, |_| true)
+    }
+    fn collect_if(&mut self, roots: &[usize], include: impl Fn(&Block) -> bool) -> Result<()> {
+        self.collect_from(roots, 0, include)
+    }
+    fn collect_from(&mut self, roots: &[usize], resident_library: u64, include: impl Fn(&Block) -> bool) -> Result<()> {
         let file = self.file;
         let h = file.header();
         let mut queue: VecDeque<_> = roots.iter().map(|&i| (i, i)).collect();
@@ -954,12 +1209,15 @@ impl<'a> Plan<'a> {
             }
             self.name(owner)?;
             self.owners.insert(owner, root);
-            if id_value(file, &file.blocks()[owner]).is_some_and(|v| v.ptr("lib") != 0) {
+            if id_value(file, &file.blocks()[owner]).is_some_and(|id| {
+                id.ptr("lib") != 0 && id.ptr("lib") != resident_library && !id.follow("lib").is_some_and(|library|
+                    library.int("flag") as u16 & crate::linked::LIBRARY_FLAG_IS_ARCHIVE != 0)
+            }) {
                 continue;
             }
             for i in self.group(owner) {
                 let block = &file.blocks()[i];
-                if block.sdna == 0 {
+                if block.sdna == 0 || block.count == 0 {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -990,7 +1248,7 @@ impl<'a> Plan<'a> {
                         let Some(dest) = dest else { continue };
                         let target = &file.blocks()[dest];
                         if target.code != *b"DATA" {
-                            queue.push_back((dest, root));
+                            if include(target) { queue.push_back((dest, root)); }
                         } else if p.array && target.sdna == 0 && arrays.insert(dest) {
                             if !target.len.is_multiple_of(h.pointer_size) {
                                 return Err(Error::Invalid("truncated pointer array"));
@@ -1007,7 +1265,7 @@ impl<'a> Plan<'a> {
                                 let to = self
                                     .resolve(owner, addr, p.global)
                                     .ok_or(Error::Invalid("dangling library pointer array"))?;
-                                if file.blocks()[to].code != *b"DATA" {
+                                if file.blocks()[to].code != *b"DATA" && include(&file.blocks()[to]) {
                                     queue.push_back((to, root));
                                 }
                                 self.reloc
@@ -1022,6 +1280,71 @@ impl<'a> Plan<'a> {
         }
         Ok(())
     }
+    fn reuse_appended(
+        &self, out: &mut Output<'_>, source_path: &str, reuse: bool,
+        mapped: &mut HashMap<usize, u64>,
+    ) -> Result<()> {
+        let mut known = HashMap::new();
+        for &owner in self.owners.keys() {
+            if mapped.contains_key(&owner) || self.archived.contains_key(&owner) { continue; }
+            let name = self.name(owner)?;
+            if !append_reusable(&name[..2]) { continue; }
+            let path = (source_path.to_owned(), name.to_owned());
+            if let Some((old, weak)) = out.appended().get(&path).copied() {
+                known.insert(owner, (path, old, weak));
+            }
+        }
+        let mut eligible = HashSet::new();
+        if reuse {
+            eligible.extend(known.keys().copied());
+            let mut dependents = HashMap::<usize, Vec<usize>>::new();
+            let mut dirty = Vec::new();
+            for &owner in &eligible {
+                let mut open = vec![owner];
+                let mut expanded = HashSet::new();
+                while let Some(id) = open.pop() {
+                    if !expanded.insert(id) { continue; }
+                    for block in self.group(id) {
+                        for target in self.reloc.get(&block).into_iter().flatten().filter_map(|&(_, target)| target) {
+                            if target == owner || !self.owners.contains_key(&target) || mapped.contains_key(&target)
+                                || self.archived.contains_key(&target) { continue; }
+                            if self.name(target)?.starts_with("KE") {
+                                open.push(target);
+                            } else if known.contains_key(&target) {
+                                dependents.entry(target).or_default().push(owner);
+                            } else {
+                                dirty.push(owner);
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(owner) = dirty.pop() {
+                if eligible.remove(&owner) { dirty.extend(dependents.remove(&owner).into_iter().flatten()); }
+            }
+        }
+        for (owner, (path, old, weak)) in known {
+            if eligible.contains(&owner) {
+                mapped.insert(owner, old);
+                let source = self.file.get(self.file.blocks()[owner].old);
+                if let Some(key) = source.map(|id| id.ptr("key")).filter(|&key| key != 0)
+                    && let Some(existing) = out.file.get(old).map(|id| id.ptr("key")).filter(|&key| key != 0)
+                {
+                    mapped.insert(self.id(key)?, existing);
+                }
+            } else {
+                let block = out.file.block(old).ok_or(Error::Invalid("missing reusable local ID"))?;
+                let mut payload = out.file.payload(block).to_vec();
+                write_ptr_field(out.file.dna(), block.sdna, &mut payload,
+                    "id.library_weak_reference", 0, out.file.header())?;
+                out.changed_ids.push((old, payload));
+                out.deleted_data.push((old, weak));
+                out.appended().remove(&path);
+            }
+        }
+        Ok(())
+    }
+
     fn allocate(
         &self,
         out: &mut Output<'_>,
@@ -1036,9 +1359,9 @@ impl<'a> Plan<'a> {
             copied.push((owner, root));
             let name = self.name(owner)?;
             let key = (library, name[..2].to_owned(), name[2..].to_owned());
-            let old = match out.replacing.get(&key) {
-                Some(&old) => old,
-                None => out.alloc()?,
+            let old = if let Some(&(_, old, _)) = self.archived.get(&owner) { old }
+            else {
+                match out.replacing.get(&key) { Some(&old) => old, None => out.alloc()? }
             };
             map.insert(owner, old);
             for i in self.group(owner).skip(1) {
@@ -1067,8 +1390,11 @@ impl<'a> Plan<'a> {
             }
         }
         for &(owner, root) in copied {
+            let archive = self.archived.get(&owner).filter(|&&(_, old, _)| old == map[&owner]);
+            let library = archive.map_or(library, |&(library, _, _)| library);
             let override_addr = override_addrs.get(&owner).copied().unwrap_or(0);
             let weak = if self.append_identity && library == 0
+                && append_reusable(&self.name(owner)?[..2])
                 && dna.field(out.ty("ID")?, "library_weak_reference").is_some()
             {
                 let ty = out.ty("LibraryWeakReference")?;
@@ -1119,6 +1445,21 @@ impl<'a> Plan<'a> {
                     };
                     write_text_field(dna, sdna, &mut payload, "id.name", &name)?;
                     write_ptr_field(dna, sdna, &mut payload, "id.lib", library, h)?;
+                    const PACKED_LINK: u64 = 1 << 15;
+                    const INDIRECT_WEAK: u64 = 1 << 11;
+                    const FAKE_USER: u64 = 1 << 9;
+                    let id = id_value(self.file, b).ok_or(Error::Invalid("missing copied ID"))?;
+                    if let Some(&(_, _, hash)) = archive {
+                        let bytes = field_mut(dna, sdna, &mut payload, "id.deep_hash")?;
+                        if bytes.len() != 16 { return Err(Error::Invalid("invalid packed ID hash storage")); }
+                        bytes.copy_from_slice(&packed::hash_bytes(hash));
+                        write_int_field(dna, sdna, &mut payload, "id.flag",
+                            (id.int("flag") as u64 | PACKED_LINK) & !FAKE_USER, h.endian)?;
+                    } else if library != 0 {
+                        write_int_field(dna, sdna, &mut payload, "id.flag", id.int("flag") as u64 & !FAKE_USER, h.endian)?;
+                    } else if let Ok(bytes) = field_mut(dna, sdna, &mut payload, "id.deep_hash") {
+                        bytes.fill(0);
+                    }
                     if let Some((address, _, _)) = weak.as_ref() {
                         write_ptr_field(dna, sdna, &mut payload, "id.library_weak_reference", *address, h)?;
                     }
@@ -1134,14 +1475,26 @@ impl<'a> Plan<'a> {
                                 write_text_field(dna, sdna, &mut payload, path, &absolute)?;
                             }
                         }
-                        let id = id_value(self.file, b).ok_or(Error::Invalid("missing copied ID"))?;
-                        let mut flags = id.int("flag") as u64 & !(1 << 12);
+                        let mut flags = id.int("flag") as u64 & !(PACKED_LINK | INDIRECT_WEAK | (1 << 12));
+                        if let Some((fake, clear)) = self.append_flags {
+                            let asset = id.ptr("asset_data") != 0 && !clear;
+                            let fake = asset || (fake && !matches!(&source[..2], "OB" | "GR"));
+                            flags = (flags & !FAKE_USER) | if fake { FAKE_USER } else { 0 };
+                            let users = id.int("us") - (id.int("flag") as u64 & FAKE_USER != 0) as i64 + fake as i64;
+                            write_int_field(dna, sdna, &mut payload, "id.us", users.max(0) as u64, h.endian)?;
+                            if clear {
+                                write_ptr_field(dna, sdna, &mut payload, "id.asset_data", 0, h)?;
+                            }
+                        }
                         if overrides.is_some() && source.starts_with("KE") {
                             flags |= 1 << 12; // Shape keys are virtual overrides of their owner.
                         }
                         write_int_field(dna, sdna, &mut payload, "id.flag", flags, h.endian)?;
                     }
                     if override_addr != 0 {
+                        write_ptr_field(dna, sdna, &mut payload, "id.asset_data", 0, h)?;
+                        write_int_field(dna, sdna, &mut payload, "id.flag",
+                            id.int("flag") as u64 & !(FAKE_USER | PACKED_LINK | INDIRECT_WEAK | (1 << 12)), h.endian)?;
                         write_ptr_field(
                             dna,
                             sdna,
@@ -1368,7 +1721,7 @@ fn write_chunks(chunks: &[SerializedChunk<'_>], mut out: impl std::io::Write, mo
             }
             Ok(())
         }
-        Compression::Zstd => crate::compression::write_zstd_chunks(chunks.iter().map(SerializedChunk::as_ref), out),
+        Compression::Zstd => crate::compression::write_zstd_chunks(chunks.iter().map(SerializedChunk::as_ref), None, &[], out),
     }
 }
 
@@ -1404,15 +1757,25 @@ fn library_chunks<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result<Option<Vec<S
         ids.insert(id.old, (id.library, id.code));
     }
     let blocks = file.blocks();
-    // Blender reads full ID blocks after a Library into that Library's Main.
-    // New local IDs can be appended there even when every link is already
-    // serialized as a placeholder or belongs to a packed archive.
-    if !has_expanded && !blocks.iter().skip_while(|b| b.code != *b"LI\0\0").any(|b| {
-        b.code != *b"DATA" && !by_library.contains_key(&b.old) && !ids.contains_key(&b.old)
-            && id_value(file, b).is_some()
-    }) {
-        return Ok(None);
-    }
+   // Blender deserializes members into the most recently declared Library.
+   // A member inserted at the end of the document may belong to an earlier
+   // archive even though there are no expanded ordinary links to convert.
+   if !has_expanded {
+       let parents: HashMap<_, _> = libraries.iter().map(|lib| (lib.old, lib.archive_parent)).collect();
+       let mut current = 0;
+       let mut parent = 0;
+       let grouped = blocks.iter().all(|block| {
+           if block.code == *b"DATA" { return true; }
+           if let Some(&owner) = parents.get(&block.old) {
+               current = block.old;
+               if owner == 0 { parent = current; }
+               return owner == 0 || owner == parent;
+           }
+           if let Some((owner, _)) = ids.get(&block.old) { return *owner == current; }
+           current == 0 || id_value(file, block).is_none()
+       });
+       if grouped { return Ok(None); }
+   }
 
     let mut plan = Plan::new(file);
     let mut references = HashMap::<u64, (usize, bool)>::new();
@@ -1473,10 +1836,11 @@ fn library_chunks<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result<Option<Vec<S
         }
         i = group.end;
     }
-    libraries.sort_by_key(|lib| lib.flag & crate::linked::LIBRARY_FLAG_IS_ARCHIVE != 0);
     let archive_parents: HashSet<_> = libraries.iter().map(|lib| lib.archive_parent).collect();
     let index: HashMap<_, _> = blocks.iter().enumerate().filter(|(_, b)| b.code == *b"LI\0\0")
         .map(|(i, b)| (b.old, i)).collect();
+    libraries.sort_by_key(|lib| (index.get(&if lib.archive_parent == 0 { lib.old } else { lib.archive_parent })
+        .copied().unwrap_or(usize::MAX), lib.archive_parent != 0));
     for library in libraries {
         let members = groups.remove(&library.old).unwrap_or_default();
         if members.is_empty() && library.packed.is_none() && !archive_parents.contains(&library.old) {
@@ -1522,6 +1886,49 @@ fn library_chunks<'a>(file: &'a Blend<'_>, roots: &[u64]) -> Result<Option<Vec<S
     Ok(Some(out))
 }
 
+/// Make an archived ID editable without reopening the archive parent's file.
+pub fn derive_archived_id(
+    file: &Blend<'_>, old: u64, source_path: &str, mode: Mode,
+) -> Result<(Blend<'static>, u64)> {
+    let mut plan = Plan::new(file);
+    plan.source_path = source_path;
+    let root = plan.id(old)?;
+    let value = file.get(old).ok_or(Error::Invalid("packed ID is missing"))?;
+    let mut selection = vec![root];
+    if value.ptr("key") != 0 { selection.push(plan.id(value.ptr("key"))?); }
+    plan.collect_if(&selection, |_| false)?;
+    let mut out = Output::new(file, None);
+    let mut preserve = HashMap::new();
+    for &owner in plan.reloc.values().flatten().filter_map(|(_, dest)| dest.as_ref()) {
+        let block = &file.blocks()[owner];
+        if block.code != *b"DATA" && !selection.contains(&owner) {
+            preserve.insert(owner, block.old);
+        }
+    }
+    if mode == Mode::LocalizeInPlace {
+        for &owner in &selection {
+            let name = plan.name(owner)?;
+            let old = file.blocks()[owner].old;
+            out.replacing.insert((0, name[..2].to_owned(), name[2..].to_owned()), old);
+            out.replace_existing.insert(old);
+        }
+    }
+    let (map, copies) = plan.allocate(&mut out, 0, preserve)?;
+    if matches!(mode, Mode::Localize | Mode::LocalizeInPlace) {
+        plan.append_flags = Some((false, false));
+    }
+    let originals = selection.iter().map(|&index| (index, file.blocks()[index].old)).collect();
+    let overrides = matches!(mode, Mode::Override | Mode::OverrideSingle)
+        .then_some((&originals, mode == Mode::OverrideSingle));
+    if selection.len() > 1 {
+        // Shape keys are a dependent root in the stream, but belong to the
+        // editable copy of their owner rather than to a separate hierarchy.
+        plan.owners.insert(selection[1], root);
+    }
+    plan.emit(&mut out, 0, &map, &copies, overrides)?;
+    Ok((out.finish()?, map[&root]))
+}
+
 /// Whether localization can retain the ID address without retargeting linked users.
 pub fn can_localize_in_place(file: &Blend<'_>, old: u64) -> Result<bool> {
     let Some(target) = file.get(old).filter(|id| id.ty() != "ID") else { return Ok(false) };
@@ -1560,37 +1967,199 @@ pub fn can_localize_in_place(file: &Blend<'_>, old: u64) -> Result<bool> {
 }
 
 mod apidata;
+mod override_resync;
 pub use apidata::{apidata_owned_subtree, apidata_references};
+pub use override_resync::{resident_override_hierarchy, unchanged_override_members};
 
-/// Replace local usages of an ID without touching its defining library or override references.
-pub fn remap_local_ids(file: &Blend<'_>, replacements: &HashMap<u64, u64>) -> Result<Option<Vec<u8>>> {
+/// Remap local usages on shared backing, optionally retargeting override references.
+pub fn remap_local_document(
+    file: &Blend<'_>, replacements: &HashMap<u64, u64>, retarget_overrides: bool,
+) -> Result<Option<Blend<'static>>> {
+    if replacements.is_empty() { return Ok(None); }
     let mut plan = Plan::new(file);
     let owners: Vec<_> = plan.ids.values().copied().collect();
     let header = file.header();
-    let mut bytes = None;
+    let mut delta = BlockDelta::default();
     for owner in owners {
         if id_value(file, &file.blocks()[owner]).is_none_or(|id| id.ptr("lib") != 0) {
             continue;
         }
+        let mut changed = HashMap::new();
         local_id_references(&mut plan, owner, |block, offset, target| {
-            if file.dna().structure(block.sdna)
-                .is_some_and(|s| s.name.starts_with("IDOverrideLibrary"))
-            {
-                return Ok(());
-            }
+            if !retarget_overrides && file.dna().structure(block.sdna)
+                .is_some_and(|s| s.name.starts_with("IDOverrideLibrary")) { return Ok(()); }
             if let Some(&replacement) = replacements.get(&file.blocks()[target].old) {
-                let dest = bytes.get_or_insert_with(|| file.as_bytes().to_vec());
-                let offset = block.start + offset;
-                write_ptr(&mut dest[offset..offset + header.pointer_size],
-                          replacement, header.pointer_size, header.endian);
+                let payload = changed.entry((block.code, block.old)).or_insert_with(|| file.payload(block).to_vec());
+                write_ptr(&mut payload[offset..offset + header.pointer_size], replacement, header.pointer_size, header.endian);
             }
             Ok(())
         })?;
+        for ((code, old), bytes) in changed {
+            if code == *b"DATA" { delta.changed_data.push((file.blocks()[owner].old, old, bytes)); }
+            else { delta.changed_ids.push((old, bytes)); }
+        }
     }
-    Ok(bytes)
+    if delta.changed_ids.is_empty() && delta.changed_data.is_empty() { return Ok(None); }
+    let mut updated = file.clone_shared();
+    updated.apply_delta_in_place(delta)?;
+    Ok(Some(updated))
 }
 
-fn compatible_type(
+/// Set the original file recorded in an autosave, or clear it for a regular save.
+pub fn save_recovery_filepath<'a>(file: &'a Blend<'a>, path: Option<&str>) -> Result<Option<Blend<'static>>> {
+    let Some(g) = file.blocks().iter().find(|b| b.code == *b"GLOB") else { return Ok(None); };
+    let field = if file.dna().field(g.sdna,"filepath").is_some() { "filepath" } else { "filename" };
+    let Some(gv) = Value::new(file,g,0).filter(|v| v.field(field).is_some()) else { return Ok(None); };
+    let path = path.unwrap_or("");
+    if gv.string(field) == path { return Ok(None); }
+    let mut updated = file.clone_shared();
+    let mut payload = file.payload(g).to_vec();
+    write_text_field(file.dna(),g.sdna,&mut payload,field,path)?;
+    updated.replace_file_global(payload)?;
+    Ok(Some(updated))
+}
+
+/// Clear the content of a startup Main without dropping its scenes or layout.
+pub fn empty_startup(file: &mut Blend<'static>) -> Result<()> {
+    let keep = |b: &Block| matches!(&crate::codec::id_code(b.code)[..2], b"SC" | b"WM" | b"WS" | b"SR");
+    let mut plan = Plan::new(file);
+    let mut delta = BlockDelta::default();
+    let mut survivors = Vec::new();
+    for &index in plan.ids.values() {
+        let block = &file.blocks()[index];
+        if keep(block) { survivors.push(index); }
+        else { delta.deleted_ids.push(block.old); }
+    }
+    let header = file.header();
+    for index in survivors {
+        let mut payloads = std::collections::BTreeMap::new();
+        local_id_references(&mut plan, index, |block, offset, target| {
+            if !keep(&file.blocks()[target]) {
+                let bytes = &mut payloads.entry(block.old)
+                    .or_insert_with(|| (block.code, file.payload(block).to_vec())).1;
+                bytes[offset..offset+header.pointer_size].fill(0);
+            }
+            Ok(())
+        })?;
+        let owner = file.blocks()[index].old;
+        for (old,(code,bytes)) in payloads {
+            if code == *b"DATA" { delta.changed_data.push((owner,old,bytes)); }
+            else { delta.changed_ids.push((old,bytes)); }
+        }
+    }
+    file.apply_delta_in_place(delta)
+}
+
+/// Keep the existing layout while replacing Main. UI dependencies outside the
+/// retained window, workspace and screen IDs are looked up in the incoming file.
+pub fn reuse_layout(incoming: &Blend<'_>, prior: &Blend<'_>, incoming_path: &str, prior_path: &str) -> Result<Blend<'static>> {
+    let is_ui = |b: &Block| matches!(&crate::codec::id_code(b.code)[..2], b"WM" | b"WS" | b"SR");
+    let mut plan = Plan::new(prior);
+    let mut roots = plan.ids.values().copied().filter(|&i| is_ui(&prior.blocks()[i])).collect::<Vec<_>>();
+    roots.sort_unstable();
+    if roots.is_empty() {
+        return Ok(incoming.clone_shared());
+    }
+    let h = incoming.header();
+    if h.endian != prior.header().endian || h.pointer_size != prior.header().pointer_size {
+        return Err(Error::Invalid("layout has a different byte order or pointer width"));
+    }
+
+    plan.collect_if(&roots, is_ui)?;
+    // The window manager owns the hook, but the active layout is DATA owned by
+    // its workspace. Ordinary ID-local relocation does not resolve this link.
+    for &owner in &roots {
+        if &prior.blocks()[owner].code[..2] != b"WM" { continue; }
+        for i in plan.group(owner).skip(1) {
+            let hook = &prior.blocks()[i];
+            if hook.count != 1 || prior.dna().structure(hook.sdna).is_none_or(|ty| ty.name != "WorkSpaceInstanceHook") {
+                continue;
+            }
+            let Some(workspace) = prior.dna().field(hook.sdna, "active") else { continue; };
+            let Some(layout) = prior.dna().field(hook.sdna, "act_layout") else { continue; };
+            let read = |offset| read_ptr(&prior.payload(hook)[offset..offset + h.pointer_size], h.pointer_size, h.endian);
+            let target = plan.ids.get(&read(workspace.offset))
+                .and_then(|&workspace| plan.data.get(&(workspace, read(layout.offset))))
+                .copied();
+            if let Some(target) = target
+                && let Some((_, destination)) = plan.reloc.get_mut(&i).into_iter().flatten().find(|(offset, _)| *offset == layout.offset)
+            {
+                *destination = Some(target);
+            }
+        }
+    }
+    let mut out = Output::new(incoming, Some(incoming_path));
+    for b in incoming.blocks().iter().filter(|b| is_ui(b)) {
+        out.replace_existing.insert(b.old);
+        if let Some(id) = id_value(incoming, b) {
+            out.names.remove(id.string("name"));
+        }
+    }
+    let mut remapped = HashMap::new();
+    let from = prior.libraries().into_iter().map(|l| (
+        l.old, crate::linked::resolve_library_path(Some(prior_path), &l.path),
+    )).collect::<HashMap<_, _>>();
+    let scene = incoming.ids("GLOB").next().and_then(|g| g.follow("curscene"))
+        .or_else(|| incoming.ids("SC").next());
+    let scene_old = scene.map_or(0, |s| s.old());
+    let names = incoming.blocks().iter().filter(|b| b.code != *b"DATA")
+        .filter_map(|b| id_value(incoming, b).filter(|id| id.ptr("lib")==0)
+            .map(|id| (id.string("name"), b.old)))
+        .collect::<HashMap<_, _>>();
+    for &index in plan.reloc.values().flatten().filter_map(|(_, index)| index.as_ref()) {
+        if plan.owners.contains_key(&index) || prior.blocks()[index].code == *b"DATA" { continue; }
+        remapped.entry(index).or_insert_with(|| {
+            let Some(id) = id_value(prior, &prior.blocks()[index]) else { return 0; };
+            let name = id.string("name");
+            if let Some(path) = from.get(&id.ptr("lib")) {
+                if let (Some(&lib), Some((code, name))) = (out.libraries.get(path), name.split_at_checked(2)) {
+                    return out.linked_ids.get(&(lib, code.to_owned(), name.to_owned())).copied().unwrap_or(0);
+                }
+                return 0;
+            }
+            names.get(name).copied().unwrap_or(if name.starts_with("SC") { scene_old } else { 0 })
+        });
+    }
+    let (mapped, copied) = plan.allocate(&mut out, 0, remapped)?;
+    plan.emit(&mut out, 0, &mapped, &copied, None)?;
+
+    // A scene may have the same name but a different layer list in the new file.
+    let scene_names = incoming.ids("SC").map(|sc| (sc.old(), sc)).collect::<HashMap<_, _>>();
+    for entry in &mut out.added {
+        if entry.code != *b"DATA" || incoming.dna().structure(entry.sdna).is_none_or(|s| s.name != "wmWindow") || entry.count != 1 {
+            continue;
+        }
+        let Some(field) = incoming.dna().field(entry.sdna, "scene") else { continue; };
+        let mut payload = vec![0; entry.payload.len()];
+        entry.payload.read_at(0, &mut payload).ok_or(Error::Invalid("truncated window payload"))?;
+        let addr = read_ptr(&payload[field.offset..field.offset+field.size], h.pointer_size, h.endian);
+        let Some(sc) = scene_names.get(&addr).copied().or(scene) else { continue; };
+        let Some(view) = incoming.dna().field(entry.sdna, "view_layer_name") else { continue; };
+        let name = &payload[view.offset..view.offset+view.size];
+        let name = std::str::from_utf8(name.split(|&b| b==0).next().unwrap_or_default()).unwrap_or("");
+        if addr == sc.old() && sc.list("view_layers").any(|vl| vl.string("name")==name) { continue; }
+        write_ptr_field(incoming.dna(), entry.sdna, &mut payload, "scene", sc.old(), h)?;
+        if let Some(first) = sc.list("view_layers").next() {
+            write_text_field(incoming.dna(), entry.sdna, &mut payload, "view_layer_name", first.string("name"))?;
+        }
+        entry.payload = payload.into();
+    }
+
+    let g = incoming.blocks().iter().find(|b| b.code == *b"GLOB");
+    let kept_screen = prior.ids("GLOB").next().map_or(0, |g| g.ptr("curscreen"));
+    let new_screen = plan.ids.get(&kept_screen).and_then(|i| mapped.get(i)).copied()
+        .or_else(|| roots.iter().find(|&&i| &crate::codec::id_code(prior.blocks()[i].code)[..2]==b"SR").and_then(|i| mapped.get(i)).copied())
+        .unwrap_or(0);
+    let mut result = out.finish()?;
+    if let Some(g) = g {
+        let mut payload = incoming.payload(g).to_vec();
+        write_ptr_field(incoming.dna(), g.sdna, &mut payload, "curscreen", new_screen, h)?;
+        result.replace_file_global(payload)?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn compatible_type(
     src: &Dna,
     dst: &Dna,
     sdna: usize,
@@ -1832,6 +2401,36 @@ mod review5_checks {
 
     fn default_bytes() -> Result<Vec<u8>> {
         writer::Scene::default().encode(Compression::Raw)
+    }
+
+    #[test]
+    fn a_compressed_library_projects_the_requested_ids_across_frames() -> Result<()> {
+        let mut scene = mesh_scene("Tiny");
+        scene.meshes.push(writer::MeshObject {
+            name: "Big".into(),
+            geometry: writer::Geometry {
+                positions: (0..400_000).map(|i| [i as f32, 1., 2.]).collect(),
+                face_offsets: vec![0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let compressed = scene.encode(Compression::Zstd)?;
+        let read = |projection| {
+            read_selected(std::io::Cursor::new(&compressed), projection)?
+                .ok_or(Error::Invalid("not projected"))
+        };
+        let file = read(Projection::Names(&[("OB", "Tiny")]))?;
+        assert_eq!(file.ids("OB").map(|v| v.id_name()).collect::<Vec<_>>(), ["Tiny"]);
+        assert_eq!(file.ids("ME").map(|v| v.int("totvert")).collect::<Vec<_>>(), [3]);
+        let file = read(Projection::Names(&[("OB", "Big")]))?;
+        assert_eq!(file.ids("ME").map(|v| v.int("totvert")).collect::<Vec<_>>(), [400_000]);
+        let listed = read(Projection::Metadata)?;
+        let mut names: Vec<_> = listed.ids("OB").map(|v| v.id_name()).collect();
+        names.sort_unstable();
+        // The writer's scene also holds a camera and a light.
+        assert_eq!(names, ["Big", "Camera", "Light", "Tiny"]);
+        Ok(())
     }
 
     #[test]
