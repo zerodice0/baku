@@ -298,57 +298,172 @@ enum EdgeOrder {
     PyData { partition_mask: usize },
 }
 
-/// Assign edges as they are first encountered, without a mesh-wide hash table.
-fn fresh_loop_edges(points: usize, offsets: &[i32], corners: &[i32]) -> Result<(Vec<[i32; 2]>, Vec<i32>)> {
-    let capacity = (corners.len() / 2).min(points.saturating_mul(3));
-    let mut edges = Vec::<[i32; 2]>::with_capacity(capacity);
-    let mut next = Vec::<i32>::with_capacity(capacity);
-    let mut heads = vec![-1; points];
-    let mut overflow = FxHashMap::default();
-    let mut loops = Vec::with_capacity(corners.len());
-    for face in offsets.windows(2) {
-        let ring = &corners[face[0] as usize..face[1] as usize];
-        for (&a, &b) in ring.iter().zip(ring[1..].iter().chain(&ring[..1])) {
-            let (lo, hi) = edge_key(a, b);
-            let head = &mut heads[lo as usize];
-            let mut current = *head;
-            let mut match_index = None;
-            let mut scanned = 0;
-            // Most vertices have only a few edges. Spill high-valence ones
-            // so lookup never becomes quadratic.
-            for _ in 0..8 {
-                if current < 0 {
-                    break;
-                }
-                scanned += 1;
-                let [x, y] = edges[current as usize];
-                if x.max(y) == hi {
-                    match_index = Some(current);
-                    break;
-                }
-                current = next[current as usize];
-            }
-            if let Some(index) = match_index {
-                loops.push(index);
-                continue;
-            }
-            let index = i32::try_from(edges.len()).map_err(|_| ShimError::range("too many edges"))?;
-            if scanned == 8 {
-                let stored = overflow.entry((lo, hi)).or_insert(index);
-                if *stored != index {
-                    loops.push(*stored);
-                    continue;
-                }
-                next.push(-1);
-            } else {
+/// Index at most eight edges per lower endpoint in packed row links. Extra
+/// edges spill into the same table used by sparse and bucketed meshes.
+struct LoopEdgeIndex {
+    heads: Vec<i32>,
+    next: Vec<i32>,
+    spill: FxHashMap<u64, i32>,
+}
+
+enum VacantLoopEdge<'a> {
+    Linked { head: &'a mut i32, next: &'a mut Vec<i32> },
+    Hashed(std::collections::hash_map::VacantEntry<'a, u64, i32>),
+}
+
+impl VacantLoopEdge<'_> {
+    fn insert(self, index: i32) {
+        match self {
+            Self::Linked { head, next } => {
+                // Spilled rows have no links, but later linked rows still use
+                // the original edge indices.
+                next.resize(index as usize, -1);
                 next.push(*head);
                 *head = index;
             }
-            edges.push([a, b]);
-            loops.push(index);
+            Self::Hashed(entry) => { entry.insert(index); }
         }
     }
-    Ok((edges, loops))
+}
+
+impl LoopEdgeIndex {
+    fn new(points: usize, capacity: usize, compact: bool) -> Self {
+        Self {
+            heads: if compact { vec![-1; points] } else { Vec::new() },
+            next: if compact { Vec::with_capacity(capacity) } else { Vec::new() },
+            spill: FxHashMap::with_capacity_and_hasher(
+                if compact { 0 } else { capacity }, Default::default(),
+            ),
+        }
+    }
+
+    fn entry(&mut self, a: i32, b: i32, edges: &[[i32; 2]]) -> std::result::Result<i32, VacantLoopEdge<'_>> {
+        let (lo, hi) = edge_key(a, b);
+        if let Some(head) = self.heads.get_mut(lo as usize) {
+            let mut current = *head;
+            for _ in 0..8 {
+                if current < 0 {
+                    return Err(VacantLoopEdge::Linked { head, next: &mut self.next });
+                }
+                let [x, y] = edges[current as usize];
+                if x.max(y) == hi {
+                    return Ok(current);
+                }
+                current = self.next[current as usize];
+            }
+        }
+        let key = (lo as u64) << 32 | hi as u64;
+        match self.spill.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => Err(VacantLoopEdge::Hashed(entry)),
+        }
+    }
+
+    fn seed(&mut self, edges: &[[i32; 2]]) -> bool {
+        edges.iter().enumerate().all(|(row, &[a, b])| match self.entry(a, b, edges) {
+            Ok(_) => false,
+            Err(entry) => {
+                entry.insert(row as i32);
+                true
+            }
+        })
+    }
+
+    fn loop_edges(
+        &mut self,
+        edges: &mut Cow<'_, [[i32; 2]]>,
+        offsets: &[i32],
+        corners: &[i32],
+        order: EdgeOrder,
+    ) -> Result<Vec<i32>> {
+        let pydata = matches!(order, EdgeOrder::PyData { .. });
+        let partition_mask = match order {
+            EdgeOrder::PyData { partition_mask } => partition_mask,
+            EdgeOrder::FaceLoops => 0,
+        };
+        let old_edge_count = edges.len();
+        // Each negative index stores a three-bit bucket and its rank.
+        let bucketed = partition_mask != 0 && corners.len() <= (1 << 28);
+        let mut buckets: [Vec<[i32; 2]>; 8] = Default::default();
+        let mut generated = 0;
+        let mut index_edge = |a, b| {
+            let entry = match self.entry(a, b, edges) {
+                Ok(index) => return Ok(index),
+                Err(entry) => entry,
+            };
+            let edge = if pydata { [a.min(b), a.max(b)] } else { [a, b] };
+            let index = if bucketed {
+                if old_edge_count + generated >= i32::MAX as usize {
+                    return Err(ShimError::range("too many edges"));
+                }
+                let bucket = edge[0] as usize & partition_mask;
+                let rows = &mut buckets[bucket];
+                let rank = (rows.len() << 3) | bucket;
+                rows.push(edge);
+                generated += 1;
+                !(rank as i32)
+            } else {
+                if edges.len() >= i32::MAX as usize {
+                    return Err(ShimError::range("too many edges"));
+                }
+                let index = edges.len() as i32;
+                edges.to_mut().push(edge);
+                index
+            };
+            entry.insert(index);
+            Ok(index)
+        };
+
+        let mut indices = Vec::with_capacity(corners.len());
+        for pair in offsets.windows(2) {
+            let face = &corners[pair[0] as usize..pair[1] as usize];
+            let first = face[0];
+            let last = face[face.len() - 1];
+            // from_pydata inserts the closing edge first, but it belongs to
+            // the last loop in the face.
+            let closing = if pydata { Some(index_edge(last, first)?) } else { None };
+            for edge in face.windows(2) {
+                indices.push(index_edge(edge[0], edge[1])?);
+            }
+            indices.push(match closing {
+                Some(index) => index,
+                None => index_edge(last, first)?,
+            });
+        }
+        if generated != 0 {
+            let mut starts = [0; 8];
+            let ordered = edges.to_mut();
+            ordered.reserve_exact(generated);
+            for (bucket, mut part) in buckets.into_iter().enumerate() {
+                starts[bucket] = ordered.len() as i32;
+                ordered.append(&mut part);
+            }
+            use rayon::prelude::*;
+            let resolve = |edge: &mut i32| {
+                if *edge < 0 {
+                    let key = !*edge;
+                    *edge = starts[key as usize & 7] + (key >> 3);
+                }
+            };
+            if indices.len() > 256 * 1024 {
+                indices.par_iter_mut().with_min_len(128 * 1024).for_each(resolve);
+            } else {
+                indices.iter_mut().for_each(resolve);
+            }
+        } else if !bucketed && partition_mask != 0 && edges.len() > old_edge_count {
+            partition_pydata_edges(&mut edges.to_mut()[old_edge_count..], &mut indices, old_edge_count, partition_mask);
+        }
+        Ok(indices)
+    }
+}
+
+/// Reserve output space when there is no explicit edge prefix to borrow.
+fn fresh_loop_edges(points: usize, offsets: &[i32], corners: &[i32]) -> Result<(Vec<[i32; 2]>, Vec<i32>)> {
+    let capacity = (corners.len() / 2).min(points.saturating_mul(3));
+    let mut edges = Cow::Owned(Vec::with_capacity(capacity));
+    let loops = LoopEdgeIndex::new(points, capacity, true)
+        .loop_edges(&mut edges, offsets, corners, EdgeOrder::FaceLoops)?;
+    Ok((edges.into_owned(), loops))
 }
 
 fn build_geometry<'a>(
@@ -385,15 +500,23 @@ fn build_geometry<'a>(
 
     let mut edges: Cow<'_, [[i32; 2]]> = Cow::Borrowed(&input.edges);
     let pydata = matches!(edge_order, EdgeOrder::PyData { .. });
-    let expected_edges = if pydata {
+    let supplied = evaluated_edges.is_some();
+    let expected_edges = if pydata && !supplied {
         input.edges.len().max(input.corner_verts.len() / 2)
     } else {
         input.edges.len()
     };
-    // A supplied corner-edge column normally makes the lookup table unnecessary.
-    let mut edge_lookup = FxHashMap::with_capacity_and_hasher(
-        if evaluated_edges.is_some() { 0 } else { expected_edges }, Default::default());
-    let packed_edge = |a: i32, b: i32| u64::from(a.min(b) as u32) << 32 | u64::from(a.max(b) as u32);
+    // Do not size vertex heads by a large point domain with few edges. A
+    // bucketed PyData row has no final edge index until the buckets merge.
+    let compact = n <= if input.edges.is_empty() {
+        input.corner_verts.len()
+    } else {
+        input.edges.len().saturating_mul(2)
+    };
+    let partitioned = matches!(edge_order, EdgeOrder::PyData { partition_mask } if partition_mask != 0);
+    let new_lookup = || LoopEdgeIndex::new(n, expected_edges, compact && !partitioned);
+    // A valid supplied corner-edge column needs only duplicate checking.
+    let mut edge_lookup = (!supplied && !input.edges.is_empty()).then(new_lookup);
     // Blender's from_pydata recalculates edges when faces are given, which drops
     // repeated and zero-length input edges.
     let repair = pydata && input.face_offsets.len() > 1;
@@ -402,13 +525,21 @@ fn build_geometry<'a>(
         if a < 0 || b < 0 || a as usize >= n || b as usize >= n {
             return Err(ShimError::value("edge vertex index out of range"));
         }
-        let row = kept.as_ref().map_or(index, Vec::len) as i32;
-        let dropped = repair && a == b
-            || evaluated_edges.is_none() && match edge_lookup.entry(packed_edge(a, b)) {
-                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(row); false }
-                std::collections::hash_map::Entry::Occupied(_) if repair => true,
-                std::collections::hash_map::Entry::Occupied(_) => return Err(ShimError::value("duplicate edge")),
-            };
+        let dropped = if repair && a == b {
+            true
+        } else if let Some(lookup) = &mut edge_lookup {
+            let prefix = kept.as_deref().unwrap_or(&input.edges[..index]);
+            match lookup.entry(a, b, prefix) {
+                Ok(_) if repair => true,
+                Ok(_) => return Err(ShimError::value("duplicate edge")),
+                Err(entry) => {
+                    entry.insert(prefix.len() as i32);
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if dropped {
             kept.get_or_insert_with(|| input.edges[..index].to_vec());
         } else if let Some(kept) = &mut kept {
@@ -418,9 +549,17 @@ fn build_geometry<'a>(
     if let Some(kept) = kept {
         edges = Cow::Owned(kept);
     }
-    let supplied = evaluated_edges.is_some();
-    if supplied && has_duplicate_edge(&edges, n) {
-        return Err(ShimError::value("duplicate edge"));
+    if supplied && !edges.is_empty() {
+        // With a supplied column all endpoints are checked before duplicates,
+        // and PyData still rejects duplicate explicit pairs after removing self-edges.
+        let duplicate = if compact {
+            has_duplicate_edge(&edges, n)
+        } else {
+            !edge_lookup.insert(new_lookup()).seed(&edges)
+        };
+        if duplicate {
+            return Err(ShimError::value("duplicate edge"));
+        }
     }
 
     let corner_count = input.corner_verts.len();
@@ -477,13 +616,6 @@ fn build_geometry<'a>(
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
-    let partition_mask = match edge_order {
-        EdgeOrder::PyData { partition_mask } => partition_mask,
-        _ => 0,
-    };
-    // A generated loop index can encode its three-bit bucket and its rank in
-    // that bucket. Explicit edges retain their original nonnegative indices.
-    let bucketed = partition_mask != 0 && corner_count <= (1 << 28);
     let evaluated_edges = evaluated_edges.filter(|indices| {
         // The edge domain above is unique. Matching both endpoints is enough
         // to prove this column equals the one the writer would build.
@@ -499,87 +631,20 @@ fn build_geometry<'a>(
     });
     let corner_edges = if let Some(indices) = evaluated_edges {
         Cow::Borrowed(indices)
-    } else if !pydata && edges.is_empty() && n <= corner_count {
+    } else if corner_count == 0 {
+        Cow::Owned(Vec::new())
+    } else if !pydata && edges.is_empty() && compact {
         let (found, indices) = fresh_loop_edges(n, face_offsets, corner_verts)?;
         edges = Cow::Owned(found);
         Cow::Owned(indices)
     } else {
-        if supplied {
-            edge_lookup.extend(edges.iter().enumerate()
-                .map(|(index, &[a, b])| (packed_edge(a, b), index as i32)));
-        }
-        let mut indices = vec![0; corner_count];
-        let mut buckets: [Vec<[i32; 2]>; 8] = Default::default();
-        let mut generated = 0;
-        let mut index_edge = |a: i32, b: i32| {
-            match edge_lookup.entry(packed_edge(a, b)) {
-                std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let edge = if pydata { [a.min(b), a.max(b)] } else { [a, b] };
-                    let index = if bucketed {
-                        if old_edge_count + generated >= i32::MAX as usize {
-                            return Err(ShimError::range("too many edges"));
-                        }
-                        let bucket = edge[0] as usize & partition_mask;
-                        let rows = &mut buckets[bucket];
-                        let rank = (rows.len() << 3) | bucket;
-                        rows.push(edge);
-                        generated += 1;
-                        !(rank as i32)
-                    } else {
-                        if edges.len() >= i32::MAX as usize {
-                            return Err(ShimError::range("too many edges"));
-                        }
-                        let index = edges.len() as i32;
-                        edges.to_mut().push(edge);
-                        index
-                    };
-                    entry.insert(index);
-                    Ok(index)
-                }
-            }
-        };
-        for pair in face_offsets.windows(2) {
-            let [start, end] = [pair[0] as usize, pair[1] as usize];
-            if pydata {
-                // from_pydata inserts the closing edge first while each loop
-                // still points to the edge connecting it to the next loop.
-                let mut prev = end - 1;
-                for corner in start..end {
-                    indices[prev] = index_edge(corner_verts[prev], corner_verts[corner])?;
-                    prev = corner;
-                }
-            } else {
-                for corner in start..end {
-                    let next = if corner + 1 == end { start } else { corner + 1 };
-                    indices[corner] = index_edge(corner_verts[corner], corner_verts[next])?;
-                }
-            }
-        }
-        if generated != 0 {
-            let mut starts = [0; 8];
-            let ordered = edges.to_mut();
-            ordered.reserve_exact(generated);
-            for (bucket, mut part) in buckets.into_iter().enumerate() {
-                starts[bucket] = ordered.len() as i32;
-                ordered.append(&mut part);
-            }
-            use rayon::prelude::*;
-            let resolve = |edge: &mut i32| {
-                if *edge < 0 {
-                    let key = !*edge;
-                    *edge = starts[key as usize & 7] + (key >> 3);
-                }
-            };
-            if indices.len() > 256 * 1024 {
-                indices.par_iter_mut().with_min_len(128 * 1024).for_each(resolve);
-            } else {
-                indices.iter_mut().for_each(resolve);
-            }
-        } else if !bucketed && partition_mask != 0 && edges.len() > old_edge_count {
-            partition_pydata_edges(&mut edges.to_mut()[old_edge_count..], &mut indices, old_edge_count, partition_mask);
-        }
-        Cow::Owned(indices)
+        let mut lookup = edge_lookup.unwrap_or_else(|| {
+            let mut lookup = new_lookup();
+            let unique = lookup.seed(&edges);
+            debug_assert!(unique, "the explicit edge domain was checked above");
+            lookup
+        });
+        Cow::Owned(lookup.loop_edges(&mut edges, face_offsets, corner_verts, edge_order)?)
     };
     let sharp_edge = if input.sharp_edge.is_empty() || input.sharp_edge.len() == edges.len() {
         Cow::Borrowed(input.sharp_edge.as_slice())
@@ -3166,6 +3231,15 @@ pub(super) fn encode_attr_elems(
     elems: &[crate::bmesh::attrs::AttrElem],
     endian: Endian,
 ) -> Vec<u8> {
+    encode_attr_rows(data_type, elems.len(), elems.iter().copied(), endian)
+}
+
+fn encode_attr_rows(
+    data_type: i16,
+    count: usize,
+    elems: impl Iterator<Item = crate::bmesh::attrs::AttrElem>,
+    endian: Endian,
+) -> Vec<u8> {
     use crate::bmesh::attrs::AttrElem;
     let put_i32 = |out: &mut Vec<u8>, v: i32| match endian {
         Endian::Little => out.extend_from_slice(&v.to_le_bytes()),
@@ -3183,8 +3257,8 @@ pub(super) fn encode_attr_elems(
             });
         }
     };
-    let mut out = Vec::with_capacity(elems.len() * attr_elem_size(data_type).unwrap_or(0));
-    for &el in elems {
+    let mut out = Vec::with_capacity(count * attr_elem_size(data_type).unwrap_or(0));
+    for el in elems {
         match (data_type, el) {
             (DT_BOOL, AttrElem::Bool(b)) => out.push(u8::from(b)),
             (1, AttrElem::Int8(v)) => out.push(v as u8),
@@ -3433,9 +3507,9 @@ fn encode_bmesh_extra_attrs(
             return encode_attr_elems(attr.data_type, &attr.values, endian);
         }
         let fallback = attr.values.first().copied().map(AttrElem::zero_like).unwrap_or(AttrElem::Float(0.));
-        let mut vals = attr.values.iter().copied().take(count).collect::<Vec<_>>();
-        vals.resize(count, fallback);
-        encode_attr_elems(attr.data_type, &vals, endian)
+        let vals = attr.values.iter().copied().take(count)
+            .chain(std::iter::repeat_n(fallback, count.saturating_sub(attr.values.len())));
+        encode_attr_rows(attr.data_type, count, vals, endian)
     };
 
     for attr in &mesh.attrs.point_attrs {
@@ -3452,22 +3526,15 @@ fn encode_bmesh_extra_attrs(
     selected(&mut out, DOMAIN_POINT, ".select_vert", n_verts);
     for attr in &mesh.attrs.edge_attrs {
         if selection.is_some() && attr.name == ".select_edge" { continue; }
-        let vals: Vec<_> = mesh
-            .edges
-            .iter()
-            .map(|&[a, b]| {
-                attr.values
-                    .get(&[a.min(b), a.max(b)])
-                    .copied()
-                    .unwrap_or(attr.default)
-            })
-            .collect();
+        let vals = mesh.edges.iter().map(|&[a, b]| {
+            attr.values.get(&[a.min(b), a.max(b)]).copied().unwrap_or(attr.default)
+        });
         out.push(OutAttr {
             name: attr.name.clone(),
             data_type: attr.data_type,
             domain: DOMAIN_EDGE,
             count: n_edges,
-            bytes: encode_attr_elems(attr.data_type, &vals, endian).into(),
+            bytes: encode_attr_rows(attr.data_type, n_edges, vals, endian).into(),
             existing: None,
         });
     }
@@ -3487,22 +3554,18 @@ fn encode_bmesh_extra_attrs(
     if mesh.attrs.corner_attrs.is_empty() { return Ok(out); }
     let n_corners: usize = mesh.faces.iter().map(|f| f.corners.len()).sum();
     for attr in &mesh.attrs.corner_attrs {
-        let mut flat = Vec::with_capacity(n_corners);
-        for (fi, f) in mesh.faces.iter().enumerate() {
-            if let Some(row) = attr.values.get(fi)
-                && row.len() == f.corners.len()
-            {
-                flat.extend_from_slice(row);
-            } else {
-                flat.resize(flat.len() + f.corners.len(), attr.default);
-            }
-        }
+        let vals = mesh.faces.iter().enumerate().flat_map(|(fi, f)| {
+            let len = f.corners.len();
+            let row = attr.values.get(fi).filter(|row| row.len() == len)
+                .map_or(&[][..], Vec::as_slice);
+            row.iter().copied().chain(std::iter::repeat_n(attr.default, len - row.len()))
+        });
         out.push(OutAttr {
             name: attr.name.clone(),
             data_type: attr.data_type,
             domain: DOMAIN_CORNER,
             count: n_corners,
-            bytes: encode_attr_elems(attr.data_type, &flat, endian).into(),
+            bytes: encode_attr_rows(attr.data_type, n_corners, vals, endian).into(),
             existing: None,
         });
     }
@@ -4653,7 +4716,7 @@ impl NativeEngine {
         self.writable(mesh)?;
         let input = self.bmesh_read(mesh)?;
         let output = input
-            .apply(ops)
+            .apply_owned(ops)
             .map_err(|error| ShimError::value(format!("{error:#}")))?;
         self.bmesh_write_on(mesh, &output)?;
         Ok(output)
@@ -4674,20 +4737,12 @@ impl NativeEngine {
         let parsed: Json = serde_json::from_str(ops_json)?;
         let ops = parsed
             .as_array()
-            .ok_or_else(|| ShimError::value("ops_json must be a JSON array"))?
-            .clone();
-        let output = self.bmesh_apply_mesh(mesh, &ops)?;
-        let positions: Vec<[f32; 3]> = output
-            .positions
-            .iter()
-            .map(|position| position.to_array())
-            .collect();
-        let (min, max, dimensions) = if positions.is_empty() {
-            ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
-        } else {
-            let mut min = positions[0];
-            let mut max = positions[0];
-            for position in &positions[1..] {
+            .ok_or_else(|| ShimError::value("ops_json must be a JSON array"))?;
+        let output = self.bmesh_apply_mesh(mesh, ops)?;
+        let (min, max, dimensions) = if let Some((first, rest)) = output.positions.split_first() {
+            let mut min = first.to_array();
+            let mut max = min;
+            for position in rest {
                 for axis in 0..3 {
                     min[axis] = min[axis].min(position[axis]);
                     max[axis] = max[axis].max(position[axis]);
@@ -4695,6 +4750,8 @@ impl NativeEngine {
             }
             let dimensions = std::array::from_fn(|axis| max[axis] - min[axis]);
             (min, max, dimensions)
+        } else {
+            ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
         };
         let out = json!({
             "object": obj,
@@ -4715,6 +4772,39 @@ impl NativeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bmesh_write_keeps_edge_order_and_default_corner_rows() -> Result<()> {
+        use crate::bmesh::{Face, Mesh, attrs::{AttrElem::Int, CornerDomainAttr, EdgeDomainAttr}};
+
+        let mut mesh = Mesh {
+            edges: vec![[2, 0], [0, 1]],
+            faces: vec![Face::new([0, 1, 2]), Face::new([0, 2, 1])],
+            ..Default::default()
+        };
+        mesh.attrs.edge_attrs.push(EdgeDomainAttr {
+            name: "edge".into(), data_type: DT_INT32, default: Int(-1),
+            values: [([0, 2], Int(258))].into(),
+        });
+        mesh.attrs.corner_attrs.push(CornerDomainAttr {
+            name: "corner".into(), data_type: DT_INT32, default: Int(-1),
+            values: vec![vec![Int(101)], vec![Int(2), Int(3), Int(4)]],
+        });
+
+        fn bytes(column: &ColumnBytes) -> &[u8] {
+            match column {
+                ColumnBytes::Owned(data) => data,
+                ColumnBytes::Shared(data) => data,
+            }
+        }
+        let encoded = encode_bmesh_extra_attrs(&mesh, Endian::Big, None)?;
+        assert_eq!(bytes(&encoded[0].bytes), &[0, 0, 1, 2, 255, 255, 255, 255]);
+        assert_eq!(bytes(&encoded[1].bytes), &[
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4,
+        ]);
+        Ok(())
+    }
     use ba_blend::{
         Compression,
         writer::{Geometry, MeshObject, Scene, Shader},
@@ -5186,5 +5276,99 @@ mod tests {
         assert_eq!(smooth.sharp_face, vec![false]);
         assert_eq!(smooth.uvs.len(), 4);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod loop_edge_index_tests {
+    use super::*;
+
+    #[test]
+    fn complete_edges_stay_borrowed_with_or_without_a_valid_column() -> Result<()> {
+        let mut input = MeshGeometry {
+            positions: vec![[0.; 3]; 16],
+            edges: (1..=12).map(|i| [i, 0]).collect(),
+            face_offsets: vec![0, 3, 6, 9],
+            corner_verts: vec![0, 10, 11, 0, 11, 12, 13, 13, 13],
+            ..Default::default()
+        };
+        input.edges.extend([[11, 10], [12, 11], [13, 13], [15, 14]]);
+        let loops = [9, 12, 10, 10, 13, 11, 14, 14, 14];
+        let wrong = [9, 12, 10, 10, 13, 11, 15, 14, 14];
+        let negative = [9, 12, 10, 10, 13, 11, -1, 14, 14];
+        let valid = Some(&loops[..]);
+        for supplied in [None, Some(&wrong[..]), Some(&negative[..]), valid] {
+            let built = build_geometry(&input, 0, EdgeOrder::FaceLoops, supplied)?;
+            assert!(matches!(built.edges, Cow::Borrowed(_)));
+            assert_eq!(&*built.edges, &input.edges);
+            assert_eq!(&*built.corner_edges, &loops);
+            assert_eq!(matches!(built.corner_edges, Cow::Borrowed(_)), supplied == valid);
+        }
+        input.edges.push([0, 10]);
+        let duplicate = build_geometry(&input, 0, EdgeOrder::FaceLoops, None).err().unwrap();
+        assert_eq!(duplicate.message, "duplicate edge");
+        Ok(())
+    }
+
+    #[test]
+    fn dense_and_sparse_meshes_append_missing_edges_in_first_loop_order() -> Result<()> {
+        for points in [15, 4_096] {
+            let mut input = MeshGeometry {
+                positions: vec![[0.; 3]; points],
+                edges: (1..=9).map(|i| [i, 0]).chain([[14, 13]]).collect(),
+                face_offsets: vec![0, 3, 6, 9],
+                corner_verts: vec![0, 9, 10, 10, 9, 0, 11, 11, 0],
+                ..Default::default()
+            };
+            input.sharp_edge = vec![true; input.edges.len()];
+            for supplied in [None, Some(&[0][..])] {
+                let built = build_geometry(&input, 0, EdgeOrder::FaceLoops, supplied)?;
+                assert_eq!(&built.edges[..10], &input.edges);
+                assert_eq!(&built.edges[10..], &[[9, 10], [10, 0], [11, 11], [11, 0]]);
+                assert_eq!(&*built.corner_edges, &[8, 10, 11, 10, 8, 11, 12, 13, 13]);
+                assert_eq!(&built.sharp_edge[..10], &[true; 10]);
+                assert_eq!(&built.sharp_edge[10..], &[false; 4]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pydata_repairs_explicit_edges_and_keeps_closing_edge_order() -> Result<()> {
+        let input = MeshGeometry {
+            positions: vec![[0.; 3]; 6],
+            edges: vec![[4, 1], [2, 2], [1, 4], [3, 0], [5, 5]],
+            face_offsets: vec![0, 4],
+            corner_verts: vec![1, 4, 2, 2],
+            ..Default::default()
+        };
+        let order = EdgeOrder::PyData { partition_mask: 0 };
+        let built = build_geometry(&input, 0, order, None)?;
+        assert_eq!(&*built.edges, &[[4, 1], [3, 0], [1, 2], [2, 4], [2, 2]]);
+        assert_eq!(&*built.corner_edges, &[0, 3, 4, 2]);
+
+        let order = EdgeOrder::PyData { partition_mask: 1 };
+        let built = build_geometry(&input, 0, order, None)?;
+        assert_eq!(&*built.edges, &[[4, 1], [3, 0], [2, 4], [2, 2], [1, 2]]);
+        assert_eq!(&*built.corner_edges, &[0, 2, 3, 4]);
+        assert_eq!(build_geometry(&input, 0, order, Some(&[])).err().unwrap().message, "duplicate edge");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_error_order_depends_on_whether_a_column_was_supplied() {
+        for points in [3, 4_096] {
+            let mut input = MeshGeometry {
+                positions: vec![[0.; 3]; points],
+                edges: vec![[1, 0], [0, 1], [2, -1]],
+                face_offsets: vec![-1],
+                ..Default::default()
+            };
+            let order = EdgeOrder::FaceLoops;
+            assert_eq!(build_geometry(&input, 0, order, None).err().unwrap().message, "duplicate edge");
+            assert_eq!(build_geometry(&input, 0, order, Some(&[])).err().unwrap().message, "edge vertex index out of range");
+            input.edges.pop();
+            assert_eq!(build_geometry(&input, 0, order, Some(&[])).err().unwrap().message, "duplicate edge");
+        }
     }
 }

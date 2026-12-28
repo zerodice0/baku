@@ -108,6 +108,71 @@ fn subdivide_keeps_the_old_edge_slot_and_appends_each_cut() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn subdivide_keeps_untouched_layers_and_quad_grid_order() -> Result<()> {
+    use attrs::{AttrElem::{Float, Int}, CornerDomainAttr, DomainAttr};
+    use serde_json::json;
+
+    let mut mesh = Mesh::default();
+    for x in [0., 3., 6.] {
+        let start = mesh.positions.len();
+        mesh.positions.extend([
+            Vec3::new(x, 0., 0.), Vec3::new(x + 1., 0., 0.),
+            Vec3::new(x + 1., 1., 0.), Vec3::new(x, 1., 0.),
+        ]);
+        mesh.faces.push(Face::new(start..start + 4));
+    }
+    mesh.attrs.face_attrs.push(DomainAttr {
+        name: "face id".into(), data_type: 11, values: vec![Int(3), Int(7), Int(11)],
+    });
+    mesh.attrs.corner_attrs.push(CornerDomainAttr {
+        name: "x".into(), data_type: 10, default: Float(-1.0),
+        values: vec![
+            vec![Float(0.), Float(1.), Float(1.), Float(0.)],
+            vec![Float(3.), Float(4.), Float(4.)],
+            vec![Float(6.), Float(7.), Float(7.), Float(6.)],
+        ],
+    });
+    for edit in [false, true] {
+        let output = mesh.apply(&[json!({
+            "op":"subdivide","cuts":2,"edit_subdivide":edit,
+            "selection":{"edges":[0,1,2,3,8,9,10,11]}
+        })])?;
+        assert_eq!(output.positions.len(), 36);
+        assert_eq!(output.faces.len(), 19);
+        let (mut ids, unchanged) = if edit {
+            (vec![Int(3), Int(7), Int(11)], 1)
+        } else {
+            (vec![Int(3); 9], 9)
+        };
+        if edit {
+            ids.extend([Int(11); 8]);
+            ids.extend([Int(3); 8]);
+        } else {
+            ids.push(Int(7));
+            ids.extend([Int(11); 9]);
+        }
+        assert_eq!(output.attrs.face_attrs[0].values, ids);
+        assert_eq!(output.faces[unchanged], mesh.faces[1]);
+        assert_eq!(output.attrs.corner_attrs[0].values[unchanged], [Float(3.), Float(4.), Float(4.), Float(-1.)]);
+        for (k, position) in output.positions[28..].iter().enumerate() {
+            let x = if k < 4 { 6. } else { 0. } + (k % 4 / 2 + 1) as f32 / 3.;
+            let y = (k % 2 + 1) as f32 / 3.;
+            assert!(position.abs_diff_eq(Vec3::new(x, y, 0.), 1e-6));
+        }
+        for (i, face) in output.faces.iter().enumerate().filter(|(i, _)| *i != unchanged) {
+            let layer = &output.attrs.corner_attrs[0].values[i];
+            assert_eq!(layer.len(), face.corners.len());
+            for (&value, corner) in layer.iter().zip(&face.corners) {
+                let Float(x) = value else { panic!("corner interpolation changed type") };
+                assert!((x - output.positions[corner.vertex].x).abs() < 1e-6);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn split_subdivide_face(faces:&mut Vec<Vec<usize>>, a:usize, b:usize, mid:&[usize]) -> bool {
     let Some((index,i,j))=faces.iter().enumerate().filter_map(|(index,face)| {
         let i=face.iter().position(|&v|v==a)?;
@@ -224,37 +289,40 @@ impl Mesh {
         let old_faces = std::mem::take(&mut self.faces);
         // `quad_4edge_subdivide` joins the first edge's cuts to the opposite ones and
         // cuts each join; Blender takes the faces from a stack, last first.
-        let mut inner = FxHashMap::<usize, Vec<usize>>::default();
+        let mut inner = Vec::new();
         if flag(op, "use_grid_fill", true) {
-            let cut_vert = |a: usize, b: usize, j: usize| {
-                splits.get(&packed_edge(key(a, b))).map(|&split| {
-                    let forward = (a < b) == (split & 1 != 0);
-                    (split >> 1) as usize + if forward { j - 1 } else { n - j - 1 }
-                })
+            let split = |a: usize, b: usize| splits.get(&packed_edge(key(a, b))).copied();
+            let cut_vert = |a: usize, b: usize, split: u32| {
+                let forward = (a < b) == (split & 1 != 0);
+                move |j| (split >> 1) as usize + if forward { j - 1 } else { n - j - 1 }
             };
             for (fi, f) in old_faces.iter().enumerate().rev() {
                 let [c0, c1, c2, c3] = match f.corners[..] {
                     [a, b, c, d] => [a.vertex, b.vertex, c.vertex, d.vertex],
                     _ => continue,
                 };
-                if [(c0, c1), (c1, c2), (c2, c3), (c3, c0)].iter().any(|&(a, b)| !splits.contains_key(&packed_edge(key(a, b)))) {
+                let (Some(bottom), Some(top)) = (split(c0, c1), split(c3, c2)) else { continue };
+                if split(c1, c2).is_none() || split(c3, c0).is_none() {
                     continue;
                 }
                 ensure!(self.positions.len() + n * n <= LIMIT, "grid budget exceeded");
-                let mut verts = Vec::with_capacity((n - 1) * (n - 1));
+                let start = self.positions.len();
+                let bottom = cut_vert(c0, c1, bottom);
+                let top = cut_vert(c3, c2, top);
                 for i in 1..n {
-                    let (Some(a), Some(b)) = (cut_vert(c0, c1, i), cut_vert(c3, c2, i)) else { continue };
+                    let (a, b) = (bottom(i), top(i));
                     for k in 1..n {
                         let t = k as f32 / n as f32;
-                        let source = if edit && k > 1 { [*verts.last().unwrap(), b] } else { [a,b] };
+                        let source = if edit && k > 1 { [self.positions.len() - 1, b] } else { [a,b] };
                         let local = if edit { 1. / (n + 1 - k) as f32 } else { t };
-                        verts.push(self.add_altered([a,b], t, alter.as_mut(), (source,local,edit)));
+                        self.add_altered([a,b], t, alter.as_mut(), (source,local,edit));
                     }
                 }
-                inner.insert(fi, verts);
+                // Every inner grid vertex is appended in column-major order.
+                inner.push((fi, start));
             }
         }
-        let old_attrs = attrs::MeshAttrs {
+        let mut old_attrs = attrs::MeshAttrs {
             face_attrs: self.attrs.face_attrs.iter_mut().map(|a| attrs::DomainAttr {
                 name: String::new(), data_type: a.data_type, values: std::mem::take(&mut a.values),
             }).collect(),
@@ -264,22 +332,49 @@ impl Mesh {
             ..Default::default()
         };
         let mut old_face_slots=edit.then(||vec![0..0;old_faces.len()]);
-        let mut cuts = Vec::new();
+        let (mut cuts, mut splits_on_face) = (Vec::new(), Vec::new());
+        let (mut ring, mut ring_ca) = (Vec::new(), Vec::new());
+        let mut inner = inner.into_iter();
         let mut faces=old_faces.into_iter().enumerate();
         while let Some((fi,f))=if edit {faces.next_back()}else{faces.next()} {
             let sides = f.corners.len();
+            let start_face = self.faces.len();
+            splits_on_face.clear();
+            splits_on_face.extend(f.pairs().map(|(a,b)| splits.get(&packed_edge(key(a.vertex,b.vertex))).copied()));
+            let cut = splits_on_face.iter().filter(|s| s.is_some()).count();
+            if cut == 0 {
+                for (dst, src) in self.attrs.face_attrs.iter_mut().zip(&old_attrs.face_attrs) {
+                    dst.values.push(src.values.get(fi).copied().unwrap_or(attrs::AttrElem::Float(0.0)));
+                }
+                for (dst, src) in self.attrs.corner_attrs.iter_mut().zip(&mut old_attrs.corner_attrs) {
+                    let mut row = src.values.get_mut(fi).map(std::mem::take).unwrap_or_default();
+                    row.resize(sides, src.default);
+                    dst.values.push(row);
+                }
+                self.faces.push(f);
+                if let Some(slots) = &mut old_face_slots { slots[fi] = start_face..start_face + 1; }
+                continue;
+            }
+            let next = if edit { inner.as_slice().first() } else { inner.as_slice().last() };
+            let inside = next.filter(|&&(face, _)| face == fi).copied().map(|(_, start)| {
+                if edit { inner.next(); } else { inner.next_back(); }
+                start
+            });
             let f_attr = old_attrs.capture_face(fi);
             let c_attrs = old_attrs.capture_face_corners(fi, sides);
-            let mut ring = Vec::with_capacity(sides);
-            let mut ring_ca = Vec::with_capacity(sides);
+            ring.clear();
+            ring_ca.clear();
             cuts.clear();
-            for ci in 0..sides {
+            let loops = sides + cut * (n - 1);
+            ring.reserve(loops);
+            ring_ca.reserve(loops);
+            for (ci, split) in splits_on_face.iter().copied().enumerate() {
                 let ni = (ci + 1) % sides;
                 let a = f.corners[ci];
                 let b = f.corners[ni];
                 ring.push(a);
                 ring_ca.push(c_attrs[ci].clone());
-                if let Some(&split) = splits.get(&packed_edge(key(a.vertex, b.vertex))) {
+                if let Some(split) = split {
                     cuts.push((ci, ring.len() - 1));
                     let first = (split >> 1) as usize;
                     let forward = (a.vertex < b.vertex) == (split & 1 != 0);
@@ -303,13 +398,8 @@ impl Mesh {
                     }
                 }
             }
-            let cut = cuts.len();
-            let start_face = self.faces.len();
-            if cut == 0 {
-                self.faces.push(f);
-                self.attrs.push_face(&f_attr, &c_attrs);
-            } else if edit && let Some(inside)=inner.get(&fi) {
-                self.subdivide_edit_quad(&f,&f_attr,ring,ring_ca,n,inside);
+            if edit && let Some(inside) = inside {
+                self.subdivide_edit_quad(&f,&f_attr,&mut ring,&mut ring_ca,n,inside);
             } else if !edit && sides == 4 && cut == 2 && cuts[1].0 - cuts[0].0 == 2 {
                 ensure!(self.faces.len() + n <= LIMIT, "strip budget exceeded");
                 let first = cuts[0].1;
@@ -317,22 +407,22 @@ impl Mesh {
                 for j in 0..n {
                     let indices = [first+j, first+j+1, (second+n-j-1)%ring.len(), (second+n-j)%ring.len()];
                     self.faces.push(f.child(indices.map(|k| ring[k])));
-                    self.attrs.push_face(&f_attr,&indices.map(|k| ring_ca[k].clone()));
+                    self.attrs.push_face_rows(&f_attr, indices.into_iter().map(|k| ring_ca[k].as_slice()));
                 }
             } else if cut == sides && sides <= 4 && flag(op, "use_grid_fill", true) {
                 ensure!(
                     self.positions.len() + n * n <= LIMIT && self.faces.len() + n * n <= LIMIT,
                     "grid budget exceeded"
                 );
-                self.grid(&f, &f_attr, &ring, &ring_ca, n, inner.get(&fi).map(Vec::as_slice), alter.as_mut());
+                self.grid(&f, &f_attr, &ring, &ring_ca, n, inside, alter.as_mut());
             } else if edit {
                 let corner=op["quadcorner"].as_str().unwrap_or("STRAIGHT_CUT");
                 let triangulate=!flag(op,"ring_only",false);
-                self.subdivide_edit_face(&f,&f_attr,ring,ring_ca,&cuts,n-1,corner,triangulate);
+                self.subdivide_edit_face(&f,&f_attr,std::mem::take(&mut ring),std::mem::take(&mut ring_ca),&cuts,n-1,corner,triangulate);
             } else if flag(op, "ring_only", false)
                 || (cut == 1 && flag(op, "keep_single_edge_face", true))
             {
-                self.faces.push(f.child(ring));
+                self.faces.push(f.child(std::mem::take(&mut ring)));
                 self.attrs.push_face(&f_attr, &ring_ca);
             } else {
                 ensure!(
@@ -359,9 +449,9 @@ impl Mesh {
                 for i in 0..ring.len() {
                     let ni = (i + 1) % ring.len();
                     self.faces.push(f.child([ring[i], ring[ni], center]));
-                    self.attrs.push_face(
+                    self.attrs.push_face_rows(
                         &f_attr,
-                        &[ring_ca[i].clone(), ring_ca[ni].clone(), center_ca.clone()],
+                        [&ring_ca[i], &ring_ca[ni], &center_ca].into_iter().map(Vec::as_slice),
                     );
                 }
             }
@@ -396,8 +486,8 @@ impl Mesh {
     }
 
     fn subdivide_edit_quad(
-        &mut self, face:&Face, attrs:&[attrs::AttrElem], mut ring:Vec<Corner>,
-        mut rows:Vec<Vec<attrs::AttrElem>>, n:usize, inner:&[usize],
+        &mut self, face:&Face, attrs:&[attrs::AttrElem], ring:&mut Vec<Corner>,
+        rows:&mut Vec<Vec<attrs::AttrElem>>, n:usize, inner:usize,
     ) {
         let mut pieces=vec![(0..ring.len()).collect::<Vec<_>>()];
         let mut lines=Vec::with_capacity(n+1);
@@ -407,7 +497,7 @@ impl Mesh {
             let first=ring.len();
             for j in 1..n {
                 let t=j as f32/n as f32;
-                ring.push(Corner {vertex:inner[(i-1)*(n-1)+j-1],uv:ring[a].uv.lerp(ring[b].uv,t)});
+                ring.push(Corner {vertex:inner+(i-1)*(n-1)+j-1,uv:ring[a].uv.lerp(ring[b].uv,t)});
                 rows.push(self.attrs.lerp_corner(&rows[a],&rows[b],t));
             }
             let line:Vec<_>=std::iter::once(a).chain(first..ring.len()).chain([b]).collect();
@@ -574,13 +664,15 @@ impl Mesh {
         ring: &[Corner],
         ring_ca: &[Vec<attrs::AttrElem>],
         n: usize,
-        // A quad's inner verts, a column per first-edge cut, from that edge outwards.
-        inner: Option<&[usize]>,
+        // Start of a quad's contiguous inner vertices, in column-major order.
+        inner: Option<usize>,
         mut alter: Option<&mut Alter>,
     ) {
         let tri = f.corners.len() == 3;
         let mut last = ring[..=n].to_vec();
         let mut last_ca = ring_ca[..=n].to_vec();
+        let mut row = Vec::with_capacity(n + 1);
+        let mut row_ca = Vec::with_capacity(n + 1);
         for j in 1..=n {
             let width = if tri { n - j } else { n };
             let left_idx = ring.len() - j;
@@ -589,8 +681,10 @@ impl Mesh {
             let right = ring[right_idx];
             let left_ca = &ring_ca[left_idx];
             let right_ca = &ring_ca[right_idx];
-            let mut row = vec![left];
-            let mut row_ca = vec![left_ca.clone()];
+            row.clear();
+            row_ca.clear();
+            row.push(left);
+            row_ca.push(left_ca.clone());
             for i in 1..width {
                 if j == n {
                     row.push(ring[3 * n - i]);
@@ -600,7 +694,7 @@ impl Mesh {
                 if let Some(inner) = inner {
                     let (bottom, top, t) = (i, 3 * n - i, j as f32 / n as f32);
                     row.push(Corner {
-                        vertex: inner[(i - 1) * (n - 1) + j - 1],
+                        vertex: inner + (i - 1) * (n - 1) + j - 1,
                         uv: ring[bottom].uv.lerp(ring[top].uv, t),
                     });
                     row_ca.push(self.attrs.lerp_corner(&ring_ca[bottom], &ring_ca[top], t));
@@ -622,48 +716,35 @@ impl Mesh {
             for i in 0..width {
                 if tri {
                     self.faces.push(f.child([last[i], last[i + 1], row[i]]));
-                    self.attrs.push_face(
+                    self.attrs.push_face_rows(
                         f_attr,
-                        &[last_ca[i].clone(), last_ca[i + 1].clone(), row_ca[i].clone()],
+                        [&last_ca[i], &last_ca[i + 1], &row_ca[i]].into_iter().map(Vec::as_slice),
                     );
                     self.faces
                         .push(f.child([row[i], last[i + 1], row[i + 1]]));
-                    self.attrs.push_face(
+                    self.attrs.push_face_rows(
                         f_attr,
-                        &[
-                            row_ca[i].clone(),
-                            last_ca[i + 1].clone(),
-                            row_ca[i + 1].clone(),
-                        ],
+                        [&row_ca[i], &last_ca[i + 1], &row_ca[i + 1]].into_iter().map(Vec::as_slice),
                     );
                 } else {
                     self.faces
                         .push(f.child([last[i], last[i + 1], row[i + 1], row[i]]));
-                    self.attrs.push_face(
+                    self.attrs.push_face_rows(
                         f_attr,
-                        &[
-                            last_ca[i].clone(),
-                            last_ca[i + 1].clone(),
-                            row_ca[i + 1].clone(),
-                            row_ca[i].clone(),
-                        ],
+                        [&last_ca[i], &last_ca[i + 1], &row_ca[i + 1], &row_ca[i]].into_iter().map(Vec::as_slice),
                     );
                 }
             }
             if tri {
                 self.faces
                     .push(f.child([last[width], last[width + 1], row[width]]));
-                self.attrs.push_face(
+                self.attrs.push_face_rows(
                     f_attr,
-                    &[
-                        last_ca[width].clone(),
-                        last_ca[width + 1].clone(),
-                        row_ca[width].clone(),
-                    ],
+                    [&last_ca[width], &last_ca[width + 1], &row_ca[width]].into_iter().map(Vec::as_slice),
                 );
             }
-            last = row;
-            last_ca = row_ca;
+            std::mem::swap(&mut last, &mut row);
+            std::mem::swap(&mut last_ca, &mut row_ca);
         }
     }
 }

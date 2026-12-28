@@ -392,8 +392,12 @@ fn fit_prefix(value: &str, max: usize) -> &str {
 }
 
 pub(super) fn unique_child_name(base: &str, max: usize, existing: &[String]) -> String {
+    unique_child_name_by(base, max, |candidate| existing.iter().any(|name| name == candidate))
+}
+
+fn unique_child_name_by(base: &str, max: usize, taken: impl Fn(&str) -> bool) -> String {
     let base = fit_prefix(base, max);
-    if !existing.iter().any(|name| name == base) {
+    if !taken(base) {
         return base.to_owned();
     }
     let (stem, mut number) = base
@@ -407,10 +411,38 @@ pub(super) fn unique_child_name(base: &str, max: usize, existing: &[String]) -> 
         let keep = max.saturating_sub(suffix.len());
         let prefix = fit_prefix(stem, keep);
         let candidate = format!("{prefix}{suffix}");
-        if !existing.iter().any(|name| name == &candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
+}
+
+pub(super) fn armature_bone_records(
+    armature: ba_blend::Value<'_>,
+) -> impl Iterator<Item = Result<ba_blend::Value<'_>>> {
+    let mut next = armature.ptr("bonebase.first");
+    let mut siblings = Vec::new();
+    let mut seen = HashSet::new();
+    std::iter::from_fn(move || loop {
+        if next == 0 {
+            next = siblings.pop()?;
+        }
+        let old = std::mem::take(&mut next);
+        if !seen.insert(old) {
+            continue;
+        }
+        let Some(record) = armature.local_get(old).filter(|record| record.ty() == "Bone") else {
+            return Some(Err(ShimError::invalid("armature bone list contains an invalid record")));
+        };
+        let sibling = record.ptr("next");
+        next = record.ptr("childbase.first");
+        if next == 0 {
+            next = sibling;
+        } else if sibling != 0 {
+            siblings.push(sibling);
+        }
+        return Some(Ok(record));
+    })
 }
 
 fn finite3(values: [f32; 3], what: &str) -> Result<()> {
@@ -803,27 +835,13 @@ impl NativeEngine {
     }
 
     fn collect_bone_tree(&self, armature: Handle) -> Result<Vec<Handle>> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack: Vec<Handle> = self.root_bones(armature)?;
-        stack.reverse();
-        while let Some(handle) = stack.pop() {
-            if !seen.insert(handle.key) {
-                continue;
-            }
-            let value = self.value(handle)?;
-            if value.ty() != "Bone" {
-                return Err(ShimError::invalid(
-                    "armature bone list contains a non-bone record",
-                ));
-            }
-            out.push(handle);
-            let children = self.bone_children(handle)?;
-            for child in children.into_iter().rev() {
-                stack.push(child);
-            }
+        let value = self.value(armature)?;
+        if value.ty() != "bArmature" {
+            return Err(ShimError::invalid("expected an armature"));
         }
-        Ok(out)
+        armature_bone_records(value)
+            .map(|bone| self.handle(Key::data(armature.owner(), bone?.old())))
+            .collect()
     }
 
     /// List an object's modifier records in ListBase order.
@@ -2107,9 +2125,14 @@ impl NativeEngine {
 
     /// Find a bone by its unique name within an armature.
     pub fn find_bone(&self, armature: Handle, name: &str) -> Result<Handle> {
-        for handle in self.bones(armature)? {
-            if self.value(handle)?.string("name") == name {
-                return Ok(handle);
+        let value = self.value(armature)?;
+        if value.ty() != "bArmature" {
+            return Err(ShimError::invalid("expected an armature"));
+        }
+        for bone in armature_bone_records(value) {
+            let bone = bone?;
+            if bone.string("name") == name {
+                return self.handle(Key::data(armature.owner(), bone.old()));
             }
         }
         Err(ShimError::missing(format!("bone {name:?}")))
@@ -2143,41 +2166,66 @@ impl NativeEngine {
         parent: Option<Handle>,
         arm_roll: f32,
     ) -> Result<Handle> {
+        self.create_bone_record(armature, name, head, tail, parent, arm_roll, false)
+    }
+
+    /// Add the default RNA edit bone and reconcile its armature's pose users.
+    pub fn create_edit_bone(&mut self, armature: Handle, name: &str) -> Result<Handle> {
+        self.create_bone_record(armature, name, [0.; 3], [0., 1., 0.], None, 0., true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_bone_record(
+        &mut self,
+        armature: Handle,
+        name: &str,
+        head: [f32; 3],
+        tail: [f32; 3],
+        parent: Option<Handle>,
+        arm_roll: f32,
+        edit_bone: bool,
+    ) -> Result<Handle> {
         if !arm_roll.is_finite() {
             return Err(ShimError::value("non-finite bone roll"));
         }
         text_arg(name, MAX_TEXT, "bone name")?;
         finite3(head, "bone head")?;
         finite3(tail, "bone tail")?;
-        if self.value(armature)?.ty() != "bArmature" {
+        let arm = self.value(armature)?;
+        if arm.ty() != "bArmature" {
             return Err(ShimError::invalid("expected an armature"));
         }
         self.writable(armature)?;
-        let all_bones = self.collect_bone_tree(armature)?;
-        let mut existing_names = Vec::with_capacity(all_bones.len());
-        for &bone in &all_bones {
-            existing_names.push(self.value(bone)?.string("name").to_owned());
-        }
         if let Some(parent_handle) = parent {
             if self.value(parent_handle)?.ty() != "Bone" {
                 return Err(ShimError::invalid("parent is not a bone"));
             }
-            if !all_bones
-                .iter()
-                .any(|handle| handle.key == parent_handle.key)
-            {
+            if parent_handle.owner() != armature.owner() {
                 return Err(ShimError::missing("parent bone is not in this armature"));
             }
-            if parent_handle.key.owner != armature.key.owner {
-                return Err(ShimError::invalid(
-                    "parent bone belongs to another armature",
-                ));
-            }
         }
+        let base = fit_prefix(name, MAX_TEXT);
+        let mut duplicate = false;
+        let mut found_parent = parent.is_none();
+        for record in armature_bone_records(arm) {
+            let record = record?;
+            duplicate |= record.string("name") == base;
+            found_parent |= parent.is_some_and(|parent| parent.old() == record.old());
+        }
+        if !found_parent {
+            return Err(ShimError::missing("parent bone is not in this armature"));
+        }
+        let unique = if duplicate {
+            let names = armature_bone_records(arm)
+                .map(|record| Ok(record?.string("name")))
+                .collect::<Result<HashSet<_>>>()?;
+            std::borrow::Cow::Owned(unique_child_name_by(base, MAX_TEXT, |candidate| names.contains(candidate)))
+        } else {
+            std::borrow::Cow::Borrowed(base)
+        };
         let owner = armature.key.owner;
         let armature_key = armature.key;
         let parent_key = parent.map(|handle| handle.key);
-        let name = name.to_owned();
         let arm_vec = [tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]];
         let length =
             (arm_vec[0] * arm_vec[0] + arm_vec[1] * arm_vec[1] + arm_vec[2] * arm_vec[2]).sqrt();
@@ -2203,7 +2251,6 @@ impl NativeEngine {
         let arm_mat = rest.arm_mat;
         let bone_mat = rest.bone_mat;
         let key = self.edit(move |e| {
-            let unique = unique_child_name(&name, MAX_TEXT, &existing_names);
             let bone = e.add(owner, "Bone", 1)?;
             e.string(bone, "name", &unique)?;
             e.ptr(bone, "parent", parent_key.map_or(0, |key| key.old))?;
@@ -2223,21 +2270,17 @@ impl NativeEngine {
             e.floats(bone, "scale_in", &[1.;3])?;
             e.floats(bone, "scale_out", &[1.;3])?;
             e.int(bone, "inherit_scale_mode", 0)?;
-            e.int(bone, "flag", 0)?;
-            floats_if(e, bone, "Bone", "dist", &[0.25_f32])?;
-            floats_if(e, bone, "Bone", "weight", &[1.0_f32])?;
-            floats_if(e, bone, "Bone", "rad_head", &[0.1_f32])?;
-            floats_if(e, bone, "Bone", "rad_tail", &[0.05_f32])?;
-            floats_if(e, bone, "Bone", "xwidth", &[0.1_f32])?;
-            floats_if(e, bone, "Bone", "zwidth", &[0.1_f32])?;
-            floats_if(e, bone, "Bone", "ease1", &[1.0_f32])?;
-            floats_if(e, bone, "Bone", "ease2", &[1.0_f32])?;
-            floats_if(e, bone, "Bone", "scale_in", &[1.0_f32, 1.0, 1.0])?;
-            floats_if(e, bone, "Bone", "scale_out", &[1.0_f32, 1.0, 1.0])?;
             if let Some(parent_key) = parent_key {
                 e.push(parent_key, "childbase", bone)?;
             } else {
                 e.push(armature_key, "bonebase", bone)?;
+            }
+            if edit_bone {
+                let tip_selected = 4;
+                e.int(bone, "flag", tip_selected)?;
+                // Edit values see the input SDNA while staging. Include the
+                // newly appended root explicitly in the same atomic edit.
+                Self::write_armature_poses(e, armature_key, Some((bone, &unique, tip_selected)))?;
             }
             Ok(bone)
         })?;
@@ -2835,17 +2878,16 @@ impl NativeEngine {
 
     pub(super) fn sync_edit_bone_radii(e: &mut Edit<'_>, bone: Key) -> Result<()> {
         let v = e.value(bone)?;
-        let (head, tail) = (v.float("rad_head"), v.float("rad_tail"));
         let parent = v.ptr("parent");
-        let connected = v.int("flag") & (1 << 4) != 0;
-        let children: Vec<_> = v.list("childbase")
-            .filter(|child| child.int("flag") & (1 << 4) != 0)
-            .map(|child| child.old()).collect();
-        if connected && parent != 0 {
-            e.floats(Key::data(bone.owner, parent), "rad_tail", &[head])?;
+        if parent != 0 && v.int("flag") & (1 << 4) != 0 {
+            e.floats(Key::data(bone.owner, parent), "rad_tail", &[v.float("rad_head")])?;
         }
-        for child in children {
-            e.floats(Key::data(bone.owner, child), "rad_head", &[tail])?;
+        let mut children = v.list("childbase").filter(|child| child.int("flag") & (1 << 4) != 0);
+        if let Some(child) = children.next() {
+            let tail = [v.float("rad_tail")];
+            for child in std::iter::once(child).chain(children) {
+                e.floats(Key::data(bone.owner, child.old()), "rad_head", &tail)?;
+            }
         }
         Ok(())
     }
@@ -2897,21 +2939,26 @@ impl NativeEngine {
             if sync_radii {
                 Self::sync_edit_bone_radii(e, bone_key)?;
             }
+            let geometry = (arm_head, arm_tail, arm_roll, flag, parent_old);
             if parent_old != 0 && flag & (1 << 4) != 0 {
                 let parent = Key::data(owner, parent_old);
                 let v = e.value(parent)?;
                 if v.floats::<3>("arm_tail") != arm_head {
-                    let state = (v.floats("arm_head"), arm_head, v.float("arm_roll"), v.int("flag"), v.ptr("parent"));
-                    Self::recompute_bone_subtree(e, owner, parent, Some(state), None)?;
+                    let parent_geometry = (v.floats("arm_head"), arm_head, v.float("arm_roll"), v.int("flag"), v.ptr("parent"));
+                    let state = Self::write_bone_geometry_node(e, owner, parent, Some(parent_geometry), None)?;
+                    let mut found = false;
+                    for child in v.list("childbase") {
+                        let key = Key::data(owner, child.old());
+                        let moved = key == bone_key;
+                        found |= moved;
+                        Self::recompute_bone_subtree(e, owner, key, moved.then_some(geometry), Some(state))?;
+                    }
+                    // Staged values read the original SDNA, so pass the
+                    // updated parent state down instead of re-reading it.
+                    return if found { Ok(()) } else { Err(ShimError::invalid("connected bone is not a child of its parent")) };
                 }
             }
-            Self::recompute_bone_subtree(
-                e,
-                owner,
-                bone_key,
-                Some((arm_head, arm_tail, arm_roll, flag, parent_old)),
-                None,
-            )
+            Self::recompute_bone_subtree(e, owner, bone_key, Some(geometry), None)
         })
     }
 

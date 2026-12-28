@@ -680,6 +680,54 @@ return [bone.use_connect,bone.parent.name,bone.head_local.toArray(),bone.tail_lo
 }
 
 #[test]
+fn moving_connected_edit_bone_head_preserves_the_joint() {
+    let actual = js(r#"
+const arm=D.armatures.new('Arm'), rig=D.objects.new('Rig',arm);
+C.scene.collection.objects.link(rig); C.view_layer.objects.active=rig;
+bpy.ops.object.mode_set({mode:'EDIT'});
+const root=arm.edit_bones.new('Root');
+const child=arm.edit_bones.new('Child'); child.tail=[0,2,0];
+const sibling=arm.edit_bones.new('Sibling'); sibling.tail=[1,2,0];
+for (const bone of [child,sibling]) { bone.parent=root; bone.use_connect=true; }
+child.head=[1,1,0];
+return [Array.from(root.tail),Array.from(child.head),Array.from(sibling.head),Array.from(child.tail)];
+"#);
+    assert_eq!(actual, json!([[1, 1, 0], [1, 1, 0], [1, 1, 0], [0, 2, 0]]));
+}
+
+#[test]
+fn edit_bone_pose_order_and_channel_data_survive_reparenting() {
+    let actual = roundtrip(r#"
+const arm=D.armatures.new('Arm'), rig=D.objects.new('Rig',arm);
+const shared=D.objects.new('Shared',arm);
+D.scenes.new('Other').collection.objects.link(shared);
+C.scene.collection.objects.link(rig); C.view_layer.objects.active=rig;
+bpy.ops.object.mode_set({mode:'EDIT'});
+const a=arm.edit_bones.new('A'), b=arm.edit_bones.new('B');
+const c=arm.edit_bones.new('A'), d=arm.edit_bones.new('D');
+b.parent=a; d.parent=b;
+const channel=shared.pose.bones.get('B');
+channel.location=[1,2,3];
+channel.constraints.new('COPY_LOCATION').name='Kept';
+c.parent=a;
+b.parent=c;
+try { a.parent=d; } catch (_) {}
+try { b.tail=[0,1e300,0]; } catch (_) {}
+if (a.parent || b.tail[1] !== 1) throw Error('invalid edit changed the rig');
+if (shared.pose.bones.get('B').parent.name !== 'A.001') throw Error('stale pose');
+bpy.ops.object.mode_set({mode:'OBJECT'});
+"#, r#"
+const rig=D.objects.get('Rig'), shared=D.objects.get('Shared');
+const channel=shared.pose.bones.get('B');
+const names=bones=>Array.from(bones,b=>b.name);
+return [names(rig.data.bones),names(rig.pose.bones),names(shared.pose.bones),
+  channel.parent.name,Array.from(channel.location),channel.constraints[0].name];
+"#);
+    let order = json!(["A", "A.001", "B", "D"]);
+    assert_eq!(actual, json!([order, order, order, "A.001", [1, 2, 3], "Kept"]));
+}
+
+#[test]
 fn pose_bone_rename_updates_shared_rigs_and_constraint_targets() {
     let actual = js(r#"
 const arm=D.armatures.new('Armature'), rig=D.objects.new('Rig',arm);

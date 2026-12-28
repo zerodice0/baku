@@ -2913,26 +2913,6 @@ impl NativeEngine {
         Ok(out)
     }
 
-    fn paths_all_bones(&self, h: Handle) -> Result<Vec<Handle>> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack: Vec<Handle> = self
-            .collection_items(h, "bonebase")?
-            .into_iter()
-            .rev()
-            .collect();
-        while let Some(bone) = stack.pop() {
-            if !seen.insert(bone.key) {
-                continue;
-            }
-            out.push(bone);
-            let children = self.collection_items(bone, "childbase")?;
-            for child in children.into_iter().rev() {
-                stack.push(child);
-            }
-        }
-        Ok(out)
-    }
 }
 
 fn clean_lexical_path(path: &std::path::Path) -> std::path::PathBuf {

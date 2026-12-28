@@ -191,6 +191,8 @@ impl RnaRef {
                     | ("bNodeTree", "interface.root_panel.interface_items")
                     | ("bNodeTreeInterfacePanel", "interface_items")
                     | ("CurveProfile", "points")
+                    | ("bArmature", "bones" | "edit_bones")
+                    | ("bPose", "bones")
                     | ("Bone", "children")
                     | ("MovieClip", "tracking.objects" | "tracking.tracks" | "tracking.plane_tracks" |
                         "tracking.reconstruction.cameras" | "tracking.stabilization.tracks" |

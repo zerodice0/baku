@@ -80,16 +80,7 @@ pub(super) fn create(
             run.engine.create_constraint(*owner, &kind, &name)?
         }
         ("bConstraint", "targets") => run.engine.create_constraint_target(*owner)?,
-        ("bArmature", "edit_bones") => {
-            let name = text(args, 1)?;
-            run.engine.transaction(|engine| {
-                let bone =
-                    engine.create_bone(*owner, &name, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], None)?;
-                engine.set_armature_bone_flags(&[(bone, 4)])?;
-                engine.sync_armature_poses(*owner)?;
-                Ok(bone)
-            })?
-        }
+        ("bArmature", "edit_bones") => run.engine.create_edit_bone(*owner, &text_ref(args, 1)?)?,
         ("FCurve" | "NlaStrip", "modifiers") => {
             let kind = text(args, 1)?;
             let checkpoint = action_edit_checkpoint(run, *owner);
@@ -1044,10 +1035,25 @@ fn edit_bone_get(args: Vec<HostValue>) -> Host {
 fn edit_bone_set(args: Vec<HostValue>) -> Host {
     step("EditBone", |run| {
         let bone = run.refs.record(number(&args, 0)?)?;
-        let key = text(&args, 1)?;
-        let (mut head, mut tail, mut roll, _, _, _) = run.engine.edit_bone_info(bone)?;
+        let key = text_ref(&args, 1)?;
         let parse_vec3 = |v: Option<&HostValue>| -> Rna<[f32; 3]> {
             let val = v.ok_or_else(|| ShimError::value("expected 3 numbers"))?;
+            if let HostValue::Array(items) = val {
+                let [x, y, z] = items.as_slice() else {
+                    return Err(ShimError::value("expected 3 numbers"));
+                };
+                let mut out = [0.; 3];
+                for (out, item) in out.iter_mut().zip([x, y, z]) {
+                    let Some(HostValue::Number(value)) = item else {
+                        return Err(ShimError::value("non-finite coordinate"));
+                    };
+                    if !value.is_finite() {
+                        return Err(ShimError::value("non-finite number"));
+                    }
+                    *out = if *value == 0.0 { 0.0 } else { *value as f32 };
+                }
+                return Ok(out);
+            }
             let j = to_json(val)?;
             let arr = j
                 .as_array()
@@ -1063,42 +1069,36 @@ fn edit_bone_set(args: Vec<HostValue>) -> Host {
             }
             Ok(out)
         };
+        let key = key.as_ref();
         run.touched = true;
-        match key.as_str() {
-            "head" => {
-                head = parse_vec3(args.get(2))?;
-                run.engine.set_edit_bone_geometry(bone, head, tail, roll)?;
-            }
-            "tail" => {
-                tail = parse_vec3(args.get(2))?;
-                run.engine.set_edit_bone_geometry(bone, head, tail, roll)?;
-            }
-            "roll" => {
-                let r = number(&args, 2)?;
-                if !r.is_finite() {
-                    return Err(ShimError::value("non-finite roll"));
+        match key {
+            "head" | "tail" | "roll" | "length" => {
+                let (mut head, mut tail, mut roll, _, _, _) = run.engine.edit_bone_info(bone)?;
+                match key {
+                    "head" => head = parse_vec3(args.get(2))?,
+                    "tail" => tail = parse_vec3(args.get(2))?,
+                    "roll" => {
+                        let r = number(&args, 2)?;
+                        if !r.is_finite() {
+                            return Err(ShimError::value("non-finite roll"));
+                        }
+                        roll = r as f32;
+                    }
+                    _ => {
+                        let l = number(&args, 2)?;
+                        if !l.is_finite() || l <= 0.0 {
+                            return Err(ShimError::range("bone length must be positive"));
+                        }
+                        let d = [tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]];
+                        let cur = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        let dir = if cur > 1e-8 {
+                            [d[0] / cur, d[1] / cur, d[2] / cur]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        tail = std::array::from_fn(|i| head[i] + dir[i] * l as f32);
+                    }
                 }
-                roll = r as f32;
-                run.engine.set_edit_bone_geometry(bone, head, tail, roll)?;
-            }
-            "length" => {
-                let l = number(&args, 2)?;
-                if !l.is_finite() || l <= 0.0 {
-                    return Err(ShimError::range("bone length must be positive"));
-                }
-                let d = [tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]];
-                let cur = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                let dir = if cur > 1e-8 {
-                    [d[0] / cur, d[1] / cur, d[2] / cur]
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                let l = l as f32;
-                tail = [
-                    head[0] + dir[0] * l,
-                    head[1] + dir[1] * l,
-                    head[2] + dir[2] * l,
-                ];
                 run.engine.set_edit_bone_geometry(bone, head, tail, roll)?;
             }
             "use_connect" => {

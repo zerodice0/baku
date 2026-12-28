@@ -198,7 +198,7 @@ pub(super) fn items(e: &NativeEngine, h: Handle, key: &str) -> Result<Option<Vec
         ("NlaStrip", "strips") => Some(e.paths_list_handles(h, "strips")?),
         ("bPose", "bones" | "chanbase") => Some(e.paths_list_handles(h, "chanbase")?),
         ("bArmature", "bonebase") => Some(e.paths_list_handles(h, "bonebase")?),
-        ("bArmature", "bones" | "edit_bones") => Some(e.paths_all_bones(h)?),
+        ("bArmature", "bones" | "edit_bones") => Some(e.bones(h)?),
         ("bArmature", "collections" | "collections_all")
         | ("Bone", "collections")
         | ("BoneCollection", "bones" | "children") => Some(e.bone_collection_items(h, key)?),

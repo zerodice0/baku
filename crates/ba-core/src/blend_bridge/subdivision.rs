@@ -253,14 +253,15 @@ impl RingPlan {
             offsets[vertex as usize + 1] += 1;
         }
         for i in 0..vertices { offsets[i + 1] += offsets[i]; }
-        let mut cursor = offsets[..vertices].to_vec();
         let mut incidences = vec![0; corners.len()];
         for (corner, &vertex) in corners.iter().enumerate() {
-            let slot = &mut cursor[vertex as usize];
+            let slot = &mut offsets[vertex as usize];
             incidences[*slot as usize] = corner as u32;
             *slot += 1;
         }
-        drop(cursor);
+        // The write cursor is now each row's end offset. Restore the starts.
+        offsets.copy_within(..vertices, 1);
+        offsets[0] = 0;
         let pins = coarse.map(ba_geonodes_gpu::subdivision_junctions).transpose()?.unwrap_or_default();
         // Count half-edges of one vertex at a time. The corner CSR is
         // already needed for the limit stencil; no global edge hash table.
@@ -496,26 +497,27 @@ pub(super) fn restore_order(original: &Mesh, output: &mut Mesh) {
 // edge order and directions per copy.
 struct BaseCage {
     verts: usize,
-    faces: Vec<Vec<u32>>,
+    topology: Arc<Topology>,
     edges: Vec<[u32; 2]>,
-    edge_map: HashMap<(u32, u32), usize>,
+    edge_map: rustc_hash::FxHashMap<(u32, u32), usize>,
 }
 
 fn base_edge_key(a: u32, b: u32) -> (u32, u32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-fn repeated_faces(authored: &Mesh, faces: &[Vec<u32>], copies: usize) -> bool {
-    if authored.face_count().checked_mul(copies) != Some(faces.len()) {
+fn repeated_faces(authored: &Mesh, topology: &Topology, copies: usize) -> bool {
+    if authored.face_count().checked_mul(copies) != Some(topology.face_count()) {
         return false;
     }
+    let mut faces = topology.faces();
     for copy in 0..copies {
         let offset = (copy * authored.positions.len()) as u32;
         for fi in 0..authored.face_count() {
             let Some(expected) = authored.face_verts(fi) else {
                 return false;
             };
-            let actual = &faces[copy * authored.face_count() + fi];
+            let actual = faces.next().unwrap();
             if expected.len() != actual.len() {
                 return false;
             }
@@ -543,14 +545,32 @@ fn repeated_faces(authored: &Mesh, faces: &[Vec<u32>], copies: usize) -> bool {
 
 impl BaseCage {
     fn new(authored: &Mesh, cage: &Cage) -> Option<Self> {
-        let faces: Vec<Vec<u32>> = cage.topology.faces().map(|f| f.to_vec()).collect();
-        if faces.is_empty() || authored.positions.is_empty() {
+        let topology = &cage.topology;
+        let v = authored.positions.len();
+        if topology.face_count() == 0 || v == 0 {
             return None;
         }
         let n = cage.vertex_count();
-        let mut edges: Vec<[u32; 2]> = Vec::new();
-        let authored_edges = |offset: u32| -> Option<Vec<[u32; 2]>> {
-            let mut out = Vec::with_capacity(authored.edges.len());
+        let direct = v == n && topology.face_count() == authored.face_count()
+            && topology.faces().enumerate().all(|(fi, face)| {
+                authored.face_verts(fi)
+                    .is_some_and(|f| f.iter().map(|&v| v as u32).eq(face.iter().copied()))
+            });
+        let copies = if direct {
+            1
+        } else {
+            if !n.is_multiple_of(v) {
+                return None;
+            }
+            let copies = n / v;
+            if copies < 2 || !repeated_faces(authored, topology, copies) {
+                return None;
+            }
+            copies
+        };
+        let mut edges = Vec::with_capacity(authored.edges.len().checked_mul(copies)?);
+        for copy in 0..copies {
+            let offset = (copy * v) as u32;
             for &[a, b] in &authored.edges {
                 if a < 0 || b < 0 {
                     return None;
@@ -560,44 +580,27 @@ impl BaseCage {
                 if a as usize >= n || b as usize >= n || a == b {
                     return None;
                 }
-                out.push([a, b]);
-            }
-            Some(out)
-        };
-        let direct = authored.positions.len() == n
-            && faces.len() == authored.face_count()
-            && (0..authored.face_count()).all(|fi| {
-                authored
-                    .face_verts(fi)
-                    .is_some_and(|f| f.iter().map(|&v| v as u32).eq(faces[fi].iter().copied()))
-            });
-        if direct {
-            edges = authored_edges(0)?;
-        } else {
-            let v = authored.positions.len();
-            if v == 0 || !n.is_multiple_of(v) {
-                return None;
-            }
-            let copies = n / v;
-            if copies < 2 || !repeated_faces(authored, &faces, copies) {
-                return None;
-            }
-            for copy in 0..copies {
-                edges.extend(authored_edges((copy * v) as u32)?);
+                edges.push([a, b]);
             }
         }
-        Self::from_parts(n, faces, edges)
+        Self::from_parts(n, Arc::clone(topology), edges)
     }
 
     fn authored(mesh: &Mesh) -> Option<Self> {
         let n = mesh.positions.len();
-        let mut faces = Vec::with_capacity(mesh.face_count());
+        let mut topology = Topology {
+            face_offsets: Vec::with_capacity(mesh.face_count() + 1),
+            indices: Vec::with_capacity(mesh.corner_verts.len()),
+        };
+        topology.face_offsets.push(0);
         for fi in 0..mesh.face_count() {
-            let face = mesh.face_verts(fi)?;
-            if face.iter().any(|&v| v < 0 || v as usize >= n) {
-                return None;
+            for &v in mesh.face_verts(fi)? {
+                if v < 0 || v as usize >= n {
+                    return None;
+                }
+                topology.indices.push(v as u32);
             }
-            faces.push(face.iter().map(|&v| v as u32).collect());
+            topology.face_offsets.push(topology.indices.len() as u32);
         }
         let mut edges = Vec::with_capacity(mesh.edges.len());
         for &[a, b] in &mesh.edges {
@@ -606,20 +609,25 @@ impl BaseCage {
             }
             edges.push([a as u32, b as u32]);
         }
-        Self::from_parts(n, faces, edges)
+        Self::from_parts(n, Arc::new(topology), edges)
     }
 
-    fn from_parts(verts: usize, faces: Vec<Vec<u32>>, edges: Vec<[u32; 2]>) -> Option<Self> {
-        if faces.is_empty() || edges.is_empty() {
+    fn face(&self, index: usize) -> Option<&[u32]> {
+        let offsets = self.topology.face_offsets.get(index..index.checked_add(2)?)?;
+        Some(self.topology.indices.get(offsets[0] as usize..offsets[1] as usize).unwrap_or(&[]))
+    }
+
+    fn from_parts(verts: usize, topology: Arc<Topology>, edges: Vec<[u32; 2]>) -> Option<Self> {
+        if topology.face_count() == 0 || edges.is_empty() {
             return None;
         }
-        let mut edge_map = HashMap::with_capacity(edges.len());
+        let mut edge_map = rustc_hash::FxHashMap::with_capacity_and_hasher(edges.len(), Default::default());
         for (i, &[a, b]) in edges.iter().enumerate() {
             if edge_map.insert(base_edge_key(a, b), i).is_some() {
                 return None;
             }
         }
-        for face in &faces {
+        for face in topology.faces() {
             for i in 0..face.len() {
                 let a = face[i];
                 let b = face[(i + 1) % face.len()];
@@ -630,7 +638,7 @@ impl BaseCage {
         }
         Some(Self {
             verts,
-            faces,
+            topology,
             edges,
             edge_map,
         })
@@ -679,7 +687,7 @@ fn ptex_target(
     inner_starts: &[usize],
 ) -> Option<usize> {
     let (face_id, patch, ix, iy) = key;
-    let face = base.faces.get(face_id as usize)?;
+    let face = base.face(face_id as usize)?;
     let n = face.len();
     let start = *inner_starts.get(face_id as usize)?;
     if n == 4 {
@@ -753,8 +761,8 @@ fn inner_starts(base: &BaseCage, max: u32, vcount: usize) -> Option<Vec<usize>> 
     let nv = max as usize - 1;
     let half = max as usize / 2;
     let mut cursor = base.verts.checked_add(base.edges.len().checked_mul(nv)?)?;
-    let mut starts = Vec::with_capacity(base.faces.len());
-    for face in &base.faces {
+    let mut starts = Vec::with_capacity(base.topology.face_count());
+    for face in base.topology.faces() {
         starts.push(cursor);
         let add = if face.len() == 4 {
             nv.checked_mul(nv)?
@@ -819,7 +827,7 @@ fn compile_level_order(authored: &Mesh, cage: &Cage, levels: u32, output: &Mesh)
     // each digit selects the next rotated child. Decode directly from
     // the final stream instead of rebuilding every intermediate cage.
     let mut blocks = quads.chunks_exact(per_corner);
-    for (fi, face) in base.faces.iter().enumerate() {
+    for (fi, face) in base.topology.faces().enumerate() {
         for loop_index in 0..face.len() {
             let block = blocks.next()?;
             for (ordinal, quad) in block.iter().enumerate() {
@@ -899,8 +907,6 @@ pub(super) fn restore_level_order(
                 + plan.as_ref().map_or(0, |plan| {
                     size_of::<LevelOrder>() + size_of_val(plan.target.as_slice())
                         + size_of_val(plan.base.edges.as_slice())
-                        + size_of_val(plan.base.faces.as_slice())
-                        + plan.base.faces.iter().map(|face| size_of_val(face.as_slice())).sum::<usize>()
                         + plan.base.edge_map.capacity() * size_of::<((u32, u32), usize)>()
                 });
             (plan.map(Arc::new), bytes)
@@ -971,7 +977,7 @@ fn subdivided_loops(base: &BaseCage, max: u32, inner_starts: &[usize]) -> Option
     let nv = max as usize - 1;
     let half = max as usize / 2;
     let mut out = Vec::new();
-    for (face, &start) in base.faces.iter().zip(inner_starts) {
+    for (face, &start) in base.topology.faces().zip(inner_starts) {
         let n = face.len();
         let inner = half - 1;
         let per_patch = half * inner;
@@ -1085,7 +1091,7 @@ struct LoopKey {
     levels: u32,
     coarse_vertices: usize,
     fine_vertices: usize,
-    coarse_faces: Vec<Vec<u32>>,
+    coarse_topology: Arc<Topology>,
     coarse_edges: Vec<[u32; 2]>,
     source: Vec<i32>,
 }
@@ -1137,7 +1143,7 @@ fn grouped_loop_order(
         faces.push(face);
         corners.extend((0..4).map(|k| 4 * face + ((rotation + k) & 3)));
     };
-    for coarse in &base.faces {
+    for coarse in base.topology.faces() {
         let n = coarse.len().checked_mul(descendants)?;
         let end = start + n;
         let source = quads.get(start..end)?;
@@ -1224,21 +1230,21 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     let plan = LOOP_ORDER.get(
         |key| key.levels == levels
             && key.coarse_vertices == base.verts && key.fine_vertices == nverts
-            && key.coarse_edges == base.edges && key.coarse_faces == base.faces
+            && key.coarse_edges == base.edges && key.coarse_topology == base.topology
             && key.source == output.corner_verts,
         || LoopKey {
             levels,
             coarse_vertices: base.verts,
             fine_vertices: nverts,
-            coarse_faces: base.faces.clone(),
+            coarse_topology: Arc::clone(&base.topology),
             coarse_edges: base.edges.clone(),
             source: output.corner_verts.clone(),
         },
         || {
             let plan = loop_order(base, levels, nverts, quads);
             let bytes = size_of::<LoopKey>() + size_of_val(base.edges.as_slice())
-                + size_of_val(base.faces.as_slice())
-                + base.faces.iter().map(|face| size_of_val(face.as_slice())).sum::<usize>()
+                + size_of_val(base.topology.indices.as_slice())
+                + size_of_val(base.topology.face_offsets.as_slice())
                 + size_of_val(output.corner_verts.as_slice())
                 + plan.as_ref().map_or(0, |(order, faces)| {
                     (order.capacity() + faces.capacity()) * size_of::<usize>()
@@ -1315,4 +1321,28 @@ pub(super) fn restore_loop_order(authored: &Mesh, levels: u32, output: &mut Mesh
     if let Some(base) = BaseCage::authored(authored) {
         reorder_loops(&base, levels, output);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_subdivision_faces_preserve_supported_winding() {
+    let authored = Mesh {
+        positions: vec![[0.0; 3]; 4],
+        corner_verts: vec![0, 1, 2, 3, 3, 2, 1],
+        face_offsets: vec![0, 4, 7],
+        ..Default::default()
+    };
+    let mut topology = Topology {
+        indices: vec![
+            0, 1, 2, 3, 3, 2, 1, // Direct.
+            7, 6, 5, 4, 5, 6, 7, // Reversed.
+            8, 11, 10, 9, 11, 9, 10, // Mirrored about the first loop.
+        ],
+        face_offsets: vec![0, 4, 7, 11, 14, 18, 21],
+    };
+    assert!(repeated_faces(&authored, &topology, 3));
+    topology.indices[14..18].rotate_left(1); // Now exactly reversed.
+    assert!(repeated_faces(&authored, &topology, 3));
+    topology.indices[14..18].rotate_left(1); // Neither reversed nor first-loop-preserving.
+    assert!(!repeated_faces(&authored, &topology, 3));
 }

@@ -125,12 +125,10 @@ impl NativeEngine {
             .get(h.owner())
             .ok_or_else(|| ShimError::removed("pose owner"))?;
         let rig = Rig::read(self.document(), object.id_name(), &[]).map_err(invalid)?;
-        let index = rig
+        let index = *rig
             .pose()
-            .armature()
-            .bones
-            .iter()
-            .position(|b| b.name == v.string("name"))
+            .names()
+            .get(v.string("name"))
             .ok_or_else(|| ShimError::missing("pose bone"))?;
         let frame = crate::blend_bridge::rigs::evaluate_rig_with_path(
             self.document(),
@@ -557,9 +555,10 @@ impl NativeEngine {
         let mut values = Vec::with_capacity(selected.len());
         for &h in selected {
             let name = self.value(h)?.string("name");
-            let Some((i, b)) = arm.bones.iter().enumerate().find(|(_, b)| b.name == name) else {
+            let Some(&i) = rig.pose().names().get(name) else {
                 return Err(ShimError::missing(format!("evaluated bone {name:?}")));
             };
+            let b = &arm.bones[i];
             let basis = convert_bone_space(
                 b,
                 frame.bones[i],
