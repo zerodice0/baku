@@ -800,6 +800,14 @@ impl MeshAttrs {
     }
 
     pub fn push_face(&mut self, face_vals: &[AttrElem], corner_vals: &[Vec<AttrElem>]) {
+        self.push_face_rows(face_vals, corner_vals.iter().map(Vec::as_slice));
+    }
+
+    pub(super) fn push_face_rows<'a>(
+        &mut self,
+        face_vals: &[AttrElem],
+        corner_vals: impl Iterator<Item = &'a [AttrElem]> + Clone,
+    ) {
         for (k, attr) in self.face_attrs.iter_mut().enumerate() {
             let v = face_vals
                 .get(k)
@@ -809,7 +817,7 @@ impl MeshAttrs {
         }
         for (k, attr) in self.corner_attrs.iter_mut().enumerate() {
             let row: Vec<AttrElem> = corner_vals
-                .iter()
+                .clone()
                 .map(|c| c.get(k).copied().unwrap_or(attr.default))
                 .collect();
             attr.values.push(row);

@@ -268,12 +268,12 @@ impl Mesh {
             .collect()
     }
     fn rebuild(&mut self, old: &FxHashSet<Edge>) {
-        let now = (!old.is_empty()).then(|| self.face_edges());
+        if !old.is_empty() {
+            self.rebuild_pruning_old_edges(old);
+            return;
+        }
         let mut seen = FxHashSet::with_capacity_and_hasher(self.edges.len(), Default::default());
-        self.edges.retain(|&[a, b]| {
-            let k = key(a, b);
-            (now.as_ref().is_none_or(|now| !old.contains(&k) || now.contains(&k))) && seen.insert(packed_edge(k))
-        });
+        self.edges.retain(|&[a, b]| seen.insert(packed_edge(key(a, b))));
         for f in &self.faces {
             for (a, b) in f.pairs() {
                 if seen.insert(packed_edge(key(a.vertex, b.vertex))) {
@@ -283,6 +283,44 @@ impl Mesh {
         }
         for attr in &mut self.attrs.edge_attrs {
             attr.values.retain(|&k,_| seen.contains(&packed_edge(k)));
+        }
+    }
+
+    fn rebuild_pruning_old_edges(&mut self, old: &FxHashSet<Edge>) {
+        use std::collections::hash_map::Entry;
+
+        let mut slots = FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
+        let mut keep = vec![false; self.edges.len()];
+        for (i, &[a, b]) in self.edges.iter().enumerate() {
+            let edge = key(a, b);
+            if let Entry::Vacant(slot) = slots.entry(packed_edge(edge)) {
+                slot.insert(i);
+                keep[i] = !old.contains(&edge);
+            }
+        }
+        // Mark surviving polygon edges and append missing ones in loop order.
+        // Only the original slots need flags; appended slots are all retained.
+        for face in &self.faces {
+            for (a, b) in face.pairs() {
+                match slots.entry(packed_edge(key(a.vertex, b.vertex))) {
+                    Entry::Occupied(slot) => {
+                        if let Some(flag) = keep.get_mut(*slot.get()) {
+                            *flag = true;
+                        }
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(self.edges.len());
+                        self.edges.push([a.vertex, b.vertex]);
+                    }
+                }
+            }
+        }
+        let mut flags = keep.iter().copied();
+        self.edges.retain(|_| flags.next().unwrap_or(true));
+        for attr in &mut self.attrs.edge_attrs {
+            attr.values.retain(|&edge, _| {
+                slots.get(&packed_edge(edge)).is_some_and(|&i| keep.get(i).copied().unwrap_or(true))
+            });
         }
     }
 
@@ -367,20 +405,23 @@ impl Mesh {
             "subdivide" => {
                 let n = count(op, "cuts", 1, 64)? + 1;
                 verts += sel.ids.len() * (n - 1);
-                let edges: BTreeSet<_> = sel
-                    .ids
-                    .iter()
-                    .map(|&i| {
-                        let [a, b] = self.edges[i];
-                        key(a, b)
-                    })
-                    .collect();
+                // The entry rebuild ensures every face has all of its edges.
+                let edges: Option<FxHashSet<_>> = (sel.ids.len() != self.edges.len()).then(|| {
+                    sel.ids
+                        .iter()
+                        .map(|&i| {
+                            let [a, b] = self.edges[i];
+                            packed_edge(key(a, b))
+                        })
+                        .collect()
+                });
                 for f in &self.faces {
                     let len = f.corners.len();
-                    let cuts = f
-                        .pairs()
-                        .filter(|(a, b)| edges.contains(&key(a.vertex, b.vertex)))
-                        .count();
+                    let cuts = edges.as_ref().map_or(len, |edges| {
+                        f.pairs()
+                            .filter(|(a, b)| edges.contains(&packed_edge(key(a.vertex, b.vertex))))
+                            .count()
+                    });
                     if cuts == 0 {
                         continue;
                     }
@@ -517,11 +558,18 @@ impl Mesh {
             "bridge_loops" | "fill" | "grid_fill" => self.connect_loops(op, &sel.ids)?,
             "loop_cut" => self.loop_cut(op, &sel.ids)?,
             "solidify" | "spin" | "symmetrize" => self.edit_duplicate(op, &sel)?,
-            "extrude" | "inset" | "subdivide" | "triangulate" | "bevel" => {
+            "subdivide" => {
+                let loose = self.loose();
+                self.subdivide(op, &sel.ids)?;
+                // Every old face boundary survives, with split edges already
+                // replaced by their segments. There are no obsolete old edges.
+                self.rebuild(&FxHashSet::default());
+                self.remove_unused(loose);
+            }
+            "extrude" | "inset" | "triangulate" | "bevel" => {
                 let old = self.face_edges();
                 let loose = self.loose();
                 match name {
-                    "subdivide" => self.subdivide(op, &sel.ids)?,
                     "triangulate" => self.triangulate(op, &sel.ids)?,
                     "bevel" => self.bevel(op, &sel)?,
                     _ => self.region(op, &sel)?,
@@ -636,6 +684,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rebuild_prunes_only_obsolete_polygon_edges_in_existing_order() {
+        use attrs::{AttrElem::Int, EdgeDomainAttr};
+
+        let mut mesh = Mesh {
+            positions: vec![Vec3::ZERO; 5],
+            edges: vec![[1, 0], [2, 1], [0, 2], [0, 4], [1, 2]],
+            faces: vec![Face::new([2, 1, 3]), Face::new([3, 1, 4])],
+            ..Default::default()
+        };
+        mesh.attrs.edge_attrs.push(EdgeDomainAttr {
+            name: "id".into(),
+            data_type: 11,
+            default: Int(0),
+            values: [([0, 1], Int(1)), ([0, 4], Int(2)), ([1, 2], Int(3)), ([3, 4], Int(4))].into(),
+        });
+        mesh.rebuild(&[[0, 1], [1, 2], [0, 2]].into_iter().collect());
+
+        assert_eq!(mesh.edges, [[2, 1], [0, 4], [1, 3], [3, 2], [1, 4], [4, 3]]);
+        assert_eq!(mesh.attrs.edge_attrs[0].values, [
+            ([0, 4], Int(2)), ([1, 2], Int(3)), ([3, 4], Int(4)),
+        ].into());
+    }
+
+    #[test]
+    fn triangulation_keeps_duplicate_face_order_and_original_corner_data() {
+        use attrs::{AttrElem::Int, CornerDomainAttr, DomainAttr};
+        let mut mesh = plane();
+        mesh.faces.push(Face::new([0, 1, 2]));
+        mesh.attrs.face_attrs.push(DomainAttr {
+            name: "face id".into(), data_type: 11, values: vec![Int(15), Int(32)],
+        });
+        mesh.attrs.corner_attrs.push(CornerDomainAttr {
+            name: "corner id".into(), data_type: 11, default: Int(-1),
+            values: vec![vec![Int(10), Int(20), Int(30), Int(40)], vec![Int(1), Int(2), Int(3)]],
+        });
+
+        let output = mesh.apply(&[json!({"op":"triangulate","quad_method":"FIXED"})]).unwrap();
+        assert_eq!(output.faces, [Face::new([0, 2, 3]), Face::new([0, 1, 2])]);
+        assert_eq!(output.attrs.face_attrs[0].values, [Int(15), Int(32)]);
+        assert_eq!(output.attrs.corner_attrs[0].values, [
+            vec![Int(10), Int(30), Int(40)], vec![Int(1), Int(2), Int(3)],
+        ]);
     }
 
     #[test]

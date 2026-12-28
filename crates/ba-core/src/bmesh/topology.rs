@@ -403,12 +403,9 @@ impl Mesh {
                 }
             }
             ensure!(self.faces.len()+tris.len()-1<=LIMIT,"triangulation exceeds mesh budget");
-            let face_attrs=self.attrs.capture_face(i);
-            let corner_attrs=self.attrs.capture_face_corners(i,c.len());
-            let face=f.clone();
             let last=tris.len()-1;
             for (j,&tri) in tris.iter().enumerate() {
-                let corners=tri.map(|k|face.corners[k]);
+                let corners=tri.map(|k|self.faces[i].corners[k]);
                 let verts=corners.map(|c|c.vertex);
                 if remove_duplicates && !existing.insert(triangle_key(verts)) {
                     // BMesh schedules duplicate triangles for removal after
@@ -418,16 +415,29 @@ impl Mesh {
                 for (a,b) in [(verts[2],verts[0]),(verts[0],verts[1]),(verts[1],verts[2])] {
                     if edges.insert(key(a,b)) {self.edges.push([a,b]);}
                 }
-                let corners=face.child(corners);
-                let rows=tri.map(|k|corner_attrs[k].clone());
                 if j==last {
-                    self.faces[i]=corners;
-                    for (layer,row) in self.attrs.corner_attrs.iter_mut().zip(0..) {
-                        layer.values[i]=rows.iter().map(|r|r[row]).collect();
+                    let source = &mut self.faces[i].corners;
+                    source.clear();
+                    source.extend(corners);
+                } else {
+                    self.faces.push(self.faces[i].child(corners));
+                    for layer in &mut self.attrs.face_attrs {
+                        let value = layer.values.get(i).copied().unwrap_or(attrs::AttrElem::Float(0.0));
+                        layer.values.push(value);
                     }
-                }else{
-                    self.faces.push(corners);
-                    self.attrs.push_face(&face_attrs,&rows);
+                }
+                for layer in &mut self.attrs.corner_attrs {
+                    let source = layer.values.get(i);
+                    let values = tri.map(|k| {
+                        source.and_then(|row| row.get(k)).copied().unwrap_or(layer.default)
+                    });
+                    if j==last {
+                        let source = &mut layer.values[i];
+                        source.clear();
+                        source.extend(values);
+                    } else {
+                        layer.values.push(values.into());
+                    }
                 }
             }
         }
