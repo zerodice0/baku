@@ -1,5 +1,6 @@
 #include "bsg_reader.h"
 #include "device/metal/device_impl.h"
+#include "util/path.h"
 
 #include <Metal/Metal.h>
 #include <sys/mman.h>
@@ -8,6 +9,15 @@
 
 namespace ba
 {
+void emit_metal_source(ccl::Device *device)
+{
+  auto *metal = static_cast<ccl::MetalDevice *>(device);
+  metal->refresh_source_and_kernels_md5(ccl::PSO_GENERIC);
+  const auto path = ccl::path_cache_get(metal->kernels_md5[ccl::PSO_GENERIC] + ".metal");
+  require(ccl::path_write_text(path, metal->source[ccl::PSO_GENERIC]),
+          "writing generic Metal kernel source failed");
+}
+
 // ba-fluid-gpu's Metal export waits on the producer shared event before
 // publishing its descriptor. The parent sends the descriptor only once that
 // wait succeeds, and keeps the allocation immutable until release.

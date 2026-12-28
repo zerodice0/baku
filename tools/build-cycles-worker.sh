@@ -60,6 +60,33 @@ if [[ ! -x "$bin" ]]; then
   echo "Worker was not staged: $bin" >&2
   exit 1
 fi
+if [[ $platform == macos_arm64 ]]; then
+  (
+    cache=$(mktemp -d "$(cd "$out" && pwd)/.metal-cache.XXXXXXXX")
+    trap 'rm -rf "$cache"' EXIT
+    unset DYLD_LIBRARY_PATH CYCLES_KERNEL_PATH CYCLES_METALRT CYCLES_METALRT_EXTENDED_LIMITS
+    unset CYCLES_METAL_PROFILING CYCLES_METAL_DEBUG MTL_LOG_LEVEL
+    unset CYCLES_METAL_ADAPTIVE_COMPILE CYCLES_METAL_SPECIALIZATION_LEVEL
+    export XDG_CACHE_HOME="$cache"
+    if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] &&
+       xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+      "$bin" --emit-metal-source
+      for source in "$cache"/cycles/*.metal; do
+        [[ -f "$source" ]] || continue
+        key=${source##*/}
+        xcrun -sdk macosx metal -std=metal3.2 -mmacosx-version-min=15.0 -ffast-math \
+          -o "$cache/generic.metallib" "$source"
+        mv "$cache/generic.metallib" "$out/package/source/metal32-${key%.metal}.metallib"
+      done
+    fi
+    "$bin" --build-metal-archives
+    kernels="$cache/cycles/kernels"
+    if [[ -d "$kernels" ]]; then
+      find "$kernels" -type f -name '*.bin' -exec chmod a-w {} +
+      mv "$kernels" "$out/package/source/metal-archives"
+    fi
+  )
+fi
 # Verify the staged closure (recursive readelf/otool), forbidden deps and a
 # clean-environment smoke test before returning the package.
 # A minimal Rocky build host may only have the SDK's versioned interpreter.
