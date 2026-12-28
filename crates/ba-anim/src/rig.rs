@@ -18,6 +18,7 @@ use ba_blend::{
     shape::{ShapeKeys, shape_keys},
 };
 use glam::{Mat4, Quat, Vec3};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 // BHead addresses are only unique within one file. Intern each resolved
@@ -235,6 +236,9 @@ fn bone_weights(
     source: &[Vec<(u32, f32)>],
     count: usize,
 ) -> Result<Vec<Vec<(u32, f32)>>> {
+    if source.is_empty() {
+        return Ok(vec![Vec::new(); count]);
+    }
     let map: Vec<_> = groups
         .iter()
         .map(|g| {
@@ -246,10 +250,13 @@ fn bone_weights(
         .collect();
     let mut weights = Vec::with_capacity(count);
     for vertex in source {
-        let mut mapped = Vec::with_capacity(vertex.len());
+        let mut mapped = Vec::new();
         for &(group, w) in vertex {
             ensure!(w.is_finite() && w >= 0.0, "invalid vertex weight");
             if let Some(i) = mapped_weight(&map, group) {
+                if mapped.is_empty() {
+                    mapped.reserve_exact(vertex.len());
+                }
                 mapped.push((i as u32, w));
             }
         }
@@ -286,26 +293,49 @@ fn finish_weights(
     envelope: bool,
     weights: &mut [Vec<(u32, f32)>],
 ) -> Result<()> {
+    let fallback = OnceCell::new();
     for (vertex, entries) in weights.iter_mut().enumerate() {
-        let deformed = !entries.is_empty();
-        let position = positions.get(vertex).map(|&p| to_armature.transform_point3(p));
-        for (bone, weight) in entries.iter_mut() {
-            let bone = &armature.bones[*bone as usize];
-            if bone.flag & MULT_VG_ENV != 0 && let Some(co) = position {
-                *weight *= Envelope::from(bone).factor(co);
-            }
-        }
-        if !deformed && envelope && let Some(co) = position {
-            for (i, bone) in armature.bones.iter().enumerate() {
-                if bone.flag & (1 << 12) == 0 && bone.envelope_weight != 0. {
-                    entries.push((i as u32, Envelope::from(bone).factor(co) * bone.envelope_weight));
+        let position = positions.get(vertex);
+        let mut sum = 0.;
+        if entries.is_empty() {
+            if envelope && let Some(&point) = position {
+                let envelopes = fallback.get_or_init(|| {
+                    armature.bones.iter().enumerate().filter_map(|(i, bone)| {
+                        (bone.flag & (1 << 12) == 0 && bone.envelope_weight != 0.).then(|| {
+                            (i as u32, PreparedEnvelope::new(Envelope::from(bone)), bone.envelope_weight)
+                        })
+                    }).collect::<Vec<_>>()
+                });
+                let co = to_armature.transform_point3(point);
+                // A distant bone usually contributes nothing. Never grow the
+                // vertex's allocation to hold entries we would just discard.
+                for (bone, capsule, multiplier) in envelopes {
+                    let weight = capsule.factor(co) * multiplier;
+                    if weight != 0. {
+                        sum += weight;
+                        entries.push((*bone, weight));
+                    }
                 }
             }
+        } else {
+            // An assigned group suppresses fallback even when its weight
+            // is zero or its envelope multiplier makes the weight zero.
+            let mut point_in_armature = None;
+            entries.retain_mut(|(bone, weight)| {
+                let bone = &armature.bones[*bone as usize];
+                if bone.flag & MULT_VG_ENV != 0 && let Some(&point) = position {
+                    let co = *point_in_armature.get_or_insert_with(|| to_armature.transform_point3(point));
+                    *weight *= Envelope::from(bone).factor(co);
+                }
+                if *weight == 0. {
+                    return false;
+                }
+                sum += *weight;
+                true
+            });
         }
-        entries.retain(|&(_, w)| w != 0.);
         // BKE armature_deform skips negligible contributions rather than
         // amplifying a near-zero influence to full weight.
-        let sum = entries.iter().map(|pair| pair.1).sum::<f32>();
         ensure!(sum.is_finite(), "vertex weight sum overflow");
         if sum <= 1e-4 {
             entries.clear();
@@ -340,31 +370,47 @@ impl Envelope {
     /// `distfactor_to_bone`: full inside the bone capsule, quadratic falloff
     /// over the envelope distance outside it.
     pub fn factor(&self, co: Vec3) -> f32 {
+        PreparedEnvelope::new(*self).factor(co)
+    }
+}
+
+struct PreparedEnvelope {
+    envelope: Envelope,
+    direction: Vec3,
+    length: f32,
+}
+
+impl PreparedEnvelope {
+    fn new(envelope: Envelope) -> Self {
+        let axis = envelope.tail - envelope.head;
+        Self { envelope, direction: axis.normalize_or_zero(), length: axis.length() }
+    }
+
+    fn factor(&self, co: Vec3) -> f32 {
+        let Envelope { head, tail, head_radius, tail_radius, distance } = self.envelope;
         let falloff = |distance_squared: f32, radius: f32| {
             if distance_squared < radius * radius {
                 return 1.;
             }
-            let limit = radius + self.distance;
-            if self.distance == 0. || distance_squared >= limit * limit {
+            let limit = radius + distance;
+            if distance == 0. || distance_squared >= limit * limit {
                 return 0.;
             }
             let d = distance_squared.sqrt() - radius;
-            1. - d * d / (self.distance * self.distance)
+            1. - d * d / (distance * distance)
         };
-        let axis = self.tail - self.head;
-        let length = axis.length();
-        let height = (co - self.head).dot(axis.normalize_or_zero());
+        let height = (co - head).dot(self.direction);
         if height < 0. {
-            falloff(co.distance_squared(self.head), self.head_radius)
-        } else if height > length {
-            falloff(self.tail.distance_squared(co), self.tail_radius)
+            falloff(co.distance_squared(head), head_radius)
+        } else if height > self.length {
+            falloff(tail.distance_squared(co), tail_radius)
         } else {
-            let radius = if length != 0. {
-                self.head_radius + (self.tail_radius - self.head_radius) * (height / length)
+            let radius = if self.length != 0. {
+                head_radius + (tail_radius - head_radius) * (height / self.length)
             } else {
-                self.head_radius
+                head_radius
             };
-            falloff(co.distance_squared(self.head) - height * height, radius)
+            falloff(co.distance_squared(head) - height * height, radius)
         }
     }
 }
@@ -1343,6 +1389,74 @@ impl Rig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn envelope_weights_keep_group_precedence_and_bone_order() {
+        use ba_blend::rig::{Armature, Bone};
+        let bone = |flag, x, weight| Bone {
+            old: 0,
+            name: String::new(),
+            parent: None,
+            parent_old: 0,
+            children: Vec::new(),
+            head: [x, 0., 0.],
+            tail: [x, 1., 0.],
+            roll: 0.,
+            arm_head: [x, 0., 0.],
+            arm_tail: [x, 1., 0.],
+            arm_roll: 0.,
+            rest: Mat4::IDENTITY.to_cols_array_2d(),
+            bone_mat: glam::Mat3::IDENTITY.to_cols_array_2d(),
+            length: 1.,
+            flag,
+            segments: 1,
+            inherit_scale_mode: 0,
+            head_radius: 0.25,
+            tail_radius: 0.25,
+            envelope_distance: 0.5,
+            envelope_weight: weight,
+        };
+        let armature = Armature {
+            old: 0,
+            name: String::new(),
+            flag: 0,
+            bones: vec![
+                bone(MULT_VG_ENV, 0., 1.),
+                bone(0, 8., 1.),
+                bone(1 << 12, 0., 1.),
+                bone(0, 0., 0.5),
+            ],
+            roots: vec![0, 1, 2, 3],
+        };
+        let points = [
+            Vec3::new(0., 0.5, 0.),
+            Vec3::new(0.5, 0.5, 0.),
+            Vec3::new(0., 0.5, 0.),
+            Vec3::new(1., 0.5, 0.),
+            Vec3::new(5., 0.5, 0.),
+            Vec3::new(0., 0.5, 0.),
+            Vec3::new(0., 0.5, 0.),
+        ].map(|point| point - Vec3::X);
+        let mut rows = [
+            vec![],
+            vec![],
+            vec![(3, 0.25), (0, 0.5)],
+            vec![(0, 0.5)],
+            vec![],
+            vec![(1, 0.)],
+            vec![(1, 0.0001)],
+        ];
+        finish_weights(&armature, Mat4::from_translation(Vec3::X), &points, true, &mut rows).unwrap();
+        assert_eq!(rows, [
+            vec![(0, 1.), (3, 0.5)],
+            vec![(0, 0.75), (3, 0.375)],
+            vec![(3, 0.25), (0, 0.5)],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ]);
+    }
 
     #[test]
     fn out_of_range_vertex_groups_are_ignored() {

@@ -1,12 +1,32 @@
 //! Armature poses as the scene evaluator solves them.
 
-use super::edit::Key;
+use super::edit::{Edit, Key};
+use super::nested::armature_bone_records;
 use super::{Handle, Kind, NativeEngine, Result, ShimError};
 use ba_anim::rig::Rig;
 use glam::Mat4;
+use rustc_hash::FxHashMap;
 
 #[path = "pose_mirror.rs"]
 mod pose_mirror;
+
+#[derive(Clone, Copy)]
+struct PoseBoneSpec<'a> {
+    old: u64,
+    parent: u64,
+    name: &'a str,
+    selection: i64,
+}
+
+fn pose_bone_specs(armature: ba_blend::Value<'_>, selection: bool) -> impl Iterator<Item = Result<PoseBoneSpec<'_>>> {
+    armature_bone_records(armature).map(move |bone| {
+        let bone = bone?;
+        Ok(PoseBoneSpec {
+            old: bone.old(), parent: bone.ptr("parent"), name: bone.string("name"),
+            selection: if selection { (bone.int("flag") & 7) << 6 } else { 0 },
+        })
+    })
+}
 
 const ARM_RESTPOS: i64 = 1;
 const BBONE_OFFSETS: [&str;8]=["curve_in_x","curve_in_z","curve_out_x","curve_out_z","roll1","roll2","ease1","ease2"];
@@ -146,170 +166,174 @@ impl NativeEngine {
     /// Ensure an armature Object owns a `bPose` whose `chanbase` matches its `bArmature`'s
     /// bones in depth-first order. Does not touch the document when the pose already matches.
     pub fn ensure_object_pose(&mut self, object: Handle) -> Result<Option<Handle>> {
-        let (bone_specs, up_to_date) = {
-            let obj = self.value(object)?;
-            if obj.ty() != "Object" {
-                return Ok(None);
-            }
-            let Some(data) = obj.follow("data").filter(|d| d.ty() == "bArmature") else {
-                return Ok(None);
-            };
-            let arm_handle = self.handle(Key::id(data.old()))?;
-            let bones = self.bones(arm_handle)?;
-            let mut bone_specs = Vec::with_capacity(bones.len());
-            for bone in bones {
-                let value = self.value(bone)?;
-                bone_specs.push((value.string("name").to_owned(), bone.old(), value.ptr("parent")));
-            }
-            let matches = if let Some(pose) = obj.follow("pose").filter(|p| p.ty() == "bPose") {
-                let channels: Vec<_> = pose.list("chanbase").collect();
-                if channels.len() == bone_specs.len() {
-                    let mut channel_by_bone = std::collections::HashMap::with_capacity(channels.len());
-                    let mut ok = true;
-                    for (ch, (name, bone, parent)) in channels.iter().zip(&bone_specs) {
-                        if ch.ty() != "bPoseChannel" || ch.string("name") != name
-                            || (ch.field("bone").is_some() && ch.ptr("bone") != *bone)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        let wanted_parent = channel_by_bone.get(parent).copied().unwrap_or(0);
-                        if ch.ptr("parent") != wanted_parent {
-                            ok = false;
-                            break;
-                        }
-                        channel_by_bone.insert(*bone, ch.old());
-                    }
-                    ok
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            (bone_specs, matches)
+        let raw = self.value(object)?;
+        let Some(armature) = raw.follow("data").filter(|data| raw.ty() == "Object" && data.ty() == "bArmature") else {
+            return Ok(None);
         };
-        if up_to_date {
+        if let Some(pose) = raw.follow("pose").filter(|data| data.ty() == "bPose")
+            && Self::pose_channels_match(armature, pose)?
+        {
             return self.ptr(object, "pose");
         }
         self.writable(object)?;
-        let owner = object.owner();
-        let object_key = object.key;
-        self.edit(move |e| {
-            let pose_old = e.value(object_key)?.ptr("pose");
-            let pose_key = if pose_old == 0 {
-                let pose = e.add(owner, "bPose", 1)?;
-                e.ptr(object_key, "pose", pose.old)?;
-                pose
-            } else {
-                Key::data(owner, pose_old)
-            };
-            #[allow(clippy::type_complexity)]
-            let existing: Vec<(u64, String, Vec<(u64, u64)>)> = if pose_old == 0 {
-                Vec::new()
-            } else {
-                e.value(pose_key)?
-                    .list("chanbase")
-                    .map(|ch| {
-                        let constraints = ch
-                            .list("constraints")
-                            .map(|c| (c.old(), c.ptr("data")))
-                            .collect();
-                        (ch.old(), ch.string("name").to_owned(), constraints)
-                    })
-                    .collect()
-            };
-            for &(ch_old, _, _) in &existing {
-                e.unlink(pose_key, "chanbase", Key::data(owner, ch_old))?;
-            }
-            let keep_names: std::collections::HashSet<&str> =
-                bone_specs.iter().map(|(n, _, _)| n.as_str()).collect();
-            let mut reusable = std::collections::HashMap::new();
-            for (ch_old, name, constraints) in existing {
-                if keep_names.contains(name.as_str()) && !reusable.contains_key(&name) {
-                    reusable.insert(name, Key::data(owner, ch_old));
-                } else {
-                    for (c_old, d_old) in constraints {
-                        if d_old != 0 {
-                            let _ = e.delete(Key::data(owner, d_old));
-                        }
-                        let _ = e.delete(Key::data(owner, c_old));
-                    }
-                    let _ = e.delete(Key::data(owner, ch_old));
-                }
-            }
-            let has_custom_scale = e
-                .file
-                .dna()
-                .find("bPoseChannel")
-                .and_then(|s| e.file.dna().field(s, "custom_scale"))
-                .is_some();
-            let has_custom_scale_xyz = e
-                .file
-                .dna()
-                .find("bPoseChannel")
-                .and_then(|s| e.file.dna().field(s, "custom_scale_xyz"))
-                .is_some();
-            let size_field = if e
-                .file
-                .dna()
-                .find("bPoseChannel")
-                .and_then(|s| e.file.dna().field(s, "scale"))
-                .is_some()
-            {
-                "scale"
-            } else {
-                "size"
-            };
-            let saves_bone_ptr = e.file.dna().find("bPoseChannel")
-                .is_some_and(|s| e.file.dna().field(s, "bone").is_some());
-            let mut channel_addrs = std::collections::HashMap::new();
-            for (bname, bone, parent) in &bone_specs {
-                let ch_key = if let Some(existing_key) = reusable.remove(bname) {
-                    existing_key
-                } else {
-                    let ch = e.add(owner, "bPoseChannel", 1)?;
-                    e.string(ch, "name", bname)?;
-                    e.floats(ch, "loc", &[0.0, 0.0, 0.0])?;
-                    e.floats(ch, size_field, &[1.0, 1.0, 1.0])?;
-                    e.floats(ch, "eul", &[0.0, 0.0, 0.0])?;
-                    e.floats(ch, "quat", &[1.0, 0.0, 0.0, 0.0])?;
-                    e.floats(ch, "rotAxis", &[0.0, 1.0, 0.0])?;
-                    e.floats(ch, "rotAngle", &[0.0])?;
-                    e.int(ch, "rotmode", 0)?;
-                    if has_custom_scale {
-                        e.floats(ch, "custom_scale", &[1.0])?;
-                    }
-                    if has_custom_scale_xyz {
-                        e.floats(ch, "custom_scale_xyz", &[1.0, 1.0, 1.0])?;
-                    }
-                    if let Some(s) = e.file.dna().find("bPoseChannel") {
-                        if e.file.dna().field(s, "scale_in").is_some() {
-                            e.floats(ch, "scale_in", &[1.0, 1.0, 1.0])?;
-                        }
-                        if e.file.dna().field(s, "scale_out").is_some() {
-                            e.floats(ch, "scale_out", &[1.0, 1.0, 1.0])?;
-                        }
-                        if e.file.dna().field(s, "limitmin").is_some() {
-                            let p = std::f32::consts::PI;
-                            e.floats(ch, "limitmin", &[-p, -p, -p])?;
-                            e.floats(ch, "limitmax", &[p, p, p])?;
-                        }
-                    }
-                    e.floats(ch, "chan_mat", &IDENTITY4)?;
-                    e.floats(ch, "pose_mat", &IDENTITY4)?;
-                    e.floats(ch, "constinv", &IDENTITY4)?;
-                    ch
-                };
-                let parent_old = channel_addrs.get(parent).copied().unwrap_or(0);
-                if saves_bone_ptr { e.ptr(ch_key, "bone", *bone)?; }
-                e.ptr(ch_key, "parent", parent_old)?;
-                e.push(pose_key, "chanbase", ch_key)?;
-                channel_addrs.insert(*bone, ch_key.old);
-            }
-            Ok(())
+        self.edit(|edit| {
+            let raw = edit.value(object.key)?;
+            let armature = raw.follow("data").ok_or_else(|| ShimError::missing("armature"))?;
+            Self::rewrite_pose_channels(edit, raw, pose_bone_specs(armature, false), false)
         })?;
         self.ptr(object, "pose")
+    }
+
+    fn pose_channels_match(
+        armature: ba_blend::Value<'_>,
+        pose: ba_blend::Value<'_>,
+    ) -> Result<bool> {
+        let mut bones = armature_bone_records(armature);
+        let mut channels = pose.list("chanbase");
+        let mut addresses = FxHashMap::default();
+        loop {
+            let (bone, channel) = match (bones.next().transpose()?, channels.next()) {
+                (Some(bone), Some(channel)) => (bone, channel),
+                (None, None) => return Ok(true),
+                _ => return Ok(false),
+            };
+            let parent = addresses.get(&bone.ptr("parent")).copied().unwrap_or(0);
+            if channel.ty() != "bPoseChannel"
+                || channel.string("name") != bone.string("name")
+                || (channel.field("bone").is_some() && channel.ptr("bone") != bone.old())
+                || channel.ptr("parent") != parent
+            {
+                return Ok(false);
+            }
+            addresses.insert(bone.old(), channel.old());
+        }
+    }
+
+    // Reuse the existing channels by name. Only patch links at boundaries
+    // where the armature order changed, leaving unrelated payloads untouched.
+    fn rewrite_pose_channels<'a>(
+        edit: &mut Edit<'_>,
+        object: ba_blend::Value<'_>,
+        bones: impl Iterator<Item = Result<PoseBoneSpec<'a>>>,
+        sync_selection: bool,
+    ) -> Result<()> {
+        let owner = object.old();
+        let pose = object.follow("pose").filter(|pose| pose.ty() == "bPose");
+        let pose_key = if let Some(pose) = pose {
+            Key::data(owner, pose.old())
+        } else if object.ptr("pose") == 0 {
+            let pose = edit.add(owner, "bPose", 1)?;
+            edit.ptr(Key::id(owner), "pose", pose.old)?;
+            pose
+        } else {
+            return Err(ShimError::invalid("invalid object pose"));
+        };
+        let mut reusable = FxHashMap::default();
+        let mut duplicate = Vec::new();
+        if let Some(pose) = pose {
+            let mut expected = pose.ptr("chanbase.first");
+            let mut prev = 0;
+            for channel in pose.list("chanbase") {
+                if channel.ty() != "bPoseChannel" || channel.old() != expected || channel.ptr("prev") != prev {
+                    return Err(ShimError::invalid("invalid pose channel list"));
+                }
+                expected = channel.ptr("next");
+                prev = channel.old();
+                match reusable.entry(channel.string("name")) {
+                    std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(channel); }
+                    std::collections::hash_map::Entry::Occupied(_) => duplicate.push(channel),
+                }
+            }
+            if expected != 0 || prev != pose.ptr("chanbase.last") {
+                return Err(ShimError::invalid("invalid pose channel list"));
+            }
+        }
+
+        let dna = edit.file.dna();
+        let schema = dna.find("bPoseChannel");
+        let has = |field| schema.is_some_and(|s| dna.field(s, field).is_some());
+        let saves_bone_ptr = has("bone");
+        let mut first = 0;
+        let mut previous: Option<(Key, Option<ba_blend::Value<'_>>)> = None;
+        let mut addresses = FxHashMap::default();
+        for bone in bones {
+            let bone = bone?;
+            let old = reusable.remove(bone.name);
+            let channel = if let Some(old) = old {
+                Key::data(owner, old.old())
+            } else {
+                let channel = edit.add(owner, "bPoseChannel", 1)?;
+                edit.string(channel, "name", bone.name)?;
+                edit.floats(channel, if has("scale") { "scale" } else { "size" }, &[1.; 3])?;
+                edit.floats(channel, "quat", &[1., 0., 0., 0.])?;
+                edit.floats(channel, "rotAxis", &[0., 1., 0.])?;
+                if has("custom_scale") { edit.floats(channel, "custom_scale", &[1.])?; }
+                for field in ["custom_scale_xyz", "scale_in", "scale_out"] {
+                    if has(field) { edit.floats(channel, field, &[1.; 3])?; }
+                }
+                if has("limitmin") {
+                    let p = std::f32::consts::PI;
+                    edit.floats(channel, "limitmin", &[-p; 3])?;
+                    edit.floats(channel, "limitmax", &[p; 3])?;
+                }
+                for field in ["chan_mat", "pose_mat", "constinv"] {
+                    edit.floats(channel, field, &IDENTITY4)?;
+                }
+                channel
+            };
+            let old_ptr = |field| old.map_or(0, |channel| channel.ptr(field));
+            let parent = addresses.get(&bone.parent).copied().unwrap_or(0);
+            if saves_bone_ptr && old_ptr("bone") != bone.old {
+                edit.ptr(channel, "bone", bone.old)?;
+            }
+            if old_ptr("parent") != parent {
+                edit.ptr(channel, "parent", parent)?;
+            }
+            if sync_selection {
+                let flag = old.map_or(0, |channel| channel.int("flag"));
+                let wanted = (flag & !(7 << 6)) | bone.selection;
+                if flag != wanted {
+                    edit.int(channel, "flag", wanted)?;
+                }
+            }
+            let prev = previous.map_or(0, |(key, _)| key.old);
+            if old_ptr("prev") != prev {
+                edit.ptr(channel, "prev", prev)?;
+            }
+            if let Some((prev, raw)) = previous {
+                if raw.map_or(0, |raw| raw.ptr("next")) != channel.old {
+                    edit.ptr(prev, "next", channel.old)?;
+                }
+            } else {
+                first = channel.old;
+            }
+            previous = Some((channel, old));
+            addresses.insert(bone.old, channel.old);
+        }
+
+        let last = previous.map_or(0, |(key, _)| key.old);
+        if let Some((key, Some(raw))) = previous
+            && raw.ptr("next") != 0
+        {
+            edit.ptr(key, "next", 0)?;
+        }
+        if pose.map_or(0, |raw| raw.ptr("chanbase.first")) != first {
+            edit.ptr(pose_key, "chanbase.first", first)?;
+        }
+        if pose.map_or(0, |raw| raw.ptr("chanbase.last")) != last {
+            edit.ptr(pose_key, "chanbase.last", last)?;
+        }
+        for channel in duplicate.into_iter().chain(reusable.into_values()) {
+            for constraint in channel.list("constraints") {
+                let data = constraint.ptr("data");
+                if data != 0 {
+                    let _ = edit.delete(Key::data(owner, data));
+                }
+                let _ = edit.delete(Key::data(owner, constraint.old()));
+            }
+            let _ = edit.delete(Key::data(owner, channel.old()));
+        }
+        Ok(())
     }
 
     /// Set the rotation mode of several pose channels in one edit.
@@ -796,20 +820,27 @@ impl NativeEngine {
 
     /// Sync `bPose` on every editable Object referencing `armature`.
     pub fn sync_armature_poses(&mut self, armature: Handle) -> Result<()> {
-        let arm_old = armature.old();
-        let users: Vec<Handle> = self
-            .items(super::Kind::Object)
-            .into_iter()
-            .filter(|&ob| {
-                self.value(ob)
-                    .is_ok_and(|v| v.ptr("id.lib") == 0 && v.ptr("data") == arm_old)
-            })
-            .collect();
-        for user in users {
-            let _ = self.ensure_object_pose(user)?;
-            if self.value(user)?.int("mode") == 1 {
-                self.sync_edit_pose_selection(user, false)?;
-            }
+        let raw = self.value(armature)?;
+        if raw.ty() != "bArmature" {
+            return Err(ShimError::invalid("expected an armature"));
+        }
+        self.edit(|edit| Self::write_armature_poses(edit, armature.key, None))
+    }
+
+    pub(super) fn write_armature_poses(
+        edit: &mut Edit<'_>,
+        armature: Key,
+        appended_root: Option<(Key, &str, i64)>,
+    ) -> Result<()> {
+        let extra = appended_root.map(|(bone, name, flag)| PoseBoneSpec {
+            old: bone.old, parent: 0, name, selection: (flag & 7) << 6,
+        });
+        let data = edit.value(armature)?;
+        let file = edit.file;
+        for object in file.ids("OB").filter(|object| object.ptr("data") == armature.old && object.ptr("id.lib") == 0) {
+            let sync_selection = object.int("mode") == 1;
+            let specs = pose_bone_specs(data, sync_selection).chain(extra.iter().copied().map(Ok));
+            Self::rewrite_pose_channels(edit, object, specs, sync_selection)?;
         }
         Ok(())
     }
