@@ -229,6 +229,13 @@ if(UNIX AND NOT APPLE)
 endif()
 target_link_libraries(ba-cycles-worker PRIVATE blake3 ${libs} ${platform})
 
+add_executable(mapped-arena EXCLUDE_FROM_ALL tests/mapped_arena.cpp bsg_reader.cpp)
+set_target_properties(mapped-arena PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(mapped-arena SYSTEM PRIVATE "${deps}/tbb/include")
+find_library(mapped_arena_tbb NAMES tbb12 tbb PATHS "${deps}/tbb/lib"
+             NO_DEFAULT_PATH NO_CACHE REQUIRED)
+target_link_libraries(mapped-arena PRIVATE blake3 "${mapped_arena_tbb}")
+
 if(NOT APPLE)
   include(optix.cmake)
   include(ranges.cmake)

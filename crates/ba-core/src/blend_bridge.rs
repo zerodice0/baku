@@ -635,10 +635,23 @@ pub fn scene_has_export_animation(blend: &Blend<'_>) -> bool {
 }
 
 /// The hash of a document's stream that names it, spread over the workers: a mapped file is
-/// hashed as it is paged in.
+/// hashed as it is paged in, and an edited one in the runs it is stored in.
 fn content_id(blend: &Blend<'_>) -> Id {
-    let hash = blake3::Hasher::new().update_rayon(blend.as_bytes()).finalize();
-    hash.as_bytes()[..16].try_into().unwrap()
+    struct Hashed(blake3::Hasher);
+    impl std::io::Write for Hashed {
+        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+            self.0.update_rayon(chunk);
+            Ok(chunk.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hashed = Hashed(blake3::Hasher::new());
+    blend
+        .write(&mut hashed, ba_blend::Compression::Raw)
+        .expect("validated overlay writes to memory");
+    hashed.0.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
 fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
@@ -646,6 +659,17 @@ fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
     h.update(&namespace)
         .update(domain)
         .update(&address.to_le_bytes());
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+/// Objects that show the same unmodified mesh through the same object-linked slots
+/// share one geometry, so a renderer builds it once.
+fn override_geometry_key(namespace: Id, mesh: u64, slots: &[Id]) -> Id {
+    let mut h = blake3::Hasher::new();
+    h.update(&namespace)
+        .update(b"override")
+        .update(&mesh.to_le_bytes())
+        .update(slots.as_flattened());
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
@@ -1222,6 +1246,22 @@ impl EvalCache {
             remaining = remaining.checked_sub(bytes)?;
         }
         Some(InitialEvaluation(Arc::new((**last).clone())))
+    }
+
+    /// A cache of its own that starts from this one's last evaluation, so that a copy of the
+    /// document lowers only what it changes. Starts empty when that evaluation read files
+    /// outside the document, which can have changed since.
+    pub(crate) fn fork(&self) -> Self {
+        let fork = Self::default();
+        if !self.6.load(std::sync::atomic::Ordering::Relaxed) {
+            let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            // Copied, not shared: each cache updates its entry in place. Mesh columns,
+            // slabs and assets stay shared.
+            let last = guard.last.as_ref().filter(|last| last.external_cache_inputs.is_empty())
+                .map(|last| Arc::new((**last).clone()));
+            fork.0.lock().unwrap_or_else(|error| error.into_inner()).last = last;
+        }
+        fork
     }
 
     pub(crate) fn seed_initial_evaluation(&self, seed: &InitialEvaluation, plan_rev: u64) {
@@ -2544,7 +2584,7 @@ impl EvalCache {
                 (id, Arc::unwrap_or_clone(stack.mesh), stack.polygon, input, stack.warnings)
             } else {
                 let id = if object.material_slots.iter().any(|s| s.linked_to_object) {
-                    key(last.namespace, b"override", old)
+                    override_geometry_key(last.namespace, object.data, &cached.mesh.slots)
                 } else {
                     key(last.namespace, b"ME", if caps { old } else { object.data })
                 };
@@ -4974,7 +5014,7 @@ fn lower_impl(
                     evaluated.insert(id, o);
                     id
                 } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                    key(b"override", o.old)
+                    override_geometry_key(namespace, o.data, &slots)
                 } else {
                     key(b"ME", o.data)
                 };

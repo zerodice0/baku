@@ -19,10 +19,10 @@ pub(super) fn handle_save(
     let path = str_param(params, "path").unwrap_or("");
     let recovery = bool_param(params, "recovery", false);
     let copy = recovery || bool_param(params, "copy", false);
-    // An autosave of a mapped file shares its unchanged extents and writes almost nothing;
-    // compressing would copy all of it. Without a mapping it is compressed, as Blender's is.
+    // An autosave that shares its source's unchanged extents writes almost nothing, and
+    // compressing would copy all of it. Otherwise it is compressed, as Blender's is.
     let compress = if recovery {
-        ctx.engine.document().mapping().is_none()
+        !file_source::shares_extents(ctx.engine.document())
     } else {
         bool_param(params, "compress", false)
     };

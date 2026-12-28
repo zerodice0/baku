@@ -1318,7 +1318,7 @@ impl Document {
                     let sidecar = Arc::new(loaded.sidecar);
                     let graph = Arc::clone(sidecar.original());
                     let cache_entry = init_digest
-                        .filter(|_| sidecar.blend().as_bytes().len() <= MAX_INIT_SOURCE)
+                        .filter(|_| sidecar.blend().serialized_len() <= MAX_INIT_SOURCE)
                         .and_then(|digest| {
                             let evaluation = eval_cache.initial_evaluation()?;
                             Some((digest, Arc::clone(&sidecar), evaluation))
@@ -2222,7 +2222,9 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
         else {
             return bytes;
         };
-        if version == 1 && blend <= end - len {
+        // BASIM001 version 1 = sim tracks only; version 2 = VERSION_WITH_ACTORS
+        // (emitted by `--bake-actors` when `actor_tracks` is non-empty).
+        if matches!(version, 1 | 2) && blend <= end - len {
             return &bytes[..blend];
         }
         return bytes;
@@ -2253,7 +2255,7 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
 }
 fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     file_source::wait();
-    // A large uncompressed file is mapped from a private clone: opening reads no data pages,
+    // A large uncompressed file is mapped from a private clone: its bytes never enter the heap,
     // and a save shares the extents of what did not change.
     if std::fs::metadata(path)?.len() >= file_source::MAP_MIN
         && let Some(mut source) = file_source::Source::open(path)?
@@ -2261,6 +2263,9 @@ fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     {
         let len = strip_fluid_trailer(&source).len();
         source.truncate(len);
+        // Naming the document hashes every byte.
+        #[cfg(target_os = "macos")]
+        source.read_ahead();
         return Ok((Blend::from_mapped(Arc::new(source))?, None));
     }
     let mut raw = std::fs::read(path)?;
@@ -3187,6 +3192,11 @@ impl NativeEngine {
         }
         Ok(())
     }
+    /// Whether [`Self::exact_save`] would return the checkpoint's bytes, compared without
+    /// serializing either document.
+    pub fn exact_save_eq(&self, checkpoint: &Checkpoint) -> bool {
+        self.doc.same_bytes(&checkpoint.document)
+    }
     pub fn diff(&self, checkpoint: &Checkpoint) -> Diff {
         let now = self.snapshot();
         let before = checkpoint.snapshot_arc();
@@ -3425,7 +3435,7 @@ impl NativeEngine {
     }
     /// Install authored SDNA edits without changing the open file's identity.
     pub fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
-        if bytes == self.document().as_bytes() {
+        if self.document().eq_bytes(&bytes) {
             return Ok(());
         }
         let (blend, original) = if bytes.starts_with(b"BLENDER") {
@@ -4336,10 +4346,14 @@ impl NativeEngine {
         }
         Ok(())
     }
+    /// The authored document a save writes, with pending tracking results resolved.
+    pub fn document_for_save(&self) -> Result<&Blend<'static>> {
+        Ok(self.doc.authored_for_save()?.blend())
+    }
     // The legacy exact copy is always an uncompressed stream: digests and
     // restores parse its blocks. `exact_save` keeps the original encoding.
     pub fn file_save_exact_bytes(&self, _path: impl AsRef<Path>) -> Result<Vec<u8>> {
-        Ok(self.doc.authored_for_save()?.blend().to_bytes(Compression::Raw)?)
+        Ok(self.document_for_save()?.to_bytes(Compression::Raw)?)
     }
     pub fn file_save_exact_against(&self, _path: impl AsRef<Path>, _base: &[u8]) -> Result<&[u8]> {
         Ok(self.doc.authored_for_save()?.blend().as_bytes())

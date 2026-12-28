@@ -58,6 +58,51 @@ struct Reader {
   void end() const;
 };
 
+// Read-only bytes of one BSG1 arena input. The file is mapped, so a large arena
+// stays clean file pages instead of a heap copy. A writer must not truncate or
+// rewrite the file while the worker can still read it: replacing or deleting it
+// is safe, changing it in place is not.
+class MappedArena {
+public:
+  MappedArena() = default;
+  ~MappedArena();
+  MappedArena(MappedArena &&other) noexcept { swap(other); }
+  MappedArena &operator=(MappedArena &&other) noexcept
+  {
+    MappedArena(std::move(other)).swap(*this);
+    return *this;
+  }
+
+  static MappedArena open(const std::string &path);
+  // For an arena kept across requests. Windows cannot delete a mapped file, which
+  // would strand the host's staged input, so the bytes are copied there.
+  static MappedArena retain(const std::string &path);
+
+  const uint8_t *data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return !size_; }
+  Bytes bytes() const noexcept { return {data_, size_}; }
+
+  // Drop mapped pages from the resident set. Reading them again faults them back
+  // from the file.
+  void release_pages() const noexcept;
+
+private:
+  void swap(MappedArena &other) noexcept
+  {
+    std::swap(data_, other.data_);
+    std::swap(size_, other.size_);
+#ifdef _WIN32
+    copy_.swap(other.copy_);
+#endif
+  }
+  const uint8_t *data_ = nullptr;
+  size_t size_ = 0;
+#ifdef _WIN32
+  std::vector<uint8_t> copy_;
+#endif
+};
+
 struct Store {
   struct Entry {
     uint16_t kind, format;
@@ -76,17 +121,23 @@ struct Store {
     uint32_t stride = 0;
     uint64_t count = 0;
     size_t offset = 0, size = 0;
-    std::shared_ptr<const std::vector<uint8_t>> owner;
+    std::shared_ptr<const MappedArena> owner;
   };
   using ResidentCache = std::map<Hash, ResidentSlab>;
 
   uint64_t revision, required;
   Store(Bytes descriptor, Bytes arena);
-  Store(Bytes descriptor, std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+  Store(Bytes descriptor, std::shared_ptr<const MappedArena> arena_owner,
         ResidentCache *resident, bool delta_arena);
+
+  // Move the surviving slabs of arenas that are more than half dead into one new
+  // arena under scratch_dir, so the old ones can be unmapped. No Store that views
+  // the cache may be alive.
+  static void compact_resident(ResidentCache &resident, const std::string &scratch_dir);
+  static void release_resident_pages(const ResidentCache &resident) noexcept;
+
 private:
-  void init(Bytes descriptor, Bytes arena,
-            std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+  void init(Bytes descriptor, Bytes arena, std::shared_ptr<const MappedArena> arena_owner,
             ResidentCache *resident, bool delta_arena);
 public:
   Reader get(const Hash &h, uint16_t kind, uint16_t format = 1, uint32_t stride = 1);

@@ -160,8 +160,8 @@ fn save_into(
     let identity = read_identity(engine)?;
     // The semantic digest complements the supervisor's file checksums. It is of the stream
     // the scene file is written from.
-    let digest = digest_metadata(crate::blend_digest::digest_document(engine.document(), &identity.cameras)
-        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?);
+    let digest = digest_of(engine.document(), &identity.cameras)
+        .map_err(|e| format!("checkpoint: could not digest the scene: {e}"))?;
 
     let started = Instant::now();
     let tmp = staged.tmp.as_path();
@@ -374,7 +374,7 @@ fn load_scene(
     let restored = read_identity(engine)?;
     verify_identity(expected, &restored)?;
     // Hash what was actually loaded: hashing the input file here would accept a lossy read.
-    verify_digest(fields, engine.document().as_bytes(), &restored)
+    verify_digest(fields, engine.document(), &restored)
 }
 
 /// Why a park that would lose snapshots is refused.
@@ -538,31 +538,32 @@ fn verify_identity(expected: &Identity, got: &Identity) -> Result<(), String> {
 
 /// The checkpoint's content digest: the scene hash `session.info digest=true` reports for the
 /// same camera list, and the number of hashed datablocks.
-fn digest_of(raw: &[u8], cameras: &[String]) -> Result<Value, String> {
-    Ok(digest_metadata(crate::blend_digest::digest_blend(raw, cameras)?))
-}
-
-fn digest_metadata(digest: crate::blend_digest::SceneDigest) -> Value {
+fn digest_of(document: &ba_blend::Blend<'_>, cameras: &[String]) -> Result<Value, String> {
+    let digest = crate::blend_digest::digest_document(document, cameras)?;
     let cameras: Map<String, Value> = digest
         .cameras
         .iter()
         .filter(|(_, camera)| camera.isolated)
         .map(|(name, camera)| (name.clone(), json!(format!("{:016x}", camera.local))))
         .collect();
-    json!({
+    Ok(json!({
         "scene": format!("{:016x}", digest.global),
         "cameras": cameras,
         "datablocks": digest.datablocks,
-    })
+    }))
 }
 
 /// After the load, the recorded digest must describe this copy and the camera set that came
 /// back with it: a mismatch means the metadata and the scene are not the same parked state.
-fn verify_digest(fields: &Map<String, Value>, raw: &[u8], got: &Identity) -> Result<(), String> {
+fn verify_digest(
+    fields: &Map<String, Value>,
+    document: &ba_blend::Blend<'_>,
+    got: &Identity,
+) -> Result<(), String> {
     let recorded = fields.get("digest").ok_or_else(|| {
         "checkpoint: metadata has no 'digest'; the restored scene cannot be verified".to_string()
     })?;
-    let computed = digest_of(raw, &got.cameras)
+    let computed = digest_of(document, &got.cameras)
         .map_err(|e| format!("checkpoint: could not digest the restored scene: {e}"))?;
     if computed != *recorded {
         return Err(format!(

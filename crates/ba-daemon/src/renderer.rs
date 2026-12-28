@@ -7,9 +7,11 @@ use ba_commands::{
     HandlerRegistry, NativeEngine, SessionState,
     handlers::{config, gpu, jobs, render},
     render_executor::{
-        Operation, Outcome, ROUTING, RenderExecutor, Scene, Task, routing, staged_digest,
+        Direct, Operation, Outcome, ROUTING, RenderExecutor, RenderWatch as Deadline, Scene, Task,
+        routing, staged_digest,
     },
 };
+use ba_core::{cycles_live::LiveRenderer, dom::render::RenderCache};
 use ba_protocol::{
     BaConfig, CommandError, ErrorBody, ErrorCode, ProgressEvent, read_frame, write_frame,
 };
@@ -221,21 +223,10 @@ impl Lane {
         let mut admission = gpu::RendererWait::default();
         let mut activity = Instant::now();
         loop {
-            if jobs::is_cancelled() {
+            // The frame and transport watchdogs below run independently.
+            if let Some(error) = stopped() {
                 self.terminate();
-                return Err(CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "GPU render cancelled",
-                ));
-            }
-            // The script owns its per-call timeout_ms; that clock excludes
-            // renders and GPU waits. The frame and transport watchdogs below run independently.
-            if ba_commands::handlers::script::budget_expired() {
-                self.terminate();
-                return Err(CommandError::new(
-                    ErrorCode::Timeout,
-                    "script.run exhausted its budget during GPU rendering",
-                ));
+                return Err(error);
             }
             if let Some(watch) = watch.as_deref()
                 && watch.expired(self.clock.now())
@@ -376,10 +367,183 @@ pub(crate) fn local_worker_active() -> bool {
     LOCAL_WORKER.get()
 }
 
+/// The stall deadline of a render in this process.
+struct DirectWatch {
+    watch: Watch,
+    clock: Clock,
+}
+
+impl Deadline for DirectWatch {
+    fn progress(&mut self, event: &ProgressEvent, queued: bool) {
+        self.watch.progress(self.clock.now(), event, queued);
+    }
+    fn plan(&mut self, frames: Vec<i32>) {
+        self.watch.plan(frames);
+    }
+    fn expired(&self, worker_pid: Option<u32>) -> Option<CommandError> {
+        let now = self.clock.now();
+        self.watch
+            .expired(now)
+            .then(|| self.watch.stalled(now, worker_pid.unwrap_or(0), None))
+    }
+}
+
+/// What this process keeps to render Cycles itself ([`RenderExecutor::begin_direct`]): the
+/// residency permit, the probed device and the warm ba-cycles-worker. Never held together
+/// with a lane.
+struct Lease {
+    /// Tells this lease's watcher from a later one's.
+    id: u64,
+    permit: ba_supervisor::Permit,
+    worker: std::path::PathBuf,
+    /// The `config.cycles_device` that `probe` answered.
+    requested: String,
+    probe: WorkerProbe,
+    info: Value,
+    /// Of the render in flight or the last one, as a renderer process would report it.
+    identity: Value,
+    config: BaConfig,
+    /// None while a render has it, and after the worker was stopped.
+    live: Option<LiveRenderer>,
+    cache: RenderCache,
+    working: bool,
+    advertised: bool,
+    last: Instant,
+    render_data: Option<ba_supervisor::gpu_slot::IdleHolder>,
+    pressure_read: Instant,
+}
+
+impl Lease {
+    fn status(&self) -> Value {
+        let mut state = self.info.clone();
+        state["cycles_device"] = json!(self.probe.device);
+        let kernels = render::cycles_kernels_state();
+        if kernels != "none" {
+            state["cycles_kernels"] = json!(kernels);
+        }
+        let released = gpu::last_release();
+        if !released.is_null() {
+            state["released"] = released;
+        }
+        if let Some(mib) = gpu::process_vram_mib() {
+            state["vram_mib"] = json!(mib);
+        }
+        state
+    }
+    fn pid(&self) -> Option<u32> {
+        self.live.as_ref().and_then(LiveRenderer::worker_pid)
+    }
+    fn publish(&self) {
+        let pid = self.pid();
+        gpu::renderer_state(self.status(), pid);
+        gpu::direct_worker(pid);
+    }
+    /// Like [`Replica::release_under_pressure`]: an idle worker gives its memory back.
+    fn release_under_pressure(&mut self, idle: Duration) {
+        if self.live.is_none() {
+            self.render_data = None;
+            return;
+        }
+        let Some((missing, vram)) = release_due(
+            &self.config,
+            idle,
+            &mut self.render_data,
+            &mut self.pressure_read,
+        ) else {
+            return;
+        };
+        let before = gpu::process_vram_mib();
+        let started = Instant::now();
+        self.live = None;
+        gpu::direct_worker(None);
+        released(before, started, missing, vram);
+        self.render_data = None;
+        self.publish();
+    }
+    /// The idle policy a renderer process applies to itself. False when the lease is to be
+    /// given up.
+    fn idle_tick(&mut self, owner_idle: Option<Duration>) -> bool {
+        if self.working {
+            return true;
+        }
+        let idle = self.last.elapsed();
+        if !self.advertised
+            && (idle >= Duration::from_millis(IDLE_POLL_MS as u64) || self.permit.contended())
+        {
+            self.permit.idle(true);
+            self.advertised = true;
+        }
+        let limit = owner_idle
+            .unwrap_or_else(|| Duration::from_secs(self.config.idle_shutdown_secs));
+        if self.permit.requested()
+            || (!limit.is_zero() && idle >= limit)
+            || memory::retire(|| {
+                if !self.advertised {
+                    self.permit.idle(true);
+                    self.advertised = true;
+                }
+                self.permit.oldest_idle(self.config.max_gpu_sessions)
+            })
+        {
+            return false;
+        }
+        self.release_under_pressure(idle);
+        true
+    }
+}
+
+/// The lease of a session, shared with the thread that watches it while idle.
+type DirectSlot = Arc<std::sync::Mutex<Option<Lease>>>;
+
+fn locked(slot: &DirectSlot) -> std::sync::MutexGuard<'_, Option<Lease>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Stop the worker and give the permit up.
+fn release_lease(slot: &mut Option<Lease>) {
+    let Some(lease) = slot.take() else { return };
+    let device = lease.requested.clone();
+    drop(lease);
+    gpu::direct_worker(None);
+    gpu::renderer_state(
+        json!({"enabled":true,"backend":"lazy","cycles_device":device}),
+        None,
+    );
+}
+
+/// Apply the idle policy of lease `id` on a thread of its own: like a renderer process, it
+/// must give the permit and its memory back while the author is busy with a long command.
+fn watch_lease(slot: &DirectSlot, id: u64, owner_idle: Option<Duration>) -> std::io::Result<()> {
+    let slot = Arc::downgrade(slot);
+    std::thread::Builder::new()
+        .name("direct-lease".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(IDLE_POLL_MS as u64));
+                let Some(slot) = slot.upgrade() else { break };
+                // The author holds the lock only while it starts or ends a render.
+                let Ok(mut lease) = slot.try_lock() else {
+                    continue;
+                };
+                let Some(current) = lease.as_mut().filter(|lease| lease.id == id) else {
+                    break;
+                };
+                if !current.idle_tick(owner_idle) {
+                    release_lease(&mut lease);
+                    break;
+                }
+            }
+        })?;
+    Ok(())
+}
+
 pub struct Local {
     runtime: std::path::PathBuf,
     owner: Owner,
     lane: Option<Lane>,
+    direct: DirectSlot,
+    /// Leases taken so far.
+    leases: u64,
     cycles: String,
     working: bool,
     /// The identity the last renderer that ran a task reported; kept when its lane retires.
@@ -399,6 +563,8 @@ impl Local {
                 idle: opts.idle_shutdown,
             },
             lane: None,
+            direct: DirectSlot::default(),
+            leases: 0,
             cycles: String::new(),
             working: false,
             identity: None,
@@ -454,24 +620,163 @@ impl Local {
     fn status(&self, state: Value) {
         gpu::renderer_state(state, self.lane.as_ref().map(|l| l.child.id()))
     }
+    /// Give up rendering in this process: the permit, and the worker with it.
+    fn release_direct(&mut self) {
+        release_lease(&mut locked(&self.direct));
+        if self.lane.is_none() {
+            LOCAL_WORKER.set(false);
+        }
+    }
+    fn lease_direct(
+        &mut self,
+        author: &NativeEngine,
+        config: &BaConfig,
+        frames: Option<(i32, i32)>,
+    ) -> Result<Direct, CommandError> {
+        let shared = self.direct.clone();
+        let mut slot = locked(&shared);
+        if slot
+            .as_ref()
+            .is_some_and(|d| d.advertised && d.permit.requested())
+        {
+            // A producer queued for the permit goes first.
+            release_lease(&mut slot);
+        }
+        let lease = match slot.take() {
+            Some(lease) => slot.insert(lease),
+            None => {
+                let permit = ba_supervisor::Permit::acquire_renderer(
+                    config.max_gpu_sessions,
+                    &ba_supervisor::gpu_slot_prefix(config),
+                    // No second copy of the scene is loaded beside the author's.
+                    0,
+                    &|| stopped().is_some(),
+                )
+                .map_err(|message| stopped().unwrap_or_else(|| admission_error(message)))?;
+                let worker = crate::cycles_runtime().map_err(gpu_unavailable)?.worker;
+                let probe = probe_worker_for_device(&worker, &config.cycles_device)?;
+                self.leases += 1;
+                watch_lease(&shared, self.leases, self.owner.idle).map_err(failure)?;
+                LOCAL_WORKER.set(true);
+                slot.insert(Lease {
+                    id: self.leases,
+                    permit,
+                    worker,
+                    requested: config.cycles_device.clone(),
+                    probe,
+                    info: Value::Null,
+                    identity: Value::Null,
+                    config: config.clone(),
+                    live: None,
+                    cache: RenderCache::default(),
+                    working: false,
+                    advertised: false,
+                    last: Instant::now(),
+                    render_data: None,
+                    pressure_read: Instant::now(),
+                })
+            }
+        };
+        // An error below leaves the lease idle, its worker stopped.
+        lease.last = Instant::now();
+        if lease.requested != config.cycles_device {
+            lease.probe = probe_worker_for_device(&lease.worker, &config.cycles_device)?;
+            lease.requested = config.cycles_device.clone();
+        }
+        if lease.advertised {
+            lease.permit.idle(false);
+            lease.advertised = false;
+        }
+        lease.config = config.clone();
+        let mut engine = author
+            .render_candidate(&mut lease.cache)
+            .map_err(failure)?;
+        engine.set_gpu_enabled(true);
+        let device = &lease.probe.device;
+        render::activate_cycles_device(&mut engine, device).map_err(|err| {
+            gpu_unavailable(format!("Cycles device '{device}' was rejected: {err}"))
+        })?;
+        lease.info = build_gpu_info(&engine, &lease.probe)?;
+        // Taken without the worker, as a renderer process reports it.
+        lease.identity = identity_of(&engine);
+        lease.publish();
+        engine.set_live_renderer(lease.live.take());
+        lease.working = true;
+        let clock = Clock::wall();
+        let mut watch = Watch::new(Duration::from_secs(config.render_stall_secs), frames);
+        watch.begin(clock.now());
+        Ok(Direct {
+            engine,
+            watch: Box::new(DirectWatch { watch, clock }),
+        })
+    }
 }
 
 impl Drop for Local {
     fn drop(&mut self) {
-        if self.lane.is_some() {
+        if self.lane.is_some() || locked(&self.direct).is_some() {
             LOCAL_WORKER.set(false);
         }
+        release_lease(&mut locked(&self.direct));
     }
 }
 
 impl RenderExecutor for Local {
     fn reset(&mut self) {
+        self.release_direct();
         if self.lane.is_some() {
             self.retire();
         }
     }
 
+    fn begin_direct(
+        &mut self,
+        author: &NativeEngine,
+        config: &BaConfig,
+        frames: Option<(i32, i32)>,
+    ) -> Result<Option<Direct>, CommandError> {
+        // Collect a lane that retired on its own.
+        if self.lane.is_some() && !self.working {
+            self.tick();
+        }
+        // A warm renderer process is reused; a CPU device renders through one.
+        if self.lane.is_some() || config.cycles_device.trim().eq_ignore_ascii_case("CPU") {
+            return Ok(None);
+        }
+        self.cycles = config.cycles_device.clone();
+        match self.lease_direct(author, config, frames) {
+            Ok(direct) => Ok(Some(direct)),
+            Err(err) => {
+                if err.code == ErrorCode::InvalidState {
+                    self.release_direct();
+                    gpu::renderer_state(
+                        json!({"enabled":false,"backend":"NONE","cycles_device":"CPU","reason":err.message}),
+                        None,
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn end_direct(&mut self, mut engine: NativeEngine, keep_worker: bool) {
+        let live = engine.take_live_renderer();
+        drop(engine);
+        if let Some(lease) = locked(&self.direct).as_mut() {
+            lease.live = live.filter(|live| keep_worker && !live.is_closed());
+            lease.working = false;
+            lease.last = Instant::now();
+            if keep_worker {
+                self.identity = Some(lease.identity.clone());
+            }
+            lease.publish();
+        }
+        crate::actor::trim_heap();
+    }
+
     fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError> {
+        // The lane takes the permit and the device over.
+        self.release_direct();
         self.cycles = config.cycles_device.clone();
         if !self.working {
             self.tick()
@@ -530,14 +835,23 @@ impl RenderExecutor for Local {
             self.tick();
         }
         if self.lane.is_none() {
+            let mut slot = locked(&self.direct);
             if !matches!(device, "AUTO" | "CPU") {
-                return Err(CommandError::new(ErrorCode::InvalidState,format!("No running renderer to verify Cycles backend '{device}'"))
-                    .with_hint("Warm it with session.ping init_gpu:true first, or use apply_engine:false without persist to store only a session preference."));
+                let Some(lease) = slot.as_mut() else {
+                    return Err(CommandError::new(ErrorCode::InvalidState,format!("No running renderer to verify Cycles backend '{device}'"))
+                        .with_hint("Warm it with session.ping init_gpu:true first, or use apply_engine:false without persist to store only a session preference."));
+                };
+                lease.probe = probe_worker_for_device(&lease.worker, device)?;
+                lease.requested = device.to_owned();
+                self.cycles = device.to_owned();
+                lease.publish();
+                return Ok(());
             }
             self.cycles = device.to_owned();
+            let pid = slot.as_ref().and_then(Lease::pid);
             gpu::renderer_state(
                 json!({"enabled":true,"backend":"lazy","cycles_device":device}),
-                None,
+                pid,
             );
             return Ok(());
         }
@@ -599,6 +913,19 @@ impl RenderExecutor for Local {
     }
     fn tick(&mut self) {
         let Some(lane) = self.lane.as_mut() else {
+            if let Ok(mut slot) = self.direct.try_lock() {
+                match slot.as_mut() {
+                    // The watcher gave the lease up.
+                    None => LOCAL_WORKER.set(false),
+                    // As for a lane, a tick ends the work: a render that unwound
+                    // never returned its engine.
+                    Some(lease) => {
+                        if std::mem::take(&mut lease.working) {
+                            lease.last = Instant::now();
+                        }
+                    }
+                }
+            }
             return;
         };
         if std::mem::take(&mut self.working)
@@ -668,65 +995,20 @@ impl Replica {
             self.render_data = None;
             return;
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let last_work_ms = now_ms.saturating_sub(idle.as_millis() as u64);
-        match &self.render_data {
-            Some(holder) => holder.set_last_work(last_work_ms),
-            None => {
-                let prefix = ba_supervisor::gpu_slot_prefix(&self.config);
-                match ba_supervisor::gpu_slot::IdleHolder::register(&prefix, last_work_ms) {
-                    Ok(holder) => self.render_data = Some(holder),
-                    Err(error) => {
-                        crate::actor::log(&format!(
-                            "cannot register as keeping GPU render data: {error}"
-                        ));
-                        return;
-                    }
-                }
-            }
-        }
-        if self.pressure_read.elapsed() < ba_supervisor::gpu_slot::VRAM_POLL {
-            return;
-        }
-        self.pressure_read = Instant::now();
-        let vram = gpu::vram_pressure(&self.config);
-        let Some(missing) = vram.or_else(|| {
-            (idle >= Duration::from_secs(3))
-                .then(ba_supervisor::vram::host_pressure_mib)
-                .flatten()
-        }) else {
+        let Some((missing, vram)) = release_due(
+            &self.config,
+            idle,
+            &mut self.render_data,
+            &mut self.pressure_read,
+        ) else {
             return;
         };
-        let longest = self.render_data.as_ref().is_some_and(|holder| {
-            holder.longest_idle().unwrap_or_else(|e| {
-                crate::actor::log(&format!("inspect idle renderers: {e}"));
-                false
-            })
-        });
-        if !longest {
-            return;
-        }
         let before = gpu::process_vram_mib();
         let started = Instant::now();
         match self.engine.gpu_release() {
             Ok(()) => {
-                let ms = started.elapsed().as_secs_f64() * 1000.0;
-                let freed = before
-                    .zip(gpu::process_vram_mib())
-                    .map(|(before, after)| before.saturating_sub(after));
-                gpu::note_release(freed, ms, missing);
+                released(before, started, missing, vram);
                 self.render_data = None;
-                crate::actor::log(&format!(
-                    "released GPU render data: {missing} MiB {} shortfall; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
-                    if vram.is_some() {
-                        "VRAM"
-                    } else {
-                        "host memory"
-                    },
-                    freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
-                ));
             }
             Err(error) => crate::actor::log(&format!("could not release GPU render data: {error}")),
         }
@@ -927,6 +1209,67 @@ impl Replica {
     }
 }
 
+/// Keep this process listed as holding GPU render data while it idles for `idle`. The MiB
+/// shortfall it should release that data for, and whether it is VRAM (else host memory); None
+/// while nothing waits for memory or another process idled longer.
+fn release_due(
+    config: &BaConfig,
+    idle: Duration,
+    render_data: &mut Option<ba_supervisor::gpu_slot::IdleHolder>,
+    pressure_read: &mut Instant,
+) -> Option<(u64, bool)> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let last_work_ms = now_ms.saturating_sub(idle.as_millis() as u64);
+    match render_data {
+        Some(holder) => holder.set_last_work(last_work_ms),
+        None => {
+            let prefix = ba_supervisor::gpu_slot_prefix(config);
+            match ba_supervisor::gpu_slot::IdleHolder::register(&prefix, last_work_ms) {
+                Ok(holder) => *render_data = Some(holder),
+                Err(error) => {
+                    crate::actor::log(&format!(
+                        "cannot register as keeping GPU render data: {error}"
+                    ));
+                    return None;
+                }
+            }
+        }
+    }
+    if pressure_read.elapsed() < ba_supervisor::gpu_slot::VRAM_POLL {
+        return None;
+    }
+    *pressure_read = Instant::now();
+    let vram = gpu::vram_pressure(config);
+    let missing = vram.or_else(|| {
+        (idle >= Duration::from_secs(3))
+            .then(ba_supervisor::vram::host_pressure_mib)
+            .flatten()
+    })?;
+    let longest = render_data.as_ref().is_some_and(|holder| {
+        holder.longest_idle().unwrap_or_else(|e| {
+            crate::actor::log(&format!("inspect idle renderers: {e}"));
+            false
+        })
+    });
+    longest.then_some((missing, vram.is_some()))
+}
+
+/// Report render data given back since `started`, for [`release_due`]'s shortfall.
+fn released(before: Option<u64>, started: Instant, missing: u64, vram: bool) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let freed = before
+        .zip(gpu::process_vram_mib())
+        .map(|(before, after)| before.saturating_sub(after));
+    gpu::note_release(freed, ms, missing);
+    crate::actor::log(&format!(
+        "released GPU render data: {missing} MiB {} shortfall; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
+        if vram { "VRAM" } else { "host memory" },
+        freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
+    ));
+}
+
 fn verify_routing(
     expected: &[Option<String>],
     actual: &[Option<String>],
@@ -1005,6 +1348,70 @@ fn probe_candidates(requested: &str) -> Vec<&'static str> {
     }
 }
 
+/// Why the caller of a render on this thread no longer wants it. The script owns its per-call
+/// timeout_ms; that clock excludes renders and GPU waits.
+fn stopped() -> Option<CommandError> {
+    if jobs::is_cancelled() {
+        return Some(CommandError::new(
+            ErrorCode::JobCancelled,
+            "GPU render cancelled",
+        ));
+    }
+    ba_commands::handlers::script::budget_expired().then(|| {
+        CommandError::new(
+            ErrorCode::Timeout,
+            "script.run exhausted its budget during GPU rendering",
+        )
+    })
+}
+
+/// `Command::output` with an empty stdin that kills the child once this render is [`stopped`].
+/// `failed` describes a child that could not be run.
+fn probe_output(
+    command: &mut Command,
+    failed: impl Fn(std::io::Error) -> CommandError,
+) -> Result<std::process::Output, CommandError> {
+    fn drain(mut pipe: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).map(|_| bytes)
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(&failed)?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let (Some(out), Some(err)) = (out, err) else {
+        unreachable!("both pipes were requested")
+    };
+    std::thread::scope(|scope| {
+        let out = scope.spawn(|| drain(out));
+        let err = scope.spawn(|| drain(err));
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(&failed)? {
+                break status;
+            }
+            if let Some(error) = stopped() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            std::thread::sleep(REAP_POLL);
+        };
+        let read = |pipe: std::thread::ScopedJoinHandle<'_, std::io::Result<Vec<u8>>>| {
+            pipe.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                .map_err(&failed)
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: read(out)?,
+            stderr: read(err)?,
+        })
+    })
+}
+
 fn probe_worker_for_device(
     worker: &std::path::Path,
     requested: &str,
@@ -1015,18 +1422,18 @@ fn probe_worker_for_device(
             "Unsupported Cycles compute device '{requested}'"
         )));
     }
-    let version_out = Command::new(worker)
-        .args(["--version", "--features"])
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("DYLD_LIBRARY_PATH")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
+    let version_out = probe_output(
+        Command::new(worker)
+            .args(["--version", "--features"])
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("DYLD_LIBRARY_PATH"),
+        |e| {
             gpu_unavailable(format!(
                 "Cycles worker '{}' failed to start: {e}",
                 worker.display()
             ))
-        })?;
+        },
+    )?;
     if !version_out.status.success() {
         let stderr = String::from_utf8_lossy(&version_out.stderr);
         return Err(gpu_unavailable(format!(
@@ -1056,18 +1463,18 @@ fn probe_worker_for_device(
     }
     let mut errors = Vec::new();
     for device in candidates {
-        let out = Command::new(worker)
-            .args(["--serve", "stdio", "--device", device])
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("DYLD_LIBRARY_PATH")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
+        let out = probe_output(
+            Command::new(worker)
+                .args(["--serve", "stdio", "--device", device])
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("DYLD_LIBRARY_PATH"),
+            |e| {
                 gpu_unavailable(format!(
                     "Cycles worker '{}' failed during {device} probe: {e}",
                     worker.display()
                 ))
-            })?;
+            },
+        )?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         if out.status.success() {
@@ -1174,6 +1581,7 @@ pub fn serve() -> Result<(), String> {
             cfg.max_gpu_sessions,
             &ba_supervisor::gpu_slot_prefix(&cfg),
             author_rss,
+            &|| watcher.lost(),
         )
         .map_err(admission_error)?;
         if watcher.lost() {

@@ -3527,12 +3527,34 @@ impl<'a> Blend<'a> {
         Ok(self.bytes.into_vec())
     }
 
+    /// The length of the uncompressed stream, without serializing it.
+    pub fn serialized_len(&self) -> usize {
+        if self.is_structural() {
+            self.blocks().last().map_or(self.header.len_bytes(), |b| b.start + b.len)
+        } else {
+            self.bytes.as_slice().len()
+        }
+    }
+
+    /// Whether the uncompressed stream is exactly `bytes`, compared without serializing it.
+    pub fn eq_bytes(&self, bytes: &[u8]) -> bool {
+        struct Rest<'b>(&'b [u8]);
+        impl Write for Rest<'_> {
+            fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.strip_prefix(chunk).ok_or(std::io::ErrorKind::InvalidData)?;
+                Ok(chunk.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut rest = Rest(bytes);
+        self.serialized_len() == bytes.len() && self.write_raw(&mut rest).is_ok() && rest.0.is_empty()
+    }
+
     pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
         let capacity = match mode {
-            Compression::Raw if self.is_structural() => {
-                self.blocks().last().map_or(self.header.len_bytes(), |b| b.start + b.len)
-            }
-            Compression::Raw => self.bytes.as_slice().len(),
+            Compression::Raw => self.serialized_len(),
             Compression::Zstd => 0,
         };
         let mut bytes = Vec::with_capacity(capacity);

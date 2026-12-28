@@ -2,10 +2,27 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <tbb/parallel_for.h>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <set>
+
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/mman.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 #include <blake3.h>
 
@@ -102,6 +119,160 @@ std::string Reader::text()
   return {reinterpret_cast<const char *>(raw.data()), raw.size()};
 }
 
+MappedArena::~MappedArena()
+{
+#ifdef _WIN32
+  if (data_ && copy_.empty())
+    UnmapViewOfFile(data_);
+#else
+  if (data_)
+    munmap(const_cast<uint8_t *>(data_), size_);
+#endif
+}
+
+MappedArena MappedArena::open(const std::string &path)
+{
+  MappedArena arena;
+#ifdef _WIN32
+  struct Handle {
+    HANDLE value;
+    ~Handle()
+    {
+      if (value && value != INVALID_HANDLE_VALUE)
+        CloseHandle(value);
+    }
+  };
+  const Handle file{CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr)};
+  require(file.value != INVALID_HANDLE_VALUE, "cannot open input");
+  LARGE_INTEGER size{};
+  require(GetFileSizeEx(file.value, &size) && size.QuadPart >= 0 &&
+              uint64_t(size.QuadPart) <= std::numeric_limits<size_t>::max(),
+          "invalid input size");
+  if (!size.QuadPart)
+    return arena;
+  const Handle mapping{CreateFileMappingW(file.value, nullptr, PAGE_READONLY, 0, 0, nullptr)};
+  require(mapping.value != nullptr, "cannot map input");
+  const void *view = MapViewOfFile(mapping.value, FILE_MAP_READ, 0, 0, 0);
+  require(view != nullptr, "cannot map input");
+  arena.data_ = static_cast<const uint8_t *>(view);
+  arena.size_ = size_t(size.QuadPart);
+#else
+  int fd = -1;
+  if (path.starts_with("fd:")) {
+    auto end = path.data() + path.size();
+    auto parsed = std::from_chars(path.data() + 3, end, fd);
+    require(parsed.ec == std::errc{} && parsed.ptr == end && fd >= 0, "invalid file descriptor");
+    fd = dup(fd);
+  } else {
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  }
+  require(fd >= 0, "cannot open input");
+  struct Close {
+    int fd;
+    ~Close() { close(fd); }
+  } guard{fd};
+  struct stat st{};
+  require(!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+              uint64_t(st.st_size) <= std::numeric_limits<size_t>::max(),
+          "invalid input file size or type");
+  if (!st.st_size)
+    return arena;
+  void *view = mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+  require(view != MAP_FAILED, "cannot map input");
+  arena.data_ = static_cast<const uint8_t *>(view);
+  arena.size_ = size_t(st.st_size);
+#endif
+  return arena;
+}
+
+MappedArena MappedArena::retain(const std::string &path)
+{
+#ifdef _WIN32
+  const auto mapped = open(path);
+  MappedArena arena;
+  if (mapped.size_) {
+    arena.copy_.assign(mapped.data_, mapped.data_ + mapped.size_);
+    arena.data_ = arena.copy_.data();
+    arena.size_ = arena.copy_.size();
+  }
+  return arena;
+#else
+  return open(path);
+#endif
+}
+
+void MappedArena::release_pages() const noexcept
+{
+#ifndef _WIN32
+  // The mapping is read-only and backed by a file, so no private data is lost.
+  if (data_)
+    (void)madvise(const_cast<uint8_t *>(data_), size_, MADV_DONTNEED);
+#endif
+}
+
+void Store::release_resident_pages(const ResidentCache &resident) noexcept
+{
+  std::set<const MappedArena *> seen;
+  for (const auto &[_, slab] : resident) {
+    if (slab.owner && seen.insert(slab.owner.get()).second)
+      slab.owner->release_pages();
+  }
+}
+
+void Store::compact_resident(ResidentCache &resident, const std::string &scratch_dir)
+{
+  // Live bytes as the transport lays them out, so padding never counts as dead.
+  std::map<const MappedArena *, size_t> live;
+  for (const auto &[_, slab] : resident) {
+    if (slab.owner)
+      live[slab.owner.get()] += slab.size ? (slab.size + 63) & ~size_t(63) : 64;
+  }
+  // Copying only when the dead bytes outnumber the live ones keeps the total copy
+  // cost below the total freed, however often a large scene is edited.
+  std::set<const MappedArena *> stale;
+  for (const auto &[owner, bytes] : live) {
+    if (owner->size() > 4096 && bytes < owner->size() / 2)
+      stale.insert(owner);
+  }
+  if (stale.empty())
+    return;
+  static uint64_t seq = 0;
+  const auto file =
+      std::filesystem::path(scratch_dir) / ("resident-" + std::to_string(++seq) + ".bin");
+  std::error_code ec;
+  std::vector<std::pair<ResidentSlab *, size_t>> moved;
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    size_t cursor = 0;
+    for (auto &[_, slab] : resident) {
+      if (!slab.owner || !stale.contains(slab.owner.get()))
+        continue;
+      moved.emplace_back(&slab, cursor);
+      if (!slab.size)
+        continue;
+      static constexpr char zeros[64]{};
+      const size_t padding = (64 - slab.size % 64) % 64;
+      out.write(reinterpret_cast<const char *>(slab.owner->data() + slab.offset), slab.size);
+      out.write(zeros, padding);
+      cursor += slab.size + padding;
+    }
+    out.close();
+    // Compaction only reclaims space: without room for the copy, keep the old arenas.
+    if (!out) {
+      std::filesystem::remove(file, ec);
+      return;
+    }
+  }
+  const auto compacted = std::make_shared<const MappedArena>(MappedArena::retain(file.string()));
+  std::filesystem::remove(file, ec);
+  for (auto [slab, offset] : moved) {
+    slab->offset = offset;
+    slab->owner = compacted;
+  }
+}
+
 // The file transport is one immutable, tightly packed arena in descriptor order.
 // Alignment bytes belong to the transport only and never enter a slab digest.
 Store::Store(Bytes descriptor, Bytes arena)
@@ -109,15 +280,14 @@ Store::Store(Bytes descriptor, Bytes arena)
   init(descriptor, arena, nullptr, nullptr, false);
 }
 
-Store::Store(Bytes descriptor, std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+Store::Store(Bytes descriptor, std::shared_ptr<const MappedArena> arena_owner,
              ResidentCache *resident, bool delta_arena)
 {
-  Bytes arena = arena_owner ? Bytes{*arena_owner} : Bytes{};
+  Bytes arena = arena_owner ? arena_owner->bytes() : Bytes{};
   init(descriptor, arena, std::move(arena_owner), resident, delta_arena);
 }
 
-void Store::init(Bytes descriptor, Bytes arena,
-                 std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+void Store::init(Bytes descriptor, Bytes arena, std::shared_ptr<const MappedArena> arena_owner,
                  ResidentCache *resident, bool delta_arena)
 {
   Reader r{descriptor}, data{arena};
@@ -176,7 +346,9 @@ void Store::init(Bytes descriptor, Bytes arena,
                     cached.offset <= cached.owner->size() &&
                     cached.size <= cached.owner->size() - cached.offset,
                 "resident slab metadata mismatch");
-        e.payload = Bytes{cached.owner->data() + cached.offset, cached.size};
+        // An empty arena has no address to offset.
+        if (cached.size)
+          e.payload = Bytes{cached.owner->data() + cached.offset, cached.size};
         next_resident.emplace(h, cached);
         entries.emplace(h, e);
         continue;

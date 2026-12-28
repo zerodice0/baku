@@ -2141,6 +2141,107 @@ mod tests {
     }
 
     #[test]
+    fn a_render_copy_reuses_the_authors_evaluation_and_leaves_it_alone() -> Result<()> {
+        use crate::dom::render::RenderCache;
+        let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        let mut cache = RenderCache::default();
+        for (round, samples) in [(0, 7), (1, 9)] {
+            // The second round starts from an edit the author has not evaluated.
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|engine| {
+                engine.set_json(cube, "location", serde_json::json!([1.0 + samples as f32, 0.0, 0.0]))
+            })?;
+            if round == 0 {
+                engine.validate_command_edits(&checkpoint)?;
+                engine.snapshot();
+            }
+            let (revision, frame, root) =
+                (engine.authored_rev(), engine.frame(), engine.store.head().root());
+            let (snapshots, counts) = count_eval(|| {
+                let mut copy = engine.render_candidate(&mut cache)?;
+                let first = copy.snapshot();
+                let scene = copy.active_scene()?;
+                copy.set_json(scene, "render.resolution_x", serde_json::json!(100 + samples))?;
+                let second = copy.snapshot();
+                copy.frame_set(frame + 3)?;
+                Ok([(first, None), (second, Some(copy.doc.clone())), (copy.snapshot(), Some(copy.doc))])
+            })?;
+            assert_eq!(counts.mesh_lowers, 0, "round {round}");
+            assert_ne!(snapshots[0].0.root(), snapshots[1].0.root());
+            for (snapshot, doc) in snapshots {
+                if let Some(doc) = doc.filter(|doc| doc.graph.root() == snapshot.root()) {
+                    assert_eq!(doc.lower_document(true)?.graph.root(), snapshot.root());
+                }
+            }
+            assert_eq!(engine.authored_rev(), revision);
+            assert_eq!(engine.frame(), frame);
+            assert_eq!(engine.store.head().root(), root);
+            // The author's next edit still patches its own evaluation.
+            let (_, counts) = count_eval(|| {
+                engine.set_json(cube, "location", serde_json::json!([0.0, samples as f32, 0.0]))?;
+                Ok(engine.snapshot())
+            })?;
+            assert_eq!(counts.full_lowers, 0, "round {round}");
+            assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn objects_with_equal_object_linked_slots_share_one_geometry() -> Result<()> {
+        use crate::dom::Kind;
+        let (mut engine, cube, mesh, red, _) = material_edit_scene()?;
+        let blue = engine.create(Kind::Material, "Blue")?;
+        engine.enable_nodes(blue)?;
+        let twin = engine.create_object("Twin", Some(mesh))?;
+        let other = engine.create_object("Other", Some(mesh))?;
+        let paint = |engine: &mut NativeEngine, object: Handle, material: Handle| {
+            let (matbits, slots) = {
+                let value = engine.value(object)?;
+                (value.ptr("matbits"), value.ptr("mat"))
+            };
+            engine.edit(|edit| {
+                edit.bytes_mut(Key::data(object.old(), matbits))?[0] = 1;
+                edit.bytes_mut(Key::data(object.old(), slots))?[..8]
+                    .copy_from_slice(&material.old().to_le_bytes());
+                Ok(())
+            })
+        };
+        paint(&mut engine, cube, red)?;
+        paint(&mut engine, twin, red)?;
+        paint(&mut engine, other, blue)?;
+        let geometry = |engine: &NativeEngine, name: &str| {
+            let id = engine.object_entity_id(name).unwrap();
+            engine.snapshot().entity(id).unwrap().geometry
+        };
+        let shared = geometry(&engine, "Cube");
+        assert_eq!(geometry(&engine, "Twin"), shared);
+        assert_ne!(geometry(&engine, "Other"), shared);
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+
+        // Repainting one user must not repaint the others.
+        paint(&mut engine, twin, blue)?;
+        assert_eq!(geometry(&engine, "Cube"), shared);
+        assert_eq!(geometry(&engine, "Twin"), geometry(&engine, "Other"));
+        assert_ne!(geometry(&engine, "Twin"), shared);
+        let snapshot = engine.snapshot();
+        let first_slot = |id| snapshot.mesh_view(id).unwrap().slots[0];
+        assert_ne!(first_slot(shared), first_slot(geometry(&engine, "Twin")));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), snapshot.root());
+
+        // Deforming, moving, deleting and seeking agree with a full evaluation.
+        engine.set_json(cube, "location", serde_json::json!([2.0, 0.0, 1.0]))?;
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        engine.add_object_modifier(twin, "SUBSURF", Some("Sub"))?;
+        assert_ne!(geometry(&engine, "Twin"), geometry(&engine, "Other"));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        engine.frame_set(5)?;
+        assert_eq!(geometry(&engine, "Cube"), shared);
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        Ok(())
+    }
+
+    #[test]
     fn first_subdivision_matches_a_full_scene_lower_with_shared_mesh_users() -> Result<()> {
         let (mut engine, cube, _, _, _) = material_edit_scene()?;
         let mesh = engine.ptr(cube, "data")?.unwrap();

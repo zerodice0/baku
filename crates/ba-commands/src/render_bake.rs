@@ -252,23 +252,28 @@ fn check_settings(engine: &NativeEngine, op: Op, args: &Value) -> Result<bool, C
     Ok(selected)
 }
 
+/// The name of a UDIM image with unsaved pixels.
+fn dirty_tiles(engine: &NativeEngine) -> Option<String> {
+    engine.items(Kind::Image).into_iter().find_map(|handle| {
+        let value = engine.value(handle).ok()?;
+        (engine.image_is_dirty(handle) && value.int("source") == 6)
+            .then(|| value.id_name().to_owned())
+    })
+}
+
+pub(crate) fn has_dirty_tiles(engine: &NativeEngine) -> bool {
+    dirty_tiles(engine).is_some()
+}
+
 fn check_dirty_images(engine: &NativeEngine) -> Result<(), CommandError> {
-    for handle in engine.items(Kind::Image) {
-        let Ok(value) = engine.value(handle) else {
-            continue;
-        };
-        if engine.image_is_dirty(handle) && value.int("source") == 6 {
-            let name = value.id_name().to_owned();
-            return Err(invalid(format!(
-                "image '{name}' is dirty and tiled; a UDIM's tiles cannot cross an isolated bake"
-            ))
-            .with_hint(
-                "Save or pack the UDIM first, or run the bake in the session that owns its pixels.",
-            )
-            .with_details(json!({"image": name})));
-        }
-    }
-    Ok(())
+    let Some(name) = dirty_tiles(engine) else {
+        return Ok(());
+    };
+    Err(invalid(format!(
+        "image '{name}' is dirty and tiled; a UDIM's tiles cannot cross an isolated bake"
+    ))
+    .with_hint("Save or pack the UDIM first, or run the bake in the session that owns its pixels.")
+    .with_details(json!({"image": name})))
 }
 
 fn object_name(engine: &NativeEngine, handle: Handle) -> Result<String, CommandError> {

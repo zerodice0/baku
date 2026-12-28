@@ -865,6 +865,77 @@ mod tests {
     }
 
     #[test]
+    fn digests_of_the_document_match_its_saved_bytes_at_every_edit() {
+        use crate::blend_digest as digest;
+        let mut h = Harness::factory();
+        let path = h.path("plain.blend");
+        h.ok("session.save", json!({"path": path}));
+        h.ok("session.open", json!({"path": path}));
+        let mut length = 0;
+        for edit in ["none", "in place", "structural"] {
+            match edit {
+                "in place" => h
+                    .engine
+                    .rna_set_f32_array("D.objects[\"Cube\"].location", &[0.0, 0.0, 2.0])
+                    .unwrap(),
+                "structural" => {
+                    h.engine.create(ba_core::dom::Kind::Material, "Extra").unwrap();
+                }
+                _ => {}
+            }
+            let cameras = camera_names(&h.engine).unwrap();
+            let document = h.engine.document();
+            let bytes = document.to_bytes(ba_blend::Compression::Raw).unwrap();
+            assert_eq!(document.serialized_len(), bytes.len(), "{edit}");
+            assert!(document.eq_bytes(&bytes), "{edit}");
+            assert!(!document.eq_bytes(&bytes[1..]), "{edit}");
+            assert_eq!(edit == "structural", length != 0 && bytes.len() != length, "{edit}");
+            length = bytes.len();
+            assert_eq!(
+                digest::digest_document(document, &cameras).unwrap(),
+                digest::digest_blend(&bytes, &cameras).unwrap(),
+                "{edit}"
+            );
+            assert_eq!(
+                digest::digest_document_ids(document).unwrap(),
+                digest::digest_blend_ids(&bytes).unwrap(),
+                "{edit}"
+            );
+            assert_eq!(
+                digest::sequence_document_digest(document).unwrap(),
+                digest::sequence_digest(&bytes).unwrap(),
+                "{edit}"
+            );
+            assert_eq!(
+                digest::sequence_camera_document_digests(document).unwrap().for_camera("Camera"),
+                digest::sequence_camera_digests(&bytes).unwrap().for_camera("Camera"),
+                "{edit}"
+            );
+            assert_eq!(
+                digest::producer_document_digest(document).unwrap(),
+                digest::digest_exact(&digest::ExactSave::from(&bytes[..]), &[], true)
+                    .unwrap()
+                    .global,
+                "{edit}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_is_digested_for_shots_as_its_blocks() {
+        let mut h = Harness::factory();
+        let path = h.path("packed.blend");
+        h.ok("session.save", json!({"path": path, "compress": true}));
+        h.ok("session.open", json!({"path": path}));
+        let bytes = h.engine.document().to_bytes(ba_blend::Compression::Raw).unwrap();
+        let cameras = camera_names(&h.engine).unwrap();
+        assert_eq!(
+            crate::shots::scene_digest(&h.engine, &cameras).unwrap(),
+            crate::blend_digest::digest_blend(&bytes, &cameras).unwrap()
+        );
+    }
+
+    #[test]
     fn a_refused_legacy_file_does_not_replace_the_session_digest() {
         let mut h = Harness::factory();
         let path = h.dir.path().join("legacy.blend");

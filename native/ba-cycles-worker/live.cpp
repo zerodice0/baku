@@ -19,6 +19,9 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#if defined(__GLIBC__)
+#  include <malloc.h>
+#endif
 
 namespace ba
 {
@@ -227,13 +230,13 @@ struct Stream final : OutputDriver {
 void bake_request(const Request &job, SessionParams params, const fs::path &scratch)
 {
   auto descriptor = load(job.scene);
-  auto arena = load(job.arena);
-  Store store(descriptor, arena);
-  require(job.revision == store.revision, "control/BSG1 revision mismatch");
+  auto arena = MappedArena::open(job.arena);
+  std::optional<Store> store(std::in_place, descriptor, arena.bytes());
+  require(job.revision == store->revision, "control/BSG1 revision mismatch");
   SceneParams scene_params;
   scene_params.use_texture_cache = false;
   scene_params.bvh_type = BVH_TYPE_STATIC;
-  if (store.has_osl_asset()) {
+  if (store->has_osl_asset()) {
 #ifdef WITH_OSL
     scene_params.shadingsystem = SHADINGSYSTEM_OSL;
 #else
@@ -244,7 +247,10 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles bake device initialization failed");
   Sync sync;
-  auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height, false, false);
+  auto settings = populate(*session.scene, *store, scratch, sync, job.width, job.height, false, false);
+  // Cycles owns copies of everything now.
+  store.reset();
+  arena = {};
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
   BakeOptions bake_opts;
@@ -298,7 +304,7 @@ void render(std::unique_ptr<Session> &current, SessionParams params, SceneParams
     std::optional<Store> store;
     if (!stream || !stream->reusable(request)) {
       descriptor = load(request.scene);
-      auto arena = std::make_shared<const std::vector<uint8_t>>(load(request.arena));
+      auto arena = std::make_shared<const MappedArena>(MappedArena::retain(request.arena));
       store.emplace(descriptor, arena, &resident_slabs, request.delta_arena);
       require(request.revision == store->revision, "control/BSG1 revision mismatch");
       const bool osl = store->has_osl_asset();
@@ -335,6 +341,16 @@ void render(std::unique_ptr<Session> &current, SessionParams params, SceneParams
     out.request = std::move(request);
     std::unique_ptr<ExternalLease> lease;
     out.prepare(scratch, params, store ? &*store : nullptr);
+    if (store) {
+      // The Store views the arenas, so it goes before they move or leave memory.
+      store.reset();
+      Store::compact_resident(resident_slabs, scratch.string());
+      Store::release_resident_pages(resident_slabs);
+#if defined(__GLIBC__)
+      if (out.sync.changes.meshes || out.sync.changes.structural)
+        (void)malloc_trim(0);
+#endif
+    }
     if (!out.request.lease.empty()) {
       auto &actor = out.sync.target(out.request.lease_object);
       auto &shape = out.sync.shapes.at(actor.mesh);
@@ -358,6 +374,10 @@ void render(std::unique_ptr<Session> &current, SessionParams params, SceneParams
       std::lock_guard lock(mail.lifecycle);
       mail.running = nullptr;
     }
+#if defined(__GLIBC__)
+    if (out.sync.changes.meshes || out.sync.changes.structural)
+      (void)malloc_trim(0);
+#endif
     if (out.error)
       std::rethrow_exception(out.error);
     if (session.progress.get_error())

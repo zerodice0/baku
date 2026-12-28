@@ -202,6 +202,70 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
     render_executor::install(None);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_warm_lane_takes_cycles_renders_instead_of_this_process() {
+    let author = NativeEngine::new().unwrap();
+    let mut cmd = Command::new("cat");
+    cmd.stdout(Stdio::null());
+    let mut local = Local::new(&Default::default());
+    local.lane = Some(Lane::spawn(cmd, None).unwrap());
+    let direct = local.begin_direct(&author, &BaConfig::default(), None);
+    assert!(direct.unwrap().is_none());
+    assert!(local.lane.is_some() && locked(&local.direct).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancelled_render_stops_waiting_for_a_permit_and_for_a_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let author = NativeEngine::new().unwrap();
+    let cancel_soon = |run: &mut dyn FnMut()| {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let canceller = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        let started = Instant::now();
+        jobs::with_request_cancel(flag, run);
+        canceller.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+    };
+
+    // Another process's render holds the only permit.
+    let config = BaConfig {
+        max_gpu_sessions: 1,
+        gpu_slot_prefix: Some(tmp.path().join("slot")),
+        cycles_device: "AUTO".into(),
+        ..Default::default()
+    };
+    let _held =
+        ba_supervisor::Permit::acquire_with_prefix(1, &ba_supervisor::gpu_slot_prefix(&config))
+            .unwrap();
+    let mut local = Local::new(&Default::default());
+    cancel_soon(&mut || {
+        let err = local.begin_direct(&author, &config, None).err().unwrap();
+        assert_eq!(err.code, ErrorCode::JobCancelled, "{err:?}");
+    });
+    assert!(locked(&local.direct).is_none());
+
+    // A worker that never answers, holding its pipes open.
+    cancel_soon(&mut || {
+        let err = probe_output(Command::new("sleep").arg("60"), failure).unwrap_err();
+        assert_eq!(err.code, ErrorCode::JobCancelled, "{err:?}");
+    });
+    let out = probe_output(
+        Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]),
+        failure,
+    )
+    .unwrap();
+    assert_eq!((&out.stdout[..], &out.stderr[..]), (&b"out\n"[..], &b"err\n"[..]));
+    assert_eq!(out.status.code(), Some(3));
+}
+
 /// A live lane is silent from Blender's side while it reserves, waits behind
 /// another render or works on one long sample. Drive the real writer and the
 /// real reader over the private socket through each of those states, then

@@ -197,6 +197,14 @@ impl SessionState {
         Self::with_dir(session_id, dir, owner)
     }
 
+    /// State of a render of a private copy of a session's document: like a renderer process's
+    /// session it publishes files into `scratch_dir` and never commits edits.
+    pub(crate) fn render_replica(scratch_dir: PathBuf) -> Self {
+        let mut state = Self::with_dir("render".into(), scratch_dir, None);
+        state.render_replica = true;
+        state
+    }
+
     /// A session whose snapshot dir is `dir`, which this process already owns.
     pub fn in_dir(session_id: impl Into<String>, dir: OwnedDir) -> Self {
         Self::with_dir(session_id.into(), dir.path().to_path_buf(), Some(dir))

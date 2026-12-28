@@ -6758,11 +6758,8 @@ fn freeze_sequence_with(
                     ctx.state.digest_cache.hits += 1;
                     digests.for_camera(cam)
                 } else {
-                    let local = ctx
-                        .engine
-                        .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
-                        .map_err(map_err)?;
-                    let digests = crate::blend_digest::sequence_camera_digests(&local)
+                    let document = ctx.engine.document_for_save().map_err(map_err)?;
+                    let digests = crate::blend_digest::sequence_camera_document_digests(document)
                         .map_err(anyhow::Error::msg)?;
                     let out = digests.for_camera(cam);
                     ctx.state.digest_cache.sequence_cameras = Some((stamp, digests));
@@ -6775,12 +6772,9 @@ fn freeze_sequence_with(
                 ctx.state.digest_cache.hits += 1;
                 digest
             } else {
-                let local = ctx
-                    .engine
-                    .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
-                    .map_err(map_err)?;
-                let digest =
-                    crate::blend_digest::sequence_digest(&local).map_err(anyhow::Error::msg)?;
+                let document = ctx.engine.document_for_save().map_err(map_err)?;
+                let digest = crate::blend_digest::sequence_document_digest(document)
+                    .map_err(anyhow::Error::msg)?;
                 ctx.state.digest_cache.sequence = Some((stamp, digest));
                 ctx.state.digest_cache.misses += 1;
                 digest
@@ -6981,7 +6975,7 @@ pub fn preflight_farm_sequence_with_mode(
 
 #[cfg(feature = "farm")]
 fn estimate_scene_upload_bytes(eng: &NativeEngine) -> u64 {
-    let mut total = eng.document().as_bytes().len() as u64;
+    let mut total = eng.document().serialized_len() as u64;
     let open_path = eng.file_path();
     if !open_path.is_empty()
         && let Ok(meta) = std::fs::metadata(&open_path)
@@ -8609,6 +8603,43 @@ fn dispatch(
     Ok(result)
 }
 
+/// Whether this process may render a Cycles call itself instead of through a renderer lane.
+/// Sheet previews, farm work and confined scripts (a lane reads outside their confinement)
+/// keep the lane, and so do sequencer and compositor scenes: their nodes and scene strips can
+/// draw with wgpu in the rendering process, which must not be the author's. The lane also
+/// answers for unsaved UDIM tiles.
+fn direct_eligible(
+    ctx: &CommandContext<'_>,
+    p: &Value,
+    op: crate::render_executor::Operation,
+) -> Result<bool, CommandError> {
+    use crate::render_executor::Operation;
+    let sheet_preview_call = matches!(op, Operation::Sheet)
+        && p["preset"].is_null()
+        && sheet_preview(ctx.engine, p)?;
+    let farm_sequence = cfg!(feature = "farm") && ctx.config.farm && matches!(op, Operation::Sequence);
+    Ok(!sheet_preview_call
+        && !farm_sequence
+        && p["worker"].is_null()
+        && !vse::enabled(ctx.engine)
+        && !passes::has_compositor(ctx.engine)
+        && !crate::render_bake::has_dirty_tiles(ctx.engine)
+        && !file_scope::jailed())
+}
+
+/// Puts this process's Cycles device choice back when a direct render, which selects one as a
+/// renderer process does, is done.
+pub(crate) fn keep_cycles_device() -> impl Drop {
+    DeviceOverride {
+        previous: last_cycles_device(),
+        previous_reason: cycles_device_reason(),
+        previous_gpu: None,
+        previous_raster: None,
+        scene_checkpoint: None,
+        active: true,
+    }
+}
+
 /// Choose a process without enumerating devices in the editor. If the replica
 /// cannot start because no Cycles GPU is usable, an AUTO scene render can use
 /// the author's CPU instead. An explicitly requested GPU or preview cannot.
@@ -8691,7 +8722,10 @@ fn dispatch_render(
             } else if overlay_active {
                 None
             } else {
-                Some(render_executor::dispatch(ctx, op, p))
+                let direct = (scene_cycles && direct_eligible(ctx, p, op)?)
+                    .then(|| render_executor::dispatch_direct(ctx, op, p, local))
+                    .flatten();
+                Some(direct.unwrap_or_else(|| render_executor::dispatch(ctx, op, p)))
             };
             match outcome {
                 Some(Err(err))
