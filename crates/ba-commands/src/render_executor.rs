@@ -3,11 +3,21 @@
 //! Local lanes use private exact-save files; a remote executor seals these into
 //! an immutable bundle and materializes its results before returning.
 use crate::CommandContext;
+use crate::handlers::{gpu, jobs};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, ProgressEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{cell::RefCell, path::PathBuf, time::Instant};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Operation {
@@ -124,6 +134,25 @@ impl Outcome {
     }
 }
 
+/// Progress deadline of one direct render.
+pub trait RenderWatch: Send {
+    /// A progress report of the render; `queued` while it waits for GPU admission or kernels.
+    fn progress(&mut self, event: &ProgressEvent, queued: bool);
+    /// The frames the render still has to draw.
+    fn plan(&mut self, frames: Vec<i32>);
+    /// The error a render past its deadline fails with, None while it is within it.
+    fn expired(&self, worker_pid: Option<u32>) -> Option<CommandError>;
+}
+
+/// A Cycles render this process runs itself, through the ba-cycles-worker child, instead of
+/// sending the document to a renderer process.
+pub struct Direct {
+    /// A private copy of the author's document (`NativeEngine::render_candidate`), with GPU
+    /// rendering enabled and the warm worker installed.
+    pub engine: NativeEngine,
+    pub watch: Box<dyn RenderWatch>,
+}
+
 /// The local implementation leases a process through the owning actor.
 /// A remote backend maps the same revision and operation to a sealed
 /// bundle; Task and its host paths are deliberately not a network protocol.
@@ -135,6 +164,19 @@ pub trait RenderExecutor {
     fn configure(&mut self, device: &str) -> Result<(), CommandError>;
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError>;
     fn tick(&mut self);
+    /// Lease what a Cycles render of `author` needs to run in this process. None: render it
+    /// through the lane (the default, and whenever a renderer process is already warm).
+    fn begin_direct(
+        &mut self,
+        _author: &NativeEngine,
+        _config: &BaConfig,
+        _frames: Option<(i32, i32)>,
+    ) -> Result<Option<Direct>, CommandError> {
+        Ok(None)
+    }
+    /// Return the lease of [`Self::begin_direct`]. `keep_worker` is false when the worker's
+    /// render was stopped or its GPU device failed, so it must not render again.
+    fn end_direct(&mut self, _engine: NativeEngine, _keep_worker: bool) {}
     /// The identity of the renderer that last ran a task for this session (GPU, driver, compute
     /// runtimes, Cycles devices), as that renderer reported it; None before the first. Never
     /// reserves or starts a renderer.
@@ -256,6 +298,277 @@ struct Phases {
 
 fn since(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Run `render` under the job scope a renderer process would give it: progress reaches the
+/// caller's job and the deadline, cancellation stops it, and a stall fails it. The second
+/// value is that stall.
+fn run_watched(
+    watch: Box<dyn RenderWatch>,
+    engine: &mut NativeEngine,
+    render: impl FnOnce(&mut NativeEngine) -> Result<Value, CommandError>,
+) -> (Result<Value, CommandError>, Option<CommandError>) {
+    /// How often a cancellation or the deadline is looked at.
+    const POLL: Duration = Duration::from_millis(20);
+    let outer = jobs::current_scope();
+    let cancelled = outer.as_ref().map(|job| job.cancel_handle());
+    let is_set = |flag: &Option<Arc<AtomicBool>>| {
+        flag.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
+    // Its own flag, so that a stall stops the render without cancelling the caller's job.
+    let stop = Arc::new(AtomicBool::new(is_set(&cancelled)));
+    let watch = Arc::new(Mutex::new(watch));
+    let job_id = outer
+        .as_ref()
+        .map_or_else(|| "render".to_owned(), |job| job.job_id.clone());
+    let (progress, plan) = (watch.clone(), watch.clone());
+    let scope = jobs::JobScope::new(job_id, stop.clone(), move |event| {
+        progress.lock().unwrap_or_else(|e| e.into_inner()).progress(
+            &event,
+            gpu::waiting().is_some() || event.stage == gpu::KERNEL_COMPILE,
+        );
+        let Some(job) = &outer else { return };
+        if event.stage == "render" || event.stage == crate::handlers::render::CACHE_HIT_STAGE {
+            job.record_frame_stage(
+                event.frame,
+                event.frames_done,
+                event.total_frames,
+                event.progress,
+                &event.stage,
+            );
+        } else {
+            job.record_progress(
+                event.frames_done,
+                event.total_frames,
+                event.progress,
+                &event.stage,
+            );
+        }
+    })
+    .with_frame_plan(move |pending| {
+        plan.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .plan(pending.to_vec());
+    });
+    let token = engine.cancel_token();
+    let (done, finished) = mpsc::channel::<()>();
+    std::thread::scope(|threads| {
+        let monitor = threads.spawn(move || {
+            let mut stall = None;
+            while finished.recv_timeout(POLL) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if stall.is_none() {
+                    stall = watch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .expired(gpu::direct_worker_pid());
+                }
+                // Repeated: a render that starts after one cancel call does not see it.
+                if stall.is_some() || is_set(&cancelled) {
+                    stop.store(true, Ordering::SeqCst);
+                    token.cancel();
+                }
+            }
+            stall
+        });
+        let result = jobs::with_job_scope(Arc::new(scope), || render(engine));
+        drop(done);
+        let stall = monitor
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (result, stall)
+    })
+}
+
+/// A running direct render. Returns its lease however the render ends; one that unwinds
+/// leaves a worker nobody may use again.
+struct Leased {
+    engine: Option<NativeEngine>,
+    observer: Option<fn(Option<u32>)>,
+    keep_worker: bool,
+}
+
+impl Drop for Leased {
+    fn drop(&mut self) {
+        ba_core::dom::render::observe_cycles_worker(self.observer);
+        let Some(engine) = self.engine.take() else {
+            return;
+        };
+        EXECUTOR.with_borrow_mut(|slot| {
+            if let Some(executor) = slot.as_deref_mut() {
+                executor.end_direct(engine, self.keep_worker);
+                executor.tick();
+            }
+        });
+    }
+}
+
+/// Render a `CYCLES` call in this process against a private copy of the document, through
+/// the isolated ba-cycles-worker child, without saving `.render.blend` for a renderer process
+/// that would hold the scene a second time. The author engine is only read. None: the
+/// executor renders this call through its lane.
+pub fn dispatch_direct(
+    ctx: &mut CommandContext<'_>,
+    op: Operation,
+    params: &Value,
+    local: impl Fn(&mut CommandContext<'_>, &Value) -> Result<Value, CommandError>,
+) -> Option<Result<Value, CommandError>> {
+    let started = Instant::now();
+    if let Err(error) = ctx
+        .state
+        .inputs
+        .refresh(ctx.engine)
+        .and_then(|()| ctx.state.inputs.verify_render())
+    {
+        return Some(Err(error));
+    }
+    let inputs_ms = since(started);
+
+    let requested = params["device"].as_str().unwrap_or("AUTO").to_ascii_uppercase();
+    let mut config = ctx.config.clone();
+    config.cycles_device =
+        render_device_preference(&ctx.config.cycles_device, &requested).to_owned();
+    let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
+
+    let renderer_before = identity().flatten();
+    let initial_tile_cap = ctx.state.metal_tile_cap;
+    let mut active_tile_cap = initial_tile_cap;
+    let scratch = ctx.state.scratch_dir.clone();
+    crate::handlers::render::metal_watchdog::cleanup_resume(&scratch);
+    let _device = crate::handlers::render::keep_cycles_device();
+
+    let mut reserve_ms = 0.0f64;
+    let mut worker_ms = 0.0f64;
+    let mut retry_index = 0usize;
+    let result = loop {
+        // Renders are not charged to a script's budget: one that is spent now was spent before.
+        if crate::handlers::script::budget_expired() {
+            break Err(CommandError::new(
+                ErrorCode::Timeout,
+                "script.run exhausted its budget during GPU rendering",
+            ));
+        }
+        let reserve_started = Instant::now();
+        // Not through `using`: its tick could retire the lease it just took.
+        let begun = EXECUTOR.with_borrow_mut(|slot| {
+            slot.as_deref_mut()
+                .map_or(Ok(None), |e| e.begin_direct(ctx.engine, &config, frames))
+        });
+        reserve_ms += since(reserve_started);
+        let Direct { engine, watch } = match begun {
+            Ok(Some(direct)) => direct,
+            Ok(None) => return None,
+            Err(error) => break Err(error),
+        };
+        // The render runs with the executor free, so a nested render can reach it.
+        let run_started = Instant::now();
+        let mut lease = Leased {
+            engine: Some(engine),
+            observer: ba_core::dom::render::observe_cycles_worker(Some(gpu::direct_worker)),
+            keep_worker: false,
+        };
+        let Some(engine) = lease.engine.as_mut() else {
+            unreachable!("installed above")
+        };
+        let mut state = crate::SessionState::render_replica(scratch.clone());
+        // Keyed by content and by revision, so what one render kept serves the next one's
+        // private state.
+        state.producer_generation = ctx.state.producer_generation;
+        state.shot_tiles = std::mem::take(&mut ctx.state.shot_tiles);
+        state.digest_cache = std::mem::take(&mut ctx.state.digest_cache);
+        let (outcome, stall) = match crate::render_flush::prepare(engine) {
+            Err(error) => (Err(error), None),
+            Ok(()) => run_watched(watch, engine, |engine| {
+                let mut config = config.clone();
+                let settings = gpu::settings(&config, true);
+                let mut inner = CommandContext {
+                    engine,
+                    state: &mut state,
+                    config: &mut config,
+                    registry: ctx.registry,
+                    registered_commands: ctx.registered_commands,
+                };
+                crate::handlers::render::metal_watchdog::with_tile_cap(active_tile_cap, || {
+                    gpu::run_isolated(settings, || local(&mut inner, params))
+                })
+            }),
+        };
+        ctx.state.shot_tiles = std::mem::take(&mut state.shot_tiles);
+        ctx.state.digest_cache = std::mem::take(&mut state.digest_cache);
+        worker_ms += since(run_started);
+
+        let cancelled = jobs::is_cancelled();
+        let watchdog = outcome
+            .as_ref()
+            .err()
+            .is_some_and(crate::handlers::render::metal_watchdog::is_metal_watchdog_error);
+        lease.keep_worker = !watchdog && !cancelled && stall.is_none();
+        drop(lease);
+        match outcome {
+            Ok(value) => break Ok(value),
+            Err(_) if cancelled => {
+                break Err(CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "GPU render cancelled",
+                ));
+            }
+            Err(error) => {
+                if let Some(stall) = stall {
+                    // Logged here: the render captured this process's stderr.
+                    eprintln!("[baku] {}", stall.message);
+                    break Err(stall);
+                }
+                if watchdog
+                    && let Some(cap) = crate::handlers::render::metal_watchdog::retry_tile_cap(
+                        initial_tile_cap,
+                        retry_index,
+                    )
+                {
+                    eprintln!(
+                        "[baku] macOS Metal watchdog reset detected; respawning fresh \
+                         worker with tile_size={cap} (retry {})",
+                        retry_index + 1
+                    );
+                    active_tile_cap = Some(cap);
+                    retry_index += 1;
+                    continue;
+                }
+                break Err(error);
+            }
+        }
+    };
+
+    crate::handlers::render::metal_watchdog::cleanup_resume(&scratch);
+    if renderer_before.is_some() && identity().flatten() != renderer_before {
+        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+    }
+    eprintln!(
+        "[baku] render {op:?} {}: inputs {inputs_ms:.2} reserve {reserve_ms:.2} patch - stage - \
+         worker {worker_ms:.2} ms",
+        if result.is_ok() { "direct" } else { "failed" },
+    );
+    Some(match result {
+        Ok(value) => {
+            ctx.state.metal_tile_cap = active_tile_cap;
+            Ok(value)
+        }
+        Err(error) => {
+            sweep_frames(op, params);
+            Err(error)
+        }
+    })
+}
+
+/// Drop what a failed sequence left unpublished.
+fn sweep_frames(op: Operation, params: &Value) {
+    if !matches!(op, Operation::Sequence) {
+        return;
+    }
+    if let Some(dir) = params["out_dir"].as_str().filter(|s| !s.is_empty()) {
+        ba_frames::sweep(std::path::Path::new(dir));
+    }
+    if let Some(store) = ba_frames::Store::from_env() {
+        store.sweep();
+    }
 }
 
 pub fn dispatch(
@@ -502,14 +815,7 @@ fn dispatch_timed(
             reply
         }
         Err(err) => {
-            if matches!(op, Operation::Sequence) {
-                if let Some(dir) = params["out_dir"].as_str().filter(|s| !s.is_empty()) {
-                    ba_frames::sweep(std::path::Path::new(dir));
-                }
-                if let Some(store) = ba_frames::Store::from_env() {
-                    store.sweep();
-                }
-            }
+            sweep_frames(op, params);
             Err(err)
         }
     }
@@ -605,6 +911,353 @@ mod metal_watchdog_tests {
     const VICTIM: &str = "Command buffer not completed. status = 5. \
         (PSO_GENERIC.integrator_intersect_shadow): Error Domain=MTLCommandBufferErrorDomain \
         Code=1 \"Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)\"";
+
+    struct NoDeadline;
+    impl RenderWatch for NoDeadline {
+        fn progress(&mut self, _: &ProgressEvent, _: bool) {}
+        fn plan(&mut self, _: Vec<i32>) {}
+        fn expired(&self, _: Option<u32>) -> Option<CommandError> {
+            None
+        }
+    }
+
+    /// Expires once the render has reported a frame.
+    #[derive(Default)]
+    struct AfterFirstFrame(bool);
+    impl RenderWatch for AfterFirstFrame {
+        fn progress(&mut self, _: &ProgressEvent, _: bool) {
+            self.0 = true;
+        }
+        fn plan(&mut self, _: Vec<i32>) {}
+        fn expired(&self, _: Option<u32>) -> Option<CommandError> {
+            self.0
+                .then(|| CommandError::new(ErrorCode::Timeout, "stalled"))
+        }
+    }
+
+    /// Runs renders in this process; its lane must never be used.
+    struct DirectMock {
+        events: Arc<Mutex<Vec<String>>>,
+        watch: fn() -> Box<dyn RenderWatch>,
+    }
+    impl DirectMock {
+        fn new(events: &Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                events: events.clone(),
+                watch: || Box::new(NoDeadline),
+            }
+        }
+    }
+    impl RenderExecutor for DirectMock {
+        fn begin_direct(
+            &mut self,
+            author: &NativeEngine,
+            _config: &BaConfig,
+            _frames: Option<(i32, i32)>,
+        ) -> Result<Option<Direct>, CommandError> {
+            let mut engine = author.render_candidate(&mut Default::default()).unwrap();
+            engine.set_gpu_enabled(true);
+            self.events.lock().unwrap().push("begin".into());
+            Ok(Some(Direct {
+                engine,
+                watch: (self.watch)(),
+            }))
+        }
+        fn end_direct(&mut self, _engine: NativeEngine, keep_worker: bool) {
+            self.events.lock().unwrap().push(format!("end:{keep_worker}"));
+        }
+        fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+            panic!("a direct render must not reserve a renderer process");
+        }
+        fn configure(&mut self, _device: &str) -> Result<(), CommandError> {
+            Ok(())
+        }
+        fn execute(&mut self, _task: Task) -> Result<Outcome, CommandError> {
+            panic!("a direct render must not execute a staged task");
+        }
+        fn tick(&mut self) {}
+        fn identity(&self) -> Option<Value> {
+            None
+        }
+    }
+
+    #[test]
+    fn direct_cycles_skips_render_blend_acquires_gpu_slot_and_retries_watchdog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = crate::SessionState::new("direct-cycles-test");
+        state.scratch_dir = tmp.path().join("scratch");
+        let mut config = BaConfig {
+            gpu_slots: 1,
+            gpu_min_free_mib: 0,
+            gpu_slot_prefix: Some(tmp.path().join("slot")),
+            ..Default::default()
+        };
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        install(Some(Box::new(DirectMock::new(&events))));
+
+        let attempts = std::cell::Cell::new(0usize);
+        // Inside an outer CPU-author scope, as `HandlerRegistry` dispatch is.
+        let out = gpu::run_command(None, || {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            dispatch_direct(&mut ctx, Operation::Frame, &serde_json::json!({}), |ctx, _| {
+                assert!(ctx.engine.gpu_enabled());
+                assert!(ctx.state.render_replica);
+                gpu::acquire()?;
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n == 0 {
+                    Err(CommandError::new(ErrorCode::BlenderError, IMPACTING))
+                } else {
+                    Ok(serde_json::json!({"ok": true}))
+                }
+            })
+            .expect("the executor takes direct renders")
+        })
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert!(out.get("gpu_slot").is_some(), "{out}");
+        assert!(out.get("gpu_wait_ms").is_some(), "{out}");
+        assert!(!eng.gpu_enabled(), "the author stays CPU-only");
+        assert!(!state.scratch_dir.join(".render.blend").exists());
+        assert_eq!(state.metal_tile_cap, Some(512));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["begin", "end:false", "begin", "end:true"]
+        );
+
+        // Cancellation stops at once, without the watchdog's retry.
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tries = std::cell::Cell::new(0usize);
+        let err = jobs::with_request_cancel(flag, || {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            dispatch_direct(&mut ctx, Operation::Frame, &serde_json::json!({}), |_, _| {
+                tries.set(tries.get() + 1);
+                Err(CommandError::new(ErrorCode::BlenderError, IMPACTING))
+            })
+            .expect("the executor takes direct renders")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::JobCancelled);
+        assert_eq!(tries.get(), 1);
+    }
+
+    #[test]
+    fn direct_renders_keep_their_shot_tiles_and_return_the_lease_when_they_panic() {
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = crate::SessionState::new("direct-tiles-test");
+        let mut config = BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        install(Some(Box::new(DirectMock::new(&events))));
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut config,
+            registry: &specs,
+            registered_commands: &registered,
+        };
+        for kept in 0..2 {
+            dispatch_direct(&mut ctx, Operation::Sheet, &serde_json::json!({}), |ctx, _| {
+                assert_eq!(ctx.state.shot_tiles.len(), kept);
+                crate::native_core_ops::session::cached_sequence_digest(ctx.engine, ctx.state, None)
+                    .unwrap();
+                let digests = &ctx.state.digest_cache;
+                assert_eq!((digests.hits, digests.misses), (kept as u64, 1));
+                let tile = crate::shots::CachedTile {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0; 4],
+                };
+                ctx.state.shot_tiles.insert(kept as u64, tile);
+                Ok(Value::Null)
+            })
+            .expect("the executor takes direct renders")
+            .unwrap();
+        }
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatch_direct(&mut ctx, Operation::Frame, &serde_json::json!({}), |_, _| {
+                panic!("a defect in the renderer")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["begin", "end:true", "begin", "end:true", "begin", "end:false"]
+        );
+        assert!(ba_core::dom::render::observe_cycles_worker(None).is_none());
+    }
+
+    #[test]
+    fn a_direct_render_leaves_the_author_document_as_it_was() {
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        eng.frame_set_subframe(3, 0.25).unwrap();
+        let before = eng.checkpoint();
+        let authored = eng.authored_rev();
+        let cache = eng.eval_cache_stats();
+        let bytes = eng.file_save_exact_bytes("unused.blend").unwrap();
+        let mut state = crate::SessionState::new("direct-isolation-test");
+        let mut config = BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        install(Some(Box::new(DirectMock::new(&events))));
+        for fails in [false, true] {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            let result =
+                dispatch_direct(&mut ctx, Operation::Frame, &serde_json::json!({}), |ctx, _| {
+                    // What a render does to its engine, left unrestored.
+                    ctx.engine.frame_set_for_render(7).unwrap();
+                    ctx.engine
+                        .rna_set_bool("scene.render.film_transparent", true)
+                        .unwrap();
+                    ctx.engine.flush_deferred().unwrap();
+                    ctx.state.dirty = true;
+                    if fails {
+                        Err(CommandError::new(ErrorCode::BlenderError, "device lost"))
+                    } else {
+                        Ok(serde_json::json!({"ok": true}))
+                    }
+                })
+                .expect("the executor takes direct renders");
+            assert_eq!(result.is_err(), fails);
+            assert!(!eng.changed_since(&before));
+            assert_eq!(eng.authored_rev(), authored);
+            assert_eq!((eng.frame(), eng.subframe()), (3, 0.25));
+            assert_eq!(eng.eval_cache_stats(), cache);
+            assert_eq!(eng.file_save_exact_bytes("unused.blend").unwrap(), bytes);
+            assert!(!state.dirty);
+        }
+    }
+
+    #[test]
+    fn a_direct_render_sees_deferred_edits_without_publishing_them_for_the_author() {
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        let published = eng.snapshot().root();
+        eng.defer_edit_no_flush(|e| e.rna_set_bool("scene.render.film_transparent", true))
+            .unwrap();
+        eng.defer_edit_no_flush(|e| e.frame_set_for_render(5)).unwrap();
+        let mut state = crate::SessionState::new("direct-deferred-test");
+        let mut config = BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        install(Some(Box::new(DirectMock::new(&events))));
+        let pending = eng.is_dirty();
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut config,
+            registry: &specs,
+            registered_commands: &registered,
+        };
+        let seen = dispatch_direct(&mut ctx, Operation::Frame, &serde_json::json!({}), |ctx, _| {
+            Ok(serde_json::json!({
+                "frame": ctx.engine.snapshot().root_record().frame,
+                "transparent": ctx.engine.rna_get_json("scene.render.film_transparent").unwrap(),
+            }))
+        })
+        .expect("the executor takes direct renders")
+        .unwrap();
+        assert_eq!(seen["frame"], 5);
+        assert_eq!(seen["transparent"], "true");
+        assert_eq!(eng.is_dirty(), pending);
+        let after = eng.snapshot();
+        assert_eq!(after.root_record().frame, 5);
+        assert_ne!(after.root(), published);
+    }
+
+    #[test]
+    fn a_stalled_or_cancelled_direct_render_stops_and_drops_its_worker() {
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = crate::SessionState::new("direct-stall-test");
+        let mut config = BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(jobs::JobScope::new("job", job_cancel.clone(), move |e| {
+            seen.lock().unwrap().push((e.stage, e.frame));
+        }));
+        // A renderer that never answers again: only the stop ends the wait.
+        let hang = |_: &mut CommandContext<'_>, _: &Value| {
+            jobs::current_scope()
+                .unwrap()
+                .record_frame_stage(4, 1, 2, 0.5, "render");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !jobs::is_cancelled() {
+                assert!(Instant::now() < deadline, "the render was never stopped");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(CommandError::new(ErrorCode::BlenderError, "stopped"))
+        };
+        let mut run = |state: &mut crate::SessionState| {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            dispatch_direct(&mut ctx, Operation::Sheet, &serde_json::json!({}), hang)
+                .expect("the executor takes direct renders")
+        };
+
+        install(Some(Box::new(DirectMock {
+            events: events.clone(),
+            watch: || Box::new(AfterFirstFrame::default()),
+        })));
+        let err = jobs::with_job_scope(job.clone(), || run(&mut state)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
+        assert!(!job.cancel_flag(), "a stall is not a cancellation");
+        assert_eq!(*progress.lock().unwrap(), vec![("render".to_owned(), 4)]);
+
+        install(Some(Box::new(DirectMock::new(&events))));
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            job_cancel.store(true, Ordering::SeqCst);
+        });
+        let err = jobs::with_job_scope(job, || run(&mut state)).unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(err.code, ErrorCode::JobCancelled, "{err:?}");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["begin", "end:false", "begin", "end:false"]
+        );
+    }
 
     #[test]
     fn metal_watchdog_retries_with_fresh_worker_ladder_and_remembers_tile_cap() {

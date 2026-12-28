@@ -103,7 +103,18 @@ pub fn without_external_reads<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Whether an evaluation may read files outside the document. A refusal counts as a lookup:
+/// the same document evaluates differently once reads are allowed again.
 pub(in crate::blend_bridge) fn external_reads_allowed() -> bool {
+    let allowed = DISK_ALLOWED.get();
+    if !allowed {
+        note_external_lookup();
+    }
+    allowed
+}
+
+/// [`external_reads_allowed`] for a caller that may not need a file at all.
+pub(in crate::blend_bridge) fn disk_allowed() -> bool {
     DISK_ALLOWED.get()
 }
 
@@ -722,7 +733,7 @@ fn bake_source<'a>(
     }
     let target = row.int("bake_target");
     let disk = target == 2 || (target == 0 && modifier.int("bake_target") == 2);
-    if disk && DISK_ALLOWED.get() {
+    if disk && external_reads_allowed() {
         let root = disk_dir(modifier, row, dir?)?;
         if external_metadata(root.join("meta")).is_ok_and(|meta| meta.is_dir()) {
             return Some((BakeSource::Disk(root), still));

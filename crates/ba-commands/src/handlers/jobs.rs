@@ -334,6 +334,11 @@ impl JobScope {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    /// The flag that cancels this job, for a thread that outlives a borrow of the scope.
+    pub(crate) fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     /// Record one rendered frame and publish it.
     pub fn record_frame(&self, frame: i32, frames_done: i32, total_frames: i32, progress: f32) {
         self.record_frame_stage(frame, frames_done, total_frames, progress, "render");

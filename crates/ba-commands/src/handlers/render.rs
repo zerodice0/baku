@@ -8603,6 +8603,43 @@ fn dispatch(
     Ok(result)
 }
 
+/// Whether this process may render a Cycles call itself instead of through a renderer lane.
+/// Sheet previews, farm work and confined scripts (a lane reads outside their confinement)
+/// keep the lane, and so do sequencer and compositor scenes: their nodes and scene strips can
+/// draw with wgpu in the rendering process, which must not be the author's. The lane also
+/// answers for unsaved UDIM tiles.
+fn direct_eligible(
+    ctx: &CommandContext<'_>,
+    p: &Value,
+    op: crate::render_executor::Operation,
+) -> Result<bool, CommandError> {
+    use crate::render_executor::Operation;
+    let sheet_preview_call = matches!(op, Operation::Sheet)
+        && p["preset"].is_null()
+        && sheet_preview(ctx.engine, p)?;
+    let farm_sequence = cfg!(feature = "farm") && ctx.config.farm && matches!(op, Operation::Sequence);
+    Ok(!sheet_preview_call
+        && !farm_sequence
+        && p["worker"].is_null()
+        && !vse::enabled(ctx.engine)
+        && !passes::has_compositor(ctx.engine)
+        && !crate::render_bake::has_dirty_tiles(ctx.engine)
+        && !file_scope::jailed())
+}
+
+/// Puts this process's Cycles device choice back when a direct render, which selects one as a
+/// renderer process does, is done.
+pub(crate) fn keep_cycles_device() -> impl Drop {
+    DeviceOverride {
+        previous: last_cycles_device(),
+        previous_reason: cycles_device_reason(),
+        previous_gpu: None,
+        previous_raster: None,
+        scene_checkpoint: None,
+        active: true,
+    }
+}
+
 /// Choose a process without enumerating devices in the editor. If the replica
 /// cannot start because no Cycles GPU is usable, an AUTO scene render can use
 /// the author's CPU instead. An explicitly requested GPU or preview cannot.
@@ -8685,7 +8722,10 @@ fn dispatch_render(
             } else if overlay_active {
                 None
             } else {
-                Some(render_executor::dispatch(ctx, op, p))
+                let direct = (scene_cycles && direct_eligible(ctx, p, op)?)
+                    .then(|| render_executor::dispatch_direct(ctx, op, p, local))
+                    .flatten();
+                Some(direct.unwrap_or_else(|| render_executor::dispatch(ctx, op, p)))
             };
             match outcome {
                 Some(Err(err))

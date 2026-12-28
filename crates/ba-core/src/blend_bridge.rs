@@ -1248,6 +1248,22 @@ impl EvalCache {
         Some(InitialEvaluation(Arc::new((**last).clone())))
     }
 
+    /// A cache of its own that starts from this one's last evaluation, so that a copy of the
+    /// document lowers only what it changes. Starts empty when that evaluation read files
+    /// outside the document, which can have changed since.
+    pub(crate) fn fork(&self) -> Self {
+        let fork = Self::default();
+        if !self.6.load(std::sync::atomic::Ordering::Relaxed) {
+            let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            // Copied, not shared: each cache updates its entry in place. Mesh columns,
+            // slabs and assets stay shared.
+            let last = guard.last.as_ref().filter(|last| last.external_cache_inputs.is_empty())
+                .map(|last| Arc::new((**last).clone()));
+            fork.0.lock().unwrap_or_else(|error| error.into_inner()).last = last;
+        }
+        fork
+    }
+
     pub(crate) fn seed_initial_evaluation(&self, seed: &InitialEvaluation, plan_rev: u64) {
         let mut last = (*seed.0).clone();
         last.authored_rev = Some(plan_rev);

@@ -311,7 +311,65 @@ pub fn render_preview_raster(
     ))
 }
 
+thread_local! {
+    static WORKER_OBSERVER: std::cell::Cell<Option<fn(Option<u32>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Report the Cycles worker pid of renders on this thread while they wait for frames.
+/// Returns the previous observer.
+pub fn observe_cycles_worker(observer: Option<fn(Option<u32>)>) -> Option<fn(Option<u32>)> {
+    WORKER_OBSERVER.replace(observer)
+}
+
+/// Evaluation shared by consecutive private renders of one authored document. It starts from
+/// the author's own, so a render lowers only what its settings and frames change.
+#[derive(Default)]
+pub struct RenderCache(Option<((u64, u64), Arc<crate::blend_bridge::EvalCache>)>);
+
 impl NativeEngine {
+    /// A private copy of the document for one render. It shares the authored data but owns
+    /// its published store, evaluation caches and Cycles worker, so nothing the render
+    /// evaluates or restores reaches this engine.
+    pub fn render_candidate(&self, cache: &mut RenderCache) -> Result<Self> {
+        let key = (self.authored_rev(), self.file_generation());
+        let eval = match &cache.0 {
+            Some((built, eval)) if *built == key => Arc::clone(eval),
+            _ => Arc::new(self.doc.eval_cache.fork()),
+        };
+        cache.0 = Some((key, Arc::clone(&eval)));
+        let mut candidate = self.preview_candidate();
+        // Inside a transaction an unflushed store lags the document.
+        if !self.doc.dirty {
+            candidate.store = crate::store::SceneStore::new((*self.snapshot()).clone());
+        }
+        candidate.in_transaction = false;
+        candidate.doc.cache = Arc::default();
+        // Shared with this document otherwise: an evaluation the copy publishes would
+        // mark the author's own deferred edits as published.
+        candidate.doc.lazy = Arc::default();
+        candidate.doc.eval_cache = eval;
+        if self.doc.external_reads {
+            // Files outside the document can have changed since the author read them.
+            candidate.doc.dirty = true;
+            candidate.doc.local_edits = None;
+            candidate.doc.mesh_rows = None;
+            candidate.doc.mesh_topology = None;
+            candidate.doc.plain_mesh_validated = false;
+        }
+        candidate.flush_deferred()?;
+        Ok(candidate)
+    }
+    /// Install a warm Cycles worker, pointing it at this engine's scene store.
+    pub fn set_live_renderer(&mut self, live: Option<LiveRenderer>) {
+        if let Some(live) = &live {
+            live.reattach(&self.store);
+        }
+        self.renderer = live;
+    }
+    pub fn take_live_renderer(&mut self) -> Option<LiveRenderer> {
+        self.renderer.take()
+    }
     pub fn gpu_enabled(&self) -> bool {
         self.gpu
     }
@@ -581,9 +639,18 @@ impl NativeEngine {
         while_rendering(self)?;
         let cancel = self.cancel_token();
         let start = cancel.counter();
+        let observer = WORKER_OBSERVER.get();
+        let mut observed = None;
         let result: Result<LiveFrame> = {
             let live = self.renderer.as_ref().unwrap();
             loop {
+                if let Some(observer) = observer {
+                    let pid = live.worker_pid();
+                    if pid != observed {
+                        observed = pid;
+                        observer(pid);
+                    }
+                }
                 if start != cancel.counter() || cancelled() {
                     break Err(ShimError::invalid("The render was cancelled"));
                 }

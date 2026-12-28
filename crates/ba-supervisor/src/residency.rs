@@ -55,6 +55,8 @@ pub const PARK_WAIT: Duration = Duration::from_secs(120);
 /// flock silently, so the wait looks at the slots again this often. Every real transition
 /// (park, decline, idle, drop) wakes the waiter immediately through its socket.
 const RECHECK: Duration = Duration::from_secs(1);
+/// How often a waiter asks its caller whether to give up.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 const FORMAT: u32 = 1;
 const ALLOC_FILE: &str = "alloc.lock";
@@ -79,12 +81,19 @@ pub struct Permit {
 impl Permit {
     /// A cold replica may need as much RAM as its author. Under pressure,
     /// park idle peers before loading Blender, even with a free count slot.
-    pub fn acquire_renderer(limit: usize, prefix: &Path, author_rss: u64) -> Result<Self, String> {
+    /// The wait ends with an error soon after `stopped` answers true.
+    pub fn acquire_renderer(
+        limit: usize,
+        prefix: &Path,
+        author_rss: u64,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
         acquire(
             limit,
             &residency_dir(prefix),
             Instant::now() + PARK_WAIT,
             Some(author_rss),
+            stopped,
         )
     }
 
@@ -276,7 +285,7 @@ pub fn residency_dir(prefix: &Path) -> PathBuf {
 }
 
 fn acquire_in(limit: usize, dir: &Path, deadline: Instant) -> Result<Permit, String> {
-    acquire(limit, dir, deadline, None)
+    acquire(limit, dir, deadline, None, &|| false)
 }
 
 fn acquire(
@@ -284,6 +293,7 @@ fn acquire(
     dir: &Path,
     deadline: Instant,
     reserve: Option<u64>,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Permit, String> {
     if limit == 0 || limit > MAX_GPU_SESSIONS_CEILING {
         return Err(format!(
@@ -295,7 +305,7 @@ fn acquire(
     let waiter = Waiter::register(dir, &epoch)
         .map_err(|e| format!("{CAPACITY}: cannot register residency waiter: {e}"))?;
     let mut own: Option<(usize, String)> = None;
-    let result = wait_loop(limit, dir, &epoch, &waiter, deadline, &mut own, reserve);
+    let result = wait_loop(limit, dir, &epoch, &waiter, deadline, &mut own, reserve, stopped);
     if let Some((slot, _)) = own {
         // Give up the request we wrote so no holder parks for a caller that has gone away.
         with_alloc(dir, || {
@@ -306,6 +316,7 @@ fn acquire(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_loop(
     limit: usize,
     dir: &Path,
@@ -314,6 +325,7 @@ fn wait_loop(
     deadline: Instant,
     own: &mut Option<(usize, String)>,
     reserve: Option<u64>,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Permit, String> {
     loop {
         match with_alloc(dir, || {
@@ -335,10 +347,20 @@ fn wait_loop(
                 "{CAPACITY}: all {limit} GPU residency slots are held and none was freed before the deadline"
             ));
         }
-        let slice = left.min(RECHECK);
-        waiter
-            .wait(slice)
-            .map_err(|e| format!("{CAPACITY}: waiting for a resident: {e}"))?;
+        let recheck = Instant::now() + left.min(RECHECK);
+        loop {
+            if stopped() {
+                return Err(format!("{CAPACITY}: stopped waiting for a resident"));
+            }
+            let slice = recheck.saturating_duration_since(Instant::now());
+            if slice.is_zero()
+                || waiter
+                    .wait(slice.min(STOP_POLL))
+                    .map_err(|e| format!("{CAPACITY}: waiting for a resident: {e}"))?
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -1085,7 +1107,7 @@ mod tests {
         let listener = Waiter::register(&dir, "pressure").unwrap();
         let waiter = {
             let dir = dir.clone();
-            std::thread::spawn(move || acquire(4, &dir, park(), Some(u64::MAX)))
+            std::thread::spawn(move || acquire(4, &dir, park(), Some(u64::MAX), &|| false))
         };
         signaled(&listener, || older.requested(), "oldest first");
         assert!(!busy.requested() && !newer.requested());
@@ -1095,6 +1117,22 @@ mod tests {
         let admitted = waiter.join().unwrap().unwrap();
         assert!(!busy.requested());
         drop((busy, admitted));
+    }
+
+    #[test]
+    fn a_stopped_waiter_gives_up_and_takes_its_request_back() {
+        let dir = temp("stopped");
+        let held = acquire_in(1, &dir, park()).unwrap();
+        held.idle(true);
+        let asked = std::cell::Cell::new(false);
+        let error = acquire(1, &dir, park(), None, &|| {
+            asked.set(asked.get() || held.requested());
+            asked.get()
+        })
+        .unwrap_err();
+        assert!(error.contains("stopped"), "{error}");
+        assert!(!held.requested(), "no holder parks for a caller that left");
+        assert_eq!(request_count(&dir), 0);
     }
 
     #[test]

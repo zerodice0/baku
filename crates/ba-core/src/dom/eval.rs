@@ -2141,6 +2141,53 @@ mod tests {
     }
 
     #[test]
+    fn a_render_copy_reuses_the_authors_evaluation_and_leaves_it_alone() -> Result<()> {
+        use crate::dom::render::RenderCache;
+        let (mut engine, cube, _, _, _) = material_edit_scene()?;
+        let mut cache = RenderCache::default();
+        for (round, samples) in [(0, 7), (1, 9)] {
+            // The second round starts from an edit the author has not evaluated.
+            let checkpoint = engine.checkpoint();
+            engine.defer_edit_no_flush(|engine| {
+                engine.set_json(cube, "location", serde_json::json!([1.0 + samples as f32, 0.0, 0.0]))
+            })?;
+            if round == 0 {
+                engine.validate_command_edits(&checkpoint)?;
+                engine.snapshot();
+            }
+            let (revision, frame, root) =
+                (engine.authored_rev(), engine.frame(), engine.store.head().root());
+            let (snapshots, counts) = count_eval(|| {
+                let mut copy = engine.render_candidate(&mut cache)?;
+                let first = copy.snapshot();
+                let scene = copy.active_scene()?;
+                copy.set_json(scene, "render.resolution_x", serde_json::json!(100 + samples))?;
+                let second = copy.snapshot();
+                copy.frame_set(frame + 3)?;
+                Ok([(first, None), (second, Some(copy.doc.clone())), (copy.snapshot(), Some(copy.doc))])
+            })?;
+            assert_eq!(counts.mesh_lowers, 0, "round {round}");
+            assert_ne!(snapshots[0].0.root(), snapshots[1].0.root());
+            for (snapshot, doc) in snapshots {
+                if let Some(doc) = doc.filter(|doc| doc.graph.root() == snapshot.root()) {
+                    assert_eq!(doc.lower_document(true)?.graph.root(), snapshot.root());
+                }
+            }
+            assert_eq!(engine.authored_rev(), revision);
+            assert_eq!(engine.frame(), frame);
+            assert_eq!(engine.store.head().root(), root);
+            // The author's next edit still patches its own evaluation.
+            let (_, counts) = count_eval(|| {
+                engine.set_json(cube, "location", serde_json::json!([0.0, samples as f32, 0.0]))?;
+                Ok(engine.snapshot())
+            })?;
+            assert_eq!(counts.full_lowers, 0, "round {round}");
+            assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn objects_with_equal_object_linked_slots_share_one_geometry() -> Result<()> {
         use crate::dom::Kind;
         let (mut engine, cube, mesh, red, _) = material_edit_scene()?;

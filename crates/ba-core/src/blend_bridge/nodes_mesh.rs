@@ -4273,7 +4273,7 @@ impl<'f, 'a> Interp<'f, 'a> {
                 let font = self.file.get(font).context("missing font data-block")?;
                 let directory = self.context.and_then(|ctx| ctx.simzone_dir);
                 let Some(text) = ba_blend::font::node_text_layout(
-                    &text, Some(font), directory, super::external_reads_allowed(), options,
+                    &text, Some(font), directory, simzone::disk_allowed(), options,
                 ) else { return default_value(out); };
                 if named(out, "Remainder") { return Ok(Value::Text(text.remainder)); }
                 let attrs = ["Line", "Word", "Pivot Point"].map(|name| {

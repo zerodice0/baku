@@ -46,7 +46,7 @@ use ba_supervisor::gpu_slot::{self, AcquireError, Admission, SlotRequest, VramCh
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -268,10 +268,32 @@ pub fn expected_peak_mib() -> u64 {
     }
 }
 
-/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None without NVML.
+/// The pid of the Cycles worker this process drives itself, 0 when there is none.
+static DIRECT_WORKER: AtomicU32 = AtomicU32::new(0);
+
+/// Record the Cycles worker this process drives itself, so status reports name it and its
+/// VRAM counts as this process's.
+pub fn direct_worker(pid: Option<u32>) {
+    DIRECT_WORKER.store(pid.unwrap_or(0), Ordering::SeqCst);
+    if let Some(state) = RENDERER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        state["worker_pid"] = json!(pid);
+    }
+}
+
+pub(crate) fn direct_worker_pid() -> Option<u32> {
+    Some(DIRECT_WORKER.load(Ordering::SeqCst)).filter(|&pid| pid != 0)
+}
+
+/// This process's VRAM on every GPU (MiB), its directly driven Cycles worker's included: 0
+/// when NVML lists neither, None without NVML.
 fn own_vram_mib() -> Option<u64> {
-    ba_supervisor::vram::process_vram_mib()
-        .map(|by_pid| by_pid.get(&std::process::id()).copied().unwrap_or(0))
+    ba_supervisor::vram::process_vram_mib().map(|by_pid| {
+        [Some(std::process::id()), direct_worker_pid()]
+            .into_iter()
+            .flatten()
+            .filter_map(|pid| by_pid.get(&pid))
+            .sum()
+    })
 }
 
 /// While the slot is held, read this process's VRAM every [`SAMPLE_EVERY`]: raise the stored
@@ -657,6 +679,26 @@ pub fn run_command(
         }
     }
     result
+}
+
+/// Run `f` with an admission scope of its own, as a command in a renderer process has: the
+/// result reports the slot, which is released with the render. A slot this thread already
+/// holds is shared instead, so a render never queues behind itself.
+pub(crate) fn run_isolated(
+    settings: Option<Settings>,
+    f: impl FnOnce() -> Result<Value, CommandError>,
+) -> Result<Value, CommandError> {
+    if SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.held.is_some())) {
+        return f();
+    }
+    struct Restore(Option<Scope>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _outer = Restore(SCOPE.with(|s| s.borrow_mut().take()));
+    run_command(settings, f)
 }
 
 /// This command's renders do not use the GPU, so they take no slot and never queue for
