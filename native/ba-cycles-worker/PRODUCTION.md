@@ -160,6 +160,13 @@ cargo test -j 4 --manifest-path tear/Cargo.toml --test mbt_cycles_production \
   -- --nocapture --test-threads=1
 ```
 
+The arena reader has its own check, which needs no device:
+
+```sh
+cmake --build "$BA_CYCLES_WORKER_OUT" --target mapped-arena --parallel 4
+"$BA_CYCLES_WORKER_OUT/mapped-arena"
+```
+
 Set `BA_PROD_OUTPUT` to retain PNG and EXR files. The Linux lease gate
 uses the real wgpu exporter and `nvidia-smi` on a single persistent worker.
 

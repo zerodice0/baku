@@ -14,7 +14,9 @@ Send one JSON object per line (at most 16,382 bytes before LF):
 * Both paths refer to the same immutable BSG1 snapshot. Unix also accepts
   `fd:N` for an inherited regular file or memfd. The descriptor's revision
   must match. Use monotonically increasing unsigned 64-bit revisions.
-  Don't overwrite an input while the worker could be reading it.
+  Don't overwrite an input while the worker could be reading it. The arena is
+  mapped and can stay in use for later `delta_arena` requests: delete or
+  replace the file, but never truncate or rewrite it in place.
 * Dimensions override the snapshot, including the camera's aspect ratio
   (1–16,384 each; at most 16,777,216 pixels). Supply 1–64 strictly
   increasing sample counts in 1–65,536. The last count sets the length of

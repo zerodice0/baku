@@ -68,8 +68,8 @@ struct Scratch {
   }
 };
 
-// Snapshot both inputs before verifying the bytes. A read-only mapping alone
-// would not freeze the contents of a file still held by another process.
+// A private copy, for descriptors and other small inputs. Arenas are mapped:
+// see MappedArena.
 std::vector<uint8_t> load(const std::string &path)
 {
 #ifndef _WIN32
@@ -550,8 +550,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   if (live)
     return serve(params, scene_params, scratch.path, denoise);
   auto pre_descriptor = load(options.at("--scene"));
-  auto pre_arena = load(options.at("--arena"));
-  auto pre_store = std::make_unique<Store>(pre_descriptor, pre_arena);
+  auto pre_arena = MappedArena::open(options.at("--arena"));
+  auto pre_store = std::make_unique<Store>(pre_descriptor, pre_arena.bytes());
   if (pre_store->has_osl_asset()) {
 #ifdef WITH_OSL
     require(params.device.type == DEVICE_CPU || params.device.type == DEVICE_OPTIX,
@@ -584,8 +584,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     pre_store.reset();
     pre_descriptor.clear();
     pre_descriptor.shrink_to_fit();
-    pre_arena.clear();
-    pre_arena.shrink_to_fit();
+    pre_arena = {};
   }
   if (validate)
     return 0;
