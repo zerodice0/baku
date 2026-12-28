@@ -649,6 +649,17 @@ fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
+/// Objects that show the same unmodified mesh through the same object-linked slots
+/// share one geometry, so a renderer builds it once.
+fn override_geometry_key(namespace: Id, mesh: u64, slots: &[Id]) -> Id {
+    let mut h = blake3::Hasher::new();
+    h.update(&namespace)
+        .update(b"override")
+        .update(&mesh.to_le_bytes())
+        .update(slots.as_flattened());
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
 pub(crate) fn derive_identity(
     blend: &Blend<'_>,
     namespace: Option<Id>,
@@ -2544,7 +2555,7 @@ impl EvalCache {
                 (id, Arc::unwrap_or_clone(stack.mesh), stack.polygon, input, stack.warnings)
             } else {
                 let id = if object.material_slots.iter().any(|s| s.linked_to_object) {
-                    key(last.namespace, b"override", old)
+                    override_geometry_key(last.namespace, object.data, &cached.mesh.slots)
                 } else {
                     key(last.namespace, b"ME", if caps { old } else { object.data })
                 };
@@ -4974,7 +4985,7 @@ fn lower_impl(
                     evaluated.insert(id, o);
                     id
                 } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                    key(b"override", o.old)
+                    override_geometry_key(namespace, o.data, &slots)
                 } else {
                     key(b"ME", o.data)
                 };

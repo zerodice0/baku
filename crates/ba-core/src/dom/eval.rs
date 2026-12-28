@@ -2141,6 +2141,60 @@ mod tests {
     }
 
     #[test]
+    fn objects_with_equal_object_linked_slots_share_one_geometry() -> Result<()> {
+        use crate::dom::Kind;
+        let (mut engine, cube, mesh, red, _) = material_edit_scene()?;
+        let blue = engine.create(Kind::Material, "Blue")?;
+        engine.enable_nodes(blue)?;
+        let twin = engine.create_object("Twin", Some(mesh))?;
+        let other = engine.create_object("Other", Some(mesh))?;
+        let paint = |engine: &mut NativeEngine, object: Handle, material: Handle| {
+            let (matbits, slots) = {
+                let value = engine.value(object)?;
+                (value.ptr("matbits"), value.ptr("mat"))
+            };
+            engine.edit(|edit| {
+                edit.bytes_mut(Key::data(object.old(), matbits))?[0] = 1;
+                edit.bytes_mut(Key::data(object.old(), slots))?[..8]
+                    .copy_from_slice(&material.old().to_le_bytes());
+                Ok(())
+            })
+        };
+        paint(&mut engine, cube, red)?;
+        paint(&mut engine, twin, red)?;
+        paint(&mut engine, other, blue)?;
+        let geometry = |engine: &NativeEngine, name: &str| {
+            let id = engine.object_entity_id(name).unwrap();
+            engine.snapshot().entity(id).unwrap().geometry
+        };
+        let shared = geometry(&engine, "Cube");
+        assert_eq!(geometry(&engine, "Twin"), shared);
+        assert_ne!(geometry(&engine, "Other"), shared);
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+
+        // Repainting one user must not repaint the others.
+        paint(&mut engine, twin, blue)?;
+        assert_eq!(geometry(&engine, "Cube"), shared);
+        assert_eq!(geometry(&engine, "Twin"), geometry(&engine, "Other"));
+        assert_ne!(geometry(&engine, "Twin"), shared);
+        let snapshot = engine.snapshot();
+        let first_slot = |id| snapshot.mesh_view(id).unwrap().slots[0];
+        assert_ne!(first_slot(shared), first_slot(geometry(&engine, "Twin")));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), snapshot.root());
+
+        // Deforming, moving, deleting and seeking agree with a full evaluation.
+        engine.set_json(cube, "location", serde_json::json!([2.0, 0.0, 1.0]))?;
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        engine.add_object_modifier(twin, "SUBSURF", Some("Sub"))?;
+        assert_ne!(geometry(&engine, "Twin"), geometry(&engine, "Other"));
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        engine.frame_set(5)?;
+        assert_eq!(geometry(&engine, "Cube"), shared);
+        assert_eq!(engine.doc.lower_document(true)?.graph.root(), engine.snapshot().root());
+        Ok(())
+    }
+
+    #[test]
     fn first_subdivision_matches_a_full_scene_lower_with_shared_mesh_users() -> Result<()> {
         let (mut engine, cube, _, _, _) = material_edit_scene()?;
         let mesh = engine.ptr(cube, "data")?.unwrap();
