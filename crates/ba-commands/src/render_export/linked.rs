@@ -496,11 +496,26 @@ impl Plan {
                 }
                 copied as usize
             } else {
-                let mut buf = Vec::with_capacity(expected as usize);
-                file.take(remaining.saturating_add(1))
-                    .read_to_end(&mut buf)
-                    .map_err(|_| ExportError::reason(MISSING_DATA))?;
-                if buf.is_empty() || buf.len() as u64 != expected || buf.len() as u64 > remaining {
+                if expected == 0 || expected > remaining {
+                    return Err(ExportError::reason(MISSING_DATA));
+                }
+                // Rewritten from a private clone of the verified file where one can be made,
+                // which a later truncation or write cannot reach; read otherwise.
+                let clone = ba_core::file_source::Source::clone_of(&file, &entry.canonical)
+                    .ok()
+                    .flatten();
+                let mut read = Vec::new();
+                let source: &[u8] = match &clone {
+                    Some(source) => source,
+                    None => {
+                        read.reserve_exact(expected as usize);
+                        file.take(remaining.saturating_add(1))
+                            .read_to_end(&mut read)
+                            .map_err(|_| ExportError::reason(MISSING_DATA))?;
+                        &read
+                    }
+                };
+                if source.len() as u64 != expected {
                     return Err(ExportError::reason(MISSING_DATA));
                 }
                 let entry_lib_ctx = crate::blend_digest::LibraryRewriteContext {
@@ -508,14 +523,18 @@ impl Plan {
                     owner_slot: &entry.slot,
                     library_slots: &plan.library_slots,
                 };
+                let mut buffered = std::io::BufWriter::with_capacity(1 << 20, &mut out);
                 crate::blend_digest::copy_with_rewritten_paths(
-                    &buf,
+                    source,
                     &entry.rewrites,
                     entry.is_library.then_some(&entry_lib_ctx),
-                    &mut out,
+                    &mut buffered,
                 )
                 .map_err(|_| ExportError::reason("export_open_failed"))?;
-                buf.len()
+                buffered
+                    .flush()
+                    .map_err(|_| ExportError::reason("export_open_failed"))?;
+                source.len()
             };
             total = total
                 .checked_add(written)

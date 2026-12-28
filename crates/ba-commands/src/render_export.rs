@@ -984,22 +984,32 @@ fn inspect_blend(
         if !collected.visited_libraries.insert(visit_key.clone()) {
             continue;
         }
-        let bytes = match std::fs::read(&visit_key) {
-            Ok(b) => b,
-            Err(_) => {
-                // In Contained mode on tests that validate lexical paths without
-                // writing dummy linked files on disk, allow skipping unreadable
-                // libraries only when absent; Bundle::recheck verifies file existence.
-                if matches!(ctx.mode, Mode::Contained(_)) {
-                    continue;
+        // Mapped from a private clone where one can be made, which a library truncated or
+        // rewritten during the export cannot reach; read otherwise.
+        let clone = ba_core::file_source::Source::open(&visit_key).ok().flatten();
+        let read;
+        let bytes: &[u8] = match &clone {
+            Some(source) => source,
+            None => match std::fs::read(&visit_key) {
+                Ok(b) => {
+                    read = b;
+                    &read
                 }
-                return Err(ExportError::reason(MISSING_DATA));
-            }
+                Err(_) => {
+                    // In Contained mode on tests that validate lexical paths without
+                    // writing dummy linked files on disk, allow skipping unreadable
+                    // libraries only when absent; Bundle::recheck verifies file existence.
+                    if matches!(ctx.mode, Mode::Contained(_)) {
+                        continue;
+                    }
+                    return Err(ExportError::reason(MISSING_DATA));
+                }
+            },
         };
         if !bytes.starts_with(b"BLENDER") {
             return Err(ExportError::reason(LOCAL_ONLY));
         }
-        let sub_blend = Blend::parse(&bytes).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+        let sub_blend = Blend::parse(bytes).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let sub_ctx = InspectCtx {
             root_blend: ctx.root_blend,
             doc_base: &lib_resolved,
