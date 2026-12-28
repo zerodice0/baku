@@ -1129,6 +1129,11 @@ fn parse_scene<'a>(bytes: &'a ExactSave<'_>) -> Result<Parsed<'a>, String> {
 }
 
 fn parse_document<'a>(document: &'a ba_blend::Blend<'_>) -> Result<Parsed<'a>, String> {
+    // Pointers are read as little-endian u64, as `parse_blocks` requires of a stream.
+    let header = document.header();
+    if header.pointer_size != 8 || header.endian != ba_blend::Endian::Little {
+        return Err("unsupported .blend header (needs 64-bit little endian)".into());
+    }
     let blocks = document.blocks().iter()
         .take_while(|block| &block.code != b"ENDB")
         .map(|block| Block {

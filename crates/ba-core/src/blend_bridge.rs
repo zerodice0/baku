@@ -635,10 +635,23 @@ pub fn scene_has_export_animation(blend: &Blend<'_>) -> bool {
 }
 
 /// The hash of a document's stream that names it, spread over the workers: a mapped file is
-/// hashed as it is paged in.
+/// hashed as it is paged in, and an edited one in the runs it is stored in.
 fn content_id(blend: &Blend<'_>) -> Id {
-    let hash = blake3::Hasher::new().update_rayon(blend.as_bytes()).finalize();
-    hash.as_bytes()[..16].try_into().unwrap()
+    struct Hashed(blake3::Hasher);
+    impl std::io::Write for Hashed {
+        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+            self.0.update_rayon(chunk);
+            Ok(chunk.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hashed = Hashed(blake3::Hasher::new());
+    blend
+        .write(&mut hashed, ba_blend::Compression::Raw)
+        .expect("validated overlay writes to memory");
+    hashed.0.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
 fn key(namespace: Id, domain: &[u8], address: u64) -> Id {
