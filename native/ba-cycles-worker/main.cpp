@@ -16,6 +16,10 @@
 #include "session/session.h"
 #include "util/log.h"
 #include "util/path.h"
+#ifdef WITH_METAL
+#include "device/metal/device.h"
+#include "util/progress.h"
+#endif
 #include "blender_passes.h"
 #include "compositor_denoise.h"
 #include "denoise.h"
@@ -47,6 +51,9 @@ namespace ba
 using namespace ccl;
 
 int osl_compile_stdio();
+#ifdef WITH_METAL
+void emit_metal_source(Device *device);
+#endif
 
 struct Scratch {
   fs::path path;
@@ -389,6 +396,36 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   }
   log_init(nullptr);
   const auto base = fs::path(OIIO::Sysutil::this_program_path()).parent_path();
+#ifdef WITH_METAL
+  // Build-only: compile into the isolated XDG cache, without constructing a scene.
+  if (argc == 2 && (arg1 == "--build-metal-archives" || arg1 == "--emit-metal-source")) {
+    const bool emit_source = arg1 == "--emit-metal-source";
+    if (!emit_source && !device_metal_binary_archives_supported())
+      return 0;
+    const char *cache = std::getenv("XDG_CACHE_HOME");
+    require(cache && fs::path(cache).is_absolute(),
+            "Metal archive build needs an isolated XDG_CACHE_HOME");
+    path_init(base.string(), cache);
+    for (auto info : Device::available_devices(DEVICE_MASK(DEVICE_METAL))) {
+      if (info.type != DEVICE_METAL || !info.error_msg.empty() || !info.meets_driver_requirement)
+        continue;
+      info.kernel_optimization_level = KERNEL_OPTIMIZATION_LEVEL_OFF;
+      Stats stats;
+      Profiler profiler;
+      Progress progress;
+      auto device = Device::create(info, stats, profiler, true);
+      require(device && !device->have_error(), "creating Metal archive build device failed");
+      if (emit_source) {
+        emit_metal_source(device.get());
+        continue;
+      }
+      require(device->load_kernels(0), "loading generic Metal kernels failed");
+      device->wait_for_kernels(progress);
+      require(!device->have_error(), device->error_message().c_str());
+    }
+    return 0;
+  }
+#endif
   const auto config = (base / "colormanagement" / "config.ocio").string();
   // Blender 5.3 sRGB/AgX uses this config and a tetrahedral display LUT.
   auto pinned = [&](const fs::path &file, std::string_view expected) {
