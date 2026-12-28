@@ -16,18 +16,30 @@ pub(crate) const MAP_MIN: u64 = 1 << 20;
 /// original reaches it.
 pub struct Source {
     map: memmap2::Mmap,
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    /// The clone, which `copy_file_range` shares extents with.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     file: File,
     len: usize,
 }
 
 impl Source {
-    /// Clone `path` into an unnamed file beside it and map the clone. `None` where the
-    /// filesystem cannot clone or the folder cannot be written; the caller then reads the file.
-    #[cfg(target_os = "linux")]
+    /// Clone `path` without a name beside it and map the clone. `None` where the filesystem
+    /// cannot clone or the folder cannot be written; the caller then reads the file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn open(path: &Path) -> io::Result<Option<Self>> {
+        Self::clone_of(&File::open(path)?, path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn open(_path: &Path) -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    /// [`Self::open`] for a file already open at `path`, so that what was checked on
+    /// `original` is what gets mapped.
+    #[cfg(target_os = "linux")]
+    pub fn clone_of(original: &File, path: &Path) -> io::Result<Option<Self>> {
         use std::os::unix::fs::OpenOptionsExt;
-        let original = File::open(path)?;
         let folder = path
             .parent()
             .filter(|folder| !folder.as_os_str().is_empty())
@@ -41,7 +53,7 @@ impl Source {
         else {
             return Ok(None);
         };
-        if rustix::fs::ioctl_ficlone(&file, &original).is_err() {
+        if rustix::fs::ioctl_ficlone(&file, original).is_err() {
             return Ok(None);
         }
         let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
@@ -53,8 +65,27 @@ impl Source {
         Ok(Some(Self { map, file, len }))
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub fn open(_path: &Path) -> io::Result<Option<Self>> {
+    /// [`Self::open`] for a file already open at `path`, so that what was checked on
+    /// `original` is what gets mapped. The clone has a hidden name for as long as it takes
+    /// to open and unlink it.
+    #[cfg(target_os = "macos")]
+    pub fn clone_of(original: &File, path: &Path) -> io::Result<Option<Self>> {
+        let Some(file) = private_clone(original, path)? else {
+            return Ok(None);
+        };
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+        if len == 0 {
+            return Ok(None);
+        }
+        // SAFETY: the clone has no name and this process only holds it open for reading.
+        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+            return Ok(None);
+        };
+        Ok(Some(Self { map, file, len }))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn clone_of(_original: &File, _path: &Path) -> io::Result<Option<Self>> {
         Ok(None)
     }
 
@@ -62,6 +93,23 @@ impl Source {
     /// The view's length can be shorter than the mapping after `truncate`.
     pub fn into_mapping(self) -> (memmap2::Mmap, usize) {
         (self.map, self.len)
+    }
+
+    /// Start reading the whole file, for a caller that is about to. A new clone shares none of
+    /// its original's cached pages, and faulting them in one by one takes three times as long.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read_ahead(&self) {
+        use std::os::fd::AsRawFd;
+        const STEP: usize = 1 << 30;
+        for offset in (0..self.len).step_by(STEP) {
+            let range = libc::radvisory {
+                ra_offset: offset as libc::off_t,
+                ra_count: STEP.min(self.len - offset) as libc::c_int,
+            };
+            // SAFETY: an open descriptor and a range that outlives the call. It is a hint, so
+            // a failure only means that the pages are read when they are touched.
+            unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &range) };
+        }
     }
 
     /// Hide a trailer that follows the Blender stream.
@@ -75,6 +123,87 @@ impl Source {
         let start = (data.as_ptr() as usize).checked_sub(self.map.as_ptr() as usize)?;
         (start.checked_add(data.len())? <= self.map.len()).then_some(start as u64)
     }
+}
+
+/// An unlinked copy-on-write clone of `original`, which was opened from `path`.
+#[cfg(target_os = "macos")]
+fn private_clone(original: &File, path: &Path) -> io::Result<Option<File>> {
+    use std::os::darwin::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+    /// `_RMFILE_OK` of `<sys/unistd.h>`: entries of a folder may be removed. An append-only
+    /// flag or an ACL denying `delete_child` lets a file be created there and then kept.
+    const RMFILE_OK: libc::c_int = 1 << 14;
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let source = original.metadata()?;
+    let Ok(folder_name) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return Ok(None);
+    };
+    // Cloning a folder would copy its tree, and a clone inherits the flags that lock a file.
+    if !source.is_file()
+        || source.st_flags()
+            & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
+            != 0
+        // SAFETY: a NUL-terminated path that outlives the call.
+        || unsafe { libc::access(folder_name.as_ptr(), RMFILE_OK) } != 0
+    {
+        return Ok(None);
+    }
+    // Cloned from the open descriptor, so a symbolic link is followed once, by the open.
+    let Ok(clone) = tempfile::Builder::new().prefix(".ba-map-").make_in(folder, |name| {
+        rustix::fs::fclonefileat(original, rustix::fs::CWD, name, rustix::fs::CloneFlags::empty())
+            .map_err(io::Error::from)
+    }) else {
+        return Ok(None);
+    };
+    let name = clone.into_temp_path();
+    let opened = File::open(&name);
+    // An inherited ACL entry can deny removing the clone itself.
+    let removed = std::fs::remove_file(&name)
+        .or_else(|_| unlock(&name).and_then(|()| std::fs::remove_file(&name)));
+    // A mapping of a clone that kept its name could be written through that name.
+    if removed.is_err() {
+        return Ok(None);
+    }
+    // The name is gone: a drop would remove whatever takes it next.
+    let _ = name.keep();
+    Ok(opened.ok())
+}
+
+/// Clear the file flags and the access control list of a clone this process owns.
+#[cfg(target_os = "macos")]
+fn unlock(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    // `<sys/acl.h>`, which the libc crate does not declare.
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    unsafe extern "C" {
+        fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+        fn acl_set_file(
+            path: *const libc::c_char,
+            kind: libc::c_int,
+            acl: *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the path is NUL-terminated and outlives the calls; the empty list is freed once,
+    // after its only use.
+    unsafe {
+        libc::chflags(path.as_ptr(), 0);
+        let empty = acl_init(0);
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let cleared = acl_set_file(path.as_ptr(), ACL_TYPE_EXTENDED, empty);
+        let error = io::Error::last_os_error();
+        acl_free(empty);
+        if cleared != 0 {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 impl std::ops::Deref for Source {
@@ -94,6 +223,12 @@ pub struct SpliceFile<'a> {
     file: &'a mut File,
     #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     source: Option<Arc<Source>>,
+}
+
+/// Whether [`SpliceFile`] shares the extents of `document`'s unchanged ranges with its source
+/// instead of copying them, so that an uncompressed write of it costs almost nothing.
+pub fn shares_extents(document: &Blend<'_>) -> bool {
+    cfg!(target_os = "linux") && document.mapping().is_some()
 }
 
 impl<'a> SpliceFile<'a> {

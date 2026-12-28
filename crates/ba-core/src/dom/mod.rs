@@ -2255,7 +2255,7 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
 }
 fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     file_source::wait();
-    // A large uncompressed file is mapped from a private clone: opening reads no data pages,
+    // A large uncompressed file is mapped from a private clone: its bytes never enter the heap,
     // and a save shares the extents of what did not change.
     if std::fs::metadata(path)?.len() >= file_source::MAP_MIN
         && let Some(mut source) = file_source::Source::open(path)?
@@ -2263,6 +2263,9 @@ fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     {
         let len = strip_fluid_trailer(&source).len();
         source.truncate(len);
+        // Naming the document hashes every byte.
+        #[cfg(target_os = "macos")]
+        source.read_ahead();
         return Ok((Blend::from_mapped(Arc::new(source))?, None));
     }
     let mut raw = std::fs::read(path)?;
