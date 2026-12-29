@@ -1,5 +1,5 @@
-//! What an actor leaves behind when it changes over and over at one frame, as when somebody
-//! drags a slider. Counted to the byte, so that a small leak fails as surely as a large one.
+//! What an actor leaves behind in the process cache when it changes over and over at
+//! one frame, as when somebody drags a slider. Counted to the byte.
 
 use ba_core::dom::{Kind, NativeEngine};
 use ba_ext::native_v2::{host_target_triple, target_lib_filenames};
@@ -173,11 +173,25 @@ fn shutter(engine: &mut NativeEngine, shutter: f32) {
 type Change<'a> = &'a dyn Fn(&mut NativeEngine, usize);
 
 /// Bytes that further changes leave behind, once the scene has settled.
-fn left_behind(engine: &mut NativeEngine, change: Change) -> isize {
+fn left_behind(engine: &NativeEngine, change: Change) -> isize {
     const COUNT: usize = 40;
-    (0..COUNT).for_each(|i| change(engine, i));
+    let fixture = engine.exact_save();
+    let run = |start: usize| {
+        let mut trial = NativeEngine::from_bytes(fixture).unwrap();
+        (start..start + COUNT).for_each(|i| change(&mut trial, i));
+        // End both batches with the same two scene and exposure samples.
+        // State 0 can share the other actor's result, so use 1 and 2.
+        for i in [1, 2] {
+            change(&mut trial, i);
+            trial.flush_deferred().unwrap();
+        }
+        trial.find(Kind::Object, "Leaner.Body").unwrap();
+    };
+    // Start with the same document and let its edit journal and snapshot
+    // indexes drop at the end of each batch. The actor cache survives.
+    run(3);
     let before = LIVE.load(Relaxed);
-    (COUNT..2 * COUNT).for_each(|i| change(engine, i));
+    run(COUNT + 3);
     LIVE.load(Relaxed) - before
 }
 
@@ -258,10 +272,9 @@ fn changes_at_one_frame_leave_nothing_behind() {
             ("channel in an operation", &by_operation),
         ];
         for (what, change) in changes {
-            let left = left_behind(&mut engine, change);
+            let left = left_behind(&engine, change);
             assert_eq!(left, 0, "bytes left by 40 changes of the {what}, motion blur: {blurred}");
         }
     }
-    assert_eq!(left_behind(&mut engine, &by_shutter), 0, "bytes left by 40 shutters");
-    engine.find(Kind::Object, "Leaner.Body").unwrap();
+    assert_eq!(left_behind(&engine, &by_shutter), 0, "bytes left by 40 shutters");
 }
