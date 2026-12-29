@@ -671,7 +671,7 @@ mod linux_warm {
             .spawn(move || {
                 let mut reader = std::io::stdin().lock();
                 while let Ok(Some(task)) =
-                    ba_protocol::read_frame(&mut reader)
+                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
                 {
                     if tx.try_send(task).is_err() {
                         break;
@@ -743,13 +743,14 @@ mod linux_warm {
         }
 
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
-            ba_protocol::write_frame(
+            ba_protocol::write_frame_with_limit(
                 &mut self.replies,
                 &super::super::linux_pool::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
                 },
+                TASK_BYTES,
             )?;
             Ok(())
         }
@@ -796,7 +797,7 @@ mod metal {
             .spawn(move || {
                 let mut reader = std::io::stdin().lock();
                 while let Ok(Some(task)) =
-                    ba_protocol::read_frame(&mut reader)
+                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
                 {
                     if tx.try_send(task).is_err() {
                         break;
@@ -885,13 +886,14 @@ mod metal {
             }
         }
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
-            ba_protocol::write_frame(
+            ba_protocol::write_frame_with_limit(
                 &mut self.replies,
                 &super::super::metal::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
                 },
+                TASK_BYTES,
             )?;
             Ok(())
         }

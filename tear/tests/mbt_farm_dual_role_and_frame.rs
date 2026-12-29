@@ -1512,14 +1512,12 @@ impl ba_commands::render_executor::RenderExecutor for ForbiddenLocalExecutor {
         ))
     }
     fn tick(&mut self) {}
-    fn supports_direct_cycles(&self) -> bool {
-        true
-    }
-    fn prepare_direct_cycles(
+    fn begin_direct(
         &mut self,
-        _: &mut NativeEngine,
+        _: &NativeEngine,
         _: &BaConfig,
-    ) -> std::result::Result<String, CommandError> {
+        _: Option<(i32, i32)>,
+    ) -> std::result::Result<Option<ba_commands::render_executor::Direct>, CommandError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(CommandError::new(
             ErrorCode::InvalidState,

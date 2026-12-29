@@ -319,6 +319,7 @@ struct PodState {
     render_calls: AtomicUsize,
     verified_scene: AtomicUsize,
     rendered_frames: Mutex<Vec<i32>>,
+    first_render: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     expected_scene: Mutex<Option<Vec<u8>>>,
     errors: Mutex<Vec<String>>,
     seen_ext_dirs: Mutex<Vec<Vec<PathBuf>>>,
@@ -340,6 +341,7 @@ impl PodState {
             render_calls: AtomicUsize::new(0),
             verified_scene: AtomicUsize::new(0),
             rendered_frames: Mutex::new(Vec::new()),
+            first_render: Mutex::new(None),
             expected_scene: Mutex::new(None),
             errors: Mutex::new(Vec::new()),
             seen_ext_dirs: Mutex::new(Vec::new()),
@@ -461,6 +463,13 @@ impl Renderer for TestRenderer {
                 return Err(Reason::Failed);
             }
             self.state.verified_scene.fetch_add(1, SeqCst);
+        }
+        let first_render = self.state.first_render.lock().unwrap().take();
+        if let Some(barrier) = first_render {
+            tokio::select! {
+                _ = stop.cancelled() => return Err(Reason::Cancelled),
+                _ = barrier.wait() => {}
+            }
         }
         let delay = self.state.delay;
         let result = tokio::select! {
@@ -840,6 +849,15 @@ fn unique_chunk_count(manifest: &Manifest) -> usize {
         .map(|chunk| chunk.blake3)
         .collect::<BTreeSet<_>>()
         .len()
+}
+
+fn await_all_first_renders(pods: &[&Pod]) {
+    // Synthetic frames are quicker than extension staging. Keep the first
+    // render on each pod outstanding until every intended lane has staged.
+    let barrier = Arc::new(tokio::sync::Barrier::new(pods.len()));
+    for pod in pods {
+        *pod.state.first_render.lock().unwrap() = Some(barrier.clone());
+    }
 }
 
 fn assert_pods_scene(pods: &[&Pod], errors_expected_empty: bool) -> Result<()> {
@@ -1384,6 +1402,7 @@ async fn pull_scene_opt_in_streams_raw_scene_without_ext_envelope() -> Result<()
         pod.state.set_expected(expected.clone());
     }
     let all: Vec<&Pod> = pods.iter().collect();
+    await_all_first_renders(&all);
     let permit_render = rig.mint_permit(&all).await?;
     let run = rig.home.start_cloud_remote(
         render_spec(vec![1, 2, 3], 1, Calibration::Off),
@@ -1391,7 +1410,8 @@ async fn pull_scene_opt_in_streams_raw_scene_without_ext_envelope() -> Result<()
         &permit_render,
         &pin,
     )?;
-    drive_render(run, 3).await?;
+    drive_render(run, 3).await
+        .with_context(|| format!("extension scene render stalled: {}", rig.home.snapshot()))?;
     assert_pods_scene(&all, true)?;
     for pod in &pods[1..] {
         let dirs = pod
@@ -2155,6 +2175,7 @@ async fn run_multi_mb_ext_remote_run_case(
         pod.state.set_expected(expected.clone());
     }
     let all: Vec<&Pod> = pods.iter().collect();
+    await_all_first_renders(&all);
     let permit_render = rig.mint_permit(&all).await?;
     let run = rig.home.start_cloud_remote(
         render_spec(vec![1, 2, 3, 4, 5, 6], 1, Calibration::Off),
@@ -2162,7 +2183,8 @@ async fn run_multi_mb_ext_remote_run_case(
         &permit_render,
         &pin,
     )?;
-    let frames = drive_render(run, 6).await?;
+    let frames = drive_render(run, 6).await
+        .with_context(|| format!("large extension render stalled: {}", rig.home.snapshot()))?;
     assert_eq!(frames.len(), 6);
     assert_pods_scene(&all, true)?;
     for pod in &pods[1..] {
@@ -2848,6 +2870,7 @@ async fn zero_push_race_raw_seed_fetch_serves_duplicate_and_delta_chunks_immedia
             (pod1_addr, 42),
         ],
         Some(pod0_id),
+        Some(pin.manifest_sha256),
     )?;
     assert_eq!(
         swarm_signature_count(&rig.home, run_id),
@@ -3095,6 +3118,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
             issued,
             peers(),
             Some(pod0_id),
+            Some(pin.manifest_sha256),
         )?;
         let started = Instant::now();
         let res = timeout(
@@ -3124,6 +3148,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
         now_unix,
         peers(),
         Some(pod0_id),
+        Some(pin.manifest_sha256),
     )?;
     let res = timeout(
         Duration::from_secs(2),
@@ -3143,6 +3168,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
         now_unix,
         peers(),
         Some(pod0_id),
+        Some(pin.manifest_sha256),
     )?;
     let res = timeout(
         Duration::from_secs(2),
@@ -3161,6 +3187,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
         now_unix,
         peers(),
         Some(pod0_id),
+        Some(pin.manifest_sha256),
     )?;
     let res = timeout(
         Duration::from_secs(2),
@@ -3183,6 +3210,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
         now_unix,
         bad_pod0_peers,
         Some(pod0_id),
+        Some(pin.manifest_sha256),
     )?;
     let res = timeout(
         Duration::from_secs(2),
@@ -3207,6 +3235,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
         now_unix,
         peers(),
         Some(pod0_id),
+        Some(pin.manifest_sha256),
     )?;
     let started = Instant::now();
     let res = timeout(
@@ -3277,6 +3306,7 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
             (caller_addr.clone(), 42),
         ],
         Some(revoked_seeder.worker.id()),
+        Some(rev_pin.manifest_sha256),
     )?;
     let started = Instant::now();
     let pre_cancel = timeout(
@@ -3439,21 +3469,11 @@ async fn skewed_clock_security_fail_closed_and_cloud_only_failure_telemetry() ->
     let pod0_text = pod0.worker.id().to_string();
     let matching_detail = details
         .iter()
-        .find(|detail| {
-            detail.contains("remote_seeder_unreachable")
-                && detail.contains("not_found")
-                && detail.contains(&pod0_text)
-                && detail.contains("127.0.0.1:")
-        })
-        .with_context(|| {
-            format!(
-                "no refusal detail contained remote_seeder_unreachable + not_found + pod0 id {pod0_text} + route 127.0.0.1:; details={details:?}"
-            )
-        })?;
-    assert!(matching_detail.contains("remote_seeder_unreachable"));
-    assert!(matching_detail.contains("not_found"));
-    assert!(matching_detail.contains(&pod0_text));
-    assert!(matching_detail.contains("127.0.0.1:"));
+        .find(|detail| detail.contains("remote seeder unreachable"))
+        .with_context(|| format!("missing seeder refusal diagnostic: {details:?}"))?;
+    assert!(matching_detail.contains("scene chunks not available"));
+    assert!(details.iter().all(|detail| !detail.contains(&pod0_text)));
+    assert!(details.iter().all(|detail| !detail.contains("127.0.0.1:")));
     eprintln!(
         "[cloud_only_failure] p2p_attempted={p2p_attempted} reasons={reasons:?} detail={matching_detail}"
     );

@@ -36,7 +36,7 @@ fn remove(entry: fs::DirEntry, cache: bool) -> io::Result<()> {
     {
         return fs::remove_file(path);
     }
-    if cache || !kind.is_dir() {
+    if !kind.is_dir() {
         return Ok(());
     }
     #[cfg(windows)]
@@ -46,9 +46,15 @@ fn remove(entry: fs::DirEntry, cache: bool) -> io::Result<()> {
             return Ok(());
         }
     }
-    if name.strip_prefix("render-").is_some_and(short)
-        && (path.join(OWNER).is_file() || path.join("scene.blend").is_file())
-    {
+    let attempt = !cache
+        && name.strip_prefix("render-").is_some_and(short)
+        && (path.join(OWNER).is_file() || path.join("scene.blend").is_file());
+    // Older Windows releases put owned render jobs alongside the scene spool.
+    let legacy = cache
+        && name
+            .strip_prefix("job-")
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+    if attempt || legacy {
         fs::remove_dir_all(path)?;
     }
     Ok(())
@@ -87,4 +93,18 @@ fn production_scratch_without_a_scene_is_owned() {
     sweep(root);
     assert!(!attempt.exists());
     assert!(unrelated.is_dir());
+}
+
+#[test]
+fn legacy_windows_job_does_not_escape_cache_retention() {
+    let state = tempfile::tempdir().unwrap();
+    let cache = state.path().join("cache");
+    let job = cache.join("job-badf00de01234567");
+    fs::create_dir_all(job.join("runtime")).unwrap();
+    fs::write(job.join("runtime/ba-cycles-worker.exe"), b"runtime").unwrap();
+    let keep = cache.join("job-not-a-render-job");
+    fs::create_dir(&keep).unwrap();
+    sweep(state.path());
+    assert!(!job.exists());
+    assert!(keep.exists());
 }

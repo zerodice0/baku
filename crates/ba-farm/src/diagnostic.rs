@@ -91,6 +91,11 @@ const WORDS: &[&str] = &[
     "BLAKE3",
     "digest",
     "mismatch",
+    "remote",
+    "seeder",
+    "unreachable",
+    "chunks",
+    "containment",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderStderrToken(u8);

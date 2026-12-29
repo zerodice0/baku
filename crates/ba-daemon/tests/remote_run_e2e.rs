@@ -14,12 +14,21 @@ use std::{fs, io::Write, path::Path, process::Command};
 
 #[test]
 fn remote_blood_child_requires_containment() -> Result<()> {
+    let (reader, mut input) = std::io::pipe()?;
+    input.write_all(&RemoteRunChildReq::Run {
+        bundle_path: "/in/job.bundle".into(),
+        out_scene_path: "/out/scene".into(),
+    }.encode_frame().map_err(anyhow::Error::msg)?)?;
+    drop(input);
     let out = Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
         .env_clear()
         .arg("--remote-run-child")
+        .stdin(reader)
         .output()?;
     ensure!(!out.status.success(), "unconfined remote child started");
     ensure!(out.stdout.is_empty(), "unconfined child accepted a binary request");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(stderr.contains("remote child containment failed"), "{stderr}");
     Ok(())
 }
 

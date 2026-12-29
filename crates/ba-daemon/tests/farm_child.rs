@@ -148,6 +148,33 @@ fn reference_task() -> Value {
 }
 
 #[test]
+fn desktop_process_even_with_a_valid_probe_is_refused_before_blender_init() {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    ba_protocol::write_frame(&mut writer, &reference_task()).unwrap();
+    drop(writer);
+    let result = std::process::Command::new(daemon_bin())
+        .arg("--render-child")
+        .current_dir(temp.path())
+        .env_clear()
+        .stdin(reader)
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{message}");
+    assert!(
+        message.contains("requires a private PID namespace")
+            || message.contains("not bubblewrap's init")
+            || message.contains("missing syscall filter")
+            || message.contains("missing Seatbelt")
+            || message.contains("not in an AppContainer"),
+        "{message}"
+    );
+    assert!(result.stdout.is_empty());
+    assert!(!temp.path().join(sandbox::FRAME_FILE).exists());
+}
+
+#[test]
 fn contained_cycles_reference() {
     let temp = tempfile::tempdir().unwrap();
     let Some(png) = cpu_child(temp.path(), b"baku/reference/1", &reference_task()) else {

@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures_lite::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey, Signature, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, SecretKey, Signature,
     endpoint::{Connection, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler, RouterBuilder},
 };
@@ -37,7 +37,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 pub(crate) const ALPN: &[u8] = b"baku/seed/1";
-const DOMAIN: &[u8] = b"baku/swarm-token/v2\0";
+const DOMAIN: &[u8] = b"baku/swarm-token/v3\0";
 pub(crate) const TTL: u64 = 86_400;
 pub(crate) const STATUS_OK: u8 = 0;
 pub(crate) const STATUS_NOT_FOUND: u8 = 1;
@@ -85,6 +85,8 @@ pub(crate) struct RunToken {
     pub clusters: Vec<String>,
     /// True for isolated auxiliary `SeedChunks` grants (cross-run CAS / ext fan-out).
     pub aux: bool,
+    /// Original pinned scene descriptor, independent of an offer's render recipe.
+    pub pinned_scene: Option<Hash>,
 }
 impl RunToken {
     pub(crate) fn sign(&self, key: &SecretKey) -> Result<Vec<u8>> {
@@ -120,6 +122,7 @@ impl RunToken {
             (2..=ba_protocol::farm::MAX_PEERS).contains(&unique.len())
                 && unique.len() == token.peers.len()
                 && token.producer.is_none_or(|id| unique.contains(&id))
+                && (token.pinned_scene.is_none() || !token.aux && token.producer.is_some())
                 && token
                     .peers
                     .iter()
@@ -327,6 +330,7 @@ pub(crate) fn sign_seed_chunks_grant(
         producer: Some(producer),
         clusters: Vec::new(),
         aux: true,
+        pinned_scene: None,
     };
     let Ok(grant_payload) = token.sign(key) else {
         return Ok(None);
@@ -349,6 +353,7 @@ pub(crate) struct Plan {
     pub reasons: BTreeMap<&'static str, u64>,
     pub scope: Arc<RelayScope>,
     signed: Option<Vec<u8>>,
+    pinned_scene: Option<(EndpointId, Hash)>,
     signed_producer: Option<EndpointId>,
     issued_at: Option<Instant>,
     last_grant_payload: Option<Vec<u8>>,
@@ -359,6 +364,13 @@ pub(crate) struct Plan {
     closed: bool,
 }
 impl Plan {
+    pub fn for_remote_scene(seeder: EndpointId, manifest: Hash) -> Self {
+        Self {
+            pinned_scene: Some((seeder, manifest)),
+            ..Self::default()
+        }
+    }
+
     pub fn skipped(&mut self, reason: &'static str) {
         *self.reasons.entry(reason).or_default() += 1;
     }
@@ -593,6 +605,9 @@ impl Plan {
                     })
                     .collect(),
                 aux: false,
+                pinned_scene: self.pinned_scene
+                    .filter(|(seeder, _)| Some(*seeder) == producer)
+                    .map(|(_, manifest)| manifest),
             };
             if DOMAIN.len() + postcard::to_allocvec(&token)?.len() + 64 > crate::wire::MAX_GRANT {
                 return Ok(None);
@@ -747,7 +762,6 @@ struct RunCas {
     staging_complete: AtomicBool,
     published: Notify,
 }
-type PinnedSet = BTreeMap<Hash, Chunk>;
 fn remember<T: Eq>(queue: &mut VecDeque<T>, items: impl IntoIterator<Item = T>, cap: usize) {
     for item in items {
         if !queue.contains(&item) {
@@ -768,8 +782,7 @@ fn cancel_active(active: &Active, runs: &mut Vec<Id>, sigs: &mut Vec<[u8; 64]>) 
 struct Registry {
     actives: Mutex<Vec<Arc<Active>>>,
     run_cas: Mutex<BTreeMap<Id, Arc<RunCas>>>,
-    pinned_remote: Mutex<BTreeMap<String, PinnedSet>>,
-    pinned_exts: Mutex<BTreeMap<Hash, PinnedSet>>,
+    pinned_remote: Mutex<BTreeMap<String, PinnedRemote>>,
     home_link: Mutex<Option<(HomeLinkHandle, EndpointAddr)>>,
     local_id: Mutex<Option<EndpointId>>,
     revoked_runs: Mutex<VecDeque<Id>>,
@@ -779,6 +792,12 @@ struct Registry {
     installed: Notify,
     enabled: AtomicBool,
 }
+struct PinnedRemote {
+    home: EndpointId,
+    manifest: Hash,
+    chunks: Arc<Vec<Chunk>>,
+}
+
 const MAX_PEER_STREAMS: usize = 4;
 struct Handler {
     service: Service,
@@ -1001,13 +1020,10 @@ async fn run_stream(
     conn: Connection,
     tx: SendStream,
     mut rx: RecvStream,
-    handshake: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> StreamDone {
     let Ok(Ok(header)) = timeout(crate::link::HELLO, read_seed_header(&mut rx)).await else {
-        drop(handshake);
         return send_close_status(tx, STATUS_UNAUTHORIZED).await;
     };
-    drop(handshake);
     drop(rx);
     match service.admit_token(conn.remote_id(), &header.token, header.caller_epoch) {
         Ok(active) => serve_stream(&service, &cache, &active, &conn, tx, &header).await,
@@ -1038,6 +1054,36 @@ async fn serve_chunk(
         if !active.live() {
             return Err(STATUS_REVOKED);
         }
+        if active.is_aux {
+            if token.producer != Some(local) {
+                return Err(STATUS_NOT_FOUND);
+            }
+            // Chunks pinned in the local CAS are not necessarily authorized
+            // for this grant. Only Home's SeedChunks control frame supplies
+            // the exact leaves, possibly arriving after the peer request.
+            let notified = service.0.installed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let leaves = active.aux_leaves.clone().or_else(|| {
+                lock(&service.0.actives)
+                    .iter()
+                    .find(|other| {
+                        other.token.run == run && other.signature == active.signature && other.live()
+                    })
+                    .and_then(|other| other.aux_leaves.clone())
+            });
+            if let Some(leaves) = leaves {
+                return leaves.get(&hash).copied().ok_or(STATUS_NOT_FOUND);
+            }
+            let deadline =
+                *absent_deadline.get_or_insert_with(|| Instant::now() + crate::link::HELLO);
+            tokio::select! {
+                biased;
+                _ = active.stopped() => return Err(STATUS_REVOKED),
+                _ = tokio::time::sleep_until(deadline) => return Err(STATUS_NOT_FOUND),
+                _ = notified => continue,
+            }
+        }
         let rc = lock(&service.0.run_cas).get(&run).cloned();
         if let Some(c) = rc
             .as_ref()
@@ -1045,33 +1091,27 @@ async fn serve_chunk(
         {
             return Ok(c);
         }
-        if let Some(c) = service.find_pinned_remote(&hash) {
-            return Ok(c);
-        }
-        if let Some(c) = service.find_pinned_ext(&hash) {
-            return Ok(c);
-        }
-        if token.producer == Some(local)
-            && let Some(c) = active
-                .aux_leaves
-                .as_ref()
-                .and_then(|m| m.get(&hash).copied())
+        if let Some(manifest) = token.pinned_scene
+            && token.producer == Some(local)
         {
-            return Ok(c);
+            let pins = lock(&service.0.pinned_remote);
+            if let Some(pin) = pins.values().find(|pin| {
+                pin.manifest == manifest && pin.home == active.home.remote_id()
+            })
+                && let Ok(i) = pin.chunks.binary_search_by_key(&hash, |chunk| chunk.blake3)
+            {
+                return Ok(pin.chunks[i]);
+            }
+            if rc.is_none() {
+                return Err(STATUS_NOT_FOUND);
+            }
         }
         let Some(rc) = rc else {
             let is_gateway_for_caller = token.is_multi_cluster()
                 && token.producer.is_some()
                 && parent_for(token, &[], hash, caller)
                     .is_some_and(|i| token.peers[i].0.id == local);
-            let may_wait = if token.aux {
-                token.producer == Some(local)
-            } else {
-                token
-                    .producer
-                    .is_none_or(|p| p == local && !service.has_pinned_remote())
-                    || is_gateway_for_caller
-            };
+            let may_wait = token.producer.is_none_or(|p| p == local) || is_gateway_for_caller;
             if !may_wait {
                 return Err(STATUS_NOT_FOUND);
             }
@@ -1083,10 +1123,7 @@ async fn serve_chunk(
             let notified = service.0.installed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if lock(&service.0.run_cas).contains_key(&run)
-                || service.find_pinned_remote(&hash).is_some()
-                || service.find_pinned_ext(&hash).is_some()
-            {
+            if lock(&service.0.run_cas).contains_key(&run) {
                 continue;
             }
             tokio::select! {
@@ -1100,9 +1137,6 @@ async fn serve_chunk(
             continue;
         };
         absent_deadline = None;
-        if active.is_aux {
-            return Err(STATUS_NOT_FOUND);
-        }
         let expected = lock(&rc.expected).clone();
         let in_expected = expected.iter().any(|c| c.blake3 == hash);
         let is_parent = parent_for(token, &expected, hash, caller)
@@ -1202,10 +1236,6 @@ impl ProtocolHandler for Handler {
         let Ok(handshake) = self.handshakes.clone().try_acquire_owned() else {
             return Ok(());
         };
-        let mut handshake = Some(handshake);
-        let Ok(_slot) = self.slots.try_acquire() else {
-            return Ok(());
-        };
         if non_direct(&conn) {
             let _ = timeout(
                 punch_budget(&conn),
@@ -1214,14 +1244,49 @@ impl ProtocolHandler for Handler {
             )
             .await;
         }
+        // Do not occupy a seed connection slot while an unauthenticated
+        // peer is still sending its first grant.
+        let Ok(Ok((tx, header))) = timeout(crate::link::HELLO, async {
+            let (tx, mut rx) = conn.accept_bi().await?;
+            let header = read_seed_header(&mut rx).await;
+            Ok::<_, anyhow::Error>((tx, header))
+        })
+        .await
+        else {
+            return Ok(());
+        };
+        let first = match header {
+            Ok(header) => self
+                .service
+                .admit_token(conn.remote_id(), &header.token, header.caller_epoch)
+                .map(|active| (header, active)),
+            Err(_) => Err(STATUS_UNAUTHORIZED),
+        };
+        drop(handshake);
+        let (header, active) = match first {
+            Ok(first) => first,
+            Err(status) => {
+                send_close_status(tx, status).await;
+                conn.close(0u32.into(), b"end");
+                return Ok(());
+            }
+        };
+        let Ok(_slot) = self.slots.try_acquire() else {
+            return Ok(());
+        };
         let per_conn = Arc::new(Semaphore::new(MAX_PEER_STREAMS));
         let mut tasks = tokio::task::JoinSet::new();
-        let mut idle = Instant::now()
-            + if handshake.is_some() {
-                crate::link::HELLO
-            } else {
-                FETCH * 2
+        let first_conn = per_conn.clone().try_acquire_owned().expect("new seed connection");
+        let streams = self.serve_streams.clone();
+        let (service, cache, first_link) = (self.service.clone(), self.cache.clone(), conn.clone());
+        tasks.spawn(async move {
+            let Ok(_global) = streams.acquire_owned().await else {
+                return StreamDone::Close;
             };
+            let _first_conn = first_conn;
+            serve_stream(&service, &cache, &active, &first_link, tx, &header).await
+        });
+        let mut idle = Instant::now() + FETCH * 2;
         'serving: loop {
             while let Some(j) = tasks.try_join_next() {
                 if on_stream_done(j, &mut idle) {
@@ -1270,11 +1335,10 @@ impl ProtocolHandler for Handler {
                     }
                 }
             };
-            let handshake = handshake.take();
             let (service, cache, conn2) = (self.service.clone(), self.cache.clone(), conn.clone());
             tasks.spawn(async move {
                 let _permits = (conn_permit, global_permit);
-                run_stream(service, cache, conn2, tx, rx, handshake).await
+                run_stream(service, cache, conn2, tx, rx).await
             });
         }
         tasks.abort_all();
@@ -1443,29 +1507,20 @@ impl Service {
         lock(&rc.ready).insert(chunk.blake3, chunk);
         rc.published.notify_waiters();
     }
-    pub fn set_pinned_remote(&self, session_id: &str, chunks: &[Chunk]) {
-        let map: PinnedSet = chunks.iter().map(|c| (c.blake3, *c)).collect();
-        lock(&self.0.pinned_remote).insert(session_id.to_string(), map);
+    pub fn set_pinned_remote(
+        &self,
+        home: EndpointId,
+        session: &str,
+        manifest: Hash,
+        chunks: Arc<Vec<Chunk>>,
+    ) {
+        lock(&self.0.pinned_remote).insert(
+            session.to_owned(),
+            PinnedRemote { home, manifest, chunks },
+        );
         self.0.installed.notify_waiters();
     }
-    pub fn set_pinned_ext(&self, blake3: Hash, chunks: &[Chunk]) {
-        let map: PinnedSet = chunks.iter().map(|c| (c.blake3, *c)).collect();
-        lock(&self.0.pinned_exts).insert(blake3, map);
-        self.0.installed.notify_waiters();
-    }
-    fn find_pinned_remote(&self, hash: &Hash) -> Option<Chunk> {
-        lock(&self.0.pinned_remote)
-            .values()
-            .find_map(|m| m.get(hash).copied())
-    }
-    pub fn find_pinned_ext(&self, hash: &Hash) -> Option<Chunk> {
-        lock(&self.0.pinned_exts)
-            .values()
-            .find_map(|m| m.get(hash).copied())
-    }
-    fn has_pinned_remote(&self) -> bool {
-        lock(&self.0.pinned_remote).values().any(|m| !m.is_empty())
-    }
+
     pub fn upgrade_from_link(&self, ctx: LinkSwarmCtx, run: Id, grant: &[u8]) -> Result<()> {
         let local = (*lock(&self.0.local_id))
             .or_else(|| lock(&self.0.actives).last().map(|a| a.local))
@@ -1510,6 +1565,7 @@ impl Service {
         let local = (*lock(&self.0.local_id)).context("seed chunks without local id")?;
         let owner = Owner::new(*local.as_bytes(), epoch);
         let (token, signature) = RunToken::verify(grant, conn.remote_id(), Some(run), owner)?;
+        ensure!(token.aux, "seed chunks require an auxiliary grant");
         ensure!(!lock(&self.0.revoked_sigs).contains(&signature), "revoked");
         lock(&self.0.revoked_runs).retain(|r| *r != run);
         let ttl = Duration::from_secs(TTL);
@@ -1794,7 +1850,6 @@ impl PeerFailure {
 #[derive(Default)]
 struct SessionState {
     failed: BTreeMap<EndpointId, PeerFailure>,
-    last: BTreeMap<EndpointId, (SeedFailure, u8)>,
 }
 impl SessionState {
     fn entry(&mut self, peer: EndpointId, now: Instant) -> &mut PeerFailure {
@@ -1809,16 +1864,11 @@ impl SessionState {
             .get(&peer)
             .is_some_and(|f| f.is_quarantined(now))
     }
-    fn mark_last(&mut self, peer: EndpointId, reason: SeedFailure) {
-        let count = self.last.get(&peer).map_or(0, |(_, c)| c.saturating_add(1));
-        self.last.insert(peer, (reason, count));
-    }
     fn fail(
         &mut self,
         peer: EndpointId,
         failed_id: Option<usize>,
         now: Instant,
-        reason: SeedFailure,
         retry_at: Option<Instant>,
     ) {
         let entry = self.entry(peer, now);
@@ -1828,15 +1878,12 @@ impl SessionState {
         }
         entry.last_conn_id = failed_id;
         entry.retry_at = retry_at;
-        let count = entry.count;
-        self.last.insert(peer, (reason, count));
     }
     fn transient(
         &mut self,
         peer: EndpointId,
         failed_id: Option<usize>,
         now: Instant,
-        reason: SeedFailure,
         allow_immediate: bool,
     ) {
         let entry = self.entry(peer, now);
@@ -1850,8 +1897,6 @@ impl SessionState {
             };
             entry.retry_at = Some(retry);
         }
-        let count = entry.count;
-        self.last.insert(peer, (reason, count));
     }
 }
 struct Route {
@@ -1896,13 +1941,6 @@ async fn probe_with_progress<T>(
             _ = tick => deadline = Instant::now() + idle,
             _ = tokio::time::sleep_until(deadline) => return Ok(Err(())),
         }
-    }
-}
-fn format_transport(addr: &TransportAddr) -> String {
-    match addr {
-        TransportAddr::Ip(ip) => ip.to_string(),
-        TransportAddr::Relay(url) => format!("relay:{url}"),
-        other => format!("{other:?}"),
     }
 }
 impl Session {
@@ -1981,45 +2019,6 @@ impl Session {
         self.primary_peer(chunk)
             .and_then(|peer| lock(&self.state).failed.get(&peer).map(|f| f.count))
             .unwrap_or(0)
-    }
-    pub fn describe_peers(&self, net: Network) -> String {
-        let token = &self.active.token;
-        let state = lock(&self.state);
-        let local = self.active.local;
-        let producer = token
-            .peers
-            .iter()
-            .filter(|(a, _)| Some(a.id) == token.producer);
-        let others = token
-            .peers
-            .iter()
-            .filter(|(a, _)| Some(a.id) != token.producer && a.id != local);
-        let mut out = Vec::new();
-        for (addr, _) in producer.chain(others) {
-            let routes: Vec<String> = addr
-                .addrs
-                .iter()
-                .filter(|a| net.permitted(a) || addr.addrs.iter().all(|x| !net.permitted(x)))
-                .map(format_transport)
-                .collect();
-            let routes = Some(routes.join(", "))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "none".to_string());
-            let tag = if Some(addr.id) == token.producer {
-                " (producer)"
-            } else {
-                ""
-            };
-            let error = state.last.get(&addr.id).map_or_else(String::new, |(r, n)| {
-                format!(" last_error={} (failures={n})", r.name())
-            });
-            out.push(format!("peer={}{tag} routes=[{routes}]{error}", addr.id));
-        }
-        if out.is_empty() {
-            "none".to_string()
-        } else {
-            out.join("; ")
-        }
     }
     pub async fn fetch(
         &self,
@@ -2102,29 +2101,23 @@ impl Session {
             SeedReceiveError::Status(status) => {
                 let reason = status_failure(status);
                 match reason {
-                    SeedFailure::NotFound => lock(&self.state).mark_last(peer, reason),
+                    SeedFailure::NotFound => {}
                     SeedFailure::Unauthorized | SeedFailure::Revoked => {
-                        lock(&self.state).fail(peer, failed_id, now, reason, None);
+                        lock(&self.state).fail(peer, failed_id, now, None);
                         self.unlink_peer(peer, failed_id);
                     }
                     SeedFailure::RelayBudget => {
-                        lock(&self.state).fail(
-                            peer,
-                            failed_id,
-                            now,
-                            reason,
-                            Some(now + QUARANTINE_MAX),
-                        );
+                        lock(&self.state).fail(peer, failed_id, now, Some(now + QUARANTINE_MAX));
                     }
                     _ => {
-                        lock(&self.state).transient(peer, failed_id, now, reason, true);
+                        lock(&self.state).transient(peer, failed_id, now, true);
                         self.unlink_peer(peer, failed_id);
                     }
                 }
                 reason
             }
             SeedReceiveError::Corrupt => {
-                lock(&self.state).fail(peer, failed_id, now, SeedFailure::Verification, None);
+                lock(&self.state).fail(peer, failed_id, now, None);
                 self.unlink_peer(peer, failed_id);
                 SeedFailure::Verification
             }
@@ -2132,7 +2125,7 @@ impl Session {
                 if !primary && e.is::<fsm::AtBlobHeaderNextError>() {
                     return SeedFailure::Transfer;
                 }
-                lock(&self.state).transient(peer, failed_id, now, SeedFailure::Transfer, true);
+                lock(&self.state).transient(peer, failed_id, now, true);
                 self.unlink_peer(peer, failed_id);
                 if failed_id.is_none() {
                     SeedFailure::Unreachable
@@ -2183,8 +2176,6 @@ impl Session {
             let entry = state.entry(peer, now);
             entry.count = entry.count.saturating_add(1);
             entry.retry_at = Some(now + QUARANTINE_MAX);
-            let count = entry.count;
-            state.last.insert(peer, (SeedFailure::Unreachable, count));
             return Err(SeedFailure::Unreachable);
         }
         let dial_budget = if net.relay {
@@ -2250,7 +2241,6 @@ impl Session {
         match result {
             Ok(Ok((bytes, conn))) => {
                 lock(&self.state).failed.remove(&peer);
-                lock(&self.state).last.remove(&peer);
                 route.progress.notify_waiters();
                 let rtt = crate::endpoint::path(&conn).1.unwrap_or_default();
                 Ok((
@@ -2264,7 +2254,7 @@ impl Session {
                 if !primary {
                     return Err(SeedFailure::Timeout);
                 }
-                lock(&self.state).transient(peer, failed_id, now, SeedFailure::Timeout, false);
+                lock(&self.state).transient(peer, failed_id, now, false);
                 self.unlink_peer(peer, failed_id);
                 Err(SeedFailure::Timeout)
             }
@@ -2327,6 +2317,7 @@ pub(crate) fn sign_test_run_token(
     issued: u64,
     peers: Vec<(EndpointAddr, u64)>,
     producer: Option<EndpointId>,
+    pinned_scene: Option<Hash>,
 ) -> Result<Vec<u8>> {
     RunToken {
         run,
@@ -2335,6 +2326,7 @@ pub(crate) fn sign_test_run_token(
         producer,
         clusters: Vec::new(),
         aux: false,
+        pinned_scene,
     }
     .sign(key)
 }
@@ -2378,6 +2370,7 @@ mod tests {
             issued,
             vec![(peer.clone(), 1), (worker.clone(), 1)],
             producer,
+            None,
         )
     }
     async fn fetch_chunk(
@@ -2502,6 +2495,7 @@ mod tests {
             producer: Some(member),
             clusters: Vec::new(),
             aux: false,
+            pinned_scene: None,
         };
         let signed = token.sign(&home)?;
         let check = |bytes: &[u8], run: Id, local: Owner| {
@@ -2694,6 +2688,7 @@ mod tests {
                 producer: Some(b.id()),
                 clusters: Vec::new(),
                 aux: false,
+                pinned_scene: None,
             };
             let signed = token.sign(&home_key)?;
             let (verified, sig) = RunToken::verify(&signed, home_key.public(), Some(run), owner_b)?;
@@ -2754,7 +2749,84 @@ mod tests {
         cache.close().await
     }
     #[tokio::test]
-    async fn zero_push_race_serves_with_explicit_statuses_and_revoked_sigs() -> Result<()> {
+    async fn pending_grant_does_not_occupy_a_seed_slot_or_pin_the_previous_offer() -> Result<()> {
+        let (home, worker, _client, link) = crate::channels::loopback().await?;
+        let dir = tempfile::tempdir()?;
+        let handler = Handler {
+            service: Service::default(),
+            cache: Arc::new(Store::open(dir.path()).await?),
+            slots: Semaphore::new(1),
+            serve_streams: Arc::new(Semaphore::new(1)),
+            handshakes: Arc::new(Semaphore::new(1)),
+        };
+        *lock(&handler.service.0.local_id) = Some(worker.id());
+        let peers = [(home.addr(), 1), (worker.addr(), 1)];
+        let old_run = [1; 16];
+        let new_run = [2; 16];
+        let old_leaf = Chunk::new(b"old offer");
+        let new_leaf = Chunk::new(b"next offer");
+        let old_manifest = [7; 32];
+        handler.service.set_pinned_remote(
+            home.id(), "first", old_manifest, Arc::new(vec![old_leaf]),
+        );
+        handler.service.set_pinned_remote(
+            home.id(), "second", [8; 32], Arc::new(vec![new_leaf]),
+        );
+
+        let fence = Fence::default();
+        let previous = RunToken {
+            run: old_run,
+            issued: crate::invite::now_unix(),
+            peers: peers.to_vec(),
+            producer: Some(worker.id()),
+            clusters: Vec::new(),
+            aux: false,
+            pinned_scene: Some(old_manifest),
+        };
+        let old = handler.service.install_active(
+            &link, 1, fence.clone(), worker.id(), home.addr(), old_run,
+            &previous.sign(home.secret_key())?,
+        )?;
+
+        let acceptance = handler.accept(link.clone());
+        tokio::pin!(acceptance);
+        assert!(futures_lite::future::poll_once(&mut acceptance).await.is_none());
+        assert_eq!(handler.slots.available_permits(), 1);
+        assert_eq!(handler.serve_streams.available_permits(), 1);
+        assert_eq!(serve_chunk(&handler.service, &old, old_leaf.blake3, home.id()).await, Ok(old_leaf));
+        assert_eq!(
+            serve_chunk(&handler.service, &old, new_leaf.blake3, home.id()).await,
+            Err(STATUS_NOT_FOUND)
+        );
+
+        let (grant, chunks, _) = sign_seed_chunks_grant(
+            new_run, &peers, &[new_leaf], worker.id(), home.secret_key(),
+        )?.context("auxiliary grant")?;
+        handler.service.install_seed_chunks(
+            LinkSwarmCtx { conn: link.clone(), epoch: 1, fence: Fence::default() },
+            new_run, &grant, &chunks,
+        )?;
+        let new = lock(&handler.service.0.actives)
+            .iter()
+            .find(|active| active.token.run == new_run)
+            .cloned()
+            .context("new grant is live")?;
+        assert_eq!(serve_chunk(&handler.service, &new, new_leaf.blake3, home.id()).await, Ok(new_leaf));
+        assert_eq!(
+            serve_chunk(&handler.service, &new, old_leaf.blake3, home.id()).await,
+            Err(STATUS_NOT_FOUND)
+        );
+        assert_eq!(serve_chunk(&handler.service, &old, old_leaf.blake3, home.id()).await, Ok(old_leaf));
+        fence.cancel.cancel();
+        assert_eq!(
+            serve_chunk(&handler.service, &old, old_leaf.blake3, home.id()).await,
+            Err(STATUS_REVOKED)
+        );
+        handler.cache.close().await
+    }
+
+    #[tokio::test]
+    async fn capability_cannot_probe_another_cached_hash_or_survive_revoke() -> Result<()> {
         let net = Network {
             loopback: true,
             ..Default::default()
@@ -2987,6 +3059,7 @@ mod tests {
                 .chain(b_clusters)
                 .collect(),
             aux: false,
+            pinned_scene: None,
         }
     }
     #[test]

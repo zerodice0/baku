@@ -582,6 +582,44 @@ mod tests {
     }
 
     #[test]
+    fn sequential_worker_jobs_share_persistent_kernel_cache_and_isolate_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let first = super::super::scratch::create(state).unwrap();
+        let kernel = "kernels/Apple_M4/prefix_sum/PSO_GENERIC/probe.bin";
+        let first_cache = first.path().join("out/cache/cycles");
+        let contents = archive(b"trusted probe");
+        write(&first_cache.join(kernel), &contents);
+        for name in ["out/extra", "out/home/marker", "out/tmp/marker", "out/scratch/marker"] {
+            write(&first.path().join(name), b"first job only");
+        }
+
+        // The fork persists a verified probe snapshot, never a host cache
+        // mounted writable in an untrusted render child.
+        assert!(try_save_probe(state, &first_cache, METAL, 4096, b"build-a"));
+        let old_path = first.path().to_owned();
+        drop(first);
+        assert!(!old_path.exists());
+
+        let second = super::super::scratch::create(state).unwrap();
+        assert_ne!(second.path(), old_path);
+        let second_cache = second.path().join("out/cache/cycles");
+        assert!(!restore(state, &second_cache, METAL, 4096, b"build-b"));
+        assert!(!second_cache.join(kernel).exists());
+        assert!(restore(state, &second_cache, METAL, 4096, b"build-a"));
+        assert_eq!(fs::read(second_cache.join(kernel)).unwrap(), contents);
+        for name in ["out/extra", "out/home/marker", "out/tmp/marker", "out/scratch/marker"] {
+            assert!(!second.path().join(name).exists(), "{name} carried across jobs");
+        }
+
+        write(&second_cache.join(kernel), b"untrusted job output");
+        let third = super::super::scratch::create(state).unwrap();
+        let third_cache = third.path().join("out/cache/cycles");
+        assert!(restore(state, &third_cache, METAL, 4096, b"build-a"));
+        assert_eq!(fs::read(third_cache.join(kernel)).unwrap(), contents);
+    }
+
+    #[test]
     fn metal_snapshot_discards_stale_staging_and_rejects_links() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");

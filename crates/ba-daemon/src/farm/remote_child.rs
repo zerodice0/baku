@@ -85,7 +85,7 @@ mod linux {
     }
 
     pub(super) fn serve() -> Result<()> {
-        super::super::child::platform::prove_remote()?;
+        super::super::child::platform::prove_remote().context("remote child containment failed")?;
         let mut out = detach_stdout()?;
         let mut send = |resp: RemoteRunChildResp| -> Result<()> {
             out.write_all(&resp.encode_frame().map_err(anyhow::Error::msg)?)?;

@@ -283,8 +283,9 @@ pub fn sign_run_token(
     issued: u64,
     peers: Vec<(iroh::EndpointAddr, u64)>,
     producer: Option<EndpointId>,
+    pinned_scene: Option<crate::Hash>,
 ) -> Result<Vec<u8>> {
-    crate::swarm::sign_test_run_token(key, run, issued, peers, producer)
+    crate::swarm::sign_test_run_token(key, run, issued, peers, producer, pinned_scene)
 }
 
 /// Fetch one chunk (or observe the raw `baku/seed/1` status byte) without

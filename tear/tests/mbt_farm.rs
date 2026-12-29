@@ -1082,7 +1082,7 @@ fn m_farm_sigkill() {
 /// configure, execute and direct-Cycles probe hooks all stay at zero for both
 /// render.frame and render.sequence, the author GPU/device state is restored,
 /// and no local GPU slot is touched. The same instrumentation is proven live
-/// by a local --worker home control that fails inside prepare_direct_cycles.
+/// by a local --worker home control that fails inside the render executor.
 #[test]
 fn m_farm_worker_flag_performs_zero_local_gpu_probes() {
     use ba_commands::{

@@ -2636,7 +2636,7 @@ impl Home {
                 receipts: VecDeque::new(),
                 slices: None,
                 remote_slices,
-                swarm: Default::default(),
+                swarm: crate::swarm::Plan::for_remote_scene(seeder, pin.manifest_sha256),
                 peer_bytes: 0,
                 sample_bytes: 0,
                 max_sample_bytes: 0,

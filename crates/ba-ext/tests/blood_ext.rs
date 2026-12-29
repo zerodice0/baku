@@ -617,32 +617,32 @@ pub fn legacy_only_ping() -> i32 { 7 }
         .unwrap();
     let legacy_lib = legacy_root.join("lib").join(&target).join(&legacy_filename);
     std::fs::create_dir_all(legacy_lib.parent().unwrap()).unwrap();
-    let output = Command::new(&blood)
-        .args([
-            "--no-color",
-            "build",
-            "legacy_only",
-            "--release",
-            "--emit",
-            "cdylib",
-            "-o",
-        ])
-        .arg(&legacy_lib)
-        .current_dir(&legacy_src)
-        .env("BLOOD_TOOLCHAIN", "local")
-        .output()
-        .expect("spawn blood build for legacy_only");
-    assert!(
-        output.status.success(),
-        "blood build failed for legacy_only:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        legacy_lib.is_file(),
-        "blood build did not produce {}",
-        legacy_lib.display()
-    );
+    let build_legacy = |out: &Path| {
+        let output = Command::new(&blood)
+            .args([
+                "--no-color",
+                "build",
+                "legacy_only",
+                "--release",
+                "--emit",
+                "cdylib",
+                "-o",
+            ])
+            .arg(out)
+            .current_dir(&legacy_src)
+            .env("BLOOD_TOOLCHAIN", "local")
+            .output()
+            .expect("spawn blood build for legacy_only");
+        assert!(
+            output.status.success() && out.is_file(),
+            "blood build failed for {}:\nstdout:\n{}\nstderr:\n{}",
+            out.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    build_legacy(&legacy_lib);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pin_library(&legacy_lib);
     std::fs::write(
         legacy_root.join("extension.toml"),
@@ -669,7 +669,35 @@ library = "legacy_only"
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let replacement = legacy_lib.with_extension("replacement");
+        let package = legacy_src.join("package.blood");
+        let manifest = std::fs::read_to_string(&package).unwrap();
+        std::fs::write(
+            &package,
+            manifest.replace("legacy_only_ping", "ba_ext_init_blood"),
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_src.join("src/legacy_only.blood"),
+            r#"namespace legacy_only
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    77
+}
+"#,
+        )
+        .unwrap();
+        let replacement = legacy_lib.with_file_name(format!(
+            "replacement.{}", std::env::consts::DLL_EXTENSION
+        ));
+        build_legacy(&replacement);
+        std::fs::rename(&replacement, &legacy_lib).unwrap();
+        assert!(matches!(
+            unsafe { legacy_reg.load_path(&legacy_root) },
+            Err(NativeExtError::CallFailed { ref target, status: 77, .. })
+                if target == "ba_ext_init_blood"
+        ));
+
         std::fs::copy(&fixture.lib_path, &replacement).unwrap();
         std::fs::rename(&replacement, &legacy_lib).unwrap();
         let info = unsafe { legacy_reg.load_path(&legacy_lib) }.unwrap();

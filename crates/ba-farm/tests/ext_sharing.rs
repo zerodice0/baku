@@ -245,6 +245,7 @@ struct ExtCheckingState {
     seen_ext_dirs: Mutex<Vec<PathBuf>>,
     expected_scene: Mutex<Vec<u8>>,
     calls: AtomicUsize,
+    started: tokio::sync::Notify,
     eval_verts: AtomicUsize,
     errors: Mutex<Vec<String>>,
     require_test_ext: bool,
@@ -271,7 +272,9 @@ impl Renderer for ExtCheckingRenderer {
         unit: Unit,
         _stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        self.0.calls.fetch_add(1, SeqCst);
+        if self.0.calls.fetch_add(1, SeqCst) == 0 {
+            self.0.started.notify_one();
+        }
         let actual_scene = std::fs::read(&*scene).map_err(|_| Reason::Failed)?;
         let expected = self.0.expected_scene.lock().unwrap().clone();
         if !expected.is_empty() && actual_scene != expected {
@@ -536,8 +539,14 @@ async fn home_ships_real_native_ext_via_store_and_p2p_and_workers_load_and_execu
         loop {
             match run.next().await? {
                 Event::Render { attempt, unit } => {
-                    // Wait slightly so remote workers stage and render frames.
-                    sleep(Duration::from_millis(80)).await;
+                    // Let a remote lane stage and start before Home consumes
+                    // all remaining units of this short, synthetic render.
+                    if states.iter().all(|state| state.calls.load(SeqCst) == 0) {
+                        tokio::select! {
+                            _ = states[0].started.notified() => {}
+                            _ = states[1].started.notified() => {}
+                        }
+                    }
                     run.rendered(attempt, unit, pixels(unit.ordinal), 10).await?;
                 }
                 Event::Verified { unit, .. } => {
@@ -548,7 +557,8 @@ async fn home_ships_real_native_ext_via_store_and_p2p_and_workers_load_and_execu
         }
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await
+    .with_context(|| format!("extension render stalled: {}", home.snapshot()))??;
     assert_eq!(done.len(), frames.len());
 
     let total_remote: usize = states.iter().map(|s| s.calls.load(SeqCst)).sum();
@@ -1648,6 +1658,34 @@ async fn rebuilt_same_version_extension_ships_new_content_to_persistent_worker()
         b"marker-v2",
         "v2 cached bundle must not be overwritten by v3"
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        let rss_kib = || -> Result<u64> {
+            let status = std::fs::read_to_string("/proc/self/status")?;
+            Ok(status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|value| value.split_whitespace().next())
+                .context("VmRSS")?
+                .parse()?)
+        };
+        let start = rss_kib()?;
+        for offset in 11..=18 {
+            compile_offset_ext(&home_ext, offset, b"marker-rebuilt");
+            run_one(0x77).await?;
+            let obs = rec.observed.lock().unwrap();
+            let last = obs.last().context("worker did not record the rebuild")?;
+            assert_eq!(last.2, offset, "worker loaded stale extension code");
+            assert_eq!(last.3, b"marker-rebuilt");
+        }
+        let end = rss_kib()?;
+        eprintln!(
+            "persistent in-process test renderer RSS after 8 distinct ext builds: \
+             {start} -> {end} KiB (delta {} KiB)",
+            i128::from(end) - i128::from(start)
+        );
+    }
 
     // Zero silent fallback: a broken explicit --ext-source (with no local copy)
     // must fail loudly even though the worker has `baku.offset_test` installed.

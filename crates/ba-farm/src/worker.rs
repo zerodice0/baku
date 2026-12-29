@@ -215,7 +215,7 @@ pub struct Worker<R> {
     allow_loopback_ext_fetch: bool,
     pinned_exts: tokio::sync::Mutex<BTreeMap<Hash, Vec<crate::manifest::Chunk>>>,
     pending_offer_exts: tokio::sync::Mutex<BTreeMap<Id, Vec<StagedExt>>>,
-    pinned_remote: tokio::sync::Mutex<BTreeMap<String, Vec<crate::manifest::Chunk>>>,
+    pinned_remote: tokio::sync::Mutex<BTreeMap<String, Arc<Vec<crate::manifest::Chunk>>>>,
 }
 
 pub struct Session(Link);
@@ -1419,7 +1419,6 @@ impl<R: Renderer> Worker<R> {
                 self.pinned_exts.lock().await.insert(packed.blake3, chunks);
             }
             await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
-            self.swarm.set_pinned_ext(packed.blake3, &manifest.chunks);
             self.pending_offer_exts
                 .lock()
                 .await
@@ -1618,7 +1617,6 @@ impl<R: Renderer> Worker<R> {
                     .insert(blake3, unique_chunks);
             }
             await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
-            self.swarm.set_pinned_ext(blake3, &manifest.chunks);
             let cache_root = self.spool.clone();
             let parse_id = id.clone();
             let (dir, parsed) = await_staging_step(
@@ -2120,7 +2118,6 @@ impl<R: Renderer> Worker<R> {
             crate::wire::SeedFailure,
         )> = Default::default();
         let mut attempted_p2p = std::collections::BTreeSet::<u32>::new();
-        let mut p2p_failure_counts = std::collections::BTreeMap::<&'static str, usize>::new();
         // A remote-seeded worker never asks Home for input. Move any missing
         // primary chunks into fallback_queue so shared-CAS polling and late
         // dynamic Message::Swarm upgrades (for example when the pinned seeder
@@ -2171,7 +2168,6 @@ impl<R: Renderer> Worker<R> {
                     }
                     Ok(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                         attempted_p2p.insert(index);
-                        *p2p_failure_counts.entry(reason.name()).or_insert(0) += 1;
                         fallback_queue.push_back((index, chunk, offsets, reason));
                     }
                     Ok(P2pEvent::CacheFull) => {
@@ -2453,7 +2449,6 @@ impl<R: Renderer> Worker<R> {
                                 }
                                 P2pEvent::Fallback(index, chunk, offsets, reason) => {
                                     attempted_p2p.insert(index);
-                                    *p2p_failure_counts.entry(reason.name()).or_insert(0) += 1;
                                     fallback_queue.push_back((index, chunk, offsets, reason));
                                 }
                                 P2pEvent::CacheFull => {
@@ -2514,7 +2509,6 @@ impl<R: Renderer> Worker<R> {
                             }
                             Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                                 attempted_p2p.insert(index);
-                                *p2p_failure_counts.entry(reason.name()).or_insert(0) += 1;
                                 fallback_queue.push_back((index, chunk, offsets, reason));
                             }
                             Some(P2pEvent::CacheFull) => cache_full = true,
@@ -2578,29 +2572,7 @@ impl<R: Renderer> Worker<R> {
                                 }
                             }
                         }
-                        let reasons = if p2p_failure_counts.is_empty() {
-                            "none".to_string()
-                        } else {
-                            p2p_failure_counts
-                                .iter()
-                                .map(|(name, count)| format!("{name}={count}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let peers = swarm.as_ref().map_or_else(
-                            || "none".to_string(),
-                            |s| s.describe_peers(self.net),
-                        );
-                        let detail = format!(
-                            "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker {} (swarm_grant={}, shared_cas={}, remaining_chunks={}, reasons=[{}], peers=[{}])",
-                            self.id(),
-                            swarm.is_some(),
-                            has_shared,
-                            fallback_queue.len(),
-                            reasons,
-                            peers
-                        );
-                        send_failed_diagnostic(link, offer, &detail).await?;
+                        send_failed_diagnostic(link, offer, "remote seeder unreachable: scene chunks not available").await?;
                         return Ok(None);
                     }
                     if last_beat.elapsed() >= staging_beat {
@@ -2637,7 +2609,6 @@ impl<R: Renderer> Worker<R> {
                             }
                             Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                                 attempted_p2p.insert(index);
-                                *p2p_failure_counts.entry(reason.name()).or_insert(0) += 1;
                                 fallback_queue.push_back((index, chunk, offsets, reason));
                             }
                             Some(P2pEvent::CacheFull) => cache_full = true,
@@ -2774,7 +2745,6 @@ impl<R: Renderer> Worker<R> {
                     }
                     Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
                         attempted_p2p.insert(index);
-                        *p2p_failure_counts.entry(reason.name()).or_insert(0) += 1;
                         fallback_queue.push_back((index, chunk, offsets, reason));
                     }
                     Some(P2pEvent::CacheFull) => {
@@ -3060,7 +3030,6 @@ impl<R: Renderer> Worker<R> {
             let mut remaining: std::collections::VecDeque<_> = misses.into();
             let mut last_reasons =
                 std::collections::HashMap::<u32, crate::wire::SeedFailure>::new();
-            let mut failure_counts = std::collections::BTreeMap::<&'static str, usize>::new();
             let mut idle_since = tokio::time::Instant::now();
             const REMOTE_SLICE_IDLE: Duration = Duration::from_secs(90);
             const REMOTE_SLICE_POLL: Duration = Duration::from_millis(50);
@@ -3135,7 +3104,6 @@ impl<R: Renderer> Worker<R> {
                             }
                             Err(reason) => {
                                 last_reasons.insert(index, reason);
-                                *failure_counts.entry(reason.name()).or_insert(0) += 1;
                             }
                         }
                     }
@@ -3167,29 +3135,7 @@ impl<R: Renderer> Worker<R> {
                                 }
                             }
                         }
-                        let reasons = if failure_counts.is_empty() {
-                            "none".to_string()
-                        } else {
-                            failure_counts
-                                .iter()
-                                .map(|(name, count)| format!("{name}={count}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let peers = slice_swarm.as_ref().map_or_else(
-                            || "none".to_string(),
-                            |s| s.describe_peers(self.net),
-                        );
-                        let detail = format!(
-                            "remote_seeder_unreachable: remote delta sim-slice chunks unavailable from pinned seeder or shared CAS on worker {} (swarm_grant={}, shared_cas={}, remaining_chunks={}, reasons=[{}], peers=[{}])",
-                            self.id(),
-                            slice_swarm.is_some(),
-                            has_shared,
-                            remaining.len(),
-                            reasons,
-                            peers
-                        );
-                        send_failed_diagnostic(link, offer, &detail).await?;
+                        send_failed_diagnostic(link, offer, "remote seeder unreachable: simulation chunks not available").await?;
                         return Ok(None);
                     }
                     tokio::time::sleep(REMOTE_SLICE_POLL).await;
@@ -3960,18 +3906,22 @@ impl<R: Renderer> Worker<R> {
             drop(mmap);
             drop(out.sealed_scene_path);
             await_staging_step(link, offer, 5, staging_beat, self.cache.sync()).await??;
-            self.swarm.set_pinned_remote(&spec.session_id, &new_chunks);
-            let old = {
-                let mut guard = self.pinned_remote.lock().await;
-                guard.insert(spec.session_id.clone(), new_chunks)
-            };
-            if let Some(old) = old {
-                for chunk in old {
-                    self.cache.unpin(&chunk).await?;
-                }
-            }
             let descriptor = manifest.encode()?;
             let manifest_sha256 = crate::sha256(&descriptor);
+            new_chunks.sort_unstable_by_key(|chunk| chunk.blake3);
+            let pinned = Arc::new(new_chunks);
+            let old = {
+                let mut guard = self.pinned_remote.lock().await;
+                self.swarm.set_pinned_remote(
+                    link.conn.remote_id(), &spec.session_id, manifest_sha256, pinned.clone(),
+                );
+                guard.insert(spec.session_id.clone(), pinned)
+            };
+            if let Some(old) = old {
+                for chunk in old.iter() {
+                    self.cache.unpin(chunk).await?;
+                }
+            }
             let pin = RemoteScenePin {
                 manifest_descriptor: descriptor,
                 manifest_sha256,
