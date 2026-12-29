@@ -448,6 +448,7 @@ bool sync_subd_sampling(ccl::Mesh &mesh, Bytes cage, float rate, int max_level,
   mesh.set_subd_adaptive_space(static_cast<Subdivision::SubdivisionAdaptiveSpace>(h.space));
   mesh.set_subd_objecttoworld(tfm);
   return changed;
+}
 
 void remove_objects(Scene &scene, std::span<Object *const> objects)
 {
