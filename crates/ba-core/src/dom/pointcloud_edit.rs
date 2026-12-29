@@ -246,6 +246,48 @@ impl NativeEngine {
         })
     }
 
+    /// Point RNA uses the radius attribute for either PointCloud representation.
+    pub fn pointcloud_radius(&mut self, cloud: Handle, index: usize, set: Option<f32>) -> Result<f32> {
+        use ba_blend::mesh::ATTR_FLOAT;
+        const DEFAULT_RADIUS: f32 = 0.01;
+        let record = self.value(cloud)?;
+        if record.ty() != "PointCloud" {
+            return Err(ShimError::rna_type("expected a PointCloud"));
+        }
+        let count = record.int("totpoint").max(0) as usize;
+        if index >= count {
+            return Err(ShimError::range("PointCloud point index"));
+        }
+        let endian = record.header().endian;
+        let radius = self.rna_geometry_attribute(cloud, "radius").ok()
+            .map(|(attr, _)| attr)
+            .filter(|attr| attr.int("data_type") == i64::from(ATTR_FLOAT) && attr.int("domain") == 0);
+        if let Some(set) = set {
+            let encode = |n: f32| match endian {
+                Endian::Little => n.to_le_bytes(),
+                Endian::Big => n.to_be_bytes(),
+            };
+            if radius.is_some() {
+                self.rna_geometry_attribute_write(cloud, "radius", Some(index), encode(set).to_vec())?;
+            } else {
+                let mut dense = encode(DEFAULT_RADIUS).repeat(count);
+                dense[index * 4..index * 4 + 4].copy_from_slice(&encode(set));
+                self.point_geometry_attribute_write(cloud, "radius", ATTR_FLOAT as u64, 0, count, dense)?;
+            }
+            return Ok(set);
+        }
+        let Some(radius) = radius else { return Ok(DEFAULT_RADIUS); };
+        let storage = radius.follow("data").ok_or_else(|| ShimError::invalid("missing point radius storage"))?;
+        let single = radius.int("storage_type") == 1 || storage.int("is_single") != 0;
+        let offset = if single { 0 } else { index * 4 };
+        let bytes = storage.data("data").and_then(|bytes| bytes.get(offset..offset + 4))
+            .and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| ShimError::invalid("truncated point radius"))?;
+        Ok(match endian {
+            Endian::Little => f32::from_le_bytes(bytes),
+            Endian::Big => f32::from_be_bytes(bytes),
+        })
+    }
+
     /// `PointCloud.resize`: keep the first points and zero the new ones.
     pub fn pointcloud_resize(&mut self, cloud: Handle, size: usize) -> Result<()> {
         self.writable(cloud)?;

@@ -159,6 +159,49 @@ pub(in crate::dom) fn get(e: &NativeEngine, h: Handle, path: &str) -> Result<Opt
     Ok(value)
 }
 
+impl NativeEngine {
+    pub fn geometry_modifier_input_usage(&self, modifier: Handle, id: &str) -> Result<(bool, bool)> {
+        use crate::compositor::usage::{Known, group_input_usage};
+        let modifier = self.value(modifier)?;
+        if modifier.ty() != "NodesModifierData" {
+            return Err(ShimError::rna_type("expected a NodesModifier"));
+        }
+        let Some(tree) = modifier.follow("node_group") else { return Ok((false, false)); };
+        let inputs = super::interface::walk(tree)?.into_iter().filter_map(|(_, old)| {
+            let socket = tree.get(old)?;
+            (socket.ty() == "bNodeTreeInterfaceSocket" && socket.int("flag") & 1 != 0)
+                .then_some((socket.string("identifier"), socket))
+        }).collect::<std::collections::HashMap<_, _>>();
+        if !inputs.contains_key(id) {
+            return Err(ShimError::value(format!("Input '{id}' not found")));
+        }
+        let known = |id: &str| -> Option<Known> {
+            let data = inputs.get(id)?.follow("socket_data")?;
+            let attribute = group_input(modifier, id).and_then(|p| member(p, "type"))
+                .map_or_else(|| {
+                    modifier.follow(LEGACY).and_then(|legacy| member(legacy, &legacy_field(id, InputField::UseAttribute)))
+                        .is_some_and(|p| p.int("data.val") != 0)
+                }, |p| p.int("data.val") == ATTRIBUTE);
+            if attribute { return None; }
+            let value = match input_property(modifier, id, data) {
+                Some(prop) => property_json(prop)?,
+                None => super::value_json(data)?,
+            };
+            Some(match data.ty() {
+                "bNodeSocketValueFloat" => Known::Float(value.as_f64()? as f32),
+                "bNodeSocketValueInt" | "bNodeSocketValueMenu" => Known::Int(value.as_i64()?),
+                "bNodeSocketValueBoolean" => Known::Bool(value.as_bool().or_else(|| value.as_i64().map(|v| v != 0))?),
+                "bNodeSocketValueVector" => Known::Vector([
+                    value[0].as_f64()? as f32, value[1].as_f64()? as f32, value[2].as_f64()? as f32,
+                ]),
+                _ => Known::Unknown,
+            })
+        };
+        let usage = group_input_usage(tree, &|key| known(key).unwrap_or(Known::Unknown));
+        Ok(usage.get(id).map_or((false, true), |row| (row.used, row.visible)))
+    }
+}
+
 pub(in crate::dom) fn property_json(p: Record<'_>) -> Option<Value> {
     let val = p.int("data.val");
     Some(match p.int("type") {

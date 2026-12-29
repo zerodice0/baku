@@ -1425,7 +1425,8 @@ function __wrap(h) {
     }
   }
   else if (info.k === "rec") {
-    o = __host.hi(__proto(info.t), __RG, __RS, __RD);
+    const p = __proto(info.t);
+    o = __host.hi(info.t === "Modifier" ? __modifierRnaProto(p,info.label) : p, __RG, __RS, __RD);
     __hidden(o, "__rna_label", info.label);
   }
   else { throw new TypeError("not a data-block handle"); }
@@ -1786,18 +1787,20 @@ Object.defineProperty(__app, "background", {get: () => __host.apidata("backgroun
 Object.defineProperty(__app, "tempdir", {get: () => __host.tempdir(), enumerable: true});
 Object.freeze(__app);
 const __typeSchema = new Map();
-const __typePrototype = Object.freeze({ Bone: Object.freeze({
-  AxisRollFromMatrix: __apiAxisRollFromMatrix, MatrixFromAxisRoll: __apiMatrixFromAxisRoll,
-  get bl_rna() { return __adMeta("Bone"); },
-}) });
+const __typePrototype = Object.freeze({
+  Bone: Object.freeze({
+    AxisRollFromMatrix: __apiAxisRollFromMatrix, MatrixFromAxisRoll: __apiMatrixFromAxisRoll,
+    get bl_rna() { return __adMeta("Bone"); },
+  }),
+  keys() { return __host.apidatameta("type_names"); },
+});
 let __types;
 function __lookupType(name) {
   if (typeof name !== "string" || name === "then" || name === "toJSON") return undefined;
   if (Object.hasOwn(__xrTypes,name)) return __xrTypes[name];
   if (__typeSchema.has(name)) return __typeSchema.get(name);
-  const raw = __host.apidatameta("type", name);
-  if (raw == null) return undefined;
-  const type = Object.freeze({ bl_rna: __adMeta(name, raw) });
+  if (!__host.apidatameta("type_exists", name)) return undefined;
+  const type = Object.freeze({ get bl_rna() { return __adMeta(name); } });
   __typeSchema.set(name, type);
   return type;
 }

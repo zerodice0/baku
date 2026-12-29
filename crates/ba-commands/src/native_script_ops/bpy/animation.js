@@ -31,9 +31,9 @@ function __animationMembers(p, type) {
       function (parent) { __host.bonecollparent(this.__h, __unwrap(parent)); });
     __method(p, "assign", function (bone) { return __host.bonecollassign(this.__h, __unwrap(bone), true); });
     __method(p, "unassign", function (bone) { return __host.bonecollassign(this.__h, __unwrap(bone), false); });
-  } else if (type === "AnimData" || type === "NlaStrip" || type === "Constraint") {
-    if (type === "Constraint") __member(p, "action_suitable_slots", function () {
-      if (this.type !== "ACTION") return undefined;
+  } else if (type === "AnimData" || type === "NlaStrip" || type === "Constraint" || type === "ActionConstraint") {
+    if (type === "Constraint" || type === "ActionConstraint") __member(p, "action_suitable_slots", function () {
+      if (type === "Constraint" && this.type !== "ACTION") return undefined;
       return __array_collection(this.action?.slots.filter(slot=>["OBJECT","UNSPECIFIED"].includes(slot.target_id_type)) ?? []);
     });
     for (const [name, slot] of [["action", false], ["action_slot", true]]) {

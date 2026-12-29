@@ -392,6 +392,23 @@ for(const kind of ['NONE','SUBSURF','BEVEL','ARRAY','NODES']) {
 }
 
 #[test]
+fn pack_linked_ids_hierarchy_leaves_existing_references_linked() {
+    let mut b = Bench::new();
+    let (_lib_dir, lib) = library();
+    let script = r#"
+D.libraries.load(PATH, {objects: ['Cube'], link: true});
+const linked=D.objects.values().find(o=>o.name==="Cube" && o.library!==null);
+C.scene.collection.objects.link(linked);
+const packed=D.pack_linked_ids_hierarchy(linked);
+return [linked!==packed, linked.is_linked_packed, packed.is_linked_packed,
+        C.scene.collection.objects.values().includes(linked),
+        !C.scene.collection.objects.values().includes(packed),
+        D.pack_linked_ids_hierarchy(packed)===packed];
+"#.replace("PATH", &json!(lib).to_string());
+    assert_eq!(b.result(&script), json!([true,false,true,true,true,true]));
+}
+
+#[test]
 fn a_blend_text_cannot_use_file_rna() {
     let mut b = Bench::new();
     let (_lib_dir, lib) = library();

@@ -251,6 +251,7 @@ pub(super) fn library_record(args: Vec<HostValue>) -> Host {
             | "override_hierarchy_create"
             | "is_property_overridable_library"
             | "property_overridable_library_set" => "ID",
+            "pack_linked_ids_hierarchy" => "BlendData",
             _ => "Library",
         };
         if let Some(error) = run.policy.function_refusal(owner, &op) {
@@ -339,6 +340,24 @@ pub(super) fn library_record(args: Vec<HostValue>) -> Host {
                 crate::native_assets_ops::library::unpack(run.engine, &mut files, &[id], &method)
                     .map(|_| None)
                     .map_err(|e| ShimError::invalid(e.message))
+            }
+            "pack_linked_ids_hierarchy" => {
+                let packed = run.engine.apidata_id_get(id, "is_linked_packed").map_err(|e| thrown(&e))?;
+                let value = run.engine.value(id).map_err(|e| thrown(&e))?;
+                let record = if value.ty() == "ID" { Some(value) } else { value.field("id") };
+                if record.is_none_or(|value| value.ptr("lib") == 0) {
+                    Err(ShimError::value("Error: Only linked IDs can be packed\n"))
+                } else if packed == Some(Value::Bool(true)) {
+                    return Ok(wrap_record(run, id));
+                } else {
+                    let can_read = !run.policy.confined();
+                    run.engine.library_derive(id, Mode::Pack, false, false, false, |path| {
+                        if !can_read {
+                            return Err(ShimError::unsupported("external library reads are blocked in a file-carried script"));
+                        }
+                        read_library_file(&files, path)
+                    }).map(Some)
+                }
             }
             "override_create" | "override_hierarchy_create" | "make_local" => {
                 let mode = match op.as_str() {

@@ -97,6 +97,30 @@ impl NativeEngine {
             .and_then(|(_, profile)| profile.get(&key)))
     }
 
+    pub fn editor_nodes_modifier_warnings(&self, modifier: Handle) -> Result<Vec<&str>> {
+        let modifier = self.value(modifier)?;
+        if modifier.ty() != "NodesModifierData" {
+            return Err(ShimError::rna_type("expected a NodesModifier"));
+        }
+        let Some((_, profile)) = self.node_editor_runtime.geometry_profile.as_ref()
+            .filter(|(revision, _)| *revision == self.doc.plan_rev) else { return Ok(Vec::new()); };
+        let mut pending = modifier.follow("node_group").into_iter().collect::<Vec<_>>();
+        let mut seen = std::collections::HashSet::new();
+        let mut warnings = Vec::new();
+        while let Some(tree) = pending.pop() {
+            if !seen.insert(tree.old()) { continue; }
+            for node in tree.list("nodes") {
+                if let Some(execution) = profile.get(&(tree.old(), node.int("identifier"))) {
+                    warnings.extend(execution.warnings.iter().map(String::as_str));
+                }
+                if let Some(group) = node.follow("id").filter(|group| group.ty() == "bNodeTree") {
+                    pending.push(group);
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
     pub fn editor_node_timings(&self) -> impl Iterator<Item = (String, Duration)> + '_ {
         let revision = self.doc.plan_rev;
         let runtime = &self.node_editor_runtime;
