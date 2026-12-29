@@ -49,7 +49,7 @@ Start with an existing Cycles session. The example assumes a shot named `film`.
 ```sh
 ba --session film farm up --provider studio --preset rtx5090 --count 6 --dry-run
 ba --session film render.sequence --provider studio --preset rtx5090 --count 6 \
-  --keep-warm 10m --max-usd 16 --out_dir frames --frame_start 1 --frame_end 120 --chunk_size 2
+  --keep-warm 10m --max-usd 16 --out_dir frames --frame_start 1 --frame_end 120
 ba farm status --provider studio
 ba status
 ba farm down --provider studio

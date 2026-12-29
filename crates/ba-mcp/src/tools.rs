@@ -35,10 +35,9 @@ const MAX_DEFAULT_BYTES: usize = 24;
 /// A nested subschema at least this long (compact JSON) that repeats one already
 /// emitted in the same tool collapses to its type.
 const MIN_DEDUP_BYTES: usize = 100;
-/// Schema keywords copied as they are. Everything else that only narrows what is
-/// valid (additionalProperties: false, minLength, pattern, ...) is left to the
-/// daemon, so the projection never rejects a call the daemon accepts.
-const KEPT_KEYWORDS: [&str; 10] = [
+/// Schema keywords copied as they are. Other restrictions such as
+/// additionalProperties: false and pattern are left to the daemon.
+const KEPT_KEYWORDS: [&str; 12] = [
     "type",
     "enum",
     "const",
@@ -49,6 +48,8 @@ const KEPT_KEYWORDS: [&str; 10] = [
     "exclusiveMaximum",
     "minItems",
     "maxItems",
+    "minLength",
+    "maxLength",
 ];
 /// The part of [`KEPT_KEYWORDS`] an outputSchema keeps.
 const SHAPE_KEYWORDS: [&str; 4] = ["type", "enum", "const", "required"];
@@ -457,10 +458,10 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
 /// - A root `anyOf`/`oneOf` of alternative shapes is merged into one object
 ///   (MCP clients reject combinators at the root); only keys every shape requires
 ///   stay required.
-/// - Kept: type, enum, const, required, numeric and item-count bounds, short
+/// - Kept: type, enum, const, required, numeric and length bounds, short
 ///   defaults but `false`, and a top-level parameter's `title` as its description.
-///   Nested descriptions, string length and pattern limits and closed objects are
-///   left to the daemon; `oneOf` becomes `anyOf`.
+///   Nested descriptions, patterns and closed objects are left to the daemon;
+///   `oneOf` becomes `anyOf`.
 /// - A long nested subschema repeated within the tool collapses to its type after
 ///   its first occurrence.
 /// - The result is plain JSON Schema 2020-12 (a tuple `items` list becomes the

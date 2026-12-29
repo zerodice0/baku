@@ -54,7 +54,7 @@ impl Routed {
     }
     fn requires_control(&self) -> bool {
         match self {
-            Self::Legacy(_) => false,
+            Self::Legacy(q) => q.requires_control(),
             Self::Binary(_, q) => q.requires_control(),
         }
     }

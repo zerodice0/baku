@@ -2006,7 +2006,12 @@ fn sample(schema: &Value) -> Value {
                 .or(low("exclusiveMinimum").map(|x| x + 0.5))
                 .unwrap_or(1.0)
         ),
-        "string" => json!("x"),
+        "string" => {
+            let len = schema["minLength"]
+                .as_u64()
+                .unwrap_or_else(|| schema["maxLength"].as_u64().unwrap_or(1).min(1));
+            json!("x".repeat(len as usize))
+        }
         "array" => {
             let count = schema["minItems"].as_u64().unwrap_or(1).max(1);
             Value::Array((0..count).map(|_| sample(&schema["items"])).collect())
@@ -2078,7 +2083,7 @@ fn check_2020_12(node: &Value, path: &str, errs: &mut Vec<String>) {
                 .as_array()
                 .is_some_and(|v| v.iter().all(Value::is_string)),
             "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
-            "minItems" | "maxItems" => value.is_u64(),
+            "minItems" | "maxItems" | "minLength" | "maxLength" => value.is_u64(),
             "description" => value.is_string(),
             "const" | "default" => true,
             "properties" => {

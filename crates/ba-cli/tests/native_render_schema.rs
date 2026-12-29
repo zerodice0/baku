@@ -297,8 +297,6 @@ fn cli_native_render_frame_and_sequence_match_legacy_schemas() {
             "1",
             "--frame_end",
             "3",
-            "--chunk_size",
-            "2",
             "--samples",
             "2",
             "--percentage",
@@ -311,7 +309,7 @@ fn cli_native_render_frame_and_sequence_match_legacy_schemas() {
     assert_eq!(seq_compact["resolution"], json!([32, 18, 50]));
     assert_eq!(seq_compact["frames_rendered"], 3);
     assert_eq!(seq_compact["frame_count"], 3);
-    assert_eq!(seq_compact["chunk_size"], 2);
+    assert_eq!(seq_compact["chunk_size"], 4);
     assert!(seq_compact.get("frames").is_none());
     assert!(seq_compact.get("chunks").is_none());
     assert!(seq_compact["more"]["params"].get("width").is_none());
@@ -334,9 +332,7 @@ fn cli_native_render_frame_and_sequence_match_legacy_schemas() {
             "--frame_start",
             "1",
             "--frame_end",
-            "3",
-            "--chunk_size",
-            "2",
+            "5",
             "--samples",
             "2",
             "--percentage",
@@ -349,7 +345,7 @@ fn cli_native_render_frame_and_sequence_match_legacy_schemas() {
     );
     assert_schema_parity("render.sequence", &seq_detail);
     assert_eq!(seq_detail["resolution"], json!([32, 18, 50]));
-    assert_eq!(seq_detail["frames"].as_array().unwrap().len(), 3);
+    assert_eq!(seq_detail["frames"].as_array().unwrap().len(), 5);
     assert_eq!(seq_detail["chunks"].as_array().unwrap().len(), 2);
     for row in seq_detail["frames"].as_array().unwrap() {
         assert!(row["mean_luma"].is_number());
