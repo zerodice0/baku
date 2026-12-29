@@ -1235,13 +1235,33 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         .map(|(old, bytes)| (*old, bytes.as_slice())).collect::<HashMap<_, _>>());
     let deleted_ids = std::cell::LazyCell::new(|| delta.deleted_ids.iter().copied().collect::<HashSet<_>>());
     let rewired = |id: Value<'_>| changed_ids.get(&id.old()).is_some_and(|bytes| rewires(id, bytes));
-    for owner in delta.shared_data.iter().map(|(owner, _, _)| *owner)
-        .chain(delta.shared_data_runs.iter().map(|run| run.owner))
-    {
-        if !mesh(owner) {
+    let base_hidden_only = |base: Value<'_>, bytes: &mut dyn Iterator<Item = u8>| {
+        let flag = base.field("flag").filter(|flag| flag.bytes().len() >= 2)?;
+        let flag_offset = flag.offset() - base.offset();
+        let hidden_byte = flag_offset + match file.header().endian {
+            Endian::Little => 1,
+            Endian::Big => flag.bytes().len() - 2,
+        };
+        base.bytes().iter().copied().zip(bytes).enumerate().all(|(i, (a, b))| {
+            (a ^ b) & if i == hidden_byte { !1 } else { u8::MAX } == 0
+        }).then_some(base.ptr("object"))
+    };
+    for (owner, old, payload) in &delta.shared_data {
+        if mesh(*owner) {
+            meshes.push(*owner);
+        } else {
+            let base = Key::data(*owner, *old).value(file).ok()?;
+            if base.ty() != "Base" || base.bytes().len() != payload.len() {
+                return None;
+            }
+            objects.push(base_hidden_only(base, &mut payload.chunks().flatten().copied())?);
+        }
+    }
+    for run in &delta.shared_data_runs {
+        if !mesh(run.owner) {
             return None;
         }
-        meshes.push(owner);
+        meshes.push(run.owner);
     }
     let mut collections = HashSet::default();
     let mut views = HashSet::default();
@@ -1366,6 +1386,9 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
         }
         match value.ty() {
             "CollectionObject" | "Base" if only(value, bytes, ["next", "prev"]) => {}
+            "Base" if value.bytes().len() == bytes.len() => {
+                objects.push(base_hidden_only(value, &mut bytes.iter().copied())?);
+            }
             "Collection" if collections.contains(&key) && only(value, bytes, ["gobject"]) => {}
             "Collection" if child_links.contains(&key) && only(value, bytes, ["children"]) => {}
             "LayerCollection" if !child_links.is_empty() && only(value, bytes, ["layer_collections", "next", "prev"]) => {}

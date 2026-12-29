@@ -267,21 +267,66 @@ fn object_settings(
     })
 }
 
-/// Without light-linking or holdout, does this object add a settings record?
-pub(in crate::blend_bridge) fn has_object_overrides(object: Value<'_>) -> bool {
-    object_settings(&object, &Sets::default(), &Sets::default(), &HashSet::new()).is_some()
+const SETTINGS_HEADER_LEN: usize = 36;
+const OBJECT_SETTINGS_LEN: usize = 38;
+
+fn object_settings_bytes(settings: ObjectLightSettings) -> [u8; OBJECT_SETTINGS_LEN] {
+    let mut row = [0; OBJECT_SETTINGS_LEN];
+    row[..4].copy_from_slice(&settings.flags.to_le_bytes());
+    row[4..8].copy_from_slice(&settings.pass.to_le_bytes());
+    row[8..12].copy_from_slice(&settings.spread.abs().to_le_bytes());
+    row[12] = settings.l.0;
+    row[13..21].copy_from_slice(&settings.l.1.to_le_bytes());
+    row[21] = settings.s.0;
+    row[22..30].copy_from_slice(&settings.s.1.to_le_bytes());
+    row[30..34].copy_from_slice(&settings.light_flags.to_le_bytes());
+    row[34..].copy_from_slice(&settings.max_bounces.to_le_bytes());
+    row
 }
 
-fn append_object_settings(data: &mut Vec<u8>, settings: ObjectLightSettings) {
-    data.extend(settings.flags.to_le_bytes());
-    data.extend(settings.pass.to_le_bytes());
-    data.extend(settings.spread.abs().to_le_bytes());
-    for (set, mask) in [settings.l, settings.s] {
-        data.push(set);
-        data.extend(mask.to_le_bytes());
+fn has_light_links(object: Value<'_>) -> bool {
+    object.follow("light_linking").is_some_and(|links| {
+        links.ptr("receiver_collection") != 0 || links.ptr("blocker_collection") != 0
+    })
+}
+
+/// Locally check ID-keyed light settings when no collection can change a
+/// receiver's linking mask. Authored names then have no effect on the asset.
+#[derive(Clone)]
+pub(in crate::blend_bridge) struct LocalRecords {
+    rows: HashMap<ba_scene_graph::Id, [u8; OBJECT_SETTINGS_LEN]>,
+}
+
+impl LocalRecords {
+    pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, scene: &Scene) -> Option<Self> {
+        if file.ids("OB").any(has_light_links) {
+            return None;
+        }
+        let mut rows = HashMap::new();
+        for data in scene.assets.0.values().filter(|data| has_object_records(data)) {
+            if !data.starts_with(b"BALIT002") {
+                return None;
+            }
+            let (entries, remainder) = data[SETTINGS_HEADER_LEN..].as_chunks::<{ 16 + OBJECT_SETTINGS_LEN }>();
+            if !remainder.is_empty() {
+                return None;
+            }
+            for entry in entries {
+                let (id, row) = entry.split_at(16);
+                rows.insert(id.try_into().unwrap(), row.try_into().unwrap());
+            }
+        }
+        Some(Self { rows })
     }
-    data.extend(settings.light_flags.to_le_bytes());
-    data.extend(settings.max_bounces.to_le_bytes());
+
+    pub(in crate::blend_bridge) fn unchanged(&self, id: ba_scene_graph::Id, object: Option<Value<'_>>) -> bool {
+        if object.is_some_and(has_light_links) {
+            return false;
+        }
+        let row = object.and_then(|o| object_settings(&o, &Sets::default(), &Sets::default(), &HashSet::new()))
+            .map(object_settings_bytes);
+        self.rows.get(&id) == row.as_ref()
+    }
 }
 
 fn settings_header(
@@ -354,6 +399,10 @@ fn settings_header(
     Some((data, default_header))
 }
 
+pub(in crate::blend_bridge) fn has_object_records(data: &[u8]) -> bool {
+    data.len() > SETTINGS_HEADER_LEN && (data.starts_with(b"BALIT001") || data.starts_with(b"BALIT002"))
+}
+
 fn insert_light_settings(scene: &mut Scene, data: Vec<u8>) {
     let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
     scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
@@ -381,9 +430,9 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         };
         data.extend((name.len() as u32).to_le_bytes());
         data.extend(name.as_bytes());
-        append_object_settings(&mut data, settings);
+        data.extend(object_settings_bytes(settings));
     }
-    if data.len() == 36 && default_header {
+    if data.len() == SETTINGS_HEADER_LEN && default_header {
         return;
     }
     insert_light_settings(scene, data);
@@ -407,9 +456,9 @@ pub(in crate::blend_bridge) fn sync_with_ids(
             continue;
         };
         data.extend(object_id(o.old()));
-        append_object_settings(&mut data, settings);
+        data.extend(object_settings_bytes(settings));
     }
-    if data.len() == 36 && default_header {
+    if data.len() == SETTINGS_HEADER_LEN && default_header {
         return;
     }
     insert_light_settings(scene, data);

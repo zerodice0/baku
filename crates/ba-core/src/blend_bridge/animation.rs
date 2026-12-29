@@ -292,7 +292,18 @@ pub(super) fn sample_with_actions(
     warnings: &mut Vec<String>,
     cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
 ) -> Influences {
-    sample_filtered(file, objects, frame, warnings, None, cached_actions)
+    sample_filtered(file, objects, frame, warnings, None, cached_actions, None)
+}
+
+pub(super) fn sample_frame_objects(
+    file: &Blend<'_>,
+    objects: &mut [Object],
+    frame: f32,
+    warnings: &mut Vec<String>,
+    actions: (&[ba_blend::rig::Action], &fmodifier::Stacks),
+    layers: Option<&layer_geometry::Visibility>,
+) -> Influences {
+    sample_filtered(file, objects, frame, warnings, None, Some(actions), layers)
 }
 
 type HeldChannel<'a> = dyn Fn(u64, &str, i32) -> bool + 'a;
@@ -304,6 +315,7 @@ fn sample_filtered(
     warnings: &mut Vec<String>,
     held: Option<&HeldChannel<'_>>,
     cached_actions: Option<(&[ba_blend::rig::Action], &fmodifier::Stacks)>,
+    layers: Option<&layer_geometry::Visibility>,
 ) -> Influences {
     let influences = sample_actions(file, objects, frame, warnings, held, cached_actions);
     if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
@@ -313,7 +325,11 @@ fn sample_filtered(
     }
     super::eval::nonmesh::prepare(file, objects);
     super::eval::surface_geometry::bind(file, objects);
-    layer_geometry::apply(file, objects);
+    if let Some(layers) = layers {
+        layers.apply(file, objects);
+    } else {
+        layer_geometry::apply(file, objects);
+    }
     influences
 }
 
@@ -327,7 +343,7 @@ pub(super) fn posed_scene(
     let membership = super::source_scene(blend).and_then(super::members);
     let mut objects: Vec<_> = blend.objects().collect();
     let mut warnings = Vec::new();
-    let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, held, None);
+    let influences = sample_filtered(blend, &mut objects, frame, &mut warnings, held, None, None);
     let rig = super::rigs::evaluate(blend, dir, &objects, frame);
     let mut scene = Scene::default();
     scene.frame = frame.floor() as i32;

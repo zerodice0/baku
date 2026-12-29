@@ -926,6 +926,8 @@ impl Snapshot {
     /// reusing pre-hashed, pre-validated slabs for all untouched records.
     pub fn patch_incremental(&self, patch: SnapshotPatch) -> Result<Snapshot, Error> {
         // A time or pose change cannot invalidate previously checked edges.
+        let mut cameras = std::collections::HashSet::new();
+        let mut lights = std::collections::HashSet::new();
         if patch.entities_remove.is_empty()
             && patch.document_id.is_none_or(|id| id == self.root_record().document_id)
             && patch.scene_id.is_none()
@@ -937,11 +939,18 @@ impl Snapshot {
             && patch.meshes_remove.is_empty()
             && patch.materials_put.is_empty()
             && patch.materials_remove.is_empty()
-            && patch.cameras_put.is_empty()
             && patch.cameras_remove.is_empty()
             && patch.lights_replace.is_none()
-            && patch.lights_put.is_empty()
             && patch.lights_remove.is_empty()
+            && patch.cameras_put.iter().all(|(id, new)| {
+                cameras.insert(*id)
+                    && self.camera(*id).is_some_and(|old| new.entity == old.entity && new.options == old.options)
+            })
+            && patch.lights_put.iter().all(|(id, new)| {
+                lights.insert(*id) && self.light(*id).is_some_and(|old| {
+                    new.entity == old.entity && new.shader == old.shader && new.options == old.options
+                })
+            })
             && patch.world.is_none()
             && patch.render.is_none()
             && patch.color.is_none()
@@ -959,16 +968,21 @@ impl Snapshot {
                     .map(|entity| SceneOp::Put(Box::new(entity)))
                     .collect();
                 let (mut snapshot, _, _) = self.apply(0, &ops)?;
-                if patch.frame.is_some() || patch.subframe.is_some() {
+                if patch.frame.is_some() || patch.subframe.is_some()
+                    || !patch.cameras_put.is_empty() || !patch.lights_put.is_empty()
+                {
                     let mut root = snapshot.root_record();
                     root.frame = patch.frame.unwrap_or(root.frame);
                     root.subframe = patch.subframe.unwrap_or(root.subframe);
                     require((0.0..1.0).contains(&root.subframe), "root")?;
+                    root.cameras = snapshot.replace_settings_rows(root.cameras, 7, patch.cameras_put, validate::camera_fields)?;
+                    root.lights = snapshot.replace_settings_rows(root.lights, 8, patch.lights_put, validate::light_fields)?;
                     let next = snapshot.slabs.record(1, &root)?;
                     if snapshot.root != next {
                         snapshot.slabs.slabs.remove(&snapshot.root);
                         snapshot.root = next;
                     }
+                    require(snapshot.payload_bytes <= wire::MAX_BYTES && snapshot.slabs.slabs.len() <= wire::MAX_ENTRIES, "snapshot size")?;
                 }
                 return Ok(snapshot);
             }
@@ -1237,6 +1251,54 @@ impl Snapshot {
             entity_edges: None,
         };
         next.prune_and_validate_incremental(self)?;
+        Ok(next)
+    }
+
+    /// Camera and light rows may change in place when all their graph edges
+    /// stay fixed. Replace the wire directory without validating unrelated
+    /// entities, geometry or shaders.
+    fn replace_settings_rows<T: Codec>(
+        &mut self,
+        directory: H,
+        kind: u16,
+        edits: Vec<(Id, T)>,
+        check: fn(&T) -> Result<(), Error>,
+    ) -> Result<H, Error> {
+        if edits.is_empty() {
+            return Ok(directory);
+        }
+        let mut rows = self.slabs.get(directory).as_chunks::<48>().0.to_vec();
+        let mut replaced = std::collections::HashSet::<H>::with_capacity(edits.len());
+        for (id, value) in edits {
+            let index = rows.binary_search_by(|row| row[..16].cmp(&id)).map_err(|_| Error::Reference)?;
+            let bytes = value.encode();
+            check(&T::decode(&bytes)?)?;
+            let size = bytes.len() as u64;
+            let slab_count = self.slabs.slabs.len();
+            let next = self.slabs.add(kind, 1, 1, bytes)?;
+            if self.slabs.slabs.len() != slab_count {
+                self.payload_bytes = self.payload_bytes.checked_add(size).ok_or(Error::Size)?;
+            }
+            let row = &mut rows[index];
+            if row[16..] != next {
+                replaced.insert(row[16..].try_into().unwrap());
+                row[16..].copy_from_slice(&next);
+            }
+        }
+        if replaced.is_empty() {
+            return Ok(directory);
+        }
+        for row in &rows {
+            let hash: &H = row[16..].try_into().unwrap();
+            replaced.remove(hash);
+        }
+        for hash in replaced {
+            if let Some(old) = self.slabs.slabs.remove(&hash) {
+                self.payload_bytes -= old.entry.byte_len;
+            }
+        }
+        let next = self.slabs.add(2, 1, 48, rows.into_flattened())?;
+        self.slabs.slabs.remove(&directory);
         Ok(next)
     }
 
@@ -1869,6 +1931,25 @@ mod incremental_tests {
         base_scene.assets.0.insert(asset_dyn, b"OLD_DYN".to_vec());
 
         let base_snap = base_scene.clone().build().expect("base build");
+
+        // A directory can contain two rows that share the same light slab.
+        // Replacing one row must preserve that shared record and its byte count.
+        let light_alias = [31; 16];
+        let mut aliases = base_scene.clone();
+        aliases.lights.insert(light_alias, aliases.lights[&light_id].clone());
+        let alias_base = aliases.clone().build().expect("shared light");
+        let mut light = aliases.lights[&light_id].clone();
+        light.energy = 77.;
+        aliases.lights.insert(light_id, light.clone());
+        aliases.frame = 2;
+        let patched_aliases = alias_base.patch_incremental(SnapshotPatch {
+            frame: Some(2),
+            lights_put: vec![(light_id, light)],
+            ..SnapshotPatch::default()
+        }).expect("light patch");
+        let full_aliases = aliases.build().expect("full shared light");
+        assert_eq!(patched_aliases.descriptor(), full_aliases.descriptor());
+        assert!(patched_aliases.slabs().map(Slab::bytes).eq(full_aliases.slabs().map(Slab::bytes)));
 
         // Frame 2: update dynamic entity transform, dynamic mesh, dynamic material, dynamic light, dynamic asset.
         let mut e_dyn_2 = e_dyn;

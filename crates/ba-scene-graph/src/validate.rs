@@ -89,6 +89,42 @@ pub(crate) struct TrustedMeshTopo {
     pub tri_flags: HashSet<H>,
 }
 
+pub(crate) fn camera_fields(c: &Camera) -> Result<(), Error> {
+    require(
+        (1..=2).contains(&c.projection)
+            && c.fit <= 2
+            && c.lens_mm > 0.
+            && c.sensor_x_mm > 0.
+            && c.sensor_y_mm > 0.
+            && c.ortho_scale > 0.
+            && c.near > 0.
+            && c.far > c.near
+            && c.focus_m >= 0.
+            && c.fstop >= 0.
+            && c.aperture_ratio > 0.
+            && c.blades <= i32::MAX as u32
+            && c.options == NULL,
+        "camera",
+    )
+}
+
+pub(crate) fn light_fields(l: &Light) -> Result<(), Error> {
+    require(
+        (1..=4).contains(&l.kind)
+            // Disk/ellipse for area, soft falloff for point/spot.
+            && (l.flags == 0 || (l.flags == 1 && l.kind != 2))
+            && l.energy >= 0.
+            && l.size_x >= 0.
+            && l.size_y >= 0.
+            && l.radius >= 0.
+            && (0.0..=std::f32::consts::PI).contains(&l.spot_angle)
+            && (0.0..=1.).contains(&l.blend)
+            && (0.0..=std::f32::consts::PI).contains(&l.sun_angle)
+            && l.options == NULL,
+        "light",
+    )
+}
+
 pub(crate) fn reachable_incremental<'a>(
     root: H,
     slabs: impl Iterator<Item = &'a Slab>,
@@ -465,44 +501,16 @@ impl<'a> Walk<'_, 'a> {
             if let Some(edges) = &mut self.entity_edges {
                 edges.fixed_entities.insert(c.entity);
             }
-            require(
-                parents.contains_key(&c.entity)
-                    && (1..=2).contains(&c.projection)
-                    && c.fit <= 2
-                    && c.lens_mm > 0.
-                    && c.sensor_x_mm > 0.
-                    && c.sensor_y_mm > 0.
-                    && c.ortho_scale > 0.
-                    && c.near > 0.
-                    && c.far > c.near
-                    && c.focus_m >= 0.
-                    && c.fstop >= 0.
-                    && c.aperture_ratio > 0.
-                    && c.blades <= i32::MAX as u32
-                    && c.options == NULL,
-                "camera",
-            )?;
+            require(parents.contains_key(&c.entity), "camera")?;
+            camera_fields(&c)?;
         }
         for &h in self.directory(root.lights)?.values() {
             let l = Light::decode(self.block(h, 8)?)?;
             if let Some(edges) = &mut self.entity_edges {
                 edges.fixed_entities.insert(l.entity);
             }
-            require(
-                parents.contains_key(&l.entity)
-                    && (1..=4).contains(&l.kind)
-                    // Alternate emitter shape: disk/ellipse (area), soft falloff (point/spot).
-                    && (l.flags == 0 || (l.flags == 1 && l.kind != 2))
-                    && l.energy >= 0.
-                    && l.size_x >= 0.
-                    && l.size_y >= 0.
-                    && l.radius >= 0.
-                    && (0.0..=std::f32::consts::PI).contains(&l.spot_angle)
-                    && (0.0..=1.).contains(&l.blend)
-                    && (0.0..=std::f32::consts::PI).contains(&l.sun_angle)
-                    && l.options == NULL,
-                "light",
-            )?;
+            require(parents.contains_key(&l.entity), "light")?;
+            light_fields(&l)?;
             if l.shader != NULL {
                 self.graph(l.shader)?;
             }

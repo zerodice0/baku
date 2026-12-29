@@ -137,22 +137,29 @@ impl DriverState {
 
     pub(in crate::dom) fn sample_frame(&self, file: &Blend<'_>) {
         let owners = self.owners.get_or_init(|| {
-            let Some(channel_dna) = file.dna().find("ChannelDriver") else { return Vec::new(); };
-            if !file.blocks().iter().any(|b| b.sdna == channel_dna) { return Vec::new(); }
+            let Some(driver_dna) = file.dna().find("ChannelDriver") else { return Vec::new(); };
+            let mut has_driver = false;
+            file.visit_file_owners(|_, mut records| {
+                has_driver |= !has_driver && (&mut records).any(|(row, _)| row.sdna == driver_dna);
+            });
+            if !has_driver { return Vec::new(); }
             let mut owners = Vec::new();
             let mut visit = |old, is_tree, id: Value<'_>| {
                 if id.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0) {
                     owners.push((old, is_tree));
                 }
             };
-            for block in file.blocks() {
-                if block.code[2] != 0 || block.old == 0 { continue; }
-                let Some(id) = file.get(block.old) else { continue };
+            // Discover owners without allocating the serialized block layout.
+            file.visit_file_owners(|block, _| {
+                if block.code[2] != 0 || block.old == 0 {
+                    return;
+                }
+                let Some(id) = file.get(block.old) else { return; };
                 visit(block.old, false, id);
                 if let Some(tree) = id.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree") {
                     visit(block.old, true, tree);
                 }
-            }
+            });
             owners
         });
         if owners.is_empty() { return; }

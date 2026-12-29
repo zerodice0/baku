@@ -2168,18 +2168,16 @@ impl NativeEngine {
     }
 
     fn graph_world_columns(&self, object: Handle) -> Result<[f32; 16]> {
-        if self.doc.dirty
-            && self.doc.lazy.flushed.get().is_none()
-            && self.doc.stacks.is_empty()
-            && self.doc.pending_frame.is_none()
-            && self.doc.pending_bind.is_none()
-            && self.doc.pending_studio_props.is_empty()
-            && self.doc.pending_writes.is_empty()
-            && let Some(edits) = self.doc.local_edits.as_ref().filter(|edits| {
-                edits.kind == super::LocalEditKind::Transform
-            })
-            && let Some(columns) = self.doc.eval_cache.pending_world_translation(
-                &self.doc.file, &self.doc.path, edits.base, &edits.owners, object.old(),
+        let edits = self.doc.local_edits.as_ref();
+        if self.has_unevaluated_edits_only()
+            && edits.is_none_or(|edits| edits.child_links.is_empty())
+            && let Some(columns) = self.doc.eval_cache.pending_object_world(
+                &self.doc.file,
+                &self.doc.path,
+                edits.map_or(self.doc.plan_rev, |edits| edits.base),
+                edits.map(|edits| &edits.links),
+                edits.is_some_and(|edits| edits.kind == super::LocalEditKind::LocalAnimation),
+                object.old(),
             )
         {
             return Ok(columns);
@@ -2720,14 +2718,7 @@ impl NativeEngine {
             return Err(ShimError::value("cannot apply transforms to shared mesh data without isolating the selected users"));
         }
 
-        let ids: HashSet<_> = meshes.iter().map(|&(object, _)| object.old()).collect();
-        let mut children = HashMap::<_, Vec<Handle>>::new();
-        for raw in self.document().ids("OB") {
-            let parent = raw.ptr("parent");
-            if ids.contains(&parent) && raw.int("partype") & 7 == 0 {
-                children.entry(parent).or_default().push(self.handle(Key::id(raw.old()))?);
-            }
-        }
+        let children = self.object_basis_children(meshes.iter().map(|(object, _)| object.old()), 7)?;
         let children = |object: Handle| children.get(&object.old()).map_or(&[][..], Vec::as_slice);
 
         self.transaction(|e| {
@@ -2828,12 +2819,12 @@ impl NativeEngine {
                 shifts.insert(object.old(), Mat4::from_translation(-local));
             }
         }
+        let by_parent = self.object_basis_children(shifts.keys().copied(), 15)?;
         let mut children = Vec::new();
-        for child in self.document().ids("OB") {
-            if child.int("partype") & 15 == 0 && let Some(&shift) = shifts.get(&child.ptr("parent")) {
-                let child = self.handle(Key::id(child.old()))?;
+        for (parent, objects) in by_parent {
+            for child in objects {
                 self.writable(child)?;
-                children.push((child, shift));
+                children.push((child, shifts[&parent]));
             }
         }
         self.edit(|edit| {
@@ -2846,6 +2837,34 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    fn object_basis_children(
+        &self, parents: impl Iterator<Item = u64> + Clone, partype_mask: i64,
+    ) -> Result<HashMap<u64, Vec<Handle>>> {
+        let blend = self.document();
+        let mut rows = HashMap::<_, Vec<_>>::new();
+        let mut add = |parent, child| {
+            if let Some(raw) = blend.get(child)
+                && raw.ptr("parent") == parent && raw.int("partype") & partype_mask == 0
+            {
+                rows.entry(parent).or_default().push((raw.block_start(), child));
+            }
+        };
+        if !self.doc.eval_cache.visit_parent_children(self.doc.plan_rev, parents.clone(), &mut add) {
+            let refs = blend.id_referrers();
+            for parent in parents {
+                for reference in refs.of(parent).into_iter().filter(|r| r.meta.code == *b"OB\0\0") {
+                    add(parent, reference.owner);
+                }
+            }
+        }
+        rows.into_iter().map(|(parent, mut rows)| {
+            rows.sort_unstable();
+            rows.dedup();
+            let children = rows.into_iter().map(|(_, old)| self.handle(Key::id(old))).collect::<Result<_>>()?;
+            Ok((parent, children))
+        }).collect()
     }
 
     fn preserve_mesh_basis_children(&mut self, children: &[Handle], transform: Mat4) -> Result<()> {

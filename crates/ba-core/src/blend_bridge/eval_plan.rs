@@ -11,7 +11,7 @@
 
 use super::{
     CachedLower, ParentCage, PreviewPolygonMap, PreviewTopology, animation, background, camera, constraints,
-    eval, generated, geometry, key, lower_light_with_context, matrix, mesh_key_animated,
+    camera_focus_target, eval, generated, geometry, key, lower_light_with_context, matrix, mesh_key_animated,
     modifier_targets, object_color_property, rigs, shapes, source_scene, surface, time_modifier,
     parent_vertex, triangle_parent_matrix, vertex_parent_objects, visibility, world_transform,
 };
@@ -80,6 +80,8 @@ pub(super) struct PlainObjects {
     pub parents: HashMap<u64, u64>,
     pub children: HashMap<u64, HashSet<u64>>,
     pub camera_targets: HashSet<u64>,
+    pub light_data: HashMap<u64, u64>,
+    pub light_settings: Option<surface::light_settings::LocalRecords>,
     pub render_order: Option<Id>,
     /// The view layer whose base list is the render order, when the order
     /// asset holds exactly those bases. Base events then update it directly.
@@ -116,6 +118,8 @@ pub(super) struct DependencyPlan {
     pub world_old: u64,
     /// Active scene object membership (from view layers / master collection).
     pub membership: Option<HashSet<u64>>,
+    /// Visibility contributed by the view layer, independent of the playhead.
+    layers: Option<animation::layer_geometry::Visibility>,
     /// Objects whose world transform, visibility, or pose may vary with frame.
     pub dyn_xform_obs: HashSet<u64>,
     /// Objects whose evaluated mesh geometry may vary with frame.
@@ -143,8 +147,8 @@ pub(super) struct DependencyPlan {
     pub dyn_base_objects: Vec<(Object, bool)>,
     /// Whether any object in `dyn_closure_obs` uses constraints, armatures, or vertex/bone parenting.
     pub dyn_has_constraints_or_rigs: bool,
-    /// All scene objects' authored/static world transforms (`ob_old -> Mat4`) at base evaluation.
-    pub static_worlds: HashMap<u64, Mat4>,
+    /// Static transforms available to frame-varying consumers, when present.
+    pub static_worlds: Option<HashMap<u64, Mat4>>,
     /// Asset IDs owned exclusively by static materials/world/lights/settings (never removed on dynamic updates).
     pub static_asset_ids: HashSet<Id>,
     /// Asset IDs emitted by dynamic materials/world/lights on the previous frame (replaced on next frame).
@@ -1229,12 +1233,20 @@ impl DependencyPlan {
             }
         }
         geometry_targets.extend(shader_targets);
-        let local_object_graph = can_incremental && !path_dependent && !has_rigid_world
+        // The authored graph can still describe independent objects when
+        // another object has a constraint. Each local patch checks the
+        // affected owners and the cached external inputs separately.
+        let plain_visibility = animation::layer_geometry::plain_visibility(blend);
+        let local_object_graph = can_incremental && !has_rigid_world
             && !has_channel_patches && !has_geometry_nodes && !unknown_shader_target
-            && animation::layer_geometry::plain_visibility(blend);
+            && plain_visibility;
         let camera_targets: HashSet<_> = blend.cameras().filter_map(|cam| {
             blend.get(cam.old).map(|raw| raw.ptr("dof.focus_object")).filter(|&old| old != 0)
         }).collect();
+        // Pure transform animation already carries its complete ancestor
+        // closure. Only cross-object consumers need the static world table.
+        let cache_static_worlds = !dyn_geom_obs.is_empty() || !dyn_materials.is_empty()
+            || world_dynamic || dyn_has_constraints_or_rigs || !camera_targets.is_empty();
         let isolated_transforms = if local_object_graph {
             let parents: HashSet<_> = objects.iter().filter_map(|o| o.parent).collect();
             objects.iter().filter_map(|o| {
@@ -1271,7 +1283,11 @@ impl DependencyPlan {
                 })?;
                 let mut children = HashMap::<u64, HashSet<u64>>::new();
                 let mut parents = HashMap::new();
+                let mut light_data = HashMap::new();
                 for o in objects {
+                    if o.ty == ObjectType::Light {
+                        light_data.insert(o.old, o.data);
+                    }
                     if let Some(parent) = o.parent {
                         children.entry(parent).or_default().insert(o.old);
                         parents.insert(o.old, parent);
@@ -1285,7 +1301,10 @@ impl DependencyPlan {
                     bytes[12..].as_chunks::<16>().0.iter().copied().eq(present).then_some(layer?)
                 });
                 let render_order = order.map(|(&id, _)| id);
-                Some(PlainObjects { collections, links, parents, children, camera_targets, render_order, order_layer })
+                let light_settings = surface::light_settings::LocalRecords::prepare(blend, scene);
+                Some(PlainObjects {
+                    collections, links, parents, children, camera_targets, light_data, light_settings, render_order, order_layer,
+                })
             })
         } else {
             None
@@ -1309,6 +1328,7 @@ impl DependencyPlan {
             scene_old,
             world_old,
             membership,
+            layers: can_incremental.then(|| animation::layer_geometry::Visibility::prepare(blend, plain_visibility)).flatten(),
             dyn_xform_obs,
             dyn_geom_obs,
             dyn_materials,
@@ -1322,7 +1342,7 @@ impl DependencyPlan {
             dyn_closure_obs,
             dyn_base_objects,
             dyn_has_constraints_or_rigs,
-            static_worlds: worlds.clone(),
+            static_worlds: cache_static_worlds.then(|| worlds.clone()),
             static_asset_ids,
             dyn_asset_ids: Vec::new(),
             dyn_baattr_ids,
@@ -1711,7 +1731,9 @@ pub(super) fn lower_frame_incremental(
     elapsed("prepare objects");
 
     // 2) Sample actions & evaluate rigs ONLY on `dyn_objects` using pre-decoded actions!
-    let influences = animation::sample_with_actions(blend, &mut dyn_objects, frame, &mut warnings, Some(actions_pair));
+    let influences = animation::sample_frame_objects(
+        blend, &mut dyn_objects, frame, &mut warnings, actions_pair, plan.layers.as_ref(),
+    );
     if retain_warnings && !warnings.is_empty() {
         return Ok(None);
     }
@@ -1809,13 +1831,15 @@ pub(super) fn lower_frame_incremental(
             ObjectType::Light if plan.dyn_light_obs.contains(&o.old) => {
                 let was_present = prev_snap.light(id).is_some();
                 let is_present = entity.visibility != 0;
-                if was_present != is_present {
-                    // Light visibility toggled across 0 (affects BAORD001 / lights membership).
-                    // Fall back cleanly to full `lower_impl` for this frame.
+                // Visibility leaves the object entity (and render order)
+                // intact. A node light can also change shared shader assets.
+                if was_present != is_present && blend.get(o.data).is_some_and(|raw| raw.ptr("nodetree") != 0) {
                     return Ok(None);
                 }
                 if is_present {
                     dyn_light_indices.push((id, idx));
+                } else if was_present {
+                    patch.lights_remove.push(id);
                 }
             }
             _ => {}
@@ -1837,9 +1861,11 @@ pub(super) fn lower_frame_incremental(
         }
     }
 
+    let empty_worlds = HashMap::new();
+    let static_worlds = plan.static_worlds.as_ref().unwrap_or(&empty_worlds);
     let mut merged_worlds: Option<HashMap<u64, Mat4>> = None;
     let build_merged_worlds = || {
-        let mut w = plan.static_worlds.clone();
+        let mut w = static_worlds.clone();
         for (&k, &v) in &dyn_worlds {
             w.insert(k, v);
         }
@@ -1881,7 +1907,7 @@ pub(super) fn lower_frame_incremental(
                     raw,
                     frame,
                     tc_targets,
-                    &plan.static_worlds,
+                    static_worlds,
                     Some(&dyn_worlds),
                     actions_pair,
                 );
@@ -1981,15 +2007,9 @@ pub(super) fn lower_frame_incremental(
         let Some(c) = blend.camera(o.data) else {
             continue;
         };
-        let focus = c
-            .focus_object
-            .filter(|_| c.use_dof && c.focus_subtarget.is_empty())
-            .and_then(|old| {
-                dyn_worlds
-                    .get(&old)
-                    .copied()
-                    .or_else(|| plan.static_worlds.get(&old).copied())
-            });
+        let focus = camera_focus_target(&c).and_then(|old| {
+            dyn_worlds.get(&old).copied().or_else(|| static_worlds.get(&old).copied())
+        });
         let pose = matrix(local_scene.entities[&id].transform);
         let cam = camera(id, &c, pose, focus)?;
         if cached.base_scene.cameras.get(&id) != Some(&cam) {
@@ -2602,7 +2622,7 @@ pub(super) fn lower_frame_incremental(
             }
             let Some(&par_world) = dyn_worlds
                 .get(&parent)
-                .or_else(|| plan.static_worlds.get(&parent))
+                .or_else(|| static_worlds.get(&parent))
             else {
                 continue;
             };
@@ -2698,7 +2718,11 @@ pub(super) fn lower_frame_incremental(
 
     // 8) Patch the previous validated snapshot incrementally!
     elapsed("finish material and entity deltas");
+    let removed_lights = patch.lights_remove.clone();
     let next = Arc::new(prev_snap.patch_incremental(patch)?);
+    for id in removed_lights {
+        cached.base_scene.lights.remove(&id);
+    }
     elapsed("patch and validate snapshot");
     for (id, digest) in skin_row_digests {
         if let Some((positions, _)) = next.mesh_stream_hashes(id) {

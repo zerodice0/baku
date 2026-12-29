@@ -42,6 +42,69 @@ fn isolated_subsurf_keeps_viewport_and_render_levels_distinct() -> Result<()> {
     crate::blend_bridge::with_external_read_resolver(resolve, || check(false))
 }
 
+fn mixed_scene(complex: bool) -> Result<NativeEngine> {
+    let mut engine = scene(complex)?;
+    engine.defer_evaluation(|e| {
+        let cube = e.find(Kind::Object, "Cube")?;
+        let camera = e.find(Kind::Object, "Camera")?;
+        let camera_data = e.ptr(camera, "data")?.unwrap();
+        e.set_json(camera_data, "dof.use_dof", true.into())?;
+        e.set_ptr(camera_data, "dof.focus_object", Some(cube))?;
+        let left = e.create(Kind::Collection, "Sweep Left")?;
+        let right = e.create(Kind::Collection, "Sweep Right")?;
+        let scene = e.active_scene()?;
+        e.link_child(scene, left)?;
+        e.link_child(scene, right)?;
+        let marker = e.create_unlinked_object("Sweep Marker", None)?;
+        e.link_object(left, marker)?;
+        let mesh = e.copy_id(e.ptr(cube, "data")?.unwrap())?;
+        e.create_object("Sweep Scale", Some(mesh))?;
+        if complex {
+            let node_light = e.create(Kind::Light, "Sweep Node Light")?;
+            let light = e.create_object("Sweep Node Light", Some(node_light))?;
+            e.set_ptr(light, "receiver_collection", Some(left))?;
+
+            let vertex = e.create_object("Sweep Vertex Child", None)?;
+            e.set_ptr(vertex, "parent", Some(cube))?;
+            e.set_json(vertex, "parent_type", "VERTEX".into())?;
+            let armature = e.create(Kind::Armature, "Sweep Armature")?;
+            e.create_bone(armature, "Pivot", [0., 0., 0.], [0., 1., 0.], None)?;
+            let arm = e.create_object("Sweep Armature", Some(armature))?;
+            let bone_child = e.create_object("Sweep Bone Child", None)?;
+            e.set_ptr(bone_child, "parent", Some(arm))?;
+            e.set_json(bone_child, "parent_type", "BONE".into())?;
+            e.set_str(bone_child, "parent_bone", "Pivot")?;
+
+            let object_b = e.find(Kind::Object, "Object B")?;
+            let array = e.modifiers(object_b)?[0];
+            e.set_json(array, "use_object_offset", true.into())?;
+            e.set_ptr(array, "offset_object", Some(marker))?;
+            let mirror = e.create_modifier(e.find(Kind::Object, "Shared B")?, "MIRROR", "Sweep Mirror")?;
+            e.set_ptr(mirror, "mirror_object", Some(marker))?;
+
+            let curve = e.driver_add(marker, "location", 1)?[0];
+            let driver = e.ptr(curve, "driver")?.unwrap();
+            let var = e.driver_variable_add(driver, "target_x")?;
+            e.driver_set_variable_type_name(var, "TRANSFORMS")?;
+            e.driver_set_target(var, 0, Some(cube), "location")?;
+            e.driver_set_target_transform_type(var, 0, "LOC_X")?;
+            let named = e.driver_variable_add(driver, "named_x")?;
+            e.driver_set_target_id_type(named, 0, "SCENE")?;
+            e.driver_set_target(named, 0, Some(scene), "objects[\"Object C\"].location[0]")?;
+            e.driver_set_expression(curve, "target_x + named_x * 0.25")?;
+
+            let other = e.new_view_layer(scene, "Sweep Exclusion")?;
+            let root = e.value(other)?.list("layer_collections").next().unwrap();
+            let child = root.list("layer_collections").find(|r| r.ptr("collection") == right.old()).unwrap().old();
+            let child = e.handle(crate::dom::Key::data(scene.old(), child))?;
+            e.set_bool(child, "exclude", true)?;
+            e.set_view_layer(other)?;
+        }
+        Ok(())
+    })?;
+    Ok(engine)
+}
+
 fn scene(complex: bool) -> Result<NativeEngine> {
     let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
     engine.defer_evaluation(|e| {
@@ -113,6 +176,7 @@ enum Edit {
     AddModifier, ModifierSetting, Apply, Key, Frame, Undo, Redo, Restore, Reclaim,
     AddCamera, AddLight, AddCollection, AddMaterial, AddNode, Hide, MeshName, SourceName, Custom, LinkUpdate,
     StandaloneKey, AssignMaterial, CopyMeshObject, AddNgon, RemoveUnlinkedMesh, AddAndApply,
+    Rotate, Scale, ScaleApply, MoveCollection, CopyLinkedObject,
 }
 
 /// Extrude the selected faces the way the edit operator does: on the neighbourhood,
@@ -188,6 +252,31 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
             e.set_socket_float(e.find_socket(bsdf, "Roughness")?, delta)
         }
         Move => e.set_vec(object(e, value % OBJECTS.len())?, "location", &[delta, delta / 2., 0.]),
+        Rotate => e.set_vec(object(e, value % OBJECTS.len())?, "rotation_euler", &[delta, 0., delta / 2.]),
+        Scale => e.set_vec(object(e, value % 5)?, "scale", &[1. + delta, 1., 1.]),
+        ScaleApply => {
+            let object = e.find(Kind::Object, "Sweep Scale")?;
+            e.set_vec(object, "scale", &[1. + delta, 1., 1.])?;
+            assert!(e.apply_mesh_object_transforms(&[object], Some(object), [false, false, true], true, false)?);
+            Ok(())
+        }
+        MoveCollection => {
+            let left = e.find(Kind::Collection, "Sweep Left")?;
+            let right = e.find(Kind::Collection, "Sweep Right")?;
+            let marker = e.find(Kind::Object, "Sweep Marker")?;
+            let (from, to) = if e.value(left)?.list("gobject").any(|link| link.ptr("ob") == marker.old()) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            e.link_object(to, marker)?;
+            e.unlink_object(from, marker)
+        }
+        CopyLinkedObject => {
+            let copy = e.copy_id(object(e, 0)?)?;
+            let root = e.ptr(e.active_scene()?, "collection")?.unwrap();
+            e.link_object(root, copy)
+        }
         Parent => {
             let parent = match value % 3 { 0 => None, 1 => Some(object(e, 1)?), _ => Some(object(e, 2)?) };
             e.set_ptr(object(e, 3)?, "parent", parent)
@@ -534,6 +623,93 @@ fn frame_seek_keeps_the_published_ngon_binding() -> Result<()> {
     for frame in [4, 10, 10, 1] {
         engine.frame_set(frame)?;
         assert_cold(&engine, 0, &[(Edit::Frame, frame as usize)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_mixed_graph_matches_cold_evaluation() -> Result<()> {
+    use Edit::*;
+    // The normal suite exercises both a local plan and a graph with complex
+    // dependencies. Opt in to more seeds with BA_MIXED_EVAL_SEEDS.
+    let seeds = std::env::var("BA_MIXED_EVAL_SEEDS").ok();
+    let sweeps = if seeds.is_some() { 3 } else { 2 };
+    let (first, last): (u32, u32) = seeds.as_deref().and_then(|s| s.split_once(".."))
+        .map_or((0, 1), |(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
+    for seed in first..=last {
+        let mut e = mixed_scene(seed & 1 != 0)?;
+        let mut state = seed.wrapping_add(1);
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize
+        };
+        let mut deck = [Move, Rotate, Scale, Parent, Hide, SourceName, MoveCollection, CopyMeshObject,
+            CopyLinkedObject, ModifierSetting, Frame, ScaleApply, Restore];
+        let saved = Blend::from_reader(e.exact_save(), usize::MAX)?;
+        e.editor_undo_push()?;
+        let mut trace = Vec::new();
+        for _ in 0..sweeps {
+            for i in (1..deck.len()).rev() {
+                deck.swap(i, next() % (i + 1));
+            }
+            for edit in deck.into_iter().chain([Add, Rename, AddModifier, Apply, Delete, Undo, Redo]) {
+                let value = next();
+                trace.push((edit, value));
+                let _ = e.doc.id_users(e.find(Kind::Object, "Cube")?.old());
+                let result = match edit {
+                    Undo | Redo => e.editor_undo_step(matches!(edit, Redo)).map(|changed| assert!(changed)),
+                    Restore => e.open_copy_blend(saved.clone_shared(), None, None).and_then(|_| e.editor_undo_push()),
+                    _ => (|| {
+                        let checkpoint = e.checkpoint();
+                        e.defer_edit_no_flush(|e| apply(e, edit, value))?;
+                        e.validate_command_edits(&checkpoint)?;
+                        e.check_incremental_evaluation_for_test()?;
+                        e.editor_undo_push()
+                    })(),
+                };
+                if let Err(error) = result {
+                    panic!("seed={seed} trace={trace:?}: {error:?}");
+                }
+                if matches!(edit, Undo | Redo | Restore) {
+                    if let Err(error) = e.check_incremental_evaluation_for_test() {
+                        panic!("seed={seed} trace={trace:?}: {error:?}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_users_survive_relation_preserving_edits_and_rollback() -> Result<()> {
+    let mut e = mixed_scene(false)?;
+    for step in 0..3 {
+        let parent = e.create_object("Sweep Delete Parent", None)?;
+        let child = e.create_object("Sweep Delete Child", None)?;
+        e.set_ptr(child, "parent", Some(parent))?;
+        e.flush_deferred_eval()?;
+        let _ = e.doc.id_users(parent.old());
+        match step {
+            0 => e.set_ptr(child, "parent", None)?,
+            1 => e.set_str(parent, "name", "Sweep Renamed Parent")?,
+            _ => {
+                e.editor_undo_push()?;
+                e.set_vec(parent, "location", &[2., 0., 0.])?;
+                e.editor_undo_push()?;
+                assert!(e.editor_undo_step(false)?);
+            }
+        }
+        e.check_incremental_evaluation_for_test()?;
+        let name = e.value(parent)?.id_name().to_owned();
+        e.remove_objects_unlinking(&[parent])?;
+        e.check_incremental_evaluation_for_test()?;
+        assert!(e.find(Kind::Object, &name).is_err());
+        assert_eq!(e.ptr(child, "parent")?, None);
+        assert_eq!(e.find(Kind::Object, "Sweep Delete Child")?, child);
+        e.remove(child)?;
     }
     Ok(())
 }

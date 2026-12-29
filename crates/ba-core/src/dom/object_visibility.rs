@@ -97,7 +97,10 @@ impl NativeEngine {
         if set.is_some() { self.materialize_pending_link()?; }
         let view = self.value(layer)?;
         if view.ty() != "ViewLayer" { return Err(ShimError::value("expected a ViewLayer")); }
-        let Some(base) = view.list("object_bases").find(|base| base.ptr("object") == object.old()) else {
+        let rows = super::view_data(Some(&self.doc.cache), layer.key, view);
+        let Some(base) = rows.bases_for(object.old()).first()
+            .and_then(|&old| view.local_get(old))
+        else {
             if set == Some(true) {
                 return Err(ShimError::value(format!("Object {} is not in View Layer {}", self.value(object)?.id_name(), view.string("name"))));
             }

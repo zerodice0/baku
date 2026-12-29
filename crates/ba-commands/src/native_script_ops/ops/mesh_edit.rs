@@ -2470,6 +2470,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seeded_join_matches_fresh_evaluation_through_undo() -> Rna<()> {
+        use ba_core::dom::Kind;
+        for seed in [11_u32, 47] {
+            let mut e = NativeEngine::new()?;
+            let positions = &[0., 0., 0., 1., 0., 0., 0., 1., 0.];
+            for name in ["Join Active", "Join Source"] {
+                e.mesh_upload(name, positions, &[0, 1, 2], &[3], false)?;
+            }
+            let active = e.find(Kind::Object, "Join Active")?;
+            let source = e.find(Kind::Object, "Join Source")?;
+            let node = e.create_object("Join Parent", None)?;
+            let targets = Targets {
+                selected: Some(vec![active, source]),
+                explicit_selected: true,
+                override_active: Some(active),
+                ..Default::default()
+            };
+            e.editor_undo_push()?;
+            let mut state = seed;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state
+            };
+            let mut order = [0, 1, 2];
+            for i in (1..order.len()).rev() {
+                order.swap(i, next() as usize % (i + 1));
+            }
+            for step in order {
+                let cp = e.checkpoint();
+                e.defer_edit_no_flush(|e| match step {
+                    0 => e.set_vec(source, "location", &[(next() % 8) as f32 + 1., 0., 0.]),
+                    1 => e.set_ptr(source, "parent", Some(node)),
+                    _ => e.set_json(active, "hide_render", true.into()),
+                })?;
+                e.validate_command_edits(&cp)?;
+                e.check_incremental_evaluation_for_test()?;
+                e.editor_undo_push()?;
+            }
+            let cp = e.checkpoint();
+            e.defer_edit_no_flush(|e| {
+                assert_eq!(join_objects(e, &targets)?, "FINISHED");
+                Ok(())
+            })?;
+            e.validate_command_edits(&cp)?;
+            e.check_incremental_evaluation_for_test()?;
+            assert!(e.find(Kind::Object, "Join Source").is_err());
+            e.editor_undo_push()?;
+            assert!(e.editor_undo_step(false)?);
+            assert!(e.find(Kind::Object, "Join Source").is_ok());
+            e.check_incremental_evaluation_for_test()?;
+            assert!(e.editor_undo_step(true)?);
+            assert!(e.find(Kind::Object, "Join Source").is_err());
+            e.check_incremental_evaluation_for_test()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parity_mesh_edit_join_remaps_vertex_group_indices() -> Rna<()> {
         use ba_core::dom::Kind;
         let mut e = NativeEngine::new()?;
