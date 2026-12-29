@@ -847,6 +847,7 @@ impl Snapshot {
         };
         let mut old_graphs = HashSet::new();
         let mut new_slabs = HashSet::new();
+        let mut entity_edges = self.entity_edges.clone();
         for (id, graph) in edits {
             let old = directory[id];
             let new = slabs.material(graph)?;
@@ -864,6 +865,9 @@ impl Snapshot {
             }
             old_graphs.insert(old);
             new_slabs.extend([new, b]);
+            if let Some(edges) = &mut entity_edges {
+                Arc::make_mut(edges).fixed_names.insert(b);
+            }
             directory.insert(*id, new);
         }
         if old_graphs.is_empty() {
@@ -896,6 +900,9 @@ impl Snapshot {
                     return Ok(None);
                 }
                 retired.insert(table);
+                if let Some(edges) = &mut entity_edges {
+                    Arc::make_mut(edges).fixed_names.remove(&table);
+                }
             }
         }
         root.materials = slabs.directory(&directory)?;
@@ -919,13 +926,34 @@ impl Snapshot {
             payload_bytes <= wire::MAX_BYTES && slabs.slabs.len() <= wire::MAX_ENTRIES,
             "snapshot size",
         )?;
-        Ok(Some(Self { revision: 0, root: root_hash, slabs, payload_bytes, entity_edges: None }))
+        Ok(Some(Self { revision: 0, root: root_hash, slabs, payload_bytes, entity_edges }))
     }
 
     /// Apply a targeted incremental delta to this already-validated snapshot,
     /// reusing pre-hashed, pre-validated slabs for all untouched records.
-    pub fn patch_incremental(&self, patch: SnapshotPatch) -> Result<Snapshot, Error> {
-        // A time or pose change cannot invalidate previously checked edges.
+    pub fn patch_incremental(&self, mut patch: SnapshotPatch) -> Result<Snapshot, Error> {
+        let root = self.root_record();
+        if patch.document_id == Some(root.document_id) {
+            patch.document_id = None;
+        }
+        if patch.scene_id == Some(root.scene_id) {
+            patch.scene_id = None;
+        }
+        if patch.fps == Some([root.fps_num, root.fps_den]) {
+            patch.fps = None;
+        }
+        let local_render = patch.render.as_ref().filter(|next| {
+            let mut previous = self.render_settings();
+            previous.seed = next.seed;
+            previous.camera = next.camera;
+            &previous == *next && (next.camera == [0; 16] || self.camera(next.camera).is_some())
+        });
+        if let Some(snapshot) = self.patch_flat_meshes(&patch)? {
+            return Ok(snapshot);
+        }
+        // A time or pose change with identical bindings uses only previously
+        // checked edges. Staged resources not referenced by those edges need
+        // not be imported or walked.
         let mut cameras = std::collections::HashSet::new();
         let mut lights = std::collections::HashSet::new();
         if patch.entities_remove.is_empty()
@@ -952,12 +980,11 @@ impl Snapshot {
                 })
             })
             && patch.world.is_none()
-            && patch.render.is_none()
+            && (patch.render.is_none() || local_render.is_some())
             && patch.color.is_none()
             && patch.assets_put.is_empty()
             && patch.assets_put_prehashed.is_empty()
             && patch.assets_remove.is_empty()
-            && patch.resources.slabs.keys().all(|hash| self.slabs.slabs.contains_key(hash))
             && patch.entities_put.iter().all(|e| {
                 self.entity(e.id).is_some_and(|old| same_edges(&old, e))
             })
@@ -969,7 +996,7 @@ impl Snapshot {
                     .collect();
                 let (mut snapshot, _, _) = self.apply(0, &ops)?;
                 if patch.frame.is_some() || patch.subframe.is_some()
-                    || !patch.cameras_put.is_empty() || !patch.lights_put.is_empty()
+                    || !patch.cameras_put.is_empty() || !patch.lights_put.is_empty() || local_render.is_some()
                 {
                     let mut root = snapshot.root_record();
                     root.frame = patch.frame.unwrap_or(root.frame);
@@ -977,6 +1004,16 @@ impl Snapshot {
                     require((0.0..1.0).contains(&root.subframe), "root")?;
                     root.cameras = snapshot.replace_settings_rows(root.cameras, 7, patch.cameras_put, validate::camera_fields)?;
                     root.lights = snapshot.replace_settings_rows(root.lights, 8, patch.lights_put, validate::light_fields)?;
+                    if let Some(settings) = local_render {
+                        let updated = snapshot.slabs.record(10, settings)?;
+                        if updated != root.render {
+                            snapshot.slabs.slabs.remove(&root.render);
+                            root.render = updated;
+                            if settings.camera != [0; 16] && let Some(edges) = &mut snapshot.entity_edges {
+                                Arc::make_mut(edges).fixed_entities.insert(settings.camera);
+                            }
+                        }
+                    }
                     let next = snapshot.slabs.record(1, &root)?;
                     if snapshot.root != next {
                         snapshot.slabs.slabs.remove(&snapshot.root);
@@ -1254,6 +1291,140 @@ impl Snapshot {
         Ok(next)
     }
 
+    /// Validate changed leaf geometry and flat entity bindings against the
+    /// existing graph, retaining shared streams until their last edge is lost.
+    fn patch_flat_meshes(&self, patch: &SnapshotPatch) -> Result<Option<Self>, Error> {
+        use std::collections::HashSet;
+
+        let Some(edges) = &self.entity_edges else { return Ok(None) };
+        if (patch.meshes_put.is_empty() && patch.meshes_remove.is_empty())
+            || edges.has_slot_overrides
+            || !patch.meshes_deform_put.is_empty() || !patch.mesh_rows.is_empty()
+            || patch.document_id.is_some() || patch.scene_id.is_some()
+            || patch.fps.is_some()
+            || !patch.materials_put.is_empty() || !patch.materials_remove.is_empty()
+            || !patch.cameras_put.is_empty() || !patch.cameras_remove.is_empty()
+            || !patch.lights_put.is_empty() || !patch.lights_remove.is_empty() || patch.lights_replace.is_some()
+            || patch.world.is_some() || patch.render.is_some() || patch.color.is_some()
+            || !patch.assets_put_prehashed.is_empty() || patch.provenance.is_some()
+        {
+            return Ok(None);
+        }
+
+        let order = match (&patch.assets_remove[..], &patch.assets_put[..]) {
+            ([], []) => None,
+            (remove, put) if remove.len() <= 1 && put.len() <= 1
+                && put.iter().all(|(_, bytes)| bytes.starts_with(b"BAORD001"))
+                && remove.iter().all(|id| self.asset(*id).is_some_and(|bytes| bytes.starts_with(b"BAORD001"))) =>
+            {
+                Some(OrderSwap { remove: remove.first().copied(), put: put.first().cloned() })
+            }
+            _ => return Ok(None),
+        };
+        let mut ids = HashSet::new();
+        if !patch.entities_put.iter().map(|e| e.id).chain(patch.entities_remove.iter().copied())
+            .all(|id| ids.insert(id))
+        {
+            return Ok(None);
+        }
+        let mut puts = Vec::with_capacity(patch.entities_put.len());
+        for e in &patch.entities_put {
+            let string = if e.name != NULL {
+                let slab = patch.resources.slabs.get(&e.name).map(Arc::as_ref).or_else(|| self.slab(e.name));
+                let Some(slab) = slab.filter(|slab| slab.entry.kind == 14) else { return Ok(None) };
+                let mut bytes = slab.bytes();
+                if u32::read(&mut bytes)? != 1 {
+                    return Ok(None);
+                }
+                let len = u32::read(&mut bytes)? as usize;
+                let Some(name) = bytes.get(..len).and_then(|bytes| std::str::from_utf8(bytes).ok()) else { return Ok(None) };
+                name.to_owned()
+            } else {
+                String::new()
+            };
+            puts.push((e.clone(), string));
+        }
+        ids.clear();
+        let touched = patch.meshes_put.iter().map(|(id, _)| *id).chain(patch.meshes_remove.iter().copied());
+        let mut root = self.root_record();
+        let initial_geometry = self.slabs.get(root.geometry);
+        let mut retired = HashSet::from([self.root]);
+        if ![root.materials, root.cameras, root.lights].contains(&root.geometry) {
+            retired.insert(root.geometry);
+        }
+        root.frame = patch.frame.unwrap_or(root.frame);
+        root.subframe = patch.subframe.unwrap_or(root.subframe);
+        require((0.0..1.0).contains(&root.subframe), "root")?;
+        let mut edits = BTreeMap::<Id, Option<H>>::new();
+        let mut edges = (**edges).clone();
+        for id in touched {
+            if !ids.insert(id) {
+                return Ok(None);
+            }
+            if let Some(hash) = lookup(initial_geometry, id) {
+                let record = MeshRecord::decode(self.slabs.get(hash))?;
+                if record.attrs != NULL || record.deform != NULL {
+                    return Ok(None);
+                }
+                for edge in validate::flat_mesh_edges(hash, &record) {
+                    let count = edges.mesh_slabs.get_mut(&edge).ok_or(Error::Reference)?;
+                    *count -= 1;
+                    if *count == 0 {
+                        edges.mesh_slabs.remove(&edge);
+                        retired.insert(edge);
+                    }
+                }
+            }
+            edits.insert(id, None);
+        }
+        let mut slabs = self.slabs.clone();
+        let mut created = HashSet::new();
+        for (id, mesh) in &patch.meshes_put {
+            if !mesh.attrs.is_empty() || mesh.deform != NULL
+                || (mesh.author_topology != NULL && self.slab(mesh.author_topology).is_none())
+            {
+                return Ok(None);
+            }
+            let hash = slabs.mesh_with_hashes(mesh.clone(), crate::PARALLEL_BYTES, None)?;
+            let record = MeshRecord::decode(slabs.get(hash))?;
+            validate::check_flat_mesh(hash, &record, &slabs, self, slabs.get(root.materials))?;
+            for edge in validate::flat_mesh_edges(hash, &record) {
+                *edges.mesh_slabs.entry(edge).or_insert(0) += 1;
+                retired.remove(&edge);
+                if self.slab(edge).is_none() {
+                    created.insert(edge);
+                }
+            }
+            edits.insert(*id, Some(hash));
+        }
+        root.geometry = slabs.add(2, 1, 48, edit_directory(initial_geometry, edits))?;
+        let hash = slabs.record(1, &root)?;
+        created.extend([root.geometry, hash]);
+        let mut payload_bytes = self.payload_bytes;
+        for old in retired {
+            if !created.contains(&old) && !edges.fixed_streams.contains(&old)
+                && let Some(slab) = slabs.slabs.remove(&old)
+            {
+                payload_bytes -= slab.entry.byte_len;
+            }
+        }
+        for new in created {
+            if self.slab(new).is_none() {
+                payload_bytes += slabs.slabs[&new].entry.byte_len;
+            }
+        }
+        require(payload_bytes <= wire::MAX_BYTES && slabs.slabs.len() <= wire::MAX_ENTRIES, "snapshot size")?;
+        let mesh_only = Self {
+            revision: 0, root: hash, slabs, payload_bytes, entity_edges: Some(Arc::new(edges)),
+        };
+        let Some(next) = mesh_only.patch_plain_entities(&puts, &patch.entities_remove, order)? else { return Ok(None) };
+        let edges = next.entity_edges.as_ref().expect("flat patch maintains edge index");
+        if patch.meshes_remove.iter().any(|id| edges.geometry_users.contains_key(id)) {
+            return Err(Error::Reference);
+        }
+        Ok(Some(next))
+    }
+
     /// Camera and light rows may change in place when all their graph edges
     /// stay fixed. Replace the wire directory without validating unrelated
     /// entities, geometry or shaders.
@@ -1412,11 +1583,33 @@ impl Snapshot {
         let mut names_removed = HashSet::new();
         let mut ids = HashSet::with_capacity(puts.len() + removes.len());
         let mut names = Resources::default();
+        if let Some(order) = &order {
+            let assets = self.slabs.get(self.root_record().assets);
+            if let Some(id) = order.remove
+                && let Some(hash) = lookup(assets, id)
+                && (index.mesh_slabs.contains_key(&hash) || index.asset_reads.contains(&hash)
+                    || assets.as_chunks::<48>().0.iter().any(|row| row[..16] != id && row[16..] == hash))
+            {
+                return Ok(None);
+            }
+            if let Some((id, _)) = &order.put
+                && Some(*id) != order.remove && lookup(assets, *id).is_some()
+            {
+                return Ok(None);
+            }
+        }
         for id in puts.iter().map(|(e, _)| e.id).chain(removes.iter().copied()) {
             require(ids.insert(id), "multiple operations on one ID")?;
             if let Some(old) = self.entity(id) {
                 if !plain(&old) {
                     return Ok(None);
+                }
+                if old.geometry != [0; 16] {
+                    let count = index.geometry_users.get_mut(&old.geometry).expect("indexed entity geometry");
+                    *count -= 1;
+                    if *count == 0 {
+                        index.geometry_users.remove(&old.geometry);
+                    }
                 }
                 if old.name != NULL {
                     let count = index.names.get_mut(&old.name).expect("indexed entity name");
@@ -1432,6 +1625,9 @@ impl Snapshot {
         for (entity, name) in puts {
             if !plain(entity) || (entity.geometry != [0; 16] && self.mesh(entity.geometry).is_none()) {
                 return Ok(None);
+            }
+            if entity.geometry != [0; 16] {
+                *index.geometry_users.entry(entity.geometry).or_insert(0) += 1;
             }
             require(!name.contains('\0'), "NUL in string")?;
             let mut e = entity.clone();
@@ -1500,11 +1696,13 @@ impl Snapshot {
                     && let Some(old) = assets.remove(&id)
                 {
                     require(self.slabs.get(old).starts_with(b"BAORD001"), "order asset")?;
+                    Arc::make_mut(edges.as_mut().expect("order edge index")).fixed_streams.remove(&old);
                     retired.push(old);
                 }
                 if let Some((id, bytes)) = put {
                     require(bytes.starts_with(b"BAORD001"), "order asset")?;
                     let hash = r.raw(1, bytes)?;
+                    Arc::make_mut(edges.as_mut().expect("order edge index")).fixed_streams.insert(hash);
                     changed.push(hash);
                     assets.insert(id, hash);
                 }
@@ -1623,6 +1821,27 @@ fn same_edges(a: &Entity, b: &Entity) -> bool {
         && a.motion == b.motion
         && a.attrs == b.attrs
         && a.name == b.name
+}
+
+/// Merge already sorted directory rows and sorted edits without decoding
+/// unchanged IDs or allocating a tree for the entire directory.
+fn edit_directory(bytes: &[u8], edits: BTreeMap<Id, Option<H>>) -> Vec<u8> {
+    let mut rows = bytes.as_chunks::<48>().0.iter().peekable();
+    let mut output = Vec::with_capacity(bytes.len() + edits.len() * 48);
+    for (id, hash) in edits {
+        while let Some(row) = rows.next_if(|row| row[..16] < id[..]) {
+            output.extend_from_slice(row);
+        }
+        rows.next_if(|row| row[..16] == id[..]);
+        if let Some(hash) = hash {
+            output.extend(id);
+            output.extend(hash);
+        }
+    }
+    for row in rows {
+        output.extend_from_slice(row);
+    }
+    output
 }
 
 pub(crate) fn lookup(bytes: &[u8], id: Id) -> Option<H> {
@@ -1829,10 +2048,16 @@ mod incremental_tests {
         first.transform[7] = -2.;
         scene.entities.insert(b, moved.clone());
         scene.entities.insert(a, first.clone());
+        let mut staged = Resources::default();
+        let unused = staged.string("unused frame sample name").unwrap();
         let patched = start.patch_incremental(SnapshotPatch {
+            frame: Some(5),
             entities_put: vec![moved, first],
+            resources: staged,
             ..Default::default()
         }).unwrap();
+        assert!(patched.bytes(unused).is_none());
+        scene.frame = 5;
         let full = scene.clone().build().unwrap();
         assert_eq!(patched.root(), full.root());
         assert_eq!(patched.diff(&start).collect::<Vec<_>>(), full.diff(&start).collect::<Vec<_>>());
@@ -1852,6 +2077,58 @@ mod incremental_tests {
         let full = scene.build().unwrap();
         assert_eq!(structural.root(), full.root());
         assert_eq!(structural.diff(&patched).collect::<Vec<_>>(), full.diff(&patched).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn flat_mesh_patch_keeps_shared_streams_and_checks_unchanged_bindings() {
+        let mat = [1; 16];
+        let a = [2; 16];
+        let b = [3; 16];
+        let owner = [4; 16];
+        let order = [5; 16];
+        let mut scene = Scene::default();
+        scene.materials.insert(mat, MaterialGraph::principled([0.2, 0.3, 0.4]));
+        let empty = scene.clone().build().unwrap();
+        scene.meshes.insert(a, sample_mesh(0., mat));
+        scene.meshes.insert(b, sample_mesh(0., mat));
+        let mut entity = Entity::new(owner);
+        entity.geometry = a;
+        scene.entities.insert(owner, entity.clone());
+        let base = empty.patch_incremental(SnapshotPatch {
+            meshes_put: vec![(a, scene.meshes[&a].clone()), (b, scene.meshes[&b].clone())],
+            entities_put: vec![entity.clone()],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(base.descriptor(), scene.clone().build().unwrap().descriptor());
+
+        assert!(matches!(base.patch_incremental(SnapshotPatch {
+            meshes_remove: vec![a],
+            ..Default::default()
+        }), Err(Error::Reference)));
+        entity.geometry = b;
+        let mut order_bytes = b"BAORD001".to_vec();
+        order_bytes.extend(1_u32.to_le_bytes());
+        order_bytes.extend(owner);
+        let edited = base.patch_incremental(SnapshotPatch {
+            meshes_remove: vec![a],
+            entities_put: vec![entity.clone()],
+            assets_put: vec![(order, order_bytes.clone())],
+            ..Default::default()
+        }).unwrap();
+        scene.assets.0.insert(order, order_bytes);
+        scene.meshes.remove(&a);
+        scene.entities.insert(owner, entity);
+        assert_eq!(edited.descriptor(), scene.clone().build().unwrap().descriptor());
+        let removed = edited.patch_incremental(SnapshotPatch {
+            meshes_remove: vec![b],
+            entities_remove: vec![owner],
+            assets_remove: vec![order],
+            ..Default::default()
+        }).unwrap();
+        scene.meshes.clear();
+        scene.entities.clear();
+        scene.assets.0.clear();
+        assert_eq!(removed.descriptor(), scene.build().unwrap().descriptor());
     }
 
     #[test]

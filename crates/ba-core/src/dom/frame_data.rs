@@ -103,6 +103,9 @@ fn idprop_bytes<'a>(record: Value<'a>, key: &str) -> Option<&'a [u8]> {
 
 /// The binding bytes of one object record.
 pub fn binding<'a>(object: Value<'a>) -> Option<&'a [u8]> {
+    if object.ptr("id.system_properties") == 0 && object.ptr("id.properties") == 0 {
+        return None;
+    }
     idprop_bytes(object, BINDING_KEY)
 }
 
@@ -247,9 +250,64 @@ pub fn has_bindings(blend: &Blend<'_>) -> bool {
     blend.any_id("OB", |object| binding(object).is_some())
 }
 
+/// Check the same Object ID and owned DATA namespace as `binding`. The set,
+/// unlike a cached boolean, can be updated when the last bound object is removed.
+pub(super) type FrameBindings = std::sync::Arc<std::sync::OnceLock<im::HashSet<u64>>>;
+
+pub(super) fn changed_binding_owners(
+    blend: &Blend<'_>, delta: &ba_blend::codec::BlockDelta,
+) -> impl Iterator<Item = u64> {
+    let objects = |old: &u64| blend.id_block_meta(*old).is_some_and(|row| row.code == *b"OB\0\0");
+    let existing = delta.changed_ids.iter().map(|(old, _)| *old)
+        .chain(delta.deleted_ids.iter().copied())
+        .chain(delta.changed_data.iter().map(|(owner, _, _)| *owner))
+        .chain(delta.shared_data.iter().map(|(owner, _, _)| *owner))
+        .chain(delta.shared_data_runs.iter().map(|run| run.owner))
+        .chain(delta.deleted_data.iter().map(|(owner, _)| *owner))
+        .chain(delta.added.iter().filter_map(|block| block.owner))
+        .filter(objects);
+    let added = delta.added.iter().filter_map(|block| {
+        (block.owner.is_none() && block.code == *b"OB\0\0").then_some(block.old)
+    });
+    existing.chain(added)
+}
+
 impl Document {
     pub(super) fn has_frame_bindings(&self) -> bool {
-        *self.frame_bindings.get_or_init(|| has_bindings(self.blend()))
+        !self.frame_bindings.get_or_init(|| {
+            let mut layout = None;
+            let mut offsets = [None; 2];
+            self.blend().ids("OB").filter_map(|object| {
+                if layout != Some(object.sdna()) {
+                    layout = Some(object.sdna());
+                    offsets = ["id.system_properties", "id.properties"].map(|path| {
+                        object.path_offset(path).filter(|&(_, pointer)| pointer).map(|(offset, _)| offset)
+                    });
+                }
+                (offsets.iter().flatten().any(|&offset| object.ptr_at(offset) != 0)
+                    && binding(object).is_some()).then_some(object.old())
+            }).collect()
+        }).is_empty()
+    }
+
+    pub(super) fn update_frame_bindings(&mut self, owners: impl IntoIterator<Item = u64>) {
+        let Some(previous) = self.frame_bindings.get() else { return };
+        let mut changed = None;
+        for owner in owners {
+            let bound = self.blend().get(owner).is_some_and(|value| binding(value).is_some());
+            if bound == previous.contains(&owner) {
+                continue;
+            }
+            let next = changed.get_or_insert_with(|| previous.clone());
+            if bound {
+                next.insert(owner);
+            } else {
+                next.remove(&owner);
+            }
+        }
+        if let Some(next) = changed {
+            self.frame_bindings = FrameBindings::from(std::sync::OnceLock::from(next));
+        }
     }
 }
 
@@ -292,7 +350,7 @@ impl NativeEngine {
     /// Sync self-describing extension provenance into the Scene IDProperty when
     /// this document has bound extension data and an evaluator is installed.
     pub fn sync_frame_metadata(&mut self) -> Result<()> {
-        if self.frame_eval_active || !has_bindings(self.document()) {
+        if self.frame_eval_active || !self.doc.has_frame_bindings() {
             return Ok(());
         }
         let Some(evaluator) = EVALUATOR.get().copied() else {

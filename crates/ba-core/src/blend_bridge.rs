@@ -316,7 +316,7 @@ impl PreviewTopology {
     }
 }
 
-pub type PreviewPolygonMap = Arc<HashMap<Id, Arc<PreviewPolygons>>>;
+pub type PreviewPolygonMap = Arc<im::HashMap<Id, Arc<PreviewPolygons>>>;
 
 pub struct LoadedBlend {
     pub revision: u64,
@@ -356,7 +356,7 @@ impl BlendSidecar {
             document_id,
             original,
             warnings: Vec::new(),
-            polygons: Arc::new(HashMap::new()),
+            polygons: Arc::default(),
         }
     }
     /// Apply an incremental SDNA block delta to this sidecar without lowering.
@@ -375,7 +375,7 @@ impl BlendSidecar {
         self.original = relation_basis;
         self.warnings.clear();
         if !self.polygons.is_empty() {
-            self.polygons = Arc::new(HashMap::new());
+            self.polygons = Arc::default();
         }
         Ok(())
     }
@@ -972,8 +972,12 @@ fn render_order_asset(order: &[Id]) -> Option<(Id, Vec<u8>)> {
     bytes.extend_from_slice(b"BAORD001");
     bytes.extend_from_slice(&len.to_le_bytes());
     bytes.extend_from_slice(order.as_flattened());
+    Some(finish_render_order(bytes))
+}
+
+fn finish_render_order(bytes: Vec<u8>) -> (Id, Vec<u8>) {
     let h = graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
-    Some((h[..16].try_into().unwrap(), bytes))
+    (h[..16].try_into().unwrap(), bytes)
 }
 
 fn visit_scene_collections(scene: ba_blend::Value<'_>, mut object: impl FnMut(u64)) -> Option<HashSet<u64>> {
@@ -1709,6 +1713,7 @@ impl EvalCache {
         base: u64,
         links: Option<&im::Vector<(u64, u64, bool)>>,
         keyframes_changed: bool,
+        material_only: bool,
         object: u64,
     ) -> Option<[f32; 16]> {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1722,10 +1727,19 @@ impl EvalCache {
             || last.namespace != sidecar.namespace()
             || last.document_id != sidecar.document_id()
             || last.evaluation != blend.evaluation()
-            || last.has_nonlocal_warnings()
             || !last.external_cache_inputs.is_empty()
             || crate::dom::render::active_render_view(source_scene(blend)).is_some()
         {
+            return None;
+        }
+        if material_only && plan.isolated_materials && (last.frame_bits, last.subframe_bits) == frame_bits(blend) {
+            let snapshot = last.snapshot.as_ref()?;
+            return Some(snapshot.entity_transform(sidecar.object_key(object)).map_or_else(
+                || Mat4::IDENTITY.to_cols_array(),
+                |a| [a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3], a[7], a[11], 1.],
+            ));
+        }
+        if last.has_nonlocal_warnings() {
             return None;
         }
         let plain = plan.plain_objects.as_ref()?;
@@ -2002,6 +2016,7 @@ impl EvalCache {
         owners: &im::HashSet<u64>,
         mesh_edits: &im::HashSet<u64>,
         modifier_edits: &im::HashSet<u64>,
+        material_edits: &im::HashSet<u64>,
         links: &im::Vector<(u64, u64, bool)>,
         child_links: &im::Vector<(u64, u64)>,
         bases: &im::Vector<(u64, u64, bool)>,
@@ -2025,6 +2040,14 @@ impl EvalCache {
         {
             return Ok(None);
         }
+        let changed_materials = if material_edits.is_empty() {
+            MaterialEdits::default()
+        } else {
+            let Some(edits) = MaterialEdits::prepare(last, blend, dir, material_edits)? else {
+                return Ok(None);
+            };
+            edits
+        };
         let (Some(plan), Some(previous)) = (&mut last.plan, &last.snapshot) else { return Ok(None) };
         let Some(plain) = &mut plan.plain_objects else { return Ok(None) };
         // A collection edit can affect every receiver of linked lights.
@@ -2208,7 +2231,9 @@ impl EvalCache {
                                 let id = key(last.namespace, b"MA", slot.material);
                                 if slot.material == 0 {
                                     needs_default = true;
-                                } else if !last.base_scene.materials.get(&id).is_some_and(isolated_surface) {
+                                } else if !changed_materials.graphs.contains_key(&id)
+                                    && !last.base_scene.materials.get(&id).is_some_and(isolated_surface)
+                                {
                                     return Ok(None);
                                 }
                                 slots.push(id);
@@ -2422,11 +2447,20 @@ impl EvalCache {
                     || last.base_scene.lights.contains_key(id))));
             let previous_order = plain.render_order.and_then(|id| last.base_scene.assets.0.get(&id))
                 .map_or(&[][..], |bytes| bytes[12..].as_chunks::<16>().0);
-            let order: Vec<Id> = previous_order.iter().copied()
-                .filter(|id| !dropped.contains(id))
-                .chain(appended)
-                .collect();
-            let replacement = render_order_asset(&order);
+            let mut bytes = Vec::with_capacity(12 + 16 * (previous_order.len() + appended.len()));
+            bytes.extend_from_slice(b"BAORD001");
+            bytes.extend_from_slice(&[0; 4]);
+            if dropped.is_empty() {
+                bytes.extend_from_slice(previous_order.as_flattened());
+            } else {
+                for id in previous_order.iter().filter(|id| !dropped.contains(*id)) {
+                    bytes.extend_from_slice(id);
+                }
+            }
+            bytes.extend_from_slice(appended.as_flattened());
+            let Ok(count) = u32::try_from((bytes.len() - 12) / 16) else { return Ok(None); };
+            bytes[8..12].copy_from_slice(&count.to_le_bytes());
+            let replacement = (count != 0).then(|| finish_render_order(bytes));
             if replacement.as_ref().map(|(id, _)| *id) != plain.render_order {
                 order_edit = Some(replacement);
             }
@@ -2474,10 +2508,15 @@ impl EvalCache {
         let has_extras = !extras.lights_put.is_empty() || !extras.lights_remove.is_empty()
             || !extras.cameras_put.is_empty() || !extras.cameras_remove.is_empty()
             || !extras.materials_put.is_empty() || !extras.materials_remove.is_empty() || !mesh_updates.is_empty();
-        let snapshot = if puts.is_empty() && removes.is_empty() && order_edit.is_none() {
+        let base_snapshot = if changed_materials.graphs.is_empty() {
             Arc::clone(previous)
+        } else {
+            Arc::new(previous.patch_materials(changed_materials.graphs.iter().map(|(&id, graph)| (id, graph.clone())).collect())?)
+        };
+        let snapshot = if puts.is_empty() && removes.is_empty() && order_edit.is_none() {
+            base_snapshot
         } else if !has_extras && removed_meshes.is_empty()
-            && let Some(next) = previous.patch_plain_entities(&puts, &removes, swap())?
+            && let Some(next) = base_snapshot.patch_plain_entities(&puts, &removes, swap())?
         {
             Arc::new(next)
         } else {
@@ -2505,7 +2544,7 @@ impl EvalCache {
                     patch.assets_put.push((*id, bytes.clone()));
                 }
             }
-            Arc::new(previous.patch_incremental(patch)?)
+            Arc::new(base_snapshot.patch_incremental(patch)?)
         };
         if let Some(replacement) = order_edit {
             if let Some(old) = plain.render_order.take() {
@@ -2632,6 +2671,7 @@ impl EvalCache {
         if has_evaluated_geometry {
             plan.all_plain_meshes = false;
         }
+        changed_materials.publish(last);
         last.row_geometry.take();
         last.non_scene_hash = None;
         last.authored_rev = Some(plan_rev);
@@ -2866,83 +2906,14 @@ impl EvalCache {
         {
             return Ok(None);
         }
-        let (Some(plan), Some(previous)) = (&last.plan, &last.snapshot) else {
-            return Ok(None);
-        };
-        if !plan.isolated_materials || plan.path_dependent {
-            return Ok(None);
-        }
-        let external = CacheInputCapture::begin(true);
-        let mut temp = Scene {
-            frame: last.base_scene.frame,
-            subframe: last.base_scene.subframe,
-            ..Scene::default()
-        };
-        let mut warnings = Vec::new();
-        let mut materials = Vec::with_capacity(owners.len());
-        let mut fingerprint_updates = Vec::with_capacity(owners.len());
-        let mut unalias = HashSet::new();
-        let mut aliases = Vec::new();
-        for &owner in owners {
-            let id = key(last.namespace, b"MA", owner);
-            let old = last.base_scene.materials.get(&id);
-            if last.axes.contains_key(&id) || old.is_some_and(|old| !isolated_surface(old)) {
-                return Ok(None);
-            }
-            let Some(raw) = blend.get(owner).filter(|raw| raw.ty() == "Material") else {
-                return Ok(None);
-            };
-            if id_or_tree_has_adt(raw) {
-                return Ok(None);
-            }
-            if blend.is_default_material(owner) && !last.canonical_materials.contains(&id) {
-                aliases.push(id);
-            }
-            let material = ba_blend::material::Material::from_value(raw);
-            if material.node_tree().is_some_and(|tree| {
-                tree.nodes.iter().any(|node| node.tex_coord().is_some() || node.idname == "ShaderNodeGroup")
-            }) {
-                // Generated coordinates can stage a different UV stream or
-                // depend on an evaluated object outside this edit.
-                return Ok(None);
-            }
-            let graph = surface::material_graph_with_context(
-                blend, &material, &mut temp, dir, plan.static_worlds.as_ref(), true, &mut warnings,
-            ).with_context(|| format!("material {}", material.name))?;
-            if !warnings.is_empty() || !temp.assets.0.is_empty() || !isolated_surface(&graph) {
-                return Ok(None);
-            }
-            if Some(&graph) != old {
-                materials.push((id, graph));
-            }
-            let authored = material_fingerprint(blend, owner);
-            fingerprint_updates.push((id, MaterialFingerprint {
-                authored,
-                geometry: last.material_fingerprints.get(&id).map_or(authored, |previous| previous.geometry),
-            }));
-            if !last.canonical_materials.is_empty() && !blend.is_default_material(owner) {
-                unalias.insert(id);
-            }
-        }
-
-        if !external.finish().is_empty() {
-            return Ok(None);
-        }
-        let snapshot = if materials.is_empty() {
+        let Some(previous) = &last.snapshot else { return Ok(None); };
+        let Some(edits) = MaterialEdits::prepare(last, blend, dir, owners)? else { return Ok(None); };
+        let snapshot = if edits.graphs.is_empty() {
             Arc::clone(previous)
         } else {
-            Arc::new(previous.patch_materials(materials.clone())?)
+            Arc::new(previous.patch_materials(edits.graphs.iter().map(|(&id, graph)| (id, graph.clone())).collect())?)
         };
-        last.base_scene.materials.extend(materials);
-        last.material_fingerprints.extend(fingerprint_updates);
-        // The old graph may have shared the canonical default shader. An
-        // edited ID cannot be emitted through that alias on a later rebuild.
-        if !unalias.is_empty() {
-            last.canonical_materials.retain(|id| !unalias.contains(id));
-        }
-        last.canonical_materials.extend(aliases);
-        last.materials_hash = None;
-        last.non_scene_hash = None;
+        edits.publish(last);
         last.authored_rev = Some(plan_rev);
         last.snapshot = Some(Arc::clone(&snapshot));
         let polygons = Arc::clone(&last.polygons);
@@ -2952,7 +2923,6 @@ impl EvalCache {
         guard.hits += 1;
         Ok(Some((snapshot, warnings, polygons)))
     }
-
     pub(crate) fn adt_owners_for_rev(&self, authored_rev: u64) -> Option<Vec<([u8; 2], u64)>> {
         let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let last = guard.last.as_ref()?;
@@ -3167,6 +3137,85 @@ pub(crate) fn topology_dependencies(
         }
     }
     true
+}
+
+/// Prepare both local journals before publishing either graph.
+#[derive(Default)]
+struct MaterialEdits {
+    graphs: HashMap<Id, MaterialGraph>,
+    fingerprints: Vec<(Id, MaterialFingerprint)>,
+    unalias: HashSet<Id>,
+    aliases: Vec<Id>,
+}
+
+impl MaterialEdits {
+    fn prepare(last: &CachedLower, blend: &Blend<'_>, dir: &Path, owners: &im::HashSet<u64>) -> Result<Option<Self>> {
+        let Some(plan) = last.plan.as_ref().filter(|plan| plan.isolated_materials && !plan.path_dependent)
+        else { return Ok(None); };
+        let external = CacheInputCapture::begin(true);
+        let mut temp = Scene {
+            frame: last.base_scene.frame,
+            subframe: last.base_scene.subframe,
+            ..Scene::default()
+        };
+        let mut warnings = Vec::new();
+        let mut edits = Self { fingerprints: Vec::with_capacity(owners.len()), ..Default::default() };
+        for &owner in owners {
+            let id = key(last.namespace, b"MA", owner);
+            let old = last.base_scene.materials.get(&id);
+            if last.axes.contains_key(&id) || old.is_some_and(|old| !isolated_surface(old)) {
+                return Ok(None);
+            }
+            let Some(raw) = blend.get(owner).filter(|raw| raw.ty() == "Material" && !id_or_tree_has_adt(*raw))
+            else { return Ok(None); };
+            let material = ba_blend::material::Material::from_value(raw);
+            if material.node_tree().is_some_and(|tree| tree.nodes.iter().any(|node| {
+                node.tex_coord().is_some() || node.idname == "ShaderNodeGroup"
+            })) {
+                // Generated coordinates can alter staged streams or depend on an object.
+                return Ok(None);
+            }
+            let graph = surface::material_graph_with_context(
+                blend, &material, &mut temp, dir, plan.static_worlds.as_ref(), true, &mut warnings,
+            ).with_context(|| format!("material {}", material.name))?;
+            if !warnings.is_empty() || !temp.assets.0.is_empty() || !isolated_surface(&graph) {
+                return Ok(None);
+            }
+            if Some(&graph) != old {
+                edits.graphs.insert(id, graph);
+            }
+            let authored = material_fingerprint(blend, owner);
+            edits.fingerprints.push((id, MaterialFingerprint {
+                authored,
+                geometry: last.material_fingerprints.get(&id).map_or(authored, |previous| previous.geometry),
+            }));
+            if blend.is_default_material(owner) {
+                if !last.canonical_materials.contains(&id) {
+                    edits.aliases.push(id);
+                }
+            } else if !last.canonical_materials.is_empty() {
+                edits.unalias.insert(id);
+            }
+        }
+        if !external.finish().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(edits))
+    }
+
+    fn publish(self, last: &mut CachedLower) {
+        if self.fingerprints.is_empty() {
+            return;
+        }
+        last.base_scene.materials.extend(self.graphs);
+        last.material_fingerprints.extend(self.fingerprints);
+        if !self.unalias.is_empty() {
+            last.canonical_materials.retain(|id| !self.unalias.contains(id));
+        }
+        last.canonical_materials.extend(self.aliases);
+        last.materials_hash = None;
+        last.non_scene_hash = None;
+    }
 }
 
 #[derive(Clone)]
@@ -3413,7 +3462,7 @@ struct CachedReuse<'a> {
     /// Restore the volume sidecar together with its reused mesh binding.
     evaluated_volumes: &'a HashMap<Id,surface::volume_grid::CachedVolumes>,
     evaluated_hair: &'a HashMap<Id,Arc<surface::shader_hair::EvaluatedHair>>,
-    polygons: &'a HashMap<Id, Arc<PreviewPolygons>>,
+    polygons: &'a im::HashMap<Id, Arc<PreviewPolygons>>,
     cages: &'a HashMap<Id, Arc<ParentCage>>,
     axes: &'a HashMap<Id, usize>,
     world_warnings: &'a [String],
@@ -3436,7 +3485,7 @@ struct LoweredScene {
     world_warnings: Vec<String>,
     material_warnings: Vec<String>,
     canonical_materials: Vec<Id>,
-    polygons: HashMap<Id, Arc<PreviewPolygons>>,
+    polygons: im::HashMap<Id, Arc<PreviewPolygons>>,
     cage_updates: Vec<(Id, Option<Arc<ParentCage>>)>,
     axes: Option<HashMap<Id, usize>>,
     plan: Option<eval_plan::DependencyPlan>,
@@ -4194,7 +4243,7 @@ impl CopiedMeshes {
         slots: &[Id],
         scene: &mut Scene,
         axes: &HashMap<Id, usize>,
-        polygons: &mut HashMap<Id, Arc<PreviewPolygons>>,
+        polygons: &mut im::HashMap<Id, Arc<PreviewPolygons>>,
     ) -> Result<bool> {
         let Some(origin) = blend.mesh_origin(old) else { return Ok(false) };
         let key = (origin, slots.to_vec());
@@ -5368,7 +5417,7 @@ fn lower_impl(
     let mut evaluated_volumes = HashMap::new();
     let volume_frame = (scene.frame,scene.subframe.to_bits());
     let mut evaluated_hair = HashMap::new();
-    let mut polygons: HashMap<Id, Arc<PreviewPolygons>> = HashMap::new();
+    let mut polygons = im::HashMap::new();
     let mut preview_topology = PreviewTopology::default();
     let mut cage_updates = Vec::new();
     let material_fps = if collect_cache || reuse.is_some() {
