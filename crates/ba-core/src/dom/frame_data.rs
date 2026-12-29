@@ -275,18 +275,9 @@ pub(super) fn changed_binding_owners(
 impl Document {
     pub(super) fn has_frame_bindings(&self) -> bool {
         !self.frame_bindings.get_or_init(|| {
-            let mut layout = None;
-            let mut offsets = [None; 2];
-            self.blend().ids("OB").filter_map(|object| {
-                if layout != Some(object.sdna()) {
-                    layout = Some(object.sdna());
-                    offsets = ["id.system_properties", "id.properties"].map(|path| {
-                        object.path_offset(path).filter(|&(_, pointer)| pointer).map(|(offset, _)| offset)
-                    });
-                }
-                (offsets.iter().flatten().any(|&offset| object.ptr_at(offset) != 0)
-                    && binding(object).is_some()).then_some(object.old())
-            }).collect()
+            self.blend().objects_with_any_pointer(["id.system_properties", "id.properties"])
+                .filter_map(|object| binding(object).is_some().then_some(object.old()))
+                .collect()
         }).is_empty()
     }
 

@@ -775,6 +775,132 @@ fn frame_binding_index_tracks_authored_edits_undo_and_rollback() -> Result<()> {
 }
 
 #[test]
+fn mixed_deferred_commands_keep_modifier_animation_and_frame_journals() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+    let mut seed = 0x49c3_56f1_u32;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for round in 0..12 {
+        let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let cube = e.find(Kind::Object, "Cube")?;
+        let animated = e.create_object("Journal Motion", None)?;
+        let material = e.create(Kind::Material, "Sweep Surface")?;
+        e.enable_nodes(material)?;
+        e.append_material(e.ptr(cube, "data")?.unwrap(), material)?;
+        let shell = e.create_modifier(cube, "SOLIDIFY", "Journal Shell")?;
+        let root = e.ptr(e.active_scene()?, "collection")?.unwrap();
+        e.flush_deferred_eval()?;
+
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        let mut deck = [0, 1, 2, 3, 4];
+        if round != 0 {
+            for i in (1..deck.len()).rev() { deck.swap(i, random() % (i + 1)); }
+        }
+        let length = if round == 0 { deck.len() } else { 2 + random() % 4 };
+        let run = |e: &mut NativeEngine, operation| -> Result<()> {
+            match operation {
+                0 => {
+                    let copy = e.create_unlinked_object("Journal Marker", None)?;
+                    e.link_object(root, copy)?;
+                    e.set_vec(copy, "location", &[2., 1., 0.])
+                }
+                1 => e.apply_modifier(cube, shell, false, true).map(drop),
+                2 => apply(e, Edit::Material, round),
+                3 => {
+                    e.set_vec(animated, "location", &[0.5, 0., 0.])?;
+                    e.keyframe_insert(animated, "location", 0, Some(1.))?;
+                    e.set_vec(animated, "location", &[2.5, 0., 0.])?;
+                    e.keyframe_insert(animated, "location", 0, Some(5.))
+                }
+                4 => e.frame_set_subframe(3, 0.25),
+                _ => unreachable!(),
+            }
+        };
+        for &operation in &deck[..length] {
+            let checkpoint = e.checkpoint();
+            e.defer_edit_no_flush(|e| run(e, operation))?;
+            // Simulate separate script transactions without reading the graph
+            // between them: validation must not discard the earlier journal.
+            e.validate_command_edits(&checkpoint)?;
+        }
+        e.snapshot();
+        EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().full_lowers, 0,
+            "round={round}, edits={:?}", &deck[..length]));
+        e.check_incremental_evaluation_for_test()?;
+        if round == 0 {
+            e.flush_deferred_eval()?;
+            let next = e.create_modifier(cube, "SOLIDIFY", "Rollback Shell")?;
+            e.defer_edit_no_flush(|e| apply(e, Edit::Material, 7))?;
+            let checkpoint = e.checkpoint();
+            let before = e.doc.local_edits.as_ref().unwrap().clone();
+            let err: Result<()> = e.transaction(|e| {
+                e.apply_modifier(cube, next, false, true)?;
+                Err(ShimError::invalid("abort modifier application"))
+            });
+            assert!(err.is_err());
+            assert!(e.exact_save_eq(&checkpoint));
+            let after = e.doc.local_edits.as_ref().unwrap();
+            assert_eq!(after.base, before.base);
+            assert_eq!(after.material_owners, before.material_owners);
+            assert_eq!(after.applied_modifiers, before.applied_modifiers);
+            assert_eq!(after.links, before.links);
+            e.check_incremental_evaluation_for_test()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_scale_candidates_keep_file_order_after_revisions() -> Result<()> {
+    const EPSILON: f32 = 1e-8;
+    let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = e.find(Kind::Object, "Cube")?;
+    let camera = e.find(Kind::Object, "Camera")?;
+    let check = |e: &NativeEngine| {
+        let file = e.document();
+        let expected: Vec<_> = file.ids("OB").filter_map(|object| {
+            let scale = object.field("scale").or_else(|| object.field("size"))
+                .map_or([1.; 3], |field| field.floats::<3>(""));
+            scale.iter().any(|axis| axis.abs() <= EPSILON)
+                .then_some((object.id_name(), scale))
+        }).collect();
+        let actual: Vec<_> = file.near_zero_scale_objects(EPSILON)
+            .map(|(object, scale)| (object.id_name(), scale)).collect();
+        assert_eq!(actual, expected);
+    };
+    check(&e);
+    e.defer_edit_no_flush(|e| {
+        e.set_vec(cube, "scale", &[1., -0., 1.])?;
+        e.set_vec(camera, "scale", &[EPSILON, 1., 1.])?;
+        Ok(())
+    })?;
+    check(&e);
+    let checkpoint = e.checkpoint();
+    e.editor_undo_push()?;
+    e.defer_edit_no_flush(|e| {
+        let copy = e.copy_id(cube)?;
+        e.set_vec(copy, "scale", &[0., 1., 1.])?;
+        e.remove_objects_unlinking(&[cube])?;
+        Ok(())
+    })?;
+    check(&e);
+    e.editor_undo_push()?;
+    assert!(e.editor_undo_step(false)?);
+    check(&e);
+    assert!(e.editor_undo_step(true)?);
+    check(&e);
+    let reopened = NativeEngine::from_bytes(e.exact_save())?;
+    check(&reopened);
+    e.restore(&checkpoint)?;
+    check(&e);
+    Ok(())
+}
+
+#[test]
 fn driver_owner_index_preserves_subframe_samples_through_edits() -> Result<()> {
     let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
     let cube = e.find(Kind::Object, "Cube")?;
