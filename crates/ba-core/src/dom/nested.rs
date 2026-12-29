@@ -147,8 +147,8 @@ fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> [f32; 9] {
     ]
 }
 
-/// Blender's `vec_roll_to_mat3` for a normalized bone direction.
-fn vec_roll_to_mat3(vec: [f32; 3], roll: f32) -> [f32; 9] {
+/// Blender's `vec_roll_to_mat3` for a bone direction and roll.
+pub(super) fn vec_roll_to_mat3(vec: [f32; 3], roll: f32) -> [f32; 9] {
     let d = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
     if !(d > 1.0e-35_f32) || !d.is_finite() {
         return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
