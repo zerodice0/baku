@@ -789,6 +789,14 @@ fn project(scene: &mut Scene, target: Id) {
             .iter()
             .any(|magic| asset.starts_with(*magic))
     });
+    // `BAATTR02` names its entity after the position and index hashes.
+    let attributed: HashSet<Id> = scene
+        .assets
+        .0
+        .values()
+        .filter(|asset| asset.starts_with(b"BAATTR02"))
+        .filter_map(|asset| asset.get(72..88)?.try_into().ok())
+        .collect();
     for entity in scene.entities.values_mut() {
         let Some(&scale) = used.get(&entity.geometry) else {
             continue;
@@ -808,7 +816,7 @@ fn project(scene: &mut Scene, target: Id) {
                 })
             })
         });
-        if mesh.deform != NULL || reads_position || bound {
+        if mesh.deform != NULL || reads_position || bound || attributed.contains(&entity.id) {
             continue;
         }
         for value in mesh.positions.iter_mut().flatten() {
@@ -2940,6 +2948,11 @@ mod tests {
         }
         for asset in [&b"BAATTR01"[..], b"BAHAIR01 strands", b"BALINK01"] {
             assert_eq!(first_x(None, Some(asset)), 1.);
+        }
+        // An attribute of another object leaves this one free to change units.
+        for (owner, x) in [([1; 16], 1.), ([7; 16], 1. / 16.)] {
+            let asset = [&b"BAATTR02"[..], &[0; 64], &owner].concat();
+            assert_eq!(first_x(None, Some(&asset)), x);
         }
     }
 

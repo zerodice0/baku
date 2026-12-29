@@ -1716,6 +1716,14 @@ fn project(scene: &mut GraphScene, target: Id) {
             .iter()
             .any(|magic| asset.starts_with(*magic))
     });
+    // `BAATTR02` names its entity after the position and index hashes.
+    let attributed: HashSet<Id> = scene
+        .assets
+        .0
+        .values()
+        .filter(|asset| asset.starts_with(b"BAATTR02"))
+        .filter_map(|asset| asset.get(72..88)?.try_into().ok())
+        .collect();
     for entity in scene.entities.values_mut() {
         let Some(&scale) = used.get(&entity.geometry) else {
             continue;
@@ -1734,7 +1742,11 @@ fn project(scene: &mut GraphScene, target: Id) {
                 })
             })
         });
-        if mesh.deform != ba_scene_graph::NULL || reads_position || bound {
+        if mesh.deform != ba_scene_graph::NULL
+            || reads_position
+            || bound
+            || attributed.contains(&entity.id)
+        {
             continue;
         }
         for value in mesh.positions.iter_mut().flatten() {
@@ -1772,4 +1784,35 @@ pub unsafe extern "C" fn ba_scene_bake_ex(
             bake_document(doc, &opts, target_id, sources)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn miniature_meshes_keep_their_units_only_for_their_own_attributes() {
+        let (entity, geometry) = ([1; 16], [2; 16]);
+        for (owner, x) in [(Some(entity), 1.), (Some([7; 16]), 1. / 16.), (None, 1. / 16.)] {
+            let mut scene = GraphScene::default();
+            scene.meshes.insert(
+                geometry,
+                GraphMesh {
+                    positions: vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].into(),
+                    indices: vec![[0, 1, 2]].into(),
+                    ..Default::default()
+                },
+            );
+            let mut miniature = GraphEntity::new(entity);
+            miniature.geometry = geometry;
+            miniature.transform = [1e-5, 0., 0., 0., 0., 1e-5, 0., 0., 0., 0., 1e-5, 0.];
+            scene.entities.insert(entity, miniature);
+            if let Some(owner) = owner {
+                let asset = [&b"BAATTR02"[..], &[0; 64], &owner].concat();
+                scene.assets.0.insert([9; 16], asset);
+            }
+            project(&mut scene, geometry);
+            assert_eq!(scene.meshes[&geometry].positions[0][0], x, "{owner:?}");
+        }
+    }
 }

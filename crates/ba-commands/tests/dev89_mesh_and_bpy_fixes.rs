@@ -374,7 +374,7 @@ fn generic_mesh_attributes_are_staged_for_cycles_shader_attributes() {
         let mut found = false;
         for slab in snapshot.slabs() {
             let bytes = slab.bytes();
-            if !bytes.starts_with(b"BAATTR01") {
+            if !bytes.starts_with(b"BAATTR02") {
                 continue;
             }
             if bytes
@@ -385,7 +385,7 @@ fn generic_mesh_attributes_are_staged_for_cycles_shader_attributes() {
                 assert!(bytes.windows(4).any(|w| w == 0.25f32.to_le_bytes()));
             }
         }
-        assert!(found, "generic attribute BAATTR01 asset was not staged");
+        assert!(found, "generic attribute BAATTR02 asset was not staged");
     });
 }
 
