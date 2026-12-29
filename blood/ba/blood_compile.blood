@@ -13,7 +13,7 @@ pub const EXPECTED_BLOOD_VERSION: str = "0.0.26"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
 pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
 
-pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
+pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba ext native-list` to list installed native extensions or `ba guide --list` for available guides."
 
 /// Produce a concise, actionable `fix_hint` for a Blood 0.0.26 compile diagnostic.
 pub fn blood_compile_fix_hint(diagnostics: str) -> str {

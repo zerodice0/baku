@@ -804,37 +804,8 @@ pub fn parse_edit(tokens: Vec<str>) -> Result<ParsedEdit, str> {
     }
 }
 
-priv fn edit_write_text(text: str) needs { std.sys.Stdio } {
-    if !text.is_empty() {
-        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
-    }
-}
-
-priv fn edit_print_error(message: str, pretty: bool) -> i32 needs { ba_bridge.Bridge } {
-    cli_print_error("PARSE_ERROR", message, EDIT_USAGE, EXIT_USAGE, pretty)
-}
-
-/// Execute `ba edit [args...]` and return the process exit status.
-pub fn exec_edit(g: Globals, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
-    match parse_edit(args) {
-        .Ok(.Help) => {
-            edit_write_text(EDIT_USAGE)
-            EXIT_OK
-        }
-        .Ok(.ExportHelp) => {
-            edit_write_text(EDIT_EXPORT_HELP)
-            EXIT_OK
-        }
-        .Ok(.MixHelp)
-        | .Ok(.HelpOp)
-        | .Ok(.ImageSheet(_))
-        | .Ok(.TypedOp(_))
-        | .Ok(.Request(_)) => {
-            cli_edit_exec(
-                globals_to_bsl(g),
-                ba_bridge.encode_bsl(args),
-            )
-        }
-        .Err(msg) => edit_print_error(msg, g.pretty)
-    }
+/// Execute `ba edit [args...]` and return the process exit status. `edit::run` parses again
+/// and prints the help and the errors, so the fork's extra arguments reach it too.
+pub fn exec_edit(g: Globals, args: Vec<str>) -> i32 needs { ba_bridge.Bridge } {
+    cli_edit_exec(globals_to_bsl(g), ba_bridge.encode_bsl(args))
 }
