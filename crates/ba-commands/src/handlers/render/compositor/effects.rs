@@ -72,14 +72,16 @@ pub(super) fn operation(
 }
 
 pub(super) fn glare<'a>(a: &[Data<'a>], out: Output, gpu_compositor: bool) -> Result<Data<'a>, String> {
-    let source = a[0].realized();
-    let Some((shape, input)) = source.plane() else {
+    let Some(shape) = a[0].shape() else {
         return Ok(if out == Output::Image {
             a[0].clone()
         } else {
             Data::Constant([0.; 4])
         });
     };
+    let domain = a[0].realized_domain();
+    let source = a[0].realize_in_domain(shape, a[0].translation());
+    let (_, input) = source.plane().expect("realized Glare input");
     let f = |i: usize, name| a[i].scalar(name);
     let mode = f(1, "Type")? as i32;
     let quality = f(2, "Quality")? as i32;
@@ -126,7 +128,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output, gpu_compositor: bool) -> Re
                     resized(&highlights, small, shape, x as f32, y as f32)
                 })
             },
-        ));
+        ).on_domain(shape, domain));
     }
     let iterations =
         || -> Result<usize, String> { Ok((f(13, "Iterations")? as usize).clamp(2, 5)) };
@@ -176,7 +178,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output, gpu_compositor: bool) -> Re
         }
         _ => return Err(format!("unknown Glare Type {mode}")),
     };
-    mix_result(shape, input, small, &blurred, a, out, norm)
+    Ok(mix_result(shape, input, small, &blurred, a, out, norm)?.on_domain(shape, domain))
 }
 
 fn mix_result<'a>(
@@ -567,6 +569,26 @@ fn fog(shape: Shape, input: &[Pixel], size: f32) -> Result<Vec<Pixel>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parity_render_glare_outputs_keep_bicubic_for_output_crop() {
+        let shape = Shape { w: 5, h: 1 };
+        let image = [[0., 0., 0., 1.], [0., 0., 0., 1.], [1.; 4], [0., 0., 0., 1.], [0., 0., 0., 1.]];
+        let sampling = super::super::pixels::Sampling {
+            inverse: [[1., 0., 0.], [0., 1., 0.]], forward: [[1., 0., 0.], [0., 1., 0.]],
+            interpolation: 2, extension: [1; 2], gpu_filter: None,
+        };
+        let mut args = vec![Data::Borrowed(shape, &image).transformed(shape, sampling)];
+        args.extend([4., 0., 0., 0., 0., 10., 0., 1., 0., 0.5, 4., 0., 3., 0.9, 0.25]
+            .map(|value| Data::Constant([value, 0., 0., 0.])));
+        args[9] = Data::Constant([1.; 4]);
+        for output in [Output::Image, Output::Highlights] {
+            let output = glare(&args, output, false).unwrap().into_frame(Shape { w: 3, h: 1 });
+            for (pixel, expected) in output.iter().zip([1. / 6., 2. / 3., 1. / 6.]) {
+                assert!((pixel[0] - expected).abs() < 1e-6);
+            }
+        }
+    }
 
     #[test]
     fn parity_render_glare_modes_match_stock_float_impulse() {

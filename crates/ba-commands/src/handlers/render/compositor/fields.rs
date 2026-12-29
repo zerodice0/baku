@@ -34,7 +34,8 @@ impl Op {
         let rows = shape.len();
         let columns: Vec<_> = values
             .iter()
-            .map(|data| {
+            .zip(&self.spec.inputs)
+            .map(|(data, (_, kind))| {
                 if let Data::Constant(pixel) = data {
                     return FieldColumn::Single(*pixel);
                 }
@@ -43,8 +44,9 @@ impl Op {
                 {
                     return FieldColumn::Pixels(Cow::Borrowed(pixels));
                 }
+                let sample = data.typed_sampler_in_domain(shape, translation, matches!(kind, ColumnKind::Color));
                 FieldColumn::Pixels(Cow::Owned(
-                    (0..rows).map(|i| data.pixel_in_domain(shape, translation, i % shape.w, i / shape.w)).collect(),
+                    (0..rows).map(|i| sample(i % shape.w, i / shape.w)).collect(),
                 ))
             })
             .collect();

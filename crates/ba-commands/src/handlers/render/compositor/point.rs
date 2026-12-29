@@ -41,6 +41,7 @@ pub(super) enum Op {
     Mix {
         mode: i64,
         use_alpha: bool,
+        mix_alpha: bool,
         clamp_factor: bool,
         clamp_result: bool,
     },
@@ -318,6 +319,7 @@ pub(super) fn operation(
                     (_, mode) => mode,
                 })?,
                 use_alpha: id == "CompositorNodeMixRGB" && n.int("custom2") & 1 != 0,
+                mix_alpha: false,
                 clamp_factor: true,
                 clamp_result: n.int("custom2") & 2 != 0,
             },
@@ -362,6 +364,7 @@ pub(super) fn operation(
                     Op::Mix {
                         mode: blend_mode(n, storage.map_or(0, |s| s.int("blend_type")))?,
                         use_alpha: false,
+                        mix_alpha: true,
                         clamp_factor: clamp,
                         clamp_result: storage.is_some_and(|s| s.int("clamp_result") != 0),
                     },
@@ -652,16 +655,22 @@ impl Op {
         let mut uniforms = self.pixel_uniforms(domain.is_some(), |i| data[i].constant("input").ok());
         (uniforms.mode, uniforms.display, uniforms.white) = (mode, display, white);
         let eval = |get: &dyn Fn(usize) -> Pixel| self.eval_pixel(data.len(), &uniforms, get);
+        let samplers = domain.filter(|_| data.iter().any(|d| matches!(d, Data::Transformed(_, _, s) if s.interpolation == 1)))
+            .map(|shape| data.iter().map(|d| d.sampler_in_domain(shape, translation)).collect::<Vec<_>>());
+        let data_pixel = |i: usize, shape, x, y| match &samplers {
+            Some(samplers) => samplers[i](x, y),
+            None => data[i].pixel_in_domain(shape, translation, x, y),
+        };
         if let Some((d, mut pixels)) = reusable {
             super::pixels::for_rows(d, &mut pixels, |x, y, pixel| {
                 let original = *pixel;
-                *pixel = eval(&|i| if i == 0 { original } else { data[i].pixel(d, x, y) });
+                *pixel = eval(&|i| if i == 0 { original } else { data_pixel(i, d, x, y) });
             });
             return Ok(Data::owned(d, pixels));
         }
         Ok(match domain {
             Some(d) => Data::owned(d, frame_pixels(d, |x, y| {
-                eval(&|i| data[i].pixel_in_domain(d, translation, x, y))
+                eval(&|i| data_pixel(i, d, x, y))
             })).on_domain(d, sampling),
             None => Data::Constant(eval(&|i| {
                 data[i].constant("input").expect("single-value domain")
@@ -910,6 +919,7 @@ impl Op {
                 Self::Mix {
                     mode,
                     use_alpha,
+                    mix_alpha,
                     clamp_factor,
                     clamp_result,
                 } => {
@@ -921,7 +931,7 @@ impl Op {
                     if *use_alpha {
                         fac *= q[3];
                     }
-                    let mut r = blend(p, q, fac, *mode);
+                    let mut r = if *mode == 0 && *mix_alpha { lerp4(p, q, fac) } else { blend(p, q, fac, *mode) };
                     if *clamp_result {
                         r = r.map(|v| v.clamp(0., 1.));
                     }

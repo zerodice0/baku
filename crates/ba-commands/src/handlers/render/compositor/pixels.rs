@@ -160,6 +160,41 @@ impl<'a> Data<'a> {
     }
 
     pub fn pixel_in_domain(&self, domain: Shape, translation: [f32; 2], x: usize, y: usize) -> Pixel {
+        self.sampler_in_domain(domain, translation)(x, y)
+    }
+
+    pub fn sampler_in_domain(&self, domain: Shape, translation: [f32; 2]) -> impl Fn(usize, usize) -> Pixel + Sync + '_ {
+        self.typed_sampler_in_domain(domain, translation, true)
+    }
+
+    pub fn typed_sampler_in_domain(
+        &self, domain: Shape, translation: [f32; 2], rgba: bool,
+    ) -> impl Fn(usize, usize) -> Pixel + Sync + '_ {
+        let bilinear = match self {
+            Self::Transformed(_, source, sampling) if sampling.interpolation == 1 => {
+                let (shape, pixels) = source.plane().expect("transform source plane");
+                if shape == domain && sampling.matches_origin(translation) {
+                    None
+                } else {
+                    Some((shape, pixels, sampling.extension, normalized_sampler(*sampling, shape, domain, translation)))
+                }
+            }
+            _ => None,
+        };
+        move |x, y| {
+            if let Some((shape, pixels, extension, [[xx, xy, tx], [yx, yy, ty]])) = bilinear {
+                let x = x as f32;
+                let y = (domain.h - 1 - y) as f32;
+                let u = (xx * x + xy * y + tx) * shape.w as f32 - 0.5;
+                let v = (yx * x + yy * y + ty) * shape.h as f32 - 0.5;
+                sample_bilinear_bottom_up(pixels, shape, u, v, extension, rgba)
+            } else {
+                self.sample_in_domain(domain, translation, x, y)
+            }
+        }
+    }
+
+    fn sample_in_domain(&self, domain: Shape, translation: [f32; 2], x: usize, y: usize) -> Pixel {
         match self {
             Self::Constant(c) => *c,
             Self::Borrowed(shape, pixels) => Self::sample_centered(*shape, pixels, domain, translation, x, y),
@@ -229,7 +264,7 @@ impl<'a> Data<'a> {
         if let Self::Transformed(shape, ..) = self {
             Self::owned(
                 *shape,
-                frame_pixels(*shape, |x, y| self.pixel(*shape, x, y)),
+                frame_pixels(*shape, self.sampler_in_domain(*shape, [0.; 2])),
             )
         } else {
             self.clone()
@@ -246,7 +281,7 @@ impl<'a> Data<'a> {
         } else if self.shape() == Some(shape) && translation == [0.; 2] {
             return self.clone();
         }
-        Self::owned(shape, frame_pixels(shape, |x, y| self.pixel_in_domain(shape, translation, x, y)))
+        Self::owned(shape, frame_pixels(shape, self.sampler_in_domain(shape, translation)))
     }
 
     pub fn transformed(&self, shape: Shape, sampling: Sampling) -> Self {
@@ -393,7 +428,7 @@ impl<'a> Data<'a> {
             {
                 Arc::unwrap_or_clone(source).into_frame(frame)
             }
-            _ => frame_pixels(frame, |x, y| self.pixel(frame, x, y)),
+            _ => frame_pixels(frame, self.sampler_in_domain(frame, [0.; 2])),
         }
     }
 }
@@ -502,6 +537,41 @@ pub(super) fn sample(
     let a = lerp4(get(ix, iy), get(ix + 1, iy), u);
     let b = lerp4(get(ix, iy + 1), get(ix + 1, iy + 1), u);
     lerp4(a, b, v)
+}
+
+/// Follow Blender's data-window → compositor → normalized-sampler matrix order.
+fn normalized_sampler(sampling: Sampling, source: Shape, target: Shape, [x, y]: [f32; 2]) -> [[f32; 3]; 2] {
+    let [w, h] = [source.w as f32, source.h as f32];
+    let sx = -(w * 0.5) - ((source.w ^ target.w) & 1) as f32 * 0.5;
+    let sy = -(h * 0.5) - ((source.h ^ target.h) & 1) as f32 * 0.5;
+    let ox = x - target.w as f32 * 0.5;
+    let oy = y - target.h as f32 * 0.5;
+    std::array::from_fn(|i| {
+        let [a, b, t] = sampling.inverse[i];
+        let scale = [w.recip(), h.recip()][i];
+        let origin = (a * ox + b * oy + (t - [sx, sy][i])) * scale;
+        let a = a * scale;
+        let b = b * scale;
+        [a, b, a * 0.5 + b * 0.5 + origin]
+    })
+}
+
+fn sample_bilinear_bottom_up(pixels: &[Pixel], shape: Shape, x: f32, y: f32, extend: [i32; 2], rgba: bool) -> Pixel {
+    let get = |x, y| {
+        extended_index(x, shape.w, extend[0]).zip(extended_index(y, shape.h, extend[1]))
+            .map_or([0.; 4], |(x, y)| pixels[(shape.h - 1 - y) * shape.w + x])
+    };
+    let (ix, iy) = (x.floor(), y.floor());
+    let (u, v) = (x - ix, y - iy);
+    let [a, b, c, d] = [get(ix as i64, iy as i64), get((x + 1.).floor() as i64, iy as i64),
+        get(ix as i64, (y + 1.).floor() as i64), get((x + 1.).floor() as i64, (y + 1.).floor() as i64)];
+    let [wa, wb, wc, wd] = [(1. - u) * (1. - v), u * (1. - v), (1. - u) * v, u * v];
+    // Blender pairs the rows for RGBA; scalar and vector channels sum in tap order.
+    // White Noise hashes the resulting bits, so these orders are observably different.
+    std::array::from_fn(|i| {
+        let top = wa * a[i] + wb * b[i];
+        if rgba { top + (wc * c[i] + wd * d[i]) } else { (top + wc * c[i]) + wd * d[i] }
+    })
 }
 
 pub(super) fn accum(to: &mut Pixel, v: Pixel, w: f32) {
