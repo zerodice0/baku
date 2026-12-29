@@ -3300,9 +3300,13 @@ impl NativeEngine {
         match self.doc.lower_local_journal(crate::blend_bridge::external_reads_confined())? {
             eval::LocalLowering::Unavailable => Ok(false),
             eval::LocalLowering::Current(..) | eval::LocalLowering::PreviousFrame => {
-                // The journal has been folded into the evaluation cache. A
-                // later edit can start on that basis even before publication.
-                self.doc.local_edits = Some(LocalEdits::new(LocalEditKind::Frame, self.doc.plan_rev, false));
+                // Both journals must move to the validated basis, even
+                // though the renderer has not yet seen the new snapshot.
+                let revision = self.doc.plan_rev;
+                self.doc.local_edits = Some(LocalEdits::new(LocalEditKind::Frame, revision, false));
+                if let Some(topology) = &mut self.doc.mesh_topology {
+                    topology.base = revision;
+                }
                 self.doc.lazy = Arc::new(LazyDoc { topology_validation: OnceLock::from(true), ..Default::default() });
                 Ok(true)
             }
