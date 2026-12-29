@@ -639,6 +639,7 @@ pub(super) struct ObjectInfo { pub color: Vec4, pub index: f32, pub random: f32 
 pub(super) struct Frame<'a> {
     pub world: Mat4, pub orthographic: bool, pub material_index: f32, pub vertex: bool,
     pub attributes: Option<&'a super::attributes::Attributes<'a>>,
+    pub point_attributes: Option<&'a (dyn Fn(&str) -> Option<Vec4> + Sync)>,
     pub lighting: Option<super::Lighting<'a>>,
 }
 
@@ -786,7 +787,7 @@ impl Program {
         let coords = Coordinates { inverse:Mat4::IDENTITY, forward:Mat4::IDENTITY, origin:Vec3::ZERO,
             scale:Vec3::ONE, object:ObjectInfo::default(), group:0, world_ray:true };
         let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
-            attributes:None, lighting:None };
+            attributes:None, point_attributes:None, lighting:None };
         let uv = [Vec4::ZERO];
         self.evaluate(scratch,&[surface],&uv,&[],frame,coords);
         super::rgb(scratch.closures[self.root][0].emission)
@@ -1015,7 +1016,8 @@ impl Program {
                 [(e*t.y-f*s.y)/determinant,(f*s.x-e*t.x)/determinant]
             } else { [Vec3::ZERO;2] }
         } else { [Vec3::ZERO;2] };
-        let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,attributes:None,lighting:None };
+        let frame = Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
+            attributes:None,point_attributes:None,lighting:None };
         self.run_tile(scratch,surfaces,uv,&[],frame,coords,tangent);
         std::array::from_fn(|i| scratch.values[self.root][i].truncate())
     }
@@ -1108,11 +1110,12 @@ impl Program {
                             continue;
                         }
                         Op::Attribute(name,missing,out) => {
-                            let value = frame.attributes.and_then(|attributes| {
-                                if name.starts_with(".cycles.obj.") || name.starts_with(".cycles.inst.") {
-                                    attributes.uniform(name,coords.group)
-                                } else { attributes.varying(name,points.pixel[lane].source) }
-                            }).unwrap_or(*missing);
+                            let value = frame.point_attributes.and_then(|attributes| attributes(name))
+                                .or_else(|| frame.attributes.and_then(|attributes| {
+                                    if name.starts_with(".cycles.obj.") || name.starts_with(".cycles.inst.") {
+                                        attributes.uniform(name,coords.group)
+                                    } else { attributes.varying(name,points.pixel[lane].source) }
+                                })).unwrap_or(*missing);
                             match *out {
                                 "alpha" => number(value.w),
                                 "fac" => number(value.truncate().element_sum()/3.),
