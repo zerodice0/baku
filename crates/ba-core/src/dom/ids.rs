@@ -1450,7 +1450,17 @@ impl NativeEngine {
         let typed = self.doc.mesh_topology.as_ref()
             .is_some_and(|edits| edits.new_objects.contains(&object_old));
         self.materialize_pending_link()?;
-        if self.collection_contains_object(collection, object)? {
+        let cached = self.doc.cache.inner.lock().unwrap_or_else(|e| e.into_inner())
+            .collections.contains_key(&collection_key);
+        let file = self.document();
+        // A newly added object can only already belong here if a CollectionObject
+        // references its address. A positive hit still needs the actual list check
+        // (e.g. a disconnected record or another collection under the same owner).
+        let possible_member = cached || !file.id_is_added(object_old)
+            || file.dna().find("CollectionObject").is_some_and(|sdna| {
+                file.id_has_owned_reference(object_old, collection.owner(), sdna)
+            });
+        if possible_member && self.collection_contains_object(collection, object)? {
             return Err(fail("object is already linked to the collection"));
         }
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {

@@ -2687,9 +2687,8 @@ impl NativeEngine {
         &mut self, objects: &[Handle], active: Option<Handle>, components: [bool; 3],
         flip_normals: bool, isolate_users: bool,
     ) -> Result<bool> {
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashMap;
         let mut meshes = Vec::with_capacity(objects.len());
-        let mut real_users = HashMap::new();
         for &object in objects {
             match self.value(object)?.int("type") {
                 0 => continue,
@@ -2699,13 +2698,26 @@ impl NativeEngine {
             self.writable(object)?;
             let mesh = self.ptr(object, "data")?.ok_or_else(|| ShimError::missing("mesh object data"))?;
             self.writable(mesh)?;
-            let data = self.value(mesh)?;
-            real_users.entry(mesh).or_insert_with(|| {
-                self.doc.id_users(mesh.old()) - i64::from(data.int("id.flag") & (1 << 9) != 0)
-            });
             meshes.push((object, mesh));
         }
         let Some(&(_, first)) = meshes.first() else { return Ok(false); };
+        let indexed_parents = std::cell::LazyCell::new(|| {
+            self.doc.eval_cache.visit_parent_children(self.doc.plan_rev, std::iter::empty(), |_, _| {})
+        });
+        let targets = meshes.iter().filter_map(|&(_, mesh)| {
+            (!self.doc.users_cache.has_cached(mesh.old())).then_some(mesh.old())
+        }).chain(meshes.iter().filter_map(|&(object, _)| {
+            (!*indexed_parents).then_some(object.old())
+        }));
+        self.document().prepare_id_referrers(targets);
+
+        let mut real_users = HashMap::new();
+        for &(_, mesh) in &meshes {
+            if let std::collections::hash_map::Entry::Vacant(entry) = real_users.entry(mesh) {
+                let data = self.value(mesh)?;
+                entry.insert(self.doc.id_users(mesh.old()) - i64::from(data.int("id.flag") & (1 << 9) != 0));
+            }
+        }
         let shared = active.filter(|&active| {
             real_users[&first] > 1
                 && meshes.len() == objects.len()
@@ -2847,14 +2859,14 @@ impl NativeEngine {
         let mut add = |parent, child| {
             if let Some(raw) = blend.get(child)
                 && raw.ptr("parent") == parent && raw.int("partype") & partype_mask == 0
+                && let Some(order) = blend.id_order_key(child)
             {
-                rows.entry(parent).or_default().push((raw.block_start(), child));
+                rows.entry(parent).or_default().push((order, child));
             }
         };
         if !self.doc.eval_cache.visit_parent_children(self.doc.plan_rev, parents.clone(), &mut add) {
-            let refs = blend.id_referrers();
-            for parent in parents {
-                for reference in refs.of(parent).into_iter().filter(|r| r.meta.code == *b"OB\0\0") {
+            for (parent, refs) in blend.id_referrers_to(&parents.collect()) {
+                for reference in refs.into_iter().filter(|r| r.meta.code == *b"OB\0\0") {
                     add(parent, reference.owner);
                 }
             }

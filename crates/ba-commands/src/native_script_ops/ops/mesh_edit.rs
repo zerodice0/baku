@@ -2495,7 +2495,7 @@ mod tests {
                 state ^= state << 5;
                 state
             };
-            let mut order = [0, 1, 2];
+            let mut order = [0, 1, 2, 3, 4];
             for i in (1..order.len()).rev() {
                 order.swap(i, next() as usize % (i + 1));
             }
@@ -2504,7 +2504,22 @@ mod tests {
                 e.defer_edit_no_flush(|e| match step {
                     0 => e.set_vec(source, "location", &[(next() % 8) as f32 + 1., 0., 0.]),
                     1 => e.set_ptr(source, "parent", Some(node)),
-                    _ => e.set_json(active, "hide_render", true.into()),
+                    2 => e.set_json(active, "hide_render", true.into()),
+                    3 => {
+                        let layer = e.view_layer()?;
+                        e.object_select_all_view(layer, None, "INVERT")?;
+                        Ok(())
+                    }
+                    _ => {
+                        let memberships = e.object_collections(source)?;
+                        let collection = memberships[0];
+                        let copy = e.copy_id(source)?;
+                        e.link_object(collection, copy)?;
+                        assert!(e.collection_contains_object(collection, copy)?);
+                        assert!(e.link_object(collection, copy).is_err());
+                        e.remove_objects_unlinking(&[copy])?;
+                        Ok(())
+                    }
                 })?;
                 e.validate_command_edits(&cp)?;
                 e.check_incremental_evaluation_for_test()?;

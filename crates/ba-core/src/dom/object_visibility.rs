@@ -500,6 +500,7 @@ mod tests {
         assert!(engine.object_base_hidden(camera, layer, None)?);
         assert!(engine.selected_objects()?.is_empty());
         assert_eq!(engine.active_object(), Some(cube));
+        engine.check_incremental_evaluation_for_test()?;
 
         let checkpoint = engine.checkpoint();
         assert!(engine.object_hide_view(layer, None, true, true)?);
@@ -508,6 +509,7 @@ mod tests {
         assert!(!engine.object_selected(light)?);
         engine.restore(&checkpoint)?;
         assert_eq!(engine.exact_save(), checkpoint.exact_save());
+        engine.check_incremental_evaluation_for_test()?;
 
         let mut reloaded = NativeEngine::from_bytes(engine.exact_save())?;
         let layer = reloaded.view_layer()?;
