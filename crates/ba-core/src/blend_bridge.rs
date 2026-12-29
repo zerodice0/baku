@@ -6062,29 +6062,7 @@ fn lower_impl(
         for object in &objects {
             let id = key(b"OB", object.old);
             let Some(entity) = scene.entities.get(&id) else { continue; };
-            let generated = evaluated_points.remove(&object.old);
-            let points = if let Some(points) = generated {
-                points
-            } else if object.object_type == 28
-                && !object.modifiers.iter().any(|m| eval::modifier_visible(blend, m))
-                && blend.get(object.data).is_none_or(|data| {
-                    pointcloud_instances::read_idprop_str(
-                        data,
-                        crate::dom::NativeEngine::INSTANCE_PROTO_PROP,
-                    )
-                    .is_none_or(|name| name.is_empty())
-                })
-                && let Some(velocity) = ba_blend::strands::point_cloud_velocity(blend, object.data)
-                && let Some((positions, radii)) = ba_blend::strands::point_cloud_points(blend, object.data)
-            {
-                eval::nodes_mesh::EvaluatedPoints {
-                    positions, radii, velocity: Some(velocity),
-                    material: object.material_slots.first().map(|slot| slot.material),
-                    splat: None,
-                }
-            } else {
-                continue;
-            };
+            let Some(points) = evaluated_points.remove(&object.old) else { continue; };
             let visibility = 0x80 | visibility(object) as u8;
             if visibility == 0x80 || points.positions.is_empty() { continue; }
             if let Some(attrs) = points.splat {
@@ -6101,13 +6079,6 @@ fn lower_impl(
                     scene.materials.entry(id).or_insert_with(|| MaterialGraph::principled([0.8; 3]));
                     id
                 });
-            if object.object_type == 28
-                && !object.modifiers.iter().any(|m| eval::modifier_visible(blend, m))
-                && let Some(entity) = scene.entities.get_mut(&id)
-            {
-                // Keep the proxy for previews, but render native spheres.
-                entity.visibility = 0;
-            }
             eval::particle_points::stage_cloud(
                 &mut scene, id, material, visibility, false, points.positions.len(),
                 points.positions.into_iter().zip(points.radii),

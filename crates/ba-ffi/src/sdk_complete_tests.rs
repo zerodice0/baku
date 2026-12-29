@@ -1427,6 +1427,11 @@ fn point_cloud_velocity_color_random_roundtrip_and_bapcld02() {
     let snap = engine.snapshot();
     let root = snap.root_record();
     let entity = engine.object_entity_id("VelocityCloud").unwrap();
+    // One asset carries the cloud for every engine, so its object stays visible.
+    assert_ne!(snap.entity(entity).unwrap().visibility & 1, 0);
+    assert!(!ba_core::scene::ids(&snap, root.assets)
+        .filter_map(|id| snap.asset(id))
+        .any(|bytes| bytes.starts_with(b"BAPCLD01")));
     let asset = ba_core::scene::ids(&snap, root.assets)
         .filter_map(|id| snap.asset(id))
         .find(|bytes| bytes.starts_with(b"BAPCLD02"))
