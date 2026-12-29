@@ -146,7 +146,7 @@ impl Options {
             normals: flag(params, "export_normals", format != Format::Ply)?,
             materials: flag(params, "export_materials", true)?,
             obj_colors: obj && flag(params, "export_colors", false)?,
-            ply_colors: if format == Format::Ply { ColorMode::parse(params.get("export_colors"))? } else { ColorMode::None },
+            ply_colors: if format == Format::Ply { super::ply::color_mode(params.get("export_colors"))? } else { ColorMode::None },
             attributes: flag(params, "export_attributes", true)?,
             triangulate: flag(params, "export_triangulated_mesh", false)?,
             nurbs: flag(params, "export_curves_as_nurbs", false)?,

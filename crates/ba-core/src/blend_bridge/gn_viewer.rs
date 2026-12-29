@@ -443,7 +443,7 @@ pub struct InstanceColumns {
 /// The geometry metadata and columns. Instance transforms stay in their native
 /// representation: asking for the length must not serialize all their rows.
 pub(in crate::blend_bridge) fn component_set(mut root: Geo) -> Result<GeometryComponents> {
-    use ba_blend::mesh::{ATTR_INT8, ATTR_INT16_2D, ATTR_INT32_2D, ATTR_QUATERNION};
+    use ba_blend::mesh::{ATTR_FLOAT4, ATTR_INT8, ATTR_INT16_2D, ATTR_INT32_2D, ATTR_QUATERNION};
     fn column(name: &str, domain: &str, ty: &str, data: Json) -> Json {
         json!({"name": name, "domain": domain, "data_type": ty, "data": data})
     }
@@ -485,13 +485,14 @@ pub(in crate::blend_bridge) fn component_set(mut root: Geo) -> Result<GeometryCo
                     attrs.iter().find(|a| a.name == hidden)
                 };
                 match data_type.parse::<i16>() {
-                    Ok(ATTR_QUATERNION) => {
+                    Ok(layer @ (ATTR_FLOAT4 | ATTR_QUATERNION)) => {
                         let parts: Vec<&Vec<f32>> = (0..4).filter_map(|k| match &part(k)?.data {
                             Data::Float(v) => Some(v), _ => None,
                         }).collect();
                         if let [w, x, y, z] = parts[..] {
                             let data: Vec<[f32; 4]> = (0..w.len()).map(|i| [w[i], x[i], y[i], z[i]]).collect();
-                            out.push(column(name, at, "QUATERNION", json!(data)));
+                            let ty = if layer == ATTR_QUATERNION { "QUATERNION" } else { "FLOAT4" };
+                            out.push(column(name, at, ty, json!(data)));
                         }
                     }
                     Ok(ATTR_INT8) => if let Data::Int(v) = &attr.data {
@@ -536,7 +537,8 @@ pub(in crate::blend_bridge) fn component_set(mut root: Geo) -> Result<GeometryCo
         } else if geo.cloud && !geo.positions.is_empty() {
             let mut out = vec![column("position", "POINT", "FLOAT_VECTOR", json!(geo.positions))];
             attributes(&geo, &geo.attrs, |_| "POINT", &mut out);
-            result["pointcloud"] = json!({"attributes": out});
+            let kind = if geo.gaussian { "GAUSSIAN_SPLAT" } else { "POINTS" };
+            result["pointcloud"] = json!({"type": kind, "attributes": out});
         }
         if let Some(instances) = geo.instances.take()
             && !instances.handles.is_empty()

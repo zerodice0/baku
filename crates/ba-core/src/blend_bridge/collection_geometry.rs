@@ -729,7 +729,20 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
         let mut geometry = [0u8; 16];
         let mut override_slots: ba_scene_graph::H = ba_scene_graph::NULL;
         let mut light_data = None;
-        if member.object_type == 10 {
+        let mut splat_data = None;
+        if member.object_type == 28
+            && member_doc.get(member.data).is_some_and(|value| value.field("type").is_some() && value.int("type") == 1)
+        {
+            let Some(data) = ba_blend::strands::read_pointcloud_data(member_doc, member.data) else {
+                continue;
+            };
+            let material = if let Some(slot) = member.material_slots.first().filter(|slot| slot.material != 0) {
+                material_id(dir, &linked, namespace, scene, &mut prototypes.materials, instance.file, slot.material)?
+            } else {
+                [0; 16]
+            };
+            splat_data = Some((data, material));
+        } else if member.object_type == 10 {
             let Some(raw) = member_doc.get(member.old) else {
                 continue;
             };
@@ -840,6 +853,9 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
             .or_default()
             .push(entity_id);
         scene.entities.entry(entity_id).or_insert(entity);
+        if let Some((data, material)) = splat_data {
+            crate::blend_bridge::pointcloud_instances::stage_splat(scene, entity_id, material, &data.positions, &data.attrs);
+        }
         if let Some((doc, light_file, light)) = light_data {
             let base = base_dir(dir, &linked, light_file);
             let record =

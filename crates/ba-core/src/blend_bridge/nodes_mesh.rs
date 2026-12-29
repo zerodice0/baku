@@ -90,6 +90,8 @@ mod gn_closure;
 mod gn_list;
 #[path = "gn_import_obj.rs"]
 mod gn_import_obj;
+#[path = "gn_import_points.rs"]
+mod gn_import_points;
 #[path = "gn_viewer.rs"]
 pub(in crate::blend_bridge) mod gn_viewer;
 #[path = "simzone_realize.rs"]
@@ -2116,9 +2118,20 @@ pub(in crate::blend_bridge) struct EvaluatedPoints {
     pub radii: Vec<f32>,
     pub velocity: Option<Vec<[f32; 3]>>,
     pub material: Option<u64>,
+    pub splat: Option<SplatAttrs>,
 }
 
+type SplatAttrs = Vec<(String, ba_blend::strands::PointAttrValues)>;
+
 pub(super) fn read_point_cloud(file: &Blend<'_>, object: &Object, remaining: &mut usize) -> Result<Geo> {
+    if file.get(object.data).is_some_and(|value| value.field("type").is_some() && value.int("type") == 1) {
+        let data = ba_blend::strands::read_pointcloud_data(file, object.data)
+            .context("missing Gaussian point cloud data")?;
+        charge(remaining, data.count)?;
+        let mut geo = gn_import_points::from_cloud(data);
+        geo.materials = object.material_slots.iter().map(|slot| slot.material).collect();
+        return Ok(geo);
+    }
     let (positions, radii) = ba_blend::strands::point_cloud_points(file, object.data)
         .context("missing point cloud data")?;
     charge(remaining, positions.len())?;
@@ -2140,6 +2153,15 @@ pub(super) fn render_points(geo: &Geo, remaining: &mut usize) -> Result<Option<E
         .find(|g| g.cloud && !g.positions.is_empty()) else { return Ok(None); };
     let count = cloud.positions.len();
     charge(remaining, count)?;
+    if cloud.gaussian {
+        return Ok(Some(EvaluatedPoints {
+            positions: cloud.positions.clone(),
+            radii: Vec::new(),
+            velocity: None,
+            material: cloud.materials.first().copied(),
+            splat: Some(gn_import_points::splat_attributes(cloud)),
+        }));
+    }
     let radii = match cloud.attr("radius") {
         Some(a) if a.domain == Domain::Point => match &a.data {
             Data::Float(v) if v.len() == count => v.clone(),
@@ -2158,6 +2180,7 @@ pub(super) fn render_points(geo: &Geo, remaining: &mut usize) -> Result<Option<E
         radii,
         velocity,
         material: cloud.materials.first().copied(),
+        splat: None,
     }))
 }
 
@@ -2346,6 +2369,7 @@ struct Interp<'f, 'a> {
     closure_bodies: HashMap<(u64, usize), Rc<gn_closure::Body>>,
     closure_lists: HashMap<(usize,u64),gn_closure::ListRun>,
     obj_imports: HashMap<std::path::PathBuf, Rc<Geo>>,
+    point_imports: HashMap<(std::path::PathBuf, bool), Rc<Geo>>,
     node_poses: HashMap<u64, Option<crate::blend_bridge::rigs::Pose>>,
     frame_count: usize,
     repeats: HashMap<(usize, usize), RepeatState>,
@@ -3046,6 +3070,8 @@ impl<'f, 'a> Interp<'f, 'a> {
             "GeometryNodeListLength" | "GeometryNodeListGetItem" => self.list_consumer(frame,index,out),
             "GeometryNodeGetGeometryBundle" | "GeometryNodeSetGeometryBundle" => self.geometry_bundle(frame,index,out),
             "GeometryNodeImportOBJ" => self.import_obj(frame, index),
+            "GeometryNodeImportPLY" => self.import_points(frame, index, false),
+            "GeometryNodeImportSPZ" => self.import_points(frame, index, true),
             "ShaderNodeRGB" | "NodeCombineBundle" | "NodeSeparateBundle" | "FunctionNodeCombineTransform" | "FunctionNodeSeparateTransform" | "FunctionNodeStringLength" | "FunctionNodeInputString" =>
                 self.state_value_node(frame,index,out),
             "GeometryNodeForeachGeometryElementInput" | "GeometryNodeForeachGeometryElementOutput" => self.foreach_node(frame,index,out),
@@ -6348,6 +6374,7 @@ fn new_interpreter<'f, 'a>(
         closure_bodies: HashMap::new(),
         closure_lists: HashMap::new(),
         obj_imports: HashMap::new(),
+        point_imports: HashMap::new(),
         node_poses: HashMap::new(),
         frame_count: 0,
         repeats: HashMap::new(),

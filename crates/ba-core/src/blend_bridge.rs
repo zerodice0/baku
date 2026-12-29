@@ -5550,7 +5550,9 @@ fn lower_impl(
                     Ok(mut result) => {
                         // Point components are staged separately below; a reused
                         // mesh binding alone cannot restore that component.
-                        cacheable &= !nodes_context.point_outputs.borrow().contains_key(&owner_object.old);
+                        let points = nodes_context.point_outputs.borrow();
+                        let points = points.get(&owner_object.old);
+                        cacheable &= points.is_none();
                         if let Some(hair) = nodes_context.curve_outputs.borrow_mut().remove(&owner_object.old) {
                             if let Some(material) = hair.material {
                                 let material = key(b"MA", material);
@@ -5584,7 +5586,10 @@ fn lower_impl(
                                 .any(|m| m.kind == "PARTICLE_SYSTEM");
                             if let Some(ent) = scene.entities.get_mut(&key(b"OB", owner_object.old))
                             {
-                                ent.visibility = 0;
+                                // A Gaussian sidecar uses this object's transform and ray mask.
+                                if points.is_none_or(|points| points.splat.is_none()) {
+                                    ent.visibility = 0;
+                                }
                                 if !particles {
                                     ent.geometry = [0; 16];
                                 }
@@ -5813,12 +5818,19 @@ fn lower_impl(
                 eval::nodes_mesh::EvaluatedPoints {
                     positions, radii, velocity: Some(velocity),
                     material: object.material_slots.first().map(|slot| slot.material),
+                    splat: None,
                 }
             } else {
                 continue;
             };
             let visibility = 0x80 | visibility(object) as u8;
             if visibility == 0x80 || points.positions.is_empty() { continue; }
+            if let Some(attrs) = points.splat {
+                let material = points.material.filter(|&old| old != 0)
+                    .map_or([0; 16], |old| key(b"MA", old));
+                pointcloud_instances::stage_splat(&mut scene, id, material, &points.positions, &attrs);
+                continue;
+            }
             let material = points.material.map(|old| key(b"MA", old))
                 .filter(|id| scene.materials.contains_key(id))
                 .or_else(|| scene.meshes.get(&entity.geometry)?.slots.first().copied())

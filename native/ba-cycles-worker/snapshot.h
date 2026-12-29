@@ -379,7 +379,7 @@ static NativePointCloudAsset parse_native_pointcloud(Hash hash, Bytes data)
   asset.material = r.id();
   asset.flags = r.u32();
   asset.points = r.u32();
-  require(!(asset.flags & ~3u), "unsupported native pointcloud flags");
+  require(!(asset.flags & ~7u), "unsupported native pointcloud flags");
   require(asset.points && asset.points <= INT32_MAX, "invalid native pointcloud count");
   asset.body = r.bytes;
   Reader scan{r.bytes};
@@ -1851,10 +1851,16 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
                          slot.material != asset.material;
     const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
     if (rebuild || shader_changed) {
-      auto mat = materials.find(asset.material);
-      require(mat != materials.end(), "missing native pointcloud material");
+      ccl::Shader *shader;
+      if ((asset.flags & 4) && asset.material == Id{}) {
+        shader = scene.default_gsplat;
+      } else {
+        auto mat = materials.find(asset.material);
+        require(mat != materials.end(), "missing native pointcloud material");
+        shader = mat->second.shader;
+      }
       Reader r{asset.body};
-      sync_native_pointcloud(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
+      sync_native_pointcloud(scene, r, slot.node, shader, rebuild, shader_changed,
                              asset.flags, asset.points);
       slot.hash = asset.hash;
       slot.entity = asset.entity;

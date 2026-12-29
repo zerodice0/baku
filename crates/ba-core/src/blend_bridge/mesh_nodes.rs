@@ -496,6 +496,7 @@ pub(super) struct Geo {
     pub custom_normals: bool,
     /// A point cloud component: only the point domain exists.
     pub cloud: bool,
+    pub gaussian: bool,
     /// An instances component without mesh data.
     pub instances: Option<Instances>,
     /// Temporary field context whose point rows represent instances.
@@ -537,6 +538,7 @@ impl Geo {
             source: self.source,
             custom_normals: self.custom_normals,
             cloud: self.cloud,
+            gaussian: self.gaussian,
             instances: self.instances.clone(),
             instance_proxy: self.instance_proxy,
             curves: self.curves.clone(),
@@ -613,6 +615,17 @@ impl Geo {
 
     pub(super) fn attr(&self, name: &str) -> Option<&Attr> {
         self.attrs.iter().find(|a| a.name == name)
+    }
+
+    pub(super) fn four_float_attribute(&self, name: &str, dtype: i16) -> Option<Vec<[f32; 4]>> {
+        let [Some(w), Some(x), Some(y), Some(z)] = [0, 1, 2, 3].map(|i| {
+            let attr = self.attr(&hidden_name(name, dtype, i))?;
+            match &attr.data {
+                Data::Float(values) if attr.domain == Domain::Point => Some(values),
+                _ => None,
+            }
+        }) else { return None };
+        Some(w.iter().zip(x).zip(y).zip(z).map(|(((&w, &x), &y), &z)| [w, x, y, z]).collect())
     }
 
     pub(super) fn set_attr(&mut self, name: &str, domain: Domain, data: Data, storage: Storage) {
@@ -2013,6 +2026,7 @@ impl Geo {
             active_uv: self.active_uv.clone(),
             custom_normals: self.custom_normals,
             cloud: self.cloud,
+            gaussian: self.gaussian,
             ..Geo::default()
         };
         let mut corners = Vec::new();
