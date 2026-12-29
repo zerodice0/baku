@@ -162,7 +162,7 @@ fn wrapped(n_dot_l: f32, wrap: f32) -> f32 {
 
 fn studio(m: &Material, n: Vec3, v: Vec3, specular: bool, lights: &[Light], ambient: Vec3) -> Vec3 {
     let mut diffuse = ambient;
-    let mut spec = Vec3::ZERO;
+    let mut spec = ambient;
     let mut f0 = Vec3::ZERO;
     let r = n * (2. * n.dot(v)) - v;
     let rough = m.specular[3];
@@ -256,16 +256,16 @@ fn shade_angular(s: &Surface, m: &Material, lights: &[Light], shapes: &[NodeLigh
     if n == Vec3::ZERO { return settings.background; }
     let p = Vec3::from_array(s.view);
     let v = if settings.orthographic != 0 { Vec3::Z } else { (-p).normalize_or_zero() };
-    // Workbench accumulates transparent surfaces with their authored normals.
-    let nv = n.dot(v);
-    if nv < 0. && (settings.mode == 0 || m.diffuse[3] >= 1.) { n = -n; }
+    // Workbench has already oriented opaque studio normals by face winding.
+    if settings.mode == 0 && n.dot(v) < 0. { n = -n; }
     if let Some(angular) = angular {
         let material = angular.evaluate(n.normalize_or_zero().dot(v));
         return surface_light(&material,n,v,p,lights,shapes,rgb(settings.probe),shadow).extend(1.).to_array();
     }
     let value = match settings.mode {
         2 => rgb(m.emission),
-        1 => studio(m, n, v, settings.specular != 0, lights, rgb(settings.probe)),
+        1 => studio(m, if m.diffuse[3] == 1. { workbench::gbuffer_normal(n) } else { n },
+            v, settings.specular != 0, lights, rgb(settings.probe)),
         3 => matcap.expect("matcap lighting").sample(n, v, settings.matcap_flipped != 0, settings.specular != 0, rgb(m.emission)),
         _ => surface_light(m, n, v, p, lights, shapes, rgb(settings.probe), shadow),
     };
@@ -758,7 +758,14 @@ pub(crate) fn render_sampled(
     let mut sources = if track_sources { vec![SurfaceSource::default();count] } else { Vec::new() };
     drop(shader_setup);
     let project = timings.phase(Phase::Project);
-    let base = SurfaceRaster::new(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,!workbench,track_sources)?;
+    let face_forward = |slot: u32| materials.get(slot as usize).is_some_and(|material| material.diffuse[3] == 1.);
+    let build_raster = |camera| if let Some(look) = options.workbench {
+        SurfaceRaster::for_workbench(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,
+            look.matcap.is_none().then_some(&face_forward))
+    } else {
+        SurfaceRaster::new(mesh,camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,true,track_sources)
+    };
+    let base = build_raster(camera)?;
     drop(project);
     let motion = options.motion.map(|(neighbors,cameras)| motion::Motion::new(snapshot,neighbors,cameras,options.size)).transpose()?;
     let sample_texture = |material,uv| options.textures.sample(material,uv);
@@ -922,17 +929,20 @@ pub(crate) fn render_sampled(
     let mut depth = Vec::new();
     let (first_sample,total_samples) = options.shutter.map_or((0,options.samples),|(_,first,total)| (first,total));
     let film_filter = if workbench { Vec::new() } else { taa::eevee(options.samples,options.filter_radius,first_sample,total_samples) };
-    let taa = if workbench { taa::samples(options.samples) } else { &[] };
+    let taa = if options.workbench_aa { taa::samples(options.samples) } else { &[] };
     let target_samples = if workbench { taa.len().max(1) as u32 } else { options.samples.max(1) };
+    let smaa_workbench = options.workbench_aa && target_samples < 5;
+    let mut workbench_dof = options.workbench.and_then(|look| look.dof.as_ref())
+        .map(|dof| (dof, workbench::dof::Scratch::default()));
     let (data_step,data_tap) = if film_filter.is_empty() { (0,(0,0)) } else { taa::data_tap(&film_filter) };
     let mut motion_blur = motion.as_ref().zip(options.shutter)
         .map(|(motion,(depth_scale,_,_))| (motion,depth_scale,motion::Blur::default()));
     let film_gpu = panorama.is_none() && motion_blur.is_none() && !has_volume && !sky_visible && !peel && workbench_shadow.is_none()
-        && options.workbench.is_none_or(|look| !look.needs_groups());
+        && workbench_dof.is_none() && options.workbench.is_none_or(|look| !look.needs_groups());
     // A filter of finite reach cannot pull any foreground from outside this
     // rectangle. At a clipped edge the omitted samples are all background.
     let bounds = (panorama.is_none() && count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
-        && motion_blur.is_none() && options.aperture.is_none()
+        && motion_blur.is_none() && options.aperture.is_none() && workbench_dof.is_none()
         && (!taa.is_empty() || !film_filter.is_empty())).then(|| {
         let (min,max) = base.bounds();
         let geometry = taa::Region { min,max }.padded(
@@ -949,7 +959,8 @@ pub(crate) fn render_sampled(
         .then_some(bounds).flatten().map(|(_,region)| region);
     let mut gpu_frame = if let Some(device) = device.as_ref().filter(|_| film_gpu) {
         let (samples,mode,scale) = if !workbench { (film_filter.as_slice(),1,1.) }
-            else if !taa.is_empty() { (taa,2,taa.iter().map(|sample| sample.weight).sum::<f32>().recip()) }
+            // Mode 3 leaves the normalized accumulation in log space for SMAA.
+            else if !taa.is_empty() { (taa,2 + u32::from(smaa_workbench),taa.iter().map(|sample| sample.weight).sum::<f32>().recip()) }
             else { (taa,0,(target_samples as f32).recip()) };
         let shadow_geometry = shadows.as_ref().filter(|_| !shades_normals && !probe_lighting && !transmits
             && options.passes.is_empty() && !workbench).and_then(shadows::Shadows::gpu_source);
@@ -972,7 +983,7 @@ pub(crate) fn render_sampled(
     let streamed = panorama.is_some();
     let mut film = if streamed || gpu_frame.is_some() { Vec::new() } else { vec![[0.; 4]; count] };
     let mut film_weights = if streamed || workbench || gpu_frame.is_some() { Vec::new() } else { vec![0.;count] };
-    let mut temp = if gpu_frame.is_some() || workbench && taa.is_empty() && !has_volume && !sky_visible && !peel {
+    let mut temp = if gpu_frame.is_some() || workbench && taa.is_empty() && !has_volume && !sky_visible && !peel && workbench_dof.is_none() {
         Vec::new()
     } else { vec![if bounded.is_some() { settings.background } else { [0.;4] };count] };
     let mut layer = if peel { vec![[0.;4];count] } else { Vec::new() };
@@ -1101,11 +1112,7 @@ pub(crate) fn render_sampled(
                 let surface = materials[sample.material as usize];
                 *dst = if value.w <= 0.5 { surface }
                     else if uses_texture { surface.with_workbench_texture(value.truncate()) }
-                    else {
-                        let mut vertex = Material::workbench(value.truncate().to_array(),1.,0.,0.4);
-                        vertex.diffuse[3] = xray;
-                        vertex
-                    };
+                    else { Material::workbench(value.truncate().to_array(), 1., 0., 0.4, xray) };
             };
             if count >= 128 * 1024 {
                 samples.par_iter().zip(uv.par_iter()).zip(evaluated.par_iter_mut()).for_each(evaluate);
@@ -1474,7 +1481,7 @@ pub(crate) fn render_sampled(
             }
         }
         let shifted = if sampled_camera.eye != camera.eye {
-            Some(SurfaceRaster::new(mesh,sampled_camera,width,height,uses_uv,options.vertex_colors,options.normals,options.clipping,!workbench,track_sources)?)
+            Some(build_raster(sampled_camera)?)
         } else { None };
         let raster = shifted.as_ref().unwrap_or(&base);
         let delta = base.world_to_view().transform_vector3(sampled_camera.eye-camera.eye);
@@ -1714,6 +1721,9 @@ pub(crate) fn render_sampled(
                 }
             }
             apply_workbench(&mut temp);
+            if let Some((dof, scratch)) = &mut workbench_dof {
+                dof.apply(scratch, [width, height], &samples, &mut temp, i, target_samples);
+            }
             if let Some((motion,scale,blur)) = &mut motion_blur {
                 blur.apply(&mut temp,&samples,[width,height],*scale,camera.far,first_sample+i,
                     |index,surface| velocity(motion,index,surface,offset));
@@ -1741,7 +1751,7 @@ pub(crate) fn render_sampled(
         film = frame.finish(&timings)?;
         if let Some(crop) = crop {
             let clear = taa::constant_background(settings.background,if workbench { taa } else { &film_filter },workbench,options.exposure);
-            film = crop.expand(width,height,&film,clear);
+            film = crop.expand(width,height,&film,if smaa_workbench { taa::log_color(clear) } else { clear });
             depth = crop.expand(width,height,&depth,f32::INFINITY);
         }
     } else if !film_filter.is_empty() && !streamed {
@@ -1758,15 +1768,14 @@ pub(crate) fn render_sampled(
     } else {
         let weight = taa.iter().map(|sample| sample.weight).sum::<f32>().recip();
         for y in region.min[1]..region.max[1] {
-            for [r,g,b,a] in &mut film[y*width+region.min[0]..y*width+region.max[0]] {
-                for v in [r,g,b] { *v = (*v*weight).exp2()-1.; }
-                *a *= weight;
-                if *a > 0.999 { *a = 1.; }
-            }
+            let row = &mut film[y*width+region.min[0]..y*width+region.max[0]];
+            for value in row.as_flattened_mut() { *value *= weight; }
+            if !smaa_workbench { taa::resolve_workbench(row); }
         }
     }
     if bounded.is_some() {
         let flat = taa::constant_background(settings.background,if workbench { taa } else { &film_filter },workbench,options.exposure);
+        let flat = if smaa_workbench { taa::log_color(flat) } else { flat };
         film[..region.min[1]*width].fill(flat);
         for row in film[region.min[1]*width..region.max[1]*width].chunks_mut(width) {
             row[..region.min[0]].fill(flat);
@@ -1774,15 +1783,11 @@ pub(crate) fn render_sampled(
         }
         film[region.max[1]*width..].fill(flat);
     }
-    if options.workbench_aa && target_samples < 5
-        && let Some(aa) = ba_imaging::smaa::resolve([width,height], &film, [0.2126,0.7152,0.0722], 0.1, 2., 0.25)
-    {
-        let weight = 1. - (target_samples-1) as f32 * 0.25;
-        if weight == 1. { film = aa; } else {
-            for (dst, src) in film.iter_mut().zip(aa) {
-                *dst = Vec4::from_array(*dst).lerp(Vec4::from_array(src), weight).to_array();
-            }
+    if smaa_workbench {
+        if let Some(aa) = ba_imaging::smaa::resolve_workbench([width,height], &film) {
+            film = aa;
         }
+        taa::resolve_workbench(&mut film);
     }
     let scale = if film_filter.is_empty() { (target_samples as f32).recip() }
         else { film_filter.iter().map(|sample| sample.weight).sum::<f32>().recip() };

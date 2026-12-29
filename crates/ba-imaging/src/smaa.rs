@@ -166,13 +166,25 @@ impl Edges<'_> {
 
 /// Resolve a top-down float image. No allocation for resolved pixels is
 /// needed when the whole plane is below the edge threshold.
-pub fn resolve([w, h]: [usize; 2], pixels: &[[f32; 4]], luma: [f32; 3], threshold: f32, contrast: f32, corners: f32) -> Option<Vec<[f32; 4]>> {
+pub fn resolve(size: [usize; 2], pixels: &[[f32; 4]], [r, g, b]: [f32; 3], threshold: f32, contrast: f32, corners: f32) -> Option<Vec<[f32; 4]>> {
+    resolve_with_luma(size, pixels, [r, g, b, 0.], threshold, contrast, corners, false)
+}
+
+/// Workbench SMAA examines the combined log-color and coverage plane and
+/// stores blending weights in an RGBA8 UNORM attachment.
+pub fn resolve_workbench(size: [usize; 2], pixels: &[[f32; 4]]) -> Option<Vec<[f32; 4]>> {
+    resolve_with_luma(size, pixels, [1.; 4], 0.1, 2., 0.25, true)
+}
+
+fn resolve_with_luma([w, h]: [usize; 2], pixels: &[[f32; 4]], luma: [f32; 4],
+    threshold: f32, contrast: f32, corners: f32, unorm_weights: bool,
+) -> Option<Vec<[f32; 4]>> {
     let s = Shape { w, h };
     if w == 0 || h == 0 || w.checked_mul(h) != Some(pixels.len()) { return None; }
     let color = |x, y| pixels[fetch(s, x, y)];
     let luminance = |x, y| {
         let p = color(x, y);
-        luma[0] * p[0] + luma[1] * p[1] + luma[2] * p[2]
+        luma[0] * p[0] + luma[1] * p[1] + luma[2] * p[2] + luma[3] * p[3]
     };
     let edge_pixel = |i| {
         let x = (i % s.w) as i64;
@@ -195,7 +207,7 @@ pub fn resolve([w, h]: [usize; 2], pixels: &[[f32; 4]], luma: [f32; 3], threshol
     } else { (0..s.len()).map(edge_pixel).collect() };
     if !edge_pixels.iter().any(|&e| e != [0; 2]) { return None; }
     let edges = Edges { shape: s, pixels: &edge_pixels };
-    let weights = frame_pixels(s, |x, row| {
+    let weights = |x: usize, row: usize| {
         let p = Vec2::new(x as f32, (s.h - 1 - row) as f32);
         let [west, north] = edge_pixels[row * s.w + x];
         let mut horizontal = Vec2::ZERO;
@@ -209,7 +221,10 @@ pub fn resolve([w, h]: [usize; 2], pixels: &[[f32; 4]], luma: [f32; 3], threshol
         }
         if west != 0 { vertical = edges.line_weights(p, true, corners); }
         [horizontal.x, horizontal.y, vertical.x, vertical.y]
-    });
+    };
+    let weights = if unorm_weights {
+        frame_pixels(s, |x, y| weights(x, y).map(|w| (w.clamp(0., 1.) * 255.).round() / 255.))
+    } else { frame_pixels(s, weights) };
     let weight = |x, y| weights[fetch(s, x, y)];
     Some(frame_pixels(s, |x, row| {
         let (x, y) = (x as i64, (s.h - 1 - row) as i64);
@@ -228,6 +243,13 @@ pub fn resolve([w, h]: [usize; 2], pixels: &[[f32; 4]], luma: [f32; 3], threshol
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbench_smaa_detects_coverage_edges_on_black() {
+        let shape = Shape { w: 8, h: 8 };
+        let pixels = frame_pixels(shape, |x, y| [0., 0., 0., f32::from(x > y)]);
+        assert!(resolve_workbench([8, 8], &pixels).unwrap().iter().any(|p| p[3] > 0. && p[3] < 1.));
+    }
 
     #[test]
     fn stair_step_blends_but_straight_edge_remains_sharp() {
