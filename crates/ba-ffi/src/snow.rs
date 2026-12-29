@@ -4665,8 +4665,7 @@ mod tests {
                 }
                 ctx.engine.frame_set(4).map_err(engine::shim_err)?;
 
-                // Unrelated object with an invalid actor binding: any frame_set or
-                // flush_deferred_eval call triggers refresh_frame_data() and fails.
+                // An unrelated invalid actor binding makes a full refresh fail.
                 let sentinel = ctx
                     .engine
                     .create_object("ActorSentinel", None)
@@ -4679,8 +4678,8 @@ mod tests {
                     )
                     .map_err(engine::shim_err)?;
                 assert!(
-                    ctx.engine.flush_deferred_eval().is_err(),
-                    "sentinel must fail if flush_deferred_eval runs"
+                    ctx.engine.flush_deferred().is_err(),
+                    "sentinel must fail if frame data is refreshed"
                 );
 
                 let handles = vec![

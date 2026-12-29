@@ -2994,6 +2994,12 @@ pub fn reload_libraries_with(
                     let src_name = plan.name(src_owner)?;
                     write_text_field(dna, sdna, &mut payload, "id.name", src_name)?;
                     write_ptr_field(dna, sdna, &mut payload, "id.lib", *lib_old, h)?;
+                    if let Some(existing) = target.block(linked_map[&src_owner])
+                        && let Some(id) = id_value(target, existing)
+                    {
+                        // Users belong to this document, not the freshly loaded library.
+                        write_int_field(dna, sdna, &mut payload, "id.us", id.int("us") as u64, h.endian)?;
+                    }
                 }
                 emit_block(
                     &mut linked_blocks_out,

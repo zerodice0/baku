@@ -32,6 +32,11 @@ const FAST: f64 = 0.001;
 /// Upper area tail ignored when sizing the global substep rate, so a single
 /// stiff panel (such as a collar or waistband) cannot inflate the whole frame.
 const URGE_TAIL: f64 = 0.25;
+/// Beyond three sweeps on typical cloth, shorten the split step instead of
+/// only polishing bending before the membrane can respond.
+const COUPLED_SWEEPS: usize = 3;
+/// Leave finer or stiffer tails to the sweeps and the measured fold rate.
+const MAX_IDLE_RATE: f64 = 2400.;
 /// Stiffness of a fold over the inertia of a substep, for a turn of one radian from
 /// edge to edge, up to which the stages after this one can hold it. Beyond, every
 /// substep opens it and the threads throw it back.
@@ -869,8 +874,10 @@ pub(crate) struct Bending {
     /// The two triangles of every fold.
     triangles: Vec<[u32; 2]>,
     speeds: Vec<Speed>,
-    /// Fastest elastic rate that is no sliver's, 1/s².
+    /// Area-weighted typical elastic rate, 1/s².
     usual: f64,
+    /// Minimum rate for coupling bending and membrane on light, stiff cloth.
+    idle_rate: f64,
     /// Substeps per second that the folds of the last frame asked for.
     urge: f32,
     dt: f32,
@@ -894,6 +901,13 @@ impl Bending {
         let net = Net::new(cloth);
         let packed = net.pack_nodes();
         let stiff = net.speeds.iter().any(|s| s.elastic > 0.);
+        static REACH: std::sync::LazyLock<f64> =
+            std::sync::LazyLock::new(|| chebyshev(COUPLED_SWEEPS).1 / ROOM);
+        let reach = *REACH;
+        // Solve elastic / rate² + damped / rate <= reach for the step rate.
+        let idle_rate = quantile(&net.speeds, URGE_TAIL, |s| {
+            (s.damped + (s.damped * s.damped + 4. * reach * s.elastic).sqrt()) / (2. * reach)
+        }).min(MAX_IDLE_RATE);
         let states: Vec<[f32; 2]> = cloth.hinges.iter().map(|h| [h.angle, UNKNOWN]).collect();
         let mut static_flags = 0u32;
         if !packed.extra.is_empty() {
@@ -966,6 +980,7 @@ impl Bending {
             states,
             triangles: cloth.hinges.iter().map(|h| h.triangles).collect(),
             usual: quantile(&net.speeds, URGE_TAIL, |s| s.elastic),
+            idle_rate,
             urge: 0.,
             speeds: net.speeds,
             dt: 0.,
@@ -1160,7 +1175,7 @@ impl Stage for Bending {
     }
 
     fn substeps(&self, seconds: f32) -> u32 {
-        (self.urge * seconds).ceil() as u32
+        ((self.idle_rate as f32).max(self.urge) * seconds).ceil() as u32
     }
 
     fn state(&self) -> Vec<&Buffer> {

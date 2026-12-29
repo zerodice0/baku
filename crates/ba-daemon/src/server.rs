@@ -2478,18 +2478,7 @@ mod tests {
             .collect();
         assert!(collisions.is_empty(), "unexpected collisions: {collisions:?}");
 
-        let removed_session_calls = [
-            "ext.list",
-            "ext.panel",
-            "ext.invoke",
-            "ext.overlay",
-            "anim.keys.edit",
-            "scene.set_frame",
-        ];
         assert!(!ba_protocol::watch::method("anim.keys.list"));
-        for cmd in removed_session_calls {
-            assert!(!ba_protocol::watch::method(cmd), "{cmd} must not be a watch method");
-        }
         for cmd in [
             "session.list",
             "session.watch",
@@ -2500,8 +2489,8 @@ mod tests {
             assert!(ba_protocol::watch::method(cmd), "{cmd} must be a watch method");
         }
 
-        // Verify PROTO_LEGACY_ADMIT (used by pure-Blood ba-daemon) routes anim.keys.list
-        // strictly as a standard scene-plane command and rejects removed unwrapped calls.
+        // Pure-Blood admission routes anim.keys.list as a standard scene-plane
+        // command. The fork's other session calls still require the Rust daemon.
         let admit_raw = |req: &Request| {
             let bytes = serde_json::to_vec(req).unwrap();
             crate::engine_ops::eng_proto(crate::engine_ops::PROTO_LEGACY_ADMIT, &bytes).unwrap()
@@ -2524,12 +2513,23 @@ mod tests {
             assert_eq!(bad_resp.error.unwrap().code, ErrorCode::ValidationError);
         }
 
-        for cmd in removed_session_calls {
-            let reply = admit_raw(&Request::new(cmd, json!({"session": "s1"})));
-            assert_eq!(reply.rc, 1, "expected unknown command error for {cmd}");
+        for (cmd, params) in [
+            ("ext.list", json!({"session": "s1"})),
+            ("ext.panel", json!({"session": "s1", "id": "test.ext"})),
+            ("ext.invoke", json!({"session": "s1", "id": "test.ext", "operation": "test", "input": {}})),
+            ("ext.overlay", json!({"session": "s1", "id": "test.ext"})),
+            ("session.anim.keys.list", json!({"session": "s1"})),
+            ("anim.keys.edit", json!({"session": "s1", "operation": "anim.keys.set", "input": {}})),
+            ("scene.set_frame", json!({"session": "s1", "frame": 1})),
+        ] {
+            assert!(ba_protocol::watch::session_call(cmd));
+            let reply = admit_raw(&Request::new(cmd, params));
+            assert_eq!(reply.rc, 1, "expected the Rust transport requirement for {cmd}");
             let resp: Response = serde_json::from_slice(&reply.out).unwrap();
             assert!(!resp.ok);
-            assert_eq!(resp.error.unwrap().code, ErrorCode::UnknownCommand, "{cmd}");
+            let error = resp.error.unwrap();
+            assert_eq!(error.code, ErrorCode::InvalidState, "{cmd}");
+            assert!(error.message.contains("requires the Rust daemon"), "{error:?}");
         }
     }
 }

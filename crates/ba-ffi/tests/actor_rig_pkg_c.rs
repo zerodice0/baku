@@ -1210,10 +1210,14 @@ fn c2_actor_bones_out_matrix_parent_bone_and_farm_capture() {
             "actor pose must replace the bare armature pose ({actor_tip:?} vs {bare_tip:?})"
         );
         let center = object_center(scene, cup);
-        let expected_head = [expected[3], expected[7], expected[11]];
+        let expected_tail = [
+            expected[3] + expected[1],
+            expected[7] + expected[5],
+            expected[11] + expected[9],
+        ];
         assert!(
-            approx_slice(center, expected_head, 3e-3),
-            "cube on tip center {center:?} expected {expected_head:?}"
+            approx_slice(center, expected_tail, 3e-3),
+            "cube on tip center {center:?} expected {expected_tail:?}"
         );
     });
 
@@ -1246,10 +1250,14 @@ fn c2_actor_bones_out_matrix_parent_bone_and_farm_capture() {
             "reopened actor pose {actor_tip:?} expected {expected:?}"
         );
         let center = object_center(scene, cup_open);
-        let expected_head = [expected[3], expected[7], expected[11]];
+        let expected_tail = [
+            expected[3] + expected[1],
+            expected[7] + expected[5],
+            expected[11] + expected[9],
+        ];
         assert!(
-            approx_slice(center, expected_head, 3e-3),
-            "reopened cube center {center:?} expected {expected_head:?}"
+            approx_slice(center, expected_tail, 3e-3),
+            "reopened cube center {center:?} expected {expected_tail:?}"
         );
     });
 
@@ -1280,14 +1288,14 @@ fn c2_actor_bones_out_matrix_parent_bone_and_farm_capture() {
             "captured pose {captured_tip:?} expected {captured_expected:?}"
         );
         let center = object_center(scene, cup);
-        let expected_head = [
-            captured_expected[3],
-            captured_expected[7],
-            captured_expected[11],
+        let expected_tail = [
+            captured_expected[3] + captured_expected[1],
+            captured_expected[7] + captured_expected[5],
+            captured_expected[11] + captured_expected[9],
         ];
         assert!(
-            approx_slice(center, expected_head, 3e-3),
-            "captured cube center {center:?} expected {expected_head:?}"
+            approx_slice(center, expected_tail, 3e-3),
+            "captured cube center {center:?} expected {expected_tail:?}"
         );
     });
 }
@@ -1410,12 +1418,12 @@ fn c4_actor_on_actor_bone_follows_and_dependency_cycle_names_both() {
     });
     engine.flush_deferred().unwrap();
 
-    // B is parented to A's tip bone; A's actor tip is at (0.25, 0, 1) local.
+    // B is parented at the tail of A's tip bone, one unit down its posed Y axis.
     let b_obs = observe(&mut engine, "ActorB");
     let a_obs = observe(&mut engine, "ActorA");
     let expected_a_world = [1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     assert_eq!(a_obs.world, expected_a_world);
-    let expected_parent = [2.25, 0.0, 1.0];
+    let expected_parent = [2.25, -1.0, 1.0];
     assert!(
         approx_slice(
             [b_obs.world[3], b_obs.world[7], b_obs.world[11]],

@@ -331,7 +331,7 @@ fn unknown_topic_returns_ba401_listing_builtins_and_installed_extensions() {
         .expect("Sections and Topics clauses");
     assert_eq!(
         sections_part,
-        "run, edit, shape, materials, shaders, bake, assets, snow, fluid, rig, scene, qa, farm, all"
+        "run, js, edit, shape, materials, shaders, bake, assets, snow, fluid, rig, scene, qa, farm, all"
     );
     let tail = ". Try ba guide --list, ba commands or ba search <words>.";
     let topics_part = rest.strip_suffix(tail).expect("empty hint suffix");

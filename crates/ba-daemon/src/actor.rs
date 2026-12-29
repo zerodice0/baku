@@ -1080,6 +1080,7 @@ pub(crate) fn start(
     engine: &mut NativeEngine,
     opts: &ServerOptions,
 ) -> (BaConfig, handlers::config::ConfigStatus) {
+    handlers::gpu::set_daemon_gpu_allowed(opts.gpu);
     // --log-level is this session's own setting, kept over config file changes.
     let mut overrides = std::collections::BTreeMap::new();
     if let Some(level) = &opts.log_level

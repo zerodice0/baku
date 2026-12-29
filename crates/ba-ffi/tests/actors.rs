@@ -1721,7 +1721,7 @@ fn linked_actor_with_override_evaluates_independently_and_preserves_library() {
         });
         let err = shot.frame_set(2).unwrap_err();
         assert!(
-            err.message.contains("linked datablock"),
+            err.message.contains("linked") && err.message.contains("create a local override"),
             "expected linked datablock error without override, got: {}",
             err.message
         );

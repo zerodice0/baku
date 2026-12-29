@@ -4502,7 +4502,7 @@ mod tests {
 
         assert!(engine.warnings().iter().any(|warning| {
             warning.contains("'Nodes' (NODES)") && warning.contains("GeometryNodeImportOBJ") &&
-                (warning.contains("cannot open OBJ") || warning.contains("relative OBJ path requires a saved scene directory"))
+                warning.contains("cannot open geometry") && warning.contains("wavefront.obj")
         }), "{:?}", engine.warnings());
         Ok(())
     }
