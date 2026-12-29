@@ -625,6 +625,7 @@ fn assert_snow_graph_invariants(graph: &ba_scene_graph::MaterialGraph) -> Vec<u3
         ".cycles.attr.snow_state",
         ".cycles.attr.snow_stain",
         "snow_stain_fac",
+        "snow_pack",
         "snow_wet",
         "snow_grit",
         ".cycles.attr.snow_glaze",
@@ -826,8 +827,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let tuned = lower_snow_material(&custom_blend, "SnowLookTuned");
     assert_snow_graph_invariants(&tuned);
     for value in [
-        1.1f32, 2.7, 1.5, 2.3, 137.5, 1050.0, 362.5, 2250.0, 0.95, 0.954, 1.2, 0.41, 0.21, 0.004,
-        0.000375,
+        0.7f32, 1.0, 137.5, 1050.0, 362.5, 2250.0, 0.95, 0.954, 1.2, 0.43, 0.36, 0.002, 0.0005,
     ] {
         assert!(
             snow_graph_has_f32(&tuned, value),
@@ -966,7 +966,7 @@ fn snow_blood_bins() -> Option<(
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/share/blood-0.0.23/blood"))
+                .map(|h| PathBuf::from(h).join(".local/share/blood-0.0.26/blood"))
                 .filter(|p| p.is_file())
         })
         .or_else(|| {

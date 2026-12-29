@@ -3372,6 +3372,8 @@ impl NativeEngine {
             self.live_meshes.clear();
             self.doc.cache.reset();
             checkpoint.document.cache.reset();
+            self.doc.eval_cache.clear();
+            checkpoint.document.eval_cache.clear();
         }
         if self.in_transaction {
             self.doc = checkpoint.document.clone();

@@ -1,7 +1,9 @@
 //! Pure-Blood ABI v3 extension end-to-end coverage:
 //! compiles the zero-C/C++-header fixture `crates/ba-ext/testdata/blood_ext` with
-//! Blood >= 0.0.25, loads it through `ba_ffi` with the real `ba_host_lookup`,
-//! and exercises echo/assets/gpu_probe/counter/trap callbacks and host hook lookup.
+//! Blood >= 0.0.26, loads it through `ba_ffi` with the real `ba_host_lookup`,
+//! exercises echo/assets/gpu_probe/counter/trap callbacks, verifies farm
+//! `BAEXTB01` source and binary bundling into the content-addressed cache with
+//! preserved assets, and checks direct host hook lookup aliases.
 
 use ba_ffi::{BaStatus, ba_ext_call, ba_ext_load, ba_host_lookup};
 use std::ffi::{CStr, CString, c_void};
@@ -55,7 +57,7 @@ fn blood_version(path: &Path) -> (u32, u32, u32) {
     (major, minor, patch)
 }
 
-fn find_blood_0025() -> Option<PathBuf> {
+fn find_blood_0026() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("BLOOD_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
         assert!(
@@ -65,8 +67,8 @@ fn find_blood_0025() -> Option<PathBuf> {
         );
         let version = blood_version(&path);
         assert!(
-            version >= (0, 0, 25),
-            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.25",
+            version >= (0, 0, 26),
+            "BLOOD_BIN {} is blood {}.{}.{}, require >= 0.0.26",
             path.display(),
             version.0,
             version.1,
@@ -80,7 +82,7 @@ fn find_blood_0025() -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
-        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 25) {
+        if candidate.is_file() && blood_version(&candidate) >= (0, 0, 26) {
             return Some(candidate);
         }
     }
@@ -188,7 +190,7 @@ fn blood_ext_fixture() -> Option<&'static Fixture> {
     static FIXTURE: OnceLock<Option<Fixture>> = OnceLock::new();
     FIXTURE
         .get_or_init(|| {
-            let blood = find_blood_0025()?;
+            let blood = find_blood_0026()?;
             Some(compile_fixture(&blood))
         })
         .as_ref()
@@ -286,7 +288,7 @@ fn parse_counter(bytes: &[u8]) -> u64 {
 #[tear_pbt::test(profile = "pr")]
 fn p_pure_blood_ext_ops_trap_and_gpu_probe() {
     let Some(_loaded) = loaded() else {
-        eprintln!("skipping pure-Blood extension test: blood >= 0.0.25 not found");
+        eprintln!("skipping pure-Blood extension test: blood >= 0.0.26 not found");
         return;
     };
     let fixture = blood_ext_fixture().unwrap();
@@ -413,3 +415,187 @@ fn pure_blood_ext_host_lookup_resolves_required_hooks_and_rejects_unknown() {
     );
 }
 
+#[test]
+fn pure_blood_ext_farm_bundle_unpacks_preserves_assets_and_loads() -> Result<()> {
+    let Some(fixture) = blood_ext_fixture() else {
+        eprintln!("skipping pure-Blood farm extension test: blood >= 0.0.26 not found");
+        return Ok(());
+    };
+    let source_fixture = fixture_source_dir();
+    assert_no_c_or_h_files(&source_fixture);
+
+    let host_target = host_target_triple();
+    let marker_on_disk = std::fs::read(source_fixture.join("assets/marker.bin"))?;
+    assert!(!marker_on_disk.is_empty());
+
+    // Pack the pristine source fixture (no compiled artifacts) as a deterministic
+    // BAEXTB01 source bundle.
+    let source_tmp = tempfile::tempdir()?;
+    let source_dir = source_tmp.path().join("blood_ext");
+    copy_dir(&source_fixture, &source_dir);
+    let bundle = pack_source_dir(&source_dir).context("pack source extension")?;
+    assert_eq!(bundle.kind, ExtBundleKind::Source);
+    assert_eq!(bundle.id, "test.blood_ext");
+    assert_eq!(bundle.version, "1.0.0");
+    assert!(bundle.has_blood_source());
+    assert_eq!(bundle.blake3, *blake3::hash(&bundle.bytes).as_bytes());
+    let parsed = parse_bundle(bundle.bytes.as_ref().clone())?;
+    assert_eq!(parsed.id, bundle.id);
+    assert_eq!(parsed.blake3, bundle.blake3);
+    assert_eq!(parsed.kind, ExtBundleKind::Source);
+    let repacked = pack_source_dir(&source_dir)?;
+    assert_eq!(repacked.blake3, bundle.blake3);
+    assert_eq!(repacked.bytes, bundle.bytes);
+
+    let cache = tempfile::tempdir()?;
+    let installed = unpack_and_cache(cache.path(), &bundle.id, bundle.blake3, &bundle.bytes)
+        .context("unpack source bundle")?;
+    let expected_cache = cached_ext_build_dir(cache.path(), &bundle.blake3);
+    assert_eq!(installed, expected_cache);
+    assert_eq!(
+        find_cached_ext_dir(cache.path(), &bundle.id, &bundle.blake3).as_deref(),
+        Some(installed.as_path())
+    );
+    assert!(installed.join(".ready").is_file());
+    assert!(installed.join("extension.toml").is_file());
+    assert_eq!(
+        std::fs::read(installed.join("assets/marker.bin"))?,
+        marker_on_disk
+    );
+    assert_no_c_or_h_files(&installed);
+    let cached_hit = unpack_and_cache(cache.path(), &bundle.id, bundle.blake3, &[])?;
+    assert_eq!(cached_hit, installed);
+
+    let lib_filename = format!(
+        "{}blood_ext.{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_EXTENSION
+    );
+    let built_lib = installed.join("lib").join(&host_target).join(&lib_filename);
+    assert!(
+        built_lib.is_file(),
+        "source bundle did not compile {}",
+        built_lib.display()
+    );
+    probe_shared_library(&built_lib)
+        .map_err(anyhow::Error::msg)
+        .context("farm-built source library must load cleanly")?;
+
+    // A prebuilt binary bundle from the manually compiled fixture also round-trips
+    // through the fast cache path with assets intact.
+    assert_no_c_or_h_files(&fixture.ext_dir);
+    let binary_bundle =
+        pack_binary_dir(&fixture.ext_dir, &host_target, true).context("pack binary extension")?;
+    assert_eq!(binary_bundle.kind, ExtBundleKind::Binary);
+    assert_eq!(binary_bundle.id, "test.blood_ext");
+    assert_eq!(
+        binary_bundle.blake3,
+        *blake3::hash(&binary_bundle.bytes).as_bytes()
+    );
+    let binary_parsed = parse_bundle(binary_bundle.bytes.as_ref().clone())?;
+    assert_eq!(binary_parsed.id, binary_bundle.id);
+    assert_eq!(binary_parsed.blake3, binary_bundle.blake3);
+
+    let binary_cache = tempfile::tempdir()?;
+    let installed_binary = unpack_and_cache(
+        binary_cache.path(),
+        &binary_bundle.id,
+        binary_bundle.blake3,
+        &binary_bundle.bytes,
+    )
+    .context("unpack binary bundle")?;
+    assert_eq!(
+        installed_binary,
+        cached_ext_dir(
+            binary_cache.path(),
+            &binary_bundle.id,
+            &binary_bundle.blake3
+        )
+    );
+    assert_eq!(
+        find_cached_ext_dir(
+            binary_cache.path(),
+            &binary_bundle.id,
+            &binary_bundle.blake3
+        )
+        .as_deref(),
+        Some(installed_binary.as_path())
+    );
+    assert!(installed_binary.join(".ready").is_file());
+    assert_eq!(
+        std::fs::read(installed_binary.join("assets/marker.bin"))?,
+        marker_on_disk
+    );
+    let binary_lib = installed_binary
+        .join("lib")
+        .join(&host_target)
+        .join(&lib_filename);
+    assert!(
+        binary_lib.is_file(),
+        "binary bundle did not install {}",
+        binary_lib.display()
+    );
+    probe_shared_library(&binary_lib)
+        .map_err(anyhow::Error::msg)
+        .context("farm-installed binary library must load cleanly")?;
+
+    // Load the farm-built cached extension through ba_ext_load in a clean process
+    // so the process-wide registry has no prior extension with this id loaded.
+    let exe = std::env::current_exe()?;
+    let output = Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "pure_blood_ext_farm_cached_load_sentinel",
+            "--test-threads=1",
+        ])
+        .env("BAKU_TEAR_BLOOD_EXT_CACHE_DIR", &installed)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "farm-cached extension load sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "sentinel: only run by pure_blood_ext_farm_bundle_unpacks_preserves_assets_and_loads"]
+fn pure_blood_ext_farm_cached_load_sentinel() -> Result<()> {
+    let root = PathBuf::from(std::env::var("BAKU_TEAR_BLOOD_EXT_CACHE_DIR")?);
+    let ext_id = load_extension(&root);
+    assert_eq!(ext_id, "test.blood_ext");
+
+    let (st, out, msg) = call_op("test.blood_ext.echo", b"farm cached");
+    assert_eq!(st, BaStatus::Ok, "echo failed: {msg}");
+    assert_eq!(out, echo_expected(b"farm cached"));
+
+    let (st, out, msg) = call_op("test.blood_ext.assets", &[]);
+    assert_eq!(st, BaStatus::Ok, "assets failed: {msg}");
+    let (dir, marker) = parse_assets_reply(&out);
+    assert_eq!(
+        PathBuf::from(dir),
+        std::fs::canonicalize(root.join("assets"))?
+    );
+    assert_eq!(
+        marker,
+        std::fs::read(root.join("assets/marker.bin"))?,
+        "farm-cached assets/marker.bin must match disk"
+    );
+
+    let (st, probe, msg) = call_op("test.blood_ext.gpu_probe", &[]);
+    assert_eq!(st, BaStatus::Ok, "gpu_probe failed: {msg}");
+    assert_eq!(probe.len(), 4 + 18 + 1);
+    assert_eq!(
+        u32::from_le_bytes(probe[0..4].try_into().unwrap()),
+        18,
+        "all 18 GPU/solver hooks must resolve through real ba_host_lookup"
+    );
+    for (index, flag) in probe[4..22].iter().enumerate() {
+        assert_eq!(*flag, 1, "GPU/solver hook #{index} resolved null");
+    }
+    assert_eq!(probe[22], 0, "unknown symbol must resolve null");
+    Ok(())
+}

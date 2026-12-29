@@ -1,6 +1,6 @@
 //! Screen-space Gaussian billboards for EEVEE and Workbench.
 use super::{Camera, Material, Projection, Surface, SurfaceRaster, material, program};
-use crate::blend_bridge::{BlendSidecar, pointcloud_instances::{DecodedAttr, DecodedPointCloud, decode_bapcld02}};
+use crate::blend_bridge::{BlendSidecar, pointcloud_instances::{BAPCLD02_FLAG_SPLAT, DecodedAttr, DecodedPointCloud, decode_bapcld02}};
 use anyhow::Result;
 use ba_scene_graph::{Id, Snapshot};
 use glam::{Mat2, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -187,7 +187,8 @@ impl<'a> Pass<'a> {
         let mut slots = rustc_hash::FxHashMap::<Id, Option<usize>>::default();
         let mut blended = None;
         for id in super::scene::ids(snapshot, snapshot.root_record().assets) {
-            let Some(data) = snapshot.asset(id).filter(|data| data.get(40).is_some_and(|flags| flags & 4 != 0)) else { continue };
+            let Some(data) = snapshot.asset(id).filter(|data| data.get(40..44)
+                .is_some_and(|flags| u32::from_le_bytes(flags.try_into().unwrap()) & BAPCLD02_FLAG_SPLAT != 0)) else { continue };
             let Some(pc) = decode_bapcld02(data) else { continue };
             let Some(entity) = snapshot.entity(pc.entity).filter(|entity| entity.visibility & 1 != 0) else { continue };
             let shader = if workbench || pc.material == [0; 16] {

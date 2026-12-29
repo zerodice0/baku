@@ -63,6 +63,7 @@ struct Grant {
     document: Id,
     window: Window,
     binding: Binding,
+    registered: bool,
 }
 
 impl Grant {
@@ -168,7 +169,9 @@ impl Members {
                 });
             }
             if p.state != "idle" {
-                let reason = if matches!(p.state, "rendering" | "staging" | "warming" | "yielded") {
+                let reason = if matches!(p.state, "rendering" | "staging" | "warming" | "yielded")
+                    || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(p.state)
+                {
                     "worker_busy"
                 } else {
                     "worker_unavailable"
@@ -325,14 +328,15 @@ impl Pool {
                 continue;
             }
             if let Some(peer) = grant.peer() {
-                let Some(p) = s.peers.get(&peer) else {
-                    continue;
-                };
-                if p.cloud != Some(*id)
-                    || p.health_status.is_dead()
-                    || !(p.conn.open() || p.state == "reconnecting")
-                {
-                    continue;
+                match s.peers.get(&peer) {
+                    Some(p)
+                        if p.cloud == Some(*id)
+                            && !p.health_status.is_dead()
+                            && (p.conn.open() || p.state == "reconnecting") => {}
+                    // Between `Pair` and `Caps` registration the pod is still
+                    // joining; avoid a transient `active_pods` dip.
+                    None if !grant.registered => {}
+                    _ => continue,
                 }
             }
             pods = pods.saturating_add(1);
@@ -345,6 +349,12 @@ impl Pool {
 impl State {
     pub(crate) fn reject_cloud_grant(&mut self, id: Id, reason: &'static str) {
         self.cloud.reject(id, reason);
+    }
+
+    pub(crate) fn mark_cloud_registered(&mut self, id: Id) {
+        if let Some(grant) = self.cloud.grants.get_mut(&id) {
+            grant.registered = true;
+        }
     }
 
     pub(super) fn revoke_cloud(&mut self, value: &str) -> bool {
@@ -463,6 +473,7 @@ impl Home {
                     lifetime: lifetime_s,
                 },
                 binding: Binding::Pending(ticket.digest),
+                registered: false,
             },
         );
         Ok((hex::encode(ticket.id), ticket.encoded))
@@ -505,6 +516,7 @@ impl Home {
                     lifetime: lifetime_s,
                 },
                 binding: Binding::Pending(ticket.digest),
+                registered: false,
             },
         );
         Ok((ticket.id, ticket.encoded))
@@ -544,6 +556,7 @@ impl Home {
             // receipts or rendering rebound work before advertising Ready.
             Some(p) if p.conn.open() => {
                 if matches!(p.state, "staging" | "reserved")
+                    || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(p.state)
                     || p.outbox_frames != 0
                     || s.assignments().contains_key(&p.owner)
                 {

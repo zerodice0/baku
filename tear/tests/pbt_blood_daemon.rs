@@ -64,7 +64,7 @@ fn find_blood_bin() -> Option<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(home).join(".local/share/blood-0.0.23/blood");
+        let cand = PathBuf::from(home).join(".local/share/blood-0.0.26/blood");
         if cand.is_file() {
             return Some(cand);
         }
@@ -127,7 +127,7 @@ impl Bins {
             }
         }
         if need_compiler && bins.blood_bin.is_none() {
-            missing.push("BLOOD_BIN (blood 0.0.23 compiler)".to_string());
+            missing.push("BLOOD_BIN (blood 0.0.26 compiler)".to_string());
         }
         if !missing.is_empty() {
             if required {
@@ -3265,6 +3265,7 @@ fn make_snow_quad_frame(frame: u32, x_min: f32, x_max: f32, z: f32) -> ba_snow_g
             glaze: vec![0.0; 4],
         },
         air: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -3323,6 +3324,7 @@ fn p_bd_18_idle_park_bsnow_basimsrc_and_job_history_resume() {
                 snow_material: "Snow.Look".into(),
                 flake_material: String::new(),
                 powder_material: String::new(),
+                contact_targets: Vec::new(),
             }],
             liquids: vec![],
         },

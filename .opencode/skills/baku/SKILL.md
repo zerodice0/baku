@@ -1,61 +1,23 @@
 ---
 name: baku
-description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.23) for linked masters, multi-camera continuity, warm incremental workbench blocking, PBR/MatGraph, animation, GPU physics, Cycles rendering, baking, and `ba edit` for video, sheets, and audio.
+description: Native 3D engine in Blood 0.0.26. Use `ba run` for scenes, procedural geometry, motion, GPU physics, look-dev, QA and Cycles/Workbench rendering, and `ba edit` for MP4s, contact sheets and audio.
 ---
 
 # Baku
 
-Author 3D scenes in Blood 0.0.23 with `use baku;` (Z-up, meters, XYZ Euler radians, scene-linear RGB via `baku.srgb`). `ba run` caches compiles, rolls back atomically on error, runs inline QA, and enables OIDN. For Blood syntax, run `blood guide` or load the `blood` skill.
+**Everything is authored in Blood 0.0.26 (`ba run`) and assembled with `ba edit`.** Scenes, procedural geometry, instancing, point clouds, motion, GPU physics, shaders, baking, QA, contact sheets, audio mixing, and MP4 delivery all run natively through `ba`.
 
-## Core Workflows
+Conventions: `use baku;`, Z-up, SI metres, XYZ Euler radians, scene-linear RGB (`baku.srgb`). `ba run` caches compiles, rolls back atomically on error, runs inline QA, and enables OIDN. For Blood language syntax, run `blood guide` or load the `blood` skill.
 
-1. **Warm Live-Session Loop:** Build or open once into `--session NAME`, iterate in place with tiny stdin edits via `ba run - --blood` + `--preset workbench`, then save and render finals in Cycles.
-2. **Reusable Linked Masters (`s.link_asset`):** Author shared assets once in `assets/<name>.blend`; link with `s.link_asset("assets/hero.blend", "Hero", true)?` for editable local overrides of the full hierarchy/collection; master edits propagate on reopen.
-3. **One Continuous Scene per Beat (`s.shot`):** Keep connected cuts on one timeline and switch angles with `s.shot(baku.Shot { frame, name, camera })?` (dedicated camera per cut; `.glide()` for smooth motion).
-4. **Built-in GPU Physics, `ba edit` & Farm:** `s.snow()` + `s.snow_look()`, `s.liquid(baku.Fluid { look: baku.liquid(.Water|.ArterialBlood|...), ... })` (`material: .None` for Beer-Lambert optics), `s.couple_snow_liquid(true)`, `o.hair`, `o.cloth`/`s.wardrobe`, `o.soft_body`, `ba edit` (`--project .`), and `ba farm` / `ba worker`.
+## From a question to a shot
 
-## Cloud Farm
-
-Build or open a scene in a local session, then dispatch `ba --session NAME render.sequence --provider NAME --preset PRESET --count N --cloud-only --out_dir frames`. Use `ba guide farm` for provider and worker options.
-
-## Quick Start (Warm Incremental Loop)
+1. **Discover.** Run `ba guide` for the section and extension index, `ba guide <section>` for exact flags and signatures, `ba guide <ext-id> [topic]` for extensions, or `ba search <q>` / `ba describe <cmd> [--full]`.
+2. **Build and block warm.** Open one `--session NAME` and block with `--preset workbench`. Iterate in place with tiny stdin edits (`ba run - --blood`) using `s.object(name)?`, `s.find_material(name)?`, and `s.find_light(name)?`. End builds with `s.lint()?`.
+3. **Render finals.** Save with `session.save`, render Cycles stills or sequences on GPU (or `ba run --cloud-only` / `ba farm`), and shut down the session with `session.shutdown`.
+4. **Assemble and check.** Build labeled contact sheets with `ba edit sheet`, mix/master audio and conform MP4s with `ba edit conform`, and inspect outputs with `ba edit inspect` / `ba edit verify`.
 
 ```sh
-ba guide                      # Single Baku guide (quickstart + capability index)
-ba guide --list               # List focused sections
-ba guide run                  # `ba run` flags, multi-file modules & `-- key=val` args
-ba guide js                   # JavaScript, bpy and macros
-ba guide edit                 # Video/MP4, contact sheets, multi-stem audio, mastering & inspect
-ba guide shape                # Modeling, LODs, UVs, vertex colors & attributes
-ba guide materials            # PBR materials, slots, images, UDIMs & packed saves
-ba guide shaders              # MatGraph Cycles shader nodes & wiring
-ba guide bake                 # `ba bake`, `ba bake.maps`, `ba bake.snow` & lightmaps
-ba guide snow                 # GPU MPM snow, snow-liquid coupling & cache
-ba guide fluid                # GPU APIC/FLIP fluids, smoke, rain & optics
-ba guide scene                # Cameras, lights, animation, cloth/rigid & rendering
-ba guide qa                   # Spatial QA, clearances, contact sheets & BA1xx-BA5xx errors
-ba commands | ba search <q>   # Full CLI/MCP command index
-ba describe <cmd> [--full]    # Command signature, schema & examples
-```
-
-## Quick start (single-command loop)
-
-```blood
-// shot/main.blood (sibling .blood files like robot.blood / lib.blood compile together)
-use baku;
-pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
-    s.sky(0.08, 0.11, 0.16)?
-    let hero = s.link_asset("assets/hero.blend", "Hero", true)?
-    let _ = hero[0].key_loc(0u32, -1.0, 0.0, 0.5)?.key_loc(24u32, 1.4, 0.0, 0.5)?
-    let _ = s.light(baku.area(140.0, 1.4).at(-1.6, -1.5, 2.4).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
-    s.shot(baku.Shot { frame: 0u32, name: "Wide", camera: baku.camera(35.0).at(0.0, -5.0, 1.8).look_at(0.0, 0.0, 0.5) })?
-    s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(75.0).at(1.2, -2.6, 1.0).look_at(0.2, 0.0, 0.5) })?
-    s.lint()?
-}
-EOF
 ba run build.blood --session s01 --preset workbench --render block.png
-
-# 2. Iterate in place (< 0.5 s) — mutate only what changed on the open session
 ba run - --blood --session s01 --preset workbench --render check.png <<'EOF'
 use baku;
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
@@ -63,37 +25,36 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(65.0).at(1.0, -2.4, 1.1).look_at(0.2, 0.0, 0.5) })?
 }
 EOF
-
-# 3. Save & render Cycles final once locked, then shut down
 ba --session s01 session.save --path shot.blend
 ba --session s01 render.frame --device GPU --samples 128 --path final.png
 ba --session s01 session.shutdown
 ```
 
-## Key conventions
+## What already exists
 
-- **4-step loop:** Build/edit in Blood -> render fast preview or `--views` contact sheet -> inspect image + `qa` -> refine in-place on `--session NAME`.
-- **Multi-file modules:** Pass `ba run shot/main.blood` or `ba run ./shot/`; sibling `.blood` modules are compiled and cache-hashed automatically (no wrapper build scripts).
-- **Typed CLI args (zero recompile):** Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or `--arg k=v`. Read with `baku.arg`, `arg_str`, `arg_u32`, `arg_i32`, `arg_f32`, `arg_bool`.
-- **Chaining & return type:** Builders return handles; bind unused results with `let _ = ...` and end `run` with `s.lint()?`.
-- **Warm live edits:** Pass `--session NAME` to keep the scene and Cycles worker warm; update objects/materials/lights/cameras in place without rebuilding unrelated parts.
-- **Sim memory & caching:** Pass a `cache_dir` on multi-frame snow/coupled shots to stream compact `BSNOW002` (deduped + zstd) and `BFLUID01` frames to disk with flat RAM (`BAKU_SIM_RAM_BUDGET_MB`, default 512 MiB). Without `cache_dir`, zero bytes are written to disk and RAM stays bounded.
-- **Video, sheets & audio — use `ba edit` only:** Assemble PNG/EXR sequences to MP4 (`conform`/`build`), compose labeled contact sheets (`sheet`), mix stems with ducking (`stem set`/`remove`), master loudness (`master --lufs -16 --true-peak -1.5`), and inspect/verify (`inspect --audio/--mix/--meter`, `verify --stems`). Never call external video/audio CLI tools.
-- **Real 3D contact sheets:** Render asset/shot sheets directly in Baku (`--views`, `render.contact_sheet`, `s.beats`, `ba edit sheet`); use `--rulers` for orthographic meter scales.
-- **Clean camera lights:** Call `.hide_from_camera()` on area/rim lights that cross the frame; check `s.lint()` and `qa` after edits.
-- **Exact SDK signatures:** Read `references/*.md` (geometry, materials, shader, lighting, fluid, dynamics, characters, diagnosis) or `bindings/blood/*.blood`.
+| Job | Native entry point | Details |
+|---|---|---|
+| Run scripts & warm sessions | `ba run <file.blood \| dir/ \| -> --session NAME`, `-- key=val` | `ba guide run` |
+| Linked masters & asset I/O | `s.link_asset("assets/hero.blend", "Hero", true)?`, `import_blend`, `import_glb`, `export_*` | `ba guide assets` |
+| Multi-camera cuts & animation | `s.shot(baku.Shot { frame, name, camera })?`, `.glide()`, `.key_loc`/`.key_rot`, `s.light`, `s.sky` | `ba guide scene` |
+| Modeling, LODs & UVs | Primitives, bmesh/modifiers, bevel, UV unwrap/pack, attributes, shape keys | `ba guide shape` |
+| Bulk instancing & point clouds | `o.instances_trs`, `o.instances`, `o.instance_velocities`, `s.point_cloud`, `o.point_velocities` | `ba guide shape` · `ba guide scene` |
+| Materials, textures & shaders | `baku.pbr`, `s.material`, UDIMs, `s.graph` / `MatGraph` (Cycles 5.3 nodes) | `ba guide materials` · `ba guide shaders` |
+| Baking & lightmaps | GPU PBR/AO/normal/lightmap baking | `ba guide bake` |
+| Layered GPU snow & clinging | `s.snow`, `snow_packed`/`snow_powder`, stacked `SnowCover`, `s.snow_look`, `SnowPowder`, `.with_grip`/`.with_cling`, `s.snow_apply_contact`, `Snow.<idx>.Cling` | `ba guide snow` |
+| GPU fluids, smoke, rain & coupling | `s.liquid`, `baku.liquid(.Water\|.ArterialBlood\|...)`, `s.couple_snow_liquid`, `s.snow_liquid_coupling` | `ba guide fluid` |
+| Cloth, hair, soft-body, rigs & people | `o.cloth`, `s.wardrobe`, `o.hair`, `o.soft_body`, armatures/IK, `baku.humanoid` extension | `ba guide rig` · `ba guide baku.humanoid` |
+| Workbench blocking & Cycles render | `--preset workbench`, `baku.Film`, `s.render`, `s.render_exr`, `s.render_settings`, `s.color_config`, `render.contact_sheet` | `ba guide scene` · `ba guide run` |
+| QA, clearance & image metrics | `s.lint`, `s.clearance`, `s.overlaps`, `s.views`, `baku.image_stats`, `baku.visual_diff` | `ba guide qa` |
+| MP4s, contact sheets & audio | `ba edit conform`, `ba edit sheet`, `ba edit stem`, `ba edit master`, `ba edit inspect`, `ba edit verify` | `ba guide edit` |
+| LAN & cloud farm, URL extensions | `ba run --cloud-only`, `--ext-source`, `ba farm`, `ba farm ext add`, `ba worker` | `ba guide farm` |
 
-## Capabilities
+## SDK notes
 
-| Area | Commands / Guide |
-| --- | --- |
-| Scripting | `ba run <file.blood\|dir/> [-- k=v]`, `ba program.run` (`ba guide run`) |
-| JavaScript | `ba script`, `script.run`, `ba run scene.js`, `ba macro` ([bpy reference](references/js.md)) |
-| Video & audio | `ba edit conform \| build \| sheet \| stem set \| master \| overlay set \| take pick \| inspect \| verify \| export` (`ba guide edit`) |
-| Textures & bake | `ba texture`, `ba bake`, `ba bake.maps`, `ba bake.snow`, `ba bake.physics` (`ba guide bake`) |
-| Physics (GPU) | `s.snow`, `s.blood_jet`/`s.liquid`/`s.vdb_smoke`, `s.couple_snow_liquid`, `ba fluid`, `ba cloth`, `ba rigid`, `ba softbody` (`ba guide snow`, `fluid`) |
-| Shaders & rig | `s.graph(...)` (`ba guide shaders`), armature/pose/IK (`ba guide rig`) |
-| Assets | `--in file.{blend,glb,gltf}`, `ba asset.import`, `ba asset.export`, `ba export.glb` (`ba guide assets`) |
-| Farm & jobs | `ba farm`, `ba worker`, `ba status`, `ba job.wait` |
-| QA & diff | `ba lint`, `ba image stats\|diff`, `ba spatial.clearance\|section`, `ba camera.fit`, `ba snapshot.save\|restore` (`ba guide qa`) |
-| MCP | `ba mcp [--session NAME] [--edit DIR]` |
+- Bind unused handles with `let _ = ...`; call `.hide_from_camera()` on frame-crossing lights.
+- `m.graph()` and `g.bsdf()` are infallible; `g.node`, `g.noise`, `.float`, `.vec`, and `.input` return `BaError` (`?`).
+- Full signatures live in `ba guide <section>`, `references/*.md`, and `bindings/blood/*.blood`.
+
+## JavaScript
+
+This fork also runs JavaScript with the `bpy` API and `ba.shape`: `ba script`, `script.run` (MCP `script_run`), `ba run edit.js`, and `ba macro` for batch replay. To switch languages on one warm scene, keep the same `--session NAME` and pass `--daemon` for JavaScript edits. Piped Blood needs `ba run - --blood`. See `ba guide js` and `references/js.md`.

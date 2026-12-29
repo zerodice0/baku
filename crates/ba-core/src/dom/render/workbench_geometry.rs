@@ -1,5 +1,5 @@
 use super::{Camera, Corner, Face, Mesh, Projection, Result, ShimError, affine_to_mat4};
-use crate::blend_bridge::pointcloud_instances::{DecodedInstanceCloud, DecodedPointCloud, decode_bainst01, decode_bapcld02};
+use crate::blend_bridge::pointcloud_instances::{BAPCLD02_FLAG_SPLAT, DecodedInstanceCloud, DecodedPointCloud, decode_bainst01, decode_bapcld02};
 use ba_scene_graph::{Entity, Id, Snapshot};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
@@ -77,7 +77,7 @@ impl<'a> Assets<'a> {
             if let Some(cloud) = decode_bainst01(data) {
                 instancers.insert(cloud.entity);
                 instances.push(cloud);
-            } else if let Some(cloud) = decode_bapcld02(data).filter(|cloud| cloud.flags & 4 == 0) {
+            } else if let Some(cloud) = decode_bapcld02(data).filter(|cloud| cloud.flags & BAPCLD02_FLAG_SPLAT == 0) {
                 points.push(cloud);
             }
         }

@@ -945,6 +945,13 @@ impl<R: Renderer> Worker<R> {
                 cluster_id: locality.cluster_id,
             })
             .await?;
+            let stats = self.cache.stats().await;
+            link.send(Message::Cache {
+                offer: [0; 16],
+                used: stats.bytes,
+                budget: stats.budget,
+            })
+            .await?;
         }
         {
             let home_addr = self
@@ -3058,6 +3065,7 @@ impl<R: Renderer> Worker<R> {
                 }
                 let mut progressed = false;
                 let mut kept = std::collections::VecDeque::with_capacity(remaining.len());
+                let mut ready = std::collections::VecDeque::new();
                 for (index, chunk, offsets) in remaining.drain(..) {
                     if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
                         let w = writer.clone();
@@ -3072,56 +3080,111 @@ impl<R: Renderer> Worker<R> {
                             .is_some_and(|r| is_terminal(*r, session))
                         && session.can_retry_peer(&chunk) == Some(Duration::ZERO)
                     {
-                        match session.fetch(&self.endpoint, self.net, chunk).await {
-                            Ok((bytes, source, rtt_us)) => {
-                                if self.cache.put_staged(&chunk, &bytes).await.is_err() {
-                                    self.status.lock().unwrap().reason = Some("cache_full");
-                                    link.send(Message::Decline {
-                                        offer,
-                                        reason: Reason::CacheFull,
-                                    })
-                                    .await?;
-                                    return Ok(None);
-                                }
-                                self.swarm.publish_chunk(work.scope.run, chunk);
-                                let w = writer.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    w.write_offsets(&offsets, &bytes)
-                                })
-                                .await??;
-                                link.send(Message::Seeded {
-                                    offer,
-                                    source,
-                                    index,
-                                    rtt_us,
-                                })
-                                .await?;
-                                hits -= u64::from(chunk.len);
-                                peer_bytes += u64::from(chunk.len);
-                                last_reasons.remove(&index);
-                                progressed = true;
+                        ready.push_back((index, chunk, offsets));
+                    } else {
+                        kept.push_back((index, chunk, offsets));
+                    }
+                }
+                if let Some(session) = &slice_swarm
+                    && !ready.is_empty()
+                {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    let ep = self.endpoint.clone();
+                    let net = self.net;
+                    let mut beat = tokio::time::interval(staging_beat);
+                    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    beat.tick().await;
+                    loop {
+                        while tasks.len() < MAX_P2P_IN_FLIGHT
+                            && let Some((index, chunk, offsets)) = ready.pop_front()
+                        {
+                            if session.can_retry_peer(&chunk) != Some(Duration::ZERO) {
+                                kept.push_back((index, chunk, offsets));
                                 continue;
                             }
-                            Err(reason) => {
-                                last_reasons.insert(index, reason);
+                            let session = Arc::clone(session);
+                            let ep = ep.clone();
+                            tasks.spawn(async move {
+                                let fetched = session.fetch(&ep, net, chunk).await;
+                                (index, chunk, offsets, fetched)
+                            });
+                        }
+                        if tasks.is_empty() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = link.conn.closed() => bail!("home closed during remote delta slice staging"),
+                            _ = beat.tick() => {
+                                if last_beat.elapsed() >= staging_beat {
+                                    link.send(Message::Progress {
+                                        attempt,
+                                        stage: 0,
+                                        ordinal: 0,
+                                        elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX),
+                                    })
+                                    .await?;
+                                    last_beat = tokio::time::Instant::now();
+                                }
+                            }
+                            done = tasks.join_next() => {
+                                let Some(joined) = done else { break };
+                                let (index, chunk, offsets, fetched) =
+                                    joined.context("remote delta slice seed task panicked")?;
+                                match fetched {
+                                    Ok((bytes, source, rtt_us)) => {
+                                        if self.cache.put_staged(&chunk, &bytes).await.is_err() {
+                                            self.status.lock().unwrap().reason = Some("cache_full");
+                                            link.send(Message::Decline {
+                                                offer,
+                                                reason: Reason::CacheFull,
+                                            })
+                                            .await?;
+                                            return Ok(None);
+                                        }
+                                        self.swarm.publish_chunk(work.scope.run, chunk);
+                                        let w = writer.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            w.write_offsets(&offsets, &bytes)
+                                        })
+                                        .await??;
+                                        link.send(Message::Seeded {
+                                            offer,
+                                            source,
+                                            index,
+                                            rtt_us,
+                                        })
+                                        .await?;
+                                        hits -= u64::from(chunk.len);
+                                        peer_bytes += u64::from(chunk.len);
+                                        last_reasons.remove(&index);
+                                        progressed = true;
+                                    }
+                                    Err(reason) => {
+                                        last_reasons.insert(index, reason);
+                                        kept.push_back((index, chunk, offsets));
+                                    }
+                                }
                             }
                         }
                     }
-                    kept.push_back((index, chunk, offsets));
                 }
                 remaining = kept;
                 if progressed {
                     idle_since = tokio::time::Instant::now();
                 } else {
-                    let all_terminal = !has_shared
-                        && slice_swarm.as_ref().is_some_and(|s| {
-                            !remaining.is_empty()
-                                && remaining.iter().all(|(idx, _, _)| {
-                                    last_reasons
-                                        .get(idx)
-                                        .is_some_and(|r| is_terminal(*r, s))
-                                })
-                        });
+                    let all_terminal = slice_swarm.as_ref().is_some_and(|s| {
+                        remote_slice_exhausted(
+                            has_shared,
+                            remaining.iter().map(|(idx, chunk, _)| {
+                                (
+                                    last_reasons.get(idx).is_some_and(|r| is_terminal(*r, s)),
+                                    s.can_retry_peer(chunk).is_some(),
+                                )
+                            }),
+                        )
+                    });
                     if all_terminal || idle_since.elapsed() >= REMOTE_SLICE_IDLE {
                         if slice_swarm.is_some() {
                             for (index, _, _) in &remaining {
@@ -3654,6 +3717,15 @@ impl<R: Renderer> Worker<R> {
                 percentage: out.meta.percentage.max(1),
                 samples: out.meta.samples.max(1),
             };
+            let indexing = ba_protocol::farm::remote_run::RemoteRunStage::IndexingCas;
+            self.status.lock().unwrap().state = indexing.worker_state();
+            link.send(Message::Progress {
+                attempt: offer,
+                stage: indexing.code(),
+                ordinal: 0,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+            .await?;
             let sealed_path = out.sealed_scene_path.to_path_buf();
             let mmap = await_staging_step(
                 link,
@@ -4157,6 +4229,11 @@ impl<R: Renderer> Worker<R> {
                     last_elapsed = elapsed;
                     if stage != current_stage {
                         current_stage = stage;
+                        if let Some(st) =
+                            ba_protocol::farm::remote_run::RemoteRunStage::from_code(stage)
+                        {
+                            self.status.lock().unwrap().state = st.worker_state();
+                        }
                         link.send(Message::Progress {
                             attempt: offer,
                             stage: current_stage,
@@ -4203,6 +4280,15 @@ impl<R: Renderer> Worker<R> {
                 Err(err) => RemoteRunResult::Err(err),
             },
         };
+        if crate::wire::metered(link.conn.alpn()) {
+            let stats = self.cache.stats().await;
+            link.send(Message::Cache {
+                offer,
+                used: stats.bytes,
+                budget: stats.budget,
+            })
+            .await?;
+        }
         self.send_remote_result(link, run, offer, result).await?;
         Ok(())
     }
@@ -7234,6 +7320,16 @@ async fn expect_release(link: &mut Link, offer: Id) -> Result<()> {
     }
 }
 
+/// True when a remote-seeded delta slice with no shared CAS can no longer make
+/// progress because at least one remaining chunk is terminally failed or has no
+/// eligible (non-permanently-quarantined) peer left.
+fn remote_slice_exhausted(
+    has_shared: bool,
+    chunks: impl IntoIterator<Item = (bool, bool)>,
+) -> bool {
+    !has_shared && chunks.into_iter().any(|(terminal, retryable)| terminal || !retryable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7275,5 +7371,23 @@ mod tests {
             Some((true, size, size - 1))
         );
         assert!(capacity(size, Some(size), required, 0, 32 << 30).is_none());
+    }
+
+    #[test]
+    fn remote_slice_exhausted_exits_immediately_when_producer_quarantined() {
+        // Chunk 0 failed terminally and quarantined the producer; chunks 1..3
+        // have no `last_reasons` entry yet (terminal=false) and no retryable peer.
+        assert!(remote_slice_exhausted(
+            false,
+            [(true, false), (false, false), (false, false)]
+        ));
+        // Even with zero recorded terminal entries, no retryable peer exits immediately.
+        assert!(remote_slice_exhausted(false, [(false, false)]));
+        // Shared CAS may still supply the chunk, so keep polling.
+        assert!(!remote_slice_exhausted(true, [(true, false), (false, false)]));
+        // All remaining chunks still retryable (e.g. transient backoff).
+        assert!(!remote_slice_exhausted(false, [(false, true), (false, true)]));
+        // Empty remaining set is not exhausted.
+        assert!(!remote_slice_exhausted(false, []));
     }
 }

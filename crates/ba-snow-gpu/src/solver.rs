@@ -1133,6 +1133,14 @@ impl SnowSolver {
         }
     }
 
+    /// Reads accumulated per-vertex snow contact feedback for all tracked colliders in one GPU readback.
+    pub fn all_vertex_contacts(&self) -> SnowResult<Vec<crate::SolidContactFrame>> {
+        match &self.feedback {
+            Some(fb) => fb.read_all(&self.ctx),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Adds snow between frames. Points with zero velocity start at rest
     /// under their overburden and wake when something reaches them.
     pub fn add(&mut self, points: &[SnowParticle], at_rest: bool) -> SnowResult<()> {
@@ -1950,6 +1958,26 @@ impl SnowSolver {
             }
             if self.config.collider_speed(self.frame + 1) > 0.0 || !self.config.active_tiles {
                 self.sort_all()?;
+            }
+            let p = self.particle_side;
+            if self.feedback.is_some()
+                && self.sorted
+                && self.config.collider_speed(self.frame) > 0.0
+                && self.buffers.contains_key(&Slot::FullPages)
+                && self.buffers.contains_key(&Slot::Cells)
+                && self.buffers.contains_key(&Now)
+                && self.buffers.contains_key(&Counters)
+                && self.buffers.contains_key(&Materials)
+                && self.buffers.contains_key(&Place(p))
+                && self.buffers.contains_key(&StrainB(p))
+            {
+                let has_ws = self.coupling.is_some();
+                if let Some(fb) = &mut self.feedback {
+                    fb.prepare(&self.ctx, &self.config, self.frame, has_ws);
+                }
+                let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+                self.encode_contact_feedback(&mut enc);
+                self.ctx.queue.submit([enc.finish()]);
             }
             if self.config.measure_contact {
                 self.contact.fill(ContactLoad::default());
@@ -3168,6 +3196,9 @@ impl SnowSolver {
                 .ctx
                 .read_buffer_typed::<[f32; 4]>(&self.buffers[&Motion(p)], n)?;
             for ((x, a), (b, v)) in place.iter().zip(&a).zip(b.iter().zip(&motion)) {
+                if b[3].to_bits() == u32::MAX {
+                    continue;
+                }
                 out.push(self.unpack_particle(x, a, b, [v[0], v[1], v[2]]));
             }
         }
@@ -3655,9 +3686,20 @@ fn passes(ctx: &GpuContext, substep: &wgpu::BindGroupLayout) -> HashMap<&'static
             full_pages,
             bins,
             brick_keys,
+            field,
             (18, RoughField, W),
             totals,
         ],
+    );
+    mesh_pass(
+        "mesh.close",
+        "close_field",
+        &[f, bricks, brick_keys, field, totals, (18, RoughField, W)],
+    );
+    mesh_pass(
+        "mesh.open",
+        "open_field",
+        &[f, bricks, brick_keys, field, totals, (18, RoughField, W)],
     );
     mesh_pass(
         "mesh.relax",

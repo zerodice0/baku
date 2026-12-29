@@ -1,4 +1,4 @@
-//! Tiered, self-contained CLI documentation for Blood 0.0.23 direct-engine workflows.
+//! Tiered, self-contained CLI documentation for Blood 0.0.26 direct-engine workflows.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
 const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
@@ -19,7 +19,8 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   all        Concatenation of all sections
 "##;
 
-const BLOOD: &str = r##"blood — Baku Blood 0.0.23 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+const BLOOD: &str = r##"blood — Baku Blood 0.0.26 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+Everything is authored in Blood 0.0.26 (ba run) and assembled with ba edit — scenes, geometry, instancing, point clouds, motion, GPU physics, shaders, QA, sheets, audio, and MP4s.
 
 CORE PRODUCTION WORKFLOWS:
   1. Reusable Masters: author shared characters/props/sets once in `assets/<name>.blend`, link
@@ -45,7 +46,7 @@ WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-re
   Sibling `.blood` files in a folder share one module scope — call sibling functions directly.
   Stop named sessions with `ba --session NAME session.shutdown`.
   For `ba edit conform`, paths are relative to `--project` (pass `--project .` for cwd-relative paths).
-  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.23.)
+  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.26.)
 
 ENTRYPOINT & RETURN-TYPE RULE:
   use baku;
@@ -217,6 +218,22 @@ VERTEX COLORS & ATTRIBUTES
   Raw uploads: o.attribute(name, domain, width, [values]); read names with o.attributes().
   Shape keys: let lift = o.shape_key("Lift", xyz)?; lift.set(0.5)?; lift.key(12, 1.0)?
   Vertex color layers COLOR_0, COLOR_1 and COLOR_2 export through glTF ExportOptions.vertex_colors.
+
+BULK INSTANCING & NATIVE POINT CLOUDS (BAINST01 / BAPCLD02)
+  // Obj: o.instances_trs, o.instances, o.instances_at, o.instances_quat, o.instance_velocities;
+  // Scene: s.point_cloud; Obj: o.point_velocities, o.point_colors, o.point_random.
+  let rock = s.sphere("Rock", 0.18, 16)?
+  let rocks = rock.instances_trs("Rocks", positions, rotations, scales)?
+      // positions [x,y,z,...]; rotations [] or XYZ Euler radians [rx,ry,rz,...];
+      // scales [] (unit), [s,...] uniform, or [sx,sy,sz,...] per axis
+  let _ = rock.instances("RocksMat", transforms_3x4)?   // packed row-major 3x4 affine, 12 floats each
+  let _ = rock.instances_at("RocksAt", positions)?      // identity rotation, unit scale
+  let _ = rock.instances_quat("RocksQuat", positions, quats_xyzw, scales)?
+  let _ = rocks.instance_velocities(vels)?.instance_colors(rgba)?.instance_ids(ids)?
+  let _ = s.point_cloud("Dust", positions, radii)?
+      .point_velocities(vels)?.point_colors(rgba)?.point_random(values)?
+  // Native BAINST01 GPU-instanced culling and BAPCLD02 GPU point clouds; per-instance and
+  // per-point velocity attributes drive Cycles motion blur.
 
 BAKE & EXPORT QUICK REFERENCE
   let low = obj.uv_unwrap("Lightmap", "angle", 0.02)?.uv_lightmap_pack(0.02)?
@@ -458,7 +475,35 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
     + snow_stain_fac 0..1), snow_wet (0..1 darkening/roughness/coat), snow_grit (0..1 dirt + bump).
     For a separate editable copy with custom grain/sparkle: s.snow_material("Snow", 1.0, 0.03).
     Never hand-write slow un-gated SSS snow shaders from scratch.
+  Rendering & resolution (prevent muddy gray snow):
+    Multi-bounce light: set s.render_settings(baku.RenderSettings { diffuse_bounces: 8, max_bounces: 12 })?
+    (keep diffuse_bounces >= 8, max_bounces >= 10); low counts like 2 starve ~0.95-albedo snow crevices into dark gray mud.
+    Cell resolution: use cell: 0.008..0.014 for close-up wading and footprints (0.006..0.008 for hero macro tracks/treads);
+    coarse cell >= 0.020 produces chunky blobs in close-ups.
   Solved snow renders directly in s.render, render.frame, render.contact_sheet, render.sequence, farm renders, and reopened .blend saves (no per-frame snow_materialize needed). Omit cache for an automatic session .bsnow cache (saved to blendcache_<name>/snow on session.save), or set cache: "path" for an explicit shared folder; leave look alone for the built-in snow shader.
+
+LAYERED DEEP SNOW, POWDER EJECTA & CLOTH/BOOT CLINGING:
+  // Compacted sticky base (material 0) + dry powdery top (material 1); covers auto-stack
+  // without double mass. Live boot/cloth/actor solids keep snow_pack/snow_wet/snow_stain
+  // after lift (shedding only under vigorous shake); with_cling adds barycentric-bound
+  // Snow.<idx>.Cling micro-clumps (1-6 mm, embedded) emitted as native BAPCLD02 points.
+  let idx = s.snow(baku.Snow {
+      materials: [baku.snow_packed(), baku.snow_powder()],
+      cell: 0.014, min: [-0.9, -0.6, -0.05], max: [0.9, 0.7, 1.1], last_frame: 48u32,
+      solids: [
+          baku.SnowSolid.plane_z(0.0).with_grip(0.6, 300.0),
+          baku.SnowSolid.deforming_mesh(boot).with_grip(0.65, 260.0).with_cling(1.0),
+          baku.SnowSolid.actor(a).with_cling(1.0),
+      ],
+      covers: [
+          baku.SnowCover.on([ground], 0.20).material(0u32).feather(0.15),
+          baku.SnowCover.on([ground], 0.14).material(1u32).feather(0.15),
+      ],
+      powder: .Some { value: baku.SnowPowder {} },
+  })?
+  let snow_mat = s.snow_look()?
+  s.snow_apply_contact(idx, frame)?  // per-frame feedback; saved .bsnow replays automatically on .blend reopen
+  // Contact targets and s.snow_apply_contact automatically frost, dampen, and stain any object's material via Baku's universal contact shader (no custom shader hook required in extensions or scripts).
 
 SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
   s.couple_snow_liquid(true)?
@@ -624,6 +669,19 @@ GPU PHYSICS (native in ba run / program.run):
   fields: s.force_field(baku.ForceField { ... })?; s.clear_force_fields()?
   Fluid, rain, smoke and snow: ba guide fluid | snow.
 
+BULK INSTANCING & POINT CLOUDS
+  // Obj: o.instances_trs, o.instances, o.instances_at, o.instances_quat, o.instance_velocities;
+  // Scene: s.point_cloud; Obj: o.point_velocities, o.point_colors, o.point_random.
+  let rocks = rock.instances_trs("Rocks", positions, rotations, scales)?  // [] means identity/unit
+  let _ = rock.instances("RocksMat", transforms_3x4)?  // packed row-major 3x4 affine transforms
+  let _ = rock.instances_at("RocksAt", positions)?
+  let _ = rock.instances_quat("RocksQuat", positions, quats_xyzw, scales)?
+  let _ = rocks.instance_velocities(vels)?.instance_colors(rgba)?.instance_ids(ids)?
+  let _ = s.point_cloud("Dust", positions, radii)?
+      .point_velocities(vels)?.point_colors(rgba)?.point_random(values)?
+  // Native BAINST01 instancing and BAPCLD02 point clouds: GPU culling + per-point velocity
+  // motion blur in Cycles.
+
 RENDERING & FAST BLOCKING
   // Block framing & cuts in seconds with WORKBENCH, then switch engine to "CYCLES" for final:
   let block = baku.Film { width: 640, height: 360, samples: 1, engine: "WORKBENCH", device: "AUTO" }
@@ -703,42 +761,36 @@ ERROR CODES (single-line diagnostics with got, help and copy-pasteable fix):
 More: ba guide scene | bake | assets | snow | fluid | all
 "##;
 
-const EDIT: &str = r##"edit — native video assembly, contact sheets, multi-stem audio & inspection
-Use `ba edit` for all PNG/EXR/audio-to-MP4 encoding, contact sheets, mixing, mastering and
-media inspection — typed flags only, no external video/audio tools required.
-
-Assemble & build:
-  ba edit conform --project reel --images "frames/*.png" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out shot.mp4
-  ba edit conform --project reel --images "frames/*.png" --hold 12 --fps 24 --out shot.mp4
-  ba edit build --project reel --out shot.mp4
-
-Labeled contact sheets:
-  ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
-  ba edit sheet --project reel --out contact.png
-
-Multi-stem audio mixing & BS.1770-4 mastering:
+const EDIT: &str = r##"edit
+  Use ba edit for all PNG/EXR cuts, holds, contact sheets, multi-stem audio mixing, BS.1770-4 mastering, MP4 output and media inspection with typed flags:
+  Native MP4 assembly: ba edit conform --project . --images "frames/*.png" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out cut.mp4
+  ba edit conform --project . --images "frames/*.png" --hold 12 --fps 24 --out cut.mp4
+  ba edit build --project . --out cut.mp4
+  Native labeled contact sheet: ba edit sheet --project . --images "frames/*.png" --cols 3 --rows 3 --labels --out sheet.png
+  ba edit sheet --project . --out sheet.png
   ba edit stem set --project reel --id vo --role dialogue --source voice.wav --at 24000
   ba edit stem set --project reel --id bed --role music --source music.wav --at 0 --gain-db -3 --fade-in-ms 10 --fade-out-ms 12 --duck-by vo --duck-db -18
   ba edit stem remove --project reel --id bed
   ba edit master --project reel --lufs -16 --true-peak -1.5
-
-Overlays & takes (never delete an existing project directory between retakes):
   ba edit overlay set --project reel --id card --path card.png --start 240 --end 312 --fade-in 6 --fade-out 6 --z 10
   ba edit overlay remove --project reel --id card
   ba edit sync --project reel --pick-latest
   ba edit take pick --project reel --shot impact --take hot
-
-Verify, inspect & export:
   ba edit verify --project reel --stems
   ba edit inspect --project reel --audio shot.mp4
   ba edit inspect --project reel --mix --meter
   ba edit export --project reel --out check --audio-only --stems vo,bed
   ba edit export --project reel --out take_pkg --format take
+  Paths are project-relative (use --project . for cwd-relative paths; defaults 1920x1080, 24 fps); audio positions are 48 kHz sample frames (48/ms); roles: dialogue, music, sfx, ambience.
+  build publishes verified faststart MP4 (H.264/HEVC + 48 kHz AAC) and reuses unchanged GOPs and audio.
+  Never delete an existing ba edit project between retakes; keep history and caches. Pass --rev N to replace a conform or pin a revision.
+  render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take; ba edit sync imports complete takes.
+  For verified render reuse set the same absolute BAKU_FRAME_STORE before daemon and editor start. MCP: ba mcp --edit DIR. See ba edit --help and ba edit help mix for FX/automation details.
 "##;
 
-const RUN: &str = r##"run — Blood 0.0.23 and JavaScript workflows
+const RUN: &str = r##"run — Blood 0.0.26 and JavaScript workflows
 Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
-  Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
+  Compiles Blood 0.0.26 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
   Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
   JavaScript runs in native ba-core by default. Use --daemon for the bpy-compatible
@@ -783,6 +835,12 @@ Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
     --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)
     --no-qa                  Omit inline QA from output
 
+
+  Native video & contact sheets (ba edit):
+    ba edit conform --project . --images "frames/*.png" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out cut.mp4
+    ba edit sheet --project . --images "frames/*.png" --cols 3 --labels --out sheet.png
+    ba edit build --project . --out cut.mp4
+    --images accepts a glob or directory; on sheet, omit --images to tile project frames.
 
 Examples:
   ba run scene.blood --preset workbench --render out.png
@@ -885,7 +943,35 @@ CLOUD & MIXED RENDERS (local CLI only)
     ba [--session NAME] worker invite [--lifetime SECONDS]   # ticket on private stdout pipe; 32-hex ID on stderr for --invite
     ba worker join --token --ephemeral                       # reads BAKU_JOIN_TOKEN or private stdin pipe
 
-  BA_EXTENSIONS_DIR is read when a session starts; restart the session to change local extensions.
+AUTOMATIC SINGLE-UPLOAD + P2P EXTENSION SHARING
+  Scenes, caches, local extensions, and required native v2 extensions upload at most once from Home
+  and distribute P2P across workers. Saved .blend files carry self-describing extension provenance
+  verified at farm preflight.
+    ba farm ext add ID --source PATH|URL [--target TRIPLE|source] [--sha256 HEX] [--blake3 HEX]
+    ba farm ext list
+    ba farm ext rm ID [--target TRIPLE|source]
+  URL extension sources (.baext, .tar, .tar.gz, .tar.zst, .git) are fetched directly by ONE worker
+  pod per target triple (0 bytes through Home), verified against optional #sha256=/--sha256 or
+  #blake3=/--blake3 (64 ASCII hex chars; --sha256/--blake3 require an http:// or https:// --source),
+  compiled natively with Blood on the pod when source-only, and fanned out pod-to-pod via P2P to all
+  sibling pods. $BAKU_EXT_REGISTRY_URL is also consulted for automatic resolution.
+  Per-run override: repeatable `--ext-source <id>=https://.../ext.tar.zst#sha256=<64hex>` (or local
+  PATH) on `ba run --cloud-only`, `ba farm up`, and `ba render.sequence`; also `<id>@<target>=...`
+  and `#blake3=<64hex>`.
+  Local --ext-source directories and shared project assets in `ba run --cloud-only` are chunked on
+  file boundaries and uploaded at most once from Home; subsequent or parallel shots on other pods
+  (including separate `--session s1` / `--session s2` sharing the default BAKU_RUNTIME_DIR Home
+  broker) pull cached BLAKE3 chunks pod-to-pod via P2P. Keep BAKU_RUNTIME_DIR shared (the default)
+  across `--session s1` and `--session s2` so they share the singleton Home broker, remote extension
+  cache, and pod-to-pod CAS pool.
+  Multi-cluster locality: set BAKU_CLUSTER_ID (e.g. lan, cloud:runpod:us-east, cloud:voyager:eu-west,
+  or BAKU_CLOUD_PROVIDER + BAKU_CLOUD_REGION) or "cluster_id" in farm-policy.json for hierarchical
+  fan-out (intra-cluster first, DC-to-DC via one gateway per cluster second, at most 1x upload from
+  Home's WAN). Dynamic CAS budget: workers size their chunk cache to min(70% of available disk,
+  disk - 4 GiB headroom) with no fixed 32 GiB cap; override with cache_budget_gb in farm-policy.json
+  or BAKU_FARM_CACHE_GB.
+  --require-extensions (default) requires live native v2 extensions on workers; --bake-actors opts into baking evaluated actor geometry instead.
+  BA_EXTENSIONS_DIR is read only when a session starts; start or restart a named session to load a different extension build.
 
 More: ba farm --help | ba worker --help | ba describe render.sequence --full | ba guide scene | all
 "##;

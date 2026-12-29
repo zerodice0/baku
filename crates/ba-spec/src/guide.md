@@ -10,7 +10,7 @@ Model
   Preview render.contact_sheet {path:"check.png",frames:[1,18,36],preset:"workbench"}.
   One warm native engine per daemon session, compatible with Blender 5.3 .blend files.
   Open a .blend once, edit the live scene, save, render, and look at the images.
-  Blood 0.0.23: ba run scene.blood or program.run. Pass code or path defining
+  Blood 0.0.26: ba run scene.blood or program.run. Pass code or path defining
   pub fn run(s: baku.Scene); edits execute atomically in place with rollback on failure.
   Optional rendered previews attach automatically. See ba describe program.run --full.
   JavaScript: ba script or script.run (D = bpy.data, C = bpy.context; no Python).
@@ -357,11 +357,12 @@ extensions
   Native ABI v3 CLI: ba ext <native-list|call|state-get|state-set>.
 
 edit
-  Use ba edit for all PNG/EXR cuts, holds, contact sheets, multi-stem audio mixing, BS.1770-4 mastering, MP4 output and media inspection (no external tools or raw JSON needed):
-  ba edit conform --project reel --images "frames/*.png" --hold 12 --fps 24 --size 1280x720 --audio track.wav --fade-out-ms 25 --lufs -16 --out shot.mp4
-  ba edit build --project reel --out shot.mp4
-  ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
-  ba edit sheet --project reel --out contact.png
+  Use ba edit for all PNG/EXR cuts, holds, contact sheets, multi-stem audio mixing, BS.1770-4 mastering, MP4 output and media inspection with typed flags:
+  Native MP4 assembly: ba edit conform --project . --images "frames/*.png" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out cut.mp4
+  ba edit conform --project . --images "frames/*.png" --hold 12 --fps 24 --out cut.mp4
+  ba edit build --project . --out cut.mp4
+  Native labeled contact sheet: ba edit sheet --project . --images "frames/*.png" --cols 3 --rows 3 --labels --out sheet.png
+  ba edit sheet --project . --out sheet.png
   ba edit stem set --project reel --id vo --role dialogue --source voice.wav --at 24000
   ba edit stem set --project reel --id bed --role music --source music.wav --at 0 --gain-db -3 --fade-in-ms 10 --fade-out-ms 12 --duck-by vo --duck-db -18
   ba edit stem remove --project reel --id bed
@@ -658,7 +659,7 @@ JS
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
-  program_run: Blood 0.0.23 (pub fn run(s: baku.Scene)), code or path with optional render/views/size/spp/device.
+  program_run: Blood 0.0.26 (pub fn run(s: baku.Scene)), code or path with optional render/views/size/spp/device.
   One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.
   In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
