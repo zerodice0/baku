@@ -228,7 +228,7 @@ pub(super) struct ViewData {
     duplicate_bases: FxHashMap<u64, Vec<u64>>,
     selected: BTreeMap<usize, u64>,
     positions: FxHashMap<u64, usize>,
-    next_position: usize,
+    order: Vec<u64>,
 }
 
 impl ViewData {
@@ -265,6 +265,29 @@ impl ViewData {
             }
         } else if self.bases.get(&object) == Some(&base) {
             self.bases.remove(&object);
+        }
+    }
+    fn record_base(&mut self, base: u64, position: Option<usize>) -> usize {
+        let position = if let Some(position) = position {
+            self.order[position] = base;
+            position
+        } else {
+            let position = self.order.len();
+            self.order.push(base);
+            position
+        };
+        self.positions.insert(base, position);
+        position
+    }
+    fn compact_order(&mut self) {
+        let selected = std::mem::take(&mut self.selected);
+        self.order.retain(|&base| base != 0);
+        for (i, &base) in self.order.iter().enumerate() {
+            let position = self.positions.get_mut(&base).unwrap();
+            if selected.contains_key(position) {
+                self.selected.insert(i, base);
+            }
+            *position = i;
         }
     }
     fn is_selected(&self, base: u64) -> bool {
@@ -347,8 +370,7 @@ fn scan_view(value: Value<'_>) -> ViewData {
     let mut flag_layout = None;
     for base in value.list("object_bases") {
         let old = base.old();
-        data.positions.insert(old, data.next_position);
-        data.next_position += 1;
+        data.record_base(old, None);
         let object = match *object_offset.get_or_insert_with(|| base.path_offset("object").map(|(offset, _)| offset)) {
             Some(offset) => base.ptr_at(offset),
             None => base.ptr("object"),
@@ -555,13 +577,7 @@ impl DomCache {
                     handled.insert(*view_layer);
                     if let Some(entry) = inner.views.get_mut(view_layer) {
                         let entry = Arc::make_mut(entry);
-                        let position = prior_base_positions.remove(&(*view_layer, *base))
-                            .unwrap_or_else(|| {
-                                let position = entry.next_position;
-                                entry.next_position += 1;
-                                position
-                            });
-                        entry.positions.insert(*base, position);
+                        let position = entry.record_base(*base, prior_base_positions.remove(&(*view_layer, *base)));
                         entry.add_base(*object, *base);
                         if *selected {
                             entry.selected.insert(position, *base);
@@ -578,6 +594,7 @@ impl DomCache {
                         let bases = Arc::make_mut(entry);
                         if let Some(position) = bases.positions.remove(base) {
                             bases.selected.remove(&position);
+                            bases.order[position] = 0;
                             // A retargeted Base stays where it was in the list.
                             prior_base_positions.insert((*view_layer, *base), position);
                         }
@@ -589,6 +606,14 @@ impl DomCache {
                     inner.object_collections.clear();
                     inner.object_collections_complete = false;
                 }
+            }
+        }
+        // A remove/add pair can reuse its old slot until all CacheOps have been applied.
+        for (layer, _) in prior_base_positions.into_keys() {
+            if let Some(view) = inner.views.get_mut(&layer)
+                && view.order.len() - view.positions.len() > view.positions.len()
+            {
+                Arc::make_mut(view).compact_order();
             }
         }
         for &(key, kind) in changed {

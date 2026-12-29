@@ -265,7 +265,7 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn is_dirty(&self, engine: &NativeEngine) -> Option<bool> {
-        Some(self.state.dirty || engine.diff(&self.clean).authored_changed)
+        Some(self.state.dirty || engine.authored_changed_since(&self.clean))
     }
 
     fn media_imported(&mut self, engine: &NativeEngine, path: Option<&Path>) {

@@ -317,6 +317,30 @@ impl SessionManager {
         Self::new(None, BaConfig::default())
     }
 
+    /// Look up an existing daemon without loading startup configuration or
+    /// creating directories. Use the normal supervisor for a missing or
+    /// non-private runtime directory, and whenever a daemon must start.
+    pub fn for_existing(runtime_dir: Option<PathBuf>) -> Option<Self> {
+        let manager = Self::assemble(runtime_dir, BaConfig::default());
+        for dir in [
+            &manager.runtime_root, &manager.sessions_dir, &manager.sockets_dir,
+            &manager.logs_dir, &manager.locks_dir,
+        ] {
+            let meta = std::fs::symlink_metadata(dir).ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != crate::paths::effective_uid() || meta.mode() & 0o777 != 0o700 {
+                    return None;
+                }
+            }
+        }
+        Some(manager)
+    }
+
     fn assemble(runtime_dir: Option<PathBuf>, config: BaConfig) -> Self {
         let runtime_root = resolve_runtime_root(runtime_dir.as_deref());
         let shader_cache = ShaderCache::resolve(&config, &runtime_root);

@@ -885,7 +885,7 @@ struct WatchTask {
     cancel: Option<CancelCheck>,
     budget: Arc<Budget>,
     suspender: Suspender,
-    state: Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>,
+    state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 struct WatchWorker {
@@ -933,13 +933,13 @@ impl WatchWorker {
                             .unwrap_or(Duration::ZERO)
                             .clamp(WATCH_FLOOR, WATCH_SLICE);
                         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard != 0 {
+                        if *guard {
                             break;
                         }
                         let (guard, _) = cvar
-                            .wait_timeout(guard, wait)
+                            .wait_timeout_while(guard, wait, |done| !*done)
                             .unwrap_or_else(|e| e.into_inner());
-                        if *guard != 0 {
+                        if *guard {
                             break;
                         }
                         drop(guard);
@@ -949,9 +949,6 @@ impl WatchWorker {
                             break;
                         }
                     }
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = 2;
-                    cvar.notify_all();
                 }
             })
             .map_err(|error| {
@@ -968,7 +965,7 @@ impl WatchWorker {
 /// Stops the run at its next step once it is cancelled or its budget is spent. The program
 /// computes on the session's thread, so only another thread can interrupt it.
 struct Watch {
-    state: Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>,
+    state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl Watch {
@@ -977,7 +974,7 @@ impl Watch {
         budget: Arc<Budget>,
         suspender: Suspender,
     ) -> Result<Self, CommandError> {
-        let state = Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
+        let state = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         // The outer watchdog may still be waiting for its VM to return from this host call.
         let worker = if super::scope::nested_script() { &OPEN_TEXT_WATCH_WORKER } else { &WATCH_WORKER };
         worker.with(|slot| -> Result<(), CommandError> {
@@ -1014,13 +1011,10 @@ impl Drop for Watch {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard == 0 {
-            *guard = 1;
-            cvar.notify_all();
-        }
-        while *guard != 2 {
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
+        // The Program has returned and its suspender can only address this
+        // run. Do not wait for the watchdog thread to acknowledge completion.
+        *guard = true;
+        cvar.notify_one();
     }
 }
 
@@ -1921,8 +1915,12 @@ fn after_run(
     rollback: bool,
 ) -> Result<Value, CommandError> {
     let changed = |run: &Run<'_>| {
-        super::changes::describe(checkpoint.document(), run.engine.document(), 10)
-            .unwrap_or_else(unchanged)
+        let (before, after) = (checkpoint.document(), run.engine.document());
+        if std::ptr::eq(before, after) {
+            unchanged()
+        } else {
+            super::changes::describe(before, after, 10).unwrap_or_else(unchanged)
+        }
     };
     let result = match result {
         Ok(mut value) if !rollback => {
@@ -1952,7 +1950,7 @@ fn after_run(
         Default::default()
     });
     // A file put back can change what the document evaluates to without changing its bytes.
-    let authored_changed = restore_document && run.engine.authored_changed_since(checkpoint);
+    let authored_changed = restore_document && result.is_ok() && run.engine.authored_changed_since(checkpoint);
     let restoring = restore_document && (run.touched || run.engine.changed_since(checkpoint));
     let mut rolled = restoring;
     if restoring && let Err(error) = run.engine.restore(checkpoint) {

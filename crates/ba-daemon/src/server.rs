@@ -2,7 +2,7 @@
 //! `job.wait` progress streaming (RS-15). The transport (`ba_protocol::transport`) is a
 //! Unix-domain socket on Unix and Windows.
 //!
-//! Each connection runs on its own thread; it can only *ask* the main-thread actor
+//! Each active connection runs on its own worker; it can only *ask* the main-thread actor
 //! to execute Blender work. Control-plane commands (`CommandPlane::Control` in the
 //! spec: job control, `session.ping`, `session.shutdown`, `config.get`,
 //! `config.get`) are answered here from shared state, so they stay responsive
@@ -603,8 +603,14 @@ fn respond(id: Option<String>, result: Result<Value, CommandError>, started: Ins
     }
 }
 
+struct ConnectionJob {
+    stream: Stream,
+    worker: Sender<ConnectionJob>,
+}
+
 /// Accept connections until shutdown using blocking `accept()` (zero poll latency),
-/// then join every connection thread. Shutdown wakes `accept()` via a self-connect.
+/// then join the connection workers. Keep one idle worker for consecutive short calls;
+/// long-lived and concurrent clients still get independent workers.
 pub(crate) fn accept_loop(
     listener: Listener,
     shared: Arc<Shared>,
@@ -612,19 +618,35 @@ pub(crate) fn accept_loop(
     opts: Arc<ServerOptions>,
 ) {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    let (offer, idle) = mpsc::sync_channel::<Sender<ConnectionJob>>(1);
     while !shared.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _addr)) => {
+            Ok((mut stream, _addr)) => {
                 if shared.shutdown.load(Ordering::SeqCst) {
-                    drop(stream);
                     break;
                 }
+                if let Ok(worker) = idle.try_recv() {
+                    match worker.send(ConnectionJob { stream, worker: worker.clone() }) {
+                        Ok(()) => continue,
+                        Err(mpsc::SendError(job)) => stream = job.stream,
+                    }
+                }
                 handles.retain(|handle| !handle.is_finished());
+                let (worker, jobs) = mpsc::channel();
+                let mut job = ConnectionJob { stream, worker };
                 let shared = Arc::clone(&shared);
-                let tx = tx.clone();
-                let opts = Arc::clone(&opts);
-                handles.push(thread::spawn(move || {
-                    connection_loop(stream, shared, tx, opts)
+                let (tx, opts, offer) = (tx.clone(), Arc::clone(&opts), offer.clone());
+                handles.push(thread::spawn(move || loop {
+                    connection_loop(job.stream, Arc::clone(&shared), tx.clone(), Arc::clone(&opts));
+                    // Transfer the only sender to accept_loop while idle. At shutdown
+                    // dropping the idle slot also closes this worker's receiver.
+                    if shared.shutdown.load(Ordering::SeqCst) || offer.try_send(job.worker).is_err() {
+                        break;
+                    }
+                    match jobs.recv() {
+                        Ok(next) => job = next,
+                        Err(_) => break,
+                    }
                 }));
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -636,6 +658,7 @@ pub(crate) fn accept_loop(
             }
         }
     }
+    drop(idle);
     for handle in handles {
         let _ = handle.join();
     }

@@ -879,13 +879,16 @@ pub(crate) fn reserved(g: &Globals) -> Result<bool> {
     reserved_at(&session::runtime_root(g), &g.session_name())
 }
 
+fn session_record(root: &Path, name: &str) -> Option<ba_supervisor::SessionRecord> {
+    let record = fs::read(root.join("sessions").join(format!("{name}.json"))).ok()?;
+    let record: ba_supervisor::SessionRecord = serde_json::from_slice(&record).ok()?;
+    (record.session_id == name).then_some(record)
+}
+
 fn reserved_at(root: &Path, name: &str) -> Result<bool> {
     ba_supervisor::validate_session_id(name)?;
     // These read-only probes use only the runtime paths, not daemon configuration.
-    let record = fs::read_to_string(root.join("sessions").join(format!("{name}.json")))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<ba_supervisor::SessionRecord>(&raw).ok());
-    Ok(record.is_some_and(|r| r.session_id == name)
+    Ok(session_record(root, name).is_some()
         || ba_supervisor::probe(&ba_supervisor::life_lock_path(root, name)).is_alive()
         || logical::generated(root, name).map_err(anyhow::Error::msg)?
         || logical::pending(root, name).map_err(anyhow::Error::msg)?.is_some()
@@ -1066,10 +1069,9 @@ pub fn daemon_status(g: &Globals, value: &mut Value, resolved: &session::Session
 // A name may be reused by another CLI or MCP after shutdown. Bind
 // diagnostics to the supervisor generation, never to the name alone.
 fn generation(g: &Globals) -> Option<u64> {
-    session::Paths::resolve(g.runtime_dir.as_deref())
-        .manager()
-        .read_record(&g.session_name())
-        .map(|r| r.started_at.to_bits())
+    let name = g.session_name();
+    ba_supervisor::validate_session_id(&name).ok()?;
+    session_record(&session::runtime_root(g), &name).map(|record| record.started_at.to_bits())
 }
 
 fn reason(g: &Globals) -> Result<Option<String>> {
