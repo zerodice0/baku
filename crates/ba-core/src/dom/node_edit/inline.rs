@@ -2,7 +2,7 @@
 //! inputs are all constant are folded into the value they output, and every other node feeding
 //! a shader output is copied once per group instance.
 use super::*;
-use crate::blend_bridge::{ColumnKind, FieldNode, FieldResult, evaluate_field_node};
+use crate::blend_bridge::{ColumnKind, FieldColumn, FieldNode, FieldResult, evaluate_field_node};
 
 /// The group node path leading to a tree instance.
 type Context = Vec<Handle>;
@@ -151,7 +151,7 @@ impl NativeEngine {
                 Origin::Node(..) => return Ok(None),
             };
             inputs.push((socket.old(), kind));
-            columns.push(vec![value]);
+            columns.push(FieldColumn::Single(value));
         }
         let tree = match context.last() {
             Some(&group) => self.ptr(group, "node_tree")?.ok_or_else(|| ShimError::missing("node group tree"))?,

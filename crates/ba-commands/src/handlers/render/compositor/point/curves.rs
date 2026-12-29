@@ -195,6 +195,7 @@ impl Curves {
                 m.float("clipr.xmin"),
                 m.float("clipr.xmax"),
                 extrapolate,
+                false,
             ));
         }
         let mut channels: [Curve; 4] = channels
@@ -257,7 +258,7 @@ pub(in crate::handlers::render) struct Curve {
 impl Curve {
     pub(in crate::handlers::render) fn mapping(mapping: Record<'_>, index: usize) -> Option<Self> {
         let map = mapping.field("cm")?.at(index)?;
-        let mut points = map
+        let points = map
             .array("curve")
             .take(map.int("totpoint").clamp(0, 2048) as usize)
             .map(|p| ([p.float("x"), p.float("y")], p.int("flag") as i16))
@@ -271,41 +272,34 @@ impl Curve {
             return None;
         }
         let [min, max] = [mapping.float("clipr.xmin"), mapping.float("clipr.xmax")];
-        if mapping.int("flag") & (1 << 5) != 0 {
-            let span = max.max(points.last()?.0[0]) - min.min(points.first()?.0[0]);
-            let first = points[0];
-            let last = *points.last()?;
-            if last.0[0] - span < first.0[0] {
-                points.insert(0, ([last.0[0] - span, last.0[1]], last.1));
-                points.push(([first.0[0] + span, first.0[1]], first.1));
-            }
-        }
         Some(Self::new(
             &points,
             min,
             max,
             mapping.int("flag") & (1 << 4) != 0,
+            mapping.int("flag") & (1 << 5) != 0,
         ))
     }
-    fn new(points: &[([f32; 2], i16)], min: f32, max: f32, extend: bool) -> Self {
+    fn new(points: &[([f32; 2], i16)], min: f32, max: f32, extend: bool, wrap: bool) -> Self {
         let end = points.len() - 1;
+        let min = min.min(points[0].0[0]);
+        let max = max.max(points[end].0[0]);
+        let span = max - min;
+        let shift = |[x, y]: [f32; 2], offset| [x + offset, y];
         let mut handles = Vec::with_capacity(points.len());
         let diff = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
         let add = |a: [f32; 2], b: [f32; 2], s| [a[0] + s * b[0], a[1] + s * b[1]];
         let len = |v: [f32; 2]| v[0].hypot(v[1]);
         for i in 0..=end {
             let (p, flags) = points[i];
-            let d0 = if i == 0 {
-                diff(points[1].0, p)
-            } else {
-                diff(p, points[i - 1].0)
-            };
-            let d1 = if i == end {
-                diff(p, points[end - 1].0)
-            } else {
-                diff(points[i + 1].0, p)
-            };
-            let (l0, l1) = (len(d0), len(d1));
+            let prev = i.checked_sub(1).map(|j| points[j].0)
+                .or_else(|| wrap.then(|| shift(points[end].0, -span)));
+            let next = points.get(i + 1).map(|p| p.0)
+                .or_else(|| wrap.then(|| shift(points[0].0, span)));
+            let d0 = prev.map_or_else(|| diff(points[1].0, p), |prev| diff(p, prev));
+            let d1 = next.map_or_else(|| diff(p, points[end - 1].0), |next| diff(next, p));
+            let nonzero_len = |v| { let l = len(v); if l == 0. { 1. } else { l } };
+            let (l0, l1) = (nonzero_len(d0), nonzero_len(d1));
             let t = add(add([0.; 2], d0, l0.recip()), d1, l1.recip());
             let l = len(t) * 2.5614;
             let mut h = if flags & 2 != 0 {
@@ -315,21 +309,21 @@ impl Curve {
             } else {
                 [p; 2]
             };
-            if flags & 4 != 0 && i > 0 && i < end {
+            if flags & 4 != 0 && let (Some(prev), Some(next)) = (prev, next) {
                 if d0[1] * d1[1] <= 0. {
                     h[0][1] = p[1];
                     h[1][1] = p[1];
                 } else if d0[1] > 0. {
-                    h[0][1] = h[0][1].max(points[i - 1].0[1]);
-                    h[1][1] = h[1][1].min(points[i + 1].0[1]);
+                    h[0][1] = h[0][1].max(prev[1]);
+                    h[1][1] = h[1][1].min(next[1]);
                 } else {
-                    h[0][1] = h[0][1].min(points[i - 1].0[1]);
-                    h[1][1] = h[1][1].max(points[i + 1].0[1]);
+                    h[0][1] = h[0][1].min(prev[1]);
+                    h[1][1] = h[1][1].max(next[1]);
                 }
             }
             handles.push(h);
         }
-        if end > 1 {
+        if end > 1 && !wrap {
             for (i, neighbor, hi, side) in [(0, 1, 1, 1.), (end, end - 1, 0, -1.)] {
                 if points[i].1 & 6 != 0 {
                     continue;
@@ -352,16 +346,18 @@ impl Curve {
         } else {
             [0.; 2]
         };
-        let min = min.min(points[0].0[0]);
-        let max = max.max(points[end].0[0]);
         let curve = |x: f32| {
             let i = points.partition_point(|p| p.0[0] < x);
-            if i == 0 || i > end {
+            let (a, b, mut ah, mut bh) = if i > 0 && i <= end {
+                (points[i - 1].0, points[i].0, handles[i - 1][1], handles[i][0])
+            } else if wrap && i == 0 {
+                (shift(points[end].0, -span), points[0].0, shift(handles[end][1], -span), handles[0][0])
+            } else if wrap {
+                (points[end].0, shift(points[0].0, span), handles[end][1], shift(handles[0][0], span))
+            } else {
                 let j = if i == 0 { 0 } else { end };
                 return points[j].0[1] + (x - points[j].0[0]) * slopes[usize::from(j != 0)];
-            }
-            let (a, b) = (points[i - 1].0, points[i].0);
-            let (mut ah, mut bh) = (handles[i - 1][1], handles[i][0]);
+            };
             let w = (ah[0] - a[0]).abs() + (b[0] - bh[0]).abs();
             if w > b[0] - a[0] {
                 let f = (b[0] - a[0]) / w;

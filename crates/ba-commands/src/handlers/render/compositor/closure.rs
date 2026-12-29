@@ -87,7 +87,7 @@ impl<'a> Compiler<'a> {
                 "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch"
                     if output.int("type") == 17 || output.int("type") == 18 =>
                 {
-                    let Some(socket) = self.selected_bundle_input(scope, node)? else { return Ok(None); };
+                    let Some(socket) = self.selected_switch_input(scope, node)? else { return Ok(None); };
                     input = socket;
                 }
                 "NodeCombineBundle" if !members.is_empty() => {

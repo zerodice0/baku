@@ -96,7 +96,7 @@ impl<'a> Compiler<'a> {
         Ok(bundle)
     }
 
-    pub(super) fn selected_bundle_input(
+    pub(super) fn selected_switch_input(
         &mut self, scope: usize, node: Record<'a>,
     ) -> Result<Option<Record<'a>>, CommandError> {
         let kind = node.string("idname");
@@ -117,15 +117,6 @@ impl<'a> Compiler<'a> {
             }),
             _ => socket(node, &format!("Item_{selector}")),
         })
-    }
-
-    pub(super) fn selected_bundle(
-        &mut self, scope: usize, node: Record<'a>, output: Record<'a>,
-    ) -> Result<usize, CommandError> {
-        if let Some(input) = self.selected_bundle_input(scope, node)? {
-            return self.input(scope, input, ValueType::Bundle);
-        }
-        Ok(self.default_input(output, ValueType::Bundle, ValueType::Bundle))
     }
 
     pub(super) fn bundle_item(

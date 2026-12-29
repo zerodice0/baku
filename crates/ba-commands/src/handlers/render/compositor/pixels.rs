@@ -75,6 +75,10 @@ impl GpuFootprint {
 }
 
 impl Sampling {
+    fn matches_origin(self, [x, y]: [f32; 2]) -> bool {
+        self.inverse == [[1., 0., -x], [0., 1., -y]]
+    }
+
     fn then(self, mut next: Self) -> Self {
         fn compose(a: [[f32; 3]; 2], b: [[f32; 3]; 2]) -> [[f32; 3]; 2] {
             std::array::from_fn(|i| {
@@ -110,6 +114,22 @@ pub(super) enum Data<'a> {
     Transformed(Shape, Arc<Data<'a>>, Sampling),
 }
 
+fn transformed_dimensions(shape: Shape, [[a, b, _], [c, d, _]]: [[f32; 3]; 2]) -> [f32; 2] {
+    let [w, h] = [shape.w as f32, shape.h as f32];
+    if (a - 1.).abs().max((d - 1.).abs()).max(b.abs()).max(c.abs()) < 1e-5 {
+        return [w, h];
+    }
+    // Blender floors/ceils opposite bounds independently in centered compositor space.
+    let extent = |x: f32, y: f32| {
+        let shift = x * (-w / 2.) + y * (-h / 2.);
+        let points = [shift, x * w + shift, y * h + shift, x * w + y * h + shift];
+        let low = points.into_iter().fold(f32::INFINITY, f32::min);
+        let high = points.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        (high.ceil() - low.floor()).max(1.)
+    };
+    [extent(a, b), extent(c, d)]
+}
+
 impl<'a> Data<'a> {
     pub fn owned(shape: Shape, pixels: Vec<Pixel>) -> Self {
         Self::Owned(shape, Arc::new(pixels))
@@ -136,14 +156,21 @@ impl<'a> Data<'a> {
     }
 
     pub fn pixel(&self, domain: Shape, x: usize, y: usize) -> Pixel {
+        self.pixel_in_domain(domain, [0.; 2], x, y)
+    }
+
+    pub fn pixel_in_domain(&self, domain: Shape, translation: [f32; 2], x: usize, y: usize) -> Pixel {
         match self {
             Self::Constant(c) => *c,
-            Self::Borrowed(shape, pixels) => Self::sample_centered(*shape, pixels, domain, x, y),
-            Self::Owned(shape, pixels) => Self::sample_centered(*shape, pixels, domain, x, y),
+            Self::Borrowed(shape, pixels) => Self::sample_centered(*shape, pixels, domain, translation, x, y),
+            Self::Owned(shape, pixels) => Self::sample_centered(*shape, pixels, domain, translation, x, y),
             Self::Transformed(_, source, sampling) => {
                 let (shape, pixels) = source.plane().expect("transform source plane");
-                let x = x as f32 - (domain.w as f32 - 1.) * 0.5;
-                let y = (domain.h as f32 - 1.) * 0.5 - y as f32;
+                if shape == domain && sampling.matches_origin(translation) {
+                    return pixels[y * shape.w + x];
+                }
+                let x = x as f32 - (domain.w as f32 - 1.) * 0.5 + translation[0];
+                let y = (domain.h as f32 - 1.) * 0.5 - y as f32 + translation[1];
                 let [[xx, xy, dx], [yx, yy, dy]] = sampling.inverse;
                 let (cx, cy) = if sampling.interpolation == 0 {
                     let bias = f32::EPSILON * 10_000.;
@@ -176,13 +203,16 @@ impl<'a> Data<'a> {
         }
     }
 
-    fn sample_centered(shape: Shape, pixels: &[Pixel], domain: Shape, x: usize, y: usize) -> Pixel {
-        if shape == domain {
+    fn sample_centered(shape: Shape, pixels: &[Pixel], domain: Shape, translation: [f32; 2], x: usize, y: usize) -> Pixel {
+        if shape == domain && translation == [0.; 2] {
             return pixels[y * shape.w + x];
         }
         // Blender aligns pixel centers rather than filtering across a difference in parity.
         let x = x as i64 + (shape.w as i64 - domain.w as i64 + 1).div_euclid(2);
         let y = y as i64 + (shape.h as i64 - domain.h as i64).div_euclid(2);
+        if translation != [0.; 2] {
+            return sample(pixels, shape, x as f32 + translation[0], y as f32 - translation[1], 1, [0; 2]);
+        }
         extended_index(x, shape.w, 0).zip(extended_index(y, shape.h, 0))
             .map_or([0.; 4], |(x, y)| pixels[y * shape.w + x])
     }
@@ -206,11 +236,63 @@ impl<'a> Data<'a> {
         }
     }
 
+    /// Materialize the input relative to the target domain without discarding the caller's
+    /// domain metadata. A realized source can be shared when its extent and origin match.
+    pub fn realize_in_domain(&self, shape: Shape, translation: [f32; 2]) -> Self {
+        if let Self::Transformed(_, source, sampling) = self {
+            if source.shape() == Some(shape) && sampling.matches_origin(translation) {
+                return source.as_ref().clone();
+            }
+        } else if self.shape() == Some(shape) && translation == [0.; 2] {
+            return self.clone();
+        }
+        Self::owned(shape, frame_pixels(shape, |x, y| self.pixel_in_domain(shape, translation, x, y)))
+    }
+
     pub fn transformed(&self, shape: Shape, sampling: Sampling) -> Self {
         if let Self::Transformed(_, source, prev) = self {
             Self::Transformed(shape, Arc::clone(source), prev.then(sampling))
         } else {
             Self::Transformed(shape, Arc::new(self.clone()), sampling)
+        }
+    }
+
+    pub fn transformed_to_bounds(&self, sampling: Sampling) -> Result<Self, CommandError> {
+        let (source, sampling) = match self {
+            Self::Transformed(_, source, previous) => (Arc::clone(source), previous.then(sampling)),
+            source => (Arc::new(source.clone()), sampling),
+        };
+        let [w, h] = transformed_dimensions(source.shape().expect("transform source extent"), sampling.forward);
+        Ok(Self::Transformed(Shape::new(w as u32, h as u32)?, source, sampling))
+    }
+
+    pub fn translation(&self) -> [f32; 2] {
+        match self {
+            Self::Transformed(_, _, sampling) => [sampling.forward[0][2], sampling.forward[1][2]],
+            _ => [0.; 2],
+        }
+    }
+
+    /// A realized operation domain keeps translation and resampling options, but not scale/rotation.
+    pub fn realized_domain(&self) -> Option<Sampling> {
+        let Self::Transformed(_, _, sampling) = self else { return None };
+        let [x, y] = self.translation();
+        if [x, y] == [0.; 2] && sampling.interpolation == 1 && sampling.extension == [0; 2] {
+            return None;
+        }
+        Some(Sampling {
+            inverse: [[1., 0., -x], [0., 1., -y]],
+            forward: [[1., 0., x], [0., 1., y]],
+            interpolation: sampling.interpolation,
+            extension: sampling.extension,
+            gpu_filter: None,
+        })
+    }
+
+    pub fn on_domain(self, shape: Shape, domain: Option<Sampling>) -> Self {
+        match domain {
+            Some(domain) => Self::Transformed(shape, Arc::new(self), domain),
+            None => self,
         }
     }
 
@@ -244,21 +326,8 @@ impl<'a> Data<'a> {
         match output {
             Resolution => vector(w, h),
             Dimensions => {
-                let [[a, b, _], [c, d, _]] = forward();
-                if (a - 1.).abs().max((d - 1.).abs()).max(b.abs()).max(c.abs()) < 1e-5 {
-                    vector(w, h)
-                } else {
-                    // Transform the four edge corners about the display center.
-                    // Keep the operation order of Blender's float bounds calculation.
-                    let extent = |x: f32, y: f32| {
-                        let shift = x * (-w / 2.) + y * (-h / 2.);
-                        let points = [shift, x * w + shift, y * h + shift, x * w + y * h + shift];
-                        let low = points.into_iter().fold(f32::INFINITY, f32::min);
-                        let high = points.into_iter().fold(f32::NEG_INFINITY, f32::max);
-                        (high.ceil() - low.floor()).max(1.)
-                    };
-                    vector(extent(a, b), extent(c, d))
-                }
+                let [w, h] = transformed_dimensions(resolution, forward());
+                vector(w, h)
             }
             Location => {
                 let [[_, _, x], [_, _, y]] = forward();
@@ -319,6 +388,11 @@ impl<'a> Data<'a> {
             Self::Constant(c) => vec![c; frame.len()],
             Self::Owned(shape, data) if shape == frame => Arc::unwrap_or_clone(data),
             Self::Borrowed(shape, data) if shape == frame => data.to_vec(),
+            Self::Transformed(shape, source, sampling)
+                if shape == frame && source.shape() == Some(frame) && sampling.matches_origin([0.; 2]) =>
+            {
+                Arc::unwrap_or_clone(source).into_frame(frame)
+            }
             _ => frame_pixels(frame, |x, y| self.pixel(frame, x, y)),
         }
     }
