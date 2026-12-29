@@ -530,8 +530,32 @@ impl NativeEngine {
         });
         let clipping = space.and_then(|space| viewport_clipping(self,space));
         let media = geometry.media(&snapshot)?;
+        let panorama = if !workbench && viewport.is_none() {
+            let object = scene.follow("camera");
+            let object = if object.is_none()
+                || (scene.int("r.views_format") == 1 && super::active_render_view(Some(scene)).is_some())
+            {
+                let camera_id = snapshot.render_settings().camera;
+                let camera_id = if snapshot.camera(camera_id).is_some() { Some(camera_id) }
+                    else { crate::scene::ids(&snapshot, snapshot.root_record().cameras).next() };
+                camera_id.and_then(|id| sidecar.blend().ids("OB")
+                    .find(|ob| ob.int("type") == 11 && sidecar.object_key(ob.old()) == id))
+                    .or(object)
+            } else { object };
+            object.and_then(|ob| ob.follow("data"))
+                .filter(|data| data.ty() == "Camera" && data.int("type") == 2)
+                .map(|data| {
+                    let data = sidecar.blend().get(data.old()).unwrap_or(data);
+                    let aspect = scene.int("r.xsch") as f32 / scene.int("r.ysch") as f32;
+                    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { width as f32 / height as f32 };
+                    let overscan = if scene.int("eevee.flag") & (1 << 21) != 0 { scene.float("eevee.overscan") / 100.0 } else { 0.0 };
+                    let pixel_aspect = scene.float("r.xasp") / scene.float("r.yasp");
+                    let pixel_aspect = if pixel_aspect.is_finite() && pixel_aspect > 0.0 { pixel_aspect } else { camera.pixel_aspect };
+                    eevee::panorama::Panorama::read(data, aspect * pixel_aspect, overscan)
+                })
+        } else { None };
         eevee::timings::report("lower",lower_started);
-        let film = eevee::render(&geometry.mesh,&snapshot,ids,&materials,camera,eevee::Options {
+        let options = eevee::Options {
             size:[width as usize,height as usize],samples,gpu,workbench:look.as_ref(),groups,
             transparent: transparent || paint_capture || scene.int("r.alphamode") == 1,
             hash_stroke_alpha:false,
@@ -561,7 +585,15 @@ impl NativeEngine {
             filter_radius: scene.float("r.gauss"),
             // The film uses squared exposure for its luma weight, not display exposure gain.
             exposure: scene.float("view_settings.exposure").powi(2),
-        }, &sidecar, cancelled)?;
+        };
+        let mut cancelled = cancelled;
+        let film = if let Some(panorama) = panorama {
+            panorama.render(camera, options, |camera, options, samples| {
+                eevee::render_sampled(&geometry.mesh, &snapshot, ids, &materials, camera, options, &sidecar, &mut cancelled, samples)
+            })?
+        } else {
+            eevee::render(&geometry.mesh, &snapshot, ids, &materials, camera, options, &sidecar, &mut cancelled)?
+        };
         let mut out = RenderOutput {
             width, height, rgba: Vec::new(), depth: film.depth, linear: film.pixels,
             frame: snapshot.root_record().frame, revision: snapshot.revision(), samples: film.samples,

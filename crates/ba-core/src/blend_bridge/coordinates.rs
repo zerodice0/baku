@@ -319,7 +319,7 @@ fn sdna_field_rgba<'a>(
     field_rgba(file, value, field)
 }
 
-fn find_rgba_property<'a>(
+pub(crate) fn find_rgba_property<'a>(
     file: &'a Blend<'a>,
     id: BlendValue<'a>,
     name: &str,
@@ -372,6 +372,10 @@ pub(super) fn describe(
             let storage = file.get(n.old)?.follow("storage")?;
             let name = storage.string("name");
             match storage.int("type") {
+                4 if eevee => Some(attribute_definition(
+                    format!("{}{name}", crate::eevee::LIGHT_ATTRIBUTE_PREFIX),
+                    [0.0; 3], 0.0,
+                )),
                 // Cycles uses the unqualified geometry attribute for Light.
                 0 | 4 => Some(
                     Definition::new("attribute")

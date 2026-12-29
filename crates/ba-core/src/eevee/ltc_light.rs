@@ -28,13 +28,13 @@ fn lookup<const N: usize>(offset: usize, u: f32, v: f32) -> [f32; N] {
     })
 }
 
-struct Ltc {
+pub(super) struct Ltc {
     inverse: Mat3,
     attenuation: f32,
 }
 
 impl Ltc {
-    fn new(n: Vec3, view: Vec3, glossy: bool, roughness: f32) -> Self {
+    fn new(n: Vec3, view: Vec3, glossy: Option<(f32, f32)>) -> Self {
         let cosine = n.dot(view);
         let (x, y) = if cosine > 0.999999 {
             super::lighting_nodes::basis(n)
@@ -43,12 +43,21 @@ impl Ltc {
             if tangent != Vec3::ZERO { (tangent,n.cross(tangent)) } else { super::lighting_nodes::basis(n) }
         };
         let basis = Mat3::from_cols(x, y, n).transpose();
-        if !glossy {
+        let Some((roughness, lookup_cosine)) = glossy else {
             return Self { inverse: basis, attenuation: 1. };
-        }
-        let [a, b, c, d] = lookup::<4>(0, roughness, (1. - cosine).clamp(0., 1.).sqrt());
+        };
+        let [a, b, c, d] = lookup::<4>(0, roughness, (1. - lookup_cosine).clamp(0., 1.).sqrt());
         let matrix = Mat3::from_cols(Vec3::new(a, 0., b), Vec3::Y, Vec3::new(c, 0., d));
         Self { inverse: matrix * basis, attenuation: ((roughness - 0.15) * 2.5).clamp(0., 1.) }
+    }
+
+    /// Blender 5.3's transmission LTC orients its frame with the view
+    /// refracted at the first interface, not the original camera vector.
+    pub(super) fn transmission(n: Vec3, view: Vec3, ior: f32, eta: f32, roughness: f32) -> Self {
+        let (cosine, perceived) = if ior == 0. { (n.dot(view), roughness) } else {
+            ((-n).dot(super::refraction::refract(-view,n,eta)), super::refraction_roughness(roughness,ior))
+        };
+        Self::new(-n,view,Some((perceived,cosine)))
     }
 
     fn apply(&self, direction: Vec3, normal: Vec3, radius: f32, avg: Vec3, form: f32) -> f32 {
@@ -145,9 +154,13 @@ fn disk(center: Vec3, u: Vec3, v: Vec3) -> (Vec3, f32) {
 pub(super) fn evaluate(center: Vec3, u: Vec3, v: Vec3, n: Vec3, view: Vec3,
     roughness: Option<f32>, rectangle: bool,
 ) -> f32 {
+    let ltc = Ltc::new(n, view, roughness.map(|value| (value, n.dot(view))));
+    evaluate_in_frame(center,u,v,&ltc,rectangle)
+}
+
+pub(super) fn evaluate_in_frame(center: Vec3, u: Vec3, v: Vec3, ltc: &Ltc, rectangle: bool) -> f32 {
     let distance = center.length();
     if distance == 0. || u == Vec3::ZERO || v == Vec3::ZERO { return 0.; }
-    let ltc = Ltc::new(n, view, roughness.is_some(), roughness.unwrap_or(0.));
     let direction = center / distance;
     let normal = u.cross(v).normalize_or_zero();
     let (avg, factor, radius) = if rectangle {
