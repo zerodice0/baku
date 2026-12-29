@@ -2495,12 +2495,59 @@ mod tests {
                 state ^= state << 5;
                 state
             };
-            let mut order = [0, 1, 2, 3, 4];
+            let mut order = [0, 1, 2, 3, 4, 5];
             for i in (1..order.len()).rev() {
                 order.swap(i, next() as usize % (i + 1));
             }
             for step in order {
                 let cp = e.checkpoint();
+                if step >= 4 {
+                    let collection = e.object_collections(source)?[0];
+                    let shared = e.ptr(source, "data")?.unwrap();
+                    let (copy, child, constraint) = e.defer_edit_no_flush(|e| {
+                        let copy = e.copy_id(source)?;
+                        if step == 5 {
+                            let mesh = e.copy_id(shared)?;
+                            e.set_ptr(copy, "data", Some(mesh))?;
+                        }
+                        e.link_object(collection, copy)?;
+                        assert!(e.collection_contains_object(collection, copy)?);
+                        assert!(e.link_object(collection, copy).is_err());
+                        let child = e.create_object("Duplicate Child", None)?;
+                        e.set_ptr(child, "parent", Some(copy))?;
+                        let constraint = if step == 5 {
+                            let forward = e.create_constraint(copy, "COPY_LOCATION", "Track child")?;
+                            e.set_ptr(forward, "target", Some(child))?;
+                            let backward = e.create_constraint(child, "COPY_LOCATION", "Track copy")?;
+                            e.set_ptr(backward, "target", Some(copy))?;
+                            Some(backward)
+                        } else {
+                            None
+                        };
+                        Ok((copy, child, constraint))
+                    })?;
+                    e.validate_command_edits(&cp)?;
+                    e.check_incremental_evaluation_for_test()?;
+                    e.editor_undo_push()?;
+                    let cp = e.checkpoint();
+                    e.defer_edit_no_flush(|e| e.remove_objects_unlinking(&[copy]).map(drop))?;
+                    e.validate_command_edits(&cp)?;
+                    assert_eq!(e.ptr(child, "parent")?, None);
+                    if let Some(constraint) = constraint {
+                        assert_eq!(e.ptr(constraint, "target")?, None);
+                    }
+                    e.check_incremental_evaluation_for_test()?;
+                    e.editor_undo_push()?;
+                    assert!(e.editor_undo_step(false)?);
+                    assert_eq!(e.ptr(child, "parent")?, Some(copy));
+                    e.check_incremental_evaluation_for_test()?;
+                    assert!(e.editor_undo_step(true)?);
+                    assert_eq!(e.ptr(child, "parent")?, None);
+                    e.check_incremental_evaluation_for_test()?;
+                    e.remove_objects_unlinking(&[child])?;
+                    e.editor_undo_push()?;
+                    continue;
+                }
                 e.defer_edit_no_flush(|e| match step {
                     0 => e.set_vec(source, "location", &[(next() % 8) as f32 + 1., 0., 0.]),
                     1 => e.set_ptr(source, "parent", Some(node)),
@@ -2510,16 +2557,7 @@ mod tests {
                         e.object_select_all_view(layer, None, "INVERT")?;
                         Ok(())
                     }
-                    _ => {
-                        let memberships = e.object_collections(source)?;
-                        let collection = memberships[0];
-                        let copy = e.copy_id(source)?;
-                        e.link_object(collection, copy)?;
-                        assert!(e.collection_contains_object(collection, copy)?);
-                        assert!(e.link_object(collection, copy).is_err());
-                        e.remove_objects_unlinking(&[copy])?;
-                        Ok(())
-                    }
+                    _ => unreachable!()
                 })?;
                 e.validate_command_edits(&cp)?;
                 e.check_incremental_evaluation_for_test()?;

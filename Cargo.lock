@@ -334,7 +334,6 @@ dependencies = [
  "flate2",
  "glam 0.30.10",
  "im",
- "memchr",
  "openusd",
  "rayon",
  "robust",

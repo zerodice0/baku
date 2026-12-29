@@ -7,7 +7,7 @@
 //! never loaded.
 use super::*;
 use ba_blend::{Blend, Value as Record};
-use ba_core::dom::NativeEngine;
+use ba_core::dom::{Checkpoint, NativeEngine};
 use std::io::Read;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,7 @@ struct Found {
     unverified: BTreeSet<String>,
     has_cache: bool,
     live_cache: Option<String>,
+    simulation_objects: Option<usize>,
 }
 
 fn library_hash(path: &Path) -> Option<String> {
@@ -173,10 +174,27 @@ fn is_simulation_modifier_type(ty: i64) -> bool {
     matches!(ty, 10 | 19..=22 | 26 | 39 | 40 | 46 | 52 | 56)
 }
 
+fn object_simulation(object: Record<'_>) -> (bool, bool) {
+    let mut next = object.ptr("modifiers.first");
+    if next == 0 { return (false, true); }
+    let mut local = true;
+    for modifier in object.list("modifiers") {
+        local &= object.has_local_block(modifier.old());
+        if is_simulation_modifier_type(modifier.int("modifier.type")) {
+            return (true, local);
+        }
+        next = modifier.ptr_at(0);
+    }
+    // A missing or cyclic link is not a proof of locality. Keep the full
+    // walk for that file, including Blender's global-address fallback.
+    (false, local && next == 0)
+}
+
 fn scan(
     eng: &NativeEngine,
     blend: &Path,
     skip_targets: Option<&serde_json::Value>,
+    cached_simulations: Option<usize>,
 ) -> Result<Found, String> {
     let mut found = Found {
         libraries: scan_libraries(eng, blend)?,
@@ -223,14 +241,14 @@ fn scan(
         }
     }
 
-    for ob in file.ids("OB") {
-        for md in ob.list("modifiers") {
-            let ty = md.int("modifier.type");
-            if is_simulation_modifier_type(ty) {
-                found.has_cache = true;
-            }
-        }
-    }
+    let (simulations, local) = cached_simulations.map_or_else(|| {
+        file.ids("OB").fold((0, true), |(count, local), object| {
+            let (has_simulation, object_local) = object_simulation(object);
+            (count + usize::from(has_simulation), local && object_local)
+        })
+    }, |count| (count, true));
+    found.has_cache = simulations != 0;
+    found.simulation_objects = local.then_some(simulations);
 
     if let Ok(raw_json) = eng.external_paths_json()
         && let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw_json)
@@ -270,19 +288,52 @@ impl Inputs {
     }
 
     pub fn imported(&mut self, eng: &NativeEngine) -> Result<(), CommandError> {
-        self.rescan(eng, Boundary::Import)
+        self.rescan(eng, Boundary::Import, None)
     }
 
     pub fn refresh(&mut self, eng: &NativeEngine) -> Result<(), CommandError> {
-        self.rescan(eng, Boundary::Refresh)
+        self.rescan(eng, Boundary::Refresh, None)
     }
 
-    fn rescan(&mut self, eng: &NativeEngine, boundary: Boundary) -> Result<(), CommandError> {
+    /// The file inventory and receipts still use the normal refresh rules.
+    /// Owner-local modifier lists only need inspecting on touched objects.
+    pub(crate) fn refresh_after(&mut self, eng: &NativeEngine, before: &Checkpoint) -> Result<(), CommandError> {
+        let simulations = (|| {
+            let (generation, mut count) = self.simulation_objects?;
+            if generation != before.doc_generation()
+                || self.blend.as_deref().unwrap_or(Path::new("")) != Path::new(&eng.file_path())
+            {
+                return None;
+            }
+            let current = eng.document();
+            let previous = before.document();
+            let simulation = |file: &Blend<'_>, owner| {
+                if file.id_block_meta(owner).is_some_and(|meta| meta.code == *b"OB\0\0")
+                    && let Some(object) = file.get(owner)
+                {
+                    let (found, local) = object_simulation(object);
+                    return local.then_some(found);
+                }
+                Some(false)
+            };
+            for owner in current.touched_owners_since(previous)? {
+                let had = simulation(previous, owner)? as isize;
+                let has = simulation(current, owner)? as isize;
+                count = count.checked_add_signed(has - had)?;
+            }
+            Some(count)
+        })();
+        self.rescan(eng, Boundary::Refresh, simulations)
+    }
+
+    fn rescan(&mut self, eng: &NativeEngine, boundary: Boundary, simulations: Option<usize>) -> Result<(), CommandError> {
         let blend = PathBuf::from(eng.file_path());
+        self.simulation_objects = None;
         self.inspection_error = Some("Could not resolve external render inputs".into());
-        let found = scan(eng, &blend, None)
+        let found = scan(eng, &blend, None, simulations)
             .map_err(invalid)
             .inspect_err(|e| self.inspection_error = Some(e.message.clone()))?;
+        self.simulation_objects = found.simulation_objects.map(|count| (eng.doc_generation(), count));
         self.adopt(blend, found, boundary);
         self.inspection_error = None;
         Ok(())
@@ -321,7 +372,7 @@ impl Inputs {
             return Ok(());
         }
         let blend = PathBuf::from(engine.file_path());
-        let found = scan(engine, &blend, Some(targets)).map_err(invalid)?;
+        let found = scan(engine, &blend, Some(targets), None).map_err(invalid)?;
         let mut inputs = self.clone();
         inputs.adopt(blend, found, Boundary::Refresh);
         inputs.verify_render()
@@ -414,6 +465,81 @@ mod tests {
         inputs.refresh(&eng).unwrap();
         inputs.verify_render().unwrap();
         inputs.verify_libraries().unwrap();
+    }
+
+    fn compare_incremental_refresh(inputs: &mut Inputs, engine: &NativeEngine, before: &Checkpoint) {
+        let describe = |e: CommandError| (e.code, e.message, e.details);
+        let mut full = inputs.clone();
+        assert_eq!(inputs.refresh_after(engine, before).map_err(describe), full.refresh(engine).map_err(describe));
+        assert_eq!(inputs.files, full.files);
+        assert_eq!(inputs.labels, full.labels);
+        assert_eq!(inputs.libraries, full.libraries);
+        assert_eq!(inputs.unverified, full.unverified);
+        assert_eq!(inputs.simulation_objects, full.simulation_objects);
+        assert_eq!(inputs.has_cache(), full.has_cache());
+        assert_eq!(inputs.verify_render().map_err(describe), full.verify_render().map_err(describe));
+        assert_eq!(inputs.verify_libraries().map_err(describe), full.verify_libraries().map_err(describe));
+    }
+
+    #[test]
+    fn local_modifier_refresh_preserves_file_receipts_and_follows_undo_and_relative_paths() {
+        use ba_core::dom::{Kind, ResetSpec};
+        let work = tempfile::tempdir().unwrap();
+        let base = work.path().join("shot");
+        let alternate = work.path().join("alternate");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        let tex = base.join("input.png");
+        std::fs::write(&tex, b"loaded bytes").unwrap();
+        std::fs::write(alternate.join("input.png"), b"different root").unwrap();
+
+        let factory = ResetSpec { factory: true, ..Default::default() }.encode().unwrap();
+        let mut eng = NativeEngine::from_bytes(&factory).unwrap();
+        eng.file_set_filepath(Some(base.join("shot.blend").to_str().unwrap())).unwrap();
+        let img = eng.create(Kind::Image, "External").unwrap();
+        eng.set_image_filepath(img, "//input.png").unwrap();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.editor_undo_push().unwrap();
+
+        let mut inputs = Inputs::default();
+        inputs.rebase(&eng).unwrap();
+        assert!(inputs.verify_render().is_ok());
+        assert!(!inputs.has_cache());
+
+        let before = eng.checkpoint();
+        let cloth = eng.create_modifier(cube, "CLOTH", "Local Cloth").unwrap();
+        compare_incremental_refresh(&mut inputs, &eng, &before);
+        assert!(inputs.has_cache());
+        eng.editor_undo_push().unwrap();
+        let with_cloth = eng.checkpoint();
+
+        std::fs::write(&tex, b"modified file bytes").unwrap();
+        eng.set_vec(cube, "location", &[1., 2., 3.]).unwrap();
+        compare_incremental_refresh(&mut inputs, &eng, &with_cloth);
+        assert!(inputs.verify_render().is_err());
+
+        let before = eng.checkpoint();
+        eng.remove_modifier(cube, cloth).unwrap();
+        compare_incremental_refresh(&mut inputs, &eng, &before);
+        assert!(!inputs.has_cache());
+        eng.editor_undo_push().unwrap();
+
+        let before = eng.checkpoint();
+        assert!(eng.editor_undo_step(false).unwrap());
+        compare_incremental_refresh(&mut inputs, &eng, &before);
+        assert!(inputs.has_cache());
+        assert!(inputs.verify_render().is_err());
+
+        let before = eng.checkpoint();
+        eng.file_set_filepath(Some(alternate.join("shot.blend").to_str().unwrap())).unwrap();
+        compare_incremental_refresh(&mut inputs, &eng, &before);
+        assert_eq!(inputs.files.get(&alternate.join("input.png")), Some(&State::Unverified));
+        assert!(inputs.verify_render().is_err());
+
+        let before = eng.checkpoint();
+        eng.restore(&with_cloth).unwrap();
+        compare_incremental_refresh(&mut inputs, &eng, &before);
+        assert!(inputs.has_cache());
     }
 
     #[test]
@@ -524,7 +650,7 @@ mod tests {
             .file_set_filepath(Some(root_blend.to_str().unwrap()))
             .unwrap();
 
-        let found = scan(&patched, &root_blend, None).unwrap();
+        let found = scan(&patched, &root_blend, None, None).unwrap();
         let paths: Vec<&Path> = found.files.iter().map(|(_, p)| p.as_path()).collect();
         assert_eq!(paths, vec![normalize(tex_path).as_path()]);
     }
@@ -569,5 +695,22 @@ mod tests {
         inputs.verify_render().unwrap();
         let tracked: Vec<&Path> = inputs.paths().collect();
         assert_eq!(tracked, vec![normalize(tex_path).as_path()]);
+
+        let before = shot.checkpoint();
+        let new_tex = lib_dir.join("tex").join("paint-new.png");
+        std::fs::write(&new_tex, b"new image").unwrap();
+        master.set_image_filepath(img, "//tex/paint-new.png").unwrap();
+        master.file_save_exact(&lib_blend).unwrap();
+        compare_incremental_refresh(&mut inputs, &shot, &before);
+        assert!(inputs.verify_libraries().is_err());
+
+        let updated_bytes = std::fs::read(&lib_blend).unwrap();
+        let updated = Blend::parse(&updated_bytes).unwrap();
+        let mut reopened = NativeEngine::new().unwrap();
+        reopened.load_ids_with_source_path(&updated, lib_str, lib_str, &[img_old], ba_blend::linker::Mode::Override).unwrap();
+        inputs.rebase(&reopened).unwrap();
+        assert_eq!(inputs.paths().collect::<Vec<_>>(), vec![new_tex.as_path()]);
+        assert!(inputs.verify_libraries().is_ok());
+        assert!(inputs.verify_render().is_ok());
     }
 }
