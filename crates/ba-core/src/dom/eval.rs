@@ -105,7 +105,8 @@ pub(super) fn lower_local_edits(
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let structural = || cache.lower_object_structure(
         sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners, &edits.meshes, &edits.modifiers,
-        &edits.links, &edits.child_links, &edits.bases, edits.kind == super::LocalEditKind::Transform,
+        &edits.material_owners, &edits.links, &edits.child_links, &edits.bases,
+        edits.kind == super::LocalEditKind::Transform,
     );
     let lowered = match edits.kind {
         super::LocalEditKind::Transform => match cache.lower_transform_edits(
@@ -129,7 +130,7 @@ pub(super) fn lower_local_edits(
             edits.kind == super::LocalEditKind::ApplyModifier,
         ),
         super::LocalEditKind::Material => cache.lower_material_edits(
-            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.owners,
+            sidecar, dir, path.file_stem(), edits.base, plan_rev, &edits.material_owners,
         ),
     };
     let Some((snapshot, warnings, polygons)) = lowered? else {

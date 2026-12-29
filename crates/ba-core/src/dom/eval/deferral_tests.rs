@@ -377,6 +377,9 @@ fn apply(e: &mut NativeEngine, edit: Edit, value: usize) -> Result<()> {
 }
 
 fn assert_cold(e: &NativeEngine, seed: u32, trace: &[(Edit, usize)]) -> Result<()> {
+    assert_eq!(e.doc.has_frame_bindings(), crate::dom::frame_data::has_bindings(e.document()),
+        "frame bindings: seed={seed} trace={trace:?}");
+    e.doc.driver_state.check_owner_index(e.document());
     let actual = e.snapshot();
     let mut cold = e.doc.clone();
     cold.local_edits = None;
@@ -680,6 +683,166 @@ fn seeded_mixed_graph_matches_cold_evaluation() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn shader_and_structure_share_one_evaluation_without_a_world_read_lowering() -> Result<()> {
+    use crate::blend_bridge::EVAL_COUNTS;
+
+    for shader_first in [true, false] {
+        let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+        let material = e.create(Kind::Material, "Sweep Surface")?;
+        e.enable_nodes(material)?;
+        let cube = e.find(Kind::Object, "Cube")?;
+        let mesh = e.ptr(cube, "data")?.unwrap();
+        e.append_material(mesh, material)?;
+        let root = e.ptr(e.active_scene()?, "collection")?.unwrap();
+        e.flush_deferred_eval()?;
+        EVAL_COUNTS.with(|counts| *counts.borrow_mut() = Default::default());
+        let checkpoint = e.checkpoint();
+        e.defer_edit_no_flush(|e| {
+            if shader_first {
+                apply(e, Edit::Material, 23)?;
+                assert_eq!(e.world_matrix_columns(cube)?[12], 0.);
+                EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().material_patches, 0));
+            }
+            let copy = e.copy_id(cube)?;
+            e.link_object(root, copy)?;
+            e.set_vec(copy, "location", &[4., 2., 0.])?;
+            if !shader_first {
+                apply(e, Edit::Material, 23)?;
+            }
+            assert_eq!(&e.world_matrix_columns(copy)?[12..15], &[4., 2., 0.]);
+            assert!(e.doc.lazy.flushed.get().is_none());
+            Ok(())
+        })?;
+        e.validate_command_edits(&checkpoint)?;
+        EVAL_COUNTS.with(|counts| assert_eq!(counts.borrow().full_lowers, 0));
+        e.check_incremental_evaluation_for_test()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_binding_index_tracks_authored_edits_undo_and_rollback() -> Result<()> {
+    use crate::dom::frame_data::{BINDING_KEY, has_bindings};
+
+    let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = e.find(Kind::Object, "Cube")?;
+    let root = e.ptr(e.active_scene()?, "collection")?.unwrap();
+    let assert_index = |engine: &NativeEngine| {
+        assert_eq!(engine.doc.has_frame_bindings(), has_bindings(engine.document()));
+    };
+    assert_index(&e);
+    e.editor_undo_push()?;
+    let mut state = 317_u32;
+    for _ in 0..12 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let checkpoint = e.checkpoint();
+        e.defer_edit_no_flush(|e| {
+            e.idprop_set_bytes(cube, BINDING_KEY, &[1, 2, 3])?;
+            assert_index(e);
+            let copy = e.copy_id(cube)?;
+            e.link_object(root, copy)?;
+            e.idprop_remove(cube, BINDING_KEY)?;
+            assert_index(e);
+            if state & 1 == 0 {
+                e.remove_objects_unlinking(&[copy])?;
+            } else {
+                e.idprop_remove(copy, BINDING_KEY)?;
+            }
+            assert_index(e);
+            if state & 2 == 0 {
+                e.idprop_set_bytes(cube, BINDING_KEY, &[4, 5])?;
+                assert_index(e);
+            }
+            Ok(())
+        })?;
+        if state & 4 == 0 {
+            e.restore(&checkpoint)?;
+        } else {
+            e.editor_undo_push()?;
+            assert!(e.editor_undo_step(false)?);
+            assert_index(&e);
+            assert!(e.editor_undo_step(true)?);
+        }
+        assert_index(&e);
+    }
+    Ok(())
+}
+
+#[test]
+fn driver_owner_index_preserves_subframe_samples_through_edits() -> Result<()> {
+    let mut e = NativeEngine::from_bytes(&ResetSpec { factory: true, ..Default::default() }.encode()?)?;
+    let cube = e.find(Kind::Object, "Cube")?;
+    let source = e.create_object("Driver Source", None)?;
+    let scene = e.active_scene()?;
+    let material = e.create(Kind::Material, "Driver Surface")?;
+    e.append_material(cube, material)?;
+    let check = |e: &NativeEngine| {
+        e.doc.driver_state.check_owner_index(e.document());
+        e.doc.driver_state.check_frame_samples(e.document());
+    };
+    check(&e);
+    e.idprop_set(source, "gain", json!(2.0))?;
+    let curve = e.driver_add(cube, "location", 0)?[0];
+    let channel = e.ptr(curve, "driver")?.unwrap();
+    let variable = e.driver_variable_add(channel, "gain")?;
+    e.driver_set_target(variable, 0, Some(source), "[\"gain\"]")?;
+    e.driver_set_expression(curve, "frame + gain")?;
+    e.frame_set_subframe(4, 0.25)?;
+    check(&e);
+    assert_eq!(e.world_matrix_columns(cube)?[12], 6.25);
+    let checkpoint = e.checkpoint();
+
+    let second = e.driver_add(cube, "location", 1)?[0];
+    let channel = e.ptr(second, "driver")?.unwrap();
+    let variable = e.driver_variable_add(channel, "x")?;
+    e.driver_set_target(variable, 0, Some(cube), "location[0]")?;
+    e.driver_set_expression(second, "x * 2")?;
+    e.enable_nodes(material)?;
+    let tree = e.node_tree(material)?.unwrap();
+    let bsdf = e.find_node(tree, "Principled BSDF")?;
+    let roughness = e.find_socket(bsdf, "Roughness")?;
+    let node_curve = e.driver_add(roughness, "default_value", 0)?[0];
+    e.driver_set_expression(node_curve, "frame * 0.03125")?;
+    let world = e.ptr(scene, "world")?.unwrap();
+    e.idprop_set(world, "gain", json!(0.5))?;
+    let world_curve = e.driver_add(world, "[\"gain\"]", 0)?[0];
+    e.driver_set_expression(world_curve, "frame / 16")?;
+    for i in 0..8 {
+        let light = e.create(Kind::Light, &format!("Driver Light {i}"))?;
+        let curve = e.driver_add(light, "shadow_soft_size", 0)?[0];
+        e.driver_set_expression(curve, "frame / 16")?;
+    }
+    check(&e);
+    e.editor_undo_push()?;
+    e.set_str(source, "name", "Renamed Driver Source")?;
+    e.idprop_set(source, "gain", json!(3.0))?;
+    e.set_json(scene, "render.use_motion_blur", json!(true))?;
+    e.set_json(scene, "render.motion_blur_shutter", json!(0.5))?;
+    e.frame_set_subframe(6, 0.5)?;
+    check(&e);
+    assert_eq!(e.world_matrix_columns(cube)?[12], 9.5);
+    e.check_incremental_evaluation_for_test()?;
+
+    e.set_json(second, "mute", json!(true))?;
+    e.frame_set_subframe(7, 0.75)?;
+    check(&e);
+    assert!(e.driver_remove(world, "[\"gain\"]", 0)?);
+    e.remove_objects_unlinking(&[source])?;
+    check(&e);
+    e.editor_undo_push()?;
+    assert!(e.editor_undo_step(false)?);
+    check(&e);
+    assert!(e.editor_undo_step(true)?);
+    check(&e);
+    e.restore(&checkpoint)?;
+    check(&e);
+    assert_eq!(e.world_matrix_columns(cube)?[12], 6.25);
     Ok(())
 }
 

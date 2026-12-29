@@ -2177,6 +2177,7 @@ impl NativeEngine {
                 edits.map_or(self.doc.plan_rev, |edits| edits.base),
                 edits.map(|edits| &edits.links),
                 edits.is_some_and(|edits| edits.kind == super::LocalEditKind::LocalAnimation),
+                edits.is_some_and(|edits| edits.kind == super::LocalEditKind::Material),
                 object.old(),
             )
         {

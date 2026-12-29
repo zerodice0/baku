@@ -2,7 +2,7 @@
 
 use crate::dom::{Handle, NativeEngine, Result};
 use ba_anim::{action::Values, driver::{DriverFaults, DriverSamples, Drivers, driver_signature}};
-use ba_blend::{Blend, Value};
+use ba_blend::{Blend, Value, codec::BlockDelta};
 use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock}};
 
 /// Per authored snapshot: sharing it is safe because the document and frame
@@ -10,8 +10,56 @@ use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock}};
 #[derive(Default)]
 pub(in crate::dom) struct DriverState {
     previous: Arc<HashMap<u64, Arc<Values>>>,
-    owners: Arc<OnceLock<Vec<(u64, bool)>>>,
+    owners: Arc<OnceLock<DriverOwners>>,
     data: Mutex<FrameSamples>,
+}
+
+#[derive(Default)]
+struct DriverOwners {
+    has_driver_records: bool,
+    /// Serialized owner order is also the driver's sampling order.
+    ordered: Vec<(u64, bool)>,
+    members: std::collections::HashSet<(u64, bool)>,
+}
+
+impl DriverOwners {
+    fn owner_bits(file: &Blend<'_>, old: u64) -> [bool; 2] {
+        if file.id_block_meta(old).is_none_or(|meta| meta.code[2] != 0 || meta.old == 0) {
+            return [false; 2];
+        }
+        let has_drivers = |id: Value<'_>| id.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0);
+        let Some(id) = file.get(old) else { return [false; 2]; };
+        [has_drivers(id), id.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree").is_some_and(has_drivers)]
+    }
+
+    fn discover(file: &Blend<'_>) -> Self {
+        let Some(driver_dna) = file.dna().find("ChannelDriver") else { return Self::default(); };
+        let mut has_driver_records = false;
+        file.visit_file_owners(|_, mut records| {
+            has_driver_records |= !has_driver_records && (&mut records).any(|(row, _)| row.sdna == driver_dna);
+        });
+        let mut ordered = Vec::new();
+        if has_driver_records {
+            file.visit_file_owners(|block, _| {
+                if block.code[2] != 0 || block.old == 0 {
+                    return;
+                }
+                for (is_tree, has_drivers) in [false, true].into_iter().zip(Self::owner_bits(file, block.old)) {
+                    if has_drivers {
+                        ordered.push((block.old, is_tree));
+                    }
+                }
+            });
+        }
+        let members = ordered.iter().copied().collect();
+        Self { has_driver_records, ordered, members }
+    }
+}
+
+pub(in crate::dom) enum DriverOwnerChanges {
+    Unchanged,
+    Check(im::HashSet<u64>),
+    Rediscover,
 }
 
 #[derive(Default)]
@@ -28,15 +76,88 @@ struct OwnerSamples {
 
 impl DriverState {
     pub(in crate::dom) fn next(&self, file: &Blend<'_>) -> Self {
-        self.advance(file, false)
+        self.advance(file, false, Arc::default())
     }
 
     /// A frame-only edit keeps the driver definitions and their owners unchanged.
     pub(in crate::dom) fn next_frame(&self, file: &Blend<'_>) -> Self {
-        self.advance(file, true)
+        self.advance(file, true, Arc::clone(&self.owners))
     }
 
-    fn advance(&self, file: &Blend<'_>, same_drivers: bool) -> Self {
+    pub(in crate::dom) fn index_file(&self, file: &Blend<'_>) {
+        self.owners.get_or_init(|| DriverOwners::discover(file));
+    }
+
+    /// Only discovery is reused. Editing any value can affect a driver's
+    /// variables, so samples and fault signatures still advance normally.
+    pub(in crate::dom) fn owner_changes(&self, file: &Blend<'_>, delta: &BlockDelta) -> DriverOwnerChanges {
+        use DriverOwnerChanges::*;
+
+        let Some(index) = self.owners.get() else { return Rediscover };
+        let driver_sdna = file.dna().find("ChannelDriver");
+        if delta.added.iter().any(|row| {
+            Some(row.sdna) == driver_sdna || row.owner.is_none() && row.code == *b"DNA1"
+        }) || delta.shared_data_runs.iter().any(|run| Some(run.sdna) == driver_sdna) {
+            return Rediscover;
+        }
+        if !index.has_driver_records {
+            // Existing payload replacements and in-file copies cannot create
+            // a typed ChannelDriver block where the file had none.
+            return Unchanged;
+        }
+        if !delta.deleted_ids.is_empty() || !delta.mesh_copies.is_empty()
+            || delta.deleted_data.iter().any(|&(owner, old)| {
+                file.local_block_meta(owner, old).is_some_and(|meta| Some(meta.sdna) == driver_sdna)
+            })
+        {
+            return Rediscover;
+        }
+        let mut owners = im::HashSet::new();
+        for owner in delta.changed_ids.iter().map(|&(old, _)| old)
+            .chain(delta.changed_data.iter().map(|&(owner, _, _)| owner))
+            .chain(delta.shared_data.iter().map(|&(owner, _, _)| owner))
+            .chain(delta.shared_data_runs.iter().map(|run| run.owner))
+            .chain(delta.deleted_data.iter().map(|&(owner, _)| owner))
+            .chain(delta.added.iter().filter_map(|row| row.owner))
+        {
+            owners.insert(owner);
+        }
+        for row in delta.added.iter().filter(|row| row.owner.is_none()) {
+            if matches!(&row.code, b"NT\0\0" | b"LI\0\0")
+                || file.dna().structure(row.sdna).is_some_and(|st| matches!(st.name.as_str(), "AnimData" | "bNodeTree"))
+            {
+                return Rediscover;
+            }
+            owners.insert(row.old);
+        }
+        if owners.iter().any(|&old| file.id_block_meta(old).is_some_and(|row| {
+            matches!(&row.code, b"NT\0\0" | b"LI\0\0")
+                || file.dna().structure(row.sdna).is_some_and(|st| matches!(st.name.as_str(), "AnimData" | "bNodeTree"))
+        })) {
+            // A globally referred-to node tree or animation record may be
+            // visible through another ID's pointer without changing that ID.
+            return Rediscover;
+        }
+        Check(owners)
+    }
+
+    pub(in crate::dom) fn next_edited(&self, file: &Blend<'_>, changes: DriverOwnerChanges) -> Self {
+        use DriverOwnerChanges::*;
+
+        let index = match changes {
+            Unchanged => Arc::clone(&self.owners),
+            Check(changed) if self.owners.get().is_some_and(|index| {
+                changed.iter().all(|&old| {
+                    let had = [false, true].map(|is_tree| index.members.contains(&(old, is_tree)));
+                    had == DriverOwners::owner_bits(file, old)
+                })
+            }) => Arc::clone(&self.owners),
+            Check(_) | Rediscover => Arc::default(),
+        };
+        self.advance(file, false, index)
+    }
+
+    fn advance(&self, file: &Blend<'_>, same_drivers: bool, owners: Arc<OnceLock<DriverOwners>>) -> Self {
         let mut previous = Arc::clone(&self.previous);
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         for (&owner, sample) in &data.owners {
@@ -65,7 +186,7 @@ impl DriverState {
         drop(data);
         let data = Mutex::new(FrameSamples { faults, ..Default::default() });
         if same_drivers {
-            return Self { previous, owners: Arc::clone(&self.owners), data };
+            return Self { previous, owners, data };
         }
         let mut changed = Vec::new();
         for (&owner, sampled) in previous.iter() {
@@ -88,7 +209,7 @@ impl DriverState {
             let previous = Arc::make_mut(&mut previous);
             if let Some(values) = values { previous.insert(owner, values); } else { previous.remove(&owner); }
         }
-        Self { previous, owners: Arc::default(), data }
+        Self { previous, owners, data }
     }
 
     pub(in crate::dom) fn sample(&self, owner: Value<'_>, frame: f32, action: &Values) -> Arc<Values> {
@@ -135,37 +256,43 @@ impl DriverState {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::dom) fn check_owner_index(&self, file: &Blend<'_>) {
+        let indexed = self.owners.get_or_init(|| DriverOwners::discover(file));
+        let full = DriverOwners::discover(file);
+        assert_eq!(indexed.has_driver_records, full.has_driver_records);
+        assert_eq!(indexed.ordered, full.ordered);
+    }
+
+    #[cfg(test)]
+    pub(in crate::dom) fn check_frame_samples(&self, file: &Blend<'_>) {
+        let faults = self.data.lock().unwrap().faults.clone();
+        let probe = |owners| Self {
+            previous: Arc::clone(&self.previous),
+            owners,
+            data: Mutex::new(FrameSamples { faults: faults.clone(), ..Default::default() }),
+        };
+        let indexed = probe(Arc::clone(&self.owners));
+        let full = probe(Arc::default());
+        indexed.sample_frame(file);
+        full.sample_frame(file);
+        let indexed = indexed.data.into_inner().unwrap().owners;
+        let full = full.data.into_inner().unwrap().owners;
+        assert_eq!(indexed.len(), full.len());
+        for (owner, actual) in indexed {
+            let expected = &full[&owner];
+            assert_eq!(actual.values, expected.values);
+            assert_eq!(actual.warnings, expected.warnings);
+            assert_eq!(actual.failed_channels, expected.failed_channels);
+        }
+    }
+
     pub(in crate::dom) fn sample_frame(&self, file: &Blend<'_>) {
-        let owners = self.owners.get_or_init(|| {
-            let Some(driver_dna) = file.dna().find("ChannelDriver") else { return Vec::new(); };
-            let mut has_driver = false;
-            file.visit_file_owners(|_, mut records| {
-                has_driver |= !has_driver && (&mut records).any(|(row, _)| row.sdna == driver_dna);
-            });
-            if !has_driver { return Vec::new(); }
-            let mut owners = Vec::new();
-            let mut visit = |old, is_tree, id: Value<'_>| {
-                if id.follow("adt").is_some_and(|adt| adt.ptr("drivers.first") != 0) {
-                    owners.push((old, is_tree));
-                }
-            };
-            // Discover owners without allocating the serialized block layout.
-            file.visit_file_owners(|block, _| {
-                if block.code[2] != 0 || block.old == 0 {
-                    return;
-                }
-                let Some(id) = file.get(block.old) else { return; };
-                visit(block.old, false, id);
-                if let Some(tree) = id.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree") {
-                    visit(block.old, true, tree);
-                }
-            });
-            owners
-        });
-        if owners.is_empty() { return; }
+        let owners = self.owners.get_or_init(|| DriverOwners::discover(file));
+        if owners.ordered.is_empty() { return; }
         let frame = super::super::scene(file).map_or(1.0, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
         let no_action = Values::new();
-        for &(old, is_tree) in owners {
+        for &(old, is_tree) in &owners.ordered {
             if let Some(id) = file.get(old)
                 .and_then(|id| if is_tree { id.follow("nodetree") } else { Some(id) })
             {

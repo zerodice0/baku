@@ -80,6 +80,11 @@ pub(crate) struct EntityEdges {
     pub names: im::HashMap<H, u32>,
     pub fixed_names: im::HashSet<H>,
     pub fixed_entities: im::HashSet<Id>,
+    pub geometry_users: im::HashMap<Id, u32>,
+    pub has_slot_overrides: bool,
+    pub mesh_slabs: im::HashMap<H, u32>,
+    pub fixed_streams: im::HashSet<H>,
+    pub asset_reads: im::HashSet<H>,
 }
 
 #[derive(Default)]
@@ -177,6 +182,7 @@ struct Walk<'b, 'a> {
     assets: HashSet<H>,
     meshes: HashMap<Id, usize>,
     entity_edges: Option<EntityEdges>,
+    in_mesh: bool,
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -185,6 +191,13 @@ impl<'a> Walk<'_, 'a> {
         let e = block.0;
         if e.kind != kind {
             return Err(Error::Reference);
+        }
+        if let Some(edges) = &mut self.entity_edges {
+            if self.in_mesh {
+                *edges.mesh_slabs.entry(h).or_insert(0) += 1;
+            } else if kind == 13 {
+                edges.fixed_streams.insert(h);
+            }
         }
         if self.live.insert(h) {
             // Charge each distinct slab once; shared references must not
@@ -260,7 +273,10 @@ impl<'a> Walk<'_, 'a> {
         for resource in shader::validate(b, strings)? {
             match resource {
                 shader::Resource::Image(h) => {
-                    require(self.assets.contains(&h), "unindexed shader asset")?
+                    require(self.assets.contains(&h), "unindexed shader asset")?;
+                    if let Some(edges) = &mut self.entity_edges {
+                        edges.asset_reads.insert(h);
+                    }
                 }
                 shader::Resource::Ramp(h) => {
                     self.raw(h, 8, Some(257))?;
@@ -447,6 +463,10 @@ impl<'a> Walk<'_, 'a> {
                 }
                 if e.geometry != [0; 16] {
                     let slots = *self.meshes.get(&e.geometry).ok_or(Error::Reference)?;
+                    if let Some(edges) = &mut self.entity_edges {
+                        *edges.geometry_users.entry(e.geometry).or_insert(0) += 1;
+                        edges.has_slot_overrides |= e.override_slots != NULL;
+                    }
                     if e.override_slots != NULL {
                         require(self.slots(e.override_slots)? == slots, "override count")?;
                     }
@@ -526,6 +546,9 @@ impl<'a> Walk<'_, 'a> {
         }
         if w.environment != NULL {
             require(self.assets.contains(&w.environment), "environment")?;
+            if let Some(edges) = &mut self.entity_edges {
+                edges.asset_reads.insert(w.environment);
+            }
         }
         let s = RenderSettings::decode(self.block(root.render, 10)?)?;
         if s.camera != [0; 16] && let Some(edges) = &mut self.entity_edges {
@@ -654,6 +677,7 @@ fn check(
         assets: HashSet::new(),
         meshes: HashMap::new(),
         entity_edges: index_entities.then(EntityEdges::default),
+        in_mesh: false,
     };
     let root = Root::decode(v.block(root, 1)?)?;
     require(
@@ -673,11 +697,48 @@ fn check(
     for h in v.materials.values().copied().collect::<BTreeSet<_>>() {
         v.graph(h)?;
     }
+    v.in_mesh = true;
     for (id, h) in v.directory(root.geometry)? {
         let slots = v.mesh(h)?;
         v.meshes.insert(id, slots);
     }
+    v.in_mesh = false;
     let parents = v.entities(root.pages)?;
     v.settings(&root, &parents)?;
     Ok((v.live, v.entity_edges))
+}
+
+/// Edges of a mesh without nested attribute or deformation slabs. The same
+/// list is used for validating a replacement and releasing its previous rows.
+pub(crate) fn flat_mesh_edges(hash: H, record: &MeshRecord) -> impl Iterator<Item = H> {
+    [hash, record.positions, record.indices, record.normals, record.uv, record.slots,
+        record.tri_material, record.tri_flags, record.author_topology]
+        .into_iter().filter(|&hash| hash != NULL)
+}
+
+pub(crate) fn check_flat_mesh(
+    hash: H, record: &MeshRecord, resources: &Resources, base: &Snapshot, materials: &[u8],
+) -> Result<(), Error> {
+    let mut blocks = Blocks::new();
+    let mut fresh = HashSet::new();
+    for edge in flat_mesh_edges(hash, record) {
+        let slab = resources.slabs.get(&edge).ok_or(Error::Reference)?;
+        blocks.insert(edge, (slab.entry, None, Some(slab)));
+        if base.slab(edge).is_none() {
+            fresh.insert(edge);
+        }
+    }
+    let mut slots = Directory::new();
+    let slot_bytes = resources.slabs.get(&record.slots).ok_or(Error::Reference)?.bytes();
+    for row in slot_bytes.as_chunks::<16>().0 {
+        let hash = super::slab::lookup(materials, *row).ok_or(Error::Reference)?;
+        slots.insert(*row, hash);
+    }
+    let mut walk = Walk {
+        blocks: &blocks, fresh: Some(&fresh), trusted_meshes: None, trusted_topo: None,
+        live: HashSet::new(), budget: wire::MAX_BYTES * 64, materials: slots,
+        assets: HashSet::new(), meshes: HashMap::new(), entity_edges: None, in_mesh: false,
+    };
+    walk.mesh(hash)?;
+    Ok(())
 }

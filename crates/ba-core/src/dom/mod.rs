@@ -744,6 +744,7 @@ struct LocalEdits {
     /// Modifier stacks dirtied independently of their source mesh ID.
     modifiers: im::HashSet<u64>,
     meshes: im::HashSet<u64>,
+    material_owners: im::HashSet<u64>,
     links: im::Vector<(u64, u64, bool)>,
     child_links: im::Vector<(u64, u64)>,
     /// View-layer base changes as `(layer, object, added)`, in edit order.
@@ -759,7 +760,8 @@ impl LocalEditKind {
             return Some(Self::LocalAnimation);
         }
         let structural = |kind| matches!(kind, Self::Transform | Self::ObjectName | Self::ObjectStructure | Self::LocalModifier);
-        (structural(self) && structural(next)).then_some(Self::ObjectStructure)
+        ((structural(self) || self == Self::Material) && (structural(next) || next == Self::Material))
+            .then_some(Self::ObjectStructure)
     }
 }
 
@@ -1078,7 +1080,7 @@ struct Document {
     transform_original_matrices: Option<Arc<HashMap<Handle, [f32; 16]>>>,
     id_uids: Arc<std::sync::Mutex<types::IdUids>>,
     driver_state: Arc<drivers::DriverState>,
-    frame_bindings: Arc<OnceLock<bool>>,
+    frame_bindings: frame_data::FrameBindings,
     stacks: std::collections::BTreeMap<Key, eval::StackHook>,
     // A raw stream already lives in Blend; keep only the original compressed
     // representation separately, until the first actual edit.
@@ -1390,6 +1392,7 @@ impl Document {
             index_view();
         }
         let lifetimes = Lifetimes::for_blend(blend, next_addr, fresh, previous);
+        driver_state.index_file(blend);
         let mut doc = Self {
             pending_frame: None,
             pending_bind: None,
@@ -1567,10 +1570,20 @@ impl Document {
             .map(|block| block.old)
             .collect();
         let copied_meshes: Vec<u64> = finished.delta.mesh_copies.iter().map(|&(copy, _)| copy).collect();
-        let frame_bindings_changed = finished.delta.added.iter()
-            .any(|row| row.owner.is_none() && row.code == *b"OB\0\0")
-            || finished.added.iter().chain(&finished.deleted).chain(&finished.changed_keys)
-                .any(|key| self.blend().id_block_meta(key.owner).is_some_and(|row| row.code == *b"OB\0\0"));
+        let (frame_bindings_changed, binding_owners) = {
+            let mut owners = frame_data::changed_binding_owners(self.blend(), &finished.delta).peekable();
+            let changed = owners.peek().is_some();
+            let owners = if self.frame_bindings.get().is_some() {
+                owners.collect::<im::HashSet<_>>()
+            } else {
+                im::HashSet::new()
+            };
+            (changed, owners)
+        };
+        let frame_only = preserve_authored_rev && (preserve_plan_rev || metadata_only);
+        let independent_fields = finished.object_transforms_only || finished.object_names_only;
+        let driver_owners = (!frame_only && !independent_fields)
+            .then(|| self.driver_state.owner_changes(self.blend(), &finished.delta));
         let validated_translation = self.plain_mesh_validated && finished.object_transforms_only
             && finished.delta.changed_ids.iter().all(|(old, bytes)| {
                 self.blend().get(*old).is_some_and(|object| mesh_translation_only(object, bytes))
@@ -1754,7 +1767,8 @@ impl Document {
                 self.local_edits = Some(LocalEdits {
                     kind, base, plain_mesh_basis,
                     owners: im::HashSet::new(), pose_channels: im::HashMap::new(),
-                    modifiers: im::HashSet::new(), meshes: im::HashSet::new(), links: im::Vector::new(),
+                    modifiers: im::HashSet::new(), meshes: im::HashSet::new(),
+                    material_owners: im::HashSet::new(), links: im::Vector::new(),
                     child_links: im::Vector::new(), bases: im::Vector::new(),
                 });
             }
@@ -1780,6 +1794,8 @@ impl Document {
                         edit::CacheOp::ViewBaseRemoved { view_layer, object, .. } => Some((view_layer.old, object, false)),
                         _ => None,
                     }));
+                } else if kind == LocalEditKind::Material {
+                    edits.material_owners.extend(keys().map(|key| key.owner));
                 } else {
                     edits.owners.extend(keys().map(|key| key.owner));
                     if kind == LocalEditKind::LocalModifier {
@@ -1829,15 +1845,12 @@ impl Document {
             map.insert_all(&finished.added, generation());
         }
 
-        let frame_only = preserve_authored_rev && preserve_plan_rev;
-        let independent_fields = finished.object_transforms_only || finished.object_names_only;
-        self.driver_state = Arc::new(if frame_only || independent_fields {
-            self.driver_state.next_frame(self.file.blend())
-        } else {
-            self.driver_state.next(self.file.blend())
+        self.driver_state = Arc::new(match driver_owners {
+            Some(changes) => self.driver_state.next_edited(self.file.blend(), changes),
+            None => self.driver_state.next_frame(self.file.blend()),
         });
-        if !frame_only && !independent_fields && frame_bindings_changed {
-            self.frame_bindings = Arc::new(OnceLock::new());
+        if !frame_only && !independent_fields {
+            self.update_frame_bindings(binding_owners);
         }
         let old_generation = self.doc_generation;
         self.doc_generation = generation();
@@ -2007,14 +2020,8 @@ impl Document {
             doc.external_reads = doc.eval_cache.external_reads(external_start);
             return Ok(doc);
         }
-        let local_edits_reusable = !confined || (!self.external_reads
-            && self.local_edits.as_ref().is_some_and(|edits| matches!(edits.kind,
-                LocalEditKind::Transform | LocalEditKind::Pose | LocalEditKind::LocalAnimation | LocalEditKind::ObjectName)));
-        if local_edits_reusable && !tracking_pending && !stretch_pending && !doc.tracking_writeback && self.stacks.is_empty()
-            && let Some(edits) = &self.local_edits
-            && let Some((sidecar, graph)) = eval::lower_local_edits(
-                &self.file, &self.path, &self.eval_cache, self.plan_rev, edits,
-            )?
+        if !tracking_pending && !stretch_pending && !doc.tracking_writeback
+            && let Some((sidecar, graph)) = self.lower_local_journal(confined)?
         {
             doc.file = sidecar;
             doc.graph = graph;
@@ -2100,6 +2107,51 @@ impl Document {
         doc.external_reads = doc.eval_cache.external_reads(external_start);
         Ok(doc)
     }
+    fn lower_local_journal(&self, confined: bool) -> Result<Option<(Arc<crate::blend_bridge::BlendSidecar>, Arc<Snapshot>)>> {
+        let Some(edits) = &self.local_edits else { return Ok(None); };
+        if !self.stacks.is_empty() || confined && (self.external_reads || !matches!(edits.kind,
+            LocalEditKind::Transform | LocalEditKind::Pose | LocalEditKind::LocalAnimation | LocalEditKind::ObjectName))
+        {
+            return Ok(None);
+        }
+        eval::lower_local_edits(&self.file, &self.path, &self.eval_cache, self.plan_rev, edits)
+    }
+
+    /// Structural edits validated at the command boundary can install their
+    /// exact local snapshot instead of scanning the topology for deferral.
+    fn validate_local_structure(&self) -> Result<Option<Document>> {
+        if !self.local_edits.as_ref().is_some_and(|edits| matches!(
+            edits.kind, LocalEditKind::ObjectStructure | LocalEditKind::ApplyModifier
+        )) || self.mesh_rows.is_some() || self.pending_frame.is_some() || self.pending_bind.is_some()
+            || !self.pending_studio_props.is_empty() || !self.pending_writes.is_empty()
+            || self.tracking_result().is_some()
+            || rig_constraints::tracking_has_pending(self.blend())
+            || self.stretch_unmeasured && rig_constraints::stretch_has_pending(self.blend())
+        {
+            return Ok(None);
+        }
+        if let Some(doc) = self.lazy.flushed.get() {
+            return Ok(Some((**doc).clone()));
+        }
+        let external_start = crate::blend_bridge::eval::external_touches();
+        let Some((file, graph)) = self.lower_local_journal(crate::blend_bridge::external_reads_confined())?
+        else { return Ok(None) };
+        let mut doc = self.clone();
+        doc.file = file;
+        doc.graph = graph;
+        doc.lazy = Arc::new(LazyDoc::default());
+        doc.dirty = false;
+        doc.validate_library_geometry = false;
+        doc.evaluated = None;
+        doc.local_edits = None;
+        doc.plain_mesh_validated &= doc.mesh_rows.is_none() && doc.mesh_topology.is_none();
+        doc.mesh_rows = None;
+        doc.mesh_topology = None;
+        doc.object_ids = Arc::new(OnceLock::new());
+        doc.external_reads = self.eval_cache.external_reads(external_start);
+        Ok(Some(doc))
+    }
+
     fn evaluation(&self) -> Result<&Document> {
         if self.dirty {
             self.flush_document()?;
@@ -3174,6 +3226,7 @@ impl NativeEngine {
                 pose_channels: im::HashMap::new(),
                 modifiers: im::HashSet::new(),
                 meshes: im::HashSet::new(),
+                material_owners: im::HashSet::new(),
                 links: im::Vector::new(),
                 child_links: im::Vector::new(),
                 bases: im::Vector::new(),
@@ -3208,6 +3261,7 @@ impl NativeEngine {
                 pose_channels: im::HashMap::new(),
                 modifiers: im::HashSet::new(),
                 meshes: im::HashSet::new(),
+                material_owners: im::HashSet::new(),
                 links: im::Vector::new(),
                 child_links: im::Vector::new(),
                 bases: im::Vector::new(),
@@ -3222,26 +3276,31 @@ impl NativeEngine {
             && self.defer_eval_depth == 0
             && self.doc.doc_generation != checkpoint.document.doc_generation
             && self.has_deferred_eval()
-            && !self.can_defer_mesh_row_evaluation()
-            && !self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)
         {
-            if std::mem::take(&mut self.doc.validate_library_geometry)
-                && self.doc.stacks.is_empty()
-                && self.doc.pending_frame.is_none()
-                && self.doc.pending_bind.is_none()
-                && self.doc.pending_studio_props.is_empty()
-                && self.renderer.is_none()
-                && !self.has_live_observers()
-            {
-                self.materialize_pending_link()?;
-                if Self::validate_plain_mesh_scene(
-                    self.doc.blend(), &self.doc.path,
-                    (self.doc.file.namespace(), self.doc.file.document_id()), true,
-                ) {
-                    return Ok(());
-                }
+            if self.transaction_pending_link.is_none() && let Some(doc) = self.doc.validate_local_structure()? {
+                return self.publish_evaluation(doc);
             }
-            self.flush_deferred_eval()?;
+            if !self.can_defer_mesh_row_evaluation()
+                && !self.doc.lazy.viewport_modifiers.get().is_some_and(Option::is_some)
+            {
+                if std::mem::take(&mut self.doc.validate_library_geometry)
+                    && self.doc.stacks.is_empty()
+                    && self.doc.pending_frame.is_none()
+                    && self.doc.pending_bind.is_none()
+                    && self.doc.pending_studio_props.is_empty()
+                    && self.renderer.is_none()
+                    && !self.has_live_observers()
+                {
+                    self.materialize_pending_link()?;
+                    if Self::validate_plain_mesh_scene(
+                        self.doc.blend(), &self.doc.path,
+                        (self.doc.file.namespace(), self.doc.file.document_id()), true,
+                    ) {
+                        return Ok(());
+                    }
+                }
+                self.flush_deferred_eval()?;
+            }
         }
         if self.doc.lazy.topology_validation.get() == Some(&true)
             && let Some(edits) = &mut self.doc.mesh_topology
