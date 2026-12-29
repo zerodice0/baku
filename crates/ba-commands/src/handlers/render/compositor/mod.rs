@@ -94,7 +94,7 @@ enum Step {
 enum Kernel {
     Point(point::Op),
     Spatial(spatial::Op),
-    Glare(effects::Output),
+    Glare { output: effects::Output, gpu_compositor: bool },
     Cryptomatte(cryptomatte::Output, Box<[u32]>),
     Denoise(i64),
     ImageDomain(pixels::ImageDomainOutput),
@@ -275,7 +275,7 @@ impl Plan {
                         let result = super::timed_render_phase(label, || match kind {
                             Kernel::Point(op) => op.apply_owned(values),
                             Kernel::Spatial(op) => op.apply(&values, frame),
-                            Kernel::Glare(output) => effects::glare(&values, *output),
+                            Kernel::Glare { output, gpu_compositor } => effects::glare(&values, *output, *gpu_compositor),
                             Kernel::Cryptomatte(output, selected) => cryptomatte::apply(&values, selected, *output),
                             Kernel::Denoise(quality) => denoise::apply(&values, *quality),
                             Kernel::ImageDomain(output) => Ok(values[0].image_domain(*output)),
@@ -874,8 +874,19 @@ impl<'a> Compiler<'a> {
                 return self.separate_bundle(scope,node,socket,ty),
             "NodeSeparateBundle" | "NodeStoreBundleItem" | "NodeGetBundleItem" =>
                 return self.bundle_item(scope, node, socket, ty),
-            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" if ty == ValueType::Bundle =>
-                return self.selected_bundle(scope, node, socket),
+            "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" => {
+                // Compositor switches select a whole result, not one value per pixel.
+                let selected = self.selected_switch_input(scope, node)?;
+                if idname == "GeometryNodeMenuSwitch" && socket.string("identifier") != "Output" {
+                    let active = selected.is_some_and(|input| input.string("identifier") == socket.string("identifier"));
+                    return Ok(self.push(Step::Constant(pixels::scalar(if active { 1. } else { 0. }))));
+                }
+                return if let Some(input) = selected {
+                    self.input(scope, input, ty)
+                } else {
+                    Ok(self.default_input(socket, ty, ty))
+                };
+            }
             "NodeGroupInput" => {
                 let Some((parent, group)) = self.scopes[scope].parent else {
                     if let Some((count, factor, _)) = self.strip {
@@ -1057,7 +1068,7 @@ impl<'a> Compiler<'a> {
             ])
         } else if idname == "CompositorNodeGlare" {
             let (op, a) = effects::operation(node, oid, self.scene)?;
-            (Kernel::Glare(op), a)
+            (Kernel::Glare { output: op, gpu_compositor: self.scene.int("r.compositor_device") == 1 }, a)
         } else if fields::handles(idname) {
             return self.field_node(scope, node, socket);
         } else {
@@ -1382,6 +1393,24 @@ mod tests {
     }
 
     #[test]
+    fn parity_render_point_output_keeps_sampling_until_domain_changes() {
+        let shape = Shape { w: 5, h: 1 };
+        let impulse = std::array::from_fn::<_, 5, _>(|i| [f32::from(u8::from(i == 2)), 0., 0., 1.]);
+        let image = Data::Borrowed(shape, &impulse).transformed(shape, pixels::Sampling {
+            forward: [[1., 0., 0.], [0., 1., 0.]],
+            inverse: [[1., 0., 0.], [0., 1., 0.]],
+            interpolation: 2,
+            extension: [1; 2],
+            gpu_filter: None,
+        });
+        let output = point::Op::Exposure.apply(&[image, Data::Constant([0.; 4])]).unwrap();
+        assert_eq!(output.clone().into_frame(shape), impulse);
+        for (pixel, expected) in output.into_frame(Shape { w: 3, h: 1 }).iter().zip([1. / 6., 2. / 3., 1. / 6.]) {
+            assert!((pixel[0] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn mix_modes_preserve_background_alpha_and_legacy_clamp() {
         let shape = Shape { w: 1, h: 1 };
         let a = Data::Constant([0.25, 0.6, 0.8, 0.9]);
@@ -1485,9 +1514,9 @@ mod tests {
         for (mode, diagonal) in [(0., 0.), (0., 1.), (1., 0.), (2., 0.), (3., 0.), (4., 0.)] {
             let args = [src.clone(), d(mode), d(0.), d(1.), d(0.1), d(0.), d(10.), d(1.),
                 d(1.), d(1.), d(0.5), d(4.), d(0.), d(3.), d(0.9), d(0.25), d(diagonal)];
-            let highlights = effects::glare(&args, effects::Output::Highlights).unwrap();
-            let glare = effects::glare(&args, effects::Output::Glare).unwrap();
-            let blended = effects::glare(&args, effects::Output::Image).unwrap();
+            let highlights = effects::glare(&args, effects::Output::Highlights, false).unwrap();
+            let glare = effects::glare(&args, effects::Output::Glare, false).unwrap();
+            let blended = effects::glare(&args, effects::Output::Image, false).unwrap();
             let h = highlights.pixel(shape, x, y);
             let p = blended.pixel(shape, x, y);
             assert_eq!(glare.shape(), Some(shape));
@@ -1758,6 +1787,42 @@ mod tests {
         );
         e.set_bool(scene, "render.use_compositing", false).unwrap();
         assert!(plan(&e).unwrap().is_none());
+    }
+
+    #[test]
+    fn parity_render_effect_menu_switch_selects_linked_image_or_constant() {
+        let mut e = NativeEngine::new().unwrap();
+        let scene = e.active_scene().unwrap();
+        let tree = e.create_node_group("Menu effect", "CompositorNodeTree").unwrap();
+        let (image_in, ..) = e.tree_interface_new_socket(tree, "Image", "INPUT", "NodeSocketColor", "").unwrap();
+        let (menu_in, ..) = e.tree_interface_new_socket(tree, "Choice", "INPUT", "NodeSocketMenu", "").unwrap();
+        let (image_out, ..) = e.tree_interface_new_socket(tree, "Image", "OUTPUT", "NodeSocketColor", "").unwrap();
+        let input = e.create_node(tree, "NodeGroupInput", "Effect inputs").unwrap();
+        let image = e.create_output_socket(input, "NodeSocketColor", &image_in, "Image").unwrap();
+        let choice = e.create_output_socket(input, "NodeSocketMenu", &menu_in, "Choice").unwrap();
+        let output = e.create_node(tree, "NodeGroupOutput", "Effect output").unwrap();
+        let result = e.create_input_socket(output, "NodeSocketColor", &image_out, "Image").unwrap();
+        let switch = e.create_node(tree, "GeometryNodeMenuSwitch", "Switch").unwrap();
+        e.geometry_node_new_item(switch, "enum_items", "", "Unused").unwrap();
+        let menu = e.find_socket(switch, "Menu").unwrap();
+        let constant = e.find_socket(switch, "A").unwrap();
+        let linked = e.find_socket(switch, "B").unwrap();
+        let selected = e.find_socket(switch, "Output").unwrap();
+        let color = [0.125, 0.25, 0.5, 0.75];
+        e.set_socket_color(constant, color).unwrap();
+        e.create_link(tree, input, choice, switch, menu).unwrap();
+        e.create_link(tree, input, image, switch, linked).unwrap();
+        e.create_link(tree, switch, selected, output, result).unwrap();
+        e.set_bool(scene, "render.use_compositing", true).unwrap();
+        let effect = e.add_scene_compositor_effect(scene, "Switch inputs", None).unwrap();
+        e.assign_scene_compositor_effect_tree(effect, Some(tree), false).unwrap();
+
+        let source = Source([[4., 2., 1., 0.25], [0.; 4]]);
+        for (menu, expected) in [("A", [color; 2]), ("B", source.0)] {
+            e.studio_set_scene_effect_input(effect, &menu_in, &serde_json::json!(menu)).unwrap();
+            let plan = plan(&e).unwrap().unwrap();
+            assert_eq!(plan.apply(&source, 2, 1).unwrap().pixels, expected);
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ pub(super) fn operation(
     ))
 }
 
-pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String> {
+pub(super) fn glare<'a>(a: &[Data<'a>], out: Output, gpu_compositor: bool) -> Result<Data<'a>, String> {
     let source = a[0].realized();
     let Some((shape, input)) = source.plane() else {
         return Ok(if out == Output::Image {
@@ -154,7 +154,7 @@ pub(super) fn glare<'a>(a: &[Data<'a>], out: Output) -> Result<Data<'a>, String>
             ghosts(small, &highlights, factor, iterations()?, color_mod()?),
             1.,
         ),
-        4 => bloom(small, highlights, get_size()?),
+        4 => bloom(small, highlights, get_size()?, gpu_compositor),
         5 => (
             sun_beams(small, highlights, get_size()?, a[17].constant("Sun Position").unwrap_or([0.; 4]),
                 f(18, "Jitter")?.clamp(0., 1.)),
@@ -301,7 +301,7 @@ fn resized(p: &[Pixel], from: Shape, to: Shape, x: f32, y: f32) -> Pixel {
     )
 }
 
-fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
+fn bloom(shape: Shape, image: Vec<Pixel>, size: f32, gpu_compositor: bool) -> (Vec<Pixel>, f32) {
     let levels = ((shape.w.min(shape.h) as f32 * size).max(1.).log2() as usize).max(1);
     let mut chain = vec![(shape, image)];
     for level in 1..levels {
@@ -320,11 +320,11 @@ fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
             let center = s(0., 0.);
             let mut out = [0.; 4];
             if level == 1 {
-                accum(&mut out, karis(near), 0.5);
+                accum(&mut out, karis(near, gpu_compositor), 0.5);
                 for i in 0..4 {
                     accum(
                         &mut out,
-                        karis([center, axes[i], corners[i], axes[(i + 1) % 4]]),
+                        karis([center, axes[i], corners[i], axes[(i + 1) % 4]], gpu_compositor),
                         0.125,
                     );
                 }
@@ -356,8 +356,13 @@ fn bloom(shape: Shape, image: Vec<Pixel>, size: f32) -> (Vec<Pixel>, f32) {
     (chain.pop().unwrap().1, levels as f32)
 }
 
-fn karis(p: [Pixel; 4]) -> Pixel {
-    let w = p.map(|c| 1. / (1. + c[0].max(c[1]).max(c[2])));
+fn karis(p: [Pixel; 4], gpu_compositor: bool) -> Pixel {
+    // Blender's GPU Bloom shader reduces the full RGBA vector; its CPU code reduces RGB.
+    let w = p.map(|c| {
+        let rgb = c[0].max(c[1]).max(c[2]);
+        let brightness = if gpu_compositor { rgb.max(c[3]) } else { rgb };
+        1. / (1. + brightness)
+    });
     let sum = w.iter().sum::<f32>();
     let mut r = [0.; 4];
     for i in 0..4 {
@@ -601,7 +606,7 @@ mod tests {
         ];
         for (mode, expected_center, expected_left) in cases {
             args[1] = Data::Constant([mode, 0., 0., 0.]);
-            let pixels = glare(&args, Output::Image).unwrap().into_frame(shape);
+            let pixels = glare(&args, Output::Image, false).unwrap().into_frame(shape);
             for (index, expected) in [(center, expected_center), (center - 1, expected_left)] {
                 assert_eq!(pixels[index][3], image[index][3]);
                 for (actual, target) in pixels[index].into_iter().zip(expected) {
@@ -610,6 +615,20 @@ mod tests {
                         "mode {mode}, pixel {index}: {actual} != {target}"
                     );
                 }
+            }
+        }
+
+        // The stock GPU shader gives a weight of 1/2 even to black highlights,
+        // because their alpha is 1. The CPU path above weights them by RGB.
+        args[1] = Data::Constant([4., 0., 0., 0.]);
+        let gpu = glare(&args, Output::Image, true).unwrap().into_frame(shape);
+        for (index, expected) in [
+            (center, [5.058403, 2.529167, 1.264609]),
+            (center - 1, [0.053206, 0.026602, 0.013302]),
+        ] {
+            assert_eq!(gpu[index][3], image[index][3]);
+            for (actual, target) in gpu[index].into_iter().zip(expected) {
+                assert!((actual - target).abs() < 3e-4, "GPU Bloom, pixel {index}: {actual} != {target}");
             }
         }
     }

@@ -499,7 +499,6 @@ fn transform<'a>(op: Affine, gpu: bool, a: &[Data<'a>], frame: Shape) -> Result<
         return Err("unsupported interpolation or extension option".into());
     }
     let size = [input.w as f32, input.h as f32];
-    let mut size_out = input;
     let (mut scale, angle, translation) = match op {
         Affine::Translate => ([1.; 2], 0., [get(1, "X")?, get(2, "Y")?]),
         Affine::Rotate => ([1.; 2], get(1, "Angle")?, [0.; 2]),
@@ -550,11 +549,6 @@ fn transform<'a>(op: Affine, gpu: bool, a: &[Data<'a>], frame: Shape) -> Result<
                 }
                 _ => return Err("unknown Scale Type option".into()),
             };
-            size_out = Shape::new(
-                (size[0] * resize[0].abs()).round().max(1.) as u32,
-                (size[1] * resize[1].abs()).round().max(1.) as u32,
-            )
-            .map_err(|e| e.to_string())?;
             (resize, 0., [0.; 2])
         }
     };
@@ -579,16 +573,13 @@ fn transform<'a>(op: Affine, gpu: bool, a: &[Data<'a>], frame: Shape) -> Result<
         [cos / sx, sin / sx, (-cos * tx - sin * ty) / sx],
         [-sin / sy, cos / sy, (sin * tx - cos * ty) / sy],
     ];
-    Ok(a[0].transformed(
-        size_out,
-        Sampling {
-            forward: [[cos * sx, -sin * sy, tx], [sin * sx, cos * sy, ty]],
-            inverse,
-            interpolation: interp,
-            extension,
-            gpu_filter: (gpu && interp == 3).then(|| super::pixels::GpuFootprint::new(inverse)),
-        },
-    ))
+    a[0].transformed_to_bounds(Sampling {
+        forward: [[cos * sx, -sin * sy, tx], [sin * sx, cos * sy, ty]],
+        inverse,
+        interpolation: interp,
+        extension,
+        gpu_filter: (gpu && interp == 3).then(|| super::pixels::GpuFootprint::new(inverse)),
+    }).map_err(|e| e.to_string())
 }
 
 fn flip<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
@@ -708,8 +699,10 @@ fn normalize<'a>(image: &Data<'a>) -> Data<'a> {
 }
 
 fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
-    let input = a[0].realized();
-    let Some((shape, p)) = input.plane() else { return Ok(input); };
+    let Some(shape) = a[0].shape() else { return Ok(a[0].clone()); };
+    let translation = a[0].translation();
+    let input = a[0].realize_in_domain(shape, translation);
+    let (_, p) = input.plane().expect("realized filter input");
     let (k, edge) = match a[2].scalar("Type")? as i32 {
         0 => ([[1., 2., 1.], [2., 4., 2.], [1., 2., 1.]].map(|r| r.map(|x| x / 16.)), false),
         1 => ([[-1., -1., -1.], [-1., 9., -1.], [-1., -1., -1.]], false),
@@ -722,7 +715,7 @@ fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         _ => return Err("unknown Filter Type".into()),
     };
     Ok(Data::owned(shape, frame_pixels(shape, |x, y| {
-        let f = a[1].pixel(shape, x, y)[0];
+        let f = a[1].pixel_in_domain(shape, translation, x, y)[0];
         let original = p[y * shape.w + x];
         let mut horizontal = [0.; 4];
         let mut vertical = [0.; 4];
@@ -746,7 +739,7 @@ fn filter<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
         } else {
             super::pixels::lerp4(original, horizontal, f).map(|v| v.max(0.))
         }
-    })))
+    })).on_domain(shape, a[0].realized_domain()))
 }
 
 fn sampling_args(a: &[Data<'_>]) -> Result<(i32, [i32; 2]), String> {
@@ -801,9 +794,11 @@ fn map_uv<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
 fn displace<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
     let (interp, extension) = sampling_args(&a[4..])?;
     let Some(s) = a[0].shape() else { return Ok(a[0].clone()); };
+    let translation = a[0].translation();
+    let domain = a[0].realized_domain();
     let offset = |x, y| {
-        let v = a[1].pixel(s, x, y);
-        [v[0] * a[2].pixel(s, x, y)[0], v[1] * a[3].pixel(s, x, y)[0]]
+        let v = a[1].pixel_in_domain(s, translation, x, y);
+        [v[0] * a[2].pixel_in_domain(s, translation, x, y)[0], v[1] * a[3].pixel_in_domain(s, translation, x, y)[0]]
     };
     if a[1..4].iter().all(|d| d.shape().is_none()) {
         let [x, y] = offset(0, 0);
@@ -813,8 +808,8 @@ fn displace<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
             interpolation: interp, extension, gpu_filter: None,
         }));
     }
-    let image = a[0].realized();
-    let (_, pixels) = image.plane().unwrap();
+    let input = a[0].realize_in_domain(s, translation);
+    let (_, pixels) = input.plane().expect("realized displacement input");
     if interp == 3 {
         let dim = DVec2::new(s.w as f64, s.h as f64);
         let coordinate = |x: usize, y: usize| {
@@ -825,12 +820,12 @@ fn displace<'a>(a: &[Data<'a>]) -> Result<Data<'a>, String> {
             let y = s.h - 1 - row;
             let (dx, dy) = raster_jacobian(x, y, coordinate);
             super::tracking::sample_projective_extended(pixels, s, coordinate(x, y), dx, dy, [0; 2])
-        })));
+        })).on_domain(s, domain));
     }
     Ok(Data::owned(s, frame_pixels(s, |x, y| {
         let [u, v] = offset(x, y);
         sample(pixels, s, x as f32 - u, y as f32 + v, interp, extension)
-    })))
+    })).on_domain(s, domain))
 }
 
 fn split<'a>(a: &[Data<'a>], frame: Shape) -> Result<Data<'a>, String> {
@@ -1933,6 +1928,24 @@ mod tests {
         assert_eq!(cpu.pixel(shape, 1, 0)[0], 1.);
         assert_eq!(gpu.pixel(shape, 1, 0)[0], 0.);
         assert_eq!(gpu.pixel(shape, 2, 1)[0], 1.);
+    }
+
+    #[test]
+    fn parity_render_soften_retains_bicubic_for_output_crop() {
+        let shape = Shape { w: 5, h: 1 };
+        let pixels = [scalar(0.), scalar(0.), scalar(1.), scalar(0.), scalar(0.)];
+        let image = Data::Borrowed(shape, &pixels).transformed(shape, Sampling {
+            inverse: [[1., 0., 0.], [0., 1., 0.]],
+            forward: [[1., 0., 0.], [0., 1., 0.]],
+            interpolation: 2,
+            extension: [1; 2],
+            gpu_filter: None,
+        });
+        let softened = filter(&[image, Data::Constant(scalar(1.)), Data::Constant(scalar(0.))]).unwrap();
+        let crop = softened.into_frame(Shape { w: 3, h: 1 });
+        for (pixel, expected) in crop.iter().zip([1. / 4., 5. / 12., 1. / 4.]) {
+            assert!((pixel[0] - expected).abs() < 1e-6);
+        }
     }
 
     #[test]

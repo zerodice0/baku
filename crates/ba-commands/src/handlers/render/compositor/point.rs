@@ -615,7 +615,12 @@ impl Op {
                 return Ok(Data::owned(shape, output));
             }
         }
-        let domain = reusable.as_ref().map(|(shape, _)| *shape).or_else(|| data.iter().find_map(Data::shape));
+        let (domain, sampling, translation) = if let Some((shape, _)) = &reusable {
+            (Some(*shape), None, [0.; 2])
+        } else {
+            data.iter().find_map(|d| d.shape().map(|shape| (Some(shape), d.realized_domain(), d.translation())))
+                .unwrap_or((None, None, [0.; 2]))
+        };
         let plain = |i: usize, name| data[i].scalar(name).map(|x| x as i32);
         let mode = match self {
             Self::AlphaConvert => plain(1, "Type")?,
@@ -655,7 +660,9 @@ impl Op {
             return Ok(Data::owned(d, pixels));
         }
         Ok(match domain {
-            Some(d) => Data::owned(d, frame_pixels(d, |x, y| eval(&|i| data[i].pixel(d, x, y)))),
+            Some(d) => Data::owned(d, frame_pixels(d, |x, y| {
+                eval(&|i| data[i].pixel_in_domain(d, translation, x, y))
+            })).on_domain(d, sampling),
             None => Data::Constant(eval(&|i| {
                 data[i].constant("input").expect("single-value domain")
             })),

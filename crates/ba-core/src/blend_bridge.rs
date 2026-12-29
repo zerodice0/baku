@@ -115,7 +115,7 @@ mod operations;
 pub mod osl;
 pub mod ocean_simulation;
 pub(crate) mod ramp;
-pub use eval::nodes_mesh::gn_pixels::{ColumnKind, FieldNode, FieldResult, FieldValue, evaluate_field_node};
+pub use eval::nodes_mesh::gn_pixels::{ColumnKind, FieldColumn, FieldNode, FieldResult, FieldValue, evaluate_field_node};
 pub(crate) use eval::nodes_mesh::gn_pixels::{FieldInputs, shader_image::ShaderImage};
 mod apidata;
 pub(crate) use apidata::{apidata_colorband, instance_random_id};
