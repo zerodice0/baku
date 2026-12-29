@@ -1008,7 +1008,7 @@ fn pbt_bku1_render_opcodes_codec_and_validation() {
         } else {
             1 + u32::from(b[9])
         };
-        let engine = b[10] % 2;
+        let engine = b[10] % 4;
         let device = b[11] % 5;
         let file_format = b[12] % 3;
         let flags = b[13];
@@ -1168,7 +1168,7 @@ fn pbt_bku1_render_opcodes_codec_and_validation() {
         }
 
         // Invalid enum tags, NULs, empty optional strings, and out-of-range fields.
-        let bad_engine = 2 + (b[10] % 250);
+        let bad_engine = 4 + (b[10] % 252);
         let bad_device = 5 + (b[11] % 250);
         let bad_fmt = 3 + (b[12] % 250);
         let base_rf = |eng, dev, fmt, w, cam, pass: Vec<String>| Call::RenderFrame {
@@ -1991,6 +1991,12 @@ fn pbt_typed_zero_json_ba_edit_and_unified_guide() {
         "P-SFR-11: ba guide --list must not list a separate blood topic: {topics:?}"
     );
 
+    assert!(topics.contains(&"js"), "ba guide --list must list JavaScript");
+    let js = shape_guide::lookup("js").unwrap();
+    for required in ["ba script", "script.run", "ba.shape"] {
+        assert!(js.contains(required), "ba guide js missing '{required}'");
+    }
+
     let root = repo_root();
     let docs = [
         ("shape_guide::all", shape_guide::lookup("all").unwrap()),
@@ -2009,7 +2015,7 @@ fn pbt_typed_zero_json_ba_edit_and_unified_guide() {
     ];
     for (label, text) in docs {
         let lower = text.to_ascii_lowercase();
-        for forbidden in ["ba.shape", "script.run", "ffmpeg", "ffprobe"] {
+        for forbidden in ["ffmpeg", "ffprobe"] {
             assert!(
                 !lower.contains(forbidden),
                 "P-SFR-11: {label} contains forbidden token '{forbidden}'"

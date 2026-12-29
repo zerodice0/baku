@@ -153,8 +153,15 @@ fn p_farm_ext_corrupt_without_source_fails_loudly() {
                 "missing target mismatch detail: {msg}"
             );
         } else {
-            assert!(msg.contains("dlopen probe"), "missing dlopen label: {msg}");
-            assert!(msg.contains(&lib_name), "missing raw dlopen path: {msg}");
+            assert!(
+                msg.contains("prebuilt library") && msg.contains("failed validation"),
+                "missing static library validation diagnostic: {msg}"
+            );
+            assert!(msg.contains(&lib_name), "missing rejected library: {msg}");
+            assert!(
+                !msg.contains("dlopen probe"),
+                "broker must not load worker libraries during validation: {msg}"
+            );
         }
         assert!(
             find_cached_ext_dir(&cache, "baku.tear_nosrc", &bundle.blake3).is_none(),
@@ -2159,11 +2166,7 @@ fn p_farm_ext_tampered_envelope_hash_mismatch_fails_loudly() -> Result<()> {
     let err = strip_and_install_envelope(&staged_bad, &cache_bad)
         .expect_err("tampered envelope payload must fail hash mismatch loudly");
     let msg = format!("{err:#}");
-    assert!(
-        msg.contains("BLAKE3 mismatch"),
-        "missing explicit hash mismatch: {msg}"
-    );
-    assert!(msg.contains(id), "missing extension id: {msg}");
+    assert_eq!(msg, format!("BAEXTE01 bundle identity mismatch for '{id}'"));
     assert!(find_cached_ext_dir(&cache_bad, id, &bundle.blake3).is_none());
     assert!(
         !cache_bad.join("ext").exists(),

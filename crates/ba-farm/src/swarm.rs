@@ -1598,9 +1598,24 @@ impl Service {
     fn push_active(&self, active: Arc<Active>) {
         let run = active.token.run;
         let signature = active.signature;
+        let provisional = active.is_aux && active.aux_leaves.is_none();
+        let mut installed = false;
         let mut actives = lock(&self.0.actives);
-        actives.retain(|a| a.live() && !(a.token.run == run && a.signature == signature));
-        actives.push(active);
+        actives.retain(|a| {
+            if !a.live() {
+                return false;
+            }
+            if a.token.run != run || a.signature != signature {
+                return true;
+            }
+            // A peer can miss the initial lookup just before Home installs
+            // the leaf allowlist. Never replace that grant with a provisional one.
+            installed = provisional && a.aux_leaves.is_some();
+            installed
+        });
+        if !installed {
+            actives.push(active);
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn install_active(
@@ -2811,7 +2826,28 @@ mod tests {
             .find(|active| active.token.run == new_run)
             .cloned()
             .context("new grant is live")?;
-        assert_eq!(serve_chunk(&handler.service, &new, new_leaf.blake3, home.id()).await, Ok(new_leaf));
+        // A peer can miss the active entry just before Home installs its
+        // authorized leaves, then publish its provisional entry afterward.
+        let provisional = Arc::new(Active {
+            local: new.local,
+            local_epoch: new.local_epoch,
+            raw_token: new.raw_token.clone(),
+            token: new.token.clone(),
+            signature: new.signature,
+            deadline: new.deadline,
+            home: new.home.clone(),
+            fence: new.fence.clone(),
+            is_aux: true,
+            aux_leaves: None,
+        });
+        handler.service.push_active(provisional.clone());
+        let chunk = timeout(
+            Duration::from_secs(1),
+            serve_chunk(&handler.service, &provisional, new_leaf.blake3, home.id()),
+        )
+        .await
+        .context("late peer admission discarded Home's authorized leaves")?;
+        assert_eq!(chunk, Ok(new_leaf));
         assert_eq!(
             serve_chunk(&handler.service, &new, old_leaf.blake3, home.id()).await,
             Err(STATUS_NOT_FOUND)

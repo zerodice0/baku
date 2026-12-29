@@ -98,7 +98,6 @@ const IMA_TYPE_R_RESULT: i64 = 4;
 const IMA_TYPE_COMPOSITE: i64 = 5;
 const OB_EMPTY: i64 = 0;
 const OB_EMPTY_IMAGE: i64 = 8;
-const R_DOCOMP: i64 = 1 << 6;
 const NTREE_COMPOSIT: i64 = 1;
 
 // Exact Blender 5.3 ModifierType values (matching ba_blend::scene).
@@ -600,11 +599,6 @@ fn reject_live_reference(
     Ok(())
 }
 
-fn compositing_enabled(scene: Record<'_>) -> bool {
-    scene.int("r.scemode") & R_DOCOMP != 0
-        && (scene.field("use_nodes").is_none() || scene.int("use_nodes") != 0)
-}
-
 struct InspectCtx<'a> {
     root_blend: &'a Path,
     doc_base: &'a Path,
@@ -851,7 +845,7 @@ fn inspect_blend(
             .get(active_old)
             .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
         let scenes: Vec<Record<'_>> =
-            if compositing_enabled(active) || active.ptr("set") != 0 {
+            if ba_core::compositor::scene_has_active_compositor(active) || active.ptr("set") != 0 {
                 file.ids("SC").collect()
             } else {
                 vec![active]
@@ -876,20 +870,10 @@ fn inspect_blend(
             {
                 return Err(ExportError::reason(VSE));
             }
-            if compositing_enabled(scene) {
+            let mut trees = ba_core::compositor::scene_trees(scene).peekable();
+            if trees.peek().is_some() {
                 let mut seen_trees = HashSet::new();
-                let mut pending = Vec::new();
-                for effect in scene.list("compositor_effects") {
-                    if let Some(tree) = effect.follow("node_group") {
-                        pending.push(tree);
-                    }
-                }
-                if let Some(tree) = scene.follow("compositing_node_group") {
-                    pending.push(tree);
-                }
-                if let Some(tree) = scene.follow("nodetree") {
-                    pending.push(tree);
-                }
+                let mut pending: Vec<_> = trees.collect();
                 let (base, owner_lib) =
                     id_base(file, scene, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
                 let scene_embedded = is_embedded_linked(scene);

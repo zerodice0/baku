@@ -85,6 +85,7 @@ async fn revisions_transfer_only_new_leaves() -> Result<()> {
 
 #[test]
 fn corruption_and_legacy_separation() -> Result<()> {
+    assert_eq!(bsg::SCHEMA_HASH, *ba_scene_graph::wire::SCHEMA);
     let dir = tempfile::tempdir()?;
     let mut data = scene(dir.path(), 1)?;
     let table = Manifest::from_bsg1(&data, recipe(), [7; 32])?;

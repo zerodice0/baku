@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ba_commands::handlers::jobs;
 use ba_farm::{
     Hash, Id, Unit,
-    broker::{Event, Home, RunHandle},
+    broker::{Event, Home, RunHandle, RunStart},
 };
 use ba_protocol::{
     CommandError, ErrorCode,
@@ -735,11 +735,11 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         Admission::Cloud(p) => home.explain_cloud_refusal(&spec.session, p.id(), &spec),
         Admission::Lan(_) => None,
     };
-    let ready = match &admission {
-        Admission::Cloud(_) => cloud_refusal.is_none(),
-        Admission::Lan(id) => home.can_start_for(*id, &spec, waiter),
+    let readiness = match &admission {
+        Admission::Cloud(_) => cloud_refusal.is_none().then_some(()).ok_or("no_compatible_worker"),
+        Admission::Lan(id) => home.check_start(*id, &spec, waiter),
     };
-    if !ready {
+    if let Err(reason) = readiness {
         if skip_home {
             let detail = match cloud_refusal {
                 Some(r) => cloud_only_refusal(r.reason, &r.detail, r.hint),
@@ -751,19 +751,10 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             };
             return write(&mut s, &Reply::Refused(detail));
         }
-        if let Admission::Lan(id) = &admission
-            && let Some(worker_id) = &spec.worker
-            && let Some(reason) = home.pinned_worker_transient_reason_for(*id, &spec, waiter)
-        {
+        if let Some(worker_id) = &spec.worker {
             return write(
                 &mut s,
                 &Reply::Refused(serde_json::json!({"reason": reason, "worker": worker_id})),
-            );
-        }
-        if direct {
-            return write(
-                &mut s,
-                &Reply::Refused(serde_json::json!({"reason": "no_compatible_worker"})),
             );
         }
         return write(&mut s, &Reply::Local);
@@ -811,16 +802,34 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     write(&mut s, &Reply::Upload)?;
     let total = spec.frames.len() as u32;
     let publication = spec.recipe.product == Product::Sequence;
-    let pinned_check = match &admission {
-        Admission::Lan(id) if spec.worker.is_some() => Some((*id, spec.clone())),
-        _ => None,
-    };
+    let worker_id = spec.worker.clone();
     let started = match admission {
-        Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s),
+        Admission::Cloud(p) => home
+            .start_cloud_stream(spec, generation, p.id(), size, &mut s)
+            .map(|run| run.map_or(RunStart::Refused("worker_unavailable"), RunStart::Started)),
         Admission::Lan(id) => home.start_stream_as_waiter(spec, id, size, &mut s, waiter),
     };
-    let run = match started {
-        Ok(run) => run,
+    let mut run = match started {
+        Ok(RunStart::Started(run)) => run,
+        Ok(RunStart::Refused(reason)) => {
+            if skip_home {
+                return write(
+                    &mut s,
+                    &Reply::Refused(cloud_only_refusal(
+                        reason,
+                        "no compatible cloud worker remained ready to start the run",
+                        Some("Check `ba status` and retry the cloud-only render."),
+                    )),
+                );
+            }
+            if let Some(worker_id) = worker_id {
+                return write(
+                    &mut s,
+                    &Reply::Refused(serde_json::json!({"reason": reason, "worker": worker_id})),
+                );
+            }
+            return write(&mut s, &Reply::Local);
+        }
         Err(err) if err.is::<ba_farm::ext::MissingExtensionsError>() => {
             let missing = err.downcast_ref::<ba_farm::ext::MissingExtensionsError>().unwrap();
             return write(
@@ -833,34 +842,6 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             );
         }
         Err(err) => return Err(err),
-    };
-    let Some(mut run) = run else {
-        if skip_home {
-            return write(
-                &mut s,
-                &Reply::Refused(cloud_only_refusal(
-                    "worker_unavailable",
-                    "no compatible cloud worker remained ready to start the run",
-                    Some("Check `ba status` and retry the cloud-only render."),
-                )),
-            );
-        }
-        if let Some((id, pinned_spec)) = pinned_check
-            && let Some(worker_id) = &pinned_spec.worker
-            && let Some(reason) = home.pinned_worker_transient_reason_for(id, &pinned_spec, waiter)
-        {
-            return write(
-                &mut s,
-                &Reply::Refused(serde_json::json!({"reason": reason, "worker": worker_id})),
-            );
-        }
-        if direct {
-            return write(
-                &mut s,
-                &Reply::Refused(serde_json::json!({"reason": "worker_unavailable"})),
-            );
-        }
-        return write(&mut s, &Reply::Local);
     };
     if publication {
         run.require_publication()?;

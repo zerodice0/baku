@@ -1279,6 +1279,8 @@ struct DeviceOverride {
     previous_gpu: Option<bool>,
     previous_raster: Option<Option<bool>>,
     scene_checkpoint: Option<Checkpoint>,
+    #[cfg(feature = "farm")]
+    selected_cycles: Option<ba_protocol::farm::Device>,
     active: bool,
 }
 impl DeviceOverride {
@@ -1297,6 +1299,8 @@ impl DeviceOverride {
                 return Ok(Some(Self {
                     previous: None, previous_reason: None, previous_gpu: None,
                     previous_raster: Some(RASTER_GPU.replace(Some(true))),
+                    #[cfg(feature = "farm")]
+                    selected_cycles: None,
                     scene_checkpoint: None, active: false,
                 }));
             }
@@ -1327,8 +1331,13 @@ impl DeviceOverride {
                 return Err(CommandError::new(ErrorCode::InvalidState, "GPU rendering is disabled for this session")
                     .with_hint(GPU_OPT_IN_HINT));
             }
-            return Ok(Some(Self { previous: None, previous_reason: None, previous_gpu: None,
-                previous_raster: Some(RASTER_GPU.replace(Some(gpu))), scene_checkpoint: None, active: false }));
+            return Ok(Some(Self {
+                previous: None, previous_reason: None, previous_gpu: None,
+                previous_raster: Some(RASTER_GPU.replace(Some(gpu))),
+                #[cfg(feature = "farm")]
+                selected_cycles: None,
+                scene_checkpoint: None, active: false,
+            }));
         }
         if effective != "CYCLES" {
             return Err(invalid(
@@ -1349,12 +1358,18 @@ impl DeviceOverride {
             previous_gpu: None,
             previous_raster: None,
             scene_checkpoint: None,
+            #[cfg(feature = "farm")]
+            selected_cycles: None,
             active: false,
         };
         if requested == "CPU" {
             activate_cycles_device(ctx.engine, "CPU")
                 .map_err(|e| err_hint(e, "Could not pin Cycles to the CPU for this render."))?;
             guard.active = true;
+            #[cfg(feature = "farm")]
+            {
+                guard.selected_cycles = Some(ba_protocol::farm::Device::Cpu);
+            }
             super::gpu::skip_slot();
         } else {
             if !ctx.engine.gpu_enabled() {
@@ -1373,18 +1388,20 @@ impl DeviceOverride {
                 guard.previous_gpu = Some(false);
                 ctx.engine.set_gpu_enabled(true);
             }
-            let activated = if ctx.state.render_replica
-                && last_cycles_device().is_some_and(|backend| {
-                    backend != "CPU" && (requested == "GPU" || requested == backend)
-                })
+            let activated = if let Some(backend) = ctx
+                .state
+                .render_replica
+                .then(last_cycles_device)
+                .flatten()
+                .filter(|backend| backend != "CPU" && (requested == "GPU" || requested == *backend))
             {
                 // The isolated renderer already probed this backend.
-                Ok(())
+                Ok(backend)
             } else if requested == "GPU" {
-                activate_cycles_gpu_device(ctx.engine).map(|_| ())
+                activate_cycles_gpu_device(ctx.engine)
             } else {
                 activate_cycles_device(ctx.engine, &requested)
-                    .map(|_| ())
+                    .map(|(backend, _)| backend)
                     .map_err(|e| {
                         CommandError::new(
                             ErrorCode::InvalidState,
@@ -1393,12 +1410,15 @@ impl DeviceOverride {
                         .with_hint("Render with device GPU, AUTO, or CPU.")
                     })
             };
-            if let Err(err) = activated {
-                if let Some(prev_gpu) = guard.previous_gpu.take() {
-                    ctx.engine.set_gpu_enabled(prev_gpu);
+            let _backend = match activated {
+                Ok(backend) => backend,
+                Err(err) => {
+                    if let Some(prev_gpu) = guard.previous_gpu.take() {
+                        ctx.engine.set_gpu_enabled(prev_gpu);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
             guard.active = true;
             if rna_str(ctx.engine, "scene.cycles.device").as_deref() != Some("GPU") {
                 guard.scene_checkpoint = Some(ctx.engine.checkpoint());
@@ -1408,6 +1428,10 @@ impl DeviceOverride {
                     }
                     return Err(err_hint(e, "Could not have this render use the GPU."));
                 }
+            }
+            #[cfg(feature = "farm")]
+            {
+                guard.selected_cycles = ba_protocol::farm::Device::from_backend(&_backend);
             }
         }
         Ok(Some(guard))
@@ -4955,8 +4979,10 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if let Some(device) = device {
         device.restore(ctx.engine);
     }
-    let first_render_in_session = note_engine_render(&engine_name);
-    note_gpu_backend(ctx.engine);
+    let first_render_in_session = rendered_here && note_engine_render(&engine_name);
+    if rendered_here {
+        note_gpu_backend(ctx.engine);
+    }
     let mut warnings: Vec<String> = Vec::new();
     if let Some(warning) = all_black_warning_from_stats(&stats) {
         warnings.push(warning.to_owned());
@@ -8461,6 +8487,7 @@ fn render_sequence_remote(
         &frames,
         resolution,
         effective_samples,
+        None,
         audio.as_deref(),
         worker,
         wait_for_worker,
@@ -9274,6 +9301,7 @@ fn render_sequence_inner(
         &frames,
         resolution,
         effective_samples,
+        device_guard.as_ref().and_then(|guard| guard.selected_cycles),
         audio.as_deref(),
         worker,
         wait_for_worker,
@@ -10041,6 +10069,8 @@ pub(crate) fn keep_cycles_device() -> impl Drop {
         previous_gpu: None,
         previous_raster: None,
         scene_checkpoint: None,
+        #[cfg(feature = "farm")]
+        selected_cycles: None,
         active: true,
     }
 }
@@ -10357,7 +10387,10 @@ pub fn watch_preview_rgba8(
     let device = if raster { default_raster_gpu(config) } else { eng.gpu_enabled() };
     let _device = raster.then(|| DeviceOverride {
         previous: None, previous_reason: None, previous_gpu: None,
-        previous_raster: Some(RASTER_GPU.replace(Some(device))), scene_checkpoint: None, active: false,
+        previous_raster: Some(RASTER_GPU.replace(Some(device))),
+        #[cfg(feature = "farm")]
+        selected_cycles: None,
+        scene_checkpoint: None, active: false,
     });
 
     let mut raw_out: Option<(u32, u32, Vec<u8>)> = None;

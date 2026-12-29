@@ -1353,10 +1353,6 @@ impl Home {
             .any(|r| !r.cancel.is_cancelled() && !r.scheduler.complete() && r.direct == Some(owner))
     }
 
-    /// Classify why a pinned, session-authorized LAN worker cannot immediately
-    /// start `spec` when the condition is transient (`daemon_restarting`,
-    /// `worker_offline`, or `worker_busy`). Returns `None` for unknown,
-    /// revoked, unauthorized, incompatible, or permanently unavailable peers.
     /// Register or refresh a caller's FIFO admission ticket for a pinned LAN
     /// worker. Returns the caller's 0-based queue position (`0` = head of
     /// line), or `None` if `worker_id` is invalid, unauthorized for
@@ -1456,67 +1452,52 @@ impl Home {
         }
     }
 
-    pub fn pinned_worker_transient_reason(
+    fn admit_pinned(
         &self,
-        generation: Id,
-        spec: &RunSpec,
-    ) -> Option<&'static str> {
-        self.pinned_worker_transient_reason_for(generation, spec, None)
-    }
-
-    /// Like [`Self::pinned_worker_transient_reason`], accounting for the
-    /// caller's FIFO `waiter` ticket on `spec.worker`.
-    pub fn pinned_worker_transient_reason_for(
-        &self,
+        s: &mut State,
         generation: Id,
         spec: &RunSpec,
         waiter: Option<Id>,
-    ) -> Option<&'static str> {
-        let target = spec.worker.as_deref()?;
-        let id = target.parse::<EndpointId>().ok()?;
-        let now = self.now();
-        let mut s = self.lock();
-        if !s.trust.allowed(id, generation) {
-            return None;
-        }
+        ocio: Option<Hash>,
+    ) -> std::result::Result<(EndpointId, Owner), &'static str> {
+        let id = spec
+            .worker
+            .as_deref()
+            .and_then(|target| target.parse::<EndpointId>().ok())
+            .filter(|&id| s.trust.allowed(id, generation))
+            .ok_or("no_compatible_worker")?;
         if (self.0.upgrading)() {
-            return Some("daemon_restarting");
+            return Err("daemon_restarting");
         }
-        s.prune_waiters(id, now);
-        let Some(p) = s.peers.get(&id) else {
-            return Some("worker_offline");
-        };
-        if p.cloud.is_some() || p.native.is_some() {
-            return None;
+        s.prune_waiters(id, self.now());
+        let p = s.peers.get(&id).ok_or("worker_offline")?;
+        if p.cloud.is_some() || p.native.as_ref().map(|caps| caps.ocio_hash) != ocio {
+            return Err("no_compatible_worker");
         }
         if !p.conn.open() {
-            return Some("worker_offline");
+            return Err("worker_offline");
         }
         if !self.matches(p.cohort, spec.recipe.device)
-            || (spec.recipe.product != crate::Product::Sequence
-                && !self.exact(p.cohort, spec.recipe.device))
-            || (spec.calibration == ba_protocol::farm::Calibration::Strict
+            || ((spec.recipe.product != crate::Product::Sequence
+                || spec.calibration == ba_protocol::farm::Calibration::Strict)
                 && !self.exact(p.cohort, spec.recipe.device))
         {
-            return None;
+            return Err("no_compatible_worker");
         }
-        let busy = match p.state {
+        match p.state {
             "idle" => {
-                Self::has_active_direct(&s, p.owner)
-                    || s.blocked_by_waiter(id, generation, waiter)
+                if Self::has_active_direct(s, p.owner) || s.blocked_by_waiter(id, generation, waiter)
+                {
+                    return Err("worker_busy");
+                }
+                Ok((id, p.owner))
             }
-            "unavailable" => false,
-            "yielded" => matches!(p.reason, None | Some("local_priority" | "warming")),
-            _ => true,
-        };
-        busy.then_some("worker_busy")
-    }
-
-    /// True when `spec` pins a connected, authorized, compatible LAN worker
-    /// that is currently busy or transiently yielded (e.g. `local_priority` or
-    /// `warming`) rather than offline, revoked, incompatible, or unavailable.
-    pub fn pinned_worker_busy(&self, generation: Id, spec: &RunSpec) -> bool {
-        self.pinned_worker_transient_reason(generation, spec) == Some("worker_busy")
+            "unavailable" => Err("worker_unavailable"),
+            "yielded" if !matches!(p.reason, None | Some("local_priority" | "warming")) => {
+                Err("worker_unavailable")
+            }
+            _ => Err("worker_busy"),
+        }
     }
 
     /// Unlike status, a selector must only see live grants for this document.
@@ -3101,29 +3082,26 @@ impl Home {
     /// A warming connection can become a candidate for an automatic
     /// sequence. Only Ready(credit=1) enables select() and calibration.
     pub fn can_start(&self, generation: Id, spec: &RunSpec) -> bool {
-        self.can_start_for(generation, spec, None)
+        self.check_start(generation, spec, None).is_ok()
     }
 
-    /// Like [`Self::can_start`], enforcing FIFO head-of-line admission for
-    /// pinned `--worker` runs before the caller uploads its scene.
-    pub fn can_start_for(&self, generation: Id, spec: &RunSpec, waiter: Option<Id>) -> bool {
-        if let Some(target) = spec.worker.as_deref()
-            && let Ok(worker) = target.parse::<EndpointId>()
-        {
-            let now = self.now();
-            let mut s = self.lock();
-            s.prune_waiters(worker, now);
-            if s.blocked_by_waiter(worker, generation, waiter) {
-                return false;
-            }
+    /// Check admission before a scene upload. A pinned refusal describes the
+    /// same broker state that declined the request, not a later roster.
+    pub fn check_start(
+        &self,
+        generation: Id,
+        spec: &RunSpec,
+        waiter: Option<Id>,
+    ) -> std::result::Result<(), &'static str> {
+        if spec.worker.is_some() {
+            return self
+                .admit_pinned(&mut self.lock(), generation, spec, waiter, None)
+                .map(|_| ());
         }
         let sequence = spec.recipe.product == crate::Product::Sequence;
-        self.can_offer(
-            generation,
-            spec.recipe.device,
-            sequence,
-            sequence && spec.worker.is_none(),
-        )
+        self.can_offer(generation, spec.recipe.device, sequence, sequence)
+            .then_some(())
+            .ok_or("no_compatible_worker")
     }
 
     fn can_offer(&self, generation: Id, device: Device, sequence: bool, warming: bool) -> bool {
@@ -3156,6 +3134,7 @@ impl Home {
         source: impl std::io::Read,
     ) -> Result<Option<RunHandle>> {
         self.start_stream_as_waiter(spec, generation, size, source, None)
+            .map(RunStart::into_run)
     }
 
     /// Like [`Self::start_stream`], presenting a pinned-worker FIFO `waiter`
@@ -3167,7 +3146,7 @@ impl Home {
         size: u64,
         source: impl std::io::Read,
         waiter: Option<Id>,
-    ) -> Result<Option<RunHandle>> {
+    ) -> Result<RunStart> {
         self.start_as_waiter(spec, generation, self.read_scene(size, source)?, waiter)
     }
 
@@ -3194,6 +3173,7 @@ impl Home {
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Result<Option<RunHandle>> {
         self.start_as_waiter(spec, generation, scene, None)
+            .map(RunStart::into_run)
     }
 
     /// Like [`Self::start`], presenting a pinned-worker FIFO `waiter` ticket so
@@ -3205,7 +3185,7 @@ impl Home {
         generation: Id,
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
         waiter: Option<Id>,
-    ) -> Result<Option<RunHandle>> {
+    ) -> Result<RunStart> {
         self.start_payload(
             spec,
             Access {
@@ -3301,6 +3281,7 @@ impl Home {
             Some(ocio_hash),
             None,
         )
+        .map(RunStart::into_run)
     }
 
     fn start_scoped(
@@ -3310,6 +3291,7 @@ impl Home {
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Result<Option<RunHandle>> {
         self.start_payload(spec, access, scene, None, None)
+            .map(RunStart::into_run)
     }
 
     fn start_payload(
@@ -3319,7 +3301,7 @@ impl Home {
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
         ocio: Option<Hash>,
         waiter: Option<Id>,
-    ) -> Result<Option<RunHandle>> {
+    ) -> Result<RunStart> {
         ensure!(
             spec.recipe.dimensions().is_some()
                 && (1..=100_000).contains(&spec.frames.len())
@@ -3336,12 +3318,14 @@ impl Home {
             .map(|m| m.document)
             .or(access.lan)
             .context("missing run authority")?;
-        if !access.current(self, &spec.session)
-            || (ocio.is_none()
-                && access.cloud.is_none()
-                && !self.can_start_for(generation, &spec, waiter))
+        if !access.current(self, &spec.session) {
+            return Ok(RunStart::Refused("worker_unavailable"));
+        }
+        if ocio.is_none()
+            && access.cloud.is_none()
+            && let Err(reason) = self.check_start(generation, &spec, waiter)
         {
-            return Ok(None);
+            return Ok(RunStart::Refused(reason));
         }
         let (slices, manifest) = if let Some(hash) = ocio {
             (
@@ -3361,14 +3345,14 @@ impl Home {
         let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
         let journal = Arc::new(RunJournal(Mutex::new(Some(journal))));
         let mut s = self.lock();
-        if (self.0.upgrading)()
-            || !access.current(self, &spec.session)
+        if !access.current(self, &spec.session)
+            || (spec.worker.is_none() && (self.0.upgrading)())
             || access
                 .cloud
                 .as_ref()
                 .is_some_and(|m| !m.ready(self, &s, &spec, access.skip_home))
         {
-            return Ok(None);
+            return Ok(RunStart::Refused("worker_unavailable"));
         }
         ensure!(
             s.runs.len() < MAX_RUNS && !s.runs.contains_key(&id),
@@ -3376,33 +3360,14 @@ impl Home {
         );
         let now = self.now();
         let lan_gen = access.lan;
-        let (direct, direct_worker, local) = if let Some(target) = &spec.worker {
-            let worker_ep: EndpointId = target.parse().context("invalid worker ID")?;
-            s.prune_waiters(worker_ep, now);
+        let (direct, direct_worker, local) = if spec.worker.is_some() {
             let Some(g) = lan_gen else {
-                return Ok(None);
+                return Ok(RunStart::Refused("worker_unavailable"));
             };
-            if s.blocked_by_waiter(worker_ep, g, waiter) {
-                return Ok(None);
+            match self.admit_pinned(&mut s, g, &spec, waiter, ocio) {
+                Ok((worker, owner)) => (Some(owner), Some(worker), VecDeque::new()),
+                Err(reason) => return Ok(RunStart::Refused(reason)),
             }
-            let Some(peer) = s.peers.get(&worker_ep) else {
-                return Ok(None);
-            };
-            if (spec.recipe.product != crate::Product::Sequence
-                && !self.exact(peer.cohort, spec.recipe.device))
-                || peer.cloud.is_some()
-                || peer.native.as_ref().map(|caps| caps.ocio_hash) != ocio
-                || !s.trust.allowed(worker_ep, g)
-                || !peer.conn.open()
-                || peer.state != "idle"
-                || Self::has_active_direct(&s, peer.owner)
-                || !self.matches(peer.cohort, spec.recipe.device)
-                || (spec.calibration == ba_protocol::farm::Calibration::Strict
-                    && !self.exact(peer.cohort, spec.recipe.device))
-            {
-                return Ok(None);
-            }
-            (Some(peer.owner), Some(worker_ep), VecDeque::new())
         } else if access.skip_home {
             (None, None, VecDeque::new())
         } else {
@@ -3512,7 +3477,7 @@ impl Home {
         s.order.push_back(id);
         s.reason = None;
         self.0.changed.notify_waiters();
-        Ok(Some(RunHandle {
+        Ok(RunStart::Started(RunHandle {
             home: self.clone(),
             id,
             local,
@@ -4332,6 +4297,21 @@ pub enum Event {
         done: u32,
     },
     Complete,
+}
+
+/// A run start and any refusal observed while deciding admission.
+pub enum RunStart {
+    Started(RunHandle),
+    Refused(&'static str),
+}
+
+impl RunStart {
+    pub fn into_run(self) -> Option<RunHandle> {
+        match self {
+            Self::Started(run) => Some(run),
+            Self::Refused(_) => None,
+        }
+    }
 }
 
 /// RAII run authority, owned only by the originating process's local channel.

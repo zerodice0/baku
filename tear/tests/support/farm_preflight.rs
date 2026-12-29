@@ -30,8 +30,7 @@ fn dimensions(width: u32, height: u32, percentage: u32) {
     let [x, y] = [width, height].map(|v| u64::from(v) * u64::from(percentage) / 100);
     let valid = [u64::from(width), u64::from(height), x, y]
         .into_iter()
-        .all(|v| (1..=65_536).contains(&v))
-        && x * y <= 64_000_000;
+        .all(|v| (1..=65_536).contains(&v));
     assert_eq!(recipe.dimensions(), valid.then_some([x as u32, y as u32]));
     assert_eq!(
         render_plan::recipe(
@@ -44,8 +43,6 @@ fn dimensions(width: u32, height: u32, percentage: u32) {
         ),
         valid.then_some(recipe)
     );
-    // Keep skinny cases independent of the area limit. This checks the public
-    // recipe gate on e158c88d; extend to the sibling single-side guard once merged.
 }
 
 struct Probe(Rc<Cell<Option<&'static str>>>);
@@ -254,6 +251,7 @@ fn p_farm_12_admission() {
     ));
     property(cases, |cx, ((w, h, p), depth, mode, frame, size, kind)| {
         dimensions(w, h, p);
+        dimensions(65_536, 65_536, 100);
         for side in [32_768, 32_769] {
             dimensions(side, 64, 200);
             dimensions(64, side, 200);

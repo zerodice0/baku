@@ -1065,12 +1065,10 @@ mod resilience_extra {
                     );
                     home.enqueue_waiter_for_session(GEN, &session, &wid, waiter)
                         .context("refresh waiter")?;
-                    if let Some(run) = home.start_as_waiter(
-                        run_spec.clone(),
-                        GEN,
-                        b"BLENDER-v300".to_vec(),
-                        Some(waiter),
-                    )? {
+                    if let Some(run) = home
+                        .start_as_waiter(run_spec.clone(), GEN, b"BLENDER-v300", Some(waiter))?
+                        .into_run()
+                    {
                         break run;
                     }
                     sleep(poll).await;
@@ -1198,6 +1196,7 @@ mod resilience_extra {
                 b"BLENDER-v300".to_vec(),
                 Some(prior),
             )?
+            .into_run()
             .context("head order was not admitted")?;
         let event = timeout(Duration::from_secs(10), first.next())
             .await
@@ -1271,12 +1270,10 @@ mod resilience_extra {
                 home_for_order2
                     .enqueue_waiter_for_session(GEN, "lp-order-2", &wid2, next)
                     .context("refresh order 2 waiter")?;
-                if let Some(run) = home_for_order2.start_as_waiter(
-                    run_spec.clone(),
-                    GEN,
-                    b"BLENDER-v300".to_vec(),
-                    Some(next),
-                )? {
+                if let Some(run) = home_for_order2
+                    .start_as_waiter(run_spec.clone(), GEN, b"BLENDER-v300", Some(next))?
+                    .into_run()
+                {
                     break run;
                 }
                 sleep(Duration::from_millis(2)).await;
@@ -1295,6 +1292,7 @@ mod resilience_extra {
                 b"BLENDER-v300".to_vec(),
                 Some(prior),
             )?
+            .into_run()
             .context("preempted head waiter was not re-admitted")?;
         let retry_frames = drain_events(&mut retry).await?;
         ensure!(

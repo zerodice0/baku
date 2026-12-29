@@ -313,7 +313,13 @@ async fn lan_farm_worker_lifecycle_dispatch_disconnect_and_retry() -> Result<()>
     let session = worker.connect(Some(&ticket.encode())).await?;
     let serve_worker = worker.clone();
     let mut serve_task = tokio::spawn(async move { serve_worker.serve(session).await });
-    wait_until("LAN worker idle", || home.ready(GENERATION, device)).await?;
+    wait_until("LAN worker idle", || {
+        home.roster(GENERATION)
+            .workers
+            .iter()
+            .any(|row| row.id == worker_text && row.state == "idle")
+    })
+    .await?;
 
     // Capability and GPU/device reporting across the real authenticated link.
     assert_eq!(home.peer_ext_caps(worker_id), Some(caps.clone()));
@@ -437,14 +443,19 @@ async fn lan_farm_worker_lifecycle_dispatch_disconnect_and_retry() -> Result<()>
     assert_eq!(status2.home_frames, 0);
     assert_eq!(state2.calls.load(SeqCst), frames2.len());
     assert!(state2.errors.lock().unwrap().is_empty());
+    drop(run2);
+    let mut resumed_peer = None;
     wait_until("resumed worker idle", || {
-        find_peer(&home, &worker_id).is_some_and(|peer| peer.state == "idle")
+        resumed_peer = find_peer(&home, &worker_id).filter(|peer| {
+            peer.state == "idle" && worker2.raw_state().state == "idle"
+        });
+        resumed_peer.is_some()
     })
     .await?;
-    let resumed_peer = find_peer(&home, &worker_id).context("resumed raw peer")?;
-    assert_eq!(resumed_peer.state, "idle");
-    assert!(resumed_peer.cache_hit_bytes > 0, "resumed CAS must hit");
-    drop(run2);
+    assert!(
+        resumed_peer.context("resumed raw peer")?.cache_hit_bytes > 0,
+        "resumed CAS must hit"
+    );
 
     // Job 3: inject one corrupt frame; the broker must count a retry and still
     // complete the whole sequence with verified deterministic pixels.

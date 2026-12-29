@@ -96,13 +96,40 @@ fn idle_brokers_exec_current_once_and_keep_their_role() -> Result<()> {
         let mut process = Process(cmd.spawn()?);
         let start = Instant::now();
         let before = loop {
-            if let Ok(Some(broker)) = upgrade::watch(&runtime) {
-                break broker;
+            match upgrade::watch(&runtime) {
+                Ok(Some(broker)) => break broker,
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => anyhow::bail!("{} broker readiness check failed: {e}", role.as_str()),
             }
-            ensure!(
-                process.0.try_wait()?.is_none() && start.elapsed() < Duration::from_secs(20),
-                "broker failed to start"
-            );
+            if let Some(status) = process.0.try_wait()? {
+                anyhow::bail!("{} broker exited before readiness: {status}", role.as_str());
+            }
+            if start.elapsed() >= Duration::from_secs(20) {
+                let proc = PathBuf::from(format!("/proc/{}", process.0.id()));
+                let exe = fs::read_link(proc.join("exe"))?;
+                let exe_read_pos = fs::read_dir(proc.join("fd"))?.find_map(|fd| {
+                    let fd = fd.ok()?;
+                    (fs::read_link(fd.path()).ok()? == exe).then_some(())?;
+                    let info = fs::read_to_string(proc.join("fdinfo").join(fd.file_name())).ok()?;
+                    info.lines()
+                        .find_map(|line| line.strip_prefix("pos:"))?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                });
+                let entries = |dir: &std::path::Path| {
+                    fs::read_dir(dir)?
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                };
+                anyhow::bail!(
+                    "{} broker not ready after 20s (exe_size={}, exe_read_pos={exe_read_pos:?}, farm={:?})",
+                    role.as_str(),
+                    fs::metadata(exe)?.len(),
+                    entries(&runtime.join("farm")),
+                );
+            }
             std::thread::sleep(Duration::from_millis(25));
         };
         assert!(before.replacement().is_none());

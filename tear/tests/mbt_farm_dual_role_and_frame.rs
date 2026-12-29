@@ -10,7 +10,7 @@ use ba_commands::{
 use ba_daemon::farm::{is_other_role_active, redact_ticket_error, resolve_role_endpoints};
 use ba_farm::{
     CancellationToken, Device, Product, Recipe, Unit,
-    broker::{Cohort, Event, Home},
+    broker::{Cohort, Event, Home, RunStart},
     endpoint::Network,
     trust::{Role, Trust},
     wire::Reason,
@@ -477,32 +477,21 @@ impl FarmClient for LoopbackClient {
         lane: &mut dyn RenderLane,
         waiter: Option<[u8; 16]>,
     ) -> std::result::Result<Outcome, CommandError> {
-        let mut run =
-            match self
-                .home
-                .start_as_waiter(spec.clone(), self.generation, scene.to_vec(), waiter)
-            {
-                Ok(Some(run)) => run,
-                Ok(None) => {
-                    if let Some(worker_id) = &spec.worker
-                        && let Some(reason) = self.home.pinned_worker_transient_reason_for(
-                            self.generation,
-                            spec,
-                            waiter,
-                        )
-                    {
-                        return Err(CommandError::new(ErrorCode::InvalidState, reason)
-                            .with_details(serde_json::json!({
-                                "reason": reason,
-                                "worker": worker_id,
-                            })));
-                    }
-                    return Ok(Outcome::Local("worker_unavailable"));
+        let mut run = match self
+            .home
+            .start_as_waiter(spec.clone(), self.generation, scene.to_vec(), waiter)
+            .map_err(|e| CommandError::new(ErrorCode::InvalidState, format!("{e:#}")))?
+        {
+            RunStart::Started(run) => run,
+            RunStart::Refused(reason) => {
+                if let Some(worker_id) = &spec.worker {
+                    return Err(CommandError::new(ErrorCode::InvalidState, reason).with_details(
+                        serde_json::json!({"reason": reason, "worker": worker_id}),
+                    ));
                 }
-                Err(e) => {
-                    return Err(CommandError::new(ErrorCode::InvalidState, format!("{e:#}")));
-                }
-            };
+                return Ok(Outcome::Local(reason));
+            }
+        };
         self.rt.block_on(async {
             loop {
                 match run.next().await {
@@ -1752,7 +1741,7 @@ fn p_rs_1_render_sequence_worker_waits_retries_reuses_verified_and_never_spawns_
         extensions: Default::default(),
     };
     let mut blocker_run = home
-        .start(blocker_spec, generation, b"BLENDER-v300".to_vec())?
+        .start(blocker_spec.clone(), generation, b"BLENDER-v300".to_vec())?
         .context("blocker run must start on idle worker")?;
     let h1 = rt.spawn(async move {
         let mut verified = Vec::new();
@@ -1772,6 +1761,10 @@ fn p_rs_1_render_sequence_worker_waits_retries_reuses_verified_and_never_spawns_
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    // Inspect this refusal only after the active order has finished and the
+    // worker is idle. Re-reading admission at that point would lose the reason.
+    let busy_start = home.start_as_waiter(blocker_spec.clone(), generation, b"BLENDER-v300", None)?;
 
     // 2. While busy, --no-wait fails fast with exact worker_busy (not a GPU error) and 0 files.
     let out_nowait_busy = dir.path().join("seq-nowait-busy");
@@ -1824,6 +1817,9 @@ fn p_rs_1_render_sequence_worker_waits_retries_reuses_verified_and_never_spawns_
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    ensure!(home.check_start(generation, &blocker_spec, None).is_ok());
+    ensure!(matches!(busy_start, RunStart::Refused("worker_busy")));
 
     // 4. Mid-sequence local_priority preemption on frame 11 (after frame 10 is
     //    verified): waits for local work to clear, retries only [11, 12], and
@@ -2195,11 +2191,22 @@ fn p_rs_2_render_sequence_worker_survives_disconnect_restart_and_rejects_unknown
             run_sequence_on_thread(handle, home, generation, "s-wait-off", exec_calls, params)
         })
     };
-    std::thread::sleep(Duration::from_millis(150));
-    ensure!(
-        !h2.is_finished(),
-        "new render.sequence targeting known offline worker must wait"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !home.snapshot()["workers"].as_array().is_some_and(|workers| {
+        workers
+            .iter()
+            .any(|w| w["id"] == worker_id && w["state"] == "offline" && w["waiting"] == 1)
+    }) {
+        ensure!(
+            !h2.is_finished() && std::time::Instant::now() < deadline,
+            "new render.sequence targeting known offline worker must queue"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A local CPU render can change the author backend while the pinned order
+    // waits offline. The remote order must keep its requested GPU recipe.
+    let mut local_cpu = NativeEngine::new()?;
+    ba_commands::handlers::render::activate_cycles_device(&mut local_cpu, "CPU")?;
     let (worker3, task3) = spawn_worker(None, &home)?;
     let r2 = h2
         .join()
@@ -2382,7 +2389,7 @@ fn p_rs_3_pinned_worker_strict_fifo_preemption_and_cancel() -> Result<()> {
                     // Deliberately attempt `start_as_waiter` unconditionally (even
                     // when `_pos > 0`) to verify Home's atomic FIFO fence prevents
                     // an aggressive poller from jumping ahead of an older waiter.
-                    if let Some(r) = home.start_as_waiter(
+                    if let RunStart::Started(r) = home.start_as_waiter(
                         spec.clone(),
                         generation,
                         b"BLENDER-v300".to_vec(),
@@ -2437,6 +2444,7 @@ fn p_rs_3_pinned_worker_strict_fifo_preemption_and_cancel() -> Result<()> {
             b"BLENDER-v300".to_vec(),
             Some(wp1),
         )?
+        .into_run()
         .context("start p1")?;
     ensure!(home.enqueue_waiter(generation, &worker_id, wp2) == Some(1));
     let p2 = spawn_seq_order("p2", vec![50, 51], wp2, Duration::from_millis(5));
@@ -2466,11 +2474,10 @@ fn p_rs_3_pinned_worker_strict_fifo_preemption_and_cancel() -> Result<()> {
     ensure!(home.enqueue_waiter(generation, &worker_id, wp1) == Some(0));
     // --no-wait (waiter = None) must also fail fast with worker_busy while wp1 is head.
     let probe_spec = make_seq_spec("nowait", vec![99]);
-    ensure!(
-        home.start(probe_spec.clone(), generation, b"BLENDER-v300".to_vec())?
-            .is_none()
-    );
-    ensure!(home.pinned_worker_transient_reason(generation, &probe_spec) == Some("worker_busy"));
+    ensure!(matches!(
+        home.start_as_waiter(probe_spec, generation, b"BLENDER-v300", None)?,
+        RunStart::Refused("worker_busy"),
+    ));
 
     let p1_retry = spawn_seq_order("p1-retry", vec![41], wp1, Duration::from_millis(10));
     p1_retry.join().expect("p1-retry join")?;

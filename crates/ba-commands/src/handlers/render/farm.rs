@@ -1352,6 +1352,7 @@ pub(super) fn run_frame(
         resolution,
         samples,
         None,
+        None,
         effective_selector,
         wait_for_worker,
         ext_sources,
@@ -2572,6 +2573,7 @@ pub(super) fn prepare_sequence(
     frames: &[i32],
     [width, height, percentage]: [i32; 3],
     samples: Option<i32>,
+    selected_cycles: Option<Device>,
     audio: Option<&Path>,
     selector: Option<&str>,
     wait_for_worker: bool,
@@ -2597,6 +2599,9 @@ pub(super) fn prepare_sequence(
     }
     let session = &ctx.state.session_id;
     let skip_home = render_plan::skip_home();
+    // Waiting for an offline or busy worker can outlive another command's
+    // local device selection. Seal this order with its own backend.
+    let device = selected_cycles.or_else(|| effective_device(ctx.engine));
     let (worker, wait_ticket) = if let Some(selector) = selector {
         if ba_protocol::farm::is_home(selector) {
             return Ok(None);
@@ -2634,7 +2639,7 @@ pub(super) fn prepare_sequence(
             return Err(reason);
         }
         sequence_profile(eng)?;
-        let device = effective_device(eng).ok_or("unknown_device")?;
+        let device = device.ok_or("unknown_device")?;
         let recipe = render_plan::recipe(
             Product::Sequence,
             device,
@@ -2654,7 +2659,7 @@ pub(super) fn prepare_sequence(
         Ok(recipe) => recipe,
         Err(reason) if worker.is_some() => return Err(worker_error(json!({"reason":reason}))),
         Err(reason) if skip_home => {
-            return Err(cloud_only_error(reason, None, effective_device(ctx.engine)));
+            return Err(cloud_only_error(reason, None, device));
         }
         Err(reason) => {
             stay_local(session, reason, report);
@@ -3463,6 +3468,7 @@ fn unsupported_png_settings_stay_local_before_export() {
                 &[1, 2],
                 [256, 256, 100],
                 Some(1),
+                None,
                 None,
                 None,
                 true,

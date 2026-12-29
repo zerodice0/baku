@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{Barrier, mpsc},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -90,33 +90,41 @@ impl TestHttpServer {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let mut request = Vec::new();
                         let mut buf = [0u8; 1024];
-                        loop {
+                        let head_end = loop {
                             match stream.read(&mut buf) {
-                                Ok(0) => break,
+                                Ok(0) | Err(_) => break None,
                                 Ok(n) => {
                                     request.extend_from_slice(&buf[..n]);
-                                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                                        break;
+                                    if let Some(end) =
+                                        request.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break Some(end);
                                     }
                                     if request.len() > 64 * 1024 {
-                                        break;
+                                        break None;
                                     }
                                 }
-                                Err(_) => break,
                             }
+                        };
+                        // TCP probes and abandoned dials are not HTTP GETs.
+                        let Some(head) =
+                            head_end.and_then(|end| std::str::from_utf8(&request[..end]).ok())
+                        else {
+                            continue;
+                        };
+                        let mut fields = head.lines().next().unwrap_or("").split_ascii_whitespace();
+                        let (Some("GET"), Some(target), Some("HTTP/1.0" | "HTTP/1.1"), None) =
+                            (fields.next(), fields.next(), fields.next(), fields.next())
+                        else {
+                            continue;
+                        };
+                        let path = target.split_once('?').map_or(target, |(path, _)| path);
+                        let route = routes.get(path);
+                        // Unrelated localhost probes (for example GET /) are not archive requests.
+                        if route.is_some() {
+                            gets_thread.fetch_add(1, SeqCst);
                         }
-                        let head = String::from_utf8_lossy(&request);
-                        let path = head
-                            .lines()
-                            .next()
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .unwrap_or("/")
-                            .split('?')
-                            .next()
-                            .unwrap_or("/")
-                            .to_owned();
-                        gets_thread.fetch_add(1, SeqCst);
-                        match routes.get(&path) {
+                        match route {
                             Some(HttpRoute::Body(body)) => {
                                 let header = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
@@ -800,6 +808,7 @@ fn validate_ext_dir(
 struct ExtPodState {
     name: String,
     delay: Duration,
+    first_render: Option<Arc<Barrier>>,
     calls: AtomicUsize,
     run_remote_calls: AtomicUsize,
     eval_verts: AtomicUsize,
@@ -816,9 +825,18 @@ struct ExtPodState {
 
 impl ExtPodState {
     fn new(name: &str, delay: Duration) -> Arc<Self> {
+        Self::with_first_render(name, delay, None)
+    }
+
+    fn with_first_render(
+        name: &str,
+        delay: Duration,
+        first_render: Option<Arc<Barrier>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name: name.to_owned(),
             delay,
+            first_render,
             calls: AtomicUsize::new(0),
             run_remote_calls: AtomicUsize::new(0),
             eval_verts: AtomicUsize::new(0),
@@ -882,7 +900,7 @@ impl Renderer for TestRenderer {
         unit: Unit,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        self.state.calls.fetch_add(1, SeqCst);
+        let first = self.state.calls.fetch_add(1, SeqCst) == 0;
         std::fs::metadata(&*scene).map_err(|_| Reason::Failed)?;
         if self.state.require_ext.load(SeqCst) {
             let dirs = self.state.offer_ext_dirs.lock().unwrap().clone();
@@ -908,6 +926,12 @@ impl Renderer for TestRenderer {
                         return Err(Reason::Failed);
                     }
                 }
+            }
+        }
+        if first && let Some(gate) = &self.state.first_render {
+            tokio::select! {
+                _ = stop.cancelled() => return Err(Reason::Cancelled),
+                _ = gate.wait() => {}
             }
         }
         tokio::select! {
@@ -1232,10 +1256,12 @@ async fn worker_direct_url_fetch_blood_compile_once_and_p2p_fanout_three_pods_re
     });
     let rig = Rig::new(opts).await?;
     let mut pods = Vec::new();
+    let first_render = Arc::new(Barrier::new(3));
     for i in 0..3 {
-        let state = ExtPodState::new(&format!("render-pod-{i}"), Duration::from_millis(120));
+        let name = format!("render-pod-{i}");
+        let state = ExtPodState::with_first_render(&name, Duration::ZERO, Some(first_render.clone()));
         state.expect_weights(&weights);
-        pods.push(rig.spawn_pod(&format!("render-pod-{i}"), state).await?);
+        pods.push(rig.spawn_pod(&name, state).await?);
     }
     rig.wait_ready(3).await?;
 
@@ -1246,15 +1272,18 @@ async fn worker_direct_url_fetch_blood_compile_once_and_p2p_fanout_three_pods_re
         .home
         .start(render_spec(frames.clone()), GENERATION, make_scene(0x33))?
         .context("render run started")?;
+    let run_id = run.id();
     let mut done = BTreeSet::new();
     timeout(WAIT, async {
+        // Wait for first frames before run.next() can lease any work from Home.
+        wait(|| {
+            pods.iter()
+                .all(|pod| !pod.state.rendered_frames.lock().unwrap().is_empty())
+        })
+        .await?;
         loop {
             match run.next().await? {
                 Event::Render { attempt, unit } => {
-                    // Keep Home slow enough after ordinal 0 that Pod 0 completes
-                    // the real Blood compile and all 3 pods lease frames.
-                    let delay = if unit.ordinal == 0 { 20 } else { 800 };
-                    sleep(Duration::from_millis(delay)).await;
                     run.rendered(attempt, unit, make_png(unit.frame, unit.ordinal), 10)
                         .await?;
                 }
@@ -1267,7 +1296,15 @@ async fn worker_direct_url_fetch_blood_compile_once_and_p2p_fanout_three_pods_re
         }
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await
+    .with_context(|| {
+        format!(
+            "URL extension render did not finish: run={:?} roster={:?} edges={:?}",
+            rig.home.raw_run_status(run_id),
+            rig.home.roster(GENERATION),
+            rig.home.p2p_edges(),
+        )
+    })??;
     assert_eq!(done.len(), frames.len());
 
     for pod in &pods {
@@ -1298,9 +1335,10 @@ async fn worker_direct_url_fetch_blood_compile_once_and_p2p_fanout_three_pods_re
         "Home must send zero extension bytes: {acct:?}"
     );
     ensure!(
-        http.gets() == 1,
-        "expected exactly one worker HTTP GET, got {}",
-        http.gets()
+        http.gets() == 1 && worker_http_delta == 1,
+        "expected exactly one worker HTTP GET, got {} (agent GETs={worker_http_delta}, compiles={compile_delta}, edges={:?}, acct={acct:?})",
+        http.gets(),
+        rig.home.p2p_edges()
     );
     ensure!(
         compile_delta == 1,
