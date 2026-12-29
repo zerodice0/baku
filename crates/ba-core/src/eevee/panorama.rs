@@ -202,7 +202,7 @@ impl Panorama {
             faces[face].push((i, (xy * 0.5 + 0.5) * size - 0.5 + raster_offset));
         }
         let mut film = Film { pixels: vec![[0., 0., 0., if options.transparent { 0. } else { 1. }]; count],
-            depth: vec![f32::INFINITY; count], milliseconds: 0., samples: options.samples.max(1), passes: Vec::new() };
+            depth: vec![f32::INFINITY; count], milliseconds: 0., samples: options.samples.max(1), used_gpu: false, passes: Vec::new() };
         let total = options.shutter.map_or(options.samples, |(_,_,total)| total);
         let radius = if total <= 1 { 0.0001 } else { options.filter_radius.clamp(0.0001, 100.) };
         let mask = self.active_faces();
@@ -222,6 +222,7 @@ impl Panorama {
                 trace: None, aperture: None, ..options
             }, (!single_sample).then_some(&mut samples))?;
             film.samples = result.samples;
+            film.used_gpu |= result.used_gpu;
             if single_sample {
                 for &(i, xy) in &pixels {
                     let nearest = nearest(xy, size);
