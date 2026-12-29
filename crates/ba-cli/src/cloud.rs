@@ -892,6 +892,21 @@ fn resolve_remote_presets(
     Ok(out)
 }
 
+/// Micro-USD that Home reserves for one machine of `preset`.
+fn remote_unit_micro(
+    summary: &ba_protocol::farm::cloud_broker::ProviderSummary,
+    preset: &ba_protocol::farm::cloud_broker::PresetSummary,
+) -> Result<u64> {
+    let reserve_s = if summary.limits.max_lifetime_s == 0 {
+        summary.limits.idle_shutdown_s.max(3600)
+    } else {
+        summary.limits.max_lifetime_s
+    };
+    let minutes = reserve_s.div_ceil(60) + 2;
+    u64::try_from((u128::from(preset.max_usd_per_hour_micro) * u128::from(minutes)).div_ceil(60))
+        .context("cloud reservation arithmetic overflow")
+}
+
 fn estimate_remote(
     home_hex: &str,
     summary: &ba_protocol::farm::cloud_broker::ProviderSummary,
@@ -911,17 +926,7 @@ fn estimate_remote(
         "cloud instance limit exceeded: {total_instances} requested, {} allowed on paired Home {home_hex}",
         summary.limits.max_instances
     );
-    let reserve_s = if summary.limits.max_lifetime_s == 0 {
-        summary.limits.idle_shutdown_s.max(3600)
-    } else {
-        summary.limits.max_lifetime_s
-    };
-    let minutes = reserve_s.div_ceil(60) + 2;
-    let unit_micro = u64::try_from(
-        (u128::from(preset.max_usd_per_hour_micro) * u128::from(minutes)).div_ceil(60),
-    )
-    .context("cloud reservation arithmetic overflow")?;
-    let additional_micro = unit_micro
+    let additional_micro = remote_unit_micro(summary, preset)?
         .checked_mul(u64::from(s.count))
         .context("cloud reservation arithmetic overflow")?;
     let add_hourly = preset
@@ -1178,6 +1183,8 @@ pub(crate) enum RunCloudHandle<'a> {
     Forward {
         selection: ba_protocol::farm::cloud_broker::CloudSelection,
         target_count: u32,
+        /// `--max-usd` left for the scale-out after the solve worker.
+        extra_cap: Option<u64>,
     },
 }
 
@@ -1190,6 +1197,18 @@ pub(crate) fn staged_run_counts(cloud_only: bool, count: u32) -> (u32, u32) {
     } else {
         (count, 0)
     }
+}
+
+/// Workers that fit `cap` across a whole staged run and the budget left after
+/// the first one. `unit_micro` is the most expensive worker Home may pick.
+fn staged_budget(unit_micro: u64, count: u32, cap: Option<u64>) -> (u32, Option<u64>) {
+    let Some(cap) = cap else {
+        return (count, None);
+    };
+    let fits = u32::try_from(cap / unit_micro.max(1)).unwrap_or(u32::MAX);
+    // `--max-usd` rejects zero on Home; one micro-USD buys no worker either.
+    let extra = cap.saturating_sub(unit_micro).max(1);
+    (count.min(fits.max(1)), Some(extra))
 }
 
 /// Merge best-effort scale-out invite IDs into the active comma-separated set.
@@ -1256,8 +1275,10 @@ impl<'a> RunCloudHandle<'a> {
             Self::Forward {
                 selection,
                 target_count,
+                extra_cap,
             } => {
                 selection.count = *target_count;
+                selection.max_usd_micro = *extra_cap;
             }
         }
     }
@@ -1356,7 +1377,17 @@ impl RunCloudArgs {
                         s.provider
                     )
                 })?;
-            let _ = resolve_remote_presets(&summary, &s.preset)?;
+            let mut unit_micro = 0;
+            for preset in resolve_remote_presets(&summary, &s.preset)? {
+                unit_micro = unit_micro.max(remote_unit_micro(&summary, &preset)?);
+            }
+            let (target_count, extra_cap) = staged_budget(unit_micro, s.count, s.cap);
+            if target_count < s.count {
+                eprintln!(
+                    "warning: --max-usd covers {target_count}/{} cloud worker(s); rendering on {target_count}",
+                    s.count
+                );
+            }
             ensure!(
                 summary.ready,
                 "paired Home {home_hex} cloud provider '{}' has no API key loaded in the Home broker; start or restart Home's broker with its configured BAKU_*_API_KEY set",
@@ -1381,7 +1412,8 @@ impl RunCloudArgs {
             };
             return Ok(RunCloudHandle::Forward {
                 selection: wire_sel,
-                target_count: s.count,
+                target_count,
+                extra_cap,
             });
         }
         let (leases, pending_extra, ids, manual) = if let Some(s) = &self.selection {
@@ -1393,6 +1425,7 @@ impl RunCloudArgs {
             let pending_extra = (extra_count > 0).then(|| {
                 let mut extra_sel = s.clone();
                 extra_sel.count = extra_count;
+                extra_sel.cap = s.cap.map(|cap| cap.saturating_sub(lease.reserved_micro));
                 extra_sel
             });
             (vec![lease], pending_extra, ids, false)
@@ -1633,11 +1666,29 @@ mod tests {
                 volume_mount: None,
             },
             target_count: 4,
+            extra_cap: Some(416_666),
         };
         fwd.scale_out(&g, true);
         match fwd {
-            RunCloudHandle::Forward { selection, .. } => assert_eq!(selection.count, 4),
+            RunCloudHandle::Forward { selection, .. } => {
+                assert_eq!(selection.count, 4);
+                assert_eq!(selection.max_usd_micro, Some(416_666));
+            }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn staged_runs_share_one_max_usd() {
+        const UNIT: u64 = 2_583_334;
+        assert_eq!(staged_budget(UNIT, 4, None), (4, None));
+        assert_eq!(staged_budget(UNIT, 4, Some(3_000_000)), (1, Some(416_666)));
+        assert_eq!(staged_budget(UNIT, 4, Some(UNIT)), (1, Some(1)));
+        assert_eq!(staged_budget(UNIT, 4, Some(UNIT - 1)), (1, Some(1)));
+        for cap in [UNIT * 2, UNIT * 4, UNIT * 9] {
+            let (count, extra) = staged_budget(UNIT, 4, Some(cap));
+            assert!(u64::from(count) * UNIT <= cap);
+            assert!(u64::from(count - 1) * UNIT <= extra.unwrap());
         }
     }
 }

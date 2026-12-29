@@ -1164,6 +1164,8 @@ pub(crate) struct Lease<'a> {
     provider: String,
     pub(super) ids: Vec<String>,
     pub(super) presets: Vec<String>,
+    /// Micro-USD reserved for the machines this lease created.
+    pub(super) reserved_micro: u64,
     claims: Vec<File>,
     created: Vec<String>,
     committed: bool,
@@ -1281,6 +1283,7 @@ fn acquire_inner<'a>(
         provider: s.provider.clone(),
         ids: Vec::new(),
         presets: Vec::new(),
+        reserved_micro: 0,
         claims: Vec::new(),
         created: Vec::new(),
         committed: false,
@@ -1372,7 +1375,9 @@ fn acquire_inner<'a>(
             let mut created_one = false;
             while preset_idx < ordered_presets.len() {
                 let (preset_name, preset) = &ordered_presets[preset_idx];
-                let req = cost_for(s, &session, preset_name, &c, render, 1)?;
+                let mut req = cost_for(s, &session, preset_name, &c, render, 1)?;
+                // --max-usd covers the whole batch, not each machine in it.
+                req.max_usd_micro = s.cap.map(|cap| cap.saturating_sub(lease.reserved_micro));
                 let plan = match store.ledger.plan(policy, req) {
                     Ok(p) => p,
                     Err(err) => {
@@ -1541,6 +1546,7 @@ fn acquire_inner<'a>(
                         row.id = Some(id);
                         row.observed_live = observed_live;
                         row.actual_rate_micro = rate_micro;
+                        lease.reserved_micro = lease.reserved_micro.saturating_add(row.reserved_micro);
                         store.save()?;
                         provisioned_presets.push(preset_name.clone());
                         created_one = true;
