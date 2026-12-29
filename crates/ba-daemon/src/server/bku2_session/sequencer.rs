@@ -59,7 +59,7 @@ pub(super) fn is_media_action(op: u16) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct Pending(Mutex<HashMap<(u16, u64), (u64, Arc<AtomicBool>)>>);
+pub(crate) struct Pending(Mutex<HashMap<(u16, u64), (u64, Arc<AtomicBool>)>>);
 
 impl Pending {
     pub(super) fn replace(&self, action: &Action) {
@@ -69,13 +69,17 @@ impl Pending {
             Ok(ActionCall::SequencerOverview(req)) => Request::Overview(req),
             _ => return,
         };
+        self.register(request, action.seq);
+    }
+
+    pub(crate) fn register(&self, request: Request, seq: u64) {
         let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((_, old)) = pending.insert(request.key(), (action.seq, Arc::new(AtomicBool::new(false)))) {
+        if let Some((_, old)) = pending.insert(request.key(), (seq, Arc::new(AtomicBool::new(false)))) {
             old.store(true, Ordering::Release);
         }
     }
 
-    pub(super) fn cancel(&self, seq: u64) -> bool {
+    pub(crate) fn cancel(&self, seq: u64) -> bool {
         let pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if let Some((_, cancelled)) = pending.values().find(|(request, _)| *request == seq) {
             cancelled.store(true, Ordering::Release);
@@ -83,13 +87,13 @@ impl Pending {
         } else { false }
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         for (_, (_, cancelled)) in self.0.lock().unwrap_or_else(|error| error.into_inner()).drain() {
             cancelled.store(true, Ordering::Release);
         }
     }
 
-    pub(super) fn finish(&self, request: Request, seq: u64) -> bool {
+    pub(crate) fn finish(&self, request: Request, seq: u64) -> bool {
         let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let key = request.key();
         if pending.get(&key).is_some_and(|(current, _)| *current == seq) {
@@ -98,12 +102,15 @@ impl Pending {
         } else { false }
     }
 
+    pub(crate) fn token(&self, request: Request, id: u64) -> Option<Arc<AtomicBool>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).get(&request.key())
+            .filter(|(seq, _)| *seq == id).map(|(_, token)| Arc::clone(token))
+    }
+
     pub(super) fn execute(
         &self, request: Request, action: &Action, revision: impl Fn() -> u64, tx: &Sender<ActorMsg>,
     ) -> Reply {
-        let cancelled = self.0.lock().unwrap_or_else(|error| error.into_inner()).get(&request.key())
-            .filter(|(seq, _)| *seq == action.seq).map(|(_, token)| Arc::clone(token));
-        let Some(cancelled) = cancelled else { return Reply::superseded(action.seq, action.trace_id, revision()); };
+        let Some(cancelled) = self.token(request, action.seq) else { return Reply::superseded(action.seq, action.trace_id, revision()); };
         let (reply, receive) = mpsc::channel();
         let sent = !cancelled.load(Ordering::Acquire) && tx.send(ActorMsg::Bku2(Bku2ActorReq::Sequencer {
             request, cancelled: Arc::clone(&cancelled), reply,

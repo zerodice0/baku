@@ -930,11 +930,7 @@ fn serve_in_runtime(
     // The default CLI route requests idle parking on a fresh session. A restore
     // instead gets its document and reset policy from its checkpoint.
     let cli_scene_defaults = park_on_idle && restore.is_none();
-    let mut engine = NativeEngine::init_default(local_gpu)
-        .map_err(|e| format!("ba_init failed: {e}"))?;
-    if local_gpu {
-        let _ = ba_core::warm_realtime_gpu();
-    }
+    let mut engine = init_native_engine(local_gpu)?;
     if !local_gpu {
         ba_commands::handlers::gpu::renderer_state(
             serde_json::json!({
@@ -1097,6 +1093,40 @@ fn serve_in_runtime(
     // Drop the park handoff only after the old socket, record and life
     // lock are gone. Requests refused unrun can now resolve the document.
     result.map(drop)
+}
+
+pub(crate) fn init_native_engine(local_gpu: bool) -> Result<NativeEngine, String> {
+    let engine = NativeEngine::init_default(local_gpu).map_err(|e| format!("ba_init failed: {e}"))?;
+    if local_gpu {
+        let _ = ba_core::warm_realtime_gpu();
+    }
+    Ok(engine)
+}
+
+#[doc(hidden)]
+pub fn configure_idle_parking_allocator(park_on_idle: bool) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if park_on_idle
+        && std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        // SAFETY: glibc's process-local arena limit; no allocator state is exposed.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = park_on_idle;
+}
+
+#[doc(hidden)]
+pub fn legacy_gpu_default() -> Option<(bool, String)> {
+    if std::env::var_os("BAKU_GPU").is_some() {
+        return None;
+    }
+    let raw = std::env::var("BA_INIT_GPU").ok()?;
+    let raw = raw.trim();
+    eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead");
+    let enabled = ["1", "true", "yes", "on"].into_iter().any(|value| raw.eq_ignore_ascii_case(value));
+    Some((enabled, format!("env BA_INIT_GPU={raw}")))
 }
 
 /// The line a daemon logs once at startup for the legacy `BLENDER_AGENT_*` variables among

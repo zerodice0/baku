@@ -24,7 +24,7 @@ pub fn ba_daemon_thread_entry(kind: u32, arg: u64) {
         } else if kind == THREAD_CONN {
             server_conn_thread(arg)
         } else if kind == THREAD_WATCHER {
-            lifecycle_watcher_thread()
+            lifecycle_watcher_thread(arg != 0u64)
         } else if kind == THREAD_DIAG {
             diag_heartbeat_thread()
         } else if kind == THREAD_BKU2_WRITER {
@@ -127,6 +127,7 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Std
 
     Os.close_inherited_fds()
     ba_bridge.rt_boot_stage(ba_bridge.BOOT_SETUP)
+    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_DAEMON_ENV_NOTICE)
 
     let env = read_env()
     let parsed = parse_args(args, env)

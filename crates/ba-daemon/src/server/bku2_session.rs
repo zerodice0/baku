@@ -224,8 +224,8 @@ struct LiveIkSession {
     by_name: HashMap<String, usize>,
 }
 
-mod native_transform;
-mod sequencer;
+pub(crate) mod native_transform;
+pub(crate) mod sequencer;
 mod viewport;
 
 type CachedBmotEntry = (ClipChunkRef, Arc<Vec<u8>>);
@@ -401,7 +401,7 @@ pub(crate) enum Bku2ActorReq {
     NativeTransform {
         request:bku2::transform::Request,
         gesture:Arc<Mutex<Option<native_transform::Gesture>>>,
-        connection:Arc<SharedWriter>,
+        closed:Arc<AtomicBool>,
         reply:Sender<Result<(u64,Vec<u8>),String>>,
     },
     Sequencer {
@@ -3243,9 +3243,11 @@ pub(crate) fn handle_actor_req_with(
             });
             let _ = reply.send(result);
         }
-        Bku2ActorReq::NativeTransform {request,gesture,connection,reply}=>{
+        Bku2ActorReq::NativeTransform {request,gesture,closed,reply}=>{
             let result=(||{
-                if connection.is_closed(){return Err("Transform connection closed".into());}
+                if closed.load(Ordering::Acquire) && !matches!(request, bku2::transform::Request::Cancel) {
+                    return Err("Transform connection closed".into());
+                }
                 let rev=cur_rev();
                 let before=engine.authored_rev();
                 let mut gesture=gesture.lock().unwrap_or_else(|error|error.into_inner());
@@ -3378,7 +3380,7 @@ fn json_to_binval(v: &Value) -> io::Result<BinVal> {
 pub(crate) struct SharedWriter {
     sched: Mutex<PriorityScheduler>,
     wake: Condvar,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 impl SharedWriter {
@@ -3386,7 +3388,7 @@ impl SharedWriter {
         Arc::new(Self {
             sched: Mutex::new(PriorityScheduler::new()),
             wake: Condvar::new(),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -3443,7 +3445,7 @@ struct TopicSub {
     last_push: Option<Instant>,
 }
 
-struct ViewportPublished {
+pub(crate) struct ViewportPublished {
     revision: u64,
     objects: HashMap<u64, bku2::viewport::Object>,
     rendered_objects: HashMap<String, BinObject>,
@@ -3669,6 +3671,13 @@ pub(crate) fn serve_direct(
         conn.sequencer.close();
         drop(act_tx);
         out.close();
+        let (reply, _) = mpsc::channel();
+        let _ = tx.send(ActorMsg::Bku2(Bku2ActorReq::NativeTransform {
+            request: bku2::transform::Request::Cancel,
+            gesture: Arc::clone(&conn.transform),
+            closed: Arc::clone(&out.closed),
+            reply,
+        }));
         let _revision = shared.scene_revision.lock().unwrap_or_else(|e| e.into_inner());
         shared.changed.notify_all();
     });
@@ -4000,6 +4009,70 @@ fn compact_viewport_strings(delta:&mut Delta) {
     for name in &mut delta.removed {remap(name);}
 }
 
+pub(crate) struct ViewportFrame {
+    pub body: Vec<u8>,
+    pub refs: Vec<BlobRef>,
+    pub inlines: Vec<(H, BlobKind, Arc<Vec<u8>>)>,
+    pub base_rev: u64,
+    pub next: ViewportPublished,
+}
+
+pub(crate) fn build_viewport_frame(
+    sample: Bku2SceneSample,
+    previous: Option<&ViewportPublished>,
+    column_patches: bool,
+    blobs: &BlobCas,
+) -> io::Result<ViewportFrame> {
+    let viewport = sample.viewport.ok_or_else(|| io::Error::other("expected viewport scene sample"))?;
+    let mut scene = sample.body;
+    let next = ViewportPublished {
+        revision: sample.rev,
+        objects: viewport.objects.into_iter().map(|o| (o.id, o)).collect(),
+        rendered_objects: scene.delta.objects.iter().map(|o| {
+            let mut row = o.clone();
+            row.name = 0;
+            (scene.delta.strings[o.name as usize].clone(), row)
+        }).collect(),
+        meshes: scene.mesh_records.iter().map(|m| (m.mesh_hash, m.clone())).collect(),
+        references: sample.refs.iter().map(|b| b.hash).collect(),
+    };
+    let removed = previous.into_iter().flat_map(|p| p.objects.keys())
+        .filter(|id| !next.objects.contains_key(*id)).copied().collect();
+    let objects = next.objects.values()
+        .filter(|o| previous.and_then(|p| p.objects.get(&o.id)) != Some(*o)).cloned().collect();
+    if let Some(previous) = previous {
+        let strings = &scene.delta.strings;
+        scene.delta.objects.retain(|object| {
+            let name = &strings[object.name as usize];
+            next.rendered_objects.get(name) != previous.rendered_objects.get(name)
+        });
+        for name in previous.rendered_objects.keys().filter(|name| !next.rendered_objects.contains_key(*name)) {
+            let sid = u32::try_from(scene.delta.strings.len()).map_err(io::Error::other)?;
+            scene.delta.strings.push(name.clone());
+            scene.delta.removed.push(sid);
+        }
+        scene.mesh_records.retain(|m| !previous.meshes.contains_key(&m.mesh_hash));
+        compact_viewport_strings(&mut scene.delta);
+    }
+    let refs = sample.refs.into_iter().filter(|b| previous.is_none_or(|p| !p.references.contains(&b.hash))).collect();
+    let column_patches = if column_patches {
+        previous.map_or_else(Vec::new, |p| viewport_column_patches(blobs, p, &next, &scene))
+    } else {
+        Vec::new()
+    };
+    let body = bku2::viewport::State {
+        scene, objects, removed, full: previous.is_none(), cursor: viewport.cursor,
+        select_mode: viewport.select_mode, mode_transfer: viewport.mode_transfer,
+        areas: viewport.areas, rulers: viewport.rulers, column_patches,
+    }.encode()?;
+    Ok(ViewportFrame { body, refs, inlines: sample.candidate_inlines,
+        base_rev: previous.map_or(0, |p| p.revision), next })
+}
+
+impl ViewportPublished {
+    pub(crate) fn revision(&self) -> u64 { self.revision }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_topic_snapshot(
     topic: Topic,
@@ -4039,58 +4112,25 @@ fn push_topic_snapshot(
                 .recv()
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
                 .map_err(io::Error::other)?;
-            if let Some(viewport) = sample.viewport {
+            let rev = sample.rev;
+            if sample.viewport.is_some() {
                 let mut last = conn.viewport.lock().unwrap();
-                if base_rev != 0 && last.as_ref().is_some_and(|p| p.revision >= sample.rev) {
-                    return Ok(sample.rev);
+                if base_rev != 0 && last.as_ref().is_some_and(|p| p.revision >= rev) {
+                    return Ok(rev);
                 }
-                let previous = last.as_ref().filter(|_| base_rev != 0);
-                let mut scene = sample.body;
-                let next = ViewportPublished {
-                    revision: sample.rev,
-                    objects: viewport.objects.into_iter().map(|o| (o.id,o)).collect(),
-                    rendered_objects: scene.delta.objects.iter().map(|o| {
-                        let mut row=o.clone();
-                        row.name=0;
-                        (scene.delta.strings[o.name as usize].clone(),row)
-                    }).collect(),
-                    meshes: scene.mesh_records.iter().map(|m|(m.mesh_hash,m.clone())).collect(),
-                    references: sample.refs.iter().map(|b|b.hash).collect(),
-                };
-                let removed = previous.into_iter().flat_map(|p|p.objects.keys()).filter(|id|!next.objects.contains_key(*id)).copied().collect();
-                let objects = next.objects.values().filter(|o|previous.and_then(|p|p.objects.get(&o.id))!=Some(*o)).cloned().collect();
-                if let Some(previous)=previous {
-                    let strings=&scene.delta.strings;
-                    scene.delta.objects.retain(|object| {
-                        let name=&strings[object.name as usize];
-                        next.rendered_objects.get(name)!=previous.rendered_objects.get(name)
-                    });
-                    for name in previous.rendered_objects.keys().filter(|name|!next.rendered_objects.contains_key(*name)) {
-                        let sid=u32::try_from(scene.delta.strings.len()).map_err(io::Error::other)?;
-                        scene.delta.strings.push(name.clone());
-                        scene.delta.removed.push(sid);
-                    }
-                    scene.mesh_records.retain(|m|!previous.meshes.contains_key(&m.mesh_hash));
-                    compact_viewport_strings(&mut scene.delta);
-                }
-                let refs=sample.refs.into_iter().filter(|b|previous.is_none_or(|p|!p.references.contains(&b.hash))).collect();
-                let column_patches = if conn.peer_caps & bku2::CAP_VIEWPORT_COLUMN_PATCHES != 0 {
-                    previous.map_or_else(Vec::new, |previous| viewport_column_patches(&shared.bku2_blobs, previous, &next, &scene))
-                } else { Vec::new() };
-                let body = bku2::viewport::State { scene, objects, removed, full: previous.is_none(),
-                    cursor: viewport.cursor, select_mode: viewport.select_mode,mode_transfer:viewport.mode_transfer,
-                    areas:viewport.areas,rulers:viewport.rulers, column_patches }.encode()?;
-                let sf = conn.authorize_and_pack_state(Topic::Scene,sample.rev,previous.map_or(0,|p|p.revision),
-                    trace_id,role,body,refs,sample.candidate_inlines);
+                let frame = build_viewport_frame(sample, last.as_ref().filter(|_| base_rev != 0),
+                    conn.peer_caps & bku2::CAP_VIEWPORT_COLUMN_PATCHES != 0, &shared.bku2_blobs)?;
+                let sf = conn.authorize_and_pack_state(Topic::Scene, rev, frame.base_rev,
+                    trace_id, role, frame.body, frame.refs, frame.inlines);
                 out.enqueue(&Frame::State(sf))?;
-                *last = Some(next);
+                *last = Some(frame.next);
             } else {
                 let body = sample.body.encode()?;
                 let sf = conn.authorize_and_pack_state(Topic::Scene, sample.rev, base_rev, trace_id, role,
                     body, sample.refs, sample.candidate_inlines);
                 out.enqueue(&Frame::State(sf))?;
             }
-            Ok(sample.rev)
+            Ok(rev)
         }
         Topic::AnimTimeline => {
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -4864,7 +4904,7 @@ fn execute_action(
                 Reply::err(action.seq,action.trace_id,cur_rev(),"INVALID_ARGS","Native transform support was not negotiated")
             } else {
                 let (reply,receive)=mpsc::channel();
-                let req=Bku2ActorReq::NativeTransform{request,gesture:Arc::clone(&conn.transform),connection:Arc::clone(out),reply};
+                let req=Bku2ActorReq::NativeTransform{request,gesture:Arc::clone(&conn.transform),closed:Arc::clone(&out.closed),reply};
                 if tx.send(ActorMsg::Bku2(req)).is_err() {
                     Reply::err(action.seq,action.trace_id,cur_rev(),"SESSION_STOPPING","actor stopped")
                 } else {

@@ -68,6 +68,7 @@ pub const CKPT_TRANSITION_FREE: u32 = 8;
 pub const BKU2_KIND_ACTOR_REQ: u32 = 1;
 pub const BKU2_KIND_EXT_V2: u32 = 2;
 pub const BKU2_KIND_GET_BLOB: u32 = 3;
+pub const BKU2_KIND_MAINTENANCE: u32 = 4;
 
 pub const PROTO_BKU1_VALIDATE: u32 = 1;
 pub const PROTO_BKU1_DECODE_CALL: u32 = 2;
@@ -84,6 +85,81 @@ pub const PROTO_LEGACY_EXTRACT_PROG: u32 = 12;
 pub const PROTO_BKU2_DECODE_FRAME: u32 = 13;
 pub const PROTO_BKU2_ENCODE_FRAME: u32 = 14;
 pub const PROTO_BKU1_SESSION_RPC: u32 = 15;
+pub const PROTO_STUDIO_REVISION: u32 = 16;
+pub const PROTO_BKU2_CONNECTION: u32 = 17;
+
+pub const RT_SESSION_FILE_WATCH: u32 = 39;
+pub const RT_DAEMON_ENV_NOTICE: u32 = 40;
+
+pub fn daemon_env_notice() {
+    if let Some(notice) =
+        crate::renamed_env_notice(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()))
+    {
+        eprintln!("{notice}");
+    }
+}
+
+struct SessionFileWatch {
+    events: Mutex<mpsc::Receiver<()>>,
+    checked: Mutex<Option<mpsc::Sender<bool>>>,
+    worker: Mutex<Option<crate::session_watch::Watch>>,
+}
+
+static SESSION_FILE_WATCH: Mutex<Option<Arc<SessionFileWatch>>> = Mutex::new(None);
+
+/// Start, wait, acknowledge or stop the Blood transport's native session file monitor.
+pub fn session_file_watch(payload: &[u8]) -> Result<OpReply, String> {
+    let mut r = Reader::new(payload);
+    let op = r.u8()?;
+    if op == 0 {
+        let fallback = ba_supervisor::runtime_fs_network(Path::new(r.lp_str()?)).is_some();
+        let paths = [
+            PathBuf::from(r.lp_str()?),
+            PathBuf::from(r.lp_str()?),
+            config::config_path(),
+        ];
+        let (events_tx, events) = mpsc::channel();
+        let (checked, checked_rx) = mpsc::channel();
+        let mut slot = SESSION_FILE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err("session file watch already started".into());
+        }
+        let worker = crate::session_watch::spawn(&paths, fallback, move || {
+            events_tx.send(()).is_ok() && checked_rx.recv().unwrap_or(true)
+        }).map_err(|e| format!("watch session files: {e}"))?;
+        *slot = Some(Arc::new(SessionFileWatch {
+            events: Mutex::new(events),
+            checked: Mutex::new(Some(checked)),
+            worker: Mutex::new(Some(worker)),
+        }));
+        return Ok(OpReply::ok(Vec::new()));
+    }
+    let watch = {
+        let mut slot = SESSION_FILE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if op == 3 { slot.take() } else { slot.clone() }
+    };
+    let Some(watch) = watch else { return Ok(OpReply::code(1, Vec::new())) };
+    match op {
+        1 => {
+            let ready = watch.events.lock().unwrap_or_else(|e| e.into_inner()).recv().is_ok();
+            return Ok(OpReply::code(i32::from(!ready), Vec::new()));
+        }
+        2 => {
+            if let Some(checked) = watch.checked.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = checked.send(r.u8()? != 0);
+            }
+        }
+        3 => {
+            watch.checked.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(worker) = watch.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                worker.stop();
+            }
+        }
+        _ => return Err(format!("unknown session file watch op {op}")),
+    }
+    Ok(OpReply::ok(Vec::new()))
+}
+
 
 pub const CTRL_KEEPALIVE: u32 = 1;
 pub const CTRL_PING: u32 = 2;
@@ -881,12 +957,14 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
         let raw_error = r.lp()?.to_vec();
         let raw_params = r.lp()?.to_vec();
         let ev_count = r.u32()? as usize;
-        let mut events: Vec<ProgressEvent> = Vec::with_capacity(ev_count.min(r.remaining() / 4));
+        let mut events: Vec<Value> = Vec::with_capacity(ev_count.min(r.remaining() / 4));
         for _ in 0..ev_count {
             let ev_bytes = r.lp()?;
             if !ev_bytes.is_empty()
-                && let Ok(ev) = serde_json::from_slice::<ProgressEvent>(ev_bytes)
+                && let Ok(ev) = serde_json::from_slice::<Value>(ev_bytes)
             {
+                // Keep the exact JSON number from the event sent live. Re-encoding an
+                // f32 via Value would widen it and alter the replayed wire value.
                 events.push(ev);
             }
         }
@@ -905,9 +983,15 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
             };
             (resolved_name, fd, tf, lf, cr)
         } else {
-            let (fd, tf, lf) = events
-                .last()
-                .map_or((0, 0, 0), |e| (e.frames_done, e.total_frames, e.frame));
+            let (fd, tf, lf) = events.last().map_or((0, 0, 0), |e| {
+                let field = |name| {
+                    e[name]
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .unwrap_or(0)
+                };
+                (field("frames_done"), field("total_frames"), field("frame"))
+            });
             let resolved_name = if message.is_empty() {
                 cmd.clone()
             } else {
@@ -1110,9 +1194,117 @@ pub struct EngineBox {
     permit: Option<ba_supervisor::Permit>,
     pending_restore: Option<(PathBuf, Value)>,
     shader_cache: Option<(ba_supervisor::ShaderCache, u64)>,
+    reclaim_heap_when_idle: bool,
+    reclaim_caches_when_idle: bool,
+    mirror_pose: Option<crate::actor::XrMirrorPose>,
+    mirror_tick: Instant,
 }
 
 impl EngineBox {
+    fn session_rpc(&mut self, query: Query, extensions: Option<&str>, revision: u64,
+        binary: bool, cancel_ptr: u64, changed: &mut bool) -> Value
+    {
+        let run = || -> std::io::Result<Value> {
+            if query.session() != Some(&self.opts.session_id) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            let control = query.requires_control();
+            let (req, work, reply_kind) = match session_rpc::prepare(query, extensions)? {
+                session_rpc::Plan::Immediate(value) => return Ok(value),
+                session_rpc::Plan::Dispatch(req, work, reply_kind) => (req, work, reply_kind),
+            };
+            if cancel_ptr_is_set(cancel_ptr) {
+                return Err(std::io::Error::other("request cancelled"));
+            }
+            if control { handlers::session::work_started(); }
+            let _ = self.engine.flush_deferred_eval();
+            let mut response = with_cancel(cancel_ptr, || match work {
+                Work::SetFrame(frame) => match handlers::watch::set_frame(&mut self.engine, &mut self.state, frame) {
+                    Ok(()) => {
+                        self.playback.frame_changed();
+                        Response::ok(None, json!({"frame":frame}), 0.0)
+                    }
+                    Err(error) => {
+                        self.playback.invalidate();
+                        Response::err(None, error.to_body(), 0.0)
+                    }
+                },
+                Work::Panel(admitted) | Work::Invoke(admitted) => {
+                    let doc = self.engine.doc_generation();
+                    let scene = self.engine.published_scene_revision();
+                    let touch = self.state.script_touch_epoch;
+                    let response = self.dispatch(&req, &admitted);
+                    if self.engine.doc_generation() != doc || self.engine.published_scene_revision() != scene
+                        || self.state.script_touch_epoch != touch
+                    {
+                        self.playback.invalidate();
+                    }
+                    response
+                }
+                _ => unreachable!("session RPC only admits set frame, panel, and invoke"),
+            });
+            if control {
+                handlers::session::work_finished();
+                if let Some(result) = response.result.as_mut().filter(|_| response.ok) {
+                    *changed = true;
+                    result["scene_revision"] = revision.saturating_add(1).into();
+                }
+            }
+            reply_kind.message(response, binary)
+        };
+        run().unwrap_or_else(|error| json!({"error":error.to_string()}))
+    }
+
+    fn studio_control(&mut self, req: &Request, revision: u64) -> (Result<Value, CommandError>, bool) {
+        let validation = |message| CommandError::new(ErrorCode::ValidationError, message);
+        let mut changed = false;
+        let result = match req.cmd.as_str() {
+            "session.studio_attach" | "session.studio_ui" => {
+                let requests = if req.cmd == "session.studio_attach" {
+                    Some(&[][..])
+                } else {
+                    req.params["requests"].as_array().map(Vec::as_slice)
+                };
+                requests.ok_or_else(|| validation("Expected requests")).and_then(|requests| {
+                    server::studio::ui(&mut CommandContext {
+                        engine: &mut self.engine,
+                        state: &mut self.state,
+                        config: &mut self.config,
+                        registry: &self.specs,
+                        registered_commands: &self.registered_names,
+                    }, requests).map(|results| json!({"results": results, "scene_revision": revision}))
+                })
+            }
+            "session.studio_jobs" | "session.studio_cancel_job" => {
+                let result = if let Some(id) = req.params["id"].as_u64() {
+                    if self.engine.session_job_cancel(id) {
+                        Ok(None)
+                    } else {
+                        Err(CommandError::new(ErrorCode::InvalidState, "Job is no longer running"))
+                    }
+                } else if req.cmd == "session.studio_cancel_job" {
+                    Err(validation("Expected job id"))
+                } else {
+                    let (bumped, error) = crate::actor::poll_engine_jobs(&mut self.engine, &mut self.playback);
+                    changed = bumped;
+                    Ok(error)
+                };
+                result.map(|error| json!({
+                    "running_jobs": server::studio::running_jobs(&self.engine),
+                    "job_error": error, "scene_revision": revision.saturating_add(u64::from(changed)),
+                }))
+            }
+            "session.studio_cancel_file" => req.params["operator"].as_str()
+                .ok_or_else(|| validation("Expected operator"))
+                .map(|operator| {
+                    self.engine.cancel_file_editor_request(operator);
+                    json!({"cancelled": true})
+                }),
+            _ => Err(validation("Unknown Studio request")),
+        };
+        (result, changed)
+    }
+
     fn idle_tuple(&self) -> (u8, u64) {
         let secs = match self.opts.idle_shutdown {
             Some(d) => d.as_secs(),
@@ -1223,12 +1415,15 @@ impl EngineBox {
             )
         };
         self.state.extensions_project = prev_ext;
-        if matches!(
-            admitted.cmd(),
-            "session.reset" | "session.open" | "snapshot.restore"
-        ) {
+        if crate::actor::trim_after_command(admitted.cmd()) {
             crate::actor::trim_heap();
+            self.reclaim_heap_when_idle = false;
+        } else if cfg!(all(target_os = "linux", target_env = "gnu"))
+            && started.elapsed() >= Duration::from_millis(100)
+        {
+            self.reclaim_heap_when_idle = true;
         }
+        self.reclaim_caches_when_idle = true;
         if admitted.cmd() == "session.info"
             && let Ok(Value::Object(ref mut info)) = result
         {
@@ -1281,18 +1476,18 @@ impl EngineBox {
         scene_changed: bool,
         config_changed: bool,
     ) -> Result<Vec<u8>, String> {
-        let mut flags = self.base_flags() | FLAG_HAS_STATUS;
-        if resp.ok {
-            flags |= FLAG_OK;
-        }
-        if scene_changed {
-            flags |= FLAG_SCENE_CHANGED;
-        }
-        if config_changed {
-            flags |= FLAG_CONFIG_CHANGED;
-        }
-        let (has_idle, idle_secs) = self.idle_tuple();
         let resp_bytes = to_json_bytes(&resp)?;
+        self.encode_wire_reply(&resp_bytes, resp.ok, scene_changed, config_changed)
+    }
+
+    fn encode_wire_reply(&mut self, resp_bytes: &[u8], ok: bool, scene_changed: bool, config_changed: bool)
+        -> Result<Vec<u8>, String>
+    {
+        let mut flags = self.base_flags() | FLAG_HAS_STATUS;
+        if ok { flags |= FLAG_OK; }
+        if scene_changed { flags |= FLAG_SCENE_CHANGED; }
+        if config_changed { flags |= FLAG_CONFIG_CHANGED; }
+        let (has_idle, idle_secs) = self.idle_tuple();
         let status_blob = self.capture_status_blob()?;
         let config_blob = if config_changed {
             to_json_bytes(&self.config)?
@@ -1308,7 +1503,7 @@ impl EngineBox {
         out.push(u8::from(self.config.farm));
         out.push(u8::from(self.config.tasks));
         out.extend_from_slice(&self.state.producer_generation().to_le_bytes());
-        push_lp(&mut out, &resp_bytes);
+        push_lp(&mut out, resp_bytes);
         push_lp(&mut out, &status_blob);
         push_lp(&mut out, &config_blob);
         Ok(out)
@@ -1330,6 +1525,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
     let mut gpu_val: Option<bool> = None;
     let mut gpu_reason: Option<String> = None;
     let mut in_process_gpu = false;
+    let mut park_on_idle = false;
     let mut has_idle_flag: Option<bool> = None;
     let mut idle_secs_val: Option<u64> = None;
     let mut extensions = ba_ext::Policy::default();
@@ -1374,7 +1570,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             "disable_extension" if !v.is_empty() => {
                 extensions.disable(v).map_err(|e| e.to_string())?;
             }
-            "park_on_idle" => {}
+            "park_on_idle" => park_on_idle = parse_bool(v),
             _ => {}
         }
     }
@@ -1384,6 +1580,9 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
     {
         opts.idle_shutdown = Some(Duration::from_secs(secs));
     }
+
+    let legacy_gpu = crate::legacy_gpu_default();
+    crate::configure_idle_parking_allocator(park_on_idle);
 
     let mut gpu_flag: Option<(bool, String)> = if gpu_set == Some(false) {
         None
@@ -1395,6 +1594,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             (enabled, reason)
         })
     };
+    gpu_flag = gpu_flag.or(legacy_gpu);
     if in_process_gpu {
         if matches!(&gpu_flag, Some((false, flag)) if flag == "--no-gpu") {
             return Err("--in-process-gpu conflicts with --no-gpu".into());
@@ -1444,6 +1644,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             gpu.reason = reason;
         }
         opts.gpu = gpu.enabled;
+        handlers::gpu::set_daemon_gpu_allowed(opts.gpu);
         handlers::gpu::set_reason(gpu.reason);
         handlers::gpu::remember_session(
             &opts.session_id,
@@ -1502,8 +1703,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
                 )
             })
             .transpose()?;
-        let mut engine =
-            NativeEngine::init_default(local_gpu).map_err(|e| format!("ba_init failed: {e}"))?;
+        let mut engine = crate::init_native_engine(local_gpu)?;
         if !local_gpu {
             handlers::gpu::renderer_state(
                 json!({
@@ -1530,7 +1730,11 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             handlers::session::init_scene_device(&mut engine, &cfg).map_err(|e| e.message)?;
         }
 
-        let state = SessionState::in_dir(&opts.session_id, scratch);
+        let mut state = SessionState::in_dir(&opts.session_id, scratch);
+        state.cli_scene_defaults = park_on_idle && restore.is_none();
+        if park_on_idle {
+            ba_commands::native_script_ops::prewarm();
+        }
         let handlers_reg = HandlerRegistry::new();
         let registered_names = handlers_reg.names();
         let specs = SpecRegistry::load_all();
@@ -1554,6 +1758,10 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             permit,
             pending_restore: restore,
             shader_cache: persistent_cache.then_some((shader_cache, cache_size)),
+            reclaim_heap_when_idle: false,
+            reclaim_caches_when_idle: true,
+            mirror_pose: None,
+            mirror_tick: Instant::now(),
         });
 
         cmd_jobs::set_engine_ready(true);
@@ -1611,6 +1819,10 @@ pub unsafe fn eng_free(handle: u64) {
     // SAFETY: caller transfers sole ownership of the `Box<EngineBox>`.
     let mut boxed = unsafe { Box::from_raw(handle as usize as *mut EngineBox) };
     cmd_jobs::set_engine_ready(false);
+    boxed.with_rt(|eng| {
+        crate::actor::settle_autosave();
+        crate::actor::release_gpu_at_shutdown(&mut eng.engine);
+    });
     drop(boxed.permit.take());
     ba_commands::render_executor::install(None);
     let shader_cache = boxed.shader_cache.take();
@@ -1645,10 +1857,8 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
 
         let mut config_changed = eng.refresh_config();
         let before_cfg = to_json_bytes(&eng.config)?;
-        let _ = eng.engine.flush_deferred_eval();
-        let before_gen = eng.state.producer_generation();
 
-        let is_panel = work_kind == 1;
+        let is_panel = matches!(work_kind, 1 | 5 | 6);
         if !is_panel {
             handlers::session::work_started();
         }
@@ -1668,6 +1878,55 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
             serde_json::from_slice(raw_req).map_err(|e| format!("invalid legacy request: {e}"))?
         };
         let _ = ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params);
+        let studio_queue_us = if r.remaining() >= 8 { Some(r.u64()?) } else { None };
+        let studio_attached = studio_queue_us.is_some();
+        let studio_started = (studio_attached && req.cmd == "script.run"
+            && req.params["params"]["_studioProfile"] == true).then(Instant::now);
+        let caller_rev = caller_scene_rev.unwrap_or_else(|| eng.state.producer_generation());
+        if work_kind == 6 {
+            let extensions = req.extensions.clone();
+            let mut changed = crate::actor::poll_engine_jobs(&mut eng.engine, &mut eng.playback).0;
+            let message = match Query::parse(req, Some(&eng.opts.session_id)) {
+                Ok((_, query)) => eng.session_rpc(query, extensions.as_deref(), caller_rev, false, cancel_ptr, &mut changed),
+                Err(error) => json!({"error":error.to_string()}),
+            };
+            let wire = to_json_bytes(&message)?;
+            return eng.encode_wire_reply(&wire, message.get("error").is_none(), changed, config_changed);
+        }
+        if work_kind == 5 {
+            let (result, changed) = eng.studio_control(&req, caller_rev);
+            let resp = match result {
+                Ok(value) => Response::ok(req.id, value, 0.0),
+                Err(error) => Response::err(req.id, error.to_body(), 0.0),
+            };
+            return eng.encode_cmd_reply(resp.with_build(server::build()), changed, config_changed);
+        }
+        let (job_changed, job_error) = if server::replaces_scene(&req.cmd) {
+            (false, None)
+        } else {
+            crate::actor::poll_engine_jobs(&mut eng.engine, &mut eng.playback)
+        };
+        let observed_rev = caller_rev.saturating_add(u64::from(job_changed));
+        if studio_attached && req.cmd == "script.run"
+            && let Some(expected) = req.params["params"]["studioExpectedRevision"].as_u64()
+            && expected != observed_rev
+        {
+            let error = CommandError::new(ErrorCode::InvalidState, "The scene changed after the last operation");
+            let resp = Response::err(req.id, error.to_body(), 0.0).with_build(server::build());
+            return eng.encode_cmd_reply(resp, job_changed, config_changed);
+        }
+        let defer_preview = crate::actor::defer_preview(&eng.engine, &req.cmd);
+        let eval_started = studio_started.filter(|_| !defer_preview).map(|_| Instant::now());
+        if !defer_preview {
+            let _ = eng.engine.flush_deferred_eval();
+        }
+        let eval_us = eval_started.map_or(0, |started| started.elapsed().as_micros() as u64);
+        if studio_attached {
+            eng.engine.set_screen_editor_attached(true);
+        }
+        let before_gen = eng.state.producer_generation();
+        let preferences_before = eng.engine.preferences_revision();
+        let project_before = eng.engine.project_revision();
 
         let mut resp = if cancel_ptr_is_set(cancel_ptr) {
             let error = CommandError::new(
@@ -1679,14 +1938,17 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
             with_cancel(cancel_ptr, || match work_kind {
                 0..=2 => match server::admit(&req) {
                     Ok(admitted) => {
-                        let admitted = admitted.queued();
+                        let admitted = server::studio::admit(admitted, studio_attached && work_kind == 0);
                         let work = match work_kind {
                             1 => Work::Panel(admitted),
                             2 => Work::Invoke(admitted),
                             _ => Work::Command(admitted),
                         };
                         let b_doc = eng.engine.doc_generation();
-                        let b_rev = eng.engine.snapshot().revision();
+                        let revision = |engine: &NativeEngine| {
+                            if defer_preview { engine.published_scene_revision() } else { engine.snapshot().revision() }
+                        };
+                        let b_rev = revision(&eng.engine);
                         let b_touch = eng.state.script_touch_epoch;
                         #[cfg(feature = "farm")]
                         let _cloud = if work_kind != 1 {
@@ -1702,7 +1964,7 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
                         };
                         let response = eng.dispatch(&req, adm);
                         if eng.engine.doc_generation() != b_doc
-                            || eng.engine.snapshot().revision() != b_rev
+                            || revision(&eng.engine) != b_rev
                             || eng.state.script_touch_epoch != b_touch
                         {
                             eng.playback.invalidate();
@@ -1797,8 +2059,12 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
             })
         };
 
-        let scene_changed = (resp.ok && matches!(work_kind, 2 | 3))
-            || (work_kind == 0 && before_gen != eng.state.producer_generation());
+        let scene_changed = job_changed || (resp.ok && matches!(work_kind, 2 | 3))
+            || (studio_attached && server::studio::tool_changed(&req, &resp))
+            || (work_kind == 0
+                && (before_gen != eng.state.producer_generation()
+                    || preferences_before != eng.engine.preferences_revision()
+                    || project_before != eng.engine.project_revision()));
         if scene_changed
             && matches!(work_kind, 2 | 3)
             && let Some(result) = resp.result.as_mut()
@@ -1807,6 +2073,12 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
                 .map(|r| r.saturating_add(1))
                 .unwrap_or_else(|| eng.state.producer_generation());
             result["scene_revision"] = rev.into();
+        }
+        if studio_attached {
+            let timing = studio_queue_us.zip(studio_started)
+                .map(|(queue_us, started)| (queue_us, started.elapsed().as_micros() as u64, eval_us));
+            server::studio::finish(&mut eng.engine, &mut resp,
+                caller_rev.saturating_add(u64::from(scene_changed)), job_error, timing);
         }
         if !config_changed && to_json_bytes(&eng.config)? != before_cfg {
             config_changed = true;
@@ -1940,6 +2212,8 @@ pub unsafe fn eng_exec_job(
         eng.state.extensions_project = prev_ext;
         handlers::session::work_finished();
         crate::actor::trim_heap();
+        eng.reclaim_heap_when_idle = false;
+        eng.reclaim_caches_when_idle = true;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         let cancelled = cancel.load(Ordering::Relaxed) || cancel_ptr_is_set(cancel_ptr);
 
@@ -2049,16 +2323,22 @@ pub unsafe fn eng_exec_bku1(
             }
         };
 
+        let (mut scene_changed, _) = crate::actor::poll_engine_jobs(&mut eng.engine, &mut eng.playback);
         let before_gen = eng.state.producer_generation();
-        let mut scene_changed = false;
         let mut ok = false;
         let _ = eng.engine.flush_deferred_eval();
+        eng.reclaim_caches_when_idle = true;
 
-        let wire = match req.call {
-            call @ (Call::SessionInfo { .. }
+        let wire = match session_rpc::binary_query(req.call) {
+            Ok(query) => {
+                let header = eng.session_rpc(query, None, caller_scene_rev, true, cancel_ptr, &mut scene_changed);
+                ok = header.get("error").is_none();
+                bku1_header_frame(id, &header)?
+            }
+            Err(call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
             | Call::RenderSequence { .. }
-            | Call::ProgramRun { .. }) => {
+            | Call::ProgramRun { .. })) => {
                 let is_work = matches!(
                     call,
                     Call::RenderFrame { .. }
@@ -2299,100 +2579,7 @@ pub unsafe fn eng_exec_bku1(
                     }
                 }
             }
-            Call::SetFrame { frame, .. } => {
-                handlers::session::work_started();
-                let res = with_cancel(cancel_ptr, || {
-                    handlers::watch::set_frame(&mut eng.engine, &mut eng.state, frame)
-                });
-                handlers::session::work_finished();
-                match res {
-                    Ok(()) => {
-                        eng.playback.frame_changed();
-                        ok = true;
-                        scene_changed = true;
-                        bku1_header_frame(
-                            id,
-                            &json!({
-                                "frame": frame,
-                                "scene_revision": caller_scene_rev.saturating_add(1),
-                            }),
-                        )?
-                    }
-                    Err(e) => {
-                        eng.playback.invalidate();
-                        bku1_header_frame(id, &json!({"error": e.to_body()}))?
-                    }
-                }
-            }
-            Call::AnimKeysList { .. } => {
-                let lreq = Request::new("anim.keys.list", json!({}));
-                let hdr = match server::admit(&lreq) {
-                    Ok(adm) => {
-                        let resp = with_cancel(cancel_ptr, || eng.dispatch(&lreq, &adm));
-                        if let Some(err) = resp.error {
-                            json!({"error": err})
-                        } else {
-                            ok = true;
-                            resp.result.unwrap_or(Value::Null)
-                        }
-                    }
-                    Err(e) => json!({"error": e.to_body()}),
-                };
-                bku1_header_frame(id, &hdr)?
-            }
-            Call::AnimKeysEdit {
-                operation, input, ..
-            } => {
-                let hdr = if !session_rpc::BKU2_ANIM_EDIT_OPS.contains(&operation.as_str()) {
-                    json!({"error": "unknown anim.keys.edit operation"})
-                } else {
-                    let lreq = Request::new(&operation, input.into_input());
-                    match server::admit(&lreq) {
-                        Ok(adm) => {
-                            handlers::session::work_started();
-                            let resp = with_cancel(cancel_ptr, || eng.dispatch(&lreq, &adm));
-                            handlers::session::work_finished();
-                            if let Some(err) = resp.error {
-                                json!({"error": err})
-                            } else {
-                                ok = true;
-                                scene_changed = true;
-                                eng.playback.invalidate();
-                                let mut result = resp.result.unwrap_or(Value::Null);
-                                if let Some(o) = result.as_object_mut() {
-                                    o.remove("scene_revision");
-                                }
-                                json!({
-                                    "anim_edit": true,
-                                    "result": result,
-                                    "scene_revision": caller_scene_rev.saturating_add(1),
-                                })
-                            }
-                        }
-                        Err(e) => json!({"error": e.to_body()}),
-                    }
-                };
-                bku1_header_frame(id, &hdr)?
-            }
-            Call::ExtList { .. } => {
-                let hdr = match ext_list_json(None) {
-                    Ok(v) => {
-                        ok = true;
-                        v
-                    }
-                    Err(e) => json!({"error": e}),
-                };
-                bku1_header_frame(id, &hdr)?
-            }
-            Call::ExtPanel { .. } | Call::ExtOverlay { .. } | Call::ExtInvoke { .. } => {
-                bku1_header_frame(
-                    id,
-                    &json!({
-                        "error": "v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"
-                    }),
-                )?
-            }
-            _ => bku1_error_frame(id, "VALIDATION_ERROR", "Unsupported binary RPC opcode", "")?,
+            Err(_) => bku1_error_frame(id, "VALIDATION_ERROR", "Unsupported binary RPC opcode", "")?,
         };
 
         if eng.state.producer_generation() != before_gen {
@@ -2437,6 +2624,75 @@ fn ext_list_json(extensions: Option<&str>) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 // BKU2 engine-side execution (`ba_eng_exec_bku2`)
 // ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Bku2Connection {
+    closed: Arc<AtomicBool>,
+    gesture: Arc<Mutex<Option<bku2_session::native_transform::Gesture>>>,
+    media: bku2_session::sequencer::Pending,
+    viewport: Mutex<Option<bku2_session::ViewportPublished>>,
+}
+
+static BKU2_CONNECTIONS: LazyLock<Mutex<HashMap<u64, Arc<Bku2Connection>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn bku2_connection(id: u64) -> Result<Arc<Bku2Connection>, String> {
+    BKU2_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id).cloned().ok_or_else(|| "BKU2 connection closed".into())
+}
+
+fn decode_media_action(call: ActionCall) -> Result<bku2_session::sequencer::Request, String> {
+    use bku2_session::sequencer::Request;
+    match call {
+        ActionCall::SequencerPreview(request) => Ok(Request::Preview(request)),
+        ActionCall::SequencerPcm(request) => Ok(Request::Pcm(request)),
+        ActionCall::SequencerOverview(request) => Ok(Request::Overview(request)),
+        _ => Err("not a sequencer media request".into()),
+    }
+}
+
+fn bku2_connection_op(payload: &[u8]) -> Result<OpReply, String> {
+    let mut r = Reader::new(payload);
+    let op = r.u8()?;
+    let id = r.u64()?;
+    match op {
+        0 => {
+            BKU2_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner())
+                .entry(id).or_default();
+        }
+        1 => {
+            let seq = r.u64()?;
+            let call = ActionCall::decode(r.u16()?, r.rest()).map_err(|e| e.to_string())?;
+            bku2_connection(id)?.media.register(decode_media_action(call)?, seq);
+        }
+        2 => {
+            let cancelled = bku2_connection(id)?.media.cancel(r.u64()?);
+            return Ok(OpReply::ok(vec![u8::from(cancelled)]));
+        }
+        3 => {
+            let conn = bku2_connection(id)?;
+            conn.closed.store(true, Ordering::Release);
+            conn.media.close();
+        }
+        4 => {
+            BKU2_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+        _ => return Err(format!("unknown BKU2 connection op {op}")),
+    }
+    Ok(OpReply::ok(Vec::new()))
+}
+
+fn actor_binary_reply<T>(
+    rx: mpsc::Receiver<Result<T, String>>,
+    code: &str,
+) -> Result<T, (String, String)> {
+    match rx.recv() {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err((code.into(), error)),
+        Err(_) => Err(("SESSION_STOPPING".into(), "actor stopped".into())),
+    }
+}
+
 
 #[allow(clippy::too_many_arguments)]
 fn pack_bku2_state_frame(
@@ -2585,6 +2841,11 @@ fn pack_timeline_sample(
 pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<OpReply, String> {
     let eng = unsafe { borrow_eng(handle) }?;
     eng.with_rt(|eng| match kind {
+        BKU2_KIND_MAINTENANCE => {
+            let mut r = Reader::new(payload);
+            let idle = if r.u8()? != 0 { Some(Duration::from_nanos(r.u64()?)) } else { None };
+            tick_engine(eng, idle, true).map(OpReply::ok)
+        }
         BKU2_KIND_GET_BLOB => {
             if payload.len() != 32 {
                 return Err(format!("BKU2_KIND_GET_BLOB expects 32-byte hash, got {}", payload.len()));
@@ -2684,9 +2945,11 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
             let role_u8 = r.u8()?;
             let role = ActorRole::from_u8(role_u8).unwrap_or(ActorRole::Agent);
 
-            let rev_cell = Cell::new(init_rev);
-            let notify_cell = Cell::new(false);
-            let bumped_cell = Cell::new(false);
+            let (job_changed, _) = crate::actor::poll_engine_jobs(&mut eng.engine, &mut eng.playback);
+            eng.reclaim_caches_when_idle = true;
+            let rev_cell = Cell::new(init_rev.saturating_add(u64::from(job_changed)));
+            let notify_cell = Cell::new(job_changed);
+            let bumped_cell = Cell::new(job_changed);
 
             let run_req = |eng: &mut EngineBox, req: Bku2ActorReq| {
                 bku2_session::handle_actor_req_with(
@@ -2701,9 +2964,11 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                     &eng.bku2_blobs,
                     || rev_cell.get(),
                     |notify| {
-                        let next = rev_cell.get().saturating_add(1);
-                        rev_cell.set(next);
-                        bumped_cell.set(true);
+                        // Blood publishes one revision after the actor operation completes.
+                        if !bumped_cell.replace(true) {
+                            rev_cell.set(rev_cell.get().saturating_add(1));
+                        }
+                        let next = rev_cell.get();
                         if notify {
                             notify_cell.set(true);
                         }
@@ -2761,6 +3026,9 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                     let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
                     let trace_id = r.u64()?;
                     let seq = r.u64()?;
+                    use ba_core::perf_ring::{SpanGuard, kinds};
+                    let mut span = SpanGuard::start(kinds::DAEMON_ACTION, trace_id, seq);
+                    span.set_label("drag_handle");
                     let (tx, rx) = mpsc::channel();
                     run_req(
                         eng,
@@ -3036,6 +3304,99 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                         Err(_) => Err(("INTERNAL_ERROR".into(), "no reply".into())),
                     }
                 }
+                // 11 = one of the typed Studio actions (connection, seq, opcode, wire args).
+                11 => {
+                    let conn = bku2_connection(r.u64()?)?;
+                    let seq = r.u64()?;
+                    let call = ActionCall::decode(r.u16()?, r.rest()).map_err(|e| e.to_string())?;
+                    match call {
+                        ActionCall::ViewportRender(request) => {
+                            let (reply, rx) = mpsc::channel();
+                            run_req(eng, Bku2ActorReq::ViewportRender { request, reply });
+                            actor_binary_reply(rx, "RENDER_ERROR").and_then(|sample| {
+                                ba_ui_rpc::qoi::encode_rgba8(sample.width, sample.height, &sample.rgba, 0)
+                                    .map_err(|e| ("RENDER_ERROR".into(), e.to_string()))
+                            })
+                        }
+                        ActionCall::StudioNodes(request) => {
+                            let (reply, rx) = mpsc::channel();
+                            run_req(eng, Bku2ActorReq::StudioNodes {
+                                window: request.window, area: request.area, known: request.known, reply,
+                            });
+                            actor_binary_reply(rx, "STUDIO_DATA_ERROR")
+                        }
+                        ActionCall::NativeTransform(request) => {
+                            let (reply, rx) = mpsc::channel();
+                            run_req(eng, Bku2ActorReq::NativeTransform {
+                                request, gesture: Arc::clone(&conn.gesture), closed: Arc::clone(&conn.closed), reply,
+                            });
+                            actor_binary_reply(rx, "TRANSFORM_ERROR").map(|(_, bytes)| bytes)
+                        }
+                        call => {
+                            let request = decode_media_action(call)?;
+                            if let Some(cancelled) = conn.media.token(request, seq) {
+                                let (reply, rx) = mpsc::channel();
+                                run_req(eng, Bku2ActorReq::Sequencer { request, cancelled: Arc::clone(&cancelled), reply });
+                                if !conn.media.finish(request, seq) {
+                                    Err(("SUPERSEDED".into(), String::new()))
+                                } else if cancelled.load(Ordering::Acquire) {
+                                    Err(("CANCELLED".into(), String::new()))
+                                } else {
+                                    actor_binary_reply(rx, "RENDER_ERROR").map(|(_, bytes)| bytes)
+                                }
+                            } else {
+                                Err(("SUPERSEDED".into(), String::new()))
+                            }
+                        }
+                    }
+                }
+                // 12 = on disconnect, cancel any uncommitted native gesture on the actor.
+                12 => {
+                    let conn = bku2_connection(r.u64()?)?;
+                    let (reply, rx) = mpsc::channel();
+                    run_req(eng, Bku2ActorReq::NativeTransform {
+                        request: bku2::transform::Request::Cancel,
+                        gesture: Arc::clone(&conn.gesture), closed: Arc::clone(&conn.closed), reply,
+                    });
+                    actor_binary_reply(rx, "TRANSFORM_ERROR").map(|(_, bytes)| bytes)
+                }
+                // 13 = SampleScene with connection viewport scope and negotiated capabilities.
+                13 => {
+                    let trace_id = r.u64()?;
+                    let uid = r.u64()?;
+                    let base = r.u64()?;
+                    let caps = r.u32()?;
+                    let subject = r.lp_str()?;
+                    let conn = bku2_connection(uid)?;
+                    let scope = bku2::viewport::subject_window(subject).filter(|_| caps & bku2::CAP_VIEWPORT != 0);
+                    let (reply, rx) = mpsc::channel();
+                    run_req(eng, Bku2ActorReq::SampleScene {
+                        trace_id, req_id: 0, viewport: scope.is_some(),
+                        corner_stream: caps & bku2::CAP_VIEWPORT_CORNER_NORMALS != 0,
+                        window: scope.flatten(), reply,
+                    });
+                    actor_binary_reply(rx, "RENDER_ERROR").and_then(|sample| {
+                        let map_error = |e: String| ("ENCODE_ERROR".into(), e);
+                        if scope.is_none() {
+                            let body = sample.body.encode().map_err(|e| map_error(e.to_string()))?;
+                            return pack_bku2_state_frame(Topic::Scene, sample.rev, base, 0, trace_id, role,
+                                body, sample.refs, sample.candidate_inlines, inline_limit).map_err(map_error);
+                        }
+                        let mut last = conn.viewport.lock().unwrap_or_else(|e| e.into_inner());
+                        let previous = last.as_ref().filter(|_| base != 0);
+                        if previous.is_some_and(|p| p.revision() >= sample.rev) {
+                            return Ok(Vec::new());
+                        }
+                        let rev = sample.rev;
+                        let frame = bku2_session::build_viewport_frame(sample, previous,
+                            caps & bku2::CAP_VIEWPORT_COLUMN_PATCHES != 0, &eng.bku2_blobs)
+                            .map_err(|e| map_error(e.to_string()))?;
+                        let out = pack_bku2_state_frame(Topic::Scene, rev, frame.base_rev, 0, trace_id, role,
+                            frame.body, frame.refs, frame.inlines, inline_limit).map_err(map_error)?;
+                        *last = Some(frame.next);
+                        Ok(out)
+                    })
+                }
                 other => return Err(format!("unknown BKU2 actor sub-op {other}")),
             };
 
@@ -3218,7 +3579,9 @@ pub unsafe fn eng_observe(
                     } else {
                         serde_json::from_slice(args).map_err(|e| e.to_string())?
                     };
-                    let png = if eng.engine.gpu_enabled() && !render_executor::enabled() {
+                    let png = if handlers::render::watch_uses_realtime(&eng.engine)
+                        || (eng.engine.gpu_enabled() && !render_executor::enabled())
+                    {
                         let samples = params["samples"]
                             .as_u64()
                             .and_then(|n| u8::try_from(n).ok())
@@ -3378,28 +3741,65 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
 /// `handle` must be a live `EngineBox` on the main thread.
 pub unsafe fn eng_tick(handle: u64) -> Result<Vec<u8>, String> {
     let eng = unsafe { borrow_eng(handle) }?;
-    eng.with_rt(|eng| {
-        ba_commands::render_executor::tick_with_engine(&mut eng.engine);
-        let config_changed = eng.refresh_config();
-        let mut flags = eng.base_flags() | FLAG_OK;
-        let (config_blob, status_blob) = if config_changed {
-            flags |= FLAG_CONFIG_CHANGED | FLAG_HAS_STATUS;
-            (to_json_bytes(&eng.config)?, eng.capture_status_blob()?)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let (has_idle, idle_secs) = eng.idle_tuple();
-        let mut out = Vec::new();
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.push(has_idle);
-        out.extend_from_slice(&idle_secs.to_le_bytes());
-        out.push(u8::from(eng.config.farm));
-        out.push(u8::from(eng.config.tasks));
-        out.extend_from_slice(&eng.state.producer_generation().to_le_bytes());
-        push_lp(&mut out, &config_blob);
-        push_lp(&mut out, &status_blob);
-        Ok(out)
-    })
+    eng.with_rt(|eng| tick_engine(eng, None, false))
+}
+
+fn tick_engine(
+    eng: &mut EngineBox,
+    idle: Option<Duration>,
+    maintenance: bool,
+) -> Result<Vec<u8>, String> {
+    ba_commands::render_executor::tick();
+    let mut mirror_changed = false;
+    let xr_running = eng.engine.xr_is_running();
+    if maintenance {
+        if (eng.mirror_pose.is_some() && !xr_running)
+            || (xr_running && eng.mirror_tick.elapsed() >= Duration::from_millis(16))
+        {
+            eng.mirror_tick = Instant::now();
+            let next = crate::actor::xr_mirror_pose(&eng.engine);
+            mirror_changed = next != eng.mirror_pose;
+            eng.mirror_pose = next;
+        }
+        let reclaim_caches = eng.reclaim_caches_when_idle
+            && idle.is_some_and(|elapsed| elapsed >= crate::actor::RECLAIM_CACHES_IDLE);
+        if reclaim_caches {
+            crate::actor::reclaim_idle_caches(&mut eng.engine);
+            eng.reclaim_caches_when_idle = false;
+        }
+        if reclaim_caches
+            || (eng.reclaim_heap_when_idle
+                && idle.is_some_and(|elapsed| elapsed >= crate::actor::RECLAIM_IDLE))
+        {
+            crate::actor::trim_heap();
+            eng.reclaim_heap_when_idle = false;
+        }
+    }
+    let config_changed = eng.refresh_config();
+    let mut flags = eng.base_flags() | FLAG_OK;
+    if mirror_changed {
+        flags |= FLAG_SCENE_CHANGED;
+    }
+    let (config_blob, status_blob) = if config_changed {
+        flags |= FLAG_CONFIG_CHANGED | FLAG_HAS_STATUS;
+        (to_json_bytes(&eng.config)?, eng.capture_status_blob()?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (has_idle, idle_secs) = eng.idle_tuple();
+    let mut out = Vec::new();
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.push(has_idle);
+    out.extend_from_slice(&idle_secs.to_le_bytes());
+    out.push(u8::from(eng.config.farm));
+    out.push(u8::from(eng.config.tasks));
+    out.extend_from_slice(&eng.state.producer_generation().to_le_bytes());
+    push_lp(&mut out, &config_blob);
+    push_lp(&mut out, &status_blob);
+    if maintenance {
+        out.push(u8::from(xr_running && eng.engine.screen_editor_attached()));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4145,6 +4545,19 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
             let id = r.u32()?;
             Ok(OpReply::ok(encode_sample_wire(r.rest(), Some(id))?))
         }
+        PROTO_BKU2_CONNECTION => bku2_connection_op(payload),
+        PROTO_STUDIO_REVISION => {
+            let mut r = Reader::new(payload);
+            let has_id = r.u8()? != 0;
+            let id = r.lp_str()?;
+            let id = has_id.then(|| id.to_owned());
+            let revision = r.u64()?;
+            let session = r.lp_str()?;
+            let elapsed = r.f64()?;
+            let resp = Response::ok(id, json!({"scene_revision": revision, "session": session}), elapsed)
+                .with_build(server::build());
+            Ok(OpReply::ok(to_json_bytes(&resp)?))
+        }
         PROTO_LEGACY_DECODE => match serde_json::from_slice::<Request>(payload) {
             Ok(req) => {
                 let params_bytes = to_json_bytes(&req.params)?;
@@ -4218,6 +4631,19 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                     &to_json_bytes(&req.params)?, &[], &extra,
                 )));
             }
+            if matches!(req.cmd.as_str(), "session.studio_jobs" | "session.studio_cancel_job"
+                | "session.studio_ui" | "session.studio_cancel_file") {
+                return Ok(OpReply::ok(pack_admit(
+                    0, 0, 1, 0, 5, 0, None, None, &req.cmd, &[], &[], &[],
+                )));
+            }
+            if ba_protocol::watch::session_call(&req.cmd) {
+                let control = matches!(req.cmd.as_str(), "ext.invoke" | "anim.keys.edit" | "scene.set_frame");
+                let extra = vec!["route".to_owned(), "session_rpc".to_owned()];
+                return Ok(OpReply::ok(pack_admit(
+                    0, 0, u8::from(!control), 0, 6, 0, None, None, &req.cmd, &[], &[], &extra,
+                )));
+            }
             if ba_protocol::watch::method(&req.cmd) {
                 let mut extra = vec!["route".to_owned(), "observe".to_owned()];
                 let params_bytes = to_json_bytes(&req.params)?;
@@ -4278,15 +4704,7 @@ pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
                         | Query::ExtOverlay { .. }
                         | Query::AnimKeysList { .. }
                         | Query::AnimKeysEdit { .. }
-                        | Query::SetFrame { .. } => {
-                            let err = CommandError::new(
-                                ErrorCode::InvalidState,
-                                format!("'{}' requires the Rust daemon's session watch transport", req.cmd),
-                            );
-                            let resp = Response::err(req_id, err.to_body(), 0.0)
-                                .with_build(server::build());
-                            return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                        }
+                        | Query::SetFrame { .. } => unreachable!("session calls were routed above"),
                     }
                 }
                 return Ok(OpReply::ok(pack_admit(
@@ -5088,14 +5506,15 @@ fn pack_bku2_action_call(op: u16, args: &[u8]) -> Result<Vec<u8>, String> {
             push_lp(&mut out, &event);
         }
         ActionCall::ExtV2List => out.push(19),
-        ActionCall::ViewportRender(_)
-        | ActionCall::SequencerPreview(_)
-        | ActionCall::SequencerPcm(_)
-        | ActionCall::SequencerOverview(_)
-        | ActionCall::NativeTransform(_)
-        | ActionCall::StudioNodes(_) => {
-            return Err(format!("Studio action {op} requires the Rust daemon's BKU2 transport"));
-        }
+        ActionCall::ViewportRender(_) => out.push(20),
+        ActionCall::SequencerPreview(_) | ActionCall::SequencerPcm(_)
+        | ActionCall::SequencerOverview(_) => out.push(21),
+        ActionCall::NativeTransform(_) => out.push(22),
+        ActionCall::StudioNodes(_) => out.push(23),
+    }
+    if matches!(out.first(), Some(20..=23)) {
+        out.extend_from_slice(&op.to_le_bytes());
+        out.extend_from_slice(args);
     }
     Ok(out)
 }
@@ -5339,6 +5758,84 @@ pub fn farm_run(args: &[String]) -> Result<(), String> {
     {
         let _ = args;
         Err("farm feature is not enabled in this build".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_media_work_supersedes_only_the_matching_stream_and_closes_requests() {
+        let id = u64::MAX;
+        let call = |op, args: &[u8]| {
+            let mut payload = vec![op];
+            payload.extend_from_slice(&id.to_le_bytes());
+            payload.extend_from_slice(args);
+            eng_proto(PROTO_BKU2_CONNECTION, &payload).unwrap().out
+        };
+        let preview = |area_uid, seq: u64| {
+            let action = ActionCall::SequencerPreview(bku2::sequencer::Preview {
+                area_uid,
+                frame: 1,
+                subframe: 0.0,
+                size: [16, 16],
+            })
+            .into_action(seq, 0, Topic::Scene, 0, None)
+            .unwrap();
+            let packed = pack_bku2_action_call(action.op, &action.args).unwrap();
+            assert_eq!(packed[0], 21);
+            let call = ActionCall::decode(action.op, &action.args).unwrap();
+            let mut request = seq.to_le_bytes().to_vec();
+            request.extend_from_slice(&packed[1..]);
+            (decode_media_action(call).unwrap(), request)
+        };
+
+        call(0, &[]);
+        let conn = bku2_connection(id).unwrap();
+        let (area, initial) = preview(3, 1);
+        let (other, other_request) = preview(7, 2);
+        call(1, &initial);
+        call(1, &other_request);
+        let a = conn.media.token(area, 1).unwrap();
+        let b = conn.media.token(other, 2).unwrap();
+
+        let (_, update) = preview(3, 3);
+        call(1, &update);
+        assert!(a.load(Ordering::Acquire));
+        assert!(!conn.media.finish(area, 1));
+        assert!(!b.load(Ordering::Acquire));
+        assert_eq!(call(2, &2u64.to_le_bytes()), [1]);
+        assert!(b.load(Ordering::Acquire));
+
+        let current = conn.media.token(area, 3).unwrap();
+        call(3, &[]);
+        assert!(current.load(Ordering::Acquire));
+        assert!(!conn.media.finish(area, 3));
+        call(4, &[]);
+        assert!(bku2_connection(id).is_err());
+    }
+
+    #[test]
+    fn checkpoint_preserves_progress_number_sent_to_live_clients() {
+        let event = ProgressEvent {
+            job_id: "job-1".into(),
+            frame: 1,
+            frames_done: 1,
+            total_frames: 300,
+            progress: 0.0033,
+            stage: "step".into(),
+        };
+        let wire = serde_json::to_vec(&event).unwrap();
+        let event: Value = serde_json::from_slice(&wire).unwrap();
+        let history = json!({
+            "format": HISTORY_FORMAT,
+            "jobs": [{"id":"job-1","cmd":"render.sequence","state":"succeeded","kind":"command",
+                "events":[event]}],
+        });
+        let encoded = encode_bjhb(&history).unwrap();
+        let restored = decode_bjhb(&encoded, "test").unwrap();
+        assert_eq!(restored["jobs"][0]["events"][0], event);
     }
 }
 

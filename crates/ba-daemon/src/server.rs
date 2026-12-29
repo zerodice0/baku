@@ -809,7 +809,6 @@ fn binary_session(
     tx: &Sender<ActorMsg>,
     opts: &ServerOptions,
 ) {
-    use ba_protocol::watch::Query;
     use ba_ui_rpc::binary::{Call, Request};
     let mut out = crate::observe::Reply::new(socket);
     out.binary = Some(0);
@@ -831,58 +830,18 @@ fn binary_session(
         if req.call.session().is_some_and(|s| s != shared.session_id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let query = match req.call {
-            Call::SetFrame { session, frame } => Query::SetFrame { session, frame },
-            Call::ExtList { session } => Query::ExtList { session },
-            Call::ExtPanel {
-                session,
-                id,
-                selection,
-            } => Query::ExtPanel {
-                session,
-                id,
-                selection: Some(selection),
-            },
-            Call::ExtInvoke {
-                session,
-                id,
-                operation,
-                input,
-            } => Query::ExtInvoke {
-                session,
-                id,
-                operation,
-                input: input.into_input(),
-            },
-            Call::ExtOverlay {
-                session,
-                id,
-                selection,
-            } => Query::ExtOverlay {
-                session,
-                id,
-                selection,
-            },
-            Call::AnimKeysList { session } => Query::AnimKeysList { session },
-            Call::AnimKeysEdit {
-                session,
-                operation,
-                input,
-            } => Query::AnimKeysEdit {
-                session,
-                operation,
-                input: input.into_input(),
-            },
-            call @ (Call::SessionInfo { .. }
+        let query = match session_rpc::binary_query(req.call) {
+            Ok(query) => query,
+            Err(call @ (Call::SessionInfo { .. }
             | Call::RemoteRun { .. }
             | Call::PullScene { .. }
             | Call::RemoteSceneInfo { .. }
             | Call::RenderFrame { .. }
             | Call::RenderSequence { .. }
-            | Call::ProgramRun { .. }) => {
+            | Call::ProgramRun { .. })) => {
                 return serve_bin_rpc(&mut out, req.id, shared, tx, call);
             }
-            other => {
+            Err(other) => {
                 return crate::observe::binary_read(
                     &mut out,
                     shared,

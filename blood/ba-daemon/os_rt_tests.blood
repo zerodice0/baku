@@ -338,6 +338,10 @@ test "state begin_park, in_flight, claim, scene_rev, and running" {
         assert ctx_scene_rev(ctx) == 0u64
         assert ctx_scene_changed(ctx) == 1u64
         assert ctx_wait_scene_change(ctx, 0u64, 50u64) == 1u64
+        assert ctx_scene_advance(ctx, false) == 2u64
+        assert ctx_wait_scene_notice(ctx, 1u64, 2u64) == 1u64
+        assert ctx_scene_changed(ctx) == 3u64
+        assert ctx_wait_scene_notice(ctx, 1u64, 0u64) == 3u64
 
         // Running request & refcounted atomic32.
         let cancel_h = Os.atomic32_new(0u32)

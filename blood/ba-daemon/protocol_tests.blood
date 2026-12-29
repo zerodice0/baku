@@ -305,11 +305,11 @@ test "BKU2 chunk header, Hello ALL_LOCAL_CAPS, BlobData RegionFd, StateFrame has
     }
     assert bku2_decode_chunk_header(bku2_encode_chunk_header(h_big)) == .None
 
-    // Hello encodes proto=2, 32-byte schema hash, ALL_LOCAL_CAPS=0x0f, inline_limit, credit, empty auth_cap.
+    // Hello encodes the Studio/local capability mask alongside the version and schema.
     let hello = bku2_encode_hello_payload(BKU2_ALL_LOCAL_CAPS, BKU2_DEFAULT_INLINE_LIMIT, BKU2_DEFAULT_CREDIT_BYTES)
     assert hello.len() == 56u64
     assert std.bytes.load_u32_le(hello, 0u64) == 2u32
-    assert std.bytes.load_u32_le(hello, 36u64) == 0x0fu32
+    assert std.bytes.load_u32_le(hello, 36u64) == 0x1f03fu32
     assert std.bytes.load_u32_le(hello, 40u64) == 32768u32
     assert std.bytes.load_u64_le(hello, 44u64) == 16777216u64
     assert std.bytes.load_u32_le(hello, 52u64) == 0u32

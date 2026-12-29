@@ -637,7 +637,14 @@ pub unsafe extern "C" fn ba_eng_runtime(
                 return -1;
             }
         };
-        common::runtime_dispatch(op, payload)
+        match op {
+            engine_ops::RT_SESSION_FILE_WATCH => finish_reply(engine_ops::session_file_watch(payload)),
+            engine_ops::RT_DAEMON_ENV_NOTICE => {
+                engine_ops::daemon_env_notice();
+                0
+            }
+            _ => common::runtime_dispatch(op, payload),
+        }
     })
 }
 

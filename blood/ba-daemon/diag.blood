@@ -43,7 +43,7 @@ pub fn diag_write(
 /// Background RSS heartbeat thread (`THREAD_DIAG`).
 /// Polls `ctx.diag_stop` every 100 ms; every 10th tick (1 s), samples RSS,
 /// updates `ctx.peak_rss`, and writes a non-clean-exit diagnostics record.
-pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge } {
+pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let pid = Os.getpid()
@@ -51,6 +51,10 @@ pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge } {
     let last = os_rss_bytes()
     while Os.atomic_load(ctx.diag_stop) == 0u64 {
         Os.sleep_ms(100u64)
+        if Os.signal_received() != 0i32 {
+            lc_request_actor_stop(ctx)
+            break
+        }
         ticks = ticks + 1u32
         if ticks < 10u32 {
             continue

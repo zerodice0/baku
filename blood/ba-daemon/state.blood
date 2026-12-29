@@ -102,6 +102,7 @@ pub struct DaemonCtx {
     pub job_gate_mtx: u64,
     pub scene_mtx: u64,
     pub scene_cond: u64,
+    pub scene_notice: u64,
     pub scene_rev: u64,
     pub streams_kv: u64,
     pub streams_mtx: u64,
@@ -215,6 +216,7 @@ pub fn ctx_new(meta: DaemonMeta, parked_gpu: u8, unclaimed_lease_ns: u64) -> Dae
         job_gate_mtx: Os.mutex_new(),
         scene_mtx: Os.mutex_new(),
         scene_cond: Os.cond_new(),
+        scene_notice: Os.atomic_new(0u64),
         scene_rev: Os.atomic_new(0u64),
         streams_kv: Os.kv_new(),
         streams_mtx: Os.mutex_new(),
@@ -271,6 +273,7 @@ priv fn ctx_encode(ctx: DaemonCtx) -> Vec<u8> {
     w.write_u64(ctx.job_gate_mtx)
     w.write_u64(ctx.scene_mtx)
     w.write_u64(ctx.scene_cond)
+    w.write_u64(ctx.scene_notice)
     w.write_u64(ctx.scene_rev)
     w.write_u64(ctx.streams_kv)
     w.write_u64(ctx.streams_mtx)
@@ -352,6 +355,7 @@ pub fn ctx_load() -> DaemonCtx needs { Os } {
         job_gate_mtx: rd_u64(mut r),
         scene_mtx: rd_u64(mut r),
         scene_cond: rd_u64(mut r),
+        scene_notice: rd_u64(mut r),
         scene_rev: rd_u64(mut r),
         streams_kv: rd_u64(mut r),
         streams_mtx: rd_u64(mut r),
@@ -411,6 +415,7 @@ pub fn ctx_free(ctx: DaemonCtx) needs { Os } {
     Os.atomic_free(ctx.upgrade_committed)
     Os.mutex_free(ctx.job_gate_mtx)
     Os.cond_free(ctx.scene_cond)
+    Os.atomic_free(ctx.scene_notice)
     Os.mutex_free(ctx.scene_mtx)
     Os.atomic_free(ctx.scene_rev)
     Os.kv_free(ctx.streams_kv)
@@ -779,13 +784,30 @@ pub fn ctx_update_peak_rss(ctx: DaemonCtx) -> u64 needs { Os } {
 
 // --- Scene revision & condvar ---
 
-pub fn ctx_scene_changed(ctx: DaemonCtx) -> u64 needs { Os } {
+pub fn ctx_scene_advance(ctx: DaemonCtx, notify: bool) -> u64 needs { Os } {
     Os.mutex_lock(ctx.scene_mtx)
     let next = Os.atomic_load(ctx.scene_rev) + 1u64
     Os.atomic_store(ctx.scene_rev, next)
-    Os.cond_broadcast(ctx.scene_cond)
+    if notify {
+        Os.atomic_store(ctx.scene_notice, next)
+        Os.cond_broadcast(ctx.scene_cond)
+    }
     Os.mutex_unlock(ctx.scene_mtx)
     next
+}
+
+pub fn ctx_scene_changed(ctx: DaemonCtx) -> u64 needs { Os } {
+    ctx_scene_advance(ctx, true)
+}
+
+pub fn ctx_wait_scene_notice(ctx: DaemonCtx, seen: u64, timeout_ms: u64) -> u64 needs { Os } {
+    Os.mutex_lock(ctx.scene_mtx)
+    if Os.atomic_load(ctx.scene_notice) == seen && timeout_ms > 0u64 {
+        let _ = Os.cond_timedwait_ms(ctx.scene_cond, ctx.scene_mtx, timeout_ms)
+    }
+    let current = Os.atomic_load(ctx.scene_notice)
+    Os.mutex_unlock(ctx.scene_mtx)
+    current
 }
 
 pub fn ctx_scene_rev(ctx: DaemonCtx) -> u64 needs { Os } {

@@ -280,6 +280,11 @@ priv fn obs_send_bytes(mut s: ObsReply, data: [u8]) -> bool needs { Os } {
     true
 }
 
+pub fn observe_legacy_send_idle(fd: i32) -> bool needs { Os, ba_bridge.Bridge } {
+    let reply = ObsReply { fd: fd, is_binary: false, bin_id: 0u32, partial: false }
+    obs_send_idle(mut reply)
+}
+
 priv fn obs_send_idle(mut s: ObsReply) -> bool needs { Os, ba_bridge.Bridge } {
     let rc = if s.is_binary {
         let payload = ba_bridge.u32_le_bytes(s.bin_id)

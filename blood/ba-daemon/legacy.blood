@@ -386,6 +386,7 @@ pub fn legacy_serve_conn(
     meta: DaemonMeta,
 ) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     let first = true
+    let studio = false
     while !ctx_is_shutdown(ctx) {
         let len_buf = if first {
             first = false
@@ -476,6 +477,35 @@ pub fn legacy_serve_conn(
             continue
         }
 
+        if req_cmd == "session.studio_attach" || (studio && req_cmd == "session.studio_revision") {
+            if !studio {
+                studio = true
+                let _ = Os.atomic_add(ctx.ui_subscribers, 1u64)
+                let req_bin = legacy_studio_warmup(raw_req)
+                let _ = Os.chan_send(ctx.actor_chan, MSG_DISPATCH, 0u64, 0u64, req_bin)
+            }
+            let w = BinWriter.new()
+            w.write_bool(has_id)
+            w.write_lp_str(req_id)
+            w.write_u64(ctx_scene_rev(ctx))
+            w.write_lp_str(meta.session_id)
+            w.write_u64(proto_elapsed_ms_bits(started_ns, std.perf.now_ns()))
+            if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_STUDIO_REVISION, BinWriter.into_vec(move w)) != 0
+                || !proto_write_legacy_frame(fd, ba_bridge.take_out_bytes())
+            {
+                break
+            }
+            continue
+        }
+        if !studio && (req_cmd == "session.studio_jobs" || req_cmd == "session.studio_cancel_job"
+            || req_cmd == "session.studio_ui" || req_cmd == "session.studio_cancel_file")
+        {
+            let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
+            let resp = legacy_encode_err(has_id, req_id, "UNKNOWN_COMMAND", "Unknown command '${req_cmd}'", "", "", false, eb)
+            if !proto_write_legacy_frame(fd, resp) { break }
+            continue
+        }
+
         // Admit & classify via PROTO_LEGACY_ADMIT.
         let arc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ADMIT, raw_req)
         if arc != 0 {
@@ -542,14 +572,36 @@ pub fn legacy_serve_conn(
             raw_req,
             meta,
             started_ns,
+            studio,
         )
         if entered {
             proto_in_flight_leave_wake(ctx)
         }
-        if !keep_open {
+        if !keep_open || route == "session_rpc" {
             break
         }
     }
+    if studio {
+        proto_mark_work(ctx)
+        if Os.atomic_sub(ctx.ui_subscribers, 1u64) == 1u64 {
+            ctx_wake_actor(ctx)
+        }
+    }
+}
+
+priv fn legacy_studio_warmup(raw_req: [u8]) -> Vec<u8> {
+    let r = BinWriter.new()
+    r.write_u8(5u8)
+    r.write_i32(0i32)
+    r.write_u8(0u8)
+    r.write_lp(raw_req)
+    r.write_lp(codec_encode_bsl_strs(Vec.new<str>()))
+    let w = BinWriter.new()
+    w.write_bool(false)
+    w.write_lp_str("session.studio_attach")
+    w.write_lp_str("")
+    w.write_lp(BinWriter.into_vec(move r))
+    BinWriter.into_vec(move w)
 }
 
 priv fn legacy_is_effective_probe(ctx: DaemonCtx, adm: LegacyAdmit) -> bool needs { Os } {
@@ -655,6 +707,7 @@ priv fn legacy_handle_admitted(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
+    studio: bool,
 ) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     if adm.cmd.starts_with("job.") || adm.cmd == "config.get" {
         let _ = ctx_claim(ctx, adm.cmd)
@@ -689,7 +742,7 @@ priv fn legacy_handle_admitted(
         return proto_write_legacy_frame(fd, patched)
     }
 
-    legacy_dispatch_sync(ctx, fd, has_id, req_id, adm, raw_req, meta, started_ns)
+    legacy_dispatch_sync(ctx, fd, has_id, req_id, adm, raw_req, meta, started_ns, studio)
 }
 
 priv fn legacy_try_control_plane(
@@ -1151,6 +1204,7 @@ priv fn legacy_dispatch_sync(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
+    studio: bool,
 ) -> bool needs { Os, ba_bridge.Bridge } {
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
 
@@ -1208,6 +1262,7 @@ priv fn legacy_dispatch_sync(
         mw.write_lp_str(adm.cmd)
         mw.write_lp_str(req_id)
         mw.write_lp(req_bin)
+        if studio { mw.write_u64(std.perf.now_ns()) }
         BinWriter.into_vec(move mw)
     }
 
@@ -1234,7 +1289,7 @@ priv fn legacy_dispatch_sync(
         }
     }
 
-    let _ = ctx_claim(ctx, adm.cmd)
+    if !adm.is_probe { let _ = ctx_claim(ctx, adm.cmd) }
     if scene_replace {
         ctx_begin_scene_replace(ctx)
     }
@@ -1268,8 +1323,12 @@ priv fn legacy_dispatch_sync(
             .Msg { tag, data, .. } => {
                 if !gone {
                     if tag == 0u32 && !data.is_empty() {
-                        let patched = legacy_wake_reply(ctx, meta.session_id, move data, false)
-                        keep_open = proto_write_legacy_frame(fd, patched)
+                        if adm.work_kind == 6u8 {
+                            keep_open = proto_write_legacy_frame(fd, data)
+                        } else {
+                            let patched = legacy_wake_reply(ctx, meta.session_id, move data, false)
+                            keep_open = proto_write_legacy_frame(fd, patched)
+                        }
                     } else {
                         let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
                         let msg = std.Vec.into_str_lossy(move data)
@@ -1297,7 +1356,10 @@ priv fn legacy_dispatch_sync(
                     let now = std.perf.now_ns()
                     let elapsed = if now <= spoke_ns { 0u64 } else { now - spoke_ns }
                     if elapsed >= KEEPALIVE_INTERVAL_NS {
-                        if !legacy_write_keepalive(fd) {
+                        let sent = if adm.work_kind == 6u8 {
+                            observe_legacy_send_idle(fd)
+                        } else { legacy_write_keepalive(fd) }
+                        if !sent {
                             ctx_client_gone(ctx, cancel_h)
                             gone = true
                         }

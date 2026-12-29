@@ -3,12 +3,68 @@ use ba_core::dom::{AnimationEditorRequest, NativeEngine, outliner_tree::Outliner
     screen_session::{ScreenEditorOptions,ScreenEditorRequestKind}};
 use serde_json::{Value, json};
 
-pub(super) fn admit(admitted: Admitted, studio: bool) -> Admitted {
+pub(crate) fn admit(admitted: Admitted, studio: bool) -> Admitted {
     let admitted = admitted.queued();
     if studio && admitted.cmd() == "script.run" {
         admitted.inline_script_result()
     } else {
         admitted
+    }
+}
+
+pub(crate) fn ui(
+    ctx: &mut ba_commands::CommandContext<'_>,
+    requests: &[Value],
+) -> Result<Vec<Value>, ba_protocol::CommandError> {
+    #[cfg(feature = "script")]
+    {
+        ctx.engine.set_screen_editor_attached(true);
+        let result = ba_commands::handlers::script::studio_ui(ctx, requests);
+        ctx.engine.set_screen_editor_attached(false);
+        result
+    }
+    #[cfg(not(feature = "script"))]
+    {
+        let _ = (ctx, requests);
+        Err(ba_protocol::CommandError::new(
+            ba_protocol::ErrorCode::InvalidState, "This ba-daemon was built without scripts",
+        ))
+    }
+}
+
+pub(crate) fn tool_changed(req: &ba_protocol::Request, resp: &ba_protocol::Response) -> bool {
+    req.params["params"]["calls"].is_array()
+        && resp.result.as_ref().and_then(|value| value["result"]["status"].as_array())
+            .is_some_and(|status| status.iter().any(|item| item == "RUNNING_MODAL" || item == "FINISHED"
+                || item == "CANCELLED" && ["phase", "modal_action"].into_iter().any(|key|
+                    req.params["params"]["members"]["event"][key] == "CANCEL")))
+}
+
+pub(crate) fn finish(
+    engine: &mut NativeEngine,
+    resp: &mut ba_protocol::Response,
+    revision: u64,
+    job_error: Option<String>,
+    timing: Option<(u64, u64, u64)>,
+) {
+    let requests = editor_requests(engine);
+    engine.set_screen_editor_attached(false);
+    let Some(result) = resp.result.as_mut().and_then(Value::as_object_mut) else { return };
+    result.insert("scene_revision".into(), revision.into());
+    result.insert("running_jobs".into(), running_jobs(engine).into());
+    if let Some((queue_us, actor_us, eval_us)) = timing {
+        result.insert("studio_timing".into(), json!({
+            "queue_us": queue_us, "actor_us": actor_us, "eval_us": eval_us,
+        }));
+    }
+    if let Some(error) = job_error {
+        result.insert("job_error".into(), error.into());
+    }
+    if !requests.is_empty()
+        && let Some(combined) = result.entry("editor_requests".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new())).as_array_mut()
+    {
+        combined.extend(requests);
     }
 }
 

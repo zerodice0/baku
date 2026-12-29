@@ -9,13 +9,6 @@ use ba_daemon::ServerOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn parse_bool(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn usage() {
     println!(
         "ba-daemon {}\n\
@@ -110,13 +103,7 @@ fn main() {
     // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
     let mut in_process_gpu = false;
     let mut park_on_idle = false;
-    let mut gpu_flag: Option<(bool, String)> = None;
-    if std::env::var_os("BAKU_GPU").is_none()
-        && let Ok(raw) = std::env::var("BA_INIT_GPU")
-    {
-        eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead");
-        gpu_flag = Some((parse_bool(&raw), format!("env BA_INIT_GPU={}", raw.trim())));
-    }
+    let mut gpu_flag = ba_daemon::legacy_gpu_default();
     if let Ok(raw) = std::env::var("BAKU_IDLE_SHUTDOWN_SECS")
         && let Ok(secs) = raw.trim().parse::<u64>()
     {
@@ -275,14 +262,7 @@ fn main() {
     let size = config.shader_cache_size;
     let failure = trim_shader_cache(&shader_cache, size).err();
     let persistent = size > 0 && failure.is_none();
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if park_on_idle
-        && std::env::var_os("MALLOC_ARENA_MAX").is_none()
-        && std::env::var_os("GLIBC_TUNABLES").is_none()
-    {
-        // SAFETY: glibc's process-local arena limit; no allocator state is exposed.
-        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
-    }
+    ba_daemon::configure_idle_parking_allocator(park_on_idle);
     let served = ba_daemon::serve_with_gpu_mode(opts, park_on_idle, in_process_gpu, |scratch| {
         point_temp_at(scratch);
         configure_cache(&shader_cache, size, failure, scratch);

@@ -165,19 +165,81 @@ pub(crate) fn cached_registry(
 
 pub(crate) const BKU2_ANIM_EDIT_OPS: [&str; 5] = ANIM_EDIT_OPS;
 
-#[derive(Clone, Copy)]
-enum ReplyKind<'a> {
-    Panel(&'a ba_ext::PanelSpec),
+pub(crate) enum ReplyKind {
+    Panel(Box<ba_ext::PanelSpec>),
     Overlay,
     Raw,
+    Frame,
     Invoke,
     AnimEdit,
 }
 
-impl ReplyKind<'_> {
+impl ReplyKind {
     fn read(&self) -> bool {
         matches!(self, Self::Panel(_) | Self::Overlay | Self::Raw)
     }
+
+    pub(crate) fn message(&self, response: Response, binary: bool) -> io::Result<Value> {
+        if let Some(error) = response.error {
+            return Ok(json!({"error":error}));
+        }
+        let mut receipt = response.result.ok_or_else(|| io::Error::other("missing operation result"))?;
+        Ok(match self {
+            Self::Frame => {
+                if !binary && let Some(object) = receipt.as_object_mut() {
+                    object.remove("scene_revision");
+                }
+                receipt
+            }
+            Self::Raw => receipt,
+            Self::AnimEdit => {
+                let revision = receipt.as_object_mut()
+                    .and_then(|object| object.remove("scene_revision")).unwrap_or(Value::Null);
+                json!({"anim_edit":true,"result":receipt,"scene_revision":revision})
+            }
+            Self::Panel(spec) => {
+                let result = receipt["result"].take();
+                ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
+                result
+            }
+            Self::Overlay => {
+                let result = receipt["result"].take();
+                ba_ext::validate_overlay(&result).map_err(io::Error::other)?;
+                result
+            }
+            Self::Invoke => {
+                let result = receipt["result"].take();
+                if binary {
+                    json!({"result":result,"scene_revision":receipt["scene_revision"]})
+                } else {
+                    json!({"result":result})
+                }
+            }
+        })
+    }
+}
+
+pub(crate) enum Plan {
+    Immediate(Value),
+    Dispatch(Request, Work, ReplyKind),
+}
+
+pub(crate) fn binary_query(call: ba_ui_rpc::binary::Call) -> Result<Query, ba_ui_rpc::binary::Call> {
+    use ba_ui_rpc::binary::Call;
+    Ok(match call {
+        Call::SetFrame { session, frame } => Query::SetFrame { session, frame },
+        Call::ExtList { session } => Query::ExtList { session },
+        Call::ExtPanel { session, id, selection } => Query::ExtPanel { session, id, selection: Some(selection) },
+        Call::ExtOverlay { session, id, selection } => Query::ExtOverlay { session, id, selection },
+        Call::ExtInvoke { session, id, operation, input } => Query::ExtInvoke {
+            session, id, operation, input: input.into_input(),
+        },
+        Call::AnimKeysList { session } => Query::AnimKeysList { session },
+        Call::AnimKeysEdit { session, operation, input } => Query::AnimKeysEdit {
+            session, operation, input: input.into_input(),
+        },
+        other => return Err(other),
+    })
 }
 
 pub(super) fn serve(
@@ -198,10 +260,6 @@ pub(super) fn serve_query(
     q: Query,
     extensions: Option<String>,
 ) -> io::Result<()> {
-    // The direct authenticated socket can use the normal explicit binding.
-    // A broker only forwards a typed Query, so it always uses the daemon's binding.
-    let project = resolve_extensions_project(extensions.as_deref());
-
     if q.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -210,21 +268,25 @@ pub(super) fn serve_query(
         .then(|| InFlight::new(shared))
         .transpose()
         .map_err(io::Error::other)?;
+    match prepare(q, extensions.as_deref())? {
+        Plan::Immediate(value) => out.message(&value),
+        Plan::Dispatch(req, work, kind) => dispatch(out, shared, tx, req, work, kind),
+    }
+}
+
+pub(crate) fn prepare(q: Query, extensions: Option<&str>) -> io::Result<Plan> {
     match q {
         Query::SetFrame { frame, .. } => {
-            return dispatch(
-                out,
-                shared,
-                tx,
+            return Ok(Plan::Dispatch(
                 Request::new("scene.set_frame", json!({"frame":frame})),
                 Work::SetFrame(frame),
-                ReplyKind::Raw,
-            );
+                ReplyKind::Frame,
+            ));
         }
         Query::AnimKeysList { .. } => {
             let req = Request::new("anim.keys.list", json!({}));
             let admitted = admit(&req).map_err(io::Error::other)?;
-            return dispatch(out, shared, tx, req, Work::Panel(admitted), ReplyKind::Raw);
+            return Ok(Plan::Dispatch(req, Work::Panel(admitted), ReplyKind::Raw));
         }
         Query::AnimKeysEdit {
             operation, input, ..
@@ -237,17 +299,11 @@ pub(super) fn serve_query(
             }
             let req = Request::new(&operation, input);
             let admitted = admit(&req).map_err(io::Error::other)?;
-            return dispatch(
-                out,
-                shared,
-                tx,
-                req,
-                Work::Invoke(admitted),
-                ReplyKind::AnimEdit,
-            );
+            return Ok(Plan::Dispatch(req, Work::Invoke(admitted), ReplyKind::AnimEdit));
         }
         _ => {}
     }
+    let project = resolve_extensions_project(extensions);
     let registry = cached_registry(project.clone())?;
     #[derive(Clone, Copy, PartialEq)]
     enum ExtKind {
@@ -265,7 +321,7 @@ pub(super) fn serve_query(
                 }
                 items.push(item);
             }
-            return out.message(&json!({"extensions":items}));
+            return Ok(Plan::Immediate(json!({"extensions":items})));
         }
         Query::ExtPanel { id, selection, .. } => {
             let spec = registry
@@ -346,13 +402,13 @@ pub(super) fn serve_query(
     };
     let kind = match ext_kind {
         ExtKind::Invoke => ReplyKind::Invoke,
-        ExtKind::Panel => match panel.as_ref() {
-            Some(p) => ReplyKind::Panel(p),
+        ExtKind::Panel => match panel {
+            Some(p) => ReplyKind::Panel(Box::new(p)),
             None => ReplyKind::Raw,
         },
         ExtKind::Overlay => ReplyKind::Overlay,
     };
-    dispatch(out, shared, tx, script, work, kind)
+    Ok(Plan::Dispatch(script, work, kind))
 }
 
 fn dispatch(
@@ -361,9 +417,8 @@ fn dispatch(
     tx: &Sender<ActorMsg>,
     req: Request,
     work: Work,
-    kind: ReplyKind<'_>,
+    kind: ReplyKind,
 ) -> io::Result<()> {
-    let frame = matches!(work, Work::SetFrame(_));
     let (reply, rx) = mpsc::channel();
     let gone = Arc::new(AtomicBool::new(false));
     {
@@ -388,61 +443,7 @@ fn dispatch(
     let mut last = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(response) => {
-                if let Some(error) = response.error {
-                    return out.message(&json!({"error":error}));
-                }
-                let mut receipt = response
-                    .result
-                    .ok_or_else(|| io::Error::other("missing operation result"))?;
-                if frame {
-                    if out.binary.is_none() {
-                        receipt.as_object_mut().unwrap().remove("scene_revision");
-                    }
-                    return out.message(&receipt);
-                }
-                let (result, revision) = match kind {
-                    ReplyKind::Raw => (receipt, Value::Null),
-                    ReplyKind::AnimEdit => {
-                        let mut result = receipt;
-                        let revision = result
-                            .as_object_mut()
-                            .and_then(|o| o.remove("scene_revision"))
-                            .unwrap_or(Value::Null);
-                        (result, revision)
-                    }
-                    ReplyKind::Panel(_) | ReplyKind::Overlay | ReplyKind::Invoke => {
-                        let result = receipt["result"].take();
-                        (result, receipt["scene_revision"].clone())
-                    }
-                };
-                match kind {
-                    ReplyKind::Panel(spec) => {
-                        ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
-                        return out.message(&result);
-                    }
-                    ReplyKind::Overlay => {
-                        ba_ext::validate_overlay(&result).map_err(io::Error::other)?;
-                        return out.message(&result);
-                    }
-                    ReplyKind::Raw => return out.message(&result),
-                    ReplyKind::AnimEdit => {
-                        return out.message(&json!({
-                            "anim_edit": true,
-                            "result": result,
-                            "scene_revision": revision,
-                        }));
-                    }
-                    ReplyKind::Invoke => {
-                        if out.binary.is_some() {
-                            return out.message(
-                                &json!({"result":result,"scene_revision":revision}),
-                            );
-                        }
-                        return out.message(&json!({"result":result}));
-                    }
-                }
-            }
+            Ok(response) => return out.message(&kind.message(response, out.binary.is_some())?),
             Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
             Err(RecvTimeoutError::Timeout) => {
                 if peer_closed(out.socket)

@@ -37,6 +37,7 @@ priv struct ActorState {
     pub upgrade_target: str,
     pub upgrade_reply_chan: u64,
     pub log_info: bool,
+    pub xr_mirror_active: bool,
     pub plugins: PluginCache,
 }
 
@@ -298,7 +299,11 @@ priv fn actor_decline_upgrade(up_opt: Option<PendingUpgrade>) needs { Os } {
 }
 
 priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os, ba_bridge.Bridge } {
-    if ba_bridge.Bridge.eng_tick(eng) != 0 {
+    let args = BinWriter.with_capacity(9u64)
+    let idle = actor_is_idle(ctx)
+    args.write_bool(idle)
+    if idle { args.write_u64(ctx_idle_elapsed_ns(ctx)) }
+    if ba_bridge.Bridge.eng_exec_bku2(eng, ba_bridge.BKU2_KIND_MAINTENANCE, BinWriter.into_vec(move args)) != 0 {
         return
     }
     let out = ba_bridge.take_out_bytes()
@@ -311,7 +316,9 @@ priv fn actor_eng_tick(ctx: DaemonCtx, eng: u64, mut st: ActorState) needs { Os,
     let .Some(producer_gen) = r.read_u64() else { return }
     let .Some(config_blob) = r.read_lp() else { return }
     let .Some(status_blob) = r.read_lp() else { return }
+    let .Some(xr_mirror_active) = r.read_bool() else { return }
 
+    st.xr_mirror_active = xr_mirror_active
     Os.atomic_store(ctx.producer_gen, producer_gen)
     ctx_update_runtime_flags(ctx, has_idle, idle_secs, farm_enabled, tasks_enabled)
     actor_apply_base_flags(ctx, mut st, flags, false)
@@ -482,10 +489,11 @@ priv fn actor_drain_jobs(
     }
 }
 
-/// Append `caller_scene_rev` for `Invoke`/`SetFrame` if the sender omitted it,
-/// so `engine_ops.rs` stamps `scene_revision = caller_scene_rev + 1`.
-priv fn actor_prepare_req_bin(ctx: DaemonCtx, req_bin: [u8], work_kind: u8) -> Vec<u8> needs { Os } {
-    if work_kind != ACTOR_WORK_INVOKE && work_kind != ACTOR_WORK_SET_FRAME {
+/// Append the actor's scene revision, and queue time for attached Studio commands.
+priv fn actor_prepare_req_bin(ctx: DaemonCtx, req_bin: [u8], work_kind: u8, queued: Option<u64>) -> Vec<u8> needs { Os } {
+    if work_kind != ACTOR_WORK_INVOKE && work_kind != ACTOR_WORK_SET_FRAME
+        && work_kind != 5u8 && work_kind != 6u8 && !queued.is_some()
+    {
         return slice_to_vec(req_bin)
     }
     let r = BinReader.new(req_bin)
@@ -497,9 +505,13 @@ priv fn actor_prepare_req_bin(ctx: DaemonCtx, req_bin: [u8], work_kind: u8) -> V
     if r.remaining() >= 8u64 {
         return slice_to_vec(req_bin)
     }
-    let w = BinWriter.with_capacity(req_bin.len() + 8u64)
+    let w = BinWriter.with_capacity(req_bin.len() + 16u64)
     w.write_bytes(req_bin)
     w.write_u64(ctx_scene_rev(ctx))
+    if queued is .Some(ns) {
+        let now = std.perf.now_ns()
+        w.write_u64(if now > ns { (now - ns) / 1000u64 } else { 0u64 })
+    }
     BinWriter.into_vec(move w)
 }
 
@@ -539,7 +551,10 @@ priv fn actor_handle_dispatch(
 
     let scene_replace = scene_replace_u8 != 0u8
     let work_kind = if req_bin.is_empty() { ACTOR_WORK_COMMAND } else { req_bin[0u64] }
-    let is_panel = work_kind == ACTOR_WORK_PANEL
+    let studio_control = work_kind == 5u8
+    let session_read = work_kind == 6u8 && cmd != "ext.invoke" && cmd != "anim.keys.edit" && cmd != "scene.set_frame"
+    let is_panel = work_kind == ACTOR_WORK_PANEL || studio_control || session_read
+    let queued = r.read_u64()
 
     if !is_panel {
         actor_mark_work(ctx)
@@ -547,7 +562,7 @@ priv fn actor_handle_dispatch(
 
     if scene_replace {
         ctx_end_scene_replace(ctx)
-    } else {
+    } else if !studio_control {
         actor_drain_jobs(ctx, eng, mut st)
     }
 
@@ -564,11 +579,11 @@ priv fn actor_handle_dispatch(
         return
     }
 
-    let exec_bin = actor_prepare_req_bin(ctx, req_bin, work_kind)
+    let exec_bin = actor_prepare_req_bin(ctx, req_bin, work_kind, queued)
     let cptr = actor_cancel_ptr(cancel_h)
-    ctx_set_running(ctx, cmd, req_id, cancel_h)
+    if !studio_control { ctx_set_running(ctx, cmd, req_id, cancel_h) }
     let rc = ba_bridge.Bridge.eng_exec_cmd(eng, exec_bin, cptr)
-    ctx_clear_running(ctx)
+    if !studio_control { ctx_clear_running(ctx) }
 
     if rc == 0 {
         let out = ba_bridge.take_out_bytes()
@@ -852,6 +867,10 @@ priv fn actor_handle_bku2(
                 Os.atomic_store(ctx.producer_gen, producer_gen)
                 if actor_flag(flags, ba_bridge.FLAG_SCENE_CHANGED) {
                     Os.atomic_store(ctx.last_actor_role, ACTOR_ROLE_ANIMATOR)
+                    // A typed action can commit without scheduling unrelated subscriptions.
+                    let notify = reply_bytes.len() >= 10u64 && reply_bytes[9u64] != 0u8
+                    let _ = ctx_scene_advance(ctx, notify)
+                    flags = flags - ba_bridge.FLAG_SCENE_CHANGED
                 }
                 actor_apply_base_flags(ctx, mut st, flags, false)
                 if !status_blob.is_empty() {
@@ -1127,6 +1146,7 @@ pub fn actor_run(
         upgrade_target: "",
         upgrade_reply_chan: 0u64,
         log_info: actor_log_info_enabled(opts),
+        xr_mirror_active: false,
         plugins: PluginCache.new(),
     }
 
@@ -1142,7 +1162,9 @@ pub fn actor_run(
     let close_err = ""
 
     loop {
-        let wait_ms: i64 = if observe_is_empty() { 200i64 } else { 0i64 }
+        let wait_ms: i64 = if !observe_is_empty() { 0i64 }
+            else if st.xr_mirror_active { 16i64 }
+            else { 200i64 }
         let ticked = false
         match os_chan_recv_timeout(ctx.actor_chan, wait_ms) {
             .Msg { tag, id, aux, data } => {
@@ -1150,7 +1172,6 @@ pub fn actor_run(
             },
             .Empty => {
                 actor_eng_tick(ctx, eng, mut st)
-                renderer_tick()
                 ticked = true
             },
             .Closed => {
@@ -1201,7 +1222,6 @@ pub fn actor_run(
 
         if !ticked {
             actor_eng_tick(ctx, eng, mut st)
-            renderer_tick()
         }
 
         actor_serve_one_observer(ctx, eng)

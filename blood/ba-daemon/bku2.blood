@@ -655,6 +655,30 @@ priv fn bku2_decode_frame(frame_kind: u8, payload: [u8]) -> Option<Vec<u8>> need
     .Some(ba_bridge.take_out_bytes())
 }
 
+priv fn bku2_connection_args(op: u8, uid: u64) -> BinWriter {
+    let w = BinWriter.with_capacity(9u64)
+    w.write_u8(op)
+    w.write_u64(uid)
+    move w
+}
+
+priv fn bku2_connection_state(op: u8, uid: u64) -> bool needs { ba_bridge.Bridge } {
+    let w = bku2_connection_args(op, uid)
+    ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_CONNECTION, BinWriter.into_vec(move w)) == 0
+}
+
+priv fn bku2_register_media(s: Bku2Sess, dec: [u8]) needs { ba_bridge.Bridge } {
+    if (s.peer_caps & BKU2_CAP_SEQUENCER) == 0u32 { return }
+    // The packed action follows kind/seq/trace/topic/coalesce/idempotency/opcode and its length.
+    let tag_offset = 1u64 + 8u64 + 8u64 + 1u64 + 4u64 + 1u64 + 16u64 + 2u64 + 4u64
+    if dec.len() <= tag_offset || dec[tag_offset] != 21u8 { return }
+    let seq = ba_bridge.read_u64_le(dec, 1u64)
+    let w = bku2_connection_args(1u8, s.uid)
+    w.write_u64(seq)
+    w.write_bytes(dec[(tag_offset + 1u64)..dec.len()])
+    let _ = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_CONNECTION, BinWriter.into_vec(move w))
+}
+
 // --- Connection entry (called from server.blood after "BKU2" preface) ---
 
 pub fn bku2_serve_conn(
@@ -699,6 +723,11 @@ pub fn bku2_serve_conn(
         BKU2_DEFAULT_CREDIT_BYTES,
     )
     if !bku2_enqueue_frame(s, BKU2_FK_HELLO, BKU2_PRIO_CONTROL, false, 0u64, -1i32, false, hello_payload) {
+        bku2_sess_free(s)
+        return
+    }
+
+    if !bku2_connection_state(0u8, s.uid) {
         bku2_sess_free(s)
         return
     }
@@ -752,6 +781,7 @@ pub fn bku2_serve_conn(
                 bku2_handle_get_blobs(ctx, s, dec)
             } else if fk == BKU2_FK_ACTION {
                 proto_mark_work(ctx)
+                bku2_register_media(s, dec)
                 if Os.chan_send(s.action_chan, 1u32, 0u64, 0u64, dec) != 0 {
                     break
                 }
@@ -765,6 +795,8 @@ pub fn bku2_serve_conn(
         }
     }
 
+    // Make active media and gestures stop before waiting for the action worker.
+    let _ = bku2_connection_state(3u8, s.uid)
     // Cleanly stop and join all 3 child threads BEFORE closing fd / freeing session.
     bku2_unregister_ext_sub(s.uid)
     Os.atomic_store(s.closed, 1u64)
@@ -786,6 +818,11 @@ pub fn bku2_serve_conn(
         let _ = Os.thread_join(th_writer)
     }
 
+    if (s.peer_caps & BKU2_CAP_NATIVE_TRANSFORM) != 0u32 && !ctx_is_stopping(ctx) && !ctx_is_shutdown(ctx) {
+        let args = codec_u64_le(s.uid)
+        let _ = bku2_call_actor_req(ctx, s, 12u8, args)
+    }
+    let _ = bku2_connection_state(4u8, s.uid)
     Os.box_release(sess_box)
     bku2_sess_free(s)
 
@@ -799,7 +836,7 @@ pub fn bku2_serve_conn(
 
 // --- Control / GetBlobs / Ephemeral handlers ---
 
-priv fn bku2_handle_control(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os } {
+priv fn bku2_handle_control(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os, ba_bridge.Bridge } {
     let r = BinReader.new(dec)
     let .Some(_fk) = r.read_u8() else { return }
     let .Some(op) = r.read_u8() else { return }
@@ -822,7 +859,7 @@ priv fn bku2_handle_control(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os }
         if topic == BKU2_TOPIC_EXT_STATE {
             bku2_register_ext_sub(s.uid, s.writer_chan)
         }
-        // Push immediate initial snapshot.
+        // Do not throttle the first edit after the initial snapshot.
         let _ = bku2_push_topic_snapshot(ctx, s, topic, subject, base_rev, 0u64)
     } else if op == 1u8 {
         // Unsubscribe: topic:u8 + lp(subject)
@@ -837,9 +874,18 @@ priv fn bku2_handle_control(ctx: DaemonCtx, s: Bku2Sess, dec: [u8]) needs { Os }
     } else if op == 2u8 {
         // Cancel: req_id:u64
         let .Some(req_id) = r.read_u64() else { return }
-        let k = codec_u64_le(req_id)
-        let one: Vec<u8> = [1u8]
-        let _ = Os.kv_put(s.cancelled_kv, k, one)
+        let w = bku2_connection_args(2u8, s.uid)
+        w.write_u64(req_id)
+        let media = false
+        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU2_CONNECTION, BinWriter.into_vec(move w)) == 0 {
+            let result = ba_bridge.take_out_bytes()
+            media = result.len() == 1u64 && result[0u64] != 0u8
+        }
+        if !media {
+            let k = codec_u64_le(req_id)
+            let one: Vec<u8> = [1u8]
+            let _ = Os.kv_put(s.cancelled_kv, k, one)
+        }
         let _ = os_chan_send_empty(s.writer_chan, BKU2_WCMD_CANCEL, req_id, 0u64)
     } else if op == 3u8 {
         // Release: pool:u32 + slot:u16 + gen:u32
@@ -1438,6 +1484,25 @@ priv fn bku2_push_topic_snapshot(
     trace_id: u64,
 ) -> bool needs { Os } {
     let role = (Os.atomic_load(ctx.last_actor_role) & 0xffu64).to_u8()
+    if topic == BKU2_TOPIC_SCENE_REVISION {
+        let empty = Vec.new<u8>()
+        let sf = bku2_encode_state_empty_refs(topic, ctx_scene_rev(ctx), base_rev, 0u64, trace_id, role, empty)
+        return bku2_enqueue_frame(s, BKU2_FK_STATE, BKU2_PRIO_INTERACTIVE, false, 0u64, -1i32, false, sf)
+    }
+    if topic == BKU2_TOPIC_SCENE && (s.peer_caps & BKU2_CAP_VIEWPORT) != 0u32 {
+        let aw = BinWriter.with_capacity(32u64 + subject.len())
+        aw.write_u64(trace_id)
+        aw.write_u64(s.uid)
+        aw.write_u64(base_rev)
+        aw.write_u32(s.peer_caps)
+        aw.write_lp_str(subject)
+        let .Some((ok, _rev, rest)) = bku2_call_actor_req(ctx, s, 13u8, BinWriter.into_vec(move aw)) else {
+            return false
+        }
+        if !ok { return false }
+        if rest.is_empty() { return true }
+        return bku2_enqueue_envelope_patched(s, rest, false, 0u64)
+    }
     if topic == BKU2_TOPIC_SCENE || topic == BKU2_TOPIC_ANIM_TIMELINE {
         let sub = if topic == BKU2_TOPIC_SCENE { 0u8 } else { 1u8 }
         let aw = BinWriter.with_capacity(16u64)
@@ -1490,16 +1555,27 @@ pub fn bku2_sub_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     }
     Os.box_release(arg)
 
-    let observed_rev = ctx_scene_rev(ctx)
+    let notice = Os.atomic_load(ctx.scene_notice)
+    let next_push_ns = 0u64
     while !bku2_sess_is_closed(s) && !ctx_is_stopping(ctx) && !ctx_is_shutdown(ctx) {
-        let current_rev = ctx_wait_scene_change(ctx, observed_rev, 100u64)
+        let now = std.perf.now_ns()
+        let wait_ms = 100u64
+        if next_push_ns != 0u64 {
+            wait_ms = if next_push_ns <= now { 0u64 } else {
+                let remaining_ms = (next_push_ns - now + 999999u64) / 1000000u64
+                if remaining_ms < 100u64 { remaining_ms } else { 100u64 }
+            }
+        }
+        let next_notice = ctx_wait_scene_notice(ctx, notice, wait_ms)
         if bku2_sess_is_closed(s) || ctx_is_stopping(ctx) || ctx_is_shutdown(ctx) {
             break
         }
-        if current_rev == observed_rev {
+        if next_notice == notice && (next_push_ns == 0u64 || next_push_ns > std.perf.now_ns()) {
             continue
         }
-        observed_rev = current_rev
+        notice = next_notice
+        next_push_ns = 0u64
+        let current_rev = ctx_scene_rev(ctx)
 
         let due_topics = Vec.new<u8>()
         let due_subjs = Vec.new<str>()
@@ -1521,8 +1597,12 @@ pub fn bku2_sub_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
                                     let ready = last_rev < current_rev
                                     if ready && max_hz > 0u16 && last_push_ns > 0u64 {
                                         let min_dt_ns = 1000000000u64 / max_hz.to_u64()
-                                        if now > last_push_ns && now - last_push_ns < min_dt_ns {
+                                        if now < last_push_ns + min_dt_ns {
                                             ready = false
+                                            let due = last_push_ns + min_dt_ns
+                                            if next_push_ns == 0u64 || due < next_push_ns {
+                                                next_push_ns = due
+                                            }
                                         }
                                     }
                                     if ready {
@@ -1619,7 +1699,7 @@ priv fn bku2_action_is_coalescible(a: Bku2Action) -> bool {
     if a.coalesce_key == 0u32 {
         return false
     }
-    if !a.packed_call.is_empty() && a.packed_call[0] == 255u8 {
+    if !a.packed_call.is_empty() && (a.packed_call[0] == 255u8 || a.packed_call[0] == 21u8) {
         return false
     }
     if !a.packed_call.is_empty() && a.packed_call[0] == 6u8 {
@@ -2236,6 +2316,33 @@ priv fn bku2_exec_action_inner(
         // ExtV2List -> sub 0
         let p: Vec<u8> = [0u8]
         return bku2_exec_ext_v2(ctx, p)
+    }
+
+    if tag >= 20u8 && tag <= 23u8 {
+        let (cap, feature) = if tag == 20u8 { (BKU2_CAP_VIEWPORT, "Viewport support") }
+            else if tag == 21u8 { (BKU2_CAP_SEQUENCER, "Sequencer playback") }
+            else if tag == 22u8 { (BKU2_CAP_NATIVE_TRANSFORM, "Native transform support") }
+            else { (BKU2_CAP_STUDIO_DATA, "Studio data support") }
+        if (s.peer_caps & cap) == 0u32 {
+            return bku2_rep_err(cur_rev, "INVALID_ARGS", "${feature} was not negotiated")
+        }
+        let args = r.read_rest()
+        let w = BinWriter.with_capacity(16u64 + args.len())
+        w.write_u64(s.uid)
+        w.write_u64(a.seq)
+        w.write_bytes(args)
+        let .Some((ok, rev, rest)) = bku2_call_actor_req(ctx, s, 11u8, BinWriter.into_vec(move w)) else {
+            return bku2_rep_err(cur_rev, "SESSION_STOPPING", "actor stopped")
+        }
+        if ok { return bku2_rep_ok_val(rev, move rest) }
+        let rep = bku2_rep_from_actor_err(rev, rest, "RENDER_ERROR")
+        if rep.code == "SUPERSEDED" || rep.code == "CANCELLED" {
+            let status = if rep.code == "SUPERSEDED" { BKU2_REPLY_SUPERSEDED } else { BKU2_REPLY_CANCELLED }
+            return Bku2Reply {
+                skip: false, rev: rev, status: status, code: "", msg: "", has_val: false, val: Vec.new<u8>(),
+            }
+        }
+        return rep
     }
 
     bku2_rep_err(cur_rev, "INVALID_ARGS", "unknown BKU2 action tag")

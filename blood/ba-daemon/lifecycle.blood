@@ -199,7 +199,7 @@ priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     ad == bd && ai == bi
 }
 
-priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     Os.atomic_store(ctx.stop_requested, 1u64)
     Os.atomic_store(ctx.shutdown, 1u64)
     jobs_cancel_running("Daemon interrupted by signal")
@@ -238,7 +238,7 @@ priv fn lc_abort_startup(
 }
 
 /// Watch signals, the session `LifeLock`, and the bound socket's `(dev, ino)`.
-pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+pub fn lifecycle_watcher_thread(native: bool) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let socket_path = meta.socket_path
@@ -248,9 +248,23 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
         .None => "",
     }
     let bound_id = os_stat_pair(socket_path)
-
+    let retry = false
+    let first = true
     loop {
-        Os.sleep_ms(LC_WATCH_TICK_MS)
+        if native {
+            if !first {
+                let checked: Vec<u8> = [2u8, if retry { 0u8 } else { 1u8 }]
+                let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, checked)
+            }
+            first = false
+            let wait: Vec<u8> = [1u8]
+            if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, wait) != 0 {
+                break
+            }
+        } else {
+            Os.sleep_ms(LC_WATCH_TICK_MS)
+        }
+        retry = false
 
         if Os.atomic_load(ctx.watcher_stop) != 0u64 || ctx_is_shutdown(ctx) {
             break
@@ -277,6 +291,7 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
             continue
         }
 
+        ctx_wake_actor(ctx)
         let cur_id = os_stat_pair(socket_path)
         if lc_same_stat(bound_id, cur_id) {
             continue
@@ -290,6 +305,7 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
         if new_fd < 0 {
             let err_no = Os.last_errno()
             std.sys.Stdio.eprintln("ba-daemon: cannot bind the socket again: errno ${err_no}")
+            retry = true
             continue
         }
 
@@ -303,6 +319,7 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio } 
             // Force a retry on the next tick in case the previous accept thread
             // already observed `new_fd` and exited.
             bound_id = .None
+            retry = true
             continue
         }
         bound_id = os_stat_pair(socket_path)
@@ -543,7 +560,15 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     // `CKPT_RESUMED` or printing `READY`.
     let accept_h = Os.thread_spawn(THREAD_ACCEPT, listen_fd.to_u64(), 0i32)
     Os.atomic_store(ctx.accept_handle_atomic, accept_h)
-    let watcher_h = Os.thread_spawn(THREAD_WATCHER, 0u64, 0i32)
+    // Linux uses the same path-filtered inotify implementation as the Rust daemon.
+    // A network runtime directory, unavailable inotify, or a failed rebind uses its retry timer.
+    let setup = BinWriter.new()
+    setup.write_u8(0u8)
+    setup.write_lp_str(root)
+    setup.write_lp_str(lock_path)
+    setup.write_lp_str(socket_path)
+    let native_watch = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, BinWriter.into_vec(move setup)) == 0
+    let watcher_h = Os.thread_spawn(THREAD_WATCHER, if native_watch { 1u64 } else { 0u64 }, 0i32)
 
     let startup_err = ""
     if accept_h == 0u64 {
@@ -618,6 +643,10 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
     // (3) Stop & join THREAD_WATCHER FIRST so nothing rebinds the socket after unlink.
     Os.atomic_store(ctx.watcher_stop, 1u64)
+    if native_watch {
+        let stop_watch: Vec<u8> = [3u8]
+        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_FILE_WATCH, stop_watch)
+    }
     if watcher_h != 0u64 {
         let _ = Os.thread_join(watcher_h)
     }

@@ -70,6 +70,7 @@ pub const CKPT_TRANSITION_FREE: u32 = 8 // args = u64 LE handle; drops FileLock
 pub const BKU2_KIND_ACTOR_REQ: u32 = 1  // packed BKU2 actor request -> packed reply + optional blobs
 pub const BKU2_KIND_EXT_V2: u32 = 2     // packed ExtV2Rpc -> packed ExtV2RpcReply + optional ExtState push
 pub const BKU2_KIND_GET_BLOB: u32 = 3   // 32-byte blake3 hash -> raw blob bytes (or rc=1 not found)
+pub const BKU2_KIND_MAINTENANCE: u32 = 4
 
 // --- eng_proto opcodes (stateless, thread-safe) ---
 pub const PROTO_BKU1_VALIDATE: u32 = 1        // in: op:u8, id:u32, body -> rc=0 ok, rc=1 err (out = exact 0x80 wire frame with id=0 or err)
@@ -87,6 +88,8 @@ pub const PROTO_LEGACY_EXTRACT_PROG: u32 = 12 // in: raw legacy frame bytes -> o
 pub const PROTO_BKU2_DECODE_FRAME: u32 = 13   // in: raw BKU2 payload -> out: packed BKU2 control/action/sub/blob header (for Blood mux routing)
 pub const PROTO_BKU2_ENCODE_FRAME: u32 = 14   // in: sub_op:u32 + packed fields -> out: raw BKU2 wire frame
 pub const PROTO_BKU1_SESSION_RPC: u32 = 15    // in: sub_op:u32 + payload -> stateless ext registry/session_rpc helper
+pub const PROTO_STUDIO_REVISION: u32 = 16
+pub const PROTO_BKU2_CONNECTION: u32 = 17
 
 // --- PROTO_LEGACY_ENCODE_CTRL sub-kinds ---
 pub const CTRL_KEEPALIVE: u32 = 1
@@ -146,6 +149,8 @@ pub const RT_VALIDATE_SESSION_ID: u32 = 35    // in: session -> rc=0 ok, -1 err
 pub const RT_LIFE_LOCK_RECORD: u32 = 36       // in: pid:u32 -> out: exact lock file content bytes (matches ba_supervisor::liveness::unix)
 pub const RT_MARK_WORK: u32 = 37              // in: empty (updates ba_commands::handlers::session::mark_work for session.info parity)
 pub const RT_WORK_IDLE_MS: u32 = 38           // in: empty -> out: u64 LE
+pub const RT_SESSION_FILE_WATCH: u32 = 39
+pub const RT_DAEMON_ENV_NOTICE: u32 = 40
 
 // --- Boot stage constants ---
 pub const BOOT_SETUP: u32 = 0
