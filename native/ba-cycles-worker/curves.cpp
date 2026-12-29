@@ -2,8 +2,12 @@
 #include "scene/hair.h"
 #include "scene/pointcloud.h"
 #include "util/hash.h"
+#include "util/types_spherical_harmonics.h"
 #include "scene/shader.h"
 #include "scene/scene.h"
+
+#include <array>
+#include <charconv>
 namespace ba
 {
 using namespace ccl;
@@ -213,15 +217,32 @@ void sync_particle_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *
   }
 }
 
+static int splat_sh_index(std::string_view name)
+{
+  constexpr std::string_view prefix = "radiance:sh_";
+  if (!name.starts_with(prefix))
+    return -1;
+  name.remove_prefix(prefix.size());
+  if (name.size() > 1 && name[0] == '0')
+    return -1;
+  int index;
+  const auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), index);
+  return ec == std::errc{} && end == name.data() + name.size() &&
+                 index >= 0 && index < PackedSphericalHarmonicsRest::MAX_COEFFICIENTS
+             ? index : -1;
+}
+
 void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *shader, bool rebuild,
                             bool shader_changed, uint32_t flags, uint32_t points)
 {
   require(points && points <= INT32_MAX, "invalid native pointcloud count");
-  require(!(flags & ~3u), "invalid native pointcloud flags");
+  require(!(flags & ~7u), "invalid native pointcloud flags");
+  const bool splat = flags & 4;
   if (!pc)
     pc = scene.create_node<PointCloud>();
   if (rebuild) {
     pc->clear(true);
+    pc->set_render_as(splat ? PointCloud::RENDER_AS_GSPLATS : PointCloud::RENDER_AS_POINTS);
     pc->resize(int(points));
     auto *p = pc->get_position_for_write();
     auto *rad = pc->get_radius_for_write();
@@ -246,6 +267,7 @@ void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *sh
       for (uint32_t i = 0; i < points; ++i)
         random[i] = hash_uint2_to_float(i, 0);
     }
+    std::array<Bytes, PackedSphericalHarmonicsRest::MAX_COEFFICIENTS> harmonics{};
     const auto attr_count = r.u32();
     for (uint32_t a = 0; a < attr_count; ++a) {
       const auto name = r.text();
@@ -253,10 +275,33 @@ void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *sh
       const auto components = r.u32();
       require(components == 1 || components == 3 || components == 4,
               "invalid native pointcloud attribute width");
+      AttributeStandard standard = ATTR_STD_NONE;
+      if (splat) {
+        const int sh = components == 3 ? splat_sh_index(name) : -1;
+        if (sh >= 0) {
+          harmonics[sh] = r.take(size_t(points) * 12);
+          continue;
+        }
+        if (components == 4 && name == "radiance:base")
+          standard = ATTR_STD_GSPLAT_RADIANCE_BASE;
+        else if (components == 3 && name == "scale")
+          standard = ATTR_STD_GSPLAT_SCALE;
+        else if (components == 4 && name == "rotation")
+          standard = ATTR_STD_GSPLAT_ROTATION;
+      }
       const auto type = components == 1 ? TypeFloat : components == 3 ? TypeVector : TypeRGBA;
-      auto *attr =
-          pc->attributes.add(ustring(("ba:" + name).c_str()), type, ATTR_ELEMENT_VERTEX);
-      if (components == 1) {
+      auto *attr = standard == ATTR_STD_NONE
+          ? pc->attributes.add(ustring(("ba:" + name).c_str()), type, ATTR_ELEMENT_VERTEX)
+          : pc->attributes.add(standard);
+      if (standard == ATTR_STD_GSPLAT_ROTATION) {
+        auto *data = attr->data_for_write<Quaternion>();
+        for (uint32_t i = 0; i < points; ++i) {
+          const float w = r.f32(), x = r.f32(), y = r.f32(), z = r.f32();
+          require(std::isfinite(w) && std::isfinite(x) && std::isfinite(y) &&
+                      std::isfinite(z), "invalid native pointcloud rotation");
+          data[i] = make_quaternion(w, x, y, z);
+        }
+      } else if (components == 1) {
         auto *data = attr->data_for_write<float>();
         for (uint32_t i = 0; i < points; ++i) {
           const float value = r.f32();
@@ -283,6 +328,24 @@ void sync_native_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *sh
       }
     }
     r.end();
+    if (splat) {
+      pc->create_missing_gsplat_attributes();
+      if (!harmonics[0].empty()) {
+        auto *coefficients = pc->attributes.add(ATTR_STD_GSPLAT_RADIANCE_SPHERICAL_HARMONICS_REST)
+                                 ->data_for_write<PackedSphericalHarmonicsRest>();
+        for (uint32_t i = 0; i < points; ++i)
+          spherical_harmonics_rest_fill_zero(coefficients[i]);
+        for (size_t sh = 0; sh < harmonics.size() && !harmonics[sh].empty(); ++sh) {
+          Reader band{harmonics[sh]};
+          for (uint32_t i = 0; i < points; ++i) {
+            const float x = band.f32(), y = band.f32(), z = band.f32();
+            require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
+                    "invalid native pointcloud spherical harmonics");
+            spherical_harmonics_rest_set_coefficient(coefficients[i], int(sh), make_float3(x, y, z));
+          }
+        }
+      }
+    }
     pc->tag_position_modified();
     pc->tag_radius_modified();
     pc->tag_update(&scene, true);

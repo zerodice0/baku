@@ -35,6 +35,8 @@ const DT_INT32: i16 = 3;
 const DT_FLOAT: i16 = 5;
 const DT_FLOAT3: i16 = 7;
 const DT_FLOAT_COLOR: i16 = 10;
+const DT_QUATERNION: i16 = 11;
+const DT_FLOAT4: i16 = 13;
 
 const DOMAIN_POINT: i8 = 0;
 const DOMAIN_CURVE: i8 = 4;
@@ -1259,9 +1261,6 @@ fn decode_finite_f32(attr: &NamedAttr<'_>, expected: usize, endian: Endian) -> O
 }
 
 fn decode_f32x4(attr: &NamedAttr<'_>, expected: usize, endian: Endian) -> Option<Vec<[f32; 4]>> {
-    if attr.dtype != DT_FLOAT_COLOR {
-        return None;
-    }
     validate_attr(attr, expected, 16)?;
     let decode = |chunk: &[u8]| -> Option<[f32; 4]> {
         let mut out = [0.0f32; 4];
@@ -1293,7 +1292,8 @@ pub fn read_pointcloud_data(blend: &Blend<'_>, old: u64) -> Option<PointCloudDat
     if id.ty() != "PointCloud" {
         return None;
     }
-    if id.field("type").is_some() && id.int("type") != 0 {
+    let kind = id.field("type").map_or(0, |_| id.int("type"));
+    if !matches!(kind, 0 | 1) {
         return None;
     }
     let count = usize::try_from(int_field(&id, &["totpoint"])?).ok()?;
@@ -1336,7 +1336,15 @@ pub fn read_pointcloud_data(blend: &Blend<'_>, old: u64) -> Option<PointCloudDat
                 validate_attr(attr, count, 12)?;
                 PointAttrValues::Float3(decode_f32x3(attr, count, endian)?)
             }
-            DT_FLOAT_COLOR => PointAttrValues::Float4(decode_f32x4(attr, count, endian)?),
+            DT_FLOAT_COLOR if kind == 0 || attr.name != "radiance:base" => {
+                PointAttrValues::Float4(decode_f32x4(attr, count, endian)?)
+            }
+            DT_FLOAT4 if kind == 1 && attr.name == "radiance:base" => {
+                PointAttrValues::Float4(decode_f32x4(attr, count, endian)?)
+            }
+            DT_QUATERNION if kind == 1 && attr.name == "rotation" => {
+                PointAttrValues::Float4(decode_f32x4(attr, count, endian)?)
+            }
             DT_INT32 => {
                 validate_attr(attr, count, 4)?;
                 PointAttrValues::Int(decode_i32(attr, count, endian)?)

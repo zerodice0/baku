@@ -631,7 +631,10 @@ function __apiObjectMembers(p) {
       if (raw!==null) {
         const set=JSON.parse(raw.layout);
         if (set.curves) geometry.curves=__apiGeometryColumns("Curves",set.curves);
-        if (set.pointcloud) geometry.pointcloud=__apiGeometryColumns("PointCloud",set.pointcloud);
+        if (set.pointcloud) {
+          geometry.pointcloud=__apiGeometryColumns("PointCloud",set.pointcloud);
+          geometry.pointcloud.type=set.pointcloud.type;
+        }
         if (set.instances) {
           instances=__apiGeometryColumns("PointCloud",set.instances,raw);
           refs=Array.from({length:set.instances.references},()=>null);
@@ -658,7 +661,7 @@ function __apiObjectMembers(p) {
 }
 function __apiGeometryColumns(name, component, native) {
   const item=(type,value)=>
-    type==="FLOAT_VECTOR"||type==="FLOAT2" ? {vector:__apiVector(value)}
+    type==="FLOAT_VECTOR"||type==="FLOAT2"||type==="FLOAT4" ? {vector:__apiVector(value)}
     : type==="FLOAT_COLOR" ? {color:__apiVector(value)}
     : {value};
   const attributes=__array_collection(component.attributes.map(a=>({

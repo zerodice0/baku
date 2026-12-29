@@ -32,7 +32,7 @@ impl Header {
         }
         let streams=bytes[15];
         if points > i32::MAX as u32 || bytes[12] > 4 || bytes[13] >= 24
-            || ngsp && !(streams==6 || streams==5 && bytes[12]==0)
+            || ngsp && streams < 6
         {
             return Err(format_error("invalid SPZ point count, SH degree, fractional bits, or stream count"));
         }
@@ -48,14 +48,14 @@ impl Header {
     }
 }
 
-struct Columns {
-    positions: Vec<[f32; 3]>,
-    base: Vec<[f32; 4]>,
-    scales: Vec<[f32; 3]>,
-    rotations: Vec<[f32; 4]>,
-    harmonics: Vec<Vec<[f32; 3]>>,
+pub(crate) struct Columns {
+    pub(crate) positions: Vec<[f32; 3]>,
+    pub(crate) base: Vec<[f32; 4]>,
+    pub(crate) scales: Vec<[f32; 3]>,
+    pub(crate) rotations: Vec<[f32; 4]>,
+    pub(crate) harmonics: Vec<Vec<[f32; 3]>>,
     extensions: Vec<Extension>,
-    custom: Vec<(String,i64,Vec<u8>)>,
+    pub(crate) custom: Vec<(String,i64,Vec<u8>)>,
 }
 
 impl Columns {
@@ -260,9 +260,10 @@ fn read(mut file: impl BufRead + Seek, limit: u64) -> io::Result<(Header, Column
         data.extensions=read_extensions(&mut (&mut file).take(toc-32),(toc-32).min(limit/2))?;
     }
     let mut at = toc + 16 * u64::from(h.streams);
+    if at > len { return Err(format_error("truncated SPZ stream table")); }
     file.seek(SeekFrom::Start(toc))?;
     let mut streams = [(0, 0); 6];
-    for (i, width) in widths(&h).into_iter().take(usize::from(h.streams)).enumerate() {
+    for (i, width) in widths(&h).into_iter().enumerate() {
         let mut entry = [0; 16];
         file.read_exact(&mut entry)?;
         let compressed = u64::from_le_bytes(entry[..8].try_into().unwrap());
@@ -276,7 +277,7 @@ fn read(mut file: impl BufRead + Seek, limit: u64) -> io::Result<(Header, Column
     }
     let source=coordinates(&data)?;
     let mut last_stream=None;
-    for (col, (pos, len)) in streams.into_iter().enumerate().take(usize::from(h.streams)) {
+    for (col, (pos, len)) in streams.into_iter().enumerate() {
         if len==0 && (h.points==0 || widths(&h)[col]==0) {continue;}
         file.seek(SeekFrom::Start(pos))?;
         let stream=(&mut file).take(len);
@@ -292,10 +293,18 @@ fn read(mut file: impl BufRead + Seek, limit: u64) -> io::Result<(Header, Column
     Ok((h, data))
 }
 
+pub(crate) fn read_geometry(input: impl Read + Seek, limit: u64) -> io::Result<Columns> {
+    read_checked(input, limit).map(|(_, columns)| columns)
+}
+
+fn read_checked(input: impl Read + Seek, limit: u64) -> io::Result<(Header, Columns)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(BufReader::new(input), limit)))
+        .map_err(|_| format_error("invalid SPZ compression stream"))?
+}
+
 /// Import a validated SPZ stream and make the new splat object the active selection.
 pub fn import(engine: &mut NativeEngine, input: impl Read + Seek, name: &str, collection: Handle, limit: u64) -> Result<()> {
-    let (header, data) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(BufReader::new(input),limit)))
-        .map_err(|_| ShimError::value("invalid SPZ compressed stream"))?
+    let (header, data) = read_checked(input, limit)
         .map_err(|e| ShimError::value(format!("SPZ Read: {e}")))?;
     engine.transaction(|e| {
         let cloud = e.create(Kind::PointCloud, name)?;

@@ -19,6 +19,7 @@ pub(crate) mod probe;
 mod program;
 mod refraction;
 mod shadows;
+mod splat;
 mod taa;
 pub(crate) mod timings;
 mod trace;
@@ -699,6 +700,7 @@ pub(crate) fn render_sampled(
     let [width, height] = options.size;
     let count = width.checked_mul(height).ok_or_else(|| anyhow::anyhow!("frame dimensions overflow"))?;
     let workbench = options.workbench.is_some();
+    let mut splats = splat::Pass::new(snapshot);
     let slots = (!workbench).then(|| shaders(snapshot,material_ids)).transpose()?;
     let materials = slots.as_ref().map_or(workbench_materials,|slots| slots.materials.as_slice());
     let dynamic = slots.as_ref().map_or(&[][..],|slots| slots.dynamic.as_slice());
@@ -927,11 +929,11 @@ pub(crate) fn render_sampled(
     let (data_step,data_tap) = if film_filter.is_empty() { (0,(0,0)) } else { taa::data_tap(&film_filter) };
     let mut motion_blur = motion.as_ref().zip(options.shutter)
         .map(|(motion,(depth_scale,_,_))| (motion,depth_scale,motion::Blur::default()));
-    let film_gpu = panorama.is_none() && motion_blur.is_none() && !has_volume && !sky_visible && !peel && workbench_shadow.is_none()
+    let film_gpu = splats.is_empty() && panorama.is_none() && motion_blur.is_none() && !has_volume && !sky_visible && !peel && workbench_shadow.is_none()
         && options.workbench.is_none_or(|look| !look.needs_groups());
     // A filter of finite reach cannot pull any foreground from outside this
     // rectangle. At a clipped edge the omitted samples are all background.
-    let bounds = (panorama.is_none() && count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
+    let bounds = (splats.is_empty() && panorama.is_none() && count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
         && motion_blur.is_none() && options.aperture.is_none()
         && (!taa.is_empty() || !film_filter.is_empty())).then(|| {
         let (min,max) = base.bounds();
@@ -972,7 +974,7 @@ pub(crate) fn render_sampled(
     let streamed = panorama.is_some();
     let mut film = if streamed || gpu_frame.is_some() { Vec::new() } else { vec![[0.; 4]; count] };
     let mut film_weights = if streamed || workbench || gpu_frame.is_some() { Vec::new() } else { vec![0.;count] };
-    let mut temp = if gpu_frame.is_some() || workbench && taa.is_empty() && !has_volume && !sky_visible && !peel {
+    let mut temp = if gpu_frame.is_some() || splats.is_empty() && workbench && taa.is_empty() && !has_volume && !sky_visible && !peel {
         Vec::new()
     } else { vec![if bounded.is_some() { settings.background } else { [0.;4] };count] };
     let mut layer = if peel { vec![[0.;4];count] } else { Vec::new() };
@@ -1713,6 +1715,8 @@ pub(crate) fn render_sampled(
                     temp.iter_mut().enumerate().for_each(|(index,pixel)| integrate(index,pixel,None));
                 }
             }
+            splats.composite(&mut temp,&samples,raster,sampled_camera,[width,height],offset,options.workbench,
+                |surface,material| rgb(shade_angular(surface,material,lights,&node_lights,settings,&[],matcap,None)));
             apply_workbench(&mut temp);
             if let Some((motion,scale,blur)) = &mut motion_blur {
                 blur.apply(&mut temp,&samples,[width,height],*scale,camera.far,first_sample+i,
