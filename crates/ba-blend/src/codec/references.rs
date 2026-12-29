@@ -7,18 +7,88 @@ pub struct PointerBlock {
     pub owner: u64,
     pub meta: BlockMeta,
     start: usize,
+    /// Number of live pointer slots when the source is a raw ID-pointer array.
+    pub array_slots: Option<usize>,
 }
 
 // Base rows need only the target and source offset (16 bytes on 64-bit hosts).
 // An added source sorts after the last base block of its owner, or before
 // DNA/ENDB, grouped by added owner. Only edited rows need this larger key.
-type Source = (usize, usize, usize);
+type Source = (usize, usize, usize, bool);
+
+pub(super) fn material_owner(code: [u8; 4]) -> bool {
+    matches!(&code, b"OB\0\0" | b"ME\0\0" | b"CU\0\0" | b"CV\0\0" | b"VO\0\0" | b"MB\0\0" | b"GP\0\0")
+}
+
+#[derive(Clone, Copy)]
+struct PointerArray {
+    pointer: usize,
+    count: usize,
+    count_size: usize,
+    unsigned: bool,
+}
+
+impl PointerArray {
+    fn of(dna: &Dna, sdna: usize, name: &str) -> Option<Self> {
+        let (pointer, count) = match name {
+            "Object" | "Mesh" | "Curve" | "Curves" | "Volume" | "MetaBall" => ("mat", "totcol"),
+            "GreasePencil" => ("material_array", "material_array_size"),
+            _ => return None,
+        };
+        let pointer = dna.field(sdna, pointer)?;
+        let count = dna.field(sdna, count)?;
+        if !pointer.pointer || !dna.member_name(pointer.name).starts_with("**")
+            || dna.type_name(pointer.ty) != "Material" || count.pointer || count.count == 0
+        {
+            return None;
+        }
+        let ty = dna.type_name(count.ty);
+        Some(Self {
+            pointer: pointer.offset,
+            count: count.offset,
+            count_size: count.size / count.count,
+            unsigned: ty.starts_with('u') || matches!(ty, "bool" | "char"),
+        })
+    }
+
+    fn read(self, header: Header, bytes: &[u8]) -> Option<(u64, usize)> {
+        let ptr = read_pointer(header, bytes.get(self.pointer..self.pointer + header.pointer_size)?);
+        if ptr == 0 {
+            return None;
+        }
+        let count = bytes.get(self.count..self.count + self.count_size)?;
+        let n = match count.len() {
+            1 if self.unsigned => i64::from(count[0]),
+            1 => i64::from(count[0] as i8),
+            2 if self.unsigned => i64::from(header.endian.u16(count.try_into().ok()?)),
+            2 => i64::from(header.endian.u16(count.try_into().ok()?) as i16),
+            4 if self.unsigned => i64::from(header.endian.u32(count.try_into().ok()?)),
+            4 => i64::from(header.endian.u32(count.try_into().ok()?) as i32),
+            8 => header.endian.u64(count.try_into().ok()?) as i64,
+            _ => return None,
+        };
+        (n > 0).then_some((ptr, n as usize))
+    }
+}
+
+fn read_pointer(header: Header, bytes: &[u8]) -> u64 {
+    if header.pointer_size == 4 {
+        u64::from(header.endian.u32(bytes.try_into().unwrap()))
+    } else {
+        header.endian.u64(bytes.try_into().unwrap())
+    }
+}
+
+pub(super) struct ArrayState {
+    source: Source,
+    bytes: BlockPayload,
+}
 
 #[derive(Clone, Default)]
 pub(super) struct References {
     base: Arc<OnceLock<Vec<(u64, usize)>>>,
     cold: Arc<Mutex<ColdReferences>>,
-    schema: Arc<OnceLock<Vec<RecordPointers>>>,
+    schema: Arc<OnceLock<Vec<OnceLock<RecordPointers>>>>,
     changes: OrdMap<(u64, Source), bool>,
 }
 
@@ -46,6 +116,7 @@ struct RecordPointers {
     size: usize,
     offsets: Vec<usize>,
     weights: bool,
+    array: Option<PointerArray>,
 }
 
 #[derive(Clone, Copy)]
@@ -66,13 +137,7 @@ impl Payload<'_> {
 
 impl RecordPointers {
     fn targets(&self, h: Header, count: usize, payload: Payload<'_>, mut visit: impl FnMut(u64)) {
-        let read = |bytes: &[u8]| {
-            if h.pointer_size == 4 {
-                u64::from(h.endian.u32(bytes.try_into().unwrap()))
-            } else {
-                h.endian.u64(bytes.try_into().unwrap())
-            }
-        };
+        let read = |bytes: &[u8]| read_pointer(h, bytes);
         if let Some(bytes) = payload.contiguous() {
             for record in bytes.chunks_exact(self.size).take(count) {
                 for &offset in &self.offsets {
@@ -117,35 +182,39 @@ impl ReferenceEdit<'_> {
 
     fn added_source(&self, ov: &BlockOverlay, owner: u64, start: usize) -> Source {
         if let Some(&slot) = ov.added_ids.get(&owner) {
-            return (self.layout.added_before - 1, slot, start);
+            return (self.layout.added_before - 1, slot, start, false);
         }
         if let Some(&idx) = self.layout.index.get(&owner) {
             let owner = self.layout.owner_pos(self.layout.blocks[idx].start).unwrap();
             let after = self.layout.owner_indices.get(owner + 1).copied().unwrap_or(self.layout.blocks.len());
-            return (self.layout.blocks[after - 1].start, 0, start);
+            return (self.layout.blocks[after - 1].start, 0, start, false);
         }
         // Non-ID top-level additions also appear before DNA/ENDB.
-        (self.layout.added_before - 1, start & !OVERLAY_START_BIT, start)
+        (self.layout.added_before - 1, start & !OVERLAY_START_BIT, start, false)
     }
 }
 
 impl References {
-    fn schema(&self, cx: &ReferenceEdit<'_>) -> &[RecordPointers] {
-        self.schema.get_or_init(|| {
-            let mut stack = Vec::new();
-            (0..).map_while(|sdna| {
-                let record = cx.dna.structure(sdna)?;
-                let mut offsets = Vec::new();
-                if sdna != 0 && record.size != 0 {
-                    collect_offsets(cx.dna, cx.header.pointer_size, sdna, 0, &mut offsets, &mut stack);
-                }
-                Some(RecordPointers { size: record.size, offsets, weights: record.name == "MDeformVert" })
-            }).collect()
-        })
+    fn schema(&self, cx: &ReferenceEdit<'_>) -> &[OnceLock<RecordPointers>] {
+        self.schema.get_or_init(|| (0..cx.dna.structures().len()).map(|_| OnceLock::new()).collect())
+    }
+
+    fn plan<'s>(schema: &'s [OnceLock<RecordPointers>], cx: &ReferenceEdit<'_>, sdna: usize) -> Option<&'s RecordPointers> {
+        if sdna == 0 { return None; }
+        let cell = schema.get(sdna)?;
+        Some(cell.get_or_init(|| {
+            let record = &cx.dna.structures()[sdna];
+            let mut offsets = Vec::new();
+            if record.size != 0 {
+                collect_offsets(cx.dna, cx.header.pointer_size, sdna, 0, &mut offsets, &mut Vec::new());
+            }
+            let array = PointerArray::of(cx.dna, sdna, &record.name);
+            RecordPointers { size: record.size, offsets, weights: record.name == "MDeformVert", array }
+        }))
     }
 
     fn record(&self, cx: &ReferenceEdit<'_>, sdna: usize) -> Option<&RecordPointers> {
-        self.schema(cx).get(sdna).filter(|record| !record.weights && !record.offsets.is_empty())
+        Self::plan(self.schema(cx), cx, sdna).filter(|record| !record.weights && !record.offsets.is_empty())
     }
 
     pub(super) fn records_pointers(&self, cx: &ReferenceEdit<'_>, sdna: usize) -> bool {
@@ -156,11 +225,12 @@ impl References {
         self.base.get_or_init(|| {
             let mut rows = Vec::new();
             self.scan_base(cx, |target, start| {
-                let row = (target, start);
+                let row = (target, start * 2);
                 if rows.last() != Some(&row) && !cx.known_data(target) {
                     rows.push(row);
                 }
             });
+            self.scan_base_arrays(cx, |target, token| rows.push((target, token)));
             rows.sort_unstable();
             rows.dedup();
             rows.shrink_to_fit();
@@ -194,10 +264,20 @@ impl References {
         }
         let mut rows = Vec::new();
         self.scan_base(cx, |old, start| {
-            if old == target && rows.last() != Some(&start) {
-                rows.push(start);
+            let token = start * 2;
+            if old == target && rows.last() != Some(&token) {
+                rows.push(token);
             }
         });
+        let scalar = rows.len();
+        self.scan_base_arrays(cx, |old, token| {
+            if old == target && rows.last() != Some(&token) {
+                rows.push(token);
+            }
+        });
+        if rows.len() != scalar {
+            rows.sort_unstable();
+        }
         let rows: Arc<[usize]> = rows.into();
         cold.targets.insert(target, rows.clone());
         BaseRows::Target(rows)
@@ -224,30 +304,66 @@ impl References {
             if let Some((&second, right)) = rows.next() {
                 self.scan_base(cx, |old, start| {
                     let dest = if old == first { &mut *left } else if old == second { &mut *right } else { return };
-                    if dest.last() != Some(&start) { dest.push(start); }
+                    let token = start * 2;
+                    if dest.last() != Some(&token) { dest.push(token); }
                 });
             } else {
                 self.scan_base(cx, |old, start| {
-                    if old == first && left.last() != Some(&start) { left.push(start); }
+                    let token = start * 2;
+                    if old == first && left.last() != Some(&token) { left.push(token); }
                 });
             }
-            cold.targets.extend(missing.into_iter().map(|(id, rows)| (id, rows.into())));
-            return;
+        } else {
+            self.scan_base(cx, |old, start| {
+                let token = start * 2;
+                if let Some(rows) = missing.get_mut(&old) && rows.last() != Some(&token) {
+                    rows.push(token);
+                }
+            });
         }
-        self.scan_base(cx, |old, start| {
-            if let Some(rows) = missing.get_mut(&old) && rows.last() != Some(&start) {
-                rows.push(start);
+        self.scan_base_arrays(cx, |old, token| {
+            if let Some(rows) = missing.get_mut(&old) && rows.last() != Some(&token) {
+                rows.push(token);
             }
         });
-        cold.targets.extend(missing.into_iter().map(|(id, rows)| (id, rows.into())));
+        cold.targets.extend(missing.into_iter().map(|(id, mut rows)| {
+            if rows.last().is_some_and(|token| token & 1 != 0) {
+                rows.sort_unstable();
+            }
+            (id, rows.into())
+        }));
     }
 
     fn scan_base(&self, cx: &ReferenceEdit<'_>, mut visit: impl FnMut(u64, usize)) {
         let schema = self.schema(cx);
         for block in &cx.layout.blocks {
-            let Some(record) = schema.get(block.sdna).filter(|rec| !rec.weights && !rec.offsets.is_empty()) else { continue };
+            let Some(record) = Self::plan(schema, cx, block.sdna).filter(|rec| !rec.weights && !rec.offsets.is_empty()) else { continue };
             let bytes = &cx.bytes[block.start..block.start + block.len];
             record.targets(cx.header, block.count, Payload::Raw(bytes), |old| visit(old, block.start));
+        }
+    }
+
+    fn scan_base_arrays(&self, cx: &ReferenceEdit<'_>, mut visit: impl FnMut(u64, usize)) {
+        let schema = self.schema(cx);
+        let owners = &cx.layout.owner_indices;
+        for (position, &index) in owners.iter().enumerate() {
+            let block = &cx.layout.blocks[index];
+            if !material_owner(block.code) { continue; }
+            let end = owners.get(position + 1).copied().unwrap_or(cx.layout.blocks.len());
+            if end == index + 1 { continue; }
+            let Some(array) = Self::plan(schema, cx, block.sdna).and_then(|rec| rec.array) else { continue };
+            let bytes = &cx.bytes[block.start..block.start + block.len];
+            let Some((address, slots)) = array.read(cx.header, bytes) else { continue };
+            // These ranges do not overlap. Scanning the owner's DATA once is
+            // linear overall and avoids global-address and owner binary searches.
+            let Some(data) = cx.layout.blocks[index + 1..end].iter().find(|b| b.old == address) else { continue };
+            let array = &cx.bytes[data.start..data.start + data.len];
+            for raw in array.chunks_exact(cx.header.pointer_size).take(slots) {
+                let target = read_pointer(cx.header, raw);
+                if target != 0 {
+                    visit(target, block.start * 2 + 1);
+                }
+            }
         }
     }
 
@@ -309,7 +425,7 @@ impl References {
         } else if let Some(block) = cx.base_block(start) {
             let before = ov.base_overrides.get(&start).map(Payload::Shared)
                 .unwrap_or_else(|| Payload::Raw(&cx.bytes[start..start + block.len]));
-            self.update(cx, block, (start, 0, start), before, Payload::Shared(payload));
+            self.update(cx, block, (start, 0, start, false), before, Payload::Shared(payload));
         }
     }
 
@@ -318,6 +434,37 @@ impl References {
         if self.records_pointers(cx, entry.block.sdna) {
             let source = cx.added_source(ov, entry.owner_old, entry.block.start);
             self.update(cx, &entry.block, source, Payload::Raw(&[]), Payload::Shared(&entry.payload));
+        }
+    }
+
+    pub(super) fn update_array(&mut self, header: Header, before: Option<ArrayState>, after: Option<ArrayState>) {
+        if before.as_ref().zip(after.as_ref()).is_some_and(|(a, b)| a.source == b.source && a.bytes == b.bytes) {
+            return;
+        }
+        let targets = |array: &ArrayState| {
+            let mut found = Vec::new();
+            let mut raw = [0; 8];
+            let raw = &mut raw[..header.pointer_size];
+            for offset in (0..array.bytes.len()).step_by(header.pointer_size) {
+                array.bytes.read_at(offset, raw).expect("bounded array slot");
+                let target = read_pointer(header, raw);
+                if target != 0 {
+                    found.push(target);
+                }
+            }
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        for (state, present) in [(before, false), (after, true)] {
+            if let Some(state) = state {
+                for target in targets(&state) {
+                    let key = (target, state.source);
+                    if self.changes.remove(&key).is_none() {
+                        self.changes.insert(key, present);
+                    }
+                }
+            }
         }
     }
 
@@ -371,7 +518,8 @@ impl Blend<'_> {
         ReferenceEdit { header: self.header, dna: self.dna(), layout: &self.layout, bytes: self.bytes.as_slice() }
     }
 
-    /// Visit only records that have an SDNA pointer to `target`, in file order.
+    /// Visit records and declared raw ID-pointer arrays pointing at `target`,
+    /// grouped by owner in file order.
     pub fn pointer_blocks(&self, target: u64) -> impl Iterator<Item = PointerBlock> + '_ {
         self.pointer_blocks_impl(target, true)
     }
@@ -391,8 +539,13 @@ impl Blend<'_> {
         let scanned = scan.then(|| self.scan_pointer_target(target));
         let base = if scan || target == 0 { BaseRows::All(&[]) }
             else { self.references.rows_for(&cx, target, broad) };
-        let mut rows = (0..).map_while(move |i| base.start_at(i).map(|start| (start, 0, start))).peekable();
-        let mut changes = self.references.changes.range((target, (0, 0, 0))..=(target, (usize::MAX, usize::MAX, usize::MAX))).peekable();
+        let mut rows = (0..).map_while(move |i| base.start_at(i).map(|token| {
+            let start = token / 2;
+            (start, 0, start, token & 1 != 0)
+        })).peekable();
+        let mut changes = self.references.changes.range(
+            (target, (0, 0, 0, false))..=(target, (usize::MAX, usize::MAX, usize::MAX, true))
+        ).peekable();
         let sources = std::iter::from_fn(move || loop {
             match (rows.peek(), changes.peek()) {
                 (Some(&source), Some(&(&(_, change), &present))) => match source.cmp(&change) {
@@ -405,11 +558,14 @@ impl Blend<'_> {
                 (None, None) => return None,
             }
         });
-        scanned.into_iter().flatten().chain(sources.filter(move |_| !scan && target != 0).filter_map(move |(_, _, start)| {
+        scanned.into_iter().flatten().chain(sources.filter(move |_| !scan && target != 0).filter_map(move |(_, _, start, array)| {
             let ov = self.overlay.as_deref();
             if start & OVERLAY_START_BIT != 0 {
                 let entry = ov?.added.get(start & !OVERLAY_START_BIT)?.as_ref()?;
-                return Some(PointerBlock { owner: entry.owner_old, meta: (&entry.block).into(), start });
+                if array {
+                    return self.material_array_hit(entry.owner_old);
+                }
+                return Some(PointerBlock { owner: entry.owner_old, meta: (&entry.block).into(), start, array_slots: None });
             }
             let block = cx.base_block(start)?;
             let owner = if block.code == *b"DATA" { self.layout.owner_old(start).unwrap_or(0) } else { block.old };
@@ -418,7 +574,11 @@ impl Blend<'_> {
             }) {
                 return None;
             }
-            Some(PointerBlock { owner, meta: block.into(), start })
+            if array {
+                self.material_array_hit(owner)
+            } else {
+                Some(PointerBlock { owner, meta: block.into(), start, array_slots: None })
+            }
         }))
     }
 
@@ -439,17 +599,78 @@ impl Blend<'_> {
         let mut owner = 0;
         let mut visit = |block: Block, start| -> Result<(), std::convert::Infallible> {
             if block.code != *b"DATA" { owner = block.old; }
-            if let Some(record) = schema.get(block.sdna).filter(|r| !r.offsets.is_empty()) {
+            if let Some(record) = References::plan(schema, &cx, block.sdna).filter(|r| !r.offsets.is_empty()) {
                 let payload = self.overlay_payload(start).map(Payload::Shared)
                     .unwrap_or_else(|| Payload::Raw(&cx.bytes[start..start + block.len]));
                 let mut found = false;
                 record.targets(cx.header, block.count, payload, |p| found |= p == target);
-                if found { hits.push(PointerBlock { owner, meta: (&block).into(), start }); }
+                if found {
+                    hits.push(PointerBlock { owner, meta: (&block).into(), start, array_slots: None });
+                }
+            }
+            if material_owner(block.code)
+                && let Some(hit) = self.material_array_hit(owner)
+                && self.pointer_block_payload(hit).chunks_exact(cx.header.pointer_size)
+                    .take(hit.array_slots.unwrap()).any(|raw| read_pointer(cx.header, raw) == target)
+            {
+                hits.push(hit);
             }
             Ok(())
         };
         let Ok(()) = self.for_each_live_block(&mut visit);
         hits
+    }
+
+    fn material_array_plan(&self, block: &Block) -> Option<PointerArray> {
+        if !material_owner(block.code) { return None; }
+        let cx = self.reference_context();
+        References::plan(self.references.schema(&cx), &cx, block.sdna)?.array
+    }
+
+    pub(super) fn material_array_link(&self, owner: u64) -> Option<(u64, usize)> {
+        let block = self.global_raw(owner)?;
+        self.material_array_plan(block)?.read(self.header, self.payload_raw(block))
+    }
+
+    /// Revalidate an indexed array against an in-flight owner's payload before
+    /// changing the DATA. The caller must also bound the slots by its DATA length.
+    pub fn edited_array_slots(&self, hit: PointerBlock, owner_payload: &[u8]) -> Option<usize> {
+        hit.array_slots?;
+        let (address, count) = self.material_array_plan(self.global_raw(hit.owner)?)?
+            .read(self.header, owner_payload)?;
+        (address == hit.meta.old).then_some(count)
+    }
+
+    fn material_array_hit(&self, owner: u64) -> Option<PointerBlock> {
+        let (address, count) = self.material_array_link(owner)?;
+        let block = self.local_data_by_owner_raw(owner, address)?;
+        let slots = count.min(block.len / self.header.pointer_size);
+        (slots != 0).then(|| PointerBlock {
+            owner, meta: block.into(), start: block.start, array_slots: Some(slots)
+        })
+    }
+
+    pub(super) fn material_array_state(&self, owner: u64) -> Option<ArrayState> {
+        let hit = self.material_array_hit(owner)?;
+        let size = hit.array_slots.unwrap() * self.header.pointer_size;
+        let start = self.global_raw(owner)?.start;
+        let mut source = if start & OVERLAY_START_BIT != 0 {
+            self.reference_context().added_source(self.overlay.as_deref()?, owner, start)
+        } else {
+            (start, 0, start, false)
+        };
+        source.3 = true;
+        let bytes = self.shared_raw_payload(hit.start, hit.meta.len).slice(0..size)?;
+        Some(ArrayState { source, bytes })
+    }
+
+    /// Real slots from the SDNA-declared material pointer array and its count.
+    /// Padding and other untyped DATA must never be interpreted as ID pointers.
+    pub fn id_material_pointers(&self, owner: u64) -> impl Iterator<Item = u64> + '_ {
+        self.material_array_hit(owner).into_iter().flat_map(|hit| {
+            self.pointer_block_payload(hit).chunks_exact(self.header.pointer_size)
+                .take(hit.array_slots.unwrap()).map(|raw| read_pointer(self.header, raw))
+        })
     }
 
     /// Read the exact indexed block, including DATA with a reused or zero address.
@@ -462,6 +683,64 @@ impl Blend<'_> {
 mod tests {
     use super::*;
     use crate::{AddedBlockSpec, BlockDelta, Compression, codec::SharedDataRun};
+
+    #[test]
+    fn scoped_material_arrays_follow_live_slot_counts_and_payloads() -> crate::Result<()> {
+        let mut file = Blend::parse(include_bytes!("../../tests/instances.blend"))?.clone_shared();
+        let owner = file.ids("ME").next().unwrap().old();
+        let target = file.ids("OB").next().unwrap().old();
+        let other = file.ids("SC").next().unwrap().old();
+        let old = file.blocks().iter().map(|b| b.old).max().unwrap() + 8;
+        let record = *file.global_raw(owner).unwrap();
+        let mat = file.dna().field(record.sdna, "mat").unwrap().offset;
+        let count = *file.dna().field(record.sdna, "totcol").unwrap();
+        let id_bytes = file.payload_raw(&record).to_vec();
+        let id = |address: u64, n: u32| {
+            let mut bytes = id_bytes.clone();
+            bytes[mat..mat + 8].copy_from_slice(&address.to_le_bytes());
+            bytes[count.offset..count.offset + count.size]
+                .copy_from_slice(&n.to_le_bytes()[..count.size]);
+            bytes
+        };
+        let raw = |values: [u64; 3]| values.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+        let add = |address, values| AddedBlockSpec {
+            owner: Some(owner), code: *b"DATA", old: address, sdna: 0, count: 1, payload: raw(values).into(),
+        };
+        file.apply_delta_in_place(BlockDelta {
+            changed_ids: vec![(owner, id(old, 2))],
+            added: vec![add(old, [target, target, other]), add(old + 8, [other, other, target])],
+            ..Default::default()
+        })?;
+        let mut file = Blend::from_raw(file.to_bytes(Compression::Raw)?)?;
+        let check = |file: &Blend<'_>, expected: &[u64]| -> crate::Result<()> {
+            let reopen = Blend::from_raw(file.to_bytes(Compression::Raw)?)?;
+            for file in [file, &reopen] {
+                assert_eq!(file.id_material_pointers(owner).collect::<Vec<_>>(), expected);
+                for addr in [target, other] {
+                    let indexed = file.pointer_blocks(addr)
+                        .filter(|hit| hit.owner == owner).find_map(|hit| hit.array_slots);
+                    assert_eq!(indexed, expected.contains(&addr).then_some(expected.len()));
+                }
+            }
+            Ok(())
+        };
+        check(&file, &[target, target])?;
+        let checkpoint = file.clone_shared();
+        file.apply_delta_in_place(BlockDelta {
+            changed_ids: vec![(owner, id(old + 8, 1))], ..Default::default()
+        })?;
+        check(&file, &[other])?;
+        file.apply_delta_in_place(BlockDelta {
+            shared_data: vec![(owner, old + 8, raw([target, other, target]).into())], ..Default::default()
+        })?;
+        check(&file, &[target])?;
+        file.apply_delta_in_place(BlockDelta { deleted_data: vec![(owner, old + 8)], ..Default::default() })?;
+        check(&file, &[])?;
+        file.apply_delta_in_place(BlockDelta { added: vec![add(old + 8, [other, target, target])], ..Default::default() })?;
+        check(&file, &[other])?;
+        check(&checkpoint, &[target, target])?;
+        Ok(())
+    }
 
     #[test]
     fn indexed_refs_match_full_scan_and_reopened_file_after_edits() -> crate::Result<()> {

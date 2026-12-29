@@ -1061,7 +1061,7 @@ struct Document {
     doc_generation: u64,
     lifetimes: Lifetimes,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
-    users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
+    users_cache: Arc<users::UserCounts>,
     apidata_cleared_users: Arc<HashMap<u64,i64>>,
     asset_catalog_session: Arc<assets::CatalogSession>,
     paint_previous_brushes: Arc<HashMap<(u64, &'static str), Handle>>,
@@ -1387,7 +1387,7 @@ impl Document {
             doc_generation: fresh,
             lifetimes,
             object_ids: Arc::new(std::sync::OnceLock::new()),
-            users_cache: Arc::new(std::sync::OnceLock::new()),
+            users_cache: Arc::default(),
             apidata_cleared_users: previous.map(|d| Arc::clone(&d.apidata_cleared_users)).unwrap_or_default(),
             asset_catalog_session: previous.map(|d| d.asset_catalog_session.clone()).unwrap_or_default(),
             paint_previous_brushes: previous.map(|d| d.paint_previous_brushes.clone()).unwrap_or_default(),
@@ -1425,7 +1425,7 @@ impl Document {
             }
         }
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
-        doc.users_cache = Arc::new(std::sync::OnceLock::new());
+        doc.users_cache = Arc::default();
         doc.external_reads = doc.eval_cache.external_reads(external_start);
         Ok(doc)
     }
@@ -1448,10 +1448,15 @@ impl Document {
         (self.id_users_computed(old) - self.apidata_cleared_users.get(&old).copied().unwrap_or(0)).max(0)
     }
     fn id_users_computed(&self, old:u64) -> i64 {
-        let map = self
-            .users_cache
-            .get_or_init(|| users::compute_id_users(self.blend()));
-        map.get(&old).copied().unwrap_or(0)
+        self.users_cache.exact(self.blend(), old)
+    }
+    pub(super) fn has_id_users(&self, old: u64, minimum: i64) -> bool {
+        let minimum = minimum + self.apidata_cleared_users.get(&old).copied().unwrap_or(0);
+        self.users_cache.at_least(self.blend(), old, minimum)
+    }
+    fn bulk_id_users(&self, old: u64) -> i64 {
+        let map = self.users_cache.all(self.blend());
+        (map.get(&old).copied().unwrap_or(0) - self.apidata_cleared_users.get(&old).copied().unwrap_or(0)).max(0)
     }
     fn frame(&self) -> i32 {
         if let Some(f) = self.pending_frame {
@@ -1817,8 +1822,8 @@ impl Document {
         if self.object_ids.get().is_some() || Arc::strong_count(&self.object_ids) > 1 {
             self.object_ids = Arc::new(OnceLock::new());
         }
-        if self.users_cache.get().is_some() || Arc::strong_count(&self.users_cache) > 1 {
-            self.users_cache = Arc::new(OnceLock::new());
+        if !self.users_cache.is_empty() || Arc::strong_count(&self.users_cache) > 1 {
+            self.users_cache = Arc::default();
         }
         if !preserve_authored_rev {
             self.authored_rev = next_authored_rev();
@@ -1863,7 +1868,7 @@ impl Document {
             generation: previous.generation,
             lifetimes,
             object_ids: Arc::new(OnceLock::new()),
-            users_cache: Arc::new(OnceLock::new()),
+            users_cache: Arc::default(),
             apidata_cleared_users: Arc::clone(&previous.apidata_cleared_users),
             asset_catalog_session: previous.asset_catalog_session.clone(),
             paint_previous_brushes: previous.paint_previous_brushes.clone(),
@@ -1951,7 +1956,7 @@ impl Document {
         doc.mesh_rows = None;
         doc.mesh_topology = None;
         doc.object_ids = Arc::new(OnceLock::new());
-        doc.users_cache = Arc::new(OnceLock::new());
+        doc.users_cache = Arc::default();
         let confined = crate::blend_bridge::external_reads_confined();
         if crate::blend_bridge::position_page_trace_enabled() {
             eprintln!("BA_MESH_PAGES lower rows={} confined={confined} tracking={} stacks={}",

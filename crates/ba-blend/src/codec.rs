@@ -6,7 +6,7 @@ use rustc_hash::FxBuildHasher;
 
 mod references;
 pub use references::{IdReferrers, PointerBlock};
-use references::{ReferenceEdit, References};
+use references::{ArrayState, ReferenceEdit, References, material_owner};
 use std::{
     panic::{RefUnwindSafe, UnwindSafe},
     borrow::Cow,
@@ -1448,6 +1448,14 @@ impl<'a> Blend<'a> {
             next.names = Arc::default();
             next.ids = Arc::default();
         }
+        let arrays = next.material_array_snapshots(resolved.keys().filter_map(|&start| {
+            let owner = owner_at(start)?;
+            let root = self.global_raw(owner)?;
+            let affects_array = root.start == start || self.material_array_link(owner)
+                .and_then(|(old, _)| self.local_data_by_owner_raw(owner, old))
+                .is_some_and(|array| array.start == start);
+            (material_owner(root.code) && affects_array).then_some(owner)
+        }));
         let revision = next_revision();
         next.edit_history.reset(revision);
         let revisions = &mut next.id_revisions;
@@ -1474,7 +1482,49 @@ impl<'a> Blend<'a> {
                 ov.base_overrides.insert(raw_start, shared);
             }
         }
+        next.finish_material_arrays(arrays);
         Ok(next)
+    }
+
+    fn material_array_snapshots(&self, owners: impl Iterator<Item = u64>) -> Vec<(u64, Option<ArrayState>)> {
+        let mut seen = HashSet::new();
+        owners.filter(|&owner| seen.insert(owner))
+            .map(|owner| (owner, self.material_array_state(owner))).collect()
+    }
+
+    fn material_arrays_for_delta(&self, delta: &BlockDelta) -> Vec<(u64, Option<ArrayState>)> {
+        let ids = delta.deleted_ids.iter().copied().chain(delta.changed_ids.iter().map(|&(old, _)| old))
+            .filter(|&old| self.global_raw(old).is_some_and(|block| material_owner(block.code)))
+            .chain(delta.added.iter().filter(|spec| spec.owner.is_none() && material_owner(spec.code)).map(|spec| spec.old));
+        let mut last = None;
+        let data = delta.deleted_data.iter().copied()
+            .chain(delta.changed_data.iter().map(|&(owner, old, _)| (owner, old)))
+            .chain(delta.shared_data.iter().map(|&(owner, old, _)| (owner, old)))
+            .chain(delta.added.iter().filter_map(|spec| Some((spec.owner?, spec.old))))
+            .filter_map(|(owner, old)| {
+                let array = match last {
+                    Some((previous, array)) if previous == owner => array,
+                    _ => {
+                        let array = self.material_array_link(owner).map(|(old, _)| old);
+                        last = Some((owner, array));
+                        array
+                    }
+                };
+                (array == Some(old)).then_some(owner)
+            });
+        let runs = delta.shared_data_runs.iter().filter_map(|run| {
+            let (old, _) = self.material_array_link(run.owner)?;
+            let offset = old.checked_sub(run.first)?;
+            (offset % 8 == 0 && offset / 8 < run.rows as u64).then_some(run.owner)
+        });
+        self.material_array_snapshots(ids.chain(data).chain(runs))
+    }
+
+    fn finish_material_arrays(&mut self, arrays: Vec<(u64, Option<ArrayState>)>) {
+        for (owner, before) in arrays {
+            let after = self.material_array_state(owner);
+            self.references.update_array(self.header, before, after);
+        }
     }
 
     /// Return a new `Blend<'static>` with `delta` applied via copy-on-write,
@@ -1622,6 +1672,7 @@ impl<'a> Blend<'a> {
         }).collect();
 
         // Infallible mutation phase.
+        let arrays = self.material_arrays_for_delta(&delta);
         self.update_authoring_identity(&delta);
         let ref_cx = ReferenceEdit { header: self.header, dna: &self.dna, layout: &self.layout, bytes: self.bytes.as_slice() };
         let revision = next_revision();
@@ -1843,6 +1894,7 @@ impl<'a> Blend<'a> {
         for slot in existing_slots..ov.added.len() {
             self.references.added(&ref_cx, ov, slot);
         }
+        self.finish_material_arrays(arrays);
 
         if has_structural {
             self.materialized_layout = OnceLock::new();

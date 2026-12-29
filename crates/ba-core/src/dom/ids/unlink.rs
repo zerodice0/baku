@@ -97,6 +97,7 @@ pub(super) fn rewrite_pointers_from(
     refs: impl Iterator<Item = ba_blend::codec::PointerBlock>,
     include: impl Fn(u64, u64, &str) -> bool,
 ) -> Result<usize> {
+    if replacement == target { return Ok(0); }
     let header = e.file.header();
     let found = pointer_uses_from(e, target, refs, include);
     let mut rewritten = 0;
@@ -105,6 +106,8 @@ pub(super) fn rewrite_pointers_from(
         for at in offsets {
             let pointer = bytes.get_mut(at..at + header.pointer_size)
                 .ok_or_else(|| ShimError::range("pointer outside its block"))?;
+            // A typed DATA record may also be the declared material array.
+            if array_offsets(header, pointer, 1, target).next().is_none() { continue; }
             super::super::authoring::write_uint_slice(header.endian, pointer, replacement)?;
             rewritten += 1;
         }
@@ -138,7 +141,22 @@ fn pointer_uses_from(
         } else {
             Key::id(block.old)
         };
-        if owner == target || block.sdna == 0 {
+        if owner == target {
+            continue;
+        }
+        if reference.array_slots.is_some() {
+            if include(owner, block.old, "MaterialSlots")
+                && let Some(slots) = edited_array_slots(e, reference)
+                && let Ok(payload) = e.bytes(key)
+            {
+                let offsets = array_offsets(header, payload, slots, target).collect::<Vec<_>>();
+                if !offsets.is_empty() {
+                    found.push((key, offsets));
+                }
+            }
+            continue;
+        }
+        if block.sdna == 0 {
             continue;
         }
         let Some(structure) = dna.structure(block.sdna) else {
@@ -176,59 +194,22 @@ fn pointer_uses_from(
     found
 }
 
-/// Clears raw `Material **mat` pointer slots on Objects and Meshes pointing at `target`.
-pub(super) fn clear_material_slots(e: &mut Edit<'_>, target: u64) -> Result<usize> {
-    let header = e.file.header();
-    let pointer_size = header.pointer_size;
-    let mut hits: Vec<(Key, Vec<usize>)> = Vec::new();
-    for code in ["OB", "ME", "CU", "CV", "VO", "MB"] {
-        for value in e.file.ids(code) {
-            let count = value.int("totcol");
-            if count <= 0 {
-                continue;
-            }
-            let mat_old = value.ptr("mat");
-            if mat_old == 0 {
-                continue;
-            }
-            let Some(bytes) = value.data("mat") else {
-                continue;
+pub(super) fn edited_array_slots(e: &Edit<'_>, reference: ba_blend::codec::PointerBlock) -> Option<usize> {
+    e.file.edited_array_slots(reference, e.bytes(Key::id(reference.owner)).ok()?)
+}
+
+pub(super) fn array_offsets(header: ba_blend::Header, payload: &[u8], slots: usize, target: u64)
+    -> impl Iterator<Item = usize> + '_
+{
+    payload.chunks_exact(header.pointer_size).take(slots).enumerate()
+        .filter_map(move |(index, raw)| {
+            let old = if header.pointer_size == 4 {
+                u64::from(header.endian.u32(raw.try_into().unwrap()))
+            } else {
+                header.endian.u64(raw.try_into().unwrap())
             };
-            let slots = (count as usize).min(bytes.len() / pointer_size);
-            let mut offsets = Vec::new();
-            for index in 0..slots {
-                let at = index * pointer_size;
-                let pointer = if pointer_size == 4 {
-                    let Ok(raw) = bytes.get(at..at + 4).unwrap_or(&[]).try_into() else {
-                        continue;
-                    };
-                    u64::from(header.endian.u32(raw))
-                } else {
-                    let Ok(raw) = bytes.get(at..at + 8).unwrap_or(&[]).try_into() else {
-                        continue;
-                    };
-                    header.endian.u64(raw)
-                };
-                if pointer == target {
-                    offsets.push(at);
-                }
-            }
-            if !offsets.is_empty() {
-                hits.push((Key::data(value.old(), mat_old), offsets));
-            }
-        }
-    }
-    let mut cleared = 0;
-    for (key, offsets) in hits {
-        let bytes = e.bytes_mut(key)?;
-        for at in offsets {
-            if let Some(slot) = bytes.get_mut(at..at + pointer_size) {
-                slot.fill(0);
-                cleared += 1;
-            }
-        }
-    }
-    Ok(cleared)
+            (old == target).then_some(index * header.pointer_size)
+        })
 }
 
 impl NativeEngine {
