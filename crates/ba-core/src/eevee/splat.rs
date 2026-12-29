@@ -1,7 +1,8 @@
 //! Screen-space Gaussian billboards for EEVEE and Workbench.
-use super::{Camera, Material, Projection, Surface, SurfaceRaster};
-use crate::blend_bridge::pointcloud_instances::{DecodedPointCloud, decode_bapcld02};
-use ba_scene_graph::Snapshot;
+use super::{Camera, Material, Projection, Surface, SurfaceRaster, material, program};
+use crate::blend_bridge::{BlendSidecar, pointcloud_instances::{DecodedAttr, DecodedPointCloud, decode_bapcld02}};
+use anyhow::Result;
+use ba_scene_graph::{Id, Snapshot};
 use glam::{Mat2, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 #[derive(Clone, Copy)]
@@ -35,7 +36,9 @@ fn vector(bytes: &[u8], i: usize) -> Vec3 {
 
 struct Cloud<'a> {
     transform: Mat4,
+    shader: Option<usize>,
     points: &'a [u8],
+    attrs: Vec<DecodedAttr<'a>>,
     scale: Option<&'a [u8]>,
     rotation: Option<&'a [u8]>,
     base: Option<&'a [u8]>,
@@ -47,7 +50,7 @@ struct Cloud<'a> {
 }
 
 impl<'a> Cloud<'a> {
-    fn new(pc: DecodedPointCloud<'a>, transform: [f32; 12]) -> Self {
+    fn new(pc: DecodedPointCloud<'a>, transform: [f32; 12], shader: Option<usize>) -> Self {
         let [a, b, c, x, d, e, f, y, g, h, i, z] = transform;
         let transform = Mat4::from_cols_array(&[a,d,g,0.,b,e,h,0.,c,f,i,0.,x,y,z,1.]);
         let attr = |name: &str, width| pc.attrs.iter()
@@ -67,8 +70,22 @@ impl<'a> Cloud<'a> {
         let base_range = base.map(|b| Range::values(columns(b).map(|[x,y,z,_]| Vec3::new(x,y,z))));
         let sh_range = Range::values(std::iter::once(Vec3::ZERO)
             .chain(sh.iter().flat_map(|s| columns(s).map(Vec3::from_array))));
-        Self { transform, points: pc.points_le, scale, rotation, base, sh, position_range, scale_range,
-            base_range, sh_range }
+        Self { transform, shader, points: pc.points_le, attrs: pc.attrs, scale, rotation, base, sh, position_range,
+            scale_range, base_range, sh_range }
+    }
+
+    fn attribute(&self, name: &str, point: usize) -> Option<Vec4> {
+        let attr = self.attrs.iter().find(|attr| attr.name == name)?;
+        let width = attr.components as usize;
+        let bytes = &attr.values_le[point * width * 4..][..width * 4];
+        let component = |i: usize| f32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap());
+        match width {
+            1 => Some(Vec3::splat(component(0)).extend(1.)),
+            2 => Some(Vec4::new(component(0), component(1), 0., 1.)),
+            3 => Some(Vec3::from_array(columns(bytes).next().unwrap()).extend(1.)),
+            4 => Some(Vec4::from_array(columns(bytes).next().unwrap())),
+            _ => None,
+        }
     }
 
     fn scale(&self, i: usize) -> Vec3 {
@@ -115,7 +132,8 @@ impl<'a> Cloud<'a> {
                 rgb += self.sh_range.quantize(vector(channel, i), 255.) * weight;
             }
         }
-        ((rgb + 0.5).map(crate::ply::srgb_to_linear), (opacity.clamp(0., 1.) * 255.).round() / 255.)
+        let rgb = (rgb + 0.5).map(|value| super::workbench::half_float(crate::ply::srgb_to_linear(value)));
+        (rgb, (opacity.clamp(0., 1.) * 255.).round() / 255.)
     }
 }
 
@@ -125,6 +143,24 @@ struct Projected {
     extent: Vec2,
     color: Vec3,
     opacity: f32,
+    normal: Vec3,
+    cloud: usize,
+    point: usize,
+}
+
+enum Shader {
+    Constant(Material),
+    Program(program::Program),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Hit {
+    pub depth: f32,
+    pub color: Vec3,
+}
+
+impl Hit {
+    const EMPTY: Self = Self { depth: f32::INFINITY, color: Vec3::ZERO };
 }
 
 #[derive(PartialEq)]
@@ -138,19 +174,52 @@ struct View {
 
 pub(super) struct Pass<'a> {
     clouds: Vec<Cloud<'a>>,
+    materials: Vec<Shader>,
     projected: Vec<Projected>,
+    hits: Vec<Hit>,
     view: Option<View>,
+    scratch: program::Scratch,
 }
 impl<'a> Pass<'a> {
-    pub(super) fn new(snapshot: &'a Snapshot) -> Self {
-        let clouds = super::scene::ids(snapshot, snapshot.root_record().assets).filter_map(|id| {
-            let data = snapshot.asset(id)?;
-            if data.get(40).is_none_or(|flags| flags & 4 == 0) { return None; }
-            let pc = decode_bapcld02(data)?;
-            let e = snapshot.entity(pc.entity)?;
-            (e.visibility & 1 != 0).then(|| Cloud::new(pc, e.transform))
-        }).collect();
-        Self { clouds, projected: Vec::new(), view: None }
+    pub(super) fn new(snapshot: &'a Snapshot, sidecar: &BlendSidecar, workbench: bool) -> Result<Self> {
+        let mut clouds = Vec::new();
+        let mut materials = Vec::new();
+        let mut slots = rustc_hash::FxHashMap::<Id, Option<usize>>::default();
+        let mut blended = None;
+        for id in super::scene::ids(snapshot, snapshot.root_record().assets) {
+            let Some(data) = snapshot.asset(id).filter(|data| data.get(40).is_some_and(|flags| flags & 4 != 0)) else { continue };
+            let Some(pc) = decode_bapcld02(data) else { continue };
+            let Some(entity) = snapshot.entity(pc.entity).filter(|entity| entity.visibility & 1 != 0) else { continue };
+            let shader = if workbench || pc.material == [0; 16] {
+                None
+            } else {
+                let blended = blended.get_or_insert_with(|| {
+                    let ids = sidecar.material_ids();
+                    sidecar.blend().ids("MA").filter(|ma| ma.int("surface_render_method") == 1)
+                        .filter_map(|ma| ids.get(&*ma.id_name()).copied()).collect::<rustc_hash::FxHashSet<_>>()
+                });
+                // Blender 5.3's forward BLENDED surface path does not draw Gaussian materials.
+                if blended.contains(&pc.material) { continue; }
+                match slots.entry(pc.material) {
+                    std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let shader = if let Some(graph) = snapshot.material(pc.material) {
+                            let shader = match material::surface(&graph) {
+                                Ok(material) => Shader::Constant(material),
+                                Err(_) => Shader::Program(program::Program::compile(&graph, snapshot)?),
+                            };
+                            let index = materials.len();
+                            materials.push(shader);
+                            Some(index)
+                        } else { None };
+                        *slot.insert(shader)
+                    }
+                }
+            };
+            clouds.push(Cloud::new(pc, entity.transform, shader));
+        }
+        Ok(Self { clouds, materials, projected: Vec::new(), hits: Vec::new(), view: None,
+            scratch: program::Scratch::default() })
     }
 
     pub(super) fn is_empty(&self) -> bool { self.clouds.is_empty() }
@@ -173,7 +242,7 @@ impl<'a> Pass<'a> {
         if self.view.as_ref() == Some(&view) { return; }
         let view = self.view.insert(view).transform;
         self.projected.clear();
-        for cloud in &self.clouds {
+        for (cloud_index, cloud) in self.clouds.iter().enumerate() {
             let model_view = view * cloud.transform;
             let linear = Mat3::from_mat4(model_view);
             let inverse = linear.inverse();
@@ -217,50 +286,107 @@ impl<'a> Pass<'a> {
                     || center.x + extent.x < 0. || center.y + extent.y < 0.
                     || center.x - extent.x >= width as f32 || center.y - extent.y >= height as f32
                 { continue; }
+                let short = if scale.x <= scale.y && scale.x <= scale.z { Vec3::X }
+                    else if scale.y <= scale.z { Vec3::Y } else { Vec3::Z };
+                let normal = (normal_basis * (q * short)).normalize_or_zero();
+                let normal = if normal.dot(incident) < 0. { -normal } else { normal };
                 if workbench {
-                    let short = if scale.x <= scale.y && scale.x <= scale.z { Vec3::X }
-                        else if scale.y <= scale.z { Vec3::Y } else { Vec3::Z };
-                    let normal = (normal_basis * (q * short)).normalize_or_zero();
-                    let normal = if normal.dot(incident) < 0. { -normal } else { normal };
                     let surface = Surface::shader_input(p.to_array(), normal.to_array());
                     let material = Material::workbench([0.8; 3], 1., 0., 0.4, 1.)
                         .with_workbench_texture(0.8 * color);
                     color = shade(&surface, &material);
+                } else if let Some(radiance) = cloud.attribute("radiance", i) {
+                    color = radiance.truncate();
                 }
-                self.projected.push(Projected { center, inverse: inverse_axes, extent, color, opacity });
+                self.projected.push(Projected { center, inverse: inverse_axes, extent, color, opacity,
+                    normal, cloud: cloud_index, point: i });
             }
         }
-        self.projected.sort_unstable_by(|a, b| b.center.z.total_cmp(&a.center.z));
     }
 
-    pub(super) fn composite(
-        &mut self, pixels: &mut [[f32; 4]], opaque: &[Surface], raster: &SurfaceRaster,
+    pub(super) fn rasterize(
+        &mut self, pixels: &mut [[f32; 4]], weights: &mut [f32], raster: &SurfaceRaster,
         camera: Camera, size: [usize; 2], offset: Vec2, workbench: Option<&super::workbench::Look>,
-        shade: impl Fn(&Surface, &Material) -> Vec3,
-    ) {
-        if self.clouds.is_empty() { return; }
-        self.project(raster, camera, size, workbench.is_some(), shade);
+        frame: program::Frame, hash_noise: f32, shade: impl Fn(&Surface, &Material) -> Vec3,
+    ) -> &[Hit] {
+        if self.clouds.is_empty() { return &[]; }
+        self.project(raster, camera, size, workbench.is_some(), &shade);
+        if self.projected.is_empty() { return &[]; }
         let [width, height] = size;
         let xray = workbench.and_then(|look| look.xray);
+        if xray.is_none() {
+            self.hits.resize(width * height, Hit::EMPTY);
+            self.hits.fill(Hit::EMPTY);
+        }
+        let perspective = matches!(camera.projection, Projection::Perspective { .. });
+        let pixel_scale = raster.pixel_scale();
         for s in &self.projected {
             let center = s.center.truncate() - offset - 0.5;
             let min = (center - s.extent).floor().max(Vec2::ZERO).as_uvec2();
             let max = (center + s.extent).ceil().min(Vec2::new(width as f32, height as f32)).as_uvec2();
+            let depth = s.center.z;
+            let step = Vec2::splat(if perspective { depth } else { 1. }) / pixel_scale;
+            let hash_scale = super::alpha_hash_scale((0.1 * step.max_element()).recip());
+            let cloud = &self.clouds[s.cloud];
+            let shader = cloud.shader.map(|index| &self.materials[index]);
+            let coords = matches!(shader, Some(Shader::Program(_))).then(|| {
+                let range = cloud.position_range;
+                program::Coordinates::new(cloud.transform.inverse(), (range.lo + range.hi) * 0.5, (range.hi - range.lo) * 0.5)
+            });
             for y in min.y..max.y {
                 for x in min.x..max.x {
                     let index = (y as usize) * width + (x as usize);
-                    if opaque[index].axial_depth() < s.center.z && xray.is_none() { continue; }
+                    if xray.is_none() && depth >= self.hits[index].depth { continue; }
                     let uv = s.inverse * (Vec2::new(x as f32, y as f32) - center);
                     if uv.abs().max_element() > 2. { continue; }
-                    let mut alpha = (-uv.length_squared()).exp() * s.opacity;
-                    if workbench.is_some() && xray.is_none() {
-                        if alpha <= hash_uv(uv) { continue; }
-                        alpha = 1.;
-                    } else if let Some(amount) = xray { alpha *= amount; }
-                    pixels[index] = (s.color.extend(1.) * alpha + Vec4::from_array(pixels[index]) * (1. - alpha)).to_array();
+                    let alpha = (-uv.length_squared()).exp() * s.opacity;
+                    if let Some(amount) = xray {
+                        let alpha = alpha * amount;
+                        let dst = Vec4::from_array(pixels[index]);
+                        let weight = super::workbench_transparency_weight(depth) * alpha;
+                        pixels[index] = (dst.truncate() + s.color * weight)
+                            .extend(1. - (1. - dst.w) * (1. - alpha)).to_array();
+                        weights[index] += weight;
+                        continue;
+                    }
+                    if workbench.is_some() {
+                        if alpha > hash_uv(uv) {
+                            self.hits[index] = Hit { depth, color: s.color };
+                        }
+                        continue;
+                    }
+                    let (origin, ray) = raster.view_ray(x as usize, y as usize, offset);
+                    let view = origin + ray * depth;
+                    let mut alpha = (alpha * (256. / 255.)).min(1.);
+                    let surface = Surface::shader_input(view.to_array(), s.normal.to_array());
+                    let custom = shader.map(|shader| match shader {
+                        Shader::Constant(material) => *material,
+                        Shader::Program(program) => {
+                            let pixel = program::Pixel {
+                                dpdx: Vec3::X * step.x, dpdy: Vec3::Y * step.y,
+                                window: Vec2::new(x as f32 / width as f32, 1. - y as f32 / height as f32),
+                                ..Default::default()
+                            };
+                            let attributes = |name: &str| {
+                                if name == "radiance" { Some(cloud.attribute(name, s.point).unwrap_or(s.color.extend(1.))) }
+                                else { cloud.attribute(name, s.point) }
+                            };
+                            let mut material = Material::EMPTY;
+                            program.run(&mut self.scratch, &[surface], &[Vec4::ZERO], &[pixel],
+                                std::slice::from_mut(&mut material),
+                                program::Frame { point_attributes: Some(&attributes), ..frame }, coords.unwrap());
+                            material
+                        }
+                    });
+                    if let Some(material) = custom { alpha *= material.diffuse[3]; }
+                    let world = frame.world.transform_point3(view);
+                    if alpha <= 0. || 1. - alpha > super::alpha_threshold(world, hash_scale, hash_noise) { continue; }
+                    let color = custom.map_or(s.color, |material| shade(&surface, &material) / material.diffuse[3]);
+                    self.hits[index] = Hit { depth, color };
                 }
             }
         }
+        &self.hits
     }
 }
 

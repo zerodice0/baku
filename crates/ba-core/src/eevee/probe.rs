@@ -297,7 +297,8 @@ impl<'a> ProbeEvaluator<'a> {
                 uv[i] = Vec4::new(point.uv[0],point.uv[1],0.,0.);
             }
             let count = points.len();
-            let frame = program::Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,attributes:None,lighting:None };
+            let frame = program::Frame { world:Mat4::IDENTITY, orthographic:false, material_index:0., vertex:true,
+                attributes:None,point_attributes:None,lighting:None };
             program.run(&mut self.scratch,&hits[..count],&uv[..count],&[],&mut result[..count],frame,coords);
             for (dst,&src) in output.iter_mut().zip(&result[..count]) { *dst = src.into(); }
         }

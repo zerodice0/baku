@@ -59,11 +59,16 @@ impl Material {
     }
 
     pub(super) fn combine(self, other: Self, a: f32, b: f32) -> Self {
+        // The film applies coverage once, after the closures have been shaded.
+        let (a, b) = (a * self.diffuse[3], b * other.diffuse[3]);
+        let opacity = (a + b).min(1.);
+        let denominator = opacity.max(f32::MIN_POSITIVE);
+        let (a, b) = (a / denominator, b / denominator);
         let sum = |u: [f32; 4], v: [f32; 4]| (Vec4::from_array(u) * a + Vec4::from_array(v) * b).to_array();
         let mut specular = sum(self.specular, other.specular);
         specular[3] /= (a + b).max(f32::MIN_POSITIVE);
         let mut diffuse = sum(self.diffuse, other.diffuse);
-        diffuse[3] = diffuse[3].min(1.);
+        diffuse[3] = opacity;
         // The refraction IOR and roughness average by the refracted energy.
         let energy = |m: Self, weight: f32| m.transmission[..3].iter().sum::<f32>() * weight;
         let (x, y) = (energy(self, a), energy(other, b));

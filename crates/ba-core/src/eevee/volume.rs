@@ -497,6 +497,22 @@ impl<'a> Froxels<'a> {
         Some(Self { size:[nx,ny],height,tile,depth,values })
     }
 
+    pub fn segment(&self, x: usize, y: usize, range: [f32; 2]) -> Transfer {
+        let [near, far] = range;
+        if far <= near { return Transfer::EMPTY; }
+        let end = self.resolve(x, y, far);
+        if near <= self.depth.range[0] { return end; }
+        // The grid stores camera-to-depth transfers. Remove the shared front
+        // transfer to composite successive surface and Gaussian depth events.
+        let start = self.resolve(x, y, near);
+        let inverse = Vec3::select(start.transmission.cmpgt(Vec3::ZERO),
+            start.transmission.recip(), Vec3::ZERO);
+        Transfer {
+            light: ((end.light - start.light) * inverse).max(Vec3::ZERO),
+            transmission: (end.transmission * inverse).clamp(Vec3::ZERO, Vec3::ONE),
+        }
+    }
+
     pub fn resolve(&self,x: usize,y: usize,z: f32) -> Transfer {
         let slices = self.depth.slices();
         let axis = |v: f32,max: usize| {
