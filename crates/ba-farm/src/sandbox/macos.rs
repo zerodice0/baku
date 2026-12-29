@@ -73,6 +73,18 @@ pub fn command(
     device: Device,
     cache: bool,
 ) -> Result<Command> {
+    command_with_ext_dirs(exe, lib, scene, output, device, cache, &[])
+}
+
+pub fn command_with_ext_dirs(
+    exe: &Path,
+    lib: &Path,
+    scene: &Path,
+    output: &Path,
+    device: Device,
+    cache: bool,
+    ext_dirs: &[PathBuf],
+) -> Result<Command> {
     ensure!(
         exe.file_name().is_some_and(|n| n == "ba-daemon"),
         "expected installed renderer"
@@ -83,7 +95,7 @@ pub fn command(
             && lib.join("colormanagement").join("config.ocio").is_file(),
         "missing Cycles runtime"
     );
-    let mut cmd = launch(exe, lib, scene, output, device, cache)?;
+    let mut cmd = launch(exe, lib, scene, output, device, cache, ext_dirs)?;
     cmd.arg("--render-child");
     Ok(cmd)
 }
@@ -95,6 +107,7 @@ fn launch(
     output: &Path,
     device: Device,
     cache: bool,
+    ext_dirs: &[PathBuf],
 ) -> Result<Command> {
     ensure!(available(device), "no verified Seatbelt launcher");
     for path in [exe, lib, scene, output] {
@@ -137,6 +150,7 @@ fn launch(
         ("EXEC", &exe),
         ("LIB", &lib),
         ("INPUT", &scene),
+        ("SIM", &parent.join("sim_slice.basim")),
         ("LINKED", &parent.join("linked")),
         ("OUT", &out),
         ("RPATH", &rpath),
@@ -147,6 +161,17 @@ fn launch(
         ));
     }
     let mut profile = BASE.to_owned();
+    let mut extensions = Vec::with_capacity(ext_dirs.len());
+    for (index, dir) in ext_dirs.iter().enumerate() {
+        ensure!(dir.is_absolute() && fs::symlink_metadata(dir)?.is_dir(),
+            "invalid extension input directory");
+        let dir = dir.canonicalize()?;
+        use std::fmt::Write as _;
+        writeln!(profile, "(allow file-read-metadata (path-ancestors (param \"EXT{index}\")))")?;
+        writeln!(profile, "(allow file-read* file-map-executable (subpath (param \"EXT{index}\")))")?;
+        cmd.arg("-D").arg(format!("EXT{index}={}", dir.to_str().context("non-UTF8 extension path")?));
+        extensions.push(dir);
+    }
     let mut archives = false;
     if device == Device::Metal {
         profile.push_str(METAL);
@@ -191,6 +216,7 @@ fn launch(
     if !archives {
         cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1");
     }
+    super::prepend_ext_dirs(&mut cmd, &extensions);
     cmd.env("CFFIXED_USER_HOME", out.join("home"))
         .env("BA_CYCLES_WORKER", lib.join("ba-cycles-worker"))
         .env("OCIO", lib.join("colormanagement").join("config.ocio"))
@@ -370,7 +396,7 @@ mod tests {
             (Device::Metal, true),
         ] {
             let out = root.join("out");
-            let mut cmd = launch(&exe, &lib, &scene, &out, device, cache).unwrap();
+            let mut cmd = launch(&exe, &lib, &scene, &out, device, cache, &[]).unwrap();
             if cache {
                 cmd.env("TEST_COMPILER_CACHE", compiler_cache().unwrap());
             } else {

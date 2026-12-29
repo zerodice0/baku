@@ -60,6 +60,8 @@ struct Lane {
     /// Identity of the verified scene bytes currently staged in this private
     /// work directory. None right after a fresh probe, before the first scene.
     scene: Option<Arc<tempfile::TempPath>>,
+    slice_gen: u64,
+    ext_dirs: Vec<std::path::PathBuf>,
 }
 
 // Connection loss can drop the warm-up future while the Metal compiler
@@ -86,19 +88,19 @@ impl Lane {
         fs::write(&scene, b"baku/reference/1")?;
         let library = super::launcher::cycles_runtime_dir()?;
         let budget = cfg.shader_cache_size;
-        let command = sandbox::macos::command(
+        let ext_dirs = launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let command = sandbox::macos::command_with_ext_dirs(
             &launcher.exe,
             &library,
             &scene,
             &dir.path().join("out"),
             Device::Metal,
             budget > 0,
+            &ext_dirs,
         )?;
         let cache_key = if budget > 0 {
             let key = super::launcher::metal_cache_key()?;
-            // A restored snapshot still gets refreshed after the trusted
-            // probe: background specialization may have completed expensive
-            // pipelines that an older persisted generation did not contain.
+            // Restore a private snapshot. Only the trusted probe may publish it.
             super::shader::restore(
                 &launcher.state,
                 &dir.path().join("out/cache/cycles"),
@@ -136,6 +138,8 @@ impl Lane {
             dir,
             permit,
             scene: None,
+            slice_gen: 0,
+            ext_dirs,
         }))
     }
 
@@ -204,10 +208,6 @@ impl Lane {
         };
         let request = ba_protocol::encode_frame(task)?;
         self.admission = Some(slot);
-        // The first factory probe also serializes the generic pipelines.
-        // Under compiler contention that one-time build can exceed 600 s.
-        let budget = if task.probe { 1200 } else { 600 };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(budget);
         let pressure = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -260,7 +260,6 @@ impl Lane {
             biased;
             _ = stop.cancelled() => Ok(None),
             _ = pressure => Ok(None),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!(super::child::Failure(Reason::RenderTimeout))),
             result = exchange => result.map(Some),
         };
         if !matches!(result, Ok(Some(_))) {
@@ -348,6 +347,15 @@ impl Pool {
                 .offer_scene
                 .as_ref()
                 .is_some_and(|prev| Arc::ptr_eq(prev, current_scene));
+            let want_ext_dirs = launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if slot.lane.as_ref().is_some_and(|l| l.ext_dirs != want_ext_dirs) {
+                if let Some(lane) = slot.lane.as_mut() {
+                    lane.stop().await;
+                }
+                slot.lane = None;
+                launcher.ready.store(false, Ordering::Release);
+                return Err(Reason::Warming);
+            }
             if !same_offer {
                 slot.offer_scene = Some(Arc::clone(current_scene));
                 slot.tile_cap = None;
@@ -402,12 +410,36 @@ impl Pool {
                         });
                     }
                     lane.scene = Some(Arc::clone(current_scene));
+                    lane.slice_gen = 0;
                     task.reload = replaced;
                 } else {
                     task.reload = false;
                 }
+                let (want_gen, want_slice) = launcher
+                    .sim_slice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if want_gen != lane.slice_gen {
+                    let input_path = lane.dir.path().join("scene.blend");
+                    if let Err(error) =
+                        super::launcher::stage_sim_slice(&input_path, want_slice.as_ref()).await
+                    {
+                        lane.stop().await;
+                        slot.lane = None;
+                        launcher.ready.store(false, Ordering::Release);
+                        return Err(if super::launcher::disk_full(&error) {
+                            Reason::CacheFull
+                        } else {
+                            Reason::Failed
+                        });
+                    }
+                    lane.slice_gen = want_gen;
+                }
+                task.slice_gen = want_gen;
             } else {
                 task.reload = false;
+                task.slice_gen = 0;
             }
             let result = lane.run(launcher, &task, stop.clone()).await;
             match result {
@@ -670,3 +702,5 @@ async fn retained_child_reopens_distinct_sealed_inputs() -> Result<()> {
     launcher.retire().await;
     Ok(())
 }
+
+

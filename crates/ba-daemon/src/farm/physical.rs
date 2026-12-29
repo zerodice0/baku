@@ -148,6 +148,8 @@ fn sequence(device: Device) -> Result<()> {
         state: path.to_owned(),
         exe,
         running: Default::default(),
+        ext_dirs: Default::default(),
+        sim_slice: Default::default(),
         ready: Default::default(),
         diagnostic: Default::default(),
         reaping: Default::default(),
@@ -170,6 +172,7 @@ fn sequence(device: Device) -> Result<()> {
         recipe,
         frames: vec![-2, 0, 2, 4, 6, 8],
         chunk_size: 1,
+        extensions: Default::default(),
     };
     let generation = [3; 16];
     let net = Network {

@@ -11,9 +11,16 @@ use ba_supervisor::farm::{self, upgrade};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
     process::{Child, Command},
     time::{Duration, Instant},
 };
+
+mod common;
+
+fn daemon_bin() -> PathBuf {
+    common::daemon_bin()
+}
 
 struct Process(Child);
 impl Drop for Process {
@@ -35,9 +42,11 @@ fn idle_brokers_exec_current_once_and_keep_their_role() -> Result<()> {
         let bin = root.join("versions").join(version).join("bin");
         fs::create_dir_all(&bin)?;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        let src_daemon = daemon_bin();
         let exe = bin.join("ba-daemon");
-        fs::copy(env!("CARGO_BIN_EXE_ba-daemon"), &exe)?;
-        fs::set_permissions(exe, fs::Permissions::from_mode(0o700))?;
+        fs::copy(&src_daemon, &exe)?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        common::copy_sibling_blood_runtime(&src_daemon, &exe);
     }
     let current = root.join("current");
     let activate = |version: &str| -> Result<()> {
@@ -87,13 +96,40 @@ fn idle_brokers_exec_current_once_and_keep_their_role() -> Result<()> {
         let mut process = Process(cmd.spawn()?);
         let start = Instant::now();
         let before = loop {
-            if let Ok(Some(broker)) = upgrade::watch(&runtime) {
-                break broker;
+            match upgrade::watch(&runtime) {
+                Ok(Some(broker)) => break broker,
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => anyhow::bail!("{} broker readiness check failed: {e}", role.as_str()),
             }
-            ensure!(
-                process.0.try_wait()?.is_none() && start.elapsed() < Duration::from_secs(20),
-                "broker failed to start"
-            );
+            if let Some(status) = process.0.try_wait()? {
+                anyhow::bail!("{} broker exited before readiness: {status}", role.as_str());
+            }
+            if start.elapsed() >= Duration::from_secs(20) {
+                let proc = PathBuf::from(format!("/proc/{}", process.0.id()));
+                let exe = fs::read_link(proc.join("exe"))?;
+                let exe_read_pos = fs::read_dir(proc.join("fd"))?.find_map(|fd| {
+                    let fd = fd.ok()?;
+                    (fs::read_link(fd.path()).ok()? == exe).then_some(())?;
+                    let info = fs::read_to_string(proc.join("fdinfo").join(fd.file_name())).ok()?;
+                    info.lines()
+                        .find_map(|line| line.strip_prefix("pos:"))?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                });
+                let entries = |dir: &std::path::Path| {
+                    fs::read_dir(dir)?
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                };
+                anyhow::bail!(
+                    "{} broker not ready after 20s (exe_size={}, exe_read_pos={exe_read_pos:?}, farm={:?})",
+                    role.as_str(),
+                    fs::metadata(exe)?.len(),
+                    entries(&runtime.join("farm")),
+                );
+            }
             std::thread::sleep(Duration::from_millis(25));
         };
         assert!(before.replacement().is_none());
@@ -128,7 +164,7 @@ fn permanent_policy_error_stops_service_and_reaches_interactive_caller() -> Resu
     fs::write(&cfg, r#"{"farm":true}"#)?;
     fs::write(config.join("farm-policy.json"), b"invalid")?;
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        Command::new(daemon_bin())
             .env("XDG_CONFIG_HOME", root)
             .env("BAKU_CONFIG", &cfg)
             .env("BAKU_RUNTIME_DIR", root.join("rt"))
@@ -160,7 +196,7 @@ fn admin_id_does_not_skip_ticket_prompt_for_pending_home() -> Result<()> {
     let id = worker.id().to_string();
     drop(worker);
     let query = || {
-        Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        Command::new(daemon_bin())
             .env("XDG_CONFIG_HOME", root)
             .env("BAKU_RUNTIME_DIR", root.join("rt"))
             .args(["--farm-admin", "id"])

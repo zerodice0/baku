@@ -93,6 +93,24 @@ pub(crate) fn seed_routes(addr: &mut EndpointAddr, observed: Option<TransportAdd
         .collect();
 }
 
+/// Merge the live QUIC connection's selected IP mapping and any observed relay
+/// rendezvous URLs into a peer's advertised seed route. Preserves relay
+/// reachability for NAT'd/containerized workers whose initial `Message::Routes`
+/// was sent before relay discovery settled.
+pub(crate) fn merge_observed_paths(addr: &mut EndpointAddr, conn: &Connection) {
+    let paths = conn.paths();
+    let mut observed_ip = None;
+    for p in paths.iter() {
+        let remote = p.remote_addr();
+        if matches!(remote, TransportAddr::Relay(_)) {
+            addr.addrs.insert(remote.clone());
+        } else if observed_ip.is_none() && p.is_selected() && p.is_ip() {
+            observed_ip = Some(remote.clone());
+        }
+    }
+    seed_routes(addr, observed_ip);
+}
+
 // Tear can run the same invite protocol against an isolated iroh-relay
 // process with all IP transports removed. Never accept an arbitrary URL.
 #[cfg(feature = "test-hooks")]
@@ -228,8 +246,6 @@ impl Network {
                 let mut fallback = Vec::new();
                 if swarm {
                     fallback.push(crate::wire::METERED_ALPN.to_vec());
-                    fallback.push(crate::wire::METERED_V2_ALPN.to_vec());
-                    fallback.push(crate::wire::SWARM_ALPN.to_vec());
                 }
                 fallback.push(ALPN.to_vec());
                 let opts = iroh::endpoint::ConnectOptions::new().with_additional_alpns(fallback);
@@ -239,11 +255,8 @@ impl Network {
                         .await?,
                 )
             } else if swarm {
-                let opts = iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![
-                    crate::wire::METERED_V2_ALPN.to_vec(),
-                    crate::wire::SWARM_ALPN.to_vec(),
-                    ALPN.to_vec(),
-                ]);
+                let opts = iroh::endpoint::ConnectOptions::new()
+                    .with_additional_alpns(vec![ALPN.to_vec()]);
                 Ok::<_, anyhow::Error>(
                     ep.connect_with_opts(addr, crate::wire::METERED_ALPN, opts)
                         .await?
@@ -258,10 +271,7 @@ impl Network {
             conn.remote_id() == expected
                 && matches!(
                     conn.alpn(),
-                    ALPN | crate::wire::SWARM_ALPN
-                        | crate::wire::METERED_ALPN
-                        | crate::wire::METERED_V2_ALPN
-                        | crate::wire::BSG1_ALPN
+                    ALPN | crate::wire::METERED_ALPN | crate::wire::BSG1_ALPN
                 ),
             "wrong home"
         );
@@ -334,25 +344,23 @@ mod tests {
         modern.set_alpns(vec![
             crate::wire::BSG1_ALPN.to_vec(),
             crate::wire::METERED_ALPN.to_vec(),
-            crate::wire::SWARM_ALPN.to_vec(),
             ALPN.to_vec(),
         ]);
         assert_eq!(
             chosen(&modern, &client, net, true, true).await?,
             crate::wire::BSG1_ALPN
         );
+        assert_eq!(
+            chosen(&modern, &client, net, true, false).await?,
+            crate::wire::METERED_ALPN
+        );
 
         // A legacy home only selects a legacy ALPN; the worker rejects it
         // itself instead of sending BSG1 frames on that connection.
-        let metered_v2 = net.bind(SecretKey::generate()).await?;
-        metered_v2.set_alpns(vec![crate::wire::METERED_V2_ALPN.to_vec(), ALPN.to_vec()]);
-        assert_eq!(
-            chosen(&metered_v2, &client, net, true, false).await?,
-            crate::wire::METERED_V2_ALPN
-        );
         let legacy = net.bind(SecretKey::generate()).await?;
         legacy.set_alpns(vec![ALPN.to_vec()]);
         assert_eq!(chosen(&legacy, &client, net, false, true).await?, ALPN);
+        assert_eq!(chosen(&legacy, &client, net, true, false).await?, ALPN);
 
         // Legacy workers never offer BSG1, even to a modern home.
         let legacy_worker = net.bind(SecretKey::generate()).await?;

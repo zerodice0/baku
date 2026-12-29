@@ -1,8 +1,14 @@
 pub mod cloud;
+pub mod dual_role;
+pub mod ext_reconcile;
 pub mod jobs;
 pub mod lan;
+pub mod physics;
+pub mod preview_bku1;
 pub mod swarm_cloud;
 pub mod udp_proxy;
+pub mod verify;
+pub mod warm_exr;
 pub mod watch;
 
 use crate::{Harness, Profile, Workload, process};
@@ -11,13 +17,12 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::Path,
-    process::Stdio,
     time::{Duration, Instant},
 };
 
 /// Read the public stream before starting the job; the history also contains
 /// older completions for this session, so require a live transition first.
-pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
+pub fn endurance(h: &Harness, w: &Workload, extra: &[&str]) -> Result<Value> {
     let mut full = w.clone();
     if h.cfg.run.profile == Profile::Nightmare {
         full.width = full.width.max(1920);
@@ -26,19 +31,19 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
     }
     let w = &full;
     let out = h.root.join(format!("endurance-{}", w.name));
-    let mut stream = watch::subscribe(h)?;
-    let _initial = stream.next().context("missing initial snapshot")??;
-    let mut render = h.render(w, &out, &[])?;
+    let mut stream = watch::subscribe_poll(h)?;
+    let _initial = watch::initial_snapshot(&mut stream)?;
+    let mut render = h.render(w, &out, extra)?;
     let mut live = false;
     let mut exited = None;
     let mut audit = None;
     for update in stream {
         h.check()?;
-        let snapshot = update?;
-        if let Some(job) = snapshot
-            .jobs
-            .first()
-            .filter(|j| j.session == "chaos" && j.total == w.frames)
+        if let Some(snapshot) = update?
+            && let Some(job) = snapshot
+                .jobs
+                .first()
+                .filter(|j| j.session == "chaos" && j.total == w.frames)
         {
             if job.stage == "render" || job.stage == "publishing" {
                 live = true;
@@ -67,7 +72,10 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
         )
     })?;
     let mut parity = vec![];
-    if h.cfg.run.strict_parity_db > 0.0 {
+    // Per-worker `--worker <id>` parity compares paired LAN workers against
+    // Home; in cloud-only topologies there are no paired LAN workers, so skip
+    // LAN-only parity cleanly.
+    if h.cfg.run.strict_parity_db > 0.0 && !h.workers.is_empty() {
         let mut pair = w.clone();
         pair.frames = pair.frames.min(4);
         let reference = h.root.join(format!("ref-{}", w.name));
@@ -94,7 +102,7 @@ pub fn endurance(h: &Harness, w: &Workload) -> Result<Value> {
     )
 }
 
-fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
+pub(super) fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
     let (mut sum, mut n) = (0.0, 0u64);
     for i in 1..=frames {
         let path = format!("frame_{i:04}.png");
@@ -114,15 +122,16 @@ fn psnr(a: &Path, b: &Path, frames: u32) -> Result<f64> {
 
 pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
     let first = h.root.join("interrupted");
-    let mut stream = watch::subscribe(h)?;
-    let _initial = stream.next().context("missing snapshot")??;
+    let mut stream = watch::subscribe_poll(h)?;
+    let _initial = watch::initial_snapshot(&mut stream)?;
     let mut render = h.render(w, &first, flags)?;
     loop {
-        let state = stream.next().context("watch ended")??;
-        if state
-            .jobs
-            .first()
-            .is_some_and(|j| j.stage == "render" && j.in_flight > 0 && j.verified > 0)
+        h.check()?;
+        if let Some(state) = stream.next().context("watch ended")??
+            && state
+                .jobs
+                .first()
+                .is_some_and(|j| j.stage == "render" && j.in_flight > 0 && j.verified > 0)
             && (flags.is_empty()
                 || state
                     .nodes
@@ -131,7 +140,15 @@ pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
         {
             break;
         }
-        ensure!(!render.finished()?, "no live lease for Home crash");
+        if render.finished()? {
+            match render.wait() {
+                Ok(receipt) => anyhow::bail!(
+                    "no live lease for Home crash (render exited early; farm_ineligibility={:?})",
+                    receipt.get("farm_ineligibility")
+                ),
+                Err(err) => anyhow::bail!("no live lease for Home crash: {err:#}"),
+            }
+        }
     }
     drop(stream);
     process::stop_broker(&h.rt, "KILL")?;
@@ -147,28 +164,8 @@ pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
         "interrupted job leaked frames"
     );
     let start = Instant::now();
-    let daemon = crate::lan::resolve_local_daemon(&h.cfg.home.ba_bin);
-    *h.resumed.borrow_mut() = Some(
-        process::isolated(h, daemon.to_str().context("daemon path")?)
-            .args(["--farm-home", "--resume"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    while h.home_fds().is_err() {
-        ensure!(
-            h.resumed
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .try_wait()?
-                .is_none(),
-            "Home restart failed"
-        );
-        h.pause(Duration::from_millis(100))?;
-    }
+    let snapshot = h.resume_home_broker()?;
     h.ready()?;
-    let snapshot = watch::subscribe(h)?.next().context("no fresh snapshot")??;
     ensure!(
         snapshot.active_pods == 0,
         "cloud capacity remained after restart"

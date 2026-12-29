@@ -7,15 +7,18 @@ pub mod broker;
 pub mod bsg;
 mod capabilities;
 pub mod channels;
+pub mod cloud_broker;
 pub mod cycles;
 pub mod diagnostic;
 pub mod endpoint;
+pub mod ext;
 pub mod health;
 pub mod home;
 pub mod invite;
 pub mod journal;
 pub mod leases;
 mod link;
+pub mod locality;
 pub mod manifest;
 pub mod mesh;
 pub mod outbox;
@@ -36,6 +39,7 @@ pub mod worker;
 
 pub use ba_protocol::farm::{Device, Product, Recipe, Unit};
 pub use iroh;
+pub use locality::Locality;
 use sha2::{Digest, Sha256};
 pub use tokio_util::sync::CancellationToken;
 

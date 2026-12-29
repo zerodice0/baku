@@ -17,20 +17,24 @@
 //! that triggers one is reset, never downgraded. Epoch zero exists only on the
 //! initial `Pair`/`Resume` request; the reply assigns a fresh nonzero epoch,
 //! which a [`Reader`] adopts from `Paired`/`Welcome` at sequence one.
-use crate::diagnostic::{MAX_STDERR_LINES, MAX_STDERR_TOKENS_PER_LINE};
 pub use crate::diagnostic::{RenderChildDiagnostic, RenderStderrToken};
+use crate::diagnostic::{MAX_STDERR_LINES, MAX_STDERR_TOKENS_PER_LINE};
 use crate::{Device, Hash, Id, Unit};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Opt-in render v1 extension. Legacy endpoints negotiate ALPN instead.
-/// Adds per-leaf verified peer receipts and cache gauges. Old peers
-/// negotiate the original swarm or single-source protocol unchanged.
-pub const METERED_V2_ALPN: &[u8] = b"baku/render+swarm/2";
-/// Only v3 can authorize relay bulk and report per-leaf failures.
+/// Opt-in swarm extension of render v1: per-leaf verified peer receipts,
+/// cache gauges, relay bulk authorization and per-leaf failure reports.
+/// Single-source endpoints negotiate [`ALPN`] instead.
 pub const METERED_ALPN: &[u8] = b"baku/render+swarm/3";
 pub(crate) fn metered(alpn: &[u8]) -> bool {
-    matches!(alpn, METERED_ALPN | METERED_V2_ALPN)
+    alpn == METERED_ALPN
+}
+
+/// Whether bulk stream bodies on `alpn` carry the 1-byte raw/zstd codec prefix.
+/// Legacy `ALPN` (`baku/render/1`) keeps exact unprefixed raw bodies.
+pub(crate) fn compressed_bulk(alpn: &[u8]) -> bool {
+    alpn == METERED_ALPN || alpn == BSG1_ALPN
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +46,12 @@ pub enum SeedFailure {
     Timeout,
     Verification,
     Transfer,
+    NotFound,
+    Unauthorized,
+    RelayBudget,
 }
 impl SeedFailure {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::Grant,
         Self::Revoked,
         Self::Unreachable,
@@ -52,6 +59,9 @@ impl SeedFailure {
         Self::Timeout,
         Self::Verification,
         Self::Transfer,
+        Self::NotFound,
+        Self::Unauthorized,
+        Self::RelayBudget,
     ];
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -62,11 +72,13 @@ impl SeedFailure {
             Self::Timeout => "peer_timeout",
             Self::Verification => "invalid_proof",
             Self::Transfer => "transfer_failed",
+            Self::NotFound => "not_found",
+            Self::Unauthorized => "unauthorized",
+            Self::RelayBudget => "relay_budget",
         }
     }
 }
 
-pub const SWARM_ALPN: &[u8] = b"baku/render+swarm/1";
 pub const MAX_GRANT: usize = 40 << 10;
 
 /// Opt-in BSG1 extension of render v1. Only a connection that negotiated this
@@ -116,7 +128,7 @@ pub const VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 2 + 8 + 8;
 
 /// Largest accepted control payload, length prefix included.
-pub const MAX_CONTROL_FRAME: usize = 65_536;
+pub const MAX_CONTROL_FRAME: usize = ba_protocol::MAX_FRAME_BYTES;
 
 /// Largest accepted bulk header, length prefix excluded.
 pub const MAX_BULK_HEADER: usize = 512;
@@ -380,6 +392,8 @@ pub enum Message {
     Caps {
         /// Optional bounded suffix; older workers are selectable by ID.
         names: Option<(String, String)>,
+        /// Optional packed little-endian extension & target-triple capabilities suffix.
+        ext_caps: Option<ba_protocol::farm::ext::ExtCaps>,
         abi: Hash,
         profile: Hash,
         device: Device,
@@ -483,6 +497,99 @@ pub enum Message {
         recipe_sha256: Hash,
         logical_bytes: u64,
         expires_ms: u32,
+    },
+    /// In-DC remote Blood execution against an uploaded BRRB0001 bundle.
+    RemoteRun {
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    },
+    /// Remote run result descriptor (BRRR0001 payload follows via Receive).
+    RemoteRunDone {
+        offer: Id,
+        len: u64,
+        sha256: Hash,
+        chunk_table_root: Hash,
+    },
+    /// Explicit --pull-scene request for a pinned remote CAS manifest.
+    PullScene {
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+    },
+    /// Render offer whose scene bytes live only on remote worker CAS/P2P.
+    OfferRemote {
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        recipe_sha256: Hash,
+        logical_bytes: u64,
+        expires_ms: u32,
+    },
+    /// Per-lease BASIM001/BAFLUID1 delta slice for an already-staged base offer.
+    /// Carries only the slice manifest + per-frame sim extents (never the base .blend).
+    SimSlice {
+        offer: Id,
+        attempt: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    },
+    /// Worker acknowledgment that the delta sim slice for `attempt` is verified and staged.
+    SimSlicePrepared {
+        offer: Id,
+        attempt: Id,
+        manifest_sha256: Hash,
+    },
+    /// Home -> designated worker: fetch a URL extension directly, verify,
+    /// compile Blood source if needed, pack BAEXTB01 into CAS, and attach to `offer`.
+    ExtFetch {
+        req_id: Id,
+        offer: Id,
+        spec: Vec<u8>,
+    },
+    /// Worker -> Home: compiled/verified BAEXTB01 is pinned in worker CAS.
+    ExtReady {
+        req_id: Id,
+        id: String,
+        version: String,
+        target: String,
+        blake3: Hash,
+        len: u64,
+        manifest_descriptor: Vec<u8>,
+    },
+    /// Home -> sibling worker: ensure extension is cached locally (pulling via
+    /// the `SeedChunks` grant for `run` if missing) and attach to `offer`.
+    ExtStage {
+        run: Id,
+        req_id: Id,
+        offer: Id,
+        id: String,
+        blake3: Hash,
+        len: u64,
+        manifest_descriptor: Vec<u8>,
+    },
+    /// Worker -> Home: extension is installed and attached to the offer.
+    ExtStaged {
+        req_id: Id,
+        blake3: Hash,
+        peer_bytes: u64,
+    },
+    /// Home -> worker (intercepted in link.rs): install an independent
+    /// Home-signed P2P grant over an explicit chunk list (for cross-run CAS
+    /// input sharing and compiled extension fan-out).
+    SeedChunks {
+        run: Id,
+        grant: Vec<u8>,
+        chunks: Vec<u8>,
+    },
+    /// Canonical cluster locality announced by a peer.
+    Locality {
+        cluster_id: String,
     },
     Capacity {
         offer: Id,
@@ -643,6 +750,18 @@ impl Message {
             Self::SeedCredit { .. } => 40,
             Self::SeedBudget { .. } => 41,
             Self::SeedFallback { .. } => 42,
+            Self::RemoteRun { .. } => 43,
+            Self::RemoteRunDone { .. } => 44,
+            Self::PullScene { .. } => 45,
+            Self::OfferRemote { .. } => 46,
+            Self::SimSlice { .. } => 47,
+            Self::SimSlicePrepared { .. } => 48,
+            Self::ExtFetch { .. } => 49,
+            Self::ExtReady { .. } => 50,
+            Self::ExtStage { .. } => 51,
+            Self::ExtStaged { .. } => 52,
+            Self::SeedChunks { .. } => 53,
+            Self::Locality { .. } => 54,
         }
     }
 
@@ -696,6 +815,18 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         40 => "SeedCredit",
         41 => "SeedBudget",
         42 => "SeedFallback",
+        43 => "RemoteRun",
+        44 => "RemoteRunDone",
+        45 => "PullScene",
+        46 => "OfferRemote",
+        47 => "SimSlice",
+        48 => "SimSlicePrepared",
+        49 => "ExtFetch",
+        50 => "ExtReady",
+        51 => "ExtStage",
+        52 => "ExtStaged",
+        53 => "SeedChunks",
+        54 => "Locality",
         _ => return None,
     })
 }
@@ -1076,10 +1207,104 @@ fn validate(msg: &Message) -> Result<()> {
                 );
             }
         }
-        Message::Offer { manifest_len, .. } => {
+        Message::Offer { manifest_len, .. }
+        | Message::OfferRemote { manifest_len, .. }
+        | Message::PullScene { manifest_len, .. } => {
             if *manifest_len == 0 {
                 bail!("offer with an empty manifest");
             }
+        }
+        Message::RemoteRun {
+            manifest_len,
+            logical_bytes,
+            ..
+        }
+        | Message::SimSlice {
+            manifest_len,
+            logical_bytes,
+            ..
+        } => {
+            if *manifest_len == 0 {
+                bail!("remote run with an empty manifest");
+            }
+            if *logical_bytes == 0 {
+                bail!("remote run with an empty payload");
+            }
+        }
+        Message::RemoteRunDone { len, .. } => {
+            if *len == 0 {
+                bail!("remote run result without bytes");
+            }
+        }
+        Message::ExtFetch { spec, .. } => {
+            if spec.is_empty() || spec.len() > MAX_BULK_NODE as usize {
+                bail!("ext fetch with invalid spec of {} bytes", spec.len());
+            }
+        }
+        Message::ExtReady {
+            id,
+            target,
+            len,
+            manifest_descriptor,
+            ..
+        } => {
+            if id.is_empty() || target.is_empty() {
+                bail!("ext ready with an empty extension identity");
+            }
+            if *len == 0 || *len > ba_protocol::farm::MAX_SCENE_BYTES {
+                bail!("ext ready with invalid length {len}");
+            }
+            if manifest_descriptor.is_empty() || manifest_descriptor.len() > MAX_BULK_NODE as usize
+            {
+                bail!(
+                    "ext ready with invalid manifest descriptor of {} bytes",
+                    manifest_descriptor.len()
+                );
+            }
+        }
+        Message::ExtStage {
+            id,
+            len,
+            manifest_descriptor,
+            ..
+        } => {
+            if id.is_empty() {
+                bail!("ext stage with an empty extension id");
+            }
+            if *len == 0 || *len > ba_protocol::farm::MAX_SCENE_BYTES {
+                bail!("ext stage with invalid length {len}");
+            }
+            if manifest_descriptor.is_empty() || manifest_descriptor.len() > MAX_BULK_NODE as usize
+            {
+                bail!(
+                    "ext stage with invalid manifest descriptor of {} bytes",
+                    manifest_descriptor.len()
+                );
+            }
+        }
+        Message::ExtStaged { peer_bytes, .. } => {
+            if *peer_bytes > ba_protocol::farm::MAX_SCENE_BYTES {
+                bail!("ext staged peer bytes {peer_bytes} exceed the scene limit");
+            }
+        }
+        Message::SeedChunks { grant, chunks, .. } => {
+            if grant.is_empty() || grant.len() > MAX_GRANT {
+                bail!("seed chunks with invalid grant of {} bytes", grant.len());
+            }
+            if chunks.is_empty() || chunks.len() > MAX_BULK_NODE as usize {
+                bail!(
+                    "seed chunks with invalid chunks of {} bytes",
+                    chunks.len()
+                );
+            }
+        }
+        Message::Locality { cluster_id } => {
+            let parsed =
+                crate::locality::Locality::parse(cluster_id).context("invalid cluster locality")?;
+            ensure!(
+                parsed.cluster_id == *cluster_id,
+                "non-canonical cluster locality"
+            );
         }
         Message::Need { indices, .. } | Message::Receive { indices, .. } => {
             if indices.is_empty() || indices.len() > MAX_INDICES {
@@ -1264,6 +1489,7 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
         }
         Message::Caps {
             names,
+            ext_caps,
             abi,
             profile,
             device,
@@ -1278,6 +1504,13 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             if let Some((hostname, label)) = names {
                 e.bytes(hostname.as_bytes());
                 e.bytes(label.as_bytes());
+            } else if ext_caps.is_some() {
+                e.bytes(&[]);
+                e.bytes(&[]);
+            }
+            if let Some(caps) = ext_caps {
+                let packed = caps.encode_le();
+                e.bytes(&packed);
             }
         }
         Message::Ping { nonce, active } | Message::Pong { nonce, active } => {
@@ -1418,6 +1651,142 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.raw(recipe_sha256);
             e.u64v(*logical_bytes);
             e.u32v(*expires_ms);
+        }
+        Message::OfferRemote {
+            run,
+            offer,
+            manifest_sha256,
+            manifest_len,
+            recipe_sha256,
+            logical_bytes,
+            expires_ms,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+            e.raw(recipe_sha256);
+            e.u64v(*logical_bytes);
+            e.u32v(*expires_ms);
+        }
+        Message::SimSlice {
+            offer,
+            attempt,
+            manifest_sha256,
+            manifest_len,
+            logical_bytes,
+        } => {
+            e.raw(offer);
+            e.raw(attempt);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+            e.u64v(*logical_bytes);
+        }
+        Message::SimSlicePrepared {
+            offer,
+            attempt,
+            manifest_sha256,
+        } => {
+            e.raw(offer);
+            e.raw(attempt);
+            e.raw(manifest_sha256);
+        }
+        Message::ExtFetch {
+            req_id,
+            offer,
+            spec,
+        } => {
+            e.raw(req_id);
+            e.raw(offer);
+            e.bytes(spec);
+        }
+        Message::ExtReady {
+            req_id,
+            id,
+            version,
+            target,
+            blake3,
+            len,
+            manifest_descriptor,
+        } => {
+            e.raw(req_id);
+            e.bytes(id.as_bytes());
+            e.bytes(version.as_bytes());
+            e.bytes(target.as_bytes());
+            e.raw(blake3);
+            e.u64v(*len);
+            e.bytes(manifest_descriptor);
+        }
+        Message::ExtStage {
+            run,
+            req_id,
+            offer,
+            id,
+            blake3,
+            len,
+            manifest_descriptor,
+        } => {
+            e.raw(run);
+            e.raw(req_id);
+            e.raw(offer);
+            e.bytes(id.as_bytes());
+            e.raw(blake3);
+            e.u64v(*len);
+            e.bytes(manifest_descriptor);
+        }
+        Message::ExtStaged {
+            req_id,
+            blake3,
+            peer_bytes,
+        } => {
+            e.raw(req_id);
+            e.raw(blake3);
+            e.u64v(*peer_bytes);
+        }
+        Message::SeedChunks {
+            run,
+            grant,
+            chunks,
+        } => {
+            e.raw(run);
+            e.bytes(grant);
+            e.bytes(chunks);
+        }
+        Message::Locality { cluster_id } => e.bytes(cluster_id.as_bytes()),
+        Message::RemoteRun {
+            run,
+            offer,
+            manifest_sha256,
+            manifest_len,
+            logical_bytes,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
+            e.u64v(*logical_bytes);
+        }
+        Message::RemoteRunDone {
+            offer,
+            len,
+            sha256,
+            chunk_table_root,
+        } => {
+            e.raw(offer);
+            e.u64v(*len);
+            e.raw(sha256);
+            e.raw(chunk_table_root);
+        }
+        Message::PullScene {
+            run,
+            offer,
+            manifest_sha256,
+            manifest_len,
+        } => {
+            e.raw(run);
+            e.raw(offer);
+            e.raw(manifest_sha256);
+            e.u64v(*manifest_len);
         }
         Message::Capacity {
             offer,
@@ -1602,21 +1971,43 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             lease_ms: d.u32v()?,
             route_hints: d.bytes(MAX_ROUTE_HINTS)?,
         },
-        5 => Message::Caps {
-            abi: d.hash()?,
-            profile: d.hash()?,
-            device: device_from_code(d.u32v()?)?,
-            caps_rev: d.u64v()?,
-            credit: d.byte()?,
-            names: if d.remaining() == 0 {
-                None
+        5 => {
+            let abi = d.hash()?;
+            let profile = d.hash()?;
+            let device = device_from_code(d.u32v()?)?;
+            let caps_rev = d.u64v()?;
+            let credit = d.byte()?;
+            let (names, ext_caps) = if d.remaining() == 0 {
+                (None, None)
             } else {
-                Some((
-                    String::from_utf8(d.bytes(253)?)?,
-                    String::from_utf8(d.bytes(16)?)?,
-                ))
-            },
-        },
+                let hostname = String::from_utf8(d.bytes(253)?)?;
+                let label = String::from_utf8(d.bytes(16)?)?;
+                let ext_caps = if d.remaining() > 0 {
+                    let raw = d.bytes(MAX_CONTROL_FRAME)?;
+                    Some(
+                        ba_protocol::farm::ext::ExtCaps::decode_le(&raw)
+                            .map_err(anyhow::Error::msg)?,
+                    )
+                } else {
+                    None
+                };
+                let names = if hostname.is_empty() && label.is_empty() && ext_caps.is_some() {
+                    None
+                } else {
+                    Some((hostname, label))
+                };
+                (names, ext_caps)
+            };
+            Message::Caps {
+                names,
+                ext_caps,
+                abi,
+                profile,
+                device,
+                caps_rev,
+                credit,
+            }
+        }
         38 => Message::Bsg1Caps(crate::bsg::Capabilities {
             bsg1_schema_hash: d.hash()?,
             cycles_worker_version: d.u32v()?,
@@ -1655,6 +2046,82 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             reason: *SeedFailure::ALL
                 .get(d.u32v()? as usize)
                 .context("invalid fallback")?,
+        },
+        43 => Message::RemoteRun {
+            run: d.id()?,
+            offer: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+            logical_bytes: d.u64v()?,
+        },
+        44 => Message::RemoteRunDone {
+            offer: d.id()?,
+            len: d.u64v()?,
+            sha256: d.hash()?,
+            chunk_table_root: d.hash()?,
+        },
+        45 => Message::PullScene {
+            run: d.id()?,
+            offer: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+        },
+        46 => Message::OfferRemote {
+            run: d.id()?,
+            offer: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+            recipe_sha256: d.hash()?,
+            logical_bytes: d.u64v()?,
+            expires_ms: d.u32v()?,
+        },
+        47 => Message::SimSlice {
+            offer: d.id()?,
+            attempt: d.id()?,
+            manifest_sha256: d.hash()?,
+            manifest_len: d.u64v()?,
+            logical_bytes: d.u64v()?,
+        },
+        48 => Message::SimSlicePrepared {
+            offer: d.id()?,
+            attempt: d.id()?,
+            manifest_sha256: d.hash()?,
+        },
+        49 => Message::ExtFetch {
+            req_id: d.id()?,
+            offer: d.id()?,
+            spec: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        50 => Message::ExtReady {
+            req_id: d.id()?,
+            id: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            version: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            target: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            blake3: d.hash()?,
+            len: d.u64v()?,
+            manifest_descriptor: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        51 => Message::ExtStage {
+            run: d.id()?,
+            req_id: d.id()?,
+            offer: d.id()?,
+            id: String::from_utf8(d.bytes(MAX_CONTROL_FRAME)?)?,
+            blake3: d.hash()?,
+            len: d.u64v()?,
+            manifest_descriptor: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        52 => Message::ExtStaged {
+            req_id: d.id()?,
+            blake3: d.hash()?,
+            peer_bytes: d.u64v()?,
+        },
+        53 => Message::SeedChunks {
+            run: d.id()?,
+            grant: d.bytes(MAX_GRANT)?,
+            chunks: d.bytes(MAX_BULK_NODE as usize)?,
+        },
+        54 => Message::Locality {
+            cluster_id: String::from_utf8(d.bytes(crate::locality::MAX_CLUSTER_ID_LEN)?)?,
         },
         10 => Message::Ready {
             lane: d.byte()?,
@@ -2164,6 +2631,7 @@ mod tests {
             },
             Message::Caps {
                 names: None,
+                ext_caps: None,
                 abi: hash(4),
                 profile: hash(5),
                 device: Device::Cuda,
@@ -2264,6 +2732,82 @@ mod tests {
                 recipe_sha256: hash(11),
                 logical_bytes: 6_442_450_944,
                 expires_ms: 120_000,
+            },
+            Message::RemoteRun {
+                run: id(8),
+                offer: id(9),
+                manifest_sha256: hash(10),
+                manifest_len: 12_345,
+                logical_bytes: 6_442_450_944,
+            },
+            Message::RemoteRunDone {
+                offer: id(9),
+                len: 4096,
+                sha256: hash(10),
+                chunk_table_root: hash(11),
+            },
+            Message::PullScene {
+                run: id(8),
+                offer: id(9),
+                manifest_sha256: hash(10),
+                manifest_len: 12_345,
+            },
+            Message::OfferRemote {
+                run: id(8),
+                offer: id(9),
+                manifest_sha256: hash(10),
+                manifest_len: 12_345,
+                recipe_sha256: hash(11),
+                logical_bytes: 6_442_450_944,
+                expires_ms: 120_000,
+            },
+            Message::SimSlice {
+                offer: id(9),
+                attempt: id(21),
+                manifest_sha256: hash(10),
+                manifest_len: 4_096,
+                logical_bytes: 19_000_000,
+            },
+            Message::SimSlicePrepared {
+                offer: id(9),
+                attempt: id(21),
+                manifest_sha256: hash(10),
+            },
+            Message::ExtFetch {
+                req_id: id(50),
+                offer: id(9),
+                spec: vec![1, 2, 3, 4],
+            },
+            Message::ExtReady {
+                req_id: id(50),
+                id: "baku.test_ext".into(),
+                version: "1.0.0".into(),
+                target: "linux-x86_64".into(),
+                blake3: hash(51),
+                len: 4_096,
+                manifest_descriptor: vec![5; 64],
+            },
+            Message::ExtStage {
+                run: id(8),
+                req_id: id(50),
+                offer: id(9),
+                id: "baku.test_ext".into(),
+                blake3: hash(51),
+                len: 4_096,
+                manifest_descriptor: vec![5; 64],
+            },
+            Message::ExtStaged {
+                req_id: id(50),
+                blake3: hash(51),
+                peer_bytes: 4_096,
+            },
+            Message::SeedChunks {
+                run: id(52),
+                grant: vec![6; 128],
+                chunks: vec![7; 128],
+            },
+            Message::Locality {
+                cluster_id: "cloud:runpod:us-ks-2".into(),
             },
             Message::Decline {
                 offer: id(12),
@@ -2422,6 +2966,32 @@ mod tests {
     }
 
     #[test]
+    fn caps_ext_caps_suffix_roundtrips() {
+        for names in [None, Some(("node-1".to_owned(), "linux".to_owned()))] {
+            let msg = Message::Caps {
+                names,
+                ext_caps: Some(ba_protocol::farm::ext::ExtCaps {
+                    target: "linux-x86_64".into(),
+                    has_blood: true,
+                    installed: vec![ba_protocol::farm::ext::InstalledExt {
+                        id: "baku.test_ext".into(),
+                        version: "1.0.0".into(),
+                        blake3: hash(9),
+                    }],
+                }),
+                abi: hash(4),
+                profile: hash(5),
+                device: Device::Optix,
+                caps_rev: 1,
+                credit: 0,
+            };
+            let body = encode_body(&msg).expect("encode");
+            let decoded = decode_body(msg.tag(), &body).expect("decode");
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
     fn tag_map_is_gap_free_and_named() {
         let mut seen = vec![];
         for msg in sample() {
@@ -2434,10 +3004,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=42).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=54).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(43), None);
+        assert_eq!(tag_name(55), None);
     }
 
     #[test]
@@ -2576,6 +3146,19 @@ mod tests {
         for msg in sample() {
             let body = encode_body(&msg).expect("encode");
             assert!(body.len() <= MAX_CONTROL_FRAME - FRAME_HEADER_LEN);
+            assert_eq!(decode_body(msg.tag(), &body).expect("decode"), msg);
+        }
+        for reason in [
+            SeedFailure::NotFound,
+            SeedFailure::Unauthorized,
+            SeedFailure::RelayBudget,
+        ] {
+            let msg = Message::SeedFallback {
+                offer: id(9),
+                index: 4,
+                reason,
+            };
+            let body = encode_body(&msg).expect("encode");
             assert_eq!(decode_body(msg.tag(), &body).expect("decode"), msg);
         }
     }
@@ -2763,6 +3346,7 @@ mod tests {
             (
                 Message::Caps {
                     names: None,
+                    ext_caps: None,
                     abi: hash(4),
                     profile: hash(5),
                     device: Device::Cuda,
@@ -3165,6 +3749,7 @@ mod tests {
                     &mut sink,
                     &Message::Caps {
                         names: None,
+                        ext_caps: None,
                         abi: hash(1),
                         profile: hash(2),
                         device: Device::Cpu,

@@ -23,10 +23,49 @@ use std::{
 };
 
 const BOOT_S: u64 = 300;
-const CAPACITY_RETRY_BACKOFF: [Duration; 2] = [
+const CAPACITY_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_millis(500),
+    Duration::from_millis(1000),
     Duration::from_millis(1500),
+    Duration::from_millis(2000),
+    Duration::from_millis(2000),
 ];
+
+/// True when a provider refusal on a preset means that GPU SKU / preset is
+/// unavailable or out of stock and provisioning should advance immediately to
+/// the next preset in the ordered fallback list. Never masks billing, auth, or
+/// invalid-image errors.
+fn is_preset_fallback_refusal(code: u16, detail: Option<&str>) -> bool {
+    if is_transient_capacity_refusal(code, detail) {
+        return true;
+    }
+    if matches!(code, 400 | 404 | 409 | 422 | 429 | 503)
+        && let Some(d) = detail
+    {
+        let lower = d.to_ascii_lowercase();
+        let non_capacity = [
+            "fund", "balance", "credit", "billing", "payment", "unauthorized", "forbidden",
+            "api key", "invalid token", "invalid image",
+        ];
+        if non_capacity.iter().any(|w| lower.contains(w)) {
+            return false;
+        }
+        return [
+            "stock",
+            "capacity",
+            "unavailable",
+            "available",
+            "supply",
+            "no gpu",
+            "not found",
+            "no resources",
+            "insufficient",
+        ]
+        .iter()
+        .any(|w| lower.contains(w));
+    }
+    false
+}
 
 fn format_refusal(code: u16, detail: Option<&str>) -> String {
     match detail {
@@ -37,16 +76,20 @@ fn format_refusal(code: u16, detail: Option<&str>) -> String {
     }
 }
 
-/// Build up to 3 placement attempts (1 initial + up to 2 retries) for transient
-/// HTTP 400 capacity/placement refusals. When `allow_region_fallback` is true
-/// (i.e. no datacenter-pinned network volume), try any remaining fallback
-/// datacenters in the region preference and/or drop the first datacenter before
-/// retrying the initial placement with short backoff.
+/// Build placement attempts (at least 3: 1 initial + 2 retries, up to 6 when
+/// advancing across a multi-datacenter preference) for transient HTTP
+/// 400/429/503 capacity/placement refusals. When `allow_region_fallback` is
+/// true (i.e. no datacenter-pinned network volume), try any remaining fallback
+/// datacenters and advance past each leading datacenter in `initial` so a
+/// depleted or unhealthy host/DC is not immediately re-selected. Single-DC,
+/// unset-region, and volume-pinned presets retry `initial` with short backoff
+/// so the provider can pick another machine.
 fn capacity_retry_plans(
     initial: &[String],
     fallback: &[String],
     allow_region_fallback: bool,
 ) -> Vec<Vec<String>> {
+    const MIN_ATTEMPTS: usize = 3;
     const MAX_ATTEMPTS: usize = 1 + CAPACITY_RETRY_BACKOFF.len();
     let mut plans = vec![initial.to_vec()];
     if allow_region_fallback {
@@ -58,14 +101,14 @@ fn capacity_retry_plans(
         if !extra.is_empty() {
             plans.push(extra);
         }
-        if initial.len() > 1 {
-            let tail = initial[1..].to_vec();
+        for start in 1..initial.len() {
+            let tail = initial[start..].to_vec();
             if !plans.contains(&tail) {
                 plans.push(tail);
             }
         }
     }
-    while plans.len() < MAX_ATTEMPTS {
+    while plans.len() < MIN_ATTEMPTS {
         plans.push(initial.to_vec());
     }
     plans.truncate(MAX_ATTEMPTS);
@@ -73,8 +116,8 @@ fn capacity_retry_plans(
 }
 
 /// Execute a single reserved `create`, retrying ONLY on definitive, transient
-/// HTTP 400 capacity/placement refusals (never on unconfirmed `Err`, timeouts,
-/// or non-capacity refusals).
+/// HTTP 400/429/503 capacity/placement refusals (never on unconfirmed `Err`,
+/// timeouts, or non-capacity refusals).
 fn create_with_capacity_retry(
     plans: &[Vec<String>],
     backoff: &[Duration],
@@ -88,7 +131,7 @@ fn create_with_capacity_retry(
             Creation::Refused { code, detail }
                 if idx + 1 < total && is_transient_capacity_refusal(code, detail.as_deref()) =>
             {
-                if let Some(&delay) = backoff.get(idx)
+                if let Some(&delay) = backoff.get(idx).or_else(|| backoff.last())
                     && !delay.is_zero()
                 {
                     sleep(delay);
@@ -106,29 +149,120 @@ fn installed() -> Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
 }
 
-fn admin(g: &Globals, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new(installed()?.with_file_name(if cfg!(windows) {
+fn daemon_exe() -> Result<std::path::PathBuf> {
+    Ok(installed()?.with_file_name(if cfg!(windows) {
         "ba-daemon.exe"
     } else {
         "ba-daemon"
-    }));
-    let output = cmd
-        .arg("--farm-admin")
+    }))
+}
+
+fn admin(g: &Globals, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(daemon_exe()?);
+    cmd.arg("--farm-admin")
         .args(args)
         .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
         .env_remove("BAKU_TOKEN")
         .env_remove("BAKU_JOIN_TOKEN")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
+        .stderr(Stdio::piped());
+    // When `invite` launches a Home broker on this machine, forward Home's
+    // captured cloud keys so Home can also broker paired LAN-peer requests.
+    if args.first() == Some(&"invite") {
+        super::apply_captured_keys(&mut cmd);
+    }
+    let output = cmd.output().context("spawning ba-daemon --farm-admin")?;
+    if !output.status.success() {
+        let verb = args.first().copied().unwrap_or("request");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "farm broker refused '{verb}' (status {}); check the session, relay policy, identity and worker readiness",
+                output.status
+            );
+        }
+        bail!(
+            "farm broker refused '{verb}' (status {}): {detail}",
+            output.status
+        );
+    }
     ensure!(
-        output.status.success() && output.stdout.len() <= 16384,
-        "farm broker refused the request; check the session, relay policy, identity and worker readiness"
+        output.stdout.len() <= 16384,
+        "farm broker reply exceeded expected size"
     );
     Ok(String::from_utf8(output.stdout)
         .map_err(|_| anyhow::anyhow!("invalid private broker reply"))?
         .trim()
         .to_owned())
+}
+
+/// Query paired Home's strictly non-secret cloud provider catalog over `BCB1`.
+pub(super) fn remote_catalog(
+    g: &Globals,
+) -> Result<ba_protocol::farm::cloud_broker::ProviderCatalog> {
+    let output = Command::new(daemon_exe()?)
+        .args(["--farm-admin", "cloud-providers"])
+        .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_JOIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!(
+            "{}",
+            if err.is_empty() {
+                "failed to query paired Home cloud providers".to_owned()
+            } else {
+                err
+            }
+        );
+    }
+    ba_protocol::farm::cloud_broker::ProviderCatalog::decode_le(&output.stdout)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Register a one-shot `BCB1`-encoded `CloudSelection` with the local paired
+/// worker broker and return its 32-hex operation permit ID.
+pub(super) fn prepare_remote_forward(
+    g: &Globals,
+    selection: &ba_protocol::farm::cloud_broker::CloudSelection,
+) -> Result<String> {
+    let encoded = selection.encode_le().map_err(anyhow::Error::msg)?;
+    let mut child = Command::new(daemon_exe()?)
+        .args(["--farm-admin", "cloud-forward-prepare"])
+        .env("BAKU_RUNTIME_DIR", crate::session::runtime_root(g))
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_JOIN_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&encoded)?;
+        stdin.flush()?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!(
+            "{}",
+            if err.is_empty() {
+                "failed to prepare forwarded cloud render on paired worker broker".to_owned()
+            } else {
+                err
+            }
+        );
+    }
+    let id = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("invalid cloud-forward permit"))?
+        .trim()
+        .to_owned();
+    ensure!(hex_id(&id), "invalid cloud-forward permit");
+    Ok(id)
 }
 fn hex_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
@@ -224,17 +358,39 @@ fn claim(store: &Store, row: &Instance) -> Result<Option<File>> {
     lock_file(&store.directory().join(format!("{}.use", row.tag)))
 }
 
-fn cost<'a>(
-    s: &'a Selection,
+/// Resolve the ordered preset candidate list for `s`: explicit
+/// comma-separated `--preset a,b,c` when given, else provider's
+/// `default_presets`. Every candidate is validated against `c.presets`.
+pub(super) fn preset_candidates(c: &Config, s: &Selection) -> Result<Vec<String>> {
+    let list = if !s.preset.is_empty() {
+        super::parse_preset_list(&s.preset)?
+    } else if !c.default_presets.is_empty() {
+        c.default_presets.clone()
+    } else {
+        bail!("missing --preset (and provider '{}' has no default_presets); see ba farm --help", s.provider);
+    };
+    for name in &list {
+        ensure!(
+            c.presets.contains_key(name),
+            "unknown provider preset '{name}' for provider '{}'",
+            s.provider
+        );
+    }
+    Ok(list)
+}
+
+fn cost_for<'a>(
+    s: &Selection,
     session: &'a str,
+    preset_name: &'a str,
     c: &Config,
     render: bool,
     count: u32,
 ) -> Result<Request<'a>> {
     let preset = c
         .presets
-        .get(&s.preset)
-        .context("unknown provider preset")?;
+        .get(preset_name)
+        .with_context(|| format!("unknown provider preset '{preset_name}'"))?;
     let keep_warm_s = s
         .keep
         .unwrap_or(if render { 0 } else { c.limits.idle_shutdown_s });
@@ -244,7 +400,7 @@ fn cost<'a>(
     );
     Ok(Request {
         session,
-        preset: &s.preset,
+        preset: preset_name,
         count,
         rate_micro: micro(&preset.max_usd_per_hour)?,
         keep_warm_s,
@@ -264,19 +420,30 @@ fn pending_stale(row: &Instance, now: u64) -> bool {
 }
 
 fn preflight(s: &Selection, session: &str, c: &Config, store: &Store) -> Result<(Plan, u32)> {
+    let candidates = preset_candidates(c, s)?;
     let reusable = reuse::reusable(
         &store.ledger.instances,
         session,
-        &s.preset,
+        &candidates,
         s.count,
         now_secs(),
         |row| Ok::<_, anyhow::Error>(claim(store, row)?.map(|file| (file, 0))),
     )?;
     let count = s.count - reusable.len() as u32;
-    let plan = store
-        .ledger
-        .plan(c.policy()?, cost(s, session, c, true, count)?)?;
-    Ok((plan, count))
+    let policy = c.policy()?;
+    // Succeed preflight if at least one ordered preset candidate fits the
+    // ledger policy/budget (using the first fitting candidate for the plan).
+    let mut last_err = None;
+    for preset_name in &candidates {
+        match store
+            .ledger
+            .plan(policy, cost_for(s, session, preset_name, c, true, count)?)
+        {
+            Ok(plan) => return Ok((plan, count)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap().into())
 }
 
 fn configured_cloud_region() -> Option<String> {
@@ -305,12 +472,12 @@ fn configured_cloud_region() -> Option<String> {
     None
 }
 
-fn effective_preset(c: &Config, s: &Selection) -> Result<super::Preset> {
+fn effective_preset_named(c: &Config, s: &Selection, preset_name: &str) -> Result<super::Preset> {
     let mut preset = c
         .presets
-        .get(&s.preset)
+        .get(preset_name)
         .cloned()
-        .context("unknown provider preset")?;
+        .with_context(|| format!("unknown provider preset '{preset_name}'"))?;
     if let Some(region) = s.region.clone().or_else(configured_cloud_region) {
         if c.adapter.supports_region_override() {
             preset.region = region;
@@ -328,27 +495,40 @@ fn effective_preset(c: &Config, s: &Selection) -> Result<super::Preset> {
     Ok(preset)
 }
 
-pub(super) fn preset_is_gpu(g: &Globals, s: &Selection) -> Result<bool> {
-    let (c, _store) = registry::open(g, &s.provider, false)?;
-    let preset = effective_preset(&c, s)?;
-    Ok(preset.vram_gb > 0)
+fn effective_presets(c: &Config, s: &Selection) -> Result<Vec<(String, super::Preset)>> {
+    let names = preset_candidates(c, s)?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let preset = effective_preset_named(c, s, &name)?;
+        out.push((name, preset));
+    }
+    Ok(out)
+}
+
+pub(super) fn preset_is_gpu(s: &Selection) -> Result<bool> {
+    let (c, _store) = registry::open(&s.provider, false)?;
+    let list = effective_presets(&c, s)?;
+    Ok(list.iter().any(|(_, p)| p.vram_gb > 0))
 }
 
 pub(super) fn new_instance_plan(g: &Globals, s: &Selection) -> Result<(u32, bool)> {
-    let (c, store) = registry::open(g, &s.provider, false)?;
-    let preset = effective_preset(&c, s)?;
+    let (c, store) = registry::open(&s.provider, false)?;
+    let list = effective_presets(&c, s)?;
     let (_plan, count) = preflight(s, &g.session_name(), &c, &store)?;
-    Ok((count, !preset.volume_id.is_empty()))
+    Ok((count, list.first().is_some_and(|(_, p)| !p.volume_id.is_empty())))
 }
 
 pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
-    let (c, store) = registry::open(g, &s.provider, false)?;
-    let preset = effective_preset(&c, s)?;
+    let (c, store) = registry::open(&s.provider, false)?;
+    let list = effective_presets(&c, s)?;
+    let (first_name, preset) = list.first().context("empty preset list")?;
     let (plan, count) = preflight(s, &g.session_name(), &c, &store)?;
+    let preset_names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     let mut out = json!({
         "dry_run": true,
         "provider": s.provider,
-        "preset": s.preset,
+        "preset": if preset_names.len() == 1 { first_name.clone() } else { preset_names.join(",") },
+        "presets": preset_names,
         "new": count,
         "reusable_if_ready": s.count - count,
         "reservation": plan,
@@ -360,6 +540,9 @@ pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
     if !preset.volume_id.is_empty() {
         out["volume_id"] = json!(preset.volume_id);
         out["volume_mount"] = json!(preset.volume_mount);
+    }
+    if let Some(image) = &s.image {
+        out["image"] = json!(image);
     }
     Ok(out)
 }
@@ -377,15 +560,180 @@ fn settled(status: Presence, listed: bool, observed: bool, age: u64) -> bool {
         }
 }
 
-fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
-    let api = api(c)?;
-    let ns = &c.namespace;
-    let listing = api.list(ns, &row.tag);
+/// Minimal broker operations used by `retire` / `reconcile` so cleanup can be
+/// exercised deterministically in unit and Tear tests without duplicating logic.
+pub trait BrokerOps {
+    fn inspect(&self, invite: &str) -> Result<String>;
+    fn revoke(&self, invite: &str) -> Result<()>;
+    fn report_health(&self, invite: &str, verdict: &str);
+}
+
+/// Minimal provider operations used by `destroy` / `reconcile`.
+pub trait ProviderOps {
+    fn list(&self, namespace: &str, tag: &str) -> Result<Vec<String>>;
+    fn status(&self, namespace: &str, id: &str, tag: &str) -> Result<Presence>;
+    fn terminate(&self, namespace: &str, id: &str) -> Result<()>;
+    fn health(&self, namespace: &str, id: &str, tag: &str) -> Option<super::adapter::Health>;
+    fn validate_recovered_id(&self, id: &str) -> Result<()>;
+}
+
+struct DaemonBroker<'a>(&'a Globals);
+
+impl BrokerOps for DaemonBroker<'_> {
+    fn inspect(&self, invite: &str) -> Result<String> {
+        inspect(self.0, invite)
+    }
+    fn revoke(&self, invite: &str) -> Result<()> {
+        admin(self.0, &["revoke", invite]).map(|_| ())
+    }
+    fn report_health(&self, invite: &str, verdict: &str) {
+        let _ = admin(self.0, &["health", invite, verdict]);
+    }
+}
+
+struct LiveProvider<'a>(&'a Config);
+
+impl ProviderOps for LiveProvider<'_> {
+    fn list(&self, namespace: &str, tag: &str) -> Result<Vec<String>> {
+        api(self.0)?.list(namespace, tag)
+    }
+    fn status(&self, namespace: &str, id: &str, tag: &str) -> Result<Presence> {
+        api(self.0)?.status(namespace, id, tag)
+    }
+    fn terminate(&self, namespace: &str, id: &str) -> Result<()> {
+        api(self.0)?.terminate(namespace, id)
+    }
+    fn health(&self, namespace: &str, id: &str, tag: &str) -> Option<super::adapter::Health> {
+        api(self.0).ok().map(|c| c.health(namespace, id, tag))
+    }
+    fn validate_recovered_id(&self, id: &str) -> Result<()> {
+        ensure!(
+            !id.contains(key(&self.0.api_key_env)?),
+            "invalid recovered ID"
+        );
+        Ok(())
+    }
+}
+
+/// Check whether a live process currently holds `<tag>.use` without creating
+/// a new lock file when none exists.
+fn use_lock_held(store: &Store, tag: &str) -> Result<bool> {
+    let path = store.directory().join(format!("{tag}.use"));
+    if !path.exists() && !path.is_symlink() {
+        return Ok(false);
+    }
+    Ok(lock_file(&path)?.is_none())
+}
+
+/// Remove `<tag>.use` only when it exists and no live process holds it.
+fn remove_unheld_use_lock(store: &Store, tag: &str) {
+    let path = store.directory().join(format!("{tag}.use"));
+    if !path.exists() && !path.is_symlink() {
+        return;
+    }
+    if let Ok(Some(guard)) = lock_file(&path) {
+        let _ = std::fs::remove_file(&path);
+        drop(guard);
+    }
+}
+
+/// Remove any orphaned, unheld `ba-<provider_id>-*.use` lock files left behind
+/// by cleared or aborted reservations belonging to this provider.
+fn prune_orphaned_use_locks(store: &Store) {
+    let prefix = format!("ba-{}-", store.ledger.provider_id);
+    let Ok(entries) = std::fs::read_dir(store.directory()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(tag) = name.strip_suffix(".use") else {
+            continue;
+        };
+        if !tag.starts_with(&prefix) {
+            continue;
+        }
+        if store.ledger.instances.iter().any(|r| r.tag == tag) {
+            continue;
+        }
+        remove_unheld_use_lock(store, tag);
+    }
+}
+
+/// Whether a broker revocation error definitively confirms the grant/invite or
+/// its owning session is already absent (making grant cleanup idempotent).
+fn is_grant_absent_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    if lower.contains("spawning ba-daemon") || lower.contains("command not found") {
+        return false;
+    }
+    [
+        "unknown worker or invite",
+        "unknown invite",
+        "invite not found",
+        "grant not found",
+        "already revoked",
+        "session no longer exists",
+        "unknown session",
+        "not found",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Confirm that `invite` is no longer held by the Home broker, treating
+/// already-gone, not-found, already-revoked, and missing-session responses as
+/// idempotently clean while preserving genuine broker/transport errors.
+fn revoke_grant(broker: &dyn BrokerOps, invite: &str) -> Result<()> {
+    match broker.inspect(invite) {
+        Ok(state) if state == "gone" => Ok(()),
+        Ok(_) => match broker.revoke(invite) {
+            Ok(()) => Ok(()),
+            Err(rev_err) if is_grant_absent_error(&rev_err) => Ok(()),
+            Err(rev_err) => {
+                // The invite may have expired or been revoked concurrently
+                // between inspect and revoke (live broker returns Rejected).
+                if broker.inspect(invite).is_ok_and(|s| s == "gone") {
+                    Ok(())
+                } else {
+                    Err(rev_err).context(format!("broker revoke for invite {invite}"))
+                }
+            }
+        },
+        Err(insp_err) => match broker.revoke(invite) {
+            Ok(()) => Ok(()),
+            Err(rev_err) if is_grant_absent_error(&rev_err) => Ok(()),
+            Err(rev_err) => bail!(
+                "broker inspect for invite {invite} failed ({insp_err:#}); revoke failed ({rev_err:#})"
+            ),
+        },
+    }
+}
+
+enum DestroyOutcome {
+    Confirmed,
+    Pending(String),
+}
+
+fn destroy_with(
+    provider: &dyn ProviderOps,
+    ns: &str,
+    store: &mut Store,
+    row: &Instance,
+    explicit: bool,
+    now: u64,
+) -> Result<DestroyOutcome> {
+    let listing = provider.list(ns, &row.tag);
     // Pagination or a temporary list failure cannot prevent us from issuing
     // a verified delete for an ID we already know. Keep the liability until
     // the complete list is available to rule out a second matching instance.
-    let complete = listing.is_ok();
-    let mut ids = listing.unwrap_or_default();
+    let (mut ids, list_err) = match listing {
+        Ok(ids) => (ids, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    let complete = list_err.is_none();
     let listed = ids.len();
     if let Some(id) = &row.id
         && !ids.contains(id)
@@ -393,18 +741,43 @@ fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
         ids.push(id.clone());
     }
     if ids.is_empty() {
-        // No acknowledgement: an eventually consistent list may miss the instance.
-        // Never replay the POST or substitute a different launch.
-        // With no acknowledgement at all retain the full charge through
-        // the provider deadline and stop allowance, even if a list is empty.
-        return Ok(complete && now_secs() >= row.expires_at.saturating_add(120));
+        if let Some(err) = list_err {
+            return Err(err).context(format!("provider list failed for tag {}", row.tag));
+        }
+        // Unacknowledged create (id: None) and the provider returned a complete
+        // empty listing (0 live pods matching tag). Never clear while a live
+        // process still holds <tag>.use. An explicit operator reconcile/down
+        // clears immediately once confirmed absent; automatic background/acquire
+        // checks wait out BOOT_S (matching settled()) so an in-flight indexing
+        // delay cannot trigger a duplicate POST right after a lost response.
+        if use_lock_held(store, &row.tag)? {
+            return Ok(DestroyOutcome::Pending(
+                "unacknowledged reservation still has an active .use lock".to_owned(),
+            ));
+        }
+        let age = now.saturating_sub(row.started_at);
+        let past_grace =
+            age >= BOOT_S || (row.expires_at != 0 && now >= row.expires_at.saturating_add(120));
+        if explicit || past_grace {
+            return Ok(DestroyOutcome::Confirmed);
+        }
+        return Ok(DestroyOutcome::Pending(format!(
+            "unacknowledged create (id=null) absent from provider list; waiting {}s indexing grace (run ba farm reconcile to clear now)",
+            BOOT_S.saturating_sub(age)
+        )));
+    }
+    let mut pending_reasons = Vec::new();
+    if let Some(err) = list_err {
+        pending_reasons.push(format!("initial provider list failed: {err:#}"));
     }
     let mut done = complete;
     for (index, id) in ids.into_iter().enumerate() {
-        let status = api.status(ns, &id, &row.tag)?;
+        let status = provider
+            .status(ns, &id, &row.tag)
+            .with_context(|| format!("provider status failed for {id}"))?;
         if status == Presence::Live {
             if row.id.is_none() || !row.observed_live {
-                ensure!(!id.contains(key(&c.api_key_env)?), "invalid recovered ID");
+                provider.validate_recovered_id(&id)?;
                 let entry = store
                     .ledger
                     .instances
@@ -422,54 +795,133 @@ fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
                 // the recovered ID before it can vanish from list results.
                 store.save()?;
             }
-            api.terminate(ns, &id)?;
-            done &= api.status(ns, &id, &row.tag)? != Presence::Live;
+            provider
+                .terminate(ns, &id)
+                .with_context(|| format!("provider terminate failed for {id}"))?;
+            let after = provider
+                .status(ns, &id, &row.tag)
+                .with_context(|| format!("provider post-terminate status failed for {id}"))?;
+            if after == Presence::Live {
+                done = false;
+                pending_reasons.push(format!("instance {id} still live after terminate"));
+            }
         } else {
-            done &= settled(
-                status,
-                index < listed,
-                row.observed_live,
-                now_secs().saturating_sub(row.started_at),
-            );
+            let age = now.saturating_sub(row.started_at);
+            if !settled(status, index < listed, row.observed_live, age) {
+                done = false;
+                pending_reasons.push(format!(
+                    "instance {id} not yet settled (status={status:?}, listed={}, observed_live={}, age={age}s)",
+                    index < listed,
+                    row.observed_live
+                ));
+            }
         }
+    }
+    if !done {
+        return Ok(DestroyOutcome::Pending(pending_reasons.join(", ")));
     }
     // Always confirm against a fresh, complete list. Even an initially empty
     // list can be stale: a known ID may have returned Live and triggered DELETE.
-    Ok(done && api.list(ns, &row.tag)?.is_empty())
+    let remaining = provider
+        .list(ns, &row.tag)
+        .with_context(|| format!("provider confirmation list failed for tag {}", row.tag))?;
+    if !remaining.is_empty() {
+        return Ok(DestroyOutcome::Pending(format!(
+            "provider still lists matching instance(s): {}",
+            remaining.join(", ")
+        )));
+    }
+    Ok(DestroyOutcome::Confirmed)
 }
 
 fn retire(g: &Globals, store: &mut Store, c: &Config, tag: &str) -> Result<()> {
+    retire_with(
+        &DaemonBroker(g),
+        &LiveProvider(c),
+        &c.namespace,
+        store,
+        tag,
+        false,
+        now_secs(),
+    )
+}
+
+fn retire_with(
+    broker: &dyn BrokerOps,
+    provider: &dyn ProviderOps,
+    ns: &str,
+    store: &mut Store,
+    tag: &str,
+    explicit: bool,
+    now: u64,
+) -> Result<()> {
     let Some(row) = store.ledger.instances.iter_mut().find(|r| r.tag == tag) else {
+        remove_unheld_use_lock(store, tag);
         return Ok(());
     };
     row.retiring = true;
     let row = row.clone();
     store.save()?;
-    let revoked = inspect(g, &row.invite).is_ok_and(|state| state == "gone")
-        || admin(g, &["revoke", &row.invite]).is_ok();
+    let revoke_res = revoke_grant(broker, &row.invite);
     // Loss of contact with the broker must not prevent an independent API delete.
-    let terminal = destroy(c, store, &row)?;
+    let destroy_res = destroy_with(provider, ns, store, &row, explicit, now);
+    let mut reasons = Vec::new();
+    if let Err(err) = revoke_res {
+        reasons.push(format!("grant cleanup failed: {err:#}"));
+    }
+    match destroy_res {
+        Ok(DestroyOutcome::Confirmed) => {}
+        Ok(DestroyOutcome::Pending(why)) => reasons.push(why),
+        Err(err) => reasons.push(format!("provider cleanup failed: {err:#}")),
+    }
     ensure!(
-        terminal && revoked,
-        "cloud termination still pending; run ba farm reconcile"
+        reasons.is_empty(),
+        "cloud termination still pending for {tag}: {}; run ba farm reconcile",
+        reasons.join("; ")
     );
-    store.ledger.release(tag, now_secs())?;
+    store.ledger.release(tag, now)?;
     store.save()?;
-    let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
+    remove_unheld_use_lock(store, tag);
     Ok(())
 }
 
 fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) -> Result<()> {
-    let mut failed = false;
+    reconcile_with(
+        &DaemonBroker(g),
+        &LiveProvider(c),
+        &c.namespace,
+        store,
+        all,
+        live,
+        false,
+        &now_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_with(
+    broker: &dyn BrokerOps,
+    provider: &dyn ProviderOps,
+    ns: &str,
+    store: &mut Store,
+    all: bool,
+    live: bool,
+    explicit: bool,
+    now_fn: &dyn Fn() -> u64,
+) -> Result<()> {
+    let mut failures = Vec::new();
     for row in store.ledger.instances.clone() {
-        let now = now_secs();
+        let now = now_fn();
+        // Never kill an actively progressing (busy or locally claimed) pod due
+        // to an arbitrary wall-clock lifetime ceiling: active pods are governed
+        // strictly by progress-based liveness, idle_shutdown_s (when idle), and
+        // explicit cost caps (--max-usd / --max-total-usd / --max-usd-per-hour).
         let mut remove = all
             || row.retiring
             || row.id.is_none()
-            || now >= row.expires_at
             || now < row.last_active;
         if !remove {
-            match inspect(g, &row.invite).as_deref() {
+            match broker.inspect(&row.invite).as_deref() {
                 Ok(state @ ("idle" | "busy")) => {
                     // An explicit --invite job holds the grant, not a provider
                     // file lock. Its active lease is not idle time either.
@@ -495,10 +947,9 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                     // unclaimed survivor still obeys its idle/hard deadline.
                     let mut dead = false;
                     if let Some(id) = &row.id
-                        && let Ok(client) = api(c)
+                        && let Some(verdict) = provider.health(ns, id, &row.tag)
                     {
-                        let verdict = client.health(&c.namespace, id, &row.tag);
-                        let _ = admin(g, &["health", &row.invite, verdict.as_str()]);
+                        broker.report_health(&row.invite, verdict.as_str());
                         dead = matches!(
                             verdict,
                             super::adapter::Health::Unhealthy | super::adapter::Health::Terminated
@@ -514,9 +965,12 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                         claim(store, &row)?.is_some() && (pending_stale(&row, now) || row.due(now));
                 }
                 Ok(_) => remove = true,
-                Err(_) => {
+                Err(err) => {
                     // An inaccessible broker is not a confirmed lost grant.
-                    failed = true;
+                    failures.push(format!(
+                        "{}: broker inspect for invite {} failed: {err:#}",
+                        row.tag, row.invite
+                    ));
                     remove = row.due(now) && claim(store, &row)?.is_some();
                 }
             }
@@ -525,7 +979,7 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
             && !remove
             && let Some(id) = &row.id
         {
-            match api(c)?.status(&c.namespace, id, &row.tag) {
+            match provider.status(ns, id, &row.tag) {
                 Ok(Presence::Live) => {
                     if !row.observed_live {
                         let entry = store
@@ -541,31 +995,55 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                 Ok(Presence::Missing)
                     if !row.observed_live && now.saturating_sub(row.started_at) < BOOT_S =>
                 {
-                    failed = true
+                    failures.push(format!(
+                        "{}: instance {id} missing before first live poll (age {}s < {BOOT_S}s)",
+                        row.tag,
+                        now.saturating_sub(row.started_at)
+                    ));
                 }
                 Ok(Presence::Missing | Presence::Terminal) => remove = true,
-                Err(_) => failed = true,
+                Err(err) => failures.push(format!(
+                    "{}: provider status for {id} failed: {err:#}",
+                    row.tag
+                )),
             }
         }
-        if remove && retire(g, store, c, &row.tag).is_err() {
-            failed = true;
+        if remove
+            && let Err(err) = retire_with(broker, provider, ns, store, &row.tag, explicit, now_fn())
+        {
+            failures.push(format!("{}: {err:#}", row.tag));
         }
     }
+    prune_orphaned_use_locks(store);
     ensure!(
-        !failed,
-        "provider or grant cleanup unconfirmed; reservations retained, run ba farm reconcile"
+        failures.is_empty(),
+        "provider or grant cleanup unconfirmed; reservations retained, run ba farm reconcile ({})",
+        failures.join("; ")
     );
     Ok(())
 }
 
 pub(super) fn control(g: &Globals, name: &str, verb: &str) -> Result<Value> {
-    let (c, mut store) = registry::open(g, name, verb != "status")?;
-    if verb != "status" && !store.ledger.instances.is_empty() {
-        // A failed restart must not prevent the operator from returning machines.
-        let watcher = start_watcher(g, name, &c);
-        reconcile(g, &mut store, &c, verb == "down", true)?;
+    let (c, mut store) = registry::open(name, verb != "status")?;
+    if verb != "status" {
         if !store.ledger.instances.is_empty() {
-            watcher?;
+            // A failed restart must not prevent the operator from returning machines.
+            let watcher = start_watcher(g, name, &c);
+            reconcile_with(
+                &DaemonBroker(g),
+                &LiveProvider(&c),
+                &c.namespace,
+                &mut store,
+                verb == "down",
+                true,
+                true,
+                &now_secs,
+            )?;
+            if !store.ledger.instances.is_empty() {
+                watcher?;
+            }
+        } else {
+            prune_orphaned_use_locks(&store);
         }
     }
     // The ledger is a provider-specific liability, not a live roster.
@@ -641,7 +1119,7 @@ fn start_watcher(g: &Globals, name: &str, c: &Config) -> Result<()> {
 }
 
 pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
-    let ownership = lock_file(&registry::watcher_lock(g, name)?)?;
+    let ownership = lock_file(&registry::watcher_lock(name)?)?;
     std::io::stdout().write_all(&[1])?;
     std::io::stdout().flush()?;
     let Some(ownership) = ownership else {
@@ -650,7 +1128,7 @@ pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
     let mut next = Instant::now();
     loop {
         {
-            let (c, mut store) = registry::open(g, name, true)?;
+            let (c, mut store) = registry::open(name, true)?;
             let live = Instant::now() >= next;
             if live {
                 next = Instant::now() + Duration::from_secs(30);
@@ -667,10 +1145,11 @@ pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
 
 /// OS locks disappear on client death. While held, idle expiry cannot interrupt
 /// staging or publication. Hard expiry always wins. Drop starts the warm clock.
-pub(super) struct Lease<'a> {
+pub(crate) struct Lease<'a> {
     globals: &'a Globals,
     selection: &'a Selection,
     pub(super) ids: Vec<String>,
+    pub(super) presets: Vec<String>,
     claims: Vec<File>,
     created: Vec<String>,
     committed: bool,
@@ -678,11 +1157,19 @@ pub(super) struct Lease<'a> {
 }
 impl Lease<'_> {
     pub(super) fn summary(&self) -> Value {
-        json!({"provider":self.selection.provider,"created":self.created.len(),
-            "reused":self.ids.len()-self.created.len(),"invites":self.ids})
+        let mut out = json!({
+            "provider": self.selection.provider,
+            "created": self.created.len(),
+            "reused": self.ids.len() - self.created.len(),
+            "invites": self.ids,
+        });
+        if !self.presets.is_empty() {
+            out["presets"] = json!(self.presets);
+        }
+        out
     }
     fn finish(&self) -> Result<()> {
-        let (c, mut store) = registry::open(self.globals, &self.selection.provider, true)?;
+        let (c, mut store) = registry::open(&self.selection.provider, true)?;
         let now = now_secs();
         let mut tags = Vec::new();
         for row in &mut store.ledger.instances {
@@ -693,7 +1180,7 @@ impl Lease<'_> {
                 if self.created.contains(&row.tag) {
                     tags.push(row.tag.clone());
                 }
-            } else if self.keep == 0 || now >= row.expires_at {
+            } else if self.keep == 0 {
                 tags.push(row.tag.clone());
             } else {
                 row.keep_warm_s = self.keep;
@@ -721,10 +1208,20 @@ impl Drop for Lease<'_> {
 }
 
 pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Result<Lease<'a>> {
+    acquire_inner(g, s, render, None)
+}
+
+fn acquire_inner<'a>(
+    g: &'a Globals,
+    s: &'a Selection,
+    render: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Lease<'a>> {
     let mut lease = Lease {
         globals: g,
         selection: s,
         ids: Vec::new(),
+        presets: Vec::new(),
         claims: Vec::new(),
         created: Vec::new(),
         committed: false,
@@ -733,7 +1230,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
     let session = g.session_name();
     {
         // Declared after the lease so rollback always runs after this lock is released.
-        let (c, mut store) = registry::open(g, &s.provider, true)?;
+        let (c, mut store) = registry::open(&s.provider, true)?;
         if let Err(error) = preflight(s, &session, &c, &store) {
             // A different session's revoked or expired row can fill the
             // last slot. Settle it before retrying admission. Never subtract
@@ -754,15 +1251,15 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
             // same transaction, before inviting or provisioning any worker.
         }
         let policy = c.policy()?;
-        let resolved_preset = effective_preset(&c, s)?;
-        let preset = &resolved_preset;
+        let ordered_presets = effective_presets(&c, s)?;
+        let preset_names: Vec<String> = ordered_presets.iter().map(|(n, _)| n.clone()).collect();
         start_watcher(g, &s.provider, &c)?;
         reconcile(g, &mut store, &c, false, true)?;
         let mut gone = Vec::new();
         let candidates = reuse::reusable(
             &store.ledger.instances,
             &session,
-            &s.preset,
+            &preset_names,
             s.count,
             now_secs(),
             |row| -> Result<_> {
@@ -784,24 +1281,15 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
             lease.ids.push(invite);
         }
         let count = s.count - lease.ids.len() as u32;
-        let req = cost(s, &session, &c, render, count)?;
-        lease.keep = req.keep_warm_s;
-        let plan = store.ledger.plan(policy, req)?;
+        let keep_warm_s = s
+            .keep
+            .unwrap_or(if render { 0 } else { c.limits.idle_shutdown_s });
+        ensure!(
+            render || keep_warm_s > 0,
+            "farm up needs a positive idle duration"
+        );
+        lease.keep = keep_warm_s;
         let api = api(&c)?;
-        let data_centers = if count > 0 {
-            api.resolve_data_centers(preset)?
-        } else {
-            Vec::new()
-        };
-        let fallback_dcs = if count > 0 && !data_centers.is_empty() && !preset.region.is_empty() {
-            expand_region_preference(&preset.region)
-                .map(|(_, dcs)| dcs)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let retry_plans =
-            capacity_retry_plans(&data_centers, &fallback_dcs, preset.volume_id.is_empty());
         let mut batch = Batch {
             globals: g,
             pending: Vec::new(),
@@ -812,94 +1300,310 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                 .push(invite(g, &session, policy.max_lifetime_s)?);
         }
         batch.pending.reverse();
-        while let Some(ticket) = batch.pending.last() {
-            let quote = api.quote(preset, &c.namespace)?;
-            ensure!(
-                quote != 0 && quote <= req.rate_micro,
-                "live quote {quote} micro-USD/h exceeds preset ceiling {} micro-USD/h",
-                req.rate_micro
-            );
-            ensure!(
-                inspect(g, &ticket.id)? == "pending",
-                "grant expired during batch admission"
-            );
-            let now = now_secs();
-            let tag = store.ledger.reserve(
-                policy,
-                Request {
-                    count: 1,
-                    now,
-                    ..req
-                },
-                &ticket.id,
-            )?;
-            lease.ids.push(ticket.id.clone());
-            lease.created.push(tag.clone());
-            let row = store
-                .ledger
-                .instances
-                .last()
-                .context("missing reservation")?;
-            lease
-                .claims
-                .push(claim(&store, row)?.context("machine already reserved")?);
-            store.save()?;
-            let ticket = batch.pending.pop().context("missing batch invitation")?;
-            let expires_at = row.expires_at;
-            let outcome = create_with_capacity_retry(
-                &retry_plans,
-                &CAPACITY_RETRY_BACKOFF,
-                |dcs| {
-                    let launch = Launch {
-                        namespace: &c.namespace,
-                        preset,
-                        data_centers: dcs.to_vec(),
-                        image: &c.image,
-                        tag: &tag,
-                        token: &ticket.token,
-                        expires_at,
-                        lifetime_s: policy.max_lifetime_s,
-                        budget_micro: plan.unit_micro,
+
+        // Ordered preset fallback: advance through user/provider preset order
+        // monotonically whenever a preset hits stockout/capacity exhaustion so
+        // partial fulfillment (e.g. 1x rtx5090 + 1x rtx4090) and full fallback
+        // (0x rtx5090 -> 2x rtx4090) both complete fast with zero stalls.
+        let mut preset_idx = 0usize;
+        let mut cached_plans: Vec<Option<Vec<Vec<String>>>> = vec![None; ordered_presets.len()];
+        let mut attempts_log: Vec<(String, String)> = Vec::new();
+        let mut provisioned_presets: Vec<String> = Vec::new();
+        while !batch.pending.is_empty() {
+            let mut created_one = false;
+            while preset_idx < ordered_presets.len() {
+                let (preset_name, preset) = &ordered_presets[preset_idx];
+                let req = cost_for(s, &session, preset_name, &c, render, 1)?;
+                let plan = match store.ledger.plan(policy, req) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        attempts_log.push((preset_name.clone(), msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len() {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                let quote = match api.quote(preset, &c.namespace) {
+                    Ok(q) if q != 0 && q <= req.rate_micro => q,
+                    Ok(q) => {
+                        let msg = format!(
+                            "live quote {q} micro-USD/h exceeds preset ceiling {} micro-USD/h",
+                            req.rate_micro
+                        );
+                        attempts_log.push((preset_name.clone(), msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len() {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        attempts_log.push((preset_name.clone(), msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len() {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                let _ = quote;
+                let retry_plans = if let Some(cached) = &cached_plans[preset_idx] {
+                    cached.clone()
+                } else {
+                    let data_centers = api.resolve_data_centers(preset)?;
+                    let fallback_dcs = if !data_centers.is_empty() && !preset.region.is_empty() {
+                        expand_region_preference(&preset.region)
+                            .map(|(_, dcs)| dcs)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     };
-                    api.create(&launch)
-                },
-                thread::sleep,
-            )
-            .context("create unconfirmed; reserved for reconciliation")?;
-            let (id, observed_live) = match outcome {
-                Creation::Accepted { id, observed_live } => (id, observed_live),
-                Creation::Refused { code, detail } => {
-                    // We still hold the ledger lock and this is precisely the
-                    // intent just appended. No machine, hence no elapsed charge.
-                    // Roll back earlier launches normally, even mid-batch.
-                    admin(g, &["revoke", &ticket.id])?;
-                    store.ledger.instances.pop();
-                    store.save()?;
-                    lease.claims.pop();
-                    lease.ids.pop();
-                    lease.created.pop();
-                    let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
-                    bail!("{}", format_refusal(code, detail.as_deref()));
+                    let plans = if preset_idx + 1 < ordered_presets.len() {
+                        // When a fallback preset is available, fail fast on
+                        // stockout: try each distinct datacenter preference
+                        // once without repeating 3x backoff on a depleted SKU.
+                        let mut fast = vec![data_centers.clone()];
+                        if preset.volume_id.is_empty() {
+                            let extra: Vec<String> = fallback_dcs
+                                .iter()
+                                .filter(|dc| !data_centers.contains(dc))
+                                .cloned()
+                                .collect();
+                            if !extra.is_empty() {
+                                fast.push(extra);
+                            }
+                        }
+                        fast
+                    } else {
+                        capacity_retry_plans(
+                            &data_centers,
+                            &fallback_dcs,
+                            preset.volume_id.is_empty(),
+                        )
+                    };
+                    cached_plans[preset_idx] = Some(plans.clone());
+                    plans
+                };
+                let ticket_id = batch
+                    .pending
+                    .last()
+                    .context("missing batch invitation")?
+                    .id
+                    .clone();
+                ensure!(
+                    inspect(g, &ticket_id)? == "pending",
+                    "grant expired during batch admission"
+                );
+                let now = now_secs();
+                let tag = store.ledger.reserve(
+                    policy,
+                    Request {
+                        count: 1,
+                        now,
+                        ..req
+                    },
+                    &ticket_id,
+                )?;
+                lease.ids.push(ticket_id.clone());
+                lease.created.push(tag.clone());
+                let row = store
+                    .ledger
+                    .instances
+                    .last()
+                    .context("missing reservation")?;
+                lease
+                    .claims
+                    .push(claim(&store, row)?.context("machine already reserved")?);
+                store.save()?;
+                let expires_at = row.expires_at;
+                let token = batch
+                    .pending
+                    .last()
+                    .context("missing batch invitation")?
+                    .token
+                    .clone();
+                let outcome = create_with_capacity_retry(
+                    &retry_plans,
+                    &CAPACITY_RETRY_BACKOFF,
+                    |dcs| {
+                        let launch = Launch {
+                            namespace: &c.namespace,
+                            preset,
+                            data_centers: dcs.to_vec(),
+                            image: s.image.as_deref().unwrap_or(&c.image),
+                            tag: &tag,
+                            token: &token,
+                            expires_at,
+                            lifetime_s: policy.max_lifetime_s,
+                            budget_micro: plan.unit_micro,
+                        };
+                        api.create(&launch)
+                    },
+                    thread::sleep,
+                )
+                .context("create unconfirmed; reserved for reconciliation")?;
+                match outcome {
+                    Creation::Accepted { id, observed_live } => {
+                        let ticket = batch.pending.pop().context("missing batch invitation")?;
+                        ensure!(
+                            !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
+                            "invalid provider identity"
+                        );
+                        let row = store.ledger.instances.last_mut().unwrap();
+                        row.id = Some(id);
+                        row.observed_live = observed_live;
+                        store.save()?;
+                        provisioned_presets.push(preset_name.clone());
+                        created_one = true;
+                        break;
+                    }
+                    Creation::Refused { code, detail } => {
+                        // Cleanly undo this uncreated reservation while keeping
+                        // any earlier pods and the unused invite ticket intact
+                        // if we can advance to the next fallback preset.
+                        store.ledger.instances.pop();
+                        store.save()?;
+                        lease.claims.pop();
+                        lease.ids.pop();
+                        lease.created.pop();
+                        let _ = std::fs::remove_file(store.directory().join(format!("{tag}.use")));
+                        let refusal_msg = format_refusal(code, detail.as_deref());
+                        attempts_log.push((preset_name.clone(), refusal_msg.clone()));
+                        if preset_idx + 1 < ordered_presets.len()
+                            && is_preset_fallback_refusal(code, detail.as_deref())
+                        {
+                            eprintln!(
+                                "warning: preset_fallback provider={} from={} to={} reason={}",
+                                s.provider,
+                                preset_name,
+                                ordered_presets[preset_idx + 1].0,
+                                refusal_msg
+                            );
+                            preset_idx += 1;
+                            continue;
+                        }
+                        if let Some(ticket) = batch.pending.pop() {
+                            admin(g, &["revoke", &ticket.id])?;
+                        }
+                        if ordered_presets.len() > 1 {
+                            let summary = attempts_log
+                                .iter()
+                                .map(|(p, e)| format!("{p}: {e}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            bail!(
+                                "all requested presets exhausted for provider '{}': {summary}",
+                                s.provider
+                            );
+                        }
+                        bail!("{refusal_msg}");
+                    }
                 }
-            };
-            ensure!(
-                !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
-                "invalid provider identity"
-            );
-            let row = store.ledger.instances.last_mut().unwrap();
-            row.id = Some(id);
-            row.observed_live = observed_live;
-            store.save()?;
+            }
+            if !created_one {
+                let summary = attempts_log
+                    .iter()
+                    .map(|(p, e)| format!("{p}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if ordered_presets.len() > 1 {
+                    bail!(
+                        "all requested presets exhausted for provider '{}': {summary}",
+                        s.provider
+                    );
+                }
+                bail!("{summary}");
+            }
         }
+        lease.presets = provisioned_presets;
     }
-    await_ready(g, lease.ids.iter().map(String::as_str))?;
+    await_ready_cancellable(g, lease.ids.iter().map(String::as_str), cancel)?;
     lease.committed = true;
     Ok(lease)
 }
 
+/// Internal Home-broker helper (`ba farm __lease`): acquires or reuses pods on
+/// Home's single authoritative ledger, prints `READY <image> <reused> <ids>\n`,
+/// and holds the lease until stdin delivers `1` (commit / honour keep-warm) or
+/// `0`/EOF (abort and retire newly created pods).
+pub(super) fn hold_lease(g: &Globals, s: &Selection) -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+    let cancel_watch = cancel.clone();
+    thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        let committed = match std::io::stdin().read_exact(&mut byte) {
+            Ok(()) => byte[0] == b'1',
+            Err(_) => false,
+        };
+        if !committed {
+            cancel_watch.store(true, Ordering::Release);
+        }
+        let _ = tx.send(committed);
+    });
+    let image = match &s.image {
+        Some(img) => img.clone(),
+        None => registry::open(&s.provider, false)?.0.image,
+    };
+    let mut lease = acquire_inner(g, s, true, Some(&cancel))?;
+    let reused = lease.ids.len().saturating_sub(lease.created.len());
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "READY {image} {reused} {}", lease.ids.join(","))?;
+        out.flush()?;
+    }
+    let committed = rx.recv().unwrap_or(false);
+    lease.committed = committed;
+    let res = lease.finish();
+    // Prevent `Drop` from running `finish()` a second time.
+    lease.ids.clear();
+    res
+}
+
 fn await_ready<'a>(g: &Globals, ids: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
+    await_ready_cancellable(g, ids, None)
+}
+
+fn await_ready_cancellable<'a>(
+    g: &Globals,
+    ids: impl Iterator<Item = &'a str> + Clone,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     let started = Instant::now();
     loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            bail!("cloud lease cancelled while waiting for worker readiness");
+        }
         let mut ready = true;
         for id in ids.clone() {
             let state = inspect(g, id)?;
@@ -1052,5 +1756,523 @@ mod tests {
             "provider refused create (HTTP 400): no available machines"
         );
         assert_eq!(format_refusal(400, None), "provider refused create (HTTP 400)");
+    }
+
+    #[test]
+    fn capacity_retry_advances_across_multi_dc_and_retries_runpod_host_refusals() {
+        let (_, dcs) =
+            expand_region_preference("EU-RO-1,EUR-IS-1,EUR-IS-2,US-IL-1,US-NC-1").unwrap();
+        let plans = capacity_retry_plans(&dcs, &dcs, true);
+        assert_eq!(
+            plans,
+            vec![
+                dcs[0..].to_vec(),
+                dcs[1..].to_vec(),
+                dcs[2..].to_vec(),
+                dcs[3..].to_vec(),
+                dcs[4..].to_vec(),
+            ]
+        );
+
+        let refusals = [
+            (
+                400,
+                "This machine does not have the resources to deploy your pod. Please try a different machine",
+            ),
+            (
+                400,
+                "There are no longer any instances available with the requested specifications",
+            ),
+            (429, "no available machines right now"),
+            (503, "out of stock in US-IL-1"),
+        ];
+        let mut seen = Vec::new();
+        let mut delays = Vec::new();
+        let res = create_with_capacity_retry(
+            &plans,
+            &[Duration::from_millis(1), Duration::from_millis(2)],
+            |attempt_dcs| {
+                let idx = seen.len();
+                seen.push(attempt_dcs.to_vec());
+                if let Some(&(code, msg)) = refusals.get(idx) {
+                    Ok(Creation::Refused {
+                        code,
+                        detail: Some(msg.into()),
+                    })
+                } else {
+                    Ok(Creation::Accepted {
+                        id: "pod-us-nc".into(),
+                        observed_live: true,
+                    })
+                }
+            },
+            |d| delays.push(d),
+        )
+        .unwrap();
+        assert!(matches!(res, Creation::Accepted { ref id, .. } if id == "pod-us-nc"));
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[4], vec!["US-NC-1".to_owned()]);
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+            ]
+        );
+
+        // Single-DC retries the same datacenter so the provider can pick another host.
+        let single = vec!["EU-RO-1".to_owned()];
+        let single_plans = capacity_retry_plans(&single, &single, true);
+        assert_eq!(single_plans, vec![single.clone(), single.clone(), single]);
+        let mut single_calls = 0usize;
+        let single_res = create_with_capacity_retry(
+            &single_plans,
+            &[Duration::from_millis(1)],
+            |_| {
+                single_calls += 1;
+                if single_calls == 1 {
+                    Ok(Creation::Refused {
+                        code: 400,
+                        detail: Some(
+                            "This machine does not have the resources to deploy your pod. Please try a different machine".into(),
+                        ),
+                    })
+                } else {
+                    Ok(Creation::Accepted {
+                        id: "pod-eu-2".into(),
+                        observed_live: true,
+                    })
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(single_res, Creation::Accepted { ref id, .. } if id == "pod-eu-2"));
+        assert_eq!(single_calls, 2);
+
+        // Genuine config / auth errors must fail fast without retrying.
+        for (code, msg) in [
+            (400, "invalid image digest"),
+            (400, "invalid gpuTypeId: BAD_GPU"),
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (422, "unknown gpu type"),
+        ] {
+            let mut calls = 0usize;
+            let out = create_with_capacity_retry(
+                &plans,
+                &[Duration::from_millis(1)],
+                |_| {
+                    calls += 1;
+                    Ok(Creation::Refused {
+                        code,
+                        detail: Some(msg.into()),
+                    })
+                },
+                |_| panic!("must not retry ({code}, {msg})"),
+            )
+            .unwrap();
+            assert_eq!(calls, 1, "expected fail-fast for ({code}, {msg})");
+            assert!(matches!(out, Creation::Refused { code: c, .. } if c == code));
+        }
+    }
+
+    struct MockBroker {
+        inspect_reply: std::cell::RefCell<Vec<std::result::Result<String, String>>>,
+        revoke_reply: std::result::Result<(), String>,
+    }
+
+    impl BrokerOps for MockBroker {
+        fn inspect(&self, _invite: &str) -> Result<String> {
+            let mut q = self.inspect_reply.borrow_mut();
+            let next = if q.len() > 1 {
+                q.remove(0)
+            } else {
+                q.first().cloned().unwrap_or_else(|| Ok("gone".into()))
+            };
+            next.map_err(anyhow::Error::msg)
+        }
+        fn revoke(&self, _invite: &str) -> Result<()> {
+            self.revoke_reply.clone().map_err(anyhow::Error::msg)
+        }
+        fn report_health(&self, _invite: &str, _verdict: &str) {}
+    }
+
+    struct MockProvider {
+        list_reply: std::result::Result<Vec<String>, String>,
+    }
+
+    impl ProviderOps for MockProvider {
+        fn list(&self, _ns: &str, _tag: &str) -> Result<Vec<String>> {
+            self.list_reply.clone().map_err(anyhow::Error::msg)
+        }
+        fn status(&self, _ns: &str, _id: &str, _tag: &str) -> Result<Presence> {
+            Ok(Presence::Missing)
+        }
+        fn terminate(&self, _ns: &str, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn health(&self, _ns: &str, _id: &str, _tag: &str) -> Option<super::super::adapter::Health> {
+            None
+        }
+        fn validate_recovered_id(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn wedged_row(provider_id: &str) -> Instance {
+        // Matches the exact production wedged ledger entry:
+        // id: null, observed_live: false, retiring: true, session: p2b-cloud-half.
+        Instance {
+            tag: format!("ba-{provider_id}-86e75275a3b5f2ef"),
+            invite: "ddce95b96b15ffbcd294c67af185f500".into(),
+            id: None,
+            observed_live: false,
+            recovered: false,
+            preset: "rtx5090".into(),
+            session: "p2b-cloud-half".into(),
+            rate_micro: 2_500_000,
+            started_at: 1_798_332_798,
+            last_active: 1_798_332_798,
+            keep_warm_s: 0,
+            keep_warm_until: 1_798_332_798,
+            expires_at: 1_798_336_398,
+            retiring: true,
+            reserved_micro: 2_583_334,
+        }
+    }
+
+    #[test]
+    fn explicit_reconcile_unwedges_dead_null_id_reservation_and_removes_use_lock() {
+        for (inspect_seq, revoke_res) in [
+            (vec![Ok("gone".into())], Err("unknown worker or invite".into())),
+            (
+                vec![Ok("pending".into())],
+                Err("unknown worker or invite".into()),
+            ),
+            (
+                vec![Ok("pending".into())],
+                Err("invite already revoked".into()),
+            ),
+            (
+                vec![Ok("pending".into())],
+                Err("session no longer exists".into()),
+            ),
+            // Concurrent expiry between inspect ("pending") and revoke (Rejected) -> re-inspect ("gone").
+            (
+                vec![Ok("pending".into()), Ok("gone".into())],
+                Err("worker request refused; check the identity, grant and invite expiry".into()),
+            ),
+            (
+                vec![Err("broker offline".into())],
+                Err("unknown worker or invite".into()),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path(), "studio").unwrap();
+            let pid = store.ledger.provider_id.clone();
+            let row = wedged_row(&pid);
+            let tag = row.tag.clone();
+            store.ledger.spent_micro = 11_900_008;
+            store.ledger.updated_at = 1_798_332_823;
+            store.ledger.instances.push(row);
+            store.save().unwrap();
+
+            // Orphaned unheld <tag>.use lock file + another orphaned lock for same provider.
+            let use_path = store.directory().join(format!("{tag}.use"));
+            std::fs::write(&use_path, b"").unwrap();
+            let stale_use = store
+                .directory()
+                .join(format!("ba-{pid}-0000000000000001.use"));
+            std::fs::write(&stale_use, b"").unwrap();
+            // Another provider's .use file must remain untouched.
+            let other_use = store
+                .directory()
+                .join("ba-ffffffffffff-0000000000000002.use");
+            std::fs::write(&other_use, b"").unwrap();
+
+            let broker = MockBroker {
+                inspect_reply: std::cell::RefCell::new(inspect_seq),
+                revoke_reply: revoke_res,
+            };
+            let provider = MockProvider {
+                list_reply: Ok(Vec::new()),
+            };
+            // Only 25s after started_at (nearly an hour before expires_at!).
+            reconcile_with(
+                &broker,
+                &provider,
+                "studio",
+                &mut store,
+                false,
+                true,
+                true,
+                &|| 1_798_332_823,
+            )
+            .expect("explicit reconcile must unwedge dead id=null reservation");
+            assert!(store.ledger.instances.is_empty());
+            assert!(!use_path.exists(), "cleared tag .use lock must be removed");
+            assert!(!stale_use.exists(), "orphaned .use lock must be removed");
+            assert!(other_use.exists(), "other provider .use lock must stay");
+        }
+    }
+
+    #[test]
+    fn automatic_reconcile_respects_boot_grace_then_clears_and_reports_exact_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), "studio").unwrap();
+        let pid = store.ledger.provider_id.clone();
+        let row = wedged_row(&pid);
+        let tag = row.tag.clone();
+        let started = row.started_at;
+        store.ledger.updated_at = started + 5;
+        store.ledger.instances.push(row);
+        store.save().unwrap();
+
+        let broker = MockBroker {
+            inspect_reply: std::cell::RefCell::new(vec![Ok("gone".into())]),
+            revoke_reply: Ok(()),
+        };
+        let empty_provider = MockProvider {
+            list_reply: Ok(Vec::new()),
+        };
+
+        // 1. Automatic (non-explicit) reconcile within BOOT_S retains the row so
+        //    a lost-response create cannot be duplicated during indexing delay.
+        let err = reconcile_with(
+            &broker,
+            &empty_provider,
+            "studio",
+            &mut store,
+            false,
+            true,
+            false,
+            &|| started + 10,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(&tag), "{err}");
+        assert_eq!(store.ledger.instances.len(), 1);
+
+        // 2. Genuine transient provider API error retains the row and surfaces
+        //    the exact pod tag and API error.
+        let down_provider = MockProvider {
+            list_reply: Err("HTTP 503: upstream RunPod API timeout".into()),
+        };
+        let err = reconcile_with(
+            &broker,
+            &down_provider,
+            "studio",
+            &mut store,
+            false,
+            true,
+            true,
+            &|| started + 20,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&tag), "missing tag: {msg}");
+        assert!(
+            msg.contains("HTTP 503: upstream RunPod API timeout"),
+            "missing API error: {msg}"
+        );
+        assert_eq!(store.ledger.instances.len(), 1);
+
+        // 3. Genuine active broker error retains the row and surfaces exact cause.
+        let bad_broker = MockBroker {
+            inspect_reply: std::cell::RefCell::new(vec![Err("permission denied on admin.cap".into())]),
+            revoke_reply: Err("permission denied on admin.cap".into()),
+        };
+        let err = reconcile_with(
+            &bad_broker,
+            &empty_provider,
+            "studio",
+            &mut store,
+            false,
+            true,
+            true,
+            &|| started + 20,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&tag), "missing tag: {msg}");
+        assert!(
+            msg.contains("permission denied on admin.cap"),
+            "missing broker error: {msg}"
+        );
+        assert_eq!(store.ledger.instances.len(), 1);
+
+        // 4. Held .use lock prevents clearing even during explicit reconcile.
+        let use_path = store.directory().join(format!("{tag}.use"));
+        let held = lock_file(&use_path).unwrap().expect("acquire .use lock");
+        let err = reconcile_with(
+            &broker,
+            &empty_provider,
+            "studio",
+            &mut store,
+            false,
+            true,
+            true,
+            &|| started + BOOT_S + 10,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(".use lock"), "{err}");
+        assert_eq!(store.ledger.instances.len(), 1);
+        drop(held);
+
+        // 5. Once BOOT_S elapses (well before expires_at = started + 3600) and
+        //    .use is unheld, even automatic reaper reconcile clears it cleanly.
+        reconcile_with(
+            &broker,
+            &empty_provider,
+            "studio",
+            &mut store,
+            false,
+            true,
+            false,
+            &|| started + BOOT_S,
+        )
+        .expect("reaper must clear dead id=null reservation after BOOT_S");
+        assert!(store.ledger.instances.is_empty());
+        assert!(!use_path.exists());
+    }
+
+    #[test]
+    fn reconcile_keeps_unbounded_active_pod_alive_past_3600s_and_retires_when_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "runpod").unwrap();
+        let limits = super::super::billing::Limits {
+            max_instances: 2,
+            max_hourly_micro: 10_000_000,
+            max_total_micro: 50_000_000,
+            idle_shutdown_s: 600,
+            max_lifetime_s: 0,
+        };
+        let started = 1_800_000_000u64;
+        let invite = "0123456789abcdef0123456789abcdef";
+        let tag = store
+            .ledger
+            .reserve(
+                limits,
+                Request {
+                    session: "fargo",
+                    preset: "rtx5090",
+                    rate_micro: 2_500_000,
+                    count: 1,
+                    keep_warm_s: 600,
+                    now: started,
+                    max_usd_micro: None,
+                },
+                invite,
+            )
+            .unwrap();
+        store.ledger.instances[0].id = Some("pod-live-1".into());
+        store.ledger.instances[0].observed_live = true;
+        store.save().unwrap();
+
+        struct BusyThenIdleBroker {
+            busy: AtomicBool,
+            revoked: AtomicUsize,
+        }
+        impl BrokerOps for BusyThenIdleBroker {
+            fn inspect(&self, _invite: &str) -> Result<String> {
+                Ok(if self.busy.load(Ordering::SeqCst) {
+                    "busy".into()
+                } else {
+                    "idle".into()
+                })
+            }
+            fn revoke(&self, _invite: &str) -> Result<()> {
+                self.revoked.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn report_health(&self, _invite: &str, _verdict: &str) {}
+        }
+
+        struct LiveThenGoneProvider {
+            terminated: AtomicBool,
+        }
+        impl ProviderOps for LiveThenGoneProvider {
+            fn list(&self, _ns: &str, _tag: &str) -> Result<Vec<String>> {
+                Ok(if self.terminated.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec!["pod-live-1".into()]
+                })
+            }
+            fn status(&self, _ns: &str, _id: &str, _tag: &str) -> Result<Presence> {
+                Ok(if self.terminated.load(Ordering::SeqCst) {
+                    Presence::Terminal
+                } else {
+                    Presence::Live
+                })
+            }
+            fn terminate(&self, _ns: &str, _id: &str) -> Result<()> {
+                self.terminated.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn health(&self, _ns: &str, _id: &str, _tag: &str) -> Option<super::super::adapter::Health> {
+                Some(super::super::adapter::Health::Healthy)
+            }
+            fn validate_recovered_id(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let broker = BusyThenIdleBroker {
+            busy: AtomicBool::new(true),
+            revoked: AtomicUsize::new(0),
+        };
+        let provider = LiveThenGoneProvider {
+            terminated: AtomicBool::new(false),
+        };
+        // Actively rendering at 3,604 s and 10,800 s: never retired!
+        for elapsed in [3_604u64, 7_200, 10_800] {
+            reconcile_with(
+                &broker,
+                &provider,
+                "",
+                &mut store,
+                false,
+                true,
+                false,
+                &|| started + elapsed,
+            )
+            .unwrap();
+            assert_eq!(store.ledger.instances.len(), 1);
+            assert_eq!(store.ledger.instances[0].tag, tag);
+            assert!(!provider.terminated.load(Ordering::SeqCst));
+            assert_eq!(broker.revoked.load(Ordering::SeqCst), 0);
+        }
+        // Transitions to idle: stays warm until idle_shutdown_s elapses, then retires.
+        broker.busy.store(false, Ordering::SeqCst);
+        reconcile_with(
+            &broker,
+            &provider,
+            "",
+            &mut store,
+            false,
+            true,
+            false,
+            &|| started + 10_800 + 599,
+        )
+        .unwrap();
+        assert_eq!(store.ledger.instances.len(), 1);
+        reconcile_with(
+            &broker,
+            &provider,
+            "",
+            &mut store,
+            false,
+            true,
+            false,
+            &|| started + 10_800 + 600,
+        )
+        .unwrap();
+        assert!(store.ledger.instances.is_empty());
+        assert!(provider.terminated.load(Ordering::SeqCst));
+        assert_eq!(broker.revoked.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,7 +1,7 @@
 //! A worker dials one pinned home. The launcher sees a private verified
 //! spool and a closed numeric recipe, never control frames or peer paths.
 use crate::{
-    CancellationToken, Hash, Id, Recipe, Unit,
+    CancellationToken, Hash, Id, Product, Recipe, Unit,
     broker::Cohort,
     endpoint::Network,
     invite,
@@ -14,15 +14,21 @@ use crate::{
     wire::{Kind, Message, Reason, RenderChildDiagnostic},
 };
 use anyhow::{Context, Result, bail, ensure};
+use ba_protocol::farm::remote_run::{
+    RemoteRunOk, RemoteRunResult, RemoteRunSpec, RemoteScenePin,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::time::{sleep_until, timeout};
+
+const MAX_P2P_IN_FLIGHT: usize = 8;
 
 pub(crate) fn render_refusal(
     reason: Reason,
@@ -33,6 +39,20 @@ pub(crate) fn render_refusal(
         .filter(|diagnostic| !diagnostic.is_empty())
         .map_or_else(|| detail.to_string(), |diagnostic| diagnostic.detail());
     Some(json!({"reason":"worker_render_failed", "error_code":code, "detail":detail}))
+}
+
+/// Output of one remote `ba run` child execution on a farm worker.
+#[derive(Debug)]
+pub struct RemoteRunChildOutput {
+    pub sealed_scene_path: tempfile::TempPath,
+    pub meta: ba_protocol::farm::remote_run::RemoteSceneMeta,
+    pub stdout: String,
+    pub artifact_hash: String,
+    pub cache_hit: bool,
+    pub compile_ms: u64,
+    pub exec_ms: u64,
+    pub pack_ms: u64,
+    pub qa_summary: String,
 }
 
 /// Implemented by the local trusted launcher. It must kill and reap the
@@ -67,6 +87,14 @@ pub trait Renderer: Send + Sync + 'static {
     fn take_failure_diagnostic(&self) -> Option<RenderChildDiagnostic> {
         None
     }
+    /// Provide the farm-cached native v2 extension directories unpacked for the
+    /// current offer. Called before leasing units and cleared when the offer ends.
+    fn set_offer_extensions(&self, _dirs: Vec<PathBuf>) {}
+    /// Provide the active per-lease delta sim-slice sidecar (`BASIM001` /
+    /// `BAFLUID1` with `blend == 0`) for the current offer so a warm render
+    /// child binds per-frame sim payloads without reopening the base `.blend`.
+    /// Cleared to `None` when the offer ends.
+    fn set_offer_sim_slice(&self, _slice: Option<Arc<tempfile::TempPath>>) {}
     fn busy(&self) -> bool;
     fn render(
         &self,
@@ -75,6 +103,26 @@ pub trait Renderer: Send + Sync + 'static {
         unit: Unit,
         stop: CancellationToken,
     ) -> impl Future<Output = Result<Vec<u8>, Reason>> + Send;
+
+    fn run_remote(
+        &self,
+        _bundle_path: PathBuf,
+        _ext_dirs: Vec<PathBuf>,
+        _progress: tokio::sync::mpsc::UnboundedSender<(u8, u64)>,
+        _stop: CancellationToken,
+    ) -> impl Future<
+        Output = Result<
+            RemoteRunChildOutput,
+            ba_protocol::farm::remote_run::RemoteRunErr,
+        >,
+    > + Send {
+        std::future::ready(Err(ba_protocol::farm::remote_run::RemoteRunErr {
+            error_code: "UNSUPPORTED".to_owned(),
+            message: "This farm worker does not support remote Blood execution.".to_owned(),
+            hint: "Use a worker running ba-daemon with the Blood toolchain installed.".to_owned(),
+            stdout: String::new(),
+        }))
+    }
 }
 
 pub(crate) fn capacity(
@@ -140,7 +188,13 @@ pub struct Worker<R> {
     hold_input: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-hooks")]
     advertised_routes: Option<EndpointAddr>,
+    #[cfg(test)]
+    staging_beat: Option<Duration>,
+    #[cfg(test)]
+    ext_install_delay: Duration,
     hostname: String,
+    locality: Option<crate::locality::Locality>,
+    ext_caps_override: Option<crate::ext::ExtCaps>,
     net: Network,
     endpoint: Endpoint,
     trust: Arc<Mutex<Trust>>,
@@ -158,6 +212,10 @@ pub struct Worker<R> {
     probe_retry: bool,
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     status: Mutex<Status>,
+    allow_loopback_ext_fetch: bool,
+    pinned_exts: tokio::sync::Mutex<BTreeMap<Hash, Vec<crate::manifest::Chunk>>>,
+    pending_offer_exts: tokio::sync::Mutex<BTreeMap<Id, Vec<StagedExt>>>,
+    pinned_remote: tokio::sync::Mutex<BTreeMap<String, Arc<Vec<crate::manifest::Chunk>>>>,
 }
 
 pub struct Session(Link);
@@ -165,9 +223,28 @@ pub struct Session(Link);
 struct Work {
     scope: Scope,
     scene: Arc<tempfile::TempPath>,
+    sim_slices: Vec<Arc<tempfile::TempPath>>,
+    home_has_input: bool,
+    ext_dirs: Vec<PathBuf>,
     recipe: Recipe,
     traffic: Traffic,
     _seed: Option<Arc<crate::swarm::Session>>,
+}
+
+struct StagedRemoteInput {
+    path: tempfile::TempPath,
+    ext_dirs: Vec<PathBuf>,
+    ext_bundles: Vec<Arc<crate::ext::PackedBundle>>,
+    input_bytes_uploaded: u64,
+    input_cache_hit_bytes: u64,
+}
+
+struct StagedExt {
+    id: String,
+    blake3: Hash,
+    dir: PathBuf,
+    manifest: Manifest,
+    bundle: Option<Arc<crate::ext::PackedBundle>>,
 }
 
 struct SceneWriter {
@@ -285,7 +362,13 @@ impl<R: Renderer> Worker<R> {
             hold_input: Default::default(),
             #[cfg(feature = "test-hooks")]
             advertised_routes: None,
+            #[cfg(test)]
+            staging_beat: None,
+            #[cfg(test)]
+            ext_install_delay: Duration::ZERO,
             hostname: String::new(),
+            locality: None,
+            ext_caps_override: None,
             net,
             endpoint,
             trust: Arc::new(Mutex::new(trust)),
@@ -295,6 +378,10 @@ impl<R: Renderer> Worker<R> {
             runtime_bytes: 0,
             probe_retry: false,
             upgrading: Box::new(|| false),
+            allow_loopback_ext_fetch: crate::ext::env_allow_loopback(),
+            pinned_exts: tokio::sync::Mutex::new(BTreeMap::new()),
+            pending_offer_exts: tokio::sync::Mutex::new(BTreeMap::new()),
+            pinned_remote: tokio::sync::Mutex::new(BTreeMap::new()),
             cache: Arc::new(cache),
             outbox,
             swarm: Default::default(),
@@ -400,6 +487,43 @@ impl<R: Renderer> Worker<R> {
             );
         }
         self.sync_outbox_count();
+    }
+
+    pub fn with_locality(mut self, locality: crate::locality::Locality) -> Self {
+        self.locality = Some(locality);
+        self
+    }
+
+    /// Override the extension & target-triple capabilities advertised on connect.
+    pub fn with_ext_caps(mut self, caps: crate::ext::ExtCaps) -> Self {
+        self.ext_caps_override = Some(caps);
+        self
+    }
+
+    /// Allow worker-side deferred URL extension fetches to reach loopback hosts.
+    pub fn with_allow_loopback_ext_fetch(mut self, allow: bool) -> Self {
+        self.allow_loopback_ext_fetch = allow;
+        self
+    }
+
+    /// Extension cache root (`<worker_cache>/ext/<id>/<blake3>/`).
+    pub fn ext_cache_root(&self) -> &std::path::Path {
+        &self.spool
+    }
+
+    fn staging_heartbeat_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(beat) = self.staging_beat {
+            return beat;
+        }
+        crate::link::BEAT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_staging_test_timing(mut self, beat: Duration, install_delay: Duration) -> Self {
+        self.staging_beat = Some(beat);
+        self.ext_install_delay = install_delay;
+        self
     }
 
     pub fn with_hostname(mut self, name: String) -> Self {
@@ -540,6 +664,10 @@ impl<R: Renderer> Worker<R> {
         self.endpoint.clone()
     }
 
+    pub fn network(&self) -> Network {
+        self.net
+    }
+
     pub fn is_paired(&self) -> bool {
         self.trust.lock().unwrap().is_paired()
     }
@@ -642,6 +770,21 @@ impl<R: Renderer> Worker<R> {
         };
         let pairing = ticket.is_some();
         let peer = addr.id;
+        // Wait for a freshly-booted disposable WAN worker's relay rendezvous
+        // BEFORE dialing Home (outside Home's 5 s handshake deadline) so
+        // `Message::Routes` carries a relay URL for NAT'd P2P siblings.
+        if ephemeral
+            && self.net.relay
+            && !self.net.loopback
+            && !self
+                .endpoint
+                .addr()
+                .addrs
+                .iter()
+                .any(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+        {
+            let _ = timeout(Duration::from_secs(10), self.endpoint.online()).await;
+        }
         let conn = match self
             .net
             .connect_timeout(
@@ -754,8 +897,13 @@ impl<R: Renderer> Worker<R> {
             profile,
             device,
         } = self.cohort;
+        let ext_caps = self
+            .ext_caps_override
+            .clone()
+            .unwrap_or_else(|| crate::ext::discover_host_caps(&[]));
         link.send(Message::Caps {
             names: (!ephemeral).then(|| (self.hostname.clone(), std::env::consts::OS.into())),
+            ext_caps: Some(ext_caps),
             abi,
             profile,
             device,
@@ -766,10 +914,21 @@ impl<R: Renderer> Worker<R> {
         if let Some(caps) = native {
             link.send(Message::Bsg1Caps(caps)).await?;
         }
-        if matches!(
-            conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        ) {
+        if crate::wire::metered(conn.alpn()) {
+            // If relay discovery had not settled before dialing Home, give it
+            // a brief bounded window now (after handshake) so Message::Routes
+            // carries a reachable relay URL for NAT'd P2P siblings.
+            if self.net.relay
+                && !self.net.loopback
+                && !self
+                    .endpoint
+                    .addr()
+                    .addrs
+                    .iter()
+                    .any(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+            {
+                let _ = timeout(Duration::from_secs(3), self.endpoint.online()).await;
+            }
             let routes = self.net.address(&self.endpoint).ok();
             #[cfg(feature = "test-hooks")]
             let routes = self.advertised_routes.clone().or(routes);
@@ -778,6 +937,21 @@ impl<R: Renderer> Worker<R> {
                 .filter(|h| h.len() <= crate::wire::MAX_ROUTE_HINTS)
                 .unwrap_or_default();
             link.send(Message::Routes { route_hints }).await?;
+            let locality = self
+                .locality
+                .clone()
+                .unwrap_or_else(|| crate::locality::Locality::from_env_or_default(ephemeral));
+            link.send(Message::Locality {
+                cluster_id: locality.cluster_id,
+            })
+            .await?;
+        }
+        {
+            let home_addr = self
+                .pinned_home_addr()
+                .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
+            self.swarm
+                .set_home_link(self.id(), link.home_handle(), home_addr);
         }
         {
             let upgrade_svc = self.swarm.clone();
@@ -790,6 +964,13 @@ impl<R: Renderer> Worker<R> {
                     revoke_svc.clear_mesh_grant(run);
                 }),
             );
+        }
+        self.swarm.set_local_id(self.endpoint.id());
+        {
+            let swarm_seed = self.swarm.clone();
+            link.set_seed_chunks_hook(Arc::new(move |ctx, run, grant, chunks| {
+                let _ = swarm_seed.install_seed_chunks(ctx, run, &grant, &chunks);
+            }));
         }
         if !ephemeral {
             link.multiplex(&self.trust.lock().unwrap(), false);
@@ -931,7 +1112,7 @@ impl<R: Renderer> Worker<R> {
                 self.status.lock().unwrap().reason = Some("abi_mismatch");
                 bail!("abi_mismatch");
             }
-            let Message::Offer {
+            let (
                 run,
                 offer,
                 manifest_sha256,
@@ -939,9 +1120,138 @@ impl<R: Renderer> Worker<R> {
                 recipe_sha256,
                 logical_bytes,
                 expires_ms,
-            } = msg
-            else {
-                bail!("expected offer")
+                home_has_input,
+            ) = match msg {
+                Message::Offer {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    recipe_sha256,
+                    logical_bytes,
+                    expires_ms,
+                } => (
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    recipe_sha256,
+                    logical_bytes,
+                    expires_ms,
+                    true,
+                ),
+                Message::OfferRemote {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    recipe_sha256,
+                    logical_bytes,
+                    expires_ms,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "OfferRemote requires METERED_ALPN"
+                    );
+                    (
+                        run,
+                        offer,
+                        manifest_sha256,
+                        manifest_len,
+                        recipe_sha256,
+                        logical_bytes,
+                        expires_ms,
+                        false,
+                    )
+                }
+                Message::RemoteRun {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                    logical_bytes,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "RemoteRun requires METERED_ALPN"
+                    );
+                    ensure!(
+                        (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len)
+                            && (1..=MAX_SCENE as u64).contains(&logical_bytes),
+                        "invalid remote run request"
+                    );
+                    self.handle_remote_run(
+                        link,
+                        run,
+                        offer,
+                        manifest_sha256,
+                        manifest_len,
+                        logical_bytes,
+                    )
+                    .await?;
+                    link.prepare_for_offer();
+                    previous = None;
+                    continue;
+                }
+                Message::PullScene {
+                    run,
+                    offer,
+                    manifest_sha256,
+                    manifest_len,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "PullScene requires METERED_ALPN"
+                    );
+                    ensure!(
+                        (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len),
+                        "invalid pull scene request"
+                    );
+                    self.handle_pull_scene(link, run, offer, manifest_sha256, manifest_len)
+                        .await?;
+                    link.prepare_for_offer();
+                    previous = None;
+                    continue;
+                }
+                Message::ExtFetch {
+                    req_id,
+                    offer,
+                    spec,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "ExtFetch requires METERED_ALPN"
+                    );
+                    self.handle_ext_fetch(link, req_id, offer, spec).await?;
+                    continue;
+                }
+                Message::ExtStage {
+                    run,
+                    req_id,
+                    offer,
+                    id,
+                    blake3,
+                    len,
+                    manifest_descriptor,
+                } => {
+                    ensure!(
+                        link.conn.alpn() == crate::wire::METERED_ALPN,
+                        "ExtStage requires METERED_ALPN"
+                    );
+                    self.handle_ext_stage(
+                        link,
+                        run,
+                        req_id,
+                        offer,
+                        id,
+                        blake3,
+                        len,
+                        manifest_descriptor,
+                    )
+                    .await?;
+                    continue;
+                }
+                _ => bail!("expected offer"),
             };
             let grant = link.take_offer_swarm(run)?;
             ensure!(
@@ -960,6 +1270,7 @@ impl<R: Renderer> Worker<R> {
                 return Ok(());
             }
             if self.renderer.busy() {
+                self.pending_offer_exts.lock().await.remove(&offer);
                 link.send(Message::Decline {
                     offer,
                     reason: Reason::LocalPriority,
@@ -968,19 +1279,22 @@ impl<R: Renderer> Worker<R> {
                 expect_release(link, offer).await?;
             } else {
                 self.status.lock().unwrap().state = "staging";
-                let work = timeout(
-                    Duration::from_millis(expires_ms.into()),
-                    self.stage(
+                // No fixed wall-clock cap on staging: every bulk block, ACK,
+                // and P2P stream inside `stage` carries its own progress-based
+                // idle watchdog, so multi-GB uploads over slow uplinks finish.
+                let work = self
+                    .stage(
                         link,
                         scope,
                         manifest_sha256,
                         (manifest_len, grant),
                         recipe_sha256,
                         logical_bytes,
-                    ),
-                )
-                .await??;
+                        home_has_input,
+                    )
+                    .await?;
                 if let Some(mut work) = work {
+                    self.renderer.set_offer_extensions(work.ext_dirs.clone());
                     let result = async {
                         link.send(Message::Prepared {
                             offer,
@@ -994,6 +1308,8 @@ impl<R: Renderer> Worker<R> {
                     // Retain a healthy scene-switching child only after a clean
                     // release. Pressure can retire it even during a successful
                     // upload; never infer readiness from the receipt alone.
+                    self.renderer.set_offer_sim_slice(None);
+                    self.renderer.set_offer_extensions(Vec::new());
                     let committed = matches!(result, Ok(LeasesOutcome::Committed));
                     warmed = committed && self.renderer.warm_after_offer();
                     if !committed || (!warmed && self.renderer.bsg1().is_none()) {
@@ -1015,6 +1331,355 @@ impl<R: Renderer> Worker<R> {
         }
     }
 
+    async fn send_ext_failed(
+        &self,
+        link: &Link,
+        req_id: Id,
+        offer: Id,
+        err: &anyhow::Error,
+    ) -> Result<()> {
+        self.pending_offer_exts.lock().await.remove(&offer);
+        let detail = format!("extension staging failed: {err:#}");
+        let max_bytes = crate::wire::MAX_CONTROL_FRAME.saturating_sub(1024);
+        let bounded = if detail.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            &detail[..end]
+        } else {
+            detail.as_str()
+        };
+        let diagnostic = RenderChildDiagnostic::new(None, None, bounded.as_bytes());
+        link.send(Message::FailedDiagnostic {
+            attempt: req_id,
+            reason: Reason::Failed,
+            diagnostic,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn handle_ext_fetch(
+        &self,
+        link: &Link,
+        req_id: Id,
+        offer: Id,
+        spec_bytes: Vec<u8>,
+    ) -> Result<()> {
+        let staging_beat = self.staging_heartbeat_interval();
+        let result: Result<()> = async {
+            let spec = crate::ext::decode_remote_ext_spec(&spec_bytes)?;
+            let cache_root = self.spool.clone();
+            let allow_loopback = self.allow_loopback_ext_fetch;
+            let (dir, packed) = await_staging_step(
+                link,
+                req_id,
+                0,
+                staging_beat,
+                tokio::task::spawn_blocking(move || {
+                    crate::ext::fetch_and_build_remote_ext(&spec, &cache_root, allow_loopback)
+                }),
+            )
+            .await???;
+            let dummy = Recipe {
+                product: Product::Sequence,
+                device: self.cohort.device,
+                width: 64,
+                height: 64,
+                percentage: 100,
+                samples: 1,
+            };
+            let manifest = Manifest::from_output_bytes(packed.bytes.as_slice(), dummy)?;
+            let manifest_descriptor = manifest.encode()?;
+            let mut seen = HashSet::new();
+            let mut offset = 0usize;
+            for chunk in &manifest.chunks {
+                let end = offset
+                    .checked_add(chunk.len as usize)
+                    .context("extension chunk offset overflow")?;
+                let slice = packed
+                    .bytes
+                    .get(offset..end)
+                    .context("extension chunk offset out of bounds")?;
+                if seen.insert(*chunk) {
+                    self.cache.put_staged(chunk, slice).await?;
+                }
+                offset = end;
+            }
+            ensure!(
+                offset == packed.bytes.len(),
+                "extension manifest length mismatch"
+            );
+            if !self.pinned_exts.lock().await.contains_key(&packed.blake3) {
+                let chunks = unique_chunks(&manifest.chunks);
+                for chunk in &chunks {
+                    self.cache.pin(chunk).await?;
+                }
+                self.pinned_exts.lock().await.insert(packed.blake3, chunks);
+            }
+            await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
+            self.pending_offer_exts
+                .lock()
+                .await
+                .entry(offer)
+                .or_default()
+                .push(StagedExt {
+                    id: packed.id.clone(),
+                    blake3: packed.blake3,
+                    dir,
+                    manifest,
+                    bundle: Some(packed.clone()),
+                });
+            link.send(Message::ExtReady {
+                req_id,
+                id: packed.id.clone(),
+                version: packed.version.clone(),
+                target: packed.target.clone(),
+                blake3: packed.blake3,
+                len: packed.bytes.len() as u64,
+                manifest_descriptor,
+            })
+            .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if link.conn.close_reason().is_some() {
+                    Err(err)
+                } else {
+                    self.send_ext_failed(link, req_id, offer, &err).await?;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_ext_stage(
+        &self,
+        link: &Link,
+        run: Id,
+        req_id: Id,
+        offer: Id,
+        id: String,
+        blake3: Hash,
+        len: u64,
+        manifest_descriptor: Vec<u8>,
+    ) -> Result<()> {
+        let staging_beat = self.staging_heartbeat_interval();
+        let started = tokio::time::Instant::now();
+        let result: Result<u64> = async {
+            let manifest = Manifest::decode(&manifest_descriptor)?;
+            ensure!(
+                manifest.bsg1_ocio().is_none() && manifest.len == len,
+                "invalid extension manifest"
+            );
+            if let Some(dir) = crate::ext::find_cached_ext_dir(&self.spool, &id, &blake3) {
+                self.pending_offer_exts
+                    .lock()
+                    .await
+                    .entry(offer)
+                    .or_default()
+                    .push(StagedExt {
+                        id,
+                        blake3,
+                        dir,
+                        manifest,
+                        bundle: None,
+                    });
+                return Ok(0);
+            }
+            let mut unique_index =
+                std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+            let mut unique_chunks: Vec<crate::manifest::Chunk> = Vec::new();
+            let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<usize>)> = Vec::new();
+            let mut offset_cursor = 0u64;
+            for (i, &chunk) in manifest.chunks.iter().enumerate() {
+                let offset = usize::try_from(offset_cursor)
+                    .context("extension offset exceeds address space")?;
+                if let Some(&slot) = unique_index.get(&chunk) {
+                    unique[slot].2.push(offset);
+                } else {
+                    let slot = unique.len();
+                    unique_index.insert(chunk, slot);
+                    unique_chunks.push(chunk);
+                    unique.push((i as u32, chunk, vec![offset]));
+                }
+                offset_cursor = offset_cursor
+                    .checked_add(u64::from(chunk.len))
+                    .context("manifest offset overflow")?;
+            }
+            ensure!(offset_cursor == len, "manifest length mismatch");
+            let mut buf = vec![
+                0u8;
+                usize::try_from(len).context("extension length exceeds address space")?
+            ];
+            let mut misses = Vec::new();
+            for (index, chunk, offsets) in unique {
+                if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                    scatter_chunk(&mut buf, &offsets, &bytes)?;
+                } else {
+                    misses.push((index, chunk, offsets));
+                }
+            }
+            let mut peer_bytes = 0u64;
+            if !misses.is_empty() {
+                let sessions: Vec<Arc<crate::swarm::Session>> = self
+                    .swarm
+                    .seed_sessions_for_run(run)
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
+                ensure!(
+                    !sessions.is_empty(),
+                    "extension '{id}': SeedFailure (no P2P seed session installed)"
+                );
+                let mut pending = misses;
+                let mut tasks = tokio::task::JoinSet::new();
+                let ep = self.endpoint.clone();
+                let net = self.net;
+                let mut beat = tokio::time::interval(staging_beat);
+                beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                beat.tick().await;
+                loop {
+                    while tasks.len() < MAX_P2P_IN_FLIGHT
+                        && let Some((index, chunk, offsets)) = pending.pop()
+                    {
+                        let session = sessions
+                            .iter()
+                            .find(|s| s.has_leaf(&chunk.blake3) && !s.primary(&chunk))
+                            .or_else(|| sessions.iter().find(|s| s.has_leaf(&chunk.blake3)))
+                            .cloned()
+                            .with_context(|| {
+                                format!(
+                                    "extension '{id}': SeedFailure (no P2P seed session has a leaf)"
+                                )
+                            })?;
+                        let ep = ep.clone();
+                        tasks.spawn(async move {
+                            let fetched = session.fetch(&ep, net, chunk).await;
+                            (index, chunk, offsets, fetched)
+                        });
+                    }
+                    if tasks.is_empty() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = link.conn.closed() => bail!("home closed during extension staging"),
+                        _ = beat.tick() => {
+                            link.send(Message::Progress {
+                                attempt: req_id,
+                                stage: 0,
+                                ordinal: 0,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            })
+                            .await?;
+                        }
+                        done = tasks.join_next() => {
+                            let Some(joined) = done else { break };
+                            let (index, chunk, offsets, fetched) =
+                                joined.context("extension seed task panicked")?;
+                            let bytes = match fetched {
+                                Ok((bytes, _source, _rtt_us)) => bytes,
+                                Err(reason) => bail!(
+                                    "extension '{id}': SeedFailure fetching chunk {index}: {}",
+                                    reason.name()
+                                ),
+                            };
+                            ensure!(
+                                bytes.len() == chunk.len as usize,
+                                "extension '{id}': fetched chunk length mismatch"
+                            );
+                            self.cache.put_staged(&chunk, &bytes).await?;
+                            scatter_chunk(&mut buf, &offsets, &bytes)?;
+                            peer_bytes += u64::from(chunk.len);
+                        }
+                    }
+                }
+            }
+            manifest.verify(&buf)?;
+            ensure!(
+                *blake3::hash(&buf).as_bytes() == blake3,
+                "extension '{id}' bundle BLAKE3 mismatch"
+            );
+            if !self.pinned_exts.lock().await.contains_key(&blake3) {
+                for chunk in &unique_chunks {
+                    self.cache.pin(chunk).await?;
+                }
+                self.pinned_exts
+                    .lock()
+                    .await
+                    .insert(blake3, unique_chunks);
+            }
+            await_staging_step(link, req_id, 1, staging_beat, self.cache.sync()).await??;
+            let cache_root = self.spool.clone();
+            let parse_id = id.clone();
+            let (dir, parsed) = await_staging_step(
+                link,
+                req_id,
+                1,
+                staging_beat,
+                tokio::task::spawn_blocking(
+                    move || -> Result<(PathBuf, Arc<crate::ext::PackedBundle>)> {
+                        let parsed = crate::ext::parse_bundle(buf)?;
+                        ensure!(
+                            parsed.id == parse_id && parsed.blake3 == blake3,
+                            "extension '{parse_id}' bundle identity mismatch"
+                        );
+                        let dir = crate::ext::unpack_and_cache(
+                            &cache_root,
+                            &parse_id,
+                            blake3,
+                            parsed.bytes.as_slice(),
+                        )?;
+                        Ok((dir, Arc::new(parsed)))
+                    },
+                ),
+            )
+            .await???;
+            self.status.lock().unwrap().peer_bytes += peer_bytes;
+            self.pending_offer_exts
+                .lock()
+                .await
+                .entry(offer)
+                .or_default()
+                .push(StagedExt {
+                    id,
+                    blake3,
+                    dir,
+                    manifest,
+                    bundle: Some(parsed),
+                });
+            Ok(peer_bytes)
+        }
+        .await;
+        match result {
+            Ok(peer_bytes) => {
+                link.send(Message::ExtStaged {
+                    req_id,
+                    blake3,
+                    peer_bytes,
+                })
+                .await?;
+                Ok(())
+            }
+            Err(err) => {
+                if link.conn.close_reason().is_some() {
+                    Err(err)
+                } else {
+                    self.send_ext_failed(link, req_id, offer, &err).await?;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn stage(
         &self,
         link: &mut Link,
@@ -1023,8 +1688,15 @@ impl<R: Renderer> Worker<R> {
         (len, grant): (u64, Option<Vec<u8>>),
         recipe: Hash,
         logical: u64,
+        home_has_input: bool,
     ) -> Result<Option<Work>> {
         let offer = scope.offer;
+        let pre_staged_exts = {
+            let mut pending = self.pending_offer_exts.lock().await;
+            let staged = pending.remove(&offer).unwrap_or_default();
+            pending.clear();
+            staged
+        };
         self.status.lock().unwrap().refusal = None;
         let Ok(free) = fs2::available_space(&self.spool) else {
             self.status.lock().unwrap().refusal = Some(json!({"reason":"cache_unavailable"}));
@@ -1118,31 +1790,38 @@ impl<R: Renderer> Worker<R> {
         let home_addr = self
             .pinned_home_addr()
             .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
-        if matches!(
-            link.conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        ) {
+        let metered = crate::wire::metered(link.conn.alpn());
+        if metered {
             self.swarm
                 .begin_run_stage(self.id(), home_addr.clone(), scope.run, &manifest.chunks);
         }
-        let swarm = grant
-            .as_ref()
-            .and_then(|g| {
-                self.swarm
-                    .install(
-                        link,
-                        self.id(),
-                        home_addr.clone(),
-                        scope.run,
-                        g,
-                        &manifest.chunks,
-                    )
-                    .ok()
-            })
-            .map(Arc::new);
-
+        struct StageFinishGuard(crate::swarm::Service, Id);
+        impl Drop for StageFinishGuard {
+            fn drop(&mut self) {
+                self.0.finish_run_stage(self.1);
+            }
+        }
+        let _stage_finish = if metered {
+            Some(StageFinishGuard(self.swarm.clone(), scope.run))
+        } else {
+            None
+        };
+        let installed_from_offer = grant.as_ref().and_then(|g| {
+            self.swarm
+                .install(
+                    link,
+                    self.id(),
+                    home_addr.clone(),
+                    scope.run,
+                    g,
+                    &manifest.chunks,
+                )
+                .ok()
+        });
         let diagnostics = link.conn.alpn() == crate::wire::METERED_ALPN;
-        if diagnostics && grant.is_some() && swarm.is_none() {
+        let mut reported_fallbacks = std::collections::BTreeSet::<u32>::new();
+        if diagnostics && grant.is_some() && installed_from_offer.is_none() {
+            reported_fallbacks.insert(0);
             link.send(Message::SeedFallback {
                 offer,
                 index: 0,
@@ -1150,6 +1829,11 @@ impl<R: Renderer> Worker<R> {
             })
             .await?;
         }
+        // Also pick up any dynamic Message::Swarm upgrade that arrived while
+        // Need(Manifest) was in flight and was installed by begin_run_stage.
+        let mut swarm = installed_from_offer
+            .or_else(|| self.swarm.session_for_run(scope.run))
+            .map(Arc::new);
 
         // Deduplicate unique leaves and record every exact file offset so
         // concurrent Home and P2P streams write directly in bounded memory.
@@ -1169,6 +1853,16 @@ impl<R: Renderer> Worker<R> {
                 .context("manifest offset overflow")?;
         }
         ensure!(offset_cursor == logical, "manifest length mismatch");
+
+        const SHARED_CAS_IDLE: Duration = Duration::from_secs(15);
+        const SHARED_CAS_POLL: Duration = Duration::from_millis(50);
+        const REMOTE_STAGE_IDLE: Duration = Duration::from_secs(90);
+        const REMOTE_GRANT_WAIT: Duration = Duration::from_secs(15);
+
+        let has_shared = self.cache.has_shared();
+        let staging_beat = self.staging_heartbeat_interval();
+        let stage_started = tokio::time::Instant::now();
+        let mut last_beat = stage_started;
 
         let mut peer_bytes = 0u64;
         let mut hits = logical;
@@ -1230,6 +1924,17 @@ impl<R: Renderer> Worker<R> {
                     my_primaries.push((index, chunk, offsets));
                 }
             }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt: offer,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
+            }
         }
 
         // Interleave peer chunks round-robin across sibling primaries so all
@@ -1252,6 +1957,7 @@ impl<R: Renderer> Worker<R> {
         // simultaneously while Pipeline A pulls our disjoint primary stripe
         // from Home and immediately publishes each chunk upon arrival.
         enum P2pEvent {
+            CacheHit,
             Seeded {
                 index: u32,
                 source: Hash,
@@ -1268,7 +1974,6 @@ impl<R: Renderer> Worker<R> {
             IoError(String),
         }
 
-        const MAX_P2P_IN_FLIGHT: usize = 8;
         let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::channel::<P2pEvent>(MAX_P2P_IN_FLIGHT);
         let p2p_cancel = CancellationToken::new();
         let p2p_task = if let Some(session) = swarm.clone()
@@ -1309,35 +2014,65 @@ impl<R: Renderer> Worker<R> {
                         if task_cancel.is_cancelled() {
                             return;
                         }
-                        let event = match session.fetch(&ep, net, chunk).await {
-                            Ok((bytes, source, rtt_us)) => {
-                                if task_cancel.is_cancelled() {
-                                    return;
-                                }
-                                if cache.put_staged(&chunk, &bytes).await.is_err() {
-                                    P2pEvent::CacheFull
-                                } else {
-                                    swarm_service.publish_chunk(stage_run, chunk);
-                                    session.publish(chunk);
-                                    let w = writer.clone();
-                                    let o = offsets.clone();
-                                    match tokio::task::spawn_blocking(move || {
-                                        w.write_offsets(&o, &bytes)
-                                    })
-                                    .await
-                                    {
-                                        Ok(Ok(())) => P2pEvent::Seeded {
-                                            index,
-                                            source,
-                                            rtt_us,
-                                            len: chunk.len,
-                                        },
-                                        Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
-                                        Err(e) => P2pEvent::IoError(e.to_string()),
+                        let try_shared = || async {
+                            if !cache.has_shared() {
+                                return None;
+                            }
+                            let (bytes, seedable) = cache.get_staged(&chunk).await.ok()??;
+                            if seedable {
+                                swarm_service.publish_chunk(stage_run, chunk);
+                                session.publish(chunk);
+                            }
+                            let w = writer.clone();
+                            let o = offsets.clone();
+                            Some(
+                                match tokio::task::spawn_blocking(move || {
+                                    w.write_offsets(&o, &bytes)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => P2pEvent::CacheHit,
+                                    Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                    Err(e) => P2pEvent::IoError(e.to_string()),
+                                },
+                            )
+                        };
+                        let event = if let Some(hit) = try_shared().await {
+                            hit
+                        } else {
+                            match session.fetch(&ep, net, chunk).await {
+                                Ok((bytes, source, rtt_us)) => {
+                                    if task_cancel.is_cancelled() {
+                                        return;
+                                    }
+                                    if cache.put_staged(&chunk, &bytes).await.is_err() {
+                                        P2pEvent::CacheFull
+                                    } else {
+                                        swarm_service.publish_chunk(stage_run, chunk);
+                                        session.publish(chunk);
+                                        let w = writer.clone();
+                                        let o = offsets.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            w.write_offsets(&o, &bytes)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => P2pEvent::Seeded {
+                                                index,
+                                                source,
+                                                rtt_us,
+                                                len: chunk.len,
+                                            },
+                                            Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                            Err(e) => P2pEvent::IoError(e.to_string()),
+                                        }
                                     }
                                 }
+                                Err(reason) => match try_shared().await {
+                                    Some(hit) => hit,
+                                    None => P2pEvent::Fallback(index, chunk, offsets, reason),
+                                },
                             }
-                            Err(reason) => P2pEvent::Fallback(index, chunk, offsets, reason),
                         };
                         tokio::select! {
                             biased;
@@ -1364,12 +2099,40 @@ impl<R: Renderer> Worker<R> {
         }
         let mut p2p_guard = AbortOnDrop(p2p_cancel, p2p_task);
 
-        let metered = crate::wire::metered(link.conn.alpn());
-        let mut home_queue: std::collections::VecDeque<(
+        // Silence window while waiting for sibling primaries to commit their
+        // disjoint stripes into a shared-volume CAS before falling back to a
+        // duplicate Home upload. Reset on every chunk of progress; once it
+        // expires with no hits, it stays disarmed until a shared-CAS hit occurs
+        // so a dead sibling or mismatched volume pauses at most once.
+        let mut shared_idle_since = stage_started;
+        let mut remote_idle_since = stage_started;
+        let mut saw_shared_hit = false;
+        // Deferred P2P fallbacks: `Message::SeedFallback` is sent ONLY when a
+        // chunk is actually requested from Home, so chunks later satisfied by
+        // shared CAS or a recovered P2P peer remain protocol-valid and never
+        // duplicate Home's uplink.
+        let mut fallback_queue: std::collections::VecDeque<(
             u32,
             crate::manifest::Chunk,
             Arc<Vec<u64>>,
-        )> = my_primaries.into();
+            crate::wire::SeedFailure,
+        )> = Default::default();
+        let mut attempted_p2p = std::collections::BTreeSet::<u32>::new();
+        // A remote-seeded worker never asks Home for input. Move any missing
+        // primary chunks into fallback_queue so shared-CAS polling and late
+        // dynamic Message::Swarm upgrades (for example when the pinned seeder
+        // joins or rebinds mid-stage) can satisfy them before failing loud.
+        if !home_has_input && !my_primaries.is_empty() {
+            for (index, chunk, offsets) in my_primaries.drain(..) {
+                fallback_queue.push_back((
+                    index,
+                    chunk,
+                    offsets,
+                    crate::wire::SeedFailure::Timeout,
+                ));
+            }
+        }
+        let mut primary_queue: std::collections::VecDeque<StageItem> = my_primaries.into();
         let mut cache_full = false;
         let mut p2p_done = p2p_guard.1.is_none();
 
@@ -1378,6 +2141,11 @@ impl<R: Renderer> Worker<R> {
             // Message::Seeded never interleaves with an active Need/DataAck exchange.
             while !p2p_done {
                 match p2p_rx.try_recv() {
+                    Ok(P2pEvent::CacheHit) => {
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
+                        saw_shared_hit = true;
+                    }
                     Ok(P2pEvent::Seeded {
                         index,
                         source,
@@ -1395,17 +2163,12 @@ impl<R: Renderer> Worker<R> {
                         }
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                     }
                     Ok(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
-                        if diagnostics {
-                            link.send(Message::SeedFallback {
-                                offer,
-                                index,
-                                reason,
-                            })
-                            .await?;
-                        }
-                        home_queue.push_back((index, chunk, offsets));
+                        attempted_p2p.insert(index);
+                        fallback_queue.push_back((index, chunk, offsets, reason));
                     }
                     Ok(P2pEvent::CacheFull) => {
                         cache_full = true;
@@ -1447,15 +2210,452 @@ impl<R: Renderer> Worker<R> {
                 return Ok(None);
             }
 
-            if !home_queue.is_empty() {
-                let take = home_queue.len().min(window);
-                let mut batch = Vec::with_capacity(take);
-                let mut indices = Vec::with_capacity(take);
-                for _ in 0..take {
-                    let item = home_queue.pop_front().unwrap();
-                    indices.push(item.0);
-                    batch.push(item);
+            // Dynamically adopt any newer Message::Swarm upgrade pushed by
+            // Home mid-stage (for example when the pinned seeder joins or
+            // refreshes its route/epoch after this offer began).
+            if let Some(latest_sig) = self.swarm.latest_signature(scope.run)
+                && swarm.as_ref().map(|s| s.signature()) != Some(latest_sig)
+                && let Some(upgraded) = self.swarm.session_for_run(scope.run)
+            {
+                swarm = Some(Arc::new(upgraded));
+                for (_, _, _, reason) in fallback_queue.iter_mut() {
+                    if matches!(
+                        *reason,
+                        crate::wire::SeedFailure::Unauthorized
+                            | crate::wire::SeedFailure::NotFound
+                    ) {
+                        *reason = crate::wire::SeedFailure::Timeout;
+                    }
                 }
+                remote_idle_since = tokio::time::Instant::now();
+            }
+
+            // Priority 1: drain our own disjoint primary stripe first so
+            // siblings can immediately consume it from shared CAS or P2P.
+            let mut home_batch: Vec<StageItem> = Vec::new();
+            let mut home_fallbacks: Vec<(u32, crate::wire::SeedFailure)> = Vec::new();
+            if !primary_queue.is_empty() {
+                let mut hit_any = false;
+                while home_batch.len() < window {
+                    let Some((index, chunk, offsets)) = primary_queue.pop_front() else {
+                        break;
+                    };
+                    if has_shared
+                        && let Some((bytes, seedable)) = self.cache.get_staged(&chunk).await?
+                    {
+                        let w = writer.clone();
+                        tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes))
+                            .await??;
+                        if seedable {
+                            self.swarm.publish_chunk(scope.run, chunk);
+                            if let Some(session) = &swarm {
+                                session.publish(chunk);
+                            }
+                        }
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
+                        saw_shared_hit = true;
+                        hit_any = true;
+                    } else {
+                        home_batch.push((index, chunk, offsets));
+                    }
+                }
+                if home_batch.is_empty() && hit_any {
+                    continue;
+                }
+            } else if !fallback_queue.is_empty() {
+                // Step 2a: O(1) shared-volume CAS sweep before touching P2P
+                // retries or Home. Any chunk a sibling already committed is an
+                // instant zero-network cache hit.
+                if has_shared {
+                    let probe: Vec<_> = fallback_queue.iter().map(|(_, c, _, _)| *c).collect();
+                    let ready = self.cache.find_shared_ready(probe).await;
+                    if !ready.is_empty() {
+                        let ready_set: std::collections::BTreeSet<usize> =
+                            ready.into_iter().collect();
+                        let mut kept = std::collections::VecDeque::with_capacity(
+                            fallback_queue.len().saturating_sub(ready_set.len()),
+                        );
+                        let mut hit_any = false;
+                        for (pos, (index, chunk, offsets, reason)) in
+                            fallback_queue.into_iter().enumerate()
+                        {
+                            if ready_set.contains(&pos)
+                                && let Some((bytes, seedable)) =
+                                    self.cache.get_staged(&chunk).await?
+                            {
+                                let w = writer.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    w.write_offsets(&offsets, &bytes)
+                                })
+                                .await??;
+                                if seedable {
+                                    self.swarm.publish_chunk(scope.run, chunk);
+                                    if let Some(session) = &swarm {
+                                        session.publish(chunk);
+                                    }
+                                }
+                                hit_any = true;
+                                if last_beat.elapsed() >= staging_beat {
+                                    link.send(Message::Progress {
+                                        attempt: offer,
+                                        stage: 0,
+                                        ordinal: 0,
+                                        elapsed_ms: u64::try_from(
+                                            stage_started.elapsed().as_millis(),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                    })
+                                    .await?;
+                                    last_beat = tokio::time::Instant::now();
+                                }
+                            } else {
+                                kept.push_back((index, chunk, offsets, reason));
+                            }
+                        }
+                        fallback_queue = kept;
+                        if hit_any {
+                            remote_idle_since = tokio::time::Instant::now();
+                            shared_idle_since = remote_idle_since;
+                            saw_shared_hit = true;
+                            continue;
+                        }
+                    }
+                }
+
+                // Step 2b: re-probe P2P for peers whose transient quarantine
+                // cooldown has expired (1 probe per recovering peer; up to
+                // MAX_P2P_IN_FLIGHT once a peer is healthy again).
+                if let Some(session) = &swarm {
+                    let mut retry_batch = Vec::new();
+                    let mut probed_peers = std::collections::BTreeSet::new();
+                    let mut kept = std::collections::VecDeque::with_capacity(fallback_queue.len());
+                    for item in fallback_queue.drain(..) {
+                        let retryable = !matches!(
+                            item.3,
+                            crate::wire::SeedFailure::Verification
+                                | crate::wire::SeedFailure::Revoked
+                                | crate::wire::SeedFailure::Grant
+                                | crate::wire::SeedFailure::Unauthorized
+                        ) && !(item.3 == crate::wire::SeedFailure::NotFound
+                            && session.has_producer()
+                            && !has_shared);
+                        let take = if retryable && retry_batch.len() < MAX_P2P_IN_FLIGHT {
+                            if session.is_peer_healthy(&item.1) {
+                                true
+                            } else if session.can_retry_peer(&item.1) == Some(Duration::ZERO) {
+                                session
+                                    .primary_peer(&item.1)
+                                    .is_some_and(|p| probed_peers.insert(p))
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if take {
+                            retry_batch.push(item);
+                        } else {
+                            kept.push_back(item);
+                        }
+                    }
+                    fallback_queue = kept;
+                    if !retry_batch.is_empty() {
+                        let mut retries = tokio::task::JoinSet::new();
+                        for (index, chunk, offsets, _) in retry_batch {
+                            let session = session.clone();
+                            let ep = self.endpoint.clone();
+                            let net = self.net;
+                            let cache = self.cache.clone();
+                            let swarm_service = self.swarm.clone();
+                            let stage_run = scope.run;
+                            let w = writer.clone();
+                            retries.spawn(async move {
+                                if cache.has_shared()
+                                    && let Ok(Some((bytes, seedable))) =
+                                        cache.get_staged(&chunk).await
+                                {
+                                    if seedable {
+                                        swarm_service.publish_chunk(stage_run, chunk);
+                                        session.publish(chunk);
+                                    }
+                                    return match tokio::task::spawn_blocking(move || {
+                                        w.write_offsets(&offsets, &bytes)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => P2pEvent::CacheHit,
+                                        Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                        Err(e) => P2pEvent::IoError(e.to_string()),
+                                    };
+                                }
+                                match session.fetch(&ep, net, chunk).await {
+                                    Ok((bytes, source, rtt_us)) => {
+                                        if cache.put_staged(&chunk, &bytes).await.is_err() {
+                                            return P2pEvent::CacheFull;
+                                        }
+                                        swarm_service.publish_chunk(stage_run, chunk);
+                                        session.publish(chunk);
+                                        match tokio::task::spawn_blocking(move || {
+                                            w.write_offsets(&offsets, &bytes)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => P2pEvent::Seeded {
+                                                index,
+                                                source,
+                                                rtt_us,
+                                                len: chunk.len,
+                                            },
+                                            Ok(Err(e)) => P2pEvent::IoError(e.to_string()),
+                                            Err(e) => P2pEvent::IoError(e.to_string()),
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        P2pEvent::Fallback(index, chunk, offsets, reason)
+                                    }
+                                }
+                            });
+                        }
+                        let mut progressed = false;
+                        while let Some(res) = retries.join_next().await {
+                            match res? {
+                                P2pEvent::CacheHit => {
+                                    remote_idle_since = tokio::time::Instant::now();
+                                    shared_idle_since = remote_idle_since;
+                                    saw_shared_hit = true;
+                                    progressed = true;
+                                }
+                                P2pEvent::Seeded {
+                                    index,
+                                    source,
+                                    rtt_us,
+                                    len,
+                                } => {
+                                    if metered {
+                                        link.send(Message::Seeded {
+                                            offer,
+                                            source,
+                                            index,
+                                            rtt_us,
+                                        })
+                                        .await?;
+                                    }
+                                    hits -= u64::from(len);
+                                    peer_bytes += u64::from(len);
+                                    remote_idle_since = tokio::time::Instant::now();
+                                    shared_idle_since = remote_idle_since;
+                                    progressed = true;
+                                }
+                                P2pEvent::Fallback(index, chunk, offsets, reason) => {
+                                    attempted_p2p.insert(index);
+                                    fallback_queue.push_back((index, chunk, offsets, reason));
+                                }
+                                P2pEvent::CacheFull => {
+                                    cache_full = true;
+                                    progressed = true;
+                                }
+                                P2pEvent::IoError(msg) => {
+                                    bail!("staging write failed: {msg}");
+                                }
+                            }
+                        }
+                        if progressed {
+                            continue;
+                        }
+                    }
+                }
+
+                // Step 2c: on a shared network volume, wait politely (with a
+                // progress-reset idle watchdog and Home liveness heartbeats)
+                // for sibling primaries to commit their in-flight stripes
+                // instead of duplicating Home's uplink N×.
+                let wait_shared = has_shared
+                    && swarm.is_some()
+                    && shared_idle_since.elapsed() < SHARED_CAS_IDLE
+                    && fallback_queue
+                        .iter()
+                        .any(|(_, _, _, r)| *r != crate::wire::SeedFailure::Revoked);
+                if wait_shared {
+                    if last_beat.elapsed() >= staging_beat {
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: 0,
+                            ordinal: 0,
+                            elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        })
+                        .await?;
+                        last_beat = tokio::time::Instant::now();
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = link.conn.closed() => bail!("home closed during staging"),
+                        _ = tokio::time::sleep(SHARED_CAS_POLL) => {}
+                        event = p2p_rx.recv(), if !p2p_done => match event {
+                            Some(P2pEvent::CacheHit) => {
+                                remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
+                                saw_shared_hit = true;
+                            }
+                            Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
+                                if metered {
+                                    link.send(Message::Seeded { offer, source, index, rtt_us }).await?;
+                                }
+                                hits -= u64::from(len);
+                                peer_bytes += u64::from(len);
+                                remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
+                            }
+                            Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                                attempted_p2p.insert(index);
+                                fallback_queue.push_back((index, chunk, offsets, reason));
+                            }
+                            Some(P2pEvent::CacheFull) => cache_full = true,
+                            Some(P2pEvent::IoError(msg)) => bail!("staging write failed: {msg}"),
+                            None => p2p_done = true,
+                        }
+                    }
+                    continue;
+                }
+
+                if !home_has_input {
+                    let is_terminal = |r: crate::wire::SeedFailure,
+                                       s: &crate::swarm::Session| {
+                        matches!(
+                            r,
+                            crate::wire::SeedFailure::Verification
+                                | crate::wire::SeedFailure::Revoked
+                                | crate::wire::SeedFailure::Grant
+                                | crate::wire::SeedFailure::Unauthorized
+                        ) || (r == crate::wire::SeedFailure::NotFound
+                            && s.has_producer()
+                            && !has_shared)
+                    };
+                    let has_retryable_peer = swarm.as_ref().is_some_and(|s| {
+                        fallback_queue.iter().any(|(_, c, _, r)| {
+                            !is_terminal(*r, s) && s.can_retry_peer(c).is_some()
+                        })
+                    });
+                    let all_terminal = swarm.as_ref().is_some_and(|s| {
+                        !fallback_queue.is_empty()
+                            && fallback_queue.iter().all(|(idx, _, _, r)| {
+                                attempted_p2p.contains(idx) && is_terminal(*r, s)
+                            })
+                    });
+                    let waiting_for_upgrade = !has_retryable_peer
+                        && !has_shared
+                        && p2p_done
+                        && !all_terminal
+                        && remote_idle_since.elapsed() < REMOTE_GRANT_WAIT;
+                    let recoverable =
+                        has_shared || !p2p_done || has_retryable_peer || waiting_for_upgrade;
+                    if !recoverable || remote_idle_since.elapsed() >= REMOTE_STAGE_IDLE {
+                        p2p_guard.0.cancel();
+                        if diagnostics && (grant.is_some() || swarm.is_some()) {
+                            let to_report: Vec<(u32, crate::wire::SeedFailure)> = fallback_queue
+                                .iter()
+                                .filter(|item| {
+                                    attempted_p2p.contains(&item.0)
+                                        && !reported_fallbacks.contains(&item.0)
+                                })
+                                .map(|(index, _, _, reason)| (*index, *reason))
+                                .collect();
+                            for (index, reason) in to_report {
+                                if reported_fallbacks.insert(index) {
+                                    link.send(Message::SeedFallback {
+                                        offer,
+                                        index,
+                                        reason,
+                                    })
+                                    .await?;
+                                }
+                            }
+                        }
+                        send_failed_diagnostic(link, offer, "remote seeder unreachable: scene chunks not available").await?;
+                        return Ok(None);
+                    }
+                    if last_beat.elapsed() >= staging_beat {
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: 0,
+                            ordinal: 0,
+                            elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        })
+                        .await?;
+                        last_beat = tokio::time::Instant::now();
+                    }
+                    let swarm_upgraded = self.swarm.installed_notified();
+                    tokio::select! {
+                        biased;
+                        _ = link.conn.closed() => bail!("home closed during staging"),
+                        _ = swarm_upgraded => {}
+                        _ = tokio::time::sleep(SHARED_CAS_POLL) => {}
+                        event = p2p_rx.recv(), if !p2p_done => match event {
+                            Some(P2pEvent::CacheHit) => {
+                                remote_idle_since = tokio::time::Instant::now();
+                                shared_idle_since = remote_idle_since;
+                                saw_shared_hit = true;
+                            }
+                            Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
+                                if metered {
+                                    link.send(Message::Seeded { offer, source, index, rtt_us }).await?;
+                                }
+                                hits -= u64::from(len);
+                                peer_bytes += u64::from(len);
+                                remote_idle_since = tokio::time::Instant::now();
+                                shared_idle_since = remote_idle_since;
+                            }
+                            Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                                attempted_p2p.insert(index);
+                                fallback_queue.push_back((index, chunk, offsets, reason));
+                            }
+                            Some(P2pEvent::CacheFull) => cache_full = true,
+                            Some(P2pEvent::IoError(msg)) => bail!("staging write failed: {msg}"),
+                            None => p2p_done = true,
+                        }
+                    }
+                    continue;
+                }
+
+                // Step 2d: fall back to Home. Pull one chunk at a time while a
+                // shared volume is active or a peer is still in early transient
+                // cooldown so we re-check shared CAS / P2P recovery after each
+                // leaf; otherwise use the full BDP window.
+                let cautious = (has_shared && saw_shared_hit)
+                    || fallback_queue.front().is_some_and(|(_, c, _, _)| {
+                        swarm.as_ref().is_some_and(|s| {
+                            s.can_retry_peer(c).is_some() && s.peer_failure_count(c) <= 2
+                        })
+                    });
+                let take = fallback_queue.len().min(if cautious { 1 } else { window });
+                for _ in 0..take {
+                    let (index, chunk, offsets, reason) = fallback_queue.pop_front().unwrap();
+                    home_fallbacks.push((index, reason));
+                    home_batch.push((index, chunk, offsets));
+                }
+            }
+
+            if !home_batch.is_empty() {
+                ensure!(
+                    home_has_input,
+                    "remote-seeded scene must never request input bytes from Home"
+                );
+                let was_primary = home_fallbacks.is_empty();
+                if diagnostics {
+                    for (index, reason) in home_fallbacks {
+                        if reported_fallbacks.insert(index) {
+                            link.send(Message::SeedFallback {
+                                offer,
+                                index,
+                                reason,
+                            })
+                            .await?;
+                        }
+                    }
+                }
+                let indices: Vec<u32> = home_batch.iter().map(|item| item.0).collect();
                 let seq = link
                     .send(Message::Need {
                         offer,
@@ -1474,7 +2674,7 @@ impl<R: Renderer> Worker<R> {
                 // enter the durable CAS and become seedable. Bound the writers
                 // to this one window and join before requesting more credits.
                 let mut imports = tokio::task::JoinSet::new();
-                for (index, chunk, offsets) in batch {
+                for (index, chunk, offsets) in home_batch {
                     let bytes = traffic
                         .receive(
                             link,
@@ -1504,10 +2704,16 @@ impl<R: Renderer> Worker<R> {
                 while let Some(import) = imports.join_next().await {
                     cache_full |= !import??;
                 }
+                let now = tokio::time::Instant::now();
+                last_beat = now;
+                if was_primary {
+                    remote_idle_since = now;
+                    shared_idle_since = now;
+                }
                 continue;
             }
 
-            if p2p_done {
+            if p2p_done && fallback_queue.is_empty() {
                 break;
             }
 
@@ -1517,6 +2723,11 @@ impl<R: Renderer> Worker<R> {
                 _ = link.conn.closed() => bail!("home closed during staging"),
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 event = p2p_rx.recv() => match event {
+                    Some(P2pEvent::CacheHit) => {
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
+                        saw_shared_hit = true;
+                    }
                     Some(P2pEvent::Seeded { index, source, rtt_us, len }) => {
                         if metered {
                             link.send(Message::Seeded {
@@ -1529,12 +2740,12 @@ impl<R: Renderer> Worker<R> {
                         }
                         hits -= u64::from(len);
                         peer_bytes += u64::from(len);
+                        remote_idle_since = tokio::time::Instant::now();
+                        shared_idle_since = remote_idle_since;
                     }
-                    Some(P2pEvent::Fallback(index, chunk, offsets,reason)) => {
-                        if diagnostics {
-                            link.send(Message::SeedFallback {offer,index,reason}).await?;
-                        }
-                        home_queue.push_back((index, chunk, offsets));
+                    Some(P2pEvent::Fallback(index, chunk, offsets, reason)) => {
+                        attempted_p2p.insert(index);
+                        fallback_queue.push_back((index, chunk, offsets, reason));
                     }
                     Some(P2pEvent::CacheFull) => {
                         cache_full = true;
@@ -1552,34 +2763,47 @@ impl<R: Renderer> Worker<R> {
         if let Some(handle) = p2p_guard.1.take() {
             let _ = handle.await;
         }
+        let staging_beat = self.staging_heartbeat_interval();
         // Single durable end-of-stage CAS sync (journal + blob DB).
-        self.cache.sync().await?;
+        await_staging_step(link, offer, 0, staging_beat, self.cache.sync()).await??;
 
         // Verify the assembled scene end-to-end (length, whole-file SHA-256,
         // and linked-scene framing magic) before advertising Prepared.
         let verify_writer = writer;
         let expected_sha256 = manifest.sha256;
-        let tail = tokio::task::spawn_blocking(
-            move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
-                verify_writer.verify_and_tail(logical, expected_sha256)
-            },
+        let tail = await_staging_step(
+            link,
+            offer,
+            0,
+            staging_beat,
+            tokio::task::spawn_blocking(
+                move || -> Result<[u8; ba_protocol::farm::linked::MAGIC.len()]> {
+                    verify_writer.verify_and_tail(logical, expected_sha256)
+                },
+            ),
         )
-        .await??;
+        .await???;
         manifest.verify_framing(&tail)?;
         if native.is_some() {
             let staged = std::fs::File::open(&path)?;
             let leaves = manifest.chunks;
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                // SAFETY: the private spool has no remaining writers after the
-                // verified stage above and stays open throughout validation.
-                let bytes = unsafe { memmap2::Mmap::map(&staged)? };
-                ensure!(
-                    crate::bsg::chunks(&bytes)? == leaves,
-                    "invalid BSG1 framing"
-                );
-                Ok(())
-            })
-            .await??;
+            await_staging_step(
+                link,
+                offer,
+                0,
+                staging_beat,
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    // SAFETY: the private spool has no remaining writers after the
+                    // verified stage above and stays open throughout validation.
+                    let bytes = unsafe { memmap2::Mmap::map(&staged)? };
+                    ensure!(
+                        crate::bsg::chunks(&bytes)? == leaves,
+                        "invalid BSG1 framing"
+                    );
+                    Ok(())
+                }),
+            )
+            .await???;
         }
         if crate::wire::metered(link.conn.alpn()) {
             let stats = self.cache.stats().await;
@@ -1590,12 +2814,48 @@ impl<R: Renderer> Worker<R> {
             })
             .await?;
         }
-        if grant.is_some() {
+        if grant.is_some() || peer_bytes > 0 {
             link.send(Message::PeerBytes {
                 offer,
                 bytes: peer_bytes,
             })
             .await?;
+        }
+        let mut ext_dirs = if native.is_none() {
+            let staged_path = path.to_path_buf();
+            let cache_root = self.spool.clone();
+            #[cfg(test)]
+            let delay = self.ext_install_delay;
+            let install = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                crate::ext::strip_and_install_envelope(&staged_path, &cache_root)
+            });
+            match await_staging_step(link, offer, 0, staging_beat, install).await?? {
+                Ok(dirs) => dirs,
+                Err(err) => {
+                    let safe_causes = crate::diagnostic::redact_chain(&err);
+                    let diagnostic = RenderChildDiagnostic::new(None, None,
+                        format!("{safe_causes}\nworker failed to install offer extensions"));
+                    tracing::error!("{}", diagnostic.detail());
+                    link.send(Message::FailedDiagnostic {
+                        attempt: offer,
+                        reason: Reason::Failed,
+                        diagnostic,
+                    })
+                    .await?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        for ext in pre_staged_exts {
+            if !ext_dirs.contains(&ext.dir) {
+                ext_dirs.push(ext.dir);
+            }
         }
         let mut status = self.status.lock().unwrap();
         status.input += traffic.input;
@@ -1604,10 +2864,1459 @@ impl<R: Renderer> Worker<R> {
         Ok(Some(Work {
             scope,
             scene: Arc::new(path),
+            sim_slices: Vec::new(),
+            home_has_input,
+            ext_dirs,
             recipe: manifest.recipe,
             traffic,
             _seed: swarm,
         }))
+    }
+
+    /// Stage a lightweight per-lease delta sim-slice (`BASIM001`/`BAFLUID1`
+    /// with `blend == 0`) into a fresh private spool file without touching or
+    /// re-staging the already-staged base `.blend`.
+    async fn stage_sim_slice(
+        &self,
+        link: &mut Link,
+        work: &mut Work,
+        attempt: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    ) -> Result<Option<Arc<tempfile::TempPath>>> {
+        let offer = work.scope.offer;
+        ensure!(
+            (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len)
+                && (1..=MAX_SCENE as u64).contains(&logical_bytes),
+            "invalid delta sim slice offer"
+        );
+        let Ok(free) = fs2::available_space(&self.spool) else {
+            self.status.lock().unwrap().refusal = Some(json!({"reason":"cache_unavailable"}));
+            link.send(Message::Decline {
+                offer,
+                reason: Reason::CacheFull,
+            })
+            .await?;
+            return Ok(None);
+        };
+        if let Some((quota, required, available)) = capacity(
+            logical_bytes,
+            self.quota,
+            free,
+            self.runtime_bytes.saturating_add(crate::store::HEADROOM),
+            self.cache.budget(),
+        ) {
+            self.status.lock().unwrap().refusal = Some(capacity_detail(quota, required, available));
+            link.send(Message::Capacity {
+                offer,
+                quota,
+                required,
+                available,
+            })
+            .await?;
+            return Ok(None);
+        }
+
+        let scope = Scope {
+            run: work.scope.run,
+            offer,
+            attempt: None,
+            ordinal: None,
+        };
+        let mut traffic = Traffic::default();
+        let seq = link
+            .send(Message::Need {
+                offer,
+                kind: Kind::Manifest,
+                indices: vec![0],
+            })
+            .await?;
+        let table = traffic
+            .receive(
+                link,
+                scope.at(Kind::Manifest, 0, seq),
+                Expected::Descriptor(manifest_sha256, Some(manifest_len)),
+            )
+            .await?;
+        let manifest = Manifest::decode(&table)?;
+        ensure!(
+            manifest.len == logical_bytes
+                && manifest.recipe == work.recipe
+                && manifest.bsg1_ocio().is_none()
+                && !manifest.file_leaves(),
+            "incompatible delta sim slice manifest"
+        );
+
+        let (file, path) = tempfile::Builder::new()
+            .prefix("sim-slice-")
+            .suffix(".basim")
+            .tempfile_in(&self.spool)?
+            .into_parts();
+        file.set_len(logical_bytes)?;
+        let writer = Arc::new(SceneWriter::new(file));
+
+        let mut unique_index = std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+        let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<u64>)> = Vec::new();
+        let mut offset_cursor = 0u64;
+        for (i, &chunk) in manifest.chunks.iter().enumerate() {
+            if let Some(&slot) = unique_index.get(&chunk) {
+                unique[slot].2.push(offset_cursor);
+            } else {
+                let slot = unique.len();
+                unique_index.insert(chunk, slot);
+                unique.push((i as u32, chunk, vec![offset_cursor]));
+            }
+            offset_cursor = offset_cursor
+                .checked_add(u64::from(chunk.len))
+                .context("delta slice offset overflow")?;
+        }
+        ensure!(offset_cursor == logical_bytes, "delta slice length mismatch");
+
+        let staging_beat = self.staging_heartbeat_interval();
+        let stage_started = tokio::time::Instant::now();
+        let mut last_beat = stage_started;
+        let mut hits = logical_bytes;
+        let mut misses: Vec<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> = Vec::new();
+        for (index, chunk, offsets) in unique {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during delta slice staging"
+            );
+            if self.renderer.busy() {
+                link.send(Message::Decline {
+                    offer,
+                    reason: Reason::LocalPriority,
+                })
+                .await?;
+                return Ok(None);
+            }
+            if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                let offsets = Arc::new(offsets);
+                let w = writer.clone();
+                tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes)).await??;
+            } else {
+                misses.push((index, chunk, Arc::new(offsets)));
+            }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
+            }
+        }
+
+        let mut peer_bytes = 0u64;
+        if !work.home_has_input {
+            // Remote-seeded delta slice: NEVER request input bytes from Home.
+            // Pull misses from shared-volume CAS and/or P2P via the run-scoped
+            // self-contained RunToken (no per-slice grants).
+            let has_shared = self.cache.has_shared();
+            let is_terminal = |r: crate::wire::SeedFailure, s: &crate::swarm::Session| {
+                matches!(
+                    r,
+                    crate::wire::SeedFailure::Verification
+                        | crate::wire::SeedFailure::Revoked
+                        | crate::wire::SeedFailure::Grant
+                        | crate::wire::SeedFailure::Unauthorized
+                ) || (r == crate::wire::SeedFailure::NotFound && s.has_producer() && !has_shared)
+            };
+            let mut slice_swarm = self.swarm.session_for_run(work.scope.run).map(Arc::new);
+            let mut remaining: std::collections::VecDeque<_> = misses.into();
+            let mut last_reasons =
+                std::collections::HashMap::<u32, crate::wire::SeedFailure>::new();
+            let mut idle_since = tokio::time::Instant::now();
+            const REMOTE_SLICE_IDLE: Duration = Duration::from_secs(90);
+            const REMOTE_SLICE_POLL: Duration = Duration::from_millis(50);
+            while !remaining.is_empty() {
+                ensure!(
+                    link.conn.close_reason().is_none(),
+                    "home closed during remote delta slice staging"
+                );
+                if self.renderer.busy() {
+                    link.send(Message::Decline {
+                        offer,
+                        reason: Reason::LocalPriority,
+                    })
+                    .await?;
+                    return Ok(None);
+                }
+                let latest_sig = self.swarm.latest_signature(work.scope.run);
+                let stale = match (&slice_swarm, latest_sig) {
+                    (None, Some(_)) => true,
+                    (Some(s), Some(sig)) => s.signature() != sig,
+                    _ => false,
+                };
+                if stale && let Some(session) = self.swarm.session_for_run(work.scope.run) {
+                    slice_swarm = Some(Arc::new(session));
+                    last_reasons.clear();
+                }
+                let mut progressed = false;
+                let mut kept = std::collections::VecDeque::with_capacity(remaining.len());
+                for (index, chunk, offsets) in remaining.drain(..) {
+                    if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                        let w = writer.clone();
+                        tokio::task::spawn_blocking(move || w.write_offsets(&offsets, &bytes))
+                            .await??;
+                        progressed = true;
+                        continue;
+                    }
+                    if let Some(session) = &slice_swarm
+                        && !last_reasons
+                            .get(&index)
+                            .is_some_and(|r| is_terminal(*r, session))
+                        && session.can_retry_peer(&chunk) == Some(Duration::ZERO)
+                    {
+                        match session.fetch(&self.endpoint, self.net, chunk).await {
+                            Ok((bytes, source, rtt_us)) => {
+                                if self.cache.put_staged(&chunk, &bytes).await.is_err() {
+                                    self.status.lock().unwrap().reason = Some("cache_full");
+                                    link.send(Message::Decline {
+                                        offer,
+                                        reason: Reason::CacheFull,
+                                    })
+                                    .await?;
+                                    return Ok(None);
+                                }
+                                self.swarm.publish_chunk(work.scope.run, chunk);
+                                let w = writer.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    w.write_offsets(&offsets, &bytes)
+                                })
+                                .await??;
+                                link.send(Message::Seeded {
+                                    offer,
+                                    source,
+                                    index,
+                                    rtt_us,
+                                })
+                                .await?;
+                                hits -= u64::from(chunk.len);
+                                peer_bytes += u64::from(chunk.len);
+                                last_reasons.remove(&index);
+                                progressed = true;
+                                continue;
+                            }
+                            Err(reason) => {
+                                last_reasons.insert(index, reason);
+                            }
+                        }
+                    }
+                    kept.push_back((index, chunk, offsets));
+                }
+                remaining = kept;
+                if progressed {
+                    idle_since = tokio::time::Instant::now();
+                } else {
+                    let all_terminal = !has_shared
+                        && slice_swarm.as_ref().is_some_and(|s| {
+                            !remaining.is_empty()
+                                && remaining.iter().all(|(idx, _, _)| {
+                                    last_reasons
+                                        .get(idx)
+                                        .is_some_and(|r| is_terminal(*r, s))
+                                })
+                        });
+                    if all_terminal || idle_since.elapsed() >= REMOTE_SLICE_IDLE {
+                        if slice_swarm.is_some() {
+                            for (index, _, _) in &remaining {
+                                if let Some(reason) = last_reasons.get(index) {
+                                    link.send(Message::SeedFallback {
+                                        offer,
+                                        index: *index,
+                                        reason: *reason,
+                                    })
+                                    .await?;
+                                }
+                            }
+                        }
+                        send_failed_diagnostic(link, offer, "remote seeder unreachable: simulation chunks not available").await?;
+                        return Ok(None);
+                    }
+                    tokio::time::sleep(REMOTE_SLICE_POLL).await;
+                }
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
+            }
+        } else {
+            let mut pos = 0usize;
+            let mut cache_full = false;
+            while pos < misses.len() {
+                ensure!(
+                    link.conn.close_reason().is_none(),
+                    "home closed during delta slice staging"
+                );
+                if self.renderer.busy() {
+                    link.send(Message::Decline {
+                        offer,
+                        reason: Reason::LocalPriority,
+                    })
+                    .await?;
+                    return Ok(None);
+                }
+                let end = (pos + crate::transfer::INPUT_WINDOW).min(misses.len());
+                let indices: Vec<u32> = misses[pos..end].iter().map(|item| item.0).collect();
+                let seq = link
+                    .send(Message::Need {
+                        offer,
+                        kind: Kind::Input,
+                        indices,
+                    })
+                    .await?;
+                let mut imports = tokio::task::JoinSet::new();
+                for (index, chunk, offsets) in &misses[pos..end] {
+                    let bytes = traffic
+                        .receive(
+                            link,
+                            scope.at(Kind::Input, *index, seq),
+                            Expected::Chunk(*chunk),
+                        )
+                        .await?;
+                    hits -= u64::from(chunk.len);
+                    let cache = self.cache.clone();
+                    let c = *chunk;
+                    let w = writer.clone();
+                    let o = offsets.clone();
+                    imports.spawn(async move {
+                        if cache.put_staged(&c, &bytes).await.is_err() {
+                            return Ok::<_, anyhow::Error>(false);
+                        }
+                        tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                        Ok(true)
+                    });
+                }
+                while let Some(import) = imports.join_next().await {
+                    cache_full |= !import??;
+                }
+                if cache_full {
+                    self.status.lock().unwrap().reason = Some("cache_full");
+                    link.send(Message::Decline {
+                        offer,
+                        reason: Reason::CacheFull,
+                    })
+                    .await?;
+                    return Ok(None);
+                }
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(stage_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
+                pos = end;
+            }
+        }
+
+        await_staging_step(link, attempt, 0, staging_beat, self.cache.sync()).await??;
+        let expected_sha256 = manifest.sha256;
+        let verify_writer = writer;
+        let _tail = await_staging_step(
+            link,
+            attempt,
+            0,
+            staging_beat,
+            tokio::task::spawn_blocking(move || {
+                verify_writer.verify_and_tail(logical_bytes, expected_sha256)
+            }),
+        )
+        .await???;
+
+        let mut status = self.status.lock().unwrap();
+        status.input += traffic.input;
+        status.peer_bytes += peer_bytes;
+        status.hits += hits;
+        Ok(Some(Arc::new(path)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_remote_input(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+        staging_beat: Duration,
+        started: tokio::time::Instant,
+    ) -> Result<StagedRemoteInput> {
+        let pre_staged_exts = {
+            let mut pending = self.pending_offer_exts.lock().await;
+            let staged = pending.remove(&offer).unwrap_or_default();
+            pending.clear();
+            staged
+        };
+        let mut traffic = Traffic::default();
+        let scope = Scope {
+            run,
+            offer,
+            attempt: None,
+            ordinal: None,
+        };
+        let seq = link
+            .send(Message::Need {
+                offer,
+                kind: Kind::Manifest,
+                indices: vec![0],
+            })
+            .await?;
+        let table = traffic
+            .receive(
+                link,
+                scope.at(Kind::Manifest, 0, seq),
+                Expected::Descriptor(manifest_sha256, Some(manifest_len)),
+            )
+            .await?;
+        ensure!(
+            crate::sha256(&table) == manifest_sha256,
+            "remote run input manifest hash mismatch"
+        );
+        let manifest = Manifest::decode(&table)?;
+        ensure!(
+            manifest.len == logical_bytes,
+            "remote run input manifest length mismatch"
+        );
+
+        let mut unique_index = std::collections::HashMap::<crate::manifest::Chunk, usize>::new();
+        let mut unique: Vec<(u32, crate::manifest::Chunk, Vec<u64>)> = Vec::new();
+        let mut offset_cursor = 0u64;
+        for (i, &chunk) in manifest.chunks.iter().enumerate() {
+            if let Some(&slot) = unique_index.get(&chunk) {
+                unique[slot].2.push(offset_cursor);
+            } else {
+                let slot = unique.len();
+                unique_index.insert(chunk, slot);
+                unique.push((i as u32, chunk, vec![offset_cursor]));
+            }
+            offset_cursor = offset_cursor
+                .checked_add(u64::from(chunk.len))
+                .context("manifest offset overflow")?;
+        }
+        ensure!(offset_cursor == logical_bytes, "manifest length mismatch");
+
+        let (file, path) = tempfile::Builder::new()
+            .prefix("remote-run-")
+            .suffix(".brrb")
+            .tempfile_in(&self.spool)?
+            .into_parts();
+        file.set_len(logical_bytes)?;
+        let writer = Arc::new(SceneWriter::new(file));
+
+        let mut input_bytes_uploaded = 0u64;
+        let mut input_cache_hit_bytes = 0u64;
+        let mut misses: Vec<(u32, crate::manifest::Chunk, Arc<Vec<u64>>)> = Vec::new();
+        let mut last_beat = tokio::time::Instant::now();
+        for (index, chunk, offsets) in unique {
+            if let Some((bytes, _)) = self.cache.get_staged(&chunk).await? {
+                input_cache_hit_bytes += u64::from(chunk.len);
+                let w = writer.clone();
+                let o = Arc::new(offsets);
+                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                if last_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: 0,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    last_beat = tokio::time::Instant::now();
+                }
+            } else {
+                misses.push((index, chunk, Arc::new(offsets)));
+            }
+        }
+        let mut peer_bytes = 0u64;
+        let seed_sessions: Vec<Arc<crate::swarm::Session>> = self
+            .swarm
+            .seed_sessions_for_run(run)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        if !misses.is_empty() && !seed_sessions.is_empty() {
+            let mut pending = Vec::new();
+            let mut home_misses = Vec::new();
+            for item in misses {
+                let chunk = item.1;
+                if seed_sessions.iter().any(|s| s.has_leaf(&chunk.blake3)) {
+                    pending.push(item);
+                } else {
+                    home_misses.push(item);
+                }
+            }
+            let mut tasks = tokio::task::JoinSet::new();
+            let ep = self.endpoint.clone();
+            let net = self.net;
+            let mut beat = tokio::time::interval(staging_beat);
+            beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            beat.tick().await;
+            loop {
+                while tasks.len() < MAX_P2P_IN_FLIGHT
+                    && let Some((index, chunk, offsets)) = pending.pop()
+                {
+                    let session = seed_sessions
+                        .iter()
+                        .find(|s| s.has_leaf(&chunk.blake3) && !s.primary(&chunk))
+                        .or_else(|| seed_sessions.iter().find(|s| s.has_leaf(&chunk.blake3)))
+                        .cloned()
+                        .context("remote run P2P seed session missing chunk leaf")?;
+                    let ep = ep.clone();
+                    tasks.spawn(async move {
+                        let fetched = session.fetch(&ep, net, chunk).await;
+                        (index, chunk, offsets, session, fetched)
+                    });
+                }
+                if tasks.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = link.conn.closed() => bail!("home closed during remote run staging"),
+                    _ = beat.tick() => {
+                        if last_beat.elapsed() >= staging_beat {
+                            link.send(Message::Progress {
+                                attempt: offer,
+                                stage: 0,
+                                ordinal: 0,
+                                elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            })
+                            .await?;
+                            last_beat = tokio::time::Instant::now();
+                        }
+                    }
+                    done = tasks.join_next() => {
+                        let Some(joined) = done else { break };
+                        let (index, chunk, offsets, session, fetched) =
+                            joined.context("remote run seed task panicked")?;
+                        match fetched {
+                            Ok((bytes, source, rtt_us)) => {
+                                self.cache.put_staged(&chunk, &bytes).await?;
+                                let w = writer.clone();
+                                let o = offsets;
+                                tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes))
+                                    .await??;
+                                self.swarm.publish_chunk(run, chunk);
+                                session.publish(chunk);
+                                peer_bytes += u64::from(chunk.len);
+                                link.send(Message::Seeded {
+                                    offer,
+                                    source,
+                                    index,
+                                    rtt_us,
+                                })
+                                .await?;
+                            }
+                            Err(reason) => {
+                                link.send(Message::SeedFallback {
+                                    offer,
+                                    index,
+                                    reason,
+                                })
+                                .await?;
+                                home_misses.push((index, chunk, offsets));
+                            }
+                        }
+                    }
+                }
+            }
+            misses = home_misses;
+        }
+        let mut pos = 0usize;
+        while pos < misses.len() {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during remote run staging"
+            );
+            let end = (pos + crate::transfer::INPUT_WINDOW).min(misses.len());
+            let indices: Vec<u32> = misses[pos..end].iter().map(|item| item.0).collect();
+            let seq = link
+                .send(Message::Need {
+                    offer,
+                    kind: Kind::Input,
+                    indices,
+                })
+                .await?;
+            // Keep receiving ordered QUIC credits while previous leaves enter
+            // CAS and the spool file. Never emit Message::Progress mid-window
+            // so it cannot interleave with Home's Need/DataAck exchange.
+            let mut imports = tokio::task::JoinSet::new();
+            for (index, chunk, offsets) in &misses[pos..end] {
+                let bytes = traffic
+                    .receive(
+                        link,
+                        scope.at(Kind::Input, *index, seq),
+                        Expected::Chunk(*chunk),
+                    )
+                    .await?;
+                input_bytes_uploaded += u64::from(chunk.len);
+                let cache = self.cache.clone();
+                let c = *chunk;
+                let w = writer.clone();
+                let o = offsets.clone();
+                imports.spawn(async move {
+                    cache.put_staged(&c, &bytes).await?;
+                    tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            while let Some(import) = imports.join_next().await {
+                import??;
+            }
+            if last_beat.elapsed() >= staging_beat {
+                link.send(Message::Progress {
+                    attempt: offer,
+                    stage: 0,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                })
+                .await?;
+                last_beat = tokio::time::Instant::now();
+            }
+            pos = end;
+        }
+        let verify_writer = writer;
+        let expected_sha256 = manifest.sha256;
+        let expected_len = manifest.len;
+        await_staging_step(
+            link,
+            offer,
+            0,
+            staging_beat,
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let _ = verify_writer.verify_and_tail(expected_len, expected_sha256)?;
+                Ok(())
+            }),
+        )
+        .await???;
+        await_staging_step(link, offer, 0, staging_beat, self.cache.sync()).await??;
+        if peer_bytes > 0 {
+            self.status.lock().unwrap().peer_bytes += peer_bytes;
+            link.send(Message::PeerBytes {
+                offer,
+                bytes: peer_bytes,
+            })
+            .await?;
+        }
+        link.send(Message::Progress {
+            attempt: offer,
+            stage: 1,
+            ordinal: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+        .await?;
+        let staged_path = path.to_path_buf();
+        let cache_root = self.spool.clone();
+        let (mut ext_dirs, mut ext_bundles) = await_staging_step(
+            link,
+            offer,
+            1,
+            staging_beat,
+            tokio::task::spawn_blocking(move || {
+                crate::ext::strip_and_install_envelope_with_bundles(&staged_path, &cache_root)
+            }),
+        )
+        .await???;
+        for staged in pre_staged_exts {
+            let StagedExt {
+                id,
+                blake3,
+                dir,
+                manifest,
+                bundle,
+            } = staged;
+            if !ext_dirs.contains(&dir) {
+                ext_dirs.push(dir.clone());
+            }
+            let bundle = if let Some(bundle) = bundle {
+                bundle
+            } else {
+                let reassembled = async {
+                    let len = usize::try_from(manifest.len)
+                        .context("extension length exceeds address space")?;
+                    let mut bytes = vec![0u8; len];
+                    let mut offset = 0usize;
+                    for chunk in &manifest.chunks {
+                        let Some((data, _)) = self.cache.get_staged(chunk).await? else {
+                            bail!("extension '{id}' chunk missing from cache");
+                        };
+                        let end = offset
+                            .checked_add(data.len())
+                            .context("extension chunk offset overflow")?;
+                        let slot = bytes
+                            .get_mut(offset..end)
+                            .context("extension chunk offset out of bounds")?;
+                        slot.copy_from_slice(&data);
+                        offset = end;
+                    }
+                    ensure!(offset == len, "extension '{id}' manifest length mismatch");
+                    let parsed = crate::ext::parse_bundle(bytes)?;
+                    ensure!(
+                        parsed.id == id && parsed.blake3 == blake3,
+                        "cached extension '{id}' bundle identity mismatch"
+                    );
+                    Ok::<_, anyhow::Error>(Arc::new(parsed))
+                }
+                .await;
+                match reassembled {
+                    Ok(bundle) => bundle,
+                    Err(_) => {
+                        let packed = await_staging_step(
+                            link,
+                            offer,
+                            1,
+                            staging_beat,
+                            tokio::task::spawn_blocking(move || {
+                                crate::ext::pack_binary_dir(
+                                    &dir,
+                                    &crate::ext::host_target_triple(),
+                                    true,
+                                )
+                            }),
+                        )
+                        .await???;
+                        Arc::new(packed)
+                    }
+                }
+            };
+            if !ext_bundles
+                .iter()
+                .any(|b| b.id == bundle.id && b.blake3 == bundle.blake3)
+            {
+                ext_bundles.push(bundle);
+            }
+        }
+        Ok(StagedRemoteInput {
+            path,
+            ext_dirs,
+            ext_bundles,
+            input_bytes_uploaded,
+            input_cache_hit_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_remote_result(
+        &self,
+        link: &Link,
+        offer: Id,
+        mut out: RemoteRunChildOutput,
+        staged: &StagedRemoteInput,
+        spec: &RemoteRunSpec,
+        staging_beat: Duration,
+        started: tokio::time::Instant,
+    ) -> std::result::Result<RemoteRunResult, ba_protocol::farm::remote_run::RemoteRunErr> {
+        let stdout_for_err = out.stdout.clone();
+        let built: Result<RemoteRunResult> = async {
+            let raw_scene_len = usize::try_from(out.meta.raw_scene_len)
+                .context("raw sealed scene length exceeds address space")?;
+            if !staged.ext_bundles.is_empty() {
+                let path = out.sealed_scene_path.to_path_buf();
+                let bundles = staged.ext_bundles.clone();
+                await_staging_step(
+                    link,
+                    offer,
+                    4,
+                    staging_beat,
+                    tokio::task::spawn_blocking(move || {
+                        crate::ext::append_envelope_to_file(&path, &bundles)
+                    }),
+                )
+                .await???;
+                out.meta.has_ext_envelope = true;
+            }
+            let recipe = Recipe {
+                product: Product::Sequence,
+                device: self.cohort.device,
+                width: out.meta.width.max(1),
+                height: out.meta.height.max(1),
+                percentage: out.meta.percentage.max(1),
+                samples: out.meta.samples.max(1),
+            };
+            let sealed_path = out.sealed_scene_path.to_path_buf();
+            let mmap = await_staging_step(
+                link,
+                offer,
+                5,
+                staging_beat,
+                tokio::task::spawn_blocking(move || -> Result<Arc<memmap2::Mmap>> {
+                    let file = std::fs::File::open(&sealed_path)?;
+                    // SAFETY: the sealed scene is immutable until after indexing.
+                    Ok(Arc::new(unsafe { memmap2::Mmap::map(&file)? }))
+                }),
+            )
+            .await???;
+            let sim_index = {
+                let raw_prefix = mmap
+                    .get(..raw_scene_len)
+                    .context("raw sealed scene prefix out of bounds")?;
+                crate::slices::Index::parse(raw_prefix)?
+            };
+            let mut seen = HashSet::new();
+            let mut new_chunks = Vec::new();
+            let mut local_before = std::collections::HashMap::<crate::manifest::Chunk, bool>::new();
+            let mut cas_new_bytes = 0u64;
+            let mut cas_reused_bytes = 0u64;
+            let mut cas_beat = tokio::time::Instant::now();
+            let mut source_chunks: Vec<(std::ops::Range<usize>, crate::manifest::Chunk)> =
+                Vec::new();
+            let mut tail_chunks: Vec<crate::manifest::Chunk> = Vec::new();
+            let mut is_linked = false;
+            let mut sim_slices = None;
+
+            if let Some(index) = sim_index.as_ref() {
+                struct MmapPrefix(Arc<memmap2::Mmap>, usize);
+                impl AsRef<[u8]> for MmapPrefix {
+                    fn as_ref(&self) -> &[u8] {
+                        &self.0[..self.1]
+                    }
+                }
+                let raw_prefix = mmap
+                    .get(..raw_scene_len)
+                    .context("raw sealed scene prefix out of bounds")?;
+                let raw_manifest = Manifest::from_bytes(raw_prefix, recipe)?;
+                let raw_desc = raw_manifest.encode()?;
+                is_linked = raw_manifest.file_leaves() && staged.ext_bundles.is_empty();
+                let raw_source = Arc::new(crate::broker::Bundle {
+                    view: None,
+                    ext_tail: None,
+                    scene: crate::broker::SceneBacking::Local(Arc::new(MmapPrefix(
+                        mmap.clone(),
+                        raw_scene_len,
+                    ))),
+                    manifest: raw_manifest,
+                    digest: crate::sha256(&raw_desc),
+                    descriptor: raw_desc,
+                });
+                if !staged.ext_bundles.is_empty() {
+                    let tail =
+                        crate::ext::ExtTail::build(raw_scene_len as u64, &staged.ext_bundles)?;
+                    ensure!(
+                        raw_scene_len.checked_add(tail.total_len as usize) == Some(mmap.len()),
+                        "BAEXTE01 envelope length disagrees with sealed scene"
+                    );
+                    tail_chunks = tail.chunks.clone();
+                }
+                let base_bundle = index
+                    .project_base(&raw_source)?
+                    .with_extensions(&staged.ext_bundles)?;
+                if let Some(view) = &base_bundle.view {
+                    source_chunks.extend(view.source_chunks(&base_bundle.manifest));
+                }
+                for (idx, chunk) in base_bundle.manifest.chunks.iter().enumerate() {
+                    ensure!(
+                        link.conn.close_reason().is_none(),
+                        "home closed during remote run base packing"
+                    );
+                    if seen.contains(chunk) {
+                        continue;
+                    }
+                    let data = base_bundle.leaf(Kind::Input, idx as u32)?;
+                    stage_remote_chunk(
+                        &self.cache,
+                        chunk,
+                        data,
+                        &mut seen,
+                        &mut local_before,
+                        &mut new_chunks,
+                    )
+                    .await?;
+                }
+                let base_descriptor = base_bundle.descriptor.clone();
+                let base_manifest_sha256 = base_bundle.digest;
+                let base_logical_bytes = base_bundle.manifest.len;
+                drop(base_bundle);
+
+                let avail_frames = index.available_frames();
+                let mut frame_slices = Vec::with_capacity(avail_frames.len());
+                for frame in avail_frames {
+                    let delta = index.project_delta(
+                        &raw_source,
+                        &[Unit {
+                            ordinal: 0,
+                            frame,
+                            recipe_index: 0,
+                        }],
+                    )?;
+                    if let Some(view) = &delta.view {
+                        source_chunks.extend(view.source_chunks(&delta.manifest));
+                    }
+                    for (idx, chunk) in delta.manifest.chunks.iter().enumerate() {
+                        ensure!(
+                            link.conn.close_reason().is_none(),
+                            "home closed during remote run delta packing"
+                        );
+                        if seen.contains(chunk) {
+                            continue;
+                        }
+                        let data = delta.leaf(Kind::Input, idx as u32)?;
+                        stage_remote_chunk(
+                            &self.cache,
+                            chunk,
+                            data,
+                            &mut seen,
+                            &mut local_before,
+                            &mut new_chunks,
+                        )
+                        .await?;
+                    }
+                    frame_slices.push(ba_protocol::farm::remote_run::RemoteFrameSlice {
+                        frame,
+                        manifest_descriptor: delta.descriptor.clone(),
+                        manifest_sha256: delta.digest,
+                        logical_bytes: delta.manifest.len,
+                        sample_bytes: delta.view.as_ref().map_or(0, |v| v.sample_bytes),
+                    });
+                    drop(delta);
+                    if cas_beat.elapsed() >= staging_beat {
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: 5,
+                            ordinal: 0,
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        })
+                        .await?;
+                        cas_beat = tokio::time::Instant::now();
+                    }
+                }
+                if !frame_slices.is_empty() {
+                    sim_slices = Some(ba_protocol::farm::remote_run::RemoteSimSlices {
+                        base_manifest_descriptor: base_descriptor,
+                        base_manifest_sha256,
+                        base_logical_bytes,
+                        frames: frame_slices,
+                    });
+                }
+                drop(raw_source);
+            }
+
+            let manifest = if sim_index.is_some() {
+                let mmap_for_build = mmap.clone();
+                let aligned = await_staging_step(
+                    link,
+                    offer,
+                    5,
+                    staging_beat,
+                    tokio::task::spawn_blocking(move || {
+                        build_aligned_remote_manifest(
+                            &mmap_for_build[..],
+                            raw_scene_len,
+                            source_chunks,
+                            &tail_chunks,
+                            recipe,
+                            is_linked,
+                        )
+                    }),
+                )
+                .await??;
+                if let Some(manifest) = aligned {
+                    manifest
+                } else {
+                    let mmap_for_build = mmap.clone();
+                    await_staging_step(
+                        link,
+                        offer,
+                        5,
+                        staging_beat,
+                        tokio::task::spawn_blocking(move || {
+                            Manifest::from_bytes(&mmap_for_build[..], recipe)
+                        }),
+                    )
+                    .await???
+                }
+            } else {
+                let mmap_for_build = mmap.clone();
+                await_staging_step(
+                    link,
+                    offer,
+                    5,
+                    staging_beat,
+                    tokio::task::spawn_blocking(move || {
+                        Manifest::from_bytes(&mmap_for_build[..], recipe)
+                    }),
+                )
+                .await???
+            };
+
+            let mut accounted = HashSet::new();
+            for (idx, chunk) in manifest.chunks.iter().enumerate() {
+                ensure!(
+                    link.conn.close_reason().is_none(),
+                    "home closed during remote run packing"
+                );
+                if !accounted.insert(*chunk) {
+                    continue;
+                }
+                if !seen.contains(chunk) {
+                    let data = manifest.validated_chunk(idx as u32, &mmap)?;
+                    stage_remote_chunk(
+                        &self.cache,
+                        chunk,
+                        data,
+                        &mut seen,
+                        &mut local_before,
+                        &mut new_chunks,
+                    )
+                    .await?;
+                }
+                let was_local = local_before
+                    .get(chunk)
+                    .copied()
+                    .context("missing remote chunk locality")?;
+                if was_local {
+                    cas_reused_bytes += u64::from(chunk.len);
+                } else {
+                    cas_new_bytes += u64::from(chunk.len);
+                }
+                if cas_beat.elapsed() >= staging_beat {
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: 5,
+                        ordinal: 0,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    })
+                    .await?;
+                    cas_beat = tokio::time::Instant::now();
+                }
+            }
+
+            drop(mmap);
+            drop(out.sealed_scene_path);
+            await_staging_step(link, offer, 5, staging_beat, self.cache.sync()).await??;
+            let descriptor = manifest.encode()?;
+            let manifest_sha256 = crate::sha256(&descriptor);
+            new_chunks.sort_unstable_by_key(|chunk| chunk.blake3);
+            let pinned = Arc::new(new_chunks);
+            let old = {
+                let mut guard = self.pinned_remote.lock().await;
+                self.swarm.set_pinned_remote(
+                    link.conn.remote_id(), &spec.session_id, manifest_sha256, pinned.clone(),
+                );
+                guard.insert(spec.session_id.clone(), pinned)
+            };
+            if let Some(old) = old {
+                for chunk in old.iter() {
+                    self.cache.unpin(chunk).await?;
+                }
+            }
+            let pin = RemoteScenePin {
+                manifest_descriptor: descriptor,
+                manifest_sha256,
+                logical_bytes: manifest.len,
+                seeder_id: *self.endpoint.id().as_bytes(),
+                shared_volume: self.cache.has_shared(),
+                volume_id: spec.volume_id.clone(),
+                provider: spec.provider.clone(),
+                preset: spec.preset.clone(),
+                meta: out.meta,
+                input_bytes_uploaded: staged.input_bytes_uploaded,
+                input_cache_hit_bytes: staged.input_cache_hit_bytes,
+                cas_new_bytes,
+                cas_reused_bytes,
+                sim_slices,
+            };
+            Ok(RemoteRunResult::Ok(Box::new(RemoteRunOk {
+                pin,
+                stdout: out.stdout,
+                artifact_hash: out.artifact_hash,
+                cache_hit: out.cache_hit,
+                compile_ms: out.compile_ms,
+                exec_ms: out.exec_ms,
+                pack_ms: out.pack_ms,
+                qa_summary: out.qa_summary,
+            })))
+        }
+        .await;
+        built.map_err(|err| ba_protocol::farm::remote_run::RemoteRunErr {
+            error_code: "REMOTE_RUN_FAILED".to_owned(),
+            message: format!("{err:#}"),
+            hint: "Inspect the worker logs and retry the remote run.".to_owned(),
+            stdout: stdout_for_err,
+        })
+    }
+
+    async fn send_remote_result(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        result: RemoteRunResult,
+    ) -> Result<()> {
+        let result = match result {
+            RemoteRunResult::Err(error) => RemoteRunResult::Err(crate::diagnostic::redact_remote_error(error)),
+            success => success,
+        };
+        let result_bytes = result
+            .encode_le()
+            .map_err(anyhow::Error::msg)
+            .context("encoding BRRR0001 result")?;
+        let dummy = Recipe {
+            product: Product::Sequence,
+            device: self.cohort.device,
+            width: 64,
+            height: 64,
+            percentage: 100,
+            samples: 1,
+        };
+        let table = Manifest::from_output_bytes(&result_bytes, dummy)?;
+        let table_desc = table.encode()?;
+        link.send(Message::RemoteRunDone {
+            offer,
+            len: result_bytes.len() as u64,
+            sha256: table.sha256,
+            chunk_table_root: crate::sha256(&table_desc),
+        })
+        .await?;
+        let scope = Scope {
+            run,
+            offer,
+            attempt: Some(offer),
+            ordinal: Some(0),
+        };
+        let mut traffic = Traffic::default();
+        loop {
+            let (seq, msg) = link.recv().await?;
+            match msg {
+                Message::Receive {
+                    attempt,
+                    ordinal,
+                    kind,
+                    indices,
+                } if attempt == offer && ordinal == 0 => match kind {
+                    Kind::Table => {
+                        ensure!(indices == [0], "unsolicited remote result table request");
+                        traffic
+                            .send_window(
+                                link,
+                                scope,
+                                Kind::Table,
+                                seq,
+                                &indices,
+                                |_| Ok((table_desc.as_slice(), None)),
+                            )
+                            .await?;
+                    }
+                    Kind::Output => {
+                        ensure!(
+                            (1..=crate::transfer::INPUT_WINDOW).contains(&indices.len())
+                                && indices
+                                    .iter()
+                                    .all(|i| (*i as usize) < table.chunks.len()),
+                            "invalid remote result output request"
+                        );
+                        traffic
+                            .send_window(
+                                link,
+                                scope,
+                                Kind::Output,
+                                seq,
+                                &indices,
+                                |index| {
+                                    let data = table.chunk(index, &result_bytes)?;
+                                    Ok((data, None))
+                                },
+                            )
+                            .await?;
+                    }
+                    _ => bail!("unsolicited remote result request"),
+                },
+                Message::Release { offer: o } if o == offer => break,
+                Message::Cancel { run: r, .. } if r == run => {
+                    stopped(link, offer).await?;
+                    break;
+                }
+                other => bail!("unexpected message after remote run: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_remote_run(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+        logical_bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            link.conn.alpn() == crate::wire::METERED_ALPN,
+            "RemoteRun requires METERED_ALPN"
+        );
+        self.status.lock().unwrap().refusal = None;
+        if self.renderer.busy() {
+            link.send(Message::Decline {
+                offer,
+                reason: Reason::LocalPriority,
+            })
+            .await?;
+            expect_release(link, offer).await?;
+            return Ok(());
+        }
+        self.status.lock().unwrap().state = "staging";
+        let staging_beat = self.staging_heartbeat_interval();
+        let started = tokio::time::Instant::now();
+        let staged = match self
+            .stage_remote_input(
+                link,
+                run,
+                offer,
+                manifest_sha256,
+                manifest_len,
+                logical_bytes,
+                staging_beat,
+                started,
+            )
+            .await
+        {
+            Ok(staged) => staged,
+            Err(err) => {
+                if link.conn.close_reason().is_some() {
+                    return Err(err);
+                }
+                let detail = format!("remote run staging failed: {err:#}");
+                send_failed_diagnostic(link, offer, &detail).await?;
+                return Ok(());
+            }
+        };
+        let spec = match ba_protocol::farm::remote_run::read_input_bundle_spec(&staged.path) {
+            Ok(spec) => spec,
+            Err(err) => {
+                let detail = format!("invalid remote run bundle spec: {err}");
+                send_failed_diagnostic(link, offer, &detail).await?;
+                return Ok(());
+            }
+        };
+        self.status.lock().unwrap().state = "rendering";
+        let (prog_tx, mut prog_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(u8, u64)>();
+        let stop = CancellationToken::new();
+        let mut run_fut = Box::pin(self.renderer.run_remote(
+            staged.path.to_path_buf(),
+            staged.ext_dirs.clone(),
+            prog_tx,
+            stop.clone(),
+        ));
+        let mut current_stage =
+            ba_protocol::farm::remote_run::RemoteRunStage::Unpacking.code();
+        let mut last_elapsed = 0u64;
+        let mut beat = tokio::time::interval(staging_beat);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        beat.tick().await;
+        let mut prog_closed = false;
+        enum RunEv {
+            Done(
+                std::result::Result<
+                    RemoteRunChildOutput,
+                    ba_protocol::farm::remote_run::RemoteRunErr,
+                >,
+            ),
+            Prog(Option<(u8, u64)>),
+            Beat,
+            Msg(Message),
+        }
+        let run_out = loop {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during remote run"
+            );
+            let ev = tokio::select! {
+                biased;
+                res = &mut run_fut => RunEv::Done(res),
+                p = prog_rx.recv(), if !prog_closed => RunEv::Prog(p),
+                _ = beat.tick() => RunEv::Beat,
+                msg = link.recv() => RunEv::Msg(msg?.1),
+            };
+            match ev {
+                RunEv::Done(res) => break res,
+                RunEv::Prog(Some((stage, elapsed))) => {
+                    last_elapsed = elapsed;
+                    if stage != current_stage {
+                        current_stage = stage;
+                        link.send(Message::Progress {
+                            attempt: offer,
+                            stage: current_stage,
+                            ordinal: 0,
+                            elapsed_ms: last_elapsed,
+                        })
+                        .await?;
+                    }
+                }
+                RunEv::Prog(None) => {
+                    prog_closed = true;
+                }
+                RunEv::Beat => {
+                    last_elapsed = last_elapsed.max(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    link.send(Message::Progress {
+                        attempt: offer,
+                        stage: current_stage,
+                        ordinal: 0,
+                        elapsed_ms: last_elapsed,
+                    })
+                    .await?;
+                }
+                RunEv::Msg(Message::Cancel { run: r, .. }) if r == run => {
+                    stop.cancel();
+                    let _ = run_fut.await;
+                    stopped(link, offer).await?;
+                    return Ok(());
+                }
+                RunEv::Msg(other) => {
+                    bail!("unexpected message during remote run: {other:?}");
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&staged.path);
+        let result = match run_out {
+            Err(err) => RemoteRunResult::Err(err),
+            Ok(out) => match self
+                .build_remote_result(link, offer, out, &staged, &spec, staging_beat, started)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => RemoteRunResult::Err(err),
+            },
+        };
+        self.send_remote_result(link, run, offer, result).await?;
+        Ok(())
+    }
+
+    async fn handle_pull_scene(
+        &self,
+        link: &mut Link,
+        run: Id,
+        offer: Id,
+        manifest_sha256: Hash,
+        manifest_len: u64,
+    ) -> Result<()> {
+        ensure!(
+            link.conn.alpn() == crate::wire::METERED_ALPN,
+            "PullScene requires METERED_ALPN"
+        );
+        self.status.lock().unwrap().state = "staging";
+        let mut traffic = Traffic::default();
+        let scope = Scope {
+            run,
+            offer,
+            attempt: None,
+            ordinal: None,
+        };
+        let seq = link
+            .send(Message::Need {
+                offer,
+                kind: Kind::Manifest,
+                indices: vec![0],
+            })
+            .await?;
+        let table = traffic
+            .receive(
+                link,
+                scope.at(Kind::Manifest, 0, seq),
+                Expected::Descriptor(manifest_sha256, Some(manifest_len)),
+            )
+            .await?;
+        ensure!(
+            crate::sha256(&table) == manifest_sha256,
+            "pull scene manifest hash mismatch"
+        );
+        let manifest = Manifest::decode(&table)?;
+        link.send(Message::Prepared {
+            offer,
+            manifest_sha256,
+            observed_profile: self.cohort.profile,
+        })
+        .await?;
+        let result_scope = Scope {
+            run,
+            offer,
+            attempt: Some(offer),
+            ordinal: Some(0),
+        };
+        loop {
+            let (seq, msg) = link.recv().await?;
+            match msg {
+                Message::Receive {
+                    attempt,
+                    ordinal,
+                    kind: Kind::Output,
+                    indices,
+                } if attempt == offer && ordinal == 0 => {
+                    ensure!(
+                        (1..=crate::transfer::INPUT_WINDOW).contains(&indices.len())
+                            && indices
+                                .iter()
+                                .all(|i| (*i as usize) < manifest.chunks.len()),
+                        "invalid pull scene chunk request"
+                    );
+                    let mut payloads = std::collections::HashMap::new();
+                    for &index in &indices {
+                        match self.cache.get_staged(&manifest.chunks[index as usize]).await {
+                            Ok(Some((bytes, _))) => {
+                                payloads.insert(index, bytes);
+                            }
+                            _ => {
+                                send_failed_diagnostic(
+                                    link,
+                                    offer,
+                                    "pull scene chunk missing from worker CAS",
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    traffic
+                        .send_window(
+                            link,
+                            result_scope,
+                            Kind::Output,
+                            seq,
+                            &indices,
+                            |index| {
+                                let data = payloads
+                                    .get(&index)
+                                    .context("missing pull scene chunk")?
+                                    .as_slice();
+                                Ok((data, None))
+                            },
+                        )
+                        .await?;
+                }
+                Message::Release { offer: o } if o == offer => break,
+                Message::Cancel { run: r, .. } if r == run => {
+                    stopped(link, offer).await?;
+                    break;
+                }
+                other => bail!("unexpected message during pull scene: {other:?}"),
+            }
+        }
+        Ok(())
     }
 
     async fn leases(&self, link: &mut Link, work: &mut Work) -> Result<LeasesOutcome> {
@@ -1624,6 +4333,7 @@ impl<R: Renderer> Worker<R> {
             let idle_deadline = tokio::time::Instant::now() + idle_wait;
             let mut pressure = tokio::time::interval(Duration::from_millis(250));
             pressure.tick().await;
+            let mut retired_for_pressure = false;
             let msg = loop {
                 tokio::select! {
                     biased;
@@ -1632,9 +4342,18 @@ impl<R: Renderer> Worker<R> {
                         bail!("idle offer deadline exceeded");
                     }
                     _ = pressure.tick() => {
-                        if self.renderer.busy() || self.is_revoked_local() {
+                        if self.is_revoked_local() {
                             self.renderer.retire().await;
-                            bail!("local priority during idle offer wait");
+                            bail!("revoked during idle offer wait");
+                        }
+                        if self.renderer.busy() && !retired_for_pressure {
+                            // Release the warm child and GPU residency immediately
+                            // without dropping the QUIC link (dropping sends
+                            // CONNECTION_CLOSE(0, "end"), which Home records as
+                            // `worker_offline` instead of `local_priority`). Any
+                            // arriving Lease yields cleanly with `LocalPriority`.
+                            self.renderer.retire().await;
+                            retired_for_pressure = true;
                         }
                     }
                     m = link.recv() => break m?.1,
@@ -1651,7 +4370,9 @@ impl<R: Renderer> Worker<R> {
             else {
                 match msg {
                     Message::Release { offer } if offer == work.scope.offer => {
-                        return Ok(LeasesOutcome::clean_release(had_lease));
+                        return Ok(LeasesOutcome::clean_release(
+                            had_lease && !retired_for_pressure,
+                        ));
                     }
                     Message::Cancel { run, attempt } if run == work.scope.run => {
                         self.outbox.clear_run(run);
@@ -1759,6 +4480,7 @@ impl<R: Renderer> Worker<R> {
         let mut pending_upload: Option<PendingUpload> = None;
         let mut ready_to_submit: Option<RenderedFrame> = None;
         let mut had_lease = false;
+        let mut pending_slice_attempt: Option<Id> = None;
 
         let (work_run, work_offer) = (work.scope.run, work.scope.offer);
         let validate_lease = move |run: Id, offer: Id, units: &[Unit]| -> Result<()> {
@@ -1859,6 +4581,7 @@ impl<R: Renderer> Worker<R> {
                 let mut idle_deadline: Option<tokio::time::Instant> = None;
                 let mut idle_pressure = tokio::time::interval(Duration::from_millis(250));
                 idle_pressure.tick().await;
+                let mut retired_for_pressure = false;
                 loop {
                     try_start_ready!();
                     if let Some(upload) = pending_upload.as_mut() {
@@ -1887,9 +4610,16 @@ impl<R: Renderer> Worker<R> {
                             bail!("deadline exceeded while awaiting next lease");
                         }
                         _ = idle_pressure.tick(), if pending_upload.is_none() => {
-                            if self.renderer.busy() || self.is_revoked_local() {
+                            if self.is_revoked_local() {
                                 self.renderer.retire().await;
-                                bail!("local priority during idle offer wait");
+                                bail!("revoked during idle offer wait");
+                            }
+                            if self.renderer.busy() && !retired_for_pressure {
+                                // Release the warm child and GPU residency immediately
+                                // without tearing down the QUIC link as `worker_offline`;
+                                // an arriving Lease yields cleanly with `LocalPriority`.
+                                self.renderer.retire().await;
+                                retired_for_pressure = true;
                             }
                             continue;
                         }
@@ -1969,6 +4699,69 @@ impl<R: Renderer> Worker<R> {
                         Ok((_, Message::Renew { .. })) => continue,
                         Ok((
                             _,
+                            Message::SimSlice {
+                                offer,
+                                attempt,
+                                manifest_sha256,
+                                manifest_len,
+                                logical_bytes,
+                            },
+                        )) if offer == work_offer => {
+                            if pending_upload.is_some() || ready_to_submit.is_some() {
+                                match self
+                                    .drain_uploads(
+                                        link,
+                                        work,
+                                        &mut pending_upload,
+                                        &mut ready_to_submit,
+                                        &mut prefetched,
+                                        None,
+                                    )
+                                    .await?
+                                {
+                                    DrainResult::Done => {}
+                                    DrainResult::LocalTimedOut => {
+                                        bail!("upload timed out before delta sim slice")
+                                    }
+                                    DrainResult::Disconnected => {
+                                        save_pending_to_outbox!();
+                                        let rem = collect_remaining(None, prefetched.take());
+                                        return self.finish_heal(link, work, &rem).await;
+                                    }
+                                }
+                            }
+                            let staged = self
+                                .stage_sim_slice(
+                                    link,
+                                    work,
+                                    attempt,
+                                    manifest_sha256,
+                                    manifest_len,
+                                    logical_bytes,
+                                )
+                                .await?;
+                            let Some(slice_path) = staged else {
+                                expect_release(link, work_offer).await?;
+                                return Ok(LeasesOutcome::Released);
+                            };
+                            if pending_slice_attempt != Some(attempt) {
+                                work.sim_slices.clear();
+                                pending_slice_attempt = Some(attempt);
+                            }
+                            work.sim_slices.push(slice_path.clone());
+                            if work.sim_slices.len() == 1 {
+                                self.renderer.set_offer_sim_slice(Some(slice_path));
+                            }
+                            link.send(Message::SimSlicePrepared {
+                                offer: work_offer,
+                                attempt,
+                                manifest_sha256,
+                            })
+                            .await?;
+                            continue;
+                        }
+                        Ok((
+                            _,
                             Message::Lease {
                                 run,
                                 offer,
@@ -1994,7 +4787,9 @@ impl<R: Renderer> Worker<R> {
                                 pending_upload.is_none() && ready_to_submit.is_none(),
                                 "released with uncommitted upload"
                             );
-                            return Ok(LeasesOutcome::clean_release(had_lease));
+                            return Ok(LeasesOutcome::clean_release(
+                                had_lease && !retired_for_pressure,
+                            ));
                         }
                         Ok((_, Message::Cancel { run, attempt: ca })) if run == work_run => {
                             drop(pending_upload.take());
@@ -2165,6 +4960,13 @@ impl<R: Renderer> Worker<R> {
                     }
                 }
 
+                // For multi-frame remote delta leases, bind each unit's own
+                // pre-staged delta sim-slice sidecar without reopening base .blend.
+                if work.sim_slices.len() > 1
+                    && let Some(slice_path) = work.sim_slices.get(idx).cloned()
+                {
+                    self.renderer.set_offer_sim_slice(Some(slice_path));
+                }
                 let render_start = Instant::now();
                 let stop = CancellationToken::new();
                 let _abort = stop.clone().drop_guard();
@@ -2316,6 +5118,16 @@ impl<R: Renderer> Worker<R> {
                             Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) => {
                                 if a == attempt {
                                     deadline = tokio::time::Instant::now() + ttl;
+                                    if pending_upload.is_none() {
+                                        let _ = link
+                                            .send(Message::Progress {
+                                                attempt,
+                                                stage: 1,
+                                                ordinal: unit.ordinal,
+                                                elapsed_ms: render_start.elapsed().as_millis() as u64,
+                                            })
+                                            .await;
+                                    }
                                 } else if let Some(p) = prefetched.as_mut()
                                     && p.attempt == a
                                 {
@@ -2981,6 +5793,7 @@ impl<R: Renderer> Worker<R> {
             .await?;
             return Ok(ComputeOutcome::YieldedOrFailed);
         }
+        let start = Instant::now();
         let stop = CancellationToken::new();
         let _abort = stop.clone().drop_guard();
         let mut render = std::pin::pin!(self.renderer.render(
@@ -3036,6 +5849,14 @@ impl<R: Renderer> Worker<R> {
                 msg = link.recv() => match msg {
                     Ok((_, Message::Renew { attempt: a, ttl_ms: LEASE_MS })) if a == attempt => {
                         deadline = tokio::time::Instant::now() + ttl;
+                        let _ = link
+                            .send(Message::Progress {
+                                attempt,
+                                stage: 1,
+                                ordinal: unit.ordinal,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            })
+                            .await;
                     }
                     Ok((_, Message::Cancel { run, attempt: a })) if run == work.scope.run && a.is_none_or(|id| id == attempt) => {
                         break Reason::Cancelled;
@@ -3920,8 +6741,12 @@ impl Drop for PendingUpload {
 }
 
 impl PendingUpload {
-    const STEP_IDLE: Duration = Duration::from_secs(35);
-    const MAX_TOTAL: Duration = Duration::from_secs(600);
+    /// Idle silence watchdog between `Receive` / `DataAck` progress steps.
+    /// Generous enough to survive 10–30 s network hiccups; never reset by
+    /// bare `Renew` frames, and never clamped by a fixed wall-clock total.
+    const STEP_IDLE: Duration = Duration::from_secs(120);
+    /// Idle watchdog once all chunks are ACKed and Home is decoding/committing.
+    const COMMIT_IDLE: Duration = Duration::from_secs(600);
 
     /// Start hashing and manifest preparation on a blocking thread immediately
     /// so the GPU launches Frame K+1 in < 1 ms without waiting for SHA-256/BLAKE3.
@@ -3958,7 +6783,7 @@ impl PendingUpload {
             ms,
             profile,
             scope: work.scope.result(attempt, unit.ordinal),
-            deadline: now + Self::MAX_TOTAL,
+            deadline: now + Self::COMMIT_IDLE,
             step_deadline: now + Self::STEP_IDLE,
             state: UploadState::Preparing(prep),
             stream_tasks: Vec::new(),
@@ -4033,7 +6858,9 @@ impl PendingUpload {
             warning_codes: vec![],
         })
         .await?;
-        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        let now = tokio::time::Instant::now();
+        self.step_deadline = now + Self::STEP_IDLE;
+        self.deadline = now + Self::COMMIT_IDLE;
         self.state = UploadState::Active {
             manifest: prepared.manifest,
             table: prepared.table,
@@ -4130,7 +6957,9 @@ impl PendingUpload {
             }
             _ => bail!("unsolicited request"),
         }
-        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        let now = tokio::time::Instant::now();
+        self.step_deadline = now + Self::STEP_IDLE;
+        self.deadline = now + Self::COMMIT_IDLE;
         Ok(())
     }
 
@@ -4145,7 +6974,9 @@ impl PendingUpload {
             "missing transfer acknowledgement"
         );
         let _ = ack_tx.send(());
-        self.step_deadline = (tokio::time::Instant::now() + Self::STEP_IDLE).min(self.deadline);
+        let now = tokio::time::Instant::now();
+        self.step_deadline = now + Self::STEP_IDLE;
+        self.deadline = now + Self::COMMIT_IDLE;
         Ok(())
     }
 
@@ -4205,6 +7036,167 @@ enum MeshRenderResult {
     Yielded,
 }
 
+fn unique_chunks(chunks: &[crate::manifest::Chunk]) -> Vec<crate::manifest::Chunk> {
+    let mut seen = HashSet::new();
+    chunks.iter().copied().filter(|c| seen.insert(*c)).collect()
+}
+
+fn scatter_chunk(buf: &mut [u8], offsets: &[usize], bytes: &[u8]) -> Result<()> {
+    for &offset in offsets {
+        let end = offset
+            .checked_add(bytes.len())
+            .context("extension chunk offset overflow")?;
+        let slot = buf
+            .get_mut(offset..end)
+            .context("extension chunk offset out of bounds")?;
+        ensure!(
+            slot.len() == bytes.len(),
+            "extension chunk length mismatch"
+        );
+        slot.copy_from_slice(bytes);
+    }
+    Ok(())
+}
+
+async fn send_failed_diagnostic(link: &Link, offer: Id, detail: &str) -> Result<()> {
+    let max_bytes = crate::wire::MAX_CONTROL_FRAME.saturating_sub(1024);
+    let bounded = if detail.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        &detail[..end]
+    } else {
+        detail
+    };
+    let diagnostic = RenderChildDiagnostic::new(None, None, bounded.as_bytes());
+    link.send(Message::FailedDiagnostic {
+        attempt: offer,
+        reason: Reason::Failed,
+        diagnostic,
+    })
+    .await?;
+    Ok(())
+}
+
+/// Await a post-receive staging step while periodically sending
+/// `Message::Progress` so Home's `STAGING_IDLE` watchdog stays alive during
+/// large CAS syncs, whole-file SHA-256 checks, and native `BAEXTB01` unpack /
+/// `blood build` compilation (with zero arbitrary wall-clock cap).
+async fn stage_remote_chunk(
+    cache: &Store,
+    chunk: &crate::manifest::Chunk,
+    data: &[u8],
+    seen: &mut HashSet<crate::manifest::Chunk>,
+    local_before: &mut std::collections::HashMap<crate::manifest::Chunk, bool>,
+    new_chunks: &mut Vec<crate::manifest::Chunk>,
+) -> Result<()> {
+    if !seen.insert(*chunk) {
+        return Ok(());
+    }
+    let was_local = cache.has_local(chunk).await;
+    local_before.insert(*chunk, was_local);
+    cache.put_staged(chunk, data).await?;
+    cache.pin(chunk).await?;
+    new_chunks.push(*chunk);
+    Ok(())
+}
+
+fn build_aligned_remote_manifest(
+    mmap: &[u8],
+    raw_scene_len: usize,
+    mut source_chunks: Vec<(std::ops::Range<usize>, crate::manifest::Chunk)>,
+    tail_chunks: &[crate::manifest::Chunk],
+    recipe: Recipe,
+    linked: bool,
+) -> Option<Manifest> {
+    if raw_scene_len == 0 || raw_scene_len > mmap.len() {
+        return None;
+    }
+    source_chunks.sort_by_key(|a| (a.0.start, a.0.end));
+    let mut unique_spans: Vec<(std::ops::Range<usize>, crate::manifest::Chunk)> =
+        Vec::with_capacity(source_chunks.len());
+    for (span, chunk) in source_chunks {
+        if span.start >= span.end || span.end > raw_scene_len {
+            return None;
+        }
+        if let Some((last_span, last_chunk)) = unique_spans.last()
+            && *last_span == span
+        {
+            if *last_chunk != chunk {
+                return None;
+            }
+            continue;
+        }
+        unique_spans.push((span, chunk));
+    }
+    let prefix = &mmap[..raw_scene_len];
+    let mut chunks = Vec::new();
+    let mut cursor = 0usize;
+    for (span, chunk) in unique_spans {
+        if span.start < cursor {
+            continue;
+        }
+        if chunk.len as usize != span.end - span.start {
+            return None;
+        }
+        for leaf in prefix[cursor..span.start].chunks(crate::manifest::CHUNK_SIZE as usize) {
+            chunks.push(crate::manifest::Chunk::new(leaf));
+        }
+        chunks.push(chunk);
+        cursor = span.end;
+    }
+    for leaf in prefix[cursor..].chunks(crate::manifest::CHUNK_SIZE as usize) {
+        chunks.push(crate::manifest::Chunk::new(leaf));
+    }
+    let mut tail_len = 0usize;
+    for chunk in tail_chunks {
+        tail_len = tail_len.checked_add(chunk.len as usize)?;
+    }
+    if raw_scene_len.checked_add(tail_len)? != mmap.len() {
+        return None;
+    }
+    chunks.extend_from_slice(tail_chunks);
+    if chunks.is_empty() {
+        return None;
+    }
+    let digest = crate::sha256(mmap);
+    let manifest = Manifest::projected(chunks, mmap.len() as u64, digest, recipe, linked).ok()?;
+    let descriptor = manifest.encode().ok()?;
+    Manifest::decode(&descriptor).ok()?;
+    Some(manifest)
+}
+
+async fn await_staging_step<T>(
+    link: &Link,
+    offer: Id,
+    stage: u8,
+    interval: Duration,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    let started = tokio::time::Instant::now();
+    let mut beat = tokio::time::interval(interval);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    beat.tick().await;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut work => return Ok(out),
+            _ = link.conn.closed() => bail!("home closed during staging"),
+            _ = beat.tick() => {
+                link.send(Message::Progress {
+                    attempt: offer,
+                    stage,
+                    ordinal: 0,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                })
+                .await?;
+            }
+        }
+    }
+}
+
 fn is_revoked(conn: &Connection) -> bool {
     matches!(
         conn.close_reason(),
@@ -4249,9 +7241,9 @@ mod tests {
     #[test]
     fn cold_runtime_can_exhaust_disk_even_when_scene_fits() {
         let (scene, free, runtime) = (200 << 20, 1024 << 20, 900 << 20);
-        assert!(capacity(scene, None, free, 0, crate::store::DEFAULT_BUDGET).is_none());
+        assert!(capacity(scene, None, free, 0, 32 << 30).is_none());
         let (quota, required, available) =
-            capacity(scene, None, free, runtime, crate::store::DEFAULT_BUDGET).unwrap();
+            capacity(scene, None, free, runtime, 32 << 30).unwrap();
         assert!(!quota && required >= 1300 << 20 && available == free);
     }
 
@@ -4259,7 +7251,7 @@ mod tests {
     fn quota_and_filesystem_are_distinct_byte_limits() {
         let size = 2_801_826_229;
         let (quota, required, available) =
-            capacity(size, None, 500, 0, crate::store::DEFAULT_BUDGET).unwrap();
+            capacity(size, None, 500, 0, 32 << 30).unwrap();
         assert!(!quota);
         let copies = if cfg!(any(windows, target_os = "macos")) {
             3
@@ -4278,10 +7270,10 @@ mod tests {
                 Some(size - 1),
                 u64::MAX,
                 0,
-                crate::store::DEFAULT_BUDGET
+                32 << 30
             ),
             Some((true, size, size - 1))
         );
-        assert!(capacity(size, Some(size), required, 0, crate::store::DEFAULT_BUDGET).is_none());
+        assert!(capacity(size, Some(size), required, 0, 32 << 30).is_none());
     }
 }

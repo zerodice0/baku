@@ -80,6 +80,22 @@ const WORDS: &[&str] = &[
     "backend",
     "[path]",
     "[redacted]",
+    "child",
+    "worker",
+    "to",
+    "install",
+    "offer",
+    "extensions",
+    "validation",
+    "SHA256",
+    "BLAKE3",
+    "digest",
+    "mismatch",
+    "remote",
+    "seeder",
+    "unreachable",
+    "chunks",
+    "containment",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderStderrToken(u8);
@@ -275,6 +291,61 @@ fn signal_name(_signal: u8) -> Option<&'static str> {
     None
 }
 
+fn sanitize_line(line: &str) -> Vec<RenderStderrToken> {
+    let mut tokens = Vec::new();
+    for word in line.split_whitespace().flat_map(|s| s.split('_')).filter(|s| !s.is_empty()) {
+        let token = if matches!(word, "[path]" | "[redacted]") {
+            RenderStderrToken::parse(word)
+        } else {
+            RenderStderrToken::parse(word.trim_matches(|c: char| ":,;()[]".contains(c)))
+        };
+        if token.0 != 62 || tokens.last() != Some(&token) {
+            tokens.push(token);
+        }
+        if tokens.len() == MAX_STDERR_TOKENS_PER_LINE {
+            break;
+        }
+    }
+    tokens
+}
+
+/// Redact structured diagnostic text without applying the stderr tail limit.
+pub fn redact(text: &str) -> String {
+    text.lines().filter(|line| !line.trim().is_empty()).take(32)
+        .map(|line| sanitize_line(line).iter().map(|t| t.label()).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>().join("\n")
+}
+
+/// Preserve the cause hierarchy without serializing any arbitrary message.
+pub fn redact_chain(error: &anyhow::Error) -> String {
+    error.chain().take(32)
+        .map(|error| sanitize_line(&error.to_string()).iter()
+            .map(|t| t.label()).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>().join("\n")
+}
+
+/// Drop arbitrary fields from remote execution errors, even when a worker
+/// fabricates a typed error without going through the local child launcher.
+pub fn redact_remote_error(
+    mut error: ba_protocol::farm::remote_run::RemoteRunErr,
+) -> ba_protocol::farm::remote_run::RemoteRunErr {
+    if error.error_code == "REMOTE_WARM_UNSUPPORTED" {
+        error.message = "This worker runs remote Blood in a fresh sandbox for each job.".into();
+        error.hint = "Keep the scene pin on Home instead of reusing the worker process.".into();
+        error.stdout.clear();
+        return error;
+    }
+    if !matches!(error.error_code.as_str(), "BLOOD_COMPILE_ERROR" | "BLOOD_RUNTIME_ERROR"
+        | "IO_ERROR" | "INTERNAL_ERROR" | "INVALID_STATE" | "VALIDATION_FAILED"
+        | "JOB_CANCELLED" | "LOCAL_PRIORITY" | "UNSUPPORTED") {
+        error.error_code = "INTERNAL_ERROR".into();
+    }
+    error.message = redact(&error.message);
+    error.hint = redact(&error.hint);
+    error.stdout.clear();
+    error
+}
+
 fn sanitize_stderr_tail(raw: &[u8]) -> Vec<Vec<RenderStderrToken>> {
     let bytes = &raw[raw.len().saturating_sub(MAX_STDERR_INPUT_BYTES)..];
     let text = String::from_utf8_lossy(bytes);
@@ -283,24 +354,7 @@ fn sanitize_stderr_tail(raw: &[u8]) -> Vec<Vec<RenderStderrToken>> {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(MAX_STDERR_LINES)
-        .map(|line| {
-            let mut tokens = Vec::new();
-            for word in line
-                .split_whitespace()
-                .flat_map(|s| s.split('_'))
-                .filter(|s| !s.is_empty())
-            {
-                let token =
-                    RenderStderrToken::parse(word.trim_matches(|c: char| ":,;()[]".contains(c)));
-                if token.0 != 62 || tokens.last() != Some(&token) {
-                    tokens.push(token);
-                }
-                if tokens.len() == MAX_STDERR_TOKENS_PER_LINE {
-                    break;
-                }
-            }
-            tokens
-        })
+        .map(sanitize_line)
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>();
     lines.reverse();
@@ -310,6 +364,22 @@ fn sanitize_stderr_tail(raw: &[u8]) -> Vec<Vec<RenderStderrToken>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cause_chain_retains_each_layer_without_credentials() {
+        let error = anyhow::anyhow!("CUDA error /home/user/private.blend bearer-token")
+            .context("GPU launch failed api_key=secret")
+            .context("render child failed /secret/result");
+        let detail = redact_chain(&error);
+        let lines = detail.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("render child failed"));
+        assert!(lines[1].contains("GPU launch failed"));
+        assert!(lines[2].contains("CUDA error"));
+        for value in ["private.blend", "bearer-token", "secret", "api_key", "/home"] {
+            assert!(!detail.contains(value), "{detail}");
+        }
+    }
 
     #[test]
     fn diagnostic_keeps_signal_and_sanitizes_tail() {

@@ -54,25 +54,6 @@ pub(super) fn extract_refusal_detail(row: &Value, secrets: &[&str]) -> Option<St
         if text.is_empty() {
             return;
         }
-        let lower = text.to_ascii_lowercase();
-        let sensitive = [
-            "bkt1_",
-            "bakuwrk",
-            "rpa_",
-            "token",
-            "bearer",
-            "authorization",
-            "password",
-            "api_key",
-            "apikey",
-            "secret",
-        ]
-        .iter()
-        .filter_map(|marker| lower.find(marker))
-        .min();
-        if let Some(at) = sensitive {
-            text = format!("{}[redacted]", &text[..at]);
-        }
         for secret in secrets {
             if !secret.is_empty() && text.contains(secret) {
                 text = text.replace(secret, "[redacted]");
@@ -109,11 +90,12 @@ pub(super) fn extract_refusal_detail(row: &Value, secrets: &[&str]) -> Option<St
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// True when an explicit HTTP 400 refusal indicates transient GPU capacity or
-/// placement exhaustion (safe to retry across fallback datacenters or after a
-/// short backoff, never matching billing/balance errors).
+/// True when an explicit HTTP 400/429/503 refusal indicates transient GPU
+/// capacity or host-placement exhaustion (safe to retry across fallback
+/// datacenters or after a short backoff, never matching billing/balance errors
+/// or a generic HTTP 503 "Service Unavailable").
 pub(super) fn is_transient_capacity_refusal(code: u16, detail: Option<&str>) -> bool {
-    if code != 400 {
+    if !matches!(code, 400 | 429 | 503) {
         return false;
     }
     let Some(detail) = detail else {
@@ -126,27 +108,34 @@ pub(super) fn is_transient_capacity_refusal(code: u16, detail: Option<&str>) -> 
     {
         return false;
     }
-    [
+    let matches_capacity = [
+        "does not have the resources to deploy",
+        "does not have the resources",
+        "try a different machine",
+        "no longer any instances available",
+        "no longer any instances",
         "no available",
         "no instances",
         "no machines",
-        "no longer any instances",
         "not available",
-        "unavailable",
-        "supply",
-        "insufficient",
+        "not enough resources",
+        "not enough free",
         "out of stock",
         "capacity",
-        "not enough free",
+        "supply",
+        "insufficient",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| lower.contains(needle));
+    // Bare "unavailable" is only definitive on HTTP 400; on 503 a generic
+    // "Service Unavailable" proxy error must stay unconfirmed.
+    matches_capacity || (code == 400 && lower.contains("unavailable"))
 }
 
 /// A missing response can be a delayed index. A terminal response has
 /// positively identified both the instance and our launch marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Presence {
+pub enum Presence {
     Live,
     Terminal,
     Missing,
@@ -155,7 +144,7 @@ pub(super) enum Presence {
 /// Generic machine health verdict derived purely from declarative provider JSON
 /// (`status` endpoint + `resource.terminal` + `resource.unhealthy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Health {
+pub enum Health {
     Healthy,
     Unhealthy,
     Terminated,
@@ -245,6 +234,10 @@ struct Body {
     volume_id: Option<String>,
     #[serde(default)]
     volume_mount: Option<String>,
+    /// Optional scalar/empty-array fields emitted strictly alongside `volume_id`
+    /// when a shared volume is attached (omitted cleanly when unset).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    volume_constants: Checks,
     private_env: PrivateEnv,
     expiry: Expiry,
     budget: Option<Budget>,
@@ -572,23 +565,139 @@ fn valid_volume_mount(s: &str) -> bool {
     }
 }
 
+/// Parse a canonical RFC 6901 array-index token (`"0"` or `[1-9][0-9]*`).
+/// Leading zeros (e.g. `"01"`) are rejected so object keys and array indices
+/// are never ambiguous.
+fn array_index(seg: &str) -> Option<usize> {
+    if seg == "0" {
+        return Some(0);
+    }
+    if seg.is_empty() || seg.starts_with('0') || !seg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seg.parse().ok()
+}
+
+fn valid_constant_value(value: &Value) -> bool {
+    value.is_boolean()
+        || value.is_u64()
+        || value.as_str().is_some_and(identifier)
+        || value.as_array().is_some_and(Vec::is_empty)
+}
+
+/// Verify that every parent container addressed by `paths` is consistently
+/// either an object (string keys) or a dense array (`0..n`, no sparse `null`
+/// holes), and that the root itself is a JSON object.
+fn validate_pointer_containers<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut arrays: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut objects: BTreeSet<String> = BTreeSet::new();
+    for path in paths {
+        let mut parent = String::new();
+        for seg in path.split('/').skip(1) {
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                let idx = array_index(seg).context(BAD_BODY)?;
+                // Request body root must be a JSON object, never a bare array.
+                ensure!(!parent.is_empty() && !objects.contains(&parent), BAD_BODY);
+                arrays.entry(parent.clone()).or_default().insert(idx);
+            } else {
+                ensure!(!arrays.contains_key(&parent), BAD_BODY);
+                objects.insert(parent.clone());
+            }
+            parent.push('/');
+            parent.push_str(seg);
+        }
+    }
+    for indices in arrays.values() {
+        for (expected, &actual) in indices.iter().enumerate() {
+            ensure!(actual == expected, BAD_BODY);
+        }
+    }
+    Ok(())
+}
+
+/// Write `value` at a validated RFC 6901 JSON Pointer, materializing nested
+/// JSON objects for key segments and JSON arrays for canonical numeric index
+/// segments (`0`, `1`, ...).
+fn set_pointer(root: &mut Value, path: &str, value: Value) -> Result<()> {
+    let mut dst = root;
+    for seg in path.split('/').skip(1) {
+        if let Some(idx) = array_index(seg) {
+            if dst.is_null() {
+                *dst = Value::Array(Vec::new());
+            }
+            let arr = dst.as_array_mut().context(BAD_BODY)?;
+            if arr.len() <= idx {
+                arr.resize(idx + 1, Value::Null);
+            }
+            dst = &mut arr[idx];
+        } else {
+            if dst.is_null() {
+                *dst = Value::Object(serde_json::Map::new());
+            }
+            let map = dst.as_object_mut().context(BAD_BODY)?;
+            dst = map.entry(seg.to_owned()).or_insert(Value::Null);
+        }
+    }
+    *dst = value;
+    Ok(())
+}
+
+fn forbidden_body_segment(part: &str, allow_volume_container: bool) -> bool {
+    let norm = part.to_ascii_lowercase().replace(['_', '-'], "");
+    if matches!(norm.as_str(), "mounts" | "volumes" | "volumemounts") {
+        return !allow_volume_container;
+    }
+    matches!(
+        norm.as_str(),
+        "cmd"
+            | "command"
+            | "commands"
+            | "args"
+            | "arguments"
+            | "entrypoint"
+            | "exec"
+            | "hook"
+            | "hooks"
+            | "script"
+            | "scriptconfiguration"
+            | "startupscript"
+            | "userdata"
+            | "cloudinit"
+            | "onstart"
+            | "webhook"
+            | "webhookurl"
+            | "templateid"
+            | "credentials"
+            | "apikey"
+            | "token"
+            | "bakujointoken"
+            | "privatekey"
+            | "password"
+            | "authorization"
+            | "privileged"
+    )
+}
+
 impl Body {
     fn validate(&self) -> Result<()> {
         // Slots describe data, never code. Disjoint destinations are important: writing
         // a scalar over a parent object could erase the deadline or publish the bearer.
         ensure!(
-            self.volume_mount.is_none() || self.volume_id.is_some(),
+            (self.volume_mount.is_none() && self.volume_constants.is_empty())
+                || self.volume_id.is_some(),
             BAD_BODY
         );
-        let mut paths = vec![self.tag.as_str(), self.image.as_str(), self.gpu.as_str()];
-        paths.extend(
+        // Track `(pointer, is_volume_slot)` so only the dedicated, validated
+        // shared-volume slots may address `mounts` / `volumes` / `volumeMounts`
+        // containers; arbitrary `constants` and non-volume slots remain barred.
+        let mut base_paths: Vec<&str> =
+            vec![self.tag.as_str(), self.image.as_str(), self.gpu.as_str()];
+        base_paths.extend(
             [
                 self.cloud.as_deref(),
                 self.region.as_deref(),
                 self.data_centers.as_deref(),
                 self.disk_gb.as_deref(),
-                self.volume_id.as_deref(),
-                self.volume_mount.as_deref(),
             ]
             .into_iter()
             .flatten(),
@@ -608,196 +717,252 @@ impl Body {
             }),
             BAD_BODY
         );
-        paths.push(private);
+        base_paths.push(private);
         if let Some(Budget::Usd(p) | Budget::MicroUsd(p)) = &self.budget {
-            paths.push(p);
+            base_paths.push(p);
         }
         match &self.expiry {
-            Expiry::Rfc3339(p) | Expiry::Unix(p) => paths.push(p),
+            Expiry::Rfc3339(p) | Expiry::Unix(p) => base_paths.push(p),
             Expiry::SingleAttempt {
                 attempts,
                 schedule_s,
                 runtime_s,
             } => {
-                paths.extend([attempts.as_str(), schedule_s.as_str(), runtime_s.as_str()]);
+                base_paths.extend([attempts.as_str(), schedule_s.as_str(), runtime_s.as_str()]);
             }
         }
-        ensure!(self.constants.len() <= 24, BAD_BODY);
+        ensure!(
+            self.constants.len() + self.volume_constants.len() <= 24,
+            BAD_BODY
+        );
         for (path, value) in &self.constants {
-            ensure!(
-                value.is_boolean()
-                    || value.is_u64()
-                    || value.as_str().is_some_and(identifier)
-                    || value.as_array().is_some_and(Vec::is_empty),
-                BAD_BODY
-            );
-            paths.push(path);
+            ensure!(valid_constant_value(value), BAD_BODY);
+            base_paths.push(path);
         }
-        for (i, path) in paths.iter().enumerate() {
+        let mut volume_paths: Vec<&str> = [self.volume_id.as_deref(), self.volume_mount.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        for (path, value) in &self.volume_constants {
+            ensure!(valid_constant_value(value), BAD_BODY);
+            volume_paths.push(path);
+        }
+        let mut paths: Vec<(&str, bool)> = base_paths.iter().map(|&p| (p, false)).collect();
+        paths.extend(volume_paths.iter().map(|&p| (p, true)));
+        for (i, &(path, is_volume)) in paths.iter().enumerate() {
             ensure!(
                 pointer(path)
                     && path.split('/').count() <= 9
-                    && !path.split('/').any(|part| {
-                        matches!(
-                            part.to_ascii_lowercase().replace(['_', '-'], "").as_str(),
-                            "cmd"
-                                | "command"
-                                | "commands"
-                                | "args"
-                                | "arguments"
-                                | "entrypoint"
-                                | "exec"
-                                | "hook"
-                                | "hooks"
-                                | "script"
-                                | "scriptconfiguration"
-                                | "startupscript"
-                                | "userdata"
-                                | "cloudinit"
-                                | "onstart"
-                                | "webhook"
-                                | "webhookurl"
-                                | "templateid"
-                                | "credentials"
-                                | "apikey"
-                                | "token"
-                                | "bakujointoken"
-                                | "privatekey"
-                                | "password"
-                                | "authorization"
-                                | "mounts"
-                                | "volumes"
-                                | "volumemounts"
-                                | "privileged"
-                        )
-                    }),
+                    && !path
+                        .split('/')
+                        .any(|part| forbidden_body_segment(part, is_volume)),
                 BAD_BODY
             );
-            for other in &paths[..i] {
+            for &(other, _) in &paths[..i] {
                 ensure!(
                     path != other
                         && !path
-                            .strip_prefix(*other)
+                            .strip_prefix(other)
                             .is_some_and(|tail| tail.starts_with('/'))
                         && !other
-                            .strip_prefix(*path)
+                            .strip_prefix(path)
                             .is_some_and(|tail| tail.starts_with('/')),
                     BAD_BODY
                 );
             }
         }
+        // Validate container shapes both with and without optional volume,
+        // data_centers, and wall-clock expiry slots so omitting an optional
+        // field can never leave a sparse array with `null` holes.
+        validate_pointer_containers(base_paths.iter().copied())?;
+        let optional_expiry: Vec<&str> = match &self.expiry {
+            Expiry::Rfc3339(p) | Expiry::Unix(p) => vec![p.as_str()],
+            Expiry::SingleAttempt {
+                schedule_s,
+                runtime_s,
+                ..
+            } => vec![schedule_s.as_str(), runtime_s.as_str()],
+        };
+        validate_pointer_containers(
+            base_paths
+                .iter()
+                .copied()
+                .filter(|p| !optional_expiry.contains(p)),
+        )?;
+        if let Some(dc) = self.data_centers.as_deref() {
+            validate_pointer_containers(base_paths.iter().copied().filter(|&p| p != dc))?;
+        }
+        if !volume_paths.is_empty() {
+            validate_pointer_containers(paths.iter().map(|&(p, _)| p))?;
+        }
         Ok(())
     }
 
     fn render(&self, launch: &Launch<'_>, now: u64) -> Result<Value> {
-        let remaining = launch
-            .expires_at
-            .checked_sub(now)
-            .context("provider lease expired")?;
-        ensure!(
-            (1..=launch.lifetime_s).contains(&remaining)
-                && launch.lifetime_s <= 86_400
-                && launch.budget_micro > 0,
-            "invalid provider lease"
-        );
+        let remaining = if launch.lifetime_s == 0 {
+            ensure!(
+                launch.expires_at == 0 && launch.budget_micro > 0,
+                "invalid provider lease"
+            );
+            None
+        } else {
+            let rem = launch
+                .expires_at
+                .checked_sub(now)
+                .context("provider lease expired")?;
+            ensure!(
+                (1..=launch.lifetime_s).contains(&rem) && launch.budget_micro > 0,
+                "invalid provider lease"
+            );
+            Some(rem)
+        };
         let mut body = json!({});
         // All destinations are disjoint paths in the validated vocabulary.
-        let mut put = |path: &str, value: Value| {
-            let mut dst = &mut body;
-            for key in path.split('/').skip(1) {
-                dst = &mut dst[key];
-            }
-            *dst = value;
-        };
         let preset = launch.preset;
-        put(&self.tag, json!(launch.tag));
-        put(&self.image, json!(launch.image));
-        put(&self.gpu, json!(preset.gpu));
+        set_pointer(&mut body, &self.tag, json!(launch.tag))?;
+        set_pointer(&mut body, &self.image, json!(launch.image))?;
+        set_pointer(&mut body, &self.gpu, json!(preset.gpu))?;
         if let Some(p) = &self.cloud {
-            put(p, json!(preset.cloud));
+            set_pointer(&mut body, p, json!(preset.cloud))?;
         }
         if let Some(p) = &self.region {
-            put(p, json!(preset.region));
+            set_pointer(&mut body, p, json!(preset.region))?;
         }
         if let Some(p) = &self.data_centers
             && !launch.data_centers.is_empty()
         {
-            put(p, json!(launch.data_centers));
+            set_pointer(&mut body, p, json!(launch.data_centers))?;
         }
         if let Some(p) = &self.disk_gb {
-            put(p, json!(preset.disk_gb));
+            set_pointer(&mut body, p, json!(preset.disk_gb))?;
         }
         if !preset.volume_id.is_empty() {
             if let Some(p) = &self.volume_id {
-                put(p, json!(preset.volume_id));
+                set_pointer(&mut body, p, json!(preset.volume_id))?;
             }
             if let Some(p) = &self.volume_mount
                 && !preset.volume_mount.is_empty()
             {
-                put(p, json!(preset.volume_mount));
+                set_pointer(&mut body, p, json!(preset.volume_mount))?;
+            }
+            for (path, value) in &self.volume_constants {
+                set_pointer(&mut body, path, value.clone())?;
             }
         }
         for (path, value) in &self.constants {
-            put(path, value.clone());
+            set_pointer(&mut body, path, value.clone())?;
         }
         match &self.expiry {
             Expiry::Rfc3339(p) => {
-                let deadline = OffsetDateTime::from_unix_timestamp(launch.expires_at.try_into()?)?;
-                put(p, json!(deadline.format(&Rfc3339)?));
+                // Omit provider wall-clock kill fields when max_lifetime_s == 0.
+                if remaining.is_some() {
+                    let deadline =
+                        OffsetDateTime::from_unix_timestamp(launch.expires_at.try_into()?)?;
+                    set_pointer(&mut body, p, json!(deadline.format(&Rfc3339)?))?;
+                }
             }
-            Expiry::Unix(p) => put(p, json!(launch.expires_at)),
+            Expiry::Unix(p) => {
+                if remaining.is_some() {
+                    set_pointer(&mut body, p, json!(launch.expires_at))?;
+                }
+            }
             Expiry::SingleAttempt {
                 attempts,
                 schedule_s,
                 runtime_s,
             } => {
-                // A job may spend *both* timeouts. Queue time must not extend
-                // the lease, and the vendor requires a minimum of five seconds.
-                ensure!(remaining > 5, "insufficient time left to schedule job");
-                let queue = (remaining / 3).clamp(5, 120);
-                put(attempts, json!(1));
-                put(schedule_s, json!(queue));
-                put(runtime_s, json!(remaining - queue));
+                set_pointer(&mut body, attempts, json!(1))?;
+                if let Some(remaining) = remaining {
+                    // A job may spend *both* timeouts. Queue time must not extend
+                    // the lease, and the vendor requires a minimum of five seconds.
+                    ensure!(remaining > 5, "insufficient time left to schedule job");
+                    let queue = (remaining / 3).clamp(5, 120);
+                    set_pointer(&mut body, schedule_s, json!(queue))?;
+                    set_pointer(&mut body, runtime_s, json!(remaining - queue))?;
+                }
             }
         }
         let amount = launch.budget_micro;
         match &self.budget {
-            Some(Budget::Usd(p)) => put(
+            Some(Budget::Usd(p)) => set_pointer(
+                &mut body,
                 p,
                 json!(format!("{}.{:06}", amount / 1_000_000, amount % 1_000_000)),
-            ),
-            Some(Budget::MicroUsd(p)) => put(p, json!(amount)),
+            )?,
+            Some(Budget::MicroUsd(p)) => set_pointer(&mut body, p, json!(amount))?,
             None => (),
         }
-        let shared_cache =
-            (!preset.volume_id.is_empty() && !preset.volume_mount.is_empty()).then_some(preset.volume_mount.as_str());
+        let shared_cache = (!preset.volume_id.is_empty() && !preset.volume_mount.is_empty())
+            .then_some(preset.volume_mount.as_str());
         match &self.private_env {
             PrivateEnv::Map(p) => {
                 if let Some(dir) = shared_cache {
-                    put(
+                    set_pointer(
+                        &mut body,
                         p,
                         json!({"BAKU_JOIN_TOKEN": launch.token, "BAKU_SHARED_CACHE_DIR": dir}),
-                    );
+                    )?;
                 } else {
-                    put(p, json!({"BAKU_JOIN_TOKEN": launch.token}));
+                    set_pointer(&mut body, p, json!({"BAKU_JOIN_TOKEN": launch.token}))?;
                 }
             }
             PrivateEnv::List(p) => {
                 if let Some(dir) = shared_cache {
-                    put(
+                    set_pointer(
+                        &mut body,
                         p,
                         json!([
                             {"name":"BAKU_JOIN_TOKEN", "value":launch.token},
                             {"name":"BAKU_SHARED_CACHE_DIR", "value":dir}
                         ]),
-                    );
+                    )?;
                 } else {
-                    put(p, json!([{"name":"BAKU_JOIN_TOKEN", "value":launch.token}]));
+                    set_pointer(
+                        &mut body,
+                        p,
+                        json!([{"name":"BAKU_JOIN_TOKEN", "value":launch.token}]),
+                    )?;
                 }
             }
         }
         Ok(body)
     }
+}
+
+/// Test-hook entry point exposing the exact generic `Adapter` validation and
+/// request-body mapper to the isolated Tear workspace.
+#[cfg(feature = "test-hooks")]
+pub fn render_create_body_for_test(
+    provider_json: &str,
+    preset_name: &str,
+    volume: Option<(&str, &str)>,
+    data_centers: &[String],
+) -> Result<Value> {
+    let cfg: super::Config = serde_json::from_str(provider_json)?;
+    cfg.adapter.validate()?;
+    let mut preset = cfg
+        .presets
+        .get(preset_name)
+        .cloned()
+        .context("unknown preset")?;
+    if let Some((id, mount)) = volume {
+        preset.volume_id = id.to_owned();
+        preset.volume_mount = mount.to_owned();
+    }
+    cfg.adapter.check_preset(&preset, &cfg.namespace)?;
+    let expires_at = 1_800_000_000;
+    let launch = Launch {
+        namespace: &cfg.namespace,
+        tag: "baku-test-pod",
+        image: "ghcr.io/anomalyco/baku-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        token: "test-join-token",
+        preset: &preset,
+        data_centers: data_centers.to_vec(),
+        expires_at,
+        lifetime_s: 3600,
+        budget_micro: 5_000_000,
+    };
+    cfg.adapter.create.body.render(&launch, expires_at - 600)
 }
 
 fn text<'a>(row: &'a Value, pointer: &str) -> Result<&'a str> {
@@ -1318,6 +1483,14 @@ impl Client<'_> {
                 code,
                 detail: extract_refusal_detail(&row, &[self.key, launch.token]),
             }),
+            429 | 503 => {
+                let detail = extract_refusal_detail(&row, &[self.key, launch.token]);
+                if is_transient_capacity_refusal(code, detail.as_deref()) {
+                    Ok(Creation::Refused { code, detail })
+                } else {
+                    anyhow::bail!("provider did not confirm creation")
+                }
+            }
             _ => anyhow::bail!("provider did not confirm creation"),
         }
     }
@@ -1705,21 +1878,29 @@ mod tests {
         // Without volume configured, body omits volume fields and BAKU_SHARED_CACHE_DIR.
         let l = launch(&p);
         let plain = a.create.body.render(&l, l.expires_at - 600).unwrap();
+        assert!(plain.pointer("/mounts").is_none());
         assert!(plain.pointer("/networkVolumeId").is_none());
         assert!(plain.pointer("/volumeMountPath").is_none());
         assert!(plain.pointer("/env/BAKU_SHARED_CACHE_DIR").is_none());
 
-        // With valid volume_id + volume_mount, body emits both pointers and env var.
+        // With valid volume_id + volume_mount, body emits nested array-of-objects
+        // `mounts.network: [{ volumeId, path }]` (RunPod REST v2) and env var.
         p.volume_id = "vol_abc-123".into();
         p.volume_mount = "/workspace/baku-cas".into();
         a.check_preset(&p, "").unwrap();
         let l = launch(&p);
         let body = a.create.body.render(&l, l.expires_at - 600).unwrap();
-        assert_eq!(body.pointer("/networkVolumeId"), Some(&json!("vol_abc-123")));
         assert_eq!(
-            body.pointer("/volumeMountPath"),
-            Some(&json!("/workspace/baku-cas"))
+            body.pointer("/mounts"),
+            Some(&json!({
+                "network": [{
+                    "volumeId": "vol_abc-123",
+                    "path": "/workspace/baku-cas"
+                }]
+            }))
         );
+        assert!(body.pointer("/networkVolumeId").is_none());
+        assert!(body.pointer("/volumeMountPath").is_none());
         assert_eq!(
             body.pointer("/env/BAKU_SHARED_CACHE_DIR"),
             Some(&json!("/workspace/baku-cas"))
@@ -1805,6 +1986,87 @@ mod tests {
         let mut bad_ptr = a.clone();
         bad_ptr.create.body.volume_id = Some("/cmd".into());
         assert!(bad_ptr.validate().is_err());
+
+        // Non-volume constants still cannot inject mounts/volumes/volumeMounts.
+        for injected in ["/mounts/extra", "/volumes/0/id", "/volumeMounts/0/path"] {
+            let mut bad_const = custom_a.clone();
+            bad_const
+                .create
+                .body
+                .constants
+                .insert(injected.into(), json!("x"));
+            assert!(bad_const.validate().is_err(), "accepted {injected}");
+        }
+
+        // Generic nested array-of-objects provider with conditional volume_constants
+        // omits the entire container when no volume is configured.
+        let (mut k8s_a, mut k8s_p) = fixture(SHADE);
+        k8s_a.create.body.volume_id = Some("/spec/volumes/0/claimName".into());
+        k8s_a.create.body.volume_mount = Some("/spec/volumeMounts/0/mountPath".into());
+        k8s_a
+            .create
+            .body
+            .volume_constants
+            .insert("/spec/volumeMounts/0/readOnly".into(), json!(false));
+        k8s_a
+            .create
+            .body
+            .volume_constants
+            .insert("/spec/volumes/0/kind".into(), json!("nfs"));
+        k8s_a.validate().unwrap();
+        let k8s_plain = k8s_a
+            .create
+            .body
+            .render(&launch(&k8s_p), 1_800_000_000 - 600)
+            .unwrap();
+        assert!(k8s_plain.pointer("/spec").is_none());
+        k8s_p.volume_id = "pvc-42".into();
+        k8s_p.volume_mount = "/shared/cas".into();
+        k8s_a.check_preset(&k8s_p, "").unwrap();
+        let k8s_body = k8s_a
+            .create
+            .body
+            .render(&launch(&k8s_p), 1_800_000_000 - 600)
+            .unwrap();
+        assert_eq!(
+            k8s_body.pointer("/spec"),
+            Some(&json!({
+                "volumes": [{ "claimName": "pvc-42", "kind": "nfs" }],
+                "volumeMounts": [{ "mountPath": "/shared/cas", "readOnly": false }]
+            }))
+        );
+
+        // Sparse array indices, leading-zero indices, root arrays, and mixed
+        // object/array siblings at the same parent are all rejected.
+        let mut sparse = a.clone();
+        sparse.create.body.volume_id = Some("/mounts/network/1/volumeId".into());
+        sparse.create.body.volume_mount = Some("/mounts/network/1/path".into());
+        assert!(sparse.validate().is_err());
+
+        let mut leading_zero = a.clone();
+        leading_zero.create.body.volume_id = Some("/mounts/network/00/volumeId".into());
+        leading_zero.create.body.volume_mount = Some("/mounts/network/00/path".into());
+        assert!(leading_zero.validate().is_err());
+
+        let mut mixed = a.clone();
+        mixed.create.body.volume_id = Some("/mounts/network/0/volumeId".into());
+        mixed.create.body.volume_mount = Some("/mounts/network/path".into());
+        assert!(mixed.validate().is_err());
+
+        let mut root_arr = a.clone();
+        root_arr.create.body.volume_id = Some("/0/volumeId".into());
+        root_arr.create.body.volume_mount = None;
+        assert!(root_arr.validate().is_err());
+
+        let mut orphan_vc = custom_a.clone();
+        orphan_vc.create.body.volume_id = None;
+        orphan_vc.create.body.volume_mount = None;
+        orphan_vc
+            .create
+            .body
+            .volume_constants
+            .insert("/volumes/0/kind".into(), json!("nfs"));
+        assert!(orphan_vc.validate().is_err());
     }
 
     #[test]
@@ -1850,15 +2112,19 @@ mod tests {
             Some("EU-RO-1 supply exhausted — There are no available machines for RTX 4090")
         );
 
-        let nested = json!({"error": {"message": "bad key my-api-key for rpa_123456"}});
+        let nested = json!({"error": {"message": "authorization failed for api_key my-api-key: quota exceeded"}});
         let msg = extract_refusal_detail(&nested, &["my-api-key", "bkt1_tok"]).unwrap();
-        assert!(!msg.contains("my-api-key"));
-        assert!(!msg.contains("rpa_123456"));
-        assert!(msg.contains("[redacted]"));
+        assert_eq!(
+            msg,
+            "authorization failed for api_key [redacted]: quota exceeded"
+        );
 
-        let invite = json!({"detail": "rejected env bkt1_deadbeef01234567"});
-        let msg = extract_refusal_detail(&invite, &["k", "bkt1_other"]).unwrap();
-        assert_eq!(msg, "rejected env [redacted]");
+        let invite = json!({"detail": "rejected token bkt1_tok in secret env; check image tag"});
+        let msg = extract_refusal_detail(&invite, &["my-api-key", "bkt1_tok"]).unwrap();
+        assert_eq!(
+            msg,
+            "rejected token [redacted] in secret env; check image tag"
+        );
 
         let long = json!({"message": "x".repeat(1000)});
         let msg = extract_refusal_detail(&long, &[]).unwrap();
@@ -1871,6 +2137,10 @@ mod tests {
     #[test]
     fn transient_capacity_refusal_matches_supply_and_excludes_billing() {
         for msg in [
+            "This machine does not have the resources to deploy your pod. Please try a different machine",
+            "There are no longer any instances available with the requested specifications",
+            "THIS MACHINE DOES NOT HAVE THE RESOURCES TO DEPLOY YOUR POD",
+            "Please try a different machine",
             "There are no available machines in EU-RO-1",
             "insufficient GPU supply for request",
             "requested GPU is not available",
@@ -1878,24 +2148,89 @@ mod tests {
             "out of stock in selected region",
             "not enough free GPU capacity",
         ] {
-            assert!(
-                is_transient_capacity_refusal(400, Some(msg)),
-                "expected transient: {msg}"
-            );
+            for code in [400, 429, 503] {
+                assert!(
+                    is_transient_capacity_refusal(code, Some(msg)),
+                    "expected transient: ({code}, {msg})"
+                );
+            }
         }
+        assert!(is_transient_capacity_refusal(
+            400,
+            Some("selected host unavailable")
+        ));
         for (code, msg) in [
             (400, None),
             (400, Some("invalid image digest")),
+            (400, Some("invalid gpuTypeId: NVIDIA_FAKE_9000")),
+            (400, Some("unauthorized")),
             (400, Some("insufficient funds to launch pod")),
             (400, Some("insufficient account balance")),
             (400, Some("insufficient credits")),
+            (401, Some("unauthorized")),
+            (401, Some("no available machines")),
             (403, Some("no available machines")),
             (422, Some("not available")),
+            (429, None),
+            (429, Some("rate limit exceeded")),
+            (503, None),
+            (503, Some("Service Unavailable")),
+            (503, Some("upstream temporarily unavailable")),
         ] {
             assert!(
                 !is_transient_capacity_refusal(code, msg),
                 "expected non-transient: ({code}, {msg:?})"
             );
+        }
+    }
+
+    #[test]
+    fn unbounded_lifetime_omits_provider_expiry_across_all_providers() {
+        for (source, expiry_pointers) in [
+            (RUN, &["/stopAt"][..]),
+            (SHADE, &["/auto_delete/date_threshold"][..]),
+            (JOBS, &["/timeoutSeconds", "/schedulingTimeoutSeconds"][..]),
+            (GATEWAY, &["/expires_at"][..]),
+        ] {
+            let cfg: super::super::Config = serde_json::from_str(source).unwrap();
+            assert_eq!(
+                cfg.limits.max_lifetime_s, 0,
+                "builtin provider must default to unbounded max_lifetime_s = 0"
+            );
+            let (a, p) = fixture(source);
+            let mut l = launch(&p);
+            l.lifetime_s = 0;
+            l.expires_at = 0;
+            let body = a.create.body.render(&l, 1_800_000_000).unwrap();
+            for ptr in expiry_pointers {
+                assert!(
+                    body.pointer(ptr).is_none(),
+                    "unbounded launch must omit {ptr}, got {body}"
+                );
+            }
+            if source == JOBS {
+                assert_eq!(body.pointer("/attempts"), Some(&json!(1)));
+            }
+            if source == SHADE {
+                assert!(body.pointer("/auto_delete/spend_threshold").is_some());
+            }
+            if source == GATEWAY {
+                assert!(body.pointer("/budget_micro_usd").is_some());
+            }
+            // Reject inconsistent unbounded launch with non-zero expires_at.
+            l.expires_at = 1_800_003_600;
+            assert!(a.create.body.render(&l, 1_800_000_000).is_err());
+
+            // Explicit finite lifetime > 86_400 s (e.g. 48 h) is also accepted.
+            l.lifetime_s = 172_800;
+            l.expires_at = 1_800_172_800;
+            let long_body = a.create.body.render(&l, 1_800_000_000).unwrap();
+            for ptr in expiry_pointers {
+                assert!(
+                    long_body.pointer(ptr).is_some(),
+                    "explicit finite lifetime must populate {ptr}"
+                );
+            }
         }
     }
 }

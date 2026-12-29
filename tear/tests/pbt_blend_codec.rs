@@ -533,6 +533,7 @@ fn make_basim_index(
         snow_chunks: Vec::new(),
         snow_tracks: Vec::new(),
         liquid01_tracks,
+        actor_tracks: Vec::new(),
     }
 }
 

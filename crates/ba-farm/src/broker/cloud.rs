@@ -1,12 +1,16 @@
 //! In-memory render membership. A ticket buys a connection and a probe,
 //! never a scene. Only a local, one-shot permit can put members on a run.
-use super::{Access, Home, MAX_PEERS, MAX_RUNS, RunHandle, State};
+use super::{
+    Access, Home, MAX_PEERS, MAX_RUNS, PullSceneHandle, RemoteRunHandle, RunHandle, State,
+};
 use crate::{Hash, Id, Product, invite, random};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::farm::RunSpec;
+use ba_protocol::farm::remote_run::{RemoteRunSpec, RemoteScenePin};
 use iroh::{EndpointAddr, EndpointId};
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -30,7 +34,15 @@ struct Window {
 
 impl Window {
     fn live(&self, now: Instant, limit: u64) -> bool {
-        let seconds = limit.min(self.lifetime);
+        // `0` means unbounded on that axis. Pending invites always pass a
+        // non-zero `limit` (`invite::TTL_SECS`), so unredeemed tickets still
+        // expire promptly even when `self.lifetime == 0`.
+        let seconds = match (limit, self.lifetime) {
+            (0, 0) => return true,
+            (0, l) => l,
+            (lim, 0) => lim,
+            (lim, l) => lim.min(l),
+        };
         invite::now_unix()
             .checked_sub(self.issued)
             .is_some_and(|age| age < seconds)
@@ -68,13 +80,15 @@ impl Grant {
         }
     }
 
-    fn live(&self, home: &Home) -> bool {
-        let limit = match self.binding {
-            Binding::Rejected(_) => return false,
-            Binding::Pending(_) => invite::TTL_SECS,
-            Binding::Paired(_) => self.window.lifetime,
-        };
-        self.window.live(home.now(), limit) && (home.0.document)(&self.name, self.document)
+    fn live_in(&self, home: &Home, _s: &State, _id: Id) -> bool {
+        if !(home.0.document)(&self.name, self.document) {
+            return false;
+        }
+        match self.binding {
+            Binding::Rejected(_) => false,
+            Binding::Pending(_) => self.window.live(home.now(), invite::TTL_SECS),
+            Binding::Paired(_) => self.window.live(home.now(), self.window.lifetime),
+        }
     }
 }
 
@@ -112,18 +126,81 @@ impl Members {
         }
     }
 
-    pub(super) fn ready(&self, home: &Home, s: &State, spec: &RunSpec, skip_home: bool) -> bool {
+    pub(super) fn refusal(
+        &self,
+        home: &Home,
+        s: &State,
+        spec: &RunSpec,
+        skip_home: bool,
+    ) -> Option<CloudRefusal> {
         let target_device = self.effective_device(s, spec.recipe.device, skip_home);
-        self.peers.iter().all(|(&peer, &id)| {
-            s.cloud.bound(home, peer, id)
-                && s.peers.get(&peer).is_some_and(|p| {
-                    p.cloud == Some(id)
-                        && p.conn.open()
-                        && p.state == "idle"
-                        && home.matches_for_run(p.cohort, target_device, skip_home)
-                })
-        })
+        for (&peer, &id) in &self.peers {
+            if !s.cloud.bound(home, s, peer, id) {
+                return Some(CloudRefusal {
+                    reason: "worker_unavailable",
+                    detail: "no compatible cloud worker (cloud worker grant is expired or revoked)"
+                        .to_owned(),
+                    hint: Some("Re-provision or re-invite the cloud worker and retry."),
+                });
+            }
+            let Some(p) = s.peers.get(&peer) else {
+                return Some(CloudRefusal {
+                    reason: "worker_offline",
+                    detail: "no compatible cloud worker (cloud worker is disconnected)".to_owned(),
+                    hint: Some("Check `ba status` and ensure the cloud worker is connected."),
+                });
+            };
+            if p.cloud != Some(id) {
+                return Some(CloudRefusal {
+                    reason: "worker_unavailable",
+                    detail:
+                        "no compatible cloud worker (cloud worker is no longer bound to this permit)"
+                            .to_owned(),
+                    hint: Some("Retry the cloud render to obtain a fresh permit."),
+                });
+            }
+            if !p.conn.open() {
+                return Some(CloudRefusal {
+                    reason: "worker_offline",
+                    detail: "no compatible cloud worker (cloud worker connection is closed)"
+                        .to_owned(),
+                    hint: Some("Check `ba status` and ensure the cloud worker is connected."),
+                });
+            }
+            if p.state != "idle" {
+                let reason = if matches!(p.state, "rendering" | "staging" | "warming" | "yielded") {
+                    "worker_busy"
+                } else {
+                    "worker_unavailable"
+                };
+                let extra = p.reason.map(|r| format!(", reason: {r}")).unwrap_or_default();
+                return Some(CloudRefusal {
+                    reason,
+                    detail: format!(
+                        "cloud worker is not idle (state: {}{extra})",
+                        p.state
+                    ),
+                    hint: Some("Wait for the cloud worker to return to idle and retry."),
+                });
+            }
+            if !home.matches_for_run(p.cohort, target_device, skip_home) {
+                return Some(home.explain_cohort_mismatch(p.cohort, spec.recipe.device));
+            }
+        }
+        None
     }
+
+    pub(super) fn ready(&self, home: &Home, s: &State, spec: &RunSpec, skip_home: bool) -> bool {
+        self.refusal(home, s, spec, skip_home).is_none()
+    }
+}
+
+/// Typed diagnostic explaining why a cloud permit cannot start a render run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudRefusal {
+    pub reason: &'static str,
+    pub detail: String,
+    pub hint: Option<&'static str>,
 }
 
 struct Permit {
@@ -134,17 +211,64 @@ struct Permit {
 }
 
 impl Permit {
+    fn refusal(&self, home: &Home, s: &State, spec: &RunSpec) -> Option<CloudRefusal> {
+        if (home.0.upgrading)() {
+            return Some(CloudRefusal {
+                reason: "broker_upgrading",
+                detail: "Home broker is draining for an upgrade".to_owned(),
+                hint: Some("Retry once the Home broker upgrade completes."),
+            });
+        }
+        if self.name != spec.session {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit belongs to a different session".to_owned(),
+                hint: Some("Retry the cloud render from the matching session."),
+            });
+        }
+        if spec.recipe.product != Product::Sequence {
+            return Some(CloudRefusal {
+                reason: "invalid_operation",
+                detail: "cloud permits only support sequence/still farm runs".to_owned(),
+                hint: None,
+            });
+        }
+        if !self.skip_home && spec.calibration == ba_protocol::farm::Calibration::Off {
+            return Some(CloudRefusal {
+                reason: "invalid_calibration",
+                detail: "hybrid cloud renders require farm calibration".to_owned(),
+                hint: Some("Pass --cloud-only to disable calibration, or use default/strict."),
+            });
+        }
+        if self.skip_home
+            && spec.calibration == ba_protocol::farm::Calibration::Strict
+            && self.members.peers.len() < 2
+        {
+            return Some(CloudRefusal {
+                reason: "invalid_calibration",
+                detail: "strict calibration with --cloud-only requires at least 2 cloud workers for cross-checking".to_owned(),
+                hint: Some("Pass --count 2 (or more) or use default/off farm calibration."),
+            });
+        }
+        if spec.worker.is_some() {
+            return Some(CloudRefusal {
+                reason: "invalid_operation",
+                detail: "cloud renders cannot be pinned to a single --worker".to_owned(),
+                hint: Some("Omit --worker for cloud renders."),
+            });
+        }
+        if !self.window.live(home.now(), PERMIT_SECONDS) {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit expired before the render started".to_owned(),
+                hint: Some("Retry the cloud render to obtain a fresh permit."),
+            });
+        }
+        self.members.refusal(home, s, spec, self.skip_home)
+    }
+
     fn valid(&self, home: &Home, s: &State, spec: &RunSpec) -> bool {
-        !(home.0.upgrading)()
-            && self.name == spec.session
-            && spec.recipe.product == Product::Sequence
-            && (self.skip_home || spec.calibration != ba_protocol::farm::Calibration::Off)
-            && !(self.skip_home
-                && spec.calibration == ba_protocol::farm::Calibration::Strict
-                && self.members.peers.len() < 2)
-            && spec.worker.is_none()
-            && self.window.live(home.now(), PERMIT_SECONDS)
-            && self.members.ready(home, s, spec, self.skip_home)
+        self.refusal(home, s, spec).is_none()
     }
 }
 
@@ -159,14 +283,14 @@ impl Pool {
         self.grants.values().any(|g| g.peer() == Some(peer))
     }
 
-    pub(super) fn active(&self, home: &Home) -> bool {
-        self.grants.values().any(|g| g.live(home))
+    pub(super) fn active(&self, home: &Home, s: &State) -> bool {
+        self.grants.iter().any(|(&id, g)| g.live_in(home, s, id))
     }
 
-    pub(super) fn bound(&self, home: &Home, peer: EndpointId, id: Id) -> bool {
+    pub(super) fn bound(&self, home: &Home, s: &State, peer: EndpointId, id: Id) -> bool {
         self.grants
             .get(&id)
-            .is_some_and(|g| g.peer() == Some(peer) && g.live(home))
+            .is_some_and(|g| g.peer() == Some(peer) && g.live_in(home, s, id))
     }
 
     pub(super) fn peer_for_invite(&self, value: &str) -> Option<EndpointId> {
@@ -248,6 +372,40 @@ impl State {
 
 impl Home {
     /// A document incarnation is independent of the LAN named grant index.
+    /// Authorize a durably paired, non-revoked LAN peer for cloud-broker RPCs.
+    /// Ephemeral cloud workers, pending invitations, unpaired peers, and revoked
+    /// peers are all rejected with a distinct, actionable error.
+    pub fn lan_peer_auth(
+        &self,
+        peer: EndpointId,
+    ) -> std::result::Result<(), ba_protocol::farm::cloud_broker::BrokerError> {
+        use ba_protocol::farm::cloud_broker::{BrokerError, BrokerErrorKind};
+        let s = self.lock();
+        if !s.trust.is_home() {
+            return Err(BrokerError::new(
+                BrokerErrorKind::Unavailable,
+                "this broker is not a Home",
+            ));
+        }
+        if s.trust.admitted(peer) {
+            return Ok(());
+        }
+        if s.trust.is_revoked(peer) {
+            return Err(BrokerError::new(
+                BrokerErrorKind::Revoked,
+                format!(
+                    "peer {peer} was revoked on Home; re-pair with `ba --session NAME worker host {peer}`"
+                ),
+            ));
+        }
+        Err(BrokerError::new(
+            BrokerErrorKind::Unauthorized,
+            format!(
+                "peer {peer} is not a paired LAN peer on Home; authorize it with `ba --session NAME worker host {peer}`"
+            ),
+        ))
+    }
+
     /// Without an authoritative supervisor callback cloud access stays shut.
     pub fn with_document_check(
         mut self,
@@ -359,7 +517,7 @@ impl Home {
         for (&id, grant) in &s.cloud.grants {
             if grant.name == name
                 && grant.document == document
-                && grant.live(self)
+                && grant.live_in(self, &s, id)
                 && let Some(peer) = grant.peer()
                 && s.peers
                     .get(&peer)
@@ -374,8 +532,9 @@ impl Home {
     pub fn invite_state(&self, id: &str) -> &'static str {
         let s = self.lock();
         let Some(grant) = identifier(id)
-            .and_then(|id| s.cloud.grants.get(&id))
-            .filter(|grant| grant.live(self))
+            .and_then(|gid| s.cloud.grants.get(&gid).map(|g| (gid, g)))
+            .filter(|(gid, grant)| grant.live_in(self, &s, *gid))
+            .map(|(_, grant)| grant)
         else {
             return "gone";
         };
@@ -423,7 +582,7 @@ impl Home {
                 let keep_rejection = g.rejected().is_some()
                     && g.window.live(self.now(), invite::TTL_SECS)
                     && (self.0.document)(&g.name, g.document);
-                (!g.live(self) && !keep_rejection).then_some(id)
+                (!g.live_in(self, &s, id) && !keep_rejection).then_some(id)
             })
             .collect();
         if !expired.is_empty() {
@@ -437,8 +596,9 @@ impl Home {
     pub(crate) fn can_handshake(&self, s: &State, peer: EndpointId) -> bool {
         s.trust.admitted(peer)
             || s.trust.pending(peer)
-            || s.cloud.grants.values().any(|g| {
-                (matches!(g.binding, Binding::Pending(_)) || g.peer() == Some(peer)) && g.live(self)
+            || s.cloud.grants.iter().any(|(&id, g)| {
+                (matches!(g.binding, Binding::Pending(_)) || g.peer() == Some(peer))
+                    && g.live_in(self, s, id)
             })
     }
 
@@ -452,14 +612,20 @@ impl Home {
         nonce: Hash,
     ) -> Result<Option<Id>> {
         ensure!(!s.cloud.reserved(peer), "already paired");
-        let Some(grant) = s.cloud.grants.get_mut(&id) else {
+        if !s.cloud.grants.contains_key(&id) {
             s.trust.redeem(peer, id, nonce)?;
             return Ok(None);
-        };
+        }
+        let grant_live = s
+            .cloud
+            .grants
+            .get(&id)
+            .is_some_and(|g| g.live_in(self, s, id));
         ensure!(
-            s.trust.may_bind_cloud(peer) && grant.live(self),
+            s.trust.may_bind_cloud(peer) && grant_live,
             "pairing refused"
         );
+        let grant = s.cloud.grants.get_mut(&id).unwrap();
         let Binding::Pending(expected) = &grant.binding else {
             anyhow::bail!("invitation consumed");
         };
@@ -479,7 +645,7 @@ impl Home {
             .cloud
             .grants
             .iter()
-            .find_map(|(&id, g)| (g.peer() == Some(peer) && g.live(self)).then_some(id))
+            .find_map(|(&id, g)| (g.peer() == Some(peer) && g.live_in(self, s, id)).then_some(id))
             .context("no grant")?;
         Ok(Some(id))
     }
@@ -510,7 +676,7 @@ impl Home {
             ensure!(
                 grant.name == name
                     && grant.document == document
-                    && grant.live(self)
+                    && grant.live_in(self, &s, id)
                     && s.peers.get(&peer).is_some_and(|p| {
                         p.cloud == Some(id) && p.conn.open() && p.state == "idle"
                     }),
@@ -543,12 +709,33 @@ impl Home {
             .is_some_and(|p| p.skip_home)
     }
 
-    pub fn can_start_cloud(&self, name: &str, permit: &str, spec: &RunSpec) -> bool {
+    /// Return the exact reason a cloud permit cannot start `spec`, or `None` if ready.
+    pub fn explain_cloud_refusal(
+        &self,
+        name: &str,
+        permit: &str,
+        spec: &RunSpec,
+    ) -> Option<CloudRefusal> {
         let s = self.lock();
-        name == spec.session
-            && identifier(permit)
-                .and_then(|id| s.cloud.permits.get(&id))
-                .is_some_and(|p| p.valid(self, &s, spec))
+        if name != spec.session {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit belongs to a different session".to_owned(),
+                hint: Some("Retry the cloud render from the matching session."),
+            });
+        }
+        let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.get(&id)) else {
+            return Some(CloudRefusal {
+                reason: "invalid_permit",
+                detail: "cloud permit is missing, expired, or already consumed".to_owned(),
+                hint: Some("Retry the cloud render to obtain a fresh permit."),
+            });
+        };
+        p.refusal(self, &s, spec)
+    }
+
+    pub fn can_start_cloud(&self, name: &str, permit: &str, spec: &RunSpec) -> bool {
+        self.explain_cloud_refusal(name, permit, spec).is_none()
     }
 
     pub fn start_cloud_bytes(
@@ -608,6 +795,109 @@ impl Home {
             skip_home,
         };
         self.start_scoped(spec, access, self.read_scene(size, source)?)
+    }
+
+    fn take_remote_permit(&self, permit: &str, session: &str) -> Result<Permit> {
+        let mut s = self.lock();
+        if (self.0.upgrading)() {
+            bail!(
+                "broker_upgrading: Home broker is draining for an upgrade; retry once the upgrade completes"
+            );
+        }
+        let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.remove(&id)) else {
+            bail!(
+                "invalid_permit: cloud permit is missing, expired, or already consumed; retry the cloud operation to obtain a fresh permit"
+            );
+        };
+        if p.name != session {
+            bail!("invalid_permit: cloud permit belongs to a different session");
+        }
+        if !p.window.live(self.now(), PERMIT_SECONDS) {
+            bail!(
+                "invalid_permit: cloud permit expired before the remote operation started; retry the cloud operation to obtain a fresh permit"
+            );
+        }
+        if !(self.0.document)(&p.name, p.members.document) {
+            bail!(
+                "invalid_permit: cloud permit is no longer live for this session document; retry the cloud operation"
+            );
+        }
+        Ok(p)
+    }
+
+    pub fn start_cloud_remote_run(
+        &self,
+        session: &str,
+        generation: Option<Id>,
+        permit: &str,
+        spec: &RemoteRunSpec,
+        bundle_path: &Path,
+    ) -> Result<RemoteRunHandle> {
+        let p = self.take_remote_permit(permit, session)?;
+        let access = Access {
+            lan: generation,
+            cloud: Some(p.members),
+            skip_home: true,
+        };
+        self.start_remote_run_op(session, access, None, spec, bundle_path)
+    }
+
+    pub fn start_cloud_pull_scene(
+        &self,
+        session: &str,
+        generation: Option<Id>,
+        permit: &str,
+        pin: &RemoteScenePin,
+        dest_path: PathBuf,
+    ) -> Result<PullSceneHandle> {
+        let p = self.take_remote_permit(permit, session)?;
+        let access = Access {
+            lan: generation,
+            cloud: Some(p.members),
+            skip_home: true,
+        };
+        self.start_pull_scene_op(session, access, pin, dest_path)
+    }
+
+    pub fn start_cloud_remote(
+        &self,
+        mut spec: RunSpec,
+        generation: Option<Id>,
+        permit: &str,
+        pin: &RemoteScenePin,
+    ) -> Result<RunHandle> {
+        let members = {
+            let mut s = self.lock();
+            if (self.0.upgrading)() {
+                bail!(
+                    "broker_upgrading: Home broker is draining for an upgrade; retry once the upgrade completes"
+                );
+            }
+            let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.remove(&id)) else {
+                bail!(
+                    "invalid_permit: cloud permit is missing, expired, or already consumed; retry the cloud render to obtain a fresh permit"
+                );
+            };
+            if let Some(refusal) = p.refusal(self, &s, &spec) {
+                bail!(
+                    "cloud_permit_refused ({}): {}{}",
+                    refusal.reason,
+                    refusal.detail,
+                    refusal
+                        .hint
+                        .map(|h| format!(" — {h}"))
+                        .unwrap_or_default()
+                );
+            }
+            spec.recipe.device = p.members.effective_device(&s, spec.recipe.device, true);
+            p.members
+        };
+        let access = Access {
+            lan: generation,
+            cloud: Some(members),
+            skip_home: true,
+        };
+        self.start_remote_payload(spec, access, pin, None)
     }
 }
 

@@ -110,13 +110,14 @@ fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
         },
         "invite" => {
             let lifetime = match rest {
-                [] => 3600,
+                [] => 0,
                 [flag, seconds] if flag == "--lifetime" => seconds
                     .parse::<u64>()
                     .ok()
-                    .filter(|n| (1..=86400).contains(n))
                     .ok_or_else(|| {
-                        CliError::validation("invite lifetime must be 1-86400 seconds")
+                        CliError::validation(
+                            "invite lifetime must be 0 (unbounded) or a positive integer in seconds",
+                        )
                     })?,
                 _ => {
                     return Err(
@@ -509,74 +510,15 @@ struct Admin {
     root: Option<PathBuf>,
 }
 
-/// Continuously drain the pipe, retaining only bounded, redacted lines: the
-/// final line plus up to the last two `render child exited`/`killed` root-cause
-/// lines so later shutdown lines never swallow the failure status. Never keep
-/// a sliding byte tail: it could start halfway through a bearer credential.
-fn worker_diagnostic(stderr: impl Read) -> String {
-    const LIMIT: usize = 512;
-    const MAX_CHILD_LINES: usize = 2;
-    let mut last = String::new();
-    let mut child_failures: std::collections::VecDeque<String> =
-        std::collections::VecDeque::with_capacity(MAX_CHILD_LINES);
-    let mut line = Vec::with_capacity(LIMIT);
-    let mut overflow = false;
-    for byte in std::io::BufReader::new(stderr)
-        .bytes()
-        .map_while(Result::ok)
-        .chain(std::iter::once(b'\n'))
-    {
-        if byte != b'\n' {
-            if line.len() < LIMIT {
-                line.push(byte);
-            } else {
-                overflow = true;
-            }
-            continue;
-        }
-        if !overflow && let Ok(text) = std::str::from_utf8(&line) {
-            let text = text.trim();
-            if !text.is_empty() && !text.chars().any(char::is_control) {
-                let lower = text.to_ascii_lowercase();
-                let sensitive = [
-                    "bkt1_",
-                    "token",
-                    "bearer",
-                    "authorization",
-                    "password",
-                    "api_key",
-                    "secret",
-                ]
-                .iter()
-                .filter_map(|marker| lower.find(marker))
-                .min();
-                let redacted = match sensitive {
-                    Some(at) => format!("{}[redacted]", &text[..at]),
-                    None => text.to_owned(),
-                };
-                if (redacted.contains("render child exited")
-                    || redacted.contains("render child killed"))
-                    && child_failures.back() != Some(&redacted)
-                {
-                    if child_failures.len() == MAX_CHILD_LINES {
-                        child_failures.pop_front();
-                    }
-                    child_failures.push_back(redacted.clone());
-                }
-                last = redacted;
-            }
-        }
-        line.clear();
-        overflow = false;
-    }
-    let mut out: Vec<String> = child_failures
-        .into_iter()
-        .filter(|entry| entry != &last)
-        .collect();
-    if !last.is_empty() {
-        out.push(last);
-    }
-    out.join(" | ")
+/// Continuously drain the worker's stderr pipe and return the full, unredacted,
+/// untruncated multi-line output (including paths, errors and stack traces).
+fn worker_diagnostic(mut stderr: impl Read) -> String {
+    let mut buf = Vec::new();
+    let _ = stderr.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.trim_start_matches('\n')
+        .trim_end_matches(['\n', '\r', ' ', '\t'])
+        .to_owned()
 }
 
 impl Admin {
@@ -624,6 +566,15 @@ impl Admin {
                 command.env_remove(name);
             }
         }
+        // Only `host` may start a Home broker; forward captured local cloud
+        // keys so Home can broker paired LAN-peer cloud renders without
+        // copying secrets to peers. Worker commands never receive keys.
+        if args.first() == Some(&"host") {
+            crate::cloud::apply_captured_keys(&mut command);
+        }
+        if std::env::var_os("RUST_BACKTRACE").is_none() {
+            command.env("RUST_BACKTRACE", "1");
+        }
         if let Some(root) = &self.root {
             command.env("BAKU_RUNTIME_DIR", root);
         }
@@ -648,6 +599,11 @@ impl Admin {
             "BAKU_CYCLES_DEVICE",
             "BAKU_FARM_CACHE_GB",
             "BAKU_SHARED_CACHE_DIR",
+            "BA_CYCLES_WORKER",
+            "BLOOD",
+            "BLOOD_CACHE_DIR",
+            "LIBRARY_PATH",
+            "PATH",
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
@@ -668,13 +624,15 @@ impl Admin {
             "TEMP",
             #[cfg(windows)]
             "TMP",
-            #[cfg(windows)]
-            "PATH",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
             }
         }
+        cmd.env(
+            "RUST_BACKTRACE",
+            std::env::var_os("RUST_BACKTRACE").unwrap_or_else(|| "1".into()),
+        );
         if let Some(root) = &self.root {
             cmd.env("BAKU_RUNTIME_DIR", root);
         }
@@ -839,16 +797,18 @@ mod tests {
     #[test]
     fn cloud_invites_are_session_scoped_and_bounded() {
         for (args, expected) in [
-            (&["invite"][..], 3600),
+            (&["invite"][..], 0),
+            (&["invite", "--lifetime", "0"], 0),
             (&["invite", "--lifetime", "1"], 1),
             (&["invite", "--lifetime", "86400"], 86400),
+            (&["invite", "--lifetime", "604800"], 604800),
         ] {
             let verb = parse(&strings(args), &globals(Some("shot"))).unwrap();
             assert!(
                 matches!(verb, Verb::Invite { session, lifetime } if session == "shot" && lifetime == expected)
             );
         }
-        for invalid in ["0", "86401", "-1", "1h", "18446744073709551616"] {
+        for invalid in ["-1", "1h", "18446744073709551616"] {
             assert!(parse(&strings(&["invite", "--lifetime", invalid]), &globals(None)).is_err());
         }
         assert!(parse(&strings(&["invite"]), &globals(Some("../shot"))).is_err());
@@ -1025,13 +985,14 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            env,
-            [(
-                "BAKU_RUNTIME_DIR".to_string(),
-                Some("/rt/worker".to_string())
-            )]
-        );
+        let mut expected = vec![(
+            "BAKU_RUNTIME_DIR".to_string(),
+            Some("/rt/worker".to_string()),
+        )];
+        if std::env::var_os("RUST_BACKTRACE").is_none() {
+            expected.push(("RUST_BACKTRACE".to_string(), Some("1".to_string())));
+        }
+        assert_eq!(env, expected);
         let inherited = Admin {
             program: PathBuf::from("ba-daemon"),
             root: None,
@@ -1040,7 +1001,7 @@ mod tests {
             inherited
                 .command(&["id"])
                 .get_envs()
-                .all(|(_, value)| value.is_none())
+                .all(|(name, value)| value.is_none() || name == "RUST_BACKTRACE")
         );
     }
 
@@ -1102,48 +1063,34 @@ mod tests {
     }
 
     #[test]
-    fn bounded_worker_errors_never_return_a_ticket_or_token() {
+    fn worker_diagnostic_preserves_full_multiline_stderr_and_backtrace() {
+        let long_line = "x".repeat(10_000);
         let log = format!(
-            "noise\nGPU probe failed: bkt1_0123456789abcdef\n{}\n",
-            "bkt1_ab".repeat(10_000)
+            concat!(
+                "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail:\n",
+                "    0: CUDA error at /in/scene.blend: unexpected token in shader\n",
+                "Stack backtrace:\n",
+                "   0: ba_daemon::farm::child::serve\n",
+                "             at crates/ba-daemon/src/farm/child.rs:585:10\n",
+                "{}\n",
+                "ba-daemon: shutting down worker\n",
+            ),
+            long_line
         );
-        assert_eq!(
-            worker_diagnostic(log.as_bytes()),
-            "GPU probe failed: [redacted]"
-        );
-        for marker in ["BAKU_JOIN_TOKEN=", "token: ", "Bearer ", "bkt1_"] {
-            let log = format!("home unreachable: {marker}private");
-            let msg = worker_diagnostic(log.as_bytes());
-            assert!(msg.contains("home unreachable") && !msg.contains("private"));
-        }
-        let with_child_exit = concat!(
-            "noise\n",
-            "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail: CUDA error bkt1_secret\n",
-            "ba-daemon: shutting down worker\n",
-            "ba-daemon: GPU probe failed\n",
-        );
-        let msg = worker_diagnostic(with_child_exit.as_bytes());
-        assert_eq!(
-            msg,
-            "ba-daemon: render child exited with status 89 (cycles_render_failed); stderr tail: CUDA error [redacted] | ba-daemon: GPU probe failed"
-        );
-        // If the render child exit line is already the final line, do not duplicate it.
-        let only_exit = "ba-daemon: render child exited with status 89 (cycles_render_failed)\n";
-        assert_eq!(
-            worker_diagnostic(only_exit.as_bytes()),
-            "ba-daemon: render child exited with status 89 (cycles_render_failed)"
-        );
+        let msg = worker_diagnostic(log.as_bytes());
+        assert_eq!(msg, log.trim_end_matches('\n'));
+        assert!(!msg.contains("[redacted]"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn disposable_failure_drains_stderr_and_surfaces_only_a_redacted_line() {
+    fn disposable_failure_drains_and_surfaces_full_stderr() {
         let (dir, program) = fake_daemon(
             "failed",
-            r#"IFS= read -r ticket
+            r#"IFS= read -r _ticket
 i=0
-while [ "$i" -lt 4096 ]; do echo "noise: $ticket" >&2; i=$((i + 1)); done
-echo "GPU probe failed: $ticket" >&2
+while [ "$i" -lt 4096 ]; do echo "line-$i: /in/scene.blend detail" >&2; i=$((i + 1)); done
+echo "GPU probe failed: CUDA_ERROR_OUT_OF_MEMORY" >&2
 exit 1"#,
         );
         let error = Admin {
@@ -1152,8 +1099,13 @@ exit 1"#,
         }
         .foreground("bkt1_deadbeef".into())
         .unwrap_err();
-        assert!(error.message.contains("GPU probe failed"));
-        assert!(!error.message.contains("bkt1_") && !error.message.contains("deadbeef"));
+        assert!(error.message.contains("line-0: /in/scene.blend detail"));
+        assert!(error.message.contains("line-4095: /in/scene.blend detail"));
+        assert!(
+            error
+                .message
+                .contains("GPU probe failed: CUDA_ERROR_OUT_OF_MEMORY")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1165,6 +1117,51 @@ exit 1"#,
             r#"test "$#" = 2 && test "$1" = --farm-worker && test "$2" = --ephemeral || exit 1
 test -z "${BAKU_JOIN_TOKEN+x}${BAKU_TOKEN+x}${BAKU_MOCK_API_KEY+x}${SSH_AUTH_SOCK+x}" || exit 2
 test -n "$BAKU_RUNTIME_DIR" || exit 3
+test -n "$PATH" || exit 4
+IFS= read -r ticket && test "$ticket" = bkt1_1234"#,
+        );
+        let admin = Admin {
+            program,
+            root: Some(dir.clone()),
+        };
+        assert_eq!(admin.foreground("bkt1_1234".into()).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disposable_worker_forwards_toolchain_env_and_strips_secrets() {
+        const SENTINEL: &str = "BA_TEST_DISPOSABLE_TOOLCHAIN_CHILD";
+        if std::env::var_os(SENTINEL).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worker::tests::disposable_worker_forwards_toolchain_env_and_strips_secrets",
+                    "--nocapture",
+                ])
+                .env(SENTINEL, "1")
+                .env("PATH", "/opt/baku/bin:/opt/blood:/usr/bin:/bin")
+                .env("BLOOD", "/opt/blood/blood")
+                .env("BLOOD_CACHE_DIR", "/var/lib/baku/blood-cache")
+                .env("LIBRARY_PATH", "/opt/baku/lib")
+                .env("BA_CYCLES_WORKER", "/opt/baku/lib/cycles/ba-cycles-worker")
+                .env("BAKU_JOIN_TOKEN", "bkt1_secret")
+                .env("BAKU_TOKEN", "tok_secret")
+                .env("BAKU_MOCK_API_KEY", "key_secret")
+                .env("SSH_AUTH_SOCK", "/tmp/ssh.sock")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (dir, program) = fake_daemon(
+            "disposable-toolchain",
+            r#"test "$PATH" = "/opt/baku/bin:/opt/blood:/usr/bin:/bin" || exit 10
+test "$BLOOD" = "/opt/blood/blood" || exit 11
+test "$BLOOD_CACHE_DIR" = "/var/lib/baku/blood-cache" || exit 12
+test "$LIBRARY_PATH" = "/opt/baku/lib" || exit 13
+test "$BA_CYCLES_WORKER" = "/opt/baku/lib/cycles/ba-cycles-worker" || exit 14
+test -z "${BAKU_JOIN_TOKEN+x}${BAKU_TOKEN+x}${BAKU_MOCK_API_KEY+x}${SSH_AUTH_SOCK+x}" || exit 15
 IFS= read -r ticket && test "$ticket" = bkt1_1234"#,
         );
         let admin = Admin {

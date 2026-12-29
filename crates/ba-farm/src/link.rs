@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -45,6 +46,7 @@ pub(crate) struct LinkSwarmCtx {
 
 pub(crate) type SwarmUpgradeHook = Arc<dyn Fn(LinkSwarmCtx, Id, Vec<u8>) + Send + Sync>;
 pub(crate) type SwarmRevokeHook = Arc<dyn Fn(Option<Id>) + Send + Sync>;
+pub(crate) type SeedChunksHook = Arc<dyn Fn(LinkSwarmCtx, Id, Vec<u8>, Vec<u8>) + Send + Sync>;
 
 struct SwarmInbox {
     awaiting_offer: bool,
@@ -52,6 +54,7 @@ struct SwarmInbox {
     pre_offer: Option<(Id, Vec<u8>)>,
     on_upgrade: Option<SwarmUpgradeHook>,
     on_revoke: Option<SwarmRevokeHook>,
+    on_seed_chunks: Option<SeedChunksHook>,
 }
 
 impl Default for SwarmInbox {
@@ -62,6 +65,7 @@ impl Default for SwarmInbox {
             pre_offer: None,
             on_upgrade: None,
             on_revoke: None,
+            on_seed_chunks: None,
         }
     }
 }
@@ -71,6 +75,7 @@ pub(crate) struct LinkGrantSender {
     tx: mpsc::Sender<Outbound>,
     conn: Connection,
     seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
+    aux_seed_budgets: AuxSeedBudgets,
 }
 
 pub(crate) struct Link {
@@ -86,7 +91,10 @@ pub(crate) struct Link {
     swarm: Arc<Mutex<Fence>>,
     swarm_inbox: Arc<Mutex<SwarmInbox>>,
     seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
+    aux_fences: Arc<Mutex<BTreeMap<Id, Fence>>>,
+    aux_seed_budgets: AuxSeedBudgets,
     protocol_error: Arc<std::sync::atomic::AtomicBool>,
+    swarm_worker: bool,
 }
 
 // The run's Revoker is the only strong owner. A relay request can only
@@ -98,6 +106,7 @@ struct SeedBudget {
 }
 
 type PendingCredit = Option<(u64, oneshot::Sender<bool>)>;
+type AuxSeedBudgets = Arc<Mutex<BTreeMap<Id, std::sync::Weak<SeedBudget>>>>;
 
 // One authenticated control stream per epoch. Only the home can renew
 // an installed grant; neither bulk traffic nor a seeder can extend it.
@@ -153,6 +162,13 @@ impl Fence {
         *self.expiry.lock().unwrap() = Some(Instant::now() + remaining);
     }
 
+    pub fn ensure_installed(&self, remaining: Duration) {
+        let mut expiry = self.expiry.lock().unwrap();
+        if expiry.is_none() {
+            *expiry = Some(Instant::now() + remaining);
+        }
+    }
+
     pub fn deadline(&self) -> Instant {
         self.expiry.lock().unwrap().unwrap_or_else(Instant::now)
     }
@@ -168,6 +184,68 @@ impl Fence {
         {
             *until = (*until).max(now + Duration::from_secs(crate::swarm::TTL));
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HomeLinkHandle {
+    pub conn: Connection,
+    pub epoch: u64,
+    swarm: Arc<Mutex<Fence>>,
+    aux_fences: Arc<Mutex<BTreeMap<Id, Fence>>>,
+    credit_tx: Option<mpsc::Sender<Outbound>>,
+}
+
+impl HomeLinkHandle {
+    pub fn fence_for_run(&self, run: Id) -> Option<Fence> {
+        if self.conn.close_reason().is_some() {
+            return None;
+        }
+        if let Some(fence) = self.aux_fences.lock().unwrap().get(&run) {
+            if fence.cancel.is_cancelled() || fence.mesh_cancel.is_cancelled() {
+                return None;
+            }
+            return Some(fence.clone());
+        }
+        let mut token = self.swarm.lock().unwrap();
+        if token.run == run {
+            if token.cancel.is_cancelled() || token.mesh_cancel.is_cancelled() {
+                return None;
+            }
+            return Some(token.clone());
+        }
+        if token.run == [0; 16] || token.cancel.is_cancelled() {
+            token.cancel.cancel();
+            token.mesh_cancel.cancel();
+            *token = Fence {
+                run,
+                credit_tx: self.credit_tx.clone(),
+                ..Fence::default()
+            };
+            return Some(token.clone());
+        }
+        Some(Fence {
+            run,
+            credit_tx: None,
+            ..Fence::default()
+        })
+    }
+
+    /// Auxiliary grants never replace the primary run fence.
+    pub fn aux_fence_for_run(&self, run: Id) -> Option<Fence> {
+        if self.conn.close_reason().is_some() {
+            return None;
+        }
+        let mut fences = self.aux_fences.lock().unwrap();
+        let fence = fences.entry(run).or_insert_with(|| Fence {
+            run,
+            credit_tx: self.credit_tx.clone(),
+            ..Fence::default()
+        });
+        if fence.cancel.is_cancelled() || fence.mesh_cancel.is_cancelled() {
+            return None;
+        }
+        Some(fence.clone())
     }
 }
 
@@ -210,11 +288,11 @@ impl Hello {
         let protocol_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seed_budget = Arc::new(Mutex::new(std::sync::Weak::<SeedBudget>::new()));
         let budget = seed_budget.clone();
-        let v3 = conn.alpn() == crate::wire::METERED_ALPN;
-        let swarm_capable = matches!(
-            conn.alpn(),
-            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
-        );
+        let aux_fences = Arc::new(Mutex::new(BTreeMap::<Id, Fence>::new()));
+        let aux_fences_task = aux_fences.clone();
+        let aux_seed_budgets = Arc::new(Mutex::new(BTreeMap::<Id, std::sync::Weak<SeedBudget>>::new()));
+        let aux_budgets = aux_seed_budgets.clone();
+        let swarm_capable = crate::wire::metered(conn.alpn());
         let fence = swarm.clone();
         let inbox = swarm_inbox.clone();
         let proto_flag = protocol_error.clone();
@@ -239,15 +317,24 @@ impl Hello {
                         nonce,
                         recipient,
                         leaf,
-                    } if v3 && metered_home => {
-                        let allowed = budget.lock().unwrap().upgrade().is_some_and(|b| {
-                            b.run == *run
-                                && b.scope.charge(
-                                    *closing.remote_id().as_bytes(),
-                                    *recipient,
-                                    *leaf,
-                                    &b.traffic,
-                                )
+                    } if metered_home => {
+                        let matched = {
+                            let primary = budget.lock().unwrap().upgrade();
+                            primary.filter(|b| b.run == *run).or_else(|| {
+                                aux_budgets
+                                    .lock()
+                                    .unwrap()
+                                    .get(run)
+                                    .and_then(|w| w.upgrade())
+                            })
+                        };
+                        let allowed = matched.is_some_and(|b| {
+                            b.scope.charge(
+                                *closing.remote_id().as_bytes(),
+                                *recipient,
+                                *leaf,
+                                &b.traffic,
+                            )
                         });
                         if replies
                             .try_send((
@@ -263,11 +350,59 @@ impl Hello {
                         }
                         continue;
                     }
-                    Message::SeedBudget { nonce, allowed } if v3 && !metered_home => {
-                        let token = fence.lock().unwrap();
-                        let mut pending = token.pending.lock().unwrap();
-                        if let Some((_, reply)) = pending.take_if(|(id, _)| id == nonce) {
+                    Message::SeedBudget { nonce, allowed } if swarm_capable && !metered_home => {
+                        let primary = {
+                            let token = fence.lock().unwrap();
+                            let mut pending = token.pending.lock().unwrap();
+                            pending.take_if(|(id, _)| id == nonce)
+                        };
+                        if let Some((_, reply)) = primary {
                             let _ = reply.send(*allowed);
+                        } else {
+                            let fences = aux_fences_task.lock().unwrap();
+                            for token in fences.values() {
+                                let mut pending = token.pending.lock().unwrap();
+                                if let Some((_, reply)) = pending.take_if(|(id, _)| id == nonce) {
+                                    let _ = reply.send(*allowed);
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Message::SeedChunks { run, grant, chunks } => {
+                        if metered_home || !swarm_capable {
+                            proto_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        let aux_fence = {
+                            let mut fences = aux_fences_task.lock().unwrap();
+                            let token = fences.entry(*run).or_insert_with(|| Fence {
+                                run: *run,
+                                credit_tx: Some(replies.clone()),
+                                ..Fence::default()
+                            });
+                            if token.cancel.is_cancelled() || token.mesh_cancel.is_cancelled() {
+                                *token = Fence {
+                                    run: *run,
+                                    credit_tx: Some(replies.clone()),
+                                    ..Fence::default()
+                                };
+                            }
+                            token.clone()
+                        };
+                        let hook = inbox.lock().unwrap().on_seed_chunks.clone();
+                        if let Some(hook) = hook {
+                            hook(
+                                LinkSwarmCtx {
+                                    conn: closing.clone(),
+                                    epoch,
+                                    fence: aux_fence,
+                                },
+                                *run,
+                                grant.clone(),
+                                chunks.clone(),
+                            );
                         }
                         continue;
                     }
@@ -291,7 +426,8 @@ impl Hello {
                                 token.mesh_cancel.cancel();
                                 *token = Fence {
                                     run: *run,
-                                    credit_tx: (v3 && !metered_home).then(|| replies.clone()),
+                                    credit_tx: (swarm_capable && !metered_home)
+                                        .then(|| replies.clone()),
                                     ..Fence::default()
                                 };
                                 token.clone()
@@ -343,6 +479,10 @@ impl Hello {
                             token.mesh_cancel.cancel();
                         }
                         drop(token);
+                        if let Some(aux) = aux_fences_task.lock().unwrap().remove(run) {
+                            aux.cancel.cancel();
+                            aux.mesh_cancel.cancel();
+                        }
                         if let Some(hook) = revoke_hook {
                             hook(Some(*run));
                         }
@@ -361,6 +501,10 @@ impl Hello {
                         token.cancel.cancel();
                         token.mesh_cancel.cancel();
                         drop(token);
+                        if let Some(aux) = aux_fences_task.lock().unwrap().remove(run) {
+                            aux.cancel.cancel();
+                            aux.mesh_cancel.cancel();
+                        }
                         if let Some(hook) = revoke_hook {
                             hook(Some(*run));
                         }
@@ -389,6 +533,13 @@ impl Hello {
                 };
                 if !ok {
                     break;
+                }
+            }
+            {
+                let mut fences = aux_fences_task.lock().unwrap();
+                for (_, token) in std::mem::take(&mut *fences) {
+                    token.cancel.cancel();
+                    token.mesh_cancel.cancel();
                 }
             }
             if closing.close_reason().is_none() {
@@ -431,7 +582,10 @@ impl Hello {
             swarm,
             swarm_inbox,
             seed_budget,
+            aux_fences,
+            aux_seed_budgets,
             protocol_error,
+            swarm_worker: swarm_capable && !metered_home,
         }
     }
 }
@@ -441,6 +595,7 @@ pub(crate) struct Revoker {
     tx: mpsc::Sender<Outbound>,
     conn: Connection,
     seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
+    aux_seed_budgets: Option<AuxSeedBudgets>,
     budget: Arc<SeedBudget>,
 }
 
@@ -474,6 +629,16 @@ impl Revoker {
 
 impl Drop for Revoker {
     fn drop(&mut self) {
+        if let Some(aux) = &self.aux_seed_budgets {
+            let weak = Arc::downgrade(&self.budget);
+            let mut map = aux.lock().unwrap();
+            if map
+                .get(&self.budget.run)
+                .is_some_and(|w| std::sync::Weak::ptr_eq(w, &weak))
+            {
+                map.remove(&self.budget.run);
+            }
+        }
         if self
             .tx
             .try_send((
@@ -516,6 +681,49 @@ impl LinkGrantSender {
             tx: self.tx.clone(),
             conn: self.conn.clone(),
             seed_budget: self.seed_budget.clone(),
+            aux_seed_budgets: None,
+            budget,
+        })
+    }
+
+    pub fn grant_seed_chunks(
+        &self,
+        run: Id,
+        grant: Vec<u8>,
+        chunks: Vec<u8>,
+        relay_bytes: Arc<std::sync::atomic::AtomicU64>,
+        scope: Arc<crate::swarm::RelayScope>,
+    ) -> Result<Revoker> {
+        let budget = Arc::new(SeedBudget {
+            run,
+            traffic: crate::transfer::Traffic {
+                relay_bytes,
+                ..Default::default()
+            },
+            scope,
+        });
+        self.aux_seed_budgets
+            .lock()
+            .unwrap()
+            .insert(run, Arc::downgrade(&budget));
+        ensure!(
+            self.tx
+                .try_send((
+                    Message::SeedChunks {
+                        run,
+                        grant,
+                        chunks,
+                    },
+                    None,
+                ))
+                .is_ok(),
+            "control backpressure"
+        );
+        Ok(Revoker {
+            tx: self.tx.clone(),
+            conn: self.conn.clone(),
+            seed_budget: self.seed_budget.clone(),
+            aux_seed_budgets: Some(self.aux_seed_budgets.clone()),
             budget,
         })
     }
@@ -531,11 +739,22 @@ impl Link {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn home_handle(&self) -> HomeLinkHandle {
+        HomeLinkHandle {
+            conn: self.conn.clone(),
+            epoch: self.epoch,
+            swarm: self.swarm.clone(),
+            aux_fences: self.aux_fences.clone(),
+            credit_tx: self.swarm_worker.then(|| self.tx.clone()),
+        }
+    }
+
     pub fn grant_sender(&self) -> LinkGrantSender {
         LinkGrantSender {
             tx: self.tx.clone(),
             conn: self.conn.clone(),
             seed_budget: self.seed_budget.clone(),
+            aux_seed_budgets: self.aux_seed_budgets.clone(),
         }
     }
 
@@ -543,6 +762,10 @@ impl Link {
         let mut inbox = self.swarm_inbox.lock().unwrap();
         inbox.on_upgrade = Some(on_upgrade);
         inbox.on_revoke = Some(on_revoke);
+    }
+
+    pub fn set_seed_chunks_hook(&self, hook: SeedChunksHook) {
+        self.swarm_inbox.lock().unwrap().on_seed_chunks = Some(hook);
     }
 
     pub fn prepare_for_offer(&self) {
@@ -572,6 +795,18 @@ impl Link {
         scope: Arc<crate::swarm::RelayScope>,
     ) -> Result<Revoker> {
         self.grant_sender().grant(run, grant, relay_bytes, scope)
+    }
+
+    pub fn grant_seed_chunks(
+        &self,
+        run: Id,
+        grant: Vec<u8>,
+        chunks: Vec<u8>,
+        relay_bytes: Arc<std::sync::atomic::AtomicU64>,
+        scope: Arc<crate::swarm::RelayScope>,
+    ) -> Result<Revoker> {
+        self.grant_sender()
+            .grant_seed_chunks(run, grant, chunks, relay_bytes, scope)
     }
 
     pub fn fence(&self, run: Id) -> Result<Fence> {
@@ -623,6 +858,18 @@ impl Link {
             !matches!(&msg, Message::Bsg1Caps(_)) || self.conn.alpn() == crate::wire::BSG1_ALPN,
             "BSG1 capabilities require the negotiated ALPN"
         );
+        ensure!(
+            !matches!(
+                &msg,
+                Message::RemoteRun { .. }
+                    | Message::RemoteRunDone { .. }
+                    | Message::PullScene { .. }
+                    | Message::OfferRemote { .. }
+                    | Message::SimSlice { .. }
+                    | Message::SimSlicePrepared { .. }
+            ) || self.conn.alpn() == crate::wire::METERED_ALPN,
+            "remote run messages require the negotiated metered ALPN"
+        );
         // A mesh revoker can outlive Release. Its routing lifetime must
         // never extend the offer's right to spend seed relay credit.
         if matches!(msg, Message::Release { .. } | Message::Cancel { .. }) {
@@ -643,6 +890,18 @@ impl Link {
                     !matches!(&msg, Message::Bsg1Caps(_))
                         || self.conn.alpn() == crate::wire::BSG1_ALPN,
                     "BSG1 capabilities require the negotiated ALPN"
+                );
+                ensure!(
+                    !matches!(
+                        &msg,
+                        Message::RemoteRun { .. }
+                            | Message::RemoteRunDone { .. }
+                            | Message::PullScene { .. }
+                            | Message::OfferRemote { .. }
+                            | Message::SimSlice { .. }
+                            | Message::SimSlicePrepared { .. }
+                    ) || self.conn.alpn() == crate::wire::METERED_ALPN,
+                    "remote run messages require the negotiated metered ALPN"
                 );
                 Ok((seq, msg))
             }
@@ -680,6 +939,13 @@ impl Drop for Link {
             let token = self.swarm.lock().unwrap();
             token.cancel.cancel();
             token.mesh_cancel.cancel();
+        }
+        {
+            let mut fences = self.aux_fences.lock().unwrap();
+            for (_, token) in std::mem::take(&mut *fences) {
+                token.cancel.cancel();
+                token.mesh_cancel.cancel();
+            }
         }
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"end");

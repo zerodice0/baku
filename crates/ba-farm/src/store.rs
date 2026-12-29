@@ -43,26 +43,32 @@ use tokio::sync::{Mutex, RwLock};
 use crate::Hash;
 use crate::manifest::{CHUNK_SIZE, Chunk};
 
-/// Default logical cache budget (32 GiB).
-pub const DEFAULT_BUDGET: u64 = 32 << 30;
 pub(crate) const HEADROOM: u64 = 4 << 30;
 
-fn disk_budget(limit: u64, free: u64, retained: u64) -> u64 {
+pub(crate) fn disk_budget(limit: Option<u64>, free: u64, retained: u64) -> u64 {
     let space = free.saturating_add(retained);
-    limit
-        .min(space / 10 * 7)
-        .min(space.saturating_sub(HEADROOM))
+    let dynamic = (space / 10 * 7).min(space.saturating_sub(HEADROOM));
+    match limit {
+        Some(cap) => cap.min(dynamic),
+        None => dynamic,
+    }
 }
 
 #[test]
 fn retention_reserves_space_for_the_spool() {
-    let limit = Config::default().budget;
-    assert_eq!(limit, 32 << 30);
-    assert_eq!(disk_budget(limit, 50 << 30, 0), limit);
-    assert_eq!(disk_budget(5 << 30, 50 << 30, 0), 5 << 30);
-    assert_eq!(disk_budget(limit, 14 << 30, 6 << 30), 14 << 30);
-    assert_eq!(disk_budget(limit, 8 << 30, 0), 4 << 30);
-    assert_eq!(disk_budget(limit, 3 << 30, 0), 0);
+    assert!(Config::default().budget.is_none());
+    assert_eq!(disk_budget(None, 200 << 30, 0), 140 << 30);
+    assert_eq!(disk_budget(None, 160 << 30, 40 << 30), 140 << 30);
+    assert_eq!(disk_budget(None, 50 << 30, 0), 35 << 30);
+    let b = disk_budget(None, 14 << 30, 0);
+    assert_eq!(b, (14u64 << 30) / 10 * 7);
+    assert!((14u64 << 30) - b >= HEADROOM);
+    assert_eq!(disk_budget(None, 14 << 30, 6 << 30), 14 << 30);
+    assert_eq!(disk_budget(None, 8 << 30, 0), 4 << 30);
+    assert_eq!(disk_budget(None, 3 << 30, 0), 0);
+    assert_eq!(disk_budget(Some(5 << 30), 50 << 30, 0), 5 << 30);
+    assert_eq!(disk_budget(Some(32 << 30), 200 << 30, 0), 32 << 30);
+    assert_eq!(disk_budget(Some(500 << 30), 200 << 30, 0), 140 << 30);
 }
 
 /// Journal file inside the store directory.
@@ -99,7 +105,11 @@ fn shared_cache_from_env() -> Option<PathBuf> {
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Maximum logical payload bytes kept on disk.
-    pub budget: u64,
+    ///
+    /// `None` sizes dynamically from available disk space as
+    /// `min(70% of available space, space - HEADROOM)`. `Some(bytes)` sets an
+    /// explicit upper bound that is still clamped to that disk-aware limit.
+    pub budget: Option<u64>,
     /// How often the blob store garbage collector reclaims dropped chunks.
     pub gc_interval: Duration,
     /// Drop chunks unused for this long during open and maintenance.
@@ -111,7 +121,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            budget: DEFAULT_BUDGET,
+            budget: None,
             gc_interval: Duration::from_secs(30),
             idle_ttl: Some(Duration::from_secs(7 * 24 * 60 * 60)),
             shared_cache_dir: shared_cache_from_env(),
@@ -129,11 +139,10 @@ impl Config {
 
 impl Config {
     fn validate(&self) -> Result<()> {
-        if self.budget < u64::from(CHUNK_SIZE) {
-            bail!(
-                "chunk store budget {} is smaller than one chunk",
-                self.budget
-            );
+        if let Some(budget) = self.budget
+            && budget < u64::from(CHUNK_SIZE)
+        {
+            bail!("chunk store budget {budget} is smaller than one chunk");
         }
         if self.gc_interval < Duration::from_millis(1) {
             bail!("chunk store gc interval must be at least 1 ms");
@@ -202,6 +211,7 @@ const MAX_SHARED_WRITES: usize = 8;
 pub struct Store {
     dir: PathBuf,
     config: Config,
+    effective_budget: u64,
     inner: FsStore,
     shared: Option<Arc<SharedCache>>,
     shared_sem: Arc<tokio::sync::Semaphore>,
@@ -218,7 +228,7 @@ impl Store {
     }
 
     /// Open or create the chunk store at `path` with explicit limits.
-    pub async fn open_with(path: &Path, mut config: Config) -> Result<Self> {
+    pub async fn open_with(path: &Path, config: Config) -> Result<Self> {
         config.validate()?;
         prepare_dir(path)?;
 
@@ -234,25 +244,33 @@ impl Store {
 
         let index_path = path.join(INDEX_FILE);
         let replay = replay(&index_path).await?;
-        config.budget = disk_budget(config.budget, fs2::available_space(path)?, replay.bytes);
+        let effective_budget =
+            disk_budget(config.budget, fs2::available_space(path)?, replay.bytes);
         let mut index = Index {
             entries: replay.entries,
             bytes: replay.bytes,
             pins: std::collections::HashMap::new(),
             file: open_append(&index_path).await?,
         };
-        trim(&inner, &mut index, config.idle_ttl, config.budget).await?;
+        trim(&inner, &mut index, config.idle_ttl, effective_budget).await?;
         compact(path, &mut index).await?;
 
-        let shared = config
-            .shared_cache_dir
-            .as_deref()
-            .and_then(SharedCache::open)
-            .map(Arc::new);
+        let shared = config.shared_cache_dir.as_deref().and_then(|dir| {
+            let opened = SharedCache::open(dir);
+            if opened.is_none() {
+                eprintln!(
+                    "warning: shared CAS directory {} could not be opened safely (missing, non-absolute, symlinked, or permission denied); falling back to P2P/local CAS",
+                    dir.display()
+                );
+            }
+            opened
+        })
+        .map(Arc::new);
 
         Ok(Self {
             dir: path.to_path_buf(),
             config,
+            effective_budget,
             inner,
             shared,
             shared_sem: Arc::new(tokio::sync::Semaphore::new(MAX_SHARED_WRITES)),
@@ -264,7 +282,35 @@ impl Store {
     }
 
     pub(crate) fn budget(&self) -> u64 {
-        self.config.budget
+        self.effective_budget
+    }
+
+    /// True when a shared-volume CAS (`BAKU_SHARED_CACHE_DIR`) is open.
+    pub(crate) fn has_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Return the indices (into `chunks`) whose exact-length regular file is
+    /// currently visible in the shared-volume CAS, using `O(1)` anchored
+    /// `fstatat` checks without reading bytes. Callers still fetch and
+    /// dual-hash verify hits through [`Store::get_staged`].
+    pub(crate) async fn find_shared_ready(&self, chunks: Vec<Chunk>) -> Vec<usize> {
+        let Some(shared) = &self.shared else {
+            return Vec::new();
+        };
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        let shared = Arc::clone(shared);
+        tokio::task::spawn_blocking(move || {
+            chunks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| shared.exists(c).then_some(i))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub(crate) fn export(&self, chunk: Chunk) -> iroh_blobs::api::blobs::ExportBaoProgress {
@@ -335,6 +381,26 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Cheap local CAS presence check without reading blob bytes.
+    pub(crate) async fn has_local(&self, chunk: &Chunk) -> bool {
+        if self.ensure_open().is_err() || chunk.len == 0 || chunk.len > CHUNK_SIZE {
+            return false;
+        }
+        let hash = chunk.blake3;
+        let blob = BlobHash::from(hash);
+        let _read = self.write.read().await;
+        let stored = { self.index.lock().await.entries.get(&hash).copied() };
+        match stored {
+            Some(entry) if entry.len == chunk.len => self
+                .stored_size(blob)
+                .await
+                .ok()
+                .flatten()
+                == Some(u64::from(chunk.len)),
+            _ => false,
+        }
     }
 
     /// Verify and import exactly one chunk durably.
@@ -410,19 +476,19 @@ impl Store {
                 if fs2::available_space(&self.dir)? < HEADROOM + need {
                     bail!("cache disk reserve reached");
                 }
-                if need > self.config.budget {
+                if need > self.effective_budget {
                     bail!(
                         "chunk of {need} bytes exceeds the {} byte cache budget",
-                        self.config.budget
+                        self.effective_budget
                     );
                 }
                 {
                     let mut index = self.index.lock().await;
-                    while index.bytes + need > self.config.budget {
+                    while index.bytes + need > self.effective_budget {
                         let Some(victim) = index.victim() else {
                             bail!(
                                 "chunk cache budget of {} bytes is full of pinned chunks",
-                                self.config.budget
+                                self.effective_budget
                             );
                         };
                         evict(&self.inner, &mut index, victim, sync_now).await?;
@@ -548,7 +614,7 @@ impl Store {
             bytes: index.bytes,
             chunks: index.entries.len(),
             pinned: index.pins.len(),
-            budget: self.config.budget,
+            budget: self.effective_budget,
         }
     }
 
@@ -561,8 +627,7 @@ impl Store {
         let _write = self.write.write().await;
         let mut index = self.index.lock().await;
         let target = self
-            .config
-            .budget
+            .effective_budget
             .saturating_mul(LOW_WATER_PERCENT)
             .checked_div(100)
             .unwrap_or(0);
@@ -1103,6 +1168,45 @@ impl SharedCache {
     }
 
     #[cfg(not(unix))]
+    fn exists(&self, _chunk: &Chunk) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn exists(&self, chunk: &Chunk) -> bool {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+
+        if chunk.len == 0 || chunk.len > CHUNK_SIZE {
+            return false;
+        }
+        let (bucket, file_name) = Self::names(chunk);
+        let Some(bucket_fd) = self.open_bucket(&bucket, false) else {
+            return false;
+        };
+        let Ok(c_name) = CString::new(file_name) else {
+            return false;
+        };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: bucket_fd is live, c_name is NUL-terminated, AT_SYMLINK_NOFOLLOW
+        // inspects only the entry itself without following symlinks.
+        let rc = unsafe {
+            libc::fstatat(
+                bucket_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        // SAFETY: fstatat succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == i64::from(chunk.len)
+    }
+
+    #[cfg(not(unix))]
     fn get(&self, _chunk: &Chunk) -> Option<Vec<u8>> {
         None
     }
@@ -1169,7 +1273,7 @@ impl SharedCache {
         let Some(bucket_fd) = self.open_bucket(&bucket, true) else {
             return;
         };
-        let (Ok(c_final), Ok(c_tmp)) = (CString::new(file_name), CString::new(tmp_name)) else {
+        let (Ok(c_final), Ok(c_tmp)) = (CString::new(file_name.as_str()), CString::new(tmp_name)) else {
             return;
         };
         // SAFETY: O_CREAT | O_EXCL | O_NOFOLLOW creates a fresh unlinked-free temp file.
@@ -1186,7 +1290,30 @@ impl SharedCache {
         }
         // SAFETY: openat returned a fresh open descriptor.
         let mut file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-        let write_ok = file.write_all(data).is_ok() && file.sync_all().is_ok();
+        let write_ok = match file.write_all(data) {
+            Ok(()) => match file.sync_all() {
+                Ok(()) => true,
+                // Some network/FUSE shared volumes reject fsync with EINVAL/EOPNOTSUPP
+                // even though the write succeeded; keep the atomic rename instead of
+                // silently discarding every shared CAS chunk.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    true
+                }
+                Err(e) => {
+                    eprintln!("warning: shared CAS sync_all failed for {file_name}: {e}");
+                    false
+                }
+            },
+            Err(e) => {
+                eprintln!("warning: shared CAS write failed for {file_name}: {e}");
+                false
+            }
+        };
         drop(file);
         if !write_ok {
             // SAFETY: best-effort cleanup of incomplete temp file in bucket_fd.
@@ -1296,7 +1423,7 @@ mod tests {
 
     fn config(budget: u64) -> Config {
         Config {
-            budget,
+            budget: Some(budget),
             gc_interval: Duration::from_millis(100),
             idle_ttl: None,
             shared_cache_dir: None,
@@ -1565,7 +1692,7 @@ mod tests {
     async fn maintain_expires_and_trims() {
         let temp = tempfile::tempdir().expect("tempdir");
         let expiring = Config {
-            budget: u64::from(CHUNK_SIZE) * 8,
+            budget: Some(u64::from(CHUNK_SIZE) * 8),
             gc_interval: Duration::from_millis(100),
             idle_ttl: Some(Duration::ZERO),
             shared_cache_dir: None,
@@ -1583,7 +1710,7 @@ mod tests {
         store.close().await.expect("close");
 
         let trimming = Config {
-            budget: u64::from(CHUNK_SIZE) * 7 / 2,
+            budget: Some(u64::from(CHUNK_SIZE) * 7 / 2),
             gc_interval: Duration::from_millis(100),
             idle_ttl: None,
             shared_cache_dir: None,

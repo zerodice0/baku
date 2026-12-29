@@ -50,12 +50,26 @@ impl Isolation {
         device: Device,
         linked: bool,
     ) -> Result<Command> {
+        self.command_with_ext_dirs(exe, lib, scene, output, device, linked, &[])
+    }
+
+    pub fn command_with_ext_dirs(
+        self,
+        exe: &Path,
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+        linked: bool,
+        ext_dirs: &[PathBuf],
+    ) -> Result<Command> {
         self.verify()?;
         let entry = Entry {
             program: check_program(exe)?,
             args: vec!["--render-child".into()],
             lib: Some(check_lib(lib)?),
             scene: Some(check_scene(scene)?),
+            ext_dirs: ext_dirs.to_vec(),
         };
         let output = check_output(output)?;
         if !self.direct {
@@ -79,16 +93,30 @@ impl Isolation {
         device: Device,
         linked: bool,
     ) -> Result<WarmCommand> {
+        self.warm_command_with_ext_dirs(exe, lib, scene, output, device, linked, &[])
+    }
+
+    pub fn warm_command_with_ext_dirs(
+        self,
+        exe: &Path,
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+        linked: bool,
+        ext_dirs: &[PathBuf],
+    ) -> Result<WarmCommand> {
         self.verify()?;
         let entry = Entry {
             program: check_program(exe)?,
             args: vec!["--render-child".into()],
             lib: Some(check_lib(lib)?),
             scene: Some(check_scene(scene)?),
+            ext_dirs: ext_dirs.to_vec(),
         };
         let output = check_output(output)?;
         if !self.direct {
-            return build_with_info(&entry, &output, device, linked, true);
+            return build_with_info(&entry, &output, device, linked, true, None);
         }
         device_binds(device)?;
         let job = private_job(&output)?;
@@ -212,6 +240,13 @@ fn direct_command(entry: &Entry, job: &Path, device: Device) -> Result<Command> 
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if !entry.ext_dirs.is_empty() {
+        for dir in &entry.ext_dirs {
+            ensure!(dir.is_absolute() && fs::symlink_metadata(dir)?.is_dir(),
+                "invalid extension input directory");
+        }
+        cmd.env("BA_EXTENSIONS_DIR", std::env::join_paths(&entry.ext_dirs)?);
+    }
     let filter = seccomp_program(true);
     let scene_bytes = fs::metadata(job.join("scene.blend"))?.len();
     let memory = direct_data_limit(scene_bytes, device, visible_cpus());
@@ -296,7 +331,7 @@ pub fn prove_container(lib: &Path) -> Result<PathBuf> {
     let lib = check_lib(lib)?;
     let env = child_env(device, &lib, &job.join("jobs"))?;
     ensure!(
-        std::env::vars_os().count() == env.len()
+        std::env::vars_os().count() == env.len() + usize::from(std::env::var_os("BA_EXTENSIONS_DIR").is_some())
             && env
                 .iter()
                 .all(|(k, v)| std::env::var_os(k).as_ref() == Some(v)),
@@ -930,6 +965,19 @@ fn restrict_files_for_role(
         allow(&job.join("out/frame.png"), WRITE)?;
     }
     allow(&job.join("scene.blend"), READ)?;
+    let slice = job.join("sim_slice.basim");
+    if fs::symlink_metadata(&slice).is_ok_and(|m| m.is_file()) {
+        allow(&slice, READ)?;
+    }
+    if matches!(role, LandlockRole::RenderParent { .. })
+        && let Some(dirs) = std::env::var_os("BA_EXTENSIONS_DIR")
+    {
+        for dir in std::env::split_paths(&dirs) {
+            ensure!(dir.is_absolute() && fs::symlink_metadata(&dir)?.is_dir(),
+                "invalid extension input directory");
+            allow(&dir, READ | LIST)?;
+        }
+    }
     allow(&job.join("jobs"), SCRATCH | truncate)?;
     let linked = job.join("linked");
     if linked.is_dir() {
@@ -1195,6 +1243,7 @@ mod tests {
                 .to_vec(),
             lib: Some(job.join("lib")),
             scene: Some(job.join("scene.blend")),
+            ext_dirs: Vec::new(),
         };
         let output = direct_command(&entry, job, Device::Cpu)?
             .stdout(Stdio::piped())
@@ -1389,6 +1438,7 @@ mod tests {
                 .to_vec(),
                 lib: Some(lib.clone()),
                 scene: Some(job.join("scene.blend")),
+                ext_dirs: Vec::new(),
             };
             let output = direct_command(&entry, job, device)?
                 .stdout(Stdio::piped())
@@ -1571,6 +1621,7 @@ mod tests {
             .to_vec(),
             lib: Some(job.join("lib")),
             scene: Some(job.join("scene.blend")),
+            ext_dirs: Vec::new(),
         };
         let output = direct_command(&entry, job, Device::Cpu)?
             .stdout(Stdio::piped())

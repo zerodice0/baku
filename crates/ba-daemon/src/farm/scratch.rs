@@ -49,8 +49,7 @@ fn remove(entry: fs::DirEntry, cache: bool) -> io::Result<()> {
     let attempt = !cache
         && name.strip_prefix("render-").is_some_and(short)
         && (path.join(OWNER).is_file() || path.join("scene.blend").is_file());
-    // Before jobs lived in the marked attempt, Windows staged them beside
-    // the scene spool. Only reclaim the exact legacy job namespace.
+    // Older Windows releases put owned render jobs alongside the scene spool.
     let legacy = cache
         && name
             .strip_prefix("job-")

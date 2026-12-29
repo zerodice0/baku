@@ -354,6 +354,9 @@ name = "ba-chaos"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-farm",
+ "ba-protocol",
+ "ba-supervisor",
  "ba-ui-rpc",
  "ctrlc",
  "image",
@@ -362,6 +365,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
  "toml",
  "ureq",
 ]
@@ -680,6 +684,7 @@ dependencies = [
  "blake3",
  "flate2",
  "http",
+ "libc",
  "libloading 0.8.9",
  "serde",
  "serde_json",
@@ -697,9 +702,11 @@ name = "ba-farm"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-ext",
  "ba-protocol",
  "blake3",
  "exr",
+ "flate2",
  "fs2",
  "futures-lite",
  "getrandom 0.4.4",
@@ -713,14 +720,17 @@ dependencies = [
  "memmap2",
  "png",
  "postcard",
+ "ruzstd 0.9.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

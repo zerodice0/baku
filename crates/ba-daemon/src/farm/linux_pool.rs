@@ -76,7 +76,8 @@ struct Lane {
     _permit_flag: Option<PermitFlag>,
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
-    direct: bool,
+    ext_dirs: Vec<PathBuf>,
+    slice_gen: u64,
     frames: u32,
     stderr: Option<child::StderrCapture>,
 }
@@ -98,6 +99,8 @@ struct SpawnCtx {
     demand: fs::File,
     running: Arc<AtomicBool>,
     permit_held: Arc<AtomicBool>,
+    ext_dirs: Vec<PathBuf>,
+    sim_slice: (u64, Option<Arc<tempfile::TempPath>>),
 }
 
 impl SpawnCtx {
@@ -131,33 +134,24 @@ impl Lane {
 
         let dir = super::scratch::create(&ctx.state)?;
         let output_dir = dir.path().join("out");
-        let direct = ctx.isolation.direct();
-        let input_path = if direct {
-            let dst = dir.path().join("scene.blend");
-            tokio::fs::hard_link(&*scene, &dst).await?;
-            dst
-        } else {
-            scene.to_path_buf()
-        };
+        let input_path = dir.path().join("scene.blend");
+        if tokio::fs::hard_link(&*scene, &input_path).await.is_err() {
+            tokio::fs::copy(&*scene, &input_path).await?;
+        }
+        if ctx.sim_slice.0 != 0 {
+            super::launcher::stage_sim_slice(&input_path, ctx.sim_slice.1.as_ref()).await?;
+        }
         let lib = super::launcher::cycles_runtime_dir()?;
         let linked = super::linked::stage(&input_path, dir.path()).await?;
-        let warm = ctx.isolation.warm_command(
+        let warm = ctx.isolation.warm_command_with_ext_dirs(
             &ctx.exe,
             &lib,
             &input_path,
             &output_dir,
             recipe.device,
             linked,
+            &ctx.ext_dirs,
         )?;
-        if direct && recipe.device == Device::Optix {
-            super::shader::restore(
-                &ctx.state,
-                &dir.path().join("jobs/cache/optix"),
-                super::shader::OPTIX,
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-                env!("BA_FARM_COMMIT").as_bytes(),
-            );
-        }
         let mut command = Command::from(warm.command);
         command
             .kill_on_drop(true)
@@ -166,7 +160,6 @@ impl Lane {
             .stderr(Stdio::piped());
         let (mut child, parent) = spawn(command).await?;
         let mut stderr = child.stderr.take().map(child::StderrCapture::spawn);
-        // Close parent's write end of --info-fd immediately after spawn.
         drop(warm.info_write);
 
         let stdout = child.stdout.take().context("reply pipe")?;
@@ -181,7 +174,7 @@ impl Lane {
                 {
                     return Err(ctx
                         .diagnostic
-                        .exited(status, stderr.take(), !direct, false)
+                        .exited(status, stderr.take(), !ctx.isolation.direct(), false)
                         .await);
                 }
                 return Err(err);
@@ -200,16 +193,24 @@ impl Lane {
             _permit_flag: permit_flag,
             scene,
             recipe,
-            direct,
+            ext_dirs: ctx.ext_dirs.clone(),
+            slice_gen: ctx.sim_slice.0,
             frames: 0,
             stderr,
         }))
     }
 
-    fn matches(&mut self, scene: &Arc<tempfile::TempPath>, recipe: Recipe, direct: bool) -> bool {
+    fn matches(
+        &mut self,
+        scene: &Arc<tempfile::TempPath>,
+        recipe: Recipe,
+        ext_dirs: &[PathBuf],
+        slice_gen: u64,
+    ) -> bool {
         Arc::ptr_eq(&self.scene, scene)
             && self.recipe == recipe
-            && self.direct == direct
+            && self.ext_dirs == ext_dirs
+            && self.slice_gen == slice_gen
             && self.child.try_wait().ok().flatten().is_none()
     }
 
@@ -240,6 +241,7 @@ impl Lane {
             // sees an empty regular file without needing unlink/truncate rights.
             sandbox::reset_output(&out)?;
         }
+        ensure!(task.slice_gen == self.slice_gen, "simulation slice changed after sandbox admission");
         let gpu = task.recipe.device != Device::Cpu;
         let Some(slot) =
             gpu_slot::farm_try_acquire(&ctx.config, gpu, self.pid).map_err(anyhow::Error::msg)?
@@ -247,7 +249,6 @@ impl Lane {
             return Ok(None);
         };
         let request = ba_protocol::encode_frame(task)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         let pressure = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -284,7 +285,7 @@ impl Lane {
                     let status = self.child.wait().await?;
                     return Err(ctx
                         .diagnostic
-                        .exited(status, self.stderr.take(), !self.direct, false)
+                        .exited(status, self.stderr.take(), !ctx.isolation.direct(), false)
                         .await);
                 }
                 Err(error) => return Err(error),
@@ -300,7 +301,6 @@ impl Lane {
             biased;
             _ = stop.cancelled() => Ok(None),
             _ = pressure => Ok(None),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!(super::child::Failure(Reason::RenderTimeout))),
             result = exchange => result.map(Some),
         };
         if !matches!(result, Ok(Some(_))) {
@@ -326,7 +326,7 @@ impl Drop for Lane {
 /// Read bubblewrap's dedicated `--info-fd 901` JSON pipe and resolve the inner
 /// renderer PID for `gpu_slot` accounting, keeping stdout completely clean as
 /// the child's reply pipe from byte 0.
-async fn resolve_pid(child: &mut Child, info_read: Option<std::io::PipeReader>) -> Result<u32> {
+pub(super) async fn resolve_pid(child: &mut Child, info_read: Option<std::io::PipeReader>) -> Result<u32> {
     let Some(reader) = info_read else {
         return child.id().context("child exited before admission");
     };
@@ -409,19 +409,20 @@ impl Pool {
             demand,
             running: launcher.running.clone(),
             permit_held: self.permit_held.clone(),
+            ext_dirs: launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            sim_slice: launcher.sim_slice.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         let pool_lane = self.lane.clone();
         let reaping = launcher.reaping.clone().lock_owned().await;
 
         tokio::spawn(async move {
             let _reaping = reaping;
-            let direct = ctx.isolation.direct();
             // Take the lane out of `pool_lane` for the duration of the frame so
             // it can never remain stale/desynchronized on cancel or panic.
             let existing = { pool_lane.lock().await.take() };
             let mut lane = match existing {
                 Some(mut prev) => {
-                    if prev.matches(&scene, task.recipe, direct) {
+                    if prev.matches(&scene, task.recipe, &ctx.ext_dirs, ctx.sim_slice.0) {
                         prev
                     } else {
                         prev.stop().await;
@@ -435,7 +436,10 @@ impl Pool {
                             Err(err) if super::launcher::disk_full(&err) => {
                                 return Err(Reason::CacheFull);
                             }
-                            Err(_) => return Err(Reason::Failed),
+                            Err(err) => {
+                                eprintln!("ba-daemon: warm render lane start failed: {}", ba_farm::diagnostic::redact_chain(&err));
+                                return Err(Reason::Failed);
+                            }
                         }
                     }
                 }
@@ -449,7 +453,10 @@ impl Pool {
                         Err(err) if super::launcher::disk_full(&err) => {
                             return Err(Reason::CacheFull);
                         }
-                        Err(_) => return Err(Reason::Failed),
+                        Err(err) => {
+                            eprintln!("ba-daemon: warm render lane start failed: {err:?}");
+                            return Err(Reason::Failed);
+                        }
                     }
                 }
             };
@@ -543,5 +550,52 @@ async fn parent_death_fence_tracks_lane_not_request_thread() -> Result<()> {
     drop(guard);
     let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lane_matches_rejects_changed_ext_dirs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scene_file = tempfile::NamedTempFile::new_in(dir.path())?;
+    let scene = Arc::new(scene_file.into_temp_path());
+    let mut cmd = Command::new("/bin/cat");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let (mut child, parent) = spawn(cmd).await?;
+    let pid = child.id().context("pid")?;
+    let input = child.stdin.take().context("stdin")?;
+    let output = BufReader::new(child.stdout.take().context("stdout")?);
+    let recipe = Recipe {
+        product: ba_farm::Product::Sequence,
+        device: Device::Cpu,
+        width: 16,
+        height: 16,
+        percentage: 100,
+        samples: 1,
+    };
+    let ext_v1 = vec![PathBuf::from("/cache/ext/baku.demo/aaaa")];
+    let ext_v2 = vec![PathBuf::from("/cache/ext/baku.demo/bbbb")];
+    let mut lane = Lane {
+        child,
+        _parent: parent,
+        pid,
+        input,
+        output,
+        dir: tempfile::tempdir()?,
+        permit: None,
+        _permit_flag: None,
+        scene: scene.clone(),
+        recipe,
+        ext_dirs: ext_v1.clone(),
+        slice_gen: 0,
+        frames: 1,
+        stderr: None,
+    };
+    assert!(lane.matches(&scene, recipe, &ext_v1, 0));
+    assert!(!lane.matches(&scene, recipe, &ext_v2, 0));
+    assert!(!lane.matches(&scene, recipe, &[], 0));
+    assert!(!lane.matches(&scene, recipe, &ext_v1, 1));
+    lane.stop().await;
     Ok(())
 }
