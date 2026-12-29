@@ -49,7 +49,7 @@ pub enum Query {
         #[serde(default)]
         selection: Vec<String>,
     },
-    #[serde(rename = "anim.keys.list")]
+    #[serde(rename = "session.anim.keys.list")]
     AnimKeysList { session: String },
     #[serde(rename = "anim.keys.edit")]
     AnimKeysEdit {
@@ -234,7 +234,7 @@ pub fn session_call(cmd: &str) -> bool {
             | "ext.panel"
             | "ext.invoke"
             | "ext.overlay"
-            | "anim.keys.list"
+            | "session.anim.keys.list"
             | "anim.keys.edit"
             | "scene.set_frame"
     )

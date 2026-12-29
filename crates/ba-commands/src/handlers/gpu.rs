@@ -117,6 +117,17 @@ pub fn remember_init_error(message: impl Into<String>) {
 /// renderer. Even status calls must not initialize NVML on an editor.
 static RENDERER: Mutex<Option<Value>> = Mutex::new(None);
 
+static DAEMON_GPU_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Records whether the session host permits GPU work, even if its renderer is lazy.
+pub fn set_daemon_gpu_allowed(allowed: bool) {
+    DAEMON_GPU_ALLOWED.store(allowed, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn daemon_gpu_allowed() -> bool {
+    DAEMON_GPU_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn renderer_state(mut state: Value, pid: Option<u32>) {
     // The renderer's identity keys task recipes (render_executor::identity), not this report.
     if let Some(map) = state.as_object_mut() {

@@ -1167,11 +1167,11 @@ fn squeezed(p: vec3f, free: vec3f, head: u32, half_cloth: f32, still: f32, again
             let two = links[b];
             let s2 = tris[two.tri].ids.w;
             if two.depth > shells[s2].gap + half_cloth + 2. * setup.travel + 1e-4 { continue; }
-            let both_solid = shells[s1].solid == 1u && shells[s2].solid == 1u;
-            // On open sheets, require entry from outside both; on closed solids,
-            // `seek` only creates two opposing links from outside both surfaces
-            // (or from two distinct overlapping shells).
-            if !again && !both_solid && min(one.depth, two.depth) < 0. { continue; }
+            // Opposing faces of one shell are not an overlap between bodies.
+            // In particular, a vertex recovering inside a shell must not snap
+            // onto the midplane between its own opposite faces.
+            let overlapping_solids = s1 != s2 && shells[s1].solid == 1u && shells[s2].solid == 1u;
+            if !again && !overlapping_solids && min(one.depth, two.depth) < 0. { continue; }
             let way = 0.5 * (one.moved + two.moved);
             let c = contact(p + way, u.time.y, one.tri, one.w, one.side);
             let e = contact(p + way, u.time.y, two.tri, two.w, two.side);
@@ -1185,7 +1185,7 @@ fn squeezed(p: vec3f, free: vec3f, head: u32, half_cloth: f32, still: f32, again
             // half-spaces cannot ping-pong or eject it; let it slide tangentially.
             // `short_c + short_e > 0` (checked below via `-short_c - short_e < least`)
             // means the two closed surfaces leave less room than the cloth needs.
-            let overlapping = both_solid && facing > 0.1;
+            let overlapping = overlapping_solids && facing > 0.1;
             if -short_c - short_e >= least || facing <= 0. || (!gripped && !overlapping) { continue; }
             least = -short_c - short_e;
             let axis = unit(c.n - e.n);

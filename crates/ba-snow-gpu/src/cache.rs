@@ -1045,7 +1045,8 @@ pub fn decode(bytes: &[u8]) -> SnowResult<SnowFrame> {
     decode_v2(bytes, None)
 }
 
-fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
+/// Decode a legacy BSNOW001 payload embedded in a farm bundle.
+pub fn decode_v1(bytes: &[u8]) -> SnowResult<SnowFrame> {
     let (h, layout) = parse_header(bytes)?;
     if layout.total_len != bytes.len() {
         return Err(corrupt("snow frame length mismatch"));

@@ -345,7 +345,22 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(config.render_stall_secs, 0);
 
-    assert_eq!(ENV_OVERRIDES.len(), 14);
+    let paths = std::env::join_paths(["scripts", "vendor"])
+        .unwrap()
+        .into_string()
+        .unwrap();
+    config
+        .apply_env_overrides_with(|name| match name {
+            "BAKU_SCRIPT_MAX_SOURCE_BYTES" => Some("16384".into()),
+            "BAKU_SCRIPT_MODULE_PATHS" => Some(paths.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(config.script_max_source_bytes, 16384);
+    assert_eq!(
+        config.script_module_paths,
+        [PathBuf::from("scripts"), PathBuf::from("vendor")]
+    );
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

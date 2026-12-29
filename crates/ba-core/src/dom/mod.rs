@@ -2263,8 +2263,11 @@ fn open_linked_libraries(
     if path.as_os_str().is_empty() || blend.libraries().next().is_none() {
         return Ok(());
     }
-    ba_blend::linker::materialize_file_links(blend, path)?;
-    if let Some(bytes) = ba_blend::linker::reload_libraries(blend, path)? {
+    // Blender's ID placeholders have no previous payload to compare against
+    // local overrides. Materialization already reads their current library data.
+    if blend.blocks().iter().any(|block| block.code == *b"ID\0\0") {
+        ba_blend::linker::materialize_file_links(blend, path)?;
+    } else if let Some(bytes) = ba_blend::linker::reload_libraries(blend, path)? {
         *blend = Blend::from_owned_bytes(bytes, usize::MAX)?;
         *original = None;
     }

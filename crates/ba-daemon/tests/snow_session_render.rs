@@ -129,6 +129,10 @@ fn blood_snow_renders_across_session_frames_and_reopen_without_materialize() {
         r#"use baku;
 
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // The Blender startup cube would occlude the whole snow volume.
+    for object in s.scene_objects()? {
+        object.delete()?
+    }
     s.fps(24u32)?
     s.sky(0.01, 0.01, 0.02)?
     let dark = s.material("DarkFloor", baku.pbr(0.01, 0.01, 0.01, 0.0, 0.95))?
@@ -160,6 +164,10 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         r#"use baku;
 
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    // The Blender startup cube would occlude the whole snow volume.
+    for object in s.scene_objects()? {
+        object.delete()?
+    }
     s.fps(24u32)?
     s.sky(0.01, 0.01, 0.02)?
     let dark = s.material("DarkFloor", baku.pbr(0.01, 0.01, 0.01, 0.0, 0.95))?

@@ -18,6 +18,9 @@ fn preflight() {
     m.poisson_ratio = 0.;
     assert_eq!(m.lame().unwrap(), (0., m.youngs_modulus / 2.));
     m.poisson_ratio = 0.496;
+    let (lambda, mu) = m.lame().unwrap();
+    assert!(lambda.is_finite() && lambda > mu);
+    m.poisson_ratio = 0.5;
     assert!(m.lame().is_err());
     let s = Settings {
         budget_mb: 0,

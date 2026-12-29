@@ -105,6 +105,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
         .args([
             "run",
             "-",
+            "--blood",
             "--session",
             session,
             "--preset",

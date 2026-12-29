@@ -202,11 +202,8 @@ fn relax_tri(
         rate * ws, rate * fs, s_zz,
     );
     let was_over = any(abs(s.value.xy) > lim * HOT_FACTOR);
-    // Compliance scales with 1/dt^2; normalize the symmetric 3x3 system so its
-    // determinant stays in range when substeps are short.
-    let scale = max(system[0].x, max(system[1].y, system[2].z));
-    let inv_scale = 1. / max(scale, 1e-30);
-    var push = solve3(system * inv_scale, left * inv_scale);
+    // solve3 already equilibrates each axis of the system before taking its determinant.
+    var push = solve3(system, left);
     // Threads that would pass their limit stop there, coupled with shear.
     let after = s.value.xy + vec2f(yy * push.x + wf * push.y + ws * push.z, wf * push.x + xx * push.y + fs * push.z);
     if any(abs(after) > lim) {

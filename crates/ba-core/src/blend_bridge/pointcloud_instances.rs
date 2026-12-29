@@ -1019,7 +1019,7 @@ mod tests {
         truncated.pop();
         assert!(decode_bapcld02(&truncated).is_none());
         let mut unknown = bapcld.clone();
-        unknown[40..44].copy_from_slice(&4u32.to_le_bytes());
+        unknown[40..44].copy_from_slice(&8u32.to_le_bytes());
         assert!(decode_bapcld02(&unknown).is_none());
         let mut negative_radius = bapcld.clone();
         negative_radius[60..64].copy_from_slice(&(-1.0f32).to_le_bytes());
