@@ -6,7 +6,7 @@ use rustc_hash::FxBuildHasher;
 
 mod references;
 pub use references::{IdReferrers, PointerBlock};
-use references::References;
+use references::{ReferenceEdit, References};
 use std::{
     panic::{RefUnwindSafe, UnwindSafe},
     borrow::Cow,
@@ -345,15 +345,7 @@ impl NameIndex {
 }
 
 #[derive(Clone, Default)]
-struct IdList {
-    order: OrdMap<usize, u64>,
-    positions: CowMap<u64, usize>,
-    next: usize,
-}
-
-#[derive(Clone, Default)]
 struct IdInner {
-    by_code: HashMap<[u8; 4], IdList>,
     object_users: Option<OrdMap<(u64, usize), u64>>,
     /// Objects whose modifier list is not empty.
     modifier_objects: Option<OrdSet<u64>>,
@@ -378,37 +370,6 @@ impl IdIndex {
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = IdInner::default();
     }
 
-    fn get(&self, code: [u8; 4]) -> Option<OrdMap<usize, u64>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-            .by_code.get(&code).map(|list| list.order.clone())
-    }
-
-    fn put(&self, code: [u8; 4], order: OrdMap<usize, u64>) {
-        let positions = order.iter().map(|(&index, &old)| (old, index)).collect();
-        let next = order.len();
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-            .by_code.entry(code).or_insert(IdList { order, positions, next });
-    }
-
-    fn insert(&mut self, code: [u8; 4], old: u64) {
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = inner.by_code.get_mut(&code)
-            && !list.positions.contains_key(&old)
-        {
-            list.positions.insert(old, list.next);
-            list.order.insert(list.next, old);
-            list.next += 1;
-        }
-    }
-
-    fn remove(&mut self, code: [u8; 4], old: u64) {
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = inner.by_code.get_mut(&code)
-            && let Some(index) = list.positions.remove(&old)
-        {
-            list.order.remove(&index);
-        }
-    }
 }
 
 /// Immutable file bytes held outside the heap, such as a mapped file.
@@ -935,6 +896,13 @@ impl BlockPayload {
     }
 }
 
+impl PartialEq for BlockPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.visit_dirty_pages(other, |_| false)
+            .unwrap_or_else(|| equal_payloads(self.chunks(), other.chunks()))
+    }
+}
+
 impl std::ops::Deref for BlockPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -1103,9 +1071,28 @@ struct BlockLayout {
     scoped: HashMap<(usize, u64), usize>,
     owners: Vec<usize>,
     owner_indices: Vec<usize>,
+    ids_by_code: OnceLock<HashMap<[u8; 4], Vec<usize>>>,
+    added_before: usize,
+}
+
+fn insertion_point(blocks: &[Block], owners: &[usize]) -> usize {
+    owners.iter().map(|&i| &blocks[i]).find(|b| matches!(&b.code, b"DNA1" | b"ENDB"))
+        .map_or(OVERLAY_START_BIT, |b| b.start)
 }
 
 impl BlockLayout {
+    fn id_indices(&self, code: [u8; 4]) -> &[usize] {
+        self.ids_by_code.get_or_init(|| {
+            let mut by_code = HashMap::<_, Vec<_>>::new();
+            for &index in &self.owner_indices {
+                let block = &self.blocks[index];
+                if block.old != 0 {
+                    by_code.entry(id_code(block.code)).or_default().push(index);
+                }
+            }
+            by_code
+        }).get(&code).map_or(&[], Vec::as_slice)
+    }
     fn owner_pos(&self, from: usize) -> Option<usize> {
         self.owners
             .partition_point(|&start| start <= from)
@@ -1180,8 +1167,8 @@ struct AddedBlock {
 /// Copy-on-write delta layer over an immutable base `.blend` buffer and layout.
 #[derive(Clone, Default)]
 struct BlockOverlay {
-    /// Same-length payload overrides for base blocks, keyed by base `block.start`.
-    base_overrides: CowMap<usize, BlockPayload>,
+    /// Same-length payload overrides in file order. Checkpoints share untouched subtrees.
+    base_overrides: OrdMap<usize, BlockPayload>,
     /// Deleted base ID block addresses.
     deleted_ids: CowSet<u64>,
     /// Deleted base DATA blocks as `(owner_old, data_old)`.
@@ -1191,6 +1178,8 @@ struct BlockOverlay {
     added: Vector<Option<AddedBlock>>,
     /// Added ID slot indices in insertion order.
     added_id_order: Vector<usize>,
+    added_ids_by_code: CowMap<[u8; 4], OrdSet<usize>>,
+    deleted_ids_by_code: CowMap<[u8; 4], usize>,
     /// Added ID lookup: `id_old -> slot_idx`.
     added_ids: CowMap<u64, usize>,
     /// Added DATA slot indices per owning ID in insertion order.
@@ -1210,6 +1199,12 @@ struct BlockOverlay {
 const SCOPED_DATA: usize = usize::MAX;
 
 impl BlockOverlay {
+    fn data_blocks(&self, owner: u64) -> impl Iterator<Item = &Block> {
+        self.added_data_order.get(&owner).into_iter()
+            .flat_map(|slots| slots.iter())
+            .filter_map(|&slot| self.added[slot].as_ref().map(|entry| &entry.block))
+    }
+
     fn id_entry(&self, old: u64) -> Option<&AddedBlock> {
         self.added.get(*self.added_ids.get(&old)?)?.as_ref()
     }
@@ -1302,7 +1297,7 @@ pub struct Blend<'a> {
     dna: Arc<Dna>,
     names: Arc<NameIndex>,
     ids: Arc<IdIndex>,
-    references: OnceLock<References>,
+    references: References,
     evaluation: crate::scene::InstanceMode,
     root_bound: Option<PathBuf>,
 }
@@ -1385,7 +1380,7 @@ impl<'a> Blend<'a> {
             dna: Arc::clone(&self.dna),
             names: Arc::clone(&self.names),
             ids: Arc::default(),
-            references: OnceLock::new(),
+            references: References::default(),
             evaluation: self.evaluation,
             root_bound: self.root_bound.clone(),
         })
@@ -1431,7 +1426,6 @@ impl<'a> Blend<'a> {
         if resolved.is_empty() {
             return Ok(next);
         }
-        next.references = OnceLock::new();
         next.mesh_origins.clear();
         next.default_materials.clear();
         let owner_at = |raw_start| {
@@ -1457,12 +1451,14 @@ impl<'a> Blend<'a> {
         let revision = next_revision();
         next.edit_history.reset(revision);
         let revisions = &mut next.id_revisions;
+        let ref_cx = ReferenceEdit { header: next.header, dna: &next.dna, layout: &next.layout, bytes: next.bytes.as_slice() };
         let ov_arc = next
             .overlay
             .get_or_insert_with(|| Arc::new(BlockOverlay::default()));
         let ov = Arc::make_mut(ov_arc);
         for (raw_start, data) in resolved {
             let shared = BlockPayload::from(data);
+            next.references.replace(&ref_cx, ov, raw_start, &shared);
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
@@ -1565,14 +1561,12 @@ impl<'a> Blend<'a> {
         }
 
         let mut resolved_shared_data = Vec::with_capacity(delta.shared_data.len());
-        let mut shared_pointers = false;
         for (owner, old, payload) in &delta.shared_data {
             let block = self.local_data_by_owner_raw(*owner, *old)
                 .ok_or(Error::Invalid("missing edited DATA block"))?;
             if block.len != payload.len() {
                 return Err(Error::Invalid("shared replacement needs same-length DATA"));
             }
-            shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(block.sdna));
             resolved_shared_data.push(block.start);
         }
 
@@ -1580,7 +1574,6 @@ impl<'a> Blend<'a> {
         for run in &delta.shared_data_runs {
             let start = self.overlay_data_run(run.owner, run.first, run.sdna, run.rows, run.payload.len(), |_| true)
                 .ok_or(Error::Invalid("missing shared DATA run"))?;
-            shared_pointers |= self.references.get().is_some_and(|refs| refs.records_pointers(run.sdna));
             resolved_runs.push(start);
         }
 
@@ -1630,14 +1623,7 @@ impl<'a> Blend<'a> {
 
         // Infallible mutation phase.
         self.update_authoring_identity(&delta);
-        if let Some(mut references) = self.references.take()
-            .or_else(|| References::start_authoring(self, &delta))
-            && !shared_pointers
-            && !delta.added.iter().any(|spec| spec.payload.bytes.is_none() && references.records_pointers(spec.sdna))
-            && references.edited(self, &delta).is_ok()
-        {
-            self.references = OnceLock::from(references);
-        }
+        let ref_cx = ReferenceEdit { header: self.header, dna: &self.dna, layout: &self.layout, bytes: self.bytes.as_slice() };
         let revision = next_revision();
         self.edit_history.record(revision, &delta);
         let revisions = &mut self.id_revisions;
@@ -1679,17 +1665,35 @@ impl<'a> Blend<'a> {
         }
 
         for id_old in delta.deleted_ids {
+            if let Some(&slot) = ov.added_ids.get(&id_old) {
+                self.references.remove_added(&ref_cx, ov, slot);
+            }
+            if let Some(slots) = ov.added_data_order.get(&id_old) {
+                for &slot in slots {
+                    self.references.remove_added(&ref_cx, ov, slot);
+                }
+            }
             if let Some(slot) = ov.added_ids.remove(&id_old) {
-                if ov.added.get_mut(slot).and_then(Option::take).is_some() {
+                if let Some(entry) = ov.added.get_mut(slot).and_then(Option::take) {
                     ov.live_added_count -= 1;
+                    let code = id_code(entry.block.code);
+                    if let Some(slots) = ov.added_ids_by_code.get_mut(&code) {
+                        slots.remove(&slot);
+                    }
                 }
                 if ov.added_id_order.back() == Some(&slot) {
                     ov.added_id_order.pop_back();
                 }
             } else {
-                ov.deleted_ids.insert(id_old);
+                let previous = ov.deleted_ids.insert(id_old);
                 if let Some(&idx) = self.layout.index.get(&id_old) {
-                    ov.base_overrides.remove(&self.layout.blocks[idx].start);
+                    let block = &self.layout.blocks[idx];
+                    if previous.is_none() {
+                        let code = id_code(block.code);
+                        let count = ov.deleted_ids_by_code.get(&code).copied().unwrap_or(0);
+                        ov.deleted_ids_by_code.insert(code, count + 1);
+                    }
+                    ov.base_overrides.remove(&block.start);
                 }
             }
             if let Some(dslots) = ov.added_data_order.remove(&id_old) {
@@ -1705,6 +1709,7 @@ impl<'a> Blend<'a> {
         for (owner_old, data_old) in delta.deleted_data {
             if let Some(entry) = ov.data_entry(owner_old, data_old) {
                 let slot = entry.block.start & !OVERLAY_START_BIT;
+                self.references.remove_added(&ref_cx, ov, slot);
                 ov.remove_data(owner_old, data_old, slot);
                 if ov.added.get_mut(slot).and_then(Option::take).is_some() {
                     ov.live_added_count -= 1;
@@ -1723,6 +1728,7 @@ impl<'a> Blend<'a> {
 
         for (raw_start, (_, payload)) in resolved_changed_ids.into_iter().zip(delta.changed_ids) {
             let shared = BlockPayload::from(payload);
+            self.references.replace(&ref_cx, ov, raw_start, &shared);
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
@@ -1738,6 +1744,7 @@ impl<'a> Blend<'a> {
             .chain(resolved_shared_data.into_iter().zip(delta.shared_data)
                 .map(|(start, (_, _, payload))| (start, payload)));
         for (raw_start, payload) in data {
+            self.references.replace(&ref_cx, ov, raw_start, &payload);
             if raw_start & OVERLAY_START_BIT != 0 {
                 let slot = raw_start & !OVERLAY_START_BIT;
                 if let Some(Some(entry)) = ov.added.get_mut(slot) {
@@ -1750,6 +1757,11 @@ impl<'a> Blend<'a> {
 
         for (start, run) in resolved_runs.into_iter().zip(delta.shared_data_runs) {
             let end = start + run.rows;
+            if self.references.records_pointers(&ref_cx, run.sdna) {
+                for slot in start..end {
+                    self.references.replace(&ref_cx, ov, OVERLAY_START_BIT | slot, &run.payload);
+                }
+            }
             let mut slot = start;
             let mut focus = ov.added.focus_mut();
             while slot < end {
@@ -1816,11 +1828,20 @@ impl<'a> Blend<'a> {
                 }
             } else {
                 ov.added_id_order.push_back(slot);
+                let code = id_code(spec.code);
+                if let Some(slots) = ov.added_ids_by_code.get_mut(&code) {
+                    slots.insert(slot);
+                } else {
+                    ov.added_ids_by_code.insert(code, std::iter::once(slot).collect());
+                }
                 if is_tracked_id(spec.code, spec.old) {
                     ov.added_ids.insert(spec.old, slot);
                 }
             }
             ov.live_added_count += 1;
+        }
+        for slot in existing_slots..ov.added.len() {
+            self.references.added(&ref_cx, ov, slot);
         }
 
         if has_structural {
@@ -1894,18 +1915,15 @@ impl<'a> Blend<'a> {
             }
         }
         if !inserted.is_empty() || !removed.is_empty() || !renamed.is_empty() {
-            let ids = Arc::make_mut(&mut self.ids);
             let names = Arc::make_mut(&mut self.names);
             let pair = |code: [u8; 4]| {
                 let code = id_code(code);
                 [code[0], code[1]]
             };
             for (old, (code, name)) in &removed {
-                ids.remove(id_code(*code), *old);
                 names.remove(pair(*code), name, *old);
             }
             for (old, (code, name)) in &inserted {
-                ids.insert(id_code(*code), *old);
                 names.add(pair(*code), name, *old);
             }
             for (old, (code, name), (new_code, new_name)) in &renamed {
@@ -1993,7 +2011,7 @@ impl<'a> Blend<'a> {
             }
             same
         });
-        let owner_indices = blocks.iter().enumerate()
+        let owner_indices: Vec<_> = blocks.iter().enumerate()
             .filter_map(|(i, b)| (b.code != *b"DATA").then_some(i))
             .collect();
         Ok(Self {
@@ -2009,6 +2027,8 @@ impl<'a> Blend<'a> {
             serialized_order: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
+                added_before: insertion_point(&blocks, &owner_indices),
+                ids_by_code: OnceLock::new(),
                 blocks,
                 index,
                 unique_data: DataIndex(data),
@@ -2019,7 +2039,7 @@ impl<'a> Blend<'a> {
             dna: Arc::clone(&previous.dna),
             names: Arc::clone(&previous.names),
             ids: Arc::default(),
-            references: OnceLock::new(),
+            references: References::default(),
             evaluation: previous.evaluation,
             root_bound: previous.root_bound.clone(),
         })
@@ -2143,6 +2163,8 @@ impl<'a> Blend<'a> {
             serialized_order: OnceLock::new(),
             materialized_bytes: OnceLock::new(),
             layout: Arc::new(BlockLayout {
+                added_before: insertion_point(&blocks, &owner_indices),
+                ids_by_code: OnceLock::new(),
                 blocks,
                 index,
                 unique_data,
@@ -2153,7 +2175,7 @@ impl<'a> Blend<'a> {
             dna,
             names: names.unwrap_or_default(),
             ids: ids.unwrap_or_default(),
-            references: OnceLock::new(),
+            references: References::default(),
             evaluation: crate::scene::InstanceMode::Render,
             root_bound: None,
         })
@@ -2286,7 +2308,7 @@ impl<'a> Blend<'a> {
                 raw_to_real.insert(raw_start, start);
             };
 
-            let Ok(()) = self.for_each_live_block::<std::convert::Infallible>(ov, |block, raw_start| {
+            let Ok(()) = self.for_each_live_block::<std::convert::Infallible>(|block, raw_start| {
                 push_block(block, raw_start);
                 Ok(())
             });
@@ -2306,6 +2328,8 @@ impl<'a> Blend<'a> {
 
             Arc::new(MaterializedLayout {
                 layout: Arc::new(BlockLayout {
+                    added_before: insertion_point(&blocks, &owner_indices),
+                    ids_by_code: OnceLock::new(),
                     blocks,
                     index,
                     unique_data,
@@ -2319,59 +2343,41 @@ impl<'a> Blend<'a> {
         })
     }
 
-    /// Visit a structurally edited file's blocks in serialized order, each with
-    /// the start that locates its payload.
-    fn for_each_live_block<E>(
-        &self, ov: &BlockOverlay, mut visit: impl FnMut(Block, usize) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        let mut owner = 0u64;
-        let mut owner_tracked = false;
-        let mut ids_emitted = false;
+    /// Traverse raw block headers in serialized order without materializing offsets.
+    fn live_blocks(&self) -> impl Iterator<Item = &Block> {
+        let blocks = &self.layout.blocks;
+        let owners = &self.layout.owner_indices;
+        let ov = self.overlay.as_deref().filter(|ov| ov.structural);
+        let prefix = &blocks[..owners.first().copied().unwrap_or(blocks.len())];
+        prefix.iter().chain(owners.iter().enumerate().flat_map(move |(i, &index)| {
+            let owner = &blocks[index];
+            let next = owners.get(i + 1).copied();
+            let tracked = is_tracked_id(owner.code, owner.old);
+            let live = !tracked || !ov.is_some_and(|ov| ov.deleted_ids.contains(&owner.old));
+            let inserted = ov.filter(|_| owner.start == self.layout.added_before)
+                .into_iter().flat_map(|ov| ov.added_id_order.iter().filter_map(|&slot| ov.added[slot].as_ref())
+                    .flat_map(move |entry| {
+                        std::iter::once(&entry.block).chain(ov.data_blocks(entry.block.old))
+                    }));
+            let base = blocks[index..next.unwrap_or(blocks.len())].iter().filter(move |block| {
+                if !tracked || !is_tracked_id(block.code, block.old) {
+                    return true;
+                }
+                live && (block.code != *b"DATA" || !ov.is_some_and(|ov| {
+                    ov.deleted_data.contains(&(owner.old, block.old))
+                }))
+            });
+            let tail = ov.filter(|_| tracked && live && next.is_some()).into_iter()
+                .flat_map(move |ov| ov.data_blocks(owner.old));
+            inserted.chain(base).chain(tail)
+        }))
+    }
 
-        for b in &self.layout.blocks {
-            if b.code != *b"DATA" {
-                if owner_tracked
-                    && !ov.deleted_ids.contains(&owner)
-                    && let Some(dslots) = ov.added_data_order.get(&owner)
-                {
-                    for &dslot in dslots.iter() {
-                        if let Some(entry) = &ov.added[dslot] {
-                            visit(entry.block, entry.block.start)?;
-                        }
-                    }
-                }
-                owner = b.old;
-                owner_tracked = is_tracked_id(b.code, b.old);
-                if !ids_emitted && matches!(&b.code, b"DNA1" | b"ENDB") {
-                    ids_emitted = true;
-                    for &slot in &ov.added_id_order {
-                        let Some(id_entry) = &ov.added[slot] else {
-                            continue;
-                        };
-                        visit(id_entry.block, id_entry.block.start)?;
-                        if let Some(dslots) = ov.added_data_order.get(&id_entry.block.old) {
-                            for &dslot in dslots.iter() {
-                                if let Some(d_entry) = &ov.added[dslot] {
-                                    visit(d_entry.block, d_entry.block.start)?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if is_tracked_id(b.code, b.old) {
-                if b.code == *b"DATA" {
-                    if owner_tracked
-                        && (ov.deleted_ids.contains(&owner)
-                            || ov.deleted_data.contains(&(owner, b.old)))
-                    {
-                        continue;
-                    }
-                } else if ov.deleted_ids.contains(&b.old) {
-                    continue;
-                }
-            }
-            visit(*b, b.start)?;
+    fn for_each_live_block<E>(
+        &self, mut visit: impl FnMut(Block, usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        for block in self.live_blocks() {
+            visit(*block, block.start)?;
         }
         Ok(())
     }
@@ -2399,11 +2405,12 @@ impl<'a> Blend<'a> {
             self.overlay = None;
             self.serialized_order = OnceLock::new();
             self.ids = Arc::default();
-            self.references = OnceLock::new();
+            self.references = References::default();
             return;
         }
         let ov_arc = self.overlay.take().unwrap();
         if !ov_arc.base_overrides.is_empty() {
+            self.references = References::default();
             let buf = self.bytes.make_mut();
             for (&start, data) in &ov_arc.base_overrides {
                 if let Some(dst) = buf.get_mut(start..start + data.len()) {
@@ -2482,7 +2489,7 @@ impl<'a> Blend<'a> {
             let mut blocks = Vec::with_capacity(cap);
             let mut raw_starts = Vec::with_capacity(cap);
             let mut cursor = self.header.len_bytes();
-            let Ok(()) = self.for_each_live_block::<std::convert::Infallible>(ov, |block, raw_start| {
+            let Ok(()) = self.for_each_live_block::<std::convert::Infallible>(|block, raw_start| {
                 let start = cursor + head_size;
                 cursor = start + block.len;
                 blocks.push(Block { start, ..block });
@@ -2516,15 +2523,23 @@ impl<'a> Blend<'a> {
 
     /// FileGlobal is metadata, not an ID, and need not have a serialized address.
     pub(crate) fn replace_file_global(&mut self, payload: Vec<u8>) -> Result<()> {
-        let (index, block) = self.blocks().iter().enumerate().find(|(_, b)| b.code == *b"GLOB")
+        let block = self.live_blocks().find(|b| b.code == *b"GLOB")
             .ok_or(Error::Invalid("missing FileGlobal"))?;
         if payload.len() != block.len {
             return Err(Error::Invalid("invalid FileGlobal payload length"));
         }
-        let start = self.raw_start_at(index, block);
+        let start = block.start;
+        let payload = BlockPayload::from(payload);
+        let ref_cx = ReferenceEdit { header: self.header, dna: &self.dna, layout: &self.layout, bytes: self.bytes.as_slice() };
         let overlay = self.overlay.get_or_insert_with(|| Arc::new(BlockOverlay::default()));
         let overlay = Arc::make_mut(overlay);
-        overlay.base_overrides.insert(start, payload.into());
+        self.references.replace(&ref_cx, overlay, start, &payload);
+        if start & OVERLAY_START_BIT != 0 {
+            overlay.added[start & !OVERLAY_START_BIT].as_mut().expect("live FileGlobal").payload = payload;
+        } else {
+            overlay.base_overrides.insert(start, payload);
+        }
+        self.edit_history.reset(next_revision());
         self.materialized_bytes = OnceLock::new();
         Ok(())
     }
@@ -2987,7 +3002,7 @@ impl<'a> Blend<'a> {
             self.names = Arc::default();
             self.ids = Arc::default();
         }
-        self.references = OnceLock::new();
+        self.references = References::default();
         if let Some(owner) = affected_owner {
             self.mesh_origins.remove(&owner);
             self.default_materials.remove(&owner);
@@ -3008,96 +3023,37 @@ impl<'a> Blend<'a> {
         }
         Ok(())
     }
-    fn visit_id_olds(&self, key: [u8; 4], mut visit: impl FnMut(u64)) {
+    fn visit_index_rows(&self, key: [u8; 4], visit: impl FnMut(Value<'_>)) {
+        self.id_rows(key).for_each(visit);
+    }
+
+    fn id_rows(&self, code: [u8; 4]) -> impl Iterator<Item = Value<'_>> {
+        let key = id_code(code);
         let ov = self.overlay.as_deref().filter(|ov| ov.structural);
-        for block in &self.layout.blocks {
-            if id_code(block.code) == key
-                && !ov.is_some_and(|ov| {
-                    is_tracked_id(block.code, block.old) && ov.deleted_ids.contains(&block.old)
-                })
-            {
-                visit(block.old);
-            }
-        }
-        if let Some(ov) = ov {
-            for &slot in &ov.added_id_order {
-                if let Some(entry) = &ov.added[slot]
-                    && id_code(entry.block.code) == key
-                {
-                    visit(entry.block.old);
-                }
-            }
-        }
-    }
-
-    /// Build a secondary index without allocating the iteration index just to traverse it once.
-    fn visit_index_rows(&self, key: [u8; 4], mut visit: impl FnMut(Value<'_>)) {
-        if self.overlay.is_none() {
-            for value in self.raw_id_rows(key) {
-                visit(value);
-            }
-            return;
-        }
-        let mut at = |old| {
-            if let Some(value) = self.get(old) {
-                visit(value);
-            }
-        };
-        if let Some(list) = self.ids.get(key) {
-            for (_, old) in list {
-                at(old);
-            }
-        } else {
-            self.visit_id_olds(key, at);
-        }
-    }
-
-    fn raw_id_rows(&self, key: [u8; 4]) -> impl Iterator<Item = Value<'_>> {
-        self.layout.blocks.iter()
-            .filter(move |b| b.old != 0 && id_code(b.code) == key)
-            .filter_map(|block| Value::from_raw(self, block, 0))
+        let base = self.layout.id_indices(key).iter().map(|&i| &self.layout.blocks[i])
+            .filter(move |b| !ov.is_some_and(|ov| ov.deleted_ids.contains(&b.old)));
+        let added = ov.into_iter().flat_map(move |ov| {
+            ov.added_ids_by_code.get(&key).into_iter().flat_map(|slots| slots.iter())
+                .filter_map(|&slot| ov.added[slot].as_ref().map(|entry| &entry.block))
+        });
+        let data = (key == *b"DATA").then_some(self.layout.blocks.iter()).into_iter().flatten()
+            .filter(|b| b.code == *b"DATA").filter_map(|b| self.get(b.old));
+        base.chain(added).filter_map(|block| Value::from_raw(self, block, 0)).chain(data)
     }
 
     /// Test ID records without materializing the ordered address index.
-    pub fn any_id(&self, code: &str, mut predicate: impl FnMut(Value<'_>) -> bool) -> bool {
-        let Some([a, b]) = code_pair(code) else { return false; };
-        let key = [a, b, 0, 0];
-        if self.overlay.is_none() {
-            return self.raw_id_rows(key).any(predicate);
-        }
-        if let Some(list) = self.ids.get(key) {
-            return list.into_iter().filter_map(|(_, old)| self.get(old)).any(predicate);
-        }
-        let mut found = false;
-        self.visit_id_olds(key, |old| {
-            if !found {
-                found = self.get(old).is_some_and(&mut predicate);
-            }
-        });
-        found
+    pub fn any_id(&self, code: &str, predicate: impl FnMut(Value<'_>) -> bool) -> bool {
+        code_pair(code).is_some_and(|[a, b]| self.id_rows([a, b, 0, 0]).any(predicate))
     }
 
-    fn id_olds(&self, key: [u8; 4]) -> OrdMap<usize, u64> {
-        let key = id_code(key);
-        if let Some(list) = self.ids.get(key) {
-            return list;
-        }
-        let mut list = OrdMap::new();
-        self.visit_id_olds(key, |old| { list.insert(list.len(), old); });
-        self.ids.put(key, list.clone());
-        list
-    }
     /// Iterate ID blocks, e.g. `ids("OB")`. Embedded IDs reside in DATA blocks.
     pub fn ids(&self, code: &str) -> impl Iterator<Item = Value<'_>> {
-        let valid = (1..=4).contains(&code.len());
         let mut key = [0; 4];
-        if valid
-            && let Some(dst) = key.get_mut(..code.len())
-        {
-            dst.copy_from_slice(code.as_bytes())
-        }
-        let olds = if valid { self.id_olds(key) } else { OrdMap::new() };
-        olds.into_iter().filter_map(move |(_, old)| self.get(old))
+        let valid = !code.is_empty() && key.get_mut(..code.len()).is_some_and(|dst| {
+            dst.copy_from_slice(code.as_bytes());
+            true
+        });
+        valid.then(|| self.id_rows(key)).into_iter().flatten()
     }
 
     /// Candidates for the zero-scale check in file order. Animation still
@@ -3130,7 +3086,15 @@ impl<'a> Blend<'a> {
         match key.get_mut(..code.len()) {
             Some(dst) if !code.is_empty() => {
                 dst.copy_from_slice(code.as_bytes());
-                self.id_olds(key).len()
+                let key = id_code(key);
+                if key == *b"DATA" {
+                    return self.layout.blocks.iter().filter(|b| b.code == *b"DATA").count();
+                }
+                let total = self.layout.id_indices(key).len();
+                self.overlay.as_ref().map_or(total, |ov| {
+                    total - ov.deleted_ids_by_code.get(&key).copied().unwrap_or(0)
+                        + ov.added_ids_by_code.get(&key).map_or(0, OrdSet::len)
+                })
             }
             _ => 0,
         }
@@ -3342,52 +3306,144 @@ impl<'a> Blend<'a> {
                 if std::ptr::eq(a, b) && Arc::ptr_eq(a_overlay, b_overlay) => return true,
             _ => {}
         }
-        if self.header != other.header {
+        if self.file_header_bytes() != other.file_header_bytes() {
             return false;
         }
         let journal = self.edited_blocks_since(other).map(|keys| (self.same_block_order_since(other), keys))
             .or_else(|| other.edited_blocks_since(self).map(|keys| (other.same_block_order_since(self), keys)));
-        if let Some((mut same_order, keys)) = journal {
-            for (owner, data, incomplete) in keys {
-                if incomplete {
-                    same_order = false;
-                }
-                match self.compare_edited_block(other, owner, data) {
-                    Some(false) => return false,
-                    Some(true) => {}
-                    None => {
-                        if self.block_for_edit(owner, data).is_some() != other.block_for_edit(owner, data).is_some() {
-                            return false;
-                        }
-                        same_order = false;
-                    }
-                }
+        if let Some((same_order, keys)) = journal {
+            if same_order && keys.iter().any(|&(_, data, incomplete)| incomplete && data.is_none()) {
+                return self.same_ordered_payloads(other);
             }
-            if same_order {
-                return true;
+            let compatible = keys.chunk_by(|a, b| a.0 == b.0).all(|group| {
+                let owner = group[0].0;
+                if group.iter().any(|&(_, data, incomplete)| incomplete && data.is_none()) {
+                    let a = self.global_raw(owner).into_iter().chain(self.owned_data_blocks(owner));
+                    let b = other.global_raw(owner).into_iter().chain(other.owned_data_blocks(owner));
+                    self.same_raw_blocks(other, a, b)
+                } else {
+                    group.iter().all(|&(id, data, _)| {
+                        self.compare_edited_block(other, id, data).unwrap_or_else(|| {
+                            self.same_raw_blocks(other,
+                                self.block_for_edit(id, data).into_iter(),
+                                other.block_for_edit(id, data).into_iter())
+                        })
+                    })
+                }
+            });
+            if same_order || !compatible {
+                return compatible;
             }
         }
-        let known_count = |file: &Blend<'_>| match &file.overlay {
-            None => Some(file.layout.blocks.len()),
-            Some(ov) if ov.deleted_ids.is_empty() && ov.deleted_data.is_empty() => {
-                Some(file.layout.blocks.len() + ov.live_added_count)
+
+        // Additions with no deletions give an exact block count without visiting
+        // the stream, even when there is no common journal.
+        let count = |file: &Blend<'_>| {
+            match &file.overlay {
+                None => Some(file.layout.blocks.len()),
+                Some(ov) if ov.deleted_ids.is_empty() && ov.deleted_data.is_empty() => {
+                    Some(file.layout.blocks.len() + ov.live_added_count)
+                }
+                _ => None,
             }
-            _ => None,
         };
-        if known_count(self).zip(known_count(other)).is_some_and(|(a, b)| a != b) {
+        if count(self).zip(count(other)).is_some_and(|(a, b)| a != b) {
             return false;
         }
-        let a = self.blocks();
-        let b = other.blocks();
-        // Parsing requires ENDB to be the last byte range in the stream.
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
-            if a != b {
+
+        // With no ordering edits, even unrelated checkpoints over the same
+        // backing differ only in the payloads present in their override maps.
+        if std::ptr::eq(a, b) && !self.is_structural() && !other.is_structural() {
+            return self.same_ordered_payloads(other);
+        }
+
+        self.same_raw_blocks(other, self.live_blocks(), other.live_blocks())
+    }
+
+    fn same_ordered_payloads(&self, other: &Blend<'_>) -> bool {
+        use im::ordmap::DiffItem;
+        let a = self.overlay.as_deref();
+        let b = other.overlay.as_deref();
+        let bytes = self.bytes.as_slice();
+        let original = |start: usize, payload: &BlockPayload| {
+            equal_payloads(payload.chunks(), std::iter::once(&bytes[start..start + payload.len()]))
+        };
+        let (a, b) = match (a, b) {
+            (None, None) => return true,
+            (Some(a), None) | (None, Some(a)) => {
+                return a.base_overrides.iter().all(|(&start, data)| original(start, data));
+            }
+            (Some(a), Some(b)) => (a, b),
+        };
+        if !a.base_overrides.diff(&b.base_overrides).all(|diff| match diff {
+            DiffItem::Add(&start, data) | DiffItem::Remove(&start, data) => original(start, data),
+            DiffItem::Update { .. } => false,
+        }) {
+            return false;
+        }
+        if a.added.ptr_eq(&b.added) {
+            return true;
+        }
+        // Same order proves slots live in both revisions or retired in both,
+        // and that any extra trailing slots are retired. Skip shared leaves.
+        let end = a.added.len().min(b.added.len());
+        let mut left = a.added.focus();
+        let mut right = b.added.focus();
+        let mut slot = 0;
+        while slot < end {
+            let (a_range, a) = left.chunk_at(slot);
+            let (b_range, b) = right.chunk_at(slot);
+            let next = end.min(a_range.end.min(b_range.end));
+            let a = &a[slot - a_range.start..next - a_range.start];
+            let b = &b[slot - b_range.start..next - b_range.start];
+            if !std::ptr::eq(a, b) && !a.iter().zip(b).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => a.payload == b.payload,
+                (None, None) => true,
+                _ => false,
+            }) {
                 return false;
             }
-            let a = self.payload(a);
-            let b = other.payload(b);
-            std::ptr::eq(a, b) || a == b
-        })
+            slot = next;
+        }
+        true
+    }
+
+    fn same_raw_blocks<'x, 'y>(
+        &self,
+        other: &Blend<'_>,
+        mut a: impl Iterator<Item = &'x Block>,
+        mut b: impl Iterator<Item = &'y Block>,
+    ) -> bool {
+        loop {
+            let (a, b) = match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) => (a, b),
+                _ => return false,
+            };
+            if a.code != b.code || a.old != b.old || a.sdna != b.sdna || a.count != b.count || a.len != b.len {
+                return false;
+            }
+            if !self.raw_block_header(a).zip(other.raw_block_header(b)).is_some_and(|(a, b)| a.as_ref() == b.as_ref()) {
+                return false;
+            }
+            let old = self.overlay_payload(a.start);
+            let new = other.overlay_payload(b.start);
+            let x = old.into_iter().flat_map(BlockPayload::chunks)
+                .chain(old.is_none().then(|| self.payload_raw(a)));
+            let y = new.into_iter().flat_map(BlockPayload::chunks)
+                .chain(new.is_none().then(|| other.payload_raw(b)));
+            if !equal_payloads(x, y) {
+                return false;
+            }
+        }
+    }
+
+    fn raw_block_header(&self, block: &Block) -> Option<SerializedChunk<'_>> {
+        if block.start & OVERLAY_START_BIT == 0 {
+            Some(SerializedChunk::Bytes(&self.bytes.as_slice()[block.start - self.header.block_size()..block.start]))
+        } else {
+            block.encoded(self.header).ok().map(SerializedChunk::Header)
+        }
     }
 
     /// Whether both streams share the same immutable bytes and edit overlay.
@@ -3497,23 +3553,19 @@ impl<'a> Blend<'a> {
         };
         if !ov.structural {
             let mut start = 0;
-            if !ov.base_overrides.is_empty() {
-                for block in &self.layout.blocks {
-                    if let Some(data) = ov.base_overrides.get(&block.start) {
-                        emit(bytes(&raw[start..block.start]))?;
-                        for chunk in data.chunks() {
-                            emit(bytes(chunk))?;
-                        }
-                        start = block.start + block.len;
-                    }
+            for (&block, data) in &ov.base_overrides {
+                emit(bytes(&raw[start..block]))?;
+                for chunk in data.chunks() {
+                    emit(bytes(chunk))?;
                 }
+                start = block + data.len();
             }
             return emit(bytes(&raw[start..]));
         }
         let h = self.header;
         let head_size = h.block_size();
         let mut run = 0..h.len_bytes();
-        self.for_each_live_block(ov, |block, raw_start| {
+        self.for_each_live_block(|block, raw_start| {
             if raw_start & OVERLAY_START_BIT != 0 {
                 emit(bytes(&raw[run.clone()]))?;
                 run = 0..0;

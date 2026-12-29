@@ -2043,10 +2043,10 @@ impl NativeEngine {
             }
         }
         if matches!(kind, Kind::Collection) {
-            let is_master = self
-                .document()
-                .ids("SC")
-                .any(|scene| scene.ptr("master_collection") == old);
+            let file = self.document();
+            let is_master = file.pointer_blocks(old)
+                .filter(|hit| hit.meta.code == *b"SC\0\0")
+                .any(|hit| file.get(hit.owner).is_some_and(|scene| scene.ptr("master_collection") == old));
             if is_master {
                 return Err(ShimError::unsupported(
                     "cannot remove a scene master collection",
