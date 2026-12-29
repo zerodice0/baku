@@ -26,6 +26,7 @@ mod volume;
 pub(crate) mod material;
 mod motion;
 mod nodes;
+pub(crate) mod panorama;
 mod principled;
 pub(crate) mod workbench;
 pub(crate) use volume::{ObjectMedia,StudioEnvironment};
@@ -33,12 +34,19 @@ pub(crate) use probe::CaptureGeometry;
 pub(crate) use trace::TraceOptions;
 use material::Material;
 
+// ShaderNodeAttribute stores the authored name in a 64-byte C string.
+// This internal shader-graph namespace cannot overlap an authored name.
+pub(crate) const LIGHT_ATTRIBUTE_PREFIX: &str =
+    "@baku:eevee-material-shader:attribute-source=light-object-or-data:";
+const _: () = assert!(LIGHT_ATTRIBUTE_PREFIX.len() >= 64);
+
 pub(crate) fn release_gpu() { gpu::release(); }
 
 pub(crate) fn release_transient_gpu() { gpu::release_transient(); }
 
 pub fn warm_gpu() -> Result<(), String> { gpu::warm().map_err(|error| error.to_string()) }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Options<'a> {
     pub size: [usize; 2],
     pub samples: u32,
@@ -315,14 +323,14 @@ struct LightLinks {
 }
 
 fn scene_lights(snapshot: &Snapshot, view: Mat4, sidecar: &crate::blend_bridge::BlendSidecar,
-    include_volume: bool, light_threshold: f32,
+    include_volume: bool, light_threshold: f32, light_attributes: &rustc_hash::FxHashSet<&str>,
 ) -> (Vec<Light>,Vec<LightLinks>,Vec<volume::VolumeLight>,Vec<NodeLight>)
 {
     let source: rustc_hash::FxHashMap<_,_> = sidecar.blend().ids("OB").filter_map(|ob| {
         let data = ob.follow("data").filter(|data| matches!(data.ty(),"Lamp"|"Light"))?;
-        Some((sidecar.object_key(ob.old()),(data,ob.follow("light_linking"),ob.int("visibility_flag"))))
+        Some((sidecar.object_key(ob.old()),(data,ob.follow("light_linking"),ob.int("visibility_flag"),ob)))
     }).collect();
-    let group_ids = source.values().any(|(_,links,_)| links.is_some()).then(|| {
+    let group_ids = source.values().any(|(_,links,_,_)| links.is_some()).then(|| {
         scene::entities(snapshot).enumerate().map(|(i,entity)| (entity.id,i as u32+1)).collect()
     });
     let mut collections = rustc_hash::FxHashMap::default();
@@ -346,11 +354,15 @@ fn scene_lights(snapshot: &Snapshot, view: Mat4, sidecar: &crate::blend_bridge::
         } else { light.radius };
         let scale = match light.kind { 2 => 1., 4 => 1. / PI, _ => 0.25 / PI };
         let authored = source.get(&light.entity);
-        let shaded = authored.is_none_or(|(data,_,_)| data.int("mode") & 1 != 0);
+        let shaded = authored.is_none_or(|(data,_,_,_)| data.int("mode") & 1 != 0);
         let shadow_radius = if light.kind == 2 { (light.sun_angle * 0.5).tan().clamp(0., 20.) } else { radius };
-        let (data,visibility) = authored.map_or((None,0),|(data,_,vis)| (Some(*data),*vis));
-        node_lights.push(NodeLight::new(&light,entity,data,visibility,view,light_threshold));
-        let linked = authored.and_then(|(_,links,_)| *links);
+        let (data,visibility) = authored.map_or((None,0),|(data,_,vis,_)| (Some(*data),*vis));
+        let mut properties = NodeLight::new(&light,entity,data,visibility,view,light_threshold);
+        if let Some(&(data,_,_,ob)) = authored {
+            properties.bind_attributes(sidecar.blend(), ob, data, light_attributes);
+        }
+        node_lights.push(properties);
+        let linked = authored.and_then(|(_,links,_,_)| *links);
         let color = Vec3::from_array(light.rgb);
         let surface = Light {
             position: location.extend(light.kind as f32).to_array(),
@@ -360,7 +372,7 @@ fn scene_lights(snapshot: &Snapshot, view: Mat4, sidecar: &crate::blend_bridge::
         };
         if include_volume {
             let threshold = light_threshold;
-            let factor = authored.map_or(1.,|(data,_,visibility)| {
+            let factor = authored.map_or(1.,|(data,_,visibility,_)| {
                 if visibility&(1<<7)!=0 { 0. }
                 else if data.field("volume_fac").is_some() { data.float("volume_fac") } else { 1. }
             });
@@ -374,8 +386,8 @@ fn scene_lights(snapshot: &Snapshot, view: Mat4, sidecar: &crate::blend_bridge::
                 let fit = std::f32::consts::FRAC_PI_2/(std::f32::consts::FRAC_PI_2+2.*(half_size.x*half_size.y).sqrt());
                 fit+(1.-fit)/PI
             } else { 1. };
-            let override_radius = authored.filter(|(data,_,_)| data.int("mode")&(1<<20)!=0)
-                .map(|(data,_,_)| data.float("att_dist"));
+            let override_radius = authored.filter(|(data,_,_,_)| data.int("mode")&(1<<20)!=0)
+                .map(|(data,_,_,_)| data.float("att_dist"));
             let power = color*(light.energy*scale*area_correction*factor);
             let squared_radius = override_radius.map_or_else(|| {
                 if threshold>0. { factor*color.max_element()*light.energy.abs()/(100.*threshold) } else { f32::INFINITY }
@@ -543,9 +555,14 @@ fn screen_pixels(raster: &SurfaceRaster, offset: Vec2, samples: &[Surface], uv: 
     else { samples.iter().enumerate().map(pixel).collect() }
 }
 
-// The stroke scene uses EEVEE's dithered material path. Its orthographic
-// camera makes the position derivative constant in screen space.
-fn stroke_alpha_threshold(position: Vec3, scale: Vec3, noise: f32) -> f32 {
+fn alpha_hash_scale(scale: f32) -> Vec3 {
+    let log = scale.log2();
+    Vec3::new(log.floor().exp2(), log.ceil().exp2(), log - log.floor())
+}
+
+// Blender 5.3's PCG-based hashed alpha test. Quantization in world space
+// keeps nearby samples stable without the distant bands from the sine hash.
+fn alpha_threshold(position: Vec3, scale: Vec3, noise: f32) -> f32 {
     fn pcg(v: u32) -> u32 {
         let state = v.wrapping_mul(747796405).wrapping_add(2891336453);
         let word = ((state >> ((state >> 28)+4)) ^ state).wrapping_mul(277803737);
@@ -664,7 +681,15 @@ fn shaders(snapshot: &Snapshot, ids: &[Id]) -> Result<Arc<ShaderSlots>> {
 
 pub(crate) fn render(
     mesh: &Mesh, snapshot: &Snapshot, material_ids: &[Id], workbench_materials: &[Material],
+    camera: Camera, options: Options<'_>, sidecar: &crate::blend_bridge::BlendSidecar, cancel: impl FnMut() -> bool,
+) -> Result<Film> {
+    render_sampled(mesh,snapshot,material_ids,workbench_materials,camera,options,sidecar,cancel,None)
+}
+
+pub(crate) fn render_sampled(
+    mesh: &Mesh, snapshot: &Snapshot, material_ids: &[Id], workbench_materials: &[Material],
     camera: Camera, options: Options<'_>, sidecar: &crate::blend_bridge::BlendSidecar, mut cancel: impl FnMut() -> bool,
+    mut panorama: Option<&mut panorama::FaceSampler<'_>>,
 ) -> Result<Film> {
     let started = Instant::now();
     let timings = timings::Timings::new(timings::enabled());
@@ -751,22 +776,47 @@ pub(crate) fn render(
         let mode = if matcap.is_some() { 3 } else if look.flat { 2 } else { 1 };
         (&studio[..], mode, look.specular)
     } else {
-        if let Some(studio) = &options.studio_environment {
+        let world_settings = if let Some(studio) = &options.studio_environment {
             (sky,probe) = volume::Sky::studio(studio,base.world_to_view())?;
+            None
         } else {
             (sky,medium) = world(snapshot)?;
-            if !medium.absorbs_world() { probe = sky.ambient(); }
-        }
-        world_lights = if options.scene_lights {
+            if sky.dynamic() && !medium.absorbs_world() {
+                crate::blend_bridge::source_scene(sidecar.blend()).and_then(|scene| scene.follow("world"))
+            } else { None }
+        };
+        let extracted = world_settings.and_then(|world| {
+            let threshold = world.field("sun_threshold").map_or(10., |v| v.float(""));
+            Some((sky.extract_procedural_sun(threshold)?, world))
+        });
+        if options.studio_environment.is_none() && !medium.absorbs_world() { probe = sky.ambient(); }
+        let mut surface_lights = if options.scene_lights {
+            let light_attributes = active_programs().flat_map(program::Program::light_attributes).collect();
             let (lights,links,emitters,properties) = scene_lights(
                 snapshot,base.world_to_view(),sidecar,medium.active() || options.object_media.active(),
-                options.light_threshold,
+                options.light_threshold,&light_attributes,
             );
             light_links = links;
             volume_lights = emitters;
             node_lights = properties;
             lights
         } else { Vec::new() };
+        if let Some((sun, world)) = extracted {
+            let direction = base.world_to_view().transform_vector3(sun.direction);
+            let shadow_half_angle = world.field("sun_angle").map_or(0.009_180_433, |v| v.float("")) * 0.5;
+            let casts_shadow = world.int("flag") & (1 << 4) != 0;
+            let light = Light { position: [0., 0., 0., 2.], direction: direction.extend(0.).to_array(),
+                power: sun.irradiance.extend(0.).to_array(),
+                auxiliary: [u8::from(casts_shadow) as f32, shadow_half_angle.tan(), 0., 0.] };
+            surface_lights.push(light);
+            node_lights.push(NodeLight::world_sun(&sun, shadow_half_angle));
+            if options.object_media.active() {
+                volume_lights.push(volume::VolumeLight { light, power: sun.irradiance,
+                    inverse_radius_squared: 0., shape_radius: 0., axis: [Vec3::ZERO; 2],
+                    half_size: Vec2::ZERO, spot_scale: Vec2::ONE, ellipse: false });
+            }
+        }
+        world_lights = surface_lights;
         (&world_lights[..],0,true)
     };
     drop(probe_setup);
@@ -810,6 +860,13 @@ pub(crate) fn render(
     let background = if sky_opacity == 0. || sky_visible { Vec4::ZERO }
         else { (if workbench { options.background } else { sky.radiance(Vec3::Z) }).extend(1.) };
     let peel = materials.iter().any(|material| material.diffuse[3] < 1.) || programs.iter().any(|program| program.translucent());
+    let dithered: Vec<_> = if peel && !workbench && !options.hash_stroke_alpha {
+        let ids = sidecar.material_ids();
+        let blended: rustc_hash::FxHashSet<_> = sidecar.blend().ids("MA")
+            .filter(|ma| ma.int("surface_render_method") == 1)
+            .filter_map(|ma| ids.get(&*ma.id_name()).copied()).collect();
+        material_ids.iter().map(|id| !blended.contains(id)).collect()
+    } else { Vec::new() };
     let xray = options.workbench.and_then(|look| look.xray).unwrap_or(1.);
     let workbench_shadow = options.workbench.and_then(|look| look.shadow.as_ref());
     let shadow_lights;
@@ -820,12 +877,10 @@ pub(crate) fn render(
         &shadow_lights[..]
     } else if workbench { &[] } else { lights };
     let inverse_view = base.world_to_view().inverse();
-    let stroke_hash_scale = options.hash_stroke_alpha.then(|| {
-        let log = (base.pixel_scale().min_element() / 0.1).log2();
-        Vec3::new(log.floor().exp2(),log.ceil().exp2(),log-log.floor())
-    });
+    let stroke_hash_scale = options.hash_stroke_alpha.then(|| alpha_hash_scale(base.pixel_scale().min_element() / 0.1));
     let shadow_setup = timings.phase(Phase::ShadowsSetup);
-    let shadows = shadows::Shadows::new(mesh,options.capture,inverse_view,materials,shadow_sources,options.groups,&light_links);
+    let shadows = shadows::Shadows::new(mesh,options.capture,inverse_view,materials,shadow_sources,options.groups,&light_links,
+        (!workbench).then_some(snapshot))?;
     drop(shadow_setup);
     let volume_lighting = volume::Lighting { lights:&volume_lights,shadows:shadows.as_ref(),ambient:probe,
         world_extinction:medium.extinction(),self_shadow:options.volume_self_shadow };
@@ -871,11 +926,11 @@ pub(crate) fn render(
     let (data_step,data_tap) = if film_filter.is_empty() { (0,(0,0)) } else { taa::data_tap(&film_filter) };
     let mut motion_blur = motion.as_ref().zip(options.shutter)
         .map(|(motion,(depth_scale,_,_))| (motion,depth_scale,motion::Blur::default()));
-    let film_gpu = motion_blur.is_none() && !has_volume && !sky_visible && !peel && workbench_shadow.is_none()
+    let film_gpu = panorama.is_none() && motion_blur.is_none() && !has_volume && !sky_visible && !peel && workbench_shadow.is_none()
         && options.workbench.is_none_or(|look| !look.needs_groups());
     // A filter of finite reach cannot pull any foreground from outside this
     // rectangle. At a clipped edge the omitted samples are all background.
-    let bounds = (count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
+    let bounds = (panorama.is_none() && count >= 128*1024 && !has_volume && !sky_visible && !peel && behind.is_none()
         && motion_blur.is_none() && options.aperture.is_none()
         && (!taa.is_empty() || !film_filter.is_empty())).then(|| {
         let (min,max) = base.bounds();
@@ -913,8 +968,9 @@ pub(crate) fn render(
     drop(device_setup);
     let bounded = bounds.filter(|_| device.is_none());
     let region = bounded.map_or(taa::Region::whole([width,height]),|(_,region)| region);
-    let mut film = if gpu_frame.is_some() { Vec::new() } else { vec![[0.; 4]; count] };
-    let mut film_weights = if workbench || gpu_frame.is_some() { Vec::new() } else { vec![0.;count] };
+    let streamed = panorama.is_some();
+    let mut film = if streamed || gpu_frame.is_some() { Vec::new() } else { vec![[0.; 4]; count] };
+    let mut film_weights = if streamed || workbench || gpu_frame.is_some() { Vec::new() } else { vec![0.;count] };
     let mut temp = if gpu_frame.is_some() || workbench && taa.is_empty() && !has_volume && !sky_visible && !peel {
         Vec::new()
     } else { vec![if bounded.is_some() { settings.background } else { [0.;4] };count] };
@@ -933,7 +989,7 @@ pub(crate) fn render(
     let frame = program::Frame { world:inverse_view, orthographic:matches!(camera.projection, Projection::Orthographic { .. }),
         material_index:0., vertex:false, attributes:attributes.as_ref(), lighting };
     let captured_light = |scratch: &mut program::Scratch, geometry: &CaptureGeometry, reflector: &probe::Reflection, ray: &probe::CaptureRay| {
-        let environment = if env_lighting { sky.radiance(ray.direction) } else { probe };
+        let environment = if env_lighting { sky.indirect_radiance(ray.direction) } else { probe };
         let visible = |index: u32| reflector.contains(options.groups[mesh.faces[index as usize].material as usize]);
         let Some(hit) = geometry.first_hit(ray,visible) else { return environment; };
         let index = hit.triangle as usize;
@@ -1252,7 +1308,7 @@ pub(crate) fn render(
                 let n = inverse_view.transform_vector3(normal);
                 let diffuse = irradiance.iter().find_map(|grid| grid.sample(p,n)).unwrap_or(probe);
                 let evaluate_direction = |scratch: &mut program::Scratch,direction| {
-                    let environment = if env_lighting { sky.radiance(direction) } else { probe };
+                    let environment = if env_lighting { sky.indirect_radiance(direction) } else { probe };
                     if let Some(geometry) = capture
                         && let Some((reflector,ray)) = reflections.iter().find_map(|reflector| {
                             reflector.ray(p,n,direction).map(|ray| (reflector,ray))
@@ -1310,22 +1366,24 @@ pub(crate) fn render(
                         } else { irradiance.iter().find_map(|grid| grid.sample(p,-n)).unwrap_or(probe) };
                         correction += indirect*translucency;
                     }
-                    let (exit,interface,view) = refraction::far_interface(normal,eye,ior,roughness,refractive_distance,slab);
-                    let eta = if refractive_distance == 0. { ior.recip() } else { ior };
-                    for (light_index,light) in lights.iter().enumerate() {
-                        let (direction,attenuation) = incident(light,point);
-                        if attenuation == 0. { continue; }
-                        let diffuse = if sphere { 0.25/PI } else { (-normal.dot(direction)).max(0.)/PI };
-                        let glossy = if refraction == Vec3::ZERO { 0. } else {
-                            refraction::direct(interface,view,direction,ior,eta,roughness)
-                        };
-                        let color = translucency*diffuse + refraction*glossy;
+                    let ltc = (refraction != Vec3::ZERO).then(|| {
+                        let (_,interface,view) = refraction::far_interface(normal,eye,ior,roughness,refractive_distance,slab);
+                        let eta = if refractive_distance == 0. { ior.recip() } else { ior };
+                        ltc_light::Ltc::transmission(interface,view,ior,eta,roughness)
+                    });
+                    for (light_index,(light,shape)) in lights.iter().zip(&node_lights).enumerate() {
+                        let glossy = ltc.as_ref().map_or(Vec3::ZERO, |ltc| shape.refracted(light,point,ltc)) * refraction;
+                        let mut color = glossy;
+                        if translucency != Vec3::ZERO {
+                            let (direction,attenuation) = incident(light,point);
+                            let diffuse = if sphere { 0.25/PI } else { (-normal.dot(direction)).max(0.)/PI };
+                            color += translucency*diffuse*rgb(light.power)*attenuation;
+                        }
                         if color == Vec3::ZERO { continue; }
                         if shadows.as_ref().is_some_and(|shadows| {
                             shadows.transmission_blocked(slot,point,normal,light,light_index,distance,pass_step.unwrap_or(0))
                         }) { continue; }
-                        let power = if exit == Vec3::ZERO { attenuation } else { incident(light,point+exit).1 };
-                        correction += color*rgb(light.power)*power;
+                        correction += color;
                     }
                 }
                 material.emission = (rgb(material.emission)+correction).extend(material.emission[3]).to_array();
@@ -1390,6 +1448,7 @@ pub(crate) fn render(
         let offset = jitter.or(filter).map_or_else(|| if i == 0 { Vec2::ZERO } else {
             Vec2::new(radical_inverse(i, 2), radical_inverse(i, 3)) - Vec2::splat(0.5)
         }, |sample| sample.offset);
+        let offset = if panorama.is_some() { -panorama::face_offset(first_sample + i) } else { offset };
         // The primary data sample remains available on the CPU for exact
         // depth and coverage. Other samples can stay on the device.
         if i!=data_step && let Some(frame) = &mut gpu_frame
@@ -1509,7 +1568,8 @@ pub(crate) fn render(
                 weights.fill(0.);
                 optical.fill((Vec3::ONE,options.volume_range[0]));
                 draw(&samples,&varyings,&pixels,&mut layer,&mask,screen,Some(i),back,None,i)?;
-                let hash_noise = stroke_hash_scale.map_or(0.,|_| radical_inverse(i+1,7));
+                let hash_noise = radical_inverse(first_sample+i+1,7);
+                if !streamed && i == data_step && dithered.contains(&true) { depth.resize(count, f32::INFINITY); }
                 let mut fold = |hits: &[Surface], layer: &[[f32;4]], out: &mut [[f32;4]], limits: &mut [f32], weights: &mut [f32]| {
                     let mut remaining = false;
                     for (p,hit) in hits.iter().enumerate() {
@@ -1517,16 +1577,37 @@ pub(crate) fn render(
                         limits[p] = f32::NEG_INFINITY;
                         if !lease.is_finite() { continue; }
                         let mut pixel = Vec4::from_array(layer[p]);
-                        if let Some(scale) = stroke_hash_scale && pixel.w < 1. {
-                            let position = inverse_view.transform_point3(Vec3::from_array(hit.view));
-                            if pixel.w <= 0. || 1.-pixel.w > stroke_alpha_threshold(position,scale,hash_noise) {
-                                limits[p] = lease;
-                                remaining = true;
-                                continue;
+                        if pixel.w < 1. {
+                            let scale = stroke_hash_scale.or_else(|| {
+                                if !dithered.get(hit.material as usize).copied().unwrap_or(false) { return None; }
+                                let pos = Vec3::from_array(hit.view);
+                                let normal = Vec3::from_array(hit.normal);
+                                let (x,y) = (p % width,p / width);
+                                let footprint = |x,y| {
+                                    let (origin, ray) = raster.view_ray(x,y,offset);
+                                    let origin = origin + delta;
+                                    let facing = ray.dot(normal);
+                                    if facing == 0. { return 0.; }
+                                    let adjacent = origin + ray * ((pos - origin).dot(normal) / facing);
+                                    (adjacent-pos).length()
+                                };
+                                let derivative = footprint(x+1,y).max(footprint(x,y+1));
+                                Some(alpha_hash_scale(if derivative > 0. { (0.1*derivative).recip() } else { 1. }))
+                            });
+                            if let Some(scale) = scale {
+                                let position = inverse_view.transform_point3(Vec3::from_array(hit.view));
+                                if pixel.w <= 0. || 1.-pixel.w > alpha_threshold(position,scale,hash_noise) {
+                                    limits[p] = lease;
+                                    remaining = true;
+                                    continue;
+                                }
+                                pixel = (pixel.truncate()/pixel.w).extend(1.);
                             }
-                            pixel = (pixel.truncate()/pixel.w).extend(1.);
                         }
                         let alpha = pixel.w;
+                        if i == data_step && let Some(z) = depth.get_mut(p) && z.is_infinite() && alpha > 0. {
+                            *z = hit.axial_depth();
+                        }
                         let dst = Vec4::from_array(out[p]);
                         let trans = 1. - dst.w;
                         if alpha < 1. && let Some((_,_,plane)) = &mut transparent_pass {
@@ -1637,7 +1718,9 @@ pub(crate) fn render(
                     |index,surface| velocity(motion,index,surface,offset));
             }
             let _phase = timings.phase(Phase::Filter);
-            if let Some(filter) = filter {
+            if let Some(sink) = panorama.as_deref_mut() {
+                sink.add(first_sample+i, -offset, &temp, &samples);
+            } else if let Some(filter) = filter {
                 filter.add_film(&mut film,&mut film_weights,&temp,width,height,options.exposure,region);
             } else if let Some(jitter) = jitter {
                 jitter.add(&mut film,&mut temp,width,height,region);
@@ -1645,8 +1728,12 @@ pub(crate) fn render(
                 for (dst,src) in film.as_flattened_mut().iter_mut().zip(temp.as_flattened()) { *dst += *src; }
             }
         }
-        if i == data_step {
-            depth = taa::Sample::shift(&samples,data_tap,crop.map_or(width,|region| region.size()[0]),|s| s.axial_depth());
+        if i == data_step && !streamed {
+            if depth.is_empty() {
+                depth = taa::Sample::shift(&samples,data_tap,crop.map_or(width,|region| region.size()[0]),|s| s.axial_depth());
+            } else if data_tap != (0,0) {
+                depth = taa::Sample::shift(&depth,data_tap,width,std::convert::identity);
+            }
         }
     }
     if let Some(frame) = gpu_frame {
@@ -1656,7 +1743,7 @@ pub(crate) fn render(
             film = crop.expand(width,height,&film,clear);
             depth = crop.expand(width,height,&depth,f32::INFINITY);
         }
-    } else if !film_filter.is_empty() {
+    } else if !film_filter.is_empty() && !streamed {
         for y in region.min[1]..region.max[1] {
             let row = y*width+region.min[0]..y*width+region.max[0];
             for (pixel,weight) in film[row.clone()].iter_mut().zip(&film_weights[row]) {

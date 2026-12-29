@@ -14,7 +14,7 @@ pub(crate) use constraints::{evaluate_constraint_object, object_solver_inverse, 
 pub mod alembic;
 mod alembic_particles;
 pub use alembic_particles::{AlembicParticle, particle_export};
-mod coordinates;
+pub(crate) mod coordinates;
 pub(crate) mod exact_geometry;
 mod corner_uv;
 pub use corner_uv::remap_corners_uv;
@@ -3358,7 +3358,7 @@ fn render_fps(render: ba_blend::Value<'_>) -> [u32; 2] {
     }
 }
 
-fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
+pub(crate) fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
     blend
         .ids("GLOB")
         .next()
