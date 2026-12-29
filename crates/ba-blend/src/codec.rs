@@ -99,7 +99,7 @@ pub struct NameIndex {
 /// put only changed names (including deletions) in the persistent map.
 #[derive(Clone)]
 struct ByName {
-    base: Arc<HashMap<String, NameEntries>>,
+    base: Arc<HashMap<Box<str>, NameEntries>>,
     changes: CowMap<String, Option<NameEntries>>,
     len: usize,
 }
@@ -225,12 +225,24 @@ impl NameIndex {
 
     fn ensure(inner: &mut NameInner, file: &Blend<'_>, key: [u8; 2]) {
         inner.names.entry(key).or_insert_with(|| {
-            let mut base = HashMap::<String, NameEntries>::new();
-            file.visit_index_rows([key[0], key[1], 0, 0], |value| {
-                let identity = IdName::from_value(value);
+            let code = [key[0], key[1], 0, 0];
+            let mut base = HashMap::<Box<str>, NameEntries>::with_capacity(file.id_rows_count(code));
+            let mut lib_field = None;
+            file.visit_index_rows(code, |value| {
+                let sdna = value.sdna();
+                let (record, offset) = lib_field.get_or_insert((sdna, None));
+                if *record != sdna || offset.is_none() {
+                    *record = sdna;
+                    *offset = value.path_offset(if value.ty() == "ID" { "lib" } else { "id.lib" })
+                        .and_then(|(offset, pointer)| pointer.then_some(offset));
+                }
+                let identity = IdName::from_value_with_local(value, offset.map_or_else(
+                    || value.ptr(if value.ty() == "ID" { "lib" } else { "id.lib" }) == 0,
+                    |offset| value.ptr_at(offset) == 0,
+                ));
                 for (name, entry) in identity.entries(value.old()) {
                     use std::collections::hash_map::Entry;
-                    match base.entry(name.to_owned()) {
+                    match base.entry(Box::from(name)) {
                         Entry::Vacant(slot) => { slot.insert(NameEntries::One(entry)); }
                         Entry::Occupied(mut slot) => slot.get_mut().push(entry),
                     }
@@ -479,13 +491,18 @@ struct IdName<'a> {
 
 impl<'a> IdName<'a> {
     fn from_value(value: Value<'a>) -> Self {
+        let local = value.ptr(if value.ty() == "ID" { "lib" } else { "id.lib" }) == 0;
+        Self::from_value_with_local(value, local)
+    }
+
+    fn from_value_with_local(value: Value<'a>, local: bool) -> Self {
         let name = value.id_name();
         let placeholder = value.ty() == "ID";
         let label = if placeholder { value.string("name") } else { name };
         Self {
             name: Cow::Borrowed(name),
             placeholder_label: (placeholder && label != name).then_some(Cow::Borrowed(label)),
-            local: value.ptr(if placeholder { "lib" } else { "id.lib" }) == 0,
+            local,
         }
     }
 
@@ -945,6 +962,28 @@ pub struct SharedDataRun {
     pub payload: BlockPayload,
 }
 
+/// Packed, same-length replacements produced by changing a scalar field on
+/// `Base` DATA owned by a Scene. The source revision guarantees that
+/// the copied pointers still match the destination when the edit is applied.
+pub struct BaseFlagColumn {
+    owner: u64,
+    source: (u64, u64),
+    rows: Vec<(u64, usize)>,
+    payload: BlockPayload,
+    stride: usize,
+}
+
+impl BaseFlagColumn {
+    pub fn addresses(&self) -> impl ExactSizeIterator<Item = (u64, u64)> + '_ {
+        self.rows.iter().map(|&(old, _)| (self.owner, old))
+    }
+
+    pub fn replacements(&self) -> impl Iterator<Item = (u64, u64, &[u8])> + '_ {
+        self.addresses().zip(self.payload.chunks_exact(self.stride))
+            .map(|((owner, old), bytes)| (owner, old, bytes))
+    }
+}
+
 /// Incremental structural and payload edit applied to a [`Blend`] in O(|delta|)
 /// time without copying untouched blocks or flattening the `.blend` buffer.
 #[derive(Default)]
@@ -961,6 +1000,8 @@ pub struct BlockDelta {
     pub changed_data: Vec<(u64, u64, Vec<u8>)>,
     /// Same-length DATA replacements, retaining shared backing or sparse pages.
     pub shared_data: Vec<(u64, u64, BlockPayload)>,
+    /// Scalar replacements validated against the document that produced them.
+    pub base_flags: Option<BaseFlagColumn>,
     /// Dense, address-ordered DATA updates. Every record gets the same payload.
     pub shared_data_runs: Vec<SharedDataRun>,
     /// Mesh IDs created by copying an existing local, shape-key-free mesh.
@@ -977,6 +1018,7 @@ impl BlockDelta {
             && self.changed_ids.is_empty()
             && self.changed_data.is_empty()
             && self.shared_data.is_empty()
+            && self.base_flags.is_none()
             && self.shared_data_runs.is_empty()
     }
 }
@@ -1000,6 +1042,7 @@ impl EditHistory {
         const MAX_BLOCKS_PER_EDIT: usize = 256;
         let count = delta.added.len() + delta.deleted_ids.len() + delta.deleted_data.len()
             + delta.changed_ids.len() + delta.changed_data.len() + delta.shared_data.len()
+            + delta.base_flags.as_ref().map_or(0, |column| column.rows.len())
             + delta.shared_data_runs.iter().map(|run| run.rows).sum::<usize>();
         let parent = std::mem::replace(&mut self.revision, revision);
         if delta.added.iter().any(|block| {
@@ -1017,6 +1060,7 @@ impl EditHistory {
             owners.extend(delta.deleted_data.iter().map(|&(id, _)| id));
             owners.extend(delta.changed_data.iter().map(|&(id, _, _)| id));
             owners.extend(delta.shared_data.iter().map(|&(id, _, _)| id));
+            owners.extend(delta.base_flags.iter().map(|column| column.owner));
             owners.extend(delta.shared_data_runs.iter().map(|run| run.owner));
             owners.extend(delta.added.iter().map(|block| block.owner.unwrap_or(block.old)));
             owners.sort_unstable();
@@ -1031,6 +1075,9 @@ impl EditHistory {
         blocks.extend(delta.deleted_data.iter().map(|&(id, old)| (id, Some(old), true)));
         blocks.extend(delta.changed_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
         blocks.extend(delta.shared_data.iter().map(|&(id, old, _)| (id, Some(old), false)));
+        blocks.extend(delta.base_flags.iter().flat_map(|column| {
+            column.addresses().map(|(id, old)| (id, Some(old), false))
+        }));
         blocks.extend(delta.shared_data_runs.iter().flat_map(|run| {
             (0..run.rows).map(|i| (run.owner, Some(run.first + i as u64 * 8), false))
         }));
@@ -1527,6 +1574,75 @@ impl<'a> Blend<'a> {
         }
     }
 
+    /// Stage packed Base flag edits. Masked selection updates leave the
+    /// independently evaluated flags on the same record unchanged.
+    pub fn base_flag_column(
+        &self, owner: u64, field: &str, selection_only: bool, changes: impl Iterator<Item = (u64, u64)>,
+    ) -> Result<Option<BaseFlagColumn>> {
+        let mut changes = changes.peekable();
+        let Some(&(first, _)) = changes.peek() else { return Ok(None); };
+        let source = self.global_raw(owner).filter(|block| block.code == *b"SC\0\0")
+            .ok_or(Error::Invalid("Base flags need a Scene owner"))?;
+        let sdna = self.dna.find("Base").ok_or(Error::Invalid("missing Base SDNA"))?;
+        let pos = (source.start & OVERLAY_START_BIT == 0).then(|| self.layout.owner_pos(source.start)).flatten();
+        let overlay = self.overlay.as_deref().filter(|ov| ov.structural);
+        let resolve = |old| {
+            let block = match pos {
+                Some(pos) => {
+                    if let Some(entry) = overlay.and_then(|ov| ov.data_entry(owner, old)) {
+                        Some(&entry.block)
+                    } else if overlay.is_some_and(|ov| ov.deleted_data.contains(&(owner, old))) {
+                        None
+                    } else {
+                        self.layout.data_in_owner(pos, old, self.layout.unique_data.get(old)?)
+                    }
+                }
+                None => self.local_data_raw(source.start, old),
+            }?;
+            (block.sdna == sdna).then_some(block)
+        };
+        let first = resolve(first).ok_or(Error::Invalid("invalid Base DATA for flag edit"))?;
+        let stride = first.len;
+        let field = self.dna.field(sdna, field)
+            .filter(|field| !field.pointer && field.count == 1 && matches!(field.size, 1 | 2 | 4 | 8)
+                && self.dna.find(self.dna.type_name(field.ty)).is_none())
+            .ok_or(Error::Invalid("invalid Base flag SDNA"))?;
+        let little = self.header.endian == crate::Endian::Little;
+        let (offset, size) = if selection_only {
+            (field.offset + if little { 0 } else { field.size - 1 }, 1)
+        } else {
+            (field.offset, field.size)
+        };
+        let range = offset..offset + size;
+        let mut rows = Vec::new();
+        let mut payload = Vec::new();
+        for (row, (old, flag)) in changes.enumerate() {
+            let block = if row == 0 { first } else {
+                resolve(old).filter(|block| block.len == stride)
+                    .ok_or(Error::Invalid("invalid Base DATA for flag edit"))?
+            };
+            let current = self.payload_raw(block);
+            let word = current.get(range.clone()).ok_or(Error::Invalid("Base flag outside DATA"))?;
+            let write = if selection_only {
+                (u64::from(word[0] & !1) | (flag & 1)).to_le_bytes()
+            } else if little {
+                flag.to_le_bytes()
+            } else {
+                (flag << (64 - 8 * size)).to_be_bytes()
+            };
+            if word != &write[..size] {
+                let start = payload.len();
+                payload.extend_from_slice(current);
+                payload[start + offset..start + range.end].copy_from_slice(&write[..size]);
+                rows.push((old, block.start));
+            }
+        }
+        Ok((!rows.is_empty()).then(|| BaseFlagColumn {
+            owner, source: (self.base_revision, self.edit_history.revision),
+            rows, payload: payload.into(), stride,
+        }))
+    }
+
     /// Return a new `Blend<'static>` with `delta` applied via copy-on-write,
     /// leaving `self` untouched.
     pub fn with_delta(&self, delta: BlockDelta) -> Result<Blend<'static>> {
@@ -1552,6 +1668,11 @@ impl<'a> Blend<'a> {
         }
 
         // Validate everything before mutating `self.overlay` or cached views.
+        if delta.base_flags.as_ref().is_some_and(|column| {
+            column.source != (self.base_revision, self.edit_history.revision)
+        }) {
+            return Err(Error::Invalid("Base flags were staged against a different revision"));
+        }
         let mut new_ids: HashSet<u64> = HashSet::new();
         for spec in &delta.added {
             let probe = Block {
@@ -1693,6 +1814,9 @@ impl<'a> Blend<'a> {
         for (old, _, _) in &delta.shared_data {
             revisions.insert(*old, revision);
         }
+        if let Some(column) = &delta.base_flags {
+            revisions.insert(column.owner, revision);
+        }
         for run in &delta.shared_data_runs {
             revisions.insert(run.owner, revision);
         }
@@ -1713,6 +1837,22 @@ impl<'a> Blend<'a> {
         let ov = Arc::make_mut(ov_arc);
         if has_structural {
             ov.structural = true;
+        }
+        if let Some(column) = delta.base_flags {
+            // The constructor changed only a scalar in a Scene-owned record.
+            // Publish before generic replacements so they still compare pointers
+            // against the exact payload preceding each of those edits.
+            for (row, (_, start)) in column.rows.into_iter().enumerate() {
+                let offset = row * column.stride;
+                let payload = column.payload.slice(offset..offset + column.stride).unwrap();
+                if start & OVERLAY_START_BIT != 0 {
+                    if let Some(Some(entry)) = ov.added.get_mut(start & !OVERLAY_START_BIT) {
+                        entry.payload = payload;
+                    }
+                } else {
+                    ov.base_overrides.insert(start, payload);
+                }
+            }
         }
 
         for id_old in delta.deleted_ids {
@@ -2746,6 +2886,22 @@ impl<'a> Blend<'a> {
         self.global_raw(old).map(BlockMeta::from)
     }
 
+    /// Relative serialized order of a top-level ID without rebuilding the block
+    /// directory. The second component distinguishes IDs at the append point.
+    pub fn id_order_key(&self, old: u64) -> Option<(usize, usize)> {
+        let block = self.global_raw(old)?;
+        Some(if block.start & OVERLAY_START_BIT == 0 {
+            (block.start, 0)
+        } else {
+            (self.layout.added_before - 1, (block.start & !OVERLAY_START_BIT) + 1)
+        })
+    }
+
+    /// Whether this ID is present only in the edit overlay.
+    pub fn id_is_added(&self, old: u64) -> bool {
+        self.overlay.as_ref().is_some_and(|ov| ov.added_ids.contains_key(&old))
+    }
+
     /// O(1) payload lookup for a tracked top-level ID block.
     pub fn id_payload(&self, old: u64) -> Option<&[u8]> {
         Some(self.payload_raw(self.global_raw(old)?))
@@ -3132,21 +3288,24 @@ impl<'a> Blend<'a> {
         })
     }
 
+    fn id_rows_count(&self, key: [u8; 4]) -> usize {
+        if key == *b"DATA" {
+            return self.layout.blocks.iter().filter(|b| b.code == *b"DATA").count();
+        }
+        let total = self.layout.id_indices(key).len();
+        self.overlay.as_ref().map_or(total, |ov| {
+            total - ov.deleted_ids_by_code.get(&key).copied().unwrap_or(0)
+                + ov.added_ids_by_code.get(&key).map_or(0, OrdSet::len)
+        })
+    }
+
     /// Number of ID blocks `ids(code)` visits, without visiting them.
     pub fn id_count(&self, code: &str) -> usize {
         let mut key = [0; 4];
         match key.get_mut(..code.len()) {
             Some(dst) if !code.is_empty() => {
                 dst.copy_from_slice(code.as_bytes());
-                let key = id_code(key);
-                if key == *b"DATA" {
-                    return self.layout.blocks.iter().filter(|b| b.code == *b"DATA").count();
-                }
-                let total = self.layout.id_indices(key).len();
-                self.overlay.as_ref().map_or(total, |ov| {
-                    total - ov.deleted_ids_by_code.get(&key).copied().unwrap_or(0)
-                        + ov.added_ids_by_code.get(&key).map_or(0, OrdSet::len)
-                })
+                self.id_rows_count(id_code(key))
             }
             _ => 0,
         }

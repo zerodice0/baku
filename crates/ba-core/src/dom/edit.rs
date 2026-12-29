@@ -95,7 +95,7 @@ pub(super) struct Edit<'a> {
     pose_driver_only: bool,
     default_materials: Vec<u64>,
     appended_data: Vec<AddedBlockSpec>,
-    column_data: Vec<(u64, u64, BlockPayload)>,
+    base_flags: Option<ba_blend::codec::BaseFlagColumn>,
     shared_data_runs: Vec<SharedDataRun>,
     added: Vec<Key>,
     deleted: HashSet<Key>,
@@ -134,7 +134,7 @@ impl<'a> Edit<'a> {
             pose_driver_only: false,
             default_materials: Vec::new(),
             appended_data: Vec::new(),
-            column_data: Vec::new(),
+            base_flags: None,
             shared_data_runs: Vec::new(),
             added: Vec::new(),
             deleted: HashSet::default(),
@@ -618,73 +618,16 @@ impl<'a> Edit<'a> {
             .ok_or_else(|| ShimError::range("field outside block"))
     }
 
-    /// Patch a scalar column. The explicit selection bit mask leaves all other
-    /// authored and evaluated bits alone, even when the two records differ.
-    pub(super) fn flag_column(&mut self, owner: u64, changes: &[(u64, bool)], field: &str) -> Result<()> {
-        self.scalar_data_column(owner, changes, field, true, |value| u64::from(value))
+    /// Preserve the other authored and evaluated Base flags during selection.
+    pub(super) fn flag_column(&mut self, owner: u64, changes: &[(u64, bool)]) -> Result<()> {
+        self.base_flags = self.file.base_flag_column(owner, "flag", true,
+            changes.iter().map(|&(old, flag)| (old, u64::from(flag))))?;
+        Ok(())
     }
 
     pub(super) fn word_column(&mut self, owner: u64, changes: &[(u64, i64)], field: &str) -> Result<()> {
-        self.scalar_data_column(owner, changes, field, false, |value| value as u64)
-    }
-
-    fn scalar_data_column<T: Copy>(
-        &mut self, owner: u64, changes: &[(u64, T)], field: &str, low_bit: bool,
-        raw_value: impl Fn(T) -> u64,
-    ) -> Result<()> {
-        let Some(&(first, _)) = changes.first() else { return Ok(()); };
-        let first = self.block(Key::data(owner, first))?;
-        let layout = self.file.dna().field(first.sdna, field)
-            .ok_or_else(|| ShimError::missing(format!("unknown SDNA field {field}")))?;
-        if layout.size == 0 || layout.size > 8 || layout.pointer {
-            return Err(ShimError::invalid(format!("invalid scalar field {field}")));
-        }
-        let little = self.file.header().endian == Endian::Little;
-        let size = if low_bit { 1 } else { layout.size };
-        let offset = layout.offset + if low_bit && !little { layout.size - 1 } else { 0 };
-        let range = offset..offset + size;
-        let encode = |current: &[u8], value: T| {
-            let value = raw_value(value);
-            if low_bit {
-                (u64::from(current[0] & !1) | value).to_le_bytes()
-            } else if little {
-                value.to_le_bytes()
-            } else {
-                (value << (64 - 8 * size)).to_be_bytes()
-            }
-        };
-        // Bulk view edits visit each Base once, then can only change the
-        // separate active-Base pointer. The replacement rows can go straight
-        // to the delta rather than through the random-access staging maps.
-        let mut rows = Vec::new();
-        let mut bases = Vec::new();
-        for &(base, value) in changes {
-            let block = self.file.local_block_meta(owner, base)
-                .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
-            if block.sdna != first.sdna || block.len != first.len {
-                return Err(ShimError::invalid("scalar column blocks have different layouts"));
-            }
-            let current = self.file.local_payload(owner, base)
-                .ok_or_else(|| ShimError::removed("missing owned DATA"))?;
-            let field_bytes = current.get(range.clone())
-                .ok_or_else(|| ShimError::range("field outside block"))?;
-            let next = encode(field_bytes, value);
-            if field_bytes == &next[..size] {
-                continue;
-            }
-            let start = rows.len();
-            rows.extend_from_slice(current);
-            rows[start + offset..start + range.end].copy_from_slice(&next[..size]);
-            bases.push(base);
-        }
-        if !bases.is_empty() {
-            let rows = BlockPayload::from(rows);
-            self.column_data.reserve(bases.len());
-            self.column_data.extend(bases.into_iter().enumerate().map(|(row, base)| {
-                let start = row * first.len;
-                (owner, base, rows.slice(start..start + first.len).unwrap())
-            }));
-        }
+        self.base_flags = self.file.base_flag_column(owner, field, false,
+            changes.iter().map(|&(old, flag)| (old, flag as u64)))?;
         Ok(())
     }
 
@@ -935,11 +878,19 @@ impl<'a> Edit<'a> {
         Ok(next.into_bytes(ba_blend::Compression::Raw)?)
     }
 
-    pub(super) fn finish_meta(mut self) -> Result<EditFinish> {
+    pub(super) fn finish_meta(self) -> Result<EditFinish> {
+        self.finish_meta_with_view(false)
+    }
+
+    pub(super) fn finish_view_meta(self) -> Result<EditFinish> {
+        self.finish_meta_with_view(true)
+    }
+
+    fn finish_meta_with_view(mut self, view_only: bool) -> Result<EditFinish> {
         let mut delta = BlockDelta {
             mesh_copies: std::mem::take(&mut self.mesh_copies),
             default_materials: std::mem::take(&mut self.default_materials),
-            shared_data: std::mem::take(&mut self.column_data),
+            base_flags: self.base_flags.take(),
             shared_data_runs: std::mem::take(&mut self.shared_data_runs),
             ..Default::default()
         };
@@ -995,7 +946,9 @@ impl<'a> Edit<'a> {
             deleted.push(key);
         }
 
-        changed_keys.extend(delta.shared_data.iter().map(|&(owner, old, _)| Key::data(owner, old)));
+        if !view_only && let Some(column) = &delta.base_flags {
+            changed_keys.extend(column.addresses().map(|(owner, old)| Key::data(owner, old)));
+        }
         let remaining_changed = std::mem::take(&mut self.changed);
         for (key, data) in remaining_changed {
             if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
@@ -1034,13 +987,14 @@ impl<'a> Edit<'a> {
         let only_ids = deleted.is_empty()
             && delta.changed_data.is_empty()
             && delta.shared_data.is_empty()
+            && delta.base_flags.is_none()
             && delta.shared_data_runs.is_empty();
         let modifier = |ty: &str| matches!(ty, "SubsurfModifierData" | "BevelModifierData" | "SolidifyModifierData"
             | "EdgeSplitModifierData" | "SmoothModifierData" | "DecimateModifierData" | "TriangulateModifierData"
             | "WeightedNormalModifierData" | "WeldModifierData" | "DisplaceModifierData"
             | "MirrorModifierData" | "ArrayModifierData" | "SimpleDeformModifierData");
         // Only records of stack-local modifiers and the owner list may change.
-        let local_modifier_only = deleted.is_empty() && delta.shared_data.is_empty()
+        let local_modifier_only = deleted.is_empty() && delta.shared_data.is_empty() && delta.base_flags.is_none()
             && delta.shared_data_runs.is_empty() && (!added.is_empty() || !delta.changed_data.is_empty())
             && delta.added.iter().all(|b| b.owner.is_some()
                 && self.file.dna().structure(b.sdna).is_some_and(|ty| modifier(&ty.name)))
@@ -1102,7 +1056,8 @@ impl<'a> Edit<'a> {
                 old[cursor..] == bytes[cursor..]
             });
         let pose_transforms_only = self.pose_driver_only || deleted.is_empty() && added.is_empty()
-            && delta.changed_ids.is_empty() && delta.shared_data.is_empty() && delta.shared_data_runs.is_empty()
+            && delta.changed_ids.is_empty() && delta.shared_data.is_empty()
+            && delta.base_flags.is_none() && delta.shared_data_runs.is_empty()
             && !delta.changed_data.is_empty()
             && delta.changed_data.iter().all(|(owner, old, bytes)| {
                 Key::data(*owner, *old).value(self.file).is_ok_and(|value| {
@@ -1110,7 +1065,7 @@ impl<'a> Edit<'a> {
                         ["loc", "eul", "quat", "rotAxis", "rotAngle", "size", "rotmode"])
                 })
             });
-        let plain_objects = if object_transforms_only || pose_transforms_only || object_names_only || local_modifier_only {
+        let plain_objects = if view_only || object_transforms_only || pose_transforms_only || object_names_only || local_modifier_only {
             None
         } else {
             plain_object_changes(self.file, &delta, &self.ops)
@@ -1200,6 +1155,12 @@ fn plain_object_changes(file: &Blend<'_>, delta: &BlockDelta, ops: &[CacheOp]) -
             (a ^ b) & if i == hidden_byte { !1 } else { u8::MAX } == 0
         }).then_some(base.ptr("object"))
     };
+    if let Some(column) = &delta.base_flags {
+        for (owner, old, payload) in column.replacements() {
+            let base = Key::data(owner, old).value(file).ok()?;
+            objects.push(base_hidden_only(base, &mut payload.iter().copied())?);
+        }
+    }
     for (owner, old, payload) in &delta.shared_data {
         if mesh(*owner) {
             meshes.push(*owner);

@@ -24,6 +24,10 @@ impl UserCounts {
             .or_else(|| self.first.get().filter(|&&(key, _)| key == old).map(|&(_, count)| count))
     }
 
+    pub(super) fn has_cached(&self, old: u64) -> bool {
+        self.cached(old).is_some()
+    }
+
     pub(super) fn exact(&self, file: &Blend<'_>, old: u64) -> i64 {
         if let Some(count) = self.cached(old) { return count; }
         if self.first.get().is_none() {

@@ -4032,7 +4032,7 @@ impl NativeEngine {
         ) -> Result<edit::EditFinish> {
             let mut edit = Edit::with_next(sidecar.blend(), None, next_addr);
             stage(&mut edit)?;
-            edit.finish_meta()
+            edit.finish_view_meta()
         }
 
         if let Some(resolved) = self.doc.tracking_result() {
@@ -4099,7 +4099,7 @@ impl NativeEngine {
             return Ok(());
         }
         self.edit_view_state_indexed(|edit| {
-            edit.flag_column(layer.owner(), changes, "flag")?;
+            edit.flag_column(layer.owner(), changes)?;
             if let Some(active) = active && edit.value(layer.key)?.ptr("basact") != active {
                 edit.ptr(layer.key, "basact", active)?;
             }
