@@ -112,7 +112,7 @@ pub(super) fn update_scene_bases(
 
 impl NativeEngine {
     fn single_data_needs_copy(&self, id: Handle) -> Result<bool> {
-        Ok(self.value(id)?.ptr("id.lib") != 0 || self.doc.id_users(id.old()) > 1)
+        Ok(self.value(id)?.ptr("id.lib") != 0 || self.doc.has_id_users(id.old(), 2))
     }
 
     /// Copy an ID and the actions bound to its own or its embedded node tree's animation.

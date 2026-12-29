@@ -1833,10 +1833,13 @@ impl NativeEngine {
         let libraries = replacements.values().filter_map(|&id| self.document().get(id))
             .map(|id| id.ptr("id.lib")).filter(|&old| old != 0).collect();
         self.resync_library_overrides(&libraries)?;
-        let unused: Vec<_> = replacements.keys().copied().filter(|&old| self.doc.id_users_computed(old) == 0
-            && !self.document().id_referrers().of(old).iter().any(|hit| {
-                self.document().get(hit.owner).is_some_and(|v| v.ptr("id.lib") != 0 || v.ptr("lib") != 0)
-            })).collect();
+        let unused: Vec<_> = replacements.keys().copied().filter(|&old| {
+            let users = self.doc.users_cache.all(self.document());
+            users.get(&old).copied().unwrap_or(0) == 0
+                && !self.document().id_referrers().of(old).iter().any(|hit| {
+                    self.document().get(hit.owner).is_some_and(|v| v.ptr("id.lib") != 0 || v.ptr("lib") != 0)
+                })
+        }).collect();
         self.edit(|edit| {
             for id in unused { edit.delete(Key::id(id))?; }
             Ok(())

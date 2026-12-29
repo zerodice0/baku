@@ -235,7 +235,7 @@ impl NativeEngine {
         if all {
             for &old in &ordered {
                 let h = self.handle(Key::id(old))?;
-                if self.kind(h)? == Kind::Object && self.doc.id_users(old) == 0 { instances.push(old); }
+                if self.kind(h)? == Kind::Object && self.doc.bulk_id_users(old) == 0 { instances.push(old); }
             }
         }
         let mut replacements = HashMap::new();

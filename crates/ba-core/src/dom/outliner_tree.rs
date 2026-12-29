@@ -948,7 +948,7 @@ impl<'a> Builder<'a> {
                     let field = |name, nested| v.int(if v.ty() == "ID" { name } else { nested });
                     let fake = i64::from(field("flag", "id.flag") & (1 << 9) != 0);
                     let tag = field("tag", "id.tag");
-                    let users = engine.doc.id_users(v.old()) - fake;
+                    let users = engine.doc.bulk_id_users(v.old()) - fake;
                     users <= i64::from(tag & (1 << 5) != 0 || tag & (1 << 4) != 0 && users == 1)
                 } else {
                     id_library(v) == 0 && v.follow("id.override_library").is_some_and(|over| over.ptr("reference") != 0 &&
