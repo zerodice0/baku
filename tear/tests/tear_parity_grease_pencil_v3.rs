@@ -230,7 +230,7 @@ fn ink(e: &NativeEngine) -> Vec<[f32; 4]> {
     let mut out = RenderOutput {
         width: 128, height: 128, rgba: Vec::new(), linear: vec![[0.; 4]; 128 * 128],
         depth: vec![f32::INFINITY; 128 * 128], frame: e.frame(), revision: 0,
-        samples: 0, render_ms: 0., elapsed_ms: 0., engine: String::new(),
+        samples: 0, render_ms: 0., elapsed_ms: 0., engine: String::new(), preview_backend: None,
     };
     let mut warnings = Vec::new();
     e.composite_grease_pencil(&mut out, &mut warnings).unwrap();

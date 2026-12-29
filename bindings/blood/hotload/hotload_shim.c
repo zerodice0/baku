@@ -5,7 +5,11 @@
 
 #if defined(_WIN32)
 #define BA_HIDDEN
+#if defined(_MSC_VER)
 #define BA_TLS __declspec(thread)
+#else
+#define BA_TLS _Thread_local
+#endif
 #else
 #define BA_HIDDEN __attribute__((visibility("hidden")))
 #define BA_TLS __thread
@@ -1121,4 +1125,234 @@ BA_HIDDEN BaStatus ba_mesh_read(BaScene scene, uint32_t id, uint32_t evaluated, 
   BA_REQ_API(); return BA_TLS_HOST->mesh_read(scene, id, evaluated, info, positions, uvs, face_offsets,
                                          corner_points, face_materials, face_flat, triangles,
                                          triangle_faces, sharp_edges);
+}
+BA_HIDDEN BaStatus ba_scene_set_view_curves(BaScene scene, const BaViewCurves *curves,
+                                            const BaCurvePoint *points, size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_view_curves(scene, curves, points, count);
+}
+BA_HIDDEN BaStatus ba_links_new(const float *nodes, size_t node_count,
+                                const BaLinksRod *rods, size_t rod_count,
+                                const BaLinksBody *bodies, size_t body_count,
+                                const float *body_points, size_t body_point_count,
+                                const BaLinksJoint *joints, size_t joint_count,
+                                const BaLinksCollider *colliders, size_t collider_count,
+                                const uint32_t *triangles, size_t triangle_count,
+                                const uint32_t *face_groups, size_t face_group_count,
+                                BaLinks *out) {
+  BA_REQ_API(); return BA_TLS_HOST->links_new(nodes, node_count, rods, rod_count,
+                                              bodies, body_count, body_points, body_point_count,
+                                              joints, joint_count, colliders, collider_count,
+                                              triangles, triangle_count, face_groups, face_group_count,
+                                              out);
+}
+BA_HIDDEN BaStatus ba_links_pose(BaLinks links, const float *nodes, size_t node_count,
+                                 const float *poses, size_t pose_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_pose(links, nodes, node_count, poses, pose_count);
+}
+BA_HIDDEN BaStatus ba_links_step(BaLinks links, const BaLinksStep *step,
+                                 const float *vertices, size_t vertex_count,
+                                 const float *targets, size_t target_count,
+                                 BaLinksStats *stats) {
+  BA_REQ_API(); return BA_TLS_HOST->links_step(links, step, vertices, vertex_count,
+                                               targets, target_count, stats);
+}
+BA_HIDDEN BaStatus ba_links_read(BaLinks links, float *nodes, size_t node_count,
+                                 float *node_quats, size_t quat_count,
+                                 float *poses, size_t pose_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_read(links, nodes, node_count,
+                                               node_quats, quat_count, poses, pose_count);
+}
+BA_HIDDEN BaStatus ba_links_free(BaLinks links) {
+  BA_REQ_API(); return BA_TLS_HOST->links_free(links);
+}
+BA_HIDDEN BaStatus ba_scene_set_film_engine(BaScene scene, const char *engine_name,
+                                            uint32_t *out_prev) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_film_engine(scene, engine_name, out_prev);
+}
+BA_HIDDEN BaStatus ba_scene_garments_ex(BaScene scene, const BaGarmentConfig *cfg,
+                                        const BaGarment *garments, size_t garment_count,
+                                        const BaGarmentMaterial *materials, size_t material_count,
+                                        const BaGarmentZone *zones, size_t zone_count,
+                                        const BaGarmentSeam *seams, size_t seam_count,
+                                        const BaGarmentCrease *creases, size_t crease_count,
+                                        const BaGarmentChamber *chambers, size_t chamber_count,
+                                        const BaGarmentBody *bodies, size_t body_count,
+                                        const BaGarmentAttachment *attachments, size_t attachment_count,
+                                        const BaGarmentTie *ties, size_t tie_count,
+                                        const BaGarmentCollisionPair *disabled_collisions,
+                                        size_t disabled_collision_count,
+                                        const BaGarmentWind *wind,
+                                        const float *weights, size_t weight_count,
+                                        const uint32_t *indices, size_t index_count,
+                                        const char *names, const char *cache_dir, uint32_t *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_garments_ex(scene, cfg, garments, garment_count, materials, material_count,
+    zones, zone_count, seams, seam_count, creases, crease_count, chambers, chamber_count, bodies, body_count,
+    attachments, attachment_count, ties, tie_count, disabled_collisions, disabled_collision_count, wind,
+    weights, weight_count, indices, index_count, names, cache_dir, out);
+}
+BA_HIDDEN BaStatus ba_scene_hair_groom(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                       uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                       const float *capsules, size_t capsule_count,
+                                       const uint32_t *collider_meshes, size_t mesh_count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_groom(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count);
+}
+BA_HIDDEN BaStatus ba_scene_hair_settle(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                        uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                        const float *capsules, size_t capsule_count,
+                                        const uint32_t *collider_meshes, size_t mesh_count,
+                                        BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_settle(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count, out_stats);
+}
+BA_HIDDEN BaStatus ba_scene_fur_children(BaScene scene, uint32_t guides_id, uint32_t skin_mesh_id,
+                                         uint32_t material_id, const char *name,
+                                         const BaFurLayer *layers, size_t layer_count,
+                                         const float *density_weights, size_t density_count,
+                                         const uint32_t *part_ids, size_t part_count, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_fur_children(scene, guides_id, skin_mesh_id, material_id, name,
+    layers, layer_count, density_weights, density_count, part_ids, part_count, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_hair_groom_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                          uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                          const float *capsules, size_t capsule_count,
+                                          const uint32_t *collider_meshes, size_t mesh_count,
+                                          const float *initial_positions, size_t initial_point_count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_groom_ex(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count, initial_positions, initial_point_count);
+}
+BA_HIDDEN BaStatus ba_scene_hair_settle_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                           uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                           const float *capsules, size_t capsule_count,
+                                           const uint32_t *collider_meshes, size_t mesh_count,
+                                           const float *initial_positions, size_t initial_point_count,
+                                           BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_hair_settle_ex(scene, id, cfg, skin_mesh_id, spheres, sphere_count,
+    capsules, capsule_count, collider_meshes, mesh_count, initial_positions, initial_point_count, out_stats);
+}
+BA_HIDDEN BaStatus ba_hair_settle_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                                      float *out_positions, BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->hair_settle_raw(cfg, input, out_positions, out_stats);
+}
+BA_HIDDEN BaStatus ba_hair_step_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                                    float *out_positions, float *out_velocities,
+                                    BaHairSettleStats *out_stats) {
+  BA_REQ_API(); return BA_TLS_HOST->hair_step_raw(cfg, input, out_positions, out_velocities, out_stats);
+}
+BA_HIDDEN BaStatus ba_fur_children_raw(const BaHairRawInput *input, const float *skin_uvs,
+                                       const BaFurLayer *layers, size_t layer_count,
+                                       const float *density_weights, size_t density_count,
+                                       const uint32_t *part_ids, size_t part_count,
+                                       BaFurChildrenRaw *out) {
+  BA_REQ_API(); return BA_TLS_HOST->fur_children_raw(input, skin_uvs, layers, layer_count,
+    density_weights, density_count, part_ids, part_count, out);
+}
+BA_HIDDEN BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out) {
+  BA_REQ_API(); return BA_TLS_HOST->fur_children_raw_free(out);
+}
+BA_HIDDEN BaStatus ba_soft_step_raw(const BaSoftRawInput *input, float *out) {
+  BA_REQ_API(); return BA_TLS_HOST->soft_step_raw(input, out);
+}
+BA_HIDDEN BaStatus ba_soft_layer_raw(const BaSoftLayer *cells, size_t count, const float *loads,
+                                     size_t samples, uint32_t force_cpu, BaSoftResponse *out) {
+  BA_REQ_API(); return BA_TLS_HOST->soft_layer_raw(cells, count, loads, samples, force_cpu, out);
+}
+BA_HIDDEN BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t *faces,
+                                    size_t triangles, const BaSoftConstraint *constraints,
+                                    const BaSoftCapsule *capsules, size_t obstacles) {
+  BA_REQ_API(); return BA_TLS_HOST->soft_skin_raw(points, count, faces, triangles, constraints,
+    capsules, obstacles);
+}
+BA_HIDDEN BaStatus ba_scene_snow_look(BaScene scene, uint32_t *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_snow_look(scene, out);
+}
+BA_HIDDEN void ba_set_last_error(const uint8_t *msg, size_t len) {
+  if (BA_TLS_HOST && BA_TLS_HOST->set_last_error) {
+    BA_TLS_HOST->set_last_error(msg, len);
+  }
+}
+BA_HIDDEN BaStatus ba_scene_snow_vertex_contact(BaScene scene, uint32_t index, uint32_t solid,
+                                                float *out, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_snow_vertex_contact(scene, index, solid, out, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_snow_apply_contact(BaScene scene, uint32_t index, uint32_t frame) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_snow_apply_contact(scene, index, frame);
+}
+BA_HIDDEN BaStatus ba_cloth_settle_raw(const BaClothRawInput *input, float *out_positions,
+                                   float *out_folds) {
+  BA_REQ_API(); return BA_TLS_HOST->cloth_settle_raw(input, out_positions, out_folds);
+}
+BA_HIDDEN BaStatus ba_cloth_folds_raw(const float *rest_pos, const float *posed_pos, size_t vert_count,
+                                      const uint32_t *tris, size_t tri_count,
+                                      const BaClothBendHinge *hinges, size_t hinge_count,
+                                      float *out_pos, float *out_slack) {
+  BA_REQ_API(); return BA_TLS_HOST->cloth_folds_raw(rest_pos, posed_pos, vert_count, tris, tri_count,
+                                                    hinges, hinge_count, out_pos, out_slack);
+}
+BA_HIDDEN BaStatus ba_hair_clamp_raw(const uint32_t *offsets, size_t strand_count, const float *positions,
+                                     const float *radii, size_t point_count,
+                                     const float *skin_verts, size_t skin_vert_count,
+                                     const uint32_t *skin_tris, size_t skin_tri_count,
+                                     float clearance, float max_depth, uint32_t flags,
+                                     float *out_positions, uint32_t *out_lifted) {
+  BA_REQ_API(); return BA_TLS_HOST->hair_clamp_raw(offsets, strand_count, positions, radii, point_count,
+                                                   skin_verts, skin_vert_count, skin_tris, skin_tri_count,
+                                                   clearance, max_depth, flags, out_positions, out_lifted);
+}
+BA_HIDDEN BaStatus ba_links_speed(BaLinks links, const float *speeds, size_t body_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_speed(links, speeds, body_count);
+}
+BA_HIDDEN BaStatus ba_links_pairs(BaLinks links, const BaLinksPair *pairs, size_t pair_count) {
+  BA_REQ_API(); return BA_TLS_HOST->links_pairs(links, pairs, pair_count);
+}
+BA_HIDDEN BaStatus ba_armature_bones(BaScene scene, uint32_t object, uint8_t *out_ptr, size_t out_cap,
+                                     size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_bones(scene, object, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_armature_bone_matrix(BaScene scene, uint32_t object, const char *bone, float frame,
+                                           float *out_mat3x4) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_bone_matrix(scene, object, bone, frame, out_mat3x4);
+}
+BA_HIDDEN BaStatus ba_object_parent_bone(BaScene scene, uint32_t object, uint32_t target, const char *bone) {
+  BA_REQ_API(); return BA_TLS_HOST->object_parent_bone(scene, object, target, bone);
+}
+BA_HIDDEN BaStatus ba_armature_put(BaScene scene, uint32_t object, const BaBoneDef *bones,
+                                   size_t bone_count, const uint8_t *names, size_t names_len) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_put(scene, object, bones, bone_count, names, names_len);
+}
+BA_HIDDEN BaStatus ba_armature_key_bones(BaScene scene, uint32_t object, const char *layer, uint32_t mode,
+                                         const float *frames, size_t frame_count,
+                                         const uint8_t *bone_names, size_t bone_names_len,
+                                         size_t bone_count, const float *quats_xyzw,
+                                         const float *locations_opt) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_key_bones(scene, object, layer, mode, frames, frame_count,
+                                                       bone_names, bone_names_len, bone_count, quats_xyzw,
+                                                       locations_opt);
+}
+BA_HIDDEN BaStatus ba_armature_add_ik(BaScene scene, uint32_t object, const char *bone, uint32_t target,
+                                      const char *subtarget_opt, uint32_t pole_target,
+                                      const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
+                                      uint32_t iterations) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_add_ik(scene, object, bone, target, subtarget_opt,
+                                                   pole_target, pole_subtarget_opt, pole_angle, chain_len,
+                                                   iterations);
+}
+BA_HIDDEN BaStatus ba_scene_instances(BaScene scene, const char *name, uint32_t prototype,
+                                      const float *transforms, size_t count, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_instances(scene, name, prototype, transforms, count, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_instances_trs(BaScene scene, const char *name, uint32_t prototype,
+                                          const float *positions, const float *rotations, uint32_t rot_mode,
+                                          const float *scales, uint32_t scale_stride, size_t count,
+                                          uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_instances_trs(scene, name, prototype, positions, rotations,
+                                                       rot_mode, scales, scale_stride, count, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_point_cloud(BaScene scene, const char *name, const float *positions,
+                                        const float *radii, size_t count, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_point_cloud(scene, name, positions, radii, count, out_id);
+}
+BA_HIDDEN BaStatus ba_object_set_instance_ids(BaScene scene, uint32_t object, const uint32_t *ids,
+                                              size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->object_set_instance_ids(scene, object, ids, count);
 }

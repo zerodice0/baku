@@ -392,7 +392,7 @@ mod unix {
         REPLAY.set(replay);
         let result = std::thread::scope(|scope| {
             scope.spawn(move || watch_client(endpoint, stream, watch));
-            let result = catch_unwind(|| crate::dispatch(argv));
+            let result = catch_unwind(|| crate::host_bridge::dispatch(argv));
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
             drop(done);

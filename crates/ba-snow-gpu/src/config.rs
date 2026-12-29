@@ -263,10 +263,15 @@ pub struct SnowCollider {
     pub adhesion: f32,
     /// Half thickness given to open sheets, metres. Zero picks half a cell.
     pub shell: f32,
+    /// Accumulate per-vertex `snow_pack`, `snow_wet`, and `snow_stain` contact
+    /// feedback on mesh/deforming-mesh solids. Enabled automatically for
+    /// [`ColliderShape::DeformingMesh`]; off by default for static/rigid solids.
+    pub track_contact: bool,
 }
 
 impl SnowCollider {
     pub fn new(id: impl Into<String>, shape: ColliderShape) -> Self {
+        let track_contact = matches!(&shape, ColliderShape::DeformingMesh(_));
         Self {
             solid: Collider {
                 id: id.into(),
@@ -283,6 +288,7 @@ impl SnowCollider {
             friction: 0.35,
             adhesion: 60.0,
             shell: 0.0,
+            track_contact,
         }
     }
 
@@ -299,6 +305,11 @@ impl SnowCollider {
     pub fn grip(mut self, friction: f32, adhesion: f32) -> Self {
         self.friction = friction;
         self.adhesion = adhesion;
+        self
+    }
+
+    pub fn track_contact(mut self, enabled: bool) -> Self {
+        self.track_contact = enabled;
         self
     }
 
@@ -382,7 +393,129 @@ impl SnowCollider {
             ColliderShape::TriangleMesh(mesh) => {
                 mesh.vertices.iter().map(|v| far(*v, 0.0)).reduce(f32::max)
             }
+            ColliderShape::DeformingMesh(mesh) => {
+                let (lo, hi) = mesh.total_bounds();
+                Some(far(lo, 0.0).max(far(hi, 0.0)))
+            }
         }
+    }
+
+    /// Local-space AABB of bounded shapes; `None` for infinite planes.
+    pub(crate) fn local_aabb(&self) -> Option<(Vec3, Vec3)> {
+        match &self.solid.shape {
+            ColliderShape::Plane { .. } => None,
+            ColliderShape::Box {
+                center,
+                half_extents,
+            } => {
+                let (c, h) = (Vec3::from(*center), Vec3::from(*half_extents));
+                Some((c - h, c + h))
+            }
+            ColliderShape::Sphere { center, radius } => {
+                let (c, r) = (Vec3::from(*center), Vec3::splat(*radius));
+                Some((c - r, c + r))
+            }
+            ColliderShape::Capsule { a, b, radius } => {
+                let (a, b, r) = (Vec3::from(*a), Vec3::from(*b), Vec3::splat(*radius));
+                Some((a.min(b) - r, a.max(b) + r))
+            }
+            ColliderShape::Cylinder {
+                center,
+                radius,
+                half_height,
+            } => {
+                let c = Vec3::from(*center);
+                let h = Vec3::new(*radius, *radius, *half_height);
+                Some((c - h, c + h))
+            }
+            ColliderShape::TriangleMesh(mesh) => {
+                if mesh.vertices.is_empty() {
+                    return Some((Vec3::ZERO, Vec3::ZERO));
+                }
+                let (lo, hi) = mesh.vertices.iter().map(|v| Vec3::from(*v)).fold(
+                    (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                    |(lo, hi), v| (lo.min(v), hi.max(v)),
+                );
+                let pad = Vec3::splat(self.shell.max(0.0));
+                Some((lo - pad, hi + pad))
+            }
+            ColliderShape::DeformingMesh(mesh) => {
+                let (lo, hi) = mesh.total_bounds();
+                let pad = Vec3::splat(self.shell.max(0.0));
+                Some((Vec3::from(lo) - pad, Vec3::from(hi) + pad))
+            }
+        }
+    }
+
+    /// Swept world-space AABB across the step ending at `frame` if this collider
+    /// moves during that interval.
+    ///
+    /// Returns `None` when disabled or stationary, `Some(None)` for a moving
+    /// unbounded plane, and `Some(Some((min, max)))` for a moving bounded solid.
+    pub(crate) fn moving_swept_aabb(
+        &self,
+        frame: u32,
+        frame_dt: f32,
+        domain_span: f32,
+    ) -> Option<Option<(Vec3, Vec3)>> {
+        if !self.solid.enabled {
+            return None;
+        }
+        if let ColliderShape::DeformingMesh(mesh) = &self.solid.shape {
+            let f1 = f64::from(frame);
+            let f0 = if frame == 0 { 0.0 } else { f1 - 1.0 };
+            let speed = mesh
+                .max_speed(f0 + 1e-4, frame_dt)
+                .max(mesh.max_speed(f1, frame_dt));
+            if speed <= 1e-6 {
+                return None;
+            }
+            let (lo0, hi0) = mesh.bounds_at(f0);
+            let (lo1, hi1) = mesh.bounds_at(f1);
+            let pad = Vec3::splat(self.shell.max(0.0));
+            let lo = Vec3::from(lo0).min(Vec3::from(lo1)) - pad;
+            let hi = Vec3::from(hi0).max(Vec3::from(hi1)) + pad;
+            return Some(Some((lo, hi)));
+        }
+        const SAMPLES: usize = 8;
+        let start = f64::from(frame.saturating_sub(1));
+        let r = self.radius().unwrap_or(domain_span).min(domain_span);
+        let local = self.local_aabb();
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        let mut peak_speed = 0.0f32;
+        for s in 0..=SAMPLES {
+            let u = if frame == 0 {
+                0.0
+            } else {
+                (s as f64 / SAMPLES as f64).max(1e-4)
+            };
+            let pose = self.pose(start + u, frame_dt);
+            let speed = pose.linear_velocity.length() + pose.angular_velocity.length() * r;
+            peak_speed = peak_speed.max(speed);
+            if let Some((llo, lhi)) = local {
+                let centre = pose.pivot + pose.translation;
+                let origin = centre - pose.rotation * pose.pivot;
+                for k in 0..8 {
+                    let corner = Vec3::new(
+                        if k & 1 == 0 { llo.x } else { lhi.x },
+                        if k & 2 == 0 { llo.y } else { lhi.y },
+                        if k & 4 == 0 { llo.z } else { lhi.z },
+                    );
+                    let w = origin + pose.rotation * corner;
+                    lo = lo.min(w);
+                    hi = hi.max(w);
+                }
+            }
+        }
+        if peak_speed <= 1e-6 {
+            return None;
+        }
+        if local.is_none() {
+            return Some(None);
+        }
+        let margin = Vec3::splat(peak_speed * frame_dt * 0.55 / SAMPLES as f32);
+        Some(Some((lo - margin, hi + margin)))
     }
 }
 
@@ -407,6 +540,15 @@ pub struct SnowConfig {
     pub rest_frames: u32,
     /// Accumulate the contact impulse on every collider.
     pub measure_contact: bool,
+    /// Step only active `4^3` blocks and their frozen 1-ring ghost boundary.
+    /// Setting `false` forces every occupied block awake on every frame.
+    pub active_tiles: bool,
+    /// Soft GPU-residency target in bytes for particle buffers before sleeping
+    /// `16^3`-cell macro-tiles are parked losslessly in host RAM (never a hard
+    /// limit: all active and ghost-ring tiles always remain GPU-resident).
+    /// `0` derives a target automatically from the adapter; `u64::MAX` keeps
+    /// all sleeping tiles GPU-resident.
+    pub tile_vram_target: u64,
 }
 
 impl Default for SnowConfig {
@@ -424,6 +566,8 @@ impl Default for SnowConfig {
             rest_speed: 0.03,
             rest_frames: 5,
             measure_contact: false,
+            active_tiles: true,
+            tile_vram_target: 0,
         }
     }
 }
@@ -492,6 +636,18 @@ impl SnowConfig {
             .iter()
             .filter(|c| c.solid.enabled)
             .map(|c| {
+                if let ColliderShape::DeformingMesh(mesh) = &c.solid.shape {
+                    if frame == 0 {
+                        return 0.0;
+                    }
+                    let pad = 4.0 * self.cell + c.shell.max(0.0);
+                    return mesh.max_displacement_in_domain(
+                        frame - 1,
+                        self.min,
+                        self.max,
+                        pad,
+                    ) / frame_dt;
+                }
                 let r = c.radius().unwrap_or(span).min(span);
                 samples
                     .iter()

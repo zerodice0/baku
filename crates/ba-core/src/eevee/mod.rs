@@ -85,6 +85,7 @@ pub(crate) struct Film {
     pub depth: Vec<f32>,
     pub milliseconds: f64,
     pub samples: u32,
+    pub used_gpu: bool,
     pub passes: crate::dom::render::RealtimePasses,
 }
 
@@ -1725,5 +1726,5 @@ pub(crate) fn render(
     }
     if let Some(crypto) = crypto { crypto.finish(&mut passes); }
     timings.emit(device.is_some(),crop.map_or(count,|r| { let [w,h]=r.size(); w*h }),target_samples);
-    Ok(Film { pixels:film,depth,milliseconds:started.elapsed().as_secs_f64()*1000.,samples:target_samples,passes })
+    Ok(Film { pixels:film,depth,milliseconds:started.elapsed().as_secs_f64()*1000.,samples:target_samples,used_gpu:device.is_some(),passes })
 }

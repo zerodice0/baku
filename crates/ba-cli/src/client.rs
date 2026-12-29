@@ -258,7 +258,16 @@ pub(crate) fn daemon_exchange(
     if resp.ok {
         Ok(resp.result.unwrap_or(Value::Null))
     } else if let Some(err) = resp.error {
-        let mut ce = CliError::new(err.code.as_str(), err.message);
+        let code = if err
+            .details
+            .as_ref()
+            .is_some_and(|d| d["blood_code"] == "BLOOD_COMPILE_ERROR")
+        {
+            "BLOOD_COMPILE_ERROR"
+        } else {
+            err.code.as_str()
+        };
+        let mut ce = CliError::new(code, err.message);
         if let Some(hint) = err.fix_hint {
             ce = ce.with_hint(hint);
         }

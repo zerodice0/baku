@@ -10,3 +10,4 @@ bench_out/
 .tear-failures/
 node_modules/
 __pycache__/
+.blood/

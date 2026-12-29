@@ -23,7 +23,9 @@ const FAIL_STATE: u32 = 1;
 pub(crate) const STATUS_FLAGS: usize = 0;
 pub(crate) const STATUS_BODY_LINKS: usize = 4;
 pub(crate) const STATUS_BODY_TOUCHES: usize = 5;
+pub(crate) const STATUS_BODY_TOUCH_COUNT: usize = 6;
 pub(crate) const STATUS_BEND_URGE: usize = 8;
+pub(crate) const STATUS_BEND_URGE_FRAC: usize = 9;
 pub(crate) const STATUS_CONTACT_BASE: usize = 40;
 pub(crate) const STATUS_NEED_PAIRS: usize = 40;
 pub(crate) const STATUS_NEED_CONTACTS: usize = 41;
@@ -49,11 +51,13 @@ pub(crate) const STATUS_WILD: usize = 62;
 
 const _: () = {
     assert!(STATUS_WORDS.is_multiple_of(4));
-    let used: [usize; 27] = [
+    let used: [usize; 29] = [
         STATUS_FLAGS,
         STATUS_BODY_LINKS,
         STATUS_BODY_TOUCHES,
+        STATUS_BODY_TOUCH_COUNT,
         STATUS_BEND_URGE,
+        STATUS_BEND_URGE_FRAC,
         STATUS_NEED_PAIRS,
         STATUS_NEED_CONTACTS,
         STATUS_NEED_CUTS,
@@ -114,6 +118,8 @@ pub(crate) struct Core {
     pub repair: Buffer,
     /// Movement of each vertex by contacts between cloth in the last substep.
     pub pushed: Buffer,
+    /// Body stage carry [0..n) and exact tensile restoring acceleration [n..2n).
+    pub body_carry: Buffer,
     pub status: Buffer,
     /// Movement of each vertex by the pull of its threads in the last substep.
     pub pulled: Buffer,
@@ -173,6 +179,8 @@ pub(crate) trait Stage: Send + Any {
     fn grow(&mut self, _core: &Core, _status: &[u32]) -> Result<bool> {
         Ok(false)
     }
+    /// Restores stage-private state when a frame fails or is cancelled.
+    fn rollback(&mut self, _core: &Core) {}
 }
 
 pub struct Simulation {
@@ -185,6 +193,8 @@ pub struct Simulation {
     /// Vertex of the solver for every vertex given, and back for targets.
     vertex_of: Vec<u32>,
     target_of: Vec<u32>,
+    /// Solver vertices pinned only because all their triangles are slivers.
+    sliver_only: Vec<bool>,
     masses: Vec<f32>,
     /// Per seam pair of all garments.
     closed: Vec<bool>,
@@ -218,6 +228,10 @@ pub struct Simulation {
     dt: f32,
     last: Vec<V>,
     frame: u32,
+    /// GPU passes executed by the most recent successful `advance` call.
+    last_passes: u32,
+    /// Peak body-touch count recorded in the most recent successful `advance` call.
+    last_body_touches: u32,
     #[cfg(test)]
     pub(crate) runs: u32,
 }
@@ -326,10 +340,10 @@ impl Simulation {
         garments: &[Garment],
         bodies: &[Body],
     ) -> Result<Self> {
-        config.validate()?;
         for body in bodies {
             body.validate()?;
         }
+        config.validate_with(garments, bodies)?;
         let closed = closed_from_start(garments);
         let assembly = Assembly::sewn(garments, &closed)?;
         Self::build(ctx, config, garments, bodies, closed, &assembly)
@@ -366,6 +380,7 @@ impl Simulation {
             velocity: gpu::storage::<V>(&ctx, "cloth velocity", n, Usage::empty())?,
             repair: gpu::storage::<V>(&ctx, "cloth repair", n, Usage::empty())?,
             pushed: gpu::storage::<V>(&ctx, "cloth pushed", n, Usage::empty())?,
+            body_carry: gpu::storage::<V>(&ctx, "body carry", 2 * n, Usage::empty())?,
             status: gpu::storage::<u32>(&ctx, "cloth status", STATUS_WORDS, Usage::empty())?,
             pulled: gpu::storage::<V>(&ctx, "cloth pulled", n, Usage::empty())?,
             ctx: ctx.clone(),
@@ -374,7 +389,8 @@ impl Simulation {
             .positions
             .iter()
             .zip(&assembly.pins)
-            .map(|(p, pin)| [[p[0], p[1], p[2], *pin], [p[0], p[1], p[2], 0.]])
+            .zip(&assembly.pin_stiffness)
+            .map(|((p, pin), k)| [[p[0], p[1], p[2], *pin], [p[0], p[1], p[2], *k]])
             .collect();
         let goal = gpu::upload(&ctx, "cloth goals", &goals)?;
         let layout = gpu::layout(&ctx, "cloth step", &[Access::Read; 2], false);
@@ -392,6 +408,7 @@ impl Simulation {
             ranges: ranges.collect(),
             vertex_of: assembly.vertex_of.clone(),
             target_of: assembly.target_of.clone(),
+            sliver_only: assembly.sliver_only.clone(),
             masses: assembly.inverse_mass.iter().map(|w| 1. / w).collect(),
             closed,
             seams: assembly.seams.clone(),
@@ -423,6 +440,8 @@ impl Simulation {
             bodies: bodies.to_vec(),
             checkpoint: vec![],
             frame: 0,
+            last_passes: 0,
+            last_body_touches: 0,
             #[cfg(test)]
             runs: 0,
             core,
@@ -464,6 +483,65 @@ impl Simulation {
     pub fn adapter(&self) -> String {
         let s = &self.core.ctx.summary;
         format!("{} ({})", s.name, s.backend)
+    }
+
+    /// Number of GPU frame passes executed by the last `advance` call (1 when no retry occurred).
+    pub fn last_passes(&self) -> u32 {
+        self.last_passes
+    }
+
+    /// Peak number of active body-ridge touches in the last `advance` call.
+    pub fn last_body_touches(&self) -> u32 {
+        self.last_body_touches
+    }
+
+    /// Replaces the GPU read-back timeout (`None` waits without a deadline).
+    pub fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.config.timeout = timeout;
+    }
+
+    /// Replaces the cooperative cancellation flag.
+    pub fn set_cancel(&mut self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.config.cancel = cancel;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.config
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn alloc_result(ctx: &GpuContext, vertices: usize) -> Buffer {
+        ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cloth result"),
+            size: ((STATUS_WORDS / 4 + vertices) * size_of::<V>()) as u64,
+            usage: Usage::MAP_READ | Usage::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn restore_checkpoint(&mut self, prev_goals: Vec<[V; 2]>, prev_dt: f32, had_run: bool) {
+        self.goals = prev_goals;
+        self.dt = prev_dt;
+        self.core
+            .ctx
+            .queue
+            .write_buffer(&self.goal, 0, bytemuck::cast_slice(&self.goals));
+        if had_run {
+            let mut encoder = self
+                .core
+                .ctx
+                .device
+                .create_command_encoder(&Default::default());
+            for (live, kept) in self.live().into_iter().zip(&self.checkpoint) {
+                encoder.copy_buffer_to_buffer(kept, 0, live, 0, live.size());
+            }
+            self.core.ctx.queue.submit([encoder.finish()]);
+        }
+        for stage in self.forces.iter_mut().chain(&mut self.stages) {
+            stage.rollback(&self.core);
+        }
     }
 
     fn begin(&mut self, frame: &Frame, count: u32) -> Result<()> {
@@ -723,28 +801,63 @@ impl Simulation {
             let needs = stages.map(|s| s.substeps(1. / self.config.fps));
             needs.fold(self.plan(frame), u32::max)
         });
+        if self.is_cancelled() {
+            return Err("cloth simulation cancelled".into());
+        }
         self.start_clock(count)?;
-        self.begin(frame, count)?;
+        let prev_goals = self.goals.clone();
+        let prev_dt = self.dt;
+        if let Err(e) = self.begin(frame, count) {
+            self.restore_checkpoint(prev_goals, prev_dt, false);
+            return Err(e);
+        }
+        let mut passes = 1u32;
         self.run(count, false);
         loop {
-            let mut points: Vec<V> = self
-                .core
-                .ctx
-                .map_read_typed(&self.result, STATUS_WORDS / 4 + self.core.vertices)
-                .map_err(|e| e.to_string())?;
+            let read = self.core.ctx.map_read_typed_with::<V>(
+                &self.result,
+                STATUS_WORDS / 4 + self.core.vertices,
+                self.config.timeout,
+                self.config.cancel.as_deref(),
+            );
+            let mut points: Vec<V> = match read {
+                Ok(p) => p,
+                Err(e) => {
+                    // Replace the staging buffer in case a timed-out/cancelled map is still pending.
+                    self.result = Self::alloc_result(&self.core.ctx, self.core.vertices);
+                    self.restore_checkpoint(prev_goals, prev_dt, true);
+                    return Err(e.to_string());
+                }
+            };
             let status: Vec<u32> = points
                 .drain(..STATUS_WORDS / 4)
                 .flatten()
                 .map(f32::to_bits)
                 .collect();
+            if status[STATUS_FLAGS] & FAIL_STATE != 0 {
+                self.restore_checkpoint(prev_goals, prev_dt, true);
+                return Err(format!("cloth became unstable in frame {}", self.frame + 1));
+            }
             if status[STATUS_FLAGS] & FAIL_CAPACITY != 0 {
+                if self.is_cancelled() {
+                    self.restore_checkpoint(prev_goals, prev_dt, true);
+                    return Err("cloth simulation cancelled".into());
+                }
                 let mut grew = false;
                 for stage in self.forces.iter_mut().chain(&mut self.stages) {
-                    grew |= stage.grow(&self.core, &status)?;
+                    match stage.grow(&self.core, &status) {
+                        Ok(g) => grew |= g,
+                        Err(e) => {
+                            self.restore_checkpoint(prev_goals, prev_dt, true);
+                            return Err(e);
+                        }
+                    }
                 }
                 if !grew {
+                    self.restore_checkpoint(prev_goals, prev_dt, true);
                     return Err("cloth ran out of GPU memory for its contacts".into());
                 }
+                passes += 1;
                 self.run(count, true);
                 #[cfg(test)]
                 {
@@ -752,9 +865,8 @@ impl Simulation {
                 }
                 continue;
             }
-            if status[STATUS_FLAGS] & FAIL_STATE != 0 {
-                return Err(format!("cloth became unstable in frame {}", self.frame + 1));
-            }
+            self.last_passes = passes;
+            self.last_body_touches = status[STATUS_BODY_TOUCH_COUNT];
             for stage in self.forces.iter_mut().chain(&mut self.stages) {
                 stage.done(&status);
             }
@@ -789,6 +901,63 @@ impl Simulation {
         }
     }
 
+    /// For every vertex in given numbering, whether it was pinned only because
+    /// all its triangles are slivers (not because the caller pinned it).
+    pub fn pinned_slivers(&self) -> Vec<bool> {
+        self.vertex_of
+            .iter()
+            .map(|&v| self.sliver_only.get(v as usize).copied().unwrap_or(false))
+            .collect()
+    }
+
+    /// Current vertices of all garments in the world, in their given numbering.
+    pub fn positions(&self) -> Vec<Point> {
+        self.vertex_of
+            .iter()
+            .map(|&i| {
+                let [x, y, z, _] = self.last[i as usize];
+                [x, y, z]
+            })
+            .collect()
+    }
+
+    /// Advances until the cloth comes to rest or `max_steps` frames have run.
+    ///
+    /// Runs up to `max_steps` calls to [`Self::advance`] with the same `frame`,
+    /// stopping early once the peak per-vertex displacement of a step falls
+    /// below `max_disp_m`. Returns the last positions and the number of steps
+    /// actually run.
+    pub fn settle(
+        &mut self,
+        frame: &Frame,
+        max_steps: u32,
+        max_disp_m: f32,
+    ) -> Result<(Vec<Point>, u32)> {
+        if !max_disp_m.is_finite() || max_disp_m < 0. {
+            return Err("settle tolerance must be finite and non-negative".into());
+        }
+        let mut points = self.positions();
+        let mut steps = 0u32;
+        for _ in 0..max_steps {
+            let next = self.advance(frame)?;
+            let peak = next
+                .iter()
+                .zip(&points)
+                .map(|(a, b)| {
+                    let dx = a[0] - b[0];
+                    let dy = a[1] - b[1];
+                    let dz = a[2] - b[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .fold(0f32, f32::max);
+            points = next;
+            steps += 1;
+            if peak < max_disp_m {
+                break;
+            }
+        }
+        Ok((points, steps))
+    }
     /// Seam pairs that have not closed yet, as vertices of all garments in order.
     pub fn open_seams(&self) -> Vec<[u32; 2]> {
         let mut given = vec![0; self.core.vertices];
@@ -851,7 +1020,7 @@ impl Simulation {
         for (goal, &i) in next.goals.iter_mut().zip(&next.target_of) {
             let last = self.goals[self.vertex_of[i as usize] as usize][1];
             goal[0][..3].copy_from_slice(&last[..3]);
-            goal[1] = last;
+            goal[1][..3].copy_from_slice(&last[..3]);
         }
         next.core
             .ctx
@@ -864,12 +1033,16 @@ impl Simulation {
         for (new, old) in next.forces.iter_mut().zip(&self.forces) {
             new.resume(&next.core, &**old)?;
         }
-        for (new, old) in next.stages.iter_mut().zip(&self.stages) {
-            new.resume(&next.core, &**old)?;
+        for new in &mut next.stages {
+            if let Some(old) = self.stages.iter().find(|s| s.name() == new.name()) {
+                new.resume(&next.core, &**old)?;
+            }
         }
         next.frame = self.frame;
         next.way = self.way;
         next.dt = self.dt;
+        next.last_passes = self.last_passes;
+        next.last_body_touches = self.last_body_touches;
         next.last.copy_from_slice(&x);
         *self = next;
         Ok(x)
@@ -935,7 +1108,9 @@ fn status_indices_match_core_wgsl() {
         ("STATUS_FLAGS", STATUS_FLAGS),
         ("STATUS_BODY_LINKS", STATUS_BODY_LINKS),
         ("STATUS_BODY_TOUCHES", STATUS_BODY_TOUCHES),
+        ("STATUS_BODY_TOUCH_COUNT", STATUS_BODY_TOUCH_COUNT),
         ("STATUS_BEND_URGE", STATUS_BEND_URGE),
+        ("STATUS_BEND_URGE_FRAC", STATUS_BEND_URGE_FRAC),
         ("STATUS_NEED_PAIRS", STATUS_NEED_PAIRS),
         ("STATUS_NEED_CONTACTS", STATUS_NEED_CONTACTS),
         ("STATUS_NEED_CUTS", STATUS_NEED_CUTS),

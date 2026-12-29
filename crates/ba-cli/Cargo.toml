@@ -21,6 +21,7 @@ path = "src/main.rs"
 ba-commands = { path = "../ba-commands", default-features = false, features = ["script"] }
 ba-native-script = { path = "../ba-native-script" }
 ba-core = { path = "../ba-core", default-features = false }
+ba-ext = { path = "../ba-ext" }
 log = { version = "0.4", features = ["max_level_info"], optional = true }
 time = { version = "0.3", features = ["formatting"], optional = true }
 url = { version = "2", optional = true }
@@ -30,7 +31,6 @@ semver = "1"
 ba-imaging = { path = "../ba-imaging" }
 image = { workspace = true, features = ["exr"] }
 ba-edit = { path = "../ba-edit" }
-ba-ext = { path = "../ba-ext" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-protocol = { path = "../ba-protocol" }

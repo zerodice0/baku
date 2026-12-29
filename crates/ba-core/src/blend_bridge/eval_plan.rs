@@ -857,8 +857,11 @@ impl DependencyPlan {
             let geom_id = if eval::object_geometry_binding(blend, o) {
                 key(namespace, b"evaluated", o.old)
             } else if o.material_slots.iter().any(|s| s.linked_to_object) {
-                let slots: Vec<Id> = o.material_slots.iter()
+                let mut slots: Vec<Id> = o.material_slots.iter()
                     .map(|slot| key(namespace, b"MA", slot.material)).collect();
+                if slots.is_empty() {
+                    slots.push(key(namespace, b"MA", 0));
+                }
                 super::override_geometry_key(namespace, o.data, &slots)
             } else {
                 key(namespace, b"ME", o.data)

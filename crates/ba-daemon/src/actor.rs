@@ -76,7 +76,7 @@ impl TryFrom<String> for CloudPermit {
 
 #[cfg(feature = "farm")]
 impl CloudPermit {
-    fn for_request(req: &Request, work: &Work) -> Option<Self> {
+    pub(crate) fn for_request(req: &Request, work: &Work) -> Option<Self> {
         let Work::Command(admitted) = work else {
             return None;
         };
@@ -136,9 +136,44 @@ static LOG_QUIET: AtomicBool = AtomicBool::new(false);
 const RECLAIM_IDLE: Duration = Duration::from_millis(200);
 const RECLAIM_CACHES_IDLE: Duration = Duration::from_secs(1);
 
+pub(crate) fn set_log_quiet(quiet: bool) {
+    LOG_QUIET.store(quiet, Ordering::Relaxed);
+}
+
+/// RFC 3339 UTC timestamp with millisecond precision for daemon and worker logs.
+pub(crate) fn utc_timestamp() -> String {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format_utc(since_epoch)
+}
+
+fn format_utc(since_epoch: Duration) -> String {
+    let secs = since_epoch.as_secs() as i64;
+    let millis = since_epoch.subsec_millis();
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days (days since 1970-01-01 -> Y/M/D).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        sod / 3_600,
+        (sod % 3_600) / 60,
+        sod % 60,
+    )
+}
+
 pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {
-        eprintln!("[ba-daemon] {}", label);
+        eprintln!("{} [ba-daemon] {}", utc_timestamp(), label);
     }
 }
 
@@ -574,10 +609,13 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         ActorMsg::BinRpc { call, reply, gone } => {
             let _ = poll_session_jobs(actor, shared);
             use ba_ui_rpc::binary::{Call, RenderedFrame, Response as BinResp};
-            let is_render = matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
-            if is_render {
+            let is_program_run = matches!(*call, Call::ProgramRun { .. });
+            let is_work = is_program_run
+                || matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
+            if is_work {
                 handlers::session::work_started();
             }
+            let before_gen = actor.state.producer_generation();
             let _ = actor.engine.flush_deferred_eval();
             let res = if gone.load(Ordering::SeqCst) {
                 Err(CommandError::new(
@@ -724,14 +762,68 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                                 .collect(),
                         })
                     }
+                    Call::ProgramRun {
+                        mode,
+                        program,
+                        cwd,
+                        inputs,
+                        args,
+                        denoise,
+                        include_qa,
+                        ..
+                    } => {
+                        let names = actor.handlers.names();
+                        let runtime_root = actor.opts.runtime_root.clone();
+                        let mut ctx = CommandContext {
+                            engine: &mut actor.engine,
+                            state: &mut actor.state,
+                            config: &mut actor.config,
+                            registry: &actor.specs,
+                            registered_commands: &names,
+                        };
+                        let req = handlers::blood::BinaryProgramRunReq {
+                            mode,
+                            program,
+                            cwd,
+                            inputs,
+                            args: args.into_iter().map(|a| (a.key, a.value)).collect(),
+                            denoise,
+                            include_qa,
+                        };
+                        let out = handlers::blood::program_run_binary(
+                            &mut ctx,
+                            &req,
+                            Some(&runtime_root),
+                        );
+                        if out.is_ok() {
+                            ctx.state.command_count += 1;
+                        }
+                        out.map(|r| BinResp::ProgramRun {
+                            cache_hit: r.cache_hit,
+                            compile_ms: r.compile_ms,
+                            dlopen_exec_ms: r.dlopen_exec_ms,
+                            sync_ms: r.sync_ms,
+                            flush_ms: r.flush_ms,
+                            worker_render_ms: r.worker_render_ms,
+                            worker_pid: r.worker_pid,
+                            artifact_hash: r.artifact_hash,
+                        })
+                    }
                     _ => Err(CommandError::new(
                         ErrorCode::ValidationError,
                         "Unsupported binary RPC opcode",
                     )),
                 })
             };
+            if is_program_run {
+                if actor.state.producer_generation() != before_gen {
+                    shared.last_actor_role.store(1, Ordering::Release);
+                    scene_changed(shared);
+                }
+                actor.publish_status(shared);
+            }
             let _ = reply.send(res);
-            if is_render {
+            if is_work {
                 handlers::session::work_finished();
             }
         }
@@ -1388,4 +1480,14 @@ fn only_an_unpinned_top_level_sequence_accepts_a_cloud_id() {
     ] {
         assert!(CloudPermit::for_request(&req.clone().with_id(invalid), &work).is_none());
     }
+}
+
+#[test]
+fn format_utc_emits_rfc3339_milliseconds() {
+    assert_eq!(format_utc(Duration::ZERO), "1970-01-01T00:00:00.000Z");
+    // 2026-12-26T22:15:09.042Z
+    assert_eq!(
+        format_utc(Duration::new(1_798_323_309, 42_000_000)),
+        "2026-12-26T22:15:09.042Z"
+    );
 }

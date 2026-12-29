@@ -1,13 +1,24 @@
 ---
 name: baku
-description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.20) for modeling, PBR, shaders, animation, GPU snow/fluid/cloth/rigid physics, Cycles rendering, baking, and `ba edit` for video, contact sheets, and audio mastering.
+description: Native agent-first 3D engine. Use `ba run` (Blood 0.0.23) for linked masters, multi-camera continuity, warm incremental workbench blocking, PBR/MatGraph, animation, GPU physics, Cycles rendering, baking, and `ba edit` for video, sheets, and audio.
 ---
 
 # Baku
 
-Author 3D scenes in Blood 0.0.20 with `use baku;` — Z-up, meters, XYZ Euler radians, scene-linear RGB (`baku.srgb` for swatches). Run with `ba run`: cached compile, atomic rollback on error, inline QA, OIDN on, zero env vars required.
+Author 3D scenes in Blood 0.0.23 with `use baku;` (Z-up, meters, XYZ Euler radians, scene-linear RGB via `baku.srgb`). `ba run` caches compiles, rolls back atomically on error, runs inline QA, and enables OIDN. For Blood syntax, run `blood guide` or load the `blood` skill.
 
-## Discovery (tiered)
+## Core Workflows
+
+1. **Warm Live-Session Loop:** Build or open once into `--session NAME`, iterate in place with tiny stdin edits via `ba run - --blood` + `--preset workbench`, then save and render finals in Cycles.
+2. **Reusable Linked Masters (`s.link_asset`):** Author shared assets once in `assets/<name>.blend`; link with `s.link_asset("assets/hero.blend", "Hero", true)?` for editable local overrides of the full hierarchy/collection; master edits propagate on reopen.
+3. **One Continuous Scene per Beat (`s.shot`):** Keep connected cuts on one timeline and switch angles with `s.shot(baku.Shot { frame, name, camera })?` (dedicated camera per cut; `.glide()` for smooth motion).
+4. **Built-in GPU Physics, `ba edit` & Farm:** `s.snow()` + `s.snow_look()`, `s.liquid(baku.Fluid { look: baku.liquid(.Water|.ArterialBlood|...), ... })` (`material: .None` for Beer-Lambert optics), `s.couple_snow_liquid(true)`, `o.hair`, `o.cloth`/`s.wardrobe`, `o.soft_body`, `ba edit` (`--project .`), and `ba farm` / `ba worker`.
+
+## Cloud Farm
+
+Build or open a scene in a local session, then dispatch `ba --session NAME render.sequence --provider NAME --preset PRESET --count N --cloud-only --out_dir frames`. Use `ba guide farm` for provider and worker options.
+
+## Quick Start (Warm Incremental Loop)
 
 ```sh
 ba guide                      # Single Baku guide (quickstart + capability index)
@@ -32,24 +43,31 @@ ba describe <cmd> [--full]    # Command signature, schema & examples
 ```blood
 // shot/main.blood (sibling .blood files like robot.blood / lib.blood compile together)
 use baku;
-
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
-    let beat = baku.arg_u32("beat", 1u32)
     s.sky(0.08, 0.11, 0.16)?
-    let steel = s.material("Steel", baku.pbr(0.76, 0.79, 0.84, 0.94, 0.22))?
-    let _ = s.rounded_box("Pedestal", 0.7, 0.7, 0.55, 0.04, 4)?.at(0.0, 0.0, 0.275 * beat.to_f32())?.mat(steel)?
-    let _ = s.light(baku.area(140.0, 1.4).at(-1.6, -1.5, 2.4).look_at(0.0, 0.0, 0.45))?.hide_from_camera()?
-    s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(1.35, -2.65, 1.35).look_at(0.0, 0.0, 0.42) })?
+    let hero = s.link_asset("assets/hero.blend", "Hero", true)?
+    let _ = hero[0].key_loc(0u32, -1.0, 0.0, 0.5)?.key_loc(24u32, 1.4, 0.0, 0.5)?
+    let _ = s.light(baku.area(140.0, 1.4).at(-1.6, -1.5, 2.4).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot { frame: 0u32, name: "Wide", camera: baku.camera(35.0).at(0.0, -5.0, 1.8).look_at(0.0, 0.0, 0.5) })?
+    s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(75.0).at(1.2, -2.6, 1.0).look_at(0.2, 0.0, 0.5) })?
     s.lint()?
 }
-```
+EOF
+ba run build.blood --session s01 --preset workbench --render block.png
 
-```sh
-ba run ./shot/ --preview --render check.png --device GPU -- beat=1
-ba run ./shot/ --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU -- beat=2
-ba run ./shot/ --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
-ba edit conform --project reel --images "frames/*.png" --fps 24 --audio mix.wav --lufs -16 --out shot.mp4
-ba edit sheet --project reel --images "frames/*.png" --cols 3 --rows 3 --labels --out contact.png
+# 2. Iterate in place (< 0.5 s) — mutate only what changed on the open session
+ba run - --blood --session s01 --preset workbench --render check.png <<'EOF'
+use baku;
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.object("Hero")?.at(0.2, 0.0, 0.5)?
+    s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(65.0).at(1.0, -2.4, 1.1).look_at(0.2, 0.0, 0.5) })?
+}
+EOF
+
+# 3. Save & render Cycles final once locked, then shut down
+ba --session s01 session.save --path shot.blend
+ba --session s01 render.frame --device GPU --samples 128 --path final.png
+ba --session s01 session.shutdown
 ```
 
 ## Key conventions

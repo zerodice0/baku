@@ -255,3 +255,41 @@ pub(crate) fn values_at_frame(
     }
     Ok((weights, time))
 }
+
+/// Sample a modifier-free mesh at many frames, preparing shape deltas and
+/// action tables once and blending only when the coefficients change.
+pub(super) fn positions_batch_for_object(
+    blend: &Blend<'_>, object_old: u64, mesh: &Mesh, frames: &[f32],
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    if frames.is_empty() { return Ok(Vec::new()); }
+    let keys = mesh_keys(blend, mesh)?.context("mesh has no shape keys")?;
+    if let Some(positions) = locked_key(blend, object_old).and_then(|index| locked_positions(&keys, index, mesh)) {
+        return Ok(vec![positions.into_owned(); frames.len()]);
+    }
+    let key = blend.get(keys.old).filter(|value| value.ty() == "Key").context("missing shape key owner")?;
+    let prepared = shape::prepare(&keys, mesh)?;
+    let actions = action::anim_data(key).map(|_| {
+        let actions: Vec<_> = blend.actions().collect();
+        let stacks = ba_anim::fmodifier::stacks(blend, &actions);
+        (actions, stacks)
+    });
+    let actions = actions.as_ref().map(|(actions, stacks)| (actions.as_slice(), stacks));
+    let mut out: Vec<Vec<[f32; 3]>> = Vec::with_capacity(frames.len());
+    let mut previous = None;
+    let mut warnings = Vec::new();
+    for &frame in frames {
+        ensure!(frame.is_finite(), "invalid shape key animation frame");
+        warnings.clear();
+        let coefficients = coefficients_with_actions(blend, key, &keys, frame, &mut warnings, actions)?;
+        if let Some(positions) = out.last().filter(|_| previous.as_ref() == Some(&coefficients)) {
+            out.push(positions.clone());
+            continue;
+        }
+        let blended = shape::blend(&prepared, &coefficients)?;
+        ensure!(blended.len() == mesh.positions.len(), "shape key result vertex count mismatch");
+        ensure!(blended.iter().all(|position| position.is_finite()), "invalid shape key result position");
+        out.push(blended.into_iter().map(|position| position.to_array()).collect());
+        previous = Some(coefficients);
+    }
+    Ok(out)
+}

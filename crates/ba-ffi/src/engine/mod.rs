@@ -21,6 +21,7 @@ pub(crate) mod light_cam;
 pub(crate) mod mesh_ops;
 pub(crate) mod object_ops;
 pub(crate) mod overlay;
+pub(crate) mod pointcloud_ops;
 pub(crate) mod scene_ops;
 pub(crate) mod shader_ops;
 mod rigs;
@@ -33,6 +34,30 @@ thread_local! {
 #[cfg(feature = "test-hooks")]
 pub fn snapshot_for_render_calls() -> u64 {
     SNAPSHOT_FOR_RENDER_CALLS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! {
+    static EVAL_POLYGON_MESH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn eval_polygon_mesh_calls() -> u64 {
+    EVAL_POLYGON_MESH_CALLS.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EvalMeshCacheKey {
+    object: Handle,
+    frame: i32,
+    subframe_bits: u32,
+    doc_generation: u64,
+    authored_rev: u64,
+    file_generation: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedEvalMesh {
+    key: EvalMeshCacheKey,
+    mesh: Arc<ba_blend::mesh::Mesh>,
 }
 #[cfg(feature = "test-hooks")]
 pub use overlay::overlay_materialize_calls;
@@ -181,6 +206,7 @@ pub struct EngineHandleMap {
     pub shutter: f32,
     pub lights_seeded: bool,
     pub cameras_seeded: bool,
+    pub(crate) last_eval_mesh: Option<CachedEvalMesh>,
 }
 
 pub(crate) const ENGINE_HANDLE_BASE: u64 = 1u64 << 62;
@@ -548,6 +574,32 @@ pub(crate) unsafe fn write_u32_buf(
     Ok(())
 }
 
+fn positions_bound_box(positions: &[[f32; 3]]) -> [[f32; 3]; 8] {
+    let (min, max) = if positions.is_empty() {
+        ([0.0_f32; 3], [0.0_f32; 3])
+    } else {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        (lo, hi)
+    };
+    [
+        [min[0], min[1], min[2]],
+        [min[0], min[1], max[2]],
+        [min[0], max[1], max[2]],
+        [min[0], max[1], min[2]],
+        [max[0], min[1], min[2]],
+        [max[0], min[1], max[2]],
+        [max[0], max[1], max[2]],
+        [max[0], max[1], min[2]],
+    ]
+}
+
 pub(crate) fn check_finite(value: f32, what: &str) -> Result {
     if !value.is_finite() {
         return Err(invalid(&format!("{what} must be finite")));
@@ -586,6 +638,49 @@ pub struct EngineCtx<'a> {
 impl EngineCtx<'_> {
     pub fn mark_edited(&mut self) {
         *self.edited = true;
+        self.map.last_eval_mesh = None;
+    }
+
+    fn eval_mesh_cache_key(&self, object: Handle) -> EvalMeshCacheKey {
+        EvalMeshCacheKey {
+            object,
+            frame: self.engine.frame(),
+            subframe_bits: self.engine.subframe().to_bits(),
+            doc_generation: self.engine.doc_generation(),
+            authored_rev: self.engine.authored_rev(),
+            file_generation: self.engine.file_generation(),
+        }
+    }
+
+    pub(crate) fn cached_polygon_mesh(&self, object: Handle) -> Option<Arc<ba_blend::mesh::Mesh>> {
+        let key = self.eval_mesh_cache_key(object);
+        self.map
+            .last_eval_mesh
+            .as_ref()
+            .filter(|entry| entry.key == key)
+            .map(|entry| Arc::clone(&entry.mesh))
+    }
+
+    /// Evaluate an object's polygon mesh, reusing the last result when the
+    /// object handle, frame/subframe, and document generations are unchanged.
+    pub(crate) fn require_polygon_mesh_cached(
+        &mut self,
+        object: Handle,
+    ) -> std::result::Result<Arc<ba_blend::mesh::Mesh>, ShimError> {
+        let key = self.eval_mesh_cache_key(object);
+        if let Some(entry) = self.map.last_eval_mesh.as_ref()
+            && entry.key == key
+        {
+            return Ok(Arc::clone(&entry.mesh));
+        }
+        #[cfg(test)]
+        EVAL_POLYGON_MESH_CALLS.with(|c| c.set(c.get() + 1));
+        let mesh = Arc::new(self.engine.require_polygon_mesh(object)?);
+        self.map.last_eval_mesh = Some(CachedEvalMesh {
+            key,
+            mesh: Arc::clone(&mesh),
+        });
+        Ok(mesh)
     }
 
     pub fn intern_object(&mut self, h: Handle) -> u32 {
@@ -991,7 +1086,8 @@ impl EngineCtx<'_> {
     /// Evaluate an object's world matrix at `frame` directly from its (and its
     /// ancestors') animation channels and drivers without flushing meshes,
     /// building a BSG1 snapshot, or materializing snow/liquid overlays.
-    /// Returns `None` if any object in the parent chain carries constraints.
+    /// Returns `None` if any object in the parent chain carries constraints or
+    /// uses non-object parenting (such as bone or vertex parenting).
     pub fn world_matrix_at_frame(&self, obj: Handle, frame: f32) -> Option<Mat4> {
         let mut actions_cache = None;
         let mut chain: Vec<(Mat4, Mat4)> = Vec::new();
@@ -1013,6 +1109,9 @@ impl EngineCtx<'_> {
             let Some(parent) = parent else {
                 break local;
             };
+            if (self.engine.value(current).ok()?.int("partype") & 15) != 0 {
+                return None;
+            }
             chain.push((local, self.parent_inverse(current)));
             current = parent;
         };
@@ -1064,10 +1163,13 @@ impl EngineCtx<'_> {
     }
 
     pub fn world_bounds(&mut self, obj: Handle, evaluated: bool) -> Result<BaBounds> {
-        let corners = self
-            .engine
-            .object_bound_box(obj, evaluated)
-            .map_err(shim_err)?;
+        let corners = if evaluated && let Some(mesh) = self.cached_polygon_mesh(obj) {
+            positions_bound_box(&mesh.positions)
+        } else {
+            self.engine
+                .object_bound_box(obj, evaluated)
+                .map_err(shim_err)?
+        };
         let matrix = match evaluated {
             true => self.evaluated_world_matrix(obj)?,
             false => self.world_matrix(obj),
@@ -1137,10 +1239,18 @@ impl EngineCtx<'_> {
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
+        let marker_cam = light_cam::marker_camera_for_frame(self.engine, render_frame as i32);
+        let need_cam_switch = marker_cam.is_some_and(|cam| {
+            self.engine
+                .active_scene()
+                .ok()
+                .and_then(|sc| self.engine.ptr(sc, "camera").ok().flatten())
+                != Some(cam)
+        });
         // Garments and cloths are put in place for this snapshot only: the document keeps
         // the mesh and the modifiers as they were authored.
         let garments = self.overlay.dressing();
-        let transient = need_switch || !garments.is_empty();
+        let transient = need_switch || need_cam_switch || !garments.is_empty();
         let checkpoint = transient.then(|| self.engine.checkpoint());
         let prev_mat = transient
             .then(|| {
@@ -1156,6 +1266,12 @@ impl EngineCtx<'_> {
         let result = (|| -> Result<Rendered> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
+            }
+            if let Some(cam) = marker_cam.filter(|_| need_cam_switch) {
+                let scene = self.engine.active_scene().map_err(shim_err)?;
+                self.engine
+                    .set_ptr(scene, "camera", Some(cam))
+                    .map_err(shim_err)?;
             }
             if self.overlay.has_liquids() || self.overlay.has_materialized_objects() {
                 overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;
@@ -1195,6 +1311,71 @@ impl EngineCtx<'_> {
             &engine_materials,
             exposed,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_preview_at_frame(
+        &mut self,
+        frame: Option<u32>,
+        preset: ba_core::preview_raster::Preset,
+        width: u32,
+        height: u32,
+        device: ba_core::preview_raster::Device,
+        force_transparent: bool,
+        need_depth: bool,
+    ) -> Result<ba_core::dom::RenderOutput> {
+        let transparent =
+            force_transparent || spatial_render::engine_film_transparent(self.engine);
+        let settings = crate::preview_settings(preset, width, height, transparent);
+        let needs_overlay_merge = self.overlay.has_snow()
+            || self.overlay.has_liquids()
+            || self.overlay.has_garments()
+            || self
+                .overlay
+                .doc
+                .as_ref()
+                .is_some_and(|doc| !doc.film.smoke.is_empty());
+        if needs_overlay_merge {
+            let snapshot = self.snapshot_for_render(frame)?;
+            return ba_core::dom::render_preview_raster_with_options(
+                &snapshot, settings, device, need_depth,
+            )
+            .map_err(spatial_render::engine_err);
+        }
+        let render_frame = frame.unwrap_or_else(|| self.engine.frame().max(0) as u32);
+        let target = frame
+            .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
+            .transpose()?;
+        let need_switch = target.is_some_and(|target| target != self.engine.frame());
+        let checkpoint = need_switch.then(|| self.engine.checkpoint());
+        let prev_mat = need_switch
+            .then(|| {
+                self.overlay
+                    .has_materialized_objects()
+                    .then(|| self.overlay.save_materialized_state())
+            })
+            .flatten();
+        let result = (|| -> Result<ba_core::dom::RenderOutput> {
+            if let Some(target) = target.filter(|_| need_switch) {
+                self.engine.frame_set(target).map_err(shim_err)?;
+            }
+            if self.overlay.has_materialized_objects() {
+                overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;
+            }
+            self.engine.flush_deferred_eval().map_err(shim_err)?;
+            self.engine.flush_deferred().map_err(shim_err)?;
+            self.engine
+                .render_preview_output_opts(settings, device, need_depth)
+                .map_err(spatial_render::engine_err)
+        })();
+        if let Some(checkpoint) = checkpoint {
+            let restored = self.engine.restore(&checkpoint).map_err(shim_err);
+            if let Some(prev) = prev_mat {
+                self.overlay.restore_materialized_state(prev);
+            }
+            restored?;
+        }
+        result
     }
 }
 

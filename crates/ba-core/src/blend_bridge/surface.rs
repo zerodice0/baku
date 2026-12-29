@@ -33,7 +33,7 @@ pub(crate) use volume_grid::volume_bounds;
 #[path = "world_settings.rs"]
 pub(super) mod world_settings;
 #[path = "world_view.rs"]
-mod world_view;
+pub(super) mod world_view;
 
 #[path = "eevee_variant.rs"]
 pub(crate) mod eevee_variant;
@@ -450,7 +450,10 @@ fn describe_with_sources(
         }
         "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => {
             let old = n.image().map_or(n.id, |i| i.image_old);
-            let (source, base, old) = libraries.image(file, old).unwrap_or((file, dir, old));
+            let (source, base, old) = match libraries.image(file, old) {
+                Some(found) => found,
+                None => (file, libraries.override_base(file, old).unwrap_or(dir), old),
+            };
             let image = source.get(old);
             let hash = if let Some(movie) = image.filter(|record| record.int("source") == 3) {
                 let Ok(hash) = super::image::movie_texture(
@@ -869,7 +872,14 @@ pub(super) fn graph_with_context(
     if let Some((node, _)) = surface_root
         && is_volume(node)
     {
-        warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Surface");
+        warn_unsupported(
+            warnings,
+            &mut warned_nodes,
+            context,
+            node,
+            &active.name,
+            "Surface",
+        );
     }
     let force_osl_runtime = std::env::var_os("BAKU_FORCE_OSL")
         .is_some_and(|v| v == "1" || v == "true" || v == "TRUE");
@@ -1448,8 +1458,6 @@ pub(super) fn graph_with_context(
     Ok(Some(result))
 }
 
-
-
 #[cfg(test)]
 pub(super) fn light_graph(
     file: &Blend<'_>,
@@ -1673,18 +1681,7 @@ pub fn add_smoke(
     anisotropy: f32,
 ) -> Result<()> {
     add_smoke_ex(
-        scene,
-        id,
-        name,
-        bytes,
-        color,
-        density,
-        anisotropy,
-        0.0,
-        [1.0; 3],
-        0.0,
-        [1.0; 3],
-        1000.0,
+        scene, id, name, bytes, color, density, anisotropy, 0.0, [1.0; 3], 0.0, [1.0; 3], 1000.0,
     )
 }
 
@@ -1727,7 +1724,12 @@ pub(super) fn generated_volume_material(
     bbytes.extend(3u32.to_le_bytes());
     for x in color
         .into_iter()
-        .chain([anisotropy, emission_strength, blackbody_intensity, temperature])
+        .chain([
+            anisotropy,
+            emission_strength,
+            blackbody_intensity,
+            temperature,
+        ])
         .chain([0.0f32; 3])
         .chain(emission_color)
         .chain(blackbody_tint)

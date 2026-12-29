@@ -232,7 +232,7 @@ pub struct BaConfig {
     /// Local Python executable, or an empty string to keep Python disabled.
     pub python_interpreter: String,
     /// Cap in bytes on the previous contents a session keeps of the files it writes, to restore
-    /// them on a failed atomic script.run or a snapshot.restore.
+    /// them on a failed atomic script.run, program.run or a snapshot.restore.
     pub file_rollback_max_bytes: u64,
     /// The task system (`ba task`, `put`, `wait`, `status`; MCP task, put, wait, status): when
     /// false none of it is registered and daemons record no job events.

@@ -60,6 +60,7 @@
 //! cross-thread surface.
 
 mod actor;
+pub mod engine_ops;
 #[cfg(feature = "farm")]
 pub mod farm;
 mod jobs;
@@ -125,7 +126,7 @@ impl Default for ServerOptions {
 
 /// A runtime-folder operation that failed - the folder isn't writable, as in a sandbox - with the
 /// way out.
-fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Display) -> String {
+pub(crate) fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Display) -> String {
     format!(
         "cannot {op} {}: {error}. {}",
         path.display(),
@@ -750,7 +751,7 @@ struct MemoryReport {
 impl Diagnostics {
     fn new(runtime_root: &Path, session_id: &str) -> Self {
         let mut report = MemoryReport {
-            path: ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json")),
+            path: daemon_diag_path(runtime_root, session_id),
             pid: std::process::id(),
             peak: 0,
         };
@@ -805,7 +806,17 @@ impl MemoryReport {
     }
 }
 
-fn write_daemon_diag(path: &Path, pid: u32, last_rss: u64, peak_rss: u64, clean_exit: bool) {
+pub(crate) fn daemon_diag_path(runtime_root: &Path, session_id: &str) -> PathBuf {
+    ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json"))
+}
+
+pub(crate) fn write_daemon_diag(
+    path: &Path,
+    pid: u32,
+    last_rss: u64,
+    peak_rss: u64,
+    clean_exit: bool,
+) {
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
@@ -892,13 +903,15 @@ fn serve_in_runtime(
             "SESSION_RESTORE_FAILED: the requested checkpoint is no longer available".into(),
         );
     }
-    if let Some((_, meta)) = &restore {
-        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT")
-            && !(meta["dirty"] == false && meta["upgrade_to"] == env!("BA_BUILD_COMMIT"))
-        {
-            return Err(
-                "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build".into(),
-            );
+    if let Some((dir, meta)) = &restore {
+        if !ba_supervisor::parking::build_compatible(meta, env!("BA_BUILD_COMMIT")) {
+            let old = meta["build"]["commit"].as_str().unwrap_or("unknown");
+            return Err(format!(
+                "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build (checkpoint {old}, current {}; retained at {}/scene.blend; discard with 'ba --session {} session.shutdown' after backing up)",
+                env!("BA_BUILD_COMMIT"),
+                dir.display(),
+                opts.session_id,
+            ));
         }
         config::restore_session_overrides(
             serde_json::from_value(meta["overrides"].clone()).map_err(|e| e.to_string())?,
@@ -995,10 +1008,10 @@ fn serve_in_runtime(
     }));
     let unclaimed_lease = unclaimed_lease_from_env();
     if let Some(lease) = unclaimed_lease {
-        eprintln!(
-            "[ba-daemon] unclaimed start: it exits after {} s unless its first operation claims it",
+        actor::log(&format!(
+            "unclaimed start: it exits after {} s unless its first operation claims it",
             lease.as_secs()
-        );
+        ));
     }
     let shared = Arc::new(Shared::new(
         session_id.clone(),

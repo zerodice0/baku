@@ -938,7 +938,11 @@ impl NativeEngine {
         let materials = match self.kind(handle)? {
             Kind::Mesh | Kind::Curve | Kind::Curves | Kind::PointCloud | Kind::Volume | Kind::MetaBall | Kind::GreasePencil => mesh_materials_value(blend, value),
             Kind::Object => object_materials_value(blend, value),
-            _ => return Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => {
+                return Err(ShimError::value(
+                    "expected a mesh, curves, volume, point cloud or object",
+                ));
+            }
         };
         Ok(materials
             .into_iter()
@@ -1003,7 +1007,9 @@ impl NativeEngine {
                 append_mesh_slot_edit(edit, object_id, material_id)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, material_id),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1124,7 +1130,9 @@ impl NativeEngine {
                 append_mesh_slot_edit(edit, object_id, 0)
             }
             Kind::Object => append_object_slot_edit(edit, object_id, 0),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1157,7 +1165,9 @@ impl NativeEngine {
         self.edit(|edit| match kind {
             Kind::Mesh | Kind::Curve | Kind::Curves | Kind::Volume | Kind::MetaBall | Kind::PointCloud => remove_mesh_slot_edit(edit, id, index),
             Kind::Object => remove_object_slot_edit(edit, id, index),
-            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+            _ => Err(ShimError::value(
+                "expected a mesh, curves, volume, point cloud or object",
+            )),
         })
     }
 
@@ -1269,7 +1279,10 @@ impl NativeEngine {
             };
             mats.resize(new_totcol, 0);
             let mut bits: Vec<u8> = if old_matbits_ptr != 0 {
-                value.data("matbits").map(|b| b.to_vec()).unwrap_or_default()
+                value
+                    .data("matbits")
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };

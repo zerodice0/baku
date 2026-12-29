@@ -3031,18 +3031,50 @@ pub(crate) fn handle_actor_req(
     config: &mut BaConfig,
     shared: &Shared,
 ) {
-    let cur_rev = || *shared.scene_revision.lock().unwrap();
-    let bump_rev_animator = || {
-        shared
-            .last_actor_role
-            .store(ActorRole::Animator.as_u8(), Ordering::Release);
-        let mut guard = shared.scene_revision.lock().unwrap();
-        *guard += 1;
-        let r = *guard;
-        drop(guard);
-        shared.changed.notify_all();
-        r
-    };
+    handle_actor_req_with(
+        req,
+        cache,
+        playback,
+        engine,
+        handlers_reg,
+        specs,
+        state,
+        config,
+        &shared.bku2_blobs,
+        || *shared.scene_revision.lock().unwrap(),
+        |notify| {
+            shared
+                .last_actor_role
+                .store(ActorRole::Animator.as_u8(), Ordering::Release);
+            let mut guard = shared.scene_revision.lock().unwrap();
+            *guard += 1;
+            let r = *guard;
+            drop(guard);
+            if notify {
+                shared.changed.notify_all();
+            }
+            r
+        },
+    );
+}
+
+/// Stateless-host variant of [`handle_actor_req`] taking an explicit [`BlobCas`]
+/// and revision callbacks instead of [`Shared`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_actor_req_with(
+    req: Bku2ActorReq,
+    cache: &mut ActorBku2Cache,
+    playback: &mut handlers::watch::Playback,
+    engine: &mut NativeEngine,
+    handlers_reg: &HandlerRegistry,
+    specs: &SpecRegistry,
+    state: &mut SessionState,
+    config: &mut BaConfig,
+    blobs: &BlobCas,
+    cur_rev: impl Fn() -> u64,
+    bump_rev: impl Fn(bool) -> u64,
+) {
+    let bump_rev_animator = || bump_rev(true);
 
     match req {
         Bku2ActorReq::SampleScene {
@@ -3051,7 +3083,7 @@ pub(crate) fn handle_actor_req(
             viewport,corner_stream,window,reply,
         } => {
             let rev = cur_rev();
-            let res = cache.sample_scene(engine,&shared.bku2_blobs,rev,trace_id,req_id,viewport,corner_stream,window);
+            let res = cache.sample_scene(engine,blobs,rev,trace_id,req_id,viewport,corner_stream,window);
             let _ = reply.send(res);
         }
         Bku2ActorReq::SampleTimeline {
@@ -3061,7 +3093,7 @@ pub(crate) fn handle_actor_req(
         } => {
             let rev = cur_rev();
             let res =
-                cache.sample_timeline(engine, &shared.bku2_blobs, rev, None, trace_id, req_id);
+                cache.sample_timeline(engine, blobs, rev, None, trace_id, req_id);
             let _ = reply.send(res);
         }
         Bku2ActorReq::SetFrame { frame, reply } => {
@@ -3103,7 +3135,7 @@ pub(crate) fn handle_actor_req(
             let res = cache.commit_drag_end(
                 engine,
                 state,
-                &shared.bku2_blobs,
+                blobs,
                 bump_rev_animator,
                 trace_id,
                 seq,
@@ -3121,23 +3153,11 @@ pub(crate) fn handle_actor_req(
             reply,
         } => {
             let prev_frame = engine.frame();
-            let bump_clip_rev = || {
-                shared
-                    .last_actor_role
-                    .store(ActorRole::Animator.as_u8(), Ordering::Release);
-                let mut guard = shared.scene_revision.lock().unwrap();
-                *guard += 1;
-                let r = *guard;
-                drop(guard);
-                if prev_frame != 1 {
-                    shared.changed.notify_all();
-                }
-                r
-            };
+            let bump_clip_rev = || bump_rev(prev_frame != 1);
             let res = cache.clip_select(
                 engine,
                 state,
-                &shared.bku2_blobs,
+                blobs,
                 bump_clip_rev,
                 &actor,
                 &clip,
@@ -3182,7 +3202,7 @@ pub(crate) fn handle_actor_req(
                         CommandError::new(ErrorCode::InternalError, format!("BinVal encode: {e}"))
                     })?;
                     let tl = cache
-                        .sample_timeline(engine, &shared.bku2_blobs, rev, None, trace_id, seq)
+                        .sample_timeline(engine, blobs, rev, None, trace_id, seq)
                         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
                     Ok((rev, bin, tl))
                 });
@@ -5286,7 +5306,7 @@ fn run_clip_select_fast(
     Ok(sample)
 }
 
-fn build_ext_list_bytes() -> io::Result<Vec<u8>> {
+pub(crate) fn build_ext_list_bytes() -> io::Result<Vec<u8>> {
     let project = session_rpc::resolve_extensions_project(None);
     let registry = session_rpc::cached_registry(project)?;
     let mut items = Vec::new();

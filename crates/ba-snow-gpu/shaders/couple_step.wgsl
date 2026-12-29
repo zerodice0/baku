@@ -86,6 +86,7 @@ fn advance_coupled(
   @builtin(local_invocation_index) li: u32,
 ) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= frame.control.w) { return; }
   let block = blocks[slot];
   load_tile(slot, li);
   workgroupBarrier();
@@ -97,6 +98,9 @@ fn advance_coupled(
   for (var i = 0u; i < words; i++) { touching |= touch[slot * words + i]; }
   var held: array<vec4<i32>, 27>;
   var held_at = NONE;
+  var last_col = NONE;
+  var last_x = vec3(0.0);
+  var last_phi = -1.0;
   for (var n = li * block.count / WIDTH; n < (li + 1u) * block.count / WIDTH; n++) {
     let id = block.start + n;
     let raw = place[id];
@@ -117,7 +121,8 @@ fn advance_coupled(
     let extra_wet = clamp(wg_cur.x - m.limits.y, 0.0, 1.0);
     let glaze_cur = wg_cur.y;
     let melt_cur = unpack2x16unorm(bitcast<u32>(ws_cur.w)).y;
-    if (awake) {
+    let p_awake = awake && (attr & FROZEN) == 0u;
+    if (p_awake) {
       if ((attr & FRESH) != 0u) {
         v = sa.xyz / frame.unit.y;
         e = Sym(vec3(0.0), vec3(0.0));
@@ -136,7 +141,17 @@ fn advance_coupled(
           while (bits != 0u) {
             let index = word * 32u + firstTrailingBit(bits);
             bits &= bits - 1u;
-            let h = collide(index, now.x, frame.origin_dx.xyz + (vec3<f32>(origin) * 4.0 + p) * to_world);
+            let wx = frame.origin_dx.xyz + (vec3<f32>(origin) * 4.0 + p) * to_world;
+            if (index == last_col && last_phi > 0.0) {
+              let dd = wx - last_x;
+              if (dot(dd, dd) < last_phi * last_phi) { continue; }
+            }
+            let h = collide(index, now.x, wx);
+            if (shapes[index].kind.x == 6u) {
+              last_col = index;
+              last_x = wx;
+              last_phi = h.phi - 1e-5 * to_world;
+            }
             if (h.phi < 0.0) { p += h.normal * min(-h.phi / to_world, 0.25); }
           }
         }
@@ -148,7 +163,7 @@ fn advance_coupled(
       p = clamp(p, vec3(7.0) - first, vec3<f32>(frame.pages.xyz * 4u) - 7.0 - first);
     }
     let flow = snow_flow_wet(m, noise_of(attr), e, compaction, damage, extra_wet, melt_cur, glaze_cur);
-    if (awake) {
+    if (p_awake) {
       place[id] = vec4(corner + bitcast<vec3<u32>>(vec3<i32>(round(p * FX))), bitcast<u32>(flow.compaction));
       strain_a[id] = vec4(flow.strain.d, flow.damage);
       strain_b[id] = vec4(flow.strain.o, bitcast<f32>(attr & ~FRESH));

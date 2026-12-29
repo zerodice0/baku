@@ -1,6 +1,10 @@
-//! `ba-ext`: Baku's generic, domain-agnostic, 1-turn searchable extensions host.
+//! `ba-ext`: Baku's host for JavaScript packages and native Blood libraries.
 //!
-//! Pure Rust, zero Blender dependency, fail-closed integrity and confinement:
+//! [`native_v2`] discovers `extension.toml` manifests and loads native Blood ABI v3
+//! libraries separately from JavaScript packages. [`eval_v3`] defines the binary
+//! evaluator and library payloads they exchange with the host.
+//!
+//! JavaScript packages use fail-closed integrity and confinement:
 //! - RFC 8785 JCS + BLAKE3 canonical package identity (`baku.extension/1\0 || manifest_b3 || integrity_b3`)
 //! - Embedded defaults: read-only CAS overlay, shadowed by explicitly bound pins.
 //! - Project lockfile (`baku.extensions.lock`) with CAS blob store and atomic generations

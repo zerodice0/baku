@@ -15,8 +15,9 @@ use serde_json::{Value as JsonValue, json};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, CString, c_char, c_void},
     path::{Path, PathBuf},
+    ptr,
     sync::Arc,
 };
 
@@ -52,6 +53,39 @@ type SceneGarments = unsafe extern "C" fn(
     *const BaGarmentChamber,
     usize,
     *const BaGarmentBody,
+    usize,
+    *const BaGarmentWind,
+    *const f32,
+    usize,
+    *const u32,
+    usize,
+    *const c_char,
+    *const c_char,
+    *mut u32,
+) -> BaStatus;
+
+type SceneGarmentsEx = unsafe extern "C" fn(
+    u64,
+    *const BaGarmentConfig,
+    *const BaGarment,
+    usize,
+    *const BaGarmentMaterial,
+    usize,
+    *const BaGarmentZone,
+    usize,
+    *const BaGarmentSeam,
+    usize,
+    *const BaGarmentCrease,
+    usize,
+    *const BaGarmentChamber,
+    usize,
+    *const BaGarmentBody,
+    usize,
+    *const BaGarmentAttachment,
+    usize,
+    *const BaGarmentTie,
+    usize,
+    *const BaGarmentCollisionPair,
     usize,
     *const BaGarmentWind,
     *const f32,
@@ -1030,6 +1064,267 @@ pub struct BaHostApi {
         *mut u32,
         *mut u32,
     ) -> BaStatus,
+    pub scene_set_view_curves: unsafe extern "C" fn(
+        u64,
+        *const crate::BaViewCurves,
+        *const crate::BaCurvePoint,
+        usize,
+    ) -> BaStatus,
+    pub links_new: unsafe extern "C" fn(
+        *const f32,
+        usize,
+        *const crate::BaLinksRod,
+        usize,
+        *const crate::BaLinksBody,
+        usize,
+        *const f32,
+        usize,
+        *const crate::BaLinksJoint,
+        usize,
+        *const crate::BaLinksCollider,
+        usize,
+        *const u32,
+        usize,
+        *const u32,
+        usize,
+        *mut crate::BaLinks,
+    ) -> BaStatus,
+    pub links_pose: unsafe extern "C" fn(
+        crate::BaLinks,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub links_step: unsafe extern "C" fn(
+        crate::BaLinks,
+        *const crate::BaLinksStep,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *mut crate::BaLinksStats,
+    ) -> BaStatus,
+    pub links_read: unsafe extern "C" fn(
+        crate::BaLinks,
+        *mut f32,
+        usize,
+        *mut f32,
+        usize,
+        *mut f32,
+        usize,
+    ) -> BaStatus,
+    pub links_free: extern "C" fn(crate::BaLinks) -> BaStatus,
+    pub scene_set_film_engine: unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
+    pub scene_garments_ex: SceneGarmentsEx,
+    pub scene_hair_groom: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+    ) -> BaStatus,
+    pub scene_hair_settle: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub scene_fur_children: unsafe extern "C" fn(
+        u64,
+        u32,
+        u32,
+        u32,
+        *const c_char,
+        *const crate::BaFurLayer,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_hair_groom_ex: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub scene_hair_settle_ex: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaHairGroom,
+        u32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const f32,
+        usize,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub hair_settle_raw: unsafe extern "C" fn(
+        *const crate::BaHairGroom,
+        *const crate::BaHairRawInput,
+        *mut f32,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub hair_step_raw: unsafe extern "C" fn(
+        *const crate::BaHairGroom,
+        *const crate::BaHairRawInput,
+        *mut f32,
+        *mut f32,
+        *mut crate::BaHairSettleStats,
+    ) -> BaStatus,
+    pub fur_children_raw: unsafe extern "C" fn(
+        *const crate::BaHairRawInput,
+        *const f32,
+        *const crate::BaFurLayer,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut crate::BaFurChildrenRaw,
+    ) -> BaStatus,
+    pub fur_children_raw_free: unsafe extern "C" fn(*mut crate::BaFurChildrenRaw) -> BaStatus,
+    pub soft_step_raw: unsafe extern "C" fn(*const crate::BaSoftRawInput, *mut [f32; 3]) -> BaStatus,
+    pub soft_layer_raw: unsafe extern "C" fn(
+        *const crate::BaSoftLayer, usize, *const [f32; 4], usize, u32, *mut crate::BaSoftResponse,
+    ) -> BaStatus,
+    pub soft_skin_raw: unsafe extern "C" fn(
+        *mut [f32; 3], usize, *const [u32; 3], usize, *const crate::BaSoftConstraint,
+        *const crate::BaSoftCapsule, usize,
+    ) -> BaStatus,
+    pub scene_snow_look: unsafe extern "C" fn(u64, *mut u32) -> BaStatus,
+    pub set_last_error: unsafe extern "C" fn(*const u8, usize),
+    pub scene_snow_vertex_contact:
+        unsafe extern "C" fn(u64, u32, u32, *mut f32, usize, *mut usize) -> BaStatus,
+    pub scene_snow_apply_contact: unsafe extern "C" fn(u64, u32, u32) -> BaStatus,
+    pub cloth_settle_raw: unsafe extern "C" fn(
+        *const crate::BaClothRawInput,
+        *mut f32,
+        *mut f32,
+    ) -> BaStatus,
+    pub cloth_folds_raw: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const crate::BaClothBendHinge,
+        usize,
+        *mut f32,
+        *mut f32,
+    ) -> BaStatus,
+    pub hair_clamp_raw: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const f32,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        f32,
+        f32,
+        u32,
+        *mut f32,
+        *mut u32,
+    ) -> BaStatus,
+    pub links_speed: unsafe extern "C" fn(crate::BaLinks, *const f32, usize) -> BaStatus,
+    pub links_pairs:
+        unsafe extern "C" fn(crate::BaLinks, *const crate::BaLinksPair, usize) -> BaStatus,
+    pub armature_bones:
+        unsafe extern "C" fn(u64, u32, *mut u8, usize, *mut usize) -> BaStatus,
+    pub armature_bone_matrix:
+        unsafe extern "C" fn(u64, u32, *const c_char, f32, *mut f32) -> BaStatus,
+    pub object_parent_bone: unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
+    pub armature_put: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const crate::BaBoneDef,
+        usize,
+        *const u8,
+        usize,
+    ) -> BaStatus,
+    pub armature_key_bones: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        *const f32,
+        usize,
+        *const u8,
+        usize,
+        usize,
+        *const f32,
+        *const f32,
+    ) -> BaStatus,
+    pub armature_add_ik: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        *const c_char,
+        u32,
+        *const c_char,
+        f32,
+        u32,
+        u32,
+    ) -> BaStatus,
+    pub scene_instances: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const f32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_instances_trs: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+        u32,
+        *const f32,
+        u32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_point_cloud: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const f32,
+        *const f32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub object_set_instance_ids: unsafe extern "C" fn(u64, u32, *const u32, usize) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1341,12 +1636,463 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_set_render_settings: crate::ba_scene_set_render_settings,
     light_link: ba_light_link,
     mesh_read: crate::ba_mesh_read,
+    scene_set_view_curves: crate::ba_scene_set_view_curves,
+    links_new: crate::ba_links_new,
+    links_pose: crate::ba_links_pose,
+    links_step: crate::ba_links_step,
+    links_read: crate::ba_links_read,
+    links_free: crate::ba_links_free,
+    scene_set_film_engine: crate::ba_scene_set_film_engine,
+    scene_garments_ex: ba_scene_garments_ex,
+    scene_hair_groom: crate::ba_scene_hair_groom,
+    scene_hair_settle: crate::ba_scene_hair_settle,
+    scene_fur_children: crate::ba_scene_fur_children,
+    scene_hair_groom_ex: crate::ba_scene_hair_groom_ex,
+    scene_hair_settle_ex: crate::ba_scene_hair_settle_ex,
+    hair_settle_raw: crate::ba_hair_settle_raw,
+    hair_step_raw: crate::ba_hair_step_raw,
+    fur_children_raw: crate::ba_fur_children_raw,
+    fur_children_raw_free: crate::ba_fur_children_raw_free,
+    soft_step_raw: crate::ba_soft_step_raw,
+    soft_layer_raw: crate::ba_soft_layer_raw,
+    soft_skin_raw: crate::ba_soft_skin_raw,
+    scene_snow_look: ba_scene_snow_look,
+    set_last_error: crate::ba_set_last_error,
+    scene_snow_vertex_contact: ba_scene_snow_vertex_contact,
+    scene_snow_apply_contact: ba_scene_snow_apply_contact,
+    cloth_settle_raw: crate::ba_cloth_settle_raw,
+    cloth_folds_raw: crate::ba_cloth_folds_raw,
+    hair_clamp_raw: crate::ba_hair_clamp_raw,
+    links_speed: crate::ba_links_speed,
+    links_pairs: crate::ba_links_pairs,
+    armature_bones: crate::ba_armature_bones,
+    armature_bone_matrix: crate::ba_armature_bone_matrix,
+    object_parent_bone: crate::ba_object_parent_bone,
+    armature_put: crate::ba_armature_put,
+    armature_key_bones: crate::ba_armature_key_bones,
+    armature_add_ik: crate::ba_armature_add_ik,
+    scene_instances: crate::ba_scene_instances,
+    scene_instances_trs: crate::ba_scene_instances_trs,
+    scene_point_cloud: crate::ba_scene_point_cloud,
+    object_set_instance_ids: crate::ba_object_set_instance_ids,
 };
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_host_api() -> *const BaHostApi {
     &BA_HOST_API
 }
+
+macro_rules! host_api_slots {
+    ($($field:ident),* $(,)?) => {
+        /// Compile-time proof that every `BaHostApi` slot is covered: destructuring
+        /// without `..` fails to compile if a slot is appended or removed.
+        #[allow(dead_code)]
+        fn host_api_destructure_every_slot(api: BaHostApi) {
+            let BaHostApi {
+                abi_version: _,
+                struct_size: _,
+                $($field: _),*
+            } = api;
+        }
+
+        /// Resolve a `BaHostApi` slot by `"<field>"` or `"ba_<field>"`, plus
+        /// `"host_api"` / `"ba_host_api"` and `"host_lookup"` / `"ba_host_lookup"`.
+        /// Unknown or empty names return null.
+        pub fn host_lookup_by_name(name: &str) -> *const c_void {
+            let key = name.strip_prefix("ba_").unwrap_or(name);
+            match key {
+                "host_api" => ba_host_api as *const c_void,
+                "host_lookup" => ba_host_lookup as *const c_void,
+                $(
+                    stringify!($field) => BA_HOST_API.$field as *const c_void,
+                )*
+                _ => ptr::null(),
+            }
+        }
+
+        /// All 345 `BaHostApi` slot field names accepted by `host_lookup_by_name`.
+        pub fn host_lookup_names() -> &'static [&'static str] {
+            &[$(stringify!($field)),*]
+        }
+
+        #[cfg(test)]
+        fn host_api_slot_table() -> [(&'static str, *const c_void); 345] {
+            [$((stringify!($field), BA_HOST_API.$field as *const c_void)),*]
+        }
+    };
+}
+
+host_api_slots! {
+    last_error,
+    scene_new,
+    scene_open_blend,
+    scene_save_blend,
+    scene_free,
+    scene_add_mesh,
+    scene_set_transform,
+    scene_export_bsg1,
+    geonodes_eval,
+    anim_eval_frame,
+    scene_primitive,
+    scene_rounded_box,
+    scene_shading,
+    scene_profile,
+    scene_modify,
+    scene_boolean,
+    scene_clearance,
+    scene_lint,
+    scene_blank,
+    scene_import,
+    scene_part,
+    scene_asset_pose,
+    scene_motion,
+    scene_uv,
+    scene_pose,
+    scene_parent,
+    scene_material,
+    scene_assign,
+    scene_texture,
+    scene_pbr,
+    scene_map,
+    scene_uv_scale,
+    shader_node_add,
+    shader_set_float,
+    shader_set_int,
+    shader_set_vec,
+    shader_set_str,
+    shader_set_bool,
+    shader_set_image,
+    shader_set_ramp,
+    shader_link,
+    shader_output,
+    scene_decal,
+    mesh_set_attribute,
+    mesh_add_shape_key,
+    mesh_set_shape_key,
+    mesh_key_shape_key,
+    object_set_visibility,
+    scene_curves,
+    scene_cloth,
+    scene_soft_body,
+    scene_hair,
+    scene_rigid,
+    scene_hdri,
+    scene_sky,
+    scene_atmosphere,
+    scene_shot,
+    scene_beat,
+    scene_light,
+    scene_jet,
+    scene_rain,
+    scene_fluid,
+    scene_weather,
+    scene_smoke,
+    scene_vdb,
+    scene_sequence,
+    scene_frame,
+    scene_render,
+    scene_bake,
+    scene_render_aovs,
+    fluid_create,
+    fluid_step_ns,
+    fluid_read_mask,
+    fluid_free,
+    render_bsg1,
+    render_bsg1_with_options,
+    image_from_rgba8,
+    image_from_rgba32f,
+    image_load,
+    image_save_png,
+    image_udim,
+    shader_set_image_id,
+    scene_map_image,
+    mesh_set_uv_named,
+    mesh_uv_unwrap,
+    texture_extract,
+    texture_delight,
+    texture_project,
+    scene_find_mesh,
+    scene_views,
+    camera_fit,
+    camera_project,
+    spatial_clearance_exact,
+    spatial_overlaps,
+    spatial_section,
+    image_stats,
+    image_diff,
+    visual_diff,
+    visual_diff_scenes,
+    scene_find_material,
+    scene_set_pbr,
+    scene_clear_lights,
+    scene_set_light,
+    scene_light_count,
+    scene_remove_mesh,
+    ext_discover,
+    ext_load,
+    ext_call,
+    ext_state_get,
+    ext_state_set,
+    ext_eval,
+    ext_panel,
+    ext_overlay,
+    armature_set_bone_pose,
+    anim_solve_fullbody_ik,
+    scene_render_sequence,
+    edit_encode_video,
+    edit_encode_sequence,
+    scene_render_video,
+    scene_render_beats,
+    scene_liquid,
+    scene_update_mesh,
+    mesh_bevel,
+    mesh_subdivide,
+    mesh_extrude,
+    mesh_solidify,
+    mesh_smooth_verts,
+    mesh_recalc_normals,
+    mesh_merge_by_distance,
+    mesh_remesh,
+    mesh_decimate,
+    mesh_shrinkwrap,
+    mesh_array,
+    mesh_mirror_axes,
+    mesh_add_modifier,
+    mesh_clear_modifiers,
+    mesh_set_vertex_group,
+    mesh_set_creases,
+    mesh_set_sharp_edges,
+    scene_add_light,
+    light_key_energy,
+    light_key_color,
+    light_key_temperature,
+    light_set_spread,
+    light_set_visibility,
+    scene_world_fog,
+    scene_world_sky,
+    scene_world_hdri_ex,
+    scene_camera_set_ex,
+    camera_key_loc,
+    camera_key_target,
+    camera_key_lens,
+    camera_key_dof,
+    camera_set_shutter,
+    anim_set_interpolation,
+    object_add_constraint,
+    object_clear_constraints,
+    scene_add_force_field,
+    scene_clear_force_fields,
+    scene_cloth_vgroup,
+    scene_cloth_ex,
+    scene_soft_body_vgroup,
+    scene_hair_ex,
+    scene_smoke_ex,
+    scene_set_color_config,
+    scene_set_glare,
+    image_apply_glare,
+    scene_render_exr,
+    scene_bake_selected,
+    scene_import_asset,
+    scene_export_asset,
+    scene_open_native,
+    scene_info,
+    scene_get_frame,
+    scene_set_frame_range,
+    scene_set_fps,
+    scene_find_object,
+    scene_objects,
+    scene_selected,
+    scene_set_selected,
+    scene_find_collection,
+    scene_collections,
+    collection_name,
+    collection_objects,
+    scene_materials,
+    scene_lights,
+    scene_cameras,
+    scene_link_asset,
+    object_name,
+    object_kind,
+    object_bounds,
+    object_get_pos,
+    object_get_rot,
+    object_get_scale,
+    object_move_by,
+    object_rotate_by,
+    object_get_parent,
+    object_unparent,
+    object_children,
+    object_duplicate,
+    object_delete,
+    object_set_hidden,
+    object_is_hidden,
+    object_place_on,
+    object_align_to,
+    object_material_slots,
+    object_modifiers,
+    object_shape_keys,
+    object_attributes,
+    mesh_join,
+    mesh_set_modifier_param,
+    mesh_remove_modifier,
+    mesh_apply_modifiers,
+    mesh_set_shape_key_name,
+    mesh_key_shape_key_name,
+    material_name,
+    material_set_float,
+    material_get_float,
+    material_set_color,
+    material_get_color,
+    light_find,
+    light_name,
+    light_as_object,
+    light_get_pos,
+    light_set_pos,
+    light_look_at,
+    light_set_energy,
+    light_get_energy,
+    light_set_color,
+    light_get_color,
+    light_set_temperature,
+    light_set_shadow,
+    camera_find,
+    camera_active,
+    camera_set_active,
+    camera_add,
+    camera_name,
+    camera_as_object,
+    camera_get_pos,
+    camera_set_pos,
+    camera_look_at,
+    camera_set_lens,
+    camera_get_lens,
+    camera_set_dof,
+    camera_set_shift,
+    camera_frame_object,
+    scene_snow,
+    scene_snow_stats,
+    scene_snow_contact,
+    snow_material,
+    scene_curves_uv,
+    curves_update,
+    curves_set_attribute,
+    scene_curves_shape,
+    ext_root,
+    ext_library,
+    actor_bind,
+    actor_unbind,
+    actor_update,
+    actor_parts,
+    actor_part,
+    actor_eval,
+    actor_channel_set,
+    actor_channel_keys,
+    actor_channel_get,
+    actor_channel_clear,
+    actor_apply,
+    actor_bake,
+    actor_bake_clear,
+    actor_bake_info,
+    scene_render_ex,
+    scene_couple_snow_liquid,
+    scene_bake_ex,
+    mesh_uv_layers,
+    mesh_uv_add,
+    mesh_uv_remove,
+    mesh_uv_set_active,
+    mesh_uv_smart_project,
+    mesh_uv_lightmap_pack,
+    mesh_attr_names,
+    mesh_attr_add,
+    mesh_attr_remove,
+    mesh_attr_set_colors,
+    mesh_attr_read_colors,
+    object_set_material_slot,
+    object_clear_materials,
+    image_save_ex,
+    image_pack,
+    scene_save_blend_ex,
+    scene_export_asset_ex,
+    scene_purge_orphans,
+    object_poly_count,
+    scene_snow_materialize,
+    scene_snow_bake_maps,
+    scene_find_image,
+    host_arg_count,
+    host_arg_get,
+    host_arg_at,
+    scene_set_render_engine,
+    scene_garments,
+    scene_garment_stats,
+    garment_material,
+    scene_get_render_settings,
+    scene_set_render_settings,
+    light_link,
+    mesh_read,
+    scene_set_view_curves,
+    links_new,
+    links_pose,
+    links_step,
+    links_read,
+    links_free,
+    scene_set_film_engine,
+    scene_garments_ex,
+    scene_hair_groom,
+    scene_hair_settle,
+    scene_fur_children,
+    scene_hair_groom_ex,
+    scene_hair_settle_ex,
+    hair_settle_raw,
+    hair_step_raw,
+    fur_children_raw,
+    fur_children_raw_free,
+    soft_step_raw,
+    soft_layer_raw,
+    soft_skin_raw,
+    scene_snow_look,
+    set_last_error,
+    scene_snow_vertex_contact,
+    scene_snow_apply_contact,
+    cloth_settle_raw,
+    cloth_folds_raw,
+    hair_clamp_raw,
+    links_speed,
+    links_pairs,
+    armature_bones,
+    armature_bone_matrix,
+    object_parent_bone,
+    armature_put,
+    armature_key_bones,
+    armature_add_ik,
+    scene_instances,
+    scene_instances_trs,
+    scene_point_cloud,
+    object_set_instance_ids,
+}
+
+/// Resolve a `BaHostApi` slot or host callback by UTF-8 name.
+///
+/// Accepts every `BaHostApi` field as `"<field>"` or `"ba_<field>"`, plus
+/// `"host_api"` / `"ba_host_api"` and `"host_lookup"` / `"ba_host_lookup"`.
+/// Returns null for null, empty, non-UTF-8 or unknown names.
+///
+/// # Safety
+/// When `name_len > 0`, `name_ptr` must be valid for reads of `name_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_host_lookup(
+    name_ptr: *const u8,
+    name_len: usize,
+) -> *const c_void {
+    if name_ptr.is_null() || name_len == 0 {
+        return ptr::null();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let Ok(name) = std::str::from_utf8(bytes) else {
+        return ptr::null();
+    };
+    host_lookup_by_name(name)
+}
+
 
 pub fn clear_last_error() {
     let _ = ERROR.try_with(|e| e.replace(CString::default()));
@@ -2612,14 +3358,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_lookup_resolves_every_vtable_slot_and_gpu_hooks() {
+        let table = host_api_slot_table();
+        assert_eq!(table.len(), 345);
+        assert_eq!(host_lookup_names().len(), 345);
+        for (name, expected) in table {
+            assert!(!expected.is_null(), "slot {name} is null");
+            assert_eq!(
+                host_lookup_by_name(name),
+                expected,
+                "bare lookup mismatch for {name}"
+            );
+            let prefixed = format!("ba_{name}");
+            assert_eq!(
+                host_lookup_by_name(&prefixed),
+                expected,
+                "prefixed lookup mismatch for {name}"
+            );
+            assert_eq!(
+                unsafe { ba_host_lookup(name.as_ptr(), name.len()) },
+                expected,
+                "raw bare lookup mismatch for {name}"
+            );
+            assert_eq!(
+                unsafe { ba_host_lookup(prefixed.as_ptr(), prefixed.len()) },
+                expected,
+                "raw prefixed lookup mismatch for {name}"
+            );
+        }
+
+        for alias in ["host_api", "ba_host_api"] {
+            assert_eq!(
+                host_lookup_by_name(alias),
+                ba_host_api as *const c_void,
+                "alias mismatch for {alias}"
+            );
+        }
+        for alias in ["host_lookup", "ba_host_lookup"] {
+            assert_eq!(
+                host_lookup_by_name(alias),
+                ba_host_lookup as *const c_void,
+                "alias mismatch for {alias}"
+            );
+        }
+
+        let gpu_hooks = [
+            "scene_garments",
+            "scene_garments_ex",
+            "garment_material",
+            "hair_settle_raw",
+            "hair_step_raw",
+            "fur_children_raw",
+            "soft_layer_raw",
+            "soft_skin_raw",
+            "soft_step_raw",
+            "ba_links_new",
+            "ba_links_pose",
+            "ba_links_step",
+            "ba_links_read",
+            "ba_links_free",
+            "links_speed",
+            "links_pairs",
+            "cloth_settle_raw",
+            "cloth_folds_raw",
+            "hair_clamp_raw",
+            "armature_bones",
+            "armature_bone_matrix",
+            "object_parent_bone",
+            "armature_put",
+            "armature_key_bones",
+            "armature_add_ik",
+            "scene_instances",
+            "scene_instances_trs",
+            "scene_point_cloud",
+            "object_set_instance_ids",
+            "scene_snow",
+            "scene_fluid",
+            "scene_rigid",
+        ];
+        for name in gpu_hooks {
+            let bare = name.strip_prefix("ba_").unwrap_or(name);
+            let resolved = host_lookup_by_name(name);
+            assert!(!resolved.is_null(), "GPU hook {name} did not resolve");
+            assert_eq!(
+                host_lookup_by_name(bare),
+                resolved,
+                "bare GPU lookup mismatch for {name}"
+            );
+            assert_eq!(
+                host_lookup_by_name(&format!("ba_{bare}")),
+                resolved,
+                "prefixed GPU lookup mismatch for {name}"
+            );
+        }
+
+        assert!(host_lookup_by_name("no_such_slot").is_null());
+        assert!(host_lookup_by_name("ba_no_such_slot").is_null());
+        assert!(host_lookup_by_name("").is_null());
+        let empty: [u8; 0] = [];
+        assert_eq!(unsafe { ba_host_lookup(ptr::null(), 4) }, ptr::null());
+        assert_eq!(unsafe { ba_host_lookup(ptr::null(), 0) }, ptr::null());
+        assert_eq!(unsafe { ba_host_lookup(empty.as_ptr(), 0) }, ptr::null());
+        let invalid_utf8 = [0xffu8, 0xfe, 0x80];
+        assert_eq!(
+            unsafe { ba_host_lookup(invalid_utf8.as_ptr(), invalid_utf8.len()) },
+            ptr::null()
+        );
+    }
+
+    #[test]
     fn host_api_vtable_covers_every_symbol_and_protects_live_scene() {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 306 function pointers.
+        // 8-byte header (abi_version + struct_size) + 345 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 306 * size_of::<usize>(),
+            8 + 345 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -295,6 +295,11 @@ fn build_with_info(
     arg(&mut args, "--ro-bind");
     arg(&mut args, path_str(&entry.program)?);
     arg(&mut args, "/app/bin/ba-daemon");
+    if let Some(ffi_so) = super::find_ba_ffi(&entry.program) {
+        arg(&mut args, "--ro-bind");
+        arg(&mut args, path_str(&ffi_so)?);
+        arg(&mut args, "/app/bin/libba_ffi.so");
+    }
     if let Some(scene) = &entry.scene {
         arg(&mut args, "--ro-bind");
         arg(&mut args, path_str(scene)?);

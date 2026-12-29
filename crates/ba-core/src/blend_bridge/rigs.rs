@@ -1,6 +1,7 @@
 //! Bind each armature once per import, then evaluate its pose and skins at
 //! the saved sample. The CPU backend avoids a GPU context and readback for
 //! an import whose result must immediately be available to the BSG1 writer.
+use crate::dom::frame_data::{self, BoneMatrices, BoneSampleMap};
 use anyhow::{Context, Result, ensure};
 use ba_anim::{constraints::rig_constraints::GeometryRequest, rig::Rig};
 use ba_blend::{
@@ -18,6 +19,142 @@ use std::{
     path::Path,
     sync::{Arc, OnceLock},
 };
+
+fn apply_bone_overrides(rig: &Rig, pose: &mut ba_anim::rig::Frame, overrides: &BoneMatrices) {
+    for (bone, matrix) in rig.pose().armature().bones.iter().zip(&mut pose.bones) {
+        if let Some(&override_matrix) = overrides.get(&bone.name) {
+            *matrix = override_matrix;
+        }
+    }
+}
+
+fn stored_bone_override(file: &Blend<'_>, id: u64) -> Option<BoneMatrices> {
+    let bytes = file.get(id).and_then(frame_data::actor_bones)?;
+    frame_data::decode_actor_bones(bytes).ok()
+}
+
+fn describe_pose(rig: &Rig, pose: &ba_anim::rig::Frame, collect_channels: bool) -> Result<Pose> {
+    let armature = rig.pose().armature();
+    let rest = armature.bones.iter().map(|b| (b.name.clone(), Mat4::from_cols_array_2d(&b.rest))).collect();
+    let local = armature.bones.iter().enumerate().filter_map(|(i, b)| {
+        rig.pose().bone_local(i, &pose.bones, pose.bones[i])
+            .ok().map(|m| (b.name.clone(), m))
+    }).collect();
+    let envelopes = armature.bones.iter().map(|b| {
+        (b.name.clone(), (ba_anim::rig::Envelope::from(b), b.flag & ba_anim::rig::MULT_VG_ENV != 0))
+    }).collect();
+    let mut bbones = HashMap::new();
+    if rig.segmented() {
+        let palette = rig.deformation_palette(pose)?;
+        let rings = rig.palette_rest();
+        for (i, b) in armature.bones.iter().enumerate() {
+            let Some(locator) = rig.bbone(i) else { continue };
+            let range = locator.start..=locator.start + locator.segments;
+            let segmented = Segmented {
+                joints: rig.bbone_joints(pose, i, false)?,
+                deform: palette.get(range.clone()).context("B-Bone palette")?.to_vec(),
+                rest: rings.get(range).context("B-Bone rest rings")?.to_vec(),
+                locator,
+            };
+            bbones.insert(b.name.clone(), segmented);
+        }
+    }
+    let bones = armature.bones.iter().zip(&pose.bones)
+        .map(|(b, m)| (b.name.clone(), (*m, b.length)))
+        .collect();
+    let node_channels = if collect_channels {
+        armature.bones.iter().zip(&pose.channels).map(|(bone, transform)| {
+            (bone.name.clone(), NodeChannel {
+                parent: bone.parent_bone(armature).map(|parent| parent.name.clone()),
+                transform: *transform,
+                connected: bone.flag & (1 << 4) != 0,
+                envelope: [bone.envelope_distance, bone.head_radius, bone.tail_radius],
+            })
+        }).collect()
+    } else { HashMap::new() };
+    Ok(Pose { world: pose.world, bones, rest, local, envelopes, bbones, node_channels })
+}
+
+/// Pre-bound armature rigs with zero skinned meshes, used to sample bone poses
+/// across many frames for bone-parented or bone-constrained objects without
+/// skinning geometry or building a BSG1 snapshot.
+pub(super) struct BoneRigs {
+    players: Vec<(u64, AnimatedRig)>,
+    fallbacks: HashMap<u64, BoneMatrices>,
+}
+
+impl BoneRigs {
+    pub(super) fn prepare(
+        file: &Blend<'_>,
+        dir: &Path,
+        objects: &[Object],
+        needed: &std::collections::BTreeSet<u64>,
+    ) -> Self {
+        if needed.is_empty() {
+            return Self {
+                players: Vec::new(),
+                fallbacks: HashMap::new(),
+            };
+        }
+        let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
+        let mut names = HashMap::<String, usize>::new();
+        for v in file.ids("OB") {
+            *names.entry(v.id_name().to_owned()).or_insert(0) += 1;
+        }
+        let linked = file
+            .libraries()
+            .next()
+            .and_then(|_| resolve_file_libraries(file, dir));
+        let engine = Engine::cpu();
+        let mut players = Vec::with_capacity(needed.len());
+        let mut fallbacks = HashMap::new();
+        for &id in needed {
+            let Some(&arm) = by_old.get(&id) else {
+                continue;
+            };
+            if arm.ty != ObjectType::Armature
+                || arm.name.is_empty()
+                || names.get(&arm.name) != Some(&1)
+            {
+                continue;
+            }
+            let rig = match &linked {
+                Some((graph, files)) => Rig::read_linked(graph, files, &arm.name, &[]),
+                None => Rig::read(file, &arm.name, &[]),
+            };
+            let Ok(rig) = rig else {
+                continue;
+            };
+            if let Some(fallback) = stored_bone_override(file, id) {
+                fallbacks.insert(id, fallback);
+            }
+            let Ok(player) = AnimatedRig::prepare_positions(&engine, rig) else {
+                continue;
+            };
+            players.push((id, player));
+        }
+        Self { players, fallbacks }
+    }
+
+    pub(super) fn evaluate(
+        &self, file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32,
+        sampled_bones: &BoneSampleMap,
+    ) -> HashMap<u64, Pose> {
+        let mut poses = HashMap::with_capacity(self.players.len());
+        if !frame.is_finite() { return poses; }
+        let worlds: HashMap<_, _> = objects.iter().map(|o| (o.old, Mat4::from_cols_array_2d(&o.matrix_world))).collect();
+        let world = |old| worlds.get(&old).copied();
+        for (id, player) in &self.players {
+            let rig = player.rig();
+            let Ok(mut pose) = evaluate_rig_in(file, dir, rig, *id, frame, &world, &poses) else { continue; };
+            if let Some(overrides) = sampled_bones.get(id).map(AsRef::as_ref).or_else(|| self.fallbacks.get(id)) {
+                apply_bone_overrides(rig, &mut pose, overrides);
+            }
+            if let Ok(pose) = describe_pose(rig, &pose, false) { poses.insert(*id, pose); }
+        }
+        poses
+    }
+}
 
 pub(super) struct Pose {
     pub world: Mat4,
@@ -475,6 +612,8 @@ fn evaluate_pose_impl(
     if groups.is_empty() || !frame.is_finite() {
         return sample;
     }
+    let needed: Vec<u64> = groups.keys().copied().collect();
+    let sampled_bones = frame_data::sample_bones_for(file, &needed, frame);
     let by_old: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
     let mut names = HashMap::new();
     for o in objects {
@@ -550,46 +689,13 @@ fn evaluate_pose_impl(
                     }
                 }
             }
-            let (pose, positions) = player.deform_positions(pose)?;
+            let (mut pose, positions) = player.deform_positions(pose)?;
             elapsed("linear blend skinning");
-            let armature = player.rig().pose().armature();
-            let rest = armature.bones.iter().map(|b| (b.name.clone(), Mat4::from_cols_array_2d(&b.rest))).collect();
-            let local = armature.bones.iter().enumerate().filter_map(|(i, b)| {
-                player.rig().pose().bone_local(i, &pose.bones, pose.bones[i])
-                    .ok().map(|m| (b.name.clone(), m))
-            }).collect();
-            let envelopes = armature.bones.iter().map(|b| {
-                (b.name.clone(), (ba_anim::rig::Envelope::from(b), b.flag & ba_anim::rig::MULT_VG_ENV != 0))
-            }).collect();
-            let mut bbones = HashMap::new();
-            if player.rig().segmented() {
-                let palette = player.rig().deformation_palette(&pose)?;
-                let rings = player.rig().palette_rest();
-                for (i, b) in armature.bones.iter().enumerate() {
-                    let Some(locator) = player.rig().bbone(i) else { continue };
-                    let range = locator.start..=locator.start + locator.segments;
-                    let segmented = Segmented {
-                        joints: player.rig().bbone_joints(&pose, i, false)?,
-                        deform: palette.get(range.clone()).context("B-Bone palette")?.to_vec(),
-                        rest: rings.get(range).context("B-Bone rest rings")?.to_vec(),
-                        locator,
-                    };
-                    bbones.insert(b.name.clone(), segmented);
-                }
+            let fallback = (!sampled_bones.contains_key(&arm.old)).then(|| stored_bone_override(file, arm.old)).flatten();
+            if let Some(overrides) = sampled_bones.get(&arm.old).map(AsRef::as_ref).or(fallback.as_ref()) {
+                apply_bone_overrides(player.rig(), &mut pose, overrides);
             }
-            let bones = armature.bones.iter().zip(pose.bones)
-                .map(|(b, m)| (b.name.clone(), (m, b.length)))
-                .collect();
-            let node_channels = if !skins && !collect_geometry {
-                armature.bones.iter().zip(pose.channels).map(|(bone, transform)| {
-                    (bone.name.clone(), NodeChannel {
-                        parent: bone.parent_bone(armature).map(|parent| parent.name.clone()),
-                        transform,
-                        connected: bone.flag & (1 << 4) != 0,
-                        envelope: [bone.envelope_distance, bone.head_radius, bone.tail_radius],
-                    })
-                }).collect()
-            } else { HashMap::new() };
+            let described = describe_pose(player.rig(), &pose, !skins && !collect_geometry)?;
             if let Some(out) = &mut output { out.resize_with(positions.len(), || None); }
             let finite = |rows: &[[f32; 3]]| rows.iter().flatten().all(|p| p.is_finite());
             let points: Vec<_> = positions.into_iter().enumerate().map(|(i, points)| {
@@ -611,7 +717,7 @@ fn evaluate_pose_impl(
                 Some((points, delta))
             }).collect();
             elapsed("collect skin position rows");
-            Ok((Pose { world: pose.world, bones, rest, local, envelopes, bbones, node_channels }, pose.warnings, points))
+            Ok((described, pose.warnings, points))
         };
         let result = if let (Some((revision, cache)), None, Some(units)) = (programs, &linked, units) {
             // Reserve the same budget on hits as on freshly prepared skins.

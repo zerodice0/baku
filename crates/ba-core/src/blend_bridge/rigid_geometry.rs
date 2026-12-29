@@ -50,7 +50,7 @@ pub(super) fn mesh(
     }
     if source != 0 && (object.ptr("modifiers.first") != 0 || raw.ptr("key") != 0) {
         let start = warnings.len();
-        let result = crate::blend_bridge::evaluate_polygon_mesh_at(
+        let result = crate::blend_bridge::evaluate_polygon_mesh_with_options(
             file,
             dir,
             object.old(),

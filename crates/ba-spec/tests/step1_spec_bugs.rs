@@ -118,6 +118,8 @@ fn the_short_describe_always_shows_an_example_and_keeps_its_parameters() {
     for (command, param) in [
         ("script.run", "post"),
         ("config.set", "script_module_paths"),
+        ("program.run", "post_render"),
+        ("config.set", "log_level"),
         ("render.contact_sheet", "tile_height"),
     ] {
         let line = signature(command);

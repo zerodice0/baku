@@ -111,6 +111,79 @@ pub fn Scene.curves_shape(s: Scene, shape: u32, subdivisions: u32) needs { Baku 
     expect_ok(Baku.curves_shape(s.handle,shape,subdivisions))?
 }
 
+/// Build an instance cloud from one prototype mesh and packed row-major 3x4 affine transforms (12 floats each).
+pub fn Obj.instances(o: Obj, name: str, transforms: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if transforms.len % 12u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.instances(o.scene.handle,cstr(name)?,o.id,transforms,std.ffi.CSize.from_u64(transforms.len / 12u64),mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Build an instance cloud around prototype mesh `prototype` in the same scene.
+pub fn Scene.instances(s: Scene, name: str, prototype: Obj, transforms: [f32]) -> Obj needs { Baku } fails { BaError } {
+    same(s, prototype.scene)?
+    prototype.instances(name, transforms)?
+}
+/// Place instances at packed xyz positions with identity rotation and unit scale.
+pub fn Obj.instances_at(o: Obj, name: str, positions: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    o.instances_trs(name, positions, [], [])?
+}
+/// Place instances from packed xyz positions, optional XYZ Euler radians (3*N), and optional scales (N uniform or 3*N xyz).
+pub fn Obj.instances_trs(o: Obj, name: str, positions: [f32], rotations: [f32], scales: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let count: u64 = positions.len / 3u64
+    if !rotations.is_empty() && rotations.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if !scales.is_empty() && scales.len != count && scales.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let rotations_opt: Option<[f32]> = if rotations.is_empty() { .None } else { .Some { value: rotations } }
+    let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
+    let scale_stride: u32 = if scales.is_empty() { 0u32 } else if scales.len == count { 1u32 } else { 3u32 }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.instances_trs(o.scene.handle,cstr(name)?,o.id,positions,rotations_opt,0u32,scales_opt,scale_stride,std.ffi.CSize.from_u64(count),mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Place instances from packed xyz positions, optional xyzw quaternions (4*N), and optional scales (N uniform or 3*N xyz).
+pub fn Obj.instances_quat(o: Obj, name: str, positions: [f32], quats: [f32], scales: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let count: u64 = positions.len / 3u64
+    if !quats.is_empty() && quats.len != count * 4u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if !scales.is_empty() && scales.len != count && scales.len != count * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let quats_opt: Option<[f32]> = if quats.is_empty() { .None } else { .Some { value: quats } }
+    let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
+    let scale_stride: u32 = if scales.is_empty() { 0u32 } else if scales.len == count { 1u32 } else { 3u32 }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.instances_trs(o.scene.handle,cstr(name)?,o.id,positions,quats_opt,1u32,scales_opt,scale_stride,std.ffi.CSize.from_u64(count),mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Set one random id per instance on an instance cloud.
+pub fn Obj.instance_ids(o: Obj, ids: [u32]) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_set_instance_ids(o.scene.handle,o.id,ids,std.ffi.CSize.from_u64(ids.len)))?
+    o
+}
+/// Set linear RGBA color per instance on an instance cloud.
+pub fn Obj.instance_colors(o: Obj, rgba: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("color", .Point, 4u32, rgba)?
+}
+/// Set local-space velocity per instance on an instance cloud.
+pub fn Obj.instance_velocities(o: Obj, velocities: [f32]) -> Obj needs { Baku } fails { BaError } {
+    o.attribute("velocity", .Point, 3u32, velocities)?
+}
+/// Build a native point cloud with packed xyz positions and one radius per point.
+pub fn Scene.point_cloud(s: Scene, name: str, positions: [f32], radii: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if positions.len != radii.len * 3u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.point_cloud(s.handle,cstr(name)?,positions,radii,std.ffi.CSize.from_u64(radii.len),mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+
 @repr(C) pub struct Cloth {
     pub frames: u32
     pub fps: f32 = 24.0
@@ -170,6 +243,8 @@ pub fn Scene.rigid(s: Scene, c: Rigid, bodies: [Body]) needs { Baku } fails { Ba
     expect_ok(Baku.rigid(s.handle,cfg,bodies))?
 }
 pub fn Obj.bake_film(o: Obj, f: Film, frame: u32, kind: str, margin: u32, filter: str, path: str) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(o.scene, f.engine)?
+    defer end_film_engine(o.scene, prev_engine)?
     let before = begin_settings(o.scene, f.settings)?
     defer end_settings(o.scene, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0 }]
@@ -178,6 +253,8 @@ pub fn Obj.bake_film(o: Obj, f: Film, frame: u32, kind: str, margin: u32, filter
     }
 }
 pub fn Scene.render_aovs(s: Scene, f: Film, frame: u32, passes: str, path: str) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0, shutter: f.shutter }]
@@ -284,6 +361,119 @@ pub fn Obj.hair_ex(o: Obj, c: Hair, spheres: [f32], collider_meshes: [u32]) -> O
     expect_ok(Baku.hair_ex(o.scene.handle, o.id, cfg, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), collider_meshes))?
     o
 }
+pub const NO_SKIN_MESH: u32 = 4294967295u32
+pub const FUR_UNDERCOAT: u32 = 0u32
+pub const FUR_GUARD: u32 = 1u32
+pub const FUR_WHISKER: u32 = 2u32
+pub const FUR_HAIR: u32 = 3u32
+
+@repr(C) pub struct HairGroom {
+    pub struct_size: u32 = 0
+    pub frames: u32 = 1
+    pub fps: f32 = 24.0
+    pub substeps: u32 = 8
+    pub iterations: u32 = 6
+    pub gravity: [f32; 3] = [0.0,0.0,-9.81]
+    pub wind: [f32; 3] = [0.0,0.0,0.0]
+    pub wind_turbulence: f32 = 0.0
+    pub wind_frequency: f32 = 2.5
+    pub wind_speed: f32 = 3.0
+    pub bend_compliance: f32 = 0.002
+    pub twist_compliance: f32 = 0.002
+    pub root_stiffness: f32 = 0.35
+    pub stiffness_taper: f32 = 0.35
+    pub damping: f32 = 1.5
+    pub angular_damping: f32 = 2.5
+    pub air_density: f32 = 1.2
+    pub normal_drag: f32 = 1.2
+    pub tangent_drag: f32 = 0.06
+    pub density: f32 = 1300.0
+    pub margin: f32 = 0.001
+    pub static_friction: f32 = 0.35
+    pub kinetic_friction: f32 = 0.22
+    pub cell_size: f32 = 0.015
+    pub repulsion: f32 = 0.0
+    pub target_density: f32 = 1.0
+    pub inter_friction: f32 = 0.0
+    pub clump: f32 = 0.0
+    pub cohesion: f32 = 0.0
+    pub settle_steps: u32 = 0
+    pub settle_tol: f32 = 0.0001
+    pub double_sided: u32 = 0
+    pub young_modulus: f32 = 0.0
+    pub poisson: f32 = 0.35
+    pub gravity_compensation: u32 = 0
+    pub self_contact: u32 = 0
+    pub contact_radius: f32 = 0.0
+    pub styled_gravity: [f32; 3] = [0.0,0.0,0.0]
+}
+
+@repr(C) pub struct HairSettleStats {
+    pub steps: u32 = 0
+    pub converged: u32 = 0
+    pub max_disp: f32 = 0.0
+    pub peak_strain: f32 = 0.0
+    pub max_penetration: f32 = 0.0
+    pub elapsed_ms: f32 = 0.0
+}
+
+@repr(C) pub struct FurLayer {
+    pub kind: u32 = 1
+    pub count: u32 = 1000
+    pub segments: u32 = 8
+    pub max_guides: u32 = 3
+    pub length_scale: f32 = 1.0
+    pub length_jitter: f32 = 0.15
+    pub root_radius: f32 = 0.000055
+    pub tip_radius: f32 = 0.000004
+    pub taper_power: f32 = 1.8
+    pub clump: f32 = 0.45
+    pub clump_power: f32 = 1.6
+    pub curl_amplitude: f32 = 0.0
+    pub curl_frequency: f32 = 0.0
+    pub kink_amplitude: f32 = 0.0
+    pub kink_frequency: f32 = 0.0
+    pub frizz: f32 = 0.0005
+    pub seed: u64 = 1
+}
+
+pub fn Obj.hair_groom(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32]) -> Obj needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    expect_ok(Baku.hair_groom(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes))?
+    o
+}
+
+pub fn Obj.hair_settle(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32]) -> HairSettleStats needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    let stats: [HairSettleStats; 1] = [HairSettleStats {}]
+    expect_ok(Baku.hair_settle(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, mut stats))?
+    stats[0].clone()
+}
+
+pub fn Obj.hair_groom_ex(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32], initial_positions: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 || initial_positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    expect_ok(Baku.hair_groom_ex(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, initial_positions, std.ffi.CSize.from_u64(initial_positions.len / 3u64)))?
+    o
+}
+
+pub fn Obj.hair_settle_ex(o: Obj, c: HairGroom, skin_mesh: u32, spheres: [f32], capsules: [f32], collider_meshes: [u32], initial_positions: [f32]) -> HairSettleStats needs { Baku } fails { BaError } {
+    if spheres.len % 4u64 != 0u64 || capsules.len % 7u64 != 0u64 || initial_positions.len % 3u64 != 0u64 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [HairGroom; 1] = [c.clone()]
+    let stats: [HairSettleStats; 1] = [HairSettleStats {}]
+    expect_ok(Baku.hair_settle_ex(o.scene.handle, o.id, cfg, skin_mesh, spheres, std.ffi.CSize.from_u64(spheres.len / 4u64), capsules, std.ffi.CSize.from_u64(capsules.len / 7u64), collider_meshes, initial_positions, std.ffi.CSize.from_u64(initial_positions.len / 3u64), mut stats))?
+    stats[0].clone()
+}
+
+pub fn Obj.fur_children(o: Obj, skin_mesh: u32, material: Mat, name: str, layers: [FurLayer], density: [f32], part_ids: [u32]) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.fur_children(o.scene.handle, o.id, skin_mesh, material.id, cstr(name)?, layers, density, part_ids, mut id))?
+    }
+    Obj { scene: o.scene, id: id }
+}
 pub fn Scene.smoke_ex(s: Scene, cfg: SmokeEx, emitters: [GasEmitter], colliders: [u32]) -> u32 needs { Baku } fails { BaError } {
     let cfgs: [SmokeEx; 1] = [cfg.clone()]
     let id = 0u32
@@ -296,6 +486,8 @@ pub struct ExrOptions {
     pub transparent_film: bool = false
 }
 pub fn Scene.render_exr(s: Scene, f: Film, frame: u32, opts: ExrOptions, path: str) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]

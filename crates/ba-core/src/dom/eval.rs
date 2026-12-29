@@ -15,6 +15,15 @@ use std::{collections::{BTreeSet, HashMap, HashSet}, path::Path, sync::Arc};
 pub(super) fn lower(bytes: &[u8], path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
     lower_in_memory(bytes, path, None, None, None)
 }
+thread_local! {
+    static BSG_LOWER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `.blend` -> `BSG1` lowerings performed on the current thread.
+pub fn bsg_lower_calls() -> u64 {
+    BSG_LOWER_CALLS.with(std::cell::Cell::get)
+}
+
 pub(super) fn lower_in_memory(
     bytes: &[u8],
     path: &Path,
@@ -22,6 +31,7 @@ pub(super) fn lower_in_memory(
     document_id: Option<Id>,
     cache: Option<&blend_bridge::EvalCache>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    BSG_LOWER_CALLS.with(|c| c.set(c.get() + 1));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -39,6 +49,7 @@ pub(super) fn lower_blend_rev(
     cache: Option<&blend_bridge::EvalCache>,
     authored_rev: Option<u64>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    BSG_LOWER_CALLS.with(|c| c.set(c.get() + 1));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -63,6 +74,7 @@ pub(super) fn lower_existing_sidecar_rev(
     cache: Option<&blend_bridge::EvalCache>,
     authored_rev: Option<u64>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    BSG_LOWER_CALLS.with(|c| c.set(c.get() + 1));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -155,10 +167,115 @@ pub struct EvaluatedMesh {
     pub slots: Vec<Id>,
 }
 
+fn pointcloud_evaluated_mesh(
+    snapshot: &Snapshot,
+    record: &ba_scene_graph::Entity,
+) -> Option<EvaluatedMesh> {
+    use crate::blend_bridge::pointcloud_instances::decode_bapcld02;
+
+    let root = snapshot.root_record();
+    let cloud = crate::scene::ids(snapshot, root.assets)
+        .filter_map(|id| snapshot.asset(id))
+        .filter_map(decode_bapcld02)
+        .find(|cloud| cloud.entity == record.id)?;
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    for row in cloud.points_le.as_chunks::<16>().0 {
+        let x = f32::from_le_bytes(row[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(row[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(row[8..12].try_into().unwrap());
+        let radius = f32::from_le_bytes(row[12..16].try_into().unwrap());
+        if radius <= 0.0 {
+            continue;
+        }
+        let base = u32::try_from(positions.len()).ok()?;
+        positions.extend_from_slice(&[
+            [x + radius, y, z],
+            [x - radius, y, z],
+            [x, y + radius, z],
+            [x, y - radius, z],
+            [x, y, z + radius],
+            [x, y, z - radius],
+        ]);
+        for [a, b, c] in [
+            [0u32, 2, 4],
+            [2, 1, 4],
+            [1, 3, 4],
+            [3, 0, 4],
+            [2, 0, 5],
+            [1, 2, 5],
+            [3, 1, 5],
+            [0, 3, 5],
+        ] {
+            triangles.push([
+                base.checked_add(a)?,
+                base.checked_add(b)?,
+                base.checked_add(c)?,
+            ]);
+        }
+    }
+    if positions.is_empty() {
+        return None;
+    }
+    let mut normals = vec![[0.0f32; 3]; positions.len()];
+    for triangle in &triangles {
+        let a = positions[usize::try_from(triangle[0]).ok()?];
+        let b = positions[usize::try_from(triangle[1]).ok()?];
+        let c = positions[usize::try_from(triangle[2]).ok()?];
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        if normal.iter().all(|value| value.is_finite()) {
+            for &index in triangle {
+                let sum = &mut normals[usize::try_from(index).ok()?];
+                sum[0] += normal[0];
+                sum[1] += normal[1];
+                sum[2] += normal[2];
+            }
+        }
+    }
+    for normal in &mut normals {
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if length.is_finite() && length > 1e-20 {
+            for value in normal.iter_mut() {
+                *value /= length;
+            }
+        } else {
+            *normal = [0.0, 0.0, 1.0];
+        }
+    }
+    let tri_count = triangles.len();
+    Some(EvaluatedMesh {
+        entity: record.id,
+        name: snapshot_name(snapshot, record.name),
+        geometry: record.geometry,
+        visibility: record.visibility,
+        flags: record.flags,
+        transform: record.transform,
+        positions,
+        triangles,
+        normals,
+        corner_normals: false,
+        uvs: Vec::new(),
+        tri_material: vec![0; tri_count],
+        tri_flags: vec![0; tri_count],
+        slots: vec![cloud.material],
+    })
+}
+
 fn evaluated_mesh_inner(snapshot: &Snapshot, entity: Id) -> anyhow::Result<EvaluatedMesh> {
     let record = snapshot
         .entity(entity)
         .ok_or_else(|| anyhow!("missing evaluated entity"))?;
+    if record.geometry == [0; 16]
+        && let Some(mesh) = pointcloud_evaluated_mesh(snapshot, &record)
+    {
+        return Ok(mesh);
+    }
     ensure!(
         record.geometry != [0; 16],
         "entity has no evaluated mesh geometry"
@@ -697,6 +814,37 @@ impl NativeEngine {
 
     /// Evaluate a mesh object's active modifier stack and return its evaluated
     /// polygon mesh (preserving quads/ngons and attributes before triangulation).
+    /// Evaluate world matrices for `targets` at each frame in `frames` directly
+    /// from the document's animation channels, drivers, parent chains,
+    /// constraints, and referenced armature poses — without flushing the
+    /// document, building a BSG1 snapshot, or evaluating unrelated actors.
+    pub fn sample_world_matrices(
+        &self,
+        targets: &[super::Handle],
+        frames: &[f32],
+    ) -> Result<Vec<Option<Vec<glam::Mat4>>>> {
+        let mut olds = Vec::with_capacity(targets.len());
+        for &handle in targets {
+            let value = self.value(handle)?;
+            if value.ty() != "Object" {
+                return Err(ShimError::invalid("expected an Object"));
+            }
+            olds.push(handle.old());
+        }
+        let dir = self
+            .doc
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(blend_bridge::sample_object_world_matrices(
+            self.document(),
+            dir,
+            &olds,
+            frames,
+        ))
+    }
+
     pub fn evaluated_polygon_mesh(
         &self,
         object: super::Handle,
@@ -707,6 +855,48 @@ impl NativeEngine {
             return Err(ShimError::invalid("expected a mesh object"));
         }
         self.object_polygon_mesh_and_slots(object, true, warnings, None)
+    }
+
+    /// Sample at a frame without changing the scene or publishing an evaluated snapshot.
+    pub fn evaluated_polygon_mesh_at(
+        &self,
+        object: super::Handle,
+        frame: f32,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<ba_blend::mesh::Mesh>> {
+        if !frame.is_finite() {
+            return Err(ShimError::value("non-finite mesh evaluation frame"));
+        }
+        let value = self.value(object)?;
+        if value.ty() != "Object" || value.int("type") != 1 {
+            return Err(ShimError::invalid("expected a mesh object"));
+        }
+        let dir = self.doc.path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        match blend_bridge::evaluate_polygon_mesh_at(
+            self.document(), dir, object.old(), Some(frame), warnings,
+        ) {
+            Ok(mesh) => Ok(Some(mesh)),
+            Err(error) => {
+                warnings.push(format!("{error:#}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Batch-sample shape-keyed local vertex positions for a modifier-free mesh
+    /// object across `frames`, avoiding per-frame full-scene rig evaluation.
+    pub fn sample_shape_key_positions(
+        &self,
+        object: super::Handle,
+        frames: &[f32],
+    ) -> Result<Option<Vec<Vec<[f32; 3]>>>> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" || value.int("type") != 1 {
+            return Err(ShimError::invalid("expected a mesh object"));
+        }
+        Ok(blend_bridge::sample_shape_key_positions(self.document(), object.old(), frames).ok())
     }
 
     /// [`Self::evaluated_polygon_mesh`], or the reason why its modifiers leave none.

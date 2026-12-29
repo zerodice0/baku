@@ -136,10 +136,11 @@ pub struct BaRenderOptions {
     pub holdout_object_id: u64
 }
 
-/// Non-OK C ABI status. Read `last_error()` for the borrowed message.
-@derive(Copy)
+/// Non-OK C ABI status with an optional plain-text diagnostic.
+/// When `said` is empty, read `last_error()` for the host's borrowed message.
 pub struct BaError {
     pub status: i32
+    pub said: str = ""
 }
 
 @derive(Copy) @repr(C) pub struct BaMaterial {
@@ -384,6 +385,19 @@ pub struct BaColorConfig {
 }
 
 @derive(Copy) @repr(C)
+pub struct BaCurvePoint { pub x: f32, pub y: f32, pub handle: u32 }
+
+@derive(Copy) @repr(C)
+pub struct BaViewCurves {
+    pub struct_size: u32 = 52
+    pub tone: u32 = 0
+    pub extend: u32 = 0
+    pub counts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    pub black_level: [f32; 3] = [0.0, 0.0, 0.0]
+    pub white_level: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+@derive(Copy) @repr(C)
 pub struct BaRenderSettings {
     pub struct_size: u32 = 40
     pub max_bounces: u32 = 0
@@ -480,6 +494,9 @@ pub extern service Baku {
     fn curves_update(scene: u64, id: u32, @ptr xyz: [f32], radii: [f32]) -> i32 = "ba_curves_update";
     fn curves_attribute(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, components: u32, @ptr data: [f32], count: std.ffi.CSize) -> i32 = "ba_curves_set_attribute";
     fn curves_shape(scene: u64, shape: u32, subdivisions: u32) -> i32 = "ba_scene_curves_shape";
+    fn instances(scene: u64, name: std.ffi.CStr, prototype: u32, @ptr transforms: [f32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_instances";
+    fn instances_trs(scene: u64, name: std.ffi.CStr, prototype: u32, @ptr positions: [f32], @ptr rotations: Option<[f32]>, rot_mode: u32, @ptr scales: Option<[f32]>, scale_stride: u32, count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_instances_trs";
+    fn point_cloud(scene: u64, name: std.ffi.CStr, @ptr positions: [f32], @ptr radii: [f32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_point_cloud";
     fn cloth(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_cloth";
     fn soft_body(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_soft_body";
     fn hair(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], n: std.ffi.CSize) -> i32 = "ba_scene_hair";
@@ -588,10 +605,17 @@ pub extern service Baku {
     fn cloth_ex(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [ColliderConfig]) -> i32 = "ba_scene_cloth_ex";
     fn soft_body_vgroup(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pin_group: Option<std.ffi.CStr>, colliders: [u32]) -> i32 = "ba_scene_soft_body_vgroup";
     fn hair_ex(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], sphere_count: std.ffi.CSize, collider_meshes: [u32]) -> i32 = "ba_scene_hair_ex";
+    fn hair_groom(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32]) -> i32 = "ba_scene_hair_groom";
+    fn hair_settle(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32], @ptr mut stats: [HairSettleStats]) -> i32 = "ba_scene_hair_settle";
+    fn fur_children(scene: u64, guides_id: u32, skin_mesh: u32, material_id: u32, name: std.ffi.CStr, layers: [FurLayer], density: [f32], part_ids: [u32], mut out_id: u32) -> i32 = "ba_scene_fur_children";
+    fn hair_groom_ex(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32], @ptr initial_positions: [f32], initial_point_count: std.ffi.CSize) -> i32 = "ba_scene_hair_groom_ex";
+    fn hair_settle_ex(scene: u64, id: u32, @ptr cfg: [HairGroom], skin_mesh: u32, @ptr spheres: [f32], sphere_count: std.ffi.CSize, @ptr capsules: [f32], capsule_count: std.ffi.CSize, collider_meshes: [u32], @ptr initial_positions: [f32], initial_point_count: std.ffi.CSize, @ptr mut stats: [HairSettleStats]) -> i32 = "ba_scene_hair_settle_ex";
     fn smoke_ex(scene: u64, @ptr cfg: [SmokeEx], emitters: [GasEmitter], colliders: [u32], mut out_id: u32) -> i32 = "ba_scene_smoke_ex";
     fn set_color_config(scene: u64, @ptr cfg: [BaColorConfig]) -> i32 = "ba_scene_set_color_config";
+    fn set_view_curves(scene: u64, @ptr curves: Option<[BaViewCurves]>, points: [BaCurvePoint]) -> i32 = "ba_scene_set_view_curves";
     fn get_render_settings(scene: u64, @ptr mut settings: [BaRenderSettings]) -> i32 = "ba_scene_get_render_settings";
     fn set_render_settings(scene: u64, @ptr settings: [BaRenderSettings]) -> i32 = "ba_scene_set_render_settings";
+    fn set_film_engine(scene: u64, engine_name: std.ffi.CStr, mut out_prev: u32) -> i32 = "ba_scene_set_film_engine";
     fn set_glare(scene: u64, @ptr cfg: [GlareConfig]) -> i32 = "ba_scene_set_glare";
     fn image_apply_glare(in_path: std.ffi.CStr, @ptr cfg: [GlareConfig], out_path: std.ffi.CStr) -> i32 = "ba_image_apply_glare";
     fn render_exr(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, denoise: u32, transparent_film: u32, path: std.ffi.CStr) -> i32 = "ba_scene_render_exr";
@@ -605,6 +629,9 @@ pub extern service Baku {
             @ptr look: [SnowLook], cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_snow";
     fn snow_stats(scene: u64, index: u32, @ptr mut stats: [SnowStats]) -> i32 = "ba_scene_snow_stats";
     fn snow_contact(scene: u64, index: u32, solid: u32, @ptr mut out: [f32]) -> i32 = "ba_scene_snow_contact";
+    fn snow_vertex_contact(scene: u64, index: u32, solid: u32, mut out: [f32], mut out_len: u64) -> i32 = "ba_scene_snow_vertex_contact";
+    fn snow_apply_contact(scene: u64, index: u32, frame: u32) -> i32 = "ba_scene_snow_apply_contact";
+    fn snow_look(scene: u64, mut out: u32) -> i32 = "ba_scene_snow_look";
     fn snow_material(name: std.ffi.CStr, @ptr mut out: [SnowMaterial]) -> i32 = "ba_snow_material";
     fn couple_snow_liquid(scene: u64, @ptr cfg: Option<[SnowLiquidCoupling]>) -> i32 = "ba_scene_couple_snow_liquid";
     fn garments(scene: u64, @ptr cfg: [GarmentConfig], garments: [GarmentMesh],
@@ -612,9 +639,36 @@ pub extern service Baku {
                 creases: [GarmentCrease], chambers: [GarmentChamber], bodies: [GarmentBody],
                 @ptr wind: Option<[GarmentWind]>, weights: [f32], indices: [u32],
                 names: Option<std.ffi.CStr>, cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_garments";
+    fn garments_ex(scene: u64, @ptr cfg: [GarmentConfig], garments: [GarmentMesh],
+                   materials: [GarmentMaterial], zones: [GarmentZone], seams: [GarmentSeam],
+                   creases: [GarmentCrease], chambers: [GarmentChamber], bodies: [GarmentBody],
+                   attachments: [GarmentAttachment], ties: [GarmentTie],
+                   disabled_collisions: [GarmentCollisionPair],
+                   @ptr wind: Option<[GarmentWind]>, weights: [f32], indices: [u32],
+                   names: Option<std.ffi.CStr>, cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_garments_ex";
     fn garment_stats(scene: u64, index: u32, @ptr mut stats: [GarmentStats]) -> i32 = "ba_scene_garment_stats";
     fn garment_material(name: std.ffi.CStr, @ptr mut out: [GarmentMaterial]) -> i32 = "ba_garment_material";
+    fn links_new(@ptr nodes: [f32], node_count: std.ffi.CSize,
+                 rods: [LinksRod], bodies: [LinksBody],
+                 @ptr body_points: [f32], body_point_count: std.ffi.CSize,
+                 joints: [LinksJoint], colliders: [LinksCollider],
+                 @ptr triangles: [u32], triangle_count: std.ffi.CSize,
+                 face_groups: [u32], mut out: u64) -> i32 = "ba_links_new";
+    fn links_pose(links: u64, @ptr nodes: [f32], node_count: std.ffi.CSize,
+                  @ptr poses: [f32], pose_count: std.ffi.CSize) -> i32 = "ba_links_pose";
+    fn links_speed(links: u64, @ptr speeds: [f32], body_count: std.ffi.CSize) -> i32 = "ba_links_speed";
+    fn links_pairs(links: u64, pairs: [LinksPair]) -> i32 = "ba_links_pairs";
+    fn links_step(links: u64, @ptr step: [LinksStep],
+                  @ptr vertices: [f32], vertex_count: std.ffi.CSize,
+                  @ptr targets: [f32], target_count: std.ffi.CSize,
+                  @ptr mut stats: [LinksStats]) -> i32 = "ba_links_step";
+    fn links_read(links: u64,
+                  @ptr mut nodes: Option<[f32]>, node_count: std.ffi.CSize,
+                  @ptr mut node_quats: Option<[f32]>, quat_count: std.ffi.CSize,
+                  @ptr mut poses: Option<[f32]>, pose_count: std.ffi.CSize) -> i32 = "ba_links_read";
+    fn links_free(links: u64) -> i32 = "ba_links_free";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
+    fn ba_set_last_error(@ptr msg: [u8], len: std.ffi.CSize) = "ba_set_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";
     fn ba_scene_save_blend(scene: u64, path: std.ffi.CStr) -> i32 = "ba_scene_save_blend";
@@ -684,6 +738,7 @@ pub extern service Baku {
     fn object_modifiers(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_modifiers";
     fn object_shape_keys(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_shape_keys";
     fn object_attributes(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_attributes";
+    fn object_set_instance_ids(scene: u64, object: u32, @ptr ids: [u32], count: std.ffi.CSize) -> i32 = "ba_object_set_instance_ids";
     fn mesh_join(scene: u64, target_id: u32, other_ids: [u32]) -> i32 = "ba_mesh_join";
     fn mesh_set_modifier_param(scene: u64, id: u32, mod_name: std.ffi.CStr, param_name: std.ffi.CStr, value: f32) -> i32 = "ba_mesh_set_modifier_param";
     fn mesh_remove_modifier(scene: u64, id: u32, mod_name: std.ffi.CStr) -> i32 = "ba_mesh_remove_modifier";
@@ -1042,6 +1097,15 @@ pub fn arg_bool(key: str, default: bool) -> bool needs { Baku } {
 /// Borrowed error text for the last status call on this thread.
 pub fn last_error() -> std.ffi.CStr needs { Baku } {
     Baku.ba_last_error()
+}
+
+/// Record a UTF-8 diagnostic (sanitized by the host) as this thread's last error.
+/// Called automatically by the `ba run` entry trampoline when `BaError.said` is non-empty.
+pub fn set_last_error(msg: str) needs { Baku } {
+    if !msg.is_empty() {
+        let bytes = std.bytes.of_str(msg)
+        Baku.ba_set_last_error(bytes, std.ffi.CSize.from_u64(bytes.len()))
+    }
 }
 
 /// Create an empty scene with a camera and light.

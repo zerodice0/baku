@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod bku2_ext;
 pub(crate) mod bku2_session;
-mod session_rpc;
+pub(crate) mod session_rpc;
 pub(crate) mod studio;
 
 pub(crate) enum Work {
@@ -90,7 +90,7 @@ pub(crate) enum ActorMsg {
         op: bku2_ext::ExtV2Rpc,
         reply: Sender<Result<bku2_ext::ExtV2RpcReply, (String, String)>>,
     },
-    /// Zero-JSON `BKU1` session-info / render RPC (`0x0f`, `0x10`, `0x1a`).
+    /// Zero-JSON `BKU1` session-info / render / program.run RPC (`0x0f`, `0x10`, `0x1a`, `0x1b`).
     BinRpc {
         call: Box<ba_ui_rpc::binary::Call>,
         reply: Sender<Result<ba_ui_rpc::binary::Response, CommandError>>,
@@ -431,7 +431,7 @@ impl Shared {
 }
 
 /// The answer to a request on another wire version than this daemon's.
-fn protocol_error(client: u32) -> CommandError {
+pub(crate) fn protocol_error(client: u32) -> CommandError {
     let theirs = match client {
         0 => "none (a client from before protocol versions, ba 0.4.0 or older)".to_string(),
         version => version.to_string(),
@@ -481,7 +481,7 @@ fn ms(started: Instant) -> f64 {
 const SCENE_REPLACING: [&str; 2] = ["session.open", "session.reset"];
 
 /// Whether `cmd` discards the scene it would run on.
-fn replaces_scene(cmd: &str) -> bool {
+pub(crate) fn replaces_scene(cmd: &str) -> bool {
     SCENE_REPLACING.contains(&cmd)
 }
 
@@ -575,7 +575,7 @@ fn normalized(params: &Value) -> Value {
 
 /// The request's params with unambiguous strings read as their schema types
 /// (`ba_spec::coerce_params`), as dispatch does for scene commands.
-fn request_params(req: &Request) -> Value {
+pub(crate) fn request_params(req: &Request) -> Value {
     let mut params = normalized(&req.params);
     if let Some(spec) = specs().get(&req.cmd) {
         ba_spec::coerce_params(&mut params, &spec.params_schema);
@@ -584,7 +584,7 @@ fn request_params(req: &Request) -> Value {
 }
 
 /// Add the deprecated-parameter warnings of the request to a successful result.
-fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
+pub(crate) fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
     if let Some(result) = resp.result.as_mut() {
         ba_spec::deprecated::attach_warnings(result, warnings);
     }
@@ -703,8 +703,13 @@ fn serve_bin_rpc(
     call: ba_ui_rpc::binary::Call,
 ) -> io::Result<()> {
     use ba_ui_rpc::binary::{Call, Response as BinResp};
-    let is_render = matches!(call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
-    let _guard = is_render
+    let claim_name = match &call {
+        Call::RenderFrame { .. } | Call::RenderSequence { .. } => Some("render.binary"),
+        Call::ProgramRun { .. } => Some("program.run"),
+        _ => None,
+    };
+    let _guard = claim_name
+        .is_some()
         .then(|| InFlight::new(shared))
         .transpose()
         .map_err(io::Error::other)?;
@@ -723,8 +728,8 @@ fn serve_bin_rpc(
                 },
             );
         }
-        if is_render {
-            shared.claim("render.binary");
+        if let Some(name) = claim_name {
+            shared.claim(name);
         }
         tx.send(ActorMsg::BinRpc {
             call: Box::new(call),
@@ -739,11 +744,18 @@ fn serve_bin_rpc(
             Ok(Ok(resp)) => return send_bin_response(out, id, &resp),
             Ok(Err(err)) => {
                 let body = err.to_body();
+                let code = body
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("blood_code"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| body.code.as_str())
+                    .to_owned();
                 return send_bin_response(
                     out,
                     id,
                     &BinResp::Error {
-                        code: body.code.as_str().to_owned(),
+                        code,
                         message: body.message,
                         fix_hint: body.fix_hint.unwrap_or_default(),
                     },
@@ -838,7 +850,8 @@ fn binary_session(
             },
             call @ (Call::SessionInfo { .. }
             | Call::RenderFrame { .. }
-            | Call::RenderSequence { .. }) => {
+            | Call::RenderSequence { .. }
+            | Call::ProgramRun { .. }) => {
                 return serve_bin_rpc(&mut out, req.id, shared, tx, call);
             }
             other => {
@@ -1067,7 +1080,7 @@ fn connection_loop(
             continue;
         }
 
-        if handlers::watch::scene_write(&req.cmd) == Some(ba_spec::schema::SceneWrite::Never) {
+        if ba_protocol::watch::method(&req.cmd) {
             let mut reply = crate::observe::Reply::new(&writer);
             if let Err(e) = crate::observe::serve(&mut reply, &shared, &tx, req, &opts.runtime_root)
             {
@@ -1135,7 +1148,7 @@ fn connection_loop(
         }
 
         if !job_options.background
-            && let Some(resp) = control_plane(&shared, &tx, &req, started)
+            && let Some(resp) = control_plane(&shared, &tx, &req, started, &writer)
         {
             let resp = shared.wake_reply(resp, req.cmd == "session.ping");
             let resp = with_deprecations(resp, &deprecations);
@@ -1200,7 +1213,7 @@ fn connection_loop(
                 Ok(admitted) => Work::Command(studio::admit(admitted, studio.is_some())),
                 Err(error) => {
                     let resp = Response::err(request_id, error.to_body(), ms(started));
-                    let resp = with_deprecations(resp, &deprecations).with_build(build());
+                    let resp = resp.with_build(build());
                     if write_frame(&mut writer, &resp).is_err() {
                         break;
                     }
@@ -1213,7 +1226,7 @@ fn connection_loop(
             Ok(admitted) => Work::Command(studio::admit(admitted, studio.is_some())),
             Err(error) => {
                 let resp = Response::err(request_id, error.to_body(), ms(started));
-                let resp = with_deprecations(resp, &deprecations).with_build(build());
+                let resp = resp.with_build(build());
                 if write_frame(&mut writer, &resp).is_err() {
                     break;
                 }
@@ -1362,11 +1375,16 @@ impl<'a> InFlight<'a> {
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if self.registered
-            && self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
-            && let Some(tx) = self.shared.actor_wake.get()
-        {
-            let _ = tx.send(ActorMsg::Wake);
+        if self.registered {
+            // Always restart the idle grace window when an admitted request
+            // completes (including after a long-running or failed farm render)
+            // so the author session is never immediately reaped.
+            handlers::session::mark_work();
+            if self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+                && let Some(tx) = self.shared.actor_wake.get()
+            {
+                let _ = tx.send(ActorMsg::Wake);
+            }
         }
     }
 }
@@ -1458,20 +1476,20 @@ fn admission<'a>(
     InFlight::new(shared)
 }
 
-fn specs() -> &'static SpecRegistry {
+pub(crate) fn specs() -> &'static SpecRegistry {
     static SPECS: OnceLock<SpecRegistry> = OnceLock::new();
     SPECS.get_or_init(SpecRegistry::load_all)
 }
 
 /// The command validation of every request that goes to the actor, done as it arrives: a request
 /// that can't run is answered at once, not after the jobs and commands queued before it.
-fn admit(req: &Request) -> Result<Admitted, CommandError> {
+pub(crate) fn admit(req: &Request) -> Result<Admitted, CommandError> {
     HandlerRegistry::shared().admit(&req.cmd, &req.params, specs())
 }
 
 /// Validate control-plane params against the command's spec. These commands never
 /// reach `HandlerRegistry::dispatch`, so they are checked here the same way.
-fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
+pub(crate) fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
     let Some(spec) = specs().get(cmd) else {
         return Ok(());
     };
@@ -1501,6 +1519,57 @@ fn job_control(req: &Request, started: Instant) -> Response {
     respond(req.id.clone(), result, started)
 }
 
+/// Return the Unix peer process ID connected to `stream`, when supported.
+fn peer_pid(stream: &Stream) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the socket stays open and cred has the exact reported capacity.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                cred.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc == 0 && size as usize == std::mem::size_of::<libc::ucred>() {
+            // SAFETY: SO_PEERCRED returned a complete ucred.
+            let pid = unsafe { cred.assume_init() }.pid;
+            return u32::try_from(pid).ok().filter(|&p| p > 0);
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut pid: libc::pid_t = 0;
+        let mut size = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: the socket stays open and pid has the exact reported capacity.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&raw mut pid).cast(),
+                &mut size,
+            )
+        };
+        if rc == 0 && size as usize == std::mem::size_of::<libc::pid_t>() {
+            return u32::try_from(pid).ok().filter(|&p| p > 0);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 /// Answer a control-plane command without the actor, or `None` when it has to run
 /// on the actor (scene plane, `session.ping` with `init_gpu`, config not loaded yet).
 fn control_plane(
@@ -1508,6 +1577,7 @@ fn control_plane(
     tx: &Sender<ActorMsg>,
     req: &Request,
     started: Instant,
+    stream: &Stream,
 ) -> Option<Response> {
     if req.cmd == "session.status" {
         let view = shared.status_view()?;
@@ -1567,17 +1637,29 @@ fn control_plane(
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
             // asked to stop so the daemon does not wait for a long render.
+            let caller = match peer_pid(stream) {
+                Some(pid) => format!("pid={pid}"),
+                None => "pid=unknown".to_owned(),
+            };
             let committed = shared
                 .upgrade_committed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if *committed {
+                crate::actor::log(&format!(
+                    "session.shutdown from {caller} refused (upgrade committed, session={})",
+                    shared.session_id
+                ));
                 return Some(respond(req.id.clone(), Err(parking_error(shared)), started));
             }
             shared.stop_requested.store(true, Ordering::SeqCst);
             drop(committed);
-            shared.queue.cancel_running();
+            crate::actor::log(&format!(
+                "session.shutdown requested by {caller} (session={})",
+                shared.session_id
+            ));
             cmd_jobs::stop_all();
+            shared.queue.cancel_running();
             let _ = tx.send(ActorMsg::Wake);
             Ok(json!({"bye": true, "session_id": shared.session_id, "pid": std::process::id()}))
         }
@@ -2154,6 +2236,13 @@ mod tests {
 
     /// A supervisor must be able to stop a parking daemon: shutdown is a lifecycle call, not
     /// Blender work, so it is answered instead of waiting for (or being refused by) the park.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn peer_pid_reports_connected_unix_process() {
+        let (a, _b) = ba_protocol::transport::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(std::process::id()));
+    }
+
     #[test]
     fn session_shutdown_is_answered_during_a_park() {
         let shared = shared();
@@ -2376,5 +2465,71 @@ mod tests {
             1,
             "exactly one park closes the gate"
         );
+    }
+
+    #[test]
+    fn watch_methods_never_collide_with_commands() {
+        // Guard against silent collisions between registered ba-spec commands
+        // and read-only streaming observe methods.
+        let collisions: Vec<String> = specs()
+            .names()
+            .into_iter()
+            .filter(|name| ba_protocol::watch::method(name))
+            .collect();
+        assert!(collisions.is_empty(), "unexpected collisions: {collisions:?}");
+
+        let removed_session_calls = [
+            "ext.list",
+            "ext.panel",
+            "ext.invoke",
+            "ext.overlay",
+            "anim.keys.edit",
+            "scene.set_frame",
+        ];
+        assert!(!ba_protocol::watch::method("anim.keys.list"));
+        for cmd in removed_session_calls {
+            assert!(!ba_protocol::watch::method(cmd), "{cmd} must not be a watch method");
+        }
+        for cmd in [
+            "session.list",
+            "session.watch",
+            "scene.snapshot",
+            "scene.preview",
+            "scene.playback_pack",
+        ] {
+            assert!(ba_protocol::watch::method(cmd), "{cmd} must be a watch method");
+        }
+
+        // Verify PROTO_LEGACY_ADMIT (used by pure-Blood ba-daemon) routes anim.keys.list
+        // strictly as a standard scene-plane command and rejects removed unwrapped calls.
+        let admit_raw = |req: &Request| {
+            let bytes = serde_json::to_vec(req).unwrap();
+            crate::engine_ops::eng_proto(crate::engine_ops::PROTO_LEGACY_ADMIT, &bytes).unwrap()
+        };
+        let cmd_reply = admit_raw(&Request::new("anim.keys.list", json!({})));
+        assert_eq!(cmd_reply.rc, 0);
+        assert_eq!(cmd_reply.out[0], 1, "expected scene-plane command (plane=1)");
+        assert!(
+            !cmd_reply
+                .out
+                .windows(b"session_rpc".len())
+                .any(|w| w == b"session_rpc")
+        );
+
+        for bad_params in [json!({"session": "s1"}), json!({"bogus": 1})] {
+            let bad_reply = admit_raw(&Request::new("anim.keys.list", bad_params.clone()));
+            assert_eq!(bad_reply.rc, 1, "expected validation error for {bad_params}");
+            let bad_resp: Response = serde_json::from_slice(&bad_reply.out).unwrap();
+            assert!(!bad_resp.ok);
+            assert_eq!(bad_resp.error.unwrap().code, ErrorCode::ValidationError);
+        }
+
+        for cmd in removed_session_calls {
+            let reply = admit_raw(&Request::new(cmd, json!({"session": "s1"})));
+            assert_eq!(reply.rc, 1, "expected unknown command error for {cmd}");
+            let resp: Response = serde_json::from_slice(&reply.out).unwrap();
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, ErrorCode::UnknownCommand, "{cmd}");
+        }
     }
 }

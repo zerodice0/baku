@@ -6,7 +6,8 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Baku — Blood 0.0.20 3D, simulation, rendering & media engine
+const STUDIO: &str = r#"Baku — Blood 0.0.23 (`use baku;`) 3D, simulation, rendering & media engine
+Usage: ba run scene.blood --session s01 --preset workbench --render block.png  (stdin: `ba run -`)
 
 Quick start (`ba run` — cached compile, atomic rollback, inline QA, zero env vars needed):
 cat <<'EOF' > scene.blood
@@ -36,25 +37,27 @@ Guide sections (`ba guide <section>` or `ba guide --list`):
   materials  PBR materials, slots, images, UDIMs, packed saves
   shaders    MatGraph Cycles shader node graphs (134 nodes)
   bake       ba bake, ba bake.maps, ba bake.snow, lightmaps
-  assets     glTF/FBX/blend import & export, animation modes
-  snow       GPU MPM snow, snow-liquid coupling, BSNOW002 cache, snow bake maps
-  fluid      GPU APIC/FLIP liquids, smoke, rain, Beer-Lambert optics
-  rig        skeletal rigging, armature pose, IK
-  scene      groups, animation, cloth/rigid physics, cameras, lighting, rendering
+  assets     s.link_asset (linked masters, overrides, live reload), .blend/.glb/.fbx import & export
+  snow       GPU MPM snow (s.snow), s.snow_look(), SnowSolid.actor, SnowCoverSpec.feather(), snow-liquid coupling, BSNOW002 cache
+  fluid      GPU APIC/FLIP liquids (s.liquid presets: Water/ArterialBlood/Honey/...), smoke, rain, Beer-Lambert optics, FluidCollider.actor
+  rig        skeletal rigging, humanoid staging, armature pose, IK
+  scene      continuous multi-camera s.shot, lights, animation, cloth/rigid/hair/soft-body physics, rendering
   qa         spatial QA, clearance, contact sheets, BA1xx-BA5xx errors
-  Farm/jobs: ba farm | ba worker | ba status | ba job.wait
-  SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
+  farm       LAN & Cloud render farm, pairing, dispatch, P2P extensions
+  all        full concatenation of all guide sections
 
+Discovery: ba commands | ba search <words> | ba describe <cmd> [--full] | ba guide --errors
+SDK files: ~/.local/share/baku/current/bindings/blood/*.blood (or bindings/blood/*.blood)
 "#;
 
 pub(crate) fn help_text() -> String {
     let mut text = format!(
         r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
-and media engine. Author scenes in Blood 0.0.20 (`ba run *.blood`) or drive
+and media engine. Author scenes in Blood 0.0.23 (`ba run *.blood`) or drive
 native CLI/GPU tools directly. Compatible with .blend files (--native-strict
 keeps a session in process).
 
-Quick start: Blood 0.0.20 direct-engine scripting
+Quick start: Blood 0.0.23 direct-engine scripting
   ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
   ba guide              # Single Baku guide (quickstart, SDK, edit, physics)
@@ -71,7 +74,7 @@ Capabilities
   Bake        ba bake (bake.cycles) | ba bake.maps | ba bake.snow | ba bake.physics
   Render      ba render.frame | ba render.contact_sheet | ba render.sequence
   Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
-  Checks      ba lint | ba image stats | ba image diff
+  Checks      ba lint | ba image stats | ba image diff | ba image resize
   Macros      ba macro list | ba macro run | ba macro save | ba macro record
   Assets      ba asset.import | ba asset.export | ba export.glb
   Edit        ba edit (conform MP4, sheet, stem mix, master, inspect, verify)
@@ -80,7 +83,7 @@ Capabilities
         env!("BA_BUILD_VERSION")
     );
     #[cfg(feature = "farm")]
-    text.push_str("  Farm        ba farm | ba worker\n");
+    text.push_str("  Farm        ba farm | ba worker | ba guide farm\n");
     text.push_str(
         r#"  Extensions  ba ext
   Tasks       ba tasks | ba job.wait | ba status
@@ -88,7 +91,7 @@ Capabilities
   Updates     ba update | ba changelog
 
 Discovery
-  ba guide [SECTION]           Full reference or one section (run, edit, ...)
+  ba guide [SECTION]           Quickstart & index, or one section (run, edit, ...)
   ba help [TOPIC|CMD]          Same as ba guide; both accept commands
   ba describe <CMD> [--full]   Signature and example or full specification
   ba search <WORDS>            Find matching commands
@@ -118,7 +121,7 @@ Global flags (anywhere before --)
   -V, --version            Print the version
 
 Environment
-  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.20 compiler binary
+  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.23 compiler binary
   BAKU_GPU=auto|1|0        Select daemon GPU support
   BAKU_DAEMON_BIN          Override the daemon executable
   BAKU_CONFIG              Override the config file path
@@ -137,11 +140,15 @@ pub fn help() -> i32 {
 pub fn guide(globals: &Globals, args: &[String]) -> i32 {
     if args.is_empty() {
         output::print_text(STUDIO);
-        output::print_text(&ba_spec::guide::guide());
+        let ext_section = crate::shape_guide::extension_guides_section();
+        if !ext_section.is_empty() {
+            output::print_text("\n");
+            output::print_text(&ext_section);
+        }
         return 0;
     }
     if args.iter().any(|a| a == "--list" || a == "-l") {
-        output::print_text(crate::shape_guide::manifest());
+        output::print_text(&crate::shape_guide::manifest_with_extensions());
         return 0;
     }
     if args.len() == 1
@@ -181,16 +188,73 @@ fn topic(name: &str) -> Result<String, CliError> {
     if let Some((_, block)) = topics().find(|(title, _)| title.eq_ignore_ascii_case(key)) {
         return Ok(format!("{block}\n"));
     }
+    let ext_guides = crate::shape_guide::discover_extension_guides();
+    if let Some(guide) = ba_ext::native_v2::find_guide(&ext_guides, name) {
+        return crate::shape_guide::render_extension_guide(guide).map_err(|err| {
+            CliError::internal(format!(
+                "Failed to read guide for extension '{}' at {}: {err}",
+                guide.id,
+                guide.path.display()
+            ))
+        });
+    }
+    if let Some((ext_query, sub_query)) = name.split_once(' ')
+        && let Some(guide) = ba_ext::native_v2::find_guide(&ext_guides, ext_query)
+    {
+        return crate::shape_guide::render_extension_guide_topic(guide, sub_query).map_err(
+            |err| match err {
+                crate::shape_guide::ExtensionTopicError::Io(path, io_err) => CliError::internal(
+                    format!(
+                        "Failed to read guide for extension '{}' at {}: {io_err}",
+                        guide.id,
+                        path.display()
+                    ),
+                ),
+                crate::shape_guide::ExtensionTopicError::Unknown { valid } => {
+                    let hint = if valid.is_empty() {
+                        format!(
+                            "Extension '{}' has no sub-topics. Run: ba guide {}.",
+                            guide.id, guide.id
+                        )
+                    } else {
+                        format!(
+                            "Valid topics for {}: {} (or all). Run: ba guide {} <topic>.",
+                            guide.id,
+                            valid.join(", "),
+                            guide.id
+                        )
+                    };
+                    CliError::unknown_command(format!(
+                        "error[BA401]: Unknown topic '{}' for extension '{}'",
+                        sub_query.trim(),
+                        guide.id
+                    ))
+                    .with_hint(hint)
+                }
+            },
+        );
+    }
     let names = topics()
         .map(|(title, _)| title)
         .chain(local)
         .chain(["Renders"])
         .collect::<Vec<_>>();
+    let mut hint = format!(
+        "Sections: {}. Topics: {}.",
+        crate::shape_guide::SECTION_NAMES.join(", "),
+        names.join("; ")
+    );
+    if !ext_guides.is_empty() {
+        let ext_ids: Vec<&str> = ext_guides.iter().map(|g| g.id.as_str()).collect();
+        hint.push_str(&format!(
+            " Installed extension guides: {}.",
+            ext_ids.join(", ")
+        ));
+    }
+    hint.push_str(" Try ba guide --list, ba commands or ba search <words>.");
     Err(
-        CliError::unknown_command(format!("Unknown topic or command '{name}'")).with_hint(format!(
-            "Topics: {}. Try ba commands or ba search <words>.",
-            names.join("; ")
-        )),
+        CliError::unknown_command(format!("error[BA401]: Unknown topic or command '{name}'"))
+            .with_hint(hint),
     )
 }
 
@@ -353,6 +417,18 @@ fn lookup(globals: &Globals, args: &[String], allow_topics: bool) -> i32 {
         }
         return 0;
     }
+    if let Some((text, alias_of)) = cli_describe_extra(&name) {
+        if as_json {
+            let mut body = json!({"name": name, "usage": text});
+            if let Some(target) = alias_of {
+                body["alias_of"] = json!(target);
+            }
+            output::print_json(&body, globals.pretty);
+        } else {
+            output::print_text(&text);
+        }
+        return 0;
+    }
 
     let Some(spec) = SpecRegistry::lookup_describable(&name) else {
         let result = if allow_topics {
@@ -412,7 +488,15 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
     let query = words.join(" ");
     let registry = SpecRegistry::load_all();
     let found = ba_spec::search::search(&registry, &query);
-    let guide = ba_spec::guide::search_help(&query);
+    let guide = match (
+        ba_spec::guide::search_help(&query),
+        crate::shape_guide::search_extension_guides(&query),
+    ) {
+        (Some(builtin), Some(ext)) => Some(format!("{builtin}\n{ext}")),
+        (Some(builtin), None) => Some(builtin),
+        (None, Some(ext)) => Some(ext),
+        (None, None) => None,
+    };
     let nearest = if found.is_empty() {
         ba_spec::search::nearest(&registry, &query)
     } else {
@@ -464,6 +548,119 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
     } else {
         0
     }
+}
+
+/// Help text for CLI-only frontends (`run`, `edit`, `edit.*`) and native
+/// extension RPC commands (`ext.v2.*`) that are not in `SpecRegistry`.
+fn cli_describe_extra(name: &str) -> Option<(String, Option<&'static str>)> {
+    if name == "run" {
+        let mut text = crate::shape_guide::lookup("run")?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\nRPC equivalent: program.run (run `ba describe program.run --full`).\n");
+        return Some((text, Some("program.run")));
+    }
+    if name == "edit" {
+        return Some((format!("{}\n", crate::edit::USAGE), None));
+    }
+    if let Some(sub) = name.strip_prefix("edit.") {
+        let text = crate::edit::subcommand_help(sub)?;
+        let owned = if text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        };
+        return Some((owned, None));
+    }
+    ext_v2_help(name).map(|text| (text.to_string(), None))
+}
+
+fn ext_v2_help(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ext.v2" => concat!(
+            "ext.v2 — native v2 (BEV2) extension RPC commands\n\n",
+            "Commands:\n",
+            "  ext.v2.discover   Discover and load native v2 extensions from configured/extra dirs\n",
+            "  ext.v2.load       Load a single native v2 extension shared library by path\n",
+            "  ext.v2.list       List loaded native v2 extensions\n",
+            "  ext.v2.call       Invoke a native v2 extension op atomically with binary payload\n",
+            "  ext.v2.state_get  Read a binary state slot from an entity or scene\n",
+            "  ext.v2.state_set  Write a binary state slot on an entity or scene\n",
+            "  ext.v2.panel      Build a BPN2 UI panel payload for a panel_id\n",
+            "  ext.v2.overlay    Build a BOV1 viewport overlay payload for an overlay_id\n",
+            "  ext.v2.eval       Run a BEV2 evaluator hook with slot_bytes and inputs\n\n",
+            "CLI frontend: ba ext <native-list|call|state-get|state-set|...> (see `ba ext --help`).\n",
+        ),
+        "ext.v2.discover" => concat!(
+            "ext.v2.discover — discover and load native v2 extensions\n\n",
+            "Params:\n",
+            "  dirs (string[], optional)  Extra directories to scan for extension.toml manifests\n",
+            "Returns: { extensions, count }\n",
+        ),
+        "ext.v2.load" => concat!(
+            "ext.v2.load — load a native v2 extension library\n\n",
+            "Params:\n",
+            "  path (string, required)  Path to the extension shared library or directory\n",
+            "Returns: extension info object\n",
+        ),
+        "ext.v2.list" => concat!(
+            "ext.v2.list — list loaded native v2 extensions (auto-discovers if empty)\n\n",
+            "Params: none\n",
+            "Returns: { extensions, count }\n",
+            "CLI: ba ext native-list\n",
+        ),
+        "ext.v2.call" => concat!(
+            "ext.v2.call — invoke a native v2 extension operation atomically (rolls back on error)\n\n",
+            "Params:\n",
+            "  op    (string, required)  Registered extension operation name\n",
+            "  bytes (bytes, optional)   Binary request payload (base64 string, hex, or byte array)\n",
+            "Returns: { ok, op, byte_len, blake3, bytes_b64 }\n",
+            "CLI: ba ext call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]\n",
+        ),
+        "ext.v2.state_get" => concat!(
+            "ext.v2.state_get — read a binary extension state slot\n\n",
+            "Params:\n",
+            "  slot_id (string, required)  State slot identifier\n",
+            "  entity  (string, optional)  Target entity name (default \"\" for scene-level slot)\n",
+            "Returns: { found, entity, slot_id, byte_len, blake3?, bytes_b64? }\n",
+            "CLI: ba ext state-get [entity] <slot_id>\n",
+        ),
+        "ext.v2.state_set" => concat!(
+            "ext.v2.state_set — write a binary extension state slot\n\n",
+            "Params:\n",
+            "  slot_id (string, required)  State slot identifier\n",
+            "  entity  (string, optional)  Target entity name (default \"\" for scene-level slot)\n",
+            "  bytes   (bytes, optional)   Binary slot payload\n",
+            "Returns: { ok, entity, slot_id, byte_len, blake3 }\n",
+            "CLI: ba ext state-set [entity] <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]\n",
+        ),
+        "ext.v2.panel" => concat!(
+            "ext.v2.panel — build a BPN2 panel payload from an extension\n\n",
+            "Params:\n",
+            "  panel_id (string, required)  Panel identifier\n",
+            "  entity   (string, optional)  Target entity name (default \"\")\n",
+            "Returns: { panel_id, byte_len, blake3, bytes_b64 }\n",
+        ),
+        "ext.v2.overlay" => concat!(
+            "ext.v2.overlay — build a BOV1 viewport overlay payload from an extension\n\n",
+            "Params:\n",
+            "  overlay_id (string, required)  Overlay identifier\n",
+            "  entity     (string, optional)  Target entity name (default \"\")\n",
+            "  frame      (number, optional)  Evaluation frame (default: current scene frame)\n",
+            "Returns: { overlay_id, byte_len, blake3, bytes_b64 }\n",
+        ),
+        "ext.v2.eval" => concat!(
+            "ext.v2.eval — run a BEV2 evaluator hook\n\n",
+            "Params:\n",
+            "  eval_id    (string, required)  Evaluator identifier\n",
+            "  frame      (number, optional)  Evaluation frame (default: current scene frame)\n",
+            "  slot_bytes (bytes, optional)   Binary state slot payload\n",
+            "  inputs     (bytes, optional)   Binary evaluator inputs payload\n",
+            "Returns: { eval_id, byte_len, blake3, bytes_b64 }\n",
+        ),
+        _ => return None,
+    })
 }
 
 /// `ba describe --errors`: every error code with its meaning, typical fix and retryability.

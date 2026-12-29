@@ -119,7 +119,6 @@ pub(in crate::blend_bridge) fn prepare(file: &Blend<'_>, objects: &mut [Object])
             ObjectType::Font
             | ObjectType::Curve
             | ObjectType::Curves
-            | ObjectType::PointCloud
             | ObjectType::Metaball => o.ty = ObjectType::Mesh,
             _ => {}
         }
@@ -163,7 +162,6 @@ pub(in crate::blend_bridge) fn collect(
             }
             "Curve" | "MetaBall" => conversion_mesh(file,o.data,i64::from(o.object_type),dir),
             "Curves" => ba_blend::strands::render_proxy(file, o.data),
-            "PointCloud" => ba_blend::strands::tessellate(file, o.data),
             _ => continue,
         };
         let Some(mut mesh) = mesh else { continue };

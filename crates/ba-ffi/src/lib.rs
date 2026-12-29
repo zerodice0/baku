@@ -4,8 +4,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod actor;
+pub mod armature;
 mod asset;
 mod bake_ex;
+pub mod cloth_raw;
 mod dynamics;
 mod engine;
 mod eval;
@@ -16,6 +18,7 @@ mod garment;
 mod fluid;
 mod game_ops;
 pub mod host;
+mod links;
 mod liquid;
 mod model;
 mod motion;
@@ -27,8 +30,12 @@ mod reply;
 mod scene;
 mod shader;
 pub mod sim_persist;
-pub use sim_persist::engine_persist_sim_sources;
+pub use sim_persist::{
+    engine_ensure_snow_frames, engine_persist_sim_sources, engine_persist_sim_sources_for_save,
+};
 mod smoke;
+mod soft;
+pub use soft::*;
 pub mod snow_export;
 mod coupling;
 mod snow;
@@ -39,8 +46,10 @@ mod vision;
 mod workbench;
 mod worker;
 pub use actor::*;
+pub use armature::*;
 pub use asset::*;
 pub use bake_ex::ba_scene_bake_ex;
+pub use cloth_raw::*;
 pub use dynamics::*;
 pub use engine::*;
 pub use ext::*;
@@ -59,6 +68,7 @@ pub use game_ops::{
 };
 pub use host::*;
 pub use host::{HostBakeFn, HostExportFn, HostImport, HostImportFn, HostJoint, with_host_pipeline_ops};
+pub use links::*;
 pub use liquid::*;
 pub use model::*;
 pub use objects::*;
@@ -79,7 +89,7 @@ pub use workbench::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     ffi::{CStr, CString, c_char},
     fs,
@@ -119,6 +129,112 @@ fn io(e: std::io::Error) -> Failure {
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
     static BASE_DIR: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    static PREVIEW_PRESET: Cell<Option<ba_core::preview_raster::Preset>> = const { Cell::new(None) };
+}
+
+/// Run `f` with a thread-local preview raster preset override, restoring the
+/// previous value on return or panic.
+pub fn with_preview_preset<R>(
+    preset: Option<ba_core::preview_raster::Preset>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<ba_core::preview_raster::Preset>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = PREVIEW_PRESET.try_with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = PREVIEW_PRESET.with(|slot| slot.replace(preset));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn active_preview_preset() -> Option<ba_core::preview_raster::Preset> {
+    PREVIEW_PRESET.try_with(Cell::get).ok().flatten()
+}
+
+fn preview_preset_tag(preset: Option<ba_core::preview_raster::Preset>) -> u32 {
+    match preset {
+        None => 0,
+        Some(ba_core::preview_raster::Preset::Workbench) => 1,
+        Some(ba_core::preview_raster::Preset::Wireframe) => 2,
+    }
+}
+
+pub(crate) fn parse_preview_device(raw: &str) -> Result<ba_core::preview_raster::Device> {
+    use ba_core::preview_raster::Device;
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CPU" => Ok(Device::Cpu),
+        "AUTO" | "" => {
+            if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
+                Ok(Device::Cpu)
+            } else {
+                Ok(Device::Auto)
+            }
+        }
+        "GPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI" => Ok(Device::Gpu),
+        _ => Err(invalid(&format!(
+            "invalid device {raw:?} (expected CPU, AUTO, GPU, OPTIX, METAL, CUDA, HIP, or ONEAPI)"
+        ))),
+    }
+}
+
+pub(crate) fn preview_settings(
+    preset: ba_core::preview_raster::Preset,
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> ba_core::preview_raster::Settings {
+    let defaults = ba_core::preview_raster::Settings::default();
+    ba_core::preview_raster::Settings {
+        width: width as usize,
+        height: height as usize,
+        preset,
+        background: if transparent {
+            [0, 0, 0, 0]
+        } else {
+            defaults.background
+        },
+        ..defaults
+    }
+}
+
+pub(crate) fn render_preview_snapshot(
+    snapshot: &ba_scene_graph::Snapshot,
+    preset: ba_core::preview_raster::Preset,
+    width: u32,
+    height: u32,
+    device: ba_core::preview_raster::Device,
+    transparent: bool,
+    need_depth: bool,
+) -> Result<ba_core::dom::RenderOutput> {
+    let settings = preview_settings(preset, width, height, transparent);
+    ba_core::dom::render_preview_raster_with_options(snapshot, settings, device, need_depth)
+        .map_err(engine)
+}
+
+pub(crate) fn preview_output_to_rgba(
+    out: ba_core::dom::RenderOutput,
+) -> Result<image::RgbaImage> {
+    image::RgbaImage::from_raw(out.width, out.height, out.rgba)
+        .ok_or_else(|| engine("malformed RGBA8 framebuffer from preview rasterizer"))
+}
+
+pub(crate) fn preview_rgba_to_linear(rgba: &[u8]) -> Vec<[f32; 4]> {
+    let mut linear = Vec::with_capacity(rgba.len() / 4);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = f32::from(px[3]) / 255.0;
+        let mut r = ba_core::preview_raster::srgb_to_linear_u8(px[0]);
+        let mut g = ba_core::preview_raster::srgb_to_linear_u8(px[1]);
+        let mut b = ba_core::preview_raster::srgb_to_linear_u8(px[2]);
+        if a < 1.0 {
+            r *= a;
+            g *= a;
+            b *= a;
+        }
+        linear.push([r, g, b, a]);
+    }
+    linear
 }
 
 pub(crate) fn set_thread_error(msg: &str) {
@@ -158,6 +274,34 @@ pub extern "C" fn ba_last_error() -> *const c_char {
             .unwrap_or(c"thread exiting".as_ptr())
     })
     .unwrap_or(c"error unavailable".as_ptr())
+}
+
+/// Sanitize and record a caller-supplied UTF-8 diagnostic as this thread's
+/// `ba_last_error()`. Strips a trailing NUL, replaces invalid UTF-8 sequences,
+/// and drops control characters other than `\t`, `\r`, and `\n`. Empty or
+/// whitespace-only inputs leave the existing error untouched.
+///
+/// # Safety
+/// When `len > 0`, `msg` must be non-null and readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_set_last_error(msg: *const u8, len: usize) {
+    let _ = catch_unwind(|| {
+        if msg.is_null() || len == 0 || len > isize::MAX as usize {
+            return;
+        }
+        // SAFETY: caller guarantees `msg` is readable for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(msg, len) };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        let text = String::from_utf8_lossy(bytes);
+        let cleaned: String = text
+            .chars()
+            .filter(|&c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            set_thread_error(trimmed);
+        }
+    });
 }
 
 type Table<T> = LazyLock<Mutex<HashMap<u64, Arc<Mutex<T>>>>>;
@@ -219,16 +363,70 @@ unsafe fn slice<'a, T>(p: *const T, n: usize) -> Result<&'a [T]> {
         ))
     }
 }
-unsafe fn text(p: *const c_char) -> Result<String> {
+pub(crate) unsafe fn raw_cstr(p: *const c_char) -> Result<String> {
     pointer(p.cast_mut())?;
     // SAFETY: caller guarantees a readable NUL-terminated string.
     let s = unsafe { CStr::from_ptr(p) }
         .to_str()
         .map_err(|_| invalid("invalid UTF-8"))?;
+    Ok(s.to_owned())
+}
+
+unsafe fn text(p: *const c_char) -> Result<String> {
+    let s = unsafe { raw_cstr(p)? };
     if s.is_empty() {
         return Err(invalid("empty string"));
     }
-    Ok(s.to_owned())
+    Ok(s)
+}
+
+/// Set the thread-local scoped preview engine used by subsequent renders
+/// without mutating scene SDNA.
+///
+/// # Safety
+/// `engine_name` must be a readable NUL-terminated UTF-8 string (may be empty).
+/// `out_prev`, when non-null, must be aligned and writable for one `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_film_engine(
+    scene: u64,
+    engine_name: *const c_char,
+    out_prev: *mut u32,
+) -> BaStatus {
+    // Restored after a failed render, whose reason must survive that.
+    let reason = crate::host::last_error_string();
+    let status = boundary(|| {
+        if !engine::is_engine_scene(scene) {
+            with(&SCENES, scene, |_| Ok(()))?;
+        }
+        let raw = unsafe { raw_cstr(engine_name)? };
+        let next = match raw.trim().to_ascii_uppercase().as_str() {
+            "CYCLES" | "" => None,
+            "WORKBENCH" | "BLENDER_WORKBENCH" => {
+                Some(ba_core::preview_raster::Preset::Workbench)
+            }
+            "WIREFRAME" => Some(ba_core::preview_raster::Preset::Wireframe),
+            _ => {
+                return Err(invalid(&format!(
+                    "unknown film engine {raw:?} (expected CYCLES, WORKBENCH, BLENDER_WORKBENCH, or WIREFRAME)"
+                )));
+            }
+        };
+        let out = if out_prev.is_null() {
+            None
+        } else {
+            Some(pointer(out_prev)?)
+        };
+        let prev = PREVIEW_PRESET.with(|slot| slot.replace(next));
+        if let Some(out) = out {
+            // SAFETY: caller guarantees `out_prev` is writable for one `u32`.
+            unsafe { out.write(preview_preset_tag(prev)) };
+        }
+        Ok(())
+    });
+    if status == BaStatus::Ok && !reason.is_empty() {
+        set_thread_error(&reason);
+    }
+    status
 }
 
 fn resolve_host_path(raw: String) -> String {
@@ -281,7 +479,7 @@ struct Document {
 pub(crate) fn canonical_render_engine(raw: &str) -> Result<&'static str> {
     match raw {
         "CYCLES" => Ok("CYCLES"),
-        "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" | "EEVEE" => Ok("BLENDER_EEVEE"),
+        "BLENDER_EEVEE" | "EEVEE" => Ok("BLENDER_EEVEE"),
         "BLENDER_WORKBENCH" | "WORKBENCH" => Ok("BLENDER_WORKBENCH"),
         _ => Err(invalid(&format!(
             "unsupported render engine '{raw}'; expected CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH"
@@ -364,7 +562,15 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
     boundary(|| {
         let out = pointer(out)?;
         let path = unsafe { path_text(path) }?;
-        let bytes = fs::read(&path).map_err(io)?;
+        let raw = fs::read(&path).map_err(io)?;
+        let bytes = match ba_blend::Blend::parse(&raw) {
+            Ok(parsed) if parsed.libraries().next().is_some() => {
+                ba_blend::linker::reload_libraries(&parsed, std::path::Path::new(&path))
+                    .map_err(|err| engine(err.to_string()))?
+                    .unwrap_or(raw)
+            }
+            _ => raw,
+        };
         let mut textures = scene::Textures::default();
         let base = std::path::Path::new(&path)
             .parent()
@@ -435,6 +641,9 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
                 .any(|id| !doc.film.hidden.contains(id))
             {
                 bytes = engine::curve_ops::restore_curves(&bytes, doc, &snapshot)?;
+            }
+            if let Some(curves) = &doc.film.view_curves {
+                bytes = passes::restore_view(&bytes, doc.film.color_config.as_ref(), curves)?;
             }
             apply_document_render_engine(bytes, doc.render_engine.as_deref(), false, &path)
         })

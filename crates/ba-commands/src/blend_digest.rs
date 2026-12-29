@@ -250,6 +250,27 @@ impl Sdna {
 }
 
 fn parse_blocks<'a>(bytes: &'a ExactSave<'_>) -> Result<Vec<Block<'a>>, String> {
+    if let Some(blend) = bytes.as_blend() {
+        let header = blend.header();
+        if header.pointer_size != 8 || header.endian != ba_blend::Endian::Little {
+            return Err("unsupported .blend header (needs 64-bit little endian)".into());
+        }
+        let raw_blocks = blend.blocks();
+        let mut blocks = Vec::with_capacity(raw_blocks.len());
+        for b in raw_blocks {
+            if &b.code == b"ENDB" {
+                break;
+            }
+            blocks.push(Block {
+                code: b.code,
+                sdna: b.sdna,
+                old: b.old,
+                nr: b.count,
+                data: Cow::Borrowed(blend.payload(b)),
+            });
+        }
+        return Ok(blocks);
+    }
     let file = bytes.get(0..17).ok_or("not a .blend file")?;
     if &file[..7] != b"BLENDER" {
         return Err("not a .blend file".into());
@@ -1309,6 +1330,14 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
     digest_scene(bytes, cameras, false)
 }
 
+/// Digest a parsed `Blend` without materializing its copy-on-write overlay.
+pub fn digest_blend_doc(
+    blend: &ba_blend::Blend<'_>,
+    cameras: &[String],
+) -> Result<SceneDigest, String> {
+    digest_exact(&ExactSave::from_blend(blend), cameras, false)
+}
+
 /// Unlike shot tiles, a general derivative has no separate frame/camera key.
 pub(crate) fn producer_document_digest(document: &ba_blend::Blend<'_>) -> Result<u64, String> {
     producer_scene_digest(&parse_document(document)?)
@@ -1672,7 +1701,7 @@ pub fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, St
     sequence_camera_parsed(&parse_scene(&ExactSave::from(bytes))?)
 }
 
-pub(crate) fn sequence_camera_document_digests(
+pub fn sequence_camera_document_digests(
     document: &ba_blend::Blend<'_>,
 ) -> Result<SequenceCameraDigests, String> {
     sequence_camera_parsed(&parse_document(document)?)
@@ -1888,7 +1917,7 @@ pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>,
     Ok(id_digests(&parse_scene(&save)?, &[]))
 }
 
-pub(crate) fn digest_document_ids(document: &ba_blend::Blend<'_>) -> Result<BTreeMap<(String, String), u64>, String> {
+pub fn digest_document_ids(document: &ba_blend::Blend<'_>) -> Result<BTreeMap<(String, String), u64>, String> {
     Ok(id_digests(&parse_document(document)?, &[]))
 }
 

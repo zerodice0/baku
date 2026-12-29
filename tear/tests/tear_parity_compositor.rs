@@ -67,10 +67,14 @@ fn setup_compositor() -> (NativeEngine, Handle, Handle, Handle) {
     let cam_data = engine.create(Kind::Camera, "Cam").unwrap();
     let cam = engine.create_object("Cam", Some(cam_data)).unwrap();
     engine.set_ptr(scene, "camera", Some(cam)).unwrap();
-    engine.enable_scene_compositor(scene).unwrap();
-    let tree = engine.node_tree(scene).unwrap().expect("compositor tree");
-    let rl = engine.find_node(tree, "Render Layers").unwrap();
-    let comp = engine.find_node(tree, "Composite").unwrap();
+    let tree = engine.ensure_node_tree(scene, "Compositing Nodetree").unwrap();
+    let rl = engine.create_node(tree, "CompositorNodeRLayers", "Render Layers").unwrap();
+    let image = engine.create_output_socket(rl, "NodeSocketColor", "Image", "Image").unwrap();
+    engine.create_output_socket(rl, "NodeSocketFloat", "Alpha", "Alpha").unwrap();
+    let comp = engine.create_node(tree, "CompositorNodeComposite", "Composite").unwrap();
+    let input = engine.create_input_socket(comp, "NodeSocketColor", "Image", "Image").unwrap();
+    engine.create_input_socket(comp, "NodeSocketFloat", "Alpha", "Alpha").unwrap();
+    engine.create_link(tree, rl, image, comp, input).unwrap();
     (engine, tree, rl, comp)
 }
 

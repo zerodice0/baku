@@ -1,4 +1,4 @@
-//! Tiered, self-contained CLI documentation for Blood 0.0.20 direct-engine workflows.
+//! Tiered, self-contained CLI documentation for Blood 0.0.23 direct-engine workflows.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
 const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
@@ -9,32 +9,50 @@ const MANIFEST: &str = r##"Baku guide sections (run: ba guide <section>)
   materials  PBR materials, slots, images, UDIMs & packed saves (aliases: mat, lookdev, studio)
   shaders    MatGraph Cycles shader node graphs & wiring (aliases: shader, graph, nodes)
   bake       Cycles bakes, lightmaps & ba bake / ba bake.maps / ba bake.snow (aliases: baking, lightmap, lightmaps)
-  assets     Game-asset import/export, animation & vertex-color modes (aliases: asset, export, import, gltf, pipeline)
-  snow       GPU MPM snow, porous snow-liquid coupling, materialize & snow bake maps
-  fluid      GPU APIC/FLIP fluids, smoke, rain & Beer-Lambert optics (aliases: liquid, smoke, rain)
+  assets     `s.link_asset` (linked masters, overrides, live reload), .blend/.glb/.fbx import/export (aliases: asset, export, import, gltf, pipeline)
+  snow       GPU MPM snow (`s.snow`), `s.snow_look()`, `SnowSolid.actor`, `SnowCoverSpec.feather()`, two-way snow-liquid coupling & BSNOW002 cache
+  fluid      GPU APIC/FLIP liquids (`s.liquid` presets), smoke, rain, Beer-Lambert optics & `FluidCollider.actor` (aliases: liquid, smoke, rain)
   rig        Skeletal rigging, humanoid staging, armature pose & IK
-  scene      Groups, animation, physics, cameras, lighting & rendering
+  scene      Continuous multi-camera `s.shot`, lights, animation, cloth/rigid/hair/soft-body physics & rendering
   qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
+  farm       LAN & Cloud render farm, pairing, dispatch & P2P extensions (aliases: worker, cloud, lan)
   all        Concatenation of all sections
 "##;
 
-const BLOOD: &str = r##"blood — Baku Blood 0.0.20 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+const BLOOD: &str = r##"blood — Baku Blood 0.0.23 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+
+CORE PRODUCTION WORKFLOWS:
+  1. Reusable Masters: author shared characters/props/sets once in `assets/<name>.blend`, link
+     them with `s.link_asset("assets/hero.blend", "Hero", true)?` (full parent/child hierarchy or
+     collection as editable overrides; master mesh/material edits propagate automatically on reopen).
+  2. Continuous Multi-Camera Shots: keep connected cuts on one timeline and switch angles with
+     `s.shot(baku.Shot { frame, name, camera })?` (dedicated camera per cut; `.glide()` for smooth moves).
+  3. Fast Blocking First: check framing, clearances, and cuts in seconds with `--preset workbench`
+     (or `--preview --views four_angles --rulers`, or `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }`),
+     then switch to `"CYCLES"` for final renders.
+  4. Built-in GPU Physics, `ba edit` & Farm: use native `s.snow()` + `s.snow_look()`, `s.liquid(...)`,
+     `s.couple_snow_liquid(true)`, `o.hair`/`o.cloth`/`o.soft_body`, `ba edit` (`--project .`), and `ba guide farm`.
 
 WORKFLOW (cached compile, atomic rollback on error, multi-file modules & zero-recompile CLI args):
+  ba run scene.blood --preset workbench --render out.png   # or --preset wireframe (auto wgpu, CPU fallback)
   ba run scene.blood --render hero.png --spp 32 --device GPU
   ba run ./shot_dir/ -- beat=2 spp=96 out=b2   # sibling .blood modules + typed CLI args
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
   ba run relight.blood --session s01 --render after.png --spp 64 --device GPU
   ba program.run --path scene.blood --render hero.png --device GPU
   CLI args in Blood: baku.arg(k), arg_str(k,d), arg_u32(k,d), arg_i32(k,d), arg_f32(k,d), arg_bool(k,d).
-  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.20.)
+  For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).
+  Sibling `.blood` files in a folder share one module scope — call sibling functions directly.
+  Stop named sessions with `ba --session NAME session.shutdown`.
+  For `ba edit conform`, paths are relative to `--project` (pass `--project .` for cwd-relative paths).
+  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.23.)
 
 ENTRYPOINT & RETURN-TYPE RULE:
   use baku;
 
   pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
       // Builders (s.box, o.at, m.set_roughness, l.energy) return their handle for chaining.
-      // Bind unused handles with `let _ = ...` or end `run` with `s.lint()?` (returns ()).
+      // Bind unused handles with `let _ = ...` and end `run` with `s.lint()?` (returns ()).
       s.sky(0.08, 0.11, 0.16)?
       let steel = s.material("Steel", baku.pbr(0.76, 0.79, 0.84, 0.94, 0.22))?
       let _ = s.rounded_box("Pedestal", 0.7, 0.7, 0.55, 0.04, 4)?.at(0.0, 0.0, 0.275)?.mat(steel)?
@@ -52,6 +70,7 @@ SCENE (baku.Scene):
   Inventory:   s.scene_info(), s.scene_objects(), s.object(name), s.find_object(name), s.objects(pattern),
                s.find_material(name), s.find_light(name), s.camera(name), s.active_camera(),
                s.materials(), s.lights(), s.cameras(), s.collections(), s.collection(name)
+  Masters:     s.link_asset("assets/hero.blend", "Hero", true)  // editable library override + hierarchy
   Cleanup:     s.object_remove(obj), s.purge_orphans()
   Timeline:    s.frame(f), s.current_frame(), s.frame_range(start, end), s.fps(24)
   Cameras:     s.shot(baku.Shot { frame, name, camera }), s.add_camera(name, cam), s.camera_ex(...),
@@ -67,7 +86,7 @@ SCENE (baku.Scene):
   QA:          s.lint(), s.clearance(a, b), baku.clearance_exact(a, b), s.overlaps([a, b])
 
 OBJ (baku.Obj):
-  Primitives:  s.box(name,x,y,z), s.rounded_box(name,x,y,z,r,segs), s.plane(name,x,y), s.sphere(name,r,u,v),
+  Primitives:  s.box(name,x,y,z), s.rounded_box(name,x,y,z,r,segs), s.plane(name,x,y), s.sphere(name,r,n),
                s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
                s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed), s.sweep(name,xy,xyz)
   Transform:   o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz), o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz),
@@ -85,30 +104,46 @@ SHADER GRAPH (baku.MatGraph & baku.ShaderNode — 134 Cycles nodes):
   let noise = g.node("noise_texture")?.float("scale", 12.0)?.float("detail", 6.0)?
   let ramp = g.node("color_ramp")?.ramp([0.0, 1.0], [0.1,0.1,0.1,1.0, 0.8,0.8,0.8,1.0])?.input("fac", noise, "fac")?
   let _ = g.bsdf().input("roughness", ramp, "color")?
+  // m.graph() and g.bsdf() are infallible; g.node, g.noise(scale, detail, roughness), .float, .vec, .input need ?.
   // Outputs: g.output("surface", node, "BSDF") / "volume" / "displacement"
   // In-place Principled tweaks: m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
 
+BUILT-IN GPU PHYSICS & LOOKDEV:
+  Use Baku's built-in GPU solvers and camera-ray-SSS-gated materials directly:
+  s.snow() + s.snow_look(), s.liquid() + baku.liquid(...), s.couple_snow_liquid() / s.snow_liquid_coupling(),
+  o.hair() / o.hair_groom() / o.fur_children(), o.cloth() / o.garment() / s.wardrobe(), o.soft_body().
+
 FLUID (baku.Fluid — native GPU APIC/FLIP + Beer-Lambert optics):
-  Leave `material: .None` for automatic multi-node Beer-Lambert blood/water shading.
+  Leave `material: .None` for automatic multi-node Beer-Lambert shading (camera-ray-gated SSS on turbid presets).
+  Presets: baku.liquid(.Water|.ArterialBlood|.ThickBlood|.Honey|.Oil|.Milk|.Slime|.Ooze|.Mercury).
   let burst = baku.Fluid {
+      look: baku.liquid(.ArterialBlood),
       min: [-1.0, -1.0, 0.0], max: [1.5, 1.0, 1.8], grid: [160, 144, 128],
       velocity: [0.85, 0.0, 4.2], radius: 0.055, first: 0, last: 6,
   }
-  s.blood_jet(burst.at(0.0, 0.0, 0.62).air_shear(140.0, 1.5, 0.30))?
-  // Also: s.liquid(fluid), s.jet(preset, fluid), s.blood_rain(rain), s.vdb_smoke(smoke), s.smoke_ex(smoke_ex)
+  s.liquid(burst.at(0.0, 0.0, 0.62).air_shear(140.0, 1.5, 0.30))?
+  // Also: s.jet(fluid), s.blood_jet(fluid), s.rain(rain), s.blood_rain(rain), s.vdb_smoke(smoke), s.smoke_ex(smoke_ex)
 
 SNOW (baku.Snow — native GPU MPM snow):
   Build and key all solid meshes first, then call `s.snow(baku.Snow { ... })?` last.
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
-  Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
-  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03)
-  Coupling: s.couple_snow_liquid(true), s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })
+  Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .deforming_mesh(obj) | .actor(actor) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
+  Look:    let snow_mat = s.snow_look()?  // shared camera-ray-SSS-gated Snow.Look for static terrain/banks/boughs
+           // alias: baku.snow_material(s); custom copy: s.snow_material("Snow", 1.0, 0.03)
+           // optional zero-default point attrs: snow_stain (RGBA), snow_stain_fac, snow_wet, snow_grit
+  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_vertex_contact(idx, solid_idx), s.snow_apply_contact(idx, frame)
+  Coupling: auto-enabled on overlapping s.snow + s.liquid; s.couple_snow_liquid(true), s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })
   Export:  s.snow_materialize(idx, frame, "SnowMesh"), s.snow_bake_maps(idx, frame, baku.SnowBakeOptions { ... })
   See `ba guide snow`.
 
 FILM, BEATS, SEQUENCE & RENDER_VIDEO (baku.Film):
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", 0)?
+  s.render_exr(film, 0, baku.ExrOptions { denoise: true }, "out.exr")?
+  // Fast blocking: engine: "WORKBENCH" | "WIREFRAME" (default "CYCLES") on s.render, s.render_exr
+  // (scene-linear beauty.{R,G,B,A}), s.contact_sheet, s.render_sequence, s.views; pass device: "AUTO"
+  // (or "GPU") for auto GPU wgpu with parallel CPU fallback, switch to "CYCLES" for final production.
+  // BKU1 0x10 RenderFrame / 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME.
   Film.settings: baku.RenderSettings { glossy_bounces: 48, max_bounces: 64, ... } // this render only
   s.render_settings(baku.RenderSettings { ... })?   // part of the scene: --render and exports too
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -121,7 +156,7 @@ BUNDLED BLOOD SDK FILES (inspect exact signatures, structs and defaults):
   Installed release: ~/.local/share/baku/current/skills/baku/SKILL.md
                      ~/.local/share/baku/current/bindings/blood/{film,objects,shader,fluid,snow,model,assets,texture,vision,baku}.blood
   Source checkout:   bindings/blood/SKILL.md and bindings/blood/*.blood
-  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | qa
+  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | qa | farm
                      ba describe program.run --full
 "##;
 
@@ -351,14 +386,24 @@ CLI:
 More: ba guide materials | snow | assets | shape | all
 "##;
 
-const ASSETS: &str = r##"assets — Blood game-asset import/export, animation & vertex-color modes
+const ASSETS: &str = r##"assets — Linked master assets, game-asset import/export, animation & vertex-color modes
+
+REUSABLE LINKED MASTERS (single source of truth across shots):
+  // Author shared characters, vehicles, props, or sets once in assets/<name>.blend, then link:
+  let parts = s.link_asset("assets/hero.blend", "Hero", true)?
+  let root = parts[0]
+  let _ = root.at(0.0, 0.0, 0.5)?.key_loc(0u32, -1.0, 0.0, 0.5)?.key_loc(24u32, 1.4, 0.0, 0.5)?
+  // `make_override: true` links the full parent/child object hierarchy or collection as editable
+  // local overrides (ready for `.at()`, `.rot()`, `.scale()`, `.key_loc()`, posing) while master
+  // mesh and material edits in `assets/hero.blend` propagate automatically when `shot.blend` reopens.
+  // Pass `make_override: false` for read-only linked set dressing.
 
 IMPORT:
   let prop = s.import_asset("props/crate.glb")?
   let body = prop.part("Body")?
   let _ = prop.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 0.0)?.scale(1.0, 1.0, 1.0)?
   s.import_asset auto-detects .blend, .glb/.gltf, .fbx, .obj, .stl, .ply, .usd/.usda and .bvh.
-  Also: s.import_blend(path), s.import_glb(path), s.humanoid(path), s.link_asset(blend_path,name,override).
+  Also: s.import_blend(path), s.import_glb(path), s.humanoid(path), s.link_asset(blend_path, name, make_override).
   Asset parts return ordinary Obj handles usable with materials, clearance, decals and colliders.
 
 EXPORT:
@@ -400,11 +445,20 @@ BUILD (declare after all solids are keyed; frame n matches film frame n):
       fall: .Some { value: baku.SnowFall { flakes: 6000u32, accumulation: 1.0 } },
   })?
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
-  Solids: baku.SnowSolid.mesh(o).with_grip(friction,adhesion) | .plane_z(z) | .plane(point,normal) |
+  Solids: baku.SnowSolid.mesh(o).with_grip(friction,adhesion) | .deforming_mesh(o) | .actor(actor) | .plane_z(z) | .plane(point,normal) |
           .box(center,half_extents) | .sphere(center,r) | .capsule(a,b,r) |
           .cylinder(center,r,half_height); .with_shell(shell) adds a bonded crust.
-  Stats & look: s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03).
-  Set cache: "path" to solve once and replay; leave look alone for the built-in snow shader.
+  Stats: s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_vertex_contact(idx, solid_idx), s.snow_apply_contact(idx, frame) (writes snow_pack, snow_wet, snow_stain point attrs onto deforming/actor solids).
+  Shared look (static terrain, banks & boughs):
+    let snow_mat = s.snow_look()?   // or baku.snow_material(s); creates/reuses built-in "Snow.Look"
+    let _ = ground.mat(snow_mat)?   // matches ba-snow-gpu seamlessly in one call
+    Snow.Look gates Random-Walk SSS to camera rays (fast diffuse bounces) and uses additive
+    multi-scale distance-aware sparkle (Add Shader, no dark specks, survives OIDN).
+    Optional zero-default point attributes on static meshes: snow_stain (RGBA, or RGB w/ alpha 0
+    + snow_stain_fac 0..1), snow_wet (0..1 darkening/roughness/coat), snow_grit (0..1 dirt + bump).
+    For a separate editable copy with custom grain/sparkle: s.snow_material("Snow", 1.0, 0.03).
+    Never hand-write slow un-gated SSS snow shaders from scratch.
+  Solved snow renders directly in s.render, render.frame, render.contact_sheet, render.sequence, farm renders, and reopened .blend saves (no per-frame snow_materialize needed). Omit cache for an automatic session .bsnow cache (saved to blendcache_<name>/snow on session.save), or set cache: "path" for an explicit shared folder; leave look alone for the built-in snow shader.
 
 SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
   s.couple_snow_liquid(true)?
@@ -413,7 +467,8 @@ SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
       liquid_temp_c: 37.0 })?
   Infiltration uses Darcy-Richards permeability; Stefan enthalpy melts warm liquid into 0 C
   meltwater, refreezes sub-zero liquid into snow_glaze, darkens wet snow (snow_state.b) and
-  stains pigmented liquid (snow_stain). Disable with s.couple_snow_liquid(false)?.
+  stains pigmented liquid (snow_stain) — all rendered automatically by Snow.Look with zero
+  custom shader hacks or fake stain masks. Disable with s.couple_snow_liquid(false)?.
 
 MATERIALIZE & BAKE MAPS:
   let mesh = s.snow_materialize(idx, frame, "SnowMesh")?
@@ -447,8 +502,12 @@ LIQUID JET / BLOOD JET (leave material: .None for automatic multi-node Beer-Lamb
   Multi-emitter: s.liquid(baku.Fluid { emitters: [baku.FluidEmitter.jet(origin, velocity, radius, first, last)],
       colliders: [baku.FluidCollider.mesh(obj, true).with_adhesion(24.0)] })?; emitters also offer
       .box, .sphere, .cylinder, .mesh, .mesh_surface, .crown_ring and .wall_splat.
-  Leave material: .None; ArterialBlood/ThickBlood build the complete blood shader graph.
-  Registry colliders explicitly; mesh colliders freeze their world pose. Frame 0 is initial state.
+  Leave material: .None; presets build the complete Beer-Lambert shader graph (with camera-ray-gated
+  Random-Walk SSS on turbid presets). Never fake fluids with static primitive spheres/meshes.
+  Snow interaction: overlapping s.liquid() and s.snow() auto-couple two-way on GPU (wetting, melting,
+  refreezing, and snow_stain wicking rendered directly by Snow.Look); tune via
+  s.couple_snow_liquid(true) / s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... }) (ba guide snow).
+  Register colliders explicitly; .mesh(obj, sticky) freezes its world pose, while .deforming_mesh(obj) and .actor(actor) (with .with_sticky/.with_adhesion/.with_last_frame) follow per-frame deformation with exact substep surface velocity. Frame 0 is initial state.
 
 RAIN, RECEIVERS & GLASS (leave material: .None; receivers are native layers):
   s.blood_rain(baku.Rain {
@@ -475,8 +534,11 @@ More: ba guide snow | scene | bake | qa | all
 const RIG: &str = r##"rig — Blood skeletal rigging, humanoid staging, armature pose & IK
 
 STAGE REAL CHARACTERS (never build humans or tailored garments from primitives):
-  1. Author a staged .blend or .glb with visible meshes, active UVs, materials, skin weights and
-     the bound armature; keep props separate.
+  Check installed extensions first: run `ba guide --list` and `ba guide <extension-id>` for any
+  installed character or actor extension's own live workflow.
+  For a pre-authored rigged .blend or .glb asset:
+  1. Ensure visible meshes, active UVs, materials, skin weights and the bound armature; keep props
+     separate.
   2. Load it:
      let actor = s.humanoid("rigged/hero.glb")?.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 0.0)?
      let boot = actor.asset.part("Boot.L")?
@@ -506,7 +568,15 @@ ASSET INTEROP:
 More: ba guide assets | scene | qa | all
 "##;
 
-const SCENE: &str = r##"scene — Blood scene hierarchy, animation, physics, cameras, lighting & rendering
+const SCENE: &str = r##"scene — Blood scene hierarchy, continuous multi-camera shots, animation, physics, lighting & rendering
+
+ONE CONTINUOUS SCENE PER BEAT (multi-camera cuts & spatial continuity):
+  // Keep connected cuts on one shared scene & timeline; switch angles cleanly with `s.shot`:
+  s.shot(baku.Shot { frame: 0u32, name: "Wide", camera: baku.camera(35.0).at(0.0, -5.0, 1.8).look_at(0.0, 0.0, 0.5) })?
+  s.shot(baku.Shot { frame: 12u32, name: "Close", camera: baku.camera(75.0).at(1.2, -2.6, 1.0).look_at(0.2, 0.0, 0.5) })?
+  // Each cut gets its own dedicated camera bound to its timeline marker (frames 0..11 render Wide,
+  // frames 12+ render Close); chain `.glide()` on the next shot for smooth camera movement.
+  // Link shared heroes/sets via `s.link_asset("assets/hero.blend", "Hero", true)?` (`ba guide assets`).
 
 HIERARCHY & COLLECTIONS
   s.collection(name), s.collections(), s.find_collection(name), c.objects(), c.all_objects()
@@ -537,6 +607,8 @@ CAMERAS, LIGHTING & WORLD
   Ray bits: RAY_CAMERA 1, RAY_DIFFUSE 2, RAY_GLOSSY 4, RAY_TRANSMISSION 8, RAY_VOLUME 16,
     RAY_SHADOW 32, RAY_ALL 63.
   s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })
+      // curves: .Some(baku.CurveMapping { tone: "FILMLIKE", combined: [baku.CurvePoint { x: 0.0, y: 0.0 }, ...] })
+      // Blender's "Use Curves": on scene-linear colour, before exposure and view
 
 GPU PHYSICS (native in ba run / program.run):
   rigid:  let bodies: [baku.Body; 2] = [floor.body(0,[2.0,2.0,0.05],0.0), ball.body(1,[0.2,0.0,0.0],0.5)]
@@ -546,12 +618,20 @@ GPU PHYSICS (native in ba run / program.run):
   soft:   o.soft_body(baku.Cloth { frames: 48 }, baku.SoftBody { resolution: 8, material: 4 }, pins, ids)?
           presets 0-5 flesh, muscle, foam, silicone, jelly, firm rubber.
   hair:   s.curves("Line", material, xyz, radii, offsets)?; strands.hair(baku.Hair { ... }, spheres)?
+          strands.hair_groom(baku.HairGroom { frames: 48, ... }, skin_id_or_NO_SKIN_MESH, spheres, capsules, col_ids)?
+          let st = strands.hair_settle(baku.HairGroom { settle_steps: 120, ... }, skin_id, spheres, capsules, col_ids)?
+          let fur = strands.fur_children(skin.id, mat, "Fur", [baku.FurLayer { kind: baku.FUR_UNDERCOAT, count: 50000 }], [], [])?
   fields: s.force_field(baku.ForceField { ... })?; s.clear_force_fields()?
   Fluid, rain, smoke and snow: ba guide fluid | snow.
 
-RENDERING & OUTPUT
+RENDERING & FAST BLOCKING
+  // Block framing & cuts in seconds with WORKBENCH, then switch engine to "CYCLES" for final:
+  let block = baku.Film { width: 640, height: 360, samples: 1, engine: "WORKBENCH", device: "AUTO" }
+  s.render(block, "workbench.png", 11)?
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", frame)?
+  s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?
+  // BKU1 0x10 RenderFrame / 0x1a RenderSequence: engine 2 = BLENDER_WORKBENCH, 3 = WIREFRAME.
   s.render_settings(baku.RenderSettings { glossy_bounces: 48, max_bounces: 64 })?  // bounces, clamps,
       // adaptive threshold, denoise prefilter; part of the scene. Film.settings: one render only
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -561,6 +641,8 @@ RENDERING & OUTPUT
       preset: baku.BA_VIDEO_PREVIEW, denoise: true })?
   s.beats(film, "out_beats/", [baku.BeatMark { label: "impact", frame: 6 }], baku.BeatsOptions { ... })?
   s.render_aovs(film, frame, "beauty,normal,depth,albedo", "check.exr")?  // AO/clay overrides too
+  // Render receipts already include a model-sized preview.path (<= 1568 px); resize any file with:
+  //   ba image resize in.png out.jpg --model   # or --max-edge N | --width W --height H
   s.save_blend_current("shot.blend")?, s.save_blend("frame.blend", frame)?, s.open_native("scene.blend")
 
 More: ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | qa | all
@@ -598,6 +680,8 @@ CLI & MCP CHECKS (same params/results as commands):
   ba render.contact_sheet --path check.png --cols 2 --preset workbench --views '[...]'
   ba image stats frame.png --box 0,0,399,299 --luma-above 200
   ba image diff A.png B.png ; ba image diff --sequence 'frame_*.exr'
+  ba image resize in.png out.jpg --model   # or --max-edge 640 | --width W --height H (PNG/JPEG/EXR)
+  Note: render receipts already include a model-sized preview.path (<= 1568 px long edge).
   MCP: ba_describe {command:"spatial.clearance", full:true}; ba_exec {command, params}.
   Advisory JSON only: no render depends on lint; --fail-on error|warning makes findings exit 6.
   Contact thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
@@ -652,9 +736,9 @@ Verify, inspect & export:
   ba edit export --project reel --out take_pkg --format take
 "##;
 
-const RUN: &str = r##"run — Blood 0.0.20 and JavaScript workflows
+const RUN: &str = r##"run — Blood 0.0.23 and JavaScript workflows
 Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
-  Compiles Blood 0.0.20 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
+  Compiles Blood 0.0.23 source into a cached plugin, executes `pub fn run(s: baku.Scene)`
   atomically (with rollback on error), appends inline QA, and optionally renders/exports.
   Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
   JavaScript runs in native ba-core by default. Use --daemon for the bpy-compatible
@@ -662,8 +746,9 @@ Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
 
   Multi-file local modules:
     Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files
-    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically. All local
-    `.blood` files are hashed so editing any module recompiles cleanly.
+    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically into one
+    shared module scope — call sibling functions directly.
+    All local `.blood` files are hashed so editing any module recompiles cleanly.
 
   Typed CLI arguments (zero recompile on parameter tweaks):
     Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or repeatable `--arg key=val`.
@@ -672,11 +757,13 @@ Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
     `baku.arg_i32("k", 0)`, `baku.arg_f32("k", 1.0)`, `baku.arg_bool("k", false)`.
 
   Flags:
-    --session NAME           Use a persistent warm session (default: ephemeral in-process run)
+    --session NAME           Use a persistent warm session (Blood defaults to a short-lived daemon)
+    --reset                  Reset the named Blood session before running
     --arg KEY=VAL            Pass a Blood runtime argument (repeatable; or after `--`)
     --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
     --root DIR               Working directory for relative asset/output paths (default: .)
-    --preview                Fast 400x400 @ 8 spp render (requires --render)
+    --preview                Fast 400x400 @ 8 spp render (requires --render; composes with --preset)
+    --preset NAME            Fast Blood preview: workbench | wireframe
     --render FILE.png        Render still (or contact sheet when combined with --views)
     --views PRESET           four_angles | six_angles | orbit | ortho3 | turntable
     --rulers                 Overlay orthographic meter rulers on --views contact sheets
@@ -684,14 +771,18 @@ Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
     --target NAME            Restrict --views framing to named object (repeatable)
     --size WxH               Render resolution (default 960x960)
     --spp N                  Samples per pixel (default 32)
-    --device GPU|CPU         Cycles device (AUTO, CPU, GPU, OPTIX, METAL; default CPU)
+    --device GPU|CPU         Render device (AUTO, CPU, GPU, OPTIX, METAL; default CPU, or AUTO with --preset)
     --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)
     --out FILE.glb           Export binary glTF
     --save FILE.blend        Save .blend snapshot
     --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)
     --no-qa                  Omit inline QA from output
 
+
 Examples:
+  ba run scene.blood --preset workbench --render out.png
+  ba run scene.blood --preset wireframe --preview --render wire.png
+  ba run scene.blood --preset workbench --frames 12 --out-dir frames --device CPU
   ba run scene.blood --preview --render check.png --device GPU
   ba run ./shot/ -- beat=2 spp=96 frames=32,33 out=b2
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU
@@ -725,6 +816,75 @@ and saving recipes. To use Blood on the same warm scene, keep the same --session
 and use --daemon for JavaScript edits.
 "##;
 
+const FARM: &str = r##"farm — built-in LAN & Cloud render farm
+
+Always use Baku's farm to render on another machine. Never copy scenes over SSH or build custom render queues.
+
+2-MACHINE LAN SETUP (pair & verify)
+  1. On the worker machine, print its 64-hex public ID (stderr) and wait for a ticket:
+       ba worker join              # hidden TTY prompt; re-running when paired resumes the pinned home
+       ba worker join -            # non-interactive: reads one ticket line from a private stdin pipe
+     Never put a ticket in argv or logs. (To read only the ID non-interactively, pipe empty stdin and read stderr.)
+  2. On the home machine, authorize a session (starts the home broker if needed; prints one ticket line to stdout):
+       ba --session NAME worker host <worker-id>
+     Paste or pipe that ticket into the worker's `ba worker join` / `ba worker join -`.
+     If the worker is already trusted, stdout is empty (no new ticket needed).
+  3. Verify pairing and lanes (idle = ready) on home:
+       ba status                   # works without a running session; or: ba --session NAME status (once NAME is started)
+  Roles & grants:
+  - One installation can be BOTH home AND worker simultaneously (the second role lives in
+    <config>/<role> with its own identity, lock, and admin socket, sharing GPU-slot admission).
+    To isolate separate test installs on one host, set BAKU_RUNTIME_DIR, BAKU_STATE_DIR, and
+    XDG_CONFIG_HOME (share BAKU_GPU_SLOT_PREFIX if both use the same GPU).
+  - Grants are per session and survive session shutdown: run `ba --session NAME worker host <worker-id>`
+    for each session name.
+  - Remove access (revoking the last grant stops the broker and automatically revokes/stops a connected
+    worker; run revoke on the worker with the 64-hex `home <id>` from pairing stderr only if disconnected):
+       ba --session NAME worker unhost <worker-id>
+       ba worker revoke <id>       # 64-hex worker/home ID or 32-hex invite ID
+
+WHICH RENDER COMMANDS USE THE FARM
+  - `ba render.sequence`      Dispatches Cycles frames across LAN, Cloud, or Mixed automatically
+                              (paired LAN workers need no extra flags).
+  - `ba render.contact_sheet` Dispatches missing tiles across paired LAN workers.
+  - `ba render.frame`         Renders a single still locally. To send one frame to a worker, use a one-frame sequence:
+    ba --session NAME render.sequence --frames N --worker <NAME|ID> --out_dir DIR --engine CYCLES --device GPU
+  Distributed LAN sequence (pass --device GPU; scenes default to CPU when scene.cycles.device is CPU; chunks auto-size adaptively):
+    ba --session NAME render.sequence --frame_start 1 --frame_end 48 --out_dir frames --engine CYCLES --device GPU
+  Pinning & calibration:
+    --worker <hostname|label|8+hex-id|home|local>   pin every frame to one worker (no fallback; waits if busy and retries on local_priority)
+    --no-wait                                       fail immediately with worker_busy / local_priority instead of waiting in line
+    --farm-calibration default|strict|off           mixed-profile check on first frame (default: mean<=2, p99.99<=32; strict: max<=32; off: skip)
+  Linked assets: set BAKU_FARM_ASSET_ROOT to the project directory before starting ba to share // libraries.
+
+CLOUD & MIXED RENDERS (local CLI only)
+  Enable {"relay":true} in XDG_CONFIG_HOME/baku/farm-policy.json (default ~/.config/baku/farm-policy.json)
+  before starting the home broker (isolated single-host tests: {"loopback":true}).
+  Providers:
+    ba farm provider list | show NAME | set-image NAME IMAGE | rm NAME
+    ba farm provider preset NAME PRESET [FILE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
+    ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE --origin HTTPS_ORIGIN) \
+      --api-key-env BAKU_NAME_API_KEY --image REPO/IMAGE(:TAG|@sha256:DIGEST) \
+      [--funding-project PROJECT] [--funding-cap-usd USD] [--namespace NAME] \
+      [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH] \
+      [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
+  Pool lifecycle & status:
+    ba farm up --provider NAME --preset PRESET --count N [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run]
+    ba farm status --provider NAME
+    ba farm reconcile --provider NAME
+    ba farm down --provider NAME
+  Build or open on Home, then render from that session:
+    ba run scene.blood --session shot
+    ba --session shot render.sequence --provider NAME --preset PRESET --count N --cloud-only --out_dir frames
+  Manual disposable worker:
+    ba [--session NAME] worker invite [--lifetime SECONDS]   # ticket on private stdout pipe; 32-hex ID on stderr for --invite
+    ba worker join --token --ephemeral                       # reads BAKU_JOIN_TOKEN or private stdin pipe
+
+  BA_EXTENSIONS_DIR is read when a session starts; restart the session to change local extensions.
+
+More: ba farm --help | ba worker --help | ba describe render.sequence --full | ba guide scene | all
+"##;
+
 fn edit_section() -> String {
     ba_spec::guide::core()
         .trim()
@@ -738,8 +898,223 @@ pub(crate) fn run_help() -> &'static str {
     RUN
 }
 
+pub const SECTION_NAMES: &[&str] = &[
+    "run", "js", "edit", "shape", "materials", "shaders", "bake", "assets", "snow",
+    "fluid", "rig", "scene", "qa", "farm", "all",
+];
+
 pub fn manifest() -> &'static str {
     MANIFEST
+}
+
+pub fn discover_extension_guides() -> Vec<ba_ext::native_v2::ExtensionGuide> {
+    let cwd = std::env::current_dir().ok();
+    ba_ext::native_v2::discover_guides(&[], cwd.as_deref())
+}
+
+pub fn format_extension_guides(guides: &[ba_ext::native_v2::ExtensionGuide]) -> String {
+    if guides.is_empty() {
+        return String::new();
+    }
+    let width = guides.iter().map(|g| g.id.len()).max().unwrap_or(0);
+    let mut out = String::from("Installed extension guides:\n");
+    for g in guides {
+        if g.summary.is_empty() {
+            out.push_str(&format!("  {:<width$}  (ba guide {})\n", g.id, g.id));
+        } else {
+            out.push_str(&format!(
+                "  {:<width$}  {} (ba guide {})\n",
+                g.id, g.summary, g.id
+            ));
+        }
+    }
+    out
+}
+
+pub fn extension_guides_section() -> String {
+    format_extension_guides(&discover_extension_guides())
+}
+
+/// Render an installed extension's root `GUIDE.md`, appending a 1-line footer
+/// listing available sub-topics when `guides/*.md` (or `##` sections) exist.
+pub fn render_extension_guide(
+    guide: &ba_ext::native_v2::ExtensionGuide,
+) -> Result<String, std::io::Error> {
+    let body = std::fs::read_to_string(&guide.path)?;
+    let mut out = format!("Extension directory: {}\n\n{body}", guide.root_dir.display());
+    let topics = ba_ext::native_v2::guide_topic_names(guide, &body);
+    if !topics.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "\nTopics (run: ba guide {} <topic>): {}\n",
+            guide.id,
+            topics.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// Outcome of resolving `ba guide <ext-id> <topic>`.
+pub enum ExtensionTopicError {
+    /// I/O error reading the guide or sub-guide file.
+    Io(std::path::PathBuf, std::io::Error),
+    /// Unknown or unsafe topic; carries the sorted list of valid topic names.
+    Unknown { valid: Vec<String> },
+}
+
+/// Resolve and render `ba guide <ext-id> <topic>`:
+/// - `all` prints `GUIDE.md` plus every sorted `guides/*.md` file.
+/// - Otherwise checks confined `guides/<topic>.md` (case-insensitive safe slug).
+/// - Falls back to extracting a matching `## <Heading>` section from `GUIDE.md`.
+pub fn render_extension_guide_topic(
+    guide: &ba_ext::native_v2::ExtensionGuide,
+    topic: &str,
+) -> Result<String, ExtensionTopicError> {
+    let trimmed = topic.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        let body = std::fs::read_to_string(&guide.path)
+            .map_err(|e| ExtensionTopicError::Io(guide.path.clone(), e))?;
+        let mut out = format!("Extension directory: {}\n\n{body}", guide.root_dir.display());
+        for sub in &guide.subguides {
+            let sub_body = std::fs::read_to_string(&sub.path)
+                .map_err(|e| ExtensionTopicError::Io(sub.path.clone(), e))?;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(&sub_body);
+        }
+        return Ok(out);
+    }
+    if let Some(sub) = ba_ext::native_v2::find_subguide(guide, trimmed) {
+        return std::fs::read_to_string(&sub.path)
+            .map_err(|e| ExtensionTopicError::Io(sub.path.clone(), e));
+    }
+    let body = std::fs::read_to_string(&guide.path)
+        .map_err(|e| ExtensionTopicError::Io(guide.path.clone(), e))?;
+    if let Some(section) = ba_ext::native_v2::find_guide_section(&body, trimmed) {
+        return Ok(section);
+    }
+    Err(ExtensionTopicError::Unknown {
+        valid: ba_ext::native_v2::guide_topic_names(guide, &body),
+    })
+}
+
+fn search_guide_text(
+    label: &str,
+    id_lower: &str,
+    topic_lower: Option<&str>,
+    text: &str,
+    words: &[String],
+    hits: &mut Vec<String>,
+) -> bool {
+    let mut section = String::new();
+    let mut section_lower = String::new();
+    let mut matched_line = false;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        if is_heading {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                section = heading.to_owned();
+                section_lower = section.to_ascii_lowercase();
+            }
+        }
+        let line_lower = trimmed.to_ascii_lowercase();
+        let line_has_any = words.iter().any(|w| line_lower.contains(w.as_str()));
+        let all_match = words.iter().all(|w| {
+            line_lower.contains(w.as_str())
+                || section_lower.contains(w.as_str())
+                || id_lower.contains(w.as_str())
+                || topic_lower.is_some_and(|t| t.contains(w.as_str()))
+        });
+        if line_has_any && all_match {
+            matched_line = true;
+            let line_no = idx + 1;
+            if !is_heading && !section.is_empty() {
+                hits.push(format!(
+                    "ba guide {label}\textension-guide\t{label}:{line_no} [{section}] {trimmed}"
+                ));
+            } else {
+                hits.push(format!(
+                    "ba guide {label}\textension-guide\t{label}:{line_no} {trimmed}"
+                ));
+            }
+        }
+    }
+    matched_line
+}
+
+/// Search installed extension guides (`GUIDE.md` and `guides/*.md`) for `query`
+/// (ASCII case-insensitive). Returns tab-separated match lines matching
+/// `ba search`'s text layout, or `None` when no installed extension guide matches.
+pub fn search_extension_guides(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let guides = discover_extension_guides();
+    let mut hits: Vec<String> = Vec::new();
+    for guide in &guides {
+        let Ok(text) = std::fs::read_to_string(&guide.path) else {
+            continue;
+        };
+        let id_lower = guide.id.to_ascii_lowercase();
+        let mut matched_any =
+            search_guide_text(&guide.id, &id_lower, None, &text, &words, &mut hits);
+        for sub in &guide.subguides {
+            let Ok(sub_text) = std::fs::read_to_string(&sub.path) else {
+                continue;
+            };
+            let label = format!("{} {}", guide.id, sub.topic);
+            let sub_matched = search_guide_text(
+                &label,
+                &id_lower,
+                Some(sub.topic.as_str()),
+                &sub_text,
+                &words,
+                &mut hits,
+            );
+            if sub_matched {
+                matched_any = true;
+            } else if words.iter().any(|w| sub.topic.contains(w.as_str()))
+                && words
+                    .iter()
+                    .all(|w| sub.topic.contains(w.as_str()) || id_lower.contains(w.as_str()))
+            {
+                matched_any = true;
+                hits.push(format!("ba guide {label}\textension-guide\t{label}"));
+            }
+        }
+        if !matched_any && words.iter().all(|w| id_lower.contains(w.as_str())) {
+            let desc = if guide.summary.is_empty() {
+                guide.id.as_str()
+            } else {
+                guide.summary.as_str()
+            };
+            hits.push(format!("ba guide {}\textension-guide\t{desc}", guide.id));
+        }
+    }
+    (!hits.is_empty()).then(|| hits.join("\n"))
+}
+
+pub fn manifest_with_extensions() -> String {
+    let base = manifest();
+    let ext_section = extension_guides_section();
+    if ext_section.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}\n{ext_section}")
+    }
 }
 
 pub fn lookup(name: &str) -> Option<String> {
@@ -757,10 +1132,11 @@ pub fn lookup(name: &str) -> Option<String> {
         "snow" => Some(SNOW.to_owned()),
         "fluid" | "liquid" | "smoke" | "rain" => Some(FLUID.to_owned()),
         "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
-        "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
-        "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
+        "scene" | "anim" | "doc" | "groups" | "render" => Some(SCENE.to_owned()),
+        "qa" | "errors" | "diagnostics" | "image" => Some(QA.to_owned()),
+        "farm" | "worker" | "cloud" | "lan" => Some(FARM.to_owned()),
         "all" => Some(format!(
-            "{BLOOD}\n{RUN}\n{JS}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}",
+            "{BLOOD}\n{RUN}\n{JS}\n{}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}\n{FARM}",
             edit_section()
         )),
         _ => None,
@@ -778,22 +1154,7 @@ pub(crate) const RETIRED_SCRIPT_ADVICE: &[&str] = &[
 mod tests {
     use super::*;
 
-    const TOPICS: &[&str] = &[
-        "run",
-        "js",
-        "edit",
-        "shape",
-        "materials",
-        "shaders",
-        "bake",
-        "assets",
-        "snow",
-        "fluid",
-        "rig",
-        "scene",
-        "qa",
-        "all",
-    ];
+    const TOPICS: &[&str] = SECTION_NAMES;
 
     #[test]
     fn manifest_leads_with_blood_and_blood_guide_covers_sdk() {
@@ -862,6 +1223,60 @@ mod tests {
         for alias in ["liquid", "smoke", "rain"] {
             assert!(lookup(alias).is_some(), "fluid alias {alias} missing");
         }
+        let snow_doc = lookup("snow").expect("ba guide snow must exist");
+        for needle in [
+            "s.snow_look()",
+            "baku.snow_material(s)",
+            "Snow.Look",
+            "snow_stain_fac",
+            "snow_wet",
+            "snow_grit",
+            "s.couple_snow_liquid(true)",
+            "s.snow_liquid_coupling(",
+        ] {
+            assert!(snow_doc.contains(needle), "ba guide snow missing {needle:?}");
+        }
+        let fluid_doc = lookup("fluid").expect("ba guide fluid must exist");
+        for needle in ["baku.liquid(", "s.couple_snow_liquid(true)", "s.snow_liquid_coupling("] {
+            assert!(fluid_doc.contains(needle), "ba guide fluid missing {needle:?}");
+        }
+        assert!(blood.contains("s.snow_look()"), "ba guide blood missing s.snow_look()");
+        assert!(blood.contains("baku.liquid("), "ba guide blood missing baku.liquid(");
+        assert!(
+            list.lines().any(|l| l.trim_start().starts_with("farm ")),
+            "farm must be listed in ba guide --list: {list}"
+        );
+        let farm_doc = lookup("farm").expect("ba guide farm must exist");
+        let lan_pos = farm_doc.find("2-MACHINE LAN SETUP").expect("LAN setup heading");
+        let cloud_pos = farm_doc.find("CLOUD & MIXED RENDERS").expect("cloud heading");
+        assert!(lan_pos < cloud_pos, "ba guide farm must lead with 2-machine LAN setup");
+        for needle in [
+            "ba worker join",
+            "ba worker join -",
+            "worker host <worker-id>",
+            "worker unhost <worker-id>",
+            "ba worker revoke <id>",
+            "ba status",
+            "ba farm status --provider NAME",
+            "ba farm provider list",
+            "ba farm up --provider NAME",
+            "ba farm down --provider NAME",
+            "ba farm reconcile --provider NAME",
+            "--cloud-only",
+            "--keep-warm",
+            "render.frame",
+            "--frames N --worker",
+            "BA_EXTENSIONS_DIR",
+            "BAKU_STATE_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(farm_doc.contains(needle), "ba guide farm missing {needle:?}");
+        }
+        for alias in ["worker", "cloud", "lan"] {
+            assert_eq!(lookup(alias).as_deref(), Some(farm_doc.as_str()), "farm alias {alias} mismatch");
+        }
+        let all_doc = lookup("all").expect("ba guide all must exist");
+        assert!(all_doc.contains(&farm_doc), "ba guide all must include farm");
         let all = lookup("all").expect("ba guide all must exist");
         for topic in TOPICS {
             if *topic != "all" {

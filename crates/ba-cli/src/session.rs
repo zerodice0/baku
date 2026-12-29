@@ -80,8 +80,12 @@ pub enum Start {
     Auto,
     /// `--no-start`: only a session that is already live.
     Disabled,
-    /// `job.*` and `session.shutdown` never start a session; a missing one is NOT_FOUND.
+    /// `job.*`, `session.list`, and `session.shutdown` never start a session; a missing one is NOT_FOUND.
     AttachOnly(AttachReason),
+    /// Read-only session inspection (`session.info` / `session.status`): never spawns a
+    /// brand-new or cleanly stopped session, but may still recover a previously started
+    /// session whose daemon crashed (leaving a record on disk) or dropped a request.
+    AttachOrRecover(AttachReason),
 }
 
 /// Why a command may not start a session.
@@ -89,6 +93,7 @@ pub enum Start {
 pub enum AttachReason {
     Jobs,
     Shutdown,
+    Info,
 }
 
 /// Whether `command` acts on a session's jobs (they never start one).
@@ -97,13 +102,23 @@ fn is_job(command: &str) -> bool {
 }
 
 impl Start {
-    /// `--session` selection: job.* and shutdown are attach-only, `--no-start` never spawns,
+    /// `--session` selection: job.*, session.list and shutdown are attach-only;
+    /// session.info / session.status never create a new session (recovering only an
+    /// existing crashed session unless `--no-start` is set); `--no-start` never spawns;
     /// and every other command keeps the CLI's first-use start.
     pub fn for_command(command: &str, no_start: bool) -> Self {
         if command == "session.shutdown" {
             Self::AttachOnly(AttachReason::Shutdown)
         } else if is_job(command) {
             Self::AttachOnly(AttachReason::Jobs)
+        } else if command == "session.list" {
+            Self::AttachOnly(AttachReason::Info)
+        } else if matches!(command, "session.info" | "session.status") {
+            if no_start {
+                Self::AttachOnly(AttachReason::Info)
+            } else {
+                Self::AttachOrRecover(AttachReason::Info)
+            }
         } else if no_start {
             Self::Disabled
         } else {
@@ -115,9 +130,13 @@ impl Start {
         matches!(self, Self::Auto)
     }
 
+    pub fn can_recover(self) -> bool {
+        matches!(self, Self::Auto | Self::AttachOrRecover(_))
+    }
+
     pub fn attach_reason(self) -> Option<AttachReason> {
         match self {
-            Self::AttachOnly(reason) => Some(reason),
+            Self::AttachOnly(reason) | Self::AttachOrRecover(reason) => Some(reason),
             _ => None,
         }
     }
@@ -401,6 +420,13 @@ pub fn ensure_session(paths: &Paths, name: &str, start: Start) -> Result<Session
         ))
         .with_details(json!({"session": name}))),
         Start::AttachOnly(reason) => Err(attach_error(name, reason)),
+        Start::AttachOrRecover(reason) => {
+            if mgr.read_record(name).is_some() {
+                ensure_session_slow(paths, name)
+            } else {
+                Err(attach_error(name, reason))
+            }
+        }
     }
 }
 
@@ -615,6 +641,7 @@ fn code_of(code: &str) -> &'static str {
         "IO_ERROR" => "IO_ERROR",
         "INTERNAL_ERROR" => "INTERNAL_ERROR",
         "SCRIPT_ERROR" => "SCRIPT_ERROR",
+        "BLOOD_COMPILE_ERROR" => "BLOOD_COMPILE_ERROR",
         "EXT_DISABLED" => "EXT_DISABLED",
         "DRIVER_UNSAFE" => "DRIVER_UNSAFE",
         "BLENDER_ERROR" => "BLENDER_ERROR",
@@ -658,6 +685,13 @@ pub fn attach_error(name: &str, reason: AttachReason) -> CliError {
         ))
         .with_hint("Run ba session.list; a job's result lives with the session that ran it.")
         .with_details(json!({"session": name})),
+        AttachReason::Info => CliError::not_found(format!(
+            "session '{name}' is not running"
+        ))
+        .with_hint(format!(
+            "Read-only session queries never start a daemon. Run 'ba session.list' for active sessions, or start '{name}' with 'ba --session {name} daemon start'."
+        ))
+        .with_details(json!({"session": name, "running": false})),
     };
     error.with_retryable(false)
 }
@@ -731,6 +765,173 @@ pub(crate) fn call_logical(
     ba_mcp::logical_call(options, command, params.clone(), key).map_err(client_error)
 }
 
+/// Build a read-only `ba status` payload for a parked session without spawning a
+/// daemon or attempting a cross-build checkpoint restore. Returns `Ok(None)` when
+/// `name` is live or not parked.
+pub fn parked_status(
+    globals: &Globals,
+    root: &Path,
+    name: &str,
+) -> Result<Option<Value>, CliError> {
+    if ba_supervisor::validate_session_id(name).is_err() || logical::is_running(root, name) {
+        return Ok(None);
+    }
+    match ba_supervisor::parking::is_parked(root, name) {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => {
+            let mut value = json!({
+                "session_id": name,
+                "state": "parked",
+                "running": false,
+                "engine": "ba-daemon",
+                "build": {
+                    "commit": env!("BA_BUILD_COMMIT"),
+                    "version": env!("BA_BUILD_VERSION"),
+                },
+                "cycles_worker": crate::native::worker_status(),
+                "parked": {
+                    "compatible": false,
+                    "stale_build": false,
+                    "error": err,
+                },
+                "warnings": [format!(
+                    "Parked session '{name}' checkpoint manifest could not be read ({err}). Inspect another live session with `ba --session NAME status`, or discard '{name}' with `ba --session {name} session.shutdown` after backing up any needed scene.blend."
+                )],
+            });
+            if let Ok(list) = logical::list(root) {
+                value["sessions"] = list["entries"].clone();
+            }
+            crate::tasks_cmd::augment_status(globals, &mut value)?;
+            return Ok(Some(value));
+        }
+    }
+    let current = env!("BA_BUILD_COMMIT");
+    let mut warnings: Vec<String> = Vec::new();
+    let parked = match ba_supervisor::parking::inspect(root, name) {
+        Ok(None) => return Ok(None),
+        Ok(Some(summary)) => {
+            let compatible = summary.compatible_with(current);
+            let stale_build = !compatible;
+            let scene = summary.scene_path.display().to_string();
+            if stale_build {
+                let old = summary.build_commit.as_deref().unwrap_or("unknown");
+                if summary.dirty {
+                    warnings.push(format!(
+                        "Parked session '{name}' has unsaved changes from daemon build {old} (current {current}) and cannot be restored automatically; checkpoint retained at '{scene}'. Back up or copy that file (then open with `ba --session {name} session.open --path <copy>`), and discard the stale checkpoint with `ba --session {name} session.shutdown`. Pass `--session NAME` to inspect another live session."
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "Parked session '{name}' is from daemon build {old} (current {current}) and cannot be restored automatically; checkpoint retained at '{scene}'. Discard it with `ba --session {name} session.shutdown`, or pass `--session NAME` to inspect another live session."
+                    ));
+                }
+            }
+            json!({
+                "file": summary.file,
+                "dirty": summary.dirty,
+                "gpu_capable": summary.gpu_capable,
+                "build_commit": summary.build_commit,
+                "upgrade_to": summary.upgrade_to,
+                "compatible": compatible,
+                "stale_build": stale_build,
+                "checkpoint_scene": scene,
+            })
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "Parked session '{name}' checkpoint could not be inspected ({err}). Inspect another live session with `ba --session NAME status`, or discard '{name}' with `ba --session {name} session.shutdown` after backing up any needed scene.blend."
+            ));
+            json!({
+                "compatible": false,
+                "stale_build": false,
+                "error": err,
+            })
+        }
+    };
+    let mut value = json!({
+        "session_id": name,
+        "state": "parked",
+        "running": false,
+        "engine": "ba-daemon",
+        "build": {
+            "commit": current,
+            "version": env!("BA_BUILD_VERSION"),
+        },
+        "cycles_worker": crate::native::worker_status(),
+        "parked": parked,
+    });
+    if !warnings.is_empty() {
+        value["warnings"] = json!(warnings);
+    }
+    if let Ok(list) = logical::list(root) {
+        value["sessions"] = list["entries"].clone();
+    }
+    crate::tasks_cmd::augment_status(globals, &mut value)?;
+    Ok(Some(value))
+}
+
+/// Build a read-only `ba status` payload when `name` is not currently running:
+/// - parked sessions (delegates to [`parked_status`], never restores or deletes)
+/// - evicted sessions (`state: "evicted"`, keeps `expired.json` intact)
+/// - absent `default` on plain `ba status` without `--session` / `$BAKU_SESSION`
+///   (`state: "absent"`, never spawns a daemon)
+///
+/// Returns `Ok(None)` when `name` is live, invalid, pending materialization, or
+/// an explicitly selected `--session` that does not exist (so explicit lookups
+/// still report `NOT_FOUND`).
+pub fn offline_status(
+    globals: &Globals,
+    root: &Path,
+    name: &str,
+) -> Result<Option<Value>, CliError> {
+    if ba_supervisor::validate_session_id(name).is_err() || logical::is_running(root, name) {
+        return Ok(None);
+    }
+    if let Some(value) = parked_status(globals, root, name)? {
+        return Ok(Some(value));
+    }
+    if let Some(reason) = ba_supervisor::parking::expiry(root, name).map_err(logical_error)? {
+        return build_inactive_status(globals, root, name, "evicted", reason, true).map(Some);
+    }
+    if !globals.has_explicit_session() && !has_pending(root, name)? {
+        let note = format!(
+            "Session '{name}' is not running. Start one with `ba run` or `ba --session {name} daemon start`, or pass `--session NAME` to inspect another live session."
+        );
+        return build_inactive_status(globals, root, name, "absent", note, false).map(Some);
+    }
+    Ok(None)
+}
+
+fn build_inactive_status(
+    globals: &Globals,
+    root: &Path,
+    name: &str,
+    state: &str,
+    note: String,
+    warn: bool,
+) -> Result<Value, CliError> {
+    let mut value = json!({
+        "session_id": name,
+        "state": state,
+        "running": false,
+        "engine": "ba-daemon",
+        "build": {
+            "commit": env!("BA_BUILD_COMMIT"),
+            "version": env!("BA_BUILD_VERSION"),
+        },
+        "cycles_worker": crate::native::worker_status(),
+        "note": note,
+    });
+    if warn {
+        value["warnings"] = json!([note]);
+    }
+    if let Ok(list) = logical::list(root) {
+        value["sessions"] = list["entries"].clone();
+    }
+    crate::tasks_cmd::augment_status(globals, &mut value)?;
+    Ok(value)
+}
+
 /// `ba session.list`: this runtime root's logical view (running, starting and pending),
 /// without starting or pinging any session. `ba daemon list` stays the physical view.
 pub fn list_logical(globals: &Globals) -> Result<Value, CliError> {
@@ -780,6 +981,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parked_status_reports_stale_build_without_restoring_or_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = ba_protocol::BaConfig::default();
+
+        let commit_parked = |id: &str, build_commit: &str, dirty: bool| {
+            ba_supervisor::parking::commit(root, id, &cfg, dirty, |ckpt| {
+                std::fs::write(ckpt.join("scene.blend"), b"BLENDER-UNSAVED")
+                    .map_err(|e| e.to_string())?;
+                let state = json!({
+                    "file": "/tmp/hero.blend",
+                    "dirty": dirty,
+                    "gpu_capable": true,
+                    "build": { "commit": build_commit },
+                });
+                std::fs::write(ckpt.join("state.json"), serde_json::to_vec(&state).unwrap())
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "file": "/tmp/hero.blend", "dirty": dirty, "gpu_capable": true }))
+            })
+            .unwrap();
+        };
+
+        let globals = Globals {
+            runtime_dir: Some(root.to_path_buf()),
+            ..Globals::default()
+        };
+
+        // Not parked -> None.
+        assert!(parked_status(&globals, root, "default").unwrap().is_none());
+
+        // Dirty parked checkpoint from an older build -> succeeds cleanly with warning,
+        // keeps scene.blend intact, and never spawns a daemon.
+        commit_parked("default", "0000000-old-build", true);
+        let status = parked_status(&globals, root, "default")
+            .unwrap()
+            .expect("parked status for default");
+        assert_eq!(status["session_id"], "default");
+        assert_eq!(status["state"], "parked");
+        assert_eq!(status["running"], false);
+        assert_eq!(status["parked"]["compatible"], false);
+        assert_eq!(status["parked"]["stale_build"], true);
+        assert_eq!(status["parked"]["dirty"], true);
+        assert_eq!(status["parked"]["build_commit"], "0000000-old-build");
+        let warnings = status["warnings"].as_array().expect("warnings array");
+        assert_eq!(warnings.len(), 1);
+        let warn = warnings[0].as_str().unwrap();
+        assert!(warn.contains("unsaved changes"), "{warn}");
+        assert!(warn.contains("0000000-old-build"), "{warn}");
+        assert!(warn.contains("session.shutdown"), "{warn}");
+        assert!(warn.contains("--session NAME"), "{warn}");
+        let scene_path = PathBuf::from(status["parked"]["checkpoint_scene"].as_str().unwrap());
+        assert_eq!(std::fs::read(&scene_path).unwrap(), b"BLENDER-UNSAVED");
+        assert!(ba_supervisor::parking::is_parked(root, "default").unwrap());
+
+        // Clean parked checkpoint from an older build -> actionable warning without unsaved claim.
+        commit_parked("clean_old", "1111111-old-build", false);
+        let clean = parked_status(&globals, root, "clean_old")
+            .unwrap()
+            .expect("parked status for clean_old");
+        assert_eq!(clean["parked"]["stale_build"], true);
+        let clean_warn = clean["warnings"][0].as_str().unwrap();
+        assert!(!clean_warn.contains("unsaved changes"), "{clean_warn}");
+        assert!(clean_warn.contains("session.shutdown"), "{clean_warn}");
+
+        // Matching build -> compatible, no warnings.
+        commit_parked("current", env!("BA_BUILD_COMMIT"), false);
+        let cur = parked_status(&globals, root, "current")
+            .unwrap()
+            .expect("parked status for current");
+        assert_eq!(cur["parked"]["compatible"], true);
+        assert_eq!(cur["parked"]["stale_build"], false);
+        assert!(cur.get("warnings").is_none(), "{cur}");
+
+        // Full `run_command` entrypoint for `ba status` also exits 0 without spawning a daemon.
+        assert_eq!(crate::host_bridge::run_command(&globals, "status", &[]), 0);
+        assert!(ba_supervisor::parking::is_parked(root, "default").unwrap());
+    }
+    #[test]
     fn equal_socket_spellings_match() {
         assert!(same_path(Path::new("a.sock"), Path::new("a.sock")));
         assert!(!same_path(Path::new("a.sock"), Path::new("b.sock")));
@@ -828,5 +1107,22 @@ mod tests {
             Start::for_command("session.shutdown", true).attach_reason(),
             Some(AttachReason::Shutdown)
         );
+        assert_eq!(
+            Start::for_command("session.list", false),
+            Start::AttachOnly(AttachReason::Info)
+        );
+        assert!(!Start::for_command("session.list", false).can_start());
+        assert!(!Start::for_command("session.list", false).can_recover());
+        assert_eq!(
+            Start::for_command("session.info", false),
+            Start::AttachOrRecover(AttachReason::Info)
+        );
+        assert!(!Start::for_command("session.info", false).can_start());
+        assert!(Start::for_command("session.info", false).can_recover());
+        assert_eq!(
+            Start::for_command("session.info", true),
+            Start::AttachOnly(AttachReason::Info)
+        );
+        assert!(!Start::for_command("session.info", true).can_recover());
     }
 }

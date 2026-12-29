@@ -1,7 +1,8 @@
-//! Generic Native Extension API (`ba-ext` v2, `abi_version = 2`).
+//! Generic Native Extension API (`ba-ext`, pure-Blood `abi_version = 3`).
 //!
 //! 100% domain-agnostic host loader, TOML manifest discovery, packed little-endian
-//! binary codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`), and `dlopen` C ABI bridge.
+//! binary codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`), and a `dlopen` bridge for
+//! pure-Blood extensions.
 //! Version 3 evaluator output, actor inputs and libraries live in [`crate::eval_v3`].
 //! Zero JSON on hot paths, wire frames, manifests, state slots, panels, overlays, or evals.
 
@@ -10,16 +11,19 @@ use crate::eval_v3::{
 };
 use libloading::Library;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 
-pub const BA_EXT_ABI_VERSION: u32 = 2;
+/// Pure-Blood shared-library entry point ABI (ba_ext_init_blood), the only supported ABI.
+pub const BA_EXT_BLOOD_ABI_VERSION: u32 = 3;
 
 pub const MAGIC_PANEL_V2: u32 = 0x324E_5042; // "BPN2"
 pub const MAGIC_OVERLAY_V1: u32 = 0x3156_4F42; // "BOV1"
@@ -47,6 +51,12 @@ pub const BA_EXT_EVAL_OUTPUTS_EXPORT: u32 = 1 << 2;
 
 /// Run an actor's setup callback again whenever its state changes.
 pub const BA_EXT_ACTOR_SETUP_ON_STATE: u32 = 1 << 0;
+/// Actor transform is authored relative to its placed world position.
+pub const BA_EXT_ACTOR_PLACED: u32 = 1 << 1;
+/// Actor carries skeletal rig bindings.
+pub const BA_EXT_ACTOR_RIG: u32 = 1 << 2;
+/// Actor perceives hidden scene entities.
+pub const BA_EXT_ACTOR_HEARS_HIDDEN: u32 = 1 << 3;
 
 pub const ENV_BA_EXTENSIONS_DIR: &str = "BA_EXTENSIONS_DIR";
 
@@ -68,7 +78,9 @@ pub enum NativeExtError {
     LoadLibrary { path: PathBuf, message: String },
     #[error("missing required symbol '{symbol}' in {path}")]
     MissingSymbol { path: PathBuf, symbol: String },
-    #[error("ABI mismatch in {path}: expected abi_version={expected}, got {actual}")]
+    #[error(
+        "ABI mismatch in {path}: expected abi_version={expected}, got {actual}. Rebuild the extension for ABI v{expected} and update extension.toml"
+    )]
     AbiMismatch {
         path: PathBuf,
         expected: u32,
@@ -123,6 +135,16 @@ pub struct ExtensionHeaderToml {
     #[serde(default)]
     pub license: Option<String>,
     #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub releases: BTreeMap<String, String>,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -134,8 +156,6 @@ pub struct NativeSectionToml {
     pub library: Option<String>,
     #[serde(default)]
     pub entry: Option<String>,
-    #[serde(default)]
-    pub c_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -173,6 +193,8 @@ struct RawExtensionToml {
     pub blood: Option<BloodSectionToml>,
     #[serde(default)]
     pub capabilities: CapabilitiesSectionToml,
+    #[serde(default)]
+    pub releases: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +205,12 @@ pub struct NativeExtManifest {
     pub summary: String,
     pub abi_version: u32,
     pub library_name: String,
+    pub entry: Option<String>,
+    pub repository: Option<String>,
+    pub homepage: Option<String>,
+    pub source: Option<String>,
+    pub commit: Option<String>,
+    pub releases: BTreeMap<String, String>,
     pub manifest_path: PathBuf,
     pub root_dir: PathBuf,
     pub library_path: Option<PathBuf>,
@@ -219,9 +247,29 @@ fn confine_relative(root: &Path, rel: &str) -> NativeExtResult<PathBuf> {
     Ok(root.join(rel_path))
 }
 
-fn platform_lib_filenames(lib_name: &str) -> Vec<String> {
-    let prefix = std::env::consts::DLL_PREFIX;
-    let ext = std::env::consts::DLL_EXTENSION;
+/// Canonical short target triple for this host, e.g. `linux-x86_64`,
+/// `macos-aarch64`, or `windows-x86_64`.
+pub fn host_target_triple() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Shared-library `(prefix, extension)` for a short target triple such as
+/// `linux-x86_64`, `macos-aarch64`, or `windows-x86_64`.
+pub fn target_dll_affixes(target: &str) -> Option<(&'static str, &'static str)> {
+    let os = target.split('-').next()?;
+    match os {
+        "linux" | "freebsd" | "netbsd" | "openbsd" | "android" => Some(("lib", "so")),
+        "macos" | "darwin" | "ios" => Some(("lib", "dylib")),
+        "windows" => Some(("", "dll")),
+        _ => None,
+    }
+}
+
+/// Candidate shared-library filenames for `lib_name` on `target`.
+pub fn target_lib_filenames(lib_name: &str, target: &str) -> Vec<String> {
+    let Some((prefix, ext)) = target_dll_affixes(target) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     if lib_name.ends_with(&format!(".{ext}")) {
         out.push(lib_name.to_owned());
@@ -229,26 +277,62 @@ fn platform_lib_filenames(lib_name: &str) -> Vec<String> {
         let bare = lib_name.strip_prefix(prefix).unwrap_or(lib_name);
         out.push(format!("{prefix}{bare}.{ext}"));
         if prefix.is_empty() {
-            out.push(format!("{bare}.{ext}"));
+            let stripped = bare.strip_prefix("lib").unwrap_or(bare);
+            let alt = format!("{stripped}.{ext}");
+            if !out.contains(&alt) {
+                out.push(alt);
+            }
         }
     }
     out
 }
 
-fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
+/// Resolve a compiled native library inside `root` for an arbitrary `target`
+/// triple (e.g. inspecting a prebuilt `linux-x86_64` extension dir from macOS).
+///
+/// When `target` matches the host, generic build/output subdirectories (`""`,
+/// `lib/`, `bin/`, `.blood/out/`, `target/release/`, `target/debug/`) are also
+/// searched in addition to `lib/<target>/` and `bin/<target>/`. When `target`
+/// differs from the host, `lib/<target>/`, `bin/<target>/`, and (if the target
+/// OS has a distinct DLL extension from the host or `allow_generic` is true)
+/// generic subdirectories are searched.
+pub fn resolve_library_path_for_target(
+    root: &Path,
+    lib_name: &str,
+    target: &str,
+    allow_generic: bool,
+) -> NativeExtResult<Option<PathBuf>> {
+    let Some((_, ext)) = target_dll_affixes(target) else {
+        return Ok(None);
+    };
+    let is_host = target == host_target_triple();
     if lib_name.contains('/') || lib_name.contains('\\') {
         let p = confine_relative(root, lib_name)?;
-        return Ok(p.is_file().then_some(p));
+        let matches_ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        if p.is_file() && matches_ext && (is_host || allow_generic) {
+            return Ok(Some(p));
+        }
+        return Ok(None);
     }
-    let names = platform_lib_filenames(lib_name);
-    let subdirs = [
-        PathBuf::new(),
-        PathBuf::from("lib"),
-        PathBuf::from("bin"),
-        PathBuf::from(".blood").join("out"),
-        PathBuf::from("target").join("release"),
-        PathBuf::from("target").join("debug"),
+    let names = target_lib_filenames(lib_name, target);
+    let mut subdirs = vec![
+        PathBuf::from("lib").join(target),
+        PathBuf::from("bin").join(target),
+        PathBuf::from(target),
     ];
+    if is_host || allow_generic {
+        subdirs.extend([
+            PathBuf::new(),
+            PathBuf::from("lib"),
+            PathBuf::from("bin"),
+            PathBuf::from(".blood").join("out"),
+            PathBuf::from("target").join("release"),
+            PathBuf::from("target").join("debug"),
+        ]);
+    }
     for sub in &subdirs {
         for fname in &names {
             let cand = if sub.as_os_str().is_empty() {
@@ -262,6 +346,60 @@ fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<P
         }
     }
     Ok(None)
+}
+
+/// Locate a Blood source entry point inside an extension directory, if it can
+/// be compiled with `blood build --release --emit cdylib`.
+pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<PathBuf> {
+    if let Some(entry) = manifest.entry.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && entry.ends_with(".blood")
+        && let Ok(p) = confine_relative(root, entry)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let candidates = [
+        root.join("package.blood"),
+        root.join("src").join("lib.blood"),
+        root.join("lib.blood"),
+        root.join("src").join("main.blood"),
+        root.join("main.blood"),
+        root.join("blood").join("package.blood"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Probe whether a shared library can be dynamically loaded on this host without
+/// invoking `ba_ext_init_blood`. Returns the full, unredacted loader error on failure.
+///
+/// On Unix this opens with `RTLD_NOW | RTLD_LOCAL` so missing `GLIBC_*` symbol
+/// versions, missing dependencies, and wrong-architecture or corrupt headers
+/// fail immediately. The handle is intentionally kept pinned because Blood
+/// cdylibs register thread-local destructors that must not be unmapped on
+/// `dlclose`.
+pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
+    let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
+    #[cfg(unix)]
+    {
+        use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
+        // SAFETY: probes dynamic-linker loadability and eager symbol/version
+        // resolution without calling `ba_ext_init_blood`; kept mapped for TLS dtors.
+        let lib = unsafe { UnixLibrary::open(Some(&canonical), RTLD_NOW | RTLD_LOCAL) }
+            .map_err(|e| e.to_string())?;
+        std::mem::forget(lib);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: probes dynamic-linker loadability without calling `ba_ext_init_blood`.
+        let lib = unsafe { Library::new(&canonical) }.map_err(|e| e.to_string())?;
+        drop(lib);
+        Ok(())
+    }
+}
+
+fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
+    resolve_library_path_for_target(root, lib_name, &host_target_triple(), true)
 }
 
 pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtManifest> {
@@ -289,10 +427,10 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
             message: "missing [native] or [runtime] section".to_owned(),
         })?;
     let abi_version = native_sec.abi_version.unwrap_or(0);
-    if abi_version != BA_EXT_ABI_VERSION {
+    if abi_version != BA_EXT_BLOOD_ABI_VERSION {
         return Err(NativeExtError::AbiMismatch {
             path: manifest_path.to_path_buf(),
-            expected: BA_EXT_ABI_VERSION,
+            expected: BA_EXT_BLOOD_ABI_VERSION,
             actual: abi_version,
         });
     }
@@ -338,6 +476,10 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
         None
     };
 
+    let mut releases = raw.releases;
+    releases.extend(raw.extension.releases);
+    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+
     Ok(NativeExtManifest {
         id: raw.extension.id.clone(),
         version: raw.extension.version.clone(),
@@ -345,6 +487,12 @@ pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtMan
         summary: raw.extension.summary.unwrap_or_default(),
         abi_version,
         library_name: lib_name,
+        entry: clean_opt(native_sec.entry.clone()),
+        repository: clean_opt(raw.extension.repository),
+        homepage: clean_opt(raw.extension.homepage),
+        source: clean_opt(raw.extension.source),
+        commit: clean_opt(raw.extension.commit),
+        releases,
         manifest_path: canonical_manifest,
         root_dir,
         library_path,
@@ -398,7 +546,7 @@ pub fn default_search_dirs(extra_dirs: &[PathBuf], project_dir: Option<&Path>) -
     dirs
 }
 
-/// Discover all `abi_version = 2` native `extension.toml` manifests across search dirs.
+/// Discover all abi_version 2 or 3 native extension.toml manifests across search dirs.
 /// Returns `(manifests, diagnostics)` so malformed manifests are never silently swallowed.
 pub fn discover_manifests(
     extra_dirs: &[PathBuf],
@@ -450,8 +598,410 @@ pub fn discover_manifests(
     (found, errors)
 }
 
+/// A confined sub-topic guide file (`guides/<topic>.md`) inside an installed extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionSubGuide {
+    /// Lowercase ASCII topic slug derived from the `.md` file stem.
+    pub topic: String,
+    /// Canonical path to the sub-guide file on disk (confined within the extension root).
+    pub path: PathBuf,
+}
+
+/// A guide file (`GUIDE.md` or `guide.md`) provided by an installed extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionGuide {
+    /// Canonical extension ID from `extension.toml` (`[extension].id`), or the
+    /// directory name when no `extension.toml` provides one.
+    pub id: String,
+    /// Directory name holding the extension (usable as an unambiguous alias).
+    pub dir_name: String,
+    /// First non-empty line of the guide (with leading Markdown `#` stripped),
+    /// falling back to `[extension].summary` when the guide has no text.
+    pub summary: String,
+    /// Canonical path to the extension's root directory on disk.
+    pub root_dir: PathBuf,
+    /// Canonical path to the guide file on disk.
+    pub path: PathBuf,
+    /// Sorted, root-confined `guides/*.md` sub-topic files (empty when absent).
+    pub subguides: Vec<ExtensionSubGuide>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuideManifestToml {
+    extension: GuideHeaderToml,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuideHeaderToml {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn find_confined_guide_file(ext_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let canonical_root = fs::canonicalize(ext_dir).ok()?;
+    for candidate in ["GUIDE.md", "guide.md"] {
+        let path = ext_dir.join(candidate);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canonical.starts_with(&canonical_root) && canonical.is_file() {
+            return Some((canonical_root, canonical));
+        }
+    }
+    None
+}
+
+fn read_guide_manifest_header(ext_dir: &Path) -> (Option<String>, String) {
+    let manifest_path = ext_dir.join("extension.toml");
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return (None, String::new());
+    };
+    let Ok(raw) = toml::from_str::<GuideManifestToml>(&text) else {
+        return (None, String::new());
+    };
+    let id = raw.extension.id.trim();
+    let id = (!id.is_empty()).then(|| id.to_owned());
+    let summary = raw
+        .extension
+        .summary
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    (id, summary)
+}
+
+fn extract_guide_summary(text: &str, fallback: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stripped = trimmed.trim_start_matches('#').trim();
+        if !stripped.is_empty() {
+            return stripped.to_owned();
+        }
+    }
+    fallback.trim().to_owned()
+}
+
+fn inspect_extension_guide_dir(ext_dir: &Path) -> Option<ExtensionGuide> {
+    let (root_dir, guide_path) = find_confined_guide_file(ext_dir)?;
+    let text = fs::read_to_string(&guide_path).ok()?;
+    let dir_name = ext_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            root_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let (manifest_id, manifest_summary) = read_guide_manifest_header(ext_dir);
+    let id = manifest_id.unwrap_or_else(|| dir_name.clone());
+    if id.is_empty() {
+        return None;
+    }
+    let summary = extract_guide_summary(&text, &manifest_summary);
+    let subguides = discover_confined_subguides(ext_dir, &root_dir);
+    Some(ExtensionGuide {
+        id,
+        dir_name,
+        summary,
+        root_dir,
+        path: guide_path,
+        subguides,
+    })
+}
+
+/// Return `true` when `raw` is a safe single-segment topic slug (no `..`,
+/// leading `.`, path separators, whitespace, or control characters).
+pub fn is_safe_guide_topic_slug(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn has_unsafe_topic_chars(raw: &str) -> bool {
+    raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.contains('\0')
+}
+
+fn discover_confined_subguides(ext_dir: &Path, canonical_root: &Path) -> Vec<ExtensionSubGuide> {
+    let guides_dir = ext_dir.join("guides");
+    if !guides_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canonical_guides) = fs::canonicalize(&guides_dir) else {
+        return Vec::new();
+    };
+    if !canonical_guides.starts_with(canonical_root) || !canonical_guides.is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&guides_dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    let mut by_topic: BTreeMap<String, ExtensionSubGuide> = BTreeMap::new();
+    for path in entries {
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_safe_guide_topic_slug(stem) {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(canonical_root) || !canonical.is_file() {
+            continue;
+        }
+        let topic = stem.to_ascii_lowercase();
+        by_topic
+            .entry(topic.clone())
+            .or_insert(ExtensionSubGuide {
+                topic,
+                path: canonical,
+            });
+    }
+    by_topic.into_values().collect()
+}
+
+/// Convert a Markdown heading into a lowercase ASCII hyphen-separated slug.
+pub fn guide_heading_slug(heading: &str) -> String {
+    let mut out = String::new();
+    let mut need_dash = false;
+    for ch in heading.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if need_dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            need_dash = false;
+        } else if !out.is_empty() {
+            need_dash = true;
+        }
+    }
+    out
+}
+
+fn parse_h2_heading(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("## ").or_else(|| line.strip_prefix("##\t"))?;
+    let trimmed = rest.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Extract top-level `## <Heading>` sections from a Markdown guide in document
+/// order (ignoring lines inside fenced code blocks). Each section runs from its
+/// `##` heading line up to the next `##` heading (or EOF), normalized to end
+/// with a single `\n`.
+pub fn extract_guide_sections(text: &str) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut in_fence = false;
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    let flush = |heading: &mut Option<String>,
+                 lines: &mut Vec<&str>,
+                 out: &mut Vec<(String, String)>| {
+        if let Some(h) = heading.take() {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let mut body = lines.join("\n");
+            body.push('\n');
+            out.push((h, body));
+            lines.clear();
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && let Some(heading) = parse_h2_heading(line) {
+            flush(&mut current_heading, &mut current_lines, &mut sections);
+            current_heading = Some(heading.to_owned());
+            current_lines.push(line);
+        } else if current_heading.is_some() {
+            current_lines.push(line);
+        }
+    }
+    flush(&mut current_heading, &mut current_lines, &mut sections);
+    sections
+}
+
+/// Find a `## <Heading>` section in `text` using ASCII case-insensitive exact,
+/// prefix, or word matching. Rejects empty queries and path-traversal tokens.
+pub fn find_guide_section(text: &str, query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() || has_unsafe_topic_chars(q) {
+        return None;
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let q_slug = guide_heading_slug(q);
+    if q_slug.is_empty() {
+        return None;
+    }
+    let sections = extract_guide_sections(text);
+    if let Some((_, body)) = sections.iter().find(|(h, _)| {
+        h.to_ascii_lowercase() == q_lower || guide_heading_slug(h) == q_slug
+    }) {
+        return Some(body.clone());
+    }
+    if let Some((_, body)) = sections.iter().find(|(h, _)| {
+        h.to_ascii_lowercase().starts_with(&q_lower)
+            || guide_heading_slug(h).starts_with(&q_slug)
+    }) {
+        return Some(body.clone());
+    }
+    sections
+        .into_iter()
+        .find(|(h, _)| {
+            guide_heading_slug(h)
+                .split('-')
+                .any(|word| word == q_slug || word.starts_with(&q_slug))
+        })
+        .map(|(_, body)| body)
+}
+
+/// List sorted, deduplicated sub-topic names for `guide`: `guides/*.md` stems
+/// when present, otherwise slugified `##` headings from `body`.
+pub fn guide_topic_names(guide: &ExtensionGuide, body: &str) -> Vec<String> {
+    if !guide.subguides.is_empty() {
+        return guide.subguides.iter().map(|s| s.topic.clone()).collect();
+    }
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (heading, _) in extract_guide_sections(body) {
+        let slug = guide_heading_slug(&heading);
+        if !slug.is_empty() {
+            names.insert(slug);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Find a confined `guides/<topic>.md` sub-guide by safe, ASCII case-insensitive slug.
+pub fn find_subguide<'a>(
+    guide: &'a ExtensionGuide,
+    topic: &str,
+) -> Option<&'a ExtensionSubGuide> {
+    if !is_safe_guide_topic_slug(topic) {
+        return None;
+    }
+    let q = topic.trim();
+    guide
+        .subguides
+        .iter()
+        .find(|s| s.topic.eq_ignore_ascii_case(q))
+}
+
+/// Discover installed extension guides (`GUIDE.md` or `guide.md`) across the
+/// explicit `dirs` list in precedence order, deduplicated by canonical ID
+/// (ASCII case-insensitive) and sorted by ID.
+pub fn discover_guides_in_dirs(dirs: &[PathBuf]) -> Vec<ExtensionGuide> {
+    let mut by_id: BTreeMap<String, ExtensionGuide> = BTreeMap::new();
+    let mut record = |ext_dir: &Path| {
+        if let Some(guide) = inspect_extension_guide_dir(ext_dir) {
+            by_id.entry(guide.id.to_ascii_lowercase()).or_insert(guide);
+        }
+    };
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        if dir.join("extension.toml").is_file() || find_confined_guide_file(dir).is_some() {
+            record(dir);
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort();
+        for child in children {
+            if child.is_dir() {
+                record(&child);
+            }
+        }
+    }
+
+    by_id.into_values().collect()
+}
+
+/// Discover installed extension guides across [`default_search_dirs`].
+pub fn discover_guides(
+    extra_dirs: &[PathBuf],
+    project_dir: Option<&Path>,
+) -> Vec<ExtensionGuide> {
+    let dirs = default_search_dirs(extra_dirs, project_dir);
+    discover_guides_in_dirs(&dirs)
+}
+
+fn fold_guide_alias(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '.' | '_' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Resolve an extension guide by canonical ID, directory name, separator-folded
+/// alias (`.`/`_`/`-`), or trailing dot-segment short name when unambiguous.
+pub fn find_guide<'a>(guides: &'a [ExtensionGuide], query: &str) -> Option<&'a ExtensionGuide> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(exact) = guides.iter().find(|g| g.id.eq_ignore_ascii_case(q)) {
+        return Some(exact);
+    }
+    let unique = |pred: &dyn Fn(&ExtensionGuide) -> bool| -> Option<&'a ExtensionGuide> {
+        let mut iter = guides.iter().filter(|g| pred(g));
+        let first = iter.next()?;
+        if iter.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
+    };
+    if let Some(by_dir) = unique(&|g| !g.dir_name.is_empty() && g.dir_name.eq_ignore_ascii_case(q))
+    {
+        return Some(by_dir);
+    }
+    let folded = fold_guide_alias(q);
+    if let Some(by_folded) = unique(&|g| {
+        fold_guide_alias(&g.id) == folded
+            || (!g.dir_name.is_empty() && fold_guide_alias(&g.dir_name) == folded)
+    }) {
+        return Some(by_folded);
+    }
+    unique(&|g| {
+        g.id.rsplit_once('.')
+            .is_some_and(|(_, tail)| !tail.is_empty() && fold_guide_alias(tail) == folded)
+    })
+}
+
 // =============================================================================
-// 2. C11 ABI Definitions (exact match with `crates/ba-ext/include/ba_ext_v2.h`)
+// 2. Callback ABI Definitions (pure-Blood `ba_ext_init_blood` ABI v3)
 // =============================================================================
 
 #[repr(C)]
@@ -461,145 +1011,6 @@ pub struct BaExtBuffer {
     pub cap: usize,
     pub reserve: Option<unsafe extern "C" fn(*mut BaExtBuffer, usize) -> i32>,
     pub user: *mut c_void,
-}
-
-#[repr(C)]
-pub struct BaExtOpDesc {
-    pub name: *const c_char,
-    pub doc: *const c_char,
-    pub req_schema_tag: u32,
-    pub resp_schema_tag: u32,
-    pub flags: u32,
-    pub reserved: u32,
-    pub call: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            u64,
-            *const u8,
-            usize,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtStateSlotDesc {
-    pub slot_id: *const c_char,
-    pub magic: u32,
-    pub version: u32,
-    pub byte_size: u32,
-    pub reserved: u32,
-    pub default_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut BaExtBuffer) -> i32>,
-    pub validate: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
-    pub blend: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-            f32,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtEvaluatorDesc {
-    pub eval_id: *const c_char,
-    pub slot_id: *const c_char,
-    pub flags: u32,
-    pub reserved: u32,
-    pub eval: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            f32,
-            *const u8,
-            usize,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtPanelDesc {
-    pub panel_id: *const c_char,
-    pub title: *const c_char,
-    pub slot_id: *const c_char,
-    pub flags: u32,
-    pub reserved: u32,
-    pub build_panel: Option<
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut BaExtBuffer) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtOverlayDesc {
-    pub overlay_id: *const c_char,
-    pub slot_id: *const c_char,
-    pub flags: u32,
-    pub reserved: u32,
-    pub build_overlay: Option<
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, f32, *mut BaExtBuffer) -> i32,
-    >,
-    pub on_event: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-            *mut BaExtBuffer,
-        ) -> i32,
-    >,
-}
-
-#[repr(C)]
-pub struct BaExtDescriptor {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub ext_id: *const c_char,
-    pub version: *const c_char,
-    pub name: *const c_char,
-    pub summary: *const c_char,
-    pub ext_ctx: *mut c_void,
-    pub shutdown: Option<unsafe extern "C" fn(*mut c_void)>,
-
-    pub ops: *const BaExtOpDesc,
-    pub op_count: usize,
-
-    pub state_slots: *const BaExtStateSlotDesc,
-    pub state_slot_count: usize,
-
-    pub evaluators: *const BaExtEvaluatorDesc,
-    pub evaluator_count: usize,
-
-    pub panels: *const BaExtPanelDesc,
-    pub panel_count: usize,
-
-    pub overlays: *const BaExtOverlayDesc,
-    pub overlay_count: usize,
-
-    pub actors: *const BaExtActorDesc,
-    pub actor_count: usize,
-
-    pub libraries: *const BaExtLibraryDesc,
-    pub library_count: usize,
-}
-
-/// Bytes of the first published descriptor, before `actors`.
-const DESCRIPTOR_MIN_BYTES: usize = std::mem::offset_of!(BaExtDescriptor, actors);
-
-#[repr(C)]
-pub struct BaExtChannelDesc {
-    pub name: *const c_char,
-    pub kind: u32,
-    pub flags: u32,
-    pub value: [f32; 4],
-    pub min: f32,
-    pub max: f32,
 }
 
 type ActorSetupFn =
@@ -613,62 +1024,63 @@ type LibraryApplyFn = unsafe extern "C" fn(
     *mut BaExtBuffer,
 ) -> i32;
 
-#[repr(C)]
-pub struct BaExtActorDesc {
-    pub struct_size: u32,
-    pub flags: u32,
-    pub eval_id: *const c_char,
-    pub channels: *const BaExtChannelDesc,
-    pub channel_count: usize,
-    pub setup: Option<ActorSetupFn>,
-}
-
-#[repr(C)]
-pub struct BaExtLibraryDesc {
-    pub struct_size: u32,
-    pub flags: u32,
-    pub library_id: *const c_char,
-    pub title: *const c_char,
-    pub slot_id: *const c_char,
-    pub list: Option<LibraryListFn>,
-    pub apply: Option<LibraryApplyFn>,
-}
-
-/// Copy the elements of a self-sized array: the first `struct_size` is the stride.
-unsafe fn sized_elements<T>(
-    base: *const T,
-    count: usize,
-    ext_id: &str,
-    what: &str,
-) -> NativeExtResult<Vec<T>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let invalid = |detail: String| NativeExtError::InvalidDescriptor {
-        ext_id: ext_id.to_owned(),
-        detail,
-    };
-    if base.is_null() {
-        return Err(invalid(format!("{what} count > 0 but the pointer is NULL")));
-    }
-    let stride = unsafe { base.cast::<u32>().read() } as usize;
-    if stride < size_of::<T>() || !stride.is_multiple_of(align_of::<T>()) {
-        return Err(invalid(format!(
-            "{what} struct_size {stride} is smaller than {} or misaligned",
-            size_of::<T>()
-        )));
-    }
-    Ok((0..count)
-        .map(|i| unsafe { base.byte_add(i * stride).read() })
-        .collect())
-}
-
-type BaExtSetRootFn = unsafe extern "C" fn(*const c_char);
-type BaExtInitFn = unsafe extern "C" fn(*const c_void) -> *const BaExtDescriptor;
 type BloodThreadEnterFn = unsafe extern "C" fn() -> i32;
 type BloodThreadLeaveFn = unsafe extern "C" fn();
 type BloodTrapCodeFn = unsafe extern "C" fn() -> i32;
 type BloodTrapMsgFn = unsafe extern "C" fn() -> *const c_char;
+
+/// Lookup callback passed to pure-Blood extensions: resolves a UTF-8 name to a
+/// host function address, or NULL when unknown.
+pub type BaHostLookupFn = unsafe extern "C" fn(name_ptr: *const u8, name_len: usize) -> *const c_void;
+
+/// Pure-Blood ba_ext_init_blood entry point ABI v3.
+pub type BaExtInitBloodFn = unsafe extern "C" fn(
+    abi_version: u32,
+    assets_dir_ptr: *const u8,
+    assets_dir_len: usize,
+    host_lookup: BaHostLookupFn,
+    reg_ctx: *mut c_void,
+) -> i32;
+
+static DEFAULT_HOST_LOOKUP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+thread_local! {
+    static ACTIVE_HOST_LOOKUP: Cell<Option<BaHostLookupFn>> = const { Cell::new(None) };
+}
+
+/// Install the process-wide fallback host API lookup used outside an active
+/// ba_ext_init_blood call.
+pub fn set_default_host_lookup(lookup: BaHostLookupFn) {
+    DEFAULT_HOST_LOOKUP.store(lookup as *const () as *mut c_void, Ordering::Release);
+}
+
+/// Process-wide fallback host API lookup, if installed.
+pub fn default_host_lookup() -> Option<BaHostLookupFn> {
+    let p = DEFAULT_HOST_LOOKUP.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: only non-null function pointers are stored here.
+        Some(unsafe { std::mem::transmute::<*mut c_void, BaHostLookupFn>(p) })
+    }
+}
+
+struct ActiveHostLookupGuard {
+    previous: Option<BaHostLookupFn>,
+}
+
+impl ActiveHostLookupGuard {
+    fn new(lookup: Option<BaHostLookupFn>) -> Self {
+        let previous = ACTIVE_HOST_LOOKUP.with(|cell| cell.replace(lookup));
+        Self { previous }
+    }
+}
+
+impl Drop for ActiveHostLookupGuard {
+    fn drop(&mut self) {
+        ACTIVE_HOST_LOOKUP.with(|cell| cell.set(self.previous));
+    }
+}
 
 unsafe extern "C" fn host_buf_reserve(buf: *mut BaExtBuffer, min_cap: usize) -> i32 {
     if buf.is_null() {
@@ -731,6 +1143,47 @@ impl HostOutBuf {
         }
         self.storage.truncate(self.raw.len);
         Ok(*self.storage)
+    }
+
+    /// Extract a plain UTF-8 diagnostic written by a callback that returned a
+    /// non-zero status. Returns `None` when empty, out-of-bounds, invalid UTF-8,
+    /// whitespace-only, or containing binary control bytes.
+    fn error_detail(&self) -> Option<String> {
+        if self.raw.len == 0 || self.raw.len > self.storage.len() {
+            return None;
+        }
+        let bytes = &self.storage[..self.raw.len];
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        let text = std::str::from_utf8(bytes).ok()?;
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        {
+            return None;
+        }
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
+fn status_name(status: i32) -> Option<&'static str> {
+    match status {
+        BA_EXT_ERR_INVALID_ARG => Some("BA_EXT_ERR_INVALID_ARG"),
+        BA_EXT_ERR_INVALID_HANDLE => Some("BA_EXT_ERR_INVALID_HANDLE"),
+        BA_EXT_ERR_BUFFER_TOO_SMALL => Some("BA_EXT_ERR_BUFFER_TOO_SMALL"),
+        BA_EXT_ERR_IO => Some("BA_EXT_ERR_IO"),
+        BA_EXT_ERR_ENGINE => Some("BA_EXT_ERR_ENGINE"),
+        BA_EXT_ERR_PANIC => Some("BA_EXT_ERR_PANIC"),
+        BA_EXT_ERR_VALIDATION => Some("BA_EXT_ERR_VALIDATION"),
+        BA_EXT_ERR_NOT_FOUND => Some("BA_EXT_ERR_NOT_FOUND"),
+        _ => None,
+    }
+}
+
+fn fallback_detail(what: &str, status: i32) -> String {
+    match status_name(status) {
+        Some(name) => format!("{what} returned non-zero status ({name})"),
+        None => format!("{what} returned non-zero status ({status})"),
     }
 }
 
@@ -1599,6 +2052,8 @@ pub struct NativeExtInfo {
     pub overlays: Vec<NativeOverlayInfo>,
     /// Directory holding `extension.toml`, or the library's own directory.
     pub root_dir: PathBuf,
+    /// Resolved assets directory passed to pure-Blood extensions.
+    pub assets_dir: PathBuf,
     pub actors: Vec<NativeActorInfo>,
     pub libraries: Vec<NativeLibraryInfo>,
 }
@@ -1735,6 +2190,7 @@ pub fn decode_ext_list_v2(bytes: &[u8]) -> NativeExtResult<Vec<NativeExtInfo>> {
             panels,
             overlays,
             root_dir: PathBuf::new(),
+            assets_dir: PathBuf::new(),
             actors: Vec::new(),
             libraries: Vec::new(),
         });
@@ -1747,27 +2203,888 @@ pub fn decode_ext_list_v2(bytes: &[u8]) -> NativeExtResult<Vec<NativeExtInfo>> {
 // 5. Dynamic `dlopen` Extension Loader & `NativeExtRegistry`
 // =============================================================================
 
-unsafe fn cstr_req(ptr: *const c_char, ext_id: &str, field: &str) -> NativeExtResult<String> {
-    if ptr.is_null() {
-        return Err(NativeExtError::InvalidDescriptor {
-            ext_id: ext_id.to_owned(),
-            detail: format!("null string pointer for '{field}'"),
-        });
-    }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map(str::to_owned)
-        .map_err(|e| NativeExtError::InvalidDescriptor {
-            ext_id: ext_id.to_owned(),
-            detail: format!("non-UTF-8 string for '{field}': {e}"),
-        })
+const BLOOD_REG_MAGIC: u32 = 0x424C_4F44; // "BLOD"
+
+type BloodShutdownFn = unsafe extern "C" fn(*mut c_void);
+type BloodOpCallFn =
+    unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, *mut BaExtBuffer) -> i32;
+type BloodSlotDefaultFn = unsafe extern "C" fn(*mut c_void, *mut BaExtBuffer) -> i32;
+type BloodSlotValidateFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
+type BloodSlotBlendFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    f32,
+    *mut BaExtBuffer,
+) -> i32;
+type BloodEvalFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    usize,
+    f32,
+    *const u8,
+    usize,
+    *mut BaExtBuffer,
+) -> i32;
+type BloodPanelBuildFn =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut BaExtBuffer) -> i32;
+type BloodOverlayBuildFn =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, f32, *mut BaExtBuffer) -> i32;
+type BloodOverlayEventFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *mut BaExtBuffer,
+) -> i32;
+
+struct BloodRegMeta {
+    ext_id: String,
+    version: String,
+    name: String,
+    summary: String,
 }
 
-unsafe fn cstr_opt(ptr: *const c_char, ext_id: &str, field: &str) -> NativeExtResult<String> {
-    if ptr.is_null() {
-        return Ok(String::new());
+struct BloodRegOp {
+    name: String,
+    doc: String,
+    req_schema_tag: u32,
+    resp_schema_tag: u32,
+    flags: u32,
+    call: Option<BloodOpCallFn>,
+}
+
+struct BloodRegSlot {
+    slot_id: String,
+    magic: u32,
+    version: u32,
+    byte_size: u32,
+    default_bytes: Option<BloodSlotDefaultFn>,
+    validate: Option<BloodSlotValidateFn>,
+    blend: Option<BloodSlotBlendFn>,
+}
+
+struct BloodRegEvaluator {
+    eval_id: String,
+    slot_id: String,
+    flags: u32,
+    eval: Option<BloodEvalFn>,
+}
+
+struct BloodRegPanel {
+    panel_id: String,
+    title: String,
+    slot_id: String,
+    flags: u32,
+    build_panel: Option<BloodPanelBuildFn>,
+}
+
+struct BloodRegOverlay {
+    overlay_id: String,
+    slot_id: String,
+    flags: u32,
+    build_overlay: Option<BloodOverlayBuildFn>,
+    on_event: Option<BloodOverlayEventFn>,
+}
+
+struct RegisteredChannel {
+    name: String,
+    kind: ChannelKind,
+    kind_code: u32,
+    flags: u32,
+    value: [f32; 4],
+    range: [f32; 2],
+}
+
+struct BloodRegActor {
+    eval_id: String,
+    flags: u32,
+    channels: Vec<RegisteredChannel>,
+    setup: Option<ActorSetupFn>,
+}
+
+struct BloodRegLibrary {
+    library_id: String,
+    title: String,
+    slot_id: String,
+    flags: u32,
+    list: Option<LibraryListFn>,
+    apply: Option<LibraryApplyFn>,
+}
+
+struct BloodRegState {
+    canonical_lib_path: String,
+    meta: Option<BloodRegMeta>,
+    ext_ctx: *mut c_void,
+    shutdown: Option<BloodShutdownFn>,
+    ops: Vec<BloodRegOp>,
+    slots: Vec<BloodRegSlot>,
+    evaluators: Vec<BloodRegEvaluator>,
+    panels: Vec<BloodRegPanel>,
+    overlays: Vec<BloodRegOverlay>,
+    actors: Vec<BloodRegActor>,
+    libraries: Vec<BloodRegLibrary>,
+}
+
+impl BloodRegState {
+    fn new(canonical_lib_path: String) -> Self {
+        Self {
+            canonical_lib_path,
+            meta: None,
+            ext_ctx: ptr::null_mut(),
+            shutdown: None,
+            ops: Vec::new(),
+            slots: Vec::new(),
+            evaluators: Vec::new(),
+            panels: Vec::new(),
+            overlays: Vec::new(),
+            actors: Vec::new(),
+            libraries: Vec::new(),
+        }
     }
-    unsafe { cstr_req(ptr, ext_id, field) }
+}
+
+struct BloodRegCtx {
+    magic: u32,
+    state: Mutex<BloodRegState>,
+}
+
+unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], i32> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(BA_EXT_ERR_INVALID_ARG);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn reg_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, i32> {
+    let bytes = unsafe { slice_from_raw(ptr, len)? };
+    let s = std::str::from_utf8(bytes).map_err(|_| BA_EXT_ERR_INVALID_ARG)?;
+    if s.as_bytes().contains(&0) {
+        return Err(BA_EXT_ERR_INVALID_ARG);
+    }
+    Ok(s)
+}
+
+unsafe fn with_reg<R>(
+    reg_ctx: *mut c_void,
+    f: impl FnOnce(&mut BloodRegState) -> Result<R, i32>,
+) -> Result<R, i32> {
+    if reg_ctx.is_null() {
+        return Err(BA_EXT_ERR_INVALID_HANDLE);
+    }
+    // SAFETY: reg_ctx is the live BloodRegCtx pointer passed to ba_ext_init_blood.
+    let ctx = unsafe { &mut *reg_ctx.cast::<BloodRegCtx>() };
+    if ctx.magic != BLOOD_REG_MAGIC {
+        return Err(BA_EXT_ERR_INVALID_HANDLE);
+    }
+    let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+fn reg_status(result: Result<(), i32>) -> i32 {
+    match result {
+        Ok(()) => BA_EXT_OK,
+        Err(status) => status,
+    }
+}
+
+unsafe extern "C" fn ba_ext_reg_meta(
+    reg_ctx: *mut c_void,
+    ext_id_ptr: *const u8,
+    ext_id_len: usize,
+    version_ptr: *const u8,
+    version_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    summary_ptr: *const u8,
+    summary_len: usize,
+    ext_ctx: *mut c_void,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let ext_id = unsafe { reg_str(ext_id_ptr, ext_id_len)? };
+        let version = unsafe { reg_str(version_ptr, version_len)? };
+        let name = unsafe { reg_str(name_ptr, name_len)? };
+        let summary = unsafe { reg_str(summary_ptr, summary_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.meta.is_some() {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.meta = Some(BloodRegMeta {
+                    ext_id: ext_id.to_owned(),
+                    version: version.to_owned(),
+                    name: name.to_owned(),
+                    summary: summary.to_owned(),
+                });
+                s.ext_ctx = ext_ctx;
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_shutdown(
+    reg_ctx: *mut c_void,
+    shutdown: Option<BloodShutdownFn>,
+) -> i32 {
+    reg_status(unsafe {
+        with_reg(reg_ctx, |s| {
+            if s.shutdown.is_some() {
+                return Err(BA_EXT_ERR_INVALID_ARG);
+            }
+            s.shutdown = shutdown;
+            Ok(())
+        })
+    })
+}
+
+unsafe extern "C" fn ba_ext_reg_op(
+    reg_ctx: *mut c_void,
+    name_ptr: *const u8,
+    name_len: usize,
+    doc_ptr: *const u8,
+    doc_len: usize,
+    req_schema_tag: u32,
+    resp_schema_tag: u32,
+    flags: u32,
+    call: Option<BloodOpCallFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let name = unsafe { reg_str(name_ptr, name_len)? };
+        let doc = unsafe { reg_str(doc_ptr, doc_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.ops.iter().any(|o| o.name == name) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.ops.push(BloodRegOp {
+                    name: name.to_owned(),
+                    doc: doc.to_owned(),
+                    req_schema_tag,
+                    resp_schema_tag,
+                    flags,
+                    call,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_slot(
+    reg_ctx: *mut c_void,
+    slot_id_ptr: *const u8,
+    slot_id_len: usize,
+    magic: u32,
+    version: u32,
+    byte_size: u32,
+    default_bytes: Option<BloodSlotDefaultFn>,
+    validate: Option<BloodSlotValidateFn>,
+    blend: Option<BloodSlotBlendFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let slot_id = unsafe { reg_str(slot_id_ptr, slot_id_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.slots.iter().any(|sl| sl.slot_id == slot_id) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.slots.push(BloodRegSlot {
+                    slot_id: slot_id.to_owned(),
+                    magic,
+                    version,
+                    byte_size,
+                    default_bytes,
+                    validate,
+                    blend,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_eval(
+    reg_ctx: *mut c_void,
+    eval_id_ptr: *const u8,
+    eval_id_len: usize,
+    slot_id_ptr: *const u8,
+    slot_id_len: usize,
+    flags: u32,
+    eval: Option<BloodEvalFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let eval_id = unsafe { reg_str(eval_id_ptr, eval_id_len)? };
+        let slot_id = unsafe { reg_str(slot_id_ptr, slot_id_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.evaluators.iter().any(|ev| ev.eval_id == eval_id) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.evaluators.push(BloodRegEvaluator {
+                    eval_id: eval_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    flags,
+                    eval,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_actor(
+    reg_ctx: *mut c_void,
+    eval_id_ptr: *const u8,
+    eval_id_len: usize,
+    flags: u32,
+    setup: Option<ActorSetupFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let eval_id = unsafe { reg_str(eval_id_ptr, eval_id_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.actors.iter().any(|a| a.eval_id == eval_id) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.actors.push(BloodRegActor {
+                    eval_id: eval_id.to_owned(),
+                    flags,
+                    channels: Vec::new(),
+                    setup,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_channel(
+    reg_ctx: *mut c_void,
+    eval_id_ptr: *const u8,
+    eval_id_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    kind: u32,
+    flags: u32,
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+    min: f32,
+    max: f32,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let eval_id = unsafe { reg_str(eval_id_ptr, eval_id_len)? };
+        let name = unsafe { reg_str(name_ptr, name_len)? };
+        if name.is_empty() {
+            return Err(BA_EXT_ERR_INVALID_ARG);
+        }
+        let Some(channel_kind) = ChannelKind::from_code(kind) else {
+            return Err(BA_EXT_ERR_INVALID_ARG);
+        };
+        if !(v0.is_finite()
+            && v1.is_finite()
+            && v2.is_finite()
+            && v3.is_finite()
+            && min.is_finite()
+            && max.is_finite())
+        {
+            return Err(BA_EXT_ERR_INVALID_ARG);
+        }
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                let Some(actor) = s.actors.iter_mut().find(|a| a.eval_id == eval_id) else {
+                    return Err(BA_EXT_ERR_NOT_FOUND);
+                };
+                if actor.channels.iter().any(|c| c.name == name) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                actor.channels.push(RegisteredChannel {
+                    name: name.to_owned(),
+                    kind: channel_kind,
+                    kind_code: kind,
+                    flags,
+                    value: [v0, v1, v2, v3],
+                    range: [min, max],
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_panel(
+    reg_ctx: *mut c_void,
+    panel_id_ptr: *const u8,
+    panel_id_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+    slot_id_ptr: *const u8,
+    slot_id_len: usize,
+    flags: u32,
+    build_panel: Option<BloodPanelBuildFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let panel_id = unsafe { reg_str(panel_id_ptr, panel_id_len)? };
+        let title = unsafe { reg_str(title_ptr, title_len)? };
+        let slot_id = unsafe { reg_str(slot_id_ptr, slot_id_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.panels.iter().any(|p| p.panel_id == panel_id) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.panels.push(BloodRegPanel {
+                    panel_id: panel_id.to_owned(),
+                    title: title.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    flags,
+                    build_panel,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_overlay(
+    reg_ctx: *mut c_void,
+    overlay_id_ptr: *const u8,
+    overlay_id_len: usize,
+    slot_id_ptr: *const u8,
+    slot_id_len: usize,
+    flags: u32,
+    build_overlay: Option<BloodOverlayBuildFn>,
+    on_event: Option<BloodOverlayEventFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let overlay_id = unsafe { reg_str(overlay_id_ptr, overlay_id_len)? };
+        let slot_id = unsafe { reg_str(slot_id_ptr, slot_id_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.overlays.iter().any(|o| o.overlay_id == overlay_id) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.overlays.push(BloodRegOverlay {
+                    overlay_id: overlay_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    flags,
+                    build_overlay,
+                    on_event,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_library(
+    reg_ctx: *mut c_void,
+    library_id_ptr: *const u8,
+    library_id_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+    slot_id_ptr: *const u8,
+    slot_id_len: usize,
+    flags: u32,
+    list: Option<LibraryListFn>,
+    apply: Option<LibraryApplyFn>,
+) -> i32 {
+    let parsed = (|| -> Result<(), i32> {
+        let library_id = unsafe { reg_str(library_id_ptr, library_id_len)? };
+        let title = unsafe { reg_str(title_ptr, title_len)? };
+        let slot_id = unsafe { reg_str(slot_id_ptr, slot_id_len)? };
+        unsafe {
+            with_reg(reg_ctx, |s| {
+                if s.libraries.iter().any(|l| l.library_id == library_id) {
+                    return Err(BA_EXT_ERR_INVALID_ARG);
+                }
+                s.libraries.push(BloodRegLibrary {
+                    library_id: library_id.to_owned(),
+                    title: title.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    flags,
+                    list,
+                    apply,
+                });
+                Ok(())
+            })
+        }
+    })();
+    reg_status(parsed)
+}
+
+unsafe extern "C" fn ba_ext_reg_lib_path(
+    reg_ctx: *mut c_void,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    reg_status(unsafe {
+        with_reg(reg_ctx, |s| {
+            if out_len.is_null() {
+                return Err(BA_EXT_ERR_INVALID_ARG);
+            }
+            let bytes = s.canonical_lib_path.as_bytes();
+            let len = bytes.len();
+            out_len.write(len);
+            if out_ptr.is_null() || out_cap < len {
+                return Err(BA_EXT_ERR_BUFFER_TOO_SMALL);
+            }
+            if len > 0 {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, len);
+            }
+            Ok(())
+        })
+    })
+}
+
+unsafe extern "C" fn ba_ext_buf_clear(buf: *mut BaExtBuffer) -> i32 {
+    if buf.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    let b = unsafe { &mut *buf };
+    b.len = 0;
+    BA_EXT_OK
+}
+
+unsafe extern "C" fn ba_ext_buf_len(buf: *const BaExtBuffer) -> usize {
+    if buf.is_null() {
+        return 0;
+    }
+    unsafe { (*buf).len }
+}
+
+unsafe extern "C" fn ba_ext_buf_cap(buf: *const BaExtBuffer) -> usize {
+    if buf.is_null() {
+        return 0;
+    }
+    unsafe { (*buf).cap }
+}
+
+unsafe extern "C" fn ba_ext_buf_reserve(buf: *mut BaExtBuffer, min_cap: usize) -> i32 {
+    if buf.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    let b = unsafe { &mut *buf };
+    if min_cap <= b.cap && (min_cap == 0 || !b.ptr.is_null()) {
+        return BA_EXT_OK;
+    }
+    let Some(reserve) = b.reserve else {
+        return BA_EXT_ERR_INVALID_ARG;
+    };
+    let st = unsafe { reserve(buf, min_cap) };
+    if st != BA_EXT_OK {
+        return st;
+    }
+    let b = unsafe { &mut *buf };
+    if b.cap >= min_cap && (min_cap == 0 || !b.ptr.is_null()) {
+        BA_EXT_OK
+    } else {
+        BA_EXT_ERR_BUFFER_TOO_SMALL
+    }
+}
+
+unsafe extern "C" fn ba_ext_buf_write(
+    buf: *mut BaExtBuffer,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    if buf.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    if data_len > 0 && data_ptr.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    if data_len == 0 {
+        return BA_EXT_OK;
+    }
+    let b = unsafe { &mut *buf };
+    let len = b.len;
+    let Some(end) = len.checked_add(data_len) else {
+        return BA_EXT_ERR_INVALID_ARG;
+    };
+    if end > b.cap || b.ptr.is_null() {
+        let want = b.cap.saturating_mul(2).max(end);
+        let st = unsafe { ba_ext_buf_reserve(buf, want) };
+        if st != BA_EXT_OK {
+            return st;
+        }
+        let b = unsafe { &mut *buf };
+        if b.ptr.is_null() || b.cap < end {
+            return BA_EXT_ERR_BUFFER_TOO_SMALL;
+        }
+    }
+    let b = unsafe { &mut *buf };
+    if b.ptr.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    unsafe { ptr::copy_nonoverlapping(data_ptr, b.ptr.add(len), data_len) };
+    b.len = end;
+    BA_EXT_OK
+}
+
+unsafe extern "C" fn ba_ext_buf_patch(
+    buf: *mut BaExtBuffer,
+    offset: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    if buf.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    if data_len == 0 {
+        return BA_EXT_OK;
+    }
+    if data_ptr.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    let b = unsafe { &mut *buf };
+    let Some(end) = offset.checked_add(data_len) else {
+        return BA_EXT_ERR_INVALID_ARG;
+    };
+    if end > b.len || b.ptr.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    unsafe { ptr::copy_nonoverlapping(data_ptr, b.ptr.add(offset), data_len) };
+    BA_EXT_OK
+}
+
+/// Host lookup handed to pure-Blood extensions. Serves the ba-ext registration
+/// and buffer callbacks directly, then delegates to the host API lookup active
+/// for the running ba_ext_init_blood call (or the process-wide default).
+///
+/// # Safety
+///
+/// When `name_len` is non-zero, `name_ptr` must be valid to read for
+/// `name_len` bytes for the duration of the call.
+pub unsafe extern "C" fn ba_ext_combined_host_lookup(
+    name_ptr: *const u8,
+    name_len: usize,
+) -> *const c_void {
+    if name_len == 0 || name_ptr.is_null() {
+        return ptr::null();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let Ok(name) = std::str::from_utf8(bytes) else {
+        return ptr::null();
+    };
+    match name {
+        "ba_ext_reg_meta" => ba_ext_reg_meta as *const () as *const c_void,
+        "ba_ext_reg_shutdown" => ba_ext_reg_shutdown as *const () as *const c_void,
+        "ba_ext_reg_op" => ba_ext_reg_op as *const () as *const c_void,
+        "ba_ext_reg_slot" => ba_ext_reg_slot as *const () as *const c_void,
+        "ba_ext_reg_eval" => ba_ext_reg_eval as *const () as *const c_void,
+        "ba_ext_reg_actor" => ba_ext_reg_actor as *const () as *const c_void,
+        "ba_ext_reg_channel" => ba_ext_reg_channel as *const () as *const c_void,
+        "ba_ext_reg_panel" => ba_ext_reg_panel as *const () as *const c_void,
+        "ba_ext_reg_overlay" => ba_ext_reg_overlay as *const () as *const c_void,
+        "ba_ext_reg_library" => ba_ext_reg_library as *const () as *const c_void,
+        "ba_ext_reg_lib_path" => ba_ext_reg_lib_path as *const () as *const c_void,
+        "ba_ext_buf_clear" => ba_ext_buf_clear as *const () as *const c_void,
+        "ba_ext_buf_len" => ba_ext_buf_len as *const () as *const c_void,
+        "ba_ext_buf_cap" => ba_ext_buf_cap as *const () as *const c_void,
+        "ba_ext_buf_reserve" => ba_ext_buf_reserve as *const () as *const c_void,
+        "ba_ext_buf_write" => ba_ext_buf_write as *const () as *const c_void,
+        "ba_ext_buf_patch" => ba_ext_buf_patch as *const () as *const c_void,
+        _ => {
+            let active = ACTIVE_HOST_LOOKUP.with(|cell| cell.get());
+            let lookup = active.or_else(default_host_lookup);
+            match lookup {
+                Some(f) => unsafe { f(name_ptr, name_len) },
+                None => ptr::null(),
+            }
+        }
+    }
+}
+
+fn blood_check_unique<'a>(
+    ext_id: &str,
+    kind: &str,
+    names: impl Iterator<Item = &'a str>,
+) -> NativeExtResult<()> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(NativeExtError::InvalidDescriptor {
+                ext_id: ext_id.to_owned(),
+                detail: format!("duplicate {kind} '{name}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_blood_state(
+    state: &BloodRegState,
+    canonical: &Path,
+    root: &Path,
+    assets_dir: &Path,
+) -> NativeExtResult<NativeExtInfo> {
+    let Some(meta) = state.meta.as_ref() else {
+        return Err(NativeExtError::InvalidDescriptor {
+            ext_id: "<unknown>".to_owned(),
+            detail: "ba_ext_init_blood did not call ba_ext_reg_meta".to_owned(),
+        });
+    };
+    let err_ext_id = if meta.ext_id.is_empty() {
+        "<unknown>".to_owned()
+    } else {
+        meta.ext_id.clone()
+    };
+    if meta.ext_id.is_empty() || meta.version.is_empty() {
+        return Err(NativeExtError::InvalidDescriptor {
+            ext_id: err_ext_id,
+            detail: "extension metadata requires non-empty ext_id and version".to_owned(),
+        });
+    }
+    let invalid = |detail: String| NativeExtError::InvalidDescriptor {
+        ext_id: err_ext_id.clone(),
+        detail,
+    };
+    blood_check_unique(&err_ext_id, "op", state.ops.iter().map(|o| o.name.as_str()))?;
+    blood_check_unique(&err_ext_id, "state_slot", state.slots.iter().map(|s| s.slot_id.as_str()))?;
+    blood_check_unique(&err_ext_id, "evaluator", state.evaluators.iter().map(|e| e.eval_id.as_str()))?;
+    blood_check_unique(&err_ext_id, "panel", state.panels.iter().map(|p| p.panel_id.as_str()))?;
+    blood_check_unique(&err_ext_id, "overlay", state.overlays.iter().map(|o| o.overlay_id.as_str()))?;
+    blood_check_unique(&err_ext_id, "actor", state.actors.iter().map(|a| a.eval_id.as_str()))?;
+    blood_check_unique(&err_ext_id, "library", state.libraries.iter().map(|l| l.library_id.as_str()))?;
+
+    for actor in &state.actors {
+        if !state.evaluators.iter().any(|e| e.eval_id == actor.eval_id) {
+            return Err(invalid(format!(
+                "actor names unknown evaluator '{}'",
+                actor.eval_id
+            )));
+        }
+        let mut seen_channels = BTreeSet::new();
+        for ch in &actor.channels {
+            let valid = !ch.name.is_empty()
+                && ChannelKind::from_code(ch.kind_code).is_some()
+                && ch.value.iter().all(|v| v.is_finite())
+                && ch.range.iter().all(|v| v.is_finite())
+                && seen_channels.insert(ch.name.as_str());
+            if !valid {
+                return Err(invalid(format!(
+                    "actor '{}' has an invalid channel '{}'",
+                    actor.eval_id, ch.name
+                )));
+            }
+        }
+    }
+
+    Ok(NativeExtInfo {
+        ext_id: meta.ext_id.clone(),
+        version: meta.version.clone(),
+        name: meta.name.clone(),
+        summary: meta.summary.clone(),
+        library_path: canonical.to_string_lossy().into_owned(),
+        ops: state
+            .ops
+            .iter()
+            .map(|o| NativeOpInfo {
+                name: o.name.clone(),
+                doc: o.doc.clone(),
+                req_schema_tag: o.req_schema_tag,
+                resp_schema_tag: o.resp_schema_tag,
+                flags: o.flags,
+            })
+            .collect(),
+        state_slots: state
+            .slots
+            .iter()
+            .map(|s| NativeSlotInfo {
+                slot_id: s.slot_id.clone(),
+                magic: s.magic,
+                version: s.version,
+                byte_size: s.byte_size,
+                blendable: s.blend.is_some(),
+            })
+            .collect(),
+        evaluators: state
+            .evaluators
+            .iter()
+            .map(|e| NativeEvaluatorInfo {
+                eval_id: e.eval_id.clone(),
+                slot_id: e.slot_id.clone(),
+                flags: e.flags,
+            })
+            .collect(),
+        panels: state
+            .panels
+            .iter()
+            .map(|p| NativePanelInfo {
+                panel_id: p.panel_id.clone(),
+                title: p.title.clone(),
+                slot_id: p.slot_id.clone(),
+                flags: p.flags,
+            })
+            .collect(),
+        overlays: state
+            .overlays
+            .iter()
+            .map(|o| NativeOverlayInfo {
+                overlay_id: o.overlay_id.clone(),
+                slot_id: o.slot_id.clone(),
+                flags: o.flags,
+            })
+            .collect(),
+        root_dir: root.to_path_buf(),
+        assets_dir: assets_dir.to_path_buf(),
+        actors: state
+            .actors
+            .iter()
+            .map(|a| NativeActorInfo {
+                eval_id: a.eval_id.clone(),
+                flags: a.flags,
+                channels: a
+                    .channels
+                    .iter()
+                    .map(|ch| NativeChannelInfo {
+                        name: ch.name.clone(),
+                        kind: ch.kind,
+                        flags: ch.flags,
+                        value: ch.value,
+                        range: ch.range,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        libraries: state
+            .libraries
+            .iter()
+            .map(|l| NativeLibraryInfo {
+                library_id: l.library_id.clone(),
+                title: l.title.clone(),
+                slot_id: l.slot_id.clone(),
+                flags: l.flags,
+            })
+            .collect(),
+    })
+}
+
+fn cleanup_blood_shutdown(state: &BloodRegState, hooks: &BloodHooks) {
+    if let Some(shutdown) = state.shutdown {
+        let ext_ctx = state.ext_ctx;
+        let _ = hooks.invoke("ba_ext_init_blood.shutdown", || {
+            unsafe { shutdown(ext_ctx) };
+            BA_EXT_OK
+        });
+    }
 }
 
 struct BloodHooks {
@@ -1776,6 +3093,33 @@ struct BloodHooks {
     cdylib_trap: Option<BloodTrapCodeFn>,
     trap_code: Option<BloodTrapCodeFn>,
     trap_msg: Option<BloodTrapMsgFn>,
+}
+
+thread_local! {
+    /// Active calls per loaded Blood library on this thread, keyed by its
+    /// `blood_thread_leave` address. `blood_thread_leave` frees the thread's
+    /// arena block and resets its watermark, so only the outermost call on a
+    /// library may pair `blood_thread_enter` / `blood_thread_leave`: a host
+    /// callback can re-enter the extension (actor_bind -> validate/setup) while
+    /// the outer call still owns that arena and its drop list.
+    static BLOOD_INVOKE_DEPTH: std::cell::RefCell<std::collections::BTreeMap<usize, usize>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+struct BloodDepthGuard(usize);
+
+impl Drop for BloodDepthGuard {
+    fn drop(&mut self) {
+        BLOOD_INVOKE_DEPTH.with(|depth| {
+            let mut map = depth.borrow_mut();
+            if let Some(n) = map.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        });
+    }
 }
 
 impl BloodHooks {
@@ -1791,17 +3135,34 @@ impl BloodHooks {
                 }
             }
         }
-        if let Some(enter) = self.enter {
-            unsafe {
-                let _ = enter();
-            }
-        }
-        let _guard = LeaveGuard(self.leave);
+        let key = self.leave.map_or(0, |f| f as usize);
+        let nested = key != 0
+            && BLOOD_INVOKE_DEPTH.with(|depth| {
+                let mut map = depth.borrow_mut();
+                let n = map.entry(key).or_insert(0);
+                *n += 1;
+                *n > 1
+            });
+        let _depth = (key != 0).then_some(BloodDepthGuard(key));
+        let entered = if nested {
+            1
+        } else if let Some(enter) = self.enter {
+            unsafe { enter() }
+        } else {
+            // No thread-enter hook means no matching leave hook is needed.
+            1
+        };
+        let _guard = LeaveGuard(if !nested && entered == 0 {
+            self.leave
+        } else {
+            None
+        });
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let st = f();
             let trapped = self.cdylib_trap.map_or(0, |g| unsafe { g() });
-            if trapped != 0 {
-                let code = self.trap_code.map_or(trapped, |g| unsafe { g() });
+            let trap_code = self.trap_code.map_or(0, |g| unsafe { g() });
+            if trapped != 0 || trap_code != 0 {
+                let code = if trap_code != 0 { trap_code } else { trapped };
                 let msg = self
                     .trap_msg
                     .map(|g| unsafe {
@@ -1832,13 +3193,39 @@ impl BloodHooks {
 
 pub struct LoadedNativeExt {
     _lib: Library,
-    /// Host copy, zero past the fields the extension was compiled with.
-    desc: Box<BaExtDescriptor>,
+    ext_ctx: *mut c_void,
+    shutdown: Option<BloodShutdownFn>,
+    ops: Vec<BloodRegOp>,
+    slots: Vec<BloodRegSlot>,
+    evaluators: Vec<BloodRegEvaluator>,
+    panels: Vec<BloodRegPanel>,
+    overlays: Vec<BloodRegOverlay>,
     setups: Vec<Option<ActorSetupFn>>,
     library_calls: Vec<(Option<LibraryListFn>, Option<LibraryApplyFn>)>,
     hooks: BloodHooks,
     pub info: NativeExtInfo,
     pub blood_package: Option<BloodPackageSpec>,
+    pub manifest: Option<NativeExtManifest>,
+    pub assets_dir: PathBuf,
+}
+
+fn resolve_assets_dir(package_root: Option<&Path>, canonical: &Path, root: &Path) -> PathBuf {
+    if let Some(r) = package_root {
+        let assets = r.join("assets");
+        let chosen = if assets.is_dir() { assets } else { r.to_path_buf() };
+        return fs::canonicalize(&chosen).unwrap_or(chosen);
+    }
+    let lib_root = canonical.parent().unwrap_or_else(|| Path::new("/"));
+    for candidate in [
+        lib_root.join("assets"),
+        lib_root.join("..").join("assets"),
+        lib_root.join("..").join("..").join("assets"),
+    ] {
+        if candidate.is_dir() {
+            return fs::canonicalize(&candidate).unwrap_or(candidate);
+        }
+    }
+    root.to_path_buf()
 }
 
 // SAFETY: Extensions own an opaque `ext_ctx` and all descriptor pointers live for the
@@ -1848,10 +3235,10 @@ unsafe impl Sync for LoadedNativeExt {}
 
 impl Drop for LoadedNativeExt {
     fn drop(&mut self) {
-        let d = &self.desc;
-        if let Some(shutdown) = d.shutdown {
+        if let Some(shutdown) = self.shutdown {
+            let ext_ctx = self.ext_ctx;
             let _ = self.hooks.invoke(&format!("{}.shutdown", self.info.ext_id), || {
-                unsafe { shutdown(d.ext_ctx) };
+                unsafe { shutdown(ext_ctx) };
                 BA_EXT_OK
             });
         }
@@ -1859,35 +3246,65 @@ impl Drop for LoadedNativeExt {
 }
 
 impl LoadedNativeExt {
-    /// Load a compiled native extension shared library and validate its `BaExtDescriptor`.
+    /// Load a compiled native extension shared library and validate its
+    /// pure-Blood registration tables.
     ///
     /// # Safety
-    /// Calls `dlopen` and executes the library's `ba_ext_init` symbol. `host_api` must be
-    /// either null or a valid pointer to a `'static` `BaHostApi` vtable.
+    /// Calls `dlopen` and executes the library's `ba_ext_init_blood` symbol.
     pub unsafe fn load(
         lib_path: &Path,
-        host_api: *const c_void,
         blood_package: Option<BloodPackageSpec>,
         package_root: Option<&Path>,
+    ) -> NativeExtResult<Self> {
+        unsafe { Self::load_with_lookup(lib_path, None, blood_package, package_root) }
+    }
+
+    /// Load a compiled native extension with an explicit host API lookup for
+    /// pure-Blood extensions. `None` falls back to [`default_host_lookup`].
+    ///
+    /// # Safety
+    /// Calls `dlopen` and executes the library's `ba_ext_init_blood` entry point.
+    pub unsafe fn load_with_lookup(
+        lib_path: &Path,
+        host_lookup: Option<BaHostLookupFn>,
+        blood_package: Option<BloodPackageSpec>,
+        package_root: Option<&Path>,
+    ) -> NativeExtResult<Self> {
+        unsafe {
+            Self::load_with_lookup_manifest(
+                lib_path,
+                host_lookup,
+                blood_package,
+                package_root,
+                None,
+            )
+        }
+    }
+
+    unsafe fn load_with_lookup_manifest(
+        lib_path: &Path,
+        host_lookup: Option<BaHostLookupFn>,
+        blood_package: Option<BloodPackageSpec>,
+        package_root: Option<&Path>,
+        _manifest: Option<&NativeExtManifest>,
     ) -> NativeExtResult<Self> {
         let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
         let root = package_root
             .or_else(|| canonical.parent())
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
+        let assets_dir = resolve_assets_dir(package_root, &canonical, &root);
+        if assets_dir.to_str().is_none() {
+            return Err(NativeExtError::LoadLibrary {
+                path: canonical,
+                message: "the assets directory path is not valid UTF-8".to_owned(),
+            });
+        }
         let lib = unsafe { Library::new(&canonical) }.map_err(|e| NativeExtError::LoadLibrary {
             path: canonical.clone(),
             message: e.to_string(),
         })?;
 
-        let init_fn: BaExtInitFn = unsafe {
-            *lib.get::<BaExtInitFn>(b"ba_ext_init\0").map_err(|_| {
-                NativeExtError::MissingSymbol {
-                    path: canonical.clone(),
-                    symbol: "ba_ext_init".to_owned(),
-                }
-            })?
-        };
         let hooks = BloodHooks {
             enter: unsafe { lib.get::<BloodThreadEnterFn>(b"blood_thread_enter\0").ok().map(|s| *s) },
             leave: unsafe { lib.get::<BloodThreadLeaveFn>(b"blood_thread_leave\0").ok().map(|s| *s) },
@@ -1896,247 +3313,113 @@ impl LoadedNativeExt {
             trap_msg: unsafe { lib.get::<BloodTrapMsgFn>(b"blood_last_trap_msg\0").ok().map(|s| *s) },
         };
 
-        if let Ok(set_root) = unsafe { lib.get::<BaExtSetRootFn>(b"ba_ext_set_root\0") } {
-            let set_root = *set_root;
-            let text = root
-                .to_str()
-                .and_then(|text| CString::new(text).ok())
-                .ok_or_else(|| NativeExtError::LoadLibrary {
-                    path: canonical.clone(),
-                    message: "the package path is not valid UTF-8".to_owned(),
-                })?;
-            hooks.invoke("ba_ext_set_root", || {
-                unsafe { set_root(text.as_ptr()) };
-                BA_EXT_OK
+        let init_fn = unsafe {
+            lib.get::<BaExtInitBloodFn>(b"ba_ext_init_blood\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let Some(init_fn) = init_fn else {
+            return Err(NativeExtError::MissingSymbol {
+                path: canonical,
+                symbol: "ba_ext_init_blood".to_owned(),
+            });
+        };
+        unsafe {
+            Self::load_blood_v2(
+                lib,
+                canonical,
+                root,
+                assets_dir,
+                blood_package,
+                hooks,
+                init_fn,
+                host_lookup,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_blood_v2(
+        lib: Library,
+        canonical: PathBuf,
+        root: PathBuf,
+        assets_dir: PathBuf,
+        blood_package: Option<BloodPackageSpec>,
+        hooks: BloodHooks,
+        init_fn: BaExtInitBloodFn,
+        host_lookup: Option<BaHostLookupFn>,
+    ) -> NativeExtResult<Self> {
+        let assets_text = assets_dir
+            .to_str()
+            .ok_or_else(|| NativeExtError::LoadLibrary {
+                path: canonical.clone(),
+                message: "the assets directory path is not valid UTF-8".to_owned(),
             })?;
-        }
-
-        let mut raw_desc: *const BaExtDescriptor = ptr::null();
-        hooks.invoke("ba_ext_init", || {
-            raw_desc = unsafe { init_fn(host_api) };
-            BA_EXT_OK
-        })?;
-
-        if raw_desc.is_null() {
-            return Err(NativeExtError::InvalidDescriptor {
-                ext_id: canonical.display().to_string(),
-                detail: "ba_ext_init returned NULL".to_owned(),
-            });
-        }
-        let [abi_version, struct_size] = unsafe { raw_desc.cast::<[u32; 2]>().read() };
-        if abi_version != BA_EXT_ABI_VERSION {
-            return Err(NativeExtError::AbiMismatch {
-                path: canonical,
-                expected: BA_EXT_ABI_VERSION,
-                actual: abi_version,
-            });
-        }
-        if (struct_size as usize) < DESCRIPTOR_MIN_BYTES {
-            return Err(NativeExtError::StructSizeTooSmall {
-                path: canonical,
-                min: DESCRIPTOR_MIN_BYTES,
-                actual: struct_size,
-            });
-        }
-        // SAFETY: every field is an integer or a nullable pointer, so zero is
-        // valid, and struct_size bytes of the extension's descriptor exist.
-        let desc = unsafe {
-            let mut desc = Box::new(std::mem::zeroed::<BaExtDescriptor>());
-            ptr::copy_nonoverlapping(
-                raw_desc.cast::<u8>(),
-                ptr::from_mut(desc.as_mut()).cast::<u8>(),
-                size_of::<BaExtDescriptor>().min(struct_size as usize),
-            );
-            desc
+        let state = BloodRegState::new(canonical.to_string_lossy().into_owned());
+        let mut ctx = Box::new(BloodRegCtx {
+            magic: BLOOD_REG_MAGIC,
+            state: Mutex::new(state),
+        });
+        let reg_ctx = (&mut *ctx as *mut BloodRegCtx).cast::<c_void>();
+        let actual_lookup = host_lookup.or_else(default_host_lookup);
+        let init_result = {
+            let _active = ActiveHostLookupGuard::new(actual_lookup);
+            hooks.invoke("ba_ext_init_blood", || unsafe {
+                init_fn(
+                    BA_EXT_BLOOD_ABI_VERSION,
+                    assets_text.as_ptr(),
+                    assets_text.len(),
+                    ba_ext_combined_host_lookup,
+                    reg_ctx,
+                )
+            })
         };
-        let d = desc.as_ref();
-
-        let ext_id = unsafe { cstr_req(d.ext_id, "<unknown>", "ext_id") }?;
-        let version = unsafe { cstr_req(d.version, &ext_id, "version") }?;
-        let name = unsafe { cstr_opt(d.name, &ext_id, "name") }?;
-        let summary = unsafe { cstr_opt(d.summary, &ext_id, "summary") }?;
-
-        let mut ops = Vec::with_capacity(d.op_count);
-        if d.op_count > 0 {
-            if d.ops.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "op_count > 0 but ops pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.ops, d.op_count) };
-            for item in slice {
-                ops.push(NativeOpInfo {
-                    name: unsafe { cstr_req(item.name, &ext_id, "op.name") }?,
-                    doc: unsafe { cstr_opt(item.doc, &ext_id, "op.doc") }?,
-                    req_schema_tag: item.req_schema_tag,
-                    resp_schema_tag: item.resp_schema_tag,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut state_slots = Vec::with_capacity(d.state_slot_count);
-        if d.state_slot_count > 0 {
-            if d.state_slots.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "state_slot_count > 0 but state_slots pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-            for item in slice {
-                state_slots.push(NativeSlotInfo {
-                    slot_id: unsafe { cstr_req(item.slot_id, &ext_id, "state_slot.slot_id") }?,
-                    magic: item.magic,
-                    version: item.version,
-                    byte_size: item.byte_size,
-                    blendable: item.blend.is_some(),
-                });
-            }
-        }
-
-        let mut evaluators = Vec::with_capacity(d.evaluator_count);
-        if d.evaluator_count > 0 {
-            if d.evaluators.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "evaluator_count > 0 but evaluators pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.evaluators, d.evaluator_count) };
-            for item in slice {
-                evaluators.push(NativeEvaluatorInfo {
-                    eval_id: unsafe { cstr_req(item.eval_id, &ext_id, "evaluator.eval_id") }?,
-                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "evaluator.slot_id") }?,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut panels = Vec::with_capacity(d.panel_count);
-        if d.panel_count > 0 {
-            if d.panels.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "panel_count > 0 but panels pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.panels, d.panel_count) };
-            for item in slice {
-                panels.push(NativePanelInfo {
-                    panel_id: unsafe { cstr_req(item.panel_id, &ext_id, "panel.panel_id") }?,
-                    title: unsafe { cstr_opt(item.title, &ext_id, "panel.title") }?,
-                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "panel.slot_id") }?,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut overlays = Vec::with_capacity(d.overlay_count);
-        if d.overlay_count > 0 {
-            if d.overlays.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: "overlay_count > 0 but overlays pointer is NULL".to_owned(),
-                });
-            }
-            let slice = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
-            for item in slice {
-                overlays.push(NativeOverlayInfo {
-                    overlay_id: unsafe { cstr_req(item.overlay_id, &ext_id, "overlay.overlay_id") }?,
-                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "overlay.slot_id") }?,
-                    flags: item.flags,
-                });
-            }
-        }
-
-        let mut actors = Vec::new();
-        let mut setups = Vec::new();
-        for item in unsafe { sized_elements(d.actors, d.actor_count, &ext_id, "actor") }? {
-            let eval_id = unsafe { cstr_req(item.eval_id, &ext_id, "actor.eval_id") }?;
-            if !evaluators.iter().any(|e: &NativeEvaluatorInfo| e.eval_id == eval_id) {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: format!("actor names unknown evaluator '{eval_id}'"),
-                });
-            }
-            if item.channel_count > 0 && item.channels.is_null() {
-                return Err(NativeExtError::InvalidDescriptor {
-                    ext_id,
-                    detail: format!("actor '{eval_id}' has channels but a NULL pointer"),
-                });
-            }
-            let mut channels: Vec<NativeChannelInfo> = Vec::new();
-            for index in 0..item.channel_count {
-                let c = unsafe { &*item.channels.add(index) };
-                let name = unsafe { cstr_req(c.name, &ext_id, "channel.name") }?;
-                let kind = ChannelKind::from_code(c.kind)
-                    .filter(|_| {
-                        !name.is_empty()
-                            && c.value.iter().chain([&c.min, &c.max]).all(|v| v.is_finite())
-                            && channels.iter().all(|other| other.name != name)
-                    })
-                    .ok_or_else(|| NativeExtError::InvalidDescriptor {
-                        ext_id: ext_id.clone(),
-                        detail: format!("actor '{eval_id}' has an invalid channel '{name}'"),
-                    })?;
-                channels.push(NativeChannelInfo {
-                    name,
-                    kind,
-                    flags: c.flags,
-                    value: c.value,
-                    range: [c.min, c.max],
-                });
-            }
-            setups.push(item.setup);
-            actors.push(NativeActorInfo {
-                eval_id,
-                flags: item.flags,
-                channels,
-            });
-        }
-        let mut libraries = Vec::new();
-        let mut library_calls = Vec::new();
-        for item in unsafe { sized_elements(d.libraries, d.library_count, &ext_id, "library") }? {
-            libraries.push(NativeLibraryInfo {
-                library_id: unsafe { cstr_req(item.library_id, &ext_id, "library.library_id") }?,
-                title: unsafe { cstr_opt(item.title, &ext_id, "library.title") }?,
-                slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "library.slot_id") }?,
-                flags: item.flags,
-            });
-            library_calls.push((item.list, item.apply));
-        }
-
-        let info = NativeExtInfo {
-            ext_id,
-            version,
-            name,
-            summary,
-            library_path: canonical.to_string_lossy().into_owned(),
-            ops,
-            state_slots,
-            evaluators,
-            panels,
-            overlays,
-            root_dir: root,
-            actors,
-            libraries,
+        ctx.magic = 0;
+        let state = {
+            let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, BloodRegState::new(String::new()))
         };
+        drop(ctx);
 
+        let init_result = match init_result {
+            Ok(st) if st == BA_EXT_OK => Ok(()),
+            Ok(st) => Err(NativeExtError::CallFailed {
+                target: "ba_ext_init_blood".to_owned(),
+                status: st,
+                detail: fallback_detail("ba_ext_init_blood", st),
+            }),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = init_result {
+            cleanup_blood_shutdown(&state, &hooks);
+            return Err(e);
+        }
+        let info = match validate_blood_state(&state, &canonical, &root, &assets_dir) {
+            Ok(info) => info,
+            Err(e) => {
+                cleanup_blood_shutdown(&state, &hooks);
+                return Err(e);
+            }
+        };
+        let setups = state.actors.iter().map(|a| a.setup).collect();
+        let library_calls = state.libraries.iter().map(|l| (l.list, l.apply)).collect();
         Ok(Self {
             _lib: lib,
-            desc,
+            ext_ctx: state.ext_ctx,
+            shutdown: state.shutdown,
+            ops: state.ops,
+            slots: state.slots,
+            evaluators: state.evaluators,
+            panels: state.panels,
+            overlays: state.overlays,
             setups,
             library_calls,
             hooks,
             info,
             blood_package,
+            manifest: None,
+            assets_dir,
         })
-    }
-
-    fn desc(&self) -> &BaExtDescriptor {
-        &self.desc
     }
 
     fn check(target: &str, status: i32, what: &str) -> NativeExtResult<()> {
@@ -2146,7 +3429,20 @@ impl LoadedNativeExt {
         Err(NativeExtError::CallFailed {
             target: target.to_owned(),
             status,
-            detail: format!("{what} returned non-zero status"),
+            detail: fallback_detail(what, status),
+        })
+    }
+
+    fn check_out(target: &str, status: i32, what: &str, out: &HostOutBuf) -> NativeExtResult<()> {
+        if status == BA_EXT_OK {
+            return Ok(());
+        }
+        Err(NativeExtError::CallFailed {
+            target: target.to_owned(),
+            status,
+            detail: out
+                .error_detail()
+                .unwrap_or_else(|| fallback_detail(what, status)),
         })
     }
 
@@ -2166,7 +3462,7 @@ impl LoadedNativeExt {
             status: BA_EXT_ERR_INVALID_ARG,
             detail: "entity name contains NUL".to_owned(),
         })?;
-        let ctx = self.desc.ext_ctx;
+        let ctx = self.ext_ctx;
         let status = self.hooks.invoke(&target, || unsafe {
             setup(ctx, scene_handle, entity.as_ptr(), state.as_ptr(), state.len())
         })?;
@@ -2182,12 +3478,12 @@ impl LoadedNativeExt {
                 ext_id: self.info.ext_id.clone(),
                 detail: format!("'{target}' is NULL"),
             })?;
-        let ctx = self.desc.ext_ctx;
+        let ctx = self.ext_ctx;
         let mut out = HostOutBuf::new();
         let status = self
             .hooks
             .invoke(&target, || unsafe { list(ctx, out.as_mut_ptr()) })?;
-        Self::check(&target, status, "library listing")?;
+        Self::check_out(&target, status, "library listing", &out)?;
         out.into_vec()
     }
 
@@ -2204,12 +3500,12 @@ impl LoadedNativeExt {
             status: BA_EXT_ERR_INVALID_ARG,
             detail: "item id contains NUL".to_owned(),
         })?;
-        let ctx = self.desc.ext_ctx;
+        let ctx = self.ext_ctx;
         let mut out = HostOutBuf::new();
         let status = self.hooks.invoke(&target, || unsafe {
             apply(ctx, item.as_ptr(), state.as_ptr(), state.len(), out.as_mut_ptr())
         })?;
-        Self::check(&target, status, "library apply")?;
+        Self::check_out(&target, status, "library apply", &out)?;
         decode_apply(&out.into_vec()?)
     }
 
@@ -2219,9 +3515,7 @@ impl LoadedNativeExt {
         scene_handle: u64,
         req: &[u8],
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let ops = unsafe { std::slice::from_raw_parts(d.ops, d.op_count) };
-        let op = &ops[op_idx];
+        let op = &self.ops[op_idx];
         let op_name = &self.info.ops[op_idx].name;
         let call = op.call.ok_or_else(|| NativeExtError::InvalidDescriptor {
             ext_id: self.info.ext_id.clone(),
@@ -2229,22 +3523,14 @@ impl LoadedNativeExt {
         })?;
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(op_name, || unsafe {
-            call(d.ext_ctx, scene_handle, req.as_ptr(), req.len(), out.as_mut_ptr())
+            call(self.ext_ctx, scene_handle, req.as_ptr(), req.len(), out.as_mut_ptr())
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: op_name.clone(),
-                status: st,
-                detail: "op returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(op_name, st, "op", &out)?;
         out.into_vec()
     }
 
     pub fn default_state(&self, slot_idx: usize) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-        let sl = &slots[slot_idx];
+        let sl = &self.slots[slot_idx];
         let slot_id = &self.info.state_slots[slot_idx].slot_id;
         let f = sl
             .default_bytes
@@ -2254,15 +3540,14 @@ impl LoadedNativeExt {
             })?;
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(slot_id, || unsafe {
-            f(d.ext_ctx, out.as_mut_ptr())
+            f(self.ext_ctx, out.as_mut_ptr())
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: format!("{slot_id}.default_bytes"),
-                status: st,
-                detail: "default_bytes returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(
+            &format!("{slot_id}.default_bytes"),
+            st,
+            "default_bytes",
+            &out,
+        )?;
         let bytes = out.into_vec()?;
         if sl.byte_size > 0 && bytes.len() != sl.byte_size as usize {
             return Err(NativeExtError::InvalidBinary {
@@ -2278,9 +3563,7 @@ impl LoadedNativeExt {
     }
 
     pub fn validate_state(&self, slot_idx: usize, bytes: &[u8]) -> NativeExtResult<()> {
-        let d = self.desc();
-        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-        let sl = &slots[slot_idx];
+        let sl = &self.slots[slot_idx];
         let slot_id = &self.info.state_slots[slot_idx].slot_id;
         if sl.byte_size > 0 && bytes.len() != sl.byte_size as usize {
             return Err(NativeExtError::InvalidBinary {
@@ -2294,7 +3577,7 @@ impl LoadedNativeExt {
         }
         if let Some(f) = sl.validate {
             let st = self.hooks.invoke(slot_id, || unsafe {
-                f(d.ext_ctx, bytes.as_ptr(), bytes.len())
+                f(self.ext_ctx, bytes.as_ptr(), bytes.len())
             })?;
             if st != BA_EXT_OK {
                 return Err(NativeExtError::CallFailed {
@@ -2321,9 +3604,7 @@ impl LoadedNativeExt {
                 detail: "blend factor t must be finite".to_owned(),
             });
         }
-        let d = self.desc();
-        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
-        let sl = &slots[slot_idx];
+        let sl = &self.slots[slot_idx];
         let slot_id = &self.info.state_slots[slot_idx].slot_id;
         let f = sl.blend.ok_or_else(|| NativeExtError::CallFailed {
             target: format!("{slot_id}.blend"),
@@ -2333,7 +3614,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(slot_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 a.as_ptr(),
                 a.len(),
                 b.as_ptr(),
@@ -2342,13 +3623,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: format!("{slot_id}.blend"),
-                status: st,
-                detail: "blend returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(&format!("{slot_id}.blend"), st, "blend", &out)?;
         out.into_vec()
     }
 
@@ -2359,9 +3634,7 @@ impl LoadedNativeExt {
         frame: f32,
         inputs: &[u8],
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let evals = unsafe { std::slice::from_raw_parts(d.evaluators, d.evaluator_count) };
-        let ev = &evals[eval_idx];
+        let ev = &self.evaluators[eval_idx];
         let eval_id = &self.info.evaluators[eval_idx].eval_id;
         let f = ev.eval.ok_or_else(|| NativeExtError::InvalidDescriptor {
             ext_id: self.info.ext_id.clone(),
@@ -2370,7 +3643,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(eval_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 frame,
@@ -2379,20 +3652,12 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: eval_id.clone(),
-                status: st,
-                detail: "evaluator returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(eval_id, st, "evaluator", &out)?;
         out.into_vec()
     }
 
     pub fn build_panel(&self, panel_idx: usize, slot_bytes: &[u8]) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let panels = unsafe { std::slice::from_raw_parts(d.panels, d.panel_count) };
-        let p = &panels[panel_idx];
+        let p = &self.panels[panel_idx];
         let panel_id = &self.info.panels[panel_idx].panel_id;
         let f = p
             .build_panel
@@ -2403,19 +3668,13 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(panel_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: panel_id.clone(),
-                status: st,
-                detail: "build_panel returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(panel_id, st, "build_panel", &out)?;
         let bytes = out.into_vec()?;
         // Validate strict BPN2 binary layout fail-closed.
         let _ = decode_panel_v2(&bytes)?;
@@ -2428,9 +3687,7 @@ impl LoadedNativeExt {
         slot_bytes: &[u8],
         frame: f32,
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let overlays = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
-        let ov = &overlays[overlay_idx];
+        let ov = &self.overlays[overlay_idx];
         let overlay_id = &self.info.overlays[overlay_idx].overlay_id;
         let f = ov
             .build_overlay
@@ -2441,20 +3698,14 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(overlay_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 frame,
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: overlay_id.clone(),
-                status: st,
-                detail: "build_overlay returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(overlay_id, st, "build_overlay", &out)?;
         let bytes = out.into_vec()?;
         let _ = decode_overlay_v1(&bytes)?;
         Ok(bytes)
@@ -2466,9 +3717,7 @@ impl LoadedNativeExt {
         slot_bytes: &[u8],
         event_bytes: &[u8],
     ) -> NativeExtResult<Vec<u8>> {
-        let d = self.desc();
-        let overlays = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
-        let ov = &overlays[overlay_idx];
+        let ov = &self.overlays[overlay_idx];
         let overlay_id = &self.info.overlays[overlay_idx].overlay_id;
         let f = ov.on_event.ok_or_else(|| NativeExtError::CallFailed {
             target: format!("{overlay_id}.on_event"),
@@ -2478,7 +3727,7 @@ impl LoadedNativeExt {
         let mut out = HostOutBuf::new();
         let st = self.hooks.invoke(overlay_id, || unsafe {
             f(
-                d.ext_ctx,
+                self.ext_ctx,
                 slot_bytes.as_ptr(),
                 slot_bytes.len(),
                 event_bytes.as_ptr(),
@@ -2486,13 +3735,7 @@ impl LoadedNativeExt {
                 out.as_mut_ptr(),
             )
         })?;
-        if st != BA_EXT_OK {
-            return Err(NativeExtError::CallFailed {
-                target: format!("{overlay_id}.on_event"),
-                status: st,
-                detail: "on_event returned non-zero status".to_owned(),
-            });
-        }
+        Self::check_out(&format!("{overlay_id}.on_event"), st, "on_event", &out)?;
         out.into_vec()
     }
 }
@@ -2510,9 +3753,18 @@ struct RegistryInner {
 }
 
 /// Thread-safe generic host registry of loaded `ba-ext` v2 native extensions.
-#[derive(Default)]
 pub struct NativeExtRegistry {
     inner: RwLock<RegistryInner>,
+    host_lookup: AtomicPtr<c_void>,
+}
+
+impl Default for NativeExtRegistry {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(RegistryInner::default()),
+            host_lookup: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
 }
 
 impl NativeExtRegistry {
@@ -2520,40 +3772,85 @@ impl NativeExtRegistry {
         Self::default()
     }
 
+    /// Create a registry whose pure-Blood extensions resolve host API names
+    /// through `lookup`.
+    pub fn with_host_lookup(lookup: BaHostLookupFn) -> Self {
+        let registry = Self::new();
+        registry.set_host_lookup(lookup);
+        registry
+    }
+
+    /// Set the host API lookup stored on this registry for subsequent loads.
+    pub fn set_host_lookup(&self, lookup: BaHostLookupFn) {
+        self.host_lookup
+            .store(lookup as *const () as *mut c_void, Ordering::Release);
+    }
+
+    fn stored_host_lookup(&self) -> Option<BaHostLookupFn> {
+        let p = self.host_lookup.load(Ordering::Acquire);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: only non-null function pointers are stored here.
+            Some(unsafe { std::mem::transmute::<*mut c_void, BaHostLookupFn>(p) })
+        }
+    }
+
     /// Load an extension from either an `extension.toml` manifest path, an extension directory
     /// containing `extension.toml`, or directly from a compiled shared library path.
     ///
     /// # Safety
-    /// Executes `ba_ext_init(host_api)` inside the loaded shared library.
-    pub unsafe fn load_path(
+    /// Executes `ba_ext_init_blood` inside the loaded shared library.
+    pub unsafe fn load_path(&self, path: &Path) -> NativeExtResult<NativeExtInfo> {
+        unsafe { self.load_path_with_lookup(path, self.stored_host_lookup()) }
+    }
+
+    /// Load an extension with an explicit pure-Blood host lookup.
+    ///
+    /// # Safety
+    /// Executes `ba_ext_init_blood` inside the loaded shared library.
+    pub unsafe fn load_path_with_lookup(
         &self,
         path: &Path,
-        host_api: *const c_void,
+        host_lookup: Option<BaHostLookupFn>,
     ) -> NativeExtResult<NativeExtInfo> {
-        let (lib_path, blood_pkg, root) = if path.is_dir() {
+        let (lib_path, blood_pkg, root, manifest) = if path.is_dir() {
             let m = parse_manifest_toml(&path.join("extension.toml"))?;
-            let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
+            let lib = m.library_path.clone().ok_or_else(|| NativeExtError::LoadLibrary {
                 path: path.to_path_buf(),
                 message: format!("compiled library '{}' not found under extension root", m.library_name),
             })?;
-            (lib, m.blood_package, Some(m.root_dir))
+            let pkg = m.blood_package.clone();
+            let root = m.root_dir.clone();
+            (lib, pkg, Some(root), Some(m))
         } else if path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("extension.toml"))
         {
             let m = parse_manifest_toml(path)?;
-            let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
+            let lib = m.library_path.clone().ok_or_else(|| NativeExtError::LoadLibrary {
                 path: path.to_path_buf(),
                 message: format!("compiled library '{}' not found under extension root", m.library_name),
             })?;
-            (lib, m.blood_package, Some(m.root_dir))
+            let pkg = m.blood_package.clone();
+            let root = m.root_dir.clone();
+            (lib, pkg, Some(root), Some(m))
         } else {
-            (path.to_path_buf(), None, None)
+            (path.to_path_buf(), None, None, None)
         };
 
-        let loaded = Arc::new(unsafe { LoadedNativeExt::load(&lib_path, host_api, blood_pkg, root.as_deref())
-        }?);
+        let mut loaded = unsafe {
+            LoadedNativeExt::load_with_lookup_manifest(
+                &lib_path,
+                host_lookup,
+                blood_pkg,
+                root.as_deref(),
+                manifest.as_ref(),
+            )
+        }?;
+        loaded.manifest = manifest;
+        let loaded = Arc::new(loaded);
         let info = loaded.info.clone();
         let ext_id = info.ext_id.clone();
 
@@ -2651,21 +3948,20 @@ impl NativeExtRegistry {
         Ok(info)
     }
 
-    /// Discover all installed native v2 extensions and load those with compiled libraries.
+    /// Discover all installed pure-Blood extensions and load those with compiled libraries.
     /// Returns `(loaded_infos, errors)` — never swallows errors silently.
     ///
     /// # Safety
-    /// Executes `ba_ext_init(host_api)` inside each discovered library.
+    /// Executes `ba_ext_init_blood` inside each discovered library.
     pub unsafe fn discover_and_load(
         &self,
         extra_dirs: &[PathBuf],
         project_dir: Option<&Path>,
-        host_api: *const c_void,
     ) -> (Vec<NativeExtInfo>, Vec<NativeExtError>) {
         let (manifests, mut errors) = discover_manifests(extra_dirs, project_dir);
         let mut loaded = Vec::new();
         for m in manifests {
-            match unsafe { self.load_path(&m.manifest_path, host_api) } {
+            match unsafe { self.load_path(&m.manifest_path) } {
                 Ok(info) => loaded.push(info),
                 Err(e) => errors.push(e),
             }
@@ -2769,6 +4065,25 @@ impl NativeExtRegistry {
             (Arc::clone(&g.exts[ext_id]), *idx)
         };
         ext.eval(idx, slot_bytes, frame, inputs)
+    }
+
+    /// The extension ID that owns `eval_id`, or `None` when it is not loaded.
+    pub fn extension_id_for_evaluator(&self, eval_id: &str) -> Option<String> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.evaluators.get(eval_id).map(|(ext_id, _)| ext_id.clone())
+    }
+
+    /// The parsed `extension.toml` manifest for the extension owning `eval_id`, if loaded from one.
+    pub fn manifest_for_evaluator(&self, eval_id: &str) -> Option<NativeExtManifest> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, _) = g.evaluators.get(eval_id)?;
+        g.exts.get(ext_id)?.manifest.clone()
+    }
+
+    /// The parsed `extension.toml` manifest for `ext_id`, if loaded from one.
+    pub fn manifest_for_extension(&self, ext_id: &str) -> Option<NativeExtManifest> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exts.get(ext_id)?.manifest.clone()
     }
 
     /// The state slot an evaluator reads, or `None` when it is not loaded.

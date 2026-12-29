@@ -37,14 +37,18 @@ pub const OP_RENDER_SEQUENCE_REPLY: u8 = 0x9a
 
 @derive(Copy, std.Eq)
 pub enum RenderEngine {
-    Cycles // 0
-    Eevee  // 1
+    Cycles    // 0
+    Eevee     // 1
+    Workbench // 2
+    Wireframe // 3
 }
 
 pub fn RenderEngine.to_tag(e: RenderEngine) -> u8 {
     match e {
         .Cycles => 0
         .Eevee => 1
+        .Workbench => 2
+        .Wireframe => 3
     }
 }
 
@@ -52,6 +56,8 @@ pub fn RenderEngine.from_tag(tag: u8) -> Option<RenderEngine> {
     match tag {
         0 => .Some(.Cycles)
         1 => .Some(.Eevee)
+        2 => .Some(.Workbench)
+        3 => .Some(.Wireframe)
         _ => .None
     }
 }
@@ -60,6 +66,8 @@ pub fn RenderEngine.as_str(e: RenderEngine) -> str {
     match e {
         .Cycles => "CYCLES"
         .Eevee => "BLENDER_EEVEE"
+        .Workbench => "BLENDER_WORKBENCH"
+        .Wireframe => "WIREFRAME"
     }
 }
 
@@ -1203,14 +1211,11 @@ fn PlateClient.dial_stream(cl: PlateClient) -> (i32, Vec<u8>)
         }
         cap = raw_cap
     }
-    let raw = std.os.Libc.socket(1, 1, 0) ?? fail PlateError.ConnectFailed { path }
-    let fd = std.os.from_raw(raw)
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() ||
-        SceneSocket.dial(raw, address, (path.len + 3).to_u32()) != 0 {
-        std.sys.Net.close(move fd) ?? ()
+    let raw = SceneSocket.connect_unix(address, (path.len + 3).to_u32())
+    if raw < 0 {
         fail PlateError.ConnectFailed { path }
     }
-    (std.os.into_raw(move fd), cap)
+    (raw, cap)
 }
 
 fn PlateClient.open_stream(mut cl: PlateClient) -> i32

@@ -1,7 +1,8 @@
 //! Shader node storage and the evaluated frame's id of a material.
 use super::edit::{Edit, Key};
 use super::nested::freestyle::{color_ramp_field, curve_mapping_field};
-use super::{Handle, NativeEngine, Result, ShimError};
+use super::{Handle, Kind, NativeEngine, Result, ShimError};
+use crate::blend_bridge::ViewCurves;
 use ba_blend::Endian;
 use ba_scene_graph::Id;
 
@@ -462,6 +463,55 @@ impl NativeEngine {
         self.edit(move |e| {
             let mapping = add_linear_curve_mapping(e, owner, cm_count, min_v, max_v)?;
             e.ptr(node_key, "storage", mapping.old)
+        })
+    }
+
+    /// Turn the curves of a scene's colour management on with these, or off. Off keeps the
+    /// curves in the file, as Blender does.
+    pub fn set_view_curves(&mut self, scene: Handle, curves: Option<&ViewCurves>) -> Result<()> {
+        if self.kind(scene)? != Kind::Scene {
+            return Err(ShimError::invalid("expected a scene"));
+        }
+        const USE_CURVES: i64 = 1;
+        let flag = self.value(scene)?.int("view_settings.flag");
+        let Some(curves) = curves else {
+            if flag & USE_CURVES == 0 {
+                return Ok(());
+            }
+            self.writable(scene)?;
+            return self.edit(move |e| e.int(scene.key, "view_settings.flag", flag & !USE_CURVES));
+        };
+        curves.bake().map_err(ShimError::value)?;
+        let old = self.value(scene)?.ptr("view_settings.curve_mapping");
+        let owner = scene.key.owner;
+        let points: Vec<_> = (0..4).map(|i| curves.stored(i)).collect();
+        let (black, white) = (curves.black_level, curves.white_level);
+        let scale: [f32; 3] = std::array::from_fn(|i| 1. / (white[i] - black[i]).max(1e-5));
+        let tone = if curves.film_like { 2 } else { 0 };
+        // CUMA_DO_CLIP and CUMA_EXTEND_EXTRAPOLATE.
+        let map_flag = i64::from(curves.clipped()) | if curves.extrapolate { 16 } else { 0 };
+        self.writable(scene)?;
+        self.edit(move |e| {
+            let map = if old == 0 {
+                let map = add_linear_curve_mapping(e, owner, 4, 0., 1.)?;
+                e.ptr(scene.key, "view_settings.curve_mapping", map.old)?;
+                map
+            } else {
+                Key::data(owner, old)
+            };
+            write_curve_points(e, map, "", &points, None)?;
+            e.int(map, "flag", map_flag)?;
+            e.int(map, "tone", tone)?;
+            for rect in ["curr", "clipr"] {
+                for (side, v) in [("xmin", 0.), ("xmax", 1.), ("ymin", 0.), ("ymax", 1.)] {
+                    e.floats(map, &format!("{rect}.{side}"), &[v])?;
+                }
+            }
+            e.floats(map, "black", &black)?;
+            e.floats(map, "white", &white)?;
+            // Blender applies this factor as it finds it.
+            e.floats(map, "bwmul", &scale)?;
+            e.int(scene.key, "view_settings.flag", flag | USE_CURVES)
         })
     }
 

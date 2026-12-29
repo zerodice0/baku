@@ -606,7 +606,7 @@ pub(crate) fn evaluate_constraint_object(file: &Blend<'_>, dir: &std::path::Path
     scene.entities.get(&id(root)).map(|entity| matrix(entity.transform)).context("missing constraint owner")
 }
 
-fn constraint_targets(object: Value<'_>, source: Option<Value<'_>>) -> Option<Vec<u64>> {
+pub(super) fn constraint_targets(object: Value<'_>, source: Option<Value<'_>>) -> Option<Vec<u64>> {
     let mut targets = Vec::new();
     for raw in object.list("constraints") {
         if raw.int("flag") as i32 & (CONSTRAINT_DISABLE | CONSTRAINT_OFF) != 0 {

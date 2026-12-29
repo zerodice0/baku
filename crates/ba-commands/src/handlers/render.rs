@@ -778,11 +778,35 @@ pub fn enabled_cycles_devices() -> Result<Value, CommandError> {
     }
 }
 
+fn resolve_identity_backend(
+    gpu_enabled: bool,
+    last_device: Option<&str>,
+    reported_backend: Option<&str>,
+) -> String {
+    if !gpu_enabled {
+        return "NONE".to_owned();
+    }
+    if let Some(chosen) = last_device {
+        return if chosen == "CPU" || chosen == "NONE" {
+            "CPU".to_owned()
+        } else {
+            chosen.to_owned()
+        };
+    }
+    match reported_backend {
+        Some(b) if !b.is_empty() && b != "lazy" => b.to_owned(),
+        _ => "CPU".to_owned(),
+    }
+}
+
 pub fn renderer_identity(eng: &NativeEngine) -> Result<Value, String> {
     let info: Value = serde_json::from_str(&eng.gpu_info_json().map_err(|e| e.to_string())?)
         .map_err(|e| format!("GPU info: {e}"))?;
+    let last = last_cycles_device();
+    let backend =
+        resolve_identity_backend(eng.gpu_enabled(), last.as_deref(), info["backend"].as_str());
     Ok(json!({
-        "gpu": [info["backend"], info["vendor"], info["renderer"], info["version"]],
+        "gpu": [backend, info["vendor"], info["renderer"], info["version"]],
         "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
         "driver": ba_supervisor::driver::gpu_identity()?,
     }))
@@ -1069,7 +1093,9 @@ fn film_transparent(eng: &NativeEngine) -> bool {
 
 thread_local! {
     static WIREFRAME_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BINARY_PREVIEW_EXR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RASTER_GPU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LAST_PREVIEW_BACKEND: std::cell::Cell<Option<preview_raster::Backend>> = const { std::cell::Cell::new(None) };
     static DENOISE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static CAMERA_OVERRIDE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_DISPLAY_RGBA: RefCell<Option<(Vec<u8>, u32, u32)>> = const { RefCell::new(None) };
@@ -1084,6 +1110,18 @@ impl WireframeGuard {
 impl Drop for WireframeGuard {
     fn drop(&mut self) {
         WIREFRAME_MODE.set(self.0);
+    }
+}
+
+struct BinaryPreviewExrGuard(bool);
+impl BinaryPreviewExrGuard {
+    fn apply(enabled: bool) -> Self {
+        Self(BINARY_PREVIEW_EXR.replace(enabled))
+    }
+}
+impl Drop for BinaryPreviewExrGuard {
+    fn drop(&mut self) {
+        BINARY_PREVIEW_EXR.set(self.0);
     }
 }
 
@@ -1204,6 +1242,21 @@ pub fn requires_full_frame_pipeline(engine: &NativeEngine) -> bool {
     passes::requires_full_pipeline(engine)
 }
 
+const PREVIEW_MAX_EDGE: i32 = 960;
+
+fn preview_default_size(scene_w: i32, scene_h: i32) -> (i32, i32) {
+    let w = scene_w.max(RES_MIN);
+    let h = scene_h.max(RES_MIN);
+    let max_edge = w.max(h);
+    if max_edge <= PREVIEW_MAX_EDGE {
+        return (w, h);
+    }
+    let scale = f64::from(PREVIEW_MAX_EDGE) / f64::from(max_edge);
+    let out_w = (f64::from(w) * scale).round() as i32;
+    let out_h = (f64::from(h) * scale).round() as i32;
+    (out_w.max(RES_MIN), out_h.max(RES_MIN))
+}
+
 struct DeviceOverride {
     previous: Option<String>,
     previous_reason: Option<String>,
@@ -1219,11 +1272,18 @@ impl DeviceOverride {
         engine: Option<&str>,
         engine_source: &str,
     ) -> Result<Option<Self>, CommandError> {
-        let Some(requested) = get_str(params, "device")? else {
-            return Ok(None);
-        };
-        let requested = requested.to_uppercase();
+        let requested = get_str(params, "device")?.unwrap_or("AUTO").to_ascii_uppercase();
         if requested == "AUTO" {
+            let workbench = engine.map(|name| name == "BLENDER_WORKBENCH").unwrap_or_else(|| {
+                rna_str(ctx.engine, "scene.render.engine").as_deref() == Some("BLENDER_WORKBENCH")
+            });
+            if workbench && !ctx.engine.gpu_enabled() && default_raster_gpu(ctx.config) {
+                return Ok(Some(Self {
+                    previous: None, previous_reason: None, previous_gpu: None,
+                    previous_raster: Some(RASTER_GPU.replace(Some(true))),
+                    scene_checkpoint: None, active: false,
+                }));
+            }
             return Ok(None);
         }
         if !matches!(requested.as_str(), "CPU" | "GPU")
@@ -2046,7 +2106,11 @@ fn native_render_products(
                 .map(|image| (image, Vec::new()))
                 .map_err(render_err);
         }
-        if !WIREFRAME_MODE.get() {
+        let wireframe = WIREFRAME_MODE.get();
+        // The Blender-style realtime path preserves Workbench looks and passes.
+        // Native bulk instances and point clouds only exist in the prepared raster scene.
+        let native_assets = effective == "BLENDER_WORKBENCH" && eng.has_native_preview_assets();
+        if !wireframe && !native_assets {
             let token = eng.cancel_token();
             super::jobs::install_render_cancel(move || token.cancel());
             let samples = samples.max(0) as u32;
@@ -2059,7 +2123,11 @@ fn native_render_products(
                 motion::render(eng, [w, h], samples, gpu, kinds)
             };
         }
-        let preset = preview_raster::Preset::Wireframe;
+        let preset = if wireframe {
+            preview_raster::Preset::Wireframe
+        } else {
+            preview_raster::Preset::Workbench
+        };
         let background = if film_transparent(eng) {
             [0, 0, 0, 0]
         } else {
@@ -2072,7 +2140,17 @@ fn native_render_products(
             background,
             ..Default::default()
         };
-        eng.render_preview_output(settings).map(|image| (image, Vec::new())).map_err(render_err)
+        let device = match RASTER_GPU.get() {
+            Some(true) => preview_raster::Device::Gpu,
+            Some(false) => preview_raster::Device::Cpu,
+            None if eng.gpu_enabled() => preview_raster::Device::Auto,
+            None => preview_raster::Device::Cpu,
+        };
+        let depth = kinds.iter().any(|(kind, _)| *kind == "depth")
+            || rna_str(eng, "scene.render.image_settings.file_format")
+                .is_some_and(|format| format.starts_with("OPEN_EXR"));
+        eng.render_preview_output_opts(settings, device, depth)
+            .map(|image| (image, Vec::new())).map_err(render_err)
     });
     if result.is_ok() && config.as_ref().is_some_and(|c| c.device != "CPU") {
         KERNELS_READY.store(true, Ordering::Release);
@@ -2084,6 +2162,7 @@ fn native_render_products(
     }
     let (mut products,display_view,wb_active) = outcome?;
     let out = &mut products.image;
+    LAST_PREVIEW_BACKEND.set(out.preview_backend);
     if bloom::is_active() {
         bloom::process(out, &display_view);
     }
@@ -2457,7 +2536,6 @@ fn encode_render_output(
                 )
             })?;
             let depth = ba_imaging::ExrDepth::from_color_depth(settings.color_depth);
-            let exr_channels = ba_imaging::ExrChannels::from_color_mode(settings.color_mode);
             let (window, cropped_linear) = if let Some(rect) = settings.uncropped_exr_border {
                 let win = ba_imaging::ExrWindow {
                     display_size: [w, h],
@@ -2468,10 +2546,17 @@ fn encode_render_output(
             } else {
                 (ba_imaging::ExrWindow::full(w, h), full_linear)
             };
-            ba_imaging::encode_exr_single(
-                &cropped_linear,
-                ba_imaging::ExrOptions { depth, channels: exr_channels, codec, window },
-            ).map_err(|e| io_err(format!("EXR encode: {e}"), ""))
+            if BINARY_PREVIEW_EXR.get() {
+                ba_imaging::encode_exr_beauty(&cropped_linear, depth, codec, window)
+            } else {
+                ba_imaging::encode_exr_single(
+                    &cropped_linear,
+                    ba_imaging::ExrOptions {
+                        depth, channels: ba_imaging::ExrChannels::from_color_mode(settings.color_mode),
+                        codec, window,
+                    },
+                )
+            }.map_err(|e| io_err(format!("EXR encode: {e}"), ""))
         }
         other => Err(invalid(
             format!("Unsupported file_format '{other}'"),
@@ -4113,6 +4198,50 @@ fn overlay_active(ctx: &CommandContext<'_>) -> bool {
     })
 }
 
+/// Solve and flush every requested frame of any live Blood `s.snow(...)` source
+/// into its `.bsnow` cache directory and ensure `BASIMSRC` plus its fake-user
+/// materials are recorded on the active scene before rendering, dispatching to
+/// the GPU replica worker, or packing for the farm.
+pub(crate) fn ensure_live_snow_frames(
+    ctx: &mut CommandContext<'_>,
+    frames: &[i32],
+) -> Result<(), CommandError> {
+    if frames.is_empty()
+        || !ctx
+            .state
+            .blood_scene
+            .as_ref()
+            .is_some_and(|bs| bs.overlay.has_snow())
+    {
+        return Ok(());
+    }
+    let Some(bs) = ctx.state.blood_scene.as_mut() else {
+        return Ok(());
+    };
+    let changed =
+        ba_ffi::engine_ensure_snow_frames(ctx.engine, &mut bs.overlay, frames).map_err(|err| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not solve/cache Blood snow frames: {err}"),
+            )
+        })?;
+    if changed {
+        ctx.engine.flush_deferred().map_err(render_err)?;
+    }
+    Ok(())
+}
+
+fn requested_sheet_frames(eng: &NativeEngine, params: &Value) -> Result<Vec<i32>, CommandError> {
+    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let (chosen, _, _) = sheet_source(eng, params, scene_start, scene_end)?;
+    let params = chosen.as_ref().unwrap_or(params);
+    match plan_shot_tiles(eng, params, scene_start, scene_end)? {
+        Some(plan) => Ok(plan.tiles.iter().map(|t| t.frame).collect()),
+        None => resolve_frames(params, scene_start, scene_end),
+    }
+}
+
 /// Puts the fluids, garments and cloths of a Blood script in place for `frame`. The caller restores
 /// the document.
 fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), CommandError> {
@@ -4136,6 +4265,29 @@ fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), Command
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
+pub(crate) const ALL_BLACK_WARNING: &str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion.";
+
+// Default display dither (intensity 1.0) adds at most 0.0033 before 8-bit rounding, so a
+// zero-light black frame can lift a fraction of pixels by one 8-bit step (1/255) while its
+// mean luma stays well below half a step. A genuinely lit frame is not this dark on average.
+const DITHER_BLACK_MAX_LUMA: f64 = 1.0 / 255.0;
+const DITHER_BLACK_MAX_MEAN_LUMA: f64 = 0.5 / 255.0;
+
+pub(crate) fn is_all_black_luma(max_luma: f64, mean_luma: f64) -> bool {
+    max_luma <= DITHER_BLACK_MAX_LUMA && mean_luma <= DITHER_BLACK_MAX_MEAN_LUMA
+}
+
+pub(crate) fn all_black_warning_from_stats(stats: &Value) -> Option<&'static str> {
+    let w = stats.get("width").and_then(Value::as_u64).unwrap_or(0);
+    let h = stats.get("height").and_then(Value::as_u64).unwrap_or(0);
+    let max_luma = stats.get("max_luma").and_then(Value::as_f64)?;
+    let mean_luma = stats
+        .get("mean_luma")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    (w > 0 && h > 0 && is_all_black_luma(max_luma, mean_luma)).then_some(ALL_BLACK_WARNING)
+}
+
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay_state = ctx
@@ -4207,6 +4359,13 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
 
     let (scene_w, scene_h, scene_pct) = match preview {
+        Some(_) if matches!(preset, "workbench" | "wireframe") => {
+            let (width, height) = preview_default_size(
+                rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920),
+                rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080),
+            );
+            (width, height, 100)
+        }
         Some(_) => (320, 180, 100),
         None => (
             rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920),
@@ -4232,6 +4391,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let parsed_passes = exr_passes(
         eng, params, matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER"),
     )?;
+    ensure_live_snow_frames(ctx, &[frame])?;
     stage_overlay(ctx, frame)?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
@@ -4277,7 +4437,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let _bloom = bloom::Bloom::apply(params)?;
     let _layers = passes::SelectionGuard::apply(params, format == "OPEN_EXR_MULTILAYER")?;
     let film = FilmOverride::apply(ctx.engine, params)?;
-    let _wireframe = WireframeGuard::apply(preset == "wireframe");
+    let _wireframe = WireframeGuard::apply(preset == "wireframe" || WIREFRAME_MODE.get());
     let channels = match rna_str(ctx.engine, "scene.render.image_settings.color_mode").as_deref() {
         Some("BW") => ba_imaging::PngChannels::Grey,
         Some("RGBA") => ba_imaging::PngChannels::Rgba,
@@ -4551,11 +4711,8 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let engine_name = engine
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(ctx.engine, "scene.render.engine").unwrap_or_default());
-    let (device_used, cpu_warning) = if preset == "wireframe" {
-        ("CPU".into(), None)
-    } else {
-        render_device_report(ctx.engine, &engine_name, params["device"].as_str())
-    };
+    let (device_used, cpu_warning) =
+        render_device_report(ctx.engine, &engine_name, params["device"].as_str());
     let cam_sidecar = if pre_cam_sidecar.is_some() {
         pre_cam_sidecar
     } else if want_cam_sidecar {
@@ -4590,6 +4747,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let first_render_in_session = note_engine_render(&engine_name);
     note_gpu_backend(ctx.engine);
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(warning) = all_black_warning_from_stats(&stats) {
+        warnings.push(warning.to_owned());
+    }
     extend_engine_warnings(ctx.engine, &mut warnings);
     if let Some(reason) = &cpu_warning
         && !warnings.iter().any(|seen| seen == reason)
@@ -4729,8 +4889,8 @@ fn handle_contact_sheet_scene(
     let (chosen, source, cameras) = sheet_source(ctx.engine, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
     let shot_plan = plan_shot_tiles(ctx.engine, params, scene_start, scene_end)?;
-    if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
-        // Tiles are kept by the document, which does not show what its garments and cloths do.
+    if ctx.state.blood_scene.as_ref().is_some_and(|bs| bs.overlay.has_garments() || bs.overlay.has_snow()) {
+        // Changes to live snow and garments are not reflected in the document's tile keys.
         ctx.state.shot_tiles = Default::default();
     }
     let frames = match &shot_plan {
@@ -4893,6 +5053,7 @@ fn handle_contact_sheet_scene(
         Some(sr) => sr.missing_frames.clone(),
         None => frames.clone(),
     };
+    ensure_live_snow_frames(ctx, &render_frames)?;
     let plan = plan_tiles(&render_frames);
     let tile_dir = TempDir(unique_path(&ctx.state.scratch_dir, "ba-contact"));
     std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
@@ -6798,7 +6959,8 @@ fn freeze_sequence_with(
         && opts.camera.is_none()
         && opts.passes.is_empty()
         && opts.film_transparent.is_none()
-        && opts.sim_manifest.is_none();
+        && opts.sim_manifest.is_none()
+        && !WIREFRAME_MODE.get();
     if is_legacy {
         let cohort = (
             // v1 could contain mixed-profile farm frames with calibration disabled.
@@ -6819,7 +6981,13 @@ fn freeze_sequence_with(
         return ba_frames::Frozen::new(size, &(scene, active, resolution, samples), &cohort);
     }
     // Extended / EXR proof: packed little-endian binary SHA-256 (zero JSON).
-    let mut sh = ba_frames::KeyHasher::new("scene:bin:v2");
+    let scene_domain = match (WIREFRAME_MODE.get(), BINARY_PREVIEW_EXR.get()) {
+        (true, true) => "scene:wireframe:beauty-exr:bin:v2",
+        (false, true) => "scene:workbench:beauty-exr:bin:v2",
+        (true, false) => "scene:wireframe:bin:v2",
+        (false, false) => "scene:bin:v2",
+    };
+    let mut sh = ba_frames::KeyHasher::new(scene_domain);
     sh.bytes(&scene)
         .str(&active)
         .i32(resolution[0])
@@ -6893,6 +7061,14 @@ fn render_device_report(
 ) -> (String, Option<String>) {
     if engine == STORM {
         return ("WGPU".into(), None);
+    }
+    if engine == "BLENDER_WORKBENCH" {
+        let gpu = match LAST_PREVIEW_BACKEND.get() {
+            Some(preview_raster::Backend::Gpu) => true,
+            Some(preview_raster::Backend::Cpu) => false,
+            None => raster_gpu(eng),
+        };
+        return (if gpu { "GPU" } else { "CPU" }.into(), None);
     }
     if realtime_engine(engine) {
         return (if raster_gpu(eng) { "WGPU" } else { "CPU" }.into(), None);
@@ -7115,6 +7291,7 @@ fn preflight_farm_sequence_inner(
     {
         set_format(ctx.engine, format.as_str())?;
     }
+    ensure_live_snow_frames(ctx, &frames)?;
     persist_live_sim_sources(ctx)?;
     let (guard, selected_device) = if !ctx.engine.gpu_enabled() && crate::render_executor::enabled()
     {
@@ -7418,13 +7595,15 @@ pub struct BinaryRenderSequenceReply {
     pub frames: Vec<BinaryRenderedFrame>,
 }
 
-fn bin_engine_str(tag: u8) -> Result<&'static str, CommandError> {
+fn bin_engine(tag: u8) -> Result<(&'static str, bool), CommandError> {
     match tag {
-        0 => Ok("CYCLES"),
-        1 => Ok("BLENDER_EEVEE"),
+        0 => Ok(("CYCLES", false)),
+        1 => Ok(("BLENDER_EEVEE", false)),
+        2 => Ok(("BLENDER_WORKBENCH", false)),
+        3 => Ok(("BLENDER_WORKBENCH", true)),
         _ => Err(invalid(
             format!("Unknown binary engine tag {tag}"),
-            "Use 0 (CYCLES) or 1 (EEVEE).",
+            "Use 0 (CYCLES), 1 (EEVEE), 2 (BLENDER_WORKBENCH), or 3 (WIREFRAME).",
         )),
     }
 }
@@ -7458,10 +7637,13 @@ pub fn render_sequence_binary(
     ctx: &mut CommandContext<'_>,
     req: &BinaryRenderSequenceReq,
 ) -> Result<BinaryRenderSequenceReply, CommandError> {
+    LAST_PREVIEW_BACKEND.set(None);
     check_scene_guard(ctx.engine, req.scene.as_deref())?;
-    let engine_name = bin_engine_str(req.engine)?;
+    let (engine_name, wireframe) = bin_engine(req.engine)?;
+    let _wireframe = WireframeGuard::apply(wireframe);
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
+    let _preview_exr = BinaryPreviewExrGuard::apply(matches!(req.engine, 2 | 3) && req.file_format == 1);
     let out_dir = match &req.output_dir {
         Some(dir) => PathBuf::from(dir),
         None => unique_path(&ctx.state.scratch_dir, "bin-seq"),
@@ -7535,10 +7717,13 @@ pub fn render_frame_binary(
     ctx: &mut CommandContext<'_>,
     req: &BinaryRenderFrameReq,
 ) -> Result<BinaryRenderFrameReply, CommandError> {
+    LAST_PREVIEW_BACKEND.set(None);
     check_scene_guard(ctx.engine, req.scene.as_deref())?;
-    let engine_name = bin_engine_str(req.engine)?;
+    let (engine_name, wireframe) = bin_engine(req.engine)?;
+    let _wireframe = WireframeGuard::apply(wireframe);
     let device_name = bin_device_str(req.device)?;
     let format = bin_format(req.file_format)?;
+    let _preview_exr = BinaryPreviewExrGuard::apply(matches!(req.engine, 2 | 3) && req.file_format == 1);
     if req.use_cache && ba_frames::Store::from_env().is_some() {
         let requested_path = req.path.as_deref()
             .map(|path| crate::expand_path(path, &ctx.engine.file_path()))
@@ -7550,7 +7735,7 @@ pub fn render_frame_binary(
                 if let Some(path) = path {
                     check_still_path(path, format.as_str())?;
                 }
-                ctx.state.scratch_dir.join("bin-frame-cache")
+                ctx.state.scratch_dir.join("bin-frame-cache").join(format!("engine-{}", req.engine))
             }
         };
         let percentage = if req.percentage == 0 && (req.width != 0 || req.height != 0) {
@@ -7696,7 +7881,6 @@ fn apply_sequence_engine_override(
     Ok(Some(matched))
 }
 
-#[cfg(feature = "farm")]
 fn persist_live_sim_sources(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     super::blood::persist_sim_sources(ctx.engine, ctx.state).map_err(|err| {
         CommandError::new(
@@ -7854,7 +8038,7 @@ fn render_sequence_inner(
     }
     // Sequences default to the scene's own engine and Simplify; engine, samples and size may be overridden.
     let _engine_override = apply_sequence_engine_override(ctx.engine, params)?;
-    #[cfg(feature = "farm")]
+    ensure_live_snow_frames(ctx, &frames)?;
     persist_live_sim_sources(ctx)?;
     ensure_cycles_default_device(ctx, None)?;
     // Held until the call ends: every chunk, and every worker's slice, renders on the
@@ -8350,6 +8534,11 @@ fn render_sequence_inner(
     let rendered_here = farm.as_ref().is_none_or(|f| f.rendered_here);
     #[cfg(not(feature = "farm"))]
     let rendered_here = true;
+    let device = if rendered_here && engine_name == "BLENDER_WORKBENCH" && LAST_PREVIEW_BACKEND.get().is_some() {
+        render_device_report(ctx.engine, &engine_name, params["device"].as_str()).0
+    } else {
+        device
+    };
     let first_render_in_session =
         total_frames > 0 && rendered_here && note_engine_render(&engine_name);
     if rendered_here {
@@ -8649,6 +8838,7 @@ fn dispatch_render(
     op: crate::render_executor::Operation,
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
+    LAST_PREVIEW_BACKEND.set(None);
     use crate::render_executor::{self, Operation};
     views::validate(p)?;
     if matches!(op, Operation::Frame | Operation::Sequence) {
@@ -8656,7 +8846,15 @@ fn dispatch_render(
     }
     let _render = super::gpu::render_clock(Instant::now());
     #[cfg(feature = "farm")]
-    let _demand = if ctx.config.farm {
+    let remote_only = matches!(op, Operation::Sequence | Operation::Sheet)
+        && match p["worker"].as_str() {
+            Some(worker) => !ba_protocol::farm::is_home(worker),
+            None => crate::render_plan::skip_home(),
+        };
+    #[cfg(not(feature = "farm"))]
+    let remote_only = false;
+    #[cfg(feature = "farm")]
+    let _demand = if ctx.config.farm && !remote_only {
         ba_supervisor::farm::foreground().ok()
     } else {
         None
@@ -8674,7 +8872,7 @@ fn dispatch_render(
     let requested = p["device"].as_str().unwrap_or("AUTO");
     let explicit_cpu = requested.eq_ignore_ascii_case("CPU");
     let auto = requested.eq_ignore_ascii_case("AUTO");
-    let replica = !file_sheet && !realtime && render_executor::enabled();
+    let replica = !file_sheet && !realtime && !remote_only && render_executor::enabled();
     let mut fallback = None;
     if replica {
         let engine = p["engine"].as_str().or(scene_engine.as_deref());
@@ -8694,6 +8892,27 @@ fn dispatch_render(
                     || p["path"].as_str().is_some_and(|s| s.contains('#')))
             {
                 frame_files(ctx, p, preview)?;
+            }
+            if ctx.state.blood_scene.as_ref().is_some_and(|bs| bs.overlay.has_snow()) {
+                match op {
+                    Operation::Frame => {
+                        let frame = get_i32(p, "frame")?.unwrap_or_else(|| current_frame(ctx.engine));
+                        ensure_live_snow_frames(ctx, &[frame])?;
+                    }
+                    Operation::Sheet => {
+                        let frames = requested_sheet_frames(ctx.engine, p)?;
+                        ensure_live_snow_frames(ctx, &frames)?;
+                    }
+                    Operation::Sequence => {
+                        let (frames, _) = sequence_frames(ctx.engine, p)?;
+                        ensure_live_snow_frames(ctx, &frames)?;
+                    }
+                    Operation::Preview => {
+                        let frame = current_frame(ctx.engine);
+                        ensure_live_snow_frames(ctx, &[frame])?;
+                    }
+                    Operation::Bake | Operation::BakeImage => {}
+                }
             }
             // Overlay sheets and sequences render here, frame by frame.
             let outcome = if overlay_active && matches!(op, Operation::Frame) {
@@ -8753,7 +8972,21 @@ fn dispatch_render(
     };
     let _storm_device = (!file_sheet && !preview && engine == Some(STORM))
         .then(|| StormDevice::reserve(ctx.config, &requested.to_ascii_uppercase())).transpose()?;
-    let mut result = preserve_subframe(ctx.engine, |eng| {
+    // Remote sequences and sheets orchestrate workers from Home. They do not
+    // borrow the local renderer lane, but must seal the same GPU recipe.
+    let previous_gpu = ctx.engine.gpu_enabled();
+    let previous_device = remote_only.then(|| (last_cycles_device(), cycles_device_reason()));
+    if remote_only
+        && render_executor::enabled()
+        && !explicit_cpu
+        && !ctx.config.cycles_device.eq_ignore_ascii_case("CPU")
+    {
+        ctx.engine.set_gpu_enabled(true);
+        if last_cycles_device().as_deref().is_none_or(|device| matches!(device, "CPU" | "NONE")) {
+            clear_last_cycles_device();
+        }
+    }
+    let result = preserve_subframe(ctx.engine, |eng| {
         let mut inner = CommandContext {
             engine: eng,
             state: ctx.state,
@@ -8762,7 +8995,15 @@ fn dispatch_render(
             registered_commands: ctx.registered_commands,
         };
         local(&mut inner, p)
-    })?;
+    });
+    if let Some((device, reason)) = previous_device {
+        match device {
+            Some(device) => record_cycles_device(&device, reason),
+            None => clear_last_cycles_device(),
+        }
+        ctx.engine.set_gpu_enabled(previous_gpu);
+    }
+    let mut result = result?;
     let warning = if let Some(reason) = fallback {
         Some(format!("Cycles AUTO rendered on the CPU: {reason}"))
     } else if !file_sheet && auto && matches!(ctx.config.gpu,ba_protocol::GpuMode::On)
@@ -9866,6 +10107,7 @@ mod tests {
             render_ms: 0.0,
             elapsed_ms: 0.0,
             engine: "CYCLES".into(),
+            preview_backend: None,
         };
 
         // True 16-bit PNG encodes directly from float linear pixels (> 256 levels).
@@ -10909,5 +11151,181 @@ mod tests {
         assert!(!cold_metal_kernel(
             "live Cycles worker: Metal kernel  was not compiled for this scene"
         ));
+    }
+
+    #[test]
+    fn workbench_preset_defaults_to_readable_aspect_preserving_resolution_and_reports_device() {
+        assert_eq!(preview_default_size(1920, 1080), (960, 540));
+        assert_eq!(preview_default_size(1280, 720), (960, 540));
+        assert_eq!(preview_default_size(1080, 1920), (540, 960));
+        assert_eq!(preview_default_size(1024, 1024), (960, 960));
+        assert_eq!(preview_default_size(640, 480), (640, 480));
+
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let scene = eng.active_scene().unwrap();
+        eng.set_i32(scene, "render.resolution_x", 1280).unwrap();
+        eng.set_i32(scene, "render.resolution_y", 720).unwrap();
+
+        // 1. Default resolution on 1280x720 scene (no width/height) is 960x540, not 320x180.
+        let wb_cpu_path = dir.path().join("wb_cpu.png");
+        let wb_cpu = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": wb_cpu_path,
+                    "preset": "workbench",
+                    "device": "CPU",
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .expect("workbench CPU render");
+        assert_eq!(wb_cpu["width"], 960);
+        assert_eq!(wb_cpu["height"], 540);
+        assert_eq!(wb_cpu["device"], "CPU");
+
+        // 2. Wireframe also defaults to 960x540 on a 1920x1080 scene.
+        eng.set_i32(scene, "render.resolution_x", 1920).unwrap();
+        eng.set_i32(scene, "render.resolution_y", 1080).unwrap();
+        let wf_path = dir.path().join("wf.png");
+        let wf = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": wf_path,
+                    "preset": "wireframe",
+                    "device": "CPU",
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .expect("wireframe CPU render");
+        assert_eq!(wf["width"], 960);
+        assert_eq!(wf["height"], 540);
+        assert_eq!(wf["device"], "CPU");
+
+        // 3. Explicit width/height override is respected.
+        let wb_custom_path = dir.path().join("wb_custom.png");
+        let wb_custom = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": wb_custom_path,
+                    "preset": "workbench",
+                    "device": "CPU",
+                    "width": 256,
+                    "height": 144,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .expect("workbench explicit size");
+        assert_eq!(wb_custom["width"], 256);
+        assert_eq!(wb_custom["height"], 144);
+
+        // 4. When a real wgpu GPU adapter is available, workbench uses it and reports "GPU"
+        //    (both with explicit `--device GPU` and with omitted `device` on a GPU-enabled session).
+        if preview_raster::gpu_available() {
+            eng.set_gpu_enabled(true);
+            cfg.gpu = ba_protocol::GpuMode::On;
+            let wb_gpu_path = dir.path().join("wb_gpu.png");
+            let wb_gpu = reg
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": wb_gpu_path,
+                        "preset": "workbench",
+                        "device": "GPU",
+                        "width": 128,
+                        "height": 72,
+                        "attach": "none"
+                    }),
+                    &mut eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .expect("workbench GPU render");
+            assert_eq!(wb_gpu["device"], "GPU");
+
+            let wb_auto_path = dir.path().join("wb_auto.png");
+            let wb_auto = reg
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": wb_auto_path,
+                        "preset": "workbench",
+                        "width": 128,
+                        "height": 72,
+                        "attach": "none"
+                    }),
+                    &mut eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .expect("workbench AUTO render");
+            assert_eq!(wb_auto["device"], "GPU");
+
+            // Explicit CPU on a GPU-enabled session still reports "CPU" (no stale "GPU").
+            let wb_cpu2_path = dir.path().join("wb_cpu2.png");
+            let wb_cpu2 = reg
+                .dispatch(
+                    "render.frame",
+                    &json!({
+                        "path": wb_cpu2_path,
+                        "preset": "workbench",
+                        "device": "CPU",
+                        "width": 128,
+                        "height": 72,
+                        "attach": "none"
+                    }),
+                    &mut eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .expect("workbench CPU after GPU");
+            assert_eq!(wb_cpu2["device"], "CPU");
+        }
+    }
+
+    #[test]
+    fn all_black_warning_fires_only_for_zero_max_luma_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let black_path = dir.path().join("black.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]))
+            .save(&black_path)
+            .unwrap();
+        let black_stats = image_stats_json(&black_path).unwrap();
+        assert_eq!(black_stats["max_luma"], 0.0);
+        assert_eq!(
+            all_black_warning_from_stats(&black_stats),
+            Some(ALL_BLACK_WARNING)
+        );
+
+        let dim_path = dir.path().join("dim.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([4, 0, 0, 255]))
+            .save(&dim_path)
+            .unwrap();
+        let dim_stats = image_stats_json(&dim_path).unwrap();
+        assert!(dim_stats["max_luma"].as_f64().unwrap() > 0.0);
+        assert_eq!(all_black_warning_from_stats(&dim_stats), None);
+
+        // Missing or zero-sized stats must not falsely warn.
+        assert_eq!(
+            all_black_warning_from_stats(&json!({"width": 0, "height": 0, "max_luma": 0.0})),
+            None
+        );
+        assert_eq!(all_black_warning_from_stats(&json!({})), None);
     }
 }

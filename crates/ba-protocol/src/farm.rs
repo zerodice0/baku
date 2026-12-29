@@ -3,6 +3,7 @@
 use crate::CommandError;
 use serde::{Deserialize, Serialize};
 
+pub mod ext;
 pub mod linked;
 pub mod sim_bundle;
 /// Shared upper bound for broker membership, invitations and a cloud batch.

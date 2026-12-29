@@ -114,6 +114,7 @@ pub(crate) mod modifiers;
 mod operations;
 pub mod osl;
 pub mod ocean_simulation;
+pub(crate) mod pointcloud_instances;
 pub(crate) mod ramp;
 pub use eval::nodes_mesh::gn_pixels::{ColumnKind, FieldNode, FieldResult, FieldValue, evaluate_field_node};
 pub(crate) use eval::nodes_mesh::gn_pixels::{FieldInputs, shader_image::ShaderImage};
@@ -152,6 +153,7 @@ use std::{
     sync::Arc,
 };
 
+pub use surface::world_view::{CurveHandle, ViewCurvePoint, ViewCurves, set_view_curves};
 pub use surface::world_settings::{SceneColorSettings, extract_color_settings, extract_scene_color_settings};
 
 /// Evaluated polygon topology preserved alongside BSG1 triangles so wireframe
@@ -3346,6 +3348,8 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
         || is_material_asset(data)
         || data.starts_with(b"BAPHAR01")
         || data.starts_with(b"BAPCLD01")
+        || data.starts_with(b"BAPCLD02")
+        || data.starts_with(b"BAINST01")
         || data.starts_with(b"BAORD001")
 }
 
@@ -5044,6 +5048,19 @@ fn lower_impl(
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
             }
+            ObjectType::PointCloud => {
+                if let Some(geometry) = pointcloud_instances::prepare_instance_cloud(
+                    blend,
+                    namespace,
+                    &mut scene,
+                    &objects,
+                    membership.as_ref(),
+                    &mut bindings,
+                    o,
+                ) {
+                    entity.geometry = geometry;
+                }
+            }
             ObjectType::GreasePencil if o.data != 0 => {
                 crate::dom::render::grease_pencil_warnings(blend, o, frame.floor() as i32, &mut warnings);
             }
@@ -5855,6 +5872,7 @@ fn lower_impl(
         &hair_cages,
         &mut warnings,
     )?;
+    pointcloud_instances::stage(blend, namespace, &mut scene, &objects)?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
     surface::shader_hair::stage_attributes(blend,&mut scene,&objects,&|old|key(b"OB",old),&evaluated_hair)?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
@@ -6933,6 +6951,320 @@ fn studio_patches(file: &Blend<'_>, settings: &serde_json::Value) -> Result<Vec<
     Ok(patches)
 }
 
+/// Sample target world matrices without building a scene snapshot.
+pub fn sample_object_world_matrices(
+    blend: &Blend<'_>,
+    dir: &Path,
+    targets: &[u64],
+    frames: &[f32],
+) -> Vec<Option<Vec<Mat4>>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let membership = source_scene(blend).and_then(members);
+    let in_scene = |old: u64| membership.as_ref().is_none_or(|ids| ids.contains(&old));
+
+    let mut closure = HashSet::new();
+    let mut stack = Vec::with_capacity(targets.len());
+    for &old in targets {
+        if in_scene(old) && closure.insert(old) {
+            stack.push(old);
+        }
+    }
+    let mut needed_rigs = BTreeSet::new();
+    let mut needs_constraints = false;
+    let mut vertex_parents = BTreeSet::new();
+    let mut any_action = false;
+    while let Some(old) = stack.pop() {
+        let Some(raw) = blend.get(old) else {
+            continue;
+        };
+        if raw.ty() != "Object" {
+            continue;
+        }
+        if !any_action
+            && let Some(data) = ba_anim::action::anim_data(raw)
+            && (data.action != 0 || !data.tracks.is_empty())
+        {
+            any_action = true;
+        }
+        let parent = raw.ptr("parent");
+        if parent != 0 {
+            let partype = raw.int("partype") & 15;
+            if partype == 7 && !raw.string("parsubstr").is_empty() {
+                needs_constraints = true;
+                needed_rigs.insert(parent);
+            } else if matches!(partype, 5 | 6) {
+                vertex_parents.insert(parent);
+            }
+            if closure.insert(parent) {
+                stack.push(parent);
+            }
+        }
+        if raw.ptr("constraints.first") != 0 {
+            needs_constraints = true;
+            if let Some(list) = constraints::constraint_targets(raw, source_scene(blend)) {
+                for target in list {
+                    if target != 0 && closure.insert(target) {
+                        stack.push(target);
+                    }
+                }
+            }
+            for con in raw.list("constraints") {
+                if let Some(data) = con.follow("data")
+                    && !data.string("subtarget").is_empty()
+                    && data.ptr("tar") != 0
+                {
+                    let tar = data.ptr("tar");
+                    needed_rigs.insert(tar);
+                    if closure.insert(tar) {
+                        stack.push(tar);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut base_objects = Vec::with_capacity(closure.len());
+    for &old in &closure {
+        if let Some(obj) = blend.object(old) {
+            base_objects.push(obj);
+        }
+    }
+    let present: HashSet<u64> = base_objects
+        .iter()
+        .map(|o| o.old)
+        .filter(|&old| in_scene(old))
+        .collect();
+    let mut results: Vec<Option<Vec<Mat4>>> = targets
+        .iter()
+        .map(|old| {
+            present
+                .contains(old)
+                .then(|| Vec::with_capacity(frames.len()))
+        })
+        .collect();
+    if frames.is_empty() || present.is_empty() {
+        return results;
+    }
+
+    let owned_actions = any_action.then(|| {
+        let actions: Vec<_> = blend.actions().collect();
+        let stacks = ba_anim::fmodifier::stacks(blend, &actions);
+        (actions, stacks)
+    });
+    let cached_actions = owned_actions
+        .as_ref()
+        .map(|(actions, stacks)| (actions.as_slice(), stacks));
+
+    let bone_rigs = rigs::BoneRigs::prepare(blend, dir, &base_objects, &needed_rigs);
+
+    // Pre-fetch static or actor-driven parent vertices only when vertex parenting
+    // is actually used in the target closure.
+    let mut static_parent_verts: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
+    let mut dynamic_parent_verts: HashSet<u64> = HashSet::new();
+    let mut actor_parent_ids: Vec<u64> = Vec::new();
+    for &parent in &vertex_parents {
+        let Some(raw) = blend.get(parent) else {
+            continue;
+        };
+        let is_actor = crate::dom::frame_data::binding(raw).is_some()
+            || (raw.ptr("parent") != 0
+                && blend
+                    .get(raw.ptr("parent"))
+                    .is_some_and(|p| crate::dom::frame_data::binding(p).is_some()));
+        if is_actor {
+            actor_parent_ids.push(parent);
+            continue;
+        }
+        let Some(obj) = base_objects.iter().find(|o| o.old == parent) else {
+            continue;
+        };
+        if obj.ty != ObjectType::Mesh || obj.data == 0 {
+            continue;
+        }
+        let has_mods = obj
+            .modifiers
+            .iter()
+            .any(|m| eval::modifier_visible(blend, m) && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM");
+        let has_keys = blend
+            .get(object_mesh_data_old(blend, obj))
+            .is_some_and(|v| v.ptr("key") != 0);
+        if has_mods || has_keys {
+            dynamic_parent_verts.insert(parent);
+        } else if let Ok(mesh) = blend.mesh(object_mesh_data_old(blend, obj)) {
+            static_parent_verts.insert(parent, mesh.positions);
+        }
+    }
+    let actor_samples = if actor_parent_ids.is_empty() {
+        Vec::new()
+    } else {
+        crate::dom::frame_data::sample_targets(blend, &actor_parent_ids, frames).unwrap_or_default()
+    };
+
+    let temp_id = |old: u64| -> Id {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&old.to_le_bytes());
+        id[8] = 0x43;
+        id
+    };
+    let normalize_affine = |object: &Object| -> graph::Affine {
+        let mut t = world_transform(object);
+        if matrix(t).determinant() == 0. {
+            t = graph::IDENTITY;
+            for i in 0..3 {
+                t[i * 4 + 3] = object.matrix_world[3][i];
+            }
+        }
+        t
+    };
+
+    let mut worlds: HashMap<u64, Mat4> = HashMap::with_capacity(base_objects.len());
+    let mut warnings = Vec::new();
+    let bone_targets: Vec<u64> = needed_rigs.iter().copied().collect();
+    for (frame_idx, &frame) in frames.iter().enumerate() {
+        let mut objects = base_objects.clone();
+        let influences =
+            animation::sample_actions(blend, &mut objects, frame, &mut warnings, None, cached_actions);
+        warnings.clear();
+        worlds.clear();
+        if needs_constraints {
+            let sampled_bones = crate::dom::frame_data::sample_bones_for(blend, &bone_targets, frame);
+            let poses = bone_rigs.evaluate(blend, dir, &objects, frame, &sampled_bones);
+            let mut probe = Scene::default();
+            let whole = frame.floor();
+            probe.frame = whole as i32;
+            probe.subframe = frame - whole;
+            for object in &objects {
+                if !in_scene(object.old) {
+                    continue;
+                }
+                let id = temp_id(object.old);
+                let mut entity = Entity::new(id);
+                entity.transform = normalize_affine(object);
+                probe.entities.insert(id, entity);
+            }
+            constraints::solve_with_previous(blend, dir, &mut probe, &poses, &influences, &temp_id, &mut Vec::new(), None, Some(&objects));
+            for object in &objects {
+                if let Some(entity) = probe.entities.get(&temp_id(object.old)) {
+                    worlds.insert(object.old, matrix(entity.transform));
+                }
+            }
+        } else {
+            for object in &objects {
+                if in_scene(object.old) {
+                    worlds.insert(object.old, matrix(normalize_affine(object)));
+                }
+            }
+        }
+
+        if !vertex_parents.is_empty() {
+            let mut eval_verts: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
+            for &parent in &dynamic_parent_verts {
+                if let Ok(mesh) = evaluate_polygon_mesh_at(blend, dir, parent, Some(frame), &mut Vec::new()) {
+                    eval_verts.insert(parent, mesh.positions);
+                }
+            }
+            let actor_frame = actor_samples.get(frame_idx);
+            for object in &objects {
+                let Some(raw) = blend.get(object.old) else {
+                    continue;
+                };
+                let partype = raw.int("partype") & 15;
+                if !matches!(partype, 5 | 6) {
+                    continue;
+                }
+                let parent = raw.ptr("parent");
+                let verts: Option<&[[f32; 3]]> = actor_frame
+                    .and_then(|s| s.get(&parent))
+                    .map(|v| v.as_slice())
+                    .or_else(|| eval_verts.get(&parent).map(Vec::as_slice))
+                    .or_else(|| static_parent_verts.get(&parent).map(Vec::as_slice));
+                let (Some(verts), Some(&par_world), Some(parent_local)) = (
+                    verts,
+                    worlds.get(&parent),
+                    animation::parent_local(blend, raw, frame),
+                ) else {
+                    continue;
+                };
+                let get_v = |idx: i64| -> Option<Vec3> {
+                    usize::try_from(idx)
+                        .ok()
+                        .and_then(|i| verts.get(i))
+                        .copied()
+                        .map(Vec3::from)
+                };
+                let parmat = if partype == 5 {
+                    let Some(v1) = get_v(raw.int("par1")) else {
+                        continue;
+                    };
+                    Mat4::from_translation(par_world.transform_point3(v1))
+                } else {
+                    let (Some(v1), Some(v2), Some(v3)) = (
+                        get_v(raw.int("par1")),
+                        get_v(raw.int("par2")),
+                        get_v(raw.int("par3")),
+                    ) else {
+                        continue;
+                    };
+                    let q = tri_to_quat(v1, v2, v3);
+                    let mut local_tri = Mat4::from_quat(q);
+                    local_tri.w_axis = ((v1 + v2 + v3) / 3.0).extend(1.0);
+                    par_world * local_tri
+                };
+                let solved = parmat * parent_local;
+                if solved.is_finite() && solved.determinant() != 0.0 {
+                    worlds.insert(object.old, solved);
+                }
+            }
+        }
+
+        for (&old, slot) in targets.iter().zip(results.iter_mut()) {
+            if let Some(out) = slot
+                && let Some(&m) = worlds.get(&old)
+            {
+                out.push(m);
+            }
+        }
+    }
+    results
+}
+
+/// Fast batch evaluation of a modifier-free mesh object's shape-key vertex
+/// positions across `frames` without evaluating unrelated scene rigs or
+/// re-parsing the mesh and shape-key blocks on every frame.
+pub fn sample_shape_key_positions(
+    blend: &Blend<'_>,
+    object_old: u64,
+    frames: &[f32],
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    let owner = blend
+        .objects()
+        .find(|o| o.old == object_old)
+        .context("missing object")?;
+    if owner.ty != ObjectType::Mesh || owner.data == 0 {
+        anyhow::bail!("the object has no mesh");
+    }
+    let mesh = blend.mesh(object_mesh_data_old(blend, &owner))?;
+    shapes::positions_batch_for_object(blend, owner.old, &mesh, frames)
+}
+
+/// Evaluate the object's polygon mesh at a frame without editing the scene.
+pub fn evaluate_polygon_mesh_at(
+    blend: &Blend<'_>,
+    dir: &Path,
+    object_old: u64,
+    frame_override: Option<f32>,
+    warnings: &mut Vec<String>,
+) -> Result<ba_blend::mesh::Mesh> {
+    let frame = frame_override.unwrap_or_else(|| {
+        source_scene(blend)
+            .and_then(|scene| scene.field("r"))
+            .map_or(1.0, |r| r.int("cfra") as f32 + r.float("subframe"))
+    });
+    evaluate_polygon_mesh_with_options(blend, dir, object_old, frame, false, warnings, true, |_| true, None)
+}
+
 /// Evaluate a single mesh object's active modifier stack and return its
 /// evaluated polygon mesh (preserving quads/ngons and attributes before BSG1
 /// triangulation). Says why when the object is not a mesh or its stack cannot
@@ -6958,7 +7290,7 @@ pub(crate) fn evaluate_polygon_mesh_filtered(
     let frame = source
         .and_then(|sc| sc.field("r"))
         .map_or(1.0, |r| r.int("cfra") as f32 + r.float("subframe"));
-    evaluate_polygon_mesh_at(blend, dir, object_old, frame, false, warnings, shapes, filter, None)
+    evaluate_polygon_mesh_with_options(blend, dir, object_old, frame, false, warnings, shapes, filter, None)
 }
 
 fn is_local_subdivision(owner: &Object) -> bool {
@@ -7111,7 +7443,7 @@ struct PolygonInputs {
     frame: f32,
 }
 
-fn evaluate_polygon_mesh_at(
+fn evaluate_polygon_mesh_with_options(
     blend: &Blend<'_>,
     dir: &Path,
     object_old: u64,

@@ -30,6 +30,7 @@ enum {
  * Outputs must be writable and must not overlap inputs or other outputs. */
 /* Borrowed error text, valid until next Baku status call on this thread. */
 const char *ba_last_error(void);
+void ba_set_last_error(const uint8_t *msg, size_t len);
 
 /* Owned binary buffer allocated by Baku. Release with ba_bytes_free.
  * Zero-initialized {NULL, 0, 0} is valid and freeing it is a no-op. */
@@ -289,9 +290,16 @@ typedef struct {
 BaStatus ba_scene_fluid(BaScene, const char *preset, uint32_t material,
                         const BaJet *, const BaLiquidLook *, const BaCollider *obstacles,
                         size_t count, uint32_t particles_per_cell, float jitter);
+enum {
+  BA_OBSTACLE_STICKY = 1,
+  BA_OBSTACLE_KIND_MASK = 0xff << 8,
+  BA_OBSTACLE_STATIC = 0,
+  BA_OBSTACLE_DEFORMING_MESH = 1 << 8,
+  BA_OBSTACLE_ACTOR = 2 << 8
+};
 typedef struct {
   BaScene scene;
-  uint32_t id, sticky;
+  uint32_t id, sticky; /* bit 0: sticky; bits 8..15: BA_OBSTACLE_* kind */
   float center[3], half_extents[3];
   float adhesion, friction; /* negative inherits domain default */
 } BaObstacle;
@@ -1190,6 +1198,30 @@ BaStatus ba_scene_smoke_ex(BaScene scene, const BaSmokeEx *cfg, const BaGasEmitt
                            size_t emitter_count, const uint32_t *colliders, size_t collider_count,
                            uint32_t *out_id);
 BaStatus ba_scene_set_color_config(BaScene scene, const BaColorConfig *cfg);
+/* The curves of the colour management, as Blender's use_curve_mapping: they act on
+ * scene-linear colour, before exposure and view transform. Part of the scene like the view:
+ * every render and export uses them, and a saved file keeps them. Off unless set. */
+typedef struct {
+  float x, y;
+  uint32_t handle; /* BA_CURVE_AUTO bends smoothly, _AUTO_CLAMPED without overshoot, _VECTOR is straight */
+} BaCurvePoint;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaViewCurves) */
+  /* BA_TONE_STANDARD: each channel through its own curve and then the combined one, which
+   * may change the hue. BA_TONE_FILMLIKE: the combined curve alone, keeping the hue. */
+  uint32_t tone;
+  uint32_t extend;    /* past the ends: BA_CURVE_EXTRAPOLATED goes on straight, _HORIZONTAL level */
+  uint32_t counts[4]; /* points of the red, green, blue and combined curve; 0 changes nothing */
+  /* What the curves see as 0 and 1. White lies above black. */
+  float black_level[3], white_level[3];
+} BaViewCurves;
+enum { BA_TONE_STANDARD = 0, BA_TONE_FILMLIKE = 1 };
+enum { BA_CURVE_EXTRAPOLATED = 0, BA_CURVE_HORIZONTAL = 1 };
+enum { BA_CURVE_AUTO = 0, BA_CURVE_AUTO_CLAMPED = 1, BA_CURVE_VECTOR = 2 };
+/* points holds all four curves one after the other, each from left to right; they may lie
+ * outside 0 to 1. Null curves turn them off again. */
+BaStatus ba_scene_set_view_curves(BaScene scene, const BaViewCurves *curves,
+                                  const BaCurvePoint *points, size_t count);
 /* How far light travels and how it is sampled. Part of the scene: every render
  * and export uses it, and Baku saves it. Set struct_size, read, change, write back. */
 typedef struct {
@@ -1207,6 +1239,11 @@ enum { BA_PREFILTER_NONE = 1, BA_PREFILTER_FAST = 2, BA_PREFILTER_ACCURATE = 3 }
  * set keeps ba_last_error, so settings can be put back after a failed render. */
 BaStatus ba_scene_get_render_settings(BaScene scene, BaRenderSettings *settings);
 BaStatus ba_scene_set_render_settings(BaScene scene, const BaRenderSettings *settings);
+/* Set the thread-local scoped preview engine ("CYCLES", "", "WORKBENCH",
+ * "BLENDER_WORKBENCH", or "WIREFRAME") without mutating scene SDNA. Writes the
+ * previous tag (0=CYCLES, 1=WORKBENCH, 2=WIREFRAME) to out_prev if non-null.
+ * A successful set keeps ba_last_error. */
+BaStatus ba_scene_set_film_engine(BaScene scene, const char *engine_name, uint32_t *out_prev);
 BaStatus ba_scene_set_glare(BaScene scene, const BaGlareConfig *cfg);
 BaStatus ba_image_apply_glare(const char *in_path, const BaGlareConfig *cfg, const char *out_path);
 BaStatus ba_scene_render_exr(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
@@ -1375,7 +1412,8 @@ BaStatus ba_camera_frame_object(BaScene scene, uint32_t cam_id, uint32_t obj_id,
  * a directory named by the first 16 hex digits of the configuration's BLAKE3. */
 enum {
   BA_SNOW_SOLID_MESH = 0, BA_SNOW_SOLID_PLANE = 1, BA_SNOW_SOLID_BOX = 2,
-  BA_SNOW_SOLID_SPHERE = 3, BA_SNOW_SOLID_CAPSULE = 4, BA_SNOW_SOLID_CYLINDER = 5
+  BA_SNOW_SOLID_SPHERE = 3, BA_SNOW_SOLID_CAPSULE = 4, BA_SNOW_SOLID_CYLINDER = 5,
+  BA_SNOW_SOLID_DEFORMING_MESH = 6, BA_SNOW_SOLID_ACTOR = 7
 };
 typedef struct {
   float density, youngs, poisson, stiffening, crush, crush_hardening;
@@ -1399,6 +1437,7 @@ typedef struct {
   float undulation, undulation_scale_m, grain, clearance_m, sky_exposure;
   float wind[2];
   uint32_t material, seed, first_receiver, receiver_count;
+  float feather_m; /* outer perimeter taper width in metres; 0 disables */
   const uint32_t *holds; /* receiver_count flags; null holds on all receivers */
 } BaSnowCover;
 typedef struct {
@@ -1441,6 +1480,13 @@ BaStatus ba_scene_snow(BaScene scene, const BaSnowConfig *cfg,
 BaStatus ba_scene_snow_stats(BaScene scene, uint32_t index, BaSnowStats *stats);
 /* Impulse and angular impulse on a solid over the last solved frame. Needs measure_contact. */
 BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
+/* Per-vertex [snow_pack, snow_wet, stain_r, stain_g, stain_b, stain_a] (length-query, out may be NULL). */
+BaStatus ba_scene_snow_vertex_contact(BaScene scene, uint32_t index, uint32_t solid,
+                                      float *out, size_t cap, size_t *out_len);
+/* Solve through frame and write snow_pack, snow_wet, snow_stain point attributes onto tracked solids. */
+BaStatus ba_scene_snow_apply_contact(BaScene scene, uint32_t index, uint32_t frame);
+/* Return (or create) the shared built-in "Snow.Look" Cycles material for static terrain/props. */
+BaStatus ba_scene_snow_look(BaScene scene, uint32_t *out);
 BaStatus ba_snow_material(const char *name, BaSnowMaterial *out);
 /* Two-way GPU snow <-> liquid coupling. Auto-enabled when overlapping snow and liquid coexist;
  * pass null to restore smart defaults or set enabled = 0 to disable with zero overhead. */
@@ -1557,7 +1603,12 @@ BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name);
  * SI units. Lists are spans of two shared pools, weights and indices. */
 enum { BA_GARMENT_REST_MESH = 0, BA_GARMENT_REST_POSE = 1, BA_GARMENT_REST_UV = 2 };
 enum { BA_GARMENT_FOLDS_AUTO = 0, BA_GARMENT_FOLDS_FLAT = 1, BA_GARMENT_FOLDS_SHAPE = 2 };
-enum { BA_GARMENT_ZONE_PIN = 0, BA_GARMENT_ZONE_ELASTIC = 1, BA_GARMENT_ZONE_STIFFEN = 2 };
+enum {
+  BA_GARMENT_ZONE_PIN = 0,
+  BA_GARMENT_ZONE_ELASTIC = 1,
+  BA_GARMENT_ZONE_STIFFEN = 2,
+  BA_GARMENT_ZONE_PIN_STIFFNESS = 3 /* value[0] in N/m (INFINITY = hard pin) */
+};
 typedef struct {
   float kg_m2, stretch[2], shear, poisson, max_stretch[2]; /* warp, weft; N/m */
   float bend[3], bend_hardening; /* warp, weft, bias; N m */
@@ -1567,13 +1618,16 @@ typedef struct {
   float drag, skin_drag, lift;
 } BaGarmentMaterial;
 typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentConfig) */
   float fps, gravity[3], air_density, damping;
   uint32_t substeps; /* 0 picks them from the speed and the mesh */
   uint32_t self_collision;
   uint32_t settle_frames; /* solved before frame 0 with everything held still */
   uint32_t last_frame;
+  uint32_t timeout_ms; /* 0 = default (30 s), UINT32_MAX = no deadline */
 } BaGarmentConfig;
 typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarment) */
   uint32_t id, material, layer; /* a higher layer stays outside every lower one */
   uint32_t rest;  /* the modelled mesh, the pose at frame 0 or the UV map as pattern */
   uint32_t folds; /* AUTO is FLAT for a UV pattern, else SHAPE */
@@ -1581,7 +1635,24 @@ typedef struct {
   float uv_scale[2]; /* metres per UV unit; 0, 0 matches the area of the mesh */
   uint32_t smooth;   /* smooth normals instead of the modelled ones */
   uint32_t first_face_material, face_material_count; /* indices: one per face, or none */
+  uint32_t first_face_layer, face_layer_count;       /* indices: optional layer per face */
+  uint32_t first_face_part, face_part_count;         /* indices: optional part ID per face */
 } BaGarment;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentAttachment) */
+  uint32_t garment, vertex, body, triangle;
+  float barycentric[3], offset;
+  float normal_stiffness, tangent_stiffness; /* N/m */
+} BaGarmentAttachment;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentTie) */
+  uint32_t garment_a, vertex_a, garment_b, vertex_b[2];
+  float t, rest_length, stiffness; /* t in [0, 1]; stiffness in N/m (INFINITY = rigid) */
+} BaGarmentTie;
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaGarmentCollisionPair) */
+  uint32_t part_a, part_b;
+} BaGarmentCollisionPair;
 typedef struct {
   uint32_t garment, kind;
   uint32_t group; /* line of names; UINT32_MAX uses weights, or 1 everywhere without any */
@@ -1626,11 +1697,300 @@ BaStatus ba_scene_garments(BaScene scene, const BaGarmentConfig *cfg,
                            const float *weights, size_t weight_count,
                            const uint32_t *indices, size_t index_count,
                            const char *names, const char *cache_dir, uint32_t *out);
+/* Extended garment solve adding body-triangle attachments, cross-garment ties
+ * and disabled part-collision pairs. */
+BaStatus ba_scene_garments_ex(BaScene scene, const BaGarmentConfig *cfg,
+                              const BaGarment *garments, size_t garment_count,
+                              const BaGarmentMaterial *materials, size_t material_count,
+                              const BaGarmentZone *zones, size_t zone_count,
+                              const BaGarmentSeam *seams, size_t seam_count,
+                              const BaGarmentCrease *creases, size_t crease_count,
+                              const BaGarmentChamber *chambers, size_t chamber_count,
+                              const BaGarmentBody *bodies, size_t body_count,
+                              const BaGarmentAttachment *attachments, size_t attachment_count,
+                              const BaGarmentTie *ties, size_t tie_count,
+                              const BaGarmentCollisionPair *disabled_collisions,
+                              size_t disabled_collision_count,
+                              const BaGarmentWind *wind,
+                              const float *weights, size_t weight_count,
+                              const uint32_t *indices, size_t index_count,
+                              const char *names, const char *cache_dir, uint32_t *out);
 /* Measures the frame evaluated last. */
 BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarmentStats *stats);
 /* silk_charmeuse, chiffon, cotton_poplin, knit_jersey, heavy_fleece, linen,
  * wool_suiting, heavy_denim, leather. */
 BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out);
+/* Variable-length CSR XPBD-Cosserat hair & fur dynamics, one-shot settle, and
+ * multi-layer child strand interpolation (ba-hair-gpu). */
+typedef struct BaHairGroom {
+  uint32_t struct_size;
+  uint32_t frames;
+  float fps;
+  uint32_t substeps;
+  uint32_t iterations;
+  float gravity[3];
+  float wind[3];
+  float wind_turbulence;
+  float wind_frequency;
+  float wind_speed;
+  float bend_compliance;
+  float twist_compliance;
+  float root_stiffness;
+  float stiffness_taper;
+  float damping;
+  float angular_damping;
+  float air_density;
+  float normal_drag;
+  float tangent_drag;
+  float density;
+  float margin;
+  float static_friction;
+  float kinetic_friction;
+  float cell_size;
+  float repulsion;
+  float target_density;
+  float inter_friction;
+  float clump;
+  float cohesion;
+  uint32_t settle_steps;
+  float settle_tol;
+  uint32_t double_sided;
+  /* Appended in v2 (v1 struct_size = offsetof(BaHairGroom, young_modulus) stays accepted). */
+  float young_modulus;           /* Pa; 0 = derive from bend_compliance (0.002 -> 3e9 Pa) */
+  float poisson;                 /* [0, 0.5); GJ = EI / (1 + poisson), default 0.35 */
+  uint32_t gravity_compensation; /* 1 = exact inverse-gravity rest shape from styled pose */
+  uint32_t self_contact;         /* 1 = solid segment-segment capsule-capsule contact */
+  float contact_radius;          /* m; 0 = strand radius, >0 = max(radius, contact_radius) */
+  /* Appended in v3 (v1 and v2 struct_size prefixes stay accepted). */
+  float styled_gravity[3];       /* m/s^2 in rest-pose styling frame; [0,0,0] = -Z with |gravity| (or 9.80665) */
+} BaHairGroom;
+
+#define BA_HAIR_RAW_FORCE_CPU (1u << 0)
+#define BA_HAIR_RAW_REST_ONLY (1u << 1) /* ba_hair_settle_raw: only compute out_rest_darboux */
+#define BA_HAIR_RAW_SKIN_COLLIDE (1u << 2)
+#define BA_HAIR_RAW_REQUIRE_GPU (1u << 3)
+
+#define BA_SOFT_LAYER_API 1
+#define BA_SOFT_REQUIRE_GPU 2u
+/* Scene-free tetrahedra. All positions are xyz metres. Supply nodes rest
+ * points, optional initial positions, node pins [0,1], four indices per tet,
+ * and optionally two material directions (xyz, effective axial modulus Pa)
+ * per tet. Goals: frames x nodes. Collider: (frames+1) x collider_points,
+ * starting with the initial body. Output: final nodes. force_cpu: 0 auto,
+ * 1 deterministic CPU. Input and output buffers must be disjoint. */
+typedef struct {
+  uint32_t struct_size, force_cpu;
+  size_t nodes, tetrahedra, frames, collider_points, collider_faces;
+  const float *rest, *initial, *pins;
+  const uint32_t *tets;
+  const float *reinforcement, *goals, *collider;
+  const uint32_t *triangles;
+  float gravity[3], fps, density, young, poisson, damping, friction, thickness;
+  uint32_t substeps, iterations;
+} BaSoftRawInput;
+BaStatus ba_soft_step_raw(const BaSoftRawInput *input, float *out);
+
+/* Reduced incompressible cells. xyz = two surface tangents and outward
+ * normal. Each row of loads has samples float4s (gravity minus carrier
+ * acceleration m/s^2 in that frame, elapsed seconds; first dt=0 settles).
+ * Output: count records, disjoint from input. */
+typedef struct {
+  float material[4];  /* effective depth m, shear Pa, density kg/m^3, damping ratio */
+  float envelope[4];  /* x/y extra restraint, cubic skin and -y fibre, relative to shear */
+  float reference[4]; /* modelled acceleration xyz, support/tangent stiffness */
+  float support[4];   /* garment target offset xyz m, normal contact limit m or FLT_MAX */
+} BaSoftLayer;
+typedef struct {
+  float motion[4];   /* surface offset m, relative in-plane stretch */
+  float unload[4];   /* offset to unloaded m, relative in-plane stretch */
+  float velocity[4]; /* relative speed m/s, absolute thickness stretch */
+} BaSoftResponse;
+BaStatus ba_soft_layer_raw(const BaSoftLayer *cells, size_t count, const float *loads,
+                           size_t samples, uint32_t force_cpu, BaSoftResponse *out);
+/* In-place skin transfer. points = count xyz triples; faces = triangles index triples.
+ * delta = desired motion xyz m and pressure mobility [0,1]; plane: n.x >= w
+ * (zero normal disables). region 1..count conserves flux; 0 or zero mobility
+ * leaves a point untouched. Capsules act on the given region or all if 0.
+ * Arrays must not overlap. Keeps the iterate with the least residual reached under contact. */
+typedef struct { float delta[4], plane[4]; uint32_t region; } BaSoftConstraint;
+typedef struct { float a[3], radius, b[3]; uint32_t region; } BaSoftCapsule;
+BaStatus ba_soft_skin_raw(float *points, size_t count, const uint32_t *faces, size_t triangles,
+                          const BaSoftConstraint *constraints, const BaSoftCapsule *capsules,
+                          size_t obstacles);
+
+/* Scene-free raw buffer input for ba_hair_settle_raw / ba_hair_step_raw /
+ * ba_fur_children_raw. Callable from native v2 extensions inside eval()
+ * with zero BaScene handle required. */
+typedef struct BaHairRawInput {
+  uint32_t struct_size;
+  uint32_t flags;
+  const uint32_t *offsets;            /* strand_count + 1 */
+  size_t strand_count;
+  const float *rest_positions;        /* 3 * point_count */
+  const float *initial_positions;     /* optional; 3 * point_count (warm-start) */
+  const float *initial_velocities;    /* optional; 3 * point_count (step_raw) */
+  const float *radii;                 /* optional; point_count (NULL = 35e-6 m) */
+  size_t point_count;
+  const uint32_t *clump_ids;          /* optional; strand_count */
+  const uint32_t *part_ids;           /* optional; strand_count */
+  const float *stiffness_scale;       /* optional; strand_count */
+  const float *prev_rigid;            /* optional; 7 floats [ox,oy,oz,qx,qy,qz,qw] */
+  const float *curr_rigid;            /* optional; 7 floats [ox,oy,oz,qx,qy,qz,qw] */
+  const float *skin_verts;            /* optional; 3 * skin_vert_count */
+  const float *skin_prev_verts;       /* optional; 3 * skin_vert_count */
+  size_t skin_vert_count;
+  const uint32_t *skin_tris;          /* optional; 3 * skin_tri_count */
+  size_t skin_tri_count;
+  const float *spheres;               /* optional; 4 * sphere_count */
+  size_t sphere_count;
+  const float *capsules;              /* optional; 7 * capsule_count */
+  size_t capsule_count;
+  const float *collider_verts;        /* optional; 3 * collider_vert_count */
+  const float *collider_prev_verts;   /* optional; 3 * collider_vert_count */
+  size_t collider_vert_count;
+  const uint32_t *collider_tris;      /* optional; 3 * collider_tri_count */
+  size_t collider_tri_count;
+  const uint32_t *collider_tri_flags; /* optional; collider_tri_count (bit 0 = double-sided) */
+  /* Appended in v2 (v1 struct_size = offsetof(BaHairRawInput, rest_darboux) stays accepted).
+   * edge_count = point_count - strand_count. */
+  const float *rest_darboux;          /* optional; 3 * edge_count precomputed zero-gravity Darboux vectors */
+  const float *initial_orientations;  /* optional; 4 * edge_count [qx,qy,qz,qw] edge material frames (twist) */
+  float *out_orientations;            /* optional; 4 * edge_count [qx,qy,qz,qw] written on settle/step */
+  float *out_rest_darboux;            /* optional; 3 * edge_count written with (contact-aware) rest_darboux */
+} BaHairRawInput;
+
+/* Host-allocated output of ba_fur_children_raw; release with ba_fur_children_raw_free. */
+typedef struct BaFurChildrenRaw {
+  uint32_t *offsets;   /* strand_count + 1 */
+  float *points;       /* 3 * point_count */
+  float *radii;        /* point_count */
+  float *surface_uv;   /* 2 * strand_count */
+  uint32_t *layer_ids; /* strand_count */
+  float *random;       /* strand_count */
+  size_t strand_count;
+  size_t point_count;
+} BaFurChildrenRaw;
+
+typedef struct BaHairSettleStats {
+  uint32_t steps;
+  uint32_t converged;
+  float max_disp;
+  float peak_strain;
+  float max_penetration;
+  float elapsed_ms;
+} BaHairSettleStats;
+
+/* kind: 0 = undercoat, 1 = guard, 2 = whisker (single-guide exact), 3 = hair. */
+typedef struct BaFurLayer {
+  uint32_t kind;
+  uint32_t count;
+  uint32_t segments;
+  uint32_t max_guides;
+  float length_scale;
+  float length_jitter;
+  float root_radius;
+  float tip_radius;
+  float taper_power;
+  float clump;
+  float clump_power;
+  float curl_amplitude;
+  float curl_frequency;
+  float kink_amplitude;
+  float kink_frequency;
+  float frizz;
+  uint64_t seed;
+} BaFurLayer;
+
+BaStatus ba_scene_hair_groom(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                             uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                             const float *capsules, size_t capsule_count,
+                             const uint32_t *collider_meshes, size_t mesh_count);
+BaStatus ba_scene_hair_settle(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                              uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                              const float *capsules, size_t capsule_count,
+                              const uint32_t *collider_meshes, size_t mesh_count,
+                              BaHairSettleStats *out_stats);
+BaStatus ba_scene_fur_children(BaScene scene, uint32_t guides_id, uint32_t skin_mesh_id,
+                               uint32_t material_id, const char *name,
+                               const BaFurLayer *layers, size_t layer_count,
+                               const float *density_weights, size_t density_count,
+                               const uint32_t *part_ids, size_t part_count, uint32_t *out_id);
+BaStatus ba_scene_hair_groom_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                const float *capsules, size_t capsule_count,
+                                const uint32_t *collider_meshes, size_t mesh_count,
+                                const float *initial_positions, size_t initial_point_count);
+BaStatus ba_scene_hair_settle_ex(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                 uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                 const float *capsules, size_t capsule_count,
+                                 const uint32_t *collider_meshes, size_t mesh_count,
+                                 const float *initial_positions, size_t initial_point_count,
+                                 BaHairSettleStats *out_stats);
+BaStatus ba_hair_settle_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                            float *out_positions, BaHairSettleStats *out_stats);
+BaStatus ba_hair_step_raw(const BaHairGroom *cfg, const BaHairRawInput *input,
+                          float *out_positions, float *out_velocities,
+                          BaHairSettleStats *out_stats);
+BaStatus ba_fur_children_raw(const BaHairRawInput *input, const float *skin_uvs,
+                             const BaFurLayer *layers, size_t layer_count,
+                             const float *density_weights, size_t density_count,
+                             const uint32_t *part_ids, size_t part_count,
+                             BaFurChildrenRaw *out);
+BaStatus ba_fur_children_raw_free(BaFurChildrenRaw *out);
+
+#define BA_CLOTH_RAW_SELF_COLLIDE 1u
+#define BA_CLOTH_RAW_FLAT_BEND 2u
+typedef struct BaClothRawInput {
+  uint32_t struct_size;
+  uint32_t flags;
+  const float *rest_positions;
+  const float *initial_positions;
+  size_t vert_count;
+  const uint32_t *tris;
+  size_t tri_count;
+  const float *pins;
+  const float *target_positions;
+  const float *collider_verts;
+  size_t collider_vert_count;
+  const uint32_t *collider_tris;
+  size_t collider_tri_count;
+  const uint32_t *layer_ids;
+  float stiffness;
+  float bend_stiffness;
+  float damping;
+  float gravity[3];
+  float thickness;
+  float friction;
+  float mass;
+  uint32_t substeps;
+  uint32_t settle_steps;
+  float settle_tol;
+  float dt;
+  const char *material_name;
+} BaClothRawInput;
+typedef struct BaClothBendHinge {
+  float origin[3];
+  float axis[3];
+  float limb_dir[3];
+  float bend_rad;
+  float radius;
+  float span;
+  float amplitude;
+  float frequency;
+  float sharpness;
+} BaClothBendHinge;
+BaStatus ba_cloth_settle_raw(const BaClothRawInput *input, float *out_positions,
+                             float *out_folds);
+BaStatus ba_cloth_folds_raw(const float *rest_pos, const float *posed_pos, size_t vert_count,
+                            const uint32_t *tris, size_t tri_count,
+                            const BaClothBendHinge *hinges, size_t hinge_count,
+                            float *out_pos, float *out_slack);
+BaStatus ba_hair_clamp_raw(const uint32_t *offsets, size_t strand_count, const float *positions,
+                           const float *radii, size_t point_count,
+                           const float *skin_verts, size_t skin_vert_count,
+                           const uint32_t *skin_tris, size_t skin_tri_count,
+                           float clearance, float max_depth, uint32_t flags,
+                           float *out_positions, uint32_t *out_lifted);
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -1652,6 +2012,12 @@ BaStatus ba_curves_set_attribute(BaScene scene, uint32_t id, const char *name, u
 /* Every strand in the scene: 0 rounded ribbon (default), 1 round tube, 2 linear tube.
  * subdivisions 0..24 refine ribbons (default 2). */
 BaStatus ba_scene_curves_shape(BaScene scene, uint32_t shape, uint32_t subdivisions);
+
+/* Extension actor flags (native extension ABI v3 registration) and eval input flags. */
+#define BA_EXT_ACTOR_PLACED 2u
+#define BA_EXT_ACTOR_RIG 4u
+#define BA_EXT_ACTOR_HEARS_HIDDEN 8u
+#define BA_INPUTS_PLACED 1u
 
 /* Extension actors. An actor is an object (created as an empty when missing)
  * bound to an evaluator. Its meshes and curves become child objects named
@@ -1699,7 +2065,7 @@ BaStatus ba_actor_channel_clear(BaScene scene, const char *entity, const char *n
 
 /* Absolute UTF-8 package root of a loaded extension. */
 BaStatus ba_ext_root(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len);
-/* Packed BLB1 listing of an extension's presets (see ba_ext_v2.h). */
+/* Packed BLB1 listing of an extension's presets. */
 BaStatus ba_ext_library(const char *library_id, uint8_t *out, size_t cap, size_t *out_len);
 enum { BA_APPLY_KEY = 1 };
 /* Apply one preset. With BA_APPLY_KEY its channels are keyed at frame,
@@ -1707,7 +2073,7 @@ enum { BA_APPLY_KEY = 1 };
 BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_id,
                         const char *item_id, float frame, uint32_t flags);
 
-/* Simulate the parts that carry a SIM1 record (ba_ext_v2.h) from first to last
+/* Simulate the parts that carry a SIM1 record from first to last
  * and play the result back from then on, at any frame and inside a shutter. The
  * parts collide with the actor's COLLIDER meshes. Frames outside the range hold
  * its ends. Needs a GPU and runs to completion; the scene keeps its frame.
@@ -1736,6 +2102,81 @@ BaStatus ba_actor_bake(BaScene scene, const char *entity, const BaActorBake *opt
 /* Back to the evaluator's own motion. The file stays, so undo works. */
 BaStatus ba_actor_bake_clear(BaScene scene, const char *entity);
 BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out);
+
+/* Generic implicit rods, chains, attached rigid bodies, joints & layered contact (CPU). */
+typedef uint64_t BaLinks;
+enum { BA_LINK_WORLD = 0, BA_LINK_NODE = 1, BA_LINK_BODY = 2, BA_LINK_SURFACE = 3 };
+enum { BA_JOINT_POINT = 0, BA_JOINT_HINGE = 1, BA_JOINT_WELD = 2, BA_JOINT_CONE = 3 };
+typedef struct {
+  uint32_t first, count, closed, collide; /* collide: group bits */
+  float radius, half_width, bridge;       /* m; bridge 0 = radius */
+  float kg_m, stretch_n, bend, bend_flat, twist; /* kg/m, N, N m2 */
+  float friction[2], damping;             /* [static, kinetic] (geometric mean w/ collider), 1/s */
+  int32_t layer;                          /* outside layers <= layer, inside higher layers */
+} BaLinksRod;                             /* 64 bytes */
+typedef struct {
+  float mass, com[3], inertia[6];         /* inertia about com: ixx, iyy, izz, ixy, ixz, iyz */
+  uint32_t first_point, point_count, collide;
+  int32_t layer;
+  float friction[2], damping[2], radius;  /* damping: [linear, angular] 1/s */
+  uint32_t kinematic;
+} BaLinksBody;                            /* 80 bytes */
+typedef struct {
+  uint32_t kind, a_kind, a, b_kind, b;
+  float a_at[3], b_at[3], a_axis[3], b_axis[3]; /* SURFACE: barycentric [u,v,w] */
+  float limit[2], compliance, damping;    /* hinge limit [min,max] rad, active when min < max */
+} BaLinksJoint;                           /* 84 bytes */
+typedef struct {
+  uint32_t a, b;
+  float friction[2];
+} BaLinksPair;                            /* 16 bytes */
+typedef struct {
+  uint32_t first_vertex, vertex_count, first_triangle, triangle_count;
+  uint32_t group;
+  int32_t layer;
+  float thickness, friction, depth;
+  uint32_t face_groups;                   /* first entry in face_groups, or UINT32_MAX */
+} BaLinksCollider;                        /* 40 bytes */
+typedef struct {
+  uint32_t struct_size, substeps, settle; /* settle: 0=step, 1=solve to rest, >1=max steps */
+  float dt, gravity[3], wind[3];
+} BaLinksStep;                            /* 40 bytes */
+typedef struct {
+  uint32_t struct_size, substeps, solves, contacts;
+  float stretch, penetration, speed, ms;
+} BaLinksStats;                           /* 32 bytes */
+
+/* Triangle indices reference the global `vertices` array within [first_vertex, first_vertex+vertex_count). */
+BaStatus ba_links_new(const float *nodes, size_t node_count,
+                      const BaLinksRod *rods, size_t rod_count,
+                      const BaLinksBody *bodies, size_t body_count,
+                      const float *body_points, size_t body_point_count,
+                      const BaLinksJoint *joints, size_t joint_count,
+                      const BaLinksCollider *colliders, size_t collider_count,
+                      const uint32_t *triangles, size_t triangle_count,
+                      const uint32_t *face_groups, size_t face_group_count,
+                      BaLinks *out);
+BaStatus ba_links_pose(BaLinks links, const float *nodes, size_t node_count,
+                       const float *poses, size_t pose_count); /* xyz + xyzw, at rest */
+BaStatus ba_links_speed(BaLinks links, const float *speeds, size_t body_count);
+BaStatus ba_links_pairs(BaLinks links, const BaLinksPair *pairs, size_t pair_count);
+BaStatus ba_links_step(BaLinks links, const BaLinksStep *step,
+                       const float *vertices, size_t vertex_count,
+                       const float *targets, size_t target_count, /* row-major 3x4 per WORLD target */
+                       BaLinksStats *stats);
+BaStatus ba_links_read(BaLinks links, float *nodes, size_t node_count,
+                       float *node_quats, size_t quat_count,
+                       float *poses, size_t pose_count); /* xyz + xyzw */
+BaStatus ba_links_free(BaLinks links);
+
+typedef struct BaBoneDef {
+  uint32_t name_off;
+  uint32_t name_len;
+  int32_t parent;
+  float head[3];
+  float tail[3];
+  float roll;
+} BaBoneDef;
 
 typedef struct BaHostApi {
   uint32_t abi_version;
@@ -2203,9 +2644,134 @@ typedef struct BaHostApi {
                         uint32_t *face_offsets, uint32_t *corner_points,
                         uint32_t *face_materials, uint8_t *face_flat, uint32_t *triangles,
                         uint32_t *triangle_faces, uint32_t *sharp_edges);
+  BaStatus (*scene_set_view_curves)(BaScene scene, const BaViewCurves *curves,
+                                    const BaCurvePoint *points, size_t count);
+  BaStatus (*links_new)(const float *nodes, size_t node_count,
+                        const BaLinksRod *rods, size_t rod_count,
+                        const BaLinksBody *bodies, size_t body_count,
+                        const float *body_points, size_t body_point_count,
+                        const BaLinksJoint *joints, size_t joint_count,
+                        const BaLinksCollider *colliders, size_t collider_count,
+                        const uint32_t *triangles, size_t triangle_count,
+                        const uint32_t *face_groups, size_t face_group_count,
+                        BaLinks *out);
+  BaStatus (*links_pose)(BaLinks links, const float *nodes, size_t node_count,
+                         const float *poses, size_t pose_count);
+  BaStatus (*links_step)(BaLinks links, const BaLinksStep *step,
+                         const float *vertices, size_t vertex_count,
+                         const float *targets, size_t target_count,
+                         BaLinksStats *stats);
+  BaStatus (*links_read)(BaLinks links, float *nodes, size_t node_count,
+                         float *node_quats, size_t quat_count,
+                         float *poses, size_t pose_count);
+  BaStatus (*links_free)(BaLinks links);
+  BaStatus (*scene_set_film_engine)(BaScene scene, const char *engine_name, uint32_t *out_prev);
+  BaStatus (*scene_garments_ex)(BaScene scene, const BaGarmentConfig *cfg,
+                                const BaGarment *garments, size_t garment_count,
+                                const BaGarmentMaterial *materials, size_t material_count,
+                                const BaGarmentZone *zones, size_t zone_count,
+                                const BaGarmentSeam *seams, size_t seam_count,
+                                const BaGarmentCrease *creases, size_t crease_count,
+                                const BaGarmentChamber *chambers, size_t chamber_count,
+                                const BaGarmentBody *bodies, size_t body_count,
+                                const BaGarmentAttachment *attachments, size_t attachment_count,
+                                const BaGarmentTie *ties, size_t tie_count,
+                                const BaGarmentCollisionPair *disabled_collisions,
+                                size_t disabled_collision_count,
+                                const BaGarmentWind *wind,
+                                const float *weights, size_t weight_count,
+                                const uint32_t *indices, size_t index_count,
+                                const char *names, const char *cache_dir, uint32_t *out);
+  BaStatus (*scene_hair_groom)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                               uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                               const float *capsules, size_t capsule_count,
+                               const uint32_t *collider_meshes, size_t mesh_count);
+  BaStatus (*scene_hair_settle)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                const float *capsules, size_t capsule_count,
+                                const uint32_t *collider_meshes, size_t mesh_count,
+                                BaHairSettleStats *out_stats);
+  BaStatus (*scene_fur_children)(BaScene scene, uint32_t guides_id, uint32_t skin_mesh_id,
+                                 uint32_t material_id, const char *name,
+                                 const BaFurLayer *layers, size_t layer_count,
+                                 const float *density_weights, size_t density_count,
+                                 const uint32_t *part_ids, size_t part_count, uint32_t *out_id);
+  BaStatus (*scene_hair_groom_ex)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                  uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                  const float *capsules, size_t capsule_count,
+                                  const uint32_t *collider_meshes, size_t mesh_count,
+                                  const float *initial_positions, size_t initial_point_count);
+  BaStatus (*scene_hair_settle_ex)(BaScene scene, uint32_t id, const BaHairGroom *cfg,
+                                   uint32_t skin_mesh_id, const float *spheres, size_t sphere_count,
+                                   const float *capsules, size_t capsule_count,
+                                   const uint32_t *collider_meshes, size_t mesh_count,
+                                   const float *initial_positions, size_t initial_point_count,
+                                   BaHairSettleStats *out_stats);
+  BaStatus (*hair_settle_raw)(const BaHairGroom *cfg, const BaHairRawInput *input,
+                              float *out_positions, BaHairSettleStats *out_stats);
+  BaStatus (*hair_step_raw)(const BaHairGroom *cfg, const BaHairRawInput *input,
+                            float *out_positions, float *out_velocities,
+                            BaHairSettleStats *out_stats);
+  BaStatus (*fur_children_raw)(const BaHairRawInput *input, const float *skin_uvs,
+                               const BaFurLayer *layers, size_t layer_count,
+                               const float *density_weights, size_t density_count,
+                               const uint32_t *part_ids, size_t part_count,
+                               BaFurChildrenRaw *out);
+  BaStatus (*fur_children_raw_free)(BaFurChildrenRaw *out);
+  BaStatus (*soft_step_raw)(const BaSoftRawInput *input, float *out);
+  BaStatus (*soft_layer_raw)(const BaSoftLayer *cells, size_t count, const float *loads,
+                             size_t samples, uint32_t force_cpu, BaSoftResponse *out);
+  BaStatus (*soft_skin_raw)(float *points, size_t count, const uint32_t *faces, size_t triangles,
+                            const BaSoftConstraint *constraints, const BaSoftCapsule *capsules,
+                            size_t obstacles);
+  BaStatus (*scene_snow_look)(BaScene scene, uint32_t *out);
+  void (*set_last_error)(const uint8_t *msg, size_t len);
+  BaStatus (*scene_snow_vertex_contact)(BaScene scene, uint32_t index, uint32_t solid,
+                                        float *out, size_t cap, size_t *out_len);
+  BaStatus (*scene_snow_apply_contact)(BaScene scene, uint32_t index, uint32_t frame);
+  BaStatus (*cloth_settle_raw)(const BaClothRawInput *input, float *out_positions,
+                               float *out_folds);
+  BaStatus (*cloth_folds_raw)(const float *rest_pos, const float *posed_pos, size_t vert_count,
+                              const uint32_t *tris, size_t tri_count,
+                              const BaClothBendHinge *hinges, size_t hinge_count,
+                              float *out_pos, float *out_slack);
+  BaStatus (*hair_clamp_raw)(const uint32_t *offsets, size_t strand_count, const float *positions,
+                             const float *radii, size_t point_count,
+                             const float *skin_verts, size_t skin_vert_count,
+                             const uint32_t *skin_tris, size_t skin_tri_count,
+                             float clearance, float max_depth, uint32_t flags,
+                             float *out_positions, uint32_t *out_lifted);
+  BaStatus (*links_speed)(BaLinks links, const float *speeds, size_t body_count);
+  BaStatus (*links_pairs)(BaLinks links, const BaLinksPair *pairs, size_t pair_count);
+  BaStatus (*armature_bones)(BaScene scene, uint32_t object, uint8_t *out_ptr, size_t out_cap,
+                             size_t *out_len);
+  BaStatus (*armature_bone_matrix)(BaScene scene, uint32_t object, const char *bone, float frame,
+                                   float *out_mat3x4);
+  BaStatus (*object_parent_bone)(BaScene scene, uint32_t object, uint32_t target, const char *bone);
+  BaStatus (*armature_put)(BaScene scene, uint32_t object, const BaBoneDef *bones,
+                           size_t bone_count, const uint8_t *names, size_t names_len);
+  BaStatus (*armature_key_bones)(BaScene scene, uint32_t object, const char *layer, uint32_t mode,
+                                 const float *frames, size_t frame_count,
+                                 const uint8_t *bone_names, size_t bone_names_len,
+                                 size_t bone_count, const float *quats_xyzw,
+                                 const float *locations_opt);
+  BaStatus (*armature_add_ik)(BaScene scene, uint32_t object, const char *bone, uint32_t target,
+                              const char *subtarget_opt, uint32_t pole_target,
+                              const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
+                              uint32_t iterations);
+  BaStatus (*scene_instances)(BaScene scene, const char *name, uint32_t prototype,
+                              const float *transforms, size_t count, uint32_t *out_id);
+  BaStatus (*scene_instances_trs)(BaScene scene, const char *name, uint32_t prototype,
+                                  const float *positions, const float *rotations, uint32_t rot_mode,
+                                  const float *scales, uint32_t scale_stride, size_t count,
+                                  uint32_t *out_id);
+  BaStatus (*scene_point_cloud)(BaScene scene, const char *name, const float *positions,
+                                const float *radii, size_t count, uint32_t *out_id);
+  BaStatus (*object_set_instance_ids)(BaScene scene, uint32_t object, const uint32_t *ids,
+                                      size_t count);
 } BaHostApi;
 
-/* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
+/* Native Blood extension ABI v3 & Armature Pose / Full-Body IK */
 BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count);
 BaStatus ba_ext_load(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len);
 /* The operation runs once. If out_cap is too small, BA_BUFFER_TOO_SMALL reports the size
@@ -2229,6 +2795,40 @@ BaStatus ba_armature_set_bone_pose(BaScene scene, uint32_t object_id, const char
 BaStatus ba_anim_solve_fullbody_ik(BaScene scene, uint32_t object_id, uint32_t frame, const char *end_bone,
                                    uint32_t chain_len, const float target_xyz[3],
                                    const float pole_xyz_opt[3], uint32_t iterations);
+BaStatus ba_armature_bones(BaScene scene, uint32_t object, uint8_t *out_ptr, size_t out_cap,
+                           size_t *out_len);
+BaStatus ba_armature_bone_matrix(BaScene scene, uint32_t object, const char *bone, float frame,
+                                 float *out_mat3x4);
+BaStatus ba_object_parent_bone(BaScene scene, uint32_t object, uint32_t target, const char *bone);
+BaStatus ba_armature_put(BaScene scene, uint32_t object, const BaBoneDef *bones, size_t bone_count,
+                         const uint8_t *names, size_t names_len);
+BaStatus ba_armature_key_bones(BaScene scene, uint32_t object, const char *layer, uint32_t mode,
+                               const float *frames, size_t frame_count, const uint8_t *bone_names,
+                               size_t bone_names_len, size_t bone_count, const float *quats_xyzw,
+                               const float *locations_opt);
+BaStatus ba_armature_add_ik(BaScene scene, uint32_t object, const char *bone, uint32_t target,
+                            const char *subtarget_opt, uint32_t pole_target,
+                            const char *pole_subtarget_opt, float pole_angle, uint32_t chain_len,
+                            uint32_t iterations);
+
+/* Bulk mesh instance cloud: N local-space row-major 3x4 affine transforms
+ * referencing a prototype mesh object; the cloud owns one entity transform,
+ * visibility, motion and rays while all instances share its prototype BLAS.
+ * rotations is null or rot_mode 0 XYZ Euler radians (3*N) / 1 xyzw quats
+ * (4*N); scales is null or scale_stride 1 uniform (N) / 3 xyz (3*N). */
+BaStatus ba_scene_instances(BaScene scene, const char *name, uint32_t prototype,
+                            const float *transforms, size_t count, uint32_t *out_id);
+BaStatus ba_scene_instances_trs(BaScene scene, const char *name, uint32_t prototype,
+                                const float *positions, const float *rotations, uint32_t rot_mode,
+                                const float *scales, uint32_t scale_stride, size_t count,
+                                uint32_t *out_id);
+/* Native point cloud with xyz triples, non-negative radii, and point attributes
+ * supplied by ba_mesh_set_attribute (point domain). */
+BaStatus ba_scene_point_cloud(BaScene scene, const char *name, const float *positions,
+                              const float *radii, size_t count, uint32_t *out_id);
+/* Per-instance random ids for an instance cloud object. */
+BaStatus ba_object_set_instance_ids(BaScene scene, uint32_t object, const uint32_t *ids,
+                                    size_t count);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

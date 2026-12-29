@@ -103,19 +103,23 @@ fn assert_no_eval_temps(dir: &Path, document: &str) {
 fn snapshot_with_revision_is_o1_and_shares_slabs() {
     let side = 99u32;
     let width = side + 1;
-    let mut mesh = Mesh::default();
-    mesh.positions.reserve((width * width) as usize);
-    mesh.indices.reserve((side * side * 2) as usize);
+    let mut positions = Vec::with_capacity((width * width) as usize);
+    let mut indices = Vec::with_capacity((side * side * 2) as usize);
     for y in 0..width {
         for x in 0..width {
-            mesh.positions.push([x as f32, y as f32, 0.]);
+            positions.push([x as f32, y as f32, 0.]);
             if x < side && y < side {
                 let i = y * width + x;
-                mesh.indices.push([i, i + 1, i + width]);
-                mesh.indices.push([i + width, i + 1, i + width + 1]);
+                indices.push([i, i + 1, i + width]);
+                indices.push([i + width, i + 1, i + width + 1]);
             }
         }
     }
+    let mut mesh = Mesh {
+        positions: positions.into(),
+        indices: indices.into(),
+        ..Default::default()
+    };
     assert_eq!(mesh.positions.len(), 10_000);
     let triangles = mesh.indices.len();
     mesh.tri_material.resize(triangles, 0);

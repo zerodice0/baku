@@ -323,7 +323,10 @@ impl NativeEngine {
         let mut frame = crate::preview_raster::render_clipped(&geometry.mesh,camera,settings,clipping)?;
         let layer = self.view_layer().ok().and_then(|h| self.value(h).ok());
         super::grease_pencil::preview(self, &sidecar, &snapshot, camera, &mut frame, layer.map_or("", |v| v.string("name")))?;
-        Ok(RenderOutput::from_preview(frame, &snapshot, settings.preset, started.elapsed().as_secs_f64() * 1000.))
+        Ok(RenderOutput::from_preview(
+            frame, crate::preview_raster::Backend::Cpu, &snapshot, settings.preset,
+            started.elapsed().as_secs_f64() * 1000.,
+        ))
     }
 
     pub fn render_realtime_output(
@@ -564,6 +567,11 @@ impl NativeEngine {
             frame: snapshot.root_record().frame, revision: snapshot.revision(), samples: film.samples,
             render_ms: film.milliseconds, elapsed_ms: film.milliseconds,
             engine: if workbench { "BLENDER_WORKBENCH" } else { "BLENDER_EEVEE" }.into(),
+            preview_backend: workbench.then_some(if film.used_gpu {
+                crate::preview_raster::Backend::Gpu
+            } else {
+                crate::preview_raster::Backend::Cpu
+            }),
         };
         let mut warnings = Vec::new();
         super::grease_pencil::composite_linear(self, &sidecar, &snapshot, camera, space.is_some(), &mut out, &mut warnings)?;

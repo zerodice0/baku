@@ -4,6 +4,20 @@
 //! atomically through [`NativeEngine`].
 
 use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+
+/// One bone authored through `NativeEngine::armature_put`.
+#[derive(Clone, Debug)]
+pub struct BoneSpec {
+    pub name: String,
+    /// Index into the `BoneSpec` slice passed to `armature_put`, or `None` for a root.
+    pub parent: Option<usize>,
+    /// Rest head in armature space.
+    pub head: [f32; 3],
+    /// Rest tail in armature space.
+    pub tail: [f32; 3],
+    /// Rest roll in armature space, radians.
+    pub roll: f32,
+}
 use std::collections::{HashMap, HashSet};
 
 pub(super) mod apidata;
@@ -202,6 +216,130 @@ fn arm_mat_from(orientation: &[f32; 9], head: [f32; 3]) -> [f32; 16] {
 
 fn mat3_from_arm_mat(m: &[f32; 16]) -> [f32; 9] {
     [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]
+}
+
+fn validate_bone_specs(bones: &[BoneSpec]) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
+    if bones.is_empty() {
+        return Err(ShimError::value("armature needs at least one bone"));
+    }
+    let mut names = HashSet::with_capacity(bones.len());
+    for (i, bone) in bones.iter().enumerate() {
+        text_arg(&bone.name, MAX_TEXT, "bone name")?;
+        if !names.insert(bone.name.as_str()) {
+            return Err(ShimError::value(format!(
+                "duplicate bone name {:?}",
+                bone.name
+            )));
+        }
+        for (label, v) in [
+            ("bone head", bone.head),
+            ("bone tail", bone.tail),
+        ] {
+            if !v.iter().all(|x| x.is_finite()) {
+                return Err(ShimError::value(format!("non-finite {label} for {:?}", bone.name)));
+            }
+        }
+        if !bone.roll.is_finite() {
+            return Err(ShimError::value(format!(
+                "non-finite bone roll for {:?}",
+                bone.name
+            )));
+        }
+        let d = [
+            bone.tail[0] - bone.head[0],
+            bone.tail[1] - bone.head[1],
+            bone.tail[2] - bone.head[2],
+        ];
+        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !length.is_finite() || length < 1e-6 {
+            return Err(ShimError::value(format!(
+                "zero-length bone {:?}",
+                bone.name
+            )));
+        }
+        if let Some(parent) = bone.parent {
+            if parent >= bones.len() {
+                return Err(ShimError::value(format!(
+                    "bone {:?} has parent index {parent} out of range",
+                    bone.name
+                )));
+            }
+            if parent == i {
+                return Err(ShimError::value(format!(
+                    "bone {:?} is its own parent",
+                    bone.name
+                )));
+            }
+        }
+    }
+    let mut children = vec![Vec::new(); bones.len()];
+    let mut roots = Vec::new();
+    for (i, bone) in bones.iter().enumerate() {
+        match bone.parent {
+            Some(parent) => children[parent].push(i),
+            None => roots.push(i),
+        }
+    }
+    enum Step {
+        Enter(usize),
+        Exit(usize),
+    }
+    let mut order = Vec::with_capacity(bones.len());
+    let mut state = vec![0u8; bones.len()];
+    let mut stack: Vec<Step> = roots.iter().rev().map(|&r| Step::Enter(r)).collect();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(node) => {
+                if state[node] != 0 {
+                    return Err(ShimError::value(format!(
+                        "bone parent cycle at {:?}",
+                        bones[node].name
+                    )));
+                }
+                state[node] = 1;
+                order.push(node);
+                stack.push(Step::Exit(node));
+                for &child in children[node].iter().rev() {
+                    stack.push(Step::Enter(child));
+                }
+            }
+            Step::Exit(node) => state[node] = 2,
+        }
+    }
+    if order.len() != bones.len() {
+        return Err(ShimError::value("bone parent cycle"));
+    }
+    let mut new_index = vec![usize::MAX; bones.len()];
+    for (new_i, &old_i) in order.iter().enumerate() {
+        new_index[old_i] = new_i;
+    }
+    let mut parents = Vec::with_capacity(order.len());
+    for &old_i in &order {
+        let parent = bones[old_i].parent.map(|p| new_index[p]);
+        parents.push(parent);
+    }
+    Ok((order, parents))
+}
+
+fn prepare_bone_specs<'a>(
+    bones: &'a [BoneSpec],
+    order: &[usize],
+    parents: &[Option<usize>],
+) -> Result<Vec<(&'a BoneSpec, Option<usize>, BoneRest)>> {
+    let mut out: Vec<(&BoneSpec, Option<usize>, BoneRest)> = Vec::with_capacity(order.len());
+    for (&index, &parent) in order.iter().zip(parents) {
+        let bone = &bones[index];
+        let parent_rest = parent.map(|i| {
+            let (parent, _, rest) = &out[i];
+            (parent.tail, rest.arm_mat, rest.length)
+        });
+        let rest = finalize_bone_rest(bone.head, bone.tail, bone.roll, parent_rest);
+        if !rest.length.is_finite() || rest.length <= f32::EPSILON {
+            return Err(ShimError::value(format!("bone '{}' has invalid length", bone.name)));
+        }
+        out.push((bone, parent, rest));
+    }
+    Ok(out)
 }
 
 fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
@@ -2138,6 +2276,128 @@ impl NativeEngine {
         Err(ShimError::missing(format!("bone {name:?}")))
     }
 
+    /// Put an armature skeleton on an Empty object (converting it to an
+    /// armature) or replace the bones of an existing armature object. The
+    /// replacement is atomic; pose channels, constraints and action/NLA keys
+    /// of bones whose names are kept survive, while obsolete channels are
+    /// removed.
+    pub fn armature_put(&mut self, obj: u64, bones: &[BoneSpec]) -> Result<()> {
+        let (order, parents) = validate_bone_specs(bones)?;
+        let prepared = prepare_bone_specs(bones, &order, &parents)?;
+        let object = self.handle(Key::id(obj))?;
+        {
+            let value = self.value(object)?;
+            if value.ty() != "Object" {
+                return Err(ShimError::invalid("expected an Object"));
+            }
+            let object_type = value.int("type");
+            if !matches!(object_type, 0 | 25) {
+                return Err(ShimError::invalid(
+                    "object must be an Empty or an Armature to hold bones",
+                ));
+            }
+        }
+        self.writable(object)?;
+        self.transaction(move |engine| {
+            let object = engine.handle(Key::id(obj))?;
+            let armature = {
+                let value = engine.value(object)?;
+                let object_type = value.int("type");
+                if object_type == 25 {
+                    let data_old = value.ptr("data");
+                    if data_old == 0 {
+                        return Err(ShimError::invalid("armature object has no armature data"));
+                    }
+                    let armature = engine.handle(Key::id(data_old))?;
+                    if engine.value(armature)?.ty() != "bArmature" {
+                        return Err(ShimError::invalid(
+                            "armature object data is not an armature",
+                        ));
+                    }
+                    engine.writable(armature)?;
+                    armature
+                } else {
+                    let name = value.id_name().to_owned();
+                    let armature = engine.create(Kind::Armature, &name)?;
+                    let armature_old = armature.old();
+                    let object_key = object.key;
+                    engine.edit(move |e| {
+                        e.int(object_key, "type", 25)?;
+                        e.ptr(object_key, "data", armature_old)?;
+                        let armature_key = Key::id(armature_old);
+                        let users = e.value(armature_key)?.int("id.us").saturating_add(1);
+                        e.int(armature_key, "id.us", users)?;
+                        Ok(())
+                    })?;
+                    armature
+                }
+            };
+            let armature_key = armature.key;
+            let owner = armature.owner();
+            let old_bones = engine.bones(armature)?;
+            let mut members = Vec::new();
+            if !old_bones.is_empty() {
+                for collection in engine.bone_collection_items(armature, "collections_all")? {
+                    for item in engine.value(collection)?.list("bones") {
+                        members.push((collection.key, Key::data(owner, item.old())));
+                    }
+                }
+            }
+            engine.edit(move |e| {
+                if !old_bones.is_empty() {
+                    e.ptr(armature_key, "act_bone", 0)?;
+                    e.ptr(armature_key, "bonebase.first", 0)?;
+                    e.ptr(armature_key, "bonebase.last", 0)?;
+                }
+                for (collection, member) in members {
+                    e.unlink(collection, "bones", member)?;
+                    e.delete(member)?;
+                }
+                for bone in old_bones {
+                    e.delete(bone.key)?;
+                }
+                let mut keys: Vec<Key> = Vec::with_capacity(prepared.len());
+                for (bone, parent, rest) in &prepared {
+                    let record = e.add(owner, "Bone", 1)?;
+                    e.string(record, "name", &bone.name)?;
+                    let parent_key = parent.map(|index| keys[index]);
+                    e.ptr(record, "parent", parent_key.map_or(0, |key| key.old))?;
+                    e.floats(record, "head", &rest.head)?;
+                    e.floats(record, "tail", &rest.tail)?;
+                    e.floats(record, "roll", &[rest.roll])?;
+                    e.floats(record, "arm_head", &bone.head)?;
+                    e.floats(record, "arm_tail", &bone.tail)?;
+                    e.floats(record, "arm_roll", &[bone.roll])?;
+                    e.floats(record, "length", &[rest.length])?;
+                    e.floats(record, "arm_mat", &rest.arm_mat)?;
+                    e.floats(record, "bone_mat", &rest.bone_mat)?;
+                    e.int(record, "segments", 1)?;
+                    e.int(record, "inherit_scale_mode", 0)?;
+                    e.int(record, "flag", 0)?;
+                    floats_if(e, record, "Bone", "dist", &[0.25_f32])?;
+                    floats_if(e, record, "Bone", "weight", &[1.0_f32])?;
+                    floats_if(e, record, "Bone", "rad_head", &[0.1_f32])?;
+                    floats_if(e, record, "Bone", "rad_tail", &[0.05_f32])?;
+                    floats_if(e, record, "Bone", "xwidth", &[0.1_f32])?;
+                    floats_if(e, record, "Bone", "zwidth", &[0.1_f32])?;
+                    floats_if(e, record, "Bone", "ease1", &[1.0_f32])?;
+                    floats_if(e, record, "Bone", "ease2", &[1.0_f32])?;
+                    floats_if(e, record, "Bone", "scale_in", &[1.0_f32, 1.0, 1.0])?;
+                    floats_if(e, record, "Bone", "scale_out", &[1.0_f32, 1.0, 1.0])?;
+                    if let Some(parent_key) = parent_key {
+                        e.push(parent_key, "childbase", record)?;
+                    } else {
+                        e.push(armature_key, "bonebase", record)?;
+                    }
+                    keys.push(record);
+                }
+                Ok(())
+            })?;
+            engine.sync_armature_poses(armature)?;
+            Ok(())
+        })
+    }
+
     /// Create a real `Bone` record under an armature, optionally parented to
     /// another bone. Head and tail are in armature space.
     pub fn create_bone(
@@ -2733,26 +2993,29 @@ impl NativeEngine {
         }
         let owner = armature.key.owner;
         let armature_key = armature.key;
-        self.edit(move |e| {
-            if active_removed {
-                e.ptr(armature_key, "act_bone", 0)?;
-            }
-            for (collection, member) in members {
-                e.unlink(collection, "bones", member)?;
-                e.delete(member)?;
-            }
-            for &(bone_key, parent_old) in &links {
-                if parent_old == 0 {
-                    e.unlink(armature_key, "bonebase", bone_key)?;
-                } else {
-                    let parent_key = Key::data(owner, parent_old);
-                    e.unlink(parent_key, "childbase", bone_key)?;
+        self.transaction(move |engine| {
+            engine.edit(move |e| {
+                if active_removed {
+                    e.ptr(armature_key, "act_bone", 0)?;
                 }
-            }
-            for &(bone_key, _) in &links {
-                e.delete(bone_key)?;
-            }
-            Ok(())
+                for (collection, member) in members {
+                    e.unlink(collection, "bones", member)?;
+                    e.delete(member)?;
+                }
+                for &(bone_key, parent_old) in &links {
+                    if parent_old == 0 {
+                        e.unlink(armature_key, "bonebase", bone_key)?;
+                    } else {
+                        let parent_key = Key::data(owner, parent_old);
+                        e.unlink(parent_key, "childbase", bone_key)?;
+                    }
+                }
+                for &(bone_key, _) in &links {
+                    e.delete(bone_key)?;
+                }
+                Ok(())
+            })?;
+            engine.sync_armature_poses(armature)
         })
     }
 

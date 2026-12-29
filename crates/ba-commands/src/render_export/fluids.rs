@@ -1727,7 +1727,9 @@ impl Local {
                         })
                     })?
                 } else {
-                    ba_snow_gpu::cache::read_frame(&dir, number)?
+                    ba_snow_gpu::cache::read_frame(&dir, number).with_context(|| {
+                        format!("read snow source {} frame {number} from {}", src.index, path.display())
+                    })?
                 };
                 ensure!(
                     decoded.frame == number,

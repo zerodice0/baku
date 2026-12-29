@@ -673,12 +673,23 @@ pub(super) fn mesh_attribute_hashed(
     extra: usize,
     write: impl FnOnce(&mut Vec<u8>),
 ) -> Result<()> {
+    mesh_attribute_for_entity(assets, mesh, id(3, index), hashes, extra, write)
+}
+
+pub(super) fn mesh_attribute_for_entity(
+    assets: &mut ba_scene_graph::AssetIndex,
+    mesh: &Mesh,
+    entity_id: ba_scene_graph::Id,
+    hashes: Option<&([u8; 32], [u8; 32])>,
+    extra: usize,
+    write: impl FnOnce(&mut Vec<u8>),
+) -> Result<()> {
     let mut data = Vec::with_capacity(8 + 64 + 16 + extra);
     data.extend_from_slice(b"BAATTR02");
     let (positions, indices) = hashes.copied().unwrap_or_else(|| compute_mesh_hashes(mesh));
     data.extend(positions);
     data.extend(indices);
-    data.extend(id(3, index));
+    data.extend(entity_id);
     write(&mut data);
     assets.intern_encoded(vec![data.into()])?;
     Ok(())
@@ -2095,7 +2106,7 @@ mod tests {
 
     /// Write the same geometry for the independent CLI oracle and the
     /// standalone renderer. Emission is a BSG1 graph parameter; the oracle
-    /// assigns it through RNA in tests/aov_reference.js.
+    /// assigns it through RNA.
     #[test]
     #[ignore = "set BA_AOV_FIXTURE to an empty directory"]
     fn write_aov_fixture() -> Result<()> {

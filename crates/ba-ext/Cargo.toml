@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Baku generic, domain-agnostic, 1-turn searchable extensions host (manifest, JCS+BLAKE3 integrity, lockfile, offline inverted index, verified ESM closure resolver)"
+description = "Baku extensions host for verified JavaScript packages and native Blood ABI v3 libraries"
 
 [features]
 test-hooks = []

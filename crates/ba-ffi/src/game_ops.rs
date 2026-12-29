@@ -2013,13 +2013,26 @@ pub unsafe extern "C" fn ba_scene_save_blend_ex(
                         frame,
                     )?;
                 }
-                if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
-                    let _ = crate::sim_persist::engine_persist_sim_sources(
+                let prev_sim_sources = if copy != 0
+                    && (ctx.overlay.has_snow() || ctx.overlay.has_liquids())
+                {
+                    crate::sim_persist::read_persisted_sim_sources(ctx.engine)
+                        .map_err(|e| engine_err(format!("{e:#}")))?
+                } else {
+                    None
+                };
+                let persisted_for_copy = if ctx.overlay.has_snow() || ctx.overlay.has_liquids() {
+                    let _ = crate::sim_persist::engine_persist_sim_sources_for_save(
                         ctx.engine,
                         ctx.overlay,
+                        Path::new(&path),
+                        copy != 0,
                     )
                     .map_err(engine_err)?;
-                }
+                    copy != 0
+                } else {
+                    false
+                };
                 dom(ctx.engine.flush_deferred_eval())?;
                 dom(ctx.engine.flush_deferred())?;
                 if autopack != 0 {
@@ -2035,9 +2048,14 @@ pub unsafe extern "C" fn ba_scene_save_blend_ex(
                         dom(ctx.engine.remap_relative_paths(from_dir, to_dir))?;
                     }
                 }
-                dom(ctx
+                let save_res = dom(ctx
                     .engine
-                    .file_save(Path::new(&path), copy != 0, compress != 0))?;
+                    .file_save(Path::new(&path), copy != 0, compress != 0));
+                if persisted_for_copy {
+                    let restore = prev_sim_sources.unwrap_or_default();
+                    let _ = crate::sim_persist::write_persisted_sim_sources(ctx.engine, &restore);
+                }
+                save_res?;
                 Ok(())
             })
         } else {
@@ -2951,9 +2969,9 @@ pub unsafe extern "C" fn ba_mesh_read(
         let (mesh, matrix) = crate::engine::with_engine(scene, |ctx| {
             let (object, data) = ctx.resolve_mesh_object(id)?;
             let mesh = if evaluated == 1 {
-                dom(ctx.engine.require_polygon_mesh(object))?
+                dom(ctx.require_polygon_mesh_cached(object))?
             } else {
-                dom(ctx.engine.mesh_read(data))?
+                std::sync::Arc::new(dom(ctx.engine.mesh_read(data))?)
             };
             Ok((mesh, ctx.world_matrix(object)))
         })?;
@@ -3020,4 +3038,129 @@ pub unsafe extern "C" fn ba_mesh_read(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    fn read_evaluated_positions(scene: u64, id: u32) -> Vec<f32> {
+        let mut info = BaMeshInfo {
+            struct_size: size_of::<BaMeshInfo>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe {
+                ba_mesh_read(
+                    scene,
+                    id,
+                    1,
+                    &mut info,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            },
+            BaStatus::Ok
+        );
+        let mut positions = vec![0.0_f32; info.points as usize * 3];
+        assert_eq!(
+            unsafe {
+                ba_mesh_read(
+                    scene,
+                    id,
+                    1,
+                    &mut info,
+                    positions.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            },
+            BaStatus::Ok
+        );
+        positions
+    }
+
+    #[test]
+    fn ba_mesh_read_evaluates_once_for_size_and_fill_and_invalidates_on_change() {
+        let mut eng = ba_core::dom::NativeEngine::init_default(false).unwrap();
+        let mut tri = ba_core::dom::mesh::MeshGeometry {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            edges: vec![[0, 1], [1, 2], [2, 0]],
+            face_offsets: vec![0, 3],
+            corner_verts: vec![0, 1, 2],
+            uvs: vec![],
+            material_indices: vec![0],
+            sharp_face: vec![true],
+            sharp_edge: vec![false, false, false],
+        };
+        let ((), _) = crate::engine::with_engine_scene(&mut eng, |scene| {
+            let id = crate::engine::with_engine(scene, |ctx| {
+                ctx.make_mesh_object("Boot", &tri, false)
+            })
+            .unwrap();
+
+            let before = crate::engine::eval_polygon_mesh_calls();
+            let pos = read_evaluated_positions(scene, id);
+            assert_eq!(pos, vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
+            assert_eq!(
+                crate::engine::eval_polygon_mesh_calls() - before,
+                1,
+                "size query + fill must evaluate polygon mesh only once"
+            );
+
+            // Adjacent evaluated bounds call reuses the cached polygon mesh.
+            let bounds = crate::engine::with_engine(scene, |ctx| {
+                let obj = ctx.resolve_object(id)?;
+                assert!(ctx.cached_polygon_mesh(obj).is_some());
+                ctx.world_bounds(obj, true)
+            })
+            .unwrap();
+            assert_eq!(bounds.min, [0.0, 0.0, 0.0]);
+            assert_eq!(bounds.max, [1.0, 2.0, 0.0]);
+            assert_eq!(crate::engine::eval_polygon_mesh_calls() - before, 1);
+
+            // Frame change invalidates the cache (and the new pair evaluates once).
+            crate::engine::with_engine(scene, |ctx| {
+                ctx.engine.frame_set(5).map_err(crate::engine::shim_err)
+            })
+            .unwrap();
+            let _ = read_evaluated_positions(scene, id);
+            assert_eq!(
+                crate::engine::eval_polygon_mesh_calls() - before,
+                2,
+                "frame change must invalidate cached polygon mesh"
+            );
+
+            // Mesh edit invalidates the cache even without calling mark_edited.
+            tri.positions[1] = [7.0, 0.0, 0.0];
+            crate::engine::with_engine(scene, |ctx| {
+                let (_, data) = ctx.resolve_mesh_object(id)?;
+                ctx.engine
+                    .mesh_replace(data, &tri)
+                    .map_err(crate::engine::shim_err)
+            })
+            .unwrap();
+            let updated = read_evaluated_positions(scene, id);
+            assert_eq!(updated, vec![0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
+            assert_eq!(
+                crate::engine::eval_polygon_mesh_calls() - before,
+                3,
+                "mesh edit must invalidate cached polygon mesh"
+            );
+        });
+    }
 }

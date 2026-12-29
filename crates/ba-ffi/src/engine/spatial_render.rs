@@ -297,32 +297,31 @@ pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Resu
     if !cfg.exposure.is_finite() || !cfg.gamma.is_finite() || cfg.gamma <= 0.0 {
         return Err(invalid("exposure must be finite and gamma must be > 0"));
     }
-    // The file keeps the same settings, so other programs show the picture alike.
-    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
-    ctx.engine
-        .set_str(scene, "view_settings.view_transform", &view)
-        .and_then(|()| {
-            ctx.engine
-                .set_str(scene, "view_settings.look", if look.is_empty() { "None" } else { &look })
-        })
-        .and_then(|()| {
-            ctx.engine
-                .set_f64(scene, "view_settings.exposure", f64::from(cfg.exposure.clamp(-32.0, 32.0)))
-        })
-        .and_then(|()| {
-            ctx.engine
-                .set_f64(scene, "view_settings.gamma", f64::from(cfg.gamma.min(5.0)))
-        })
-        .map_err(super::shim_err)?;
-    let doc = ctx.overlay.ensure_doc();
-    doc.film.color_config = Some(crate::passes::ColorSettings {
+    let settings = crate::passes::ColorSettings {
         view_transform: view,
         look,
         exposure: cfg.exposure,
         gamma: cfg.gamma,
-    });
+    };
+    // The file keeps the same settings, so other programs show the picture alike.
+    let scene = ctx.engine.active_scene().map_err(super::shim_err)?;
+    write_view(ctx.engine, scene, &settings).map_err(super::shim_err)?;
+    ctx.overlay.ensure_doc().film.color_config = Some(settings);
     ctx.mark_edited();
     Ok(())
+}
+
+pub(crate) fn write_view(
+    engine: &mut NativeEngine,
+    scene: Handle,
+    view: &crate::passes::ColorSettings,
+) -> ba_core::dom::Result<()> {
+    let look = if view.look.is_empty() { "None" } else { &view.look };
+    engine.set_str(scene, "view_settings.view_transform", &view.view_transform)?;
+    engine.set_str(scene, "view_settings.look", look)?;
+    let exposure = f64::from(view.exposure.clamp(-32.0, 32.0));
+    engine.set_f64(scene, "view_settings.exposure", exposure)?;
+    engine.set_f64(scene, "view_settings.gamma", f64::from(view.gamma.min(5.0)))
 }
 
 const PREFILTERS: [&str; 3] = ["NONE", "FAST", "ACCURATE"];
@@ -759,6 +758,73 @@ pub(crate) fn render_frames_to_png(
     )
 }
 
+pub(crate) fn engine_film_transparent(engine: &NativeEngine) -> bool {
+    let Ok(scene) = engine.active_scene() else {
+        return false;
+    };
+    engine
+        .get_json(scene, "render.film_transparent")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_preview_engine_frames_to_png(
+    ctx: &mut EngineCtx<'_>,
+    frames: &[u32],
+    preset: ba_core::preview_raster::Preset,
+    width: u32,
+    height: u32,
+    columns: u32,
+    device: &str,
+    out_png: &str,
+) -> Result {
+    if frames.is_empty() || (columns == 0 && frames.len() != 1) {
+        return Err(invalid("invalid device or frame list"));
+    }
+    let dev = crate::parse_preview_device(device)?;
+    let glare = ctx
+        .map
+        .glare
+        .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
+    let path = Path::new(out_png);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+    }
+    let dir = if columns > 0 {
+        Some(crate::worker::scratch()?)
+    } else {
+        None
+    };
+    let mut tiles = Vec::new();
+    for (i, &frame) in frames.iter().enumerate() {
+        let out =
+            ctx.render_preview_at_frame(Some(frame), preset, width, height, dev, false, false)?;
+        let mut img = crate::preview_output_to_rgba(out)?;
+        if let Some(cfg) = glare {
+            apply_glare_rgba8(&mut img, cfg);
+        }
+        if columns == 0 {
+            img.save_with_format(path, image::ImageFormat::Png)
+                .map_err(engine_err)?;
+            return Ok(());
+        }
+        let mut label = format!("F{frame:03}");
+        if let Some(name) = marker_label(ctx, frame) {
+            label.push_str("  ");
+            label.push_str(&name);
+        }
+        let dir = dir.as_ref().expect("scratch directory for contact sheet");
+        let tile = dir.path().join(format!("{i}.png"));
+        img.save_with_format(&tile, image::ImageFormat::Png)
+            .map_err(engine_err)?;
+        tiles.push(ba_imaging::ContactSheetTile::with_label(tile, label));
+    }
+    ba_imaging::compose_contact_sheet(&tiles, columns as usize, 4, 0, path).map_err(engine_err)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_frames_to_png_ex(
     snapshots: Vec<(Arc<Snapshot>, String)>,
@@ -771,10 +837,36 @@ pub(crate) fn render_frames_to_png_ex(
     denoise: bool,
     out_png: &str,
 ) -> Result {
+    render_frames_to_png_opts(
+        snapshots, glare, width, height, samples, columns, device, denoise, false, out_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frames_to_png_opts(
+    snapshots: Vec<(Arc<Snapshot>, String)>,
+    glare: Option<BaGlareConfig>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    denoise: bool,
+    transparent: bool,
+    out_png: &str,
+) -> Result {
     if snapshots.is_empty() || (columns == 0 && snapshots.len() != 1) {
         return Err(invalid("invalid device or frame list"));
     }
-    let device = crate::worker::normalize_device(device)?;
+    let preview = match crate::active_preview_preset() {
+        Some(preset) => Some((preset, crate::parse_preview_device(device)?)),
+        None => None,
+    };
+    let cycles_device = if preview.is_none() {
+        Some(crate::worker::normalize_device(device)?)
+    } else {
+        None
+    };
     let path = Path::new(out_png);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(io_err)?;
@@ -786,14 +878,27 @@ pub(crate) fn render_frames_to_png_ex(
     };
     let mut tiles = Vec::new();
     for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-        let mut img = crate::worker::render_snapshot_opts(
-            snapshot.as_ref().clone(),
-            width,
-            height,
-            samples,
-            &device,
-            denoise,
-        )?;
+        let mut img = if let Some((preset, dev)) = preview {
+            let out = crate::render_preview_snapshot(
+                &snapshot,
+                preset,
+                width,
+                height,
+                dev,
+                transparent,
+                false,
+            )?;
+            crate::preview_output_to_rgba(out)?
+        } else {
+            crate::worker::render_snapshot_opts(
+                snapshot.as_ref().clone(),
+                width,
+                height,
+                samples,
+                cycles_device.as_deref().expect("cycles device"),
+                denoise,
+            )?
+        };
         if let Some(cfg) = glare {
             apply_glare_rgba8(&mut img, cfg);
         }
@@ -946,6 +1051,17 @@ pub(crate) fn render_still_direct(
 ) -> std::result::Result<f64, String> {
     let started = std::time::Instant::now();
     let out = out_png.to_string_lossy().into_owned();
+    if let Some(preset) = crate::active_preview_preset() {
+        let (rendered, _) = super::with_engine_scene_overlay(engine, overlay, |scene| {
+            super::with_engine(scene, |ctx| {
+                render_preview_engine_frames_to_png(
+                    ctx, &[frame], preset, width, height, 0, device, &out,
+                )
+            })
+        });
+        rendered.map_err(|(_, msg)| msg)?;
+        return Ok(started.elapsed().as_secs_f64() * 1000.0);
+    }
     let (prepared, _) = super::with_engine_scene_overlay(engine, overlay, |scene| {
         super::with_engine(scene, |ctx| prepare_render_frames(ctx, &[frame]))
     });
@@ -966,7 +1082,18 @@ fn render_ruler_views(
     device: &str,
     out_png: &Path,
 ) -> std::result::Result<(), String> {
-    let device = crate::worker::normalize_device(device).map_err(|(_, m)| m)?;
+    let preview = match crate::active_preview_preset() {
+        Some(preset) => Some((
+            preset,
+            crate::parse_preview_device(device).map_err(|(_, m)| m)?,
+        )),
+        None => None,
+    };
+    let cycles_device = if preview.is_none() {
+        Some(crate::worker::normalize_device(device).map_err(|(_, m)| m)?)
+    } else {
+        None
+    };
     if prepared.frames.is_empty() || columns == 0 {
         return Err("invalid device or view list".into());
     }
@@ -978,14 +1105,22 @@ fn render_ruler_views(
     for (i, ((snapshot, label), grid)) in
         prepared.frames.into_iter().zip(prepared.grids).enumerate()
     {
-        let img = crate::worker::render_snapshot(
-            snapshot.as_ref().clone(),
-            width,
-            height,
-            samples,
-            &device,
-        )
-        .map_err(|(_, m)| m)?;
+        let img = if let Some((preset, dev)) = preview {
+            let out = crate::render_preview_snapshot(
+                &snapshot, preset, width, height, dev, false, false,
+            )
+            .map_err(|(_, m)| m)?;
+            crate::preview_output_to_rgba(out).map_err(|(_, m)| m)?
+        } else {
+            crate::worker::render_snapshot(
+                snapshot.as_ref().clone(),
+                width,
+                height,
+                samples,
+                cycles_device.as_deref().expect("cycles device"),
+            )
+            .map_err(|(_, m)| m)?
+        };
         let mut rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
         if let Some(spec) = grid {
             draw_grid(&mut rgb, spec.center, spec.back, spec.span);
@@ -1040,8 +1175,9 @@ pub(crate) fn render_views_direct(
     if rulers {
         return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
     }
+    let transparent = engine_film_transparent(engine);
     let out = out_png.to_string_lossy().into_owned();
-    render_frames_to_png(
+    render_frames_to_png_opts(
         prepared.frames,
         None,
         width,
@@ -1049,6 +1185,8 @@ pub(crate) fn render_views_direct(
         samples,
         columns,
         device,
+        false,
+        transparent,
         &out,
     )
     .map_err(|(_, msg)| msg)
@@ -1342,9 +1480,10 @@ fn append_blend_objects(ctx: &mut EngineCtx<'_>, path: &Path) -> Result<crate::H
         return Err(invalid("no visible mesh"));
     }
     let mode = ba_blend::linker::Mode::Append;
+    let path_str = path.to_string_lossy();
     let mut handles = dom(ctx
         .engine
-        .load_ids(&source, &path.to_string_lossy(), &roots, mode))?;
+        .load_ids_with_source_path(&source, &path_str, &path_str, &roots, mode))?;
     let scene = dom(ctx.engine.active_scene())?;
     let master = dom(ctx.engine.ptr(scene, "master_collection"))?
         .ok_or_else(|| invalid("scene has no master collection"))?;
@@ -1730,22 +1869,114 @@ pub(crate) fn link_asset(
     let bytes = std::fs::read(blend_path).map_err(io_err)?;
     let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
     let entries = ba_blend::linker::inspect(&source, false);
-    let mut objects = Vec::new();
-    let mut collections = Vec::new();
+    let mut local_objects = Vec::new();
+    let mut linked_objects = Vec::new();
+    let mut local_collections = Vec::new();
+    let mut linked_collections = Vec::new();
     for entry in &entries {
         if entry.name != name {
             continue;
         }
         match entry.code.trim_end_matches('\0') {
-            "OB" => objects.push(entry.old),
-            "GR" => collections.push(entry.old),
+            "OB" if !entry.linked => local_objects.push(entry.old),
+            "OB" => linked_objects.push(entry.old),
+            "GR" if !entry.linked => local_collections.push(entry.old),
+            "GR" => linked_collections.push(entry.old),
             _ => {}
         }
     }
+    let objects = if !local_objects.is_empty() {
+        local_objects
+    } else {
+        linked_objects
+    };
+    let collections = if !local_collections.is_empty() {
+        local_collections
+    } else {
+        linked_collections
+    };
+
+    // Build parent -> children map from all Object datablocks in `source` so linking a
+    // parented root object (character, vehicle, prop assembly) brings its entire child
+    // hierarchy intact while keeping the requested root(s) first.
+    let mut children_by_parent: std::collections::HashMap<u64, Vec<u64>> =
+        std::collections::HashMap::new();
+    for ob in source.ids("OB") {
+        let parent = ob.ptr("parent");
+        if parent != 0 {
+            children_by_parent.entry(parent).or_default().push(ob.old());
+        }
+    }
+    let collect_descendants = |seeds: &[u64]| -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &seed in seeds {
+            if seen.insert(seed) {
+                out.push(seed);
+                queue.push_back(seed);
+            }
+        }
+        while let Some(parent) = queue.pop_front() {
+            if let Some(children) = children_by_parent.get(&parent) {
+                for &child in children {
+                    if seen.insert(child) {
+                        out.push(child);
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let collect_collection_tree = |cols: &[u64]| -> (Vec<u64>, Vec<u64>) {
+        let mut col_objs = Vec::new();
+        let mut visited_cols = HashSet::new();
+        let mut col_queue: std::collections::VecDeque<u64> = cols.iter().copied().collect();
+        while let Some(col_old) = col_queue.pop_front() {
+            if !visited_cols.insert(col_old) {
+                continue;
+            }
+            if let Some(col_val) = source.get(col_old) {
+                for gobj in col_val.list("gobject") {
+                    let ob = gobj.ptr("ob");
+                    if ob != 0 && !col_objs.contains(&ob) {
+                        col_objs.push(ob);
+                    }
+                }
+                for child_col in col_val.list("children") {
+                    let sub = child_col.ptr("collection");
+                    if sub != 0 {
+                        col_queue.push_back(sub);
+                    }
+                }
+            }
+        }
+        let col_obj_set: HashSet<u64> = col_objs.iter().copied().collect();
+        let mut all_roots = cols.to_vec();
+        for desc in collect_descendants(&col_objs) {
+            if !col_obj_set.contains(&desc) && !all_roots.contains(&desc) {
+                all_roots.push(desc);
+            }
+        }
+        (all_roots, col_objs)
+    };
+
     let roots: Vec<u64> = if !objects.is_empty() {
-        objects
+        let ob_tree = collect_descendants(&objects);
+        if !collections.is_empty() {
+            let (col_roots, col_objs) = collect_collection_tree(&collections);
+            if col_objs.len() > ob_tree.len() {
+                col_roots
+            } else {
+                ob_tree
+            }
+        } else {
+            ob_tree
+        }
     } else if !collections.is_empty() {
-        collections
+        collect_collection_tree(&collections).0
     } else {
         return Err(invalid("asset name not found in library"));
     };
@@ -1765,7 +1996,23 @@ pub(crate) fn link_asset(
     } else {
         ba_blend::linker::Mode::Link
     };
-    let handles = dom(ctx.engine.load_ids(&source, blend_path, &roots, mode))?;
+    let stored_path = if blend_path.starts_with("//") || std::path::Path::new(blend_path).is_absolute()
+    {
+        blend_path.to_owned()
+    } else if ctx.engine.file_path().is_empty() {
+        // An unsaved session has no `.blend` directory for `//` to resolve against;
+        // store the canonical absolute path (matching `library_load`'s `storage_path`).
+        std::fs::canonicalize(blend_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| blend_path.to_owned())
+    } else {
+        let normalized = blend_path.replace('\\', "/");
+        let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+        format!("//{trimmed}")
+    };
+    let handles = dom(ctx
+        .engine
+        .load_ids_with_source_path(&source, blend_path, &stored_path, &roots, mode))?;
     let scene_h = dom(ctx.engine.active_scene())?;
     let master = dom(ctx.engine.ptr(scene_h, "master_collection"))?
         .ok_or_else(|| invalid("scene has no master collection"))?;
@@ -1773,6 +2020,17 @@ pub(crate) fn link_asset(
     for handle in handles {
         match dom(ctx.engine.kind(handle))? {
             Kind::Object => {
+                if make_override
+                    && ctx
+                        .engine
+                        .value(handle)
+                        .is_ok_and(|v| v.ptr("id.lib") != 0)
+                {
+                    return Err(engine_err(format!(
+                        "link_asset override returned read-only linked object {:?}",
+                        ctx.object_name_str(handle)
+                    )));
+                }
                 let linked = dom(ctx.engine.collection_items(master, "objects"))?.contains(&handle);
                 if !linked {
                     dom(ctx.engine.link_object(master, handle))?;
@@ -1786,12 +2044,32 @@ pub(crate) fn link_asset(
                 }
                 for child in dom(ctx.engine.collection_items(handle, "all_objects"))? {
                     if dom(ctx.engine.kind(child))? == Kind::Object {
+                        if make_override
+                            && ctx
+                                .engine
+                                .value(child)
+                                .is_ok_and(|v| v.ptr("id.lib") != 0)
+                        {
+                            return Err(engine_err(format!(
+                                "link_asset override returned read-only linked collection object {:?}",
+                                ctx.object_name_str(child)
+                            )));
+                        }
                         out_objects.push(child);
                     }
                 }
             }
             _ => {}
         }
+    }
+    // Keep any object matching the requested root name first in the returned list.
+    if let Some(pos) = out_objects
+        .iter()
+        .position(|&h| ctx.object_name_str(h) == name)
+        && pos > 0
+    {
+        let root_h = out_objects.remove(pos);
+        out_objects.insert(0, root_h);
     }
     let mut ids = Vec::new();
     for handle in out_objects {

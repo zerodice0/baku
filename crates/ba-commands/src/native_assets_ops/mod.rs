@@ -64,6 +64,7 @@ pub const HANDLERS: &[(&str, NativeHandler)] = &[
     ("asset.load", library::load),
     ("export.glb", export::export_glb),
     ("image.diff", image::diff),
+    ("image.resize", image::resize),
     ("image.save", image::save),
     ("image.stats", image::stats),
     ("texture.delight", texture::delight),

@@ -253,6 +253,7 @@ pub(super) fn render(
         render_ms: ms,
         elapsed_ms: ms,
         engine: "sequencer".into(),
+        preview_backend: None,
     };
     if !untouched {
         let dither = super::rna_f64(cx.eng, "scene.render.dither_intensity").unwrap_or(1.) as f32;

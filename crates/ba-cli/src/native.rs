@@ -337,7 +337,7 @@ fn probe_worker_binary(binary: &Path) -> Result<()> {
     verdict.map_err(anyhow::Error::msg)
 }
 
-fn worker_status() -> Value {
+pub(crate) fn worker_status() -> Value {
     match worker() {
         Ok(Some(path)) => json!({"available":true,"path":path,"mode":"serve"}),
         Ok(None) => json!({"available":false,"path":null,"mode":"unavailable"}),
@@ -1139,6 +1139,11 @@ fn route(
     }
     let root = session::runtime_root(g);
     let dir = directory_at(&root, &name);
+    // Keep plain status read-only: the daemon route can report absent or evicted
+    // sessions without claiming the name. Only a native owner needs its status lock.
+    if status && !g.native && store::owner(&dir)? != store::Owner::Core {
+        return serve("status for a daemon or inactive session");
+    }
     let unowned = || -> Result<bool> {
         Ok(store::owner(&dir)? == store::Owner::None && !reserved_at(&root, &name)?)
     };

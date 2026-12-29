@@ -177,6 +177,10 @@ pub trait RenderExecutor {
     /// Return the lease of [`Self::begin_direct`]. `keep_worker` is false when the worker's
     /// render was stopped or its GPU device failed, so it must not render again.
     fn end_direct(&mut self, _engine: NativeEngine, _keep_worker: bool) {}
+
+    fn tick_with_engine(&mut self, _engine: &mut NativeEngine) {
+        self.tick();
+    }
     /// The identity of the renderer that last ran a task for this session (GPU, driver, compute
     /// runtimes, Cycles devices), as that renderer reported it; None before the first. Never
     /// reserves or starts a renderer.
@@ -202,6 +206,15 @@ pub fn tick() {
         }
     });
 }
+
+pub fn tick_with_engine(engine: &mut NativeEngine) {
+    EXECUTOR.with_borrow_mut(|e| {
+        if let Some(e) = e {
+            e.tick_with_engine(engine);
+        }
+    });
+}
+
 
 pub(crate) fn reset() {
     EXECUTOR.with_borrow_mut(|executor| {
@@ -402,6 +415,16 @@ impl Drop for Leased {
     }
 }
 
+/// Report whether a render was interrupted by session shutdown or job cancellation.
+pub fn cancelled_error(shutdown: bool) -> CommandError {
+    let message = if shutdown {
+        "GPU render cancelled (session.shutdown)"
+    } else {
+        "GPU render cancelled"
+    };
+    CommandError::new(ErrorCode::JobCancelled, message)
+}
+
 /// Render a `CYCLES` call in this process against a private copy of the document, through
 /// the isolated ba-cycles-worker child, without saving `.render.blend` for a renderer process
 /// that would hold the scene a second time. The author engine is only read. None: the
@@ -505,12 +528,7 @@ pub fn dispatch_direct(
         drop(lease);
         match outcome {
             Ok(value) => break Ok(value),
-            Err(_) if cancelled => {
-                break Err(CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "GPU render cancelled",
-                ));
-            }
+            Err(_) if cancelled => break Err(cancelled_error(jobs::stopping())),
             Err(error) => {
                 if let Some(stall) = stall {
                     // Logged here: the render captured this process's stderr.
@@ -601,6 +619,10 @@ fn dispatch_timed(
     params: &Value,
     phases: &mut Phases,
 ) -> Result<Value, CommandError> {
+    if matches!(op, Operation::Preview) {
+        let frame = ctx.engine.frame();
+        crate::handlers::render::ensure_live_snow_frames(ctx, &[frame])?;
+    }
     let started = Instant::now();
     ctx.state.inputs.refresh(ctx.engine)?;
     let bake = matches!(op, Operation::Bake | Operation::BakeImage);
@@ -1382,6 +1404,7 @@ mod metal_watchdog_tests {
         install(None);
         assert_eq!(*events.lock().unwrap(), vec!["reserve#1", "exec:None"]);
     }
+
 
     #[test]
     fn incremental_frame_patch_need_base_fallback_and_mutation_invalidation() {

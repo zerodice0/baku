@@ -120,7 +120,7 @@ pub(crate) use properties::cryptomatte_code;
 pub mod render;
 pub mod xr;
 mod grease_pencil_splines;
-pub use render::{RenderCancel, preview_mesh};
+pub use render::{RenderCancel, RenderOutput, preview_mesh, render_preview_raster_with_options};
 mod reset;
 mod startup;
 pub use startup::APP_TEMPLATES;
@@ -2085,6 +2085,7 @@ impl Document {
             _ => false,
         }
     }
+
 }
 
 #[derive(Clone)]
@@ -2171,6 +2172,7 @@ pub struct NativeEngine {
     project_state: project_config::ProjectState,
     preferences: Arc<std::sync::Mutex<preferences::PreferenceState>>,
     freestyle_view_map: render::freestyle::ViewMapCache,
+    preview_cache: Arc<Mutex<render::PreviewMeshCache>>,
     preserve_plan_rev_depth: usize,
     frame_eval_active: bool,
     pending_keyframes: Option<Box<animation::PendingKeyframes>>,
@@ -2253,6 +2255,22 @@ fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
         bytes
     }
 }
+fn open_linked_libraries(
+    blend: &mut Blend<'static>,
+    original: &mut Option<Arc<Vec<u8>>>,
+    path: &Path,
+) -> Result<()> {
+    if path.as_os_str().is_empty() || blend.libraries().next().is_none() {
+        return Ok(());
+    }
+    ba_blend::linker::materialize_file_links(blend, path)?;
+    if let Some(bytes) = ba_blend::linker::reload_libraries(blend, path)? {
+        *blend = Blend::from_owned_bytes(bytes, usize::MAX)?;
+        *original = None;
+    }
+    Ok(())
+}
+
 fn read_blend(path: &Path) -> Result<(Blend<'static>, Option<Arc<Vec<u8>>>)> {
     file_source::wait();
     // A large uncompressed file is mapped from a private clone: its bytes never enter the heap,
@@ -2347,7 +2365,7 @@ impl NativeEngine {
         if blend.clean_file_paths()? {
             original = None;
         }
-        ba_blend::linker::materialize_file_links(&mut blend, path)?;
+        open_linked_libraries(&mut blend, &mut original, path)?;
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
@@ -2531,6 +2549,7 @@ impl NativeEngine {
             project_state: Default::default(),
             preferences: Default::default(),
             freestyle_view_map: Default::default(),
+            preview_cache: Arc::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
             pending_keyframes: None,
@@ -3416,6 +3435,7 @@ impl NativeEngine {
             project_state: self.project_state.clone(),
             preferences: self.preferences.clone(),
             freestyle_view_map: Default::default(),
+            preview_cache: Arc::default(),
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
             pending_keyframes: None,
@@ -4289,7 +4309,7 @@ impl NativeEngine {
         if blend.clean_file_paths()? {
             original = None;
         }
-        ba_blend::linker::materialize_file_links(&mut blend, &home)?;
+        open_linked_libraries(&mut blend, &mut original, &home)?;
         if ids::repair_image_stereo_formats(&mut blend)? {
             original = None;
         }
@@ -4338,11 +4358,13 @@ impl NativeEngine {
                 false,
                 || Ok(self.doc.blend().clone_shared()),
             )
-            && doc.graph.root() != self.snapshot().root()
         {
-            doc.original = self.doc.original.clone();
-            let graph = (*doc.graph).clone();
-            self.publish(doc, graph)?;
+            let head = self.snapshot();
+            if doc.graph.root() != head.root() {
+                doc.original = self.doc.original.clone();
+                let graph = (*doc.graph).clone();
+                self.publish(doc, graph)?;
+            }
         }
         Ok(())
     }
@@ -4363,6 +4385,7 @@ impl NativeEngine {
         file_source::replace_file(path.as_ref(), file, 0, |out| Ok(file.write(out, Compression::Raw)?))
     }
     pub fn file_save(&mut self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
+        self.sync_frame_metadata()?;
         let path = path.as_ref();
         let mode = if compress { Compression::Zstd } else { Compression::Raw };
         let file = self.doc.authored_for_save()?.blend();

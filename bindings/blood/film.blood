@@ -858,6 +858,65 @@ pub struct ColorConfig {
     pub look: str = ""
     pub exposure: f32 = 0.0
     pub gamma: f32 = 1.0
+    /// Blender's "Use Curves". `.None` leaves the scene as it is; `Scene.no_view_curves` turns them off.
+    pub curves: Option<CurveMapping> = .None
+}
+/// A point of a curve. The handle is "AUTO", which bends smoothly, "AUTO_CLAMPED",
+/// which does so without overshooting, or "VECTOR", which is straight.
+pub struct CurvePoint {
+    pub x: f32
+    pub y: f32
+    pub handle_type: str = "AUTO"
+}
+/// The curves of the colour management, named as in Blender. They act on scene-linear
+/// colour, before exposure and view transform, so highlights lie above 1. Points go
+/// from left to right, two or more to a curve; a curve without points changes nothing.
+/// `tone` "STANDARD" sends each channel through its own curve and then through
+/// `combined`, which may change the hue; "FILMLIKE" uses `combined` alone and keeps it.
+/// Past its ends a curve goes on straight ("EXTRAPOLATED") or level ("HORIZONTAL").
+/// The curves see `black_level` as 0 and `white_level` as 1.
+pub struct CurveMapping {
+    pub tone: str = "STANDARD"
+    pub extend: str = "EXTRAPOLATED"
+    pub combined: Vec<CurvePoint> = []
+    pub red: Vec<CurvePoint> = []
+    pub green: Vec<CurvePoint> = []
+    pub blue: Vec<CurvePoint> = []
+    pub black_level: [f32; 3] = [0.0, 0.0, 0.0]
+    pub white_level: [f32; 3] = [1.0, 1.0, 1.0]
+}
+// No code for anything: the call then says which words there are.
+priv const UNKNOWN_WORD: u32 = 4294967295
+priv fn curve_points(mut out: Vec<BaCurvePoint>, points: [CurvePoint]) -> u32 {
+    for p in points {
+        let handle: u32 = match p.handle_type {
+            "AUTO" => 0u32,
+            "AUTO_CLAMPED" => 1u32,
+            "VECTOR" => 2u32,
+            _ => UNKNOWN_WORD
+        }
+        out.push(BaCurvePoint { x: p.x, y: p.y, handle })
+    }
+    points.len.to_u32()
+}
+priv fn set_view_curves(s: Scene, m: CurveMapping) needs { Baku } fails { BaError } {
+    let points: Vec<BaCurvePoint> = []
+    let red = curve_points(mut points, m.red)
+    let green = curve_points(mut points, m.green)
+    let blue = curve_points(mut points, m.blue)
+    let combined = curve_points(mut points, m.combined)
+    let raw: [BaViewCurves; 1] = [BaViewCurves {
+        tone: match m.tone { "STANDARD" => 0u32, "FILMLIKE" => 1u32, _ => UNKNOWN_WORD },
+        extend: match m.extend { "EXTRAPOLATED" => 0u32, "HORIZONTAL" => 1u32, _ => UNKNOWN_WORD },
+        counts: [red, green, blue, combined],
+        black_level: m.black_level,
+        white_level: m.white_level
+    }]
+    expect_ok(Baku.set_view_curves(s.handle, .Some(raw), points))?
+}
+/// Turn the curves of the colour management off again.
+pub fn Scene.no_view_curves(s: Scene) needs { Baku } fails { BaError } {
+    expect_ok(Baku.set_view_curves(s.handle, .None, []))?
 }
 pub fn Scene.color_config(s: Scene, cfg: ColorConfig) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } {
@@ -865,6 +924,10 @@ pub fn Scene.color_config(s: Scene, cfg: ColorConfig) needs { Baku } fails { BaE
         let lk = if cfg.look.is_empty() { 0u64 } else { cstr(cfg.look)?.as_ptr() }
         let raw: [BaColorConfig; 1] = [BaColorConfig { view_transform: vt, look: lk, exposure: cfg.exposure, gamma: cfg.gamma }]
         expect_ok(Baku.set_color_config(s.handle, raw))?
+    }
+    match cfg.curves {
+        .Some(curves) => set_view_curves(s, curves)?,
+        .None => {}
     }
 }
 pub fn Scene.glare(s: Scene, cfg: GlareConfig) needs { Baku } fails { BaError } {
@@ -950,12 +1013,35 @@ priv fn end_settings(s: Scene, before: Option<BaRenderSettings>) needs { Baku } 
         .None => {}
     }
 }
-/// `settings` applies to this render only.
+// The previous scoped film engine tag (0=CYCLES, 1=WORKBENCH, 2=WIREFRAME), or none if unchanged.
+priv fn begin_film_engine(s: Scene, engine: str) -> Option<u32> needs { Baku } fails { BaError } {
+    if engine == "CYCLES" || engine == "" { return Option.None }
+    let prev = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.set_film_engine(s.handle, cstr(engine)?, mut prev))?
+    }
+    Option.Some { value: prev }
+}
+priv fn end_film_engine(s: Scene, prev: Option<u32>) needs { Baku } fails { BaError } {
+    match prev {
+        .Some { value } => {
+            let name = if value == 1u32 { "WORKBENCH" } else if value == 2u32 { "WIREFRAME" } else { "CYCLES" }
+            let ignored = 0u32
+            provide { std.mem.Arena } {
+                expect_ok(Baku.set_film_engine(s.handle, cstr(name)?, mut ignored))?
+            }
+        }
+        .None => {}
+    }
+}
+/// `settings` and `engine` apply to this render only.
+/// `engine` is `"CYCLES"` (default), `"WORKBENCH"`, or `"WIREFRAME"`.
 pub struct Film {
     pub width: u32 = 960
     pub height: u32 = 540
     pub samples: u32 = 32
     pub device: str = "CPU"
+    pub engine: str = "CYCLES"
     pub shutter: f32 = 0.0
     pub denoise: bool = false
     pub settings: RenderSettings = RenderSettings {}
@@ -963,6 +1049,8 @@ pub struct Film {
 pub struct ContactSheet { pub frames: Vec<u32>, pub columns: u32 = 3 }
 
 priv fn capture(s: Scene, f: Film, path: str, frames: [u32], columns: u32) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns, shutter: f.shutter }]
@@ -1134,6 +1222,8 @@ priv fn pack_audio_tracks(tracks: [AudioTrack]) -> Vec<BaAudioTrack> needs { std
 /// Render an arbitrary frame range (or sparse frame list) into `out_dir` using
 /// one persistent warm Cycles worker (zero worker respawn between frames).
 pub fn Scene.render_sequence(s: Scene, f: Film, out_dir: str, opts: SequenceOptions) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
@@ -1210,6 +1300,8 @@ pub fn encode_sequence(
 
 /// Render a warm Cycles sequence AND encode the MP4/ProRes movie via `ba-edit` in one call.
 pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOptions) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
@@ -1248,6 +1340,8 @@ pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOpt
 /// Render named beat stills into `<out_dir>/beats/<NN>_<label>.png` using the warm worker
 /// AND generate a labeled `<out_dir>/contact_sheet.png` (`grid` or `hero_top`) in one call.
 pub fn Scene.beats(s: Scene, f: Film, out_dir: str, marks: [BeatMark], opts: BeatsOptions) needs { Baku } fails { BaError } {
+    let prev_engine = begin_film_engine(s, f.engine)?
+    defer end_film_engine(s, prev_engine)?
     let before = begin_settings(s, f.settings)?
     defer end_settings(s, before)?
     let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]

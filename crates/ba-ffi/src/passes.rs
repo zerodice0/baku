@@ -1,6 +1,7 @@
 //! One-shot, frame-local Cycles jobs, OCIO color management, HDR glare/bloom,
 //! multilayer EXR/AOVs, and GPU selected-to-active / tangent-normal baking.
 use super::*;
+use ba_core::blend_bridge::{CurveHandle, ViewCurvePoint, ViewCurves};
 use ba_bake_gpu::{Corner as BakeCorner, Format as BakeFormat, Map as BakeMap, Settings as BakeSettings, Triangle as BakeTriangle};
 use ba_scene_graph::{MaterialGraph, shader::Value};
 use glam::{Mat4, Vec3};
@@ -13,6 +14,128 @@ pub struct BaColorConfig {
     pub look: *const c_char,
     pub exposure: f32,
     pub gamma: f32,
+}
+
+/// See `BaCurvePoint` in baku.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaCurvePoint {
+    pub x: f32,
+    pub y: f32,
+    pub handle: u32,
+}
+
+/// See `BaViewCurves` in baku.h.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaViewCurves {
+    pub struct_size: u32,
+    pub tone: u32,
+    pub extend: u32,
+    pub counts: [u32; 4],
+    pub black_level: [f32; 3],
+    pub white_level: [f32; 3],
+}
+
+pub const BA_TONE_STANDARD: u32 = 0;
+pub const BA_TONE_FILMLIKE: u32 = 1;
+pub const BA_CURVE_EXTRAPOLATED: u32 = 0;
+pub const BA_CURVE_HORIZONTAL: u32 = 1;
+pub const BA_CURVE_AUTO: u32 = 0;
+pub const BA_CURVE_AUTO_CLAMPED: u32 = 1;
+pub const BA_CURVE_VECTOR: u32 = 2;
+
+fn view_curves(c: &BaViewCurves, points: &[BaCurvePoint]) -> Result<ViewCurves> {
+    if c.struct_size as usize != size_of::<BaViewCurves>() {
+        return Err(invalid("BaViewCurves has another size: set struct_size, or build with the newer baku.h"));
+    }
+    if c.tone > BA_TONE_FILMLIKE {
+        return Err(invalid("unknown tone of the view curves: it is STANDARD (0) or FILMLIKE (1)"));
+    }
+    if c.extend > BA_CURVE_HORIZONTAL {
+        return Err(invalid("unknown extend of the view curves: it is EXTRAPOLATED (0) or HORIZONTAL (1)"));
+    }
+    let counted: usize = c.counts.iter().map(|&n| n as usize).sum();
+    if counted != points.len() {
+        let given = points.len();
+        return Err(invalid(&format!("the counts of the curves add up to {counted}, but {given} points are given")));
+    }
+    let mut rest = points.iter();
+    let mut curves = [const { Vec::new() }; 4];
+    for (curve, &count) in curves.iter_mut().zip(&c.counts) {
+        for p in rest.by_ref().take(count as usize) {
+            let handle = match p.handle {
+                BA_CURVE_AUTO => CurveHandle::Auto,
+                BA_CURVE_AUTO_CLAMPED => CurveHandle::AutoClamped,
+                BA_CURVE_VECTOR => CurveHandle::Vector,
+                _ => {
+                    return Err(invalid(&format!(
+                        "unknown handle of the curve point at x {}: it is AUTO (0), AUTO_CLAMPED (1) or VECTOR (2)",
+                        p.x
+                    )));
+                }
+            };
+            curve.push(ViewCurvePoint { x: p.x, y: p.y, handle });
+        }
+    }
+    let curves = ViewCurves {
+        film_like: c.tone == BA_TONE_FILMLIKE,
+        extrapolate: c.extend == BA_CURVE_EXTRAPOLATED,
+        curves,
+        black_level: c.black_level,
+        white_level: c.white_level,
+    };
+    curves.bake().map_err(|e| invalid(&e))?;
+    Ok(curves)
+}
+
+/// The snapshot writer knows no view: give its file the curves, and the view they belong to.
+pub(super) fn restore_view(
+    bytes: &[u8],
+    view: Option<&ColorSettings>,
+    curves: &ViewCurves,
+) -> Result<Vec<u8>> {
+    let shim = engine::shim_err;
+    let mut file = ba_core::dom::NativeEngine::from_bytes(bytes).map_err(shim)?;
+    let scene = file.active_scene().map_err(shim)?;
+    if let Some(view) = view {
+        engine::spatial_render::write_view(&mut file, scene, view).map_err(shim)?;
+    }
+    file.set_view_curves(scene, Some(curves)).map_err(shim)?;
+    Ok(file.exact_save().to_vec())
+}
+
+/// # Safety
+/// curves is null or readable; points is readable for count, or null if that is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_view_curves(
+    scene: u64,
+    curves: *const BaViewCurves,
+    points: *const BaCurvePoint,
+    count: usize,
+) -> BaStatus {
+    boundary(|| {
+        let curves = if curves.is_null() {
+            None
+        } else {
+            let points = unsafe { slice(points, count)? };
+            Some(view_curves(&unsafe { pointer(curves.cast_mut())?.read() }, points)?)
+        };
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                let active = ctx.engine.active_scene().map_err(engine::shim_err)?;
+                let set = ctx.engine.set_view_curves(active, curves.as_ref());
+                set.map_err(engine::shim_err)?;
+                ctx.mark_edited();
+                Ok(())
+            });
+        }
+        with(&SCENES, scene, |d| {
+            d.film.view_curves = curves;
+            d.edited = true;
+            Ok(())
+        })
+    })
 }
 
 /// See `BaRenderSettings` in baku.h.
@@ -360,6 +483,8 @@ enum WarmAov {
     Beauty,
     Alpha,
     Transmittance,
+    Depth,
+    Z,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,11 +530,57 @@ fn clamp_unit(v: f32) -> f32 {
     }
 }
 
+fn parse_preview_passes(pass: &str, diagnostic: Option<&str>) -> Result<(WarmPassPlan, bool)> {
+    if diagnostic.is_some() {
+        return Ok((WarmPassPlan::Diagnostic, false));
+    }
+    let mut out = Vec::new();
+    let mut need_depth = false;
+    for token in pass.split(',') {
+        let aov = match token {
+            "beauty" => WarmAov::Beauty,
+            "alpha" => WarmAov::Alpha,
+            "transmittance" => WarmAov::Transmittance,
+            "depth" => {
+                need_depth = true;
+                WarmAov::Depth
+            }
+            "z" | "Z" => {
+                need_depth = true;
+                WarmAov::Z
+            }
+            _ => {
+                return Err(invalid(&format!(
+                    "AOV pass {token:?} is not supported by preview engine (supported: beauty, alpha, transmittance, depth)"
+                )));
+            }
+        };
+        if !out.contains(&aov) {
+            out.push(aov);
+        }
+    }
+    if out.is_empty() {
+        return Err(invalid("expected at least one AOV pass"));
+    }
+    Ok((WarmPassPlan::Named(out), need_depth))
+}
+
 fn write_warm_exr(
     path: &Path,
     width: u32,
     height: u32,
     linear: &[[f32; 4]],
+    plan: &WarmPassPlan,
+) -> Result {
+    write_warm_exr_with_depth(path, width, height, linear, None, plan)
+}
+
+fn write_warm_exr_with_depth(
+    path: &Path,
+    width: u32,
+    height: u32,
+    linear: &[[f32; 4]],
+    depth: Option<&[f32]>,
     plan: &WarmPassPlan,
 ) -> Result {
     use exr::prelude::{
@@ -487,6 +658,21 @@ fn write_warm_exr(
                             linear.iter().map(|p| 1.0 - clamp_unit(p[3])).collect();
                         push_f32(&mut channels, "transmittance", t);
                     }
+                    WarmAov::Depth | WarmAov::Z => {
+                        let d = depth.ok_or_else(|| {
+                            engine("depth AOV requested without a depth framebuffer")
+                        })?;
+                        if d.len() != expected {
+                            return Err(engine(format!(
+                                "depth framebuffer length {} does not match {}x{}",
+                                d.len(),
+                                width,
+                                height
+                            )));
+                        }
+                        let name = if aov == WarmAov::Z { "Z" } else { "depth" };
+                        push_f32(&mut channels, name, d.to_vec());
+                    }
                 }
             }
         }
@@ -526,6 +712,66 @@ fn job(
         None
     };
     let png = path.ends_with(".png");
+    if let Some(preset) = crate::active_preview_preset() {
+        if bake.is_some() {
+            return Err(invalid("baking requires Film.engine = \"CYCLES\""));
+        }
+        if (!png && !path.ends_with(".exr"))
+            || cfg.columns != 0
+            || (png && diagnostic.is_none())
+        {
+            return Err(invalid("expected single frame; named AOVs require EXR"));
+        }
+        let dev = crate::parse_preview_device(&device)?;
+        let (plan, need_depth) = parse_preview_passes(&pass, diagnostic)?;
+        let out = if engine::is_engine_scene(scene) {
+            let _ = cfg.interval()?;
+            engine::with_engine(scene, |ctx| {
+                ctx.render_preview_at_frame(
+                    Some(frame),
+                    preset,
+                    cfg.width,
+                    cfg.height,
+                    dev,
+                    transparent_film,
+                    need_depth,
+                )
+            })?
+        } else {
+            let shutter = cfg.interval()?.unwrap_or([0.; 2]);
+            let snap = with(&SCENES, scene, |d| {
+                d.export_snapshot_configured(
+                    frame,
+                    [cfg.width, cfg.height, cfg.samples],
+                    Some(shutter),
+                    |_| Ok(()),
+                )
+            })?;
+            crate::render_preview_snapshot(
+                &snap,
+                preset,
+                cfg.width,
+                cfg.height,
+                dev,
+                transparent_film,
+                need_depth,
+            )?
+        };
+        let out_path = Path::new(&path);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        if png {
+            crate::preview_output_to_rgba(out)?
+                .save_with_format(out_path, image::ImageFormat::Png)
+                .map_err(engine)?;
+        } else {
+            let linear = crate::preview_rgba_to_linear(&out.rgba);
+            let depth = need_depth.then_some(out.depth.as_slice());
+            write_warm_exr_with_depth(out_path, out.width, out.height, &linear, depth, &plan)?;
+        }
+        return Ok(());
+    }
     if !png && !path.ends_with(".exr")
         || cfg.columns != 0
         || !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI")
@@ -806,10 +1052,15 @@ pub unsafe extern "C" fn ba_scene_bake(
         ) {
             return Err(invalid("bake type"));
         }
+        let dev = if crate::active_preview_preset().is_some() {
+            crate::raw_cstr(device)?
+        } else {
+            worker::normalize_device(&text(device)?)?
+        };
         job(
             scene,
             pointer(film.cast_mut())?.read(),
-            worker::normalize_device(&text(device)?)?,
+            dev,
             frame,
             path_text(path)?,
             kind,
@@ -875,10 +1126,15 @@ pub unsafe extern "C" fn ba_scene_render_exr(
                 }
             }
         }
+        let dev = if crate::active_preview_preset().is_some() {
+            crate::raw_cstr(device)?
+        } else {
+            worker::normalize_device(&text(device)?)?
+        };
         job(
             scene,
             pointer(film.cast_mut())?.read(),
-            worker::normalize_device(&text(device)?)?,
+            dev,
             frame,
             path_text(path)?,
             pass,

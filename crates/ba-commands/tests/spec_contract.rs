@@ -41,6 +41,7 @@ const COMMANDS: &[&str] = &[
     "image.save",
     "image.stats",
     "image.diff",
+    "image.resize",
     "export.glb",
     "texture.project",
     "texture.extract",

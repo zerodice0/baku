@@ -8,12 +8,12 @@
 //! `Membrane`. So however rough the guess, it is a pull along threads: it keeps
 //! linear and angular momentum and does no work on cloth that folds without
 //! strain. (Moving vertices with the nodes instead feeds waves and folds.)
+use super::Frame;
 use super::assembly::Assembly;
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::membrane::Fabric;
 use super::sim::{Core, Stage, Tick, V};
-use super::Frame;
 use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat2, Mat3, Vec2, Vec3};
@@ -171,6 +171,7 @@ impl Surface {
         // Edge, triangle and the corner opposite.
         let mut sides: Vec<([u32; 2], u32, usize)> = Vec::with_capacity(3 * flat.len());
         for (t, f) in (0u32..).zip(&cloth.triangles) {
+            if cloth.thread_tri.get(t as usize).copied().unwrap_or(false) { continue; }
             for k in 0..3 {
                 let [a, b] = [f[(k + 1) % 3], f[(k + 2) % 3]];
                 sides.push(([a.min(b), a.max(b)], t, k));
@@ -182,11 +183,7 @@ impl Surface {
         let along = |&([a, _], t, k): &([u32; 2], u32, usize)| {
             let (c, f) = (&flat[t as usize], &cloth.triangles[t as usize]);
             let (i, j) = ((k + 1) % 3, (k + 2) % 3);
-            if f[i] == a {
-                c[j] - c[i]
-            } else {
-                c[i] - c[j]
-            }
+            if f[i] == a { c[j] - c[i] } else { c[i] - c[j] }
         };
         let mut across = vec![[(NONE, 0.); 3]; flat.len()];
         let mut scale = vec![(0f32, 0f32); n];
@@ -228,7 +225,7 @@ impl Surface {
         let mut seats = vec![];
         let mut heap = Heap(BinaryHeap::new());
         for i in candidates {
-            if distance[i as usize] < spacing {
+            if self.home[i as usize] == NONE || distance[i as usize] < spacing {
                 continue;
             }
             let node = seats.len() as u32;
@@ -247,6 +244,11 @@ impl Surface {
                         heap.push(d + length, j);
                     }
                 }
+            }
+        }
+        if !seats.is_empty() {
+            for o in owner.iter_mut() {
+                if *o == NONE { *o = 0; }
             }
         }
         (seats, owner)
@@ -364,7 +366,8 @@ impl Level {
         let mut shares = vec![];
         for (i, row) in (0u32..).zip(&weights) {
             for &(node, weight) in row {
-                let turn = -turn(surface.home[i as usize], node);
+                let home = surface.home[i as usize];
+                let turn = if home == NONE { 0. } else { -turn(home, node) };
                 shares.push((i, Share { node, weight, turn }));
             }
         }
@@ -393,6 +396,7 @@ impl Level {
             0.5 * (b - a).perp_dot(c - a)
         };
         for (t, row) in stress.iter().enumerate() {
+            if cloth.thread_tri.get(t).copied().unwrap_or(false) { continue; }
             let m = &cloth.materials[cloth.triangle_material[t] as usize];
             let [warp, weft] = m.stretch;
             let both = m.poisson * (warp * weft).sqrt();
@@ -756,6 +760,7 @@ impl Tension {
         let mut seen = vec![false; surface.flat.len()];
         let mut turns = vec![[0f32; 3]; surface.flat.len()];
         for i in 0..core.vertices as u32 {
+            if surface.home[i as usize] == NONE { continue; }
             let near = |j: u32| j == i;
             for (t, turn) in surface.unfold(cloth, surface.home[i as usize], &near, &mut seen) {
                 let k = cloth.triangles[t as usize].iter().position(|&v| v == i);
@@ -934,7 +939,7 @@ impl Tension {
         step(
             "pull",
             &[&fan_starts, &fans, &flats, &loads, &core.pulled],
-            &[],
+            &[&core.body_carry],
             None,
             core.vertices.div_ceil(64),
         );
@@ -984,8 +989,8 @@ impl Stage for Tension {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{cotton, sheet};
     use super::super::Garment;
+    use super::super::testing::{cotton, sheet};
     use super::*;
 
     #[test]

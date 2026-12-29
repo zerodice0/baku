@@ -318,8 +318,10 @@ fn decode(response: Response<Body>) -> Result<(u16, Value)> {
         "incomplete or paginated provider response"
     );
     match status {
-        // Expose only the status. Error bodies may include the full invite.
-        400 | 403 | 404 | 409 | 422 => return Ok((status, Value::Null)),
+        // Provider errors can echo the full invite. Only HTTP 400 is inspected
+        // for an explicit capacity refusal, and no provider text leaves this layer.
+        400 => return Ok((status, capacity_refusal(response))),
+        403 | 404 | 409 | 422 => return Ok((status, Value::Null)),
         200..=299 => {}
         _ => bail!("provider rejected the request"),
     }
@@ -339,6 +341,30 @@ fn decode(response: Response<Body>) -> Result<(u16, Value)> {
     serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|_| invalid())?;
     let value = ba_ext::parse_json_strict(text).map_err(|_| invalid())?;
     Ok((status, value))
+}
+
+fn capacity_refusal(response: Response<Body>) -> Value {
+    // Read no more than the same bound used for successful responses.
+    let Ok(bytes) = response.into_body().into_with_config().limit(MAX_RESPONSE).read_to_vec() else {
+        return Value::Null;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Value::Null;
+    };
+    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+        return Value::Null;
+    }
+    let Ok(body) = ba_ext::parse_json_strict(text) else {
+        return Value::Null;
+    };
+    let Some(detail) = super::adapter::extract_refusal_detail(&body, &[]) else {
+        return Value::Null;
+    };
+    if super::adapter::is_transient_capacity_refusal(400, Some(&detail)) {
+        serde_json::json!({"error": "provider GPU capacity unavailable"})
+    } else {
+        Value::Null
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +554,14 @@ mod tests {
                 (status, Value::Null)
             );
         }
+        assert_eq!(
+            decode(response(400, r#"{"error":"no available machines","env":{"BAKU_JOIN_TOKEN":"bkt1_private"}}"#)).unwrap(),
+            (400, serde_json::json!({"error": "provider GPU capacity unavailable"}))
+        );
+        assert_eq!(
+            decode(response(400, r#"{"error":"capacity blocked by unpaid balance"}"#)).unwrap(),
+            (400, Value::Null)
+        );
         for status in [200, 301, 307, 401, 408, 429, 500] {
             let err = decode(response(status, "private-marker")).unwrap_err();
             assert!(!format!("{err:?}").contains("private-marker"));

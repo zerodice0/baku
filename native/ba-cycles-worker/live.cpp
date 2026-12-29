@@ -251,6 +251,8 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   // Cycles owns copies of everything now.
   store.reset();
   arena = {};
+  descriptor.clear();
+  descriptor.shrink_to_fit();
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
   BakeOptions bake_opts;

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::collider::{Clearance, Collider};
+use crate::collider::{Clearance, Collider, ColliderPose, ColliderShape};
 use crate::config::{DomainConfig, SolverMode};
 use crate::emitter::LiquidEmitterShape;
 use crate::emitter::{GasEmitter, LiquidEmitter};
@@ -30,13 +30,6 @@ use crate::types::{GpuParticle, GpuWhitewater};
 use crate::vdb_writer;
 use crate::wetting::{self, Chart, Receiver};
 use glam::Vec3;
-
-/// Maximum number of liquid emitters a session accepts.
-pub const MAX_LIQUID_EMITTERS: usize = 256;
-/// Maximum number of gas/smoke emitters a session accepts.
-pub const MAX_GAS_EMITTERS: usize = 64;
-/// Maximum number of colliders a session accepts.
-pub const MAX_COLLIDERS: usize = 256;
 
 /// Per-frame telemetry for the liquid solver.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -383,7 +376,7 @@ impl FluidSession {
     ///
     /// Detects:
     /// * `EMITTER_INSIDE_COLLIDER`: emitter intersects a posed solid at injection
-    /// * `OVERLAPPING_EMITTERS`: pairwise overlap or >6 simultaneous emitters on one frame
+    /// * `OVERLAPPING_EMITTERS`: pairwise overlap between active emitters
     pub fn validate_scene(&self) -> FluidResult<SceneValidationReport> {
         let mut issues = Vec::new();
         let enabled_colliders: Vec<&Collider> =
@@ -399,25 +392,7 @@ impl FluidSession {
                 }
             }
         }
-        // 2. Check simultaneous emitter stacking & pairwise volume overlap
-        let mut by_start: std::collections::BTreeMap<u32, Vec<&LiquidEmitter>> =
-            std::collections::BTreeMap::new();
-        for &e in &enabled_emitters {
-            by_start.entry(e.start_frame).or_default().push(e);
-        }
-        for (start_frame, group) in by_start {
-            if group.len() > 6 {
-                issues.push(SceneValidationIssue {
-                    code: "TOO_MANY_SIMULTANEOUS_EMITTERS".into(),
-                    message: format!(
-                        "{} liquid emitters all launch on frame {} (stacking many spheres causes overlapping mass pile-ups and fake volume inflation).",
-                        group.len(),
-                        start_frame
-                    ),
-                    fix_hint: "Use 1 clean connected emitter (Sphere, Jet, CrownRing, or WallSplat) or a scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray) instead of stacking many spheres.".into(),
-                });
-            }
-        }
+        // 2. Check pairwise volume overlap between simultaneously active emitters
         for (i, a) in enabled_emitters.iter().enumerate() {
             for b in &enabled_emitters[i + 1..] {
                 let start = a.start_frame.max(b.start_frame);
@@ -492,11 +467,6 @@ impl FluidSession {
         {
             phase.resolve(domain)?;
         }
-        if self.liquid_emitters.len() >= MAX_LIQUID_EMITTERS {
-            return Err(FluidError::InvalidConfig(format!(
-                "liquid emitter limit ({MAX_LIQUID_EMITTERS}) reached"
-            )));
-        }
         self.liquid_emitters.push(emitter);
         Ok(())
     }
@@ -504,11 +474,6 @@ impl FluidSession {
     /// Add a validated gas/smoke/fire emitter.
     pub fn add_gas_emitter(&mut self, emitter: GasEmitter) -> FluidResult<()> {
         emitter.validate()?;
-        if self.gas_emitters.len() >= MAX_GAS_EMITTERS {
-            return Err(FluidError::InvalidConfig(format!(
-                "gas emitter limit ({MAX_GAS_EMITTERS}) reached"
-            )));
-        }
         self.gas_emitters.push(emitter);
         Ok(())
     }
@@ -520,11 +485,6 @@ impl FluidSession {
             return Err(FluidError::InvalidConfig(
                 "animated colliders require mode: liquid".into(),
             ));
-        }
-        if self.colliders.len() >= MAX_COLLIDERS {
-            return Err(FluidError::InvalidConfig(format!(
-                "collider limit ({MAX_COLLIDERS}) reached"
-            )));
         }
         if !self.explicit_receivers && self.liquid.is_none() {
             self.charts.take();
@@ -566,6 +526,21 @@ impl FluidSession {
 
     pub fn current_frame(&self) -> u32 {
         self.frame
+    }
+
+    /// True when the next [`Self::step_frame`] has existing liquid particles,
+    /// retired narrow-band interior liquid, or at least one active liquid emitter.
+    #[must_use]
+    pub fn has_or_will_emit_liquid(&self) -> bool {
+        if self
+            .liquid
+            .as_ref()
+            .is_some_and(|l| l.particle_count() > 0 || l.has_grid_interior_liquid())
+        {
+            return true;
+        }
+        let f = self.frame;
+        self.liquid_emitters.iter().any(|e| e.is_active(f))
     }
 
     pub fn current_time_s(&self) -> f32 {
@@ -741,7 +716,6 @@ impl FluidSession {
             let max_particles = domain.liquid.max_particles as usize;
             let mut remaining = max_particles.saturating_sub(current_count);
             let dx = domain.voxel_size();
-            let skin = 0.15 * dx;
             let active_colliders: Vec<_> = self
                 .colliders
                 .iter()
@@ -793,23 +767,22 @@ impl FluidSession {
                                     let mut batch = emitter.emit_substep(
                                         &domain, frame_idx, seed, budget, step, steps,
                                     )?;
-                                    let end = f64::from(frame_idx)
-                                        + f64::from(step + 1) / f64::from(steps);
-                                    for (c, clearance) in self
-                                        .colliders
-                                        .iter()
-                                        .zip(&self.clearance)
-                                        .filter(|(c, _)| c.enabled)
-                                    {
-                                        let pose = c.pose(end, domain.frame_dt());
-                                        batch.retain(|p| {
-                                            clearance.clear(
-                                                &c.shape,
-                                                &pose,
-                                                Vec3::from_slice(&p.pos_mass),
-                                                skin,
-                                            )
-                                        });
+                                    if !batch.is_empty() && !self.colliders.is_empty() {
+                                        let end = f64::from(frame_idx)
+                                            + f64::from(step + 1) / f64::from(steps);
+                                        let posed: Vec<_> = self
+                                            .colliders
+                                            .iter()
+                                            .zip(&self.clearance)
+                                            .filter(|(c, _)| c.enabled)
+                                            .map(|(c, clearance)| {
+                                                (&c.shape, c.pose(end, domain.frame_dt()), clearance)
+                                            })
+                                            .collect();
+                                        let push_out = !emitter.id.starts_with("Prefill.");
+                                        project_or_filter_births(
+                                            &mut batch, &posed, &domain, end, dx, push_out,
+                                        );
                                     }
                                     if emitter.phase.is_some() {
                                         palette.bind(ei, &mut batch);
@@ -822,7 +795,7 @@ impl FluidSession {
                         )?);
                         break;
                     }
-                    stats = Some(solver.step_frame(frame_idx, time_s, &self.colliders)?);
+                    stats = Some(solver.step_frame_synced(frame_idx, time_s, &self.colliders)?);
                     remaining = max_particles.saturating_sub(solver.particle_count() as usize);
                 }
                 for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
@@ -843,14 +816,19 @@ impl FluidSession {
                         .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                         .wrapping_add(frame_mix);
                     let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
-                    // Never spawn liquid particles inside solid colliders!
+                    // Project overlapping emitter seeds cleanly outside solid collider SDFs
+                    // (with >= 0.5 * dx outward bias), or clip one-shot Prefill volumes and
+                    // completely enclosed seeds that cannot escape into the domain.
                     if !active_colliders.is_empty() && !batch.is_empty() {
-                        batch.retain(|p| {
-                            let pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
-                            active_colliders.iter().all(|(shape, pose, clearance)| {
-                                clearance.clear(shape, pose, pos, skin)
-                            })
-                        });
+                        let push_out = !emitter.id.starts_with("Prefill.");
+                        project_or_filter_births(
+                            &mut batch,
+                            &active_colliders,
+                            &domain,
+                            f64::from(frame_idx),
+                            dx,
+                            push_out,
+                        );
                     }
                     if !batch.is_empty() {
                         if emitter.phase.is_some() {
@@ -1050,7 +1028,7 @@ impl FluidSession {
             return Ok(FluidMesh::default());
         };
         let count = liquid.particle_count();
-        if count == 0 && liquid.grid_interior().is_none() {
+        if count == 0 && !liquid.has_grid_interior_liquid() {
             return Ok(FluidMesh::default());
         }
         if self.mesher.is_none() {
@@ -1198,6 +1176,91 @@ impl FluidSession {
         self.colliders_dirty = true;
         Ok(())
     }
+}
+
+/// Keep emitted liquid seeds strictly outside every active solid collider.
+///
+/// When `push_out` is true (wound emitters, nozzles touching a body/pipe),
+/// seeds within `0.5 * dx` of (or inside) a collider are projected outward
+/// along the collider SDF normal to `0.55 * dx` (guaranteeing `>= 0.5 * dx`
+/// clearance after rounding) and any inward velocity component is removed.
+/// Seeds that remain trapped (e.g. completely enclosed zero-volume pockets)
+/// or leave the simulation domain are discarded. When `push_out` is false
+/// (one-shot `Prefill.*` basin volumes), interior seeds are clipped directly
+/// so mass does not pile up along thick basin walls.
+fn project_or_filter_births(
+    batch: &mut Vec<GpuParticle>,
+    colliders: &[(&ColliderShape, ColliderPose, &Clearance)],
+    domain: &DomainConfig,
+    frame: f64,
+    dx: f32,
+    push_out: bool,
+) {
+    if colliders.is_empty() || batch.is_empty() {
+        return;
+    }
+    let frame_dt = domain.frame_dt();
+    let skin = if push_out { 0.5 * dx } else { 0.15 * dx };
+    let target = 0.55 * dx;
+    let margin = 1e-4 * dx;
+    let dom_min = Vec3::from(domain.domain_min) + Vec3::splat(margin);
+    let dom_max = Vec3::from(domain.domain_max) - Vec3::splat(margin);
+    batch.retain_mut(|p| {
+        let mut pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
+        if colliders
+            .iter()
+            .all(|(shape, pose, clearance)| clearance.clear_at(shape, pose, frame, frame_dt, pos, skin))
+        {
+            return true;
+        }
+        if !push_out {
+            return false;
+        }
+        let mut vel = Vec3::new(p.vel_vol[0], p.vel_vol[1], p.vel_vol[2]);
+        for _ in 0..4 {
+            let mut moved = false;
+            for (shape, pose, clearance) in colliders {
+                if clearance.clear_at(shape, pose, frame, frame_dt, pos, skin) {
+                    continue;
+                }
+                let (normal, dist) = clearance.evaluate_at(shape, pose, frame, frame_dt, pos);
+                if !dist.is_finite() {
+                    return false;
+                }
+                if dist < target {
+                    let dir = normal
+                        .try_normalize()
+                        .or_else(|| vel.try_normalize())
+                        .unwrap_or(Vec3::Z);
+                    pos += dir * (target - dist);
+                    let vn = vel.dot(dir);
+                    if vn < 0.0 {
+                        vel -= dir * vn;
+                    }
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        if !pos.is_finite() || pos.cmplt(dom_min).any() || pos.cmpgt(dom_max).any() {
+            return false;
+        }
+        if !colliders
+            .iter()
+            .all(|(shape, pose, clearance)| clearance.clear_at(shape, pose, frame, frame_dt, pos, skin))
+        {
+            return false;
+        }
+        p.pos_mass[0] = pos.x;
+        p.pos_mass[1] = pos.y;
+        p.pos_mass[2] = pos.z;
+        p.vel_vol[0] = vel.x;
+        p.vel_vol[1] = vel.y;
+        p.vel_vol[2] = vel.z;
+        true
+    });
 }
 
 fn overlap_issue(emitter: &LiquidEmitter, collider: &Collider, frame: u32) -> SceneValidationIssue {

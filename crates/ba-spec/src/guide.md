@@ -10,7 +10,7 @@ Model
   Preview render.contact_sheet {path:"check.png",frames:[1,18,36],preset:"workbench"}.
   One warm native engine per daemon session, compatible with Blender 5.3 .blend files.
   Open a .blend once, edit the live scene, save, render, and look at the images.
-  Blood 0.0.20: ba run scene.blood or program.run. Pass code or path defining
+  Blood 0.0.23: ba run scene.blood or program.run. Pass code or path defining
   pub fn run(s: baku.Scene); edits execute atomically in place with rollback on failure.
   Optional rendered previews attach automatically. See ba describe program.run --full.
   JavaScript: ba script or script.run (D = bpy.data, C = bpy.context; no Python).
@@ -63,10 +63,10 @@ JavaScript scripting
 Sessions
   Names are shared within a runtime root. Use a unique name like film7-shot04.
   Editing needs no GPU slot. Idle scenes park or exit (default 10 minutes).
-  Save first: temporary checkpoints expire. Close only your own sessions.
+  Save first: temporary checkpoints expire. Close only your own sessions with session.shutdown (there is no close subcommand).
 
 The loop
-  1. Reuse first: ba extension list --query "<task>", asset libraries, Blender Cloth
+  1. Reuse first: ba extension list --query "<task>", ba ext native-list, asset libraries, Blender Cloth
      (bake.physics {kind:"CLOTH"}) and ba fluid presets. Never hand-build complex anatomy,
      footwear, tailored garments or fluids with hand-written vertex math.
   2. Open once: session.open {path} or session.reset {width,height,fps}. Old references go stale.
@@ -167,12 +167,14 @@ Blender 5.3 itself
 
 Blood API
   Entry: use baku; pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { ... }
-  let is mutable, dot paths address handles, ? propagates baku.BaError and edits are atomic with rollback.
+  For Blood language and stdlib syntax, load the blood skill or run blood guide.
+  ba run <dir> compiles sibling .blood files into one shared module scope (call sibling functions directly, no use sibling;).
+  ? propagates baku.BaError and edits are atomic with rollback.
   Units are metres, Z up, XYZ Euler radians, scene-linear RGB (baku.srgb converts swatches).
   Scene: s.scene_info(), s.object(name), s.find_object(name), s.objects(pattern), s.scene_objects(),
     s.materials(), s.find_material(name), s.find_image(name), s.lights(), s.cameras(), s.camera(name),
     s.collections(), s.collection(name); s.object_remove(o), s.purge_orphans(), s.lint().
-  Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,u,v),
+  Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,n),
     s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
     s.rounded_box(name,x,y,z,radius,segs), s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed),
     s.sweep(name,xy,xyz). Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
@@ -197,6 +199,7 @@ Blood API
     s.image_udim("Tiles",[baku.Tile { number: 1001, image: a }], baku.ColorSpace {})?,
     s.find_image(name), s.image_save(img, path), s.image_pack(img), img.save_png(path).
     Graph: let g = s.graph("Mat")?; g.bsdf().vec("base_color", rgb)?.float("roughness", 0.4)?;
+    m.graph() and g.bsdf() are infallible; g.node, g.noise(scale,detail,roughness), .float, .vec, .input need ?.
     g.output("surface", node, "BSDF")?; g.make_grime(...)?; g.make_worn_metal(...)?.
   Baking: baku.BakeOptions with baku.BakeType (.Combined, .Diffuse, .Glossy, .Transmission, .Ao, .Shadow, .Emit, .Environment, .Normal, .Roughness, .Uv, .Position),
     baku.BakePassFilter (.Direct, .Indirect, .Color, .Diffuse, .Glossy, .Transmission, .Emit),
@@ -222,7 +225,8 @@ Blood API
     o.key_shape_key_named(name, frame, value)?, light.key_energy/key_color/key_temperature/interp,
     s.camera_key_loc/target/lens/dof/interp, s.shot(baku.Shot { frame, name, camera })?,
     s.beat(baku.Beat { frame, name })?; save with s.save_blend_current(path)?,
-    s.save_blend(path, frame)?, s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true })?.
+    s.save_blend(path, frame)?, s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true })?;
+    HDR EXR: s.render_exr(film, frame, baku.ExrOptions { denoise: true }, "out.exr")?.
   Errors: a script error is three lines: file:line:col, message, hint. Prefer ba describe <command> --full.
 
 What evaluates natively
@@ -315,9 +319,9 @@ Errors, jobs, config
   "Shadow buffer full", raise C.scene.eevee.shadow_pool_size (e.g. '1024') if VRAM permits or reduce shadow casters.
   render.frame and render.sequence accept strict_warnings:true: fail on degradation and keep written files.
   Unix socket bind denied? Use BAKU_RUNTIME_DIR=/tmp/baku in a writable sandbox that permits sockets.
-  No GPU/Metal device? BAKU_GPU=0 allows CPU Cycles, not EEVEE or Workbench.
-  Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
-  renders queue for a GPU slot, first come first served, with no deadline (session.ping and
+  No GPU/Metal device? BAKU_GPU=0 allows CPU Cycles and CPU raster previews.
+  Workbench and wireframe support CPU and GPU; pass --device CPU for software rendering.
+  GPU renders queue for a slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
   disconnecting, or session.shutdown; a script.run cancelled that way is rolled back, and
   details.saved lists the files it saved, which keep its edits. ba and MCP wait as long as
@@ -349,7 +353,8 @@ extensions
     const {module, input} = params; const {submit} = await import(module); return await submit(input)
   or: return await ba.extensions.use(params).
   Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
-  CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
+  JavaScript CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
+  Native ABI v3 CLI: ba ext <native-list|call|state-get|state-set>.
 
 edit
   Use ba edit for all PNG/EXR cuts, holds, contact sheets, multi-stem audio mixing, BS.1770-4 mastering, MP4 output and media inspection (no external tools or raw JSON needed):
@@ -370,7 +375,7 @@ edit
   ba edit inspect --project reel --mix --meter
   ba edit export --project reel --out check --audio-only --stems vo,bed
   ba edit export --project reel --out take_pkg --format take
-  Paths are project-relative (defaults 1920x1080, 24 fps); audio positions are 48 kHz sample frames (48/ms); roles: dialogue, music, sfx, ambience.
+  Paths are project-relative (use --project . for cwd-relative paths; defaults 1920x1080, 24 fps); audio positions are 48 kHz sample frames (48/ms); roles: dialogue, music, sfx, ambience.
   build publishes verified faststart MP4 (H.264/HEVC + 48 kHz AAC) and reuses unchanged GOPs and audio.
   Never delete an existing ba edit project between retakes; keep history and caches. Pass --rev N to replace a conform or pin a revision.
   render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take; ba edit sync imports complete takes.
@@ -473,7 +478,7 @@ physics
     (rms lateral share of the speed, 0.04-0.08) is frozen into the column and works lumps and
     ligaments out of it downstream; spread is the half-angle of its cone (rad). A straight jet has no
     crest, so add whitewater:{air_shear:{rate:120,weber:40,eject:0.12}}: the air strips drops off any
-    free surface that moves fast through it, and air_drag sorts them by radius. Up to 256 emitters.
+    free surface that moves fast through it, and air_drag sorts them by radius. No fixed emitter count cap.
   Narrow-Band FLIP keeps a 3–4-cell collar at ≥1M slots (default 4M, up to 10M for
   large shots); set narrow_band:true|false or surface_particles_per_cell:12. Check
   liquid.narrow_band, liquid.reserved_bytes and surface_scale (2 by default; 1 on tight budgets).
@@ -571,6 +576,8 @@ return out;
   containing main.blood and its local modules with ba run ./shot/ -- beat=2.
   ba program.run --path scene.blood can also compile and run a program in-place.
   Run ba guide --list for topics, including run, js, edit, shape, bake, and assets.
+
+  Fast preview: `ba run scene.blood --preset workbench --render out.png` (or `--preset wireframe`, `--preview`, `--frames N --out-dir DIR`; pass `--device CPU` to force software rendering). In Blood, set `baku.Film { engine: "WORKBENCH", device: "AUTO", ... }` or `"WIREFRAME"` and use `"CYCLES"` for final production. BKU1 RenderFrame / RenderSequence accept engine tags 2 = BLENDER_WORKBENCH and 3 = WIREFRAME.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
   Task coordination (config tasks, on by default); every
@@ -651,8 +658,8 @@ JS
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
-  program_run: Blood 0.0.20 (pub fn run(s: baku.Scene)), code or path with optional render/views.
-  It executes atomically in the warm session and attaches rendered previews.
+  program_run: Blood 0.0.23 (pub fn run(s: baku.Scene)), code or path with optional render/views/size/spp/device.
+  One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.
   In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
   Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
@@ -668,6 +675,7 @@ MCP primer
   Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
   stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
   Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
+
   Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
   Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).
   Pose: camera_fit points. Refine a close view before edits:

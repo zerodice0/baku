@@ -204,6 +204,7 @@ impl Packing {
         }
         Ok(RenderOutput { width, height, rgba: Vec::new(), depth: Vec::new(), linear, frame: left.frame,
             revision: left.revision, samples: left.samples, render_ms: left.render_ms + right.render_ms,
-            elapsed_ms: left.elapsed_ms + right.elapsed_ms, engine: left.engine.clone() })
+            elapsed_ms: left.elapsed_ms + right.elapsed_ms, engine: left.engine.clone(),
+            preview_backend: left.preview_backend.filter(|backend| Some(*backend) == right.preview_backend) })
     }
 }

@@ -437,6 +437,7 @@ fn parity_gpencil_lineart_live_bake_clear_and_convert() -> Result<()> {
             render_ms: 0.,
             elapsed_ms: 0.,
             engine: String::new(),
+            preview_backend: None,
         };
         let mut warnings = Vec::new();
         e.composite_grease_pencil(&mut out, &mut warnings)?;

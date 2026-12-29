@@ -2381,11 +2381,15 @@ impl<'a> Blend<'a> {
             return;
         };
         if ov.structural {
-            let _ = self.as_bytes();
-            let bytes = self
-                .materialized_bytes
-                .take()
-                .expect("as_bytes populated materialized_bytes");
+            let bytes = if let Some(bytes) = self.materialized_bytes.take() {
+                bytes
+            } else {
+                let mut out = Vec::with_capacity(self.serialized_len());
+                self.write_to(&mut out)
+                    .expect("validated overlay block serialization");
+                out
+            };
+            let _ = self.materialize_layout();
             let ml = self
                 .materialized_layout
                 .take()
@@ -3386,6 +3390,16 @@ impl<'a> Blend<'a> {
         })
     }
 
+    /// Whether both streams share the same immutable bytes and edit overlay.
+    pub fn same_backing(&self, other: &Blend<'_>) -> bool {
+        std::ptr::eq(self.bytes.as_slice(), other.bytes.as_slice())
+            && match (&self.overlay, &other.overlay) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     /// The mapping the unchanged ranges of this stream are slices of, if it is mapped.
     pub fn mapping(&self) -> Option<&Arc<dyn Mapped>> {
         match &self.bytes {
@@ -3456,6 +3470,16 @@ impl<'a> Blend<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Write the uncompressed stream without materializing it in memory.
+    pub fn write_to(&self, out: &mut impl Write) -> Result<()> {
+        self.write_raw(out)
+    }
+
+    /// Whether the serialized overlay has been materialized.
+    pub fn has_materialized_bytes(&self) -> bool {
+        self.materialized_bytes.get().is_some()
     }
 
     fn write_raw(&self, mut out: impl Write) -> Result<()> {
@@ -3767,6 +3791,22 @@ impl Blend<'static> {
     pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
         Self::index(Cow::Owned(compression::read(source, limit)?), None)
     }
+
+    /// Parse from an owned byte buffer, taking ownership directly with zero
+    /// copy when the input is an uncompressed `BLENDER` stream.
+    pub fn from_owned_bytes(bytes: Vec<u8>, limit: usize) -> Result<Self> {
+        if bytes.starts_with(b"BLENDER") {
+            if bytes.len() > limit {
+                return Err(Error::Invalid("decompression limit exceeded"));
+            }
+            return Self::index(Cow::Owned(bytes), None);
+        }
+        let decoded = compression::decode(&bytes, limit)?.into_owned();
+        drop(bytes);
+        Self::index(Cow::Owned(decoded), None)
+    }
+
+
 }
 
 #[cfg(test)]
@@ -3997,4 +4037,107 @@ fn pbt_no_arbitrary_caps_compressed_blend() {
     let file = Blend::parse(&bytes).unwrap();
     assert!(file.as_bytes().len() > 512 << 20);
     assert_eq!(file.blocks()[0].len, 512 << 20);
+}
+
+#[cfg(test)]
+#[test]
+fn write_to_matches_as_bytes_without_materializing() {
+    let header = Header::parse(b"BLENDER17-01v0503").unwrap();
+    let dna = compression::decode(include_bytes!("dna.bin.gz"), usize::MAX).unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&header.encode().unwrap());
+    let blocks: [([u8; 4], u64, Vec<u8>); 5] = [
+        (*b"TX\0\0", 0x1000, vec![0x11; 32]),
+        (*b"TX\0\0", 0x2000, vec![0x22; 48]),
+        (*b"TX\0\0", 0x3000, vec![0x33; 16]),
+        (*b"DNA1", 0, dna.into_owned()),
+        (*b"ENDB", 0, Vec::new()),
+    ];
+    for (code, old, payload) in &blocks {
+        let block = Block {
+            code: *code,
+            old: *old,
+            len: payload.len(),
+            sdna: 0,
+            count: usize::from(!payload.is_empty()),
+            start: 0,
+        };
+        raw.extend_from_slice(&block.encode(header).unwrap());
+        raw.extend_from_slice(payload);
+    }
+
+    // Owned raw parse avoids copying and keeps the exact byte pointer.
+    let owned_copy = raw.clone();
+    let ptr = owned_copy.as_ptr();
+    let base = Blend::from_owned_bytes(owned_copy, usize::MAX).unwrap();
+    assert_eq!(base.as_bytes().as_ptr(), ptr);
+    assert!(!base.has_materialized_bytes());
+    assert_eq!(base.serialized_len(), raw.len());
+    assert!(base.eq_bytes(&raw));
+    assert!(base.same_backing(&base.clone_shared()));
+
+    // Non-structural overlay (multiple out-of-order base overrides).
+    let b0 = base.blocks()[0].start;
+    let b2 = base.blocks()[2].start;
+    let patched = base
+        .with_block_overrides([(b2, vec![0xCC; 16]), (b0, vec![0xAA; 32])])
+        .unwrap();
+    assert!(!patched.has_materialized_bytes());
+    assert!(!patched.same_backing(&base));
+    let mut streamed = Vec::new();
+    patched.write_to(&mut streamed).unwrap();
+    assert!(!patched.has_materialized_bytes());
+    assert_eq!(streamed.len(), patched.serialized_len());
+    assert!(patched.eq_bytes(&streamed));
+    assert!(!patched.eq_bytes(&raw));
+    let mut flipped = streamed.clone();
+    flipped[b2 + 3] ^= 0x01;
+    assert!(!patched.eq_bytes(&flipped));
+    assert!(!patched.has_materialized_bytes());
+    // to_bytes(Raw) and write(Raw) must not populate materialized_bytes either.
+    assert_eq!(patched.to_bytes(Compression::Raw).unwrap(), streamed);
+    assert!(!patched.has_materialized_bytes());
+    // Compare against as_bytes() and an independent reference copy.
+    let mut expected = raw.clone();
+    expected[b0..b0 + 32].fill(0xAA);
+    expected[b2..b2 + 16].fill(0xCC);
+    assert_eq!(streamed, expected);
+    assert_eq!(streamed.as_slice(), patched.as_bytes());
+    assert!(patched.has_materialized_bytes());
+
+    // Structural overlay: override + delete + add.
+    let structural = base
+        .with_delta(BlockDelta {
+            added: vec![AddedBlockSpec {
+                owner: None,
+                code: *b"TX\0\0",
+                old: 0x4000,
+                sdna: 0,
+                count: 1,
+                payload: vec![0x44; 24].into(),
+            }],
+            deleted_ids: vec![0x2000],
+            changed_ids: vec![(0x1000, vec![0x55; 32])],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!structural.has_materialized_bytes());
+    let mut s_out = Vec::new();
+    structural.write_to(&mut s_out).unwrap();
+    assert!(!structural.has_materialized_bytes());
+    assert_eq!(s_out.len(), structural.serialized_len());
+    assert!(structural.eq_bytes(&s_out));
+    assert!(!structural.eq_bytes(&raw));
+    assert!(!structural.has_materialized_bytes());
+    assert_eq!(s_out.as_slice(), structural.as_bytes());
+    assert!(structural.has_materialized_bytes());
+    // Re-parse the streamed structural output to verify valid block framing.
+    let reparsed = Blend::from_owned_bytes(s_out, usize::MAX).unwrap();
+    let test_olds: Vec<u64> = reparsed
+        .blocks()
+        .iter()
+        .filter(|b| &b.code == b"TX\0\0")
+        .map(|b| b.old)
+        .collect();
+    assert_eq!(test_olds, vec![0x1000, 0x3000, 0x4000]);
 }

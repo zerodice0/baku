@@ -30,7 +30,7 @@
 //! 0e AnimKeysEdit      s operation:str input:V
 //! 0f SessionInfo       s want_digest:bool camera:str?
 //! 10 RenderFrame       s frame:i32 width:u32 height:u32 percentage:u32
-//!                      samples:u32 engine:u8(0=CYCLES,1=EEVEE)
+//!                      samples:u32 engine:u8(0=CYCLES,1=EEVEE,2=BLENDER_WORKBENCH,3=WIREFRAME)
 //!                      device:u8(0=AUTO,1=CPU,2=GPU,3=OPTIX,4=METAL)
 //!                      file_format:u8(0=PNG,1=OPEN_EXR,2=OPEN_EXR_MULTILAYER)
 //!                      film_transparent:bool camera:str? scene:str?
@@ -40,7 +40,11 @@
 //!                      engine:u8 device:u8 file_format:u8 film_transparent:bool
 //!                      camera:str? scene:str? passes:[str] output_dir:str?
 //!                      use_cache:bool
+//! 1b ProgramRun        s mode:u8(0=path,1=code,2=plugin) program:str cwd:str
+//!                      inputs:[str] args:[(key:str value:str)]
+//!                      denoise:bool include_qa:bool
 //!                      (0x11..=0x19 and 0x1c..=0x1e are reserved by binary::bridge.)
+//! 1f HostCaps          reserved (0x1f/0x9f) for direct libba_ffi capability probe on shared-library ba-daemon.
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
 //! 30 FarmWatch empty; replies b0, 80 on error. A Blood client on a
@@ -170,6 +174,8 @@
 //! producer_generation:u64 cached:bool.
 //! 9a sequence_digest:str producer_generation:u64 cached_count:u32
 //! rendered_count:u32 frames:[(frame:i32 path:str cached:bool)].
+//! 9b cache_hit:bool compile_ms:f64 dlopen_exec_ms:f64 sync_ms:f64 flush_ms:f64
+//! worker_render_ms:f64 worker_pid:u32(0=none) artifact_hash:str.
 //! ```
 use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
 use std::io::{self, Read, Result, Write};

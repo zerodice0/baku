@@ -50,13 +50,29 @@ fn find_cycles_worker() -> Option<PathBuf> {
         );
         return Some(fs::canonicalize(&p).unwrap_or(p));
     }
-    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
     let exe = format!("ba-cycles-worker{}", env::consts::EXE_SUFFIX);
-    let cand = PathBuf::from(home)
-        .join(".local/share/baku/current/lib/cycles")
-        .join(exe);
-    cand.is_file()
-        .then(|| fs::canonicalize(&cand).unwrap_or(cand))
+    let mut candidates = Vec::new();
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".local/share/baku/current/lib/cycles").join(&exe));
+        candidates.push(home.join(".local/bin").join(&exe));
+    }
+    candidates.push(
+        repo_root()
+            .join("build/ba-cycles-worker/package")
+            .join(&exe),
+    );
+    candidates.push(repo_root().join("target/release").join(&exe));
+    candidates.push(repo_root().join("target/debug").join(&exe));
+    if let Some(td) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        let td = PathBuf::from(td);
+        candidates.push(td.join("release").join(&exe));
+        candidates.push(td.join("debug").join(&exe));
+    }
+    candidates.into_iter().find_map(|cand| {
+        cand.is_file()
+            .then(|| fs::canonicalize(&cand).unwrap_or(cand))
+    })
 }
 
 fn find_bin(env_key: &str, name: &str) -> Option<PathBuf> {
@@ -843,4 +859,894 @@ fn standalone_ba_scene_render_exr_reuses_document_warm_and_cleans_up_on_free() {
         );
     }
     eprintln!("standalone_ba_scene_render_exr: reused pid={pid1} across 3 EXRs + 2-frame PNG sheet, cleanly exited on ba_scene_free");
+}
+
+#[test]
+fn warm_exr_reset_and_resolution_change_never_emit_trailing_bsg1() {
+    let Some(worker) = find_cycles_worker() else {
+        eprintln!("skipping warm_exr_reset_and_resolution_change: ba-cycles-worker not found");
+        return;
+    };
+    let (Some(ba), Some(daemon)) = (
+        find_bin("BA_NATIVE_CLI", "ba"),
+        find_bin("BAKU_DAEMON_BIN", "ba-daemon"),
+    ) else {
+        eprintln!(
+            "skipping warm_exr_reset_and_resolution_change: ba or ba-daemon binary not built"
+        );
+        return;
+    };
+    if !has_blood_compiler() {
+        eprintln!("skipping warm_exr_reset_and_resolution_change: blood compiler not on PATH");
+        return;
+    }
+    let sdk = repo_root().join("bindings/blood");
+    assert!(
+        sdk.join("baku.blood").is_file(),
+        "missing Blood SDK at {}",
+        sdk.display()
+    );
+
+    let rt = tempfile::Builder::new()
+        .prefix("bwbsg")
+        .tempdir_in("/tmp")
+        .expect("runtime tempdir");
+    let work = tempfile::Builder::new()
+        .prefix("bwbsgw")
+        .tempdir()
+        .expect("work tempdir");
+    fs::create_dir_all(work.path().join("exr")).expect("create exr dir");
+    fs::create_dir_all(work.path().join("frames")).expect("create frames dir");
+    let session = format!("warmbsg{}", std::process::id());
+    let _guard = DaemonGuard {
+        ba: ba.clone(),
+        daemon: daemon.clone(),
+        runtime_dir: rt.path().to_path_buf(),
+        session: session.clone(),
+    };
+
+    // Mirrors the hdr-exr-animation warm-session sequence:
+    // 1. Render frame 1 then frame 0 at 64x48 (stages frame 0 as a non-empty
+    //    delta_arena against frame 1), then re-render the exact same frame 0
+    //    snapshot at 128x96 (forces live.cpp `reusable == false` -> Store::init)
+    //    and again at 96x64 (reuses the 0-byte delta_arena).
+    // 2. `session.reset` on the same warm session.
+    // 3. Rebuild the identical scene, run `s.render_exr` (noisy + denoised) and
+    //    CLI `--render frames/frame_0000.png --size 128x96 --spp 4 --denoise`.
+    // 4. Subsequent `reuse=true` `s.render_exr` + `--render` on frame 1 at
+    //    128x96 followed by a 64x48 `s.render_exr` of the same frame 1.
+    let shot = work.path().join("shot.blood");
+    fs::write(
+        &shot,
+        r#"use baku;
+
+fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.frame_range(0, 2)?
+    s.fps(24)?
+    s.sky(0.02, 0.04, 0.08)?
+    s.shot(baku.Shot {
+        frame: 0,
+        name: "Perihelion",
+        camera: baku.camera(50.0).at(0.0, -5.0, 1.0).look_at(0.0, 0.0, 0.0),
+    })?
+    let m = s.material("Sun", baku.pbr(0.8, 0.3, 0.1, 0.0, 0.4).emit(1.0, 0.45, 0.1, 4.0))?
+    let o = s.box("Body", 1.0, 1.0, 1.0)?.mat(m)?
+    let _ = o.key_loc(0, -1.0, 0.0, 0.0)?
+    let _ = o.key_loc(1, 1.0, 0.0, 0.0)?
+    let _ = o.key_loc(2, 0.0, 0.0, 0.8)?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let probe = baku.arg_bool("probe", false)
+    if !baku.arg_bool("reuse", false) {
+        build(s)?
+    }
+    let raw = baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: false }
+    let oidn = baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: true }
+    if probe {
+        let small = baku.Film { width: 64, height: 48, samples: 3, device: "CPU", denoise: false }
+        let large = baku.Film { width: 128, height: 96, samples: 3, device: "CPU", denoise: false }
+        let mid = baku.Film { width: 96, height: 64, samples: 3, device: "CPU", denoise: true }
+        s.render_exr(small, 1, raw, "exr/probe_f1_64.exr")?
+        // Frame 0 is staged as a non-empty delta_arena relative to frame 1.
+        s.render_exr(small, 0, raw, "exr/probe_f0_64.exr")?
+        // Same frame 0 snapshot at a new resolution: must NOT replay the stale
+        // non-empty delta_arena (previously failed with `trailing BSG1 data`).
+        s.render_exr(large, 0, raw, "exr/probe_f0_128.exr")?
+        s.render_exr(large, 0, oidn, "exr/probe_f0_128_den.exr")?
+        s.render_exr(mid, 0, oidn, "exr/probe_f0_96_den.exr")?
+        // Leave the worker on frame 0 @ 64x48 after a frame-1 -> frame-0 delta
+        // right before `session.reset`, matching the eval trial's turn 42.
+        s.render_exr(small, 1, raw, "exr/probe_f1_again.exr")?
+        s.render_exr(small, 0, oidn, "exr/probe_f0_pre_reset.exr")?
+        return
+    }
+    let f = baku.arg_u32("f", 0u32)
+    s.frame(f)?
+    let noisy = baku.Film { width: 128, height: 96, samples: 4, device: "CPU", shutter: 0.0, denoise: false }
+    let clean = baku.Film { width: 128, height: 96, samples: 4, device: "CPU", shutter: 0.0, denoise: true }
+    if f == 0u32 {
+        s.render_exr(noisy, f, raw, "exr/frame_0000_noisy.exr")?
+        s.render_exr(clean, f, oidn, "exr/frame_0000_denoised.exr")?
+    } else {
+        s.render_exr(noisy, f, raw, "exr/frame_0001_noisy.exr")?
+        s.render_exr(clean, f, oidn, "exr/frame_0001_denoised.exr")?
+        let thumb = baku.Film { width: 64, height: 48, samples: 3, device: "CPU", denoise: false }
+        s.render_exr(thumb, f, raw, "exr/frame_0001_thumb.exr")?
+    }
+}
+"#,
+    )
+    .expect("write shot.blood");
+
+    let run_ba = |args: &[&str]| -> String {
+        let out = Command::new(&ba)
+            .current_dir(work.path())
+            .args(args)
+            .env("BAKU_DAEMON_BIN", &daemon)
+            .env("BAKU_BLOOD_SDK", &sdk)
+            .env("BA_CYCLES_WORKER", &worker)
+            .env("BAKU_GPU", "0")
+            .env_remove("BA_NATIVE")
+            .output()
+            .expect("spawn ba");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !stdout.contains("trailing BSG1 data") && !stderr.contains("trailing BSG1 data"),
+            "unexpected trailing BSG1 data for ba {args:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            out.status.success(),
+            "ba {args:?} failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        stdout
+    };
+
+    let rt_str = rt.path().to_str().expect("utf-8 runtime dir");
+    let shot_str = shot.to_str().expect("utf-8 shot path");
+
+    // Step 1: warm s.render_exr probe across frames and resolutions.
+    let probe_out = run_ba(&[
+        "run",
+        shot_str,
+        "--session",
+        &session,
+        "--device",
+        "CPU",
+        "--no-qa",
+        "--runtime-dir",
+        rt_str,
+        "--",
+        "probe=true",
+    ]);
+    let probe_env: Value = serde_json::from_str(probe_out.trim()).expect("parse probe envelope");
+    assert_eq!(probe_env["ok"], true, "probe envelope: {probe_env}");
+    let pid_probe = probe_env["blood"]["worker_pid"]
+        .as_u64()
+        .expect("probe worker_pid");
+    assert!(pid_probe > 0);
+
+    // Step 2: session.reset on the warm session.
+    let _ = run_ba(&[
+        "--session",
+        &session,
+        "--runtime-dir",
+        rt_str,
+        "session.reset",
+        "--width",
+        "128",
+        "--height",
+        "96",
+        "--fps",
+        "24",
+    ]);
+
+    // Step 3: rebuild identical scene, s.render_exr (noisy + denoised) + --render PNG.
+    let f0_out = run_ba(&[
+        "run",
+        shot_str,
+        "--session",
+        &session,
+        "--device",
+        "CPU",
+        "--at",
+        "0",
+        "--render",
+        "frames/frame_0000.png",
+        "--size",
+        "128x96",
+        "--spp",
+        "4",
+        "--denoise",
+        "--no-qa",
+        "--runtime-dir",
+        rt_str,
+        "--",
+        "f=0",
+    ]);
+    let f0_env: Value = serde_json::from_str(f0_out.trim()).expect("parse f0 envelope");
+    assert_eq!(f0_env["ok"], true, "f0 envelope: {f0_env}");
+    let pid_f0 = f0_env["blood"]["worker_pid"]
+        .as_u64()
+        .expect("f0 worker_pid");
+    assert!(pid_f0 > 0);
+
+    // Step 4: subsequent warm s.render_exr (including resolution change) + --render PNG.
+    let f1_out = run_ba(&[
+        "run",
+        shot_str,
+        "--session",
+        &session,
+        "--device",
+        "CPU",
+        "--at",
+        "1",
+        "--render",
+        "frames/frame_0001.png",
+        "--size",
+        "128x96",
+        "--spp",
+        "4",
+        "--denoise",
+        "--no-qa",
+        "--runtime-dir",
+        rt_str,
+        "--",
+        "f=1",
+        "reuse=true",
+    ]);
+    let f1_env: Value = serde_json::from_str(f1_out.trim()).expect("parse f1 envelope");
+    assert_eq!(f1_env["ok"], true, "f1 envelope: {f1_env}");
+    let pid_f1 = f1_env["blood"]["worker_pid"]
+        .as_u64()
+        .expect("f1 worker_pid");
+    assert_eq!(
+        pid_f0, pid_f1,
+        "warm worker must stay alive across f0 -> f1"
+    );
+
+    // Verify all EXRs and PNGs were written cleanly with expected dimensions and finite HDR pixels.
+    for (rel, w, h) in [
+        ("exr/probe_f1_64.exr", 64, 48),
+        ("exr/probe_f0_64.exr", 64, 48),
+        ("exr/probe_f0_128.exr", 128, 96),
+        ("exr/probe_f0_128_den.exr", 128, 96),
+        ("exr/probe_f0_96_den.exr", 96, 64),
+        ("exr/probe_f0_pre_reset.exr", 64, 48),
+        ("exr/frame_0000_noisy.exr", 128, 96),
+        ("exr/frame_0000_denoised.exr", 128, 96),
+        ("exr/frame_0001_noisy.exr", 128, 96),
+        ("exr/frame_0001_denoised.exr", 128, 96),
+        ("exr/frame_0001_thumb.exr", 64, 48),
+    ] {
+        let path = work.path().join(rel);
+        assert_warm_exr_header(&path);
+        let data = ExrData::read(&path);
+        assert_eq!((data.width, data.height), (w, h), "{rel} dimensions");
+        data.assert_all_finite(rel);
+        assert!(data.mean_luma("beauty.") > 0.01, "{rel} must be non-black");
+    }
+    for rel in ["frames/frame_0000.png", "frames/frame_0001.png"] {
+        let meta =
+            fs::metadata(work.path().join(rel)).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+        assert!(meta.len() > 0, "{rel} must be non-empty");
+    }
+    eprintln!(
+        "warm_exr_reset_and_resolution_change: pid_probe={pid_probe}, pid_f0={pid_f0}, pid_f1={pid_f1} (0 trailing BSG1 errors)"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_blood_with_args(
+    ba: &Path,
+    daemon: &Path,
+    worker: &Path,
+    sdk: &Path,
+    runtime_dir: &Path,
+    workdir: &Path,
+    session: &str,
+    script: &Path,
+    extra: &[&str],
+) -> Value {
+    let out = Command::new(ba)
+        .current_dir(workdir)
+        .arg("run")
+        .arg(script)
+        .args(["--session", session, "--no-qa", "--runtime-dir"])
+        .arg(runtime_dir)
+        .args(extra)
+        .env("BAKU_DAEMON_BIN", daemon)
+        .env("BAKU_BLOOD_SDK", sdk)
+        .env("BA_CYCLES_WORKER", worker)
+        .env("BAKU_GPU", "0")
+        .env_remove("BA_NATIVE")
+        .output()
+        .expect("spawn ba run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "ba run {} failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        script.display(),
+        out.status
+    );
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("failed to parse ba run envelope ({e}):\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    })
+}
+
+fn run_all_black_case(name: &str, lit: bool) {
+    let Some(worker) = find_cycles_worker() else {
+        eprintln!("skipping {name}: ba-cycles-worker not found");
+        return;
+    };
+    let (Some(ba), Some(daemon)) = (
+        find_bin("BA_NATIVE_CLI", "ba"),
+        find_bin("BAKU_DAEMON_BIN", "ba-daemon"),
+    ) else {
+        eprintln!("skipping {name}: ba or ba-daemon binary not built");
+        return;
+    };
+    if !has_blood_compiler() {
+        eprintln!("skipping {name}: blood compiler not on PATH");
+        return;
+    }
+    let sdk = repo_root().join("bindings/blood");
+    assert!(
+        sdk.join("baku.blood").is_file(),
+        "missing Blood SDK at {}",
+        sdk.display()
+    );
+    let rt = tempfile::Builder::new()
+        .prefix("abrt")
+        .tempdir_in("/tmp")
+        .expect("runtime tempdir");
+    let work = tempfile::Builder::new()
+        .prefix("abw")
+        .tempdir()
+        .expect("work tempdir");
+    let session = format!("{name}{}", std::process::id());
+    let _guard = DaemonGuard {
+        ba: ba.clone(),
+        daemon: daemon.clone(),
+        runtime_dir: rt.path().to_path_buf(),
+        session: session.clone(),
+    };
+    let script = work.path().join("allblack.blood");
+    fs::write(
+        &script,
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.clear_lights()?
+    if baku.arg_bool("lit", false) {
+        s.sky(0.02, 0.03, 0.05)?
+        let _ = s.light(baku.area(120.0, 2.0).at(0.0, -3.0, 2.5).look_at(0.0, 0.0, 0.0))?
+    } else {
+        s.sky(0.0, 0.0, 0.0)?
+    }
+    let m = s.material("Gray", baku.pbr(0.6, 0.6, 0.6, 0.0, 0.5))?
+    let _ = s.box("Box", 1.2, 0.8, 1.0)?.at(0.0, 0.0, 0.0)?.mat(m)?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Dark",
+        camera: baku.camera(35.0).at(0.0, -5.0, 0.0).look_at(0.0, 0.0, 0.0),
+    })?
+    s.frame(0u32)?
+}
+"#,
+    )
+    .expect("write allblack.blood");
+    let png_name = if lit { "lit.png" } else { "black.png" };
+    let mut extra = vec![
+        "--device",
+        "CPU",
+        "--at",
+        "0",
+        "--render",
+        png_name,
+        "--size",
+        "48x36",
+        "--spp",
+        "4",
+        "--no-denoise",
+    ];
+    if lit {
+        extra.extend(["--", "lit=true"]);
+    }
+    let env = run_blood_with_args(
+        &ba,
+        &daemon,
+        &worker,
+        &sdk,
+        rt.path(),
+        work.path(),
+        &session,
+        &script,
+        &extra,
+    );
+    assert_eq!(env["ok"], true, "envelope: {env}");
+    assert_eq!(
+        env["engine"], "ba-daemon",
+        "must execute in ba-daemon: {env}"
+    );
+    let render = env["artifacts"]["render"].clone();
+    assert_eq!(render["width"], 48, "render artifact: {render}");
+    assert_eq!(render["height"], 36, "render artifact: {render}");
+    let png = image::open(work.path().join(png_name))
+        .unwrap_or_else(|e| panic!("open {png_name}: {e}"))
+        .into_rgb8();
+    assert_eq!(png.dimensions(), (48, 36));
+    let max_png = png
+        .pixels()
+        .map(|p| p.0[0].max(p.0[1]).max(p.0[2]))
+        .max()
+        .unwrap_or(0);
+    if lit {
+        let warning = render.get("warning");
+        assert!(
+            warning.is_none() || warning.is_some_and(Value::is_null),
+            "lit render must not emit all_black warning: {render}"
+        );
+        assert_eq!(
+            render["is_blank"], false,
+            "lit render reported blank: {render}"
+        );
+        assert!(max_png > 16, "lit render PNG is black: max={max_png}");
+    } else {
+        assert!(
+            max_png <= 1,
+            "zero-light black-world render should be black (dither allowance <= 1/255), max={max_png}"
+        );
+        let warning = render["warning"].as_str();
+        assert!(
+            warning.is_some_and(|w| w.starts_with("all_black:")),
+            "expected all_black warning for zero-light black world; artifacts.render={render}, png_max={max_png}"
+        );
+    }
+}
+
+#[test]
+fn all_black_warning_fires_for_zero_light_black_world() {
+    run_all_black_case("abwarnblk", false);
+}
+
+#[test]
+fn lit_scene_does_not_emit_all_black_warning() {
+    run_all_black_case("abwarnlit", true);
+}
+
+#[test]
+fn glossy_bounces_capture_interreflected_energy_without_clamp() {
+    let Some(worker) = find_cycles_worker() else {
+        eprintln!("skipping glossy_bounces: ba-cycles-worker not found");
+        return;
+    };
+    let (Some(ba), Some(daemon)) = (
+        find_bin("BA_NATIVE_CLI", "ba"),
+        find_bin("BAKU_DAEMON_BIN", "ba-daemon"),
+    ) else {
+        eprintln!("skipping glossy_bounces: ba or ba-daemon binary not built");
+        return;
+    };
+    if !has_blood_compiler() {
+        eprintln!("skipping glossy_bounces: blood compiler not on PATH");
+        return;
+    }
+    let sdk = repo_root().join("bindings/blood");
+    assert!(
+        sdk.join("baku.blood").is_file(),
+        "missing Blood SDK at {}",
+        sdk.display()
+    );
+    let rt = tempfile::Builder::new()
+        .prefix("glrt")
+        .tempdir_in("/tmp")
+        .expect("runtime tempdir");
+    let work = tempfile::Builder::new()
+        .prefix("glww")
+        .tempdir()
+        .expect("work tempdir");
+    let session = format!("glossy{}", std::process::id());
+    let _guard = DaemonGuard {
+        ba: ba.clone(),
+        daemon: daemon.clone(),
+        runtime_dir: rt.path().to_path_buf(),
+        session: session.clone(),
+    };
+    let script = work.path().join("glossy.blood");
+    fs::write(
+        &script,
+        r#"use baku
+
+fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.clear_lights()?
+    s.sky(0.0, 0.0, 0.0)?
+    let mirror = s.material("Mirror", baku.pbr(0.95, 0.95, 0.95, 1.0, 0.0))?
+    let _ = s.box("WallL", 0.1, 4.0, 4.0)?.at(-1.6, 0.0, 0.0)?.mat(mirror)?
+    let _ = s.box("WallR", 0.1, 4.0, 4.0)?.at(1.6, 0.0, 0.0)?.mat(mirror)?
+    let _ = s.box("WallF", 4.0, 0.1, 4.0)?.at(0.0, 1.8, 0.0)?.mat(mirror)?
+    let _ = s.box("WallB", 4.0, 0.1, 4.0)?.at(0.0, -1.8, 0.0)?.mat(mirror)?
+    let _ = s.box("WallT", 4.0, 4.0, 0.1)?.at(0.0, 0.0, 1.8)?.mat(mirror)?
+    let _ = s.box("WallD", 4.0, 4.0, 0.1)?.at(0.0, 0.0, -1.8)?.mat(mirror)?
+    let emit = s.material("Emit", baku.pbr(0.0, 0.0, 0.0, 0.0, 0.5).emit(1.0, 0.2, 0.05, 30.0))?
+    let _ = s.box("EmitBox", 0.25, 0.25, 0.25)?.at(0.6, -1.2, 0.5)?.mat(emit)?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "S",
+        camera: baku.camera(28.0).at(0.0, -0.8, 0.0).look_at(0.0, 1.2, 0.0),
+    })?
+    s.frame(0u32)?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    build(s)?
+    s.render_settings(baku.RenderSettings { max_bounces: 32, glossy_bounces: 0 })?
+    baku.scene_export_bsg1(s.handle, c"g0.bsg", c"g0.bin", 64u32, 48u32, 16u32)?
+    s.render_settings(baku.RenderSettings { glossy_bounces: 4 })?
+    baku.scene_export_bsg1(s.handle, c"g4.bsg", c"g4.bin", 64u32, 48u32, 16u32)?
+    s.render_settings(baku.RenderSettings { glossy_bounces: 16 })?
+    baku.scene_export_bsg1(s.handle, c"g16.bsg", c"g16.bin", 64u32, 48u32, 16u32)?
+    s.render_settings(baku.RenderSettings { glossy_bounces: 32 })?
+    baku.scene_export_bsg1(s.handle, c"g32.bsg", c"g32.bin", 64u32, 48u32, 16u32)?
+}
+"#,
+    )
+    .expect("write glossy.blood");
+    let env = run_blood_script(
+        &ba,
+        &daemon,
+        &worker,
+        &sdk,
+        rt.path(),
+        work.path(),
+        &session,
+        &script,
+    );
+    assert_eq!(env["ok"], true, "glossy export envelope: {env}");
+
+    let mut lumas = Vec::new();
+    let mut maxes = Vec::new();
+    for bounces in [0u32, 4, 16, 32] {
+        let out_exr = work.path().join(format!("g{bounces}.exr"));
+        let out = Command::new(&worker)
+            .current_dir(work.path())
+            .arg("--scene")
+            .arg(work.path().join(format!("g{bounces}.bsg")))
+            .arg("--arena")
+            .arg(work.path().join(format!("g{bounces}.bin")))
+            .args(["--device", "CPU", "--aovs", "beauty", "--out-exr"])
+            .arg(&out_exr)
+            .output()
+            .expect("spawn ba-cycles-worker glossy");
+        assert!(
+            out.status.success(),
+            "worker glossy_bounces={bounces} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data = ExrData::read(&out_exr);
+        assert_eq!((data.width, data.height), (64, 48));
+        assert_eq!(
+            data.keys(),
+            vec!["beauty.A", "beauty.B", "beauty.G", "beauty.R"]
+        );
+        data.assert_all_finite(&format!("glossy{bounces}"));
+        let luma = data.mean_luma("beauty.");
+        let max = data.max_val("beauty.R");
+        eprintln!("glossy_bounces={bounces}: mean_luma={luma:.6} max_R={max:.6}");
+        lumas.push(luma);
+        maxes.push(max);
+    }
+    let [l0, l4, l16, l32] = [lumas[0], lumas[1], lumas[2], lumas[3]];
+    assert!(
+        l4 > 0.001,
+        "mirror enclosure glossy=4 produced near-black energy: {l4}"
+    );
+    assert!(
+        l0 < l4 * 0.5,
+        "glossy=0 should only retain direct emitter highlight: l0={l0}, l4={l4}"
+    );
+    assert!(
+        l16 > l4 * 1.5 && l16 > l0 * 5.0,
+        "glossy=16 must capture extra inter-reflected energy beyond 4/0: l0={l0}, l4={l4}, l16={l16}"
+    );
+    assert!(
+        l32 > l16 * 1.05 && l32 > l4 * 2.0,
+        "glossy=32 must not be clamped at a lower cap: l4={l4}, l16={l16}, l32={l32}"
+    );
+    assert!(
+        maxes.iter().all(|m| m.is_finite()),
+        "non-finite glossy max: {maxes:?}"
+    );
+}
+
+#[test]
+fn engine_cold_multilayer_exr_matches_assigned_material() {
+    let Some(worker) = find_cycles_worker() else {
+        eprintln!("skipping engine_multilayer: ba-cycles-worker not found");
+        return;
+    };
+    let (Some(ba), Some(daemon)) = (
+        find_bin("BA_NATIVE_CLI", "ba"),
+        find_bin("BAKU_DAEMON_BIN", "ba-daemon"),
+    ) else {
+        eprintln!("skipping engine_multilayer: ba or ba-daemon binary not built");
+        return;
+    };
+    if !has_blood_compiler() {
+        eprintln!("skipping engine_multilayer: blood compiler not on PATH");
+        return;
+    }
+    let sdk = repo_root().join("bindings/blood");
+    assert!(
+        sdk.join("baku.blood").is_file(),
+        "missing Blood SDK at {}",
+        sdk.display()
+    );
+    let rt = tempfile::Builder::new()
+        .prefix("emlrt")
+        .tempdir_in("/tmp")
+        .expect("runtime tempdir");
+    let work = tempfile::Builder::new()
+        .prefix("emlw")
+        .tempdir()
+        .expect("work tempdir");
+    let session = format!("engmulti{}", std::process::id());
+    let _guard = DaemonGuard {
+        ba: ba.clone(),
+        daemon: daemon.clone(),
+        runtime_dir: rt.path().to_path_buf(),
+        session: session.clone(),
+    };
+    let script = work.path().join("multi.blood");
+    fs::write(
+        &script,
+        r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.clear_lights()?
+    s.sky(0.02, 0.03, 0.05)?
+    let _ = s.light(baku.area(120.0, 2.0).at(0.0, -3.0, 2.5).look_at(0.0, 0.0, 0.0))?
+    let m = s.material("AlbedoMat", baku.Pbr { base_color: [0.2, 0.5, 0.8], ior: 1.0, roughness: 0.5 })?
+    let _ = s.sphere("Ball", 1.0, 64)?.at(0.0, 0.0, 0.0)?.mat(m)?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "S",
+        camera: baku.camera(35.0).at(0.0, -5.0, 0.0).look_at(0.0, 0.0, 0.0),
+    })?
+    s.frame(0u32)?
+    let f = baku.Film { width: 64u32, height: 48u32, samples: 8u32, device: "CPU" }
+    s.render_exr(f, 0u32, baku.ExrOptions { passes: "beauty,depth,normal,albedo", denoise: false, transparent_film: false }, "multi_engine.exr")?
+}
+"#,
+    )
+    .expect("write multi.blood");
+    let env = run_blood_script(
+        &ba,
+        &daemon,
+        &worker,
+        &sdk,
+        rt.path(),
+        work.path(),
+        &session,
+        &script,
+    );
+    assert_eq!(env["ok"], true, "multi-layer envelope: {env}");
+    let exr = ExrData::read(&work.path().join("multi_engine.exr"));
+    assert_eq!((exr.width, exr.height), (64, 48));
+    assert_eq!(
+        exr.keys(),
+        vec![
+            "albedo.B", "albedo.G", "albedo.R", "beauty.A", "beauty.B", "beauty.G", "beauty.R",
+            "depth", "normal.B", "normal.G", "normal.R",
+        ]
+    );
+    exr.assert_all_finite("engine_multilayer");
+    let (w, h) = (exr.width, exr.height);
+    let (cx, cy) = (w / 2, h / 2);
+    let center = cy * w + cx;
+    let depth = exr.ch("depth");
+    let center_depth = depth[center];
+    assert!(
+        (3.5..4.5).contains(&center_depth),
+        "sphere front center depth should be ~4, got {center_depth}"
+    );
+    let mut hit_count = 0usize;
+    let mut far_depth = 0.0f32;
+    for (i, &d) in depth.iter().enumerate() {
+        assert!(d >= 0.0 && d.is_finite(), "depth[{i}]={d}");
+        if d < 1000.0 {
+            hit_count += 1;
+            assert!(d > 3.0 && d < 6.5, "hit depth[{i}]={d}");
+            far_depth = far_depth.max(d);
+        } else {
+            assert_eq!(d, 65504.0, "background depth[{i}]={d}");
+        }
+    }
+    assert!(hit_count > w * h / 8, "too few sphere hits: {hit_count}");
+    assert!(
+        far_depth > center_depth + 0.3,
+        "depth must increase from center {center_depth} to silhouette {far_depth}"
+    );
+    let (nr, ng, nb) = (exr.ch("normal.R"), exr.ch("normal.G"), exr.ch("normal.B"));
+    let (ar, ag, ab) = (exr.ch("albedo.R"), exr.ch("albedo.G"), exr.ch("albedo.B"));
+    let assigned = [0.2, 0.5, 0.8];
+    for i in 0..w * h {
+        for (name, values) in [
+            ("albedo.R", ar),
+            ("albedo.G", ag),
+            ("albedo.B", ab),
+            ("normal.R", nr),
+            ("normal.G", ng),
+            ("normal.B", nb),
+        ] {
+            assert!(
+                values[i].is_finite(),
+                "{name}[{i}]={} non-finite",
+                values[i]
+            );
+        }
+        assert!(
+            (0.0..=1.0).contains(&ar[i])
+                && (0.0..=1.0).contains(&ag[i])
+                && (0.0..=1.0).contains(&ab[i]),
+            "albedo out of [0,1] at {i}: [{}, {}, {}]",
+            ar[i],
+            ag[i],
+            ab[i]
+        );
+    }
+    for y in (cy - 6)..=(cy + 6) {
+        for x in (cx - 6)..=(cx + 6) {
+            let i = y * w + x;
+            assert!(depth[i] < 1000.0, "central pixel ({x},{y}) missed sphere");
+            let len = (nr[i] * nr[i] + ng[i] * ng[i] + nb[i] * nb[i]).sqrt();
+            assert!((len - 1.0).abs() < 0.02, "normal length {len} at ({x},{y})");
+            assert!(
+                (ar[i] - assigned[0]).abs() < 0.03
+                    && (ag[i] - assigned[1]).abs() < 0.03
+                    && (ab[i] - assigned[2]).abs() < 0.03,
+                "albedo at ({x},{y}) = [{}, {}, {}], expected {assigned:?}",
+                ar[i],
+                ag[i],
+                ab[i]
+            );
+        }
+    }
+    assert!(
+        exr.mean_luma("beauty.") > 0.01,
+        "multilayer beauty is black"
+    );
+}
+#[test]
+fn cycles_optix_denoiser_on_cpu_reports_oidn_fallback() {
+    let Some(worker) = find_cycles_worker() else {
+        eprintln!("skipping cycles_optix_denoiser_on_cpu: ba-cycles-worker not found");
+        return;
+    };
+    // SAFETY: worker::resolve reads this process-wide override on the same test thread.
+    unsafe { env::set_var("BA_CYCLES_WORKER", &worker) };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut engine = ba_commands::NativeEngine::new().expect("NativeEngine::new");
+    let handlers = ba_commands::HandlerRegistry::new();
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut state = ba_commands::SessionState::new("oidn-fallback");
+    let mut config = ba_protocol::BaConfig {
+        gpu: ba_protocol::GpuMode::Off,
+        cycles_device: "CPU".into(),
+        ..Default::default()
+    };
+    let dispatch = |cmd: &str,
+                    params: Value,
+                    engine: &mut ba_commands::NativeEngine,
+                    state: &mut ba_commands::SessionState,
+                    config: &mut ba_protocol::BaConfig| {
+        handlers
+            .dispatch(cmd, &params, engine, state, config, &specs)
+            .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
+    };
+    dispatch(
+        "session.reset",
+        serde_json::json!({"width": 32, "height": 32, "samples": 1}),
+        &mut engine,
+        &mut state,
+        &mut config,
+    );
+    let scene = engine.active_scene().expect("active scene");
+    engine.set_str(scene, "render.engine", "CYCLES").unwrap();
+    engine.set_str(scene, "cycles.device", "CPU").unwrap();
+    engine
+        .set_json(scene, "cycles.samples", serde_json::json!(1))
+        .unwrap();
+    engine
+        .set_bool(scene, "cycles.use_denoising", true)
+        .unwrap();
+    engine.set_str(scene, "cycles.denoiser", "OPTIX").unwrap();
+    let camera = ba_ffi::BaCamera {
+        eye: [0.0, -5.0, 0.0],
+        target: [0.0, 0.0, 0.0],
+        lens_mm: 35.0,
+        focus_m: 0.0,
+        fstop: 0.0,
+        shutter: 0.0,
+        shutter_open: 0.0,
+        shutter_close: 0.0,
+        continuous: 0,
+    };
+    let ((), changed) = ba_ffi::with_engine_scene(&mut engine, |s| unsafe {
+        let mut id = 0u32;
+        assert_eq!(
+            ba_ffi::ba_camera_add(s, c"Cam".as_ptr(), &camera, &mut id),
+            ba_ffi::BaStatus::Ok,
+            "ba_camera_add"
+        );
+        assert_eq!(
+            ba_ffi::ba_camera_set_active(s, id),
+            ba_ffi::BaStatus::Ok,
+            "ba_camera_set_active"
+        );
+    });
+    assert!(changed, "camera authoring must mark engine edited");
+
+    let png = dir.path().join("optix_on_cpu.png");
+    let reply = dispatch(
+        "render.frame",
+        serde_json::json!({"frame": 0, "device": "CPU", "path": png}),
+        &mut engine,
+        &mut state,
+        &mut config,
+    );
+    let warnings = reply["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("OPENIMAGEDENOISE") && s.contains("OPTIX"))
+        }),
+        "expected OPTIX->OPENIMAGEDENOISE fallback warning, got {warnings:?} reply={reply}"
+    );
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("requires the OPTIX backend")))
+            .count(),
+        1,
+        "fallback warning should appear once: {warnings:?}"
+    );
+    let scene = engine.active_scene().expect("active scene");
+    assert_eq!(
+        engine.get_json(scene, "cycles.device").unwrap(),
+        serde_json::json!("CPU"),
+        "cycles.device must be restored after fallback render"
+    );
+    assert_eq!(
+        engine.get_json(scene, "cycles.denoiser").unwrap(),
+        serde_json::json!("OPTIX"),
+        "cycles.denoiser must be restored after fallback render"
+    );
+    assert!(png.is_file(), "render output missing");
+    assert_eq!(image::image_dimensions(&png).unwrap(), (32, 32));
+
+    engine
+        .set_str(scene, "cycles.denoiser", "OPENIMAGEDENOISE")
+        .unwrap();
+    let png2 = dir.path().join("oidn.png");
+    let reply2 = dispatch(
+        "render.frame",
+        serde_json::json!({"frame": 0, "device": "CPU", "path": png2}),
+        &mut engine,
+        &mut state,
+        &mut config,
+    );
+    let warnings2 = reply2["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings2.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("requires the OPTIX backend"))),
+        "OIDN on CPU must not report an OPTIX fallback: {warnings2:?}"
+    );
+    assert_eq!(image::image_dimensions(&png2).unwrap(), (32, 32));
 }

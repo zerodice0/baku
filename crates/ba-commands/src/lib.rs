@@ -2,6 +2,7 @@
 //! Every handler reads and edits the session's scene through `ba_core::dom::NativeEngine`.
 
 pub mod blend_digest;
+pub mod blood_compile;
 pub mod compact;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod external;
@@ -274,10 +275,11 @@ impl HandlerRegistry {
         } else {
             params.clone()
         };
-        if cmd == "render.frame" {
-            // Direct in-process dispatch bypasses the server's alias pass.
-            ba_spec::deprecated::canonicalize(cmd, &mut clean_params)
-                .map_err(|message| CommandError::new(ErrorCode::ValidationError, message))?;
+        if matches!(cmd, "render.frame" | "render.sequence")
+            && let Some(serde_json::Value::String(engine)) = clean_params.get_mut("engine")
+            && engine == "EEVEE"
+        {
+            *engine = "BLENDER_EEVEE".to_owned();
         }
         coerce_params(&mut clean_params, &spec.params_schema);
         if let Err(invalid) = check(cmd, &clean_params, &spec.params_schema) {
@@ -357,10 +359,10 @@ impl HandlerRegistry {
             let mut val = handlers::gpu::run_command(gpu, || {
                 crate::handlers::blood::handle(&mut ctx, &clean_params)
             })?;
-            if render_executor::enabled()
-                && let Err(err) = ctx.state.inputs.refresh(ctx.engine)
+            if let Some(err) = ctx.state.inputs.inspection_error()
+                && render_executor::enabled()
             {
-                val["render_input_error"] = Value::String(err.message);
+                val["render_input_error"] = Value::String(err.to_owned());
             }
             let _ = take_dirty_override();
             ctx.state.command_count += 1;
@@ -527,8 +529,7 @@ impl Default for HandlerRegistry {
 ///
 /// A dot descends one level (script.run's post.save). Post previews go through render.frame.
 /// `render.contact_sheet`'s `images` is a string, an array of strings or an array of
-/// `{path, frame}` rows; `script.run`'s `module_paths` and `config.set`'s
-/// `script_module_paths` are arrays of directories. All are expanded item by item.
+/// `{path, frame}` rows, expanded item by item.
 ///
 /// Script `fs` paths are deliberately absent: `script_fs` keeps them confined to the run's
 /// root and module paths, where `~` is just a file name.
@@ -546,13 +547,14 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("camera.fit", "render"),
     ("config.set", "cache_dir"),
     ("config.set", "gpu_slot_prefix"),
-    ("config.set", "script_module_paths"),
     ("export.glb", "path"),
     ("image.stats", "path"),
     ("image.stats", "paths"),
     ("image.diff", "a"),
     ("image.diff", "b"),
     ("image.diff", "sequence"),
+    ("image.resize", "path"),
+    ("image.resize", "out"),
     ("image.save", "path"),
     ("render.contact_sheet", "images"),
     ("render.contact_sheet", "path"),

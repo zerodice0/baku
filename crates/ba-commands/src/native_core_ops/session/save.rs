@@ -49,15 +49,29 @@ pub(super) fn handle_save(
         ));
     }
     let hooks = file_phase("save.hooks");
-    // Flush pending background .bsnow writers and embed disk-backed .bsnow and
-    // BFLUID01 source metadata (BASIMSRC) plus fake-user materials before
-    // encoding the .blend stream (including copy and relative_remap saves).
-    crate::handlers::blood::persist_sim_sources(ctx.engine, ctx.state).map_err(|err| {
+    // Flush pending background .bsnow writers, relocate/copy any auto-assigned
+    // .bsnow cache into `blendcache_<stem>/snow`, and embed .bsnow / BFLUID01
+    // source metadata (BASIMSRC) plus fake-user materials before encoding the
+    // .blend stream (including copy and relative_remap saves).
+    let prev_sim_sources = if copy {
+        ba_ffi::sim_persist::read_persisted_sim_sources(ctx.engine).map_err(|err| {
+            CommandError::new(
+                ba_protocol::ErrorCode::InternalError,
+                format!("failed to read simulation sources before copy save: {err:#}"),
+            )
+        })?
+    } else {
+        None
+    };
+    let persisted_for_copy = crate::handlers::blood::persist_sim_sources_for_save(
+        ctx.engine, ctx.state, &dest, copy,
+    )
+    .map_err(|err| {
         CommandError::new(
             ba_protocol::ErrorCode::InternalError,
             format!("failed to persist simulation sources before save: {err}"),
         )
-    })?;
+    })? && copy;
 
     // Blender's pre-save hooks (wm_file_write): synthesize override diff operations
     // and autopack external files when D.use_autopack (G_FILE_AUTOPACK) is enabled.
@@ -92,9 +106,18 @@ pub(super) fn handle_save(
 
     let bytes = if needs_remap && copy {
         let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
-        ctx.engine.with_remapped_copy(&from, &to, |scratch| {
+        match ctx.engine.with_remapped_copy(&from, &to, |scratch| {
             write_scene(scratch, &dest, compress, None, false)
-        }).map_err(shim)?
+        }).map_err(shim) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if persisted_for_copy {
+                    let restore = prev_sim_sources.unwrap_or_default();
+                    let _ = ba_ffi::sim_persist::write_persisted_sim_sources(ctx.engine, &restore);
+                }
+                return Err(err);
+            }
+        }
     } else {
         let remapped_backup = if needs_remap {
             let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
@@ -113,10 +136,18 @@ pub(super) fn handle_save(
                 if let Some(backup) = remapped_backup {
                     let _ = ctx.engine.restore(&backup);
                 }
+                if persisted_for_copy {
+                    let restore = prev_sim_sources.unwrap_or_default();
+                    let _ = ba_ffi::sim_persist::write_persisted_sim_sources(ctx.engine, &restore);
+                }
                 return Err(err);
             }
         }
     };
+    if persisted_for_copy {
+        let restore = prev_sim_sources.unwrap_or_default();
+        let _ = ba_ffi::sim_persist::write_persisted_sim_sources(ctx.engine, &restore);
+    }
     if !copy {
         // The document moves with its file: what it names relative to itself is read from
         // the new folder (and all `//` paths were remapped above).

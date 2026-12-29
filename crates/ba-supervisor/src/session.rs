@@ -1666,7 +1666,9 @@ impl SessionManager {
             return;
         };
         map.insert("exited".into(), wait.exited.into());
-        if !wait.exited {
+        if wait.exited {
+            self.prune_stale_record(session_id);
+        } else {
             map.insert(
                 "not_exited".into(),
                 not_exited(session_id, liveness::probe(&lock).pid(), &wait),

@@ -1162,11 +1162,23 @@ fn supervise(mode: &str, activate: bool, flags: &[String]) -> Result<()> {
     std::process::exit(code)
 }
 
+/// Whether a farm CLI mode should configure and flush a `.bperf` file on exit.
+///
+/// Short-lived `--farm-admin` probes (polled every ~350 ms by `ba farm up`)
+/// record no farm spans and must not flood `<runtime>/logs/` with `.bperf` files.
+pub fn records_perf(mode: &str) -> bool {
+    mode != "--farm-admin"
+}
+
 #[cold]
 #[inline(never)]
 pub fn entry() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+    entry_with_args(&args)
+}
+
+pub(crate) fn entry_with_args(args: &[String]) -> Result<()> {
+    match args {
         [mode] if mode == "--render-child" => match child::serve() {
             Err(error) if error.is::<child::BackendUnavailable>() => {
                 eprintln!("ba-daemon: {error:#}");

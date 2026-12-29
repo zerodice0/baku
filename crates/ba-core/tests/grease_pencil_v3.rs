@@ -30,7 +30,7 @@ fn ink(engine: &NativeEngine) -> Vec<[f32; 4]> {
     let mut out = RenderOutput {
         width: size, height: size, rgba: Vec::new(), linear: vec![[0.; 4]; pixels],
         depth: vec![f32::INFINITY; pixels], frame: engine.frame(), revision: 0,
-        samples: 0, render_ms: 0., elapsed_ms: 0., engine: String::new(),
+        samples: 0, render_ms: 0., elapsed_ms: 0., engine: String::new(), preview_backend: None,
     };
     let mut warnings = Vec::new();
     engine.composite_grease_pencil(&mut out, &mut warnings).expect("composite drawing");

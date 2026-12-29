@@ -304,13 +304,22 @@ dependencies = [
 name = "ba-bench"
 version = "0.7.5"
 dependencies = [
+ "ba-blend",
  "ba-commands",
  "ba-core",
+ "ba-ext",
  "ba-imaging",
  "ba-protocol",
  "ba-spec",
+ "ba-supervisor",
+ "ba-ui-rpc",
+ "exr",
+ "image",
  "libc",
+ "serde",
  "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -731,6 +740,7 @@ dependencies = [
  "ba-geonodes-gpu",
  "ba-hair-gpu",
  "ba-imaging",
+ "ba-links",
  "ba-protocol",
  "ba-remesh-gpu",
  "ba-rigid-gpu",
@@ -830,12 +840,25 @@ dependencies = [
  "bytemuck",
  "glam 0.30.10",
  "pollster 0.4.0",
+ "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "ba-host-bridge"
+version = "0.7.5"
+dependencies = [
+ "ba-cli",
+ "ba-daemon",
+ "ba-ext",
+ "ba-ffi",
+ "ba-supervisor",
+ "blake3",
 ]
 
 [[package]]
@@ -861,6 +884,14 @@ dependencies = [
  "serde_yaml_ng",
  "tobj",
  "zip",
+]
+
+[[package]]
+name = "ba-links"
+version = "0.7.5"
+dependencies = [
+ "glam 0.30.10",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -924,6 +955,7 @@ name = "ba-protocol"
 version = "0.7.5"
 dependencies = [
  "ba-test-support",
+ "blake3",
  "libc",
  "postcard",
  "rustix 1.1.6",
@@ -931,6 +963,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
  "uds_windows",
  "windows-sys 0.61.2",
 ]
@@ -982,6 +1015,7 @@ name = "ba-rigid-gpu"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-links",
  "bytemuck",
  "glam 0.30.10",
  "pollster 0.4.0",

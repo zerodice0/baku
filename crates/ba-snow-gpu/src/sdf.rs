@@ -35,6 +35,30 @@ impl MeshSdf {
             voxel,
             margin,
             shell,
+            None,
+            thread_count(),
+        )
+    }
+
+    /// Builds a mesh distance field clamped to `clamp = (min, max)` (plus `margin`).
+    /// For large static terrain meshes (e.g. 90 m ground with a 2 m snow domain),
+    /// avoids building billions of voxels outside the active simulation domain.
+    pub fn build_in_bounds(
+        vertices: &[[f32; 3]],
+        triangles: &[[u32; 3]],
+        voxel: f32,
+        margin: f32,
+        shell: f32,
+        clamp: Option<([f32; 3], [f32; 3])>,
+    ) -> SnowResult<Self> {
+        Self::build_inner(
+            vertices,
+            None,
+            triangles,
+            voxel,
+            margin,
+            shell,
+            clamp,
             thread_count(),
         )
     }
@@ -54,6 +78,7 @@ impl MeshSdf {
             voxel,
             margin,
             shell,
+            None,
             thread_count(),
         )
     }
@@ -125,6 +150,7 @@ impl MeshSdf {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_inner(
         vertices: &[[f32; 3]],
         velocities: Option<&[[f32; 3]]>,
@@ -132,6 +158,7 @@ impl MeshSdf {
         voxel: f32,
         margin: f32,
         shell: f32,
+        clamp: Option<([f32; 3], [f32; 3])>,
         threads: usize,
     ) -> SnowResult<Self> {
         validate(vertices, velocities, triangles, voxel, margin, shell)?;
@@ -147,6 +174,26 @@ impl MeshSdf {
             }
         }
         let margin64 = margin as f64;
+        if let Some((cmin, cmax)) = clamp {
+            let pad = margin64 + f64::from(BAND_VOXELS) * f64::from(voxel);
+            for c in 0..3 {
+                bmin[c] = bmin[c].max(f64::from(cmin[c]) - pad);
+                bmax[c] = bmax[c].min(f64::from(cmax[c]) + pad);
+            }
+            if bmin[0] > bmax[0] || bmin[1] > bmax[1] || bmin[2] > bmax[2] {
+                return Ok(Self {
+                    origin: cmin,
+                    voxel,
+                    dims: [1, 1, 1],
+                    phi: vec![1.0e6],
+                    velocity: if velocities.is_some() {
+                        vec![[0.0; 3]]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
         let mut origin = [0.0f32; 3];
         for c in 0..3 {
             origin[c] = (bmin[c] - margin64) as f32;
@@ -188,6 +235,59 @@ impl MeshSdf {
         }
 
         let open = is_open_mesh(vertices, triangles);
+        // When clamped to a simulation domain, cull triangles outside the
+        // lattice narrow band so a 90 m terrain mesh only rasterizes local faces.
+        let culled_tris: Vec<[u32; 3]>;
+        let active_tris: &[[u32; 3]] = if clamp.is_some() {
+            let band_m = (BAND_VOXELS + 1.0) * voxel;
+            let tlo = [
+                origin[0] - band_m,
+                origin[1] - band_m,
+                origin[2] - band_m,
+            ];
+            let thi = [
+                origin[0] + (dims[0] as f32) * voxel + band_m,
+                origin[1] + (dims[1] as f32) * voxel + band_m,
+                origin[2] + (dims[2] as f32) * voxel + band_m,
+            ];
+            culled_tris = triangles
+                .iter()
+                .copied()
+                .filter(|t| {
+                    let a = vertices[t[0] as usize];
+                    let b = vertices[t[1] as usize];
+                    let c = vertices[t[2] as usize];
+                    let mx0 = a[0].max(b[0]).max(c[0]);
+                    let mn0 = a[0].min(b[0]).min(c[0]);
+                    let mx1 = a[1].max(b[1]).max(c[1]);
+                    let mn1 = a[1].min(b[1]).min(c[1]);
+                    let mx2 = a[2].max(b[2]).max(c[2]);
+                    let mn2 = a[2].min(b[2]).min(c[2]);
+                    mx0 >= tlo[0]
+                        && mn0 <= thi[0]
+                        && mx1 >= tlo[1]
+                        && mn1 <= thi[1]
+                        && mx2 >= tlo[2]
+                        && mn2 <= thi[2]
+                })
+                .collect();
+            if culled_tris.is_empty() {
+                return Ok(Self {
+                    origin,
+                    voxel,
+                    dims: [1, 1, 1],
+                    phi: vec![1.0e6],
+                    velocity: if velocities.is_some() {
+                        vec![[0.0; 3]]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            &culled_tris
+        } else {
+            triangles
+        };
         let voxel64 = voxel as f64;
         let origin64 = [origin[0] as f64, origin[1] as f64, origin[2] as f64];
         let mut q64 = vec![[0.0f64; 3]; vertices.len()];
@@ -212,7 +312,7 @@ impl MeshSdf {
             let base_ref = &mut base;
             let band_ref = &mut band;
             let q32_ref = &q32;
-            let triangles_ref = triangles;
+            let triangles_ref = active_tris;
             std::thread::scope(|scope| {
                 for (ci, (base_chunk, band_chunk)) in base_ref
                     .chunks_mut(chunk_len)
@@ -306,7 +406,7 @@ impl MeshSdf {
                             base_ref,
                             votes_ref,
                             q32_ref,
-                            triangles,
+                            active_tris,
                             vels,
                             dims,
                             z0,
@@ -331,7 +431,7 @@ impl MeshSdf {
                             base_ref,
                             votes_ref,
                             q32_ref,
-                            triangles,
+                            active_tris,
                             &[],
                             dims,
                             z0,
@@ -439,28 +539,50 @@ fn validate(
 }
 
 fn is_open_mesh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> bool {
-    let mut ids: HashMap<[u32; 3], u32> = HashMap::with_capacity(vertices.len());
-    let mut welded = Vec::with_capacity(vertices.len());
-    for v in vertices {
-        let key = [canon_bits(v[0]), canon_bits(v[1]), canon_bits(v[2])];
-        let next = ids.len() as u32;
-        let id = *ids.entry(key).or_insert(next);
-        welded.push(id);
-    }
-    let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
+    let mut raw: Vec<u64> = Vec::with_capacity(triangles.len() * 3);
     for t in triangles {
-        let w = [
-            welded[t[0] as usize],
-            welded[t[1] as usize],
-            welded[t[2] as usize],
-        ];
-        for (a, b) in [(w[0], w[1]), (w[1], w[2]), (w[2], w[0])] {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             if a == b {
                 continue;
             }
-            let key = if a < b { (a, b) } else { (b, a) };
-            *edges.entry(key).or_insert(0) += 1;
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            raw.push((u64::from(lo) << 32) | u64::from(hi));
         }
+    }
+    raw.sort_unstable();
+    let mut unpaired: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let k = raw[i];
+        let mut j = i + 1;
+        while j < raw.len() && raw[j] == k {
+            j += 1;
+        }
+        if j - i == 1 {
+            unpaired.push(((k >> 32) as u32, k as u32));
+        }
+        i = j;
+    }
+    if unpaired.is_empty() {
+        return false;
+    }
+    // Only position-weld vertices on unpaired raw edges (e.g. UV seams).
+    let mut ids: HashMap<[u32; 3], u32> = HashMap::with_capacity(unpaired.len());
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(unpaired.len());
+    let mut weld_of = |vi: u32| -> u32 {
+        let v = vertices[vi as usize];
+        let key = [canon_bits(v[0]), canon_bits(v[1]), canon_bits(v[2])];
+        let next = ids.len() as u32;
+        *ids.entry(key).or_insert(next)
+    };
+    for (a, b) in unpaired {
+        let wa = weld_of(a);
+        let wb = weld_of(b);
+        if wa == wb {
+            continue;
+        }
+        let key = if wa < wb { (wa, wb) } else { (wb, wa) };
+        *edges.entry(key).or_insert(0) += 1;
     }
     edges.values().any(|&count| count == 1)
 }
@@ -1325,9 +1447,9 @@ mod tests {
     #[test]
     fn deterministic_thread_counts() {
         let (v, t) = icosphere(2, 1.0);
-        let a = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, 1).unwrap();
+        let a = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, None, 1).unwrap();
         for threads in [2, 3, 8, 16] {
-            let b = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, threads).unwrap();
+            let b = MeshSdf::build_inner(&v, None, &t, 0.1, 0.2, 0.0, None, threads).unwrap();
             assert_eq!(a.origin, b.origin);
             assert_eq!(a.dims, b.dims);
             assert_eq!(a.phi, b.phi);
@@ -1345,5 +1467,552 @@ mod tests {
         let mut bad = v;
         bad[0][0] = f32::NAN;
         assert!(MeshSdf::build(&bad, &t, 0.1, 0.1, 0.0).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable GPU deforming-collider BVH + narrow-band SDF & contact feedback
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SdfParams {
+    dims: [u32; 4],
+    origin_vox: [f32; 4],
+    meta: [u32; 4],
+    extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ContactParams {
+    counts: [u32; 4],
+    timing: [f32; 4],
+}
+
+/// One deforming mesh collider's reusable BVH, lattice offsets, and GPU
+/// narrow-band midpoint SDF state.
+pub(crate) struct DeformingSlot {
+    pub collider_index: usize,
+    pub cur_offset: u32,
+    pub next_offset: u32,
+    pub sdf_offset: u32,
+    pub sdf_capacity: u32,
+    pub sdf_voxel: f32,
+    pub shell: f32,
+    pub bvh: ba_fluid_gpu::collider::DeformingBvh,
+    pub scratch: Vec<f32>,
+    pub next_scratch: Vec<f32>,
+    pub next_bounds: ([f32; 3], [f32; 3], f32),
+    pub params_buf: wgpu::Buffer,
+    pub last_cur_frame: Option<u32>,
+    pub last_next_frame: Option<u32>,
+    pub pending_sdf_voxels: u32,
+}
+
+/// Computes the domain-clamped narrow-band SDF box `(origin, dims, total_voxels)`
+/// for a swept AABB `[lo, hi]`.
+pub(crate) fn clamped_sdf_grid(
+    lo: [f32; 3],
+    hi: [f32; 3],
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    pad: f32,
+    voxel: f32,
+) -> Option<([f32; 3], [u32; 3], u64)> {
+    if !voxel.is_finite() || voxel <= 0.0 {
+        return None;
+    }
+    let mut origin = [0.0f32; 3];
+    let mut dims = [0u32; 3];
+    let mut total = 1u64;
+    for c in 0..3 {
+        let a = (lo[c] - pad).max(domain_min[c] - pad);
+        let b = (hi[c] + pad).min(domain_max[c] + pad);
+        if !a.is_finite() || !b.is_finite() || b <= a {
+            return None;
+        }
+        let n = ((b - a) / voxel).ceil();
+        if !n.is_finite() || n < 1.0 || n > u32::MAX as f32 {
+            return None;
+        }
+        let nu = n as u32;
+        origin[c] = a;
+        dims[c] = nu;
+        total = total.checked_mul(u64::from(nu))?;
+    }
+    Some((origin, dims, total))
+}
+
+/// Maximum domain-clamped narrow-band SDF voxel count across all consecutive
+/// snapshot intervals of `mesh`.
+pub(crate) fn max_deforming_sdf_voxels(
+    mesh: &ba_fluid_gpu::collider::DeformingMeshData,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    pad: f32,
+    voxel: f32,
+) -> u64 {
+    if mesh.frames.is_empty() {
+        return 0;
+    }
+    let snap_bounds = |verts: &[[f32; 3]]| {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in verts {
+            for c in 0..3 {
+                lo[c] = lo[c].min(v[c]);
+                hi[c] = hi[c].max(v[c]);
+            }
+        }
+        (lo, hi)
+    };
+    if mesh.frames.len() == 1 {
+        let (lo, hi) = snap_bounds(&mesh.frames[0].vertices);
+        return clamped_sdf_grid(lo, hi, domain_min, domain_max, pad, voxel)
+            .map_or(0, |(_, _, t)| t);
+    }
+    let mut best = 0u64;
+    let mut prev = snap_bounds(&mesh.frames[0].vertices);
+    for snap in &mesh.frames[1..] {
+        let cur = snap_bounds(&snap.vertices);
+        let lo = [
+            prev.0[0].min(cur.0[0]),
+            prev.0[1].min(cur.0[1]),
+            prev.0[2].min(cur.0[2]),
+        ];
+        let hi = [
+            prev.1[0].max(cur.1[0]),
+            prev.1[1].max(cur.1[1]),
+            prev.1[2].max(cur.1[2]),
+        ];
+        if let Some((_, _, t)) = clamped_sdf_grid(lo, hi, domain_min, domain_max, pad, voxel) {
+            best = best.max(t);
+        }
+        prev = cur;
+    }
+    best
+}
+
+pub(crate) struct DeformingSdfGpu {
+    kernel: crate::gpu::Kernel,
+    pub slots: Vec<DeformingSlot>,
+}
+
+impl DeformingSdfGpu {
+    pub fn new(ctx: &ba_fluid_gpu::gpu_context::GpuContext, slots: Vec<DeformingSlot>) -> Self {
+        use crate::gpu::{Access, Kernel, shader};
+        let src = format!(
+            "{}\n{}",
+            crate::solver::COMMON,
+            include_str!("../shaders/deform_sdf.wgsl")
+        );
+        let module = shader(ctx, "snow deform sdf", &src);
+        let kernel = Kernel::new(
+            ctx,
+            &module,
+            "build_narrow_band",
+            &[(0, Access::Uniform), (1, Access::Write)],
+            None,
+        );
+        Self { kernel, slots }
+    }
+
+    pub fn make_params_buffer(ctx: &ba_fluid_gpu::gpu_context::GpuContext) -> wgpu::Buffer {
+        ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snow deform sdf params"),
+            size: size_of::<SdfParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Refits and uploads `cur_frame` and `next_frame` BVH slots in-place into
+    /// `lattice` (zero heap or GPU allocations after construction).
+    pub fn prepare(
+        &mut self,
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+        config: &crate::SnowConfig,
+        lattice: &wgpu::Buffer,
+        cur_frame: u32,
+        next_frame: u32,
+    ) {
+        let frame_dt = 1.0 / config.fps;
+        let pad = 2.0 * config.cell;
+        for slot in &mut self.slots {
+            let Some(col) = config.colliders.get(slot.collider_index) else {
+                continue;
+            };
+            if !col.solid.enabled {
+                continue;
+            }
+            let ba_fluid_gpu::collider::ColliderShape::DeformingMesh(mesh) = &col.solid.shape
+            else {
+                continue;
+            };
+
+            if slot.bvh.is_empty() {
+                if slot.last_cur_frame.is_none() {
+                    slot.bvh.pack_snow_slot(
+                        slot.shell,
+                        u32::MAX,
+                        [0; 3],
+                        slot.sdf_voxel,
+                        &mut slot.scratch,
+                    );
+                    ctx.queue.write_buffer(
+                        lattice,
+                        u64::from(slot.cur_offset) * 4,
+                        bytemuck::cast_slice(&slot.scratch),
+                    );
+                    ctx.queue.write_buffer(
+                        lattice,
+                        u64::from(slot.next_offset) * 4,
+                        bytemuck::cast_slice(&slot.scratch),
+                    );
+                }
+                slot.pending_sdf_voxels = 0;
+                slot.last_cur_frame = Some(cur_frame);
+                slot.last_next_frame = Some(next_frame);
+                continue;
+            }
+            if slot.last_cur_frame != Some(cur_frame) {
+                slot.pending_sdf_voxels = 0;
+                let reused = slot.last_next_frame == Some(cur_frame) && !slot.next_scratch.is_empty();
+                let (slo, shi, max_disp) = if reused {
+                    std::mem::swap(&mut slot.scratch, &mut slot.next_scratch);
+                    slot.next_bounds
+                } else {
+                    slot.bvh.refit_step(mesh, cur_frame, frame_dt);
+                    let (a, b) = slot.bvh.swept_bounds();
+                    (a, b, slot.bvh.max_displacement())
+                };
+                let mut use_sdf_off = u32::MAX;
+                let mut sdf_dims = [0u32; 3];
+                if slot.sdf_offset != u32::MAX
+                    && let Some((origin, dims, total)) =
+                        clamped_sdf_grid(slo, shi, config.min, config.max, pad, slot.sdf_voxel)
+                    && total > 0
+                    && total <= u64::from(slot.sdf_capacity)
+                {
+                    let total_u32 = total as u32;
+                    use_sdf_off = slot.sdf_offset;
+                    sdf_dims = dims;
+                    let params = SdfParams {
+                        dims: [dims[0], dims[1], dims[2], slot.cur_offset],
+                        origin_vox: [origin[0], origin[1], origin[2], slot.sdf_voxel],
+                        meta: [slot.sdf_offset, total_u32, 0, 0],
+                        extra: [0.5 * max_disp, 0.0, 0.0, 0.0],
+                    };
+                    ctx.queue
+                        .write_buffer(&slot.params_buf, 0, bytemuck::bytes_of(&params));
+                    slot.pending_sdf_voxels = total_u32;
+                }
+                if reused {
+                    slot.scratch[11] = f32::from_bits(use_sdf_off);
+                    slot.scratch[12] = f32::from_bits(sdf_dims[0]);
+                    slot.scratch[13] = f32::from_bits(sdf_dims[1]);
+                    slot.scratch[14] = f32::from_bits(sdf_dims[2]);
+                    slot.scratch[15] = slot.sdf_voxel;
+                } else {
+                    slot.bvh.pack_snow_slot(
+                        slot.shell,
+                        use_sdf_off,
+                        sdf_dims,
+                        slot.sdf_voxel,
+                        &mut slot.scratch,
+                    );
+                }
+                ctx.queue.write_buffer(
+                    lattice,
+                    u64::from(slot.cur_offset) * 4,
+                    bytemuck::cast_slice(&slot.scratch),
+                );
+                slot.last_cur_frame = Some(cur_frame);
+            }
+
+            if slot.last_next_frame != Some(next_frame) {
+                slot.bvh.refit_step(mesh, next_frame, frame_dt);
+                let (a, b) = slot.bvh.swept_bounds();
+                slot.next_bounds = (a, b, slot.bvh.max_displacement());
+                slot.bvh.pack_snow_slot(
+                    slot.shell,
+                    u32::MAX,
+                    [0; 3],
+                    slot.sdf_voxel,
+                    &mut slot.next_scratch,
+                );
+                ctx.queue.write_buffer(
+                    lattice,
+                    u64::from(slot.next_offset) * 4,
+                    bytemuck::cast_slice(&slot.next_scratch),
+                );
+                slot.last_next_frame = Some(next_frame);
+            }
+        }
+    }
+
+    /// Encodes the parallel GPU narrow-band midpoint SDF update for any slot
+    /// whose `cur_frame` changed in [`Self::prepare`].
+    pub fn encode(
+        &mut self,
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        lattice: &wgpu::Buffer,
+    ) {
+        for slot in &mut self.slots {
+            let total = slot.pending_sdf_voxels;
+            if total == 0 {
+                continue;
+            }
+            slot.pending_sdf_voxels = 0;
+            let bind = self
+                .kernel
+                .bind(ctx, &[(0, &slot.params_buf), (1, lattice)]);
+            let groups = total.div_ceil(64);
+            let gx = groups.min(65_535);
+            let gy = groups.div_ceil(65_535);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("snow deform narrow-band sdf"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.kernel.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+    }
+}
+
+/// Range of tracked vertices owned by one collider in [`ContactFeedbackGpu`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrackedRange {
+    pub collider_index: usize,
+    pub offset: usize,
+    pub count: usize,
+}
+
+/// Persistent GPU per-vertex snow/wetness/stain accumulation across frames.
+pub(crate) struct ContactFeedbackGpu {
+    kernel: crate::gpu::Kernel,
+    params_buf: wgpu::Buffer,
+    verts_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    dummy_wet: wgpu::Buffer,
+    verts_scratch: Vec<[f32; 4]>,
+    pos_scratch: Vec<[f32; 3]>,
+    total_verts: usize,
+    ranges: Vec<TrackedRange>,
+}
+
+impl ContactFeedbackGpu {
+    pub fn new(
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+        config: &crate::SnowConfig,
+    ) -> SnowResult<Option<Self>> {
+        use crate::gpu::{Access, Kernel, shader, storage};
+        use ba_fluid_gpu::collider::ColliderShape;
+        let mut ranges = Vec::new();
+        let mut total = 0usize;
+        for (i, col) in config.colliders.iter().enumerate() {
+            if !col.track_contact || !col.solid.enabled {
+                continue;
+            }
+            let count = match &col.solid.shape {
+                ColliderShape::DeformingMesh(m) => m.vertex_count(),
+                ColliderShape::TriangleMesh(m) => m.vertices.len(),
+                _ => 0,
+            };
+            if count == 0 {
+                continue;
+            }
+            ranges.push(TrackedRange {
+                collider_index: i,
+                offset: total,
+                count,
+            });
+            total = total.checked_add(count).ok_or_else(|| {
+                SnowError::InvalidGeometry("tracked contact vertex count overflow".into())
+            })?;
+        }
+        if total == 0 {
+            return Ok(None);
+        }
+        let _ = u32::try_from(total).map_err(|_| {
+            SnowError::InvalidGeometry("tracked contact vertex count exceeds u32".into())
+        })?;
+        let src = format!(
+            "{}\n{}",
+            crate::solver::COMMON,
+            include_str!("../shaders/contact_feedback.wgsl")
+        );
+        let module = shader(ctx, "snow contact feedback", &src);
+        let kernel = Kernel::new(
+            ctx,
+            &module,
+            "accumulate_contact",
+            &[
+                (0, Access::Uniform),
+                (1, Access::Uniform),
+                (2, Access::Read),
+                (3, Access::Read),
+                (4, Access::Read),
+                (5, Access::Read),
+                (6, Access::Read),
+                (7, Access::Read),
+                (8, Access::Read),
+                (9, Access::Read),
+                (10, Access::Write),
+            ],
+            None,
+        );
+        let params_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snow contact params"),
+            size: size_of::<ContactParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let verts_buf = storage(
+            ctx,
+            "snow contact verts",
+            (total as u64) * 16,
+            wgpu::BufferUsages::empty(),
+        )?;
+        let out_bytes = (total as u64) * size_of::<crate::SolidVertexContact>() as u64;
+        let out_buf = storage(
+            ctx,
+            "snow contact feedback",
+            out_bytes,
+            wgpu::BufferUsages::COPY_SRC,
+        )?;
+        let dummy_wet = storage(
+            ctx,
+            "snow contact dummy wet",
+            16,
+            wgpu::BufferUsages::empty(),
+        )?;
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&out_buf, 0, None);
+        enc.clear_buffer(&dummy_wet, 0, None);
+        ctx.queue.submit([enc.finish()]);
+
+        Ok(Some(Self {
+            kernel,
+            params_buf,
+            verts_buf,
+            out_buf,
+            dummy_wet,
+            verts_scratch: vec![[0.0; 4]; total],
+            pos_scratch: Vec::new(),
+            total_verts: total,
+            ranges,
+        }))
+    }
+
+    pub fn has_collider(&self, collider_index: usize) -> bool {
+        self.ranges
+            .iter()
+            .any(|r| r.collider_index == collider_index)
+    }
+
+    /// Uploads world-space vertex positions at `frame` into the reusable GPU buffer.
+    pub fn prepare(
+        &mut self,
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+        config: &crate::SnowConfig,
+        frame: u32,
+        has_wet_stain: bool,
+    ) {
+        use ba_fluid_gpu::collider::ColliderShape;
+        let frame_dt = 1.0 / config.fps;
+        let t = f64::from(frame);
+        for r in &self.ranges {
+            let col = &config.colliders[r.collider_index];
+            let adh = col.adhesion;
+            let dst = &mut self.verts_scratch[r.offset..r.offset + r.count];
+            match &col.solid.shape {
+                ColliderShape::DeformingMesh(m) => {
+                    m.sample_positions_into(t, &mut self.pos_scratch);
+                    for (d, p) in dst.iter_mut().zip(&self.pos_scratch) {
+                        *d = [p[0], p[1], p[2], adh];
+                    }
+                }
+                ColliderShape::TriangleMesh(m) => {
+                    let pose = col.pose(t, frame_dt);
+                    for (d, p) in dst.iter_mut().zip(&m.vertices) {
+                        let w = pose.world(glam::Vec3::from(*p));
+                        *d = [w.x, w.y, w.z, adh];
+                    }
+                }
+                _ => {}
+            }
+        }
+        ctx.queue
+            .write_buffer(&self.verts_buf, 0, bytemuck::cast_slice(&self.verts_scratch));
+        let params = ContactParams {
+            counts: [self.total_verts as u32, u32::from(has_wet_stain), 0, 0],
+            timing: [frame_dt, 1.5, 0.0, 0.0],
+        };
+        ctx.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_buf: &wgpu::Buffer,
+        place: &wgpu::Buffer,
+        strain_b: &wgpu::Buffer,
+        full_pages: &wgpu::Buffer,
+        cells: &wgpu::Buffer,
+        materials: &wgpu::Buffer,
+        counters: &wgpu::Buffer,
+        wet_stain: Option<&wgpu::Buffer>,
+    ) {
+        let ws = wet_stain.unwrap_or(&self.dummy_wet);
+        let bind = self.kernel.bind(
+            ctx,
+            &[
+                (0, frame_buf),
+                (1, &self.params_buf),
+                (2, place),
+                (3, strain_b),
+                (4, full_pages),
+                (5, cells),
+                (6, materials),
+                (7, counters),
+                (8, ws),
+                (9, &self.verts_buf),
+                (10, &self.out_buf),
+            ],
+        );
+        let groups = (self.total_verts as u32).div_ceil(64);
+        let gx = groups.min(65_535);
+        let gy = groups.div_ceil(65_535);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("snow contact feedback"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.kernel.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
+    pub fn read(
+        &self,
+        ctx: &ba_fluid_gpu::gpu_context::GpuContext,
+        collider_index: usize,
+    ) -> SnowResult<Vec<crate::SolidVertexContact>> {
+        let Some(r) = self
+            .ranges
+            .iter()
+            .find(|r| r.collider_index == collider_index)
+        else {
+            return Ok(Vec::new());
+        };
+        let all =
+            ctx.read_buffer_typed::<crate::SolidVertexContact>(&self.out_buf, self.total_verts)?;
+        Ok(all[r.offset..r.offset + r.count].to_vec())
     }
 }

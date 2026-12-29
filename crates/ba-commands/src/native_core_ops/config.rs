@@ -266,7 +266,6 @@ mod tests {
             json!({"cycles_device": "VULKAN"}),
             json!({"gpu": "sometimes"}),
             json!({"gpu_priority": {"film-*": 101}}),
-            json!({"script_module_paths": "one"}),
             json!({"max_gpu_sessions": 9}),
             json!({"no_such_key": 1}),
             json!({"persist": true}),

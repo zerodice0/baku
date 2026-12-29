@@ -449,6 +449,7 @@ pub(super) fn render(
                     render_ms: 0.,
                     elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
                     engine: backend.to_owned(),
+                    preview_backend: None,
                 },
                 exr_passes: Vec::new(),
                 layers,
@@ -661,6 +662,7 @@ pub(super) fn render(
                         render_ms: frame.elapsed_ms,
                         elapsed_ms: frame.elapsed_ms,
                         engine: "CYCLES".into(),
+                        preview_backend: None,
                     };
                     if gp_depth.is_some()
                         && let Some(i) = selected.iter().position(|p| p.kind == "depth")

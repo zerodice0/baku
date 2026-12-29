@@ -181,8 +181,7 @@ pub(crate) fn call(
     } else {
         None
     };
-    // Validate on a copy before allocating. Forward the original so the daemon can
-    // still return its normal deprecation notices.
+    // Validate on a copy before allocating. Send the original to preserve deprecation notices.
     let mut canonical = args.clone();
     ba_spec::deprecated::canonicalize(command, &mut canonical).map_err(invalid)?;
     ba_spec::coerce_params(&mut canonical, &spec.params_schema);

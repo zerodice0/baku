@@ -82,6 +82,7 @@ fn gather(p: vec3<f32>) -> Gather {
 @compute @workgroup_size(64)
 fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= frame.control.w) { return; }
   let block = blocks[slot];
   load_tile(slot, li);
   workgroupBarrier();
@@ -95,6 +96,13 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
   // the same 27 nodes in registers and pours it into the tile once.
   var held: array<vec4<i32>, 27>;
   var held_at = NONE;
+  // Fast per-lane Lipschitz skip for the first deforming collider on this block:
+  // particles in a lane are sorted by cell (adjacent in space), so if the last
+  // exact query at `last_x` returned `phi > 0`, any particle within `phi` of
+  // `last_x` is mathematically guaranteed to have `phi > 0` (no projection).
+  var last_col = NONE;
+  var last_x = vec3(0.0);
+  var last_phi = -1.0;
   for (var n = li * block.count / WIDTH; n < (li + 1u) * block.count / WIDTH; n++) {
     let id = block.start + n;
     let raw = place[id];
@@ -109,7 +117,8 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
     var compaction = bitcast<f32>(raw.w);
     var damage = sa.w;
     let m = materials[attr & 255u];
-    if (awake) {
+    let p_awake = awake && (attr & FROZEN) == 0u;
+    if (p_awake) {
       if ((attr & FRESH) != 0u) {
         v = sa.xyz / frame.unit.y;
         e = Sym(vec3(0.0), vec3(0.0));
@@ -128,7 +137,17 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
           while (bits != 0u) {
             let index = word * 32u + firstTrailingBit(bits);
             bits &= bits - 1u;
-            let h = collide(index, now.x, frame.origin_dx.xyz + (vec3<f32>(origin) * 4.0 + p) * to_world);
+            let wx = frame.origin_dx.xyz + (vec3<f32>(origin) * 4.0 + p) * to_world;
+            if (index == last_col && last_phi > 0.0) {
+              let dd = wx - last_x;
+              if (dot(dd, dd) < last_phi * last_phi) { continue; }
+            }
+            let h = collide(index, now.x, wx);
+            if (shapes[index].kind.x == 6u) {
+              last_col = index;
+              last_x = wx;
+              last_phi = h.phi - 1e-5 * to_world;
+            }
             // Never kick a point out faster than the solid itself can move.
             if (h.phi < 0.0) { p += h.normal * min(-h.phi / to_world, 0.25); }
           }
@@ -143,7 +162,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
       p = clamp(p, vec3(7.0) - first, vec3<f32>(frame.pages.xyz * 4u) - 7.0 - first);
     }
     let flow = snow_flow(m, noise_of(attr), e, compaction, damage);
-    if (awake) {
+    if (p_awake) {
       place[id] = vec4(corner + bitcast<vec3<u32>>(vec3<i32>(round(p * FX))), bitcast<u32>(flow.compaction));
       strain_a[id] = vec4(flow.strain.d, flow.damage);
       strain_b[id] = vec4(flow.strain.o, bitcast<f32>(attr & ~FRESH));
@@ -205,6 +224,7 @@ fn advance(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
 @compute @workgroup_size(64)
 fn observe(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let slot = wg.x + wg.y * ROW;
+  if (slot >= frame.control.w) { return; }
   let block = blocks[slot];
   load_tile(slot, li);
   workgroupBarrier();

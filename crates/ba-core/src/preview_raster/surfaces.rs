@@ -91,7 +91,7 @@ pub(crate) struct DeviceTriangle {
 }
 
 pub(crate) struct SurfaceRaster {
-    triangles: Vec<draw::Triangle>,
+    triangles: Vec<surface_draw::Triangle>,
     varyings: Vec<[Vec4;3]>,
     projected: Vec<[Vec2;3]>,
     sources: Vec<TriangleSource>,
@@ -104,14 +104,14 @@ impl SurfaceRaster {
     pub fn new(mesh: &Mesh, camera: Camera, width: usize, height: usize,
         uv: bool, colors: &[[Vec4;3]], normals: &[[Vec3;3]], clipping: &[Vec4], fixed_coverage: bool, track_sources: bool,
     ) -> Result<Self> {
-        pixels(width, height)?;
+        pixels(width, height, false)?;
         mesh.validate()?;
         let view = View::new(camera, width, height)?;
         let options = Settings { width, height, ..Default::default() };
         let mut varyings = Vec::new();
         let mut projected = Vec::new();
         let mut sources = Vec::new();
-        let triangles = clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,&mut varyings,
+        let triangles = surface_clip::prepare_with_varying(mesh,&view,&options,uv,colors,normals,clipping,&mut varyings,
             fixed_coverage.then_some(&mut projected),track_sources.then_some(&mut sources))?;
         Ok(Self { triangles,varyings,projected,sources,view,width,height })
     }

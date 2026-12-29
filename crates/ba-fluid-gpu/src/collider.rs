@@ -52,6 +52,11 @@ use glam::{Quat, Vec3};
 
 mod birth;
 pub(crate) use birth::Clearance;
+pub mod deforming;
+pub use deforming::{
+    DeformingBvh, DeformingMeshData, DeformingMeshFrame, SNOW_DEFORM_HEADER_FLOATS,
+    SNOW_DEFORM_NODE_FLOATS,
+};
 
 /// Far-field signed distance written to every cell outside the narrow band.
 ///
@@ -401,6 +406,10 @@ pub enum ColliderShape {
     /// Static meshes use the frozen CPU band; keyed meshes use a GPU
     /// bind-space BVH and rotate around the supplied pivot (default origin).
     TriangleMesh(TriangleMeshData),
+    /// Fixed-topology triangle mesh with per-frame world-space vertex positions.
+    /// Uses a reusable swept-AABB GPU BVH with exact substep interpolation,
+    /// angle-weighted pseudonormals, and barycentric surface velocity.
+    DeformingMesh(DeformingMeshData),
 }
 
 impl ColliderShape {
@@ -413,7 +422,7 @@ impl ColliderShape {
             Self::Sphere { .. } => Some(2),
             Self::Capsule { .. } => Some(3),
             Self::Cylinder { .. } => Some(4),
-            Self::TriangleMesh(_) => None,
+            Self::TriangleMesh(_) | Self::DeformingMesh(_) => None,
         }
     }
 
@@ -473,6 +482,7 @@ impl ColliderShape {
                 )
             }
             Self::TriangleMesh(mesh) => mesh.validate(),
+            Self::DeformingMesh(mesh) => mesh.validate(),
         }
     }
 
@@ -499,6 +509,11 @@ impl ColliderShape {
                 half_height,
             } => sdf_cylinder(p, *center, *radius, *half_height),
             Self::TriangleMesh(mesh) => mesh_sdf_point(mesh, p),
+            Self::DeformingMesh(mesh) => {
+                let f0 = mesh.frames.first().map_or(0.0, |f| f64::from(f.frame));
+                let (n, d, _) = mesh.evaluate_sdf_and_velocity(p, f0, 1.0);
+                (n, d)
+            }
         }
     }
 }
@@ -570,7 +585,7 @@ impl Collider {
             ColliderShape::Plane { normal, offset } => {
                 Vec3::from(*normal).normalize_or_zero() * *offset
             }
-            ColliderShape::TriangleMesh(_) => Vec3::ZERO,
+            ColliderShape::TriangleMesh(_) | ColliderShape::DeformingMesh(_) => Vec3::ZERO,
         }
     }
 
@@ -613,7 +628,18 @@ impl Collider {
 
     /// Bound |v| + |omega| r over the moving solid for the CFL test.
     pub(crate) fn sweep_distance(&self, frame: u32, domain: &DomainConfig) -> f32 {
-        if !self.enabled || self.keyframes.len() < 2 {
+        if !self.enabled {
+            return 0.0;
+        }
+        if let ColliderShape::DeformingMesh(mesh) = &self.shape {
+            return mesh.max_displacement_in_domain(
+                frame,
+                domain.domain_min,
+                domain.domain_max,
+                4.0 * domain.voxel_size(),
+            );
+        }
+        if self.keyframes.len() < 2 {
             return 0.0;
         }
         let pose = self.pose(f64::from(frame) + 1.0, domain.frame_dt());
@@ -650,6 +676,21 @@ impl Collider {
     fn validate_motion(&self) -> FluidResult<()> {
         if let Some(p) = self.pivot {
             check_vec3("collider.pivot", p, MAX_WORLD_COORD)?;
+        }
+        if matches!(&self.shape, ColliderShape::DeformingMesh(_)) {
+            if !self.keyframes.is_empty() {
+                return Err(FluidError::InvalidGeometry(format!(
+                    "{}: deforming mesh vertices are already in world space; omit rigid keyframes",
+                    self.id
+                )));
+            }
+            if self.linear_velocity != [0.0; 3] || self.angular_velocity != [0.0; 3] {
+                return Err(FluidError::InvalidGeometry(format!(
+                    "{}: deforming mesh derives surface velocities from vertex snapshots; omit linear_velocity and angular_velocity",
+                    self.id
+                )));
+            }
+            return Ok(());
         }
         if self.keyframes.is_empty() {
             return Ok(());
@@ -754,8 +795,14 @@ impl Collider {
     /// GPU flag word).
     pub fn is_moving(&self) -> bool {
         !self.keyframes.is_empty()
+            || self.is_deforming_animated()
             || self.linear_velocity.iter().any(|v| *v != 0.0)
             || self.angular_velocity.iter().any(|w| *w != 0.0)
+    }
+
+    /// True when this collider is a deforming mesh with multiple frame snapshots.
+    pub fn is_deforming_animated(&self) -> bool {
+        matches!(&self.shape, ColliderShape::DeformingMesh(m) if m.is_animated())
     }
 
     pub(crate) fn keyed_mesh(&self) -> Option<&TriangleMeshData> {
@@ -765,8 +812,18 @@ impl Collider {
         }
     }
 
+    pub(crate) fn deforming_mesh(&self) -> Option<&DeformingMeshData> {
+        match &self.shape {
+            ColliderShape::DeformingMesh(m) if self.enabled => Some(m),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_descriptor(&self) -> bool {
-        self.enabled && (self.shape.is_analytic() || !self.keyframes.is_empty())
+        self.enabled
+            && (self.shape.is_analytic()
+                || !self.keyframes.is_empty()
+                || matches!(&self.shape, ColliderShape::DeformingMesh(_)))
     }
 
     /// Packs an analytic collider into the 128-byte [`GpuColliderPrim`] layout.
@@ -795,6 +852,7 @@ impl Collider {
         }
         let kind = match self.shape.kind_code() {
             Some(kind) => kind,
+            None if matches!(&self.shape, ColliderShape::DeformingMesh(_)) => 6,
             None if !self.keyframes.is_empty() => 5,
             None => return None,
         };
@@ -841,10 +899,23 @@ impl Collider {
                 [0.0, 0.0, 0.0, half_height.max(RADIUS_EPS)],
             ),
             ColliderShape::TriangleMesh(_) => ([0.; 4], [0.; 4]),
+            ColliderShape::DeformingMesh(_) => {
+                let inv_dt = if frame_dt.is_finite() && frame_dt > 0.0 {
+                    1.0 / frame_dt
+                } else {
+                    0.0
+                };
+                ([1.0, inv_dt, 0.0, 0.0], [0.0; 4])
+            }
         };
 
+        let root_default = if matches!(&self.shape, ColliderShape::DeformingMesh(_)) {
+            u32::MAX
+        } else {
+            u32::from(!self.keyframes.is_empty())
+        };
         Some(GpuColliderPrim {
-            kind_flags: [kind, flag_bits, u32::from(!self.keyframes.is_empty()), 0],
+            kind_flags: [kind, flag_bits, root_default, 0],
             rotation: pose.rotation.to_array(),
             pivot: pose.pivot.extend(0.0).to_array(),
             translation: pose.translation.extend(0.0).to_array(),
@@ -1120,26 +1191,113 @@ fn index(nodes: &mut [Node], base: usize) {
     }
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = -lo;
+    let mut clo = Vec3::splat(f32::INFINITY);
+    let mut chi = -clo;
     for n in nodes.iter() {
         lo = lo.min(n.lo);
         hi = hi.max(n.hi);
+        let c = n.lo + n.hi;
+        clo = clo.min(c);
+        chi = chi.max(c);
     }
-    let extent = hi - lo;
-    let axis = if extent.x >= extent.y.max(extent.z) {
+    let cext = chi - clo;
+    let extent = if cext.max_element() > 0.0 {
+        cext
+    } else {
+        hi - lo
+    };
+    let mut axis = if extent.x >= extent.y.max(extent.z) {
         0
     } else if extent.y >= extent.z {
         1
     } else {
         2
     };
-    let middle = nodes.len() / 2;
+    // 3-axis binned SAH (8 bins) on centroid bounds for subtrees >= 16,
+    // separating curved/hollow surfaces and flat caps cleanly so closest-point
+    // BVH traversal visits O(log T) nodes. All GPU/CPU traversals are stackless
+    // skip-pointer walks, so arbitrary unbalanced SAH splits are exact.
+    let total = nodes.len();
+    let mut middle = total / 2;
+    if total >= 16 && cext.max_element() > 0.0 {
+        const BINS: usize = 8;
+        let area = |a: Vec3, b: Vec3| -> f32 {
+            let d = (b - a).max(Vec3::ZERO);
+            d.x * d.y + d.y * d.z + d.z * d.x
+        };
+        let mut best_cost = f32::INFINITY;
+        let mut best_left = 0usize;
+        let mut best_axis = axis;
+        let min_side = (total / 16).max(1);
+        for ax in 0..3 {
+            if cext[ax] <= 0.0 {
+                continue;
+            }
+            let mut count = [0u32; BINS];
+            let mut blo = [Vec3::splat(f32::INFINITY); BINS];
+            let mut bhi = [Vec3::splat(f32::NEG_INFINITY); BINS];
+            let scale = BINS as f32 / cext[ax];
+            let cmin = clo[ax];
+            for n in nodes.iter() {
+                let b = (((n.lo[ax] + n.hi[ax] - cmin) * scale) as usize).min(BINS - 1);
+                count[b] += 1;
+                blo[b] = blo[b].min(n.lo);
+                bhi[b] = bhi[b].max(n.hi);
+            }
+            let mut r_lo = [Vec3::splat(f32::INFINITY); BINS];
+            let mut r_hi = [Vec3::splat(f32::NEG_INFINITY); BINS];
+            let mut r_cnt = [0u32; BINS];
+            let mut acc_lo = Vec3::splat(f32::INFINITY);
+            let mut acc_hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut acc_c = 0u32;
+            for b in (1..BINS).rev() {
+                acc_lo = acc_lo.min(blo[b]);
+                acc_hi = acc_hi.max(bhi[b]);
+                acc_c += count[b];
+                r_lo[b] = acc_lo;
+                r_hi[b] = acc_hi;
+                r_cnt[b] = acc_c;
+            }
+            let mut l_lo = Vec3::splat(f32::INFINITY);
+            let mut l_hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut l_cnt = 0u32;
+            for b in 0..BINS - 1 {
+                l_lo = l_lo.min(blo[b]);
+                l_hi = l_hi.max(bhi[b]);
+                l_cnt += count[b];
+                let lc = l_cnt as usize;
+                let rc = r_cnt[b + 1] as usize;
+                if lc < min_side || rc < min_side {
+                    continue;
+                }
+                let cost = l_cnt as f32 * area(l_lo, l_hi)
+                    + r_cnt[b + 1] as f32 * area(r_lo[b + 1], r_hi[b + 1]);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_left = lc;
+                    best_axis = ax;
+                }
+            }
+        }
+        if best_left > 0 && best_left < total {
+            middle = best_left;
+            axis = best_axis;
+        }
+    }
     nodes.select_nth_unstable_by(middle, |a, b| {
         (a.lo[axis] + a.hi[axis]).total_cmp(&(b.lo[axis] + b.hi[axis]))
     });
     nodes.swap(0, middle);
     let (left, right) = nodes[1..].split_at_mut(middle);
-    index(left, base + 1);
-    index(right, base + 1 + middle);
+    if total >= 16_384 {
+        std::thread::scope(|s| {
+            s.spawn(|| index(left, base + 1));
+            index(right, base + 1 + middle);
+        });
+    } else {
+        index(left, base + 1);
+        index(right, base + 1 + middle);
+    }
     nodes[0].lo = lo;
     nodes[0].hi = hi;
     nodes[0].end = (base + nodes.len()) as u32;

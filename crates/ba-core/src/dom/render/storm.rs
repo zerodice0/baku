@@ -57,6 +57,7 @@ impl NativeEngine {
             width, height, rgba: Vec::new(), depth, linear,
             frame: snapshot.root_record().frame, revision: snapshot.revision(), samples: 1,
             render_ms: elapsed, elapsed_ms: elapsed, engine: ENGINE.into(),
+            preview_backend: None,
         })
     }
 }

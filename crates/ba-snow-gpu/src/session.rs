@@ -6,8 +6,9 @@ use glam::Vec3;
 
 use crate::{
     SnowConfig, SnowError, SnowFrame, SnowParticle, SnowResult, SnowSolver, SnowStats,
+    SnowVramStats,
     air::{AirField, PowderConfig, SnowfallConfig, WindConfig},
-    cover::{CoverConfig, Receiver, sample_cover},
+    cover::{CoverConfig, CoverSkirt, Receiver, sample_cover_with_skirt},
 };
 use ba_fluid_gpu::gpu_context::GpuContext;
 
@@ -54,7 +55,12 @@ pub struct SnowSceneConfig {
 }
 
 impl Volume {
-    fn sample(&self, spacing: f32) -> SnowResult<Vec<SnowParticle>> {
+    fn sample_chunked(
+        &self,
+        spacing: f32,
+        mut emit: impl FnMut(&[SnowParticle]) -> SnowResult<()>,
+    ) -> SnowResult<()> {
+        const BATCH: usize = 2_000_000;
         let (min, max) = match &self.shape {
             VolumeShape::Box { min, max } => (Vec3::from(*min), Vec3::from(*max)),
             VolumeShape::Ball { center, radius } => (
@@ -83,7 +89,9 @@ impl Volume {
             _ => None,
         };
         let n = (extent / spacing).ceil().as_uvec3();
-        let mut out = Vec::new();
+        let est = (u64::from(n.x) * u64::from(n.y) * u64::from(n.z)).min(BATCH as u64) as usize;
+        let mut out = Vec::with_capacity(est);
+        let mut total = 0u64;
         for z in 0..n.z {
             for y in 0..n.y {
                 for x in 0..n.x {
@@ -110,16 +118,24 @@ impl Volume {
                             },
                             ..Zeroable::zeroed()
                         });
+                        total += 1;
+                        if out.len() >= BATCH {
+                            emit(&out)?;
+                            out.clear();
+                        }
                     }
                 }
             }
         }
-        if out.is_empty() {
+        if total == 0 {
             return Err(SnowError::InvalidGeometry(format!(
                 "snow volume is thinner than the {spacing} m particle pitch"
             )));
         }
-        Ok(out)
+        if !out.is_empty() {
+            emit(&out)?;
+        }
+        Ok(())
     }
 }
 
@@ -127,6 +143,7 @@ pub struct SnowSession {
     config: SnowSceneConfig,
     solver: SnowSolver,
     air: Option<AirField>,
+    skirts: Vec<CoverSkirt>,
 }
 
 impl SnowSession {
@@ -136,7 +153,11 @@ impl SnowSession {
 
     pub fn with_context(ctx: Arc<GpuContext>, config: SnowSceneConfig) -> SnowResult<Self> {
         let mut solver = SnowSolver::with_context(ctx, config.solver.clone())?;
+        if config.wind.is_some() || config.fall.is_some() || config.powder.is_some() {
+            solver.disable_tile_paging()?;
+        }
         let spacing = config.solver.spacing();
+        let mut skirts = Vec::new();
         for cover in &config.covers {
             let receivers: Vec<_> = cover
                 .surfaces
@@ -147,16 +168,21 @@ impl SnowSession {
                     holds_snow: s.holds_snow,
                 })
                 .collect();
-            solver.add(&sample_cover(&receivers, &cover.config, spacing)?, true)?;
+            let (particles, skirt) = sample_cover_with_skirt(&receivers, &cover.config, spacing)?;
+            solver.add(&particles, true)?;
+            if let Some(skirt) = skirt {
+                skirts.push(skirt);
+            }
         }
         for volume in &config.volumes {
-            solver.add(&volume.sample(spacing)?, volume.at_rest)?;
+            volume.sample_chunked(spacing, |chunk| solver.add(chunk, volume.at_rest))?;
         }
         let air = AirField::new(&mut solver, config.wind, config.fall, config.powder)?;
         Ok(Self {
             config,
             solver,
             air,
+            skirts,
         })
     }
 
@@ -175,6 +201,27 @@ impl SnowSession {
 
     pub fn solver_mut(&mut self) -> &mut SnowSolver {
         &mut self.solver
+    }
+
+    /// Current GPU buffer bytes owned by the solver.
+    pub fn vram_bytes(&self) -> u64 {
+        self.solver.vram_bytes()
+    }
+
+    /// Detailed GPU/host memory breakdown of the solver.
+    pub fn vram_stats(&self) -> SnowVramStats {
+        self.solver.vram_stats()
+    }
+
+    /// Immediately destroys transient mesher and staging GPU buffers (and
+    /// shrinks the active grid when all snow is asleep).
+    pub fn release_scratch(&mut self) {
+        self.solver.release_scratch();
+    }
+
+    /// Reads accumulated per-vertex snow contact feedback for collider `index`.
+    pub fn vertex_contact(&self, index: usize) -> SnowResult<Vec<crate::SolidVertexContact>> {
+        self.solver.vertex_contact(index)
     }
 
     pub fn step(&mut self) -> SnowResult<SnowStats> {
@@ -200,9 +247,13 @@ impl SnowSession {
 
     /// Everything a renderer needs for the current frame.
     pub fn frame(&mut self) -> SnowResult<SnowFrame> {
+        let mut mesh = self.solver.mesh()?;
+        for skirt in &self.skirts {
+            crate::mesher::apply_boundary_skirt(&mut mesh, skirt, self.config.solver.cell);
+        }
         Ok(SnowFrame {
             frame: self.solver.frame(),
-            mesh: self.solver.mesh()?,
+            mesh,
             air: match &self.air {
                 Some(air) => air.read(&self.solver)?,
                 None => Vec::new(),

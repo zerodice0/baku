@@ -1,4 +1,4 @@
-//! Generic Native Extension API (`ba-ext` v2) & Armature Pose / Full-Body IK C ABI for `ba-ffi`.
+//! Native Blood extension ABI v3 and the Armature Pose / Full-Body IK C ABI.
 //!
 //! Zero domain hardcoding: every extension capability (ops, binary state slots, realtime
 //! evaluators, `baku.panel/2`, `baku.overlay/1`) dispatches generically through
@@ -9,18 +9,19 @@
 use super::*;
 use ba_ext::native_v2::NativeExtRegistry;
 use glam::{Quat, Vec3};
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 static NATIVE_EXT_REGISTRY: OnceLock<NativeExtRegistry> = OnceLock::new();
 
-/// Process-wide generic `ba-ext` v2 registry shared by `libba_ffi`, `ba-daemon`,
+/// Process-wide native extension registry shared by `libba_ffi`, `ba-daemon`,
 /// `ba run *.blood`, and Psychoscript `ba.ext.*`.
 pub fn native_ext_registry() -> &'static NativeExtRegistry {
     NATIVE_EXT_REGISTRY.get_or_init(|| {
         actor::install_actors();
-        NativeExtRegistry::new()
+        ba_ext::native_v2::set_default_host_lookup(host::ba_host_lookup);
+        NativeExtRegistry::with_host_lookup(host::ba_host_lookup)
     })
 }
 
@@ -43,15 +44,9 @@ pub fn loaded_extension_paths() -> Vec<PathBuf> {
 /// Load extensions by path, keeping those already loaded.
 pub fn load_extension_paths(paths: &[PathBuf]) -> std::result::Result<(), String> {
     for path in paths {
-        // SAFETY: the host API table is static.
-        unsafe { native_ext_registry().load_path(path, ext_host_api_ptr()) }
-            .map_err(|error| error.to_string())?;
+        unsafe { native_ext_registry().load_path(path) }.map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-pub(crate) fn ext_host_api_ptr() -> *const c_void {
-    (&host::BA_HOST_API as *const host::BaHostApi).cast::<c_void>()
 }
 
 unsafe fn opt_text(ptr: *const c_char) -> Result<String> {
@@ -81,7 +76,10 @@ fn copy_out_bytes(
     if out_ptr.is_null() || out_cap < bytes.len() {
         return Err((
             BaStatus::BufferTooSmall,
-            format!("output buffer too small: need {} bytes, have {out_cap}", bytes.len()),
+            format!(
+                "output buffer too small: need {} bytes, have {out_cap}",
+                bytes.len()
+            ),
         ));
     }
     unsafe {
@@ -90,7 +88,7 @@ fn copy_out_bytes(
     Ok(())
 }
 
-/// Discover and load all installed `abi_version = 2` native extensions from `search_dirs_opt`
+/// Discover and load all installed `abi_version = 3` native extensions from `search_dirs_opt`
 /// (optional OS-path-list separated directories) plus standard Baku extension search paths.
 ///
 /// # Safety
@@ -114,8 +112,7 @@ pub unsafe extern "C" fn ba_ext_discover(
             }
         }
         let reg = native_ext_registry();
-        let (_loaded, errors) =
-            unsafe { reg.discover_and_load(&extra, None, ext_host_api_ptr()) };
+        let (_loaded, errors) = unsafe { reg.discover_and_load(&extra, None) };
         if !out_count.is_null() {
             let count = u32::try_from(reg.list().len()).unwrap_or(u32::MAX);
             unsafe { out_count.write(count) };
@@ -143,8 +140,7 @@ pub unsafe extern "C" fn ba_ext_load(
     boundary(|| {
         let path = unsafe { path_text(manifest_or_lib_path) }?;
         let reg = native_ext_registry();
-        let info = unsafe { reg.load_path(std::path::Path::new(&path), ext_host_api_ptr()) }
-            .map_err(engine)?;
+        let info = unsafe { reg.load_path(std::path::Path::new(&path)) }.map_err(engine)?;
         if !out_id_len.is_null() {
             copy_out_bytes(info.ext_id.as_bytes(), out_id_buf, out_id_cap, out_id_len)?;
         }
@@ -168,7 +164,12 @@ pub unsafe extern "C" fn ba_ext_root(
         let info = native_ext_registry()
             .get_extension(&id)
             .ok_or_else(|| invalid(&format!("extension '{id}' is not loaded")))?;
-        copy_out_bytes(info.root_dir.to_string_lossy().as_bytes(), out_ptr, out_cap, out_len)
+        copy_out_bytes(
+            info.root_dir.to_string_lossy().as_bytes(),
+            out_ptr,
+            out_cap,
+            out_len,
+        )
     })
 }
 
@@ -247,9 +248,7 @@ pub unsafe extern "C" fn ba_ext_state_get(
             })?
         } else {
             with(&SCENES, scene, |d| {
-                Ok(d.ext_states
-                    .get(&(entity.clone(), slot.clone()))
-                    .cloned())
+                Ok(d.ext_states.get(&(entity.clone(), slot.clone())).cloned())
             })?
         }
         .ok_or_else(|| {
@@ -461,7 +460,8 @@ pub unsafe extern "C" fn ba_armature_set_bone_pose(
                     a.set_joint_quat(&bone, q);
                 }
             }
-            d.bone_poses.insert((object_id, bone, frame), (q.to_array(), loc));
+            d.bone_poses
+                .insert((object_id, bone, frame), (q.to_array(), loc));
             d.edited = true;
             Ok(())
         })
@@ -511,19 +511,23 @@ pub unsafe extern "C" fn ba_anim_solve_fullbody_ik(
         let iters = iterations.max(1);
 
         if engine::is_engine_scene(scene) {
-            return Err(engine(
-                "ba_anim_solve_fullbody_ik requires a standalone document scene with a rigged asset; engine-backed scene IK is not yet supported",
-            ));
+            return engine::with_engine(scene, |ctx| {
+                crate::armature::solve_fullbody_ik_engine(
+                    ctx, object_id, frame, &bone, chain_len, target, pole, iters,
+                )
+            });
         }
         with(&SCENES, scene, |d| {
             // Try solving against a rigged asset's live skeleton hierarchy if present.
             let mut solved_any = false;
             for a in &mut d.film.assets {
                 if a.contains(object_id) && a.has_joint(&bone) {
-                    let solved = a.solve_chain_ik(&bone, chain_len as usize, target, pole, iters)?;
+                    let solved =
+                        a.solve_chain_ik(&bone, chain_len as usize, target, pole, iters)?;
                     for (bname, q) in solved {
                         a.set_joint_quat(&bname, q);
-                        d.bone_poses.insert((object_id, bname, frame), (q.to_array(), None));
+                        d.bone_poses
+                            .insert((object_id, bname, frame), (q.to_array(), None));
                     }
                     solved_any = true;
                     break;
@@ -551,8 +555,10 @@ pub unsafe extern "C" fn ba_anim_solve_fullbody_ik(
                         q = Quat::from_axis_angle(twist_axis, sign * angle) * q;
                     }
                 }
-                d.bone_poses
-                    .insert((object_id, bone, frame), (q.normalize().to_array(), Some(target.to_array())));
+                d.bone_poses.insert(
+                    (object_id, bone, frame),
+                    (q.normalize().to_array(), Some(target.to_array())),
+                );
             }
             d.edited = true;
             Ok(())
