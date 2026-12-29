@@ -104,8 +104,7 @@ pub(super) fn render<T>(
                 let (result, log) = render_console::attempt(|| {
                     super::retry_cold_metal(metal, || draw(eng))
                 });
-                render_console::copy_to_console(&log);
-                return super::metal_watchdog::annotate_from_log(result, &log);
+                return super::metal_watchdog::annotate_from_log(result, &log.replay());
             }
             return super::retry_cold_metal(metal, || draw(eng));
         };
@@ -113,11 +112,11 @@ pub(super) fn render<T>(
         let (result, log) =
             render_console::attempt(|| super::retry_cold_metal(metal, || draw(eng)));
         guard.restore(eng)?;
-        if retry(&result, &log, jobs::is_cancelled()) {
+        if retry(&result, log.as_bytes(), jobs::is_cancelled()) {
             drop(result);
             FALLBACKS.set(fallbacks().wrapping_add(1));
             if let Err(e) = eng.gpu_release() {
-                render_console::copy_to_console(&log);
+                log.replay();
                 return Err(super::map_err(e));
             }
             if jobs::is_cancelled() {
@@ -129,7 +128,7 @@ pub(super) fn render<T>(
             let cpu_guard = match cpu_retry_checkpoint(eng) {
                 Ok(guard) => guard,
                 Err(error) => {
-                    render_console::copy_to_console(&log);
+                    log.replay();
                     return Err(error);
                 }
             };
@@ -137,10 +136,10 @@ pub(super) fn render<T>(
                 render_console::attempt(|| super::retry_cold_metal(metal, || draw(eng)));
             eng.set_denoise_use_gpu_override(cpu_guard.prev);
             if second.is_err()
-                || render_console::is_out_of_memory(&String::from_utf8_lossy(&retry_log))
+                || render_console::is_out_of_memory(&String::from_utf8_lossy(retry_log.as_bytes()))
             {
-                render_console::copy_to_console(&log);
-                render_console::copy_to_console(&retry_log);
+                log.replay();
+                retry_log.replay();
                 return second.and_then(|_| {
                     Err(CommandError::new(
                         ErrorCode::BlenderError,
@@ -148,15 +147,14 @@ pub(super) fn render<T>(
                     ))
                 });
             }
-            render_console::copy_to_console(&retry_log);
+            let retry_log = retry_log.replay();
             return if metal {
                 super::metal_watchdog::annotate_from_log(second, &retry_log)
             } else {
                 second
             };
         }
-        render_console::copy_to_console(&log);
-        super::metal_watchdog::annotate_from_log(result, &log)
+        super::metal_watchdog::annotate_from_log(result, &log.replay())
     })();
     if let Some(ref mut cap) = tile_cap {
         let _ = cap.restore(eng);

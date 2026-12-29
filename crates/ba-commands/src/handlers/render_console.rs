@@ -17,8 +17,10 @@
 use ba_protocol::platform::OwnerOnly;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::ops::Range;
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -132,6 +134,10 @@ impl ConsoleReport {
     /// Deduplicate plain warnings across the command, but keep the same diagnostic
     /// in two different chunks: both ranges need review.
     fn read(&mut self, text: &str, affected: Option<Affected>) {
+        self.read_with_group(text, affected, self.degraded_warnings.len());
+    }
+
+    fn read_with_group(&mut self, text: &str, affected: Option<Affected>, group_start: usize) {
         let first = self.degraded_warnings.len();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if super::render::is_metal_kernel_compile_status(line) {
@@ -156,11 +162,7 @@ impl ConsoleReport {
                         .iter()
                         .any(|w| w["message"] == line)
                 {
-                    if self.degraded_warnings.len() < MAX_MESSAGES {
-                        self.degraded_warnings.push(scope.warning(line, hint));
-                    } else {
-                        self.truncated = true;
-                    }
+                    self.record_degraded(scope, line, hint, group_start);
                 }
                 &mut self.degraded
             } else {
@@ -169,6 +171,36 @@ impl ConsoleReport {
             if bucket.len() < MAX_MESSAGES && !bucket.iter().any(|seen| seen == line) {
                 bucket.push(line.to_string());
             }
+        }
+    }
+
+    fn record_degraded(&mut self, scope: Affected, line: &str, hint: &str, group_start: usize) {
+        if let Affected::Chunk { start, end, step } = scope
+            && start == end
+        {
+            for row in self.degraded_warnings[group_start..].iter_mut().rev() {
+                if row["message"] != line {
+                    continue;
+                }
+                let Some(last) = row["frame_end"].as_i64() else {
+                    continue;
+                };
+                let start = i64::from(start);
+                if last + i64::from(step) == start {
+                    row["frame_end"] = json!(start);
+                    return;
+                }
+                if row["frame_start"].as_i64().is_some_and(|first| first <= start)
+                    && start <= last
+                {
+                    return;
+                }
+            }
+        }
+        if self.degraded_warnings.len() < MAX_MESSAGES {
+            self.degraded_warnings.push(scope.warning(line, hint));
+        } else {
+            self.truncated = true;
         }
     }
 }
@@ -313,30 +345,96 @@ pub fn strict(mut result: Value, params: &Value) -> Result<Value, CommandError> 
     Err(error.with_details(details))
 }
 
-/// Record byte boundaries in the same capture file, not "Fra:" lines: EEVEE's
-/// buffered printf can arrive after the next progress line. A run may be only
-/// part of the requested range when ba_frames is repairing cache misses.
+type FrameRanges = Vec<(Range<usize>, i32)>;
+
+thread_local! {
+    // Only active inside a sequence chunk, including capture files opened for its retries.
+    static FRAME_RANGES: RefCell<Option<FrameRanges>> = const { RefCell::new(None) };
+}
+
+struct FrameRangeScope(Option<FrameRanges>);
+
+impl FrameRangeScope {
+    fn start() -> Self {
+        Self(FRAME_RANGES.with(|ranges| ranges.replace(Some(Vec::new()))))
+    }
+
+    fn finish(self) -> FrameRanges {
+        FRAME_RANGES.with(|ranges| ranges.take().unwrap_or_default())
+    }
+}
+
+impl Drop for FrameRangeScope {
+    fn drop(&mut self) {
+        FRAME_RANGES.with(|ranges| ranges.replace(self.0.take()));
+    }
+}
+
+fn captured_position() -> Option<usize> {
+    flush_all();
+    // A full capture redirects stderr and stdout to the same open file.
+    #[cfg(unix)]
+    let pos = unsafe { libc::lseek(2, 0, libc::SEEK_CUR) };
+    #[cfg(windows)]
+    let pos = unsafe { libc::lseek64(2, 0, libc::SEEK_CUR) };
+    usize::try_from(pos).ok()
+}
+
+pub(super) struct SequenceFrame(Option<(usize, i32)>);
+
+/// Use byte boundaries around the draw and its progress callback, not Blender progress lines:
+/// Blender's buffered printf and the callback can both write diagnostics.
+pub(super) fn sequence_frame(frame: i32) -> SequenceFrame {
+    SequenceFrame(
+        FRAME_RANGES
+            .with(|ranges| ranges.borrow().is_some())
+            .then(captured_position)
+            .flatten()
+            .map(|start| (start, frame)),
+    )
+}
+
+impl Drop for SequenceFrame {
+    fn drop(&mut self) {
+        if let Some((start, frame)) = self.0
+            && let Some(end) = captured_position()
+            && start < end
+        {
+            FRAME_RANGES.with(|ranges| {
+                if let Some(ranges) = ranges.borrow_mut().as_mut() {
+                    ranges.push((start..end, frame));
+                }
+            });
+        }
+    }
+}
+
+struct CapturedChunk {
+    bytes: Range<usize>,
+    step: i32,
+    frames: FrameRanges,
+}
+
 pub(super) struct Console {
     capture: Option<Capture>,
-    chunks: Vec<(std::ops::Range<usize>, Affected)>,
+    chunks: Vec<CapturedChunk>,
 }
 
 impl Console {
-    pub(super) fn chunk<T>(&mut self, run: &[i32], step: i32, render: impl FnOnce() -> T) -> T {
+    pub(super) fn chunk<T>(&mut self, step: i32, render: impl FnOnce() -> T) -> T {
         let Some(capture) = &self.capture else {
             return render();
         };
         let start = capture.position();
+        let scope = FrameRangeScope::start();
         let result = render();
+        let frames = scope.finish();
         if let (Some(from), Some(to)) = (start, capture.position()) {
-            self.chunks.push((
-                from..to,
-                Affected::Chunk {
-                    start: run[0],
-                    end: run[run.len() - 1],
-                    step,
-                },
-            ));
+            self.chunks.push(CapturedChunk {
+                bytes: from..to,
+                step,
+                frames,
+            });
         }
         result
     }
@@ -345,13 +443,13 @@ impl Console {
     /// `render.sequence` can preserve already-completed frames before staging
     /// drops when Metal watchdog text appeared on stderr.
     pub(super) fn last_chunk_has_metal_watchdog(&self) -> bool {
-        let Some((range, _)) = self.chunks.last() else {
+        let Some(chunk) = self.chunks.last() else {
             return false;
         };
         let Some(capture) = &self.capture else {
             return false;
         };
-        let Some(bytes) = capture.slice(range.clone()) else {
+        let Some(bytes) = capture.slice(chunk.bytes.clone()) else {
             return false;
         };
         let text = String::from_utf8_lossy(&bytes);
@@ -433,13 +531,33 @@ pub(super) fn run_with_chunks(
     let bytes = console.capture.map(Capture::finish).unwrap_or_default();
     let mut report = ConsoleReport::default();
     let mut pos = 0;
-    for (range, scope) in console.chunks {
+    for chunk in console.chunks {
+        let range = chunk.bytes;
         // A short read should never turn a best-effort diagnostic into a panic.
         if range.start < pos || range.end < range.start || range.end > bytes.len() {
             break;
         }
-        report.read(&String::from_utf8_lossy(&bytes[pos..range.start]), None);
-        report.read(&String::from_utf8_lossy(&bytes[range.clone()]), Some(scope));
+        let group_start = report.degraded_warnings.len();
+        for (frame_bytes, frame) in chunk.frames {
+            if frame_bytes.start < range.start
+                || frame_bytes.start < pos
+                || frame_bytes.end > range.end
+            {
+                break;
+            }
+            report.read(&String::from_utf8_lossy(&bytes[pos..frame_bytes.start]), None);
+            pos = frame_bytes.end;
+            report.read_with_group(
+                &String::from_utf8_lossy(&bytes[frame_bytes]),
+                Some(Affected::Chunk {
+                    start: frame,
+                    end: frame,
+                    step: chunk.step,
+                }),
+                group_start,
+            );
+        }
+        report.read(&String::from_utf8_lossy(&bytes[pos..range.end]), None);
         pos = range.end;
     }
     let frame = result
@@ -597,13 +715,44 @@ impl Capture {
     }
 }
 
+pub(super) struct AttemptLog {
+    bytes: Vec<u8>,
+    frames: FrameRanges,
+}
+
+impl AttemptLog {
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn replay(self) -> Vec<u8> {
+        if !self.frames.is_empty()
+            && let Some(base) = captured_position()
+        {
+            FRAME_RANGES.with(|ranges| {
+                if let Some(ranges) = ranges.borrow_mut().as_mut() {
+                    ranges.extend(self.frames.into_iter().map(|(range, frame)| {
+                        (base + range.start..base + range.end, frame)
+                    }));
+                }
+            });
+        }
+        copy_to_console(&self.bytes);
+        self.bytes
+    }
+}
+
 /// Keep the initial draw's diagnostics separate until the caller knows whether it
 /// needs a CPU denoise retry. Otherwise an OOM in a discarded draw poisons a valid frame.
-pub(super) fn attempt<T>(draw: impl FnOnce() -> T) -> (T, Vec<u8>) {
+pub(super) fn attempt<T>(draw: impl FnOnce() -> T) -> (T, AttemptLog) {
     let _lock = CaptureLock::acquire();
     let capture = Capture::start();
+    let scope = (capture.is_some() && FRAME_RANGES.with(|ranges| ranges.borrow().is_some()))
+        .then(FrameRangeScope::start);
     let result = draw();
-    (result, capture.map(Capture::take).unwrap_or_default())
+    let frames = scope.map(FrameRangeScope::finish).unwrap_or_default();
+    let bytes = capture.map(Capture::take).unwrap_or_default();
+    (result, AttemptLog { bytes, frames })
 }
 
 /// Capture only stdout (fd 1) while `f` executes, leaving stderr untouched for
