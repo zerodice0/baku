@@ -175,9 +175,9 @@ fn degraded_warnings_schema(sequence: bool) -> Value {
     let mut required = vec!["message", "fix_hint"];
     if sequence {
         properties["frame_start"] =
-            json!({"type":"integer", "description":"First frame in the affected render chunk."});
+            json!({"type":"integer", "description":"First frame that emitted the diagnostic in this chunk."});
         properties["frame_end"] =
-            json!({"type":"integer", "description":"Last frame in that chunk, inclusive."});
+            json!({"type":"integer", "description":"Last consecutive frame that emitted the same diagnostic, inclusive."});
         properties["frame_step"] = json!({"type":"integer", "minimum":1});
         required.extend(["frame_start", "frame_end", "frame_step"]);
     } else {
@@ -186,7 +186,7 @@ fn degraded_warnings_schema(sequence: bool) -> Value {
     }
     json!({
         "type":"array",
-        "description":"Severe console warnings that can mean missing shadows, lighting or passes. Up to 20 diagnostics, deduplicated within each rendered frame or chunk. Absent when none were detected.",
+        "description":"Severe console warnings that can mean missing shadows, lighting or passes. Up to 20 diagnostics. Consecutive affected frames within a sequence chunk are grouped. Absent when none were detected.",
         "items":{"type":"object", "properties":properties, "required":required, "additionalProperties":false}
     })
 }
@@ -428,7 +428,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string"},
                     "device": {"type": "string", "description": "Processor the frame rendered on: CPU, or the Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI); GPU for the GPU engines."},
-                    "samples": {"type": "integer", "description": "Samples rendered with (override, preset's, else the scene's); absent for Workbench in preset scene."},
+                    "samples": {"type": "integer", "description": "Configured sample count: the override, the preset's count, or the scene's count."},
+                    "evaluation_ms": {"type": "number", "minimum": 0, "description": "Elapsed time reported by the local renderer for evaluating and rendering the frame, in milliseconds."},
+                    "rendered_samples": {"type": "integer", "minimum": 0, "description": "Actual sample count reported by the local renderer, which can differ from the configured count."},
+                    "view_layers": {"type": "array", "items": {"type": "string"}, "description": "Names of the view layers rendered locally."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call; null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
                     "camera": {"type": ["string", "null"], "description": "Camera object name, or null for an ad hoc view or no camera."},
@@ -582,6 +585,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
                     "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string", "description": "Render engine the tiles used."},
+                    "device": {"type": "string", "description": "Processor used to render the tiles: CPU, GPU or the Cycles compute backend. Absent for sheets made from existing images."},
                     "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still", "views"], "description": "What the tiles show; absent with images."},
                     "tile_width": {"type": "integer", "description": "Resolved tile width in pixels."},
                     "tile_height": {"type": "integer", "description": "Resolved tile height in pixels."},
@@ -726,7 +730,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "out_dir": {"type": "string"},
                     "frames_rendered": {"type": "integer"},
                     "frame_count": {"type": "integer", "minimum": 1, "description": "Frames the range selects."},
-                    "chunk_size": {"type": "integer", "minimum": 1, "description": "Frames per ba_render_anim call."},
+                    "chunk_size": {"type": "integer", "minimum": 1, "description": "Automatically selected frame batch size for this render; actual chunks can be smaller."},
                     "frames": {
                         "type": "array",
                         "description": "Every written frame in frame order, each with its file and image stats (as render.frame); stats absent when the file could not be read.",
@@ -735,6 +739,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "frame": {"type": "integer"},
                                 "path": {"type": "string"},
+                                "cached": {"type": "boolean", "description": "Whether this frame was reused from the local frame cache. Absent for remote pinned scenes."},
                                 "mean_luma": {"type": "number"},
                                 "clipped_pct": {"type": "number"},
                                 "is_blank": {"type": "boolean"}

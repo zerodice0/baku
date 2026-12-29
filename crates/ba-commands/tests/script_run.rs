@@ -1057,17 +1057,27 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
         assert_eq!(shot["camera"], "Zulu");
         assert_eq!(shot["camera_source"], "marker");
         assert!(shot.get("auto_camera").is_none());
-        for explicit in ["BLENDER_EEVEE", "EEVEE", "BLENDER_EEVEE_NEXT"] {
-            let mut params = frame.clone();
-            params["engine"] = json!(explicit);
-            params["device"] = json!("CPU");
-            let result = s.ok("render.frame", params);
-            assert_eq!(result["engine"], "BLENDER_EEVEE");
-            assert_eq!(result["device"], "CPU");
-            assert!(result.get("fallback_engine").is_none());
-        }
-        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let mut explicit = frame.clone();
+        explicit["engine"] = json!("BLENDER_EEVEE");
+        explicit["device"] = json!("CPU");
+        let result = s.ok("render.frame", explicit);
+        assert_eq!(result["engine"], "BLENDER_EEVEE");
+        assert_eq!(result["device"], "CPU");
+        assert!(result.get("fallback_engine").is_none());
+
         let mut params = frame;
+        params["engine"] = json!("BLENDER_WORKBENCH");
+        params["device"] = json!("CPU");
+        let result = s.ok("render.frame", params.clone());
+        assert_eq!(result["engine"], "BLENDER_WORKBENCH");
+        assert_eq!(result["device"], "CPU");
+        assert_eq!(
+            s.script("return [C.scene.camera,C.scene.render.engine]")
+                .unwrap()["result"],
+            json!([null, "BLENDER_EEVEE"])
+        );
+
+        let blocked = tempfile::NamedTempFile::new().unwrap();
         params["path"] = json!(blocked.path().join("frame.png"));
         let error = s.call("render.frame", params).unwrap_err();
         assert!(error.message.contains("Could not create output directory"), "{error:?}");

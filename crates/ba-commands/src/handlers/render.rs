@@ -3012,6 +3012,7 @@ fn render_sequence_run_with(
                 if super::jobs::is_cancelled() {
                     return Err(cancelled_render());
                 }
+                let _frame_console = render_console::sequence_frame(frame);
                 let next_frame = frames.get(idx + 1).copied();
                 let mut next_snap_res: Option<Result<std::sync::Arc<ba_scene_graph::Snapshot>, CommandError>> = None;
                 let token = eng.cancel_token();
@@ -3073,6 +3074,7 @@ fn render_sequence_run_with(
             if super::jobs::is_cancelled() {
                 return Err(cancelled_render());
             }
+            let _frame_console = render_console::sequence_frame(frame);
             let products = native_render_products(
                 eng, None, Some(frame), width, height, percentage, samples, -1,
                 None, restore_frame, export_passes, explicit_passes, None,
@@ -9536,7 +9538,7 @@ fn render_sequence_inner(
             COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
             let mut native_ok = false;
             let rendered = console
-                .chunk(sub_run, step, || {
+                .chunk(step, || {
                     let mut draw = |eng: &mut NativeEngine| {
                         denoise::render(eng, None, |eng| {
                             let res = render_sequence_run_with(
@@ -10465,8 +10467,7 @@ pub fn watch_preview_rgba8(
             };
             if is_metal {
                 let (res, log) = render_console::attempt(run_draw);
-                render_console::copy_to_console(&log);
-                metal_watchdog::annotate_from_log(res, &log)
+                metal_watchdog::annotate_from_log(res, &log.replay())
             } else {
                 run_draw()
             }

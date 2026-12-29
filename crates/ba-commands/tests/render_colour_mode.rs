@@ -229,7 +229,7 @@ fn bloom_lights_the_halo_only_for_the_requested_render() {
     let bound = call("script.run", probe.clone())["result"].clone();
     call(
         "render.sequence",
-        json!({"out_dir":dir,"frame_start":1,"frame_end":2,"chunk_size":1,"width":128,"height":128,"percentage":100,"samples":1,"bloom":{}}),
+        json!({"out_dir":dir,"frame_start":1,"frame_end":2,"width":128,"height":128,"percentage":100,"samples":1,"bloom":{}}),
     );
     for name in ["frame_0001.png", "frame_0002.png"] {
         assert!((halo(&dir.join(name)) - on).abs() < 0.01);
