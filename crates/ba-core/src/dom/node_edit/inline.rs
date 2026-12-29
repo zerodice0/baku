@@ -193,6 +193,34 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// The Python InlineShaderNodes helper owns a runtime tree outside the scene's Main.
+    pub fn apidata_inline_shader(&self, owner: Handle) -> Result<(Self, Handle)> {
+        use crate::dom::Kind;
+        let kind = self.kind(owner)?;
+        if !matches!(kind, Kind::Material | Kind::World | Kind::Light) {
+            return Err(ShimError::rna_type("expected a material, world, or light"));
+        }
+        let mut copy = Self::from_document(self.doc.clone());
+        copy.doc.cache = std::sync::Arc::new(Default::default());
+        let tree = copy.transaction(|e| {
+            if e.node_tree(owner)?.is_none() {
+                match kind {
+                    Kind::Material => e.enable_nodes(owner)?,
+                    Kind::World => e.enable_world_nodes(owner)?,
+                    Kind::Light => e.initialize_light_nodes(owner)?,
+                    _ => unreachable!(),
+                }
+            }
+            let source = e.node_tree(owner)?.ok_or_else(|| ShimError::missing("shader node tree"))?;
+            let name = format!("NT{} Inlined", e.value(source)?.id_name());
+            let tree = e.create_node_group(&name, "ShaderNodeTree")?;
+            e.editor_inline_shader_tree(source, tree)?;
+            e.apidata_id_tag(tree, "is_runtime_data", true)?;
+            Ok(tree)
+        })?;
+        Ok((copy, tree))
+    }
+
     /// Fill `target` with the flattened nodes that feed the shader outputs of `source`.
     pub fn editor_inline_shader_tree(&mut self, source: Handle, target: Handle) -> Result<()> {
         let mut outputs = Vec::new();

@@ -41,6 +41,66 @@ fn run_js(engine: &mut NativeEngine, code: &str) -> Value {
     result["result"].clone()
 }
 
+#[test]
+fn rna_catalog_keeps_registered_operator_classes_and_inherited_functions() {
+    let result = js(r#"
+const cls=bpy.types.ANIM_OT_clear_useless_actions.bl_rna;
+const ui=bpy.types.ANIM_MT_keyframe_insert_pie.bl_rna;
+return [bpy.types.keys().includes(cls.identifier),cls.base.identifier,
+        cls.functions.get("poll").parameters.get("context").fixed_type.identifier,
+        cls.properties.get("bl_idname").type,ui.base.identifier,ui.functions.get("draw").identifier,
+        ["XrActionMap","XrActionMapBinding","XrActionMapItem","XrComponentPath","XrSessionState","XrUserPath"]
+           .map(name => bpy.types[name].bl_rna.identifier)];
+"#);
+    assert_eq!(result, json!([true,"Operator","Context","STRING","Menu","draw",
+        ["XrActionMap","XrActionMapBinding","XrActionMapItem","XrComponentPath","XrSessionState","XrUserPath"]
+    ]));
+}
+
+#[test]
+fn rna_splat_points_use_live_attributes_and_survive_reopening() {
+    let result = roundtrip(r#"
+const cloud=D.pointclouds.new("Splat");
+cloud.use_fake_user=true;
+cloud.resize(2);
+cloud.type="GAUSSIAN_SPLAT";
+const view=cloud.points[1], co=view.co;
+cloud.points[1].co=[1.25,-2.5,3.75];
+if(co[2]!==3.75) throw new Error("point coordinates are not live");
+view.radius=0.75;
+"#, r#"
+const cloud=D.pointclouds["Splat"];
+return [cloud.type,cloud.points.length,cloud.points[1].index,
+        Array.from(cloud.points[1].co),cloud.points[1].radius,cloud.points[0].radius];
+"#);
+    compare(&result, &json!(["GAUSSIAN_SPLAT",2,1,[1.25,-2.5,3.75],0.75,0.01]), "PointCloud.points");
+}
+
+#[test]
+fn rna_lighting_and_compositor_socket_declarations_match_blender() {
+    let result = js(r#"
+const shader=D.node_groups.new("Lighting","ShaderNodeTree");
+const comp=D.node_groups.new("Composite","CompositorNodeTree");
+function sockets(tree,id){const n=tree.nodes.new(id);return [n.inputs.map(s=>s.name),n.outputs.map(s=>s.name)];}
+return [
+  sockets(shader,"ShaderNodeLightAccumulation"),
+  sockets(shader,"ShaderNodeLightEvaluation"),
+  sockets(shader,"ShaderNodeShadowRaycast"),
+  sockets(shader,"ShaderNodeVectorTransform"),
+  sockets(comp,"CompositorNodeDenoise"),
+  sockets(comp,"CompositorNodeRGBToBW"),
+];
+"#);
+    assert_eq!(result, json!([
+        [["Diffuse Light","Diffuse Color","Glossy Light","Glossy Color","Transmission Light","Transmission Color","Weight","LightIndex"],["Shader"]],
+        [["Position","Normal","Roughness","LightIndex"],["Factor","Mask","Direction","Distance"]],
+        [["Position","Softness","LightIndex"],["Color"]],
+        [["Vector","LightIndex"],["Vector"]],
+        [["Image","Albedo","Normal","HDR","Prefilter","Quality"],["Image"]],
+        [["Image"],["Val"]],
+    ]));
+}
+
 fn compare(actual: &Value, expected: &Value, path: &str) {
     match (actual, expected) {
         (Value::Array(a), Value::Array(b)) => {

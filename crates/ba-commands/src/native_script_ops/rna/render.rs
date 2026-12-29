@@ -144,12 +144,6 @@ pub(in super::super) fn sockets(
             compositor_sockets(engine, node, idname)?;
             engine.init_compositor_rgb_curves(node)?;
         }
-        "CompositorNodeDenoise" => {
-            engine.create_input_socket(node, "NodeSocketColor", "Image", "Image")?;
-            engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
-            engine.create_input_socket(node, "NodeSocketColor", "Albedo", "Albedo")?;
-            engine.create_output_socket(node, "NodeSocketColor", "Image", "Image")?;
-        }
         _ => return compositor_sockets(engine, node, idname),
     }
     Ok(true)
@@ -362,10 +356,6 @@ fn compositor_sockets(engine: &mut NativeEngine, node: Handle, idname: &str) -> 
                 ("Alpha", "Alpha", Float(1.)),
             ],
             &[IMAGE],
-        ),
-        "CompositorNodeRGBToBW" => (
-            &[("Color", "Color", WHITE)],
-            &[("Value", "Value", Float(0.))],
         ),
         "CompositorNodeScale" => (
             &[

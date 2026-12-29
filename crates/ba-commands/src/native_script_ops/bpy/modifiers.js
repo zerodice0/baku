@@ -1,4 +1,28 @@
 /* Object modifier RNA members and collections. */
+let __multiresModifierProto, __nodesModifierProto;
+function __modifierRnaProto(base, label) {
+  if (label === "MultiresModifier") {
+    if (__multiresModifierProto) return __multiresModifierProto;
+    const p=Object.create(base);
+    __member(p,"filepath",function(){return __ad("multires_filepath",this);},
+      function(value){__ad("multires_filepath",this,__adType(value,"string","MultiresModifier.filepath"));});
+    __member(p,"is_external",function(){return __ad("multires_is_external",this);});
+    return __multiresModifierProto=p;
+  }
+  if (label === "NodesModifier") {
+    if (__nodesModifierProto) return __nodesModifierProto;
+    const p=Object.create(base);
+    for (const [name, op] of [["is_input_used","nodes_modifier_input_used"],["is_input_visible","nodes_modifier_input_visible"]])
+      __method(p,name,function(identifier){return __ad(op,this,
+        __adType(identifier?.identifier??identifier,"string","NodesModifier."+name));});
+    __member(p,"node_warnings",function(){
+      return __array_collection(__ad("nodes_modifier_warnings",this).map(row=>__typedValue(row,"NodesModifierWarning")));
+    });
+    return __nodesModifierProto=p;
+  }
+  return base;
+}
+
 function __modifiersMembers(p, type) {
   if (type !== "Modifier") return;
   __member(p, "use_pin_to_last",
@@ -27,13 +51,11 @@ function __modifiersMembers(p, type) {
 
 function __modifiersCollection(p, info) {
   if (info.owner === "DynamicPaintCanvasSettings" && info.of === "canvas_surfaces") {
-    const owner = info.parent;
+    const owner = info.p;
     __member(p, "active_index", () => __host.get(owner, "canvas_surfaces.active_index"),
       value => __host.set(owner, "canvas_surfaces.active_index", value));
-    __member(p, "active", function () {
-      const index = this.active_index;
-      return index < 0 ? null : this.get(index);
-    });
+    __adRna(p, "DynamicPaintSurfaces");
+    __member(p, "active", () => __out(owner, "canvas_surfaces.active", __host.get(owner, "canvas_surfaces.active")) ?? null);
     return;
   }
   if (info.owner !== "Object" || info.of !== "modifiers") return;

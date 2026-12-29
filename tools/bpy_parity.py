@@ -87,7 +87,7 @@ UI_ONLY = {
     "NodeTree": {"draw_buttons", "draw_buttons_ext", "get_from_context"},
     "Object": {"local_view_get", "local_view_set"},
 }
-DEBUG_ONLY = {"tag", "unit_test_compare", "update_gpu_tag"}
+DEBUG_ONLY = {"unit_test_compare", "update_gpu_tag"}
 
 
 def fixture(bpy):
@@ -213,10 +213,18 @@ def probe(blend, inventory, types):
     paths = {name: inventory[name]["path"] for name in types}
     members = {name: {key: info["kind"] for key, info in inventory[name]["members"].items()} for name in types}
     samples = ",\n".join(f"  {json.dumps(name)}: () => ({path})" for name, path in paths.items())
+    # ID subscripting reads custom data, not getattr(). Emit named accesses for RNA.
+    identifiers = sorted({key for sample in members.values() for key in sample})
+    accessors = ",\n".join(
+        f"  {json.dumps(name)}: obj => obj.{name}" for name in identifiers if name.isidentifier()
+    )
     return f"""await ba.session.open({{path: {json.dumps(str(blend))}}});
 const members = {json.dumps(members)};
 const samples = {{
 {samples}
+}};
+const accessors = {{
+{accessors}
 }};
 const result = {{}};
 for (const type of Object.keys(samples)) {{
@@ -226,7 +234,7 @@ for (const type of Object.keys(samples)) {{
     const missing = {{}};
     for (const name of Object.keys(members[type])) {{
       try {{
-        const value = obj[name];
+        const value = Object.hasOwn(accessors, name) ? accessors[name](obj) : obj[name];
         if (value === undefined) missing[name] = \"host returned undefined\";
         else if (members[type][name] === \"method\" && typeof value !== \"function\") missing[name] = \"host did not return a function\";
       }} catch (error) {{ missing[name] = String(error.message); }}
@@ -252,13 +260,9 @@ def compare(inventory, observed):
             if prop["ui_only"]:
                 reason = "UI context or drawing; excluded from headless scope"
             elif name in DEBUG_ONLY:
-                reason = "Debug, GPU drawing cache, or transient ID tag; excluded by the parity brief"
+                reason = "Debug or GPU drawing cache; excluded by the parity brief"
             elif "sample" in sample:
                 reason = "sample unavailable; member was not inspected"
-            elif name == "tag":
-                reason = "internal ID tag; deliberately not exposed"
-            elif name == "bl_rna":
-                reason = "RNA reflection metadata has no Python runtime representation in this host"
             else:
                 reason = "headless parity gap; no verified binding for this sample"
             decisions[name] = {"reason": reason, "observation": failure, **prop}

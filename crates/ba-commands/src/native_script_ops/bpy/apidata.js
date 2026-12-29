@@ -63,6 +63,7 @@ const __xrRecord = {
   XrActionMapBinding:["component_paths"], XrUserPath:[], XrComponentPath:[],
 };
 for(const name of Object.keys(__xrRecord)) __xrTypes[name]=class {};
+for(const [name,type] of Object.entries(__xrTypes)) __member(type,"bl_rna",()=>__adMeta(name));
 for(const name of __xrMethods) {
   __xrTypes.XrSessionState[name]=(_, ...args)=>__xr(name,...args.map(arg=>arg?.__xr_id??arg));
 }
@@ -171,7 +172,7 @@ function __adIdentifiers(rows) {
   __method(list,"find",function(k){return typeof k==="function"?Array.prototype.find.call(this,k):this.indexOf(index.get(k));});
   return list;
 }
-function __adMeta(type, raw) {
+function __adMeta(type) {
   const map=__adMeta.memo ??= new Map();
   const storm = (type === "RenderSettings" || type === "Scene") && __host.apidatameta("storm","enabled");
   const cache = storm ? type + "@hydra_storm" : type;
@@ -180,7 +181,7 @@ function __adMeta(type, raw) {
   const data=keyconfig?{
     identifier:type,name:keyconfig.replaceAll("_"," ")+" Key Configuration Preferences",base:"KeyConfigPreferences",
     properties:__host.apidata("keyconfig_preference_metadata",keyconfig),
-  }:__stormRna(type) ?? raw ?? __host.apidatameta("type",type) ?? {identifier:type,name:type};
+  }:__stormRna(type) ?? __host.apidatameta(type.includes("_OT_")?"bpy_type":"type",type) ?? {identifier:type,name:type};
   if (storm && type === "Scene") {
     data.properties.hydra_storm = {identifier:"hydra_storm",name:"Hydra Storm",type:"POINTER",fixed_type:"SceneProperties",is_readonly:true};
   }
@@ -189,7 +190,9 @@ function __adMeta(type, raw) {
     items.HYDRA_STORM = {identifier:"HYDRA_STORM",name:"Hydra Storm",description:"",icon:"NONE",
       value:Math.max(...Object.values(items).map(item => item.value)) + 1};
   }
-  const base=data.base ? __adMeta(data.base) : null;
+  const parent=data.base;
+  let base;
+  __member(data,"base",()=>base??=(parent?__adMeta(parent):null));
   const rows=(old,own,fn) => __adIdentifiers([...new Map([...(old??[]).map(x=>[x.identifier,x]),...Object.keys(own??{}).map(k=>[k,fn(own[k])])]).values()]);
   const prop=(p)=>{
     const e=p.enum_items??(keyconfig&&p.items
@@ -206,10 +209,12 @@ function __adMeta(type, raw) {
     }
     return Object.freeze(p);
   };
-  data.properties=rows(base?.properties,data.properties,prop);
-  data.functions=rows(base?.functions,data.functions, f=>{f.parameters=rows(null,f.parameters,prop);return Object.freeze(f);});
-  data.base=base;
-  if (typeof data.name_property === "string") data.name_property=data.properties.get(data.name_property);
+  const declaredProps=data.properties, declaredFuncs=data.functions, name=data.name_property;
+  let props, funcs;
+  __member(data,"properties",()=>props??=rows(data.base?.properties,declaredProps,prop));
+  __member(data,"functions",()=>funcs??=rows(data.base?.functions,declaredFuncs,
+    f=>{f.parameters=rows(null,f.parameters,prop);return Object.freeze(f);}));
+  if (typeof name === "string") __member(data,"name_property",()=>data.properties.get(name));
   Object.freeze(data);map.set(cache,data);return data;
 }
 function __stormRna(type) {
@@ -448,6 +453,21 @@ const __AD_RNA_NAMES={
 };
 const __AD_ID_TYPES=new Set(["Action","Armature","Brush","Camera","CacheFile","Curve","Curves","SurfaceCurve","TextCurve","Annotation","GreasePencil","Collection","Image","Key","Light","Library","LightProbe","FreestyleLineStyle","Lattice","Material","MetaBall","MovieClip","Mesh","Mask","NodeTree","GeometryNodeTree","ShaderNodeTree","CompositorNodeTree","TextureNodeTree","Object","ParticleSettings","PaintCurve","Palette","PointCloud","Scene","Sound","Speaker","Screen","Texture","Text","VectorFont","Volume","WindowManager","World","WorkSpace","ID"]);
 const __AD_ID_WRITABLE_FLAGS = new Set(["use_extra_user", "is_runtime_data", "tag"]);
+let __pointProto;
+function __adPointProto() {
+  if (__pointProto) return __pointProto;
+  const p={};
+  __adRna(p,"Point");
+  const co=(self,...args)=>__ad("geometry_attribute_io",self.__cloud,"position",self.__index,false,...args);
+  __member(p,"id_data",function(){return this.__cloud;});
+  __member(p,"index",function(){return this.__index;});
+  __member(p,"co",function(){return __custom_vec(3,"v",()=>co(this),v=>co(this,v));},
+    function(v){co(this,__unwrap(v));});
+  __member(p,"radius",function(){return __ad("pointcloud_point_radius",this.__cloud,this.__index);},
+    function(v){__ad("pointcloud_point_radius",this.__cloud,this.__index,__adType(v,"number","Point.radius"));});
+  __method(p,"path_from_id",function(k){return `points[${this.__index}]${k?"."+k:""}`;});
+  return __pointProto=p;
+}
 function __adID(p) {
   if(p.__type!=="GreasePencil")__member(p,"id_type",function(){return __AD_ID_NAMES[__ad("id_type",this)];});
   __member(p,"original",function(){return __wrap(this.__h);});
@@ -530,6 +550,10 @@ function __adMembers(p,t) {
   const type=__AD_RNA_NAMES[t]??t;
   __adRna(p,type==="Node" || type==="NodeSocket" ? function(){return this.bl_idname || type;} : type==="Texture" ? function(){return __AD_TEX_RNA[this.type]??"Texture";} : type==="Modifier" ? function(){return this.__rna_label??type;} : type==="Light" ? function(){return __AD_LIGHT_RNA[this.type]??type;} : type==="LightProbe" ? function(){return __AD_PROBE_RNA[this.type]??type;} : type==="Stereo3dFormat" ? function(){return this.id_data?.__type==="WindowManager"?"Stereo3dDisplay":type;} : type);
   if(__AD_ID_TYPES.has(type))__adID(p);
+  if(type==="Material"||type==="World")
+    __method0(p,"inline_shader_nodes",function(){return __adInlineShader(this,type);});
+  if(["Curve","SurfaceCurve","TextCurve"].includes(type))
+    __method0(p,"update_gpu_tag",function(){__ad("update_tag",this,[]);});
   if(type==="Scene")__member(p,"compositor_effects",function(){
     return __adCollection(__ad("scene_compositor_effects",this).map(__wrap));
   });
@@ -562,12 +586,13 @@ function __adMembers(p,t) {
     __member(p,"color_attributes",function(){return __adColorAttributes(this);});
     __member(p,"attributes",function(){return __pointGeometryAttributes(this,"AttributeGroupPointCloud",["POINT"]);});
     __member(p,"points",function(){
-    const cloud=this;
-    return __adCollection(__ad("pointcloud_points",cloud).map(([co,radius],index)=>{
-      const point={};__adRna(point,"Point");__member(point,"id_data",()=>cloud);
-      __member(point,"index",()=>index);__member(point,"co",()=>__Vector(co));__member(point,"radius",()=>radius);
-      __method(point,"path_from_id",k=>`points[${index}]${k?"."+k:""}`);return point;
-    }));
+      const cloud=this;
+      return __indexed_view({},()=>__ad("pointcloud_point_count",cloud),i=>{
+        const point=Object.create(__adPointProto());
+        __hidden(point,"__cloud",cloud);
+        __hidden(point,"__index",i);
+        return point;
+      });
     });
   }
   else if(type==="PaletteColor"){
@@ -796,8 +821,8 @@ function __adMembers(p,t) {
     });
   }
   else if(type==="SceneCompositorEffect"){
-    __member(p,"name",function(){return __adRaw(this,"name");},
-      function(name){__ad("studio_effect_rename",this,name);});
+    __member(p,"name",function(){return __ad("scene_compositor_effect_name",this);},
+      function(name){__ad("studio_effect_rename",this,__adType(name,"string","SceneCompositorEffect.name"));});
     __member(p,"studio_inputs",function(){return __ad("studio_effect_inputs",this);});
     __member(p,"studio_input",()=>null,function(v){__ad("studio_effect_set_input",this,v);});
   }
@@ -1446,10 +1471,18 @@ function __adWindowManagerMethods(p) {
       __adType(library_url?.library_url ?? library_url, "string", `WindowManager.asset_library_status_${name}.library_url`);
     });
   }
-  __method(p, "try_activate_rna_button", function (region, data, property) {
-    const args = region?.region !== undefined ? region : {region, data, property};
-    if (args.region?.bl_rna?.identifier !== "Region") throw __err(TypeError, "WindowManager.try_activate_rna_button(): expected a Region", "RNA_TYPE");
-    return false;
+  __method(p, "try_activate_rna_button", function (region, data, property, state, warp_cursor_at_button, index) {
+    const args = region?.region !== undefined ? region : {region,data,property,state,warp_cursor_at_button,index};
+    const method="WindowManager.try_activate_rna_button()";
+    if (args.region?.bl_rna?.identifier !== "Region") throw __err(TypeError, `${method}: expected a Region`, "RNA_TYPE");
+    if (args.data?.bl_rna == null) throw __err(TypeError, `${method}: expected RNA data`, "RNA_TYPE");
+    __adType(args.property,"string",method);
+    const states=__adMeta("WindowManager").functions.get("try_activate_rna_button").parameters.get("state").enum_items;
+    if (!states.get(__adType(args.state,"string",method))) throw __err(TypeError, `${method}: invalid button state`, "RNA_TYPE");
+    if (args.warp_cursor_at_button!==undefined) __adType(args.warp_cursor_at_button,"boolean",method);
+    if (args.index!==undefined && !Number.isInteger(args.index)) throw __err(TypeError, `${method}: expected an integer index`, "RNA_TYPE");
+    // A headless session has no drawn RNA buttons or cursor position to return.
+    return [];
   });
 }
 function __adPacking(p, code) {
@@ -2284,6 +2317,12 @@ function __adData(p){
   __member(p,"remote_asset_jobs",()=>__host.get(__DH,"remote_asset_jobs"));
   __member(p,"use_autopack",()=>__host.get(__DH,"use_autopack"),v=>__host.apidata("autopack",__adType(v,"boolean","use_autopack")));
   __method(p,"batch_remove",function(ids){__host.apidata("batch_remove",Array.from(ids?.ids??ids,__unwrap));});
+  __method(p,"pack_linked_ids_hierarchy",function(root_id){
+    const id=root_id?.root_id??root_id;
+    if(id?.__h===undefined||!__AD_ID_TYPES.has(id.__type))
+      throw __err(TypeError,"BlendData.pack_linked_ids_hierarchy(): expected an ID","RNA_TYPE");
+    return __wrap(__host.librecord("pack_linked_ids_hierarchy",__unwrap(id)));
+  });
   __method(p,"temp_data",function(opts,callback){
     if(typeof opts==="function"){callback=opts;opts={};}
     const start=fn=>__adTempMain(opts?.filepath??null,fn);
@@ -2321,9 +2360,7 @@ function __adData(p){
     }
   });
 }
-function __adTempMain(path,callback){
-  if(typeof callback!=="function")throw __err(TypeError,"temp_data expects a callback","RNA_TYPE");
-  const handle=__host.apidata("temp_start",path);
+function __adTempView(handle){
   let alive=true,entered=false;
   const wrapped=new WeakMap(), originals=new WeakMap();
   const enter=()=>{__host.apidata("temp_enter",handle);entered=true;};
@@ -2348,17 +2385,39 @@ function __adTempMain(path,callback){
     if(value instanceof Map)return new Map([...value].map(([k,v])=>[wrap(k),wrap(v)]));
     if(value instanceof Set)return new Set([...value].map(wrap));
     const known=wrapped.get(value);if(known!==undefined)return known;
-    const get=k=>access(()=>{
-      const v=value[k];
+    const flag = k => __AD_ID_WRITABLE_FLAGS.has(k) && __AD_ID_TYPES.has(value.__type);
+    const get=(k,computed)=>access(()=>{
+      const v=!computed && flag(k) ? __ad("idflags",value,k) : value[k];
       return typeof v==="function"?function(...args){return access(()=>wrap(v.apply(value,args.map(arg))));}:wrap(v);
     });
     const proto={};__method(proto,Symbol.iterator,function(){
       const iter=access(()=>value[Symbol.iterator]());
       return { next(){const n=access(()=>iter.next());return n.done?n:{done:false,value:wrap(n.value)};} };
     });
-    const proxy=__host.hi(proto,k=>k==="then"?undefined:get(k),(k,v)=>access(()=>{value[k]=arg(v);}));
+    const proxy=__host.hi(proto,(k,computed)=>k==="then"?undefined:get(k,computed),
+      (k,v,computed)=>access(()=>{
+        if (!computed && flag(k)) __ad("idflags",value,k,__adType(v,"boolean",k));
+        else value[k]=arg(v);
+      }));
     wrapped.set(value,proxy);originals.set(proxy,value);return proxy;
   }
+  return {wrap,access,close};
+}
+function __adInlineShader(owner,type){
+  if(owner?.__type!==type)throw __err(TypeError,`InlineShaderNodes: expected a ${type}`,"RNA_TYPE");
+  const [handle,tree]=__ad("inline_shader_nodes",owner);
+  const view=__adTempView(handle);
+  const node_tree=view.access(()=>view.wrap(__wrap(tree)));
+  return {
+    node_tree,
+    from_material:material=>__adInlineShader(material?.material??material,"Material"),
+    from_world:world=>__adInlineShader(world?.world??world,"World"),
+    from_light:light=>__adInlineShader(light?.light??light,"Light"),
+  };
+}
+function __adTempMain(path,callback){
+  if(typeof callback!=="function")throw __err(TypeError,"temp_data expects a callback","RNA_TYPE");
+  const {wrap,close}=__adTempView(__host.apidata("temp_start",path));
   let result;
   try{result=callback(wrap(__D));}catch(e){close();throw e;}
   if(result&&typeof result.then==="function")return result.then(v=>{close();return v;},e=>{close();throw e;});
