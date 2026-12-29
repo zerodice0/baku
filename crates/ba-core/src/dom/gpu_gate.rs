@@ -8,19 +8,35 @@ use std::{any::Any, sync::{Arc, RwLock}};
 /// What a solve holds while it uses the GPU. Dropping it gives the slot back.
 pub type Guard = Box<dyn Any>;
 
-type Gate = Arc<dyn Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync>;
+type Hook = Arc<dyn Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync>;
 
-static GATE: RwLock<Option<Gate>> = RwLock::new(None);
+struct Gate(RwLock<Option<Hook>>);
+
+impl Gate {
+    const fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+
+    fn install(&self, hook: impl Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync + 'static) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
+    fn enter(&self, workload: &str) -> anyhow::Result<Option<Guard>> {
+        let hook = self.0.read().unwrap_or_else(|e| e.into_inner()).clone();
+        hook.map_or(Ok(None), |hook| hook(workload))
+    }
+}
+
+static GATE: Gate = Gate::new();
 
 /// Installs the gate for the next host invocation. In-flight solvers retain their guards.
 pub fn install(gate: impl Fn(&str) -> anyhow::Result<Option<Guard>> + Send + Sync + 'static) {
-    *GATE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(gate));
+    GATE.install(gate);
 }
 
 /// Waits for the GPU on behalf of `workload`. None when nothing has to be held.
 pub fn enter(workload: &str) -> anyhow::Result<Option<Guard>> {
-    let gate = GATE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    gate.map_or(Ok(None), |gate| gate(workload))
+    GATE.enter(workload)
 }
 
 #[cfg(test)]
@@ -43,7 +59,8 @@ mod tests {
     fn a_solve_holds_what_the_gate_gives_until_it_is_done() {
         let held = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&held);
-        install(move |workload| {
+        let gate = Gate::new();
+        gate.install(move |workload| {
             anyhow::ensure!(workload != "refused", "no slot");
             if workload == "unlimited" {
                 return Ok(None);
@@ -51,14 +68,15 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             Ok(Some(Box::new(Held(Arc::clone(&counter)))))
         });
-        let guard = enter("cloth.solve").unwrap();
+        let guard = gate.enter("cloth.solve").unwrap();
         assert!(guard.is_some());
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert!(gate.enter("unlimited").unwrap().is_none());
+        assert!(gate.enter("refused").is_err());
+        gate.install(|_| anyhow::bail!("replaced"));
+        assert!(gate.enter("cloth.solve").is_err());
         assert_eq!(held.load(Ordering::SeqCst), 1);
         drop(guard);
         assert_eq!(held.load(Ordering::SeqCst), 0);
-        assert!(enter("unlimited").unwrap().is_none());
-        assert!(enter("refused").is_err());
-        install(|_| anyhow::bail!("replaced"));
-        assert!(enter("cloth.solve").is_err());
     }
 }

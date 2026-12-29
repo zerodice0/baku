@@ -1404,12 +1404,12 @@ fn daemon_command(
         return error.exit;
     }
 
-    // Named sessions the CLI may start get one recovery through the supervisor.
-    let can_start = globals.socket.is_none() && start.can_start();
+    // Read-only inspection may recover an existing session without starting a new one.
+    let can_recover = globals.socket.is_none() && start.can_recover();
     let mut recovered = false;
     let mut connection = match client::Client::connect(&resolved.socket_path) {
         Ok(connection) => connection,
-        Err(_first_err) if can_start => {
+        Err(_first_err) if can_recover => {
             recovered = true;
             match recover_session(globals) {
                 Ok((fresh, conn)) => {
@@ -1439,7 +1439,8 @@ fn daemon_command(
         }
     };
     let restarted =
-        can_start && !recovered && command != "session.ping" && session::park_stale(&resolved);
+        can_recover && start.can_start() && !recovered
+            && command != "session.ping" && session::park_stale(&resolved);
     let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let wire_cmd = if status { "session.status" } else { command };
     let request_for = |session: &session::Session, cmd_name: &str| Request {
@@ -1463,7 +1464,7 @@ fn daemon_command(
         result = Some(connection.exchange(&request_for(&resolved, command)));
     }
     if restarted
-        || (can_start
+        || (can_recover
             && matches!(&result, Some(Ok(response)) if response.error.as_ref().is_some_and(|e|
             e.code==ba_protocol::ErrorCode::InvalidState && ba_supervisor::parking::refused(e.details.as_ref()))))
     {
@@ -1517,7 +1518,7 @@ fn daemon_command(
         Ok(response) => response.error_code() == Some(ba_protocol::ErrorCode::SessionStopping),
         Err(client::CallError::Failed(_)) => false,
     };
-    let retry_attempted = retry && can_start && !recovered;
+    let retry_attempted = retry && can_recover && !recovered;
     // Done with this connection: recovery, or the wait for a shut-down daemon's exit, may need
     // the daemon to answer on a connection of its own.
     drop(connection);

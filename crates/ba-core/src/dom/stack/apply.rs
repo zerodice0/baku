@@ -494,8 +494,9 @@ impl NativeEngine {
             }
         }
         let value = self.value(mesh)?;
-        let users = self.doc.id_users(mesh.old()) - i64::from(value.int("id.flag") & (1 << 9) != 0);
-        if users > 1 && !single_user {
+        let fake = i64::from(value.int("id.flag") & (1 << 9) != 0);
+        let shared = self.doc.has_id_users(mesh.old(), 2 + fake);
+        if shared && !single_user {
             return Err(ShimError::invalid(
                 "Modifiers cannot be applied to multi-user data",
             ));
@@ -506,8 +507,8 @@ impl NativeEngine {
                 "Modifier cannot be applied to a mesh with shape keys",
             ));
         }
-        let base = (users <= 1).then(|| self.modifier_apply_base(object)).flatten();
-        if users <= 1 && key == 0 {
+        let base = (!shared).then(|| self.modifier_apply_base(object)).flatten();
+        if !shared && key == 0 {
             let direct = if kind == "ARMATURE" {
                 self.direct_armature(object, modifier, mesh)
             } else {
@@ -536,9 +537,9 @@ impl NativeEngine {
         let baked = bake_flat(self, object, modifier, kind, merge_customdata)?;
         self.transaction(|engine| {
             // Rewritten vertex groups are not covered by the column proof.
-            let topology_basis = (users <= 1 && key == 0 && (!baked.has_groups || baked.weights.is_none()))
+            let topology_basis = (!shared && key == 0 && (!baked.has_groups || baked.weights.is_none()))
                 .then(|| engine.topology_rewrite_basis()).flatten();
-            let target = if users > 1 {
+            let target = if shared {
                 let copy = engine.copy_id(mesh)?;
                 // The generic ID copy preserves external ID references, including Key.
                 if key != 0 {

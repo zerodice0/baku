@@ -1514,9 +1514,11 @@ impl Bundle {
                     .get(&frame)
                     .context("frame absent from snow bundle")?;
                 let Some(span) = &sample.data else { continue };
-                let decoded = ba_snow_gpu::cache::decode_with_chunks(
-                    &self.bytes[span.clone()],
-                    |hash| {
+                let bytes = &self.bytes[span.clone()];
+                let decoded = if bytes.starts_with(&ba_snow_gpu::cache::MAGIC) {
+                    ba_snow_gpu::cache::decode_v1(bytes)?
+                } else {
+                    ba_snow_gpu::cache::decode_with_chunks(bytes, |hash| {
                         if let Ok(idx) = self.snow_chunks.binary_search_by_key(hash, |c| c.hash) {
                             return Ok(&self.bytes[self.snow_chunks[idx].span.clone()]);
                         }
@@ -1528,8 +1530,8 @@ impl Bundle {
                         Err(ba_snow_gpu::SnowError::Corrupt(
                             "missing BSNOW002 chunk in farm bundle".into(),
                         ))
-                    },
-                )?;
+                    })?
+                };
                 ensure!(
                     decoded.frame == sample.number,
                     "wrong snow frame in bundle: expected {}, got {}",

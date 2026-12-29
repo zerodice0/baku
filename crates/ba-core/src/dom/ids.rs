@@ -616,7 +616,7 @@ fn find_pointer_reference(
     target: u64,
     skip_owner: u64,
     skip_entries: &HashSet<(u64, u64)>,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, bool)>> {
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
@@ -629,6 +629,16 @@ fn find_pointer_reference(
             Key::id(block.old)
         };
         if owner == skip_owner || skip_entries.contains(&(owner, block.old)) {
+            continue;
+        }
+        if reference.array_slots.is_some() {
+            if let Some(slots) = unlink::edited_array_slots(e, reference)
+                && let Ok(payload) = e.bytes(key)
+                && unlink::array_offsets(header, payload, slots, target).next().is_some()
+                && let Some(value) = file.get(owner)
+            {
+                return Ok(Some((format!("{} '{}' material slot", value.ty(), value.id_name()), true)));
+            }
             continue;
         }
         if block.sdna == 0 {
@@ -658,51 +668,11 @@ fn find_pointer_reference(
                 target,
                 0,
             ) {
-                return Ok(Some(path));
+                return Ok(Some((path, false)));
             }
         }
     }
     Ok(None)
-}
-
-fn material_slot_reference(file: &ba_blend::Blend<'_>, target: u64) -> Option<String> {
-    for value in file.ids("GP") {
-        if value.pointers("material_array").take(value.int("material_array_size").clamp(0,i16::MAX as i64) as usize).any(|old| old==target) {
-            return Some(format!("GreasePencil '{}' material slot",value.id_name()));
-        }
-    }
-    let header = file.header();
-    let pointer_size = header.pointer_size;
-    for code in ["OB", "ME", "CU", "CV", "VO", "MB"] {
-        for value in file.ids(code) {
-            let count = value.int("totcol");
-            if count <= 0 {
-                continue;
-            }
-            let Some(bytes) = value.data("mat") else {
-                continue;
-            };
-            let slots = (count as usize).min(bytes.len() / pointer_size);
-            for index in 0..slots {
-                let at = index * pointer_size;
-                let pointer = if pointer_size == 4 {
-                    let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
-                    header.endian.u32(raw) as u64
-                } else {
-                    let raw: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
-                    header.endian.u64(raw)
-                };
-                if pointer == target {
-                    return Some(format!(
-                        "{} '{}' material slot",
-                        value.ty(),
-                        value.id_name()
-                    ));
-                }
-            }
-        }
-    }
-    None
 }
 
 fn set_object_defaults(e: &mut Edit<'_>, key: Key, object_type: i64) -> Result<()> {
@@ -2225,19 +2195,12 @@ impl NativeEngine {
             }
 
             let cleared = if do_unlink {
-                let slots = if kind == Kind::Material {
-                    unlink::clear_material_slots(e, old)?
-                } else {
-                    0
-                };
-                slots + unlink::clear_pointers(e, old, &skip_entries)?
+                unlink::clear_pointers(e, old, &skip_entries)?
             } else {
-                if kind == Kind::Material
-                    && let Some(slot) = material_slot_reference(e.file, old)
-                {
-                    return Err(fail(format!("cannot remove material: still used by {slot}")));
-                }
-                if let Some(reference) = find_pointer_reference(e, old, key.owner, &skip_entries)? {
+                if let Some((reference, material_slot)) = find_pointer_reference(e, old, key.owner, &skip_entries)? {
+                    if material_slot && kind == Kind::Material {
+                        return Err(fail(format!("cannot remove material: still used by {reference}")));
+                    }
                     return Err(fail(format!(
                         "cannot remove {}: still referenced by {reference}",
                         kind.sdna()
@@ -2276,6 +2239,37 @@ mod tests {
     fn master_handle(engine: &NativeEngine) -> Handle {
         let scene = engine.active_scene().unwrap();
         engine.ptr(scene, "master_collection").unwrap().unwrap()
+    }
+
+    #[test]
+    fn remap_and_unlink_rewrite_only_declared_material_slots() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let mesh = engine.create(Kind::Mesh, "Slotted")?;
+        let old = engine.create(Kind::Material, "Original")?;
+        let new = engine.create(Kind::Material, "Replacement")?;
+        let array = engine.edit(|edit| {
+            let bytes: Vec<_> = [old.old(); 3].into_iter().flat_map(u64::to_le_bytes).collect();
+            let array = edit.raw(mesh.old(), &bytes)?;
+            edit.ptr(mesh.key, "mat", array.old())?;
+            edit.int(mesh.key, "totcol", 2)?;
+            Ok(array.old())
+        })?;
+        assert!(engine.remove_id(old, false).is_err());
+        engine.edit(|edit| {
+            edit.int(mesh.key, "totcol", 1)?;
+            assert_eq!(unlink::rewrite_pointers(edit, old.old(), new.old(), |_, _, _| true)?, 1);
+            edit.int(mesh.key, "totcol", 2)
+        })?;
+        assert_eq!(engine.document().id_material_pointers(mesh.old()).collect::<Vec<_>>(), [new.old(), old.old()]);
+        let count = engine.edit(|edit| unlink::rewrite_pointers(edit, old.old(), new.old(), |_, _, _| true))?;
+        assert_eq!(count, 1);
+        assert_eq!(engine.document().id_material_pointers(mesh.old()).collect::<Vec<_>>(), [new.old(); 2]);
+        assert_eq!(engine.remove_id(old, false)?, 0);
+        assert_eq!(engine.remove_id(new, true)?, 2);
+        let mesh = engine.document().get(mesh.old()).unwrap();
+        assert_eq!(mesh.local_payload(array).unwrap()[16..], old.old().to_le_bytes());
+        assert_eq!(mesh.local_payload(array).unwrap()[..16], [0; 16]);
+        Ok(())
     }
 
     #[test]

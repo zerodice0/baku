@@ -280,7 +280,7 @@ mod tests {
         for (extra, word) in [
             (json!({"iterations": 2}), "iterations"),
             (json!({"relax_pins": true}), "relax_pins"),
-            (json!({"preset": "denim"}), "denim"),
+            (json!({"preset": "no_such_fabric"}), "no_such_fabric"),
         ] {
             let mut params = json!({"objects": ["Outer"], "frames": 2, "method": "GARMENT"});
             params

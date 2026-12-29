@@ -282,6 +282,9 @@ pub fn watch_uses_realtime(eng: &NativeEngine) -> bool {
 }
 
 fn default_raster_gpu(config: &ba_protocol::BaConfig) -> bool {
+    if !super::gpu::daemon_gpu_allowed() {
+        return false;
+    }
     match config.gpu {
         ba_protocol::GpuMode::Off => false,
         ba_protocol::GpuMode::On => true,
@@ -1318,7 +1321,8 @@ impl DeviceOverride {
             }
             let gpu = requested == "GPU";
             if gpu && !ctx.engine.gpu_enabled()
-                && matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                && (matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                    || !super::gpu::daemon_gpu_allowed())
             {
                 return Err(CommandError::new(ErrorCode::InvalidState, "GPU rendering is disabled for this session")
                     .with_hint(GPU_OPT_IN_HINT));

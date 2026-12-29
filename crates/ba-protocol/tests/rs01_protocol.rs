@@ -348,15 +348,15 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert_eq!(config.render_stall_secs, 0);
 
     let modules = [dir.join("kit"), dir.join("project")];
-    let search_path = std::env::join_paths(&modules).unwrap();
+    let search_path = std::env::join_paths(&modules).unwrap().into_string().unwrap();
     config
         .apply_env_overrides_with(|name| match name {
-            "BAKU_SCRIPT_MAX_SOURCE_BYTES" => Some("2048".into()),
-            "BAKU_SCRIPT_MODULE_PATHS" => Some(search_path.to_string_lossy().into_owned()),
+            "BAKU_SCRIPT_MAX_SOURCE_BYTES" => Some("16384".into()),
+            "BAKU_SCRIPT_MODULE_PATHS" => Some(search_path.clone()),
             _ => None,
         })
         .unwrap();
-    assert_eq!(config.script_max_source_bytes, 2048);
+    assert_eq!(config.script_max_source_bytes, 16384);
     assert_eq!(config.script_module_paths, modules);
     assert!(BaConfig::config_path().ends_with("config.json"));
 

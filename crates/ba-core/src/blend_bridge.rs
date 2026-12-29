@@ -5812,6 +5812,13 @@ fn lower_impl(
                 points
             } else if object.object_type == 28
                 && !object.modifiers.iter().any(|m| eval::modifier_visible(blend, m))
+                && blend.get(object.data).is_none_or(|data| {
+                    pointcloud_instances::read_idprop_str(
+                        data,
+                        crate::dom::NativeEngine::INSTANCE_PROTO_PROP,
+                    )
+                    .is_none_or(|name| name.is_empty())
+                })
                 && let Some(velocity) = ba_blend::strands::point_cloud_velocity(blend, object.data)
                 && let Some((positions, radii)) = ba_blend::strands::point_cloud_points(blend, object.data)
             {
