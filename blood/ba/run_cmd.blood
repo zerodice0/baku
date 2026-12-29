@@ -651,18 +651,15 @@ pub fn exec_run(g: Globals, args: Vec<str>) -> i32
     } catch {
         ArgParseError { message } => Result.Err(ArgParseError { message })
     }
+    // JavaScript programs, help and argument errors belong to the shared Rust runner.
     let .Ok(opts) = parsed else {
-        let msg = match parsed {
-            .Err(e) => e.message,
-            .Ok(_) => "invalid arguments",
-        }
-        return print_cli_err("SHAPE_ERROR", msg, "", RUN_EXIT_FAILURE, g.pretty)
+        return exec_subcmd(g, "run", args)
     }
-
-    if opts.help {
-        let ga = Vec.new<str>()
-        ga.push("run")
-        return cli_registry(ba_bridge.REG_GUIDE, globals_bsl, ba_bridge.encode_bsl(ga))
+    let is_blood = opts.blood
+        || opts.script.ends_with(".blood")
+        || (!opts.script.is_empty() && opts.script != "-" && is_dir_path(opts.script))
+    if opts.help || !is_blood {
+        return exec_subcmd(g, "run", args)
     }
 
     let cwd_res = current_dir_checked()

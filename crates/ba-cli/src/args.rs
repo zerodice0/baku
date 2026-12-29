@@ -682,19 +682,7 @@ pub fn parse_with_stdin(argv: &[String], stdin: &mut dyn std::io::Read) -> Resul
                 args: rest[1..].to_vec(),
             }
         }
-        "job" => {
-            let (sub, tail) = rest.split_first().ok_or_else(|| {
-                CliError::parse(format!("'ba {command}' needs a subcommand"))
-                    .with_hint(format!("Example: ba {command} list."))
-            })?;
-            eprintln!(
-                "[ba] warning: ba {command} {sub} is deprecated; use ba {command}.{sub} instead"
-            );
-            Invocation::Run {
-                cmd: format!("{command}.{sub}"),
-                args: tail.to_vec(),
-            }
-        }
+        "job" => job_invocation(rest)?,
         other => Invocation::Run {
             cmd: other.to_string(),
             args: rest,
@@ -994,6 +982,18 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
     })
 }
 
+/// "ba job SUB ...", the deprecated spelling of "ba job.SUB ...".
+pub(crate) fn job_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
+    let (sub, tail) = rest.split_first().ok_or_else(|| {
+        CliError::parse("'ba job' needs a subcommand").with_hint("Example: ba job list.")
+    })?;
+    eprintln!("[ba] warning: ba job {sub} is deprecated; use ba job.{sub} instead");
+    Ok(Invocation::Run {
+        cmd: format!("job.{sub}"),
+        args: tail.to_vec(),
+    })
+}
+
 /// Recognize Blood before the JavaScript alias consumes stdin or rewrites paths.
 /// Run flags may precede the source; a flag value is not the source.
 fn blood_script(rest: &[String]) -> bool {
@@ -1022,7 +1022,10 @@ fn blood_script(rest: &[String]) -> bool {
 
 /// "ba script FILE|-": dispatch Blood through `ba run`, otherwise run JavaScript
 /// with the program from FILE or stdin. Without a positional it is plain script.run.
-fn script_invocation(rest: Vec<String>, stdin: &mut dyn std::io::Read) -> Result<Invocation, CliError> {
+pub(crate) fn script_invocation(
+    rest: Vec<String>,
+    stdin: &mut dyn std::io::Read,
+) -> Result<Invocation, CliError> {
     if blood_script(&rest) {
         return Ok(Invocation::RunScript(rest));
     }

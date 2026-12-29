@@ -54,6 +54,10 @@ pub fn classify_command(cmd: str, args_empty: bool) -> CommandRoute {
         || cmd == "observe"
         || cmd == "fluid"
         || cmd == "extension"
+        || cmd == "job"
+        || cmd == "studio"
+        || cmd == "macro"
+        || cmd.starts_with("macro.")
     {
         return CommandRoute.Subcmd { verb: cmd.clone() }
     }
@@ -98,6 +102,9 @@ pub fn prepend_arg(head: str, tail: Vec<str>) -> Vec<str> {
     }
     out
 }
+
+/// `cli_subcmd`'s answer when this process keeps handling the invocation itself.
+pub const NOT_HANDLED: i32 = -2
 
 /// Dispatch a standalone CLI subcommand through `libba_ffi`.
 pub fn exec_subcmd(g: Globals, verb: str, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {

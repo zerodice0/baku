@@ -88,12 +88,19 @@ pub fn parse_globals(kv: &[(String, String)]) -> Result<Globals, String> {
             "native" => g.native = parse_bool(v),
             "native_strict" => g.native_strict = parse_bool(v),
             "daemon" => g.daemon = parse_bool(v),
+            "no_default_exts" => g.extensions.defaults_enabled = !parse_bool(v),
+            "disable_ext" => g.extensions.disable(v).map_err(|e| e.message)?,
             // Optional/reserved keys not represented on `args::Globals`.
             "quiet" | "timeout_secs" | "gpu" | "raw_globals" => {}
             _ => {}
         }
     }
     Ok(g)
+}
+
+/// Wait for an autosave written behind the last command.
+pub fn settle() -> Result<(), String> {
+    ba_core::file_source::settle()
 }
 
 /// Capture cloud provider keys from the environment before dispatch.
@@ -104,6 +111,11 @@ pub fn capture_cloud_keys() {
 
 /// Apply per-process CLI initialization matching `dispatch()` in `main.rs`.
 pub fn cli_init(globals: &Globals) {
+    globals.extensions.clone().set_process();
+    #[cfg(unix)]
+    if globals.native {
+        ba_protocol::resident::init(output::cli_build());
+    }
     ba_supervisor::liveness::prune_stale_scratch_dirs(&session::runtime_root(globals));
     let gate = globals.clone();
     ba_core::dom::gpu_gate::install(move |workload| {
@@ -212,6 +224,55 @@ pub fn cli_subcmd(verb: &str, globals: &Globals, args: &[String]) -> Result<i32,
                 err.exit
             }
         }
+        "farm_frame" => {
+            #[cfg(feature = "farm")]
+            {
+                cloud::frame(globals, args)
+            }
+            #[cfg(not(feature = "farm"))]
+            {
+                let err = CliError::unknown_command("farm_frame (built without farm support)");
+                out::print_error(&err, globals.pretty);
+                err.exit
+            }
+        }
+        "help" => match args
+            .split_first()
+            .and_then(|(command, rest)| args::subcommand_help(command, rest.first()))
+        {
+            Some(text) => {
+                out::print_text(text);
+                0
+            }
+            None => return Err(format!("no help text for {args:?}")),
+        },
+        "process_role" => process_role(args).unwrap_or(NOT_HANDLED),
+        // The error `ba` reports for this argv, with its registry-aware hint and details.
+        "argv_error" => match args::parse_with_stdin(args, &mut std::io::empty()) {
+            Err(error) => {
+                out::print_error(&error, false);
+                error.exit
+            }
+            Ok(_) => NOT_HANDLED,
+        },
+        "script" | "job" => {
+            let parsed = if verb == "job" {
+                args::job_invocation(args.to_vec())
+            } else {
+                args::script_invocation(args.to_vec(), &mut resident::stdin())
+            };
+            match parsed {
+                Ok(Invocation::Run { cmd, args }) => run_command(globals, &cmd, &args),
+                Ok(Invocation::RunScript(args)) => run_cmd::run(globals, &args),
+                Ok(_) => return Err(format!("unexpected invocation for '{verb}'")),
+                Err(error) => {
+                    out::print_error(&error, globals.pretty);
+                    error.exit
+                }
+            }
+        }
+        "macro" => macro_cmd::run(globals, args),
+        "studio" => run_studio(globals, args),
         "run" => run_cmd::run(globals, args),
         "mcp" => match args::parse_mcp_args(args) {
             Ok(mcp_args) => run_mcp(globals, mcp_args),
@@ -242,13 +303,11 @@ pub fn cli_subcmd(verb: &str, globals: &Globals, args: &[String]) -> Result<i32,
         }
         "update" => update::run(globals, args),
         "changelog" => changelog::run(globals, args),
-        "cycles_serve" | "__cycles_serve" => {
-            let Some(binary) = args.first() else {
-                return Err("cycles_serve requires a binary path".into());
-            };
-            i32::from(native::warm::serve(Path::new(binary)).is_err())
-        }
         other if diff_cmd::handles(other) => diff_cmd::run(globals, other, args),
+        other if macro_cmd::handles_dotted(other, args) => {
+            macro_cmd::run_dotted(globals, other, args)
+        }
+        other if other.starts_with("macro.") => run_command(globals, other, args),
         other if tasks_cmd::is_tasks_word(other) => run_tasks_word(globals, other, args),
         other => return Err(format!("unknown CLI subcommand '{other}'")),
     };
@@ -648,6 +707,9 @@ pub fn cli_print_error(code: &str, message: &str, hint: &str, exit_code: i32, pr
     if !hint.is_empty() {
         body.insert("fix_hint".to_string(), Value::String(hint.to_string()));
     }
+    if let Some(reason) = message.strip_prefix("FallbackRequired: ") {
+        body.insert("details".to_string(), json!({ "reason": reason }));
+    }
     complete_error_body(&mut body);
     let value = json!({ "ok": false, "error": Value::Object(body) });
     out::print_stderr_value(&value, pretty);
@@ -904,37 +966,91 @@ pub fn cli_coerce_program_run(globals: &Globals, tokens: &[String]) -> CoercePro
     CoerceProgramRunOutcome::Ok(items)
 }
 
-pub fn run_argv() -> i32 {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+/// Returned by [`cli_subcmd`] when the caller keeps handling the invocation itself.
+/// No command exits with it.
+pub const NOT_HANDLED: i32 = -2;
+
+/// The roles that replace an ordinary invocation: this process serving other `ba` calls, or
+/// a call that such a warm process already answered. None means dispatch here.
+fn process_role(argv: &[String]) -> Option<i32> {
     #[cfg(unix)]
     {
-        if let [cmd, socket, name, generation] = argv.as_slice()
+        if let [cmd, socket, name, generation] = argv
             && cmd == ba_protocol::resident::SERVE
         {
-            return generation.parse().map_or(1, |generation| {
-                i32::from(resident::serve(std::path::Path::new(socket), name, generation).is_err())
-            });
+            return Some(generation.parse().map_or(1, |generation| {
+                i32::from(resident::serve(Path::new(socket), name, generation).is_err())
+            }));
         }
-        if let [cmd, rest @ ..] = argv.as_slice()
+        if let [cmd, rest @ ..] = argv
             && cmd == ba_protocol::resident::LOCAL
         {
-            return dispatch(rest);
+            return Some(dispatch(rest));
         }
     }
-    if let [cmd, binary] = argv.as_slice()
+    if let [cmd, binary] = argv
         && cmd == "__cycles_serve"
     {
-        return i32::from(native::warm::serve(std::path::Path::new(binary)).is_err());
+        return Some(i32::from(native::warm::serve(Path::new(binary)).is_err()));
+    }
+    #[cfg(unix)]
+    if !matches!(argv, [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
+        return resident::client(argv);
+    }
+    None
+}
+
+pub fn run_argv() -> i32 {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = process_role(&argv) {
+        return code;
     }
     // A bare version probe needs only the compiled-in release string.
     if matches!(argv.as_slice(), [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
         return version();
     }
-    #[cfg(unix)]
-    if let Some(code) = resident::client(&argv) {
-        return code;
-    }
     dispatch(&argv)
+}
+
+fn run_studio(globals: &Globals, args: &[String]) -> i32 {
+    let studio_usage = "Usage: ba [--session NAME] [--no-start] studio [--script FILE] (requires ba-daemon)";
+    let script = match args {
+        [] => None,
+        [flag, path] if flag=="--script" && !path.is_empty() => Some(PathBuf::from(path)),
+        _ => {
+            let error = CliError::validation(studio_usage);
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    };
+    if globals.native_strict {
+        let error = CliError::validation(studio_usage);
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+    let name = globals.session_name();
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let extensions = ba_ext::env_extensions_project();
+    let globals = globals.clone();
+    let connector: ba_studio::backend::Connector = Box::new(move || {
+        let start = session::Start::for_command("studio", globals.no_start);
+        // Materialize logical pending or parked sessions just as an ordinary script call does.
+        session::logical_dispatch(&globals, "session.info", &serde_json::json!({}))
+            .map_err(|e| e.message)?;
+        let resolved = session::resolve_for_call(&globals, start).map_err(|e| e.message)?;
+        Ok(ba_studio::client::Socket {
+            path: resolved.socket_path,
+            token: resolved.token,
+            session: resolved.session_id,
+        })
+    });
+    match ba_studio::launch(&name, connector, extensions, root, script) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Studio: {error}");
+            1
+        }
+    }
 }
 
 fn version() -> i32 {
@@ -1057,49 +1173,20 @@ pub(crate) fn dispatch(argv: &[String]) -> i32 {
             }
             cloud::sequence(&globals, &args)
         }
+        #[cfg(feature = "farm")]
+        Invocation::Run { cmd, args }
+            if !globals.native_strict && cmd == "render.frame" && cloud::selected(&args) =>
+        {
+            if resident::reroute().is_err() {
+                return resident::REROUTE_EXIT;
+            }
+            cloud::frame(&globals, &args)
+        }
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::RunScript(args) => run_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "diag" => diag_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
-        Invocation::Run { cmd, args } if cmd == "studio" => {
-            let studio_usage = "Usage: ba [--session NAME] [--no-start] studio [--script FILE] (requires ba-daemon)";
-            let script = match args.as_slice() {
-                [] => None,
-                [flag, path] if flag=="--script" && !path.is_empty() => Some(std::path::PathBuf::from(path)),
-                _ => {
-                    let error = CliError::validation(studio_usage);
-                    out::print_error(&error, globals.pretty);
-                    return error.exit;
-                }
-            };
-            if globals.native_strict {
-                let error = CliError::validation(studio_usage);
-                out::print_error(&error, globals.pretty);
-                return error.exit;
-            }
-            let name = globals.session_name();
-            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let extensions = ba_ext::env_extensions_project();
-            let connector: ba_studio::backend::Connector = Box::new(move || {
-                let start = session::Start::for_command("studio", globals.no_start);
-                // Materialize logical pending or parked sessions just as an ordinary script call does.
-                session::logical_dispatch(&globals, "session.info", &serde_json::json!({}))
-                    .map_err(|e| e.message)?;
-                let resolved = session::resolve_for_call(&globals, start).map_err(|e| e.message)?;
-                Ok(ba_studio::client::Socket {
-                    path: resolved.socket_path,
-                    token: resolved.token,
-                    session: resolved.session_id,
-                })
-            });
-            match ba_studio::launch(&name, connector, extensions, root, script) {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("Studio: {error}");
-                    1
-                }
-            }
-        }
+        Invocation::Run { cmd, args } if cmd == "studio" => run_studio(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => {
             diff_cmd::run(&globals, &cmd, &args)

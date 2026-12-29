@@ -31,6 +31,15 @@ fn as_utf8(bytes: &[u8]) -> Result<&str, String> {
 }
 
 pub(crate) fn dispatch(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
+    let code = dispatch_op(op, globals_raw, args_raw);
+    // An autosave written behind the command finishes before the process exits.
+    if let Err(error) = ba_cli::host_bridge::settle() {
+        eprintln!("autosave failed: {error}");
+    }
+    code
+}
+
+fn dispatch_op(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
     match op {
         CLI_CAPTURE_CLOUD_KEYS => {
             ch::capture_cloud_keys();
@@ -110,6 +119,9 @@ pub(crate) fn dispatch(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
                     return 2;
                 }
             };
+            if verb == "process_role" {
+                ba_daemon::engine_ops::set_direct_host_info(true, crate::common::direct_abi_tag());
+            }
             match ch::cli_subcmd(verb, &globals, &inner) {
                 Ok(code) => code,
                 Err(e) => {

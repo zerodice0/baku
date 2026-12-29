@@ -42,6 +42,7 @@ fn print_cli_error(
 fn is_run_invocation(inv: Invocation) -> bool {
     match inv {
         .Run => true
+        .Script(args) => !is_blood_script(args)
         _ => false
     }
 }
@@ -74,10 +75,10 @@ pub fn main() -> u8 {
         // `std.os.args()` already omits `argv[0]`.
         let argv = std.os.args()
 
-        if argv.len() == 2 && argv[0] == "__cycles_serve" {
-            let sub_args = Vec.new<str>()
-            sub_args.push(argv[1].clone())
-            return exit_u8(exec_subcmd(default_globals(), "cycles_serve", sub_args))
+        // A process serving other `ba` calls, or a call one of those already answered.
+        let role = exec_subcmd(default_globals(), "process_role", argv)
+        if role != NOT_HANDLED {
+            return exit_u8(role)
         }
 
         // A bare version probe needs only the compiled-in release string.
@@ -88,6 +89,11 @@ pub fn main() -> u8 {
         let parsed = match parse_args(argv) {
             .Ok(p) => p
             .Err(err) => {
+                // The registry-aware wording and details for the same argv.
+                let reported = exec_subcmd(default_globals(), "argv_error", argv)
+                if reported != NOT_HANDLED {
+                    return exit_u8(reported)
+                }
                 let rc = print_cli_error(err.code, err.message, err.hint, err.exit_code, false)
                 return exit_u8(if rc != 0 { rc } else { err.exit_code })
             }
@@ -131,10 +137,7 @@ pub fn main() -> u8 {
 
         let code: i32 = match parsed.invocation {
             .Help => call_registry(ba_bridge.REG_HELP, g_bsl, Vec.new<str>())
-            .SubHelp(text) => {
-                print_text(text)
-                EXIT_OK
-            }
+            .SubHelp(topic) => exec_subcmd(g, "help", topic)
             .Version => print_version()
             .Guide(args) => exec_guide(g, args)
             .Describe(args) => call_registry(ba_bridge.REG_DESCRIBE, g_bsl, args)
@@ -152,6 +155,11 @@ pub fn main() -> u8 {
             .Update(args) => exec_subcmd(g, "update", args)
             .Changelog(args) => exec_subcmd(g, "changelog", args)
             .RunScript(args) => exec_run(g, args)
+            .Script(args) => if is_blood_script(args) {
+                exec_run(g, args)
+            } else {
+                exec_subcmd(g, "script", args)
+            }
             .Run { cmd, args } => {
                 if cmd == "program.run" {
                     exec_program_run(g, args)

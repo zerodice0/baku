@@ -183,7 +183,7 @@ fn validation_err_hint(message: str, hint: str) -> ParseError {
 
 pub enum Invocation {
     Help
-    SubHelp(str)
+    SubHelp(Vec<str>)
     Version
     Guide(Vec<str>)
     Describe(Vec<str>)
@@ -201,6 +201,7 @@ pub enum Invocation {
     Update(Vec<str>)
     Changelog(Vec<str>)
     RunScript(Vec<str>)
+    Script(Vec<str>)
     Run { cmd: str, args: Vec<str> }
 }
 
@@ -211,12 +212,6 @@ pub struct Parsed {
 }
 
 const MCP_USAGE: str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]"
-
-pub const BAKE_USAGE: str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image (Cycles bake through ba-cycles-worker).\n  --object NAME           object to bake\n  --path FILE             output image path (.png or .exr)\n  --type TYPE             COMBINED (default), DIFFUSE, GLOSSY, TRANSMISSION, AO, SHADOW, EMIT,\n                          ENVIRONMENT, NORMAL, ROUGHNESS, UV or POSITION\n  --resolution N          square image size in pixels (default 1024; up to 16384)\n  --width N               image width in pixels (up to 16384)\n  --height N              image height in pixels (up to 16384)\n  --samples N             samples per pixel (default 16)\n  --margin N              margin around UV islands in pixels (default 16)\n  --margin-type TYPE      EXTEND or ADJACENT_FACES (default ADJACENT_FACES)\n  --device DEVICE         AUTO (default), GPU, CPU, METAL, OPTIX, CUDA, HIP or ONEAPI\n  --pass-filter CSV       comma-separated passes: DIRECT,INDIRECT,COLOR,DIFFUSE,GLOSSY,TRANSMISSION,EMIT\n  --pass-direct BOOL      include direct lighting (--no-pass-direct to omit)\n  --pass-indirect BOOL    include indirect lighting (--no-pass-indirect to omit)\n  --pass-color BOOL       multiply by surface color (--no-pass-color to omit)\n  --normal-space SPACE    TANGENT (default), OBJECT or WORLD (NORMAL bakes)\n  --normal-r AXIS         swizzle for red: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-g AXIS         swizzle for green: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-b AXIS         swizzle for blue: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-swizzle AXES   comma-separated swizzle, e.g. POS_X,NEG_Y,POS_Z\n  --material-slots CSV    material slot indices to bake (e.g. 0,1)\n  --selected-to-active    bake from source objects onto this object (high-to-low)\n  --sources CSV           source objects for --selected-to-active (alias --high)\n  --use-cage BOOL         cast rays through a cage mesh (default false)\n  --cage-object NAME      cage mesh object for --use-cage\n  --cage-extrusion N      cage extrusion distance (default 0.1)\n  --max-ray-distance N    maximum ray distance for selected-to-active and cage rays\n  --uv-map NAME           target UV layer to bake into (defaults to active UV)\n  --format FORMAT         auto (default), exr32, png16 or png8\n  --image-name NAME       output image name\n  --frame N               frame to evaluate before baking\n  --unwrap true           unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS         supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_lightmap.exr --type COMBINED --samples 128 --resolution 1024 --margin 16 --margin-type ADJACENT_FACES --device GPU\n  ba bake --object Hero --path hero_normal.png --type NORMAL --selected-to-active --sources High --cage-object Cage --cage-extrusion 0.05 --normal-space TANGENT --normal-swizzle POS_X,NEG_Y,POS_Z --format png8\n"
-
-pub const RIGID_USAGE: str = "Usage: ba rigid <presets|solve> [OPTIONS]\n\nRigid-body solve: same as bake.physics with kind forced to RIGIDBODY (alias RIGID_BODY), to_keyframes true by default.\n  presets                                      list solver quality presets (preview, balanced, quality)\n  solve [--objects NAMES] [--frame_start N] [--frame_end N] [--frame_step N]\n        [--solver AUTO|BULLET|GPU] [--rigid_preset preview|balanced|quality]\n        [--to_keyframes true|false] [--overwrite true|false]\n\nExamples:\n  ba rigid presets\n  ba rigid solve --frame_start 1 --frame_end 48 --solver GPU --rigid_preset preview\n"
-
-pub const WORKER_USAGE: str = "Usage:\n  ba worker join                     print this worker's public id, then read one ticket (hidden tty)\n  ba worker join -                   the same, reading one bounded ticket line from stdin\n  ba worker join --token --ephemeral\n                                     run a disposable foreground worker until disconnected;\n                                     read BAKU_JOIN_TOKEN or one bounded line from a private pipe\n  ba [--session NAME] worker invite [--lifetime SECONDS]\n                                     write one single-use cloud ticket to a private stdout pipe;\n                                     lifetime seconds (0 = unbounded, default 0), redeem within 5 min;\n                                     stderr shows the public id for render.sequence --invite or revoke\n  ba [--session NAME] worker host <worker-id>\n                                     authorize NAME (default: the selected session) on a worker;\n                                     print its ticket, or nothing when the worker is already trusted\n  ba [--session NAME] worker unhost <worker-id>\n                                     remove the named render grant, which survives session shutdown\n  ba worker revoke <id>              revoke an invite or remove every grant to that worker\n\nA worker or home id is 64 hex characters; an invite id is 32. Never put a ticket in argv or logs.\nCloud invites require relay enabled in farm-policy.json (or loopback in an isolated test).\nThe ba-daemon installed beside this ba performs the operation, in this runtime folder\n(--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).\n"
 
 fn is_value_global(name: str) -> bool {
     name == "session" ||
@@ -232,7 +227,8 @@ fn is_bool_global(name: str) -> bool {
     name == "pretty" ||
         name == "no-start" ||
         name == "no-default-extensions" ||
-        name == "daemon"
+        name == "daemon" ||
+        name == "legacy-blender"
 }
 
 fn is_global_name(name: str) -> bool {
@@ -512,15 +508,16 @@ fn apply_global(
             ))
         }
     }
-    if name == "daemon" {
+    // --legacy-blender is the deprecated spelling.
+    if name == "daemon" || name == "legacy-blender" {
         match parse_bool(value) {
             .Some(b) => {
                 g.daemon = b
                 return check_backend_conflict(g)
             }
             .None => return .Some(parse_err_hint(
-                "--daemon expects true/false, got '$value'",
-                "Use a bare --daemon, or --daemon=true|false (also 1/0, yes/no, on/off).",
+                "--$name expects true/false, got '$value'",
+                "Use a bare --$name, or --$name=true|false (also 1/0, yes/no, on/off).",
             ))
         }
     }
@@ -659,7 +656,8 @@ fn finalize_globals(mut g: Globals, has_token: bool) {
 pub fn parse_args(argv: Vec<str>) -> Result<Parsed, ParseError>
     needs { std.sys.Env } {
     let env_native = env_enabled("BA_NATIVE")
-    let env_daemon = env_enabled("BA_DAEMON")
+    // BA_LEGACY_BLENDER is the deprecated spelling.
+    let env_daemon = env_enabled("BA_DAEMON") || env_enabled("BA_LEGACY_BLENDER")
     let home = std.sys.Env.var_non_empty("HOME") ?? (if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") ?? "" } else { "" })
     let cwd = std.sys.Env.var("PWD") ?? ""
     parse_args_with_env(argv, env_native, env_daemon, home, cwd)
@@ -780,7 +778,7 @@ pub fn parse_args_with_env(
             i = i + 1
             continue
         }
-        if arg == "--daemon" {
+        if arg == "--daemon" || arg == "--legacy-blender" {
             globals.daemon = true
             if check_backend_conflict(globals) is .Some(e) {
                 return .Err(e)
@@ -830,7 +828,7 @@ pub fn parse_args_with_env(
             cmd_str == "update" ||
             cmd_str == "session.list" ||
             (cmd_str == "session" && rest.len() > 0 && rest[0] == "list")
-        if arg == "--file" || arg == "-f" || (arg == "--json" && !json_switch) {
+        if arg == "--params" || arg == "--file" || arg == "-f" || (arg == "--json" && !json_switch) {
             rest.push(arg.clone())
             if i + 1 < argv.len() {
                 rest.push(argv[i + 1].clone())
@@ -867,11 +865,16 @@ pub fn parse_args_with_env(
     }
     let first: Option<str> = if rest.len() > 0 { .Some(rest[0].clone()) } else { .None }
     if wants_help {
-        if subcommand_help(cmd, first) is .Some(text) {
+        if has_subcommand_help(cmd, first) {
+            let topic = Vec.new<str>()
+            topic.push(cmd.clone())
+            if first is .Some(arg) {
+                topic.push(arg)
+            }
             return .Ok(Parsed {
                 command: .Some(cmd),
                 globals,
-                invocation: .SubHelp(text),
+                invocation: .SubHelp(topic),
             })
         }
     }
@@ -974,7 +977,7 @@ pub fn parse_args_with_env(
         .Fluid(rest)
     } else if cmd == "rigid" {
         if rest.is_empty() {
-            .SubHelp(RIGID_USAGE)
+            .SubHelp(["rigid"])
         } else if rest[0] == "solve" {
             .Run { cmd: "rigid.solve", args: slice_from(rest, 1) }
         } else if rest[0] == "presets" {
@@ -986,6 +989,8 @@ pub fn parse_args_with_env(
         .Worker(rest)
     } else if cmd == "run" {
         .RunScript(rest)
+    } else if cmd == "script" {
+        .Script(rest)
     } else if cmd == "mcp" {
         match parse_mcp_args(rest, home, cwd) {
             .Ok(mcp_args) => .Mcp(mcp_args)
@@ -1007,69 +1012,55 @@ pub fn parse_args_with_env(
     })
 }
 
-/// Usage of the CLI's own subcommands for `--help`. Registry commands return `.None`
-/// so they print their `describe` text instead.
-pub fn subcommand_help(command: str, first: Option<str>) -> Option<str> {
+/// Whether `--help` prints the CLI's own usage text, which `args::subcommand_help` in
+/// `crates/ba-cli/src/args.rs` holds. Registry commands print their `describe` text instead.
+pub fn has_subcommand_help(command: str, first: Option<str>) -> bool {
+    let sub = match first { .Some(s) => s, .None => "" }
     if command == "session" {
-        if first is .Some(s) {
-            if s == "list" || s == "watch" || s == "preview" {
-                return .Some("ba session list [--peer PEER] [--json]\nba session watch [--peer PEER] SESSION [--interval-ms 100] [--once] [--format binary|json]\nba session preview --peer PEER SESSION --out LOCAL.png [--samples 4]\n")
-            }
+        return sub == "list" || sub == "watch" || sub == "preview"
+    }
+    if command == "job" {
+        return sub.is_empty() || sub.starts_with("-")
+    }
+    let own: Vec<str> = [
+        "changelog", "update", "extension", "ext", "studio", "gpu", "rigid", "bake",
+        "fluid.solve", "ba.fluid.solve", "cloth", "softbody", "fluid", "mcp", "daemon",
+        "session.list", "worker", "script", "guide", "help", "commands", "describe", "search",
+    ]
+    has_item(own, command)
+}
+
+/// Recognize Blood before the JavaScript runner consumes stdin. Run flags may precede the
+/// source; a flag value is not the source. Mirrors `args::blood_script`.
+pub fn is_blood_script(rest: Vec<str>) -> bool {
+    let bare: Vec<str> = [
+        "--preview", "--rulers", "--denoise", "--no-denoise", "--qa", "--no-qa", "--strict", "--json",
+    ]
+    let saw_source = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let token = rest[i]
+        if token == "--" {
+            return false
         }
+        if token == "--blood" {
+            return true
+        }
+        if has_item(bare, token) {
+            i = i + 1
+            continue
+        }
+        if token.starts_with("--") && !token.contains("=") {
+            if i + 1 < rest.len() && !rest[i + 1].starts_with("-") {
+                i = i + 1
+            }
+        } else if !saw_source && (token == "-" || !token.starts_with("-")) {
+            if token.ends_with(".blood") {
+                return true
+            }
+            saw_source = true
+        }
+        i = i + 1
     }
-    if command == "changelog" {
-        return .Some("Usage: ba changelog [--json]       current release (latest on dev); --json works with any form\n       ba changelog --since VER    releases newer than VER, newest first\n       ba changelog --version VER  show one release\n       ba changelog --check VER    fail if release notes are missing\n       ba changelog --all | --list all notes or just versions, newest first\n")
-    }
-    if command == "update" {
-        return .Some("Usage: ba update [--channel stable|dev] [--check | --force] [--notes] [--prefix DIR] [--install-dir DIR]\nVerify the signed release checksums and install the latest build for this platform.\n--check verifies metadata and reports versions without writing files. --force reinstalls the same version.\n--notes includes the new changelog entries in the JSON receipt. --json is optional.\nChannel: --channel, BAKU_CHANNEL, install.json, then stable. Paths override BAKU_PREFIX and BAKU_INSTALL.\nThe previous version stays available to running sessions. Restart clients to reload the bundled skill.\n")
-    }
-    if command == "extension" || command == "ext" {
-        return .Some("Usage: ba ext <native-list|call|state-get|state-set> [OPTIONS]\n\nInspect and invoke native ba-ext v2 extensions in the active session:\n  native-list                                                          list loaded native v2 extensions\n  call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]                invoke a registered v2 op\n  state-get [entity] <slot_id>                                         read a binary state slot\n  state-set <entity> <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]  write a binary state slot\n\nDiscovery: place extensions in ~/.local/share/baku/extensions/ (or XDG_DATA_HOME/baku/extensions/),\n<project>/.baku/extensions/, or set BA_EXTENSIONS_DIR. Run `ba guide --list` to list installed guides,\nor `ba farm ext add <ID> --source <PATH|URL>` to register a source for render-farm workers.\n")
-    }
-    if command == "gpu" {
-        return .Some("Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n")
-    }
-    if command == "rigid" {
-        return .Some(RIGID_USAGE)
-    }
-    if command == "bake" {
-        return .Some(BAKE_USAGE)
-    }
-    if command == "fluid.solve" || command == "ba.fluid.solve" {
-        return .Some("ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n  --format bfluid|ply|obj|vdb or --no-mesh. See ba fluid presets and ba fluid --help.\n  Runs in the session and can publish the surface into the scene. For collider,\n  wetting and cache options see ba describe bake.physics --full.\n\nRain: pinned puddle and glass droplets (world metres):\n  await ba.fluid.solve({scenario:'rain',frames:8,playback:'keyed',output_object:'Rain',\n    rain:{preset:'heavy_downpour',show_streaks:false,\n      puddle:{preset:'asphalt_puddle',center:[0,-1],radius:[1.5,1],road_z:0},\n      surface_drops:{preset:'glass_rain',origin:[-1,2,0.5],width_m:2,height_m:1.5,\n        count:4000,sliding:500}}});\n  ba fluid solve --scene rain --frames 8 --rain '{\"show_streaks\":false,\"surface_drops\":{\"preset\":\"glass_rain\"}}' --out-dir rain-cache\n  Use a new or empty directory. Pass just the inner rain object to --rain.\n  ba fluid presets lists rain_presets, receiver_presets.puddles and receiver_presets.surface_drops.\n  Use either or both receivers. show_streaks:false hides airborne streaks but keeps impacts and beads.\n  puddle replaces shallow_water. Set center:[x,y], radius:[rx,ry] and road_z in metres.\n  loop_frames:8..240 repeats only the puddle waves. Seek layer 'shallow_water'.\n  surface_drops replaces thin_film. Seek layer 'surface_drops'. count includes sliding;\n  min_mm and max_mm are footprint radii. mist:0..1 adds condensation cleared by trails.\n  From the bottom-left origin, tangent_u and tangent_v default to +X and +Z; wind:[0,3]\n  blows into the front (-Y). Use curvature (signed radians about V) or a sampled chart:\n  {resolution:[nx,ny],points:[[x,y,z],...]} in world metres, U fastest, max 65x65.\n  For macro, use a small shot patch and subdivisions:48. For Cycles shadow caustics,\n  name both caustic_light and caustic_receiver (a separate diffuse backing).\n  Set glass_contact:true only against solid refractive glass; leave false for a transparent proxy.\n\nTerrain example (metres):\n  await ba.fluid.solve({preset:'water',frames:48,fps:24,layers:['shallow_water'],\n    sequence_dir:'sheet',playback:'none',shallow_water:{resolution:[128,128],\n      origin_xy:[0,0],size_xy:[4,4],surface_z:0,base_depth_m:0.002,drag_rate:1,\n      capillary:{yield_pa:0,pool:{center:[2,2],radii:[1,1],depth_m:0.0015}}}})\n  shallow_water.bed or capillary.bed: one signed offset per cell, row-major,\n    from surface_z - base_depth_m. Initial depth = max(base_depth_m - bed, 0).\n    Set local_depth_m for a bed-following film (0 starts dry) and combine with\n    pool:{center,radii,depth_m} to add a localized pool on top of a dry slope.\n  shallow_water.sinks: [{center:[x,y],radius_m,rate_m_s?}] for street gullies/drains\n    (omit rate_m_s for full drain each step; finite rate drains up to rate_m_s*dt).\n  shallow_water.warmup_steps (alias settle_steps, 0..=2048): fast-forward GPU steps\n    before frame 1 without writing intermediate outputs.\n  shallow_water.capillary: sigma_n_m, density_kg_m3, viscosity, yield_pa, damping_s,\n    driver (keyed box), grout:{spacing,offset,width_m,depth_m}, and\n    drops:[{frame,center:[x,y],radius_m,impulse_m_s,volume_ml}] (same frame OK).\n  shallow_water.rain or capillary.rain: {rate_mm_hr|total_depth_mm,drop_radius_m,\n    seed,start_frame,end_frame}; frames are one-based and inclusive. total_depth_mm\n    distributes a storm evenly across start_frame..=end_frame (or warmup_steps).\n  shallow_water.textures: {out_dir,format:'png'|'exr'} writes raw depth, wetness,\n    flow, flow_accum (cumulative sum(h*|u|*dt) m^2) and maps.<fmt>.json (listed in\n    result.textures).\n  wetting.bake_uv: {out_dir,format,resolution:8..4096,object|receiver|collider}\n    auto-binds a UV-mapped scene mesh (or sticky mesh collider / corner_uvs):\n    // Create UV plane 'Wall' facing -X at x=0.55, then bake UV wetness maps:\n    await ba.fluid.solve({scenario:'wall_splat_rivulets',frames:24,playback:'none',\n      wetting:{bake_uv:{out_dir:'wet_uv',format:'png',resolution:256,object:'Wall'}}});\n")
-    }
-    if command == "cloth" {
-        return .Some("Usage: ba cloth presets | solve [bake.physics options]. See ba describe cloth.solve and ba describe bake.physics.\n")
-    }
-    if command == "softbody" {
-        return .Some("Usage: ba softbody presets | solve [bake.physics options]. See ba describe softbody.solve and ba describe bake.physics.\n")
-    }
-    if command == "fluid" {
-        return .Some("Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\nRun the standalone pure-Rust + WGSL GPU fluid solver: no daemon, no Python.\nFor a release, build the visible set first. In ba.fluid.solve use <=25 mm cells, one head,\n  a sealed lintel/jamb and matching collider keyframes:[{frame:12,translation:[0,0,0]},\n  {frame:35,translation:[1,0,0]}]. Check every opening frame with scene.overlaps exact:true.\n  Mark walls, doors or props sticky:true. receivers:\"auto\" (default) catches wet trails on\n  all faces, including shaft returns. Explicit box-face lists override it; [] disables it.\n  Read ba describe bake.physics --full for wetting, meshing.surface_scale:2 and timing.\n  presets                                     list scenarios, liquid/gas/adhesion/rain presets (no GPU)\n  solve --scene rain --out-dir DIR [--preset NAME] [--rain JSON] [--particles P] [--frames F] [--frame-start N]\n  solve [--scene SCENARIO] [--preset NAME] [--recipe JSON] [--res N|x,y,z] [--frames F]\n        [--particles P] [--out-dir DIR] [--format bfluid|ply|obj|vdb] [--no-mesh]\n        [--layers liquid,spray,wetting,thin_film,shallow_water,vdb] [--thin-film] [--shallow-water] [--receivers auto|none]\n        [--frame-start N] [--preroll N] [--stride N] [--surface-scale 1|2] [--allow-coarse]\n  Default --surface-scale 2 uses sparse half-pitch sheets. --allow-coarse permits >25 mm preview cells.\n                                              simulate a scenario, print a JSON summary\n  bench [--scene blood|fireball] [--res N] [--frames F] [--particles P] [--no-mesh]\n                                              run the canonical GPU benchmark (JSON BenchReport)\n\nRain: bake a pinned puddle and glass droplets to a new or empty directory:\n  ba fluid solve --scene rain --preset heavy_downpour --frames 8 --rain '{\"show_streaks\":false,\"puddle\":{\"preset\":\"asphalt_puddle\",\"radius\":[1.5,1]},\"surface_drops\":{\"preset\":\"glass_rain\"}}' --out-dir rain-cache\n  Writes rain.json and samples. Frame numbers are absolute, starting at 1.\n  Default preset: steady_rain. --particles sets drops (1..=250000); rate_mm_hr sets intensity.\n  Supply preset and drops once, via flags or --rain JSON. Other keys include camera and canopies.\n  Use either or both receivers. show_streaks:false keeps impacts and beads while hiding airborne streaks.\n  Use puddle (radius:[rx,ry] in metres) or shallow_water; surface_drops or thin_film.\n  ba fluid presets lists rain_presets, receiver_presets.puddles and receiver_presets.surface_drops.\n  See ba describe fluid.solve for placement and script examples.\n\nLiquid recipes                 kg/m³    Pa·s     N/m     IOR    appearance\n  water                         1000    0.001    .072   1.333   clear, mobile\n  blood (= arterial_blood)      1060    0.0045   .058   1.380   garnet body, ruby thin sheets\n  thick_blood                   1080    0.35     .064   1.380   slow, clinging crimson\n  slime                         1080    0.68     .052   1.395   translucent green gel\n  goo (= ooze)                  1250    2.5      .080   1.420   dense green paste\n  honey                         1420    6        .068   1.490   clear amber ropes\n  oil                            895    0.077    .031   1.465   glossy gold film\n  milk                          1030    0.002    .048   1.345   scattering ivory\n  mercury                      13534    0.00153  .485      —   reflective, non-foaming\n  custom                        raw physics, meshing and optics; also omit preset on raw input\n\n  ba fluid solve --scene blood_spray --preset blood --recipe '{\"viscosity\":0.012,\"optics\":{\"roughness\":0.031}}'\n  Nested adhesion, whitewater, foam, meshing and optics patches inherit all omitted values.\n  ba fluid presets prints every setting. Use optics.absorption:[r,g,b] in m⁻¹, micro_ripple_scale in m.\n  V5: ba.fluid.solve supports emitters[].phase:{preset:\"honey\",viscosity:1.2,color:[1,0.5,0.05]}.\n  mixing_rate (s⁻¹) controls blending; 0 preserves ribbons. foam:{edge_affinity:2,dissolve_rate_s:0.8}.\n  4M slots, 12 surface markers/cell, 3–4 cell Narrow-Band FLIP collar at ≥1M slots.\n  --recipe '{\"narrow_band\":true}' forces it. --particles 10000000 expands the budget.\n  Half-pitch extraction defaults to 3 SDF passes and 2 Taubin pairs; check surface_scale for fallback.\n  Sheets: shallow_water or thin_film with resolution:[512,512] and capillary:{pool,grout,driver,drops}.\n  Use ba describe bake.physics --full for a keyed blade, pinning and independent waves up to 1024².\n\nHigh-level scenarios (pick one first — automatically couples the right 3D + 2D solvers):\n  wall_splat_rivulets  1 blood impact + sticky wall + 2D GPU thin-film rivulets (zero popcorn)\n  lake_splash          1 water plunge + 2D GPU shallow-water waves/wakes\n  swamp_plunge         1 viscous murky plunge + 2D GPU shallow-water damped wake\n  blood_spray          1 directional arterial spray + whitewater mist + Spatial PCA sheets\n  fireball             sparse 8^3-brick combustion fireball + smoke -> OpenVDB (.vdb)\n  smoke_plume          rising turbulent smoke plume -> OpenVDB (.vdb)\n\nAnimated layers: ba fluid solve --scene wall_splat_rivulets --frames 24 --out-dir /tmp/splat\n  Writes sequence.json + all enabled layers; --layers selects a comma-separated subset.\n  .bfluid = Baku Fluid, the generic binary fluid cache. Liquid: frame_0001.bfluid; spray: spray_0001.bfluid.\n  Water, beer, espresso, honey and blood use the same format. Smoke/fire volumes: frame_0001.vdb.\n  Farm: set a mesh's baku_fluid_sequence_dir to //take and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.\n  Local and farm: optional baku_fluid_frames JSON string (e.g. [1,4,7,8,9]) maps scene frames 1..N to solver frames before cache stride.\n  wetting_0001.ba_mseq: local contact trails on sticky colliders; --receivers none disables.\n  thin_film_0001.ba_mseq: closed wall mesh with thickness (m) + wet_mask;\n  shallow_water_0001.ba_mseq: displaced wave grid with height (m) + foam crest mask.\n  --format obj|ply adds per-layer mesh files. --thin-film / --shallow-water attach a grid.\n  --preroll warms up before frame 1 (or --frame-start); --stride holds samples without skipping physics.\n  In a session: ba.fluid.import_sequence({sequence_dir:'/tmp/splat'}) then ba.render.sequence(...).\n  Native Cycles Beer-Lambert materials are automatic; materials:{liquid:'Custom'} or auto_material:false.\n  Seek: ba.fluid.load_sequence_frame({object:'Wet',sequence_dir:'/tmp/splat',layer:'thin_film',frame:8}).\n\nAuthoring rules (enforced fail-closed with fix_hint):\n  1) Use ONE clean connected emitter (or a scenario preset) — NEVER stack overlapping spheres.\n  2) Every emitter must start strictly OUTSIDE solid colliders (never inside a wall).\nDefaults: solve blood, 24 frames, 128^3, 200000 particles; bench blood, 100 frames.\nOnly solve and bench initialize the GPU; presets and help never touch the GPU.\n")
-    }
-    if command == "mcp" {
-        return .Some("Usage: ba mcp [--session NAME] [--edit DIR] [--extensions DIR] [--no-output-schema]\n\nServe the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\nplus ba_describe). Stateless MCP: session_open/session_reset without a session\nreturns a new id. Pass session on subsequent calls; session_list lists ids.\nLegacy MCP: --session selects the initial session, ba_session_use switches it.\nThe session's daemon starts on first use, with the GPU when the machine has one\n(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n--no-output-schema omits result schemas from tools/list.\n--edit DIR adds one local, session-less edit tool bound to the canonical existing\nproject directory (the catalog is unchanged without it); ba_describe edit shows\nits project, transaction, history, build and review actions.\n")
-    }
-    if command == "daemon" {
-        return .Some("Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\nManage session daemons: start, stop, restart or report one session (NAME or\n--session, default \"default\"), list every session, or stop them all with --all.\n")
-    }
-    if command == "session.list" {
-        return .Some("Usage: ba session.list [--pretty]\n\nList the running, starting, pending and parked session ids of this runtime root as JSON\n(always; --json is accepted for symmetry), without starting a daemon or pinging a\nsession. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n")
-    }
-    if command == "worker" {
-        return .Some(WORKER_USAGE)
-    }
-    if command == "guide" || command == "help" {
-        return .Some("Usage: ba guide [TOPIC|CMD]\n       ba guide <ext-id> [TOPIC|all]\n       ba help [TOPIC|CMD]\n\nPrint the compact quickstart & index, one topic (e.g. snow, scene, or all),\nan installed extension guide or sub-topic, or a command description (e.g. render.sequence).\n")
-    }
-    if command == "commands" {
-        return .Some("Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n")
-    }
-    if command == "describe" {
-        return .Some("Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n")
-    }
-    if command == "search" {
-        return .Some("Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n")
-    }
-    .None
+    false
 }

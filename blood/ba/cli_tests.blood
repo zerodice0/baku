@@ -343,7 +343,7 @@ test "parse_args: session aliases, cloth, softbody, rigid, mesh, job, worker, mc
 
     let .Ok(dh) = ct_parse(["daemon", "--help"]) else { assert false; return }
     match dh.invocation {
-        .SubHelp(text) => assert text.starts_with("Usage: ba daemon ")
+        .SubHelp(topic) => assert topic.len() == 2 && topic[0] == "daemon" && topic[1] == "--help"
         _ => assert false
     }
 
@@ -433,4 +433,45 @@ test "globals_to_bsl: roundtrip of all fields, repeatable disable_ext, and extra
     let e_items = ba_bridge.decode_bsl(globals_to_bsl(pe.globals))
     assert ct_kv_find(e_items, "token") == .Some("")
     assert ct_kv_find(e_items, "has_token") == .Some("1")
+}
+
+test "parse_args: script, job, macro and studio reach their own routes" {
+    let .Ok(js) = ct_parse(["script", "-", "--params", "--session"]) else { assert false; return }
+    assert !js.globals.has_session
+    match js.invocation {
+        .Script(args) => {
+            assert args.len() == 3 && args[0] == "-" && args[2] == "--session"
+            assert !is_blood_script(args)
+        }
+        _ => assert false
+    }
+    assert is_blood_script(["--preview", "scene.blood"])
+    assert is_blood_script(["--blood", "-"])
+    assert !is_blood_script(["--root", "a.blood", "tool.js"])
+    assert !is_blood_script(["tool.js", "--", "x.blood"])
+
+    let .Ok(jb) = ct_parse(["job", "list"]) else { assert false; return }
+    match jb.invocation {
+        .Run { cmd, args } => assert cmd == "job" && args.len() == 1
+        _ => assert false
+    }
+    let .Ok(jh) = ct_parse(["job", "--help"]) else { assert false; return }
+    assert jh.invocation is .SubHelp(_)
+    let .Ok(jlh) = ct_parse(["job", "list", "--help"]) else { assert false; return }
+    assert jlh.invocation is .Run
+
+    for cmd in ["job", "studio", "macro", "macro.list"] {
+        match classify_command(cmd, false) {
+            .Subcmd { verb } => assert verb == cmd
+            _ => assert false
+        }
+    }
+}
+
+test "parse_args: --legacy-blender is --daemon" {
+    let .Ok(p) = ct_parse(["--legacy-blender", "session.info"]) else { assert false; return }
+    assert p.globals.daemon
+    let .Ok(off) = ct_parse(["--legacy-blender=false", "session.info"]) else { assert false; return }
+    assert !off.globals.daemon
+    assert ct_parse(["--legacy-blender", "--native", "session.info"]).is_err()
 }

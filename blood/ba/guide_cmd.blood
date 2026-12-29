@@ -82,12 +82,6 @@ pub enum GuideRoute {
     Registry { name: str, as_json: bool, full: bool },
 }
 
-priv fn guide_write_text(text: str) needs { std.sys.Stdio } {
-    if !text.is_empty() {
-        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
-    }
-}
-
 priv fn guide_print_usage_error(message: str) -> i32 needs { ba_bridge.Bridge } {
     // Matches `registry_cmds::usage`: always passes `pretty = false`.
     cli_print_error("PARSE_ERROR", message, GUIDE_USAGE_HINT, EXIT_USAGE, false)
@@ -279,12 +273,9 @@ pub fn parse_guide_args(args: Vec<str>) -> Result<GuideRoute, str> {
 
 /// Execute `ba guide [args...]` and return the process exit status.
 pub fn exec_guide(g: Globals, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
+    // The fork's sections (JavaScript, farm, ...) are kept in shape_guide.rs alone.
     match parse_guide_args(args) {
-        .Ok(.Section(sec)) => {
-            guide_write_text(guide_section_text(sec))
-            EXIT_OK
-        }
-        .Ok(.Full) | .Ok(.List) | .Ok(.Search) | .Ok(.Errors) | .Ok(.Registry) => {
+        .Ok(.Section) | .Ok(.Full) | .Ok(.List) | .Ok(.Search) | .Ok(.Errors) | .Ok(.Registry) => {
             cli_registry(
                 ba_bridge.REG_GUIDE,
                 globals_to_bsl(g),
