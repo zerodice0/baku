@@ -451,7 +451,7 @@ fn accum(@builtin(global_invocation_id) tid: vec3u) {
             let luma = c.r + 2.0*c.g + c.b;
             w /= 4.0 + luma * params.exposure;
             total += w;
-        } else if params.mode == 2u {
+        } else if params.mode >= 2u {
             c = vec4f(log2(1.0 + clamp(c.rgb,vec3f(0.0),vec3f(1e10))),c.a);
         }
         color += c*w;
@@ -503,9 +503,17 @@ fn wrapped(nl: f32, w: f32) -> f32 {
     let square = (1.0 + w) * (1.0 + w);
     return clamp((nl + w) * bitcast<f32>(0x7eef370bu - bitcast<u32>(square)), 0.0, 1.0);
 }
+fn gbuffer_normal(n: vec3f) -> vec3f {
+    let p = sqrt(n.z * 8.0 + 8.0);
+    if p == 0.0 { return n; }
+    let encoded = clamp(n.xy / p + 0.5, vec2f(0.0), vec2f(1.0));
+    let f = unpack2x16float(pack2x16float(encoded)) * 4.0 - 2.0;
+    let d = dot(f, f);
+    return vec3f(f * sqrt(max(1.0 - d * 0.25, 0.0)), 1.0 - d * 0.5);
+}
 fn studio(m: Material, n: vec3f, v: vec3f) -> vec3f {
     var diffuse = options.probe.xyz;
-    var spec = vec3f(0.0);
+    var spec = options.probe.xyz;
     var f0 = vec3f(0.0);
     let r = n * (2.0 * dot(n, v)) - v;
     let rough = m.specular.w;
@@ -640,9 +648,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if options.uniform_angles != 0u && material.transmission.x >= 1.0 {
         material = opaque_principled(u32(material.transmission.x),abs(dot(normal(n),v)));
     }
-    if dot(n, v) < 0.0 && (options.mode == 0u || material.diffuse.w >= 1.0) { n = -n; }
+    if options.mode == 0u && dot(n, v) < 0.0 { n = -n; }
     var rgb: vec3f;
-    if options.mode == 1u { rgb = studio(material, n, v); }
+    if options.mode == 1u {
+        if material.diffuse.w == 1.0 { n = gbuffer_normal(n); }
+        rgb = studio(material, n, v);
+    }
     else if options.mode == 2u { rgb = material.emission.xyz; }
     else if options.mode == 3u { rgb = matcap(material, n, v); }
     else { rgb = surface_light(material, n, v, pixel.view, i); }

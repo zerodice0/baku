@@ -20,11 +20,18 @@ unsafe impl bytemuck::Pod for Material {}
 impl Material {
     pub const EMPTY: Self = Self { diffuse: [0.; 4], specular: [0.; 4], emission: [0.; 4], transmission: [0.; 4], translucent: [0.; 4] };
 
-    pub fn workbench(color: [f32; 3], opacity: f32, metallic: f32, roughness: f32) -> Self {
+    pub fn workbench(mut color: [f32; 3], opacity: f32, metallic: f32, roughness: f32, xray: f32) -> Self {
         let unorm = |v: f32| (v.clamp(0., 1.) * 255.).round() / 255.;
-        let metallic = (unorm(metallic) * 7.).trunc() / 7.;
-        let roughness = (unorm(roughness.max(0.).sqrt()) * 31.).trunc() / 31.;
-        let opacity = unorm(opacity);
+        let opacity = unorm(opacity) * xray;
+        let mut metallic = unorm(metallic);
+        let mut roughness = unorm(roughness.max(0.).sqrt());
+        // The forward transparency pass reads the original material. Only
+        // opaque composition packs the pair into the G-buffer alpha channel.
+        if opacity == 1. {
+            metallic = (metallic * 7.).trunc() / 7.;
+            roughness = (roughness * 31.).trunc() / 31.;
+            color = color.map(super::workbench::half_float);
+        }
         let c = Vec3::from_array(color);
         Self {
             diffuse: (c * (1. - metallic)).extend(opacity).to_array(),
@@ -36,6 +43,9 @@ impl Material {
 
     pub(super) fn with_workbench_texture(self, color: Vec3) -> Self {
         let metallic = self.emission[3];
+        let color = if self.diffuse[3] == 1. {
+            Vec3::from_array(color.to_array().map(super::workbench::half_float))
+        } else { color };
         Self {
             diffuse:(color * (1. - metallic)).extend(self.diffuse[3]).to_array(),
             specular:Vec3::splat(0.05).lerp(color,metallic).extend(self.specular[3]).to_array(),

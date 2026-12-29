@@ -33,6 +33,7 @@ pub mod freestyle;
 mod operator_state;
 mod realtime;
 pub mod storm;
+mod workbench_geometry;
 pub use crate::eevee::probe::{ProbeEvaluator, ProbeMaterial, ProbeSample};
 use ba_scene_graph::Snapshot;
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -1065,16 +1066,6 @@ impl NativeEngine {
         crate::compositor::scene_has_active_compositor(val)
     }
 
-    /// Whether preview rasterization needs native point or bulk instance assets.
-    pub fn has_native_preview_assets(&self) -> bool {
-        let snapshot = self.snapshot();
-        crate::scene::ids(&snapshot, snapshot.root_record().assets).any(|id| {
-            snapshot.asset(id).is_some_and(|data| {
-                data.starts_with(b"BAINST01") || data.starts_with(b"BAPCLD02")
-            })
-        })
-    }
-
     fn default_preview_device(&self) -> preview_raster::Device {
         if self.gpu_enabled() {
             preview_raster::Device::Auto
@@ -1558,11 +1549,24 @@ fn workbench_color(snapshot: &Snapshot, attributes: ba_scene_graph::H) -> Option
 fn preview_mesh_inner(
     snapshot: &Snapshot,
     sidecar: Option<&crate::blend_bridge::BlendSidecar>,
+    material_ids: Option<&mut Vec<ba_scene_graph::Id>>,
+    groups: Option<&mut Vec<u32>>,
+    colors: Option<&mut Vec<[Vec4;3]>>,
+    normals: Option<&mut Vec<[Vec3;3]>>,
+    sources: Option<&mut Vec<crate::eevee::attributes::FaceSource>>,
+) -> Result<Mesh> {
+    render_mesh(snapshot, sidecar, material_ids, groups, colors, normals, sources, None)
+}
+
+fn render_mesh(
+    snapshot: &Snapshot,
+    sidecar: Option<&crate::blend_bridge::BlendSidecar>,
     mut material_ids: Option<&mut Vec<ba_scene_graph::Id>>,
     mut groups: Option<&mut Vec<u32>>,
     mut colors: Option<&mut Vec<[Vec4;3]>>,
     mut normals: Option<&mut Vec<[Vec3;3]>>,
     mut sources: Option<&mut Vec<crate::eevee::attributes::FaceSource>>,
+    workbench: Option<(&workbench_geometry::Assets<'_>, &mut workbench_geometry::Groups)>,
 ) -> Result<Mesh> {
     let mut mesh = Mesh::default();
     let mut volume_cache: std::collections::HashMap<ba_scene_graph::Id, bool> =
@@ -1573,7 +1577,14 @@ fn preview_mesh_inner(
             .or_insert_with(|| is_volume_only_material(snapshot, mat_id))
     };
     let mut material_slots = rustc_hash::FxHashMap::<ba_scene_graph::Id, u32>::default();
-    for (index, entity) in crate::scene::entities(snapshot).enumerate() {
+    let (assets, mut native_groups) = workbench.unzip();
+    let color_by_attribute = colors.is_some();
+    let objects = crate::scene::entities(snapshot).enumerate()
+        .filter(|(_, entity)| !assets.is_some_and(|assets| assets.is_instancer(entity.id)))
+        .map(|(index, entity)| (index as u32 + 1, entity, None, false));
+    let instances = assets.into_iter().flat_map(|assets| assets.instances(snapshot, color_by_attribute))
+        .map(|(parent, entity, color)| (parent, entity, color, true));
+    for (group, entity, instance_color, is_instance) in objects.chain(instances) {
         // Bit 0 is camera ray visibility. Camera-hidden and indirect_only
         // objects have bit 0 clear even when diffuse/glossy/shadow bits are set.
         if entity.visibility & 1 == 0 || entity.geometry == [0; 16] {
@@ -1594,7 +1605,10 @@ fn preview_mesh_inner(
             if let Some(groups) = groups.as_deref_mut() {
                 let count = slots.len().max(1);
                 let start = ids.len() as u32;
-                groups.resize(groups.len() + count, index as u32 + 1);
+                let group = if is_instance {
+                    native_groups.as_deref_mut().expect("native instance groups").instance(group, view.uv.is_some())
+                } else { group };
+                groups.resize(groups.len() + count, group);
                 if slots.is_empty() { ids.push([0; 16]); } else { ids.extend_from_slice(&slots); }
                 return (start..start + count as u32).collect();
             }
@@ -1735,6 +1749,7 @@ fn preview_mesh_inner(
             }
             if let Some(colors) = colors.as_deref_mut() {
                 colors.push(std::array::from_fn(|i| {
+                    if let Some(color) = instance_color { return color; }
                     let Some((point,data)) = color else { return Vec4::ZERO; };
                     let row = if point { indices[i] as usize }
                         else { tri*3 + if reflected && i != 0 { 3-i } else { i } };
@@ -1746,7 +1761,7 @@ fn preview_mesh_inner(
             }
             if let Some(sources) = sources.as_deref_mut() {
                 sources.push(crate::eevee::attributes::FaceSource {
-                    group:(index+1) as u32,triangle:tri as u32,vertices:indices,reflected,
+                    group,triangle:tri as u32,vertices:indices,reflected,
                 });
             }
             mesh.faces.push(Face {
@@ -1755,6 +1770,10 @@ fn preview_mesh_inner(
                 smooth,
             });
         }
+    }
+    if let Some(assets) = assets {
+        assets.append_points(snapshot, &mut mesh, material_ids.expect("Workbench materials"),
+            groups, colors, normals.expect("Workbench normals"), is_vol)?;
     }
     Ok(mesh)
 }
@@ -1932,6 +1951,42 @@ mod tests {
         assert_eq!(named.rgba.len(), 48 * 32 * 4);
         assert_eq!(named.engine, "workbench");
         assert_eq!(named.revision, engine.snapshot().revision());
+        Ok(())
+    }
+
+    #[test]
+    fn native_workbench_assets_share_shading_and_depth_with_scene_geometry() -> Result<()> {
+        use crate::dom::Kind;
+        let mut engine = NativeEngine::from_bytes(&ResetSpec { factory: false, ..Default::default() }.encode()?)?;
+        let scene = engine.active_scene()?;
+        engine.set_ptr(scene, "world", None)?;
+        engine.rna_set_str("scene.display.shading.light", "FLAT")?;
+        engine.rna_set_str("scene.display.render_aa", "OFF")?;
+        let points = engine.create(Kind::PointCloud, "Points")?;
+        engine.pointcloud_upload_points(points, &[[-1., 0., 0.]], &[0.35])?;
+        engine.create_object("Points", Some(points))?;
+        let mesh = engine.create(Kind::Mesh, "Prototype")?;
+        engine.bmesh_write(mesh, &Mesh {
+            positions: vec![Vec3::new(-0.35,-0.35,0.), Vec3::new(0.35,-0.35,0.),
+                Vec3::new(0.35,0.35,0.), Vec3::new(-0.35,0.35,0.)],
+            faces: vec![Face::new([0,1,2,3])], ..Mesh::default()
+        })?;
+        engine.create_unlinked_object("Prototype", Some(mesh))?;
+        let instances = engine.create(Kind::PointCloud, "Instances")?;
+        engine.instance_cloud_upload(instances, "Prototype", Some("Prototype"),
+            &[[1.,0.,0.,1.,0.,1.,0.,0.,0.,0.,1.,0.]])?;
+        engine.create_object("Instances", Some(instances))?;
+        let camera = Camera { projection: Projection::Orthographic { height: 4. }, ..Camera::default() };
+        let image = engine.render_realtime_output(true, [32,32], 0, false, Some(camera), None, || false)?;
+        let point = 16 * 32 + 8;
+        let instance = 16 * 32 + 24;
+        let origin = 16 * 32 + 16;
+        assert_eq!(image.linear[point], [0.8, 0.8, 0.8, 1.].map(|v| exr::prelude::f16::from_f32(v).to_f32()));
+        assert_eq!(image.linear[point], image.linear[instance]);
+        assert_eq!(image.linear[origin], [0.; 4]);
+        assert!(image.depth[point] > 4.65 && image.depth[point] < 5.);
+        assert!((image.depth[instance] - 5.).abs() < 1e-5);
+        assert!(image.depth[origin].is_infinite());
         Ok(())
     }
 

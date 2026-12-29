@@ -5,6 +5,19 @@ use ba_blend::Value;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::{path::{Component, Path, PathBuf}, sync::Arc};
 
+pub(crate) mod dof;
+
+pub(super) fn half_float(value: f32) -> f32 { exr::prelude::f16::from_f32(value).to_f32() }
+
+pub(super) fn gbuffer_normal(n: Vec3) -> Vec3 {
+    let p = (n.z * 8. + 8.).sqrt();
+    if p == 0. { return n; }
+    let encode = |v: f32| half_float((v / p + 0.5).clamp(0., 1.)) * 4. - 2.;
+    let f = Vec2::new(encode(n.x), encode(n.y));
+    let d = f.length_squared();
+    (f * (1. - d * 0.25).max(0.).sqrt()).extend(1. - d * 0.5)
+}
+
 #[derive(Default)]
 pub(crate) struct Look {
     pub flat: bool,
@@ -12,6 +25,7 @@ pub(crate) struct Look {
     pub specular: bool,
     pub matcap: Option<Arc<Matcap>>,
     pub flipped: bool,
+    pub(crate) dof: Option<dof::Dof>,
     pub(super) studio: Option<([Light; 4], Vec3)>,
     pub(super) rotation: Option<f32>,
     pub(super) outline: Option<Vec3>,
@@ -112,7 +126,7 @@ impl Look {
         }
         if mode == 2 {
             let name = shade.string("matcap");
-            let name = if name.is_empty() { "basic_grey.exr" } else { name };
+            let name = if name.is_empty() { "basic_bright.exr" } else { name };
             look.matcap = Some(Matcap::load(&resource("matcap", name)?)?);
         } else if mode == 1 {
             let name = shade.string("studio_light");
@@ -280,10 +294,17 @@ pub(super) fn resource(kind: &str, name: &str) -> Result<PathBuf> {
     ensure!(matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name), "invalid studio-light resource name");
     let bundled = std::env::var_os("BAKU_DATAFILES").map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent()?.parent().map(|root| root.join("share/baku")));
+    let user_resource = if cfg!(target_os = "macos") { "Library/Application Support/Blender" }
+        else if cfg!(windows) { "Blender Foundation/Blender" } else { ".config/blender" };
+    let user_home = if cfg!(windows) { "APPDATA" } else { "HOME" };
     let custom = std::env::var_os("BLENDER_USER_DATAFILES").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/blender/5.3/datafiles")));
+        .or_else(|| std::env::var_os(user_home).map(|home| PathBuf::from(home).join(user_resource).join("5.3/datafiles")));
     let system = std::env::var_os("BLENDER_SYSTEM_DATAFILES").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/share/blender/5.3/datafiles"));
+        .unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "macos") {
+            "/Applications/Blender.app/Contents/Resources/5.3/datafiles"
+        } else {
+            "/usr/share/blender/5.3/datafiles"
+        }));
     custom.into_iter().chain(bundled).chain(std::iter::once(system))
         .map(|root| root.join("studiolights").join(kind).join(name))
         .find(|path| path.is_file()).with_context(|| format!("missing studio-light {kind} {name:?}"))
@@ -311,10 +332,9 @@ pub(crate) fn random_color(name: &str, library: Option<&str>) -> [f32; 3] {
     let mut seed = hash(name);
     if let Some(library) = library { seed = seed.wrapping_mul(13) ^ hash(library); }
     let h = crate::blend_bridge::eval::node_noise::hash_to_float2(seed,0) * 6.;
-    let [r,g,b] = [5.,3.,1.].map(|x: f32| 0.8 * (1. - 0.5 * (x+h).rem_euclid(6.).min(4. - (x+h).rem_euclid(6.)).clamp(0.,1.)));
-    [r,g,b].map(|v| {
-        if v < 0.081 { v / 4.5 } else { ((v + 0.099)/1.099).powf(1./0.45) }
-    })
+    // Blender converts from linear Rec.709 primaries, not the video transfer
+    // function. Workbench's working RGB here already uses those primaries.
+    [5.,3.,1.].map(|x: f32| 0.8 * (1. - 0.5 * (x+h).rem_euclid(6.).min(4. - (x+h).rem_euclid(6.)).clamp(0.,1.)))
 }
 
 fn studio_file(path: &Path) -> Result<([Light; 4], Vec3)> {
