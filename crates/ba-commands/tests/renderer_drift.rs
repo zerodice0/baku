@@ -293,7 +293,7 @@ fn render_calls_restore_the_scene_exactly() {
     assert!(err.message.contains("'labels'"), "{err:?}");
     assert_restored(&mut h, &before, "a refused render.contact_sheet");
 
-    // render.sequence: two one-frame chunks, size/samples/range overrides; it also forces PNG
+    // render.sequence: size/samples/range overrides; it also forces PNG
     // output and the file extension while it runs, which the restored JPEG/RGB scene shows.
     let seq_dir = h.dir.join("sequence");
     let sequence = h.ok(
@@ -303,7 +303,6 @@ fn render_calls_restore_the_scene_exactly() {
             "detail": true,
             "frame_start": 1,
             "frame_end": 2,
-            "chunk_size": 1,
             "width": 64,
             "height": 36,
             "percentage": 50,

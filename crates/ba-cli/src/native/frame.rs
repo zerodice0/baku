@@ -77,8 +77,7 @@ pub(super) fn check_options(cmd: &str, p: &Value, camera: Option<&CameraMeta>) -
             // Image attachments use the full pipeline's preview store.
             "reference" => !sequence && p["attach"] == "none" && v.is_string(),
             "attach" => !sequence && matches!(v.as_str(), Some("full" | "small" | "none")),
-            "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail"
-            | "chunk_size" => sequence,
+            "out_dir" | "frame_start" | "frame_end" | "frame_step" | "detail" => sequence,
             "camera" => {
                 !sequence
                     && v.as_str()
@@ -128,8 +127,6 @@ impl Renderer {
         }
         let samples = u32::try_from(number("samples", 16))?;
         ensure!(samples > 0, "invalid sample count");
-        let chunk_size = usize::try_from(number("chunk_size", 10))?;
-        ensure!(chunk_size > 0, "invalid chunk_size");
         let device = super::resolve_cycles_device(binary, p["device"].as_str());
         let denoise = p["denoise"].as_bool().unwrap_or(false);
         let config = LiveConfig::new(binary.to_owned(), w, h, vec![samples])
@@ -285,6 +282,7 @@ impl Renderer {
                 "is_blank": stats.is_blank,
             }));
         }
+        let chunk_size = ba_commands::handlers::render::auto_sequence_chunk_size(timings.len());
         let mut chunks = Vec::new();
         let mut chunk_intervals = Vec::new();
         for slice in timings.chunks(chunk_size) {
@@ -741,7 +739,6 @@ fn main() {
                     "engine": "CYCLES",
                     "frame_start": 1,
                     "frame_end": 3,
-                    "chunk_size": 2,
                     "width": 32,
                     "height": 18,
                     "percentage": 50,
@@ -755,7 +752,7 @@ fn main() {
         assert_eq!(compact["resolution"], json!([32, 18, 50]));
         assert_eq!(compact["frames_rendered"], 3);
         assert_eq!(compact["frame_count"], 3);
-        assert_eq!(compact["chunk_size"], 2);
+        assert_eq!(compact["chunk_size"], 4);
         assert_eq!(compact["first_render_in_session"], true);
         assert!(compact.get("frames").is_none());
         assert!(compact.get("chunks").is_none());
@@ -778,9 +775,8 @@ fn main() {
                 &json!({
                     "out_dir": &detail_dir,
                     "frame_start": 2,
-                    "frame_end": 6,
+                    "frame_end": 10,
                     "frame_step": 2,
-                    "chunk_size": 2,
                     "width": 20,
                     "height": 10,
                     "samples": 1,
@@ -791,16 +787,16 @@ fn main() {
             .unwrap();
         assert_matches_schemas("render.sequence", &detail);
         assert_eq!(detail["resolution"], json!([20, 10, 100]));
-        assert_eq!(detail["frames_rendered"], 3);
-        assert_eq!(detail["frame_count"], 3);
+        assert_eq!(detail["frames_rendered"], 5);
+        assert_eq!(detail["frame_count"], 5);
         assert_eq!(detail["first_render_in_session"], false);
         assert_eq!(detail["video_path"], Value::Null);
         assert_eq!(detail["warnings"], json!([]));
         let rows = detail["frames"].as_array().unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["frame"], 2);
-        assert_eq!(rows[1]["frame"], 4);
-        assert_eq!(rows[2]["frame"], 6);
+        assert_eq!(rows.len(), 5);
+        for (row, frame) in rows.iter().zip([2, 4, 6, 8, 10]) {
+            assert_eq!(row["frame"], frame);
+        }
         for row in rows {
             let keys: Vec<&str> = row
                 .as_object()
@@ -821,7 +817,7 @@ fn main() {
                 chunks[0]["frame_end"].as_i64(),
                 chunks[0]["frame_count"].as_u64()
             ),
-            (Some(2), Some(4), Some(2))
+            (Some(2), Some(8), Some(4))
         );
         assert_eq!(
             (
@@ -829,7 +825,7 @@ fn main() {
                 chunks[1]["frame_end"].as_i64(),
                 chunks[1]["frame_count"].as_u64()
             ),
-            (Some(6), Some(6), Some(1))
+            (Some(10), Some(10), Some(1))
         );
 
         // 3. Blank sequence in compact mode surfaces blank_frames.

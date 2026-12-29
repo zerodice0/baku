@@ -186,7 +186,7 @@ impl Trial {
         let count = if self.home.optix { 1 } else { 2 };
         let dir = self.home.path().join(pass);
         let params = json!({"width":256,"height":144,"samples":if interrupt {16} else {8},
-            "frame_start":1,"frame_end":FRAMES,"chunk_size":2,"out_dir":dir});
+            "frame_start":1,"frame_end":FRAMES,"out_dir":dir});
         let mut cmd = self.command(&[
             "render.sequence",
             "--provider",
@@ -402,7 +402,7 @@ fn cold_warm_and_midlease_loss() -> Result<()> {
 
     // Even a live warm pool has no implicit permission on an ordinary request.
     let local = json!({"width":256,"height":144,"samples":2,"frame_start":1,
-        "frame_end":6,"chunk_size":2,"out_dir":t.home.path().join("local")});
+        "frame_end":6,"out_dir":t.home.path().join("local")});
     let local = t.ok(&["render.sequence", "--json", &local.to_string()])?;
     ensure!(local["frames_rendered"] == 6, "local render failed");
     let warm = t.render("warm", 2, false)?;
@@ -697,7 +697,6 @@ fn ineligible_scene_fails_preflight_before_provider_create() -> Result<()> {
             "samples": 4,
             "frame_start": 1,
             "frame_end": 4,
-            "chunk_size": 2,
             "out_dir": out_dir,
         });
         if let Some(obj) = extra_params.as_object() {

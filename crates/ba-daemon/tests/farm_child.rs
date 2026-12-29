@@ -153,13 +153,22 @@ fn desktop_process_even_with_a_valid_probe_is_refused_before_blender_init() {
     let (reader, mut writer) = std::io::pipe().unwrap();
     ba_protocol::write_frame(&mut writer, &reference_task()).unwrap();
     drop(writer);
-    let result = std::process::Command::new(daemon_bin())
+    let mut child = std::process::Command::new(daemon_bin());
+    child
         .arg("--render-child")
         .current_dir(temp.path())
         .env_clear()
-        .stdin(reader)
-        .output()
-        .unwrap();
+        .stdin(reader);
+    #[cfg(target_os = "linux")]
+    {
+        // Desktop launches must reach the containment check, not fail layout discovery
+        // because clearing the environment hid the developer's Cycles installation.
+        let runtime = ba_daemon::cycles_runtime().unwrap();
+        child
+            .env("BA_CYCLES_WORKER", runtime.worker)
+            .env("OCIO", runtime.ocio_config);
+    }
+    let result = child.output().unwrap();
     let message = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{message}");
     assert!(

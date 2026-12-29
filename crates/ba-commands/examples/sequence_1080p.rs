@@ -43,7 +43,7 @@ fn main() {
     for (name, count) in [("warmup", 2), ("measured", n)] {
         let out = tmp.join(name);
         let request = json!({"out_dir":out, "frame_start":1,"frame_end":count,
-            "width":1920,"height":1080,"percentage":100,"samples":1,"chunk_size":4,"detail":true});
+            "width":1920,"height":1080,"percentage":100,"samples":1,"detail":true});
         let start = Instant::now();
         let result = registry
             .dispatch(

@@ -7354,10 +7354,9 @@ pub fn handle_sequence(
     render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
 }
 
-/// Adaptive default sequence chunk size (auto-sized from frame count; the farm
-/// scheduler further adapts per-lease slices from active workers and measured
-/// frame throughput). Never exposed as a user/agent CLI or MCP knob.
-fn auto_sequence_chunk_size(frame_count: usize) -> usize {
+/// Sequence chunk size shared by native CLI and daemon rendering. The farm
+/// scheduler further adapts per-lease slices to worker count and throughput.
+pub fn auto_sequence_chunk_size(frame_count: usize) -> usize {
     match frame_count {
         0..=1 => 1,
         2..=8 => 4,

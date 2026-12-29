@@ -200,7 +200,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     // A sequence that darkens from frame 2 on: per-frame stats, no verdicts.
     let seq = ok(
         "render.sequence",
-        json!({"frame_start": 1, "frame_end": 3, "chunk_size": 2, "out_dir": dir.join("seq"),
+        json!({"frame_start": 1, "frame_end": 3, "out_dir": dir.join("seq"),
                "detail": true}),
     );
     no_warnings(&seq);
