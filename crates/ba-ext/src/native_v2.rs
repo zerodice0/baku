@@ -379,7 +379,11 @@ pub fn blood_entry_for_dir(root: &Path, manifest: &NativeExtManifest) -> Option<
 /// `dlclose`.
 pub fn probe_library_loadable(lib_path: &Path) -> Result<(), String> {
     let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        open_native_library(&canonical).map(drop)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
         // SAFETY: probes dynamic-linker loadability and eager symbol/version
@@ -3191,8 +3195,62 @@ impl BloodHooks {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type NativeLibrary = Arc<Library>;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type NativeLibrary = Library;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_native_library(path: &Path) -> Result<NativeLibrary, String> {
+    use std::io::{self, Seek};
+    use std::sync::LazyLock;
+
+    type Versions = BTreeMap<[u8; 32], NativeLibrary>;
+    static OPENED: LazyLock<Mutex<BTreeMap<PathBuf, Versions>>> = LazyLock::new(Mutex::default);
+
+    let mut source = fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut source).map_err(|err| err.to_string())?;
+    let digest = *hash.finalize().as_bytes();
+    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(library) = opened.get(path).and_then(|versions| versions.get(&digest)) {
+        return Ok(library.clone());
+    }
+
+    // A failed extension registration may be followed by an atomic replacement
+    // at the same path. dlopen would otherwise return the original pinned code.
+    // Give changed bytes a different pathname, keeping $ORIGIN and the reported
+    // library/asset paths based on the original location.
+    let staged = if opened.contains_key(path) {
+        let parent = path.parent().ok_or("library has no parent directory")?;
+        let mut copy = tempfile::Builder::new()
+            .prefix(&format!(".baku-native-{}-", blake3::Hash::from_bytes(digest)))
+            .tempfile_in(parent)
+            .map_err(|err| err.to_string())?;
+        source.rewind().map_err(|err| err.to_string())?;
+        io::copy(&mut source, &mut copy).map_err(|err| err.to_string())?;
+        Some(copy)
+    } else {
+        None
+    };
+    let load_path = staged.as_ref().map_or(path, |file| file.path());
+    // Blood registers pthread TLS destructors that can run after extension
+    // shutdown. Keep their code mapped even after the last registry drops.
+    let library = unsafe {
+        libloading::os::unix::Library::open(
+            Some(load_path),
+            libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+        )
+    }
+    .map(|library| Arc::new(Library::from(library)))
+    .map_err(|err| err.to_string())?;
+    opened.entry(path.to_owned()).or_default().insert(digest, library.clone());
+    Ok(library)
+}
+
 pub struct LoadedNativeExt {
-    _lib: Library,
+    _lib: NativeLibrary,
     ext_ctx: *mut c_void,
     shutdown: Option<BloodShutdownFn>,
     ops: Vec<BloodRegOp>,
@@ -3300,9 +3358,13 @@ impl LoadedNativeExt {
                 message: "the assets directory path is not valid UTF-8".to_owned(),
             });
         }
-        let lib = unsafe { Library::new(&canonical) }.map_err(|e| NativeExtError::LoadLibrary {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let opened = open_native_library(&canonical);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let opened = unsafe { Library::new(&canonical) }.map_err(|e| e.to_string());
+        let lib = opened.map_err(|message| NativeExtError::LoadLibrary {
             path: canonical.clone(),
-            message: e.to_string(),
+            message,
         })?;
 
         let hooks = BloodHooks {
@@ -3340,7 +3402,7 @@ impl LoadedNativeExt {
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn load_blood_v2(
-        lib: Library,
+        lib: NativeLibrary,
         canonical: PathBuf,
         root: PathBuf,
         assets_dir: PathBuf,

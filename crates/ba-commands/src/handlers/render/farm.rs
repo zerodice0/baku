@@ -12,13 +12,15 @@
 use super::super::{gpu, jobs};
 use super::{
     EncodeSettings, FrameCb, RgbaImage, TempDir, cancelled_render, encode_products,
-    exports_exr_passes, invalid, io_err, native_render_products, render_tiles_cb, rna_bool, rna_i32,
-    render_err, rna_str, scene_display_view, scene_exr_passes_override, unique_path, write_bytes,
+    exports_exr_passes, invalid, io_err, native_render_products, render_err, render_tiles_cb,
+    rna_bool, rna_i32, rna_str, scene_display_view, scene_exr_passes_override, unique_path,
+    write_bytes,
 };
 use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
 use crate::render_plan;
 use ba_core::dom::NativeEngine;
+use ba_protocol::farm::remote_run::{RemoteSceneMeta, RemoteScenePin};
 use ba_protocol::farm::{
     Calibration, Device, Outcome, Product, Recipe, RenderLane, Roster, RunSpec, Unit, Worker,
 };
@@ -30,8 +32,6 @@ use std::time::Instant;
 /// Smallest unit (in pixels) worth distributing: below it, staging and transfer cost more than
 /// the render.
 const MIN_FARM_UNIT_PIXELS: u64 = 16_384;
-/// Upper bound on one returned image, as the worker side allows.
-const MAX_RETURNED_BYTES: usize = 256 * 1024 * 1024;
 /// Native name of a sequence frame: render.sequence's `frame_####`.
 #[allow(dead_code)]
 const FRAME_STEM: &str = "frame_";
@@ -44,7 +44,7 @@ const TILE_CHUNK: u32 = 10;
 
 /// The Cycles backend the next render runs on, as the result reports it: the compute device the
 /// session resolved when the scene asks for the GPU and a device is switched on, else the CPU.
-fn effective_device(eng: &NativeEngine) -> Option<Device> {
+pub(crate) fn effective_device(eng: &NativeEngine) -> Option<Device> {
     if !super::cycles_uses_gpu(eng) {
         return Some(Device::Cpu);
     }
@@ -67,7 +67,7 @@ fn on_farm_frame(_frame: i32, _frames_done: i32, _total_frames: i32, _progress: 
 /// Render settings whose output is not one plain image at the recipe's size, or more than one
 /// file per frame: they stay on the ordinary local path, where Blender writes them as it does.
 /// A border that spans the whole frame does not crop or resize the output and is allowed.
-fn unsupported_scene(eng: &NativeEngine) -> Option<&'static str> {
+pub(crate) fn unsupported_scene(eng: &NativeEngine) -> Option<&'static str> {
     if rna_bool(eng, "scene.render.use_multiview") == Some(true) {
         return Some("multiview");
     }
@@ -87,7 +87,7 @@ fn sequence_png(depth: Option<&str>, mode: Option<&str>) -> Result<(), &'static 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SequencePng {
+pub(crate) struct SequencePng {
     depth: u8,
     color_type: u8,
     mode: &'static str,
@@ -117,7 +117,7 @@ fn sequence_png_profile(eng: &NativeEngine) -> Result<SequencePng, &'static str>
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SequenceProfile {
+pub(crate) enum SequenceProfile {
     Png(SequencePng),
     Exr {
         format: ba_frames::FrameFormat,
@@ -127,15 +127,67 @@ enum SequenceProfile {
 }
 
 impl SequenceProfile {
-    fn format(self) -> ba_frames::FrameFormat {
+    pub(crate) fn format(self) -> ba_frames::FrameFormat {
         match self {
             Self::Png(_) => ba_frames::FrameFormat::Png,
             Self::Exr { format, .. } => format,
         }
     }
+
+    pub(crate) fn color_mode(self) -> &'static str {
+        match self {
+            Self::Png(png) => png.mode,
+            Self::Exr { mode, .. } => mode,
+        }
+    }
+
+    pub(crate) fn color_depth(self) -> &'static str {
+        match self {
+            Self::Png(png) => {
+                if png.depth == 16 {
+                    "16"
+                } else {
+                    "8"
+                }
+            }
+            Self::Exr { depth, .. } => depth,
+        }
+    }
 }
 
-fn sequence_profile(eng: &NativeEngine) -> Result<SequenceProfile, &'static str> {
+pub(super) fn sequence_profile_from_meta(
+    meta: &RemoteSceneMeta,
+) -> Result<SequenceProfile, &'static str> {
+    if meta.is_exr() {
+        let format = if meta.is_multilayer_exr() {
+            ba_frames::FrameFormat::OpenExrMultilayer
+        } else {
+            ba_frames::FrameFormat::OpenExr
+        };
+        let depth = if meta.color_depth == "16" { "16" } else { "32" };
+        let mode = match meta.color_mode.as_str() {
+            "BW" => "BW",
+            "RGB" => "RGB",
+            _ => "RGBA",
+        };
+        return Ok(SequenceProfile::Exr {
+            format,
+            depth,
+            mode,
+        });
+    }
+    if meta.file_format != "PNG" {
+        return Err("png_settings");
+    }
+    sequence_png(Some(meta.color_depth.as_str()), Some(meta.color_mode.as_str()))?;
+    Ok(SequenceProfile::Png(SequencePng {
+        depth: if meta.color_depth == "16" { 16 } else { 8 },
+        color_type: if meta.color_mode == "RGBA" { 6 } else { 2 },
+        mode: if meta.color_mode == "RGBA" { "RGBA" } else { "RGB" },
+    }))
+}
+
+pub(crate) fn sequence_profile(eng: &NativeEngine) -> Result<SequenceProfile, &'static str> {
     let fmt = rna_str(eng, "scene.render.image_settings.file_format");
     match fmt.as_deref() {
         Some("OPEN_EXR") | Some("OPEN_EXR_MULTILAYER") => {
@@ -417,20 +469,28 @@ pub(crate) struct FarmLane<'a> {
     expected: Option<SequenceProfile>,
     frames: Vec<i32>,
     dir: PathBuf,
+    /// When set (`render.sequence`), every verified frame is immediately
+    /// committed atomically (`frame_NNNN.ext.part` -> rename) into this final
+    /// `--out_dir` so zero verified frames are ever lost on cancel or failure.
+    live_out_dir: Option<PathBuf>,
     elapsed_ms: Vec<u64>,
     staged: Vec<bool>,
     committed: i32,
     /// Whether this actor's lane rendered at least one unit here (the home GPU is only "warm"
     /// if it did).
     rendered_here: bool,
+    /// Hard guard preventing any local Home render on remote-only / `--cloud-only` runs.
+    forbid_local: bool,
 }
 
 impl<'a> FarmLane<'a> {
-    fn new(
+    fn from_parts(
         eng: &'a mut NativeEngine,
         recipe: Recipe,
         frames: Vec<i32>,
         dir: PathBuf,
+        expected: Option<SequenceProfile>,
+        forbid_local: bool,
     ) -> Result<Self, CommandError> {
         let Some(dims) = recipe.dimensions() else {
             return Err(invalid(
@@ -448,6 +508,30 @@ impl<'a> FarmLane<'a> {
                 "Check free space in the session scratch directory.",
             )
         })?;
+        let count = frames.len();
+        Ok(Self {
+            bundle: None,
+            eng,
+            recipe,
+            dims,
+            expected,
+            frames,
+            dir,
+            live_out_dir: None,
+            elapsed_ms: vec![0; count],
+            staged: vec![false; count],
+            committed: 0,
+            rendered_here: false,
+            forbid_local,
+        })
+    }
+
+    fn new(
+        eng: &'a mut NativeEngine,
+        recipe: Recipe,
+        frames: Vec<i32>,
+        dir: PathBuf,
+    ) -> Result<Self, CommandError> {
         let expected = if recipe.product == Product::Sequence {
             Some(sequence_profile(eng).map_err(|_| {
                 invalid(
@@ -458,20 +542,27 @@ impl<'a> FarmLane<'a> {
         } else {
             None
         };
-        let count = frames.len();
-        Ok(Self {
-            bundle: None,
-            eng,
-            recipe,
-            dims,
-            expected,
-            frames,
-            dir,
-            elapsed_ms: vec![0; count],
-            staged: vec![false; count],
-            committed: 0,
-            rendered_here: false,
-        })
+        Self::from_parts(eng, recipe, frames, dir, expected, false)
+    }
+
+    fn from_meta(
+        eng: &'a mut NativeEngine,
+        recipe: Recipe,
+        frames: Vec<i32>,
+        dir: PathBuf,
+        meta: &RemoteSceneMeta,
+    ) -> Result<Self, CommandError> {
+        let expected = if recipe.product == Product::Sequence {
+            Some(sequence_profile_from_meta(meta).map_err(|_| {
+                invalid(
+                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output, or OPEN_EXR / OPEN_EXR_MULTILAYER",
+                    "Select RGB or RGBA with 8- or 16-bit depth for PNG, or choose OPEN_EXR / OPEN_EXR_MULTILAYER.",
+                )
+            })?)
+        } else {
+            None
+        };
+        Self::from_parts(eng, recipe, frames, dir, expected, true)
     }
 
     /// The ordinal this run holds for `unit`, refusing anything it does not expect.
@@ -501,16 +592,11 @@ impl<'a> FarmLane<'a> {
 
     /// Check `bytes` and stage it as the unit's image. Only checked bytes are staged.
     fn stage(&mut self, ordinal: usize, bytes: &[u8]) -> Result<(), CommandError> {
-        if bytes.len() > MAX_RETURNED_BYTES {
+        if bytes.is_empty() {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                format!(
-                    "A farm result is {} bytes, above the {} byte cap",
-                    bytes.len(),
-                    MAX_RETURNED_BYTES
-                ),
-            )
-            .with_hint("Lower the resolution or render the frames locally."));
+                "A farm result is empty (0 bytes)",
+            ));
         }
         match self.expected {
             Some(SequenceProfile::Exr { format, .. }) => {
@@ -577,10 +663,17 @@ impl<'a> FarmLane<'a> {
             &self.dir.join(format!("{ordinal:010}.{}", self.ext())),
             bytes,
         )?;
+        if let Some(out_dir) = &self.live_out_dir {
+            let format = self
+                .expected
+                .map_or(ba_frames::FrameFormat::Png, |p| p.format());
+            commit_frame_atomic(out_dir, self.frames[ordinal], format, bytes)?;
+        }
         self.staged[ordinal] = true;
         Ok(())
     }
 
+    #[cfg(test)]
     fn read(&self, ordinal: usize) -> Result<Vec<u8>, CommandError> {
         let path = self.dir.join(format!("{ordinal:010}.{}", self.ext()));
         std::fs::read(&path).map_err(|e| {
@@ -593,10 +686,6 @@ impl<'a> FarmLane<'a> {
                 "Check free space in the session scratch directory.",
             )
         })
-    }
-
-    fn elapsed(&self) -> &[u64] {
-        &self.elapsed_ms
     }
 
     /// Every unit of the run was staged and checked; nothing else may be published.
@@ -632,6 +721,13 @@ impl RenderLane for FarmLane<'_> {
     /// Render one unit here. The unit's scratch directory is freshly created under the run's
     /// private staging directory, so a stale file can never count as this unit's output.
     fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError> {
+        if self.forbid_local {
+            return Err(cloud_only_error(
+                "local_render_forbidden",
+                Some("local Home rendering is forbidden for remote-only/cloud-only runs"),
+                Some(self.recipe.device),
+            ));
+        }
         let ordinal = self.index(&unit)?;
         if jobs::is_cancelled() {
             return Err(cancelled_render());
@@ -704,7 +800,7 @@ impl RenderLane for FarmLane<'_> {
 
 /// Per-invocation receipt: never infer a job's reason from a shared broker snapshot.
 #[derive(Default)]
-pub(super) struct Report {
+pub(crate) struct Report {
     pub warnings: Vec<String>,
     pub ineligibility: Option<serde_json::Value>,
 }
@@ -767,18 +863,31 @@ fn stay_local(session: &str, reason: &'static str, report: &mut Report) {
 /// A single checked export for a take. ba_frames still owns cache lookup,
 /// run splitting, repair and verification. The broker sees the entire pending
 /// list once per attempt, even if the public chunk cap is one.
+pub(super) enum SequenceScene {
+    Local(Bundle),
+    Remote(Box<RemoteScenePin>),
+}
+
 pub(super) struct SequenceFarm {
     pub worker: Option<Worker>,
-    pub scene: Bundle,
+    pub scene: SequenceScene,
     recipe: Recipe,
     format: ba_frames::FrameFormat,
     session: String,
     stage: TempDir,
+    /// Optional final `--out_dir` where verified frames are atomically
+    /// streamed as soon as they arrive so cancellation/failure never loses work.
+    pub live_out_dir: Option<PathBuf>,
     pub audio: Option<PathBuf>,
     batch: Option<Batch>,
     pub mixed: bool,
     pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
+    /// Captured before `Client::run` consumes the one-shot thread-local cloud permit.
+    pub skip_home: bool,
+    wait_for_worker: bool,
+    wait_ticket: Option<WaitTicket>,
+    extensions: ba_protocol::farm::ext::ExtRunSpec,
 }
 
 struct Batch {
@@ -787,9 +896,132 @@ struct Batch {
     elapsed_ms: Vec<u64>,
 }
 
+/// Packed binary resume sidecar (`BARS0001`, zero JSON) written into `out_dir`
+/// only when a sequence farm run exits with partial verified frames, and deleted
+/// on full completion. Allows an interrupted run to skip already-committed
+/// verified frames cleanly on retry while invalidating automatically whenever
+/// the scene, recipe, or format changes.
+const RESUME_SIDECAR: &str = ".baku-farm-resume.bin";
+const RESUME_MAGIC: &[u8; 8] = b"BARS0001";
+
+fn atomic_write_file(dir: &Path, dst: &Path, bytes: &[u8]) -> Result<(), CommandError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    std::fs::create_dir_all(dir).map_err(|e| {
+        io_err(
+            format!("Could not create output directory {}: {e}", dir.display()),
+            "Check output directory permissions and free space.",
+        )
+    })?;
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frame.bin");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!(".{name}.part.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&part, dst)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(io_err(
+            format!("Could not commit verified frame {}: {e}", dst.display()),
+            "Check output directory permissions and free space.",
+        ));
+    }
+    Ok(())
+}
+
+fn commit_frame_atomic(
+    out_dir: &Path,
+    frame: i32,
+    format: ba_frames::FrameFormat,
+    bytes: &[u8],
+) -> Result<(), CommandError> {
+    let dst = ba_frames::path_for(out_dir, frame, format);
+    atomic_write_file(out_dir, &dst, bytes)
+}
+
+fn resume_key(
+    scene_bytes: Option<&[u8]>,
+    pin: Option<&RemoteScenePin>,
+    recipe: Recipe,
+    format: ba_frames::FrameFormat,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(RESUME_MAGIC);
+    match (scene_bytes, pin) {
+        (Some(bytes), _) => {
+            h.update(b"local");
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(blake3::hash(bytes).as_bytes());
+        }
+        (None, Some(pin)) => {
+            h.update(b"remote");
+            h.update(&pin.manifest_sha256);
+            h.update(&pin.logical_bytes.to_le_bytes());
+        }
+        (None, None) => {
+            h.update(b"empty");
+        }
+    }
+    h.update(&recipe.width.to_le_bytes());
+    h.update(&recipe.height.to_le_bytes());
+    h.update(&recipe.percentage.to_le_bytes());
+    h.update(&recipe.samples.to_le_bytes());
+    h.update(recipe.device.backend().as_bytes());
+    h.update(format.extension().as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn save_resume_sidecar(out_dir: &Path, key: &[u8; 32], frames: &[i32]) {
+    if frames.is_empty() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(8 + 32 + 4 + frames.len() * 4);
+    buf.extend_from_slice(RESUME_MAGIC);
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for &f in frames {
+        buf.extend_from_slice(&f.to_le_bytes());
+    }
+    let _ = atomic_write_file(out_dir, &out_dir.join(RESUME_SIDECAR), &buf);
+}
+
+fn load_resume_sidecar(out_dir: &Path, expected_key: &[u8; 32]) -> std::collections::BTreeSet<i32> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(bytes) = std::fs::read(out_dir.join(RESUME_SIDECAR)) else {
+        return out;
+    };
+    if bytes.len() < 44 || &bytes[0..8] != RESUME_MAGIC || &bytes[8..40] != expected_key {
+        return out;
+    }
+    let count = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    if bytes.len() != 44 + count.saturating_mul(4) {
+        return out;
+    }
+    for &chunk in bytes[44..].as_chunks::<4>().0 {
+        out.insert(i32::from_le_bytes(chunk));
+    }
+    out
+}
+
+fn clear_resume_sidecar(out_dir: &Path) {
+    let _ = std::fs::remove_file(out_dir.join(RESUME_SIDECAR));
+}
+
 impl SequenceFarm {
     pub fn directory(&self) -> &Path {
         self.stage.path()
+    }
+
+    pub fn set_live_out_dir(&mut self, dir: &Path) {
+        self.live_out_dir = Some(dir.to_path_buf());
     }
 
     pub fn publish(
@@ -852,6 +1084,7 @@ impl SequenceFarm {
                 )
             }
         })?;
+        clear_resume_sidecar(dir);
         crate::render_plan::published()
     }
 
@@ -864,47 +1097,73 @@ impl SequenceFarm {
         report: &mut Report,
     ) -> Result<(), CommandError> {
         self.batch = None;
-        let skip_home = render_plan::skip_home();
-        if self.worker.is_none() && !skip_home && missing.len() < 2 {
+        let skip_home = self.skip_home || render_plan::skip_home();
+        self.skip_home = skip_home;
+        let is_remote = matches!(&self.scene, SequenceScene::Remote(_));
+        if self.worker.is_none() && !skip_home && missing.len() < 2 && !is_remote {
             stay_local(&self.session, "single_frame", report);
             self.rendered_here = true;
             return Ok(());
         }
-        let stage = TempDir(unique_path(self.directory(), "pending"));
-        let mut lane = FarmLane::new(eng, self.recipe, missing, stage.path().to_owned())?;
-        lane.bundle = Some(&self.scene);
-        let spec = RunSpec {
-            worker: self.worker.as_ref().map(|w| w.id.clone()),
-            calibration,
-            session: self.session.clone(),
-            job: jobs::current_job_id(),
-            recipe: self.recipe,
-            frames: lane.frames.clone(),
-            chunk_size: chunk_size as u32,
-        };
-        let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane).map_err(|e| {
-            if self.worker.is_none() || e.code == ErrorCode::JobCancelled {
-                return e;
-            }
-            worker_error(
-                e.details
-                    .unwrap_or_else(|| json!({"reason":"worker_unavailable"})),
-            )
-        })?;
-        if self.worker.is_none() && matches!(outcome, Outcome::Mixed(_)) {
-            self.provenance = ba_frames::Provenance::Mixed;
-        }
-        match outcome {
-            Outcome::Local(reason) if self.worker.is_some() => {
-                return Err(worker_error(json!({"reason":reason})));
-            }
-            Outcome::HomeOnly(detail) if self.worker.is_some() => return Err(worker_error(detail)),
-            Outcome::Local(reason) => {
+        let pinned_id = self.worker.as_ref().map(|w| w.id.clone());
+        let completed = match match &self.scene {
+            SequenceScene::Local(bundle) => run_with_worker_retry(
+                eng,
+                self.stage.path(),
+                self.live_out_dir.as_deref(),
+                self.format,
+                self.recipe,
+                &missing,
+                chunk_size as u32,
+                calibration,
+                &self.session,
+                pinned_id.as_deref(),
+                skip_home,
+                self.wait_for_worker,
+                self.wait_ticket.as_mut(),
+                &self.extensions,
+                Some(&bundle.bytes[..]),
+                Some(bundle),
+                None,
+            ),
+            SequenceScene::Remote(pin) => run_with_worker_retry(
+                eng,
+                self.stage.path(),
+                self.live_out_dir.as_deref(),
+                self.format,
+                self.recipe,
+                &missing,
+                chunk_size as u32,
+                calibration,
+                &self.session,
+                pinned_id.as_deref(),
+                skip_home,
+                self.wait_for_worker,
+                self.wait_ticket.as_mut(),
+                &self.extensions,
+                None,
+                None,
+                Some(pin.as_ref()),
+            ),
+        }? {
+            DispatchResult::Local(reason) => {
+                self.wait_ticket.take();
                 render_plan::local_only(&self.session, reason);
                 report.local(reason, render_plan::local_warning(reason));
                 self.rendered_here = true;
                 return Ok(());
             }
+            DispatchResult::Completed(done) => {
+                // Release the FIFO ticket as soon as all remote frames are
+                // verified so the next waiter does not wait on local publish/mux.
+                self.wait_ticket.take();
+                done
+            }
+        };
+        if self.worker.is_none() && matches!(completed.outcome, Outcome::Mixed(_)) {
+            self.provenance = ba_frames::Provenance::Mixed;
+        }
+        match completed.outcome {
             Outcome::Complete => {}
             Outcome::Mixed(device) if self.worker.is_some() => {
                 // A different native profile rendered the entire take. Report
@@ -930,19 +1189,18 @@ impl SequenceFarm {
             Outcome::Mixed(other) => {
                 report.warnings.push(format!(
                     "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
-                    self.recipe.device.backend(),other.backend()));
+                    self.recipe.device.backend(),
+                    other.backend()
+                ));
                 self.mixed = true;
             }
+            Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
         }
-        lane.verify_all()?;
-        if jobs::is_cancelled() {
-            return Err(cancelled_render());
-        }
-        self.rendered_here |= lane.rendered_here;
+        self.rendered_here |= completed.rendered_here;
         self.batch = Some(Batch {
-            stage,
-            frames: lane.frames,
-            elapsed_ms: lane.elapsed_ms,
+            stage: completed.stage,
+            frames: missing,
+            elapsed_ms: completed.elapsed_ms,
         });
         Ok(())
     }
@@ -970,16 +1228,1345 @@ impl SequenceFarm {
         }
         Ok(Some(times))
     }
+
+    /// Copy the single verified frame at `frame` directly to `dest`.
+    fn supply_single(&self, frame: i32, dest: &Path) -> Result<Option<f64>, CommandError> {
+        let Some(batch) = &self.batch else {
+            return Ok(None);
+        };
+        let index = batch.frames.binary_search(&frame).map_err(|_| {
+            io_err(
+                format!("frame {frame} outside the pending farm plan"),
+                "Retry the farm render.",
+            )
+        })?;
+        let src = batch
+            .stage
+            .path()
+            .join(format!("{index:010}.{}", self.format.extension()));
+        std::fs::copy(&src, dest).map_err(|e| {
+            io_err(
+                format!("Could not stage the farm render to {}: {e}", dest.display()),
+                "Check that the output directory is writable and has free space.",
+            )
+        })?;
+        Ok(Some(batch.elapsed_ms[index] as f64))
+    }
+}
+
+/// Completed single-still farm dispatch for `render.frame`.
+pub(super) struct FrameFarmResult {
+    pub render_ms: f64,
+    pub device: Option<String>,
+    pub rendered_here: bool,
+}
+
+/// Dispatch one still frame through the exact same `prepare_sequence` +
+/// `SequenceFarm::dispatch` pipeline (single-upload + P2P scene & extension
+/// sharing) used by `render.sequence`.
+///
+/// Returns `Ok(None)` only when `selector` explicitly names `home`/`local`
+/// (or neither `selector` nor `use_farm` requested remote dispatch).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_frame(
+    ctx: &mut CommandContext<'_>,
+    frame: i32,
+    resolution: [i32; 3],
+    samples: Option<i32>,
+    selector: Option<&str>,
+    use_farm: bool,
+    wait_for_worker: bool,
+    calibration: Calibration,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    dest: &Path,
+    report: &mut Report,
+) -> Result<Option<FrameFarmResult>, CommandError> {
+    let skip_home = render_plan::skip_home();
+    let active_remote = ctx.state.active_remote_scene(ctx.engine).cloned();
+    let chosen_id: Option<String>;
+    let effective_selector = match selector {
+        Some(sel) if ba_protocol::farm::is_home(sel) => {
+            if let Some(pin) = &active_remote {
+                return Err(remote_only_local_error(&ctx.state.session_id, pin));
+            }
+            return Ok(None);
+        }
+        Some(sel) => Some(sel),
+        None if active_remote.is_some() && !use_farm && !skip_home => {
+            if !ctx.config.farm {
+                return Err(remote_only_local_error(
+                    &ctx.state.session_id,
+                    active_remote.as_ref().unwrap(),
+                ));
+            }
+            None
+        }
+        None if !use_farm && !skip_home => return Ok(None),
+        None if skip_home => None,
+        None => {
+            let preferred = effective_device(ctx.engine);
+            let mut waiter = WorkerWaiter::new();
+            let picked_id = loop {
+                if jobs::is_cancelled() {
+                    return Err(cancelled_render());
+                }
+                let peers = roster()
+                    .map_err(|reason| Roster::default().error(json!({"reason": reason})))?;
+                if !ctx.config.farm {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                let idle: Vec<&Worker> = peers
+                    .workers
+                    .iter()
+                    .filter(|w| w.state == "idle")
+                    .collect();
+                if let Some(picked) = idle
+                    .iter()
+                    .copied()
+                    .find(|w| Some(w.device) == preferred)
+                    .or_else(|| idle.iter().copied().find(|w| w.device != Device::Cpu))
+                    .or_else(|| idle.first().copied())
+                {
+                    break picked.id.clone();
+                }
+                let any_busy = peers
+                    .workers
+                    .iter()
+                    .any(|w| is_transient_worker_state(&w.state));
+                if !any_busy {
+                    return Err(peers.error(json!({"reason": "worker_unavailable"})));
+                }
+                if !wait_for_worker {
+                    return Err(peers.error(json!({"reason": "worker_busy"})));
+                }
+                waiter.step()?;
+            };
+            chosen_id = Some(picked_id);
+            chosen_id.as_deref()
+        }
+    };
+    let Some(mut farm) = prepare_sequence(
+        ctx,
+        &[frame],
+        resolution,
+        samples,
+        None,
+        effective_selector,
+        wait_for_worker,
+        ext_sources,
+        bake_actors,
+        report,
+    )?
+    else {
+        if skip_home {
+            let reason = report
+                .ineligibility
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .unwrap_or("worker_unavailable");
+            return Err(cloud_only_error(reason, None, effective_device(ctx.engine)));
+        }
+        return Err(worker_error(
+            report
+                .ineligibility
+                .clone()
+                .unwrap_or_else(|| json!({"reason": "worker_unavailable"})),
+        ));
+    };
+    farm.dispatch(ctx.engine, vec![frame], 1, calibration, report)?;
+    let Some(render_ms) = farm.supply_single(frame, dest)? else {
+        if skip_home {
+            let reason = report
+                .ineligibility
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .unwrap_or("worker_unavailable");
+            return Err(cloud_only_error(reason, None, Some(farm.recipe.device)));
+        }
+        return Err(worker_error(
+            report
+                .ineligibility
+                .clone()
+                .unwrap_or_else(|| json!({"reason": "worker_unavailable"})),
+        ));
+    };
+    let device = farm.worker.as_ref().map(|w| w.device.backend().to_owned());
+    Ok(Some(FrameFarmResult {
+        render_ms,
+        device,
+        rendered_here: farm.rendered_here,
+    }))
 }
 
 fn roster() -> Result<Roster, &'static str> {
-    render_plan::with_client(|c| c.roster()).unwrap_or(Err("broker_unavailable"))
+    roster_for(None)
 }
 
-fn worker_error(detail: serde_json::Value) -> CommandError {
+fn roster_for(waiter: Option<[u8; 16]>) -> Result<Roster, &'static str> {
+    render_plan::with_client(|c| c.roster_for(waiter)).unwrap_or(Err("broker_unavailable"))
+}
+
+/// RAII FIFO admission ticket for a single pinned `--worker` invocation.
+/// Kept alive across `resolve_worker_waiting`, scene sealing, and all
+/// mid-batch preemption retries so the oldest waiting caller is strictly
+/// admitted first; dropped (and withdrawn on Home) immediately on completion,
+/// error, or cancellation.
+struct WaitTicket {
+    id: [u8; 16],
+    worker_id: Option<String>,
+}
+
+impl WaitTicket {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mut h = blake3::Hasher::new();
+        h.update(b"baku/farm/waiter/1");
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let digest = h.finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest.as_bytes()[..16]);
+        Self {
+            id,
+            worker_id: None,
+        }
+    }
+
+    fn refresh(&mut self, worker_id: &str) -> Result<usize, &'static str> {
+        if self.worker_id.as_deref() != Some(worker_id) {
+            if let Some(prev) = self.worker_id.take() {
+                render_plan::with_client(|c| c.release_worker_waiter(&prev, self.id));
+            }
+            self.worker_id = Some(worker_id.to_owned());
+        }
+        render_plan::with_client(|c| c.queue_worker(worker_id, self.id)).unwrap_or(Ok(0))
+    }
+}
+
+impl Drop for WaitTicket {
+    fn drop(&mut self) {
+        if let Some(worker_id) = self.worker_id.take() {
+            render_plan::with_client(|c| c.release_worker_waiter(&worker_id, self.id));
+        }
+    }
+}
+
+pub(super) fn worker_error(detail: serde_json::Value) -> CommandError {
     roster().unwrap_or_default().error(detail)
 }
 
+/// Fail-fast, actionable refusal for `--cloud-only` (`skip_home`) runs whenever
+/// no compatible cloud worker can execute the render. Never falls back to Home.
+pub(super) fn cloud_only_error(
+    reason: &str,
+    detail: Option<&str>,
+    requested: Option<Device>,
+) -> CommandError {
+    const PREFIX: &str = "cloud-only render refused: ";
+    let message = if let Some(d) = detail.filter(|s| !s.is_empty()) {
+        if d.starts_with(PREFIX) {
+            d.to_owned()
+        } else {
+            format!("{PREFIX}{d}")
+        }
+    } else {
+        match reason {
+            "no_compatible_worker" => match requested {
+                Some(Device::Cpu) => {
+                    format!(
+                        "{PREFIX}no compatible cloud worker (scene requested CPU; if targeting a GPU cloud worker, pass --device GPU)"
+                    )
+                }
+                Some(dev) => {
+                    format!(
+                        "{PREFIX}no compatible cloud worker for requested {} device",
+                        dev.backend()
+                    )
+                }
+                None => format!("{PREFIX}no compatible cloud worker"),
+            },
+            "farm_disabled" => format!("{PREFIX}farm rendering is disabled in session config"),
+            "broker_offline" | "broker_unavailable" => {
+                format!("{PREFIX}Home farm broker is unavailable ({reason})")
+            }
+            "session_not_granted" => {
+                format!("{PREFIX}no active cloud permit or session grant ({reason})")
+            }
+            "worker_unavailable" | "worker_offline" | "worker_busy" => {
+                format!("{PREFIX}no compatible cloud worker is available ({reason})")
+            }
+            "scene_unavailable" => {
+                format!("{PREFIX}scene could not be sealed for cloud rendering")
+            }
+            "not_cycles" => {
+                format!("{PREFIX}only Cycles renders can run on cloud workers (not_cycles)")
+            }
+            "unknown_device" => {
+                format!("{PREFIX}the Cycles compute backend could not be identified (unknown_device)")
+            }
+            "local_render_forbidden" => {
+                format!("{PREFIX}local Home rendering is forbidden when --cloud-only is set")
+            }
+            _ => {
+                let raw = render_plan::skip_warning(reason);
+                let stripped = raw.strip_prefix("Rendered locally: ").unwrap_or(&raw);
+                format!("{PREFIX}{stripped} ({reason})")
+            }
+        }
+    };
+    let hint = match reason {
+        "no_compatible_worker" if requested == Some(Device::Cpu) => {
+            "Pass --device GPU (or set scene.cycles.device = 'GPU') for GPU cloud workers, or check `ba status` for worker compatibility."
+        }
+        "not_cycles" => {
+            "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES for cloud-only renders."
+        }
+        "farm_disabled" => "Enable farm rendering in config before running with --cloud-only.",
+        _ => {
+            "Local fallback is disabled by --cloud-only. Check `ba status` and fix the reported issue, or omit --cloud-only to allow local rendering."
+        }
+    };
+    let mut details = json!({ "reason": reason });
+    if let Some(d) = detail.filter(|s| !s.is_empty()) {
+        details["detail"] = json!(d);
+    }
+    CommandError::new(ErrorCode::InvalidState, message)
+        .with_hint(hint)
+        .with_details(details)
+}
+
+fn is_transient_worker_state(state: &str) -> bool {
+    matches!(
+        state,
+        "rendering" | "staging" | "reserved" | "yielded" | "warming" | "calibrating" | "reconnecting"
+    )
+}
+
+fn is_retryable_worker_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "worker_busy"
+            | "local_priority"
+            | "warming"
+            | "broker_busy"
+            | "worker_offline"
+            | "broker_offline"
+            | "daemon_restarting"
+    )
+}
+
+struct VerifiedBatch {
+    stage: TempDir,
+    elapsed_ms: Vec<u64>,
+    rendered_here: bool,
+    outcome: Outcome,
+}
+
+enum DispatchResult {
+    Completed(VerifiedBatch),
+    Local(&'static str),
+}
+
+/// Move every verified unit staged during one attempt into the persistent
+/// `batch_dir` at its original index so subsequent retries after `worker_busy`
+/// or `local_priority` only request the still-missing frames.
+fn harvest_verified_frames(
+    lane: &FarmLane<'_>,
+    remaining_indices: &[usize],
+    batch_dir: &Path,
+    done: &mut [bool],
+    elapsed_ms: &mut [u64],
+) -> Result<(), CommandError> {
+    let ext = lane.ext();
+    for (attempt_ord, &orig_idx) in remaining_indices.iter().enumerate() {
+        if !lane.staged[attempt_ord] || done[orig_idx] {
+            continue;
+        }
+        let src = lane.dir.join(format!("{attempt_ord:010}.{ext}"));
+        let dst = batch_dir.join(format!("{orig_idx:010}.{ext}"));
+        if std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).map_err(|e| {
+                io_err(
+                    format!(
+                        "Could not preserve verified farm frame {}: {e}",
+                        dst.display()
+                    ),
+                    "Check free space in the session scratch directory.",
+                )
+            })?;
+        }
+        done[orig_idx] = true;
+        elapsed_ms[orig_idx] = lane.elapsed_ms[attempt_ord];
+    }
+    Ok(())
+}
+
+/// Decide whether a pinned-worker refusal should wait & retry or fail fast with
+/// its exact unredacted reason (`worker_busy`, `local_priority`, etc.).
+fn pinned_retry_or_error(
+    worker_id: &str,
+    detail: serde_json::Value,
+    wait_for_worker: bool,
+    all_done: bool,
+    waiter: &mut WorkerWaiter,
+    mut ticket: Option<&mut WaitTicket>,
+) -> Result<bool, CommandError> {
+    let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+    let waiter_id = ticket.as_deref().map(|t| t.id);
+    let transient_race = matches!(reason, "no_compatible_worker" | "worker_unavailable")
+        .then(|| pinned_worker_transient_status(worker_id, waiter_id))
+        .flatten();
+    if wait_for_worker && (is_retryable_worker_reason(reason) || transient_race.is_some()) {
+        if all_done {
+            return Ok(true);
+        }
+        if let Some(t) = ticket.as_deref_mut() {
+            // Refresh immediately on preemption so our original head-of-line
+            // FIFO position stays live across the backoff step.
+            let _ = t.refresh(worker_id);
+        }
+        waiter.step()?;
+        wait_for_pinned_worker_idle(worker_id, waiter, ticket)?;
+        waiter.reset();
+        return Ok(false);
+    }
+    if let Some(transient_reason) = transient_race {
+        return Err(worker_error(
+            json!({"reason": transient_reason, "worker": worker_id}),
+        ));
+    }
+    Err(worker_error(detail))
+}
+
+/// Shared farm dispatch loop for `render.sequence`, `render.frame`, and
+/// `render.contact_sheet`. Enforces strict zero-local-fallback for pinned
+/// `--worker <remote>` and `--cloud-only` (`skip_home`) runs, waits politely
+/// and retries on transient `worker_busy` / `local_priority` / `warming` /
+/// `broker_busy` (unless `wait_for_worker` is false), and preserves any
+/// already-verified frames across retries.
+#[allow(clippy::too_many_arguments)]
+fn run_with_worker_retry(
+    eng: &mut NativeEngine,
+    parent_dir: &Path,
+    live_out_dir: Option<&Path>,
+    format: ba_frames::FrameFormat,
+    recipe: Recipe,
+    frames: &[i32],
+    chunk_size: u32,
+    calibration: Calibration,
+    session: &str,
+    pinned_id: Option<&str>,
+    skip_home: bool,
+    wait_for_worker: bool,
+    mut ticket: Option<&mut WaitTicket>,
+    extensions: &ba_protocol::farm::ext::ExtRunSpec,
+    scene_bytes: Option<&[u8]>,
+    bundle: Option<&Bundle>,
+    pin: Option<&RemoteScenePin>,
+) -> Result<DispatchResult, CommandError> {
+    let forbid_local = skip_home || pinned_id.is_some() || pin.is_some();
+    let batch_stage = TempDir(unique_path(parent_dir, "pending"));
+    std::fs::create_dir_all(batch_stage.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm frames: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    let mut done = vec![false; frames.len()];
+    let mut elapsed_ms = vec![0u64; frames.len()];
+    let mut rendered_here = false;
+    let mut waiter = WorkerWaiter::new();
+    let rkey = resume_key(scene_bytes, pin, recipe, format);
+    // Resume cleanly from any previously committed verified frames matching
+    // this exact scene + recipe + format in `live_out_dir`.
+    if let Some(out_dir) = live_out_dir {
+        let resumable = load_resume_sidecar(out_dir, &rkey);
+        if !resumable.is_empty()
+            && let Some(dims) = recipe.dimensions()
+        {
+            for (idx, &frame) in frames.iter().enumerate() {
+                if !resumable.contains(&frame) {
+                    continue;
+                }
+                let path = ba_frames::path_for(out_dir, frame, format);
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let valid = if format.is_exr() {
+                    render_plan::checked_exr(
+                        &bytes,
+                        dims,
+                        format == ba_frames::FrameFormat::OpenExrMultilayer,
+                    )
+                    .is_ok()
+                } else {
+                    render_plan::checked_png(&bytes, dims).is_ok()
+                };
+                if valid {
+                    let dst = batch_stage
+                        .path()
+                        .join(format!("{idx:010}.{}", format.extension()));
+                    if std::fs::write(&dst, &bytes).is_ok() {
+                        done[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    let persist_partial = |done: &[bool]| {
+        if let Some(out_dir) = live_out_dir {
+            let committed: Vec<i32> = frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| done[i].then_some(f))
+                .collect();
+            save_resume_sidecar(out_dir, &rkey, &committed);
+        }
+    };
+    loop {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let remaining_indices: Vec<usize> = (0..frames.len()).filter(|&i| !done[i]).collect();
+        if remaining_indices.is_empty() {
+            return Ok(DispatchResult::Completed(VerifiedBatch {
+                stage: batch_stage,
+                elapsed_ms,
+                rendered_here,
+                outcome: Outcome::Complete,
+            }));
+        }
+        let remaining_frames: Vec<i32> = remaining_indices.iter().map(|&i| frames[i]).collect();
+        let attempt_stage = TempDir(unique_path(parent_dir, "attempt"));
+        let mut lane = match pin {
+            Some(pin) => FarmLane::from_meta(
+                eng,
+                recipe,
+                remaining_frames,
+                attempt_stage.path().to_owned(),
+                &pin.meta,
+            )?,
+            None => FarmLane::new(
+                eng,
+                recipe,
+                remaining_frames,
+                attempt_stage.path().to_owned(),
+            )?,
+        };
+        lane.bundle = bundle;
+        lane.forbid_local = forbid_local;
+        lane.live_out_dir = live_out_dir.map(Path::to_path_buf);
+        let spec = RunSpec {
+            worker: pinned_id.map(str::to_owned),
+            calibration,
+            session: session.to_owned(),
+            job: jobs::current_job_id(),
+            recipe,
+            frames: lane.frames.clone(),
+            chunk_size,
+            extensions: extensions.clone(),
+        };
+        let waiter_id = ticket.as_deref().map(|t| t.id);
+        let run_res = match pin {
+            Some(pin) => render_plan::run_pinned(&spec, pin, &mut lane, waiter_id),
+            None => render_plan::run_as_waiter(
+                &spec,
+                scene_bytes.unwrap_or(&[]),
+                &mut lane,
+                waiter_id,
+            ),
+        };
+        if forbid_local && lane.rendered_here {
+            return Err(if skip_home || pin.is_some() {
+                cloud_only_error(
+                    "local_render_forbidden",
+                    Some("local Home frame was produced during a --cloud-only run"),
+                    Some(recipe.device),
+                )
+            } else {
+                worker_error(json!({
+                    "reason": "local_render_forbidden",
+                    "detail": "local Home frame was produced during a pinned --worker run",
+                }))
+            });
+        }
+        let outcome = match run_res {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let _ = harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                );
+                persist_partial(&done);
+                let Some(worker_id) = pinned_id else {
+                    return Err(e);
+                };
+                if e.code == ErrorCode::JobCancelled {
+                    return Err(e);
+                }
+                let detail = e
+                    .details
+                    .unwrap_or_else(|| json!({"reason": "worker_unavailable"}));
+                let all_done = done.iter().all(|&d| d);
+                if pinned_retry_or_error(
+                    worker_id,
+                    detail,
+                    wait_for_worker,
+                    all_done,
+                    &mut waiter,
+                    ticket.as_deref_mut(),
+                )?
+                {
+                    return Ok(DispatchResult::Completed(VerifiedBatch {
+                        stage: batch_stage,
+                        elapsed_ms,
+                        rendered_here,
+                        outcome: Outcome::Complete,
+                    }));
+                }
+                continue;
+            }
+        };
+        match outcome {
+            Outcome::Local(reason) if pin.is_some() => {
+                return Err(cloud_only_error(reason, None, Some(recipe.device)));
+            }
+            Outcome::HomeOnly(detail) if pin.is_some() => {
+                let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+                let extra = detail["detail"].as_str();
+                return Err(cloud_only_error(reason, extra, Some(recipe.device)));
+            }
+            Outcome::Local(reason) if pinned_id.is_some() => {
+                let worker_id = pinned_id.unwrap_or_default();
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                let all_done = done.iter().all(|&d| d);
+                if pinned_retry_or_error(
+                    worker_id,
+                    json!({"reason": reason}),
+                    wait_for_worker,
+                    all_done,
+                    &mut waiter,
+                    ticket.as_deref_mut(),
+                )? {
+                    return Ok(DispatchResult::Completed(VerifiedBatch {
+                        stage: batch_stage,
+                        elapsed_ms,
+                        rendered_here,
+                        outcome: Outcome::Complete,
+                    }));
+                }
+                continue;
+            }
+            Outcome::HomeOnly(detail) if pinned_id.is_some() => {
+                let worker_id = pinned_id.unwrap_or_default();
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                let all_done = done.iter().all(|&d| d);
+                if pinned_retry_or_error(
+                    worker_id,
+                    detail,
+                    wait_for_worker,
+                    all_done,
+                    &mut waiter,
+                    ticket.as_deref_mut(),
+                )?
+                {
+                    return Ok(DispatchResult::Completed(VerifiedBatch {
+                        stage: batch_stage,
+                        elapsed_ms,
+                        rendered_here,
+                        outcome: Outcome::Complete,
+                    }));
+                }
+                continue;
+            }
+            Outcome::Local(reason) if skip_home => {
+                return Err(cloud_only_error(reason, None, Some(recipe.device)));
+            }
+            Outcome::HomeOnly(detail) if skip_home => {
+                let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+                let extra = detail["detail"].as_str();
+                return Err(cloud_only_error(reason, extra, Some(recipe.device)));
+            }
+            Outcome::Local(reason) => return Ok(DispatchResult::Local(reason)),
+            other => {
+                lane.verify_all()?;
+                harvest_verified_frames(
+                    &lane,
+                    &remaining_indices,
+                    batch_stage.path(),
+                    &mut done,
+                    &mut elapsed_ms,
+                )?;
+                if jobs::is_cancelled() {
+                    return Err(cancelled_render());
+                }
+                rendered_here |= lane.rendered_here;
+                return Ok(DispatchResult::Completed(VerifiedBatch {
+                    stage: batch_stage,
+                    elapsed_ms,
+                    rendered_here,
+                    outcome: other,
+                }));
+            }
+        }
+    }
+}
+
+fn error_reason(err: &CommandError) -> Option<&str> {
+    err.details.as_ref()?.get("reason")?.as_str()
+}
+
+fn pinned_worker_transient_status(
+    worker_id: &str,
+    waiter_id: Option<[u8; 16]>,
+) -> Option<&'static str> {
+    match roster_for(waiter_id) {
+        Err("broker_offline" | "broker_unavailable") => Some("broker_offline"),
+        Err(_) => None,
+        Ok(peers) => {
+            if let Some(w) = peers.workers.iter().find(|w| w.id == worker_id) {
+                return is_transient_worker_state(&w.state).then_some("worker_busy");
+            }
+            if peers.offline.iter().any(|w| w.id == worker_id) {
+                return Some("worker_offline");
+            }
+            None
+        }
+    }
+}
+
+/// Polite, cancel-responsive backoff helper that emits periodic
+/// `waiting_for_worker` job stage heartbeats while queued behind a busy,
+/// locally-preempted, or briefly disconnected/restarting farm worker.
+struct WorkerWaiter {
+    delay: std::time::Duration,
+    last_stage: Option<std::time::Instant>,
+}
+
+impl WorkerWaiter {
+    const MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+    const CANCEL_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn new() -> Self {
+        Self {
+            delay: Self::MIN_DELAY,
+            last_stage: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.delay = Self::MIN_DELAY;
+    }
+
+    fn step(&mut self) -> Result<(), CommandError> {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_stage
+            .is_none_or(|prev| now.duration_since(prev) >= Self::HEARTBEAT)
+        {
+            jobs::stage("waiting_for_worker");
+            self.last_stage = Some(now);
+        }
+        let mut remaining = self.delay;
+        while !remaining.is_zero() {
+            let slice = remaining.min(Self::CANCEL_SLICE);
+            std::thread::sleep(slice);
+            if jobs::is_cancelled() {
+                return Err(cancelled_render());
+            }
+            remaining = remaining.saturating_sub(slice);
+        }
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        Ok(())
+    }
+}
+
+fn resolve_worker_waiting(
+    selector: &str,
+    farm_enabled: bool,
+    wait: bool,
+) -> Result<(Option<Worker>, Option<WaitTicket>), CommandError> {
+    let mut waiter = WorkerWaiter::new();
+    let mut ticket = wait.then(WaitTicket::new);
+    loop {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let waiter_id = ticket.as_ref().map(|t| t.id);
+        let peers = match roster_for(waiter_id) {
+            Ok(peers) => peers,
+            Err("broker_offline") if wait && farm_enabled => {
+                waiter.step()?;
+                continue;
+            }
+            Err(reason) => {
+                return Err(Roster::default().error(json!({"reason": reason})));
+            }
+        };
+        match peers.resolve(selector) {
+            Ok(Some(worker)) => {
+                if !farm_enabled {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                if let Some(t) = ticket.as_mut() {
+                    match t.refresh(&worker.id) {
+                        Ok(0) => {}
+                        Ok(_) | Err("broker_offline" | "broker_unavailable") => {
+                            waiter.step()?;
+                            continue;
+                        }
+                        Err(reason) => {
+                            return Err(peers.error(json!({"reason": reason})));
+                        }
+                    }
+                }
+                return Ok((Some(worker.clone()), ticket));
+            }
+            Ok(None) => {
+                if !farm_enabled {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                return Ok((None, None));
+            }
+            Err(err) => {
+                if !farm_enabled {
+                    return Err(peers.error(json!({"reason": "farm_disabled"})));
+                }
+                let reason = error_reason(&err);
+                if !wait || !reason.is_some_and(is_retryable_worker_reason) {
+                    return Err(err);
+                }
+                let matched_id = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("worker"))
+                    .and_then(serde_json::Value::as_str);
+                let transient = matched_id.is_some_and(|id| {
+                    if reason == Some("worker_offline") {
+                        peers.offline.iter().any(|w| w.id == id)
+                    } else {
+                        peers
+                            .workers
+                            .iter()
+                            .find(|w| w.id == id)
+                            .is_some_and(|w| is_transient_worker_state(&w.state))
+                    }
+                });
+                if !transient {
+                    return Err(err);
+                }
+                if let (Some(t), Some(id)) = (ticket.as_mut(), matched_id) {
+                    let _ = t.refresh(id);
+                }
+                waiter.step()?;
+            }
+        }
+    }
+}
+
+fn wait_for_pinned_worker_idle(
+    worker_id: &str,
+    waiter: &mut WorkerWaiter,
+    mut ticket: Option<&mut WaitTicket>,
+) -> Result<(), CommandError> {
+    loop {
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let mut head = true;
+        if let Some(t) = ticket.as_deref_mut() {
+            match t.refresh(worker_id) {
+                Ok(pos) => head = pos == 0,
+                Err("broker_offline" | "broker_unavailable") => {
+                    waiter.step()?;
+                    continue;
+                }
+                Err(reason) => {
+                    return Err(Roster::default().error(json!({"reason": reason})));
+                }
+            }
+        }
+        let waiter_id = ticket.as_deref().map(|t| t.id);
+        let peers = match roster_for(waiter_id) {
+            Ok(peers) => peers,
+            Err("broker_offline" | "broker_unavailable") => {
+                waiter.step()?;
+                continue;
+            }
+            Err(reason) => {
+                return Err(Roster::default().error(json!({"reason": reason})));
+            }
+        };
+        match peers.resolve(worker_id) {
+            Ok(Some(_)) if head => return Ok(()),
+            Ok(Some(_)) => waiter.step()?,
+            Ok(None) => return Err(peers.error(json!({"reason": "worker_unavailable"}))),
+            Err(err) => {
+                let reason = error_reason(&err);
+                if !reason.is_some_and(is_retryable_worker_reason) {
+                    return Err(err);
+                }
+                let transient = if reason == Some("worker_offline") {
+                    peers.offline.iter().any(|w| w.id == worker_id)
+                } else {
+                    peers
+                        .workers
+                        .iter()
+                        .find(|w| w.id == worker_id)
+                        .is_some_and(|w| is_transient_worker_state(&w.state))
+                };
+                if !transient {
+                    return Err(err);
+                }
+                waiter.step()?;
+            }
+        }
+    }
+}
+
+/// Append absolute local `ExtSource` entries discovered from this session's
+/// standard `ba_ext` search directories (`BA_EXTENSIONS_DIR`, `BAKU_EXTENSIONS`,
+/// `BAKU_SESSION_EXTENSIONS`, `<cwd>/.baku/extensions`, and the user data dir)
+/// plus `extensions_project`.
+///
+/// The home farm broker runs as a separate daemon process and does not inherit
+/// a session's `BA_EXTENSIONS_DIR` or working directory; forwarding discovered
+/// paths as `ExtSource` entries lets each session ship its own loaded extension
+/// build without requiring a redundant `--ext-source` flag. Explicit
+/// `--ext-source` overrides stay first and always win.
+pub(crate) fn augment_ext_sources_from_session(
+    required: &[ba_protocol::farm::ext::ExtRequirement],
+    explicit: &[ba_protocol::farm::ext::ExtSource],
+    extensions_project: Option<&Path>,
+) -> Vec<ba_protocol::farm::ext::ExtSource> {
+    let mut out = explicit.to_vec();
+    if required.is_empty() {
+        return out;
+    }
+    let mut extra_dirs = Vec::new();
+    if let Some(proj) = extensions_project {
+        extra_dirs.push(proj.to_path_buf());
+        extra_dirs.push(proj.join(".baku").join("extensions"));
+    }
+    let cwd = std::env::current_dir().ok();
+    let (discovered, _) = ba_ext::native_v2::discover_manifests(&extra_dirs, cwd.as_deref());
+    for req in required {
+        if out.iter().any(|s| s.id == req.id && s.target.is_none()) {
+            continue;
+        }
+        if let Some(manifest) = discovered.iter().find(|m| m.id == req.id) {
+            let abs = std::path::absolute(&manifest.root_dir)
+                .unwrap_or_else(|_| manifest.root_dir.clone());
+            out.push(ba_protocol::farm::ext::ExtSource {
+                id: manifest.id.clone(),
+                source: abs.to_string_lossy().into_owned(),
+                target: None,
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn parse_ext_options(
+    params: &serde_json::Value,
+) -> Result<(Vec<ba_protocol::farm::ext::ExtSource>, bool), CommandError> {
+    let bake_actors = params
+        .get("bake_actors")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let require_explicit = params
+        .get("require_extensions")
+        .and_then(serde_json::Value::as_bool);
+    if bake_actors && require_explicit == Some(true) {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "--require-extensions and --bake-actors are mutually exclusive",
+        )
+        .with_hint("Omit --bake-actors to run live native extensions on workers, or omit --require-extensions to bake actor geometry."));
+    }
+    let mut sources = Vec::new();
+    if let Some(arr) = params.get("ext_sources").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "ext_sources entries must be strings of the form <ID>=<PATH|URL>",
+                ));
+            };
+            let parsed = ba_protocol::farm::ext::parse_ext_source_flag(raw).map_err(|msg| {
+                CommandError::new(ErrorCode::ValidationError, msg)
+                    .with_hint("Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>.")
+            })?;
+            sources.push(parsed);
+        }
+    }
+    Ok((sources, bake_actors))
+}
+
+fn check_extensions_for_targets(
+    required: &[ba_protocol::farm::ext::ExtRequirement],
+    sources: &[ba_protocol::farm::ext::ExtSource],
+    targets: &[ba_protocol::farm::ext::ExtCaps],
+) -> Result<(), CommandError> {
+    if required.is_empty() || targets.is_empty() {
+        return Ok(());
+    }
+    if let Some(res) =
+        render_plan::with_client(|c| c.preflight_extensions(required, sources, targets))
+    {
+        res?;
+    }
+    Ok(())
+}
+
+/// Fail-loud refusal when a session holds a remote-only pinned scene but the
+/// caller requested local rendering or did not enable any remote dispatch path.
+pub(super) fn remote_only_local_error(session: &str, pin: &RemoteScenePin) -> CommandError {
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "Session '{}' holds a remote-only pinned scene (manifest {}, seeder {}); render with --provider ... --cloud-only (or --worker {}), or re-run with --pull-scene <path>.",
+            session,
+            pin.manifest_hex(),
+            pin.seeder_hex(),
+            pin.seeder_hex()
+        ),
+    )
+    .with_hint(
+        "Use --provider <provider> --cloud-only (or --worker <seeder>) to render against the pinned remote scene, or re-run the run with --pull-scene <path> to download it locally.",
+    )
+    .with_details(json!({
+        "reason": "remote_only_scene",
+        "manifest_sha256": pin.manifest_hex(),
+        "seeder": pin.seeder_hex(),
+    }))
+}
+
+/// Resolve the requested output format for a pinned remote scene and refuse
+/// explicit changes that the sealed scene cannot honour.
+pub(super) fn remote_file_format(
+    params: &serde_json::Value,
+    pin: &RemoteScenePin,
+) -> Result<ba_frames::FrameFormat, CommandError> {
+    let meta = &pin.meta;
+    let explicit = super::get_str(params, "file_format")?;
+    let format = match explicit {
+        Some(raw) => ba_frames::FrameFormat::parse(raw).map_err(|_| {
+            super::invalid(
+                format!("Unsupported file_format '{raw}'"),
+                "Use one of: PNG, OPEN_EXR, OPEN_EXR_MULTILAYER.",
+            )
+        })?,
+        None => ba_frames::FrameFormat::parse(&meta.file_format).map_err(|_| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Pinned remote scene has unsupported file_format '{}'",
+                    meta.file_format
+                ),
+            )
+        })?,
+    };
+    if format.as_str() != meta.file_format {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene '{}' was sealed with file_format {}, but this request passed '{}': file_format is baked into the sealed remote scene.",
+                pin.manifest_hex(),
+                meta.file_format,
+                format.as_str()
+            ),
+        )
+        .with_hint(
+            "Re-run the scene with `ba run ... --cloud-only --file_format <FORMAT>` or a warm edit `ba run - --session S ... --file_format <FORMAT>` so the sealed remote scene matches the requested format.",
+        )
+        .with_details(json!({
+            "reason": "remote_format_mismatch",
+            "sealed": meta.file_format.clone(),
+            "requested": format.as_str(),
+        })));
+    }
+    if let Err(reason) = sequence_profile_from_meta(meta) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Pinned remote scene has invalid output profile ({reason})"),
+        )
+        .with_hint(
+            "Re-seal the remote scene with 8- or 16-bit RGB/RGBA PNG or OPEN_EXR / OPEN_EXR_MULTILAYER output.",
+        )
+        .with_details(json!({"reason": reason})));
+    }
+    Ok(format)
+}
+
+/// Resolve `film_transparent` for a pinned remote scene, refusing explicit
+/// changes against the sealed metadata.
+pub(super) fn remote_film_transparent(
+    params: &serde_json::Value,
+    pin: &RemoteScenePin,
+) -> Result<bool, CommandError> {
+    let meta = &pin.meta;
+    if let Some(value) = super::get_bool(params, "film_transparent")?
+        && value != meta.film_transparent
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene '{}' was sealed with film_transparent {}, but this request passed {}: film_transparent is baked into the sealed remote scene.",
+                pin.manifest_hex(),
+                meta.film_transparent,
+                value
+            ),
+        )
+        .with_hint(
+            "Re-run the scene with `ba run ... --cloud-only --film_transparent <true|false>` or a warm edit `ba run - --session S ... --film_transparent <true|false>` so the sealed remote scene matches the requested setting.",
+        )
+        .with_details(json!({
+            "reason": "remote_film_transparent_mismatch",
+            "sealed": meta.film_transparent,
+            "requested": value,
+        })));
+    }
+    Ok(meta.film_transparent)
+}
+
+/// Verify every requested frame has packed simulation data when the sealed
+/// remote scene carries a simulation bundle.
+pub(super) fn validate_remote_frames(
+    pin: &RemoteScenePin,
+    frames: &[i32],
+) -> Result<(), CommandError> {
+    let meta = &pin.meta;
+    if !meta.has_sim_bundle {
+        return Ok(());
+    }
+    let missing: Vec<i32> = frames
+        .iter()
+        .copied()
+        .filter(|f| !meta.packed_frames.contains(f))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let packed = meta
+        .packed_frames
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "Pinned remote scene '{}' does not contain simulation data for frame(s) {list}; it was sealed with frames [{packed}].",
+            pin.manifest_hex()
+        ),
+    )
+    .with_hint(
+        "Re-run `ba run ... --cloud-only` (or a warm edit `ba run - --session S ...`) with --frame_start/--frame_end/--frames including the missing frame(s) so they are packed into the remote scene.",
+    )
+    .with_details(json!({
+        "reason": "remote_missing_frames",
+        "missing": missing,
+        "packed_frames": meta.packed_frames.clone(),
+    })))
+}
+
+fn pinned_config_error(
+    has_worker: bool,
+    skip_home: bool,
+    device: Device,
+    reason: &'static str,
+) -> CommandError {
+    if has_worker {
+        worker_error(json!({"reason": reason}))
+    } else if skip_home {
+        cloud_only_error(reason, None, Some(device))
+    } else {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Pinned remote scene cannot be rendered: {}",
+                render_plan::skip_warning(reason)
+            ),
+        )
+        .with_hint("Fix the render settings or re-seal the scene with `ba run ... --cloud-only`.")
+        .with_details(json!({"reason": reason}))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sequence_remote(
+    ctx: &CommandContext<'_>,
+    pin: &RemoteScenePin,
+    frames: &[i32],
+    [width, height, percentage]: [i32; 3],
+    samples: Option<i32>,
+    audio: Option<&Path>,
+    selector: Option<&str>,
+    wait_for_worker: bool,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    report: &mut Report,
+) -> Result<SequenceFarm, CommandError> {
+    let session = &ctx.state.session_id;
+    let skip_home = render_plan::skip_home();
+    if selector.is_some_and(ba_protocol::farm::is_home) {
+        return Err(remote_only_local_error(session, pin));
+    }
+    if selector.is_none() && !skip_home && !ctx.config.farm {
+        return Err(remote_only_local_error(session, pin));
+    }
+    let (worker, wait_ticket) = if let Some(selector) = selector {
+        resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
+    } else {
+        if !ctx.config.farm && skip_home {
+            return Err(cloud_only_error("farm_disabled", None, Some(pin.meta.device)));
+        }
+        if !report.ready(session, Product::Sequence) {
+            let detail = report.ineligibility.clone().unwrap_or_else(|| {
+                json!({"reason": "broker_unavailable"})
+            });
+            if skip_home {
+                let reason = detail["reason"].as_str().unwrap_or("broker_unavailable");
+                return Err(cloud_only_error(reason, None, Some(pin.meta.device)));
+            }
+            return Err(worker_error(detail));
+        }
+        (None, None)
+    };
+    validate_remote_frames(pin, frames)?;
+    if pin.meta.engine != "CYCLES" {
+        return Err(pinned_config_error(
+            worker.is_some(),
+            skip_home,
+            pin.meta.device,
+            "not_cycles",
+        ));
+    }
+    let profile = sequence_profile_from_meta(&pin.meta).map_err(|reason| {
+        pinned_config_error(worker.is_some(), skip_home, pin.meta.device, reason)
+    })?;
+    let effective_samples = samples.unwrap_or(pin.meta.samples as i32);
+    let recipe = render_plan::recipe(
+        Product::Sequence,
+        pin.meta.device,
+        width,
+        height,
+        percentage,
+        effective_samples,
+    )
+    .ok_or_else(|| {
+        pinned_config_error(worker.is_some(), skip_home, pin.meta.device, "settings")
+    })?;
+    let required = if bake_actors {
+        Vec::new()
+    } else {
+        pin.meta.required_extensions.clone()
+    };
+    let resolved_ext_sources = augment_ext_sources_from_session(
+        &required,
+        ext_sources,
+        ctx.state.extensions_project.as_deref(),
+    );
+    if !required.is_empty() {
+        let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
+            vec![ba_protocol::farm::ext::ExtCaps {
+                target: w.target.clone(),
+                has_blood: w.has_blood,
+                installed: w.extensions.clone(),
+            }]
+        } else {
+            roster()
+                .map(|r| {
+                    r.workers
+                        .into_iter()
+                        .map(|w| ba_protocol::farm::ext::ExtCaps {
+                            target: w.target,
+                            has_blood: w.has_blood,
+                            installed: w.extensions,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
+    }
+    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required,
+        sources: resolved_ext_sources,
+        bake_actors,
+    };
+    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-seq"));
+    std::fs::create_dir_all(stage.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm sequence: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    let audio = audio
+        .map(|source| {
+            let file = stage.path().join("soundtrack");
+            std::fs::copy(source, &file).map_err(|e| {
+                io_err(
+                    format!("Cannot freeze the soundtrack: {e}"),
+                    "Check the audio file and scratch space.",
+                )
+            })?;
+            Ok::<_, CommandError>(file)
+        })
+        .transpose()?;
+    Ok(SequenceFarm {
+        worker,
+        scene: SequenceScene::Remote(Box::new(pin.clone())),
+        recipe,
+        format: profile.format(),
+        session: session.clone(),
+        stage,
+        live_out_dir: None,
+        audio,
+        batch: None,
+        mixed: false,
+        provenance: ba_frames::Provenance::Exact,
+        rendered_here: false,
+        skip_home,
+        wait_for_worker,
+        wait_ticket,
+        extensions,
+    })
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_sequence(
     ctx: &CommandContext<'_>,
     frames: &[i32],
@@ -987,26 +2574,54 @@ pub(super) fn prepare_sequence(
     samples: Option<i32>,
     audio: Option<&Path>,
     selector: Option<&str>,
+    wait_for_worker: bool,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
+    if let Some(pin) = ctx.state.active_remote_scene(ctx.engine).cloned() {
+        return prepare_sequence_remote(
+            ctx,
+            &pin,
+            frames,
+            [width, height, percentage],
+            samples,
+            audio,
+            selector,
+            wait_for_worker,
+            ext_sources,
+            bake_actors,
+            report,
+        )
+        .map(Some);
+    }
     let session = &ctx.state.session_id;
-    let worker = if let Some(selector) = selector {
+    let skip_home = render_plan::skip_home();
+    let (worker, wait_ticket) = if let Some(selector) = selector {
         if ba_protocol::farm::is_home(selector) {
             return Ok(None);
         }
-        let peers = roster().map_err(|reason| Roster::default().error(json!({"reason":reason})))?;
-        let worker = peers.resolve(selector)?.cloned();
-        if !ctx.config.farm {
-            return Err(peers.error(json!({"reason":"farm_disabled"})));
-        }
-        worker
+        resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
     } else {
-        if !ctx.config.farm || !report.ready(session, Product::Sequence) {
+        if !ctx.config.farm {
+            if skip_home {
+                return Err(cloud_only_error("farm_disabled", None, None));
+            }
             return Ok(None);
         }
-        None
+        if !report.ready(session, Product::Sequence) {
+            if skip_home {
+                let reason = report
+                    .ineligibility
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("broker_unavailable");
+                return Err(cloud_only_error(reason, None, None));
+            }
+            return Ok(None);
+        }
+        (None, None)
     };
-    let skip_home = render_plan::skip_home();
     let recipe = (|| {
         let eng: &NativeEngine = ctx.engine;
         if worker.is_none() && !skip_home && frames.len() < 2 {
@@ -1038,6 +2653,9 @@ pub(super) fn prepare_sequence(
     let recipe = match recipe {
         Ok(recipe) => recipe,
         Err(reason) if worker.is_some() => return Err(worker_error(json!({"reason":reason}))),
+        Err(reason) if skip_home => {
+            return Err(cloud_only_error(reason, None, effective_device(ctx.engine)));
+        }
         Err(reason) => {
             stay_local(session, reason, report);
             return Ok(None);
@@ -1047,16 +2665,62 @@ pub(super) fn prepare_sequence(
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings(ctx.engine));
-    let scene = match Bundle::capture_reporting(
+    let required = if bake_actors {
+        Vec::new()
+    } else {
+        ba_ffi::actor::required_extensions(ctx.engine)
+    };
+    let resolved_ext_sources = augment_ext_sources_from_session(
+        &required,
+        ext_sources,
+        ctx.state.extensions_project.as_deref(),
+    );
+    if !required.is_empty() {
+        let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
+            vec![ba_protocol::farm::ext::ExtCaps {
+                target: w.target.clone(),
+                has_blood: w.has_blood,
+                installed: w.extensions.clone(),
+            }]
+        } else {
+            roster()
+                .map(|r| {
+                    r.workers
+                        .into_iter()
+                        .map(|w| ba_protocol::farm::ext::ExtCaps {
+                            target: w.target,
+                            has_blood: w.has_blood,
+                            installed: w.extensions,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
+    }
+    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required,
+        sources: resolved_ext_sources,
+        bake_actors,
+    };
+    let scene = match Bundle::capture_reporting_with_actors(
         ctx.engine,
         &ctx.state.scratch_dir,
         frames,
         true,
+        bake_actors,
         &mut report.warnings,
     ) {
-        Ok(Some(bytes)) => bytes,
+        Ok(Some(bytes)) => SequenceScene::Local(bytes),
         Ok(None) if worker.is_some() => {
             return Err(worker_error(json!({"reason":"scene_unavailable"})));
+        }
+        Ok(None) if skip_home => {
+            return Err(cloud_only_error(
+                "scene_unavailable",
+                None,
+                Some(recipe.device),
+            ));
         }
         Err(err) if worker.is_some() => {
             let mut detail = json!({"reason": err.reason});
@@ -1064,6 +2728,13 @@ pub(super) fn prepare_sequence(
                 detail["detail"] = json!(path);
             }
             return Err(worker_error(detail));
+        }
+        Err(err) if skip_home => {
+            return Err(cloud_only_error(
+                err.reason,
+                err.local_detail().as_deref(),
+                Some(recipe.device),
+            ));
         }
         Ok(None) => return Ok(None),
         Err(err) => {
@@ -1102,11 +2773,16 @@ pub(super) fn prepare_sequence(
         format,
         session: session.clone(),
         stage,
+        live_out_dir: None,
         audio,
         batch: None,
         mixed: false,
         provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
+        skip_home,
+        wait_for_worker,
+        wait_ticket,
+        extensions,
     }))
 }
 
@@ -1143,13 +2819,55 @@ pub(crate) fn run_sheet(
     frames: &[i32],
     (tile_width, tile_height): (u32, u32),
     samples: i32,
+    selector: Option<&str>,
+    wait_for_worker: bool,
     report: &mut Report,
 ) -> Result<Option<SheetFarm>, CommandError> {
     // A sheet with only cache hits never probes the broker.
-    if frames.is_empty() || !report.ready(&ctx.state.session_id, Product::Tile) {
+    if frames.is_empty() {
         return Ok(None);
     }
+    let skip_home = render_plan::skip_home();
+    let (worker, mut wait_ticket) = if let Some(selector) = selector {
+        if ba_protocol::farm::is_home(selector) {
+            return Ok(None);
+        }
+        resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
+    } else {
+        if !ctx.config.farm {
+            if skip_home {
+                return Err(cloud_only_error("farm_disabled", None, None));
+            }
+            return Ok(None);
+        }
+        if !report.ready(&ctx.state.session_id, Product::Tile) {
+            if skip_home {
+                let reason = report
+                    .ineligibility
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .unwrap_or("broker_unavailable");
+                return Err(cloud_only_error(reason, None, None));
+            }
+            return Ok(None);
+        }
+        (None, None)
+    };
+    let pinned = worker.is_some();
     let session = ctx.state.session_id.clone();
+    let refuse_or_local = |reason: &'static str,
+                           requested: Option<Device>,
+                           report: &mut Report|
+     -> Result<Option<SheetFarm>, CommandError> {
+        if pinned {
+            Err(worker_error(json!({"reason": reason})))
+        } else if skip_home {
+            Err(cloud_only_error(reason, None, requested))
+        } else {
+            stay_local(&session, reason, report);
+            Ok(None)
+        }
+    };
     let eng: &NativeEngine = ctx.engine;
     let unsupported = if mode != "scene" {
         Some("preview")
@@ -1161,20 +2879,17 @@ pub(crate) fn run_sheet(
         None
     };
     if let Some(reason) = unsupported {
-        stay_local(&session, reason, report);
-        return Ok(None);
+        return refuse_or_local(reason, None, report);
     }
     let effective = engine
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
     if effective != "CYCLES" {
-        stay_local(&session, "not_cycles", report);
-        return Ok(None);
+        return refuse_or_local("not_cycles", None, report);
     }
     if let Some(reason) = unsupported_scene(eng) {
-        stay_local(&session, reason, report);
-        return Ok(None);
+        return refuse_or_local(reason, None, report);
     }
     let samples = if samples != 0 {
         samples
@@ -1182,8 +2897,7 @@ pub(crate) fn run_sheet(
         rna_i32(eng, "scene.cycles.samples").unwrap_or(0)
     };
     let Some(device) = effective_device(eng) else {
-        stay_local(&session, "unknown_device", report);
-        return Ok(None);
+        return refuse_or_local("unknown_device", None, report);
     };
     let Some(recipe) = render_plan::recipe(
         Product::Tile,
@@ -1193,13 +2907,12 @@ pub(crate) fn run_sheet(
         100,
         samples,
     ) else {
-        stay_local(&session, "settings", report);
-        return Ok(None);
+        return refuse_or_local("settings", Some(device), report);
     };
     let Some([w, h]) = recipe.dimensions() else {
-        return Ok(None);
+        return refuse_or_local("settings", Some(device), report);
     };
-    if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+    if !pinned && !skip_home && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
         stay_local(&session, "small", report);
         return Ok(None);
     }
@@ -1207,48 +2920,98 @@ pub(crate) fn run_sheet(
         .warnings
         .extend(crate::render_export::metal_texture_warnings(ctx.engine));
     prepare_export(ctx)?;
+    let required_exts = ba_ffi::actor::required_extensions(ctx.engine);
+    let ext_sources = augment_ext_sources_from_session(
+        &required_exts,
+        &[],
+        ctx.state.extensions_project.as_deref(),
+    );
     let scene = match seal(ctx.engine, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
+        Err(err) if pinned => {
+            let mut detail = json!({"reason": err.reason});
+            if let Some(path) = err.local_detail() {
+                detail["detail"] = json!(path);
+            }
+            return Err(worker_error(detail));
+        }
+        Err(err) if skip_home => {
+            return Err(cloud_only_error(
+                err.reason,
+                err.local_detail().as_deref(),
+                Some(device),
+            ));
+        }
         Err(err) => {
             render_plan::local_only(&session, err.reason);
             report.local_export(&err);
             return Ok(None);
         }
     };
-    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
-    let mut lane = FarmLane::new(ctx.engine, recipe, frames.to_vec(), stage.path().to_path_buf())?;
-    let spec = RunSpec {
-        worker: None,
-        calibration: Calibration::Default,
-        session: session.clone(),
-        job: jobs::current_job_id(),
-        recipe,
-        frames: frames.to_vec(),
-        chunk_size: TILE_CHUNK,
+    let sheet_root = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
+    std::fs::create_dir_all(sheet_root.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm sheet: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+        required: required_exts,
+        sources: ext_sources,
+        bake_actors: false,
     };
-    let outcome = render_plan::run(&spec, &scene, &mut lane)?;
-    match outcome {
-        Outcome::Local(reason) => {
+    let pinned_id = worker.as_ref().map(|w| w.id.as_str());
+    let completed = match run_with_worker_retry(
+        ctx.engine,
+        sheet_root.path(),
+        None,
+        ba_frames::FrameFormat::Png,
+        recipe,
+        frames,
+        TILE_CHUNK,
+        Calibration::Default,
+        &session,
+        pinned_id,
+        skip_home,
+        wait_for_worker,
+        wait_ticket.as_mut(),
+        &extensions,
+        Some(&scene[..]),
+        None,
+        None,
+    )? {
+        DispatchResult::Local(reason) => {
+            drop(wait_ticket);
             render_plan::local_only(&session, reason);
             report.local(reason, render_plan::local_warning(reason));
             return Ok(None);
         }
+        DispatchResult::Completed(done) => {
+            drop(wait_ticket);
+            done
+        }
+    };
+    match completed.outcome {
         Outcome::Complete => {}
         Outcome::HomeOnly(detail) => report.home_only(detail),
+        Outcome::Mixed(_) if pinned => {}
         Outcome::Mixed(_) => {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
                 "Unapproved mixed sheet",
             ));
         }
-    }
-    lane.verify_all()?;
-    if jobs::is_cancelled() {
-        return Err(cancelled_render());
+        Outcome::Local(_) => unreachable!("handled by DispatchResult::Local"),
     }
     let mut images = Vec::with_capacity(frames.len());
     for (ordinal, frame) in frames.iter().enumerate() {
-        let png = lane.read(ordinal)?;
+        let path = completed.stage.path().join(format!("{ordinal:010}.png"));
+        let png = std::fs::read(&path).map_err(|e| {
+            io_err(
+                format!("Could not read the staged farm frame {}: {e}", path.display()),
+                "Check free space in the session scratch directory.",
+            )
+        })?;
         let (width, height, data) = ba_imaging::decode_rgba8(&png).map_err(|e| {
             CommandError::new(
                 ErrorCode::BlenderError,
@@ -1271,8 +3034,8 @@ pub(crate) fn run_sheet(
     }
     Ok(Some(SheetFarm {
         images,
-        elapsed_ms: lane.elapsed().iter().map(|ms| *ms as f64).collect(),
-        rendered_here: lane.rendered_here,
+        elapsed_ms: completed.elapsed_ms.iter().map(|ms| *ms as f64).collect(),
+        rendered_here: completed.rendered_here,
     }))
 }
 
@@ -1282,7 +3045,7 @@ pub(crate) fn run_sheet(
 
 /// Both products need live override rules, even when rendering on a warm
 /// replica. CPU Cycles bypasses the replica's author-side input checks.
-fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
+pub(crate) fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
     crate::render_flush::prepare(ctx.engine)?;
     if !ctx.state.render_replica
         && (std::env::var_os("BAKU_FARM_FLUID_ROOT").is_some()
@@ -1307,6 +3070,107 @@ fn seal(
 /// provisioned (`ba render.sequence --provider ...`). Runs read-only checks
 /// against the live session without saving `.sealed.blend`, copying assets,
 /// or contacting any cloud provider.
+#[allow(clippy::too_many_arguments)]
+fn preflight_refuse(reason: &'static str) -> CommandError {
+    let message = if reason == "cpu_only_device" {
+        "Farm preflight refused render (cpu_only_device): cloud GPU preset requires Cycles GPU, but this scene resolves to CPU".to_owned()
+    } else {
+        format!(
+            "Farm preflight refused render ({reason}): {}",
+            render_plan::skip_warning(reason)
+        )
+    };
+    let hint = if reason == "cpu_only_device" {
+        "Set scene.cycles.device = 'GPU' or pass --device GPU before renting cloud GPU workers."
+    } else if reason == "not_cycles" {
+        "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers."
+    } else {
+        "Fix the scene or render parameters before renting cloud workers."
+    };
+    CommandError::new(ErrorCode::InvalidState, message)
+        .with_hint(hint)
+        .with_details(json!({"reason": reason}))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_sequence_remote(
+    ctx: &CommandContext<'_>,
+    pin: &RemoteScenePin,
+    frames: &[i32],
+    [width, height, percentage]: [i32; 3],
+    samples: Option<i32>,
+    require_gpu: bool,
+    cloud_only: bool,
+    selected_device: Option<Device>,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    extra_targets: &[String],
+) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
+    validate_remote_frames(pin, frames)?;
+    if !cloud_only && frames.len() < 2 {
+        return Err(preflight_refuse("single_frame"));
+    }
+    if pin.meta.engine != "CYCLES" {
+        return Err(preflight_refuse("not_cycles"));
+    }
+    sequence_profile_from_meta(&pin.meta).map_err(preflight_refuse)?;
+    let local_device = selected_device.unwrap_or(pin.meta.device);
+    if !cloud_only && require_gpu && local_device == Device::Cpu {
+        return Err(preflight_refuse("cpu_only_device"));
+    }
+    let recipe_device = if cloud_only && require_gpu && local_device == Device::Cpu {
+        Device::Optix
+    } else {
+        local_device
+    };
+    let recipe = render_plan::recipe(
+        Product::Sequence,
+        recipe_device,
+        width,
+        height,
+        percentage,
+        samples.unwrap_or(pin.meta.samples as i32),
+    )
+    .ok_or_else(|| preflight_refuse("settings"))?;
+    let [w, h] = recipe.dimensions().ok_or_else(|| preflight_refuse("settings"))?;
+    if !cloud_only && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        return Err(preflight_refuse("small"));
+    }
+    let required = if bake_actors {
+        Vec::new()
+    } else {
+        pin.meta.required_extensions.clone()
+    };
+    if !required.is_empty() {
+        let mut targets: Vec<ba_protocol::farm::ext::ExtCaps> = extra_targets
+            .iter()
+            .map(|t| ba_protocol::farm::ext::ExtCaps {
+                target: t.clone(),
+                has_blood: false,
+                installed: Vec::new(),
+            })
+            .collect();
+        if !cloud_only
+            && let Ok(r) = roster()
+        {
+            for w in r.workers {
+                targets.push(ba_protocol::farm::ext::ExtCaps {
+                    target: w.target,
+                    has_blood: w.has_blood,
+                    installed: w.extensions,
+                });
+            }
+        }
+        let resolved_ext_sources = augment_ext_sources_from_session(
+            &required,
+            ext_sources,
+            ctx.state.extensions_project.as_deref(),
+        );
+        check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
+    }
+    Ok((pin.meta.warnings.clone(), local_device, [w, h], recipe.samples))
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preflight_sequence(
     ctx: &CommandContext<'_>,
     frames: &[i32],
@@ -1315,7 +3179,25 @@ pub(super) fn preflight_sequence(
     require_gpu: bool,
     cloud_only: bool,
     selected_device: Option<Device>,
+    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    bake_actors: bool,
+    extra_targets: &[String],
 ) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
+    if let Some(pin) = ctx.state.active_remote_scene(ctx.engine).cloned() {
+        return preflight_sequence_remote(
+            ctx,
+            &pin,
+            frames,
+            [width, height, percentage],
+            samples,
+            require_gpu,
+            cloud_only,
+            selected_device,
+            ext_sources,
+            bake_actors,
+            extra_targets,
+        );
+    }
     let eng: &NativeEngine = ctx.engine;
     let check_recipe = || -> Result<(Recipe, Device, [u32; 2]), &'static str> {
         if !cloud_only && frames.len() < 2 {
@@ -1394,6 +3276,36 @@ pub(super) fn preflight_sequence(
         .with_details(details)
     })?;
     prepare_export(ctx)?;
+    if !bake_actors {
+        let required = ba_ffi::actor::required_extensions(eng);
+        if !required.is_empty() {
+            let mut targets: Vec<ba_protocol::farm::ext::ExtCaps> = extra_targets
+                .iter()
+                .map(|t| ba_protocol::farm::ext::ExtCaps {
+                    target: t.clone(),
+                    has_blood: false,
+                    installed: Vec::new(),
+                })
+                .collect();
+            if !cloud_only
+                && let Ok(r) = roster()
+            {
+                for w in r.workers {
+                    targets.push(ba_protocol::farm::ext::ExtCaps {
+                        target: w.target,
+                        has_blood: w.has_blood,
+                        installed: w.extensions,
+                    });
+                }
+            }
+            let resolved_ext_sources = augment_ext_sources_from_session(
+                &required,
+                ext_sources,
+                ctx.state.extensions_project.as_deref(),
+            );
+            check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
+        }
+    }
     Ok((warnings, local_device, dims, recipe.samples))
 }
 
@@ -1475,6 +3387,67 @@ fn worker_failure_is_valid_in_both_render_receipts() {
 }
 
 #[test]
+fn augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first() {
+    const CHILD_ENV: &str = "BA_TEST_CMD_EXT_ENV_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_root = dir.path().join("exts");
+        let ext_dir = ext_root.join("demo");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("extension.toml"),
+            "[extension]\nid = \"baku.env_demo\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"env_demo\"\n",
+        )
+        .unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("handlers::render::farm::augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first")
+            .arg("--nocapture")
+            .current_dir(dir.path())
+            .env(CHILD_ENV, &ext_dir)
+            // Use a relative BA_EXTENSIONS_DIR to verify we absolutize before sending to the broker.
+            .env("BA_EXTENSIONS_DIR", "exts")
+            .env("HOME", &empty)
+            .env("XDG_DATA_HOME", &empty)
+            .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_SESSION_EXTENSIONS")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test failed: {status}");
+        return;
+    }
+
+    let expected_dir = PathBuf::from(std::env::var_os(CHILD_ENV).unwrap());
+    let req = vec![ba_protocol::farm::ext::ExtRequirement {
+        id: "baku.env_demo".into(),
+        eval_ids: vec!["baku.env_demo.eval".into()],
+        provenance: None,
+    }];
+    let discovered = augment_ext_sources_from_session(&req, &[], None);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "baku.env_demo");
+    assert_eq!(discovered[0].target, None);
+    let src_path = PathBuf::from(&discovered[0].source);
+    assert!(src_path.is_absolute());
+    assert_eq!(
+        std::fs::canonicalize(&src_path).unwrap(),
+        std::fs::canonicalize(&expected_dir).unwrap()
+    );
+
+    // Explicit untargeted --ext-source wins and is not duplicated.
+    let explicit = vec![ba_protocol::farm::ext::ExtSource {
+        id: "baku.env_demo".into(),
+        source: "/custom/override".into(),
+        target: None,
+    }];
+    let kept = augment_ext_sources_from_session(&req, &explicit, None);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].source, "/custom/override");
+}
+
+#[test]
 fn unsupported_png_settings_stay_local_before_export() {
     with_farm_plan(|ctx| {
         for (depth, mode) in [("8", "BW"), ("16", "BW")] {
@@ -1492,6 +3465,9 @@ fn unsupported_png_settings_stay_local_before_export() {
                 Some(1),
                 None,
                 None,
+                true,
+                &[],
+                false,
                 &mut report,
             )
             .unwrap();
@@ -1715,4 +3691,1366 @@ fn sequence_farm_unit_keeps_the_scene_png_bit_depth_and_mode() {
             );
         }
     });
+}
+
+#[test]
+fn cloud_only_renders_never_fall_back_to_local_home() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        LocalNoCompat,
+        HomeOnly,
+        TryLocalLaneRender,
+        Ineligible,
+    }
+
+    struct CloudOnlyStub {
+        mode: Mode,
+        local_only_calls: Arc<AtomicUsize>,
+        run_calls: Arc<AtomicUsize>,
+    }
+
+    impl ba_protocol::farm::FarmClient for CloudOnlyStub {
+        fn skip_home(&self) -> bool {
+            true
+        }
+        fn available(&self, _: &str) -> bool {
+            !matches!(self.mode, Mode::Ineligible)
+        }
+        fn ineligible(&self, _: &str, _: Product) -> Option<&'static str> {
+            matches!(self.mode, Mode::Ineligible).then_some("broker_offline")
+        }
+        fn local_only(&self, _: &str, _: &'static str) {
+            self.local_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                Mode::LocalNoCompat => Ok(Outcome::Local("no_compatible_worker")),
+                Mode::HomeOnly => Ok(Outcome::HomeOnly(json!({
+                    "reason": "no_compatible_worker",
+                    "detail": "no compatible cloud worker (scene requested CPU, connected cloud worker offers OPTIX/GPU — pass --device GPU)",
+                }))),
+                Mode::TryLocalLaneRender => {
+                    let _ = lane.render(Unit {
+                        ordinal: 0,
+                        frame: spec.frames[0],
+                        recipe_index: 0,
+                    })?;
+                    Ok(Outcome::Complete)
+                }
+                Mode::Ineligible => unreachable!("ineligible must fail before run()"),
+            }
+        }
+    }
+
+    let make_ctx = |farm_enabled: bool| {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 256,
+            height: 256,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        let state = crate::SessionState::new("cloud-only-guard");
+        let config = ba_protocol::BaConfig {
+            farm: farm_enabled,
+            ..Default::default()
+        };
+        (engine, state, config)
+    };
+
+    let specs = ba_spec::SpecRegistry::load_all();
+    for (mode, farm_enabled, expected_reason) in [
+        (Mode::LocalNoCompat, true, "no_compatible_worker"),
+        (Mode::HomeOnly, true, "no_compatible_worker"),
+        (Mode::TryLocalLaneRender, true, "local_render_forbidden"),
+        (Mode::Ineligible, true, "broker_offline"),
+        (Mode::LocalNoCompat, false, "farm_disabled"),
+    ] {
+        let (mut engine, mut state, mut config) = make_ctx(farm_enabled);
+        let mut ctx = CommandContext {
+            engine: &mut engine,
+            state: &mut state,
+            config: &mut config,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        let local_only_calls = Arc::new(AtomicUsize::new(0));
+        let run_calls = Arc::new(AtomicUsize::new(0));
+        render_plan::install(Some(Box::new(CloudOnlyStub {
+            mode,
+            local_only_calls: local_only_calls.clone(),
+            run_calls: run_calls.clone(),
+        })));
+        let out_dir = tempfile::tempdir().unwrap();
+        let params = json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1, 2, 3, 4],
+            "width": 256,
+            "height": 256,
+            "samples": 1,
+        });
+        let err = super::handle_sequence(&mut ctx, &params)
+            .expect_err("cloud-only render.sequence must fail instead of rendering locally");
+        render_plan::install(None);
+
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            expected_reason,
+            "{err:?}"
+        );
+        assert_eq!(
+            local_only_calls.load(Ordering::SeqCst),
+            0,
+            "cloud-only must never record a local-only fallback"
+        );
+        let written: Vec<_> = std::fs::read_dir(out_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            written.is_empty(),
+            "cloud-only refusal must write 0 local frames, found: {written:?}"
+        );
+        if matches!(mode, Mode::LocalNoCompat) && farm_enabled {
+            assert_eq!(run_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                err.message.contains("CPU") && err.message.contains("--device GPU"),
+                "expected actionable CPU/--device GPU message, got: {}",
+                err.message
+            );
+        }
+    }
+
+    // Also verify run_frame and run_sheet refuse Outcome::Local under skip_home.
+    let (mut engine, mut state, mut config) = make_ctx(true);
+    let mut ctx = CommandContext {
+        engine: &mut engine,
+        state: &mut state,
+        config: &mut config,
+        registry: &specs,
+        registered_commands: &[],
+    };
+    let local_only_calls = Arc::new(AtomicUsize::new(0));
+    render_plan::install(Some(Box::new(CloudOnlyStub {
+        mode: Mode::LocalNoCompat,
+        local_only_calls: local_only_calls.clone(),
+        run_calls: Arc::new(AtomicUsize::new(0)),
+    })));
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("still.png");
+    let mut report = Report::default();
+    let frame_err = run_frame(
+        &mut ctx,
+        1,
+        [256, 256, 100],
+        Some(1),
+        None,
+        true,
+        false,
+        Calibration::Default,
+        &[],
+        false,
+        &dest,
+        &mut report,
+    )
+    .err().expect("cloud-only run_frame must refuse local fallback");
+    assert_eq!(frame_err.code, ErrorCode::InvalidState);
+    assert!(!dest.exists(), "cloud-only run_frame must write 0 files");
+
+    let mut sheet_report = Report::default();
+    let sheet_err = run_sheet(
+        &mut ctx,
+        "scene",
+        Some("CYCLES"),
+        &[],
+        false,
+        &[1, 2],
+        (256, 256),
+        1,
+        None,
+        false,
+        &mut sheet_report,
+    )
+    .err().expect("cloud-only run_sheet must refuse local fallback");
+    assert_eq!(sheet_err.code, ErrorCode::InvalidState);
+    assert_eq!(local_only_calls.load(Ordering::SeqCst), 0);
+    render_plan::install(None);
+}
+
+#[test]
+fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
+    use crate::render_executor::{self, Outcome as ExecOutcome, RenderExecutor, Task};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ForbiddenExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+    impl RenderExecutor for ForbiddenExecutor {
+        fn reserve(&mut self, _: &ba_protocol::BaConfig) -> Result<bool, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "CUDA: ba-cycles-worker: requested device unavailable: HIP",
+            ))
+        }
+        fn configure(&mut self, _: &str) -> Result<(), CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "unexpected local configure",
+            ))
+        }
+        fn execute(&mut self, _: Task) -> Result<ExecOutcome, CommandError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "unexpected local execute",
+            ))
+        }
+        fn tick(&mut self) {}
+        fn identity(&self) -> Option<serde_json::Value> {
+            None
+        }
+    }
+
+    struct ResetGuards;
+    impl Drop for ResetGuards {
+        fn drop(&mut self) {
+            render_plan::install(None);
+            render_executor::install(None);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        BusyLocal,
+        YieldAfterFirst,
+        TryLocalLaneRender,
+        CompleteAll,
+    }
+
+    struct PinnedStub {
+        worker_id: String,
+        device: Device,
+        steps: Arc<Mutex<std::collections::VecDeque<Step>>>,
+        seen_frames: Arc<Mutex<Vec<Vec<i32>>>>,
+        seen_devices: Arc<Mutex<Vec<Device>>>,
+        local_only_calls: Arc<AtomicUsize>,
+    }
+
+    fn frame_png(frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8).wrapping_mul(37).wrapping_add(11);
+        let rgba = [r, 120, 200, 255].repeat(16 * 16);
+        ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    impl ba_protocol::farm::FarmClient for PinnedStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![Worker {
+                    id: self.worker_id.clone(),
+                    hostname: "linux".into(),
+                    label: "gpu-node".into(),
+                    state: "idle".into(),
+                    device: self.device,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+                offline: Vec::new(),
+            })
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {
+            self.local_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            assert_eq!(spec.worker.as_deref(), Some(self.worker_id.as_str()));
+            self.seen_frames.lock().unwrap().push(spec.frames.clone());
+            self.seen_devices.lock().unwrap().push(spec.recipe.device);
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Step::CompleteAll);
+            match step {
+                Step::BusyLocal => Ok(Outcome::Local("worker_busy")),
+                Step::YieldAfterFirst => {
+                    let first = spec.frames[0];
+                    lane.verified(
+                        Unit {
+                            ordinal: 0,
+                            frame: first,
+                            recipe_index: 0,
+                        },
+                        &frame_png(first),
+                        42,
+                    )?;
+                    Err(
+                        CommandError::new(ErrorCode::BlenderError, "worker refused: local_priority")
+                            .with_details(json!({
+                                "reason": "local_priority",
+                                "worker": self.worker_id,
+                            })),
+                    )
+                }
+                Step::TryLocalLaneRender => {
+                    let _ = lane.render(Unit {
+                        ordinal: 0,
+                        frame: spec.frames[0],
+                        recipe_index: 0,
+                    })?;
+                    Ok(Outcome::Complete)
+                }
+                Step::CompleteAll => {
+                    for (ord, &frame) in spec.frames.iter().enumerate() {
+                        lane.verified(
+                            Unit {
+                                ordinal: ord as u32,
+                                frame,
+                                recipe_index: 0,
+                            },
+                            &frame_png(frame),
+                            55,
+                        )?;
+                    }
+                    Ok(Outcome::Complete)
+                }
+            }
+        }
+    }
+
+    let make_ctx = || {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 16,
+            height: 16,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        engine.set_gpu_enabled(false);
+        let state = crate::SessionState::new("pinned-worker-guard");
+        let config = ba_protocol::BaConfig {
+            farm: true,
+            ..Default::default()
+        };
+        (engine, state, config)
+    };
+
+    let expected_gpu = if cfg!(target_os = "macos") {
+        Device::Metal
+    } else {
+        Device::Optix
+    };
+    let worker_id = "cd".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+    let _guards = ResetGuards;
+
+    // 1. render.sequence --worker linux --device GPU:
+    //    worker_busy -> partial frame 1 + local_priority -> completes only [2, 3],
+    //    never calls the local RenderExecutor, restores gpu_enabled() == false.
+    {
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let local_only = Arc::new(AtomicUsize::new(0));
+        let seen_frames = Arc::new(Mutex::new(Vec::new()));
+        let seen_devices = Arc::new(Mutex::new(Vec::new()));
+        render_executor::install(Some(Box::new(ForbiddenExecutor {
+            calls: exec_calls.clone(),
+        })));
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new(
+                [Step::BusyLocal, Step::YieldAfterFirst, Step::CompleteAll].into(),
+            )),
+            seen_frames: seen_frames.clone(),
+            seen_devices: seen_devices.clone(),
+            local_only_calls: local_only.clone(),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let params = json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1, 2, 3],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "GPU",
+            "worker": "linux",
+        });
+        let res = reg
+            .dispatch("render.sequence", &params, &mut engine, &mut state, &mut config, &specs)
+            .expect("pinned render.sequence must wait, retry, and complete");
+        assert_eq!(res["frame_count"], 3);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(local_only.load(Ordering::SeqCst), 0);
+        assert!(!engine.gpu_enabled(), "author gpu_enabled must be restored");
+        assert_eq!(
+            *seen_frames.lock().unwrap(),
+            vec![vec![1, 2, 3], vec![1, 2, 3], vec![2, 3]],
+            "already-verified frame 1 must be reused and not re-requested"
+        );
+        assert!(seen_devices.lock().unwrap().iter().all(|&d| d == expected_gpu));
+        for f in [1, 2, 3] {
+            let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+            assert_eq!(std::fs::read(&p).unwrap(), frame_png(f));
+        }
+    }
+
+    // 2. render.sequence --worker linux --device GPU --no-wait fails fast with exact
+    //    worker_busy / local_priority / local_render_forbidden (never missing-GPU error).
+    for (step, expected_reason) in [
+        (Step::BusyLocal, "worker_busy"),
+        (Step::YieldAfterFirst, "local_priority"),
+        (Step::TryLocalLaneRender, "local_render_forbidden"),
+    ] {
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        render_executor::install(Some(Box::new(ForbiddenExecutor {
+            calls: exec_calls.clone(),
+        })));
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new([step].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            seen_devices: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let params = json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1, 2],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "GPU",
+            "worker": "linux",
+            "no_wait": true,
+        });
+        let err = reg
+            .dispatch("render.sequence", &params, &mut engine, &mut state, &mut config, &specs)
+            .expect_err("pinned --no-wait must fail fast");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["reason"], expected_reason, "{err:?}");
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert!(!engine.gpu_enabled(), "author gpu_enabled must be restored on error");
+        if matches!(step, Step::YieldAfterFirst) {
+            // Streaming atomic commit preserves already-verified frame 1 on failure
+            // while never writing unverified frame 2.
+            let f1 = ba_frames::path_for(out_dir.path(), 1, ba_frames::FrameFormat::Png);
+            let f2 = ba_frames::path_for(out_dir.path(), 2, ba_frames::FrameFormat::Png);
+            assert_eq!(std::fs::read(&f1).unwrap(), frame_png(1));
+            assert!(!f2.exists(), "unverified frame 2 must not be written");
+        } else {
+            let written: Vec<_> = std::fs::read_dir(out_dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(written.is_empty(), "failed pinned sequence with 0 verified frames must write 0 files: {written:?}");
+        }
+    }
+
+    // 3. render.contact_sheet --worker linux --device GPU retries on local_priority,
+    //    reuses verified tile 1, honors --no-wait, and refuses unsupported views
+    //    without spawning a local renderer or falling back to Home.
+    {
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let seen_frames = Arc::new(Mutex::new(Vec::new()));
+        render_executor::install(Some(Box::new(ForbiddenExecutor {
+            calls: exec_calls.clone(),
+        })));
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new(
+                [Step::YieldAfterFirst, Step::CompleteAll].into(),
+            )),
+            seen_frames: seen_frames.clone(),
+            seen_devices: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet_path = tmp.path().join("sheet.png");
+        let params = json!({
+            "path": sheet_path.to_string_lossy(),
+            "frames": [1, 2],
+            "tile_width": 16,
+            "tile_height": 16,
+            "samples": 1,
+            "device": "GPU",
+            "worker": "linux",
+        });
+        let res = reg
+            .dispatch("render.contact_sheet", &params, &mut engine, &mut state, &mut config, &specs)
+            .expect("pinned contact_sheet must retry and succeed");
+        assert!(sheet_path.is_file() && res["path"].is_string());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*seen_frames.lock().unwrap(), vec![vec![1, 2], vec![2]]);
+        assert!(!engine.gpu_enabled());
+
+        // --no-wait returns exact local_priority.
+        render_plan::install(Some(Box::new(PinnedStub {
+            worker_id: worker_id.clone(),
+            device: expected_gpu,
+            steps: Arc::new(Mutex::new([Step::YieldAfterFirst].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            seen_devices: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let fail_path = tmp.path().join("fail.png");
+        let err = reg
+            .dispatch(
+                "render.contact_sheet",
+                &json!({
+                    "path": fail_path.to_string_lossy(),
+                    "frames": [1, 2],
+                    "tile_width": 16,
+                    "tile_height": 16,
+                    "samples": 1,
+                    "device": "GPU",
+                    "worker": "linux",
+                    "no_wait": true,
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("pinned contact_sheet --no-wait must fail fast");
+        assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["reason"], "local_priority", "{err:?}");
+        assert!(!fail_path.exists());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        // Unsupported views with --worker fails closed instead of rendering locally.
+        let views_path = tmp.path().join("views.png");
+        let views_err = reg
+            .dispatch(
+                "render.contact_sheet",
+                &json!({
+                    "path": views_path.to_string_lossy(),
+                    "views": [{"label": "Front", "location": [0, -5, 2], "target": [0, 0, 0]}],
+                    "tile_width": 16,
+                    "tile_height": 16,
+                    "samples": 1,
+                    "device": "GPU",
+                    "worker": "linux",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("pinned contact_sheet with views must refuse local fallback");
+        assert_eq!(views_err.code, ErrorCode::InvalidState, "{views_err:?}");
+        assert_eq!(
+            views_err.details.as_ref().unwrap()["reason"],
+            "unsupported_sheet",
+            "{views_err:?}"
+        );
+        assert!(!views_path.exists());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_revoked() {
+    use ba_protocol::farm::OfflineWorker;
+    use std::collections::VecDeque;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Copy)]
+    enum RosterState {
+        Idle,
+        Offline,
+        BrokerOffline,
+        Revoked,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RunStep {
+        VerifyFirstThen(&'static str),
+        Fail(&'static str),
+        CompleteAll,
+    }
+
+    struct ReconnectStub {
+        worker_id: String,
+        rosters: Arc<Mutex<VecDeque<RosterState>>>,
+        runs: Arc<Mutex<VecDeque<RunStep>>>,
+        seen_frames: Arc<Mutex<Vec<Vec<i32>>>>,
+        local_only_calls: Arc<AtomicUsize>,
+    }
+
+    fn png_for(frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8).wrapping_mul(19).wrapping_add(5);
+        let rgba = [r, 90, 180, 255].repeat(16 * 16);
+        ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    impl ba_protocol::farm::FarmClient for ReconnectStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            let state = {
+                let mut q = self.rosters.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else {
+                    q.front().copied().unwrap_or(RosterState::Idle)
+                }
+            };
+            match state {
+                RosterState::Idle => Ok(Roster {
+                    workers: vec![Worker {
+                        id: self.worker_id.clone(),
+                        hostname: "studio-node".into(),
+                        label: "linux".into(),
+                        state: "idle".into(),
+                        device: Device::Cpu,
+                        target: String::new(),
+                        has_blood: false,
+                        extensions: Vec::new(),
+                    }],
+                    aliases: Default::default(),
+                    offline: Vec::new(),
+                }),
+                RosterState::Offline => Ok(Roster {
+                    workers: Vec::new(),
+                    aliases: Default::default(),
+                    offline: vec![OfflineWorker {
+                        id: self.worker_id.clone(),
+                        hostname: "studio-node".into(),
+                        label: "linux".into(),
+                    }],
+                }),
+                RosterState::BrokerOffline => Err("broker_offline"),
+                RosterState::Revoked => Ok(Roster::default()),
+            }
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {
+            self.local_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.seen_frames.lock().unwrap().push(spec.frames.clone());
+            let step = self
+                .runs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(RunStep::CompleteAll);
+            match step {
+                RunStep::VerifyFirstThen(reason) => {
+                    let first = spec.frames[0];
+                    lane.verified(
+                        Unit {
+                            ordinal: 0,
+                            frame: first,
+                            recipe_index: 0,
+                        },
+                        &png_for(first),
+                        30,
+                    )?;
+                    Err(CommandError::new(ErrorCode::BlenderError, reason)
+                        .with_details(json!({"reason": reason, "worker": self.worker_id})))
+                }
+                RunStep::Fail(reason) => Err(CommandError::new(ErrorCode::BlenderError, reason)
+                    .with_details(json!({"reason": reason, "worker": self.worker_id}))),
+                RunStep::CompleteAll => {
+                    for (ord, &frame) in spec.frames.iter().enumerate() {
+                        lane.verified(
+                            Unit {
+                                ordinal: ord as u32,
+                                frame,
+                                recipe_index: 0,
+                            },
+                            &png_for(frame),
+                            40,
+                        )?;
+                    }
+                    Ok(Outcome::Complete)
+                }
+            }
+        }
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+    let _reset = Reset;
+
+    let make_ctx = || {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 16,
+            height: 16,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        let state = crate::SessionState::new("reconnect-guard");
+        let config = ba_protocol::BaConfig {
+            farm: true,
+            ..Default::default()
+        };
+        (engine, state, config)
+    };
+
+    let worker_id = "ef".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+
+    // 1. Survives daemon_restarting -> broker_offline -> worker_offline while
+    //    reusing verified frame 10 and never falling back to Home.
+    {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let local_only = Arc::new(AtomicUsize::new(0));
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new(
+                [
+                    RosterState::Idle,
+                    RosterState::BrokerOffline,
+                    RosterState::Offline,
+                    RosterState::Idle,
+                ]
+                .into(),
+            )),
+            runs: Arc::new(Mutex::new(
+                [
+                    RunStep::VerifyFirstThen("daemon_restarting"),
+                    RunStep::Fail("broker_offline"),
+                    RunStep::Fail("worker_offline"),
+                    RunStep::CompleteAll,
+                ]
+                .into(),
+            )),
+            seen_frames: seen.clone(),
+            local_only_calls: local_only.clone(),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let res = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [10, 11, 12],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linux",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect("pinned sequence must survive transient restart/offline");
+        assert_eq!(res["frame_count"], 3);
+        assert_eq!(local_only.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec![10, 11, 12], vec![11, 12], vec![11, 12], vec![11, 12]]
+        );
+        for f in [10, 11, 12] {
+            let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+            assert_eq!(std::fs::read(&p).unwrap(), png_for(f));
+        }
+    }
+
+    // 2. --no-wait fails immediately with exact worker_offline / broker_offline / daemon_restarting.
+    for reason in ["worker_offline", "broker_offline", "daemon_restarting"] {
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new([RosterState::Idle].into())),
+            runs: Arc::new(Mutex::new([RunStep::Fail(reason)].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [1, 2],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linux",
+                    "no_wait": true,
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("--no-wait must fail fast");
+        assert_eq!(err.details.as_ref().unwrap()["reason"], reason, "{err:?}");
+        assert!(std::fs::read_dir(out_dir.path()).unwrap().next().is_none());
+    }
+
+    // 3. Unknown/typo worker fails immediately even when wait is enabled.
+    {
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new([RosterState::Offline].into())),
+            runs: Arc::new(Mutex::new(VecDeque::new())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [1],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linxu-typo",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("unknown worker must fail immediately");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            "unknown_offline_or_unauthorized"
+        );
+    }
+
+    // 4. A worker revoked while offline stops waiting immediately.
+    {
+        render_plan::install(Some(Box::new(ReconnectStub {
+            worker_id: worker_id.clone(),
+            rosters: Arc::new(Mutex::new(
+                [RosterState::Idle, RosterState::Offline, RosterState::Revoked].into(),
+            )),
+            runs: Arc::new(Mutex::new([RunStep::Fail("worker_offline")].into())),
+            seen_frames: Arc::new(Mutex::new(Vec::new())),
+            local_only_calls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let (mut engine, mut state, mut config) = make_ctx();
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = reg
+            .dispatch(
+                "render.sequence",
+                &json!({
+                    "out_dir": out_dir.path().to_string_lossy(),
+                    "frames": [1, 2],
+                    "width": 16,
+                    "height": 16,
+                    "samples": 1,
+                    "engine": "CYCLES",
+                    "device": "CPU",
+                    "worker": "linux",
+                }),
+                &mut engine,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .expect_err("revoked worker must stop waiting immediately");
+        assert_eq!(
+            err.details.as_ref().unwrap()["reason"],
+            "unknown_offline_or_unauthorized"
+        );
+    }
+}
+
+#[test]
+fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_cleanly() {
+    use std::sync::{Arc, Mutex};
+
+    struct ClearClient;
+    impl Drop for ClearClient {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+    let _clear = ClearClient;
+
+    let worker_id = "ab".repeat(32);
+    fn png_for_frame(frame: i32) -> Vec<u8> {
+        let r = (frame.unsigned_abs() as u8).wrapping_mul(37).wrapping_add(11);
+        let rgba = [r, 110, 200, 255].repeat(32 * 32);
+        ba_imaging::encode_png_rgba8(32, 32, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
+    }
+
+    struct PartialFailStub {
+        worker_id: String,
+        attempt: Arc<Mutex<usize>>,
+        dispatched: Arc<Mutex<Vec<Vec<i32>>>>,
+    }
+    impl ba_protocol::farm::FarmClient for PartialFailStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![Worker {
+                    id: self.worker_id.clone(),
+                    hostname: "pod0".into(),
+                    label: "linux".into(),
+                    state: "idle".into(),
+                    device: Device::Cpu,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+                offline: Vec::new(),
+            })
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.dispatched.lock().unwrap().push(spec.frames.clone());
+            let mut att = self.attempt.lock().unwrap();
+            *att += 1;
+            if *att == 1 {
+                // Verify frames 1 and 2, then fail mid-run (simulating worker_offline / cancel)!
+                for (ord, &frame) in spec.frames.iter().take(2).enumerate() {
+                    lane.verified(
+                        Unit {
+                            ordinal: ord as u32,
+                            frame,
+                            recipe_index: 0,
+                        },
+                        &png_for_frame(frame),
+                        15,
+                    )?;
+                }
+                return Err(CommandError::new(
+                    ErrorCode::BlenderError,
+                    "Render broker lost the run before publication: worker refused: worker_offline",
+                )
+                .with_details(json!({"reason": "worker_offline", "worker": self.worker_id})));
+            }
+            for (ord, &frame) in spec.frames.iter().enumerate() {
+                lane.verified(
+                    Unit {
+                        ordinal: ord as u32,
+                        frame,
+                        recipe_index: 0,
+                    },
+                    &png_for_frame(frame),
+                    15,
+                )?;
+            }
+            Ok(Outcome::Complete)
+        }
+    }
+
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    render_plan::install(Some(Box::new(PartialFailStub {
+        worker_id: worker_id.clone(),
+        attempt: Arc::new(Mutex::new(0)),
+        dispatched: dispatched.clone(),
+    })));
+
+    let mut engine = NativeEngine::init_default(false).unwrap();
+    engine
+        .reset(ba_core::dom::ResetSpec {
+            width: 32,
+            height: 32,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        })
+        .unwrap();
+    engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    engine.rna_set_str("scene.cycles.device", "CPU").unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+        .unwrap();
+    engine
+        .rna_set_str("scene.render.image_settings.color_depth", "8")
+        .unwrap();
+
+    let mut state = crate::SessionState::new("partial-commit");
+    let mut config = ba_protocol::BaConfig {
+        farm: true,
+        ..Default::default()
+    };
+    let out_dir = tempfile::tempdir().unwrap();
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+
+    // Run 1: fails after verifying frames 1 & 2 (with no_wait so it returns Err immediately).
+    let err = reg
+        .dispatch(
+            "render.sequence",
+            &json!({
+                "out_dir": out_dir.path(),
+                "frame_start": 1,
+                "frame_end": 4,
+                "width": 32,
+                "height": 32,
+                "samples": 1,
+                "device": "CPU",
+                "worker": worker_id,
+                "no_wait": true,
+            }),
+            &mut engine,
+            &mut state,
+            &mut config,
+            &specs,
+        )
+        .unwrap_err();
+    assert!(
+        err.message.contains("worker_offline"),
+        "expected worker_offline error, got: {err}"
+    );
+
+    // Assert frames 1 & 2 are ALREADY atomically committed on disk in --out_dir!
+    for f in [1, 2] {
+        let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+        assert!(
+            p.is_file(),
+            "verified frame {f} must be committed immediately to out_dir even when run fails"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), png_for_frame(f));
+    }
+    assert!(
+        !ba_frames::path_for(out_dir.path(), 3, ba_frames::FrameFormat::Png).exists(),
+        "unverified frame 3 must not exist yet"
+    );
+    // Ensure zero stray .part files were left behind.
+    for entry in std::fs::read_dir(out_dir.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".part."), "stray partial file left behind: {name}");
+    }
+
+    // Run 2: retry the exact same 1..=4 sequence into the same out_dir -> skips frames 1 & 2!
+    let ok = reg
+        .dispatch(
+            "render.sequence",
+            &json!({
+                "out_dir": out_dir.path(),
+                "frame_start": 1,
+                "frame_end": 4,
+                "width": 32,
+                "height": 32,
+                "samples": 1,
+                "device": "CPU",
+                "worker": worker_id,
+                "no_wait": true,
+            }),
+            &mut engine,
+            &mut state,
+            &mut config,
+            &specs,
+        )
+        .unwrap();
+    assert_eq!(ok["frames_rendered"], 4);
+    assert_eq!(
+        *dispatched.lock().unwrap(),
+        vec![vec![1, 2, 3, 4], vec![3, 4]],
+        "resume must dispatch ONLY missing frames [3, 4] and reuse committed [1, 2]"
+    );
+    for f in 1..=4 {
+        let p = ba_frames::path_for(out_dir.path(), f, ba_frames::FrameFormat::Png);
+        assert_eq!(std::fs::read(&p).unwrap(), png_for_frame(f));
+    }
+    assert!(
+        !out_dir.path().join(RESUME_SIDECAR).exists(),
+        "resume sidecar must be removed once all frames are published"
+    );
+}
+
+#[test]
+fn pinned_worker_wait_ticket_enqueues_reuses_and_releases() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct TicketStub {
+        worker_id: String,
+        queued: Arc<Mutex<Vec<[u8; 16]>>>,
+        released: Arc<Mutex<Vec<[u8; 16]>>>,
+        run_waiters: Arc<Mutex<Vec<Option<[u8; 16]>>>>,
+        queue_calls: Arc<AtomicUsize>,
+        fail_first_run: bool,
+        runs: AtomicUsize,
+    }
+
+    impl ba_protocol::farm::FarmClient for TicketStub {
+        fn roster(&self) -> Result<Roster, &'static str> {
+            Ok(Roster {
+                workers: vec![Worker {
+                    id: self.worker_id.clone(),
+                    hostname: "studio-node".into(),
+                    label: "linux".into(),
+                    state: "idle".into(),
+                    device: Device::Cpu,
+                    target: String::new(),
+                    has_blood: false,
+                    extensions: Vec::new(),
+                }],
+                aliases: Default::default(),
+                offline: Vec::new(),
+            })
+        }
+        fn queue_worker(&self, worker_id: &str, waiter: [u8; 16]) -> Result<usize, &'static str> {
+            assert_eq!(worker_id, self.worker_id);
+            self.queued.lock().unwrap().push(waiter);
+            // First poll sees position 1 (someone ahead); subsequent polls see 0.
+            let n = self.queue_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(usize::from(n == 0))
+        }
+        fn release_worker_waiter(&self, worker_id: &str, waiter: [u8; 16]) {
+            assert_eq!(worker_id, self.worker_id);
+            self.released.lock().unwrap().push(waiter);
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            spec: &RunSpec,
+            scene: &[u8],
+            lane: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            self.run_as_waiter(spec, scene, lane, None)
+        }
+        fn run_as_waiter(
+            &self,
+            spec: &RunSpec,
+            _: &[u8],
+            lane: &mut dyn RenderLane,
+            waiter: Option<[u8; 16]>,
+        ) -> Result<Outcome, CommandError> {
+            self.run_waiters.lock().unwrap().push(waiter);
+            let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_run && attempt == 0 {
+                return Err(CommandError::new(ErrorCode::BlenderError, "local_priority")
+                    .with_details(json!({"reason": "local_priority", "worker": self.worker_id})));
+            }
+            let rgba = [80u8, 120, 160, 255].repeat(16 * 16);
+            let png =
+                ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap();
+            for (ord, &frame) in spec.frames.iter().enumerate() {
+                lane.verified(
+                    Unit {
+                        ordinal: ord as u32,
+                        frame,
+                        recipe_index: 0,
+                    },
+                    &png,
+                    10,
+                )?;
+            }
+            Ok(Outcome::Complete)
+        }
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            render_plan::install(None);
+        }
+    }
+    let _reset = Reset;
+
+    let make_ctx = || {
+        let bytes = ba_core::dom::ResetSpec {
+            width: 16,
+            height: 16,
+            samples: 1,
+            fps: 24,
+            factory: true,
+        }
+        .encode()
+        .unwrap();
+        let mut engine = NativeEngine::from_bytes(&bytes).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+            .unwrap();
+        (
+            engine,
+            crate::SessionState::new("fifo-ticket"),
+            ba_protocol::BaConfig {
+                farm: true,
+                ..Default::default()
+            },
+        )
+    };
+
+    let worker_id = "12".repeat(32);
+    let specs = ba_spec::SpecRegistry::load_all();
+    let mut reg = crate::HandlerRegistry::new();
+    super::register(&mut reg);
+
+    // 1. Default wait=true keeps ONE stable waiter ID across initial queue wait
+    //    and mid-batch local_priority retry, and releases it once on finish.
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let run_waiters = Arc::new(Mutex::new(Vec::new()));
+    render_plan::install(Some(Box::new(TicketStub {
+        worker_id: worker_id.clone(),
+        queued: queued.clone(),
+        released: released.clone(),
+        run_waiters: run_waiters.clone(),
+        queue_calls: Arc::new(AtomicUsize::new(0)),
+        fail_first_run: true,
+        runs: AtomicUsize::new(0),
+    })));
+    let (mut engine, mut state, mut config) = make_ctx();
+    let out_dir = tempfile::tempdir().unwrap();
+    reg.dispatch(
+        "render.sequence",
+        &json!({
+            "out_dir": out_dir.path().to_string_lossy(),
+            "frames": [1],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "linux",
+        }),
+        &mut engine,
+        &mut state,
+        &mut config,
+        &specs,
+    )
+    .expect("sequence should succeed after waiting for head-of-line and retry");
+    let q = queued.lock().unwrap().clone();
+    assert!(q.len() >= 3, "expected initial pos=1, pos=0, and retry refresh: {q:?}");
+    let ticket_id = q[0];
+    assert!(q.iter().all(|&id| id == ticket_id), "ticket ID must stay stable");
+    assert_eq!(*run_waiters.lock().unwrap(), vec![Some(ticket_id), Some(ticket_id)]);
+    assert_eq!(*released.lock().unwrap(), vec![ticket_id]);
+
+    // 2. --no-wait never enqueues a FIFO ticket and passes waiter = None.
+    let queued2 = Arc::new(Mutex::new(Vec::new()));
+    let released2 = Arc::new(Mutex::new(Vec::new()));
+    let run_waiters2 = Arc::new(Mutex::new(Vec::new()));
+    render_plan::install(Some(Box::new(TicketStub {
+        worker_id,
+        queued: queued2.clone(),
+        released: released2.clone(),
+        run_waiters: run_waiters2.clone(),
+        queue_calls: Arc::new(AtomicUsize::new(0)),
+        fail_first_run: false,
+        runs: AtomicUsize::new(0),
+    })));
+    let out_dir2 = tempfile::tempdir().unwrap();
+    reg.dispatch(
+        "render.sequence",
+        &json!({
+            "out_dir": out_dir2.path().to_string_lossy(),
+            "frames": [2],
+            "width": 16,
+            "height": 16,
+            "samples": 1,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "worker": "linux",
+            "no_wait": true,
+        }),
+        &mut engine,
+        &mut state,
+        &mut config,
+        &specs,
+    )
+    .expect("no_wait on idle worker succeeds");
+    assert!(queued2.lock().unwrap().is_empty());
+    assert!(released2.lock().unwrap().is_empty());
+    assert_eq!(*run_waiters2.lock().unwrap(), vec![None]);
 }

@@ -476,6 +476,11 @@ impl EphemeralCloudWorker {
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
             "DYLD_FALLBACK_LIBRARY_PATH",
+            "BA_CYCLES_WORKER",
+            "BAKU_CYCLES_WORKER",
+            "BA_BLOOD_CYCLES",
+            "BAKU_EDIT_LIB_DIR",
+            "BAKU_BLOOD_SDK",
         ] {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
@@ -720,65 +725,6 @@ fn write_noise_png(path: &Path, dim: u32, seed: u64) -> Result<u64> {
     Ok(fs::metadata(path)?.len())
 }
 
-const TEXTURED_SCENE_SCRIPT: &str = r#"
-const s = C.scene;
-s.render.engine = 'CYCLES';
-s.cycles.use_denoising = false;
-s.render.dither_intensity = 0;
-s.frame_start = 1;
-s.frame_end = params.frames;
-
-const cam = D.objects.new('Cam', D.cameras.new('Cam'));
-s.collection.objects.link(cam);
-cam.location = [5.5, -5.5, 4.0];
-cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();
-s.camera = cam;
-
-for (const [frame, cx] of [[1, 4.8], [params.frames, 6.2]]) {
-  cam.location.x = cx;
-  cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();
-  cam.keyframe_insert('location', { frame });
-  cam.keyframe_insert('rotation_euler', { frame });
-}
-
-const key = D.objects.new('KeyLight', D.lights.new('KeyLight', 'POINT'));
-s.collection.objects.link(key);
-key.data.energy = 1100;
-key.location = [4, -3, 5];
-
-const fill = D.objects.new('FillLight', D.lights.new('FillLight', 'POINT'));
-s.collection.objects.link(fill);
-fill.data.energy = 450;
-fill.location = [-4, -2, 3];
-
-for (let i = 0; i < params.textures.length; i++) {
-  const angle = (i / Math.max(1, params.textures.length)) * Math.PI * 2.0;
-  const radius = 1.6;
-  await bpy.ops.mesh.primitive_cube_add({
-    size: 0.95,
-    location: [Math.cos(angle) * radius, Math.sin(angle) * radius, 0.2 * (i % 3)],
-  });
-  const obj = C.object;
-  const mat = D.materials.new('TexMat_' + i);
-  mat.use_nodes = true;
-  const nodes = mat.node_tree.nodes;
-  const bsdf = nodes.get('Principled BSDF');
-  const tex = nodes.new('ShaderNodeTexImage');
-  const loaded = D.images.load(params.textures[i]);
-  loaded.pack();
-  tex.image = loaded;
-  mat.node_tree.links.new(tex.outputs['Color'], bsdf.inputs['Base Color']);
-  bsdf.inputs['Roughness'].default_value = 0.35;
-  obj.data.materials.append(mat);
-  for (const [frame, dz] of [[1, -0.35], [params.frames, 0.35]]) {
-    obj.location.z = 0.2 * (i % 3) + dz;
-    obj.keyframe_insert('location', { frame });
-  }
-}
-s.frame_set(1);
-return true;
-"#;
-
 fn build_textured_blend(
     env: &IsolatedHome,
     session: &str,
@@ -794,26 +740,12 @@ fn build_textured_blend(
         write_noise_png(&file, tex_dim, 0xA5A5_0001_u64 + idx as u64 * 7919)?;
         names.push(file.to_string_lossy().into_owned());
     }
-    env.ba_ok(session, &["session.reset"], &[])?;
-    let params = json!({
-        "frames": frames,
-        "textures": names,
-    })
-    .to_string();
-    env.ba_ok(
-        session,
-        &[
-            "script.run",
-            "--code",
-            TEXTURED_SCENE_SCRIPT,
-            "--params",
-            &params,
-        ],
-        &[],
-    )?;
     let blend = work_dir.join("heavy_scene.blend");
-    let blend_str = blend.to_string_lossy().into_owned();
-    env.ba_ok(session, &["session.save", "--path", &blend_str], &[])?;
+    let script = work_dir.join("heavy_scene.blood");
+    fs::write(&script, crate::workloads::textured_blood(frames, &names, &blend))?;
+    let script_str = script.to_string_lossy().into_owned();
+    env.ba_ok(session, &["session.reset"], &[])?;
+    env.ba_ok(session, &["run", &script_str, "--no-qa"], &[])?;
     let size = fs::metadata(&blend)?.len();
     Ok((blend, size))
 }
@@ -853,31 +785,55 @@ fn calibrate_cpu_samples(
         ],
         &[],
     )?;
-    let t0 = Instant::now();
-    let receipt = env.ba_json(
-        session,
-        &[
-            "--daemon",
-            "render.frame",
-            "--device",
-            "CPU",
-            "--width",
-            &w_s,
-            "--height",
-            &h_s,
-            "--samples",
-            &spp_s,
-            "--path",
-            &probe_str,
-        ],
-        &[],
-    )?;
-    let measured_ms = receipt["render_ms"]
-        .as_f64()
-        .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0)
-        .max(4.0);
-    let scaled = ((target_ms / measured_ms) * f64::from(base_spp)).round() as u32;
-    Ok(scaled.clamp(16, max_samples))
+    // Measure 3 warm frames and take the median so a single background-noise
+    // spike on a many-core host does not under-estimate `samples` and let Home
+    // drain the queue before remote/high-RTT workers finish staging.
+    let mut probes = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let receipt = env.ba_json(
+            session,
+            &[
+                "--daemon",
+                "render.frame",
+                "--device",
+                "CPU",
+                "--width",
+                &w_s,
+                "--height",
+                &h_s,
+                "--samples",
+                &spp_s,
+                "--path",
+                &probe_str,
+            ],
+            &[],
+        )?;
+        let ms = receipt["render_ms"]
+            .as_f64()
+            .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0)
+            .max(4.0);
+        probes.push(ms);
+    }
+    let measured_ms = median_f64(&mut probes);
+    Ok(scale_cpu_samples(target_ms, measured_ms, base_spp, max_samples))
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    assert!(!values.is_empty(), "median requires at least one value");
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) * 0.5
+    } else {
+        values[mid]
+    }
+}
+
+fn scale_cpu_samples(target_ms: f64, measured_ms: f64, base_spp: u32, max_samples: u32) -> u32 {
+    let clamped_ms = measured_ms.max(4.0);
+    let scaled = ((target_ms / clamped_ms) * f64::from(base_spp)).round() as u32;
+    scaled.clamp(16, max_samples)
 }
 
 fn find_file_recursive(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
@@ -1107,8 +1063,13 @@ fn rewrite_loopback_strings(node: &mut Value, proxy_port: u16, found: &mut Optio
 /// instead of 2x.
 pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
     let env = IsolatedHome::new(h, "ba-g1-", "CPU", false, false)?;
-    let frames = 36u32;
-    let (width, height) = (512u32, 384u32);
+    // Size the frame count and resolution like G3 so Cycles adaptive sampling
+    // cannot cap per-frame CPU time far below `target_ms` on 64C/128T hosts
+    // and drain the queue before the 5.3s staggered late worker joins, pulls
+    // P2P chunks, and commits verified frames. `calibrate_cpu_samples` scales
+    // `samples` down proportionally on smaller hosts.
+    let frames = 72u32;
+    let (width, height) = (1024u32, 768u32);
     let scene_dir = env.base.join("assets/g1-scene");
     let (_blend, blend_bytes) = build_textured_blend(&env, "chaos", &scene_dir, 5, 1024, frames)?;
     ensure!(
@@ -1122,7 +1083,7 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
         &scene_dir.join("probe"),
         width,
         height,
-        650.0,
+        1200.0,
         65536,
     )?;
 
@@ -1172,8 +1133,7 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
         height.to_string(),
         "--samples".into(),
         samples.to_string(),
-        "--chunk_size".into(),
-        "1".into(),
+
         "--device".into(),
         "CPU".into(),
         "--farm_calibration".into(),
@@ -1215,7 +1175,8 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
     while staged_start.elapsed() < Duration::from_millis(5300) {
         ensure!(
             !render.finished()?,
-            "G1 render finished before 5s staggered late-join delay"
+            "G1 render finished at {:.2}s before 5s staggered late-join delay (frames={frames}, samples={samples}, solo_home_bytes={solo_home_bytes})",
+            staged_start.elapsed().as_secs_f64()
         );
         env.pause(Duration::from_millis(80))?;
     }
@@ -1275,7 +1236,7 @@ pub fn async_late_join_p2p_swarm(h: &Harness) -> Result<Value> {
 
     ensure!(
         peer_bytes > 0 && p2p_saved > 0,
-        "expected dynamic Message::Swarm P2P transfer > 0, got peer_bytes={peer_bytes}, p2p_saved={p2p_saved}"
+        "expected dynamic Message::Swarm P2P transfer > 0, got peer_bytes={peer_bytes}, p2p_saved={p2p_saved} (frames={frames}, samples={samples}, late_join_skew_s={late_join_skew_s:.2}, late_worker_frames={late_rendered_frames}, home_sent={home_sent}, solo_home_bytes={solo_home_bytes})"
     );
     ensure!(
         late_rendered_frames > 0,
@@ -1418,8 +1379,7 @@ pub fn cloud_only_and_crosscheck_fault(h: &Harness) -> Result<Value> {
         height.to_string(),
         "--samples".into(),
         samples.to_string(),
-        "--chunk_size".into(),
-        "1".into(),
+
         "--detail".into(),
     ];
     let mut render = env.spawn_render("chaos", &render_args, &[])?;
@@ -1524,6 +1484,214 @@ pub fn cloud_only_and_crosscheck_fault(h: &Harness) -> Result<Value> {
     }))
 }
 
+/// G10 (`cloud_in_dc_remote_run`):
+/// Three ephemeral cloud workers run a one-shot in-DC `ba run --cloud-only`
+/// (packed Blood script bundle -> baked scene + BASIM001 pinned in worker CAS)
+/// and render 3 frames back through the pinned manifest. Verifies valid
+/// non-black PNGs, zero Home bake bytes in both directions, zero Home render
+/// scene bytes, active pod-to-pod transfer, and fail-closed behavior without
+/// any live worker.
+pub fn cloud_in_dc_remote_run(h: &Harness) -> Result<Value> {
+    let env = IsolatedHome::new(h, "ba-g10-", "CPU", false, false)?;
+    let frames = 3u32;
+    let (width, height) = (128u32, 96u32);
+    let work = env.base.join("assets/g10");
+    fs::create_dir_all(&work)?;
+    let script = work.join("remote_scene.blood");
+    fs::write(&script, crate::workloads::synthetic_blood(frames))?;
+    let script_str = script.to_string_lossy().into_owned();
+
+    let issue_cloud_invite = || -> Result<(String, String)> {
+        let raw = env.admin_ok(&["invite", "chaos", "600"])?;
+        let parsed: Value = serde_json::from_str(raw.trim()).context("parse cloud invite JSON")?;
+        let id = parsed["id"]
+            .as_str()
+            .context("invite missing id")?
+            .to_owned();
+        let token = parsed["token"]
+            .as_str()
+            .context("invite missing token")?
+            .to_owned();
+        Ok((id, token))
+    };
+    let wait_invite_idle = |invite_id: &str| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            env.check()?;
+            let state = env.admin_ok(&["inspect", invite_id])?;
+            if state.trim() == "idle" {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < until,
+                "ephemeral cloud invite {invite_id} stayed {}",
+                state.trim()
+            );
+            env.pause(Duration::from_millis(100))?;
+        }
+    };
+
+    // Fail closed with a valid invite but zero live workers: no Home fallback,
+    // no output frames.
+    let (dead_id, _dead_tok) = issue_cloud_invite()?;
+    env.admin_ok(&["health", &dead_id, "terminated"])?;
+    let fail_out = h.root.join("g10-fail-closed");
+    let failed = env.ba_session(
+        "chaos",
+        &[
+            "run",
+            &script_str,
+            "--invite",
+            &dead_id,
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            &frames.to_string(),
+            "--width",
+            &width.to_string(),
+            "--height",
+            &height.to_string(),
+            "--samples",
+            "2",
+            "--out_dir",
+            &fail_out.to_string_lossy(),
+        ],
+        &[],
+    )?;
+    ensure!(
+        !failed.success,
+        "cloud-only ba run without live workers unexpectedly succeeded"
+    );
+    ensure!(
+        !fail_out.exists()
+            || !fs::read_dir(&fail_out)?
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "png")),
+        "fail-closed cloud-only ba run leaked PNG frames"
+    );
+
+    let mut ids = Vec::new();
+    let mut workers = Vec::new();
+    for _ in 0..3 {
+        let (id, token) = issue_cloud_invite()?;
+        let worker = EphemeralCloudWorker::spawn(&env.daemon_bin, "CPU", id.clone(), &token)?;
+        wait_invite_idle(&id)?;
+        ids.push(id);
+        workers.push(worker);
+    }
+
+    let out_dir = h.root.join("g10-out");
+    let invites_csv = ids.join(",");
+    let receipt = env.ba_session(
+        "chaos",
+        &[
+            "run",
+            &script_str,
+            "--invite",
+            &invites_csv,
+            "--cloud-only",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            &frames.to_string(),
+            "--width",
+            &width.to_string(),
+            "--height",
+            &height.to_string(),
+            "--samples",
+            "2",
+            "--out_dir",
+            &out_dir.to_string_lossy(),
+        ],
+        &[],
+    )?;
+    ensure!(
+        receipt.success,
+        "three-pod in-DC remote ba run failed ({:?}): {}",
+        receipt.status_code,
+        redact_diagnostic(&receipt.stdout, &receipt.stderr)
+    );
+    let run_json: Value =
+        serde_json::from_str(&receipt.stdout).context("invalid remote ba run JSON receipt")?;
+    ensure!(
+        run_json["ok"] == true && run_json["remote"] == true,
+        "remote ba run receipt not ok/remote: {run_json}"
+    );
+    ensure!(
+        run_json
+            .pointer("/sequence/frames_rendered")
+            .and_then(Value::as_u64)
+            == Some(u64::from(frames)),
+        "remote ba run did not render {frames} frames: {run_json}"
+    );
+    let hashes = audit_png_sequence(&out_dir, frames, width, height)?;
+    for idx in 1..=frames {
+        let img = image::open(out_dir.join(format!("frame_{idx:04}.png")))?.into_rgb8();
+        ensure!(
+            img.pixels().any(|p| p[0].max(p[1]).max(p[2]) > 8),
+            "frame {idx} is black"
+        );
+    }
+
+    let home_bake_bytes_sent = run_json["home_bake_bytes_sent"]
+        .as_u64()
+        .context("receipt missing home_bake_bytes_sent")?;
+    let home_bake_bytes_recv = run_json["home_bake_bytes_recv"]
+        .as_u64()
+        .context("receipt missing home_bake_bytes_recv")?;
+    ensure!(
+        home_bake_bytes_sent == 0 && home_bake_bytes_recv == 0,
+        "Home bake bytes must be zero in both directions, got sent={home_bake_bytes_sent} recv={home_bake_bytes_recv}"
+    );
+
+    env.pause(Duration::from_millis(250))?;
+    let snap = env.status_snapshot()?;
+    let job = snap["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["session"] == "chaos" && j["total"] == frames && j["stage"] == "complete")
+        .with_context(|| format!("missing completed in-DC run in status snapshot: {snap}"))?;
+    let home_scene_bytes_sent = job["home_scene_bytes_sent"]
+        .as_u64()
+        .context("status job missing home_scene_bytes_sent")?;
+    let peer_bytes_transferred = job["peer_bytes_transferred"]
+        .as_u64()
+        .context("status job missing peer_bytes_transferred")?;
+    ensure!(
+        home_scene_bytes_sent == 0,
+        "Home render scene bytes sent must be zero, got {home_scene_bytes_sent}"
+    );
+    ensure!(
+        peer_bytes_transferred > 0,
+        "expected pod-to-pod transfer during pinned in-DC render, got 0"
+    );
+
+    for worker in &mut workers {
+        worker.kill_abruptly();
+    }
+    for id in &ids {
+        let _ = env.admin_ok(&["health", id, "terminated"]);
+    }
+
+    Ok(json!({
+        "fail_closed_without_workers": true,
+        "workers": ids.len(),
+        "frames_audited": hashes.len(),
+        "width": width,
+        "height": height,
+        "home_bake_bytes_sent": home_bake_bytes_sent,
+        "home_bake_bytes_recv": home_bake_bytes_recv,
+        "home_scene_bytes_sent": home_scene_bytes_sent,
+        "peer_bytes_transferred": peer_bytes_transferred,
+        "logical_bytes": run_json["logical_bytes"].as_u64().unwrap_or(0),
+        "cas_new_bytes": run_json["cas_new_bytes"].as_u64().unwrap_or(0),
+        "cas_reused_bytes": run_json["cas_reused_bytes"].as_u64().unwrap_or(0),
+        "input_bytes_uploaded": run_json["input_bytes_uploaded"].as_u64().unwrap_or(0),
+        "sha256": hashes,
+    }))
+}
 /// G3 (`high_rtt_bdp_and_ttl_renewal`):
 /// Routes worker QUIC links through a 380 ms RTT (`350-420 ms`) bidirectional
 /// UDP delay and uplink bandwidth shaper, verifying:
@@ -1537,8 +1705,15 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     let env = IsolatedHome::new(h, "ba-g3-", "CPU", false, false)?;
     let nightmare = h.cfg.run.profile == Profile::Nightmare;
     let tex_count = if nightmare { 7 } else { 6 };
-    let total_frames = if nightmare { 160u32 } else { 64u32 };
-    let (width, height) = (512u32, 384u32);
+    // Size the frame and per-frame sample budget so a fast many-core Home
+    // cannot drain the entire queue before the 380 ms RTT cohort completes
+    // initial P2P staging and the post-renewal late peer joins.
+    let total_frames = if nightmare { 160u32 } else { 96u32 };
+    // Use 1024x768 so Cycles adaptive sampling cannot cap per-frame CPU time
+    // far below `target_frame_ms` on 64C/128T hosts (where 512x384 finishes in
+    // ~300 ms/frame even at >1000 spp); `calibrate_cpu_samples` scales `samples`
+    // down proportionally on smaller hosts.
+    let (width, height) = (1024u32, 768u32);
     let scene_dir = env.base.join("assets/g3-scene");
     let (_blend, blend_bytes) =
         build_textured_blend(&env, "chaos", &scene_dir, tex_count, 1024, total_frames)?;
@@ -1552,7 +1727,7 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     } else {
         Duration::from_secs(13)
     };
-    let target_frame_ms = if nightmare { 2400.0 } else { 950.0 };
+    let target_frame_ms = if nightmare { 2800.0 } else { 1500.0 };
     let samples = calibrate_cpu_samples(
         &env,
         "chaos",
@@ -1660,11 +1835,18 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
                     .args(["--farm-home", "--resume"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                let mut restart_ms = crate::now_unix_ms();
+                while crate::status_published_at_ms(&env.rt).is_some_and(|ts| ts >= restart_ms) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    restart_ms = crate::now_unix_ms();
+                }
                 let mut child = home_cmd
                     .spawn()
                     .context("restart NAT-guarded Home broker")?;
-                let wait_home = Instant::now() + Duration::from_secs(15);
-                while !env.rt.join("farm/status.json").is_file() || child.try_wait()?.is_some() {
+                let wait_home = Instant::now() + Duration::from_secs(30);
+                while crate::status_published_at_ms(&env.rt).is_none_or(|ts| ts < restart_ms)
+                    || child.try_wait()?.is_some()
+                {
                     ensure!(
                         child.try_wait()?.is_none(),
                         "NAT-guarded Home broker exited unexpectedly"
@@ -1722,8 +1904,7 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
         height.to_string(),
         "--samples".into(),
         samples.to_string(),
-        "--chunk_size".into(),
-        "1".into(),
+
         "--device".into(),
         "CPU".into(),
         "--farm_calibration".into(),
@@ -1739,6 +1920,9 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
     let mut observed_rtt_ms: f64 = 0.0;
     let mut stage_elapsed_s: Option<f64> = None;
     let mut pre_renewal_peer_bytes = 0u64;
+    let mut last_pb = 0u64;
+    let mut last_both_rendering = false;
+    let mut last_states = String::new();
     let stage_deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < stage_deadline {
         env.check()?;
@@ -1759,20 +1943,46 @@ pub fn high_rtt_bdp_and_ttl_renewal(h: &Harness) -> Result<Value> {
                 .and_then(|j| j.first())
                 .and_then(|j| j["peer_bytes_transferred"].as_u64())
                 .unwrap_or(0);
+            last_both_rendering = both_rendering;
+            last_pb = last_pb.max(pb);
+            last_states = all_ids[..2]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let st = ws
+                        .iter()
+                        .find(|w| w["id"] == *id)
+                        .and_then(|w| w["state"].as_str())
+                        .unwrap_or("missing");
+                    format!("s{i}={st}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             if both_rendering && pb >= blend_bytes / 2 {
                 pre_renewal_peer_bytes = pb;
                 stage_elapsed_s = Some(run_started.elapsed().as_secs_f64());
                 break;
             }
         }
-        ensure!(
-            !render.finished()?,
-            "G3 render finished before high-RTT cohort finished initial P2P staging"
-        );
+        if render.finished()? {
+            let proxy_bytes = proxy_a.bytes_up()
+                + proxy_a.bytes_down()
+                + proxy_b.bytes_up()
+                + proxy_b.bytes_down();
+            anyhow::bail!(
+                "G3 render finished at {:.1}s before high-RTT cohort finished initial P2P staging (observed_rtt_ms={observed_rtt_ms:.1}, pb={last_pb}, blend_bytes={blend_bytes}, both_rendering={last_both_rendering}, states=[{last_states}], proxy_bytes={proxy_bytes}, samples={samples})",
+                run_started.elapsed().as_secs_f64()
+            );
+        }
         env.pause(Duration::from_millis(60))?;
     }
-    let bdp_stage_s =
-        stage_elapsed_s.context("high-RTT cohort did not complete initial staging")?;
+    let bdp_stage_s = stage_elapsed_s.with_context(|| {
+        let proxy_bytes =
+            proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down();
+        format!(
+            "high-RTT cohort did not complete initial staging within 60s (observed_rtt_ms={observed_rtt_ms:.1}, pb={last_pb}, blend_bytes={blend_bytes}, both_rendering={last_both_rendering}, states=[{last_states}], proxy_bytes={proxy_bytes}, samples={samples})"
+        )
+    })?;
     let proxy_a_bytes =
         proxy_a.bytes_up() + proxy_a.bytes_down() + proxy_b.bytes_up() + proxy_b.bytes_down();
     let proxy_a_packets = proxy_a.packets_up()
@@ -2342,7 +2552,7 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
     );
 
     // Inspect persisted RunPod adapter descriptor to verify `/dataCenterIds`,
-    // `/networkVolumeId`, and `/volumeMountPath` request body wiring.
+    // `/mounts/network/0/volumeId`, and `/mounts/network/0/path` request body wiring.
     let reg_path = find_file_recursive(&env.base, "g6rp.json", 6)
         .context("locate registered g6rp.json under isolated root")?;
     let reg_doc: Value =
@@ -2351,8 +2561,8 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
     ensure!(
         reg_doc["config"]["adapter"]["create"]["path"] == "/v2/pods"
             && create_body["data_centers"] == "/dataCenterIds"
-            && create_body["volume_id"] == "/networkVolumeId"
-            && create_body["volume_mount"] == "/volumeMountPath"
+            && create_body["volume_id"] == "/mounts/network/0/volumeId"
+            && create_body["volume_mount"] == "/mounts/network/0/path"
             && create_body["private_env"]["map"] == "/env",
         "unexpected RunPod create body mapping: {create_body}"
     );
@@ -2587,10 +2797,402 @@ pub fn runpod_region_and_volume_wiring(h: &Harness) -> Result<Value> {
     Ok(json!({
         "create_path": "/v2/pods",
         "data_centers_pointer": "/dataCenterIds",
-        "volume_id_pointer": "/networkVolumeId",
-        "volume_mount_pointer": "/volumeMountPath",
+        "volume_id_pointer": "/mounts/network/0/volumeId",
+        "volume_mount_pointer": "/mounts/network/0/path",
         "regions_verified": ["EU", "US", "auto", "EU-RO-1,EU-NL-1", "AP"],
         "volumes_verified": ["vol_eu_default:/runpod-volume", "vol_us_99:/workspace/shared-cas", "vol_ca_7:/mnt/baku-cas"],
         "negative_cases_rejected": bad_cases.len(),
     }))
+}
+
+fn strip_cloud_api_keys(cmd: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("BAKU_") && key.ends_with("_API_KEY") {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+/// Recursively scan `root` and return any file path whose raw bytes contain any
+/// of `needles` (used to prove zero secret replication onto a paired LAN peer).
+pub(crate) fn find_secret_leaks(root: &Path, needles: &[&str]) -> Result<Vec<PathBuf>> {
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if needles.iter().any(|n| {
+                    let nb = n.as_bytes();
+                    !nb.is_empty() && bytes.windows(nb.len()).any(|w| w == nb)
+                }) {
+                    hits.push(path);
+                }
+            }
+        }
+    }
+    hits.sort();
+    Ok(hits)
+}
+
+/// G9: Secretless paired LAN peer -> Home cloud-broker forwarding.
+///
+/// Verifies:
+/// 1. Secretless paired LAN peer (all `BAKU_*_API_KEY` stripped, zero local
+///    provider configs) discovers Home's non-secret provider catalog.
+/// 2. Zero secret exposure (neither API key value nor `api_key_env` name) in
+///    peer stdout/stderr or anywhere on the peer's disk.
+/// 3. Updating the worker image once on Home (`ba farm provider set-image`)
+///    propagates immediately to the paired LAN peer.
+/// 4. Concurrent Home + Peer requests and unified ledger cap enforcement
+///    (`max_instances`, `--max-usd`, and `max_usd_per_hour`).
+/// 5. Revoked peer is rejected loudly with a clear reason.
+/// 6. Zero leaked pods / zero remaining ledger rows after teardown.
+pub fn lan_peer_cloud_broker(h: &Harness) -> Result<Value> {
+    let secret_env = "BAKU_G7_BROKER_API_KEY";
+    let secret_val = "g7_sentinel_secret_9f8e7d6c5b4a3210_never_on_peer";
+    let provider = "g7studio";
+    let image_v1 = "ghcr.io/anomalyco/baku-worker:g7-v1";
+    let image_v2 = "ghcr.io/anomalyco/baku-worker:g7-v2";
+    let home_env = [(secret_env, secret_val)];
+
+    let home = IsolatedHome::new(h, "ba-chaos-g7-home-", "CPU", false, false)?;
+    let peer = IsolatedHome::new(h, "ba-chaos-g7-peer-", "CPU", false, false)?;
+    let session = "g7-home";
+    let peer_session = "g7-peer";
+
+    let peer_run = |args: &[&str], input: Option<&[u8]>| -> Result<CmdResult> {
+        peer.check()?;
+        let mut cmd = peer.command(&peer.ba_bin, &[]);
+        strip_cloud_api_keys(&mut cmd);
+        cmd.args(["--session", peer_session]).args(args);
+        run_cmd(cmd, input, peer.deadline)
+    };
+
+    // 1. Register a capped provider on Home ONLY.
+    home.ba_ok(
+        session,
+        &[
+            "farm",
+            "provider",
+            "add",
+            provider,
+            "--builtin",
+            "runpod",
+            "--api-key-env",
+            secret_env,
+            "--image",
+            image_v1,
+            "--max-instances",
+            "2",
+            "--max-usd-per-hour",
+            "4.0",
+            "--max-total-usd",
+            "10.0",
+            "--idle-shutdown-s",
+            "60",
+            "--max-lifetime-s",
+            "600",
+        ],
+        &home_env,
+    )?;
+
+    // 2. Read peer's worker ID via `ba-daemon --farm-admin id` (secretless).
+    let mut id_cmd = peer.command(&peer.daemon_bin, &[]);
+    strip_cloud_api_keys(&mut id_cmd);
+    id_cmd.args(["--farm-admin", "id"]);
+    let id_out = run_cmd(id_cmd, None, peer.deadline)?;
+    ensure!(
+        id_out.success,
+        "peer worker id failed: {}",
+        id_out.stderr.trim()
+    );
+    let peer_id = id_out
+        .stdout
+        .split_whitespace()
+        .next()
+        .context("missing peer worker ID")?
+        .to_owned();
+
+    // Unpaired peer MUST be rejected before pairing.
+    let unpaired = peer_run(&["farm", "provider", "list", "--remote"], None)?;
+    ensure!(
+        !unpaired.success,
+        "unpaired peer unexpectedly listed Home's cloud providers"
+    );
+
+    // 3. Pair peer with Home (Home broker is launched with `secret_env` set).
+    let ticket_raw = home.ba_ok(session, &["worker", "host", &peer_id], &home_env)?;
+    let ticket = ticket_raw.trim();
+    ensure!(!ticket.is_empty(), "Home did not emit a pairing ticket");
+    let join_line = format!("{ticket}\n");
+    let joined = peer_run(&["worker", "join", "-"], Some(join_line.as_bytes()))?;
+    ensure!(
+        joined.success,
+        "peer failed to join Home: {} {}",
+        joined.stdout.trim(),
+        joined.stderr.trim()
+    );
+
+    // 4. Secretless peer discovers Home's provider catalog.
+    let list_res = peer_run(&["farm", "provider", "list", "--remote"], None)?;
+    ensure!(
+        list_res.success,
+        "peer remote provider list failed: {} {}",
+        list_res.stdout.trim(),
+        list_res.stderr.trim()
+    );
+    for needle in [secret_val, secret_env] {
+        ensure!(
+            !list_res.stdout.contains(needle) && !list_res.stderr.contains(needle),
+            "secret marker '{needle}' leaked in peer provider list output"
+        );
+    }
+    let list_json: Value = serde_json::from_str(&list_res.stdout)
+        .context("invalid peer provider list output")?;
+    let remote = list_json["remote"]
+        .as_array()
+        .context("missing remote array in peer provider list")?;
+    let entry = remote
+        .iter()
+        .find(|p| p["provider"] == provider)
+        .context("Home provider missing from peer remote catalog")?;
+    ensure!(entry["image"] == image_v1, "unexpected initial image: {entry}");
+    ensure!(
+        entry["ready"] == true,
+        "expected Home provider ready=true when Home broker started with key: {entry}"
+    );
+    ensure!(
+        !peer
+            .base
+            .join("baku/farm/providers")
+            .join(format!("{provider}.json"))
+            .exists(),
+        "peer must not replicate Home's provider config to disk"
+    );
+
+    // 5. Update worker image once on Home and verify immediate propagation.
+    home.ba_ok(
+        session,
+        &["farm", "provider", "set-image", provider, image_v2],
+        &home_env,
+    )?;
+    let show_res = peer_run(&["farm", "provider", "show", provider], None)?;
+    ensure!(
+        show_res.success,
+        "peer provider show failed: {} {}",
+        show_res.stdout.trim(),
+        show_res.stderr.trim()
+    );
+    for needle in [secret_val, secret_env] {
+        ensure!(
+            !show_res.stdout.contains(needle) && !show_res.stderr.contains(needle),
+            "secret marker '{needle}' leaked in peer provider show output"
+        );
+    }
+    let show_json: Value = serde_json::from_str(&show_res.stdout)
+        .context("invalid peer provider show output")?;
+    ensure!(
+        show_json["image"] == image_v2,
+        "Home set-image did not propagate to peer: expected {image_v2}, got {}",
+        show_json["image"]
+    );
+
+    // 6. Concurrent Home + Peer dry-run submissions and unified cap enforcement.
+    let home_out = home.base.join("out-home");
+    let peer_out = peer.base.join("out-peer");
+    let (home_dry, peer_dry) = thread::scope(|scope| {
+        let h_task = scope.spawn(|| {
+            home.ba_session(
+                session,
+                &[
+                    "render.sequence",
+                    "--provider",
+                    provider,
+                    "--preset",
+                    "rtx4090",
+                    "--count",
+                    "1",
+                    "--dry-run",
+                    "--out_dir",
+                    home_out.to_str().unwrap_or("out-home"),
+                ],
+                &home_env,
+            )
+        });
+        let p_task = scope.spawn(|| {
+            peer_run(
+                &[
+                    "render.sequence",
+                    "--provider",
+                    provider,
+                    "--preset",
+                    "rtx4090",
+                    "--count",
+                    "1",
+                    "--dry-run",
+                    "--out_dir",
+                    peer_out.to_str().unwrap_or("out-peer"),
+                ],
+                None,
+            )
+        });
+        (h_task.join(), p_task.join())
+    });
+    let home_dry = home_dry.map_err(|_| anyhow::anyhow!("home dry-run thread panicked"))??;
+    let peer_dry = peer_dry.map_err(|_| anyhow::anyhow!("peer dry-run thread panicked"))??;
+    ensure!(
+        home_dry.success,
+        "Home dry-run failed: {} {}",
+        home_dry.stdout.trim(),
+        home_dry.stderr.trim()
+    );
+    ensure!(
+        peer_dry.success,
+        "Peer forwarded dry-run failed: {} {}",
+        peer_dry.stdout.trim(),
+        peer_dry.stderr.trim()
+    );
+    let peer_dry_json: Value = serde_json::from_str(&peer_dry.stdout)
+        .context("invalid peer dry-run output")?;
+    ensure!(
+        peer_dry_json["source"] == "home" && peer_dry_json["image"] == image_v2,
+        "unexpected peer dry-run summary: {peer_dry_json}"
+    );
+
+    // Over max_instances (2) must be rejected loudly on peer.
+    let over_instances = peer_run(
+        &[
+            "render.sequence",
+            "--provider",
+            provider,
+            "--preset",
+            "rtx4090",
+            "--count",
+            "3",
+            "--dry-run",
+            "--out_dir",
+            peer_out.to_str().unwrap_or("out-peer"),
+        ],
+        None,
+    )?;
+    ensure!(
+        !over_instances.success,
+        "peer over-max_instances request unexpectedly succeeded"
+    );
+
+    // Over --max-usd must be rejected loudly on peer.
+    let over_budget = peer_run(
+        &[
+            "render.sequence",
+            "--provider",
+            provider,
+            "--preset",
+            "rtx4090",
+            "--count",
+            "1",
+            "--max-usd",
+            "0.000001",
+            "--dry-run",
+            "--out_dir",
+            peer_out.to_str().unwrap_or("out-peer"),
+        ],
+        None,
+    )?;
+    ensure!(
+        !over_budget.success,
+        "peer over-budget request unexpectedly succeeded"
+    );
+
+    // 7. Revoke peer on Home and verify subsequent discovery is rejected loudly.
+    home.ba_ok(session, &["worker", "revoke", &peer_id], &home_env)?;
+    let revoked = peer_run(&["farm", "provider", "list", "--remote"], None)?;
+    ensure!(
+        !revoked.success,
+        "revoked peer unexpectedly listed Home's cloud providers"
+    );
+
+    // 8. Scan peer's entire disk tree for zero secret exposure.
+    let leaks = find_secret_leaks(&peer.base, &[secret_val, secret_env])?;
+    ensure!(
+        leaks.is_empty(),
+        "secret leaked onto peer filesystem: {leaks:?}"
+    );
+
+    // 9. Confirm 0 leaked pods / 0 remaining ledger instances on Home.
+    let status = home.ba_json(session, &["farm", "status", "--provider", provider], &home_env)?;
+    let remaining = status["instances"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    ensure!(
+        remaining == 0,
+        "expected 0 remaining ledger instances after G7, got {remaining}"
+    );
+    home.ba_ok(session, &["farm", "provider", "rm", provider], &home_env)?;
+
+    Ok(json!({
+        "provider": provider,
+        "peer_id": peer_id,
+        "image_propagated": image_v2,
+        "unpaired_rejected": true,
+        "revoked_rejected": true,
+        "concurrent_dry_run_ok": true,
+        "over_instances_rejected": true,
+        "over_budget_rejected": true,
+        "secret_leaks_on_peer": 0,
+        "leaked_pods": 0,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_leak_scanner_catches_nested_files_and_passes_clean_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("clean.bin"), b"BCB1\x01\x65studio").unwrap();
+        assert!(
+            find_secret_leaks(dir.path(), &["SUPER_SECRET_123", "BAKU_TEST_API_KEY"])
+                .unwrap()
+                .is_empty()
+        );
+        let leaky = nested.join("leak.txt");
+        fs::write(&leaky, b"prefix SUPER_SECRET_123 suffix").unwrap();
+        assert_eq!(
+            find_secret_leaks(dir.path(), &["SUPER_SECRET_123", "BAKU_TEST_API_KEY"]).unwrap(),
+            vec![leaky]
+        );
+    }
+
+    #[test]
+    fn median_and_sample_scaling_reject_single_spike() {
+        let mut odd = [900.0, 150.0, 160.0];
+        assert_eq!(median_f64(&mut odd), 160.0);
+        let mut even = [400.0, 100.0, 200.0, 300.0];
+        assert_eq!(median_f64(&mut even), 250.0);
+
+        assert_eq!(scale_cpu_samples(1500.0, 160.0, 128, 262_144), 1200);
+        assert_eq!(scale_cpu_samples(10.0, 10_000.0, 128, 262_144), 16);
+        assert_eq!(scale_cpu_samples(100_000.0, 1.0, 128, 4096), 4096);
+    }
 }

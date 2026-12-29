@@ -28,6 +28,9 @@ use std::time::Instant;
 /// file there, never a path.
 const SCENE_FILE: &str = "scene.blend";
 
+#[cfg(feature = "farm")]
+const REMOTE_SCENE_FILE: &str = "remote_scene.brsp";
+
 /// Version of the metadata [`save`] returns and [`restore`] reads.
 const FORMAT: u64 = 1;
 
@@ -61,6 +64,8 @@ pub fn save(
     let mut staged = Staged {
         tmp: dir.join(format!(".{SCENE_FILE}.{}.tmp", std::process::id())),
         scene: None,
+        #[cfg(feature = "farm")]
+        remote_scene: None,
         snapshots: None,
     };
     let out = save_into(&mut staged, dir, engine, state);
@@ -75,6 +80,8 @@ struct Staged {
     tmp: PathBuf,
     /// scene.blend, once the staging file was renamed to it.
     scene: Option<PathBuf>,
+    #[cfg(feature = "farm")]
+    remote_scene: Option<PathBuf>,
     /// The manifest of the snapshot blobs copied beside it.
     snapshots: Option<Value>,
 }
@@ -85,6 +92,10 @@ impl Staged {
         let _ = std::fs::remove_file(&self.tmp);
         if let Some(scene) = &self.scene {
             let _ = std::fs::remove_file(scene);
+        }
+        #[cfg(feature = "farm")]
+        if let Some(pin) = &self.remote_scene {
+            let _ = std::fs::remove_file(pin);
         }
         let blobs = dir.join(crate::state::SNAPSHOTS_DIR);
         let kept = dir.join(crate::file_rollback::STORE_DIR);
@@ -210,6 +221,21 @@ fn save_into(
     ba_protocol::platform::replace_file(tmp, &scene_file)
         .map_err(|e| format!("checkpoint: could not commit {}: {e}", scene_file.display()))?;
     staged.scene = Some(scene_file);
+    #[cfg(feature = "farm")]
+    if let Some(pin) = state.active_remote_scene(engine) {
+        use ba_protocol::platform::OwnerOnly;
+        use std::io::Write;
+        let encoded = pin.encode_le()?;
+        if encoded.len() > ba_protocol::MAX_FRAME_BYTES {
+            return Err("checkpoint: remote scene pin exceeds the farm record limit".into());
+        }
+        let path = dir.join(REMOTE_SCENE_FILE);
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).owner_only()
+            .open(&path).map_err(|e| format!("checkpoint: could not create {}: {e}", path.display()))?;
+        staged.remote_scene = Some(path);
+        file.write_all(&encoded).and_then(|()| file.sync_all())
+            .map_err(|e| format!("checkpoint: could not commit remote scene pin: {e}"))?;
+    }
     // The rename is only durable once its directory is on disk; the caller publishes the
     // manifest after this returns.
     sync_dir(dir).map_err(|e| format!("checkpoint: could not flush {}: {e}", dir.display()))?;
@@ -301,6 +327,34 @@ pub fn restore(
         .unwrap_or_default();
     check_build(fields, &engine.version())?;
     check_capability(fields, engine.gpu_enabled())?;
+    #[cfg(feature = "farm")]
+    let remote_pin = {
+        use std::io::{ErrorKind, Read};
+        let path = dir.join(REMOTE_SCENE_FILE);
+        let open = std::fs::symlink_metadata(&path).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "remote scene pin is not a regular file",
+                ));
+            }
+            std::fs::File::open(&path)
+        });
+        match open {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(ba_protocol::MAX_FRAME_BYTES as u64 + 1).read_to_end(&mut bytes)
+                    .map_err(|e| format!("checkpoint: could not read remote scene pin: {e}"))?;
+                if bytes.len() > ba_protocol::MAX_FRAME_BYTES {
+                    return Err("checkpoint: remote scene pin exceeds the farm record limit".into());
+                }
+                Some(ba_protocol::farm::remote_run::RemoteScenePin::decode_le(&bytes)
+                    .map_err(|e| format!("checkpoint: invalid remote scene pin: {e}"))?)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("checkpoint: could not open remote scene pin: {e}")),
+        }
+    };
 
     // The supervisor has verified the immutable file set and its checksums once under the life
     // lock. The file is not read again to verify those same bytes; the second digest measures
@@ -354,6 +408,11 @@ pub fn restore(
     state.command_count = command_count;
     state.cli_scene_defaults = cli_scene_defaults;
     state.restore_access(access);
+    #[cfg(feature = "farm")]
+    match remote_pin {
+        Some(pin) => state.set_remote_scene(engine, pin),
+        None => state.clear_remote_scene(),
+    }
     Ok(())
 }
 
@@ -733,6 +792,49 @@ mod tests {
         h.state.dirty = true;
         std::fs::create_dir_all(park).unwrap();
         save(park, &mut h.engine, &mut h.state).expect("park")
+    }
+
+    #[cfg(feature = "farm")]
+    #[test]
+    fn parking_restores_the_remote_pin_and_invalidates_it_on_local_edit() {
+        use ba_protocol::farm::{Device, remote_run::{RemoteSceneMeta, RemoteScenePin}};
+        let mut h = Harness::factory();
+        let park = h.dir.path().join("remote-epoch");
+        std::fs::create_dir(&park).unwrap();
+        let pin = RemoteScenePin {
+            manifest_descriptor: vec![1, 2, 3],
+            manifest_sha256: [1; 32],
+            logical_bytes: 1024,
+            seeder_id: [2; 32],
+            shared_volume: false,
+            volume_id: String::new(),
+            provider: String::new(),
+            preset: String::new(),
+            meta: RemoteSceneMeta {
+                width: 64, height: 64, percentage: 100, samples: 4, device: Device::Cpu,
+                frame_start: 1, frame_end: 1, fps: 24.0, engine: "CYCLES".into(),
+                file_format: "PNG".into(), color_mode: "RGBA".into(), color_depth: "8".into(),
+                film_transparent: false, packed_frames: vec![1], has_sim_bundle: false,
+                sim_bytes: 0, blend_bytes: 1024, raw_scene_len: 1024,
+                raw_scene_sha256: [3; 32], has_ext_envelope: false,
+                required_extensions: Vec::new(), warnings: Vec::new(),
+            },
+            input_bytes_uploaded: 0, input_cache_hit_bytes: 0, cas_new_bytes: 0, cas_reused_bytes: 0,
+            sim_slices: None,
+        };
+        h.state.set_remote_scene(&h.engine, pin.clone());
+        let meta = save(&park, &mut h.engine, &mut h.state).unwrap();
+        let (mut engine, mut state) = fresh_process(h.dir.path(), &h.state.session_id);
+        restore(&park, &meta, &mut engine, &mut state).unwrap();
+        assert_eq!(state.active_remote_scene(&engine), Some(&pin));
+
+        engine.rna_set_f32_array("D.objects[\"Cube\"].location", &[1.0, 2.0, 3.0]).unwrap();
+        assert!(state.active_remote_scene(&engine).is_none());
+
+        let invalid = h.dir.path().join("edited-epoch");
+        std::fs::create_dir(&invalid).unwrap();
+        save(&invalid, &mut engine, &mut state).unwrap();
+        assert!(!invalid.join(REMOTE_SCENE_FILE).exists());
     }
 
     #[test]

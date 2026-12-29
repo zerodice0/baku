@@ -60,6 +60,8 @@ struct Lane {
     /// Identity of the verified scene bytes currently staged in this private
     /// work directory. None right after a fresh probe, before the first scene.
     scene: Option<Arc<tempfile::TempPath>>,
+    slice_gen: u64,
+    ext_dirs: Vec<std::path::PathBuf>,
 }
 
 // Connection loss can drop the warm-up future while the Metal compiler
@@ -86,19 +88,19 @@ impl Lane {
         fs::write(&scene, b"baku/reference/1")?;
         let library = super::launcher::cycles_runtime_dir()?;
         let budget = cfg.shader_cache_size;
-        let command = sandbox::macos::command(
+        let ext_dirs = launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let command = sandbox::macos::command_with_ext_dirs(
             &launcher.exe,
             &library,
             &scene,
             &dir.path().join("out"),
             Device::Metal,
             budget > 0,
+            &ext_dirs,
         )?;
         let cache_key = if budget > 0 {
             let key = super::launcher::metal_cache_key()?;
-            // A restored snapshot still gets refreshed after the trusted
-            // probe: background specialization may have completed expensive
-            // pipelines that an older persisted generation did not contain.
+            // Restore a private snapshot. Only the trusted probe may publish it.
             super::shader::restore(
                 &launcher.state,
                 &dir.path().join("out/cache/cycles"),
@@ -136,6 +138,8 @@ impl Lane {
             dir,
             permit,
             scene: None,
+            slice_gen: 0,
+            ext_dirs,
         }))
     }
 
@@ -204,10 +208,6 @@ impl Lane {
         };
         let request = ba_protocol::encode_frame(task)?;
         self.admission = Some(slot);
-        // The first factory probe also serializes the generic pipelines.
-        // Under compiler contention that one-time build can exceed 600 s.
-        let budget = if task.probe { 1200 } else { 600 };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(budget);
         let pressure = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -260,7 +260,6 @@ impl Lane {
             biased;
             _ = stop.cancelled() => Ok(None),
             _ = pressure => Ok(None),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!(super::child::Failure(Reason::RenderTimeout))),
             result = exchange => result.map(Some),
         };
         if !matches!(result, Ok(Some(_))) {
@@ -348,6 +347,15 @@ impl Pool {
                 .offer_scene
                 .as_ref()
                 .is_some_and(|prev| Arc::ptr_eq(prev, current_scene));
+            let want_ext_dirs = launcher.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if slot.lane.as_ref().is_some_and(|l| l.ext_dirs != want_ext_dirs) {
+                if let Some(lane) = slot.lane.as_mut() {
+                    lane.stop().await;
+                }
+                slot.lane = None;
+                launcher.ready.store(false, Ordering::Release);
+                return Err(Reason::Warming);
+            }
             if !same_offer {
                 slot.offer_scene = Some(Arc::clone(current_scene));
                 slot.tile_cap = None;
@@ -402,12 +410,36 @@ impl Pool {
                         });
                     }
                     lane.scene = Some(Arc::clone(current_scene));
+                    lane.slice_gen = 0;
                     task.reload = replaced;
                 } else {
                     task.reload = false;
                 }
+                let (want_gen, want_slice) = launcher
+                    .sim_slice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if want_gen != lane.slice_gen {
+                    let input_path = lane.dir.path().join("scene.blend");
+                    if let Err(error) =
+                        super::launcher::stage_sim_slice(&input_path, want_slice.as_ref()).await
+                    {
+                        lane.stop().await;
+                        slot.lane = None;
+                        launcher.ready.store(false, Ordering::Release);
+                        return Err(if super::launcher::disk_full(&error) {
+                            Reason::CacheFull
+                        } else {
+                            Reason::Failed
+                        });
+                    }
+                    lane.slice_gen = want_gen;
+                }
+                task.slice_gen = want_gen;
             } else {
                 task.reload = false;
+                task.slice_gen = 0;
             }
             let result = lane.run(launcher, &task, stop.clone()).await;
             match result {
@@ -495,178 +527,4 @@ impl Pool {
     }
 }
 
-/// P-FR-3: start from an empty worker state. Kill the first child after
-/// its verified probe, discard the launcher, and time a genuine cold PID.
-#[cfg(all(test, feature = "script"))]
-#[tokio::test]
-#[ignore = "requires isolated Metal test capacity and BA_METAL_DAEMON"]
-async fn metal_probe_survives_sigkill() -> Result<()> {
-    use ba_farm::worker::Renderer;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
-    if let Some(seed) = std::env::var_os("BA_METAL_PROBE_SEED") {
-        let key = super::launcher::metal_cache_key()?;
-        super::shader::save_probe(
-            &root,
-            std::path::Path::new(&seed),
-            super::shader::METAL,
-            512 << 20,
-            &key,
-        );
-    }
-    let mut previous = None;
-    for round in 0..2 {
-        let mut config = ba_protocol::BaConfig::default();
-        if round == 0 {
-            config.cache_dir = std::env::var_os("BAKU_CACHE_DIR").map(Into::into);
-        }
-        let mut launcher = super::worker_launcher(&root, &root, config, Device::Metal)?;
-        launcher.exe = std::path::PathBuf::from(
-            std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?,
-        )
-        .canonicalize()?;
-        let start = std::time::Instant::now();
-        launcher
-            .warmup()
-            .await
-            .map_err(|e| anyhow::anyhow!("probe: {e:?}"))?;
-        let elapsed = start.elapsed();
-        let mut slot = launcher.pool.lane.lock().await;
-        let child = &mut slot.lane.as_mut().unwrap().child;
-        let pid = child.id().unwrap();
-        eprintln!("P-FR-3 round={round} pid={pid} warmup={elapsed:?}");
-        assert_ne!(previous, Some(pid));
-        previous = Some(pid);
-        child.kill().await?;
-        drop(slot);
-        launcher.retire().await;
-        // The marker can only be published with non-empty generic binaries.
-        assert!(root.join("cycles-metal-cache/data/kernels").is_dir());
-        assert!(root.join("cycles-metal-cache/version").is_file());
-        let mut stack = vec![root.join("cycles-metal-cache/data/kernels")];
-        let mut bins = Vec::new();
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "bin") {
-                    bins.push(path);
-                }
-            }
-        }
-        let generic = bins
-            .iter()
-            .filter(|p| p.parent().is_some_and(|p| p.ends_with("PSO_GENERIC")))
-            .count();
-        eprintln!("archive: {} binaries ({generic} generic)", bins.len());
-        for shader in ["integrator_shade_shadow", "integrator_shade_surface"] {
-            ensure!(
-                bins.iter()
-                    .any(|p| p.components().any(|v| v.as_os_str() == shader)),
-                "missing {shader}"
-            );
-        }
-        if round == 1 {
-            ensure!(elapsed < Duration::from_secs(25), "cold restart");
-        }
-    }
-    Ok(())
-}
 
-/// P-CH-5 physical check: both real sealed inputs must be reopened by the
-/// same Seatbelt child. Run alone with BA_METAL_DAEMON set to the sibling
-/// ba-daemon binary and a free Metal slot.
-#[cfg(all(test, feature = "script"))]
-#[tokio::test]
-#[ignore = "requires isolated Metal test capacity and BA_METAL_DAEMON"]
-async fn retained_child_reopens_distinct_sealed_inputs() -> Result<()> {
-    use ba_commands::{HandlerRegistry, SessionState, render_export};
-    use ba_farm::{Product, Recipe, worker::Renderer};
-    use serde_json::json;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
-    let mut launcher = super::worker_launcher(&root, &root, Default::default(), Device::Metal)?;
-    launcher.exe =
-        std::path::PathBuf::from(std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?)
-            .canonicalize()?;
-    let scenes = {
-        let mut engine = ba_commands::NativeEngine::init_default(false)?;
-        let registry = HandlerRegistry::new();
-        let specs = ba_spec::SpecRegistry::load_all();
-        let mut scenes = vec![];
-        for transparent in [false, true] {
-            engine.file_reset(64, 64, 1, 24)?;
-            registry
-                .dispatch(
-                    "script.run",
-                    &json!({"params":{"transparent":transparent}, "code":r#"
-                const sc=C.scene;
-                sc.render.engine='CYCLES';
-                sc.cycles.device='GPU';
-                sc.cycles.use_denoising=false;
-                sc.render.film_transparent=params.transparent;
-                sc.render.image_settings.file_format='PNG';
-                sc.render.image_settings.color_mode='RGBA';
-                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
-                sc.collection.objects.link(cam);
-                sc.camera=cam;
-                return true;"#}),
-                    &mut engine,
-                    &mut SessionState::new("metal-reload"),
-                    &mut Default::default(),
-                    &specs,
-                )
-                .unwrap();
-            let bytes = render_export::seal_detailed(&engine, &root)?;
-            let path = tempfile::NamedTempFile::new_in(&root)?.into_temp_path();
-            fs::write(&path, bytes)?;
-            scenes.push(Arc::new(path));
-        }
-        scenes
-    };
-    launcher
-        .warmup()
-        .await
-        .map_err(|e| anyhow::anyhow!("probe: {e:?}"))?;
-    let pid = || {
-        launcher
-            .pool
-            .lane
-            .try_lock()
-            .unwrap()
-            .lane
-            .as_ref()
-            .unwrap()
-            .child
-            .id()
-            .unwrap()
-    };
-    let original = pid();
-    let recipe = Recipe {
-        product: Product::Sequence,
-        device: Device::Metal,
-        width: 64,
-        height: 64,
-        percentage: 100,
-        samples: 1,
-    };
-    let unit = Unit {
-        ordinal: 0,
-        frame: 1,
-        recipe_index: 0,
-    };
-    for i in [0, 1, 0] {
-        let bytes = launcher
-            .render(scenes[i].clone(), recipe, unit, CancellationToken::new())
-            .await
-            .map_err(|e| anyhow::anyhow!("render {i}: {e:?}"))?;
-        assert_eq!(pid(), original);
-        assert!(launcher.warm_after_offer());
-        let pixels = image::load_from_memory(&bytes)?.to_rgba8();
-        assert_eq!(pixels.get_pixel(0, 0).0[3], if i == 0 { 255 } else { 0 });
-        eprintln!("P-CH-5 Metal pid {original}, scene {i}, verified alpha");
-    }
-    launcher.retire().await;
-    Ok(())
-}

@@ -41,6 +41,13 @@ pub(super) struct Task {
     /// bytes before rendering. Never accepted on other lanes.
     #[serde(default)]
     pub reload: bool,
+    /// Monotonic generation of the optional per-lease `sim_slice.basim` sidecar
+    /// placed beside `scene.blend` by the trusted launcher. When non-zero, the
+    /// child mmaps/re-mmaps `sim_slice.basim` on generation change and binds
+    /// per-frame sim payloads from it (with shared static chunks resolved from
+    /// the base `scene.blend`) without ever reopening the base `.blend`.
+    #[serde(default)]
+    pub slice_gen: u64,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default)]
     pub retain: bool,
@@ -84,6 +91,7 @@ impl Task {
             },
             probe: true,
             reload: false,
+            slice_gen: 0,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             retain: cfg!(target_os = "macos") && device == Device::Metal,
             #[cfg(target_os = "macos")]
@@ -92,20 +100,7 @@ impl Task {
     }
 }
 
-/// Largest task frame accepted from the typed pipe (2 KiB).
-const TASK_BYTES: usize = 2 * 1024;
-/// The sealed scene is always opened from here, never from a wire value.
-#[cfg(target_os = "linux")]
-const INPUT: &str = "/in/scene.blend";
-/// The only output directory the child may write.
-#[cfg(target_os = "linux")]
-const OUTPUT_DIR: &str = "/out";
-/// The only committed output file.
-#[cfg(target_os = "linux")]
-const OUTPUT: &str = "/out/frame.png";
-/// The worker's input-bundle cap, checked before any allocation.
-#[cfg(target_os = "linux")]
-const MAX_INPUT_BYTES: u64 = ba_farm::MAX_SCENE as u64;
+
 /// A run cannot hold more units than Blender's frame range has positions.
 const MAX_ORDINAL: u32 = (MAX_FRAME as u32) * 2;
 /// A recipe table index is bounded to a small u16-sized table in v1.
@@ -138,8 +133,8 @@ impl std::fmt::Display for BackendUnavailable {
     }
 }
 
-// Only an allowlisted child exit status crosses the process boundary. In
-// particular, never forward the underlying exception (it may contain paths).
+// Maps a render failure to its structured exit status while the full error
+// chain and backtrace are emitted verbatim on stderr.
 #[derive(Debug)]
 pub(super) struct Failure(pub Reason);
 
@@ -491,7 +486,17 @@ fn metal_watchdog_errors_mark_only_non_probe_metal_units() {
     assert!(!render_failure(&metal_unit, oom, "ready").is::<MetalWatchdog>());
 }
 
-/// Read the initial task and render it. A retained Metal probe can then
+const TASK_BYTES: usize = 2 * 1024;
+#[cfg(target_os = "linux")]
+const INPUT: &str = "/in/scene.blend";
+#[cfg(target_os = "linux")]
+const OUTPUT_DIR: &str = "/out";
+#[cfg(target_os = "linux")]
+const OUTPUT: &str = "/out/frame.png";
+#[cfg(target_os = "linux")]
+const MAX_INPUT_BYTES: u64 = ba_farm::MAX_SCENE as u64;
+
+/// Read the initial task and render it. A retained child can then
 /// acknowledge more units of its one sealed offer.
 pub(super) fn serve() -> Result<()> {
     // Containment is proved before Blender, its plugins, drivers or any file
@@ -549,6 +554,7 @@ pub(super) fn serve() -> Result<()> {
             error
         }
     };
+    ba_ffi::install_actors();
     let mut engine = NativeEngine::init_default(gpu)
         .context(Failure(Reason::DeviceInit))
         .map_err(backend)?;
@@ -573,13 +579,33 @@ pub(super) fn serve() -> Result<()> {
         .context(Failure(Reason::DeviceActivation))
         .map_err(backend)?;
 
+    let first_slice = if !task.probe && task.slice_gen != 0 {
+        Some(
+            input_bundle(&sim_slice_path(prepared.input()))
+                .context(Failure(Reason::SceneInput))?,
+        )
+    } else {
+        None
+    };
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let started = super::timestamp_us();
-    let bound = input
-        .as_ref()
-        .map(|bundle| bundle.bind(&mut engine, task.unit.frame, prepared.scratch()))
-        .transpose()
-        .context(Failure(Reason::FrameAssets))?;
+    let bound = match (first_slice.as_ref(), input.as_ref()) {
+        (Some(slice), base) => Some(
+            slice
+                .bind_with_shared(&mut engine, task.unit.frame, prepared.scratch(), base)
+                .context(Failure(Reason::FrameAssets))?,
+        ),
+        (None, Some(bundle)) => Some(
+            bundle
+                .bind(&mut engine, task.unit.frame, prepared.scratch())
+                .context(Failure(Reason::FrameAssets))?,
+        ),
+        (None, None) => None,
+    };
+    if input.is_some() {
+        ba_ffi::actor::verify_bound_evaluators(&engine).context(Failure(Reason::FrameAssets))?;
+    }
     let frame = task
         .render(|| render_farm_unit(&mut engine, task.recipe, task.unit, prepared.scratch()))
         .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -602,7 +628,7 @@ pub(super) fn serve() -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(control) = linux_control {
         let bundle = input.as_ref().context("missing sealed scene")?;
-        return control.finish(&mut engine, &prepared, bundle, &task, started);
+        return control.finish(&mut engine, &prepared, bundle, first_slice, &task, started);
     }
     Ok(())
 }
@@ -645,7 +671,7 @@ mod linux_warm {
             .spawn(move || {
                 let mut reader = std::io::stdin().lock();
                 while let Ok(Some(task)) =
-                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
+                    ba_protocol::read_frame(&mut reader)
                 {
                     if tx.try_send(task).is_err() {
                         break;
@@ -663,12 +689,14 @@ mod linux_warm {
             engine: &mut NativeEngine,
             prepared: &platform::Prepared,
             bundle: &Bundle,
+            mut slice_bundle: Option<Bundle>,
             first: &Task,
             started: u64,
         ) -> Result<()> {
             ensure!(!first.probe && first.retain, "invalid retained linux task");
             self.reply(first.unit, started)?;
             let gpu = !matches!(first.recipe.device, Device::Cpu);
+            let mut active_slice_gen = first.slice_gen;
             loop {
                 let task = self.tasks.recv().context("launcher closed")?;
                 let dimensions = validate_task(&task)?;
@@ -676,12 +704,29 @@ mod linux_warm {
                     !task.probe && task.retain && !task.reload && task.recipe == first.recipe,
                     "invalid retained task"
                 );
+                if task.slice_gen != active_slice_gen {
+                    drop(slice_bundle.take());
+                    if task.slice_gen != 0 {
+                        slice_bundle = Some(
+                            input_bundle(&sim_slice_path(prepared.input()))
+                                .context(Failure(Reason::SceneInput))?,
+                        );
+                    }
+                    active_slice_gen = task.slice_gen;
+                }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
                 let started = super::super::timestamp_us();
-                let bound = bundle
-                    .bind(engine, task.unit.frame, prepared.scratch())
-                    .context(Failure(Reason::FrameAssets))?;
+                let bound = if let Some(slice) = slice_bundle.as_ref() {
+                    slice
+                        .bind_with_shared(engine, task.unit.frame, prepared.scratch(), Some(bundle))
+                        .context(Failure(Reason::FrameAssets))?
+                } else {
+                    bundle
+                        .bind(engine, task.unit.frame, prepared.scratch())
+                        .context(Failure(Reason::FrameAssets))?
+                };
+                ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -698,14 +743,13 @@ mod linux_warm {
         }
 
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
-            ba_protocol::write_frame_with_limit(
+            ba_protocol::write_frame(
                 &mut self.replies,
                 &super::super::linux_pool::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
                 },
-                TASK_BYTES,
             )?;
             Ok(())
         }
@@ -752,7 +796,7 @@ mod metal {
             .spawn(move || {
                 let mut reader = std::io::stdin().lock();
                 while let Ok(Some(task)) =
-                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
+                    ba_protocol::read_frame(&mut reader)
                 {
                     if tx.try_send(task).is_err() {
                         break;
@@ -779,6 +823,8 @@ mod metal {
             );
             self.reply(first.unit, started)?;
             let mut sealed: Option<Bundle> = None;
+            let mut slice_bundle: Option<Bundle> = None;
+            let mut active_slice_gen = 0u64;
             loop {
                 let task = self.tasks.recv().context("launcher closed")?;
                 let dimensions = validate_task(&task)?;
@@ -791,6 +837,8 @@ mod metal {
                     // scratch, then reset and open the launcher's new sealed
                     // input. A failed reopen exits the child; the parent kills
                     // and reaps it and a later demand performs a true restart.
+                    drop(slice_bundle.take());
+                    active_slice_gen = 0;
                     drop(sealed.take());
                     let bundle =
                         input_bundle(prepared.input()).context(Failure(Reason::SceneInput))?;
@@ -799,14 +847,29 @@ mod metal {
                         .context(Failure(Reason::DeviceActivation))?;
                     sealed = Some(bundle);
                 }
+                if task.slice_gen != active_slice_gen {
+                    drop(slice_bundle.take());
+                    if task.slice_gen != 0 {
+                        slice_bundle = Some(
+                            input_bundle(&sim_slice_path(prepared.input()))
+                                .context(Failure(Reason::SceneInput))?,
+                        );
+                    }
+                    active_slice_gen = task.slice_gen;
+                }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
                 let started = super::super::timestamp_us();
-                let bound = sealed
-                    .as_ref()
-                    .context("missing scene")?
-                    .bind(engine, task.unit.frame, prepared.scratch())
-                    .context(Failure(Reason::FrameAssets))?;
+                let base = sealed.as_ref().context("missing scene")?;
+                let bound = if let Some(slice) = slice_bundle.as_ref() {
+                    slice
+                        .bind_with_shared(engine, task.unit.frame, prepared.scratch(), Some(base))
+                        .context(Failure(Reason::FrameAssets))?
+                } else {
+                    base.bind(engine, task.unit.frame, prepared.scratch())
+                        .context(Failure(Reason::FrameAssets))?
+                };
+                ba_ffi::actor::verify_bound_evaluators(engine).context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, cycles_kernels_state()))?;
@@ -822,14 +885,13 @@ mod metal {
             }
         }
         fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
-            ba_protocol::write_frame_with_limit(
+            ba_protocol::write_frame(
                 &mut self.replies,
                 &super::super::metal::Done {
                     unit,
                     started_us,
                     ended_us: super::super::timestamp_us(),
                 },
-                TASK_BYTES,
             )?;
             Ok(())
         }
@@ -867,6 +929,10 @@ fn validate_task(task: &Task) -> Result<[u32; 2]> {
         );
     }
     Ok(dimensions)
+}
+
+pub(super) fn sim_slice_path(input: &std::path::Path) -> std::path::PathBuf {
+    input.with_file_name("sim_slice.basim")
 }
 
 fn input_bundle(input: &std::path::Path) -> Result<Bundle> {
@@ -1045,7 +1111,7 @@ fn validate_frame(frame: &[u8], dimensions: [u32; 2]) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
+pub(super) mod platform {
     use super::{INPUT, MAX_INPUT_BYTES, OUTPUT, OUTPUT_DIR};
     use anyhow::{Context, Result, anyhow, bail};
     use std::fs::{self, OpenOptions};
@@ -1086,6 +1152,30 @@ mod platform {
     /// pipe and no inherited sockets, no Baku/user environment, a regular
     /// non-symlinked sealed scene on a read-only mount, a writable `/out`, and
     /// no visible home directories. Anything unprovable is a hard error.
+    pub(in crate::farm) fn prove_remote() -> Result<()> {
+        require_no_new_privs()?;
+        require_pipe_and_no_sockets()?;
+        require_bwrap_init()?;
+        require_no_network()?;
+        require_scrubbed_environment()?;
+        require_no_user_dirs()?;
+        let mounts = mounts()?;
+        for (path, writable) in [
+            ("/in/project", false),
+            ("/in/job.bundle", false),
+            ("/app/bin/blood", false),
+            ("/app/bindings/blood", false),
+            ("/out/scene", true),
+        ] {
+            let path = Path::new(path);
+            anyhow::ensure!(covering(&mounts, path).is_some_and(|mount| {
+                mount.point == path
+                    && mount.options.split(',').any(|option| option == if writable { "rw" } else { "ro" })
+            }), "missing required remote-run mount");
+        }
+        Ok(())
+    }
+
     fn prove() -> Result<Option<PathBuf>> {
         require_no_new_privs()?;
         require_pipe_and_no_sockets()?;

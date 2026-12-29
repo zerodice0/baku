@@ -15,8 +15,8 @@ use ba_ffi::sim_persist::{
 };
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface, droplet_axes};
 use ba_protocol::farm::sim_bundle::{
-    self, FluidLayer, FluidSample, FluidTrack, Liquid01Sample, Liquid01Track, SimIndex, SnowChunk,
-    SnowSample, SnowTrack,
+    self, ActorTrack, FluidLayer, FluidSample, FluidTrack, Liquid01Sample, Liquid01Track, SimIndex,
+    SnowChunk, SnowSample, SnowTrack,
 };
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
@@ -60,7 +60,11 @@ pub struct Bundle {
     snow_chunks: Vec<SnowChunk>,
     snow_tracks: Vec<SnowTrack>,
     liquid01_tracks: Vec<Liquid01Track>,
+    actor_tracks: Vec<ActorTrack>,
 }
+
+type CapturedActorFrames = BTreeMap<i32, Option<Vec<u8>>>;
+type CapturedActors = Vec<(String, CapturedActorFrames)>;
 
 struct SnowSource {
     index: u32,
@@ -201,16 +205,13 @@ fn discover_sim_sources(
 }
 
 /// Inspect a `.bsnow` file header and return its referenced `chunks/*.bchk`
-/// hashes without reading full `BSNOW001` or inline `BSNOW002` payloads into RAM.
+/// hashes without reading full inline `BSNOW002` payloads into RAM.
 fn inspect_bsnow_chunks(path: &Path) -> Result<Vec<[u8; 32]>> {
     let meta = fs::metadata(path)?;
     ensure!(meta.is_file() && meta.len() >= 16, MISSING_DATA);
     let mut file = policy::open_verified_file(path, meta.len()).map_err(anyhow::Error::new)?;
     let mut head = [0u8; 16];
     file.read_exact(&mut head)?;
-    if head[..8] == ba_snow_gpu::cache::MAGIC {
-        return Ok(Vec::new());
-    }
     if head[..8] == ba_snow_gpu::cache::MAGIC_V2 {
         let flags = u32::from_le_bytes(head[12..16].try_into().unwrap());
         if flags & 1 == 0 {
@@ -632,9 +633,7 @@ impl Writer {
                     header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC)
                         || header == BFLUID01_MAGIC
                 }
-                Some("bsnow") => {
-                    header == ba_snow_gpu::cache::MAGIC || header == ba_snow_gpu::cache::MAGIC_V2
-                }
+                Some("bsnow") => header == ba_snow_gpu::cache::MAGIC_V2,
                 Some("ba_mseq") => matches!(
                     &header[..4],
                     b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
@@ -927,8 +926,9 @@ impl Bundle {
         snow_chunks: Vec<SnowChunk>,
         snow_tracks: Vec<SnowTrack>,
         liquid01_tracks: Vec<Liquid01Track>,
+        actor_tracks: Vec<ActorTrack>,
     ) -> Result<Vec<u8>> {
-        if snow_tracks.is_empty() && liquid01_tracks.is_empty() {
+        if snow_tracks.is_empty() && liquid01_tracks.is_empty() && actor_tracks.is_empty() {
             let mut metadata = serde_json::to_vec(&Index {
                 blend: blend_len,
                 tracks,
@@ -966,6 +966,7 @@ impl Bundle {
             snow_chunks,
             snow_tracks,
             liquid01_tracks,
+            actor_tracks,
         }
         .encode_trailer()
         .map_err(anyhow::Error::msg)
@@ -1004,7 +1005,7 @@ impl Bundle {
         let (snow_chunks, snow_tracks, liquid01_tracks) =
             Self::plan_sim_tracks(&mut writer, base, snow_inputs, liq01_inputs, frames)?;
         let trailer =
-            Self::encode_trailer(0, tracks, snow_chunks, snow_tracks, liquid01_tracks)?;
+            Self::encode_trailer(0, tracks, snow_chunks, snow_tracks, liquid01_tracks, Vec::new())?;
         let total = (writer.pos as u64)
             .checked_add(trailer.len() as u64)
             .context(TOO_LARGE)?;
@@ -1040,10 +1041,74 @@ impl Bundle {
         farm: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting_with_actors(engine, scratch, frames, farm, false, warnings)
+    }
+
+    pub(crate) fn capture_reporting_with_actors(
+        engine: &NativeEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        bake_actors: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting_inner(engine, scratch, frames, farm, bake_actors, false, warnings)
+    }
+
+    /// Like [`Self::capture_reporting_with_actors`], compressing the rewritten
+    /// main `.blend` prefix into seekable zstd frames before appending any
+    /// `BASIM001`/`BAFLUID1`/`BALINK01` payload. Used for remote-run sealing so
+    /// cloud pods avoid storing multi-GB uncompressed `.blend` copies on disk
+    /// and in CAS without changing local `blend_digest` / exact-save callers.
+    pub(crate) fn capture_reporting_with_actors_compressed(
+        engine: &NativeEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        bake_actors: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
+        Self::capture_reporting_inner(engine, scratch, frames, farm, bake_actors, true, warnings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_reporting_inner(
+        engine: &NativeEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+        bake_actors: bool,
+        compress_blend: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Self>, ExportError> {
         let inputs = sources(engine, farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let (snow_inputs, liq01_inputs) =
             discover_sim_sources(engine).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        let no_tracks = inputs.is_empty() && snow_inputs.is_empty() && liq01_inputs.is_empty();
+        let actor_entities = if farm && bake_actors {
+            ba_ffi::actor::bound_entities(engine)
+        } else {
+            Vec::new()
+        };
+        let mut captured_actors: CapturedActors = Vec::new();
+        for entity in actor_entities {
+            let mut per_frame = BTreeMap::new();
+            for &frame in frames {
+                let payload = ba_ffi::actor::capture_frame_eval(engine, &entity, frame).map_err(
+                    |err| {
+                        ExportError::missing(format!(
+                            "--bake-actors failed for actor '{entity}' at frame {frame}: {}",
+                            err.message
+                        ))
+                    },
+                )?;
+                per_frame.insert(frame, payload);
+            }
+            captured_actors.push((entity, per_frame));
+        }
+        let no_tracks = inputs.is_empty()
+            && snow_inputs.is_empty()
+            && liq01_inputs.is_empty()
+            && captured_actors.is_empty();
         if !farm && no_tracks {
             return Ok(None);
         }
@@ -1062,13 +1127,25 @@ impl Bundle {
         let blend = farm
             .then(|| super::exact(engine, scratch).map_err(ExportError::reason))
             .transpose()?;
-        if no_tracks {
-            let bytes = plan
+        let (blend, rewritten) = if compress_blend && farm {
+            let raw = blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+            let rewritten = plan
+                .as_ref()
                 .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?
-                .seal(
-                    blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?,
-                    scratch,
-                )?;
+                .rewrite_main(raw, scratch)?;
+            let compressed = super::compress_blend_zstd(rewritten, scratch)?;
+            (Some(compressed), true)
+        } else {
+            (blend, false)
+        };
+        if no_tracks {
+            let plan = plan.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+            let blend = blend.ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+            let bytes = if rewritten {
+                plan.append_linked(blend, scratch)?
+            } else {
+                plan.seal(blend, scratch)?
+            };
             return Self::parse(bytes)
                 .map(Some)
                 .map_err(|_| ExportError::reason(MISSING_DATA));
@@ -1082,11 +1159,16 @@ impl Bundle {
             inputs,
             snow_inputs,
             liq01_inputs,
+            captured_actors,
             frames,
         )
         .map_err(map_pack_error)?;
         if let Some(plan) = plan {
-            let bytes = plan.seal(bundle.bytes, scratch)?;
+            let bytes = if rewritten {
+                plan.append_linked(bundle.bytes, scratch)?
+            } else {
+                plan.seal(bundle.bytes, scratch)?
+            };
             return Self::parse(bytes)
                 .map(Some)
                 .map_err(|_| ExportError::reason(MISSING_DATA));
@@ -1094,6 +1176,7 @@ impl Bundle {
         Ok(Some(bundle))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pack(
         blend: &[u8],
         scratch: &Path,
@@ -1101,6 +1184,7 @@ impl Bundle {
         inputs: Vec<Source>,
         snow_inputs: Vec<SnowSource>,
         liq01_inputs: Vec<Liquid01Source>,
+        captured_actors: CapturedActors,
         frames: &[i32],
     ) -> Result<Self> {
         if snow_inputs.is_empty() && liq01_inputs.is_empty() {
@@ -1129,12 +1213,42 @@ impl Bundle {
         }
         let (snow_chunks, snow_tracks, liquid01_tracks) =
             Self::plan_sim_tracks(&mut writer, base, snow_inputs, liq01_inputs, frames)?;
+        let mut seen_blobs: BTreeMap<[u8; 32], Span> = BTreeMap::new();
+        let mut actor_blobs: Vec<Vec<u8>> = Vec::new();
+        let mut actor_tracks = Vec::with_capacity(captured_actors.len());
+        for (entity, per_frame) in captured_actors {
+            let mut mapped = BTreeMap::new();
+            for (frame, payload) in per_frame {
+                let span = match payload {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let hash = *blake3::hash(&bytes).as_bytes();
+                        if let Some(existing) = seen_blobs.get(&hash) {
+                            Some(existing.clone())
+                        } else {
+                            let end = writer.pos.checked_add(bytes.len()).context(TOO_LARGE)?;
+                            let span = writer.pos..end;
+                            writer.pos = end;
+                            seen_blobs.insert(hash, span.clone());
+                            actor_blobs.push(bytes);
+                            Some(span)
+                        }
+                    }
+                    _ => None,
+                };
+                mapped.insert(frame, span);
+            }
+            actor_tracks.push(ActorTrack {
+                entity,
+                frames: mapped,
+            });
+        }
         let trailer = Self::encode_trailer(
             blend.len(),
             tracks,
             snow_chunks,
             snow_tracks,
             liquid01_tracks,
+            actor_tracks,
         )?;
         let total = (writer.pos as u64)
             .checked_add(trailer.len() as u64)
@@ -1143,6 +1257,9 @@ impl Bundle {
         writer.file.as_mut().unwrap().write_all(blend)?;
         writer.copy()?;
         let out = writer.file.as_mut().unwrap();
+        for blob in &actor_blobs {
+            out.write_all(blob)?;
+        }
         out.write_all(&trailer)?;
         // SAFETY: anonymous staging file, no writes after mapping.
         Self::parse(unsafe { Mmap::map(&*out)? })
@@ -1202,6 +1319,7 @@ impl Bundle {
                 snow_chunks: sim.snow_chunks,
                 snow_tracks: sim.snow_tracks,
                 liquid01_tracks: sim.liquid01_tracks,
+                actor_tracks: sim.actor_tracks,
             });
         }
         let index = if scene.ends_with(MAGIC) {
@@ -1248,6 +1366,7 @@ impl Bundle {
             snow_chunks: Vec::new(),
             snow_tracks: Vec::new(),
             liquid01_tracks: Vec::new(),
+            actor_tracks: Vec::new(),
         })
     }
 
@@ -1258,6 +1377,7 @@ impl Bundle {
         !self.index.tracks.is_empty()
             || !self.snow_tracks.is_empty()
             || !self.liquid01_tracks.is_empty()
+            || !self.actor_tracks.is_empty()
     }
 
     pub fn eligible(&self, engine: &NativeEngine) -> Result<(), &'static str> {
@@ -1294,6 +1414,20 @@ impl Bundle {
         engine: &mut NativeEngine,
         frame: i32,
         scratch: &Path,
+    ) -> Result<BoundFrame> {
+        self.bind_with_shared(engine, frame, scratch, None)
+    }
+
+    /// Bind per-frame simulation assets from `self` (which may be a delta
+    /// `BASIM001`/`BAFLUID1` slice with `blend == 0`), falling back to
+    /// `shared_base`'s static snow chunk table whenever a `BSNOW002` frame
+    /// references a static chunk that lives in the once-staged base scene.
+    pub fn bind_with_shared(
+        &self,
+        engine: &mut NativeEngine,
+        frame: i32,
+        scratch: &Path,
+        shared_base: Option<&Bundle>,
     ) -> Result<BoundFrame> {
         if !self.external() {
             return Ok(BoundFrame::empty());
@@ -1383,15 +1517,17 @@ impl Bundle {
                 let decoded = ba_snow_gpu::cache::decode_with_chunks(
                     &self.bytes[span.clone()],
                     |hash| {
-                        let idx = self
-                            .snow_chunks
-                            .binary_search_by_key(hash, |c| c.hash)
-                            .map_err(|_| {
-                                ba_snow_gpu::SnowError::Corrupt(
-                                    "missing BSNOW002 chunk in farm bundle".into(),
-                                )
-                            })?;
-                        Ok(&self.bytes[self.snow_chunks[idx].span.clone()])
+                        if let Ok(idx) = self.snow_chunks.binary_search_by_key(hash, |c| c.hash) {
+                            return Ok(&self.bytes[self.snow_chunks[idx].span.clone()]);
+                        }
+                        if let Some(base) = shared_base
+                            && let Ok(idx) = base.snow_chunks.binary_search_by_key(hash, |c| c.hash)
+                        {
+                            return Ok(&base.bytes[base.snow_chunks[idx].span.clone()]);
+                        }
+                        Err(ba_snow_gpu::SnowError::Corrupt(
+                            "missing BSNOW002 chunk in farm bundle".into(),
+                        ))
                     },
                 )?;
                 ensure!(
@@ -1445,6 +1581,15 @@ impl Bundle {
                     sample.number,
                 )?;
             }
+            for track in &self.actor_tracks {
+                let span = track
+                    .frames
+                    .get(&frame)
+                    .context("frame absent from actor bundle")?;
+                let payload = span.as_ref().map(|s| &self.bytes[s.clone()]);
+                ba_ffi::actor::apply_captured_eval(engine, &track.entity, payload)
+                    .map_err(anyhow::Error::msg)?;
+            }
             Ok(())
         })();
         if let Err(err) = apply_all {
@@ -1483,7 +1628,7 @@ impl Proxy {
             time: seq.sample_time(frame),
             mixed: liquid && seq.mixed,
             foam: liquid && seq.foam.is_some(),
-            current: liquid && !seq.legacy_foam(),
+            current: liquid,
         })
     }
 
@@ -1728,7 +1873,11 @@ impl Local {
                     })?
                 } else {
                     ba_snow_gpu::cache::read_frame(&dir, number).with_context(|| {
-                        format!("read snow source {} frame {number} from {}", src.index, path.display())
+                        format!(
+                            "read snow source {} frame {number} from {}",
+                            src.index,
+                            path.display()
+                        )
                     })?
                 };
                 ensure!(
@@ -2257,7 +2406,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         timing: None,
         frames: None,
     };
-    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], &[1]);
+    let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], vec![], vec![], vec![], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);
 }
 
@@ -2318,6 +2467,7 @@ fn bind_restores_checkpoint_when_later_track_fails() {
                 frames: None,
             },
         ],
+        vec![],
         vec![],
         vec![],
         &[1],

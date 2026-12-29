@@ -23,7 +23,7 @@
     (subpath (param "LIB"))
     (subpath "/System/Library" "/usr/lib" "/Library/Apple/System/Library"))
 (allow file-read*
-    (literal (param "INPUT"))
+    (literal (param "INPUT") (param "SIM"))
     (subpath (param "LINKED"))
     (literal "/dev/random" "/dev/urandom" "/private/etc/localtime")
     (subpath "/usr/share/zoneinfo" "/private/var/db/timezone" "/usr/share/locale"))

@@ -449,11 +449,15 @@ impl Plan {
         self.0.as_ref().map_or(0, |p| p.external_bytes)
     }
 
-    pub(super) fn seal(self, bytes: Mmap, scratch: &Path) -> Result<Mmap, ExportError> {
-        let Some(plan) = self.0 else {
+    pub(super) fn rewrite_main(
+        &self,
+        bytes: Mmap,
+        scratch: &Path,
+    ) -> Result<Mmap, ExportError> {
+        let Some(plan) = &self.0 else {
             return Ok(bytes);
         };
-        let main_blends = [plan.blend];
+        let main_blends = [plan.blend.clone()];
         let main_lib_ctx = crate::blend_digest::LibraryRewriteContext {
             owner_blends: &main_blends,
             owner_slot: &plan.scene,
@@ -468,13 +472,27 @@ impl Plan {
             &mut out,
         )
         .map_err(|_| ExportError::reason("export_open_failed"))?;
+        // SAFETY: private anonymous file; no writes after mapping.
+        unsafe { Mmap::map(&out) }.map_err(|_| ExportError::reason("export_map_failed"))
+    }
+
+    pub(super) fn append_linked(
+        self,
+        bytes: Mmap,
+        scratch: &Path,
+    ) -> Result<Mmap, ExportError> {
+        let Some(plan) = self.0 else {
+            return Ok(bytes);
+        };
         if plan.entries.is_empty() {
             // Only an absent IES needed rewriting. There is no linked
             // payload, so the worker receives an ordinary sealed blend.
-            // SAFETY: private anonymous file; no writes after mapping.
-            return unsafe { Mmap::map(&out) }
-                .map_err(|_| ExportError::reason("export_map_failed"));
+            return Ok(bytes);
         }
+        let mut out =
+            tempfile::tempfile_in(scratch).map_err(|_| ExportError::reason("export_open_failed"))?;
+        out.write_all(&bytes)
+            .map_err(|_| ExportError::reason("export_open_failed"))?;
         let mut index = Index {
             scene: plan.scene,
             scene_len: bytes.len(),
@@ -499,23 +517,15 @@ impl Plan {
                 if expected == 0 || expected > remaining {
                     return Err(ExportError::reason(MISSING_DATA));
                 }
-                // Rewritten from a private clone of the verified file where one can be made,
-                // which a later truncation or write cannot reach; read otherwise.
-                let clone = ba_core::file_source::Source::clone_of(&file, &entry.canonical)
-                    .ok()
-                    .flatten();
-                let mut read = Vec::new();
-                let source: &[u8] = match &clone {
-                    Some(source) => source,
-                    None => {
-                        read.reserve_exact(expected as usize);
-                        file.take(remaining.saturating_add(1))
-                            .read_to_end(&mut read)
-                            .map_err(|_| ExportError::reason(MISSING_DATA))?;
-                        &read
-                    }
-                };
-                if source.len() as u64 != expected {
+                // SAFETY: read-only mapping of a verified regular file to
+                // stream path-rewritten linked libraries without buffering the
+                // entire `.blend` into anonymous heap RAM.
+                let mapped = unsafe { Mmap::map(&file) }
+                    .map_err(|_| ExportError::reason(MISSING_DATA))?;
+                if mapped.is_empty()
+                    || mapped.len() as u64 != expected
+                    || mapped.len() as u64 > remaining
+                {
                     return Err(ExportError::reason(MISSING_DATA));
                 }
                 let entry_lib_ctx = crate::blend_digest::LibraryRewriteContext {
@@ -525,7 +535,7 @@ impl Plan {
                 };
                 let mut buffered = std::io::BufWriter::with_capacity(1 << 20, &mut out);
                 crate::blend_digest::copy_with_rewritten_paths(
-                    source,
+                    &mapped,
                     &entry.rewrites,
                     entry.is_library.then_some(&entry_lib_ctx),
                     &mut buffered,
@@ -534,7 +544,7 @@ impl Plan {
                 buffered
                     .flush()
                     .map_err(|_| ExportError::reason("export_open_failed"))?;
-                source.len()
+                mapped.len()
             };
             total = total
                 .checked_add(written)
@@ -550,6 +560,11 @@ impl Plan {
             .map_err(|_| ExportError::reason("export_open_failed"))?;
         // SAFETY: private anonymous file; sole writable handle dropped here.
         unsafe { Mmap::map(&out) }.map_err(|_| ExportError::reason("export_map_failed"))
+    }
+
+    pub(super) fn seal(self, bytes: Mmap, scratch: &Path) -> Result<Mmap, ExportError> {
+        let bytes = self.rewrite_main(bytes, scratch)?;
+        self.append_linked(bytes, scratch)
     }
 }
 

@@ -223,10 +223,39 @@ struct Entry {
     args: Vec<OsString>,
     lib: Option<PathBuf>,
     scene: Option<PathBuf>,
+    ext_dirs: Vec<PathBuf>,
 }
 
 fn build(entry: &Entry, output: &Path, device: Device, linked: bool) -> Result<Command> {
-    Ok(build_with_info(entry, output, device, linked, false)?.command)
+    Ok(build_with_info(entry, output, device, linked, false, None)?.command)
+}
+
+/// Staged, broker-owned inputs. The remote process gets just these mounts, not
+/// their backing directories, and only the precreated result inode is writable.
+pub struct RemotePaths<'a> {
+    pub project: &'a Path,
+    pub bundle: &'a Path,
+    pub result: &'a Path,
+    pub blood: &'a Path,
+    pub sdk: &'a Path,
+}
+
+pub fn remote_command(
+    exe: &Path,
+    lib: &Path,
+    device: Device,
+    ext_dirs: &[PathBuf],
+    paths: RemotePaths<'_>,
+) -> Result<WarmCommand> {
+    anyhow::ensure!(probed()? == Probe::Bubblewrap, "remote Blood requires verified bubblewrap namespaces");
+    let entry = Entry {
+        program: check_program(exe)?,
+        args: vec!["--remote-run-child".into()],
+        lib: Some(check_lib(lib)?),
+        scene: None,
+        ext_dirs: ext_dirs.to_vec(),
+    };
+    build_with_info(&entry, paths.result, device, false, true, Some(&paths))
 }
 
 fn build_with_info(
@@ -235,6 +264,7 @@ fn build_with_info(
     device: Device,
     linked: bool,
     separate_info: bool,
+    remote: Option<&RemotePaths<'_>>,
 ) -> Result<WarmCommand> {
     let filter_fd = seccomp_fd()?;
     let mut args = base_args()?;
@@ -304,6 +334,13 @@ fn build_with_info(
         arg(&mut args, "--ro-bind");
         arg(&mut args, path_str(scene)?);
         arg(&mut args, "/in/scene.blend");
+        let slice = scene.with_file_name("sim_slice.basim");
+        if let Ok(meta) = std::fs::symlink_metadata(&slice) {
+            anyhow::ensure!(meta.is_file(), "invalid simulation input");
+            arg(&mut args, "--ro-bind");
+            arg(&mut args, path_str(&slice)?);
+            arg(&mut args, "/in/sim_slice.basim");
+        }
         if linked {
             let tree = output
                 .parent()
@@ -319,22 +356,52 @@ fn build_with_info(
     }
     // Only this bounded, pre-opened inode can receive bytes on the host.
     // Never give the parser a writable directory on the broker's filesystem.
-    let frame = output.join(super::FRAME_FILE);
+    let (result, guest_result) = if let Some(paths) = remote {
+        for (path, guest, directory) in [
+            (paths.project, "/in/project", true),
+            (paths.bundle, "/in/job.bundle", false),
+            (paths.sdk, "/app/bindings/blood", true),
+        ] {
+            let meta = std::fs::symlink_metadata(path)?;
+            anyhow::ensure!(path.is_absolute() && if directory { meta.is_dir() } else { meta.is_file() },
+                "invalid sandboxed Blood input");
+            arg(&mut args, "--ro-bind");
+            arg(&mut args, path_str(path)?);
+            arg(&mut args, guest);
+        }
+        mount_blood(&mut args, paths.blood)?;
+        (paths.result.to_path_buf(), "/out/scene")
+    } else {
+        (output.join(super::FRAME_FILE), "/out/frame.png")
+    };
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&frame)?;
+        .open(&result)?;
     arg(&mut args, "--bind");
-    arg(&mut args, path_str(&frame)?);
-    arg(&mut args, "/out/frame.png");
+    arg(&mut args, path_str(&result)?);
+    arg(&mut args, guest_result);
     arg(&mut args, "--chdir");
     arg(&mut args, "/out");
-    arg(&mut args, "--remount-ro");
-    arg(&mut args, "/");
 
     arg(&mut args, "--clearenv");
     push_env(&mut args, device)?;
+    if remote.is_some() {
+        for (name, value) in [
+            ("BA_REMOTE_RUN_DEVICE", device.backend()),
+            ("BA_REMOTE_RUN_WORKSPACE", "/jobs"),
+            ("BA_REMOTE_RUN_RUNTIME", "/jobs/cache"),
+            ("BA_BLOOD_BIN", "/app/bin/blood"),
+        ] {
+            arg(&mut args, "--setenv");
+            arg(&mut args, name);
+            arg(&mut args, value);
+        }
+    }
+    add_extensions(&mut args, &entry.ext_dirs)?;
+    arg(&mut args, "--remount-ro");
+    arg(&mut args, "/");
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
@@ -358,6 +425,95 @@ fn build_with_info(
         info_read,
         info_write,
     })
+}
+
+fn mount_blood(args: &mut Vec<OsString>, compiler: &Path) -> Result<()> {
+    anyhow::ensure!(std::fs::symlink_metadata(compiler)?.is_file(), "invalid Blood compiler");
+    arg(args, "--ro-bind");
+    arg(args, path_str(compiler)?);
+    arg(args, "/app/bin/blood");
+    if let Some(dir) = compiler.parent() {
+        let std_store = dir.join("std-store");
+        if std::fs::symlink_metadata(&std_store).is_ok_and(|meta| meta.is_dir()) {
+            arg(args, "--ro-bind");
+            arg(args, path_str(&std_store)?);
+            arg(args, "/app/bin/std-store");
+        }
+    }
+    for tool in ["cc", "gcc", "clang", "as", "ld", "ld.bfd", "ld.lld", "lld", "ar", "llvm-ar"] {
+        let path = Path::new("/usr/bin").join(tool);
+        if let Ok(binary) = path.canonicalize()
+            && binary.starts_with("/usr/bin")
+            && binary.is_file()
+        {
+            arg(args, "--ro-bind");
+            arg(args, path_str(&binary)?);
+            arg(args, path_str(&path)?);
+        }
+    }
+    Ok(())
+}
+
+/// Compile an untrusted packaged extension against an isolated scratch output.
+pub(crate) fn extension_compiler(
+    compiler: &Path,
+    root: &Path,
+    cwd: &Path,
+    output: &Path,
+) -> Result<Command> {
+    anyhow::ensure!(probed()? == Probe::Bubblewrap, "remote extension compilation requires verified bubblewrap namespaces");
+    anyhow::ensure!(!output.starts_with(root), "invalid extension build staging");
+    let work = Path::new("/in/ext").join(cwd.strip_prefix(root)?);
+    let mut args = base_args()?;
+    mount_blood(&mut args, compiler)?;
+    arg(&mut args, "--ro-bind");
+    arg(&mut args, path_str(root)?);
+    arg(&mut args, "/in/ext");
+    arg(&mut args, "--bind");
+    arg(&mut args, path_str(output)?);
+    arg(&mut args, "/out");
+    for value in ["--chdir", path_str(&work)?, "--remount-ro", "/", "--clearenv"] {
+        arg(&mut args, value);
+    }
+    for (key, value) in [
+        ("HOME", "/jobs/home"), ("TMPDIR", "/jobs/tmp"),
+        ("XDG_CACHE_HOME", "/jobs/cache"), ("BLOOD_CACHE_DIR", "/jobs/cache"),
+        ("BLOOD_TOOLCHAIN", "local"), ("PATH", "/usr/bin:/bin"),
+    ] {
+        arg(&mut args, "--setenv");
+        arg(&mut args, key);
+        arg(&mut args, value);
+    }
+    arg(&mut args, "--seccomp");
+    args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
+    arg(&mut args, "--");
+    arg(&mut args, "/app/bin/blood");
+    let fd = seccomp_fd()?;
+    let mut cmd = Command::new(BWRAP);
+    cmd.args(args).env_clear().current_dir("/").stdin(Stdio::null());
+    // SAFETY: all operations in child_setup are async-signal-safe.
+    unsafe { cmd.pre_exec(move || child_setup(fd, None)); }
+    Ok(cmd)
+}
+
+fn add_extensions(args: &mut Vec<OsString>, dirs: &[PathBuf]) -> Result<()> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    let mut guest_dirs = Vec::with_capacity(dirs.len());
+    for (index, dir) in dirs.iter().enumerate() {
+        anyhow::ensure!(dir.is_absolute() && std::fs::symlink_metadata(dir)?.is_dir(),
+            "invalid extension input directory");
+        let guest = format!("/in/extensions/{index}");
+        arg(args, "--ro-bind");
+        arg(args, path_str(dir)?);
+        arg(args, &guest);
+        guest_dirs.push(guest);
+    }
+    arg(args, "--setenv");
+    arg(args, "BA_EXTENSIONS_DIR");
+    args.push(std::env::join_paths(guest_dirs)?);
+    Ok(())
 }
 
 /// Fixed arguments shared by every sandbox: namespaces, runtime root, private
@@ -1168,6 +1324,7 @@ fn test_command(program: &Path, args: &[&str], scene: &Path, output: &Path) -> R
         args: args.iter().map(OsString::from).collect(),
         lib: None,
         scene: Some(scene.to_path_buf()),
+        ext_dirs: Vec::new(),
     };
     build(&entry, output, Device::Cpu, false)
 }
@@ -1941,6 +2098,93 @@ mod tests {
             .expect("plan");
         drop(stdin);
         child
+    }
+
+    #[test]
+    #[ignore = "sentinel: runs inside the remote Blood sandbox"]
+    fn remote_input_sentinel() {
+        assert_eq!(std::fs::read("/in/project/input").unwrap(), b"project");
+        assert_eq!(std::fs::read("/in/job.bundle").unwrap(), b"bundle");
+        assert_eq!(std::fs::read("/in/extensions/0/data").unwrap(), b"library");
+        assert_eq!(std::env::var("BA_EXTENSIONS_DIR").as_deref(), Ok("/in/extensions/0"));
+        for path in ["/in/project/input", "/in/job.bundle", "/in/extensions/0/data", "/out/escape", "/escape"] {
+            assert!(std::fs::write(path, b"escape").is_err(), "{path} writable");
+        }
+        assert!(!Path::new("/home").exists());
+        assert!(!Path::new("/root").exists());
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert_eq!(socket, -1, "network socket opened");
+        std::fs::write("/out/scene", b"confined").unwrap();
+    }
+
+    #[test]
+    fn remote_blood_mounts_inputs_read_only_and_blocks_escapes() -> Result<()> {
+        if !sandbox_ready() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("project");
+        let bundle = dir.path().join("bundle");
+        let result = dir.path().join("result");
+        let sdk = dir.path().join("sdk");
+        let extension = dir.path().join("ext");
+        for path in [&project, &sdk, &extension] {
+            std::fs::create_dir(path)?;
+        }
+        std::fs::write(project.join("input"), b"project")?;
+        std::fs::write(&bundle, b"bundle")?;
+        std::fs::write(extension.join("data"), b"library")?;
+        let binary = std::env::current_exe()?;
+        let entry = Entry {
+            program: binary.clone(),
+            args: ["--ignored", "remote_input_sentinel", "--test-threads=1"]
+                .map(OsString::from).to_vec(),
+            lib: None,
+            scene: None,
+            ext_dirs: vec![extension],
+        };
+        let paths = RemotePaths {
+            project: &project, bundle: &bundle, result: &result, blood: &binary, sdk: &sdk,
+        };
+        let mut launch = build_with_info(&entry, &result, Device::Cpu, false, true, Some(&paths))?;
+        let output = launch.command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(result)?, b"confined");
+        assert_eq!(std::fs::read(project.join("input"))?, b"project");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "sentinel: runs inside the extension compiler sandbox"]
+    fn extension_build_sentinel() {
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(std::fs::read("input").unwrap(), b"package");
+        assert!(!Path::new("/home").exists());
+        assert!(!Path::new("/root").exists());
+        assert!(std::fs::write(root.join("escape"), b"escape").is_err());
+        assert!(std::fs::write("/escape", b"escape").is_err());
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert_eq!(socket, -1, "compiler can open a network socket");
+        std::fs::write("/out/lib", b"build").unwrap();
+    }
+
+    #[test]
+    fn extension_build_cannot_write_to_sources_or_open_network() -> Result<()> {
+        if !sandbox_ready() {
+            return Ok(());
+        }
+        let source = tempfile::tempdir()?;
+        let output = tempfile::tempdir()?;
+        let result = output.path().join("lib");
+        std::fs::write(source.path().join("input"), b"package")?;
+        let mut compiler = extension_compiler(
+            &std::env::current_exe()?, source.path(), source.path(), output.path(),
+        )?;
+        let proof = compiler.args(["--ignored", "extension_build_sentinel", "--test-threads=1"]).output()?;
+        assert!(proof.status.success(), "{proof:?}");
+        assert_eq!(std::fs::read(result)?, b"build");
+        assert!(!source.path().join("escape").exists());
+        Ok(())
     }
 
     #[test]

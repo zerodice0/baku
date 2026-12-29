@@ -192,7 +192,6 @@ impl HomeBackend {
         lifetime_s: u64,
     ) -> anyhow::Result<Vec<u8>> {
         let addr = self.current_addr()?;
-        let ttl = if lifetime_s == 0 { 300 } else { lifetime_s };
         if let Some(raw_worker) = worker_id {
             let peer = EndpointId::from_bytes(&raw_worker)
                 .map_err(|e| anyhow!("invalid worker EndpointId: {e}"))?;
@@ -206,7 +205,7 @@ impl HomeBackend {
                 &self.session,
                 self.generation,
                 addr,
-                ttl.min(86_400),
+                lifetime_s,
             )?;
             Ok(encoded.into_bytes())
         }
@@ -218,7 +217,7 @@ impl HomeBackend {
         let port = self.current_port();
         let (_, ticket) =
             self.home
-                .invite_unbounded(&self.session, self.generation, addr.clone(), 3600)?;
+                .invite_unbounded(&self.session, self.generation, addr.clone(), 0)?;
         let IpcEndpoints {
             watch_sock,
             control_sock: ctrl_sock,
@@ -387,6 +386,7 @@ impl HomeBackend {
             recipe,
             frames: req.frames,
             chunk_size,
+            extensions: Default::default(),
         };
 
         let paired_cloud = self
@@ -1166,7 +1166,7 @@ pub fn active_child_pids(farm: BaFarm) -> Vec<u32> {
 fn store_config(budget_bytes: u64, shared_dir: Option<String>) -> StoreConfig {
     let mut cfg = StoreConfig::default();
     if budget_bytes > 0 {
-        cfg.budget = budget_bytes.max(u64::from(ba_farm::manifest::CHUNK_SIZE));
+        cfg.budget = Some(budget_bytes.max(u64::from(ba_farm::manifest::CHUNK_SIZE)));
     }
     if let Some(dir) = shared_dir {
         cfg.shared_cache_dir = Some(PathBuf::from(dir));

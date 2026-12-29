@@ -211,8 +211,9 @@ fn blood_ext_all_hooks_and_trap_recovery() {
         return;
     };
     let fixture = compile_fixture(&blood);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pin_library(&fixture.lib_path);
-    let reg = NativeExtRegistry::new();
+    let reg = std::sync::Arc::new(NativeExtRegistry::new());
     let info = unsafe { reg.load_path(&fixture.root) }.unwrap();
     assert_eq!(info.ext_id, "test.blood_ext");
     assert_eq!(info.version, "1.0.0");
@@ -460,24 +461,33 @@ fn blood_ext_all_hooks_and_trap_recovery() {
         reg.call_op("test.blood_ext.echo", 0, b"recovered").unwrap(),
         echo_expected(b"recovered")
     );
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let c = reg.call_op("test.blood_ext.counter", 0, &[]).unwrap();
-            assert_eq!(parse_u64_le(&c), 104);
-            assert_eq!(
-                reg.call_op("test.blood_ext.echo", 0, b"thread2").unwrap(),
-                echo_expected(b"thread2")
-            );
-        });
+    let (called, finished_call) = std::sync::mpsc::channel();
+    let (dropped, finished_shutdown) = std::sync::mpsc::channel();
+    let thread_reg = reg.clone();
+    let thread = std::thread::spawn(move || {
+        let c = thread_reg.call_op("test.blood_ext.counter", 0, &[]).unwrap();
+        assert_eq!(parse_u64_le(&c), 104);
+        assert_eq!(
+            thread_reg.call_op("test.blood_ext.echo", 0, b"thread2").unwrap(),
+            echo_expected(b"thread2")
+        );
+        drop(thread_reg);
+        called.send(()).unwrap();
+        finished_shutdown.recv().unwrap();
     });
-
-    // Shutdown: dropping the registry frees the extension box cleanly; a fresh copy reloads.
+    finished_call.recv().unwrap();
+    // Run extension shutdown before the calling thread runs its TLS destructors.
     drop(reg);
+    dropped.send(()).unwrap();
+    thread.join().unwrap();
+
+    // A fresh copy starts a new extension context.
     let reload_root = fixture._tmp.path().join("reload");
     std::fs::create_dir_all(reload_root.join("assets")).unwrap();
     let target_name = fixture.lib_path.file_name().unwrap().to_owned();
     let reload_lib = reload_root.join(&target_name);
     std::fs::copy(&fixture.lib_path, &reload_lib).unwrap();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pin_library(&reload_lib);
     std::fs::copy(
         fixture.root.join("assets/marker.bin"),
@@ -655,5 +665,17 @@ library = "legacy_only"
             assert_eq!(symbol, "ba_ext_init_blood");
         }
         other => panic!("expected MissingSymbol ba_ext_init_blood, got {other:?}"),
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let replacement = legacy_lib.with_extension("replacement");
+        std::fs::copy(&fixture.lib_path, &replacement).unwrap();
+        std::fs::rename(&replacement, &legacy_lib).unwrap();
+        let info = unsafe { legacy_reg.load_path(&legacy_lib) }.unwrap();
+        assert_eq!(info.ext_id, "test.blood_ext");
+        assert_eq!(Path::new(&info.library_path), legacy_lib.canonicalize().unwrap());
+        let value = legacy_reg.call_op("test.blood_ext.counter", 0, &[]).unwrap();
+        assert_eq!(parse_u64_le(&value), 1);
     }
 }

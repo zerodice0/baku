@@ -39,80 +39,6 @@ fn library_hash(path: &Path) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
-/// Identity, size and both times of a file: a change of content changes the change time,
-/// which nothing can set back.
-fn file_times(path: &Path) -> Option<[i128; 5]> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
-        let nanos = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
-        meta.is_file().then(|| {
-            [
-                meta.dev().into(),
-                meta.ino().into(),
-                meta.len().into(),
-                nanos(meta.mtime(), meta.mtime_nsec()),
-                nanos(meta.ctime(), meta.ctime_nsec()),
-            ]
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-/// What a linked library held when it was imported. Where the file can be cloned it is hashed
-/// only when a receipt is asked for or its times say it may have changed.
-#[derive(Clone)]
-pub(super) enum LibraryContent {
-    Clone {
-        times: [i128; 5],
-        source: std::sync::Arc<ba_core::file_source::Source>,
-        hash: std::sync::Arc<std::sync::OnceLock<String>>,
-    },
-    Hash(String),
-}
-
-impl std::fmt::Debug for LibraryContent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Clone { times, .. } => f.debug_tuple("Clone").field(times).finish(),
-            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
-        }
-    }
-}
-
-impl LibraryContent {
-    fn read(path: &Path) -> Option<Self> {
-        let times = file_times(path);
-        if let Some(times) = times
-            && let Ok(Some(source)) = ba_core::file_source::Source::open(path)
-        {
-            let source = std::sync::Arc::new(source);
-            return Some(Self::Clone { times, source, hash: Default::default() });
-        }
-        library_hash(path).map(Self::Hash)
-    }
-
-    /// The hash of the content as imported.
-    fn hash(&self) -> &str {
-        match self {
-            Self::Hash(hash) => hash,
-            Self::Clone { source, hash, .. } => {
-                hash.get_or_init(|| blake3::hash(source).to_hex().to_string())
-            }
-        }
-    }
-
-    fn unchanged(&self, path: &Path) -> bool {
-        matches!(self, Self::Clone { times, .. } if file_times(path) == Some(*times))
-            || library_hash(path).as_deref() == Some(self.hash())
-    }
-}
-
 fn resolve(raw: &str, base: &Path) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
@@ -297,7 +223,7 @@ fn scan(
         }
     }
 
-    for ob in file.objects_with_modifiers() {
+    for ob in file.ids("OB") {
         for md in ob.list("modifiers") {
             let ty = md.int("modifier.type");
             if is_simulation_modifier_type(ty) {
@@ -367,13 +293,8 @@ impl Inputs {
         self.has_cache
     }
 
-    pub(crate) fn library_receipts(&self) -> BTreeMap<PathBuf, Option<String>> {
-        self.libraries
-            .iter()
-            .map(|(path, content)| {
-                (path.clone(), content.as_ref().map(|content| content.hash().to_owned()))
-            })
-            .collect()
+    pub(crate) fn library_receipts(&self) -> &BTreeMap<PathBuf, Option<String>> {
+        &self.libraries
     }
 
     pub(crate) fn verify_render(&self) -> Result<(), CommandError> {
@@ -418,7 +339,7 @@ impl Inputs {
         for path in paths {
             self.libraries.entry(path.clone()).or_insert_with(|| {
                 if boundary == Boundary::Import {
-                    LibraryContent::read(&path)
+                    library_hash(&path)
                 } else {
                     None
                 }
@@ -453,14 +374,14 @@ impl Inputs {
                 .get(path)
                 .map(String::as_str)
                 .unwrap_or("linked library");
-            let Some(before) = before else {
+            let Some(hash) = before else {
                 return Err(input_error(
                     label,
                     path,
                     "missing or unverified linked library",
                 ));
             };
-            if !before.unchanged(path) {
+            if library_hash(path).as_ref() != Some(hash) {
                 return Err(input_error(
                     label,
                     path,
@@ -493,24 +414,6 @@ mod tests {
         inputs.refresh(&eng).unwrap();
         inputs.verify_render().unwrap();
         inputs.verify_libraries().unwrap();
-    }
-
-    #[test]
-    fn a_library_receipt_follows_the_content_not_the_times() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("library.blend");
-        std::fs::write(&path, vec![7u8; 200_000]).unwrap();
-        let mut inputs = Inputs::default();
-        inputs.adopt_libraries(BTreeSet::from([path.clone()]), Boundary::Import);
-        let receipt = inputs.library_receipts();
-        inputs.verify_libraries().unwrap();
-        // The same bytes written again: new times, same content.
-        std::fs::write(&path, vec![7u8; 200_000]).unwrap();
-        inputs.verify_libraries().unwrap();
-        // Written in place, keeping inode and size.
-        std::fs::write(&path, vec![8u8; 200_000]).unwrap();
-        assert!(inputs.verify_libraries().is_err());
-        assert_eq!(inputs.library_receipts(), receipt, "the receipt is of the import");
     }
 
     #[test]

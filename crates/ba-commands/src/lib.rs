@@ -15,6 +15,8 @@ pub mod native_script_ops;
 pub mod phases;
 mod primitive_mesh;
 pub mod render_bake;
+#[cfg(feature = "farm")]
+pub mod remote_bundle;
 pub mod render_executor;
 #[cfg(feature = "farm")]
 pub mod render_export;
@@ -373,9 +375,14 @@ impl HandlerRegistry {
         let mut clean_params = admitted.params.clone();
         // A leading `~` or `//` is resolved here, once, for every command that takes a path.
         let path = engine.file_path();
+        #[cfg(feature = "farm")]
+        let holds_remote_scene = state.active_remote_scene(engine).is_some();
+        #[cfg(not(feature = "farm"))]
+        let holds_remote_scene = false;
         if state.command_count == 0
             && path.is_empty()
             && !state.render_replica
+            && !holds_remote_scene
             && ((cmd == "render.frame" && !state.cli_scene_defaults) || cmd == "render.sequence"
                 || (cmd == "render.contact_sheet" && clean_params["images"].is_null()))
             && std::env::var("BAKU_AUTO_SESSION").as_deref() == Ok(state.session_id.as_str())

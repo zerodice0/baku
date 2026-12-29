@@ -116,10 +116,20 @@ pub fn admin_path(root: &Path) -> PathBuf {
     private_socket_path(root, "admin")
 }
 
+/// The secondary role's admin socket on a dual-role installation.
+pub fn role_admin_path(root: &Path, role: &str) -> PathBuf {
+    private_socket_path(root, &format!("{role}-admin"))
+}
+
 /// The session channel's socket: a short path inside [`private_dir`], distinct from
 /// [`admin_path`] and subject to the same length fallback.
 pub fn session_path(root: &Path) -> PathBuf {
     private_socket_path(root, "s")
+}
+
+/// The local session socket for a paired worker to forward to its Home.
+pub fn cloud_forward_path(root: &Path) -> PathBuf {
+    private_socket_path(root, "cf")
 }
 
 /// Foreground demand includes Cycles CPU renders that deliberately bypass

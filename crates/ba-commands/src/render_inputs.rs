@@ -25,7 +25,7 @@ use std::{
 pub struct Inputs {
     /// A warm renderer can reuse already-loaded linked IDs. Size and mtime
     /// alone cannot prove that it would see the same master on a cold open.
-    libraries: BTreeMap<PathBuf, Option<scan::LibraryContent>>,
+    libraries: BTreeMap<PathBuf, Option<String>>,
     /// Ordinary inputs by path: images sharing one file cost one stamp.
     /// A path without a load-time stamp is unverified.
     files: BTreeMap<PathBuf, State>,

@@ -50,6 +50,16 @@ pub(crate) struct SceneAccess {
     pub stale: Option<PathBuf>,
 }
 
+/// A scene sealed on a remote worker and pinned in its in-DC CAS (BRSP0001).
+/// Home's session holds only this pin; the local engine is not the source of
+/// truth while the pin's stamp still matches the session state and engine.
+#[cfg(feature = "farm")]
+#[derive(Clone, Debug)]
+pub struct PinnedRemoteScene {
+    pub pin: ba_protocol::farm::remote_run::RemoteScenePin,
+    pub(crate) stamp: DigestStamp,
+}
+
 /// O(1) stamp identifying an exact in-memory scene revision. Combines the
 /// session's mutation generation with the engine's own document and authored
 /// revisions so both dispatched writes and direct engine edits invalidate.
@@ -139,6 +149,9 @@ pub struct SessionState {
     pub(crate) replica_sync: Option<crate::render_executor::ReplicaSync>,
     /// Resident hot-loaded Blood scene synchronized with `NativeEngine`.
     pub blood_scene: Option<crate::handlers::blood::BloodSceneState>,
+    /// Pinned remote CAS scene when Home's session holds a remote-only scene.
+    #[cfg(feature = "farm")]
+    pub remote_scene: Option<PinnedRemoteScene>,
     /// Session-owned automatic simulation cache directory (kept outside Baku's
     /// protected runtime/state/config dirs so farm export can read `.bsnow`
     /// caches). Removed on drop unless retained by an idle-park checkpoint;
@@ -232,6 +245,8 @@ impl SessionState {
             #[cfg(feature = "script")]
             python: Default::default(),
             post_preview: None,
+            #[cfg(feature = "farm")]
+            remote_scene: None,
             scratch_owner,
             producer_generation: std::hash::BuildHasher::hash_one(
                 &std::hash::RandomState::new(),
@@ -265,6 +280,35 @@ impl SessionState {
 
     pub fn file_store(&self) -> PathBuf {
         self.scratch_dir.join(crate::file_rollback::STORE_DIR)
+    }
+    /// Pin a remote-only sealed scene without changing the local document.
+    #[cfg(feature = "farm")]
+    pub fn set_remote_scene(
+        &mut self,
+        engine: &ba_core::dom::NativeEngine,
+        pin: ba_protocol::farm::remote_run::RemoteScenePin,
+    ) {
+        let stamp = DigestStamp::of(self, engine);
+        self.remote_scene = Some(PinnedRemoteScene { pin, stamp });
+        self.dirty = false;
+        self.command_count = self.command_count.max(1);
+    }
+
+    /// The active pinned remote scene, or `None` once the local scene was
+    /// mutated after the pin was set.
+    #[cfg(feature = "farm")]
+    pub fn active_remote_scene(
+        &self,
+        engine: &ba_core::dom::NativeEngine,
+    ) -> Option<&ba_protocol::farm::remote_run::RemoteScenePin> {
+        let pinned = self.remote_scene.as_ref()?;
+        (pinned.stamp == DigestStamp::of(self, engine)).then_some(&pinned.pin)
+    }
+
+    /// Drop any pinned remote scene.
+    #[cfg(feature = "farm")]
+    pub fn clear_remote_scene(&mut self) {
+        self.remote_scene = None;
     }
 
     /// Return (and record for cleanup on drop) this session's automatic

@@ -3,8 +3,10 @@
 use crate::CommandError;
 use serde::{Deserialize, Serialize};
 
+pub mod cloud_broker;
 pub mod ext;
 pub mod linked;
+pub mod remote_run;
 pub mod sim_bundle;
 /// Shared upper bound for broker membership, invitations and a cloud batch.
 pub const MAX_PEERS: usize = 32;
@@ -103,7 +105,7 @@ pub enum Calibration {
     Off,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSpec {
     /// A resolved public ID only. Selectors never cross the scheduling fence.
@@ -116,6 +118,8 @@ pub struct RunSpec {
     pub recipe: Recipe,
     pub frames: Vec<i32>,
     pub chunk_size: u32,
+    #[serde(default, skip_serializing_if = "ext::ExtRunSpec::is_empty")]
+    pub extensions: ext::ExtRunSpec,
 }
 
 /// Synchronous callbacks on the actor thread. `verified` may arrive out of order.
@@ -150,12 +154,30 @@ pub struct Worker {
     pub label: String,
     pub state: String,
     pub device: Device,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub has_blood: bool,
+    #[serde(default)]
+    pub extensions: Vec<ext::InstalledExt>,
+}
+
+/// Paired, generation-authorized LAN worker that is currently disconnected.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflineWorker {
+    pub id: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Roster {
     pub workers: Vec<Worker>,
     pub aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<OfflineWorker>,
 }
 
 pub fn is_home(selector: &str) -> bool {
@@ -196,7 +218,40 @@ impl Roster {
             })
             .collect();
         match matches.as_slice() {
-            [] => Err(self.error(serde_json::json!({"reason":"unknown_offline_or_unauthorized"}))),
+            [] => {
+                // Distinguish a paired, session-authorized worker that is
+                // momentarily disconnected/restarting from an unknown, unpaired,
+                // or revoked selector so callers can wait on the former without
+                // ever waiting on a typo.
+                let offline_matches: Vec<_> = self
+                    .offline
+                    .iter()
+                    .filter(|w| {
+                        if prefix {
+                            return w
+                                .id
+                                .get(..selector.len())
+                                .is_some_and(|p| p.eq_ignore_ascii_case(selector));
+                        }
+                        if !aliases.is_empty() {
+                            return aliases.iter().any(|id| id.eq_ignore_ascii_case(&w.id));
+                        }
+                        !selector.is_empty()
+                            && (w.hostname.eq_ignore_ascii_case(selector)
+                                || w.label.eq_ignore_ascii_case(selector))
+                    })
+                    .collect();
+                match offline_matches.as_slice() {
+                    [w] => Err(self.error(
+                        serde_json::json!({"reason":"worker_offline","worker":w.id}),
+                    )),
+                    [] => Err(self.error(
+                        serde_json::json!({"reason":"unknown_offline_or_unauthorized"}),
+                    )),
+                    _ => Err(self.error(serde_json::json!({"reason":"ambiguous_worker",
+                        "matches":offline_matches.iter().map(|w|&w.id).collect::<Vec<_>>()}))),
+                }
+            }
             [w] if w.state == "idle" => Ok(Some(w)),
             [w] => Err(self.error(serde_json::json!({"reason":"worker_busy","worker":w.id}))),
             _ => Err(self.error(serde_json::json!({"reason":"ambiguous_worker",
@@ -246,9 +301,36 @@ pub trait FarmClient {
         Err("broker_unavailable")
     }
 
+    /// Like [`Self::roster`], scoped to a caller's FIFO `waiter` ticket so an
+    /// idle worker reserved for the head-of-line waiter appears `idle` only to
+    /// that waiter and `reserved` to everyone behind it.
+    fn roster_for(&self, _waiter: Option<[u8; 16]>) -> Result<Roster, &'static str> {
+        self.roster()
+    }
+
+    /// Register or refresh a FIFO admission ticket for a pinned `worker_id`,
+    /// returning the caller's 0-based position (`0` = head of line).
+    fn queue_worker(&self, _worker_id: &str, _waiter: [u8; 16]) -> Result<usize, &'static str> {
+        Ok(0)
+    }
+
+    /// Immediately withdraw a FIFO admission ticket on completion, error, or
+    /// cancellation so the next waiter is admitted without waiting for TTL.
+    fn release_worker_waiter(&self, _worker_id: &str, _waiter: [u8; 16]) {}
+
     /// True when the active invocation renders exclusively on remote/cloud workers.
     fn skip_home(&self) -> bool {
         false
+    }
+
+    /// Fail-fast extension resolution check against live/planned worker targets.
+    fn preflight_extensions(
+        &self,
+        _required: &[ext::ExtRequirement],
+        _sources: &[ext::ExtSource],
+        _targets: &[ext::ExtCaps],
+    ) -> Result<(), CommandError> {
+        Ok(())
     }
 
     /// Cheap eligibility check before exporting a scene. Never starts a broker.
@@ -263,6 +345,63 @@ pub trait FarmClient {
         scene: &[u8],
         lane: &mut dyn RenderLane,
     ) -> Result<Outcome, CommandError>;
+
+    /// Like [`Self::run`], presenting a pinned-worker FIFO `waiter` ticket so
+    /// Home enforces strict FIFO admission and keeps the caller's arrival
+    /// position across mid-batch preemptions.
+    fn run_as_waiter(
+        &self,
+        spec: &RunSpec,
+        scene: &[u8],
+        lane: &mut dyn RenderLane,
+        _waiter: Option<[u8; 16]>,
+    ) -> Result<Outcome, CommandError> {
+        self.run(spec, scene, lane)
+    }
+
+    /// Execute a packed `BRRB0001` Blood program bundle on a remote farm worker
+    /// and return its pinned in-DC CAS manifest without downloading the bake.
+    fn run_remote_program(
+        &self,
+        _session: &str,
+        _worker: Option<&str>,
+        _spec: &remote_run::RemoteRunSpec,
+        _bundle_path: &std::path::Path,
+    ) -> Result<remote_run::RemoteRunResult, CommandError> {
+        Err(CommandError::new(
+            crate::ErrorCode::InvalidState,
+            "Remote Blood execution is unavailable: farm broker does not support remote runs.",
+        ))
+    }
+
+    /// Dispatch a render run against an already-pinned remote CAS manifest so
+    /// sibling workers pull directly from the producer pod or shared volume.
+    fn run_pinned(
+        &self,
+        _spec: &RunSpec,
+        _pin: &remote_run::RemoteScenePin,
+        _lane: &mut dyn RenderLane,
+        _waiter: Option<[u8; 16]>,
+    ) -> Result<Outcome, CommandError> {
+        Err(CommandError::new(
+            crate::ErrorCode::InvalidState,
+            "Pinned remote-scene rendering is unavailable: farm broker does not support remote-seeded runs.",
+        ))
+    }
+
+    /// Explicitly stream a pinned remote scene (`.blend` + `BASIM001`) back to
+    /// `dest_path` on Home (`--pull-scene`). Returns `(bytes, sha256)`.
+    fn pull_remote_scene(
+        &self,
+        _session: &str,
+        _pin: &remote_run::RemoteScenePin,
+        _dest_path: &std::path::Path,
+    ) -> Result<(u64, [u8; 32]), CommandError> {
+        Err(CommandError::new(
+            crate::ErrorCode::InvalidState,
+            "Remote scene pull is unavailable: farm broker does not support --pull-scene.",
+        ))
+    }
 }
 
 #[test]
@@ -299,12 +438,16 @@ fn configured_and_hex_selectors_cannot_be_redirected_by_advertised_names() {
             label: "linux".into(),
             state: "idle".into(),
             device: Device::Optix,
+            target: String::new(),
+            has_blood: false,
+            extensions: Vec::new(),
         }],
         aliases: [
             ("Linux".into(), "b".repeat(64)),
             ("Studio".into(), id.clone()),
         ]
         .into(),
+        offline: Vec::new(),
     };
     assert_eq!(roster.resolve("STUDIO").unwrap().unwrap().id, id);
     for input in ["linux", "DEADBEEF", "/private/path", "bakuwrk-secret"] {

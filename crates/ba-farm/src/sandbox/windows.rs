@@ -69,6 +69,7 @@ const TRAVERSE: u32 = 0x0000_0020;
 /// `DELETE`: lets the child replace its own frame in the private output directory.
 const DELETE: u32 = 0x0001_0000;
 const ALLOWED_ENV: &[&str] = &[
+    "BA_EXTENSIONS_DIR",
     "APPDATA",
     "BA_CYCLES_WORKER",
     "LOCALAPPDATA",
@@ -789,7 +790,7 @@ fn ensure_job_limits(
     Ok(())
 }
 
-fn child_environment(root: &Path) -> Result<Vec<u16>> {
+fn child_environment(root: &Path, ext_dirs: &[PathBuf]) -> Result<Vec<u16>> {
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let bin = root.join(RUNTIME_DIR).join(BIN_DIR);
     let lib = root.join(RUNTIME_DIR).join(LIB_DIR);
@@ -818,6 +819,10 @@ fn child_environment(root: &Path) -> Result<Vec<u16>> {
         debug_assert!(ALLOWED_ENV.contains(&key));
         let entry = format!("{key}={}", value.display());
         block.extend(wide_str(&entry));
+    }
+    if !ext_dirs.is_empty() {
+        let dirs = std::env::join_paths(ext_dirs)?;
+        block.extend(wide_str(&format!("BA_EXTENSIONS_DIR={}", dirs.to_string_lossy())));
     }
     block.push(0);
     Ok(block)
@@ -1121,6 +1126,19 @@ impl Job {
         )
     }
 
+    pub fn spawn_with_ext_dirs(
+        exe: &Path,
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+        ext_dirs: &[PathBuf],
+    ) -> Result<Self> {
+        Self::launch_with_ext_dirs(
+            exe, &[OsString::from("--render-child")], lib, scene, output, device, ext_dirs,
+        )
+    }
+
     fn launch(
         exe: &Path,
         args: &[OsString],
@@ -1128,6 +1146,18 @@ impl Job {
         scene: &Path,
         output: &Path,
         device: Device,
+    ) -> Result<Self> {
+        Self::launch_with_ext_dirs(exe, args, lib, scene, output, device, &[])
+    }
+
+    fn launch_with_ext_dirs(
+        exe: &Path,
+        args: &[OsString],
+        lib: &Path,
+        scene: &Path,
+        output: &Path,
+        device: Device,
+        ext_dirs: &[PathBuf],
     ) -> Result<Self> {
         ensure!(
             available(device),
@@ -1199,7 +1229,7 @@ impl Job {
             .join(format!("job-{}", hex::encode(crate::random::<8>())));
         ensure!(!root.starts_with(lib), "job inside runtime");
         let mut guard = RootGuard::new(root.clone())?;
-        let mut staged = stage_job(&root, exe, lib, scene, &user, &app)?;
+        let mut staged = stage_job(&root, exe, lib, scene, &user, &app, ext_dirs)?;
 
         let (stdin_read, stdin_write) = pipe()?;
         let nul = nul_handle()?;
@@ -1283,6 +1313,7 @@ fn stage_job(
     scene: &Path,
     user: &Sid,
     app: &Sid,
+    ext_dirs: &[PathBuf],
 ) -> Result<Staged> {
     let desktop = desktop::Desktop::create(user, app)?;
     // Grants name the logged-on user SID and the per-job AppContainer SID only. The job tree's
@@ -1351,6 +1382,20 @@ fn stage_job(
     let mut buffer = vec![0u8; COPY_BUFFER];
     copy_tree(lib, &lib_root, &mut buffer)?;
     copy_file(scene, &input.join(SCENE_NAME), &mut buffer)?;
+    let slice = scene.with_file_name("sim_slice.basim");
+    if std::fs::symlink_metadata(&slice).is_ok() {
+        copy_file(&slice, &input.join("sim_slice.basim"), &mut buffer)?;
+    }
+    let mut private_exts = Vec::with_capacity(ext_dirs.len());
+    for (index, dir) in ext_dirs.iter().enumerate() {
+        ensure!(dir.is_absolute() && !is_reparse(attributes(dir)?),
+            "invalid extension input directory");
+        let private = runtime.join(format!("extension-{index}"));
+        create_dir(&private)?;
+        set_dacl(&private, &read_acl)?;
+        copy_tree(dir, &private, &mut buffer)?;
+        private_exts.push(private);
+    }
     let exe_name = exe
         .file_name()
         .ok_or_else(|| anyhow!("{} has no file name", exe.display()))?;
@@ -1359,7 +1404,7 @@ fn stage_job(
         copy_file(&ffi_dll, &bin.join("ba_ffi.dll"), &mut buffer)?;
     }
 
-    let environment = child_environment(root)?;
+    let environment = child_environment(root, &private_exts)?;
     Ok(Staged {
         desktop,
         bin,

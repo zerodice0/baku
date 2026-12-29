@@ -679,6 +679,7 @@ dependencies = [
  "blake3",
  "flate2",
  "http",
+ "libc",
  "libloading 0.8.9",
  "serde",
  "serde_json",

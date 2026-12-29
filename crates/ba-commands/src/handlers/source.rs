@@ -249,7 +249,7 @@ impl Render {
         Ok(Some(Self {
             read_only: ctx.state.access.read_only,
             policy,
-            receipts,
+            receipts: receipts.clone(),
             scene,
             inputs,
             report,

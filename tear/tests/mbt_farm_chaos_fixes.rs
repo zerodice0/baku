@@ -473,6 +473,7 @@ mod warm_lane {
                         product: Product::Sequence,
                         device: Device::Metal,
                     },
+                    extensions: Default::default(),
                 };
                 let mut scene = b"BLENDER".to_vec();
                 scene.push(revision);
@@ -548,7 +549,7 @@ fn p_ch_2_real_provider_gpu_preflight() -> anyhow::Result<()> {
             let mut cmd = home.command("ba");
             cmd.env("BAKU_FARM_MOCK_HTTP", provider.local_addr()?.to_string())
                 .env("BAKU_MOCK_API_KEY", KEY)
-                .args(["--legacy-blender", "--session", "film"])
+                .args(["--daemon", "--session", "film"])
                 .args(args);
             if gpu {
                 cmd.env("BAKU_GPU", "1")

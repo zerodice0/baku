@@ -135,7 +135,7 @@ fn base_abi_hasher(ocio: &Path) -> Result<Sha256> {
     let commit = env!("BA_FARM_COMMIT");
     h.update(commit);
     h.update(env!("BA_BUILD_VERSION"));
-    h.update([u8::from(cfg!(feature = "script"))]);
+    h.update([0u8]);
     fingerprint(&mut h, ocio)?;
     Ok(h)
 }
@@ -291,6 +291,11 @@ pub(super) struct Launcher {
     pub state: PathBuf,
     pub device: Device,
     pub running: Arc<AtomicBool>,
+    /// Farm-cached native v2 extension directories for the active offer.
+    pub ext_dirs: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// Optional active per-lease delta sim-slice sidecar (`BASIM001`/`BAFLUID1`
+    /// with `blend == 0`) paired with a monotonically increasing generation.
+    pub sim_slice: Arc<std::sync::Mutex<(u64, Option<Arc<tempfile::TempPath>>)>>,
     // The spawned child supervisor owns this guard until the child is
     // reaped, even if its caller (including warmup) drops the JoinHandle.
     pub reaping: Arc<tokio::sync::Mutex<()>>,
@@ -299,6 +304,30 @@ pub(super) struct Launcher {
 impl Renderer for Launcher {
     fn take_failure_diagnostic(&self) -> Option<ba_farm::wire::RenderChildDiagnostic> {
         self.diagnostic.take()
+    }
+    fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
+        *self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
+    }
+    fn set_offer_sim_slice(&self, slice: Option<Arc<tempfile::TempPath>>) {
+        let mut guard = self.sim_slice.lock().unwrap_or_else(|e| e.into_inner());
+        let next_gen = if slice.is_some() {
+            guard.0.wrapping_add(1).max(1)
+        } else {
+            0
+        };
+        *guard = (next_gen, slice);
+    }
+    async fn run_remote(
+        &self,
+        bundle_path: PathBuf,
+        ext_dirs: Vec<PathBuf>,
+        progress: tokio::sync::mpsc::UnboundedSender<(u8, u64)>,
+        stop: CancellationToken,
+    ) -> std::result::Result<
+        ba_farm::worker::RemoteRunChildOutput,
+        ba_protocol::farm::remote_run::RemoteRunErr,
+    > {
+        super::remote_child::run(self, bundle_path, ext_dirs, progress, stop).await
     }
     fn warm_after_offer(&self) -> bool {
         cfg!(target_os = "macos")
@@ -371,6 +400,7 @@ impl Renderer for Launcher {
         if !self.ready.load(Ordering::Acquire) {
             return Err(Reason::Warming);
         }
+        let slice_gen = self.sim_slice.lock().unwrap_or_else(|e| e.into_inner()).0;
         self.launch(
             Some(scene),
             child::Task {
@@ -378,6 +408,7 @@ impl Renderer for Launcher {
                 unit,
                 probe: false,
                 reload: false,
+                slice_gen,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 retain: cfg!(target_os = "linux") || self.device == Device::Metal,
                 #[cfg(target_os = "macos")]
@@ -429,12 +460,12 @@ impl Launcher {
             return self.pool.run(self, scene, task, stop).await;
         }
         let exe = self.exe.clone();
-        #[cfg(target_os = "linux")]
-        let isolation = self.isolation;
         let cfg = self.config.clone();
         let dir = self.state.clone();
         let running = self.running.clone();
         let diagnostic = self.diagnostic.clone();
+        let ext_dirs = self.ext_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sim_slice = self.sim_slice.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         // A dropped connection cancels the task, but never drops its kernel
         // admission handles while the child might still be alive.
         let _cancel = stop.clone().drop_guard();
@@ -445,13 +476,15 @@ impl Launcher {
             Reason::Failed
         };
         let reaping = self.reaping.clone().lock_owned().await;
+        #[cfg(target_os = "linux")]
+        let isolation = self.isolation;
         tokio::spawn(async move {
             let _reaping = reaping;
             let result = render(
                 &cfg,
                 &dir,
                 &exe,
-                (scene, task, diagnostic),
+                (scene, sim_slice, task, diagnostic, ext_dirs),
                 stop,
                 &running,
                 #[cfg(target_os = "linux")]
@@ -465,9 +498,19 @@ impl Launcher {
                 Err(e) if disk_full(&e) => Err(Reason::CacheFull),
                 Err(e) if e.is::<child::BackendUnavailable>() => Err(Reason::Failed),
                 Err(e) if !probe => {
-                    Err(e.downcast_ref::<child::Failure>().map_or(failure, |f| f.0))
+                    if let Some(f) = e.downcast_ref::<child::Failure>() {
+                        Err(f.0)
+                    } else {
+                        eprintln!("ba-daemon: render launch failed: {}", ba_farm::diagnostic::redact_chain(&e));
+                        Err(failure)
+                    }
                 }
-                Err(_) => Err(failure),
+                Err(e) => {
+                    if !e.is::<child::Failure>() {
+                        eprintln!("ba-daemon: render probe launch failed: {}", ba_farm::diagnostic::redact_chain(&e));
+                    }
+                    Err(failure)
+                }
             }
         })
         .await
@@ -493,15 +536,40 @@ fn staging_disk_full_survives_context() {
     assert!(!disk_full(&anyhow::anyhow!("render failed")));
 }
 
+pub(super) async fn stage_sim_slice(
+    input_path: &Path,
+    sim_slice: Option<&Arc<tempfile::TempPath>>,
+) -> Result<()> {
+    let dst = super::child::sim_slice_path(input_path);
+    match sim_slice {
+        Some(src) => {
+            let tmp = input_path.with_file_name("sim_slice.next");
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if tokio::fs::hard_link(&**src, &tmp).await.is_err() {
+                tokio::fs::copy(&**src, &tmp).await?;
+            }
+            tokio::fs::rename(&tmp, &dst).await?;
+        }
+        None => {
+            let _ = tokio::fs::remove_file(&dst).await;
+        }
+    }
+    Ok(())
+}
+
+type RenderInputs = (
+    Option<Arc<tempfile::TempPath>>,
+    Option<Arc<tempfile::TempPath>>,
+    child::Task,
+    child::Diagnostic,
+    Vec<PathBuf>,
+);
+
 async fn render(
     cfg: &BaConfig,
     state: &Path,
     exe: &Path,
-    (scene, task, diagnostic): (
-        Option<Arc<tempfile::TempPath>>,
-        child::Task,
-        child::Diagnostic,
-    ),
+    (scene, sim_slice, task, diagnostic, ext_dirs): RenderInputs,
     stop: CancellationToken,
     running: &AtomicBool,
     #[cfg(target_os = "linux")] isolation: sandbox::linux::Isolation,
@@ -509,23 +577,30 @@ async fn render(
     let scratch = super::scratch::create(state)?;
     let output = scratch.path().join("out");
     let input = match &scene {
-        // Direct children use the same fixed input layout for probes and
-        // leases. Keep the spool inode read-only under Landlock.
-        #[cfg(target_os = "linux")]
-        Some(path) if isolation.direct() => {
-            let input = scratch.path().join("scene.blend");
-            tokio::fs::hard_link(&**path, &input).await?;
-            input
-        }
-        // Seatbelt requires the input and output to be private siblings.
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         Some(path) => {
             let input = scratch.path().join("scene.blend");
-            tokio::fs::copy(&**path, &input).await?;
+            if tokio::fs::hard_link(&**path, &input).await.is_err() {
+                tokio::fs::copy(&**path, &input).await?;
+            }
+            if task.slice_gen != 0 {
+                stage_sim_slice(&input, sim_slice.as_ref()).await?;
+            }
             input
         }
-        #[cfg(not(target_os = "macos"))]
-        Some(path) => path.to_path_buf(),
+        #[cfg(not(unix))]
+        Some(path) => {
+            if task.slice_gen != 0 {
+                let input = scratch.path().join("scene.blend");
+                if tokio::fs::hard_link(&**path, &input).await.is_err() {
+                    tokio::fs::copy(&**path, &input).await?;
+                }
+                stage_sim_slice(&input, sim_slice.as_ref()).await?;
+                input
+            } else {
+                path.to_path_buf()
+            }
+        }
         None => {
             let input = scratch.path().join("scene.blend");
             tokio::fs::write(&input, b"baku/reference/1").await?;
@@ -536,24 +611,13 @@ async fn render(
     #[cfg(unix)]
     let linked = scene.is_some() && super::linked::stage(&input, scratch.path()).await?;
     #[cfg(target_os = "linux")]
-    let command = isolation.command(exe, &lib, &input, &output, task.recipe.device, linked)?;
-    // direct_command has just created jobs/cache. Only the direct cloud
-    // container exposes this tree, never the namespace launcher's tmpfs.
-    #[cfg(target_os = "linux")]
-    let cold_optix = (isolation.direct() && task.recipe.device == Device::Optix)
-        .then(|| scratch.path().join("jobs/cache/optix"))
-        .filter(|path| {
-            !super::shader::restore(
-                state,
-                path,
-                super::shader::OPTIX,
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-                env!("BA_FARM_COMMIT").as_bytes(),
-            )
-        });
+    let command = isolation.warm_command_with_ext_dirs(
+        exe, &lib, &input, &output, task.recipe.device, linked, &ext_dirs,
+    )?;
     #[cfg(target_os = "macos")]
-    let command =
-        sandbox::command_with_tree(exe, &lib, &input, &output, task.recipe.device, linked)?;
+    let command = sandbox::macos::command_with_ext_dirs(
+        exe, &lib, &input, &output, task.recipe.device, false, &ext_dirs,
+    )?;
     let gpu = task.recipe.device != Device::Cpu;
     let permit = if gpu {
         let prefix = ba_supervisor::gpu_slot_prefix(cfg);
@@ -579,7 +643,7 @@ async fn render(
         let destination = output.clone();
         let mut job = tokio::task::spawn_blocking(move || {
             fs::create_dir(&destination)?;
-            sandbox::windows::Job::spawn(&daemon, &lib, &input, &destination, task.recipe.device)
+            sandbox::windows::Job::spawn_with_ext_dirs(&daemon, &lib, &input, &destination, task.recipe.device, &ext_dirs)
         })
         .await??;
         // Job::spawn returns a suspended process already in its kill-on-close
@@ -598,7 +662,6 @@ async fn render(
             job.kill()?;
             return Err(error);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
             if let Some(success) = job.try_wait()? {
                 if !success {
@@ -607,10 +670,6 @@ async fn render(
                     return Err(child::exit_error(code, task.probe));
                 }
                 break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                job.kill()?;
-                return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout)));
             }
             if stop.is_cancelled()
                 || permit
@@ -629,17 +688,11 @@ async fn render(
     #[cfg(unix)]
     {
         #[cfg(target_os = "linux")]
-        let wrapped = !isolation.direct();
-        #[cfg(target_os = "macos")]
-        let wrapped = false;
+        let (info_read, info_write, command) = (command.info_read, command.info_write, command.command);
         let mut cmd = tokio::process::Command::from(command);
         cmd.kill_on_drop(true)
             .stdin(Stdio::piped())
-            .stdout(if wrapped {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         let (mut process, _parent) = super::linux_pool::spawn(cmd).await?;
@@ -647,7 +700,14 @@ async fn render(
         let mut process = cmd.spawn()?;
         let mut group = GroupGuard::new(&process);
         let mut stderr = process.stderr.take().map(child::StderrCapture::spawn);
-        let pid = match render_pid(&mut process, wrapped).await {
+        #[cfg(target_os = "linux")]
+        let pid = {
+            drop(info_write);
+            super::linux_pool::resolve_pid(&mut process, info_read).await
+        };
+        #[cfg(target_os = "macos")]
+        let pid = process.id().context("child exited before admission");
+        let pid = match pid {
             Ok(pid) => pid,
             Err(error) => {
                 kill_process_tree(&mut process).await;
@@ -689,12 +749,11 @@ async fn render(
             biased;
             _ = stop.cancelled() => { kill_process_tree(&mut process).await; group.disarm(); false }
             _ = pressure, if gpu => { kill_process_tree(&mut process).await; group.disarm(); return Ok(None); }
-            _ = tokio::time::sleep(Duration::from_secs(600)) => { kill_process_tree(&mut process).await; group.disarm(); return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout))); }
             result = process.wait() => {
                 group.disarm();
                 let status = result?;
                 if !status.success() {
-                    return Err(diagnostic.exited(status,stderr.take(),wrapped,task.probe).await);
+                    return Err(diagnostic.exited(status, stderr.take(), false, task.probe).await);
                 }
                 true
             },
@@ -704,68 +763,8 @@ async fn render(
         drop(permit);
         ensure!(success, "render child refused unit");
         let png = sandbox::read_output(&output)?;
-        #[cfg(target_os = "linux")]
-        if task.probe
-            && let Some(path) = cold_optix
-            && ba_farm::png::validate(&png, [64, 64]).is_ok()
-        {
-            super::shader::save_probe(
-                state,
-                &path,
-                super::shader::OPTIX,
-                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
-                env!("BA_FARM_COMMIT").as_bytes(),
-            );
-        }
         Ok(Some(png))
     }
-}
-
-/// This stream is the installed launcher's --info-fd. The network and
-/// render payload have no access to admission or its PID selection.
-#[cfg(target_os = "linux")]
-async fn render_pid(child: &mut tokio::process::Child, wrapped: bool) -> Result<u32> {
-    if !wrapped {
-        return child.id().context("child exited before admission");
-    }
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-    let mut pipe = BufReader::new(child.stdout.take().context("launcher info")?.take(4096));
-    let mut header = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), pipe.read_until(b'}', &mut header)).await??;
-    #[derive(serde::Deserialize)]
-    struct Info {
-        #[serde(rename = "child-pid")]
-        pid: u32,
-    }
-    let info: Info = serde_json::from_slice(&header)?;
-    ensure!(info.pid > 1, "invalid child PID");
-    // The reported PID is the namespace reaper. Its one child is still
-    // trusted and blocked on the task pipe. Charge the actual renderer.
-    let children = format!("/proc/{0}/task/{0}/children", info.pid);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            ensure!(
-                child.try_wait()?.is_none(),
-                "renderer stopped before admission"
-            );
-            let pids = fs::read_to_string(&children)?;
-            let mut pids = pids.split_ascii_whitespace();
-            if let Some(pid) = pids.next() {
-                let pid = pid.parse::<u32>()?;
-                ensure!(pids.next().is_none() && pid > 1, "ambiguous render process");
-                if fs::read_to_string(format!("/proc/{pid}/comm"))?.trim() == "ba-daemon" {
-                    return Ok(pid);
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await?
-}
-
-#[cfg(target_os = "macos")]
-async fn render_pid(child: &mut tokio::process::Child, _: bool) -> Result<u32> {
-    child.id().context("child exited before admission")
 }
 
 /// The broker doesn't decode remote containers inside a live Blender process.
@@ -800,20 +799,6 @@ pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn verify() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        for (kind, max) in [(libc::RLIMIT_CPU, 30), (libc::RLIMIT_CORE, 0)] {
-            let limit = libc::rlimit {
-                rlim_cur: max,
-                rlim_max: max,
-            };
-            // SAFETY: this single-purpose child has no other threads, and limit is initialized.
-            ensure!(
-                unsafe { libc::setrlimit(kind, &limit) } == 0,
-                "decoder limits"
-            );
-        }
-    }
     let mut input = std::io::stdin().lock();
     let mut dims = [0; 2];
     for n in &mut dims {
@@ -823,9 +808,13 @@ pub(super) fn verify() -> Result<()> {
     }
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes)?;
-    std::io::stdout()
-        .lock()
-        .write_all(&ba_farm::png::canonical(&bytes, dims)?)?;
+    let canonical = ba_farm::png::canonical(&bytes, dims)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&canonical)?;
+    // Pure-Blood `ba-daemon` exits without running Rust's `std::rt` stdout
+    // cleanup, so flush the `LineWriter` explicitly or binary PNG/EXR output
+    // is truncated at the last `0x0a` byte.
+    out.flush()?;
     Ok(())
 }
 
@@ -849,6 +838,8 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
         state: root.path().into(),
         exe: PathBuf::new(),
         running: Default::default(),
+        ext_dirs: Default::default(),
+        sim_slice: Default::default(),
         ready: AtomicBool::new(true),
         diagnostic: Default::default(),
         reaping: Default::default(),

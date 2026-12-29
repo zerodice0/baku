@@ -44,6 +44,7 @@ impl std::str::FromStr for Profile {
 pub struct Config {
     pub run: Run,
     pub home: Home,
+    #[serde(default)]
     pub workers: Vec<Worker>,
     pub watchers: Vec<Watcher>,
     #[serde(default)]
@@ -160,9 +161,9 @@ impl Config {
                     .iter()
                     .any(|l| l.faults.iter().any(|f| fault_id(f) == canon)),
                 "F4" => self.providers.iter().any(|p| p.count >= 3),
-                "F6" => !self.providers.is_empty(),
+                "F6" | "G8" => !self.providers.is_empty(),
                 "F5" | "F7" | "F8" | "F9" | "F10" | "F11" | "G1" | "G2" | "G3" | "G4" | "G5"
-                | "G6" => true,
+                | "G6" | "G7" | "G9" | "G10" | "H1" | "H2" | "H3" | "H4" => true,
                 _ => false,
             };
             ensure!(eligible, "unknown or inapplicable scenario {scenario}");
@@ -198,8 +199,8 @@ impl Config {
             );
         }
         ensure!(
-            !self.workers.is_empty(),
-            "a paired worker is required; use a local CPU worker for loopback"
+            !self.workers.is_empty() || !self.providers.is_empty(),
+            "configure at least one paired worker or cloud provider; use a local CPU worker for loopback"
         );
         ensure!(!self.workloads.is_empty(), "missing workload");
         let mut names = HashSet::new();
@@ -314,7 +315,9 @@ impl Config {
         );
         for w in &self.workloads {
             ensure!(
-                w.scene == "synthetic" || w.scene.ends_with(".blend"),
+                matches!(w.scene.as_str(), "synthetic" | "physics")
+                    || w.scene.ends_with(".blend")
+                    || w.scene.ends_with(".blood"),
                 "invalid scene"
             );
             ensure!(
@@ -378,6 +381,14 @@ pub fn canonical_scenario(raw: &str) -> Option<&'static str> {
         "G4" | "nonblocking_status_storm" => Some("G4"),
         "G5" | "short_job_upload_eta_guard" => Some("G5"),
         "G6" | "runpod_region_and_volume_wiring" => Some("G6"),
+        "G7" | "portable_ext_p2p_chaos" => Some("G7"),
+        "G8" | "reconcile_null_id_wedge_chaos" => Some("G8"),
+        "G9" | "lan_peer_cloud_broker" => Some("G9"),
+        "G10" | "cloud_in_dc_remote_run" => Some("G10"),
+        "H1" | "warm_exr_chaos" => Some("H1"),
+        "H2" | "preview_bku1_chaos" => Some("H2"),
+        "H3" | "physics_farm_chaos" => Some("H3"),
+        "H4" | "dual_role_frame_chaos" => Some("H4"),
         _ => None,
     }
 }
@@ -450,8 +461,16 @@ mod tests {
             "nonblocking_status_storm".into(),
             "short_job_upload_eta_guard".into(),
             "runpod_region_and_volume_wiring".into(),
+            "G7".into(),
+            "portable_ext_p2p_chaos".into(),
+            "G9".into(),
+            "lan_peer_cloud_broker".into(),
+            "G10".into(),
+            "cloud_in_dc_remote_run".into(),
         ];
         cfg.validate().unwrap();
+        assert_eq!(canonical_scenario("lan_peer_cloud_broker"), Some("G9"));
+        assert_eq!(canonical_scenario("cloud_in_dc_remote_run"), Some("G10"));
 
         let mut hybrid = Config::parse(include_str!("../examples/hybrid-lan-cloud.toml")).unwrap();
         hybrid.providers[0].cloud_region = Some("EU-RO-1,EU-NL-1".into());
@@ -464,5 +483,57 @@ mod tests {
         hybrid.providers[0].cloud_region = Some("EU".into());
         hybrid.providers[0].cloud_volume = Some("vol_eu_01:../escape".into());
         assert!(hybrid.validate().is_err());
+    }
+
+    #[test]
+    fn h_scenarios_cloud_only_and_blood_workloads_validate() {
+        let mut cfg = Config::local_only();
+        cfg.run.scenarios = vec![
+            "H1".into(),
+            "warm_exr_chaos".into(),
+            "H2".into(),
+            "preview_bku1_chaos".into(),
+            "H3".into(),
+            "physics_farm_chaos".into(),
+            "H4".into(),
+            "dual_role_frame_chaos".into(),
+        ];
+        cfg.validate().unwrap();
+        assert_eq!(canonical_scenario("warm_exr_chaos"), Some("H1"));
+        assert_eq!(canonical_scenario("preview_bku1_chaos"), Some("H2"));
+        assert_eq!(canonical_scenario("physics_farm_chaos"), Some("H3"));
+        assert_eq!(canonical_scenario("dual_role_frame_chaos"), Some("H4"));
+        assert_eq!(canonical_scenario("portable_ext_p2p_chaos"), Some("G7"));
+        assert_eq!(canonical_scenario("reconcile_null_id_wedge_chaos"), Some("G8"));
+        assert_eq!(canonical_scenario("H99"), None);
+        let mut g8_local = Config::local_only();
+        g8_local.run.scenarios = vec!["G8".into()];
+        assert!(g8_local.validate().is_err());
+        let mut g8_cloud = Config::parse(include_str!("../examples/cloud-only.toml")).unwrap();
+        g8_cloud.run.scenarios = vec!["G8".into(), "reconcile_null_id_wedge_chaos".into()];
+        g8_cloud.validate().unwrap();
+
+        cfg.workloads[0].scene = "physics".into();
+        cfg.validate().unwrap();
+        cfg.workloads[0].scene = "/assets/shot.blood".into();
+        cfg.validate().unwrap();
+        cfg.workloads[0].scene = "/assets/legacy.js".into();
+        assert!(cfg.validate().is_err());
+
+        let mut cloud_only = Config::parse(include_str!("../examples/cloud-only.toml")).unwrap();
+        assert!(cloud_only.workers.is_empty());
+        assert!(!cloud_only.providers.is_empty());
+        assert!(cloud_only.providers[0].cloud_only);
+        cloud_only.providers.clear();
+        assert!(cloud_only.validate().is_err());
+    }
+
+    #[test]
+    fn hybrid_example_primary_workload_sized_for_gpu_fault_windows() {
+        let hybrid = Config::parse(include_str!("../examples/hybrid-lan-cloud.toml")).unwrap();
+        let primary = &hybrid.workloads[0];
+        assert_eq!((primary.width, primary.height), (1280, 720));
+        assert_eq!(primary.samples, 256);
+        assert_eq!(primary.frames, 120);
     }
 }

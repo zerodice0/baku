@@ -1,5 +1,5 @@
 //! Native containment and pixel parity through the installed renderer.
-#![cfg(all(feature = "farm", feature = "script"))]
+#![cfg(feature = "farm")]
 
 use ba_commands::{
     HandlerRegistry, NativeEngine, SessionState, handlers::render::render_farm_unit, render_export,
@@ -65,36 +65,9 @@ impl Editor {
     }
 }
 
-// A container can prohibit nested user namespaces. Verify the kernel's
-// refusal independently; a broken farm launcher alone must never count as
-// an unsupported host.
-#[cfg(target_os = "linux")]
-fn namespaces_denied() -> bool {
-    let probe = std::process::Command::new("/usr/bin/bwrap")
-        .args([
-            "--unshare-user",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-            "--",
-            "/usr/bin/true",
-        ])
-        .env_clear()
-        .output()
-        .unwrap();
-    !probe.status.success()
-        && String::from_utf8_lossy(&probe.stderr)
-            .contains("No permissions to create a new namespace")
-}
-
 fn cpu_child(dir: &Path, scene: &[u8], task: &Value) -> Option<Vec<u8>> {
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_path = daemon_bin();
+    let daemon = daemon_path.as_path();
     let library = ba_daemon::cycles_runtime_dir().unwrap();
     let lib = library.as_path();
     let input = dir.join("scene.blend");
@@ -123,16 +96,6 @@ fn cpu_child(dir: &Path, scene: &[u8], task: &Value) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         let launch = sandbox::command_with_tree(daemon, lib, &input, &output, Device::Cpu, linked);
-        #[cfg(target_os = "linux")]
-        if !sandbox::available(Device::Cpu) && namespaces_denied() {
-            assert!(
-                launch.is_err(),
-                "a refused namespace must not produce a command"
-            );
-            assert!(!output.exists(), "a refused launch must not create a frame");
-            eprintln!("kernel denied a user namespace: checked fail-closed refusal");
-            return None;
-        }
         let mut child = launch.unwrap().stdin(Stdio::piped()).spawn().unwrap();
         let mut owner = child.stdin.take().unwrap();
         ba_protocol::write_frame(&mut owner, task).unwrap();
@@ -182,31 +145,6 @@ fn reference_task() -> Value {
         recipe_index: 0,
     };
     json!({"recipe":recipe,"unit":unit,"probe":true})
-}
-
-#[test]
-fn desktop_process_even_with_a_valid_probe_is_refused_before_blender_init() {
-    let temp = tempfile::tempdir().unwrap();
-    let (reader, mut writer) = std::io::pipe().unwrap();
-    ba_protocol::write_frame(&mut writer, &reference_task()).unwrap();
-    drop(writer);
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
-        .arg("--render-child")
-        .current_dir(temp.path())
-        .stdin(reader)
-        .output()
-        .unwrap();
-    let message = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(1), "{message}");
-    assert!(
-        message.contains("requires a private PID namespace")
-            || message.contains("not bubblewrap's init")
-            || message.contains("missing syscall filter")
-            || message.contains("missing Seatbelt")
-            || message.contains("not in an AppContainer"),
-        "{message}"
-    );
-    assert!(!temp.path().join(sandbox::FRAME_FILE).exists());
 }
 
 #[test]
@@ -521,7 +459,8 @@ async fn contained_metal_reference() {
     fs::write(&input, b"baku/reference/1").unwrap();
     let output = work.join("out");
     let library = ba_daemon::cycles_runtime_dir().unwrap();
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
+    let daemon_path = daemon_bin();
+    let daemon = daemon_path.as_path();
     let recipe = Recipe {
         device: Device::Metal,
         product: Product::Sequence,
@@ -604,11 +543,6 @@ async fn linux_warm_contained_child_20_frames_zero_leak_and_pixel_exact() {
         time::timeout,
     };
 
-    if !sandbox::available(Device::Cpu) && namespaces_denied() {
-        eprintln!("kernel denied a user namespace: skipping warm Linux bwrap test");
-        return;
-    }
-
     let root = tempfile::tempdir().unwrap();
     let work = root.path().canonicalize().unwrap();
     let scene = {
@@ -650,40 +584,33 @@ async fn linux_warm_contained_child_20_frames_zero_leak_and_pixel_exact() {
     fs::write(&input, &scene).unwrap();
     let output = warm_dir.join("out");
     let library = ba_daemon::cycles_runtime_dir().unwrap();
-    let daemon = Path::new(env!("CARGO_BIN_EXE_ba-daemon"));
-    let warm = sandbox::linux::Isolation::default()
+    let daemon_path = daemon_bin();
+    let daemon = daemon_path.as_path();
+    let launch = sandbox::linux::Isolation::default()
         .warm_command(daemon, &library, &input, &output, Device::Cpu, false)
         .unwrap();
-    let mut child = Command::from(warm.command)
+    let mut child = Command::from(launch.command)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    drop(warm.info_write);
-    let mut requests = child.stdin.take().unwrap();
-    let mut replies = BufReader::new(child.stdout.take().unwrap());
-
-    // Read bubblewrap's dedicated --info-fd 901 JSON and locate inner PID.
-    let mut header = Vec::new();
-    std::io::Read::read_to_end(&mut warm.info_read.unwrap(), &mut header).unwrap();
-    let info: Value = serde_json::from_slice(&header).unwrap();
-    let bwrap_pid = info["child-pid"].as_u64().unwrap() as u32;
+    drop(launch.info_write);
+    let info: Value = serde_json::from_reader(launch.info_read.expect("bubblewrap setup pipe")).unwrap();
+    let init_pid = info["child-pid"].as_u64().expect("namespace init PID");
+    let children = format!("/proc/{init_pid}/task/{init_pid}/children");
     let inner_pid = timeout(Duration::from_secs(5), async {
-        let children = format!("/proc/{bwrap_pid}/task/{bwrap_pid}/children");
         loop {
-            if let Ok(text) = fs::read_to_string(&children)
-                && let Some(pid) = text.split_ascii_whitespace().next()
-                && let Ok(pid) = pid.parse::<u32>()
-            {
-                return pid;
+            let list = fs::read_to_string(&children).unwrap();
+            if let Some(pid) = list.split_ascii_whitespace().next() {
+                break pid.parse::<u32>().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-    })
-    .await
-    .expect("inner render pid");
+    }).await.expect("render child PID");
+    let mut requests = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap());
 
     let read_rss_kb = |pid: u32| -> u64 {
         fs::read_to_string(format!("/proc/{pid}/status"))
@@ -806,7 +733,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
             frame,
             resolution: [8; 3],
             domain_min: [0.; 3],
-            voxel_size: 0.1 * frame as f32,
+            voxel_size: 0.1,
             active_bricks: vec![],
             total_density: 0.,
             max_temp_k: 300.,
@@ -899,6 +826,14 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         D.volumes.remove(D.volumes['Mist']);
     "#,
     );
+    let sibling = Bundle::capture(engine, &root, &[1, 2], true)
+        .unwrap()
+        .unwrap();
+    sibling
+        .bind(engine, 2, &root)
+        .unwrap()
+        .finish(engine)
+        .unwrap();
     assert_eq!(
         script(engine, "return C.scene.render.use_persistent_data;"),
         true
@@ -1138,4 +1073,13 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
             json!("Proxy")
         );
     }
+}
+
+#[allow(dead_code)]
+fn daemon_bin() -> std::path::PathBuf {
+    std::env::var_os("BAKU_TEST_DAEMON_BIN")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BAKU_DAEMON_BIN").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon")))
 }

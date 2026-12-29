@@ -757,7 +757,7 @@ Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
     `baku.arg_i32("k", 0)`, `baku.arg_f32("k", 1.0)`, `baku.arg_bool("k", false)`.
 
   Flags:
-    --session NAME           Use a persistent warm session (Blood defaults to a short-lived daemon)
+    --session NAME           Keep the Home session; remote Blood still runs in a fresh sandbox
     --reset                  Reset the named Blood session before running
     --arg KEY=VAL            Pass a Blood runtime argument (repeatable; or after `--`)
     --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
@@ -775,6 +775,11 @@ Usage: ba run <program.blood | dir/ | script.js | -> [options] [-- key=val ...]
     --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)
     --out FILE.glb           Export binary glTF
     --save FILE.blend        Save .blend snapshot
+    --remote-run             Compile and bake Blood on a paired worker
+    --worker NAME|ID         Select a specific remote Blood worker
+    --cloud-only             Compile and bake Blood on a cloud worker
+    --ext-source ID=SOURCE  Supply a native extension; worker-direct archives require a digest pin
+    --pull-scene FILE.blend  Download the sealed remote scene to Home
     --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)
     --no-qa                  Omit inline QA from output
 

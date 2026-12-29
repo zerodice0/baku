@@ -141,6 +141,23 @@ pub fn command_with_tree(
 
 /// Fails closed unless this host can demonstrably contain that device lane.
 ///
+/// Set extension search precedence for a child whose path access has already
+/// been constrained. This does not grant access: launchers must also add their
+/// platform's read-only bind, ACL, or profile rule.
+pub fn prepend_ext_dirs(cmd: &mut std::process::Command, extra: &[std::path::PathBuf]) {
+    if extra.is_empty() {
+        return;
+    }
+    let existing = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "BA_EXTENSIONS_DIR")
+        .and_then(|(_, value)| value);
+    let dirs = extra.iter().cloned().chain(existing.into_iter().flat_map(std::env::split_paths));
+    if let Ok(paths) = std::env::join_paths(dirs) {
+        cmd.env("BA_EXTENSIONS_DIR", paths);
+    }
+}
+
 /// This checks launcher support only. A GPU broker must also complete the
 /// contained kernel and reference-render probe before advertising work.
 pub fn available(device: Device) -> bool {
